@@ -284,6 +284,16 @@ fn file_dto(file: NpmResolvedFile) -> Result<CjsOpDto, CjsHostError> {
     let kind = match file.load_kind {
         NpmLoadKind::Json => "json",
         NpmLoadKind::CommonJs => "cjs",
+        NpmLoadKind::Asset => {
+            return Err(CjsHostError {
+                code: "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED",
+                message: format!(
+                    "cannot require() non-executable asset `{}`: {}",
+                    file.url,
+                    asset_module_reason(&file.rel_path)
+                ),
+            });
+        }
         NpmLoadKind::Esm(_) => {
             return Err(CjsHostError {
                 code: "ERR_REQUIRE_ESM",
@@ -682,6 +692,7 @@ pub(crate) fn source_for_kind(
             Ok(NpmBytes::TypeScript(bytes))
         }
         NpmLoadKind::Json => Err(json_module_reason()),
+        NpmLoadKind::Asset => Err(asset_module_reason(&file.rel_path)),
         NpmLoadKind::CommonJs => {
             let source = String::from_utf8(bytes)
                 .map_err(|_| "npm: CommonJS file is not valid UTF-8".to_owned())?;
@@ -913,6 +924,23 @@ fn json_module_reason() -> String {
         vaeljs_module_policy::PackageType::Unspecified,
     )
     .unwrap_err()
+}
+
+/// Why an [`NpmLoadKind::Asset`] file cannot be evaluated as a script.
+///
+/// `.json` keeps [`ERR_IMPORT_ATTRIBUTE_MISSING`](vaeljs_module_policy::import_attr::ERR_IMPORT_ATTRIBUTE_MISSING).
+/// Other assets keep the unsupported-extension reason from
+/// [`package_module_format`](vaeljs_module_policy::package_module_format).
+#[cfg(feature = "npm")]
+fn asset_module_reason(rel_path: &str) -> String {
+    vaeljs_module_policy::package_module_format(
+        std::path::Path::new(rel_path),
+        vaeljs_module_policy::PackageType::Unspecified,
+    )
+    .err()
+    .unwrap_or_else(|| {
+        "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED: this file is not an executable module".to_owned()
+    })
 }
 
 pub(crate) fn store_runtime(state: &mut OpState, runtime: v8::Global<v8::Value>) {

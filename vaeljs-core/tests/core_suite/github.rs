@@ -90,6 +90,7 @@ impl Server {
                 cache_control: reply.cache_control.map(str::to_owned),
                 date: None,
                 age: None,
+                content_type: None,
                 body: reply.body.as_bytes().to_vec(),
             })
         }

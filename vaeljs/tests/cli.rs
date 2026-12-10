@@ -2212,7 +2212,8 @@ fn rejects_import_attributes_and_exits_1() {
         assert_eq!(output.status.code(), Some(1), "{name}");
         let message = stderr(&output);
         assert!(
-            message.contains("module type attributes are not implemented"),
+            message.contains("ERR_IMPORT_ATTRIBUTE_UNSUPPORTED")
+                || message.contains("ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE"),
             "{name}: {message}"
         );
         assert!(message.contains(expected), "{name}: {message}");
@@ -3224,6 +3225,7 @@ fn seed_remote_cache(cache_home: &Path, url: &str) {
             Ok(TestRemoteResponse {
                 status: 200,
                 cache_control: Some("max-age=3600".to_string()),
+                content_type: None,
                 body: b"export const value = 1;\n".to_vec(),
                 ..TestRemoteResponse::default()
             })

@@ -497,7 +497,7 @@ if (cjsOnly.foo() !== 1) throw new Error(".cjs was promoted");
     )
     .expect_err("esm json import must fail");
     assert!(
-        json_err.contains("JSON modules are not implemented; only ECMAScript modules are loaded"),
+        json_err.contains("ERR_IMPORT_ATTRIBUTE_MISSING"),
         "{json_err}"
     );
 }

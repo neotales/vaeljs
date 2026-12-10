@@ -77,6 +77,21 @@ fn lockfile_write_path(
     find_lockfile(None, referrer)
 }
 
+/// Reads one locked GitHub package file without classifying it as ECMAScript.
+///
+/// Tree containment, lockfile lookup, and CAS SHA-256 verification match
+/// [`load_verified`]. Attribute loads use this so a `.json` or `.txt` file is
+/// not rejected as a non-executable module before the type is applied.
+pub(crate) fn read_verified_bytes(
+    url: &Url,
+    cache_root: &Path,
+    manifest_root: Option<&Path>,
+) -> Result<Vec<u8>, String> {
+    let lockfile = read_project_lockfile(manifest_root, url.as_str())?;
+    let cas = CasStore::new(cache_root);
+    read_locked_github_file(&cas, &lockfile, url.as_str())
+}
+
 /// Loads and verifies one locked file. Remote fetching is not available here.
 pub(crate) fn load_verified(
     url: &Url,

@@ -2401,6 +2401,7 @@ mod tests {
                     cache_control: Some("max-age=0".to_string()),
                     date: None,
                     age: None,
+                    content_type: None,
                     body,
                 })
             });

@@ -90,7 +90,10 @@ fn canonical_builtin_rejects_import_attributes() {
     let Error::Module { message, .. } = error else {
         panic!("expected a module error, got {error:?}");
     };
-    assert!(message.contains("import attributes"), "{message}");
+    assert!(
+        message.contains("ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE"),
+        "{message}"
+    );
 }
 
 #[test]

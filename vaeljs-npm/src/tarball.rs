@@ -242,9 +242,10 @@ impl PackageTree {
 /// must use [`TarballIngestor`] instead. The bounds and rejection list match
 /// that ingestor: symlinks, hardlinks, `..`, absolute paths, `node_modules`
 /// segments, duplicate paths, and native binaries (`.node`, `.dll`, `.so`,
-/// `.dylib`, and the same detector's `.exe` / `.wasm` / versioned `.so.N`)
-/// fail the extraction. [`TarballIngestor`] still omits native binaries instead
-/// of failing, so npm archives keep their existing exclusion behavior.
+/// `.dylib`, `.exe`, and versioned `.so.N`) fail the extraction. `.wasm` is an
+/// import-attribute asset, not a skipped native binary. [`TarballIngestor`]
+/// still omits native binaries instead of failing, so npm archives keep their
+/// existing exclusion behavior.
 pub(crate) fn extract_archive_files(
     compressed: &[u8],
     limits: &NpmLimits,
@@ -464,7 +465,6 @@ fn is_native_binary_path(rel_path: &str) -> bool {
         || file_name.ends_with(".so")
         || file_name.ends_with(".dylib")
         || file_name.ends_with(".exe")
-        || file_name.ends_with(".wasm")
     {
         return true;
     }
@@ -954,5 +954,10 @@ mod tests {
         assert!(!is_native_binary_path("dist/foo.so.js"));
         assert!(!is_native_binary_path("dist/foo.so.1.js"));
         assert!(!is_native_binary_path("dist/foo.so."));
+        assert!(
+            !is_native_binary_path("mod.wasm"),
+            ".wasm is an import-attribute asset, not a skipped native binary"
+        );
+        assert!(is_native_binary_path("addon.node"));
     }
 }

@@ -475,6 +475,12 @@ pub struct FetchedModule {
     pub final_url: Url,
     /// Whether this fetch consumed a new distinct module slot.
     pub module_charged: bool,
+    /// The final response `Content-Type`, when the transport reported one.
+    ///
+    /// Absent for a cache entry written before content types were stored, and
+    /// for a test transport that does not set one. A JSON type must not be
+    /// executed as JavaScript.
+    pub content_type: Option<String>,
 }
 
 /// A verified module read offline from the disk cache.
@@ -515,6 +521,12 @@ pub struct RemoteResponse {
     pub date: Option<String>,
     /// The `Age` header, when present.
     pub age: Option<String>,
+    /// The `Content-Type` header, when present.
+    ///
+    /// This is the raw header value, including parameters. Callers that match a
+    /// media type must parse it; the transport does not classify the body.
+    /// Absent when the response had no `Content-Type` header.
+    pub content_type: Option<String>,
     /// The response body, read lazily so the caller can bound it.
     pub body: Box<dyn Read + Send>,
 }
@@ -1027,6 +1039,7 @@ impl RemoteClient {
                     body: cached.body.clone(),
                     final_url: current,
                     module_charged: admission.module_charged,
+                    content_type: cached.content_type.clone(),
                 });
             }
             let etag = cached.as_ref().and_then(|entry| entry.etag.as_deref());
@@ -1064,6 +1077,7 @@ impl RemoteClient {
                     url: display_url(&current),
                     reason,
                 })?;
+            let response_content_type = response.content_type.clone();
             let received_at = unix_now();
             let response_delay = duration_secs_ceil(request_started.elapsed());
 
@@ -1148,10 +1162,12 @@ impl RemoteClient {
                         }
                     }
                 }
+                let content_type = cached.content_type.clone();
                 return Ok(FetchedModule {
                     body: cached.body,
                     final_url: current,
                     module_charged: admission.module_charged,
+                    content_type,
                 });
             }
 
@@ -1256,6 +1272,7 @@ impl RemoteClient {
                         last_modified: response.last_modified,
                         generation: generation.to_string(),
                         representation,
+                        content_type: response_content_type.clone(),
                     };
                     if cache.store_if_newer(&current, &entry, deadline).is_ok()
                         && redirects > 0
@@ -1281,6 +1298,7 @@ impl RemoteClient {
                 body,
                 final_url: current,
                 module_charged: admission.module_charged,
+                content_type: response_content_type,
             });
         }
     }
@@ -1453,6 +1471,8 @@ struct CachedModule {
     /// Stable identity of the underlying representation, independent of which
     /// request or `304` published the current headers.
     representation: String,
+    /// Final `Content-Type`, when the response that stored this body had one.
+    content_type: Option<String>,
 }
 
 impl CachedModule {
@@ -1489,6 +1509,12 @@ impl CachedModule {
             metadata.push_str(&format!(
                 "last-modified={}\n",
                 hex_encode(last_modified.as_bytes())
+            ));
+        }
+        if let Some(content_type) = &self.content_type {
+            metadata.push_str(&format!(
+                "content-type={}\n",
+                hex_encode(content_type.as_bytes())
             ));
         }
         metadata
@@ -1535,6 +1561,7 @@ fn parse_metadata(metadata: &str) -> Option<(CachedModule, usize, String)> {
     let mut max_age = None;
     let mut etag = None;
     let mut last_modified = None;
+    let mut content_type = None;
     for line in metadata.lines() {
         let Some((name, value)) = line.split_once('=') else {
             continue;
@@ -1549,6 +1576,7 @@ fn parse_metadata(metadata: &str) -> Option<(CachedModule, usize, String)> {
             "max-age" => max_age = value.parse().ok(),
             "etag" => etag = hex_decode(value),
             "last-modified" => last_modified = hex_decode(value),
+            "content-type" => content_type = hex_decode(value),
             _ => {}
         }
     }
@@ -1562,6 +1590,7 @@ fn parse_metadata(metadata: &str) -> Option<(CachedModule, usize, String)> {
             last_modified,
             generation: generation?,
             representation: representation?,
+            content_type,
         },
         body_length?,
         body_sha256?,
@@ -2934,6 +2963,7 @@ impl RemoteTransport for UreqTransport {
         let cache_control = response.header("cache-control").map(str::to_owned);
         let date = response.header("date").map(str::to_owned);
         let age = response.header("age").map(str::to_owned);
+        let content_type = response.header("content-type").map(str::to_owned);
         Ok(RemoteResponse {
             status,
             location,
@@ -2943,6 +2973,7 @@ impl RemoteTransport for UreqTransport {
             cache_control,
             date,
             age,
+            content_type,
             body: response.into_reader(),
         })
     }
@@ -2997,6 +3028,7 @@ impl RemoteTransport for UreqTransport {
         let cache_control = response.header("cache-control").map(str::to_owned);
         let date = response.header("date").map(str::to_owned);
         let age = response.header("age").map(str::to_owned);
+        let content_type = response.header("content-type").map(str::to_owned);
         Ok(RemoteResponse {
             status,
             location,
@@ -3006,6 +3038,7 @@ impl RemoteTransport for UreqTransport {
             cache_control,
             date,
             age,
+            content_type,
             body: response.into_reader(),
         })
     }
@@ -3032,6 +3065,8 @@ pub struct TestRemoteResponse {
     pub date: Option<String>,
     /// The `Age` header, if any.
     pub age: Option<String>,
+    /// The `Content-Type` header, if any.
+    pub content_type: Option<String>,
     /// The response body.
     pub body: Vec<u8>,
 }
@@ -3062,6 +3097,7 @@ where
             cache_control: reply.cache_control,
             date: reply.date,
             age: reply.age,
+            content_type: reply.content_type,
             body: Box::new(std::io::Cursor::new(reply.body)),
         })
     }
@@ -3113,6 +3149,7 @@ where
             cache_control: reply.cache_control,
             date: reply.date,
             age: reply.age,
+            content_type: reply.content_type,
             body: Box::new(std::io::Cursor::new(reply.body)),
         })
     }
@@ -3205,6 +3242,7 @@ mod tests {
             cache_control: Some("no-store".to_string()),
             date: None,
             age: None,
+            content_type: None,
             body: Box::new(std::io::Cursor::new(body.as_bytes().to_vec())),
         }
     }
@@ -3219,6 +3257,7 @@ mod tests {
             cache_control: None,
             date: None,
             age: None,
+            content_type: None,
             body: Box::new(std::io::Cursor::new(Vec::new())),
         }
     }
@@ -3351,6 +3390,69 @@ mod tests {
     }
 
     #[test]
+    fn scripted_content_type_reaches_fetch_and_fails_closed() {
+        use vaeljs_module_policy::import_attr::{
+            allow_json_body, is_json_path, refuse_json_as_javascript,
+        };
+
+        let cases = [
+            (
+                "https://example.test/data.json",
+                "/data.json",
+                "text/html",
+                false,
+            ),
+            (
+                "https://example.test/data.json",
+                "/data.json",
+                "Text/HTML",
+                false,
+            ),
+            (
+                "https://example.test/mod.js",
+                "/mod.js",
+                "application/json",
+                true,
+            ),
+            (
+                "https://example.test/mod.js",
+                "/mod.js",
+                "Application/JSON",
+                true,
+            ),
+        ];
+        for (url, path, content_type, typed_json_ok) in cases {
+            let transport = ScriptedTransport::new(vec![RemoteResponse {
+                status: 200,
+                location: None,
+                declared_length: None,
+                etag: None,
+                last_modified: None,
+                cache_control: Some("no-store".to_string()),
+                date: None,
+                age: None,
+                content_type: Some(content_type.to_owned()),
+                body: Box::new(std::io::Cursor::new(b"{\"n\":1}".to_vec())),
+            }]);
+            let client = client(options(), transport);
+            let fetched = client
+                .fetch(&Url::parse(url).expect("url"))
+                .unwrap_or_else(|err| panic!("{url} {content_type}: {err}"));
+            assert_eq!(fetched.content_type.as_deref(), Some(content_type));
+            let reported = fetched.content_type.as_deref();
+            assert!(
+                refuse_json_as_javascript(reported).is_err() || is_json_path(path),
+                "untyped {path} {content_type} must fail closed"
+            );
+            assert_eq!(
+                allow_json_body(path, reported).is_ok(),
+                typed_json_ok,
+                "typed json {path} {content_type}"
+            );
+        }
+    }
+
+    #[test]
     fn queries_are_not_written_to_errors() {
         let transport = ScriptedTransport::new(Vec::new());
         let client = client(options(), transport);
@@ -3375,6 +3477,7 @@ mod tests {
             cache_control: None,
             date: None,
             age: None,
+            content_type: None,
             body: Box::new(std::io::Cursor::new(b"0123456789".to_vec())),
         }]);
         let client = client(options().with_max_module_bytes(10), transport);
@@ -3398,6 +3501,7 @@ mod tests {
             cache_control: None,
             date: None,
             age: None,
+            content_type: None,
             body: Box::new(std::io::Cursor::new(b"0123456789".to_vec())),
         }]);
         let client = client(options().with_max_module_bytes(9), transport);
@@ -3464,6 +3568,7 @@ mod tests {
             cache_control: Some("max-age=60".to_string()),
             date: None,
             age: None,
+            content_type: None,
             body: Box::new(std::io::Cursor::new(b"export default 1;".to_vec())),
         }]);
         let saw = Arc::clone(&transport);
@@ -3494,6 +3599,7 @@ mod tests {
                 cache_control: Some("max-age=0".to_string()),
                 date: None,
                 age: None,
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(b"export default 1;".to_vec())),
             },
             RemoteResponse {
@@ -3505,6 +3611,7 @@ mod tests {
                 cache_control: Some("max-age=0".to_string()),
                 date: None,
                 age: None,
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(Vec::new())),
             },
         ]);
@@ -3538,6 +3645,7 @@ mod tests {
                 cache_control: Some("max-age=60".to_string()),
                 date: None,
                 age: Some("120".to_string()),
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(b"body".to_vec())),
             },
             RemoteResponse {
@@ -3549,6 +3657,7 @@ mod tests {
                 cache_control: Some("max-age=60".to_string()),
                 date: None,
                 age: Some("0".to_string()),
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(b"body".to_vec())),
             },
         ]);
@@ -3583,6 +3692,7 @@ mod tests {
                 cache_control: Some("max-age=60".to_string()),
                 date: Some(date),
                 age: None,
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(b"body".to_vec())),
             },
             RemoteResponse {
@@ -3594,6 +3704,7 @@ mod tests {
                 cache_control: Some("max-age=60".to_string()),
                 date: Some(httpdate::fmt_http_date(SystemTime::now())),
                 age: None,
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(b"body".to_vec())),
             },
         ]);
@@ -3623,6 +3734,7 @@ mod tests {
                 cache_control: Some("max-age=0".to_string()),
                 date: None,
                 age: None,
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(b"body".to_vec())),
             },
             RemoteResponse {
@@ -3634,6 +3746,7 @@ mod tests {
                 cache_control: Some("max-age=60".to_string()),
                 date: None,
                 age: Some("120".to_string()),
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(Vec::new())),
             },
             RemoteResponse {
@@ -3645,6 +3758,7 @@ mod tests {
                 cache_control: Some("max-age=0".to_string()),
                 date: None,
                 age: None,
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(b"body".to_vec())),
             },
         ]);
@@ -3684,6 +3798,7 @@ mod tests {
                 cache_control: Some("max-age=60".to_string()),
                 date: Some(old_date),
                 age: None,
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(b"body".to_vec())),
             },
             RemoteResponse {
@@ -3695,6 +3810,7 @@ mod tests {
                 cache_control: Some("max-age=60".to_string()),
                 date: Some("not-a-date".to_string()),
                 age: Some("not-a-number".to_string()),
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(Vec::new())),
             },
             RemoteResponse {
@@ -3706,6 +3822,7 @@ mod tests {
                 cache_control: Some("max-age=0".to_string()),
                 date: None,
                 age: None,
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(b"body".to_vec())),
             },
         ]);
@@ -3738,6 +3855,7 @@ mod tests {
                 cache_control: Some("max-age=0".to_string()),
                 date: None,
                 age: None,
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(b"body".to_vec())),
             },
             RemoteResponse {
@@ -3749,6 +3867,7 @@ mod tests {
                 cache_control: Some("max-age=60".to_string()),
                 date: Some(httpdate::fmt_http_date(SystemTime::now())),
                 age: Some("0".to_string()),
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(Vec::new())),
             },
         ]);
@@ -3799,6 +3918,7 @@ mod tests {
                 cache_control: Some("max-age=0".to_string()),
                 date: None,
                 age: None,
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(b"body".to_vec())),
             },
             response(200, None, "body"),
@@ -3829,6 +3949,7 @@ mod tests {
             cache_control: Some("max-age=60".to_string()),
             date: None,
             age: None,
+            content_type: None,
             body: Box::new(std::io::Cursor::new(b"body".to_vec())),
         }]);
         let options = RemoteOptions::new().with_cache_dir(dir.path());
@@ -3863,6 +3984,7 @@ mod tests {
                     last_modified: None,
                     generation: "test".to_string(),
                     representation: "test".to_string(),
+                    content_type: None,
                 };
                 cache.store(&url, &entry).expect("store");
             }));
@@ -4100,6 +4222,7 @@ mod tests {
             cache_control: Some("max-age=60".to_string()),
             date: None,
             age: None,
+            content_type: None,
             body: Box::new(std::io::Cursor::new(b"body".to_vec())),
         }]);
         let client = client(RemoteOptions::new().with_cache_dir(dir.path()), transport);
@@ -4135,6 +4258,7 @@ mod tests {
             last_modified: None,
             generation: "0001".to_string(),
             representation: "test".to_string(),
+            content_type: None,
         };
         let started = Instant::now();
         let error = cache
@@ -4159,6 +4283,7 @@ mod tests {
             cache_control: Some("max-age=60".to_string()),
             date: None,
             age: None,
+            content_type: None,
             body: Box::new(std::io::Cursor::new(b"body".to_vec())),
         }]);
         let client = client(RemoteOptions::new().with_cache_dir(dir.path()), transport);
@@ -4183,6 +4308,7 @@ mod tests {
             last_modified: None,
             generation: "0001".to_string(),
             representation: "test".to_string(),
+            content_type: None,
         };
         cache.store(&url, &old).expect("old store");
         std::fs::create_dir_all(cache.revision_path(&url)).expect("revision blocker");
@@ -4208,6 +4334,7 @@ mod tests {
                 cache_control: Some("max-age=60".to_string()),
                 date: None,
                 age: None,
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(b"0123456789".to_vec())),
             },
             response(200, None, "ok"),
@@ -4253,6 +4380,7 @@ mod tests {
                 cache_control: Some("max-age=60".to_string()),
                 date: None,
                 age: None,
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(b"aa".to_vec())),
             },
             RemoteResponse {
@@ -4264,6 +4392,7 @@ mod tests {
                 cache_control: Some("max-age=60".to_string()),
                 date: None,
                 age: None,
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(b"bb".to_vec())),
             },
         ]);
@@ -4338,6 +4467,7 @@ mod tests {
             last_modified: None,
             generation: "0001".to_string(),
             representation: "test".to_string(),
+            content_type: None,
         };
         cache.store(&url, &old).expect("old store");
         let (mut reader, _entry, expected_length, expected_digest) =
@@ -4352,6 +4482,7 @@ mod tests {
             last_modified: None,
             generation: "0002".to_string(),
             representation: "test".to_string(),
+            content_type: None,
         };
         cache.store(&url, &new).expect("new store");
 
@@ -4379,6 +4510,7 @@ mod tests {
             last_modified: None,
             generation: "test".to_string(),
             representation: "test".to_string(),
+            content_type: None,
         };
         cache.store(&url, &entry).expect("store");
         assert!(cache.load(&url, 1024).is_some());
@@ -4430,6 +4562,7 @@ mod tests {
                 cache_control: Some("max-age=60".to_string()),
                 date: None,
                 age: None,
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(b"export default 1;".to_vec())),
             },
             RemoteResponse {
@@ -4441,6 +4574,7 @@ mod tests {
                 cache_control: Some("max-age=60".to_string()),
                 date: None,
                 age: None,
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(b"export default 2;".to_vec())),
             },
         ]);
@@ -4505,6 +4639,7 @@ mod tests {
                         last_modified: None,
                         generation: "test".to_string(),
                         representation: "test".to_string(),
+                        content_type: None,
                     };
                     // Cache publication is best-effort; a lock timeout is
                     // allowed and must never expose a partial entry.
@@ -5001,6 +5136,7 @@ mod tests {
             last_modified: None,
             generation: "0001".to_string(),
             representation: "test".to_string(),
+            content_type: None,
         };
         cache.store(&url, &old).expect("old store");
         let loaded = cache.load(&url, 1024).expect("old entry");
@@ -5013,6 +5149,7 @@ mod tests {
             last_modified: None,
             generation: "0002".to_string(),
             representation: "test".to_string(),
+            content_type: None,
         };
         cache.store(&url, &new).expect("new store");
 
@@ -5119,6 +5256,7 @@ mod tests {
             last_modified: None,
             generation: "0001".to_string(),
             representation: "test".to_string(),
+            content_type: None,
         };
 
         assert!(
@@ -5168,6 +5306,7 @@ mod tests {
             last_modified: None,
             generation: "0001".to_string(),
             representation: "test".to_string(),
+            content_type: None,
         };
         cache.store(&url, &old).expect("old store");
         let new = super::CachedModule {
@@ -5179,6 +5318,7 @@ mod tests {
             last_modified: None,
             generation: "0002".to_string(),
             representation: "test".to_string(),
+            content_type: None,
         };
         cache.store(&url, &new).expect("new store");
         assert!(
@@ -5203,6 +5343,7 @@ mod tests {
             last_modified: None,
             generation: "generation-1".to_string(),
             representation: "test".to_string(),
+            content_type: None,
         };
         cache.store(&url, &entry).expect("store");
         let mut revalidated = cache.load(&url, 1024).expect("entry");
@@ -5236,6 +5377,7 @@ mod tests {
             last_modified: None,
             generation: "0001".to_string(),
             representation: "test".to_string(),
+            content_type: None,
         };
         let aged = super::RevalidationUpdate {
             stored_at: 101,
@@ -5323,6 +5465,7 @@ mod tests {
             last_modified: None,
             generation: "0001".to_string(),
             representation: "test".to_string(),
+            content_type: None,
         };
         let no_cache = super::RevalidationUpdate {
             stored_at: 2,
@@ -5467,6 +5610,7 @@ mod tests {
             last_modified: None,
             generation: "0001".to_string(),
             representation: super::representation_id(body_a, weak),
+            content_type: None,
         };
         let mut revalidated = cached.clone();
         revalidated.generation = "0002".to_string();
@@ -5518,6 +5662,7 @@ mod tests {
             last_modified: None,
             generation: "0001".to_string(),
             representation: "etag:\"v1\"".to_string(),
+            content_type: None,
         };
         let mut older = cached.clone();
         older.generation = "0002".to_string();
@@ -5582,6 +5727,7 @@ mod tests {
             last_modified: None,
             generation: "0001".to_string(),
             representation: "test".to_string(),
+            content_type: None,
         };
         let mut revalidated = cached.clone();
         revalidated.body = b"revalidated".to_vec();
@@ -5648,6 +5794,7 @@ mod tests {
             last_modified: None,
             generation: "0001".to_string(),
             representation: "test".to_string(),
+            content_type: None,
         };
         cache.store(&url, &initial).expect("store");
         let first = cache.load(&url, 1024).expect("first load");
@@ -5699,6 +5846,7 @@ mod tests {
             last_modified: None,
             generation: "0001".to_string(),
             representation: "test".to_string(),
+            content_type: None,
         };
         old_cache.store(&url, &old).expect("old store");
         let loaded = old_cache.load(&url, 1024).expect("old entry");
@@ -5717,6 +5865,7 @@ mod tests {
                 last_modified: None,
                 generation: "0002".to_string(),
                 representation: "test".to_string(),
+                content_type: None,
             };
             let barrier = Arc::new(std::sync::Barrier::new(2));
             let left = {
@@ -5780,6 +5929,7 @@ mod tests {
                 std::env::var("VAELJS_CACHE_OLD_GENERATION").expect("old generation")
             },
             representation: "test".to_string(),
+            content_type: None,
         };
         if role == "new" {
             cache
@@ -5816,6 +5966,7 @@ mod tests {
                 last_modified: None,
                 generation,
                 representation: "test".to_string(),
+                content_type: None,
             };
             cache
                 .store_if_newer(&url, &entry, test_deadline())
@@ -5890,6 +6041,7 @@ mod tests {
             last_modified: None,
             generation: "0001".to_string(),
             representation: "test".to_string(),
+            content_type: None,
         };
         cache.store(&url, &old).expect("old store");
 
@@ -5931,6 +6083,7 @@ mod tests {
             last_modified: None,
             generation: "test".to_string(),
             representation: "test".to_string(),
+            content_type: None,
         };
         assert!(!entry.metadata().contains("https://"));
         assert!(!entry.metadata().contains("example"));
@@ -5952,6 +6105,7 @@ mod tests {
             last_modified: None,
             generation: "0001".to_string(),
             representation: "test".to_string(),
+            content_type: None,
         };
         cache.store(&url, &stale).expect("store");
         assert!(!stale.is_fresh(super::unix_now()));
@@ -6006,6 +6160,7 @@ mod tests {
                 cache_control: Some("max-age=0".to_string()),
                 date: None,
                 age: None,
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(b"export const v = 2;\n".to_vec())),
             },
         ]);
@@ -6102,6 +6257,7 @@ mod tests {
             last_modified: None,
             generation: "0001".to_string(),
             representation: "test".to_string(),
+            content_type: None,
         };
         cache.store(&urls[6], &target_entry).expect("store target");
 
@@ -6175,6 +6331,7 @@ mod tests {
             last_modified: None,
             generation: "0001".to_string(),
             representation: "direct".to_string(),
+            content_type: None,
         };
         let target_body = super::CachedModule {
             body: b"export default 'redirected';\n".to_vec(),
@@ -6185,6 +6342,7 @@ mod tests {
             last_modified: None,
             generation: "0001".to_string(),
             representation: "dst".to_string(),
+            content_type: None,
         };
         cache
             .store_if_newer(&src, &direct, test_deadline())
@@ -6234,6 +6392,7 @@ mod tests {
                 cache_control: Some("max-age=0".to_string()),
                 date: None,
                 age: None,
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(b"export const t = 1;\n".to_vec())),
             },
             // Now request `requested` -> 302 to `target`, `target` -> 304 (max-age=60).
@@ -6247,6 +6406,7 @@ mod tests {
                 cache_control: Some("max-age=60".to_string()),
                 date: Some(httpdate::fmt_http_date(SystemTime::now())),
                 age: Some("0".to_string()),
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(Vec::new())),
             },
         ]);
@@ -6292,6 +6452,7 @@ mod tests {
             last_modified: None,
             generation: "0001".to_string(),
             representation: "test".to_string(),
+            content_type: None,
         };
         cache.store(&url, &entry).expect("store entry");
         assert!(cache.load_offline(&url).expect("ok").is_some());
@@ -6339,6 +6500,7 @@ mod tests {
             last_modified: None,
             generation: "0001".to_string(),
             representation: "fallback".to_string(),
+            content_type: None,
         };
         cache.store(&target, &target_entry).expect("store target");
         cache
@@ -6370,6 +6532,7 @@ mod tests {
             last_modified: None,
             generation: "0002".to_string(),
             representation: "big".to_string(),
+            content_type: None,
         };
         cache
             .write_entry(&url, &big_entry)
@@ -6399,6 +6562,7 @@ mod tests {
             last_modified: None,
             generation: "0001".to_string(),
             representation: "old".to_string(),
+            content_type: None,
         };
         let target_entry = super::CachedModule {
             body: b"target".to_vec(),
@@ -6409,6 +6573,7 @@ mod tests {
             last_modified: None,
             generation: "0002".to_string(),
             representation: "target".to_string(),
+            content_type: None,
         };
         std::fs::create_dir_all(dir.path()).expect("dir");
         cache.store(&target, &target_entry).expect("store target");
@@ -6461,6 +6626,7 @@ mod tests {
                 cache_control: Some("max-age=60".to_string()),
                 date: None,
                 age: None,
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(b"v1".to_vec())),
             },
         ]);
@@ -6489,6 +6655,7 @@ mod tests {
                 cache_control: Some("max-age=60".to_string()),
                 date: None,
                 age: None,
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(b"v2".to_vec())),
             },
         ]);
@@ -6513,6 +6680,7 @@ mod tests {
                 cache_control: Some("max-age=60".to_string()),
                 date: None,
                 age: None,
+                content_type: None,
                 body: Box::new(std::io::Cursor::new(b"v1".to_vec())),
             },
         ]);
@@ -6577,6 +6745,7 @@ mod tests {
                 "https://priv.example.test/bounce-back" => Ok(super::TestRemoteResponse {
                     status: 200,
                     cache_control: Some("max-age=60".to_owned()),
+                    content_type: None,
                     body: b"tarball-bytes".to_vec(),
                     ..Default::default()
                 }),
@@ -6659,6 +6828,7 @@ mod tests {
                     } else if url == "https://priv.example.test/team/bounce" {
                         Ok(super::TestRemoteResponse {
                             status: 200,
+                            content_type: None,
                             body: b"ok".to_vec(),
                             ..Default::default()
                         })
@@ -6706,6 +6876,7 @@ mod tests {
             called_clone.fetch_add(1, Ordering::SeqCst);
             Ok(super::TestRemoteResponse {
                 status: 200,
+                content_type: None,
                 body: b"ok".to_vec(),
                 ..Default::default()
             })

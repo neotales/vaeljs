@@ -24,6 +24,7 @@ use std::path::Path;
 
 pub mod cjs_exports;
 pub mod host;
+pub mod import_attr;
 #[cfg(feature = "test-glob")]
 pub mod test_glob;
 #[cfg(feature = "typescript")]
@@ -64,7 +65,7 @@ const PACKAGE_EXPLICIT_COMMONJS_REASON: &str = "CommonJS modules (.js under \"ty
 const PACKAGE_TS_TYPE_REASON: &str =
     "TypeScript (.ts) inside a package requires \"type\": \"module\" in the nearest package.json";
 const PACKAGE_EXTENSIONLESS_REASON: &str = "extensionless files inside a package are not supported; use .mjs, .vjs, .mts, .vts, or .js/.ts under \"type\": \"module\"";
-const JSON_REASON: &str = "JSON modules are not implemented; only ECMAScript modules are loaded";
+const JSON_REASON: &str = "ERR_IMPORT_ATTRIBUTE_MISSING: JSON modules require an import attribute `with { type: \"json\" }`";
 const WASM_REASON: &str =
     "WebAssembly modules are not implemented; only ECMAScript modules are loaded";
 const NATIVE_REASON: &str = "native addons are not implemented";
@@ -182,6 +183,14 @@ pub enum NpmLoadKind {
     /// JSON. The loader emits a JSON facade. Not an ESM import under
     /// [`package_module_format`].
     Json,
+    /// A non-executable package file resolved for an import attribute.
+    ///
+    /// `.json`, `.txt`, `.bin`, `.wasm`, and the other names
+    /// [`import_attr::is_import_attribute_asset`] accepts are not ECMAScript.
+    /// Executable loaders must reject this variant. A
+    /// `with { type: "json" | "text" | "bytes" }` load reads the verified bytes
+    /// separately. An untyped import fails closed.
+    Asset,
 }
 
 /// Classifies a file inside an `npm:` package for the confined CommonJS loader.
@@ -319,7 +328,7 @@ mod tests {
             ("types.d.ts", "declaration files"),
             ("types.d.vts", "declaration files"),
             ("TYPES.D.VTS", "declaration files"),
-            ("data.json", "JSON modules are not implemented"),
+            ("data.json", "ERR_IMPORT_ATTRIBUTE_MISSING"),
             ("module.wasm", "WebAssembly modules are not implemented"),
             ("addon.node", "native addons are not implemented"),
         ];

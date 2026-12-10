@@ -42,11 +42,13 @@
 //! ([`crate::typescript`]). A file that cannot be reduced to ECMAScript fails
 //! with the stripper's reason, naming the module.
 //!
-//! Import attributes that request a module type are rejected: vaeljs loads
-//! ECMAScript modules only, so a `with { type: ... }` clause (including on a
-//! built-in or on a dynamic import) fails with a reason instead of being
-//! ignored. Attributes that do not name a type are not interpreted by vaeljs and
-//! are left to the engine.
+//! `with { type: "json" }`, `with { type: "text" }`, and `with { type: "bytes" }`
+//! load a default-only module. Any other attribute key or type value fails
+//! closed. A `.json` file without `type: "json"` is refused, and a JSON
+//! content type is never executed as JavaScript. Attributes on `vael:` and
+//! `node:` modules are refused. The runtime's import-attribute callback rejects
+//! unknown keys before this loader sees them; this path still fails closed if
+//! an unsupported type arrives.
 
 use deno_core::FsModuleLoader;
 use deno_core::ModuleLoadOptions;
@@ -85,24 +87,21 @@ use vaeljs_remote::validate_url;
 
 pub(crate) use vaeljs_module_policy::{ModuleFormat, module_format};
 
-/// Returns why a requested module type is not supported, or `None` when there
-/// is no attribute.
+/// Returns why a requested module type is unsupported, or `None` when it is
+/// absent or one of `json`, `text`, or `bytes`.
 ///
-/// vaeljs has one module type: ECMAScript. Any `with { type: ... }` attribute is
-/// rejected, whether it names a known type (`json`, `text`, `bytes`), an
-/// unknown one, or a built-in module. Ignoring the attribute would execute a
-/// file as JavaScript when the importer asked for a different representation.
+/// Known attribute types are loaded by [`FileModuleLoader::load`]. Unknown
+/// types fail closed here so a `with { type: "css" }` clause cannot be ignored
+/// and executed as JavaScript.
 pub(crate) fn unsupported_module_type(requested: &RequestedModuleType) -> Option<String> {
-    let kind = match requested {
-        RequestedModuleType::None => return None,
-        RequestedModuleType::Json => "json".to_string(),
-        RequestedModuleType::Text => "text".to_string(),
-        RequestedModuleType::Bytes => "bytes".to_string(),
-        RequestedModuleType::Other(kind) => kind.to_string(),
-    };
-    Some(format!(
-        "module type attributes are not implemented; vaeljs cannot load a module with `type: \"{kind}\"`"
-    ))
+    match crate::import_with::requested_attr(requested) {
+        crate::import_with::RequestedAttr::None | crate::import_with::RequestedAttr::Typed(_) => {
+            None
+        }
+        crate::import_with::RequestedAttr::Unsupported(kind) => {
+            Some(crate::import_with::unsupported_type_reason(&kind))
+        }
+    }
 }
 
 /// A callback that sees a remote module's requested and final URLs before
@@ -492,7 +491,7 @@ impl FileModuleLoader {
 
     /// Loads a canonical JSR URL from the CAS when this runtime resolved it as locked.
     #[cfg(feature = "npm")]
-    fn load_locked_jsr(&self, url: &Url) -> ModuleLoadResponse {
+    fn load_locked_jsr(&self, url: &Url, requested: &RequestedModuleType) -> ModuleLoadResponse {
         let display = display_url(url);
         let loaded = (|| -> Result<Vec<u8>, String> {
             let lockfile = self
@@ -511,6 +510,16 @@ impl FileModuleLoader {
                 ))));
             }
         };
+        if let crate::import_with::RequestedAttr::Typed(kind) =
+            crate::import_with::requested_attr(requested)
+        {
+            return attribute_response(url, kind, bytes, None, url.path(), &display);
+        }
+        if let Err(reason) = crate::import_with::refuse_untyped_json(url.path(), None) {
+            return ModuleLoadResponse::Sync(Err(JsErrorBox::type_error(format!(
+                "cannot load {display}: {reason}"
+            ))));
+        }
         let format = match module_format(Path::new(url.path())) {
             Ok(format) => format,
             Err(reason) => {
@@ -1178,17 +1187,19 @@ impl ModuleLoader for FileModuleLoader {
         options: ModuleLoadOptions,
     ) -> ModuleLoadResponse {
         let display = display_url(module_specifier);
-        #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
-        let allow_npm_json = self.npm.npm_cjs()
-            && module_specifier.scheme() == "npm"
-            && matches!(options.requested_module_type, RequestedModuleType::Json);
-        #[cfg(not(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32"))))]
-        let allow_npm_json = false;
-        if !allow_npm_json
-            && let Some(reason) = unsupported_module_type(&options.requested_module_type)
-        {
-            return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+        if let Some(reason) = unsupported_module_type(&options.requested_module_type) {
+            return ModuleLoadResponse::Sync(Err(JsErrorBox::type_error(format!(
                 "cannot load {display}: {reason}"
+            ))));
+        }
+        let typed = matches!(
+            crate::import_with::requested_attr(&options.requested_module_type),
+            crate::import_with::RequestedAttr::Typed(_)
+        );
+        if typed && attribute_specifier_forbidden(module_specifier) {
+            let kind = options.requested_module_type.as_str().unwrap_or("unknown");
+            return ModuleLoadResponse::Sync(Err(JsErrorBox::type_error(format!(
+                "cannot load {display}: ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE: import attribute `type: \"{kind}\"` is not supported on `{display}`"
             ))));
         }
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -1256,16 +1267,27 @@ impl ModuleLoader for FileModuleLoader {
         }
         #[cfg(feature = "npm")]
         if module_specifier.scheme() == "npm" {
+            if typed {
+                return self.load_npm_attribute(module_specifier, &options.requested_module_type);
+            }
             return self.load_npm(module_specifier);
         }
         #[cfg(feature = "npm")]
         if module_specifier.scheme() == "github-pkg" {
+            if typed {
+                return self
+                    .load_github_attribute(module_specifier, &options.requested_module_type);
+            }
             return self.load_github_pkg(module_specifier);
         }
         if module_specifier.scheme() == "https" {
             #[cfg(feature = "npm")]
             if self.remote.is_none() && self.npm.is_locked_jsr_url(module_specifier.as_str()) {
-                return self.load_locked_jsr(module_specifier);
+                return self.load_locked_jsr(module_specifier, &options.requested_module_type);
+            }
+            if typed {
+                return self
+                    .load_remote_attribute(module_specifier, &options.requested_module_type);
             }
             if let Some(entry) = self.take_entry(module_specifier) {
                 if let Err(reason) = self.observe_final_url(module_specifier, &entry.found) {
@@ -1288,6 +1310,19 @@ impl ModuleLoader for FileModuleLoader {
                 "cannot load {display}: only file: and https: URLs are supported"
             ))));
         };
+        if typed {
+            return self.load_file_attribute(
+                module_specifier,
+                &path,
+                &options.requested_module_type,
+            );
+        }
+        if let Err(reason) = crate::import_with::refuse_untyped_json(&path.to_string_lossy(), None)
+        {
+            return ModuleLoadResponse::Sync(Err(JsErrorBox::type_error(format!(
+                "cannot load {display}: {reason}"
+            ))));
+        }
         let format = match module_format(&path) {
             Ok(format) => format,
             Err(reason) => {
@@ -1333,7 +1368,90 @@ impl ModuleLoader for FileModuleLoader {
     }
 }
 
+fn attribute_specifier_forbidden(specifier: &Url) -> bool {
+    matches!(
+        specifier.scheme(),
+        "vael" | "node" | "vael-host-native" | "vael-npm-cjs"
+    ) || vaeljs_module_policy::import_attr::is_builtin_or_host_specifier(specifier.as_str())
+}
+
+fn attribute_response(
+    specifier: &Url,
+    kind: vaeljs_module_policy::import_attr::ImportAttrKind,
+    bytes: Vec<u8>,
+    content_type: Option<&str>,
+    path_for_policy: &str,
+    display: &str,
+) -> ModuleLoadResponse {
+    match crate::import_with::attribute_module_source(
+        specifier,
+        kind,
+        bytes,
+        content_type,
+        path_for_policy,
+    ) {
+        Ok(source) => ModuleLoadResponse::Sync(Ok(source)),
+        Err(reason) => {
+            let error = if reason.starts_with("SyntaxError") {
+                JsErrorBox::new("SyntaxError", format!("cannot load {display}: {reason}"))
+            } else {
+                JsErrorBox::type_error(format!("cannot load {display}: {reason}"))
+            };
+            ModuleLoadResponse::Sync(Err(error))
+        }
+    }
+}
+
+fn read_local_attribute_bytes(path: &Path, display: &str) -> Result<Vec<u8>, JsErrorBox> {
+    use std::io::Read;
+    let limit = vaeljs_module_policy::import_attr::MAX_ATTRIBUTE_MODULE_BYTES as u64 + 1;
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(source) => {
+            return Err(JsErrorBox::generic(format!(
+                "cannot load {display}: {source}"
+            )));
+        }
+    };
+    let mut bytes = Vec::new();
+    if let Err(source) = file.by_ref().take(limit).read_to_end(&mut bytes) {
+        return Err(JsErrorBox::generic(format!(
+            "cannot load {display}: {source}"
+        )));
+    }
+    Ok(bytes)
+}
+
 impl FileModuleLoader {
+    fn load_file_attribute(
+        &self,
+        specifier: &Url,
+        path: &Path,
+        requested: &RequestedModuleType,
+    ) -> ModuleLoadResponse {
+        let display = display_url(specifier);
+        let crate::import_with::RequestedAttr::Typed(kind) =
+            crate::import_with::requested_attr(requested)
+        else {
+            return ModuleLoadResponse::Sync(Err(JsErrorBox::type_error(format!(
+                "cannot load {display}: {}",
+                crate::import_with::unsupported_type_reason("unknown")
+            ))));
+        };
+        let bytes = match read_local_attribute_bytes(path, &display) {
+            Ok(bytes) => bytes,
+            Err(error) => return ModuleLoadResponse::Sync(Err(error)),
+        };
+        attribute_response(
+            specifier,
+            kind,
+            bytes,
+            None,
+            &path.to_string_lossy(),
+            &display,
+        )
+    }
+
     /// Loads an HTTPS module with the configured remote client.
     fn load_remote(&self, module_specifier: &Url) -> ModuleLoadResponse {
         let display = display_url(module_specifier);
@@ -1355,6 +1473,14 @@ impl FileModuleLoader {
                 ))));
             }
         };
+        if let Err(reason) = crate::import_with::refuse_untyped_json(
+            fetched.final_url.path(),
+            fetched.content_type.as_deref(),
+        ) {
+            return ModuleLoadResponse::Sync(Err(JsErrorBox::type_error(format!(
+                "cannot load {display}: {reason}"
+            ))));
+        }
         // A redirect can change the extension. The format follows the final
         // URL, just as the module identity and relative-import base do.
         let format = match module_format(Path::new(fetched.final_url.path())) {
@@ -1398,6 +1524,60 @@ impl FileModuleLoader {
             &fetched.final_url,
             None,
         )))
+    }
+
+    fn load_remote_attribute(
+        &self,
+        module_specifier: &Url,
+        requested: &RequestedModuleType,
+    ) -> ModuleLoadResponse {
+        let display = display_url(module_specifier);
+        let crate::import_with::RequestedAttr::Typed(kind) =
+            crate::import_with::requested_attr(requested)
+        else {
+            return ModuleLoadResponse::Sync(Err(JsErrorBox::type_error(format!(
+                "cannot load {display}: {}",
+                crate::import_with::unsupported_type_reason("unknown")
+            ))));
+        };
+        let Some(remote) = &self.remote else {
+            return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                "cannot load {display}: remote module loading is disabled"
+            ))));
+        };
+        if let Err(reason) = validate_url(module_specifier) {
+            return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                "cannot load {display}: {reason}"
+            ))));
+        }
+        let fetched = match remote.fetch(module_specifier) {
+            Ok(fetched) => fetched,
+            Err(reason) => {
+                return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                    "cannot load {display}: {reason}"
+                ))));
+            }
+        };
+        if let Err(reason) = self.observe_final_url(module_specifier, &fetched.final_url) {
+            return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                "cannot load {display}: {reason}"
+            ))));
+        }
+        match crate::import_with::attribute_module_source_redirect(
+            module_specifier,
+            Some(&fetched.final_url),
+            kind,
+            fetched.body,
+            fetched.content_type.as_deref(),
+            fetched.final_url.path(),
+        ) {
+            Ok(source) => ModuleLoadResponse::Sync(Ok(source)),
+            Err(reason) => ModuleLoadResponse::Sync(Err(if reason.starts_with("SyntaxError") {
+                JsErrorBox::new("SyntaxError", format!("cannot load {display}: {reason}"))
+            } else {
+                JsErrorBox::type_error(format!("cannot load {display}: {reason}"))
+            })),
+        }
     }
 
     #[cfg(feature = "npm")]
@@ -1529,6 +1709,77 @@ impl FileModuleLoader {
             module_specifier,
             None,
         )))
+    }
+
+    #[cfg(feature = "npm")]
+    fn load_npm_attribute(
+        &self,
+        module_specifier: &Url,
+        requested: &RequestedModuleType,
+    ) -> ModuleLoadResponse {
+        let display = display_url(module_specifier);
+        let crate::import_with::RequestedAttr::Typed(kind) =
+            crate::import_with::requested_attr(requested)
+        else {
+            return ModuleLoadResponse::Sync(Err(JsErrorBox::type_error(format!(
+                "cannot load {display}: {}",
+                crate::import_with::unsupported_type_reason("unknown")
+            ))));
+        };
+        let bytes = match self.npm.read_pinned_bytes(module_specifier) {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                    "cannot load {display}: {reason}"
+                ))));
+            }
+        };
+        attribute_response(
+            module_specifier,
+            kind,
+            bytes,
+            None,
+            module_specifier.path(),
+            &display,
+        )
+    }
+
+    #[cfg(feature = "npm")]
+    fn load_github_attribute(
+        &self,
+        module_specifier: &Url,
+        requested: &RequestedModuleType,
+    ) -> ModuleLoadResponse {
+        let display = display_url(module_specifier);
+        let crate::import_with::RequestedAttr::Typed(kind) =
+            crate::import_with::requested_attr(requested)
+        else {
+            return ModuleLoadResponse::Sync(Err(JsErrorBox::type_error(format!(
+                "cannot load {display}: {}",
+                crate::import_with::unsupported_type_reason("unknown")
+            ))));
+        };
+        let Some(cache_root) = self.npm.cache_root() else {
+            return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                "cannot load {display}: no CAS cache directory is configured"
+            ))));
+        };
+        let bytes = match crate::github_pkg_loader::read_verified_bytes(
+            module_specifier,
+            cache_root,
+            self.npm.manifest_root(),
+        ) {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                    "cannot load {display}: {reason}"
+                ))));
+            }
+        };
+        let path = vaeljs_npm::parse_github_pkg_url(module_specifier.as_str())
+            .map(|parsed| parsed.path)
+            .unwrap_or_else(|_| module_specifier.path().to_owned());
+        attribute_response(module_specifier, kind, bytes, None, &path, &display)
     }
 
     #[cfg(feature = "npm")]

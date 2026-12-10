@@ -876,6 +876,7 @@ mod mock_registry_tests {
                         cache_control: Some("max-age=60".to_owned()),
                         date: None,
                         age: None,
+                        content_type: None,
                         body,
                     })
                 } else {
@@ -888,6 +889,7 @@ mod mock_registry_tests {
                         cache_control: None,
                         date: None,
                         age: None,
+                        content_type: None,
                         body: b"not found".to_vec(),
                     })
                 }
@@ -1105,6 +1107,7 @@ if (plugTag !== "plug+host-1") throw new Error("sibling peer failed");
             if authorization != Some(expected_auth) {
                 return Ok(TestRemoteResponse {
                     status: 401,
+                    content_type: None,
                     body: b"unauthorized".to_vec(),
                     ..Default::default()
                 });
@@ -1114,6 +1117,7 @@ if (plugTag !== "plug+host-1") throw new Error("sibling peer failed");
                     status: 200,
                     declared_length: Some(pack_clone.len() as u64),
                     cache_control: Some("max-age=60".to_owned()),
+                    content_type: None,
                     body: pack_clone.clone(),
                     ..Default::default()
                 })
@@ -1122,12 +1126,14 @@ if (plugTag !== "plug+host-1") throw new Error("sibling peer failed");
                     status: 200,
                     declared_length: Some(tgz_clone.len() as u64),
                     cache_control: Some("max-age=60".to_owned()),
+                    content_type: None,
                     body: tgz_clone.clone(),
                     ..Default::default()
                 })
             } else {
                 Ok(TestRemoteResponse {
                     status: 404,
+                    content_type: None,
                     body: b"not found".to_vec(),
                     ..Default::default()
                 })
@@ -1250,6 +1256,7 @@ if (secretMessage("v8") !== "private:v8") throw new Error("unexpected result");
                 hits_ref.lock().unwrap().push(url.to_owned());
                 Ok(TestRemoteResponse {
                     status: 404,
+                    content_type: None,
                     body: b"nope".to_vec(),
                     ..Default::default()
                 })

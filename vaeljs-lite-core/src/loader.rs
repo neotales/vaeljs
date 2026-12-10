@@ -2,18 +2,15 @@
 //! shared `vael:`/`node:` built-ins, optional `vael.jsonc` import maps,
 //! optional `https:`/`gh:`/`jsr:` remote modules, and optional `npm:` packages.
 
-#[cfg(any(
-    feature = "virtual-fs",
-    all(feature = "node-compat", not(target_arch = "wasm32"))
-))]
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use rquickjs::{
-    Ctx, Error, Module, Result,
+    Ctx, Error, JsLifetime, Module, Result, TypedArray,
     loader::{ImportAttributes, Loader, Resolver},
-    module::Declared,
+    module::{Declarations, Declared, Exports, ModuleDef},
 };
 use url::Url;
 #[cfg(feature = "manifest")]
@@ -31,26 +28,63 @@ use crate::npm_loader::{NpmLoader, NpmReferrerAction, ProjectTarget};
 use crate::remote_loader::RemoteState;
 
 const BARE_SPECIFIER_REASON: &str = "bare module specifiers are not implemented in vaeljs-lite; use a relative path, an absolute path, or a file: URL";
-const TYPE_ATTRIBUTE_REASON: &str =
-    "import attributes are not implemented; vaeljs-lite loads ECMAScript modules only";
 
-/// Rejects any non-empty import attribute bag.
-fn reject_attributes(
+/// Classifies a QuickJS import-attribute bag.
+///
+/// An empty bag is no type. Unknown keys and unknown `type` values fail closed.
+fn classify_import_attributes(
     base: &str,
     name: &str,
-    attributes: Option<ImportAttributes<'_>>,
-) -> Result<()> {
+    attributes: Option<&ImportAttributes<'_>>,
+) -> Result<Option<vaeljs_module_policy::import_attr::ImportAttrKind>> {
     let Some(attributes) = attributes else {
-        return Ok(());
+        return Ok(None);
     };
-    if attributes.keys().next().transpose()?.is_some() {
-        return Err(Error::new_resolving_message(
+    let mut pairs = Vec::new();
+    for key in attributes.keys() {
+        let key = key.map_err(|error| {
+            Error::new_resolving_message(
+                display_referrer(base),
+                display_specifier(name),
+                error.to_string(),
+            )
+        })?;
+        let value = attributes.get(&key).map_err(|error| {
+            Error::new_resolving_message(
+                display_referrer(base),
+                display_specifier(name),
+                error.to_string(),
+            )
+        })?;
+        let Some(value) = value else {
+            return Err(Error::new_resolving_message(
+                display_referrer(base),
+                display_specifier(name),
+                format!(
+                    "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED: import attribute `{key}` is not a string"
+                ),
+            ));
+        };
+        pairs.push((key, value));
+    }
+    if pairs.is_empty() {
+        return Ok(None);
+    }
+    let borrowed: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    vaeljs_module_policy::import_attr::validate_attributes(borrowed).map_err(|error| {
+        Error::new_resolving_message(
             display_referrer(base),
             display_specifier(name),
-            TYPE_ATTRIBUTE_REASON,
-        ));
-    }
-    Ok(())
+            error.message,
+        )
+    })
+}
+
+fn attribute_resolve_error(base: &str, name: &str, message: String) -> Error {
+    Error::new_resolving_message(display_referrer(base), display_specifier(name), message)
 }
 
 /// Sets `import.meta.url` on a newly declared QuickJS module.
@@ -1002,16 +1036,18 @@ impl Resolver for FileResolver {
         name: &str,
         attributes: Option<ImportAttributes<'js>>,
     ) -> Result<String> {
-        #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
-        let allow_json_attr = attributes
-            .as_ref()
-            .is_some_and(|attrs| attrs.get_type().ok().flatten().as_deref() == Some("json"))
-            && is_npm_referrer(base)
-            && self.npm.npm_cjs();
-        #[cfg(not(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32"))))]
-        let allow_json_attr = false;
-        if !allow_json_attr {
-            reject_attributes(base, name, attributes)?;
+        vaeljs_module_policy::import_attr::reject_forged_typed_name(name)
+            .map_err(|error| attribute_resolve_error(base, name, error.message))?;
+        let kind = classify_import_attributes(base, name, attributes.as_ref())?;
+        if let Some(kind) = kind {
+            vaeljs_module_policy::import_attr::reject_builtin_attribute(name, kind)
+                .map_err(|error| attribute_resolve_error(base, name, error.message))?;
+            let resolved = self.resolve(_ctx, base, name, None)?;
+            vaeljs_module_policy::import_attr::reject_builtin_attribute(&resolved, kind)
+                .map_err(|error| attribute_resolve_error(base, name, error.message))?;
+            return Ok(vaeljs_module_policy::import_attr::typed_module_name(
+                kind, &resolved,
+            ));
         }
 
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -1643,6 +1679,116 @@ fn redact_parsed_url(url: &Url) -> String {
     sanitized.to_string()
 }
 
+/// Host payload for one typed JSON or bytes module.
+///
+/// The value is built in [`AttributeModule::evaluate`] with QuickJS's native
+/// JSON parser or `Uint8Array` constructor. It is never emitted as source that
+/// looks up `JSON.parse`, `Uint8Array`, or `String.prototype.charCodeAt`.
+enum AttributePayload {
+    Json(String),
+    Bytes(Vec<u8>),
+}
+
+/// Payloads waiting for native module evaluation, keyed by the typed module name.
+struct AttributePayloads {
+    map: RefCell<HashMap<String, AttributePayload>>,
+}
+
+// Safety: the payload map holds owned Rust bytes, not a JavaScript value, so
+// its layout does not depend on the context lifetime.
+unsafe impl<'js> JsLifetime<'js> for AttributePayloads {
+    type Changed<'to> = AttributePayloads;
+}
+
+/// Native module whose default export is a host-built JSON value or `Uint8Array`.
+struct AttributeModule;
+
+impl ModuleDef for AttributeModule {
+    fn declare(declarations: &Declarations<'_>) -> Result<()> {
+        declarations.declare("default")?;
+        Ok(())
+    }
+
+    fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
+        let name: String = exports.module().name()?;
+        let payload = {
+            let store = ctx.userdata::<AttributePayloads>().ok_or(Error::Unknown)?;
+            store.map.borrow_mut().remove(&name).ok_or(Error::Unknown)?
+        };
+        let value = match payload {
+            AttributePayload::Json(text) => ctx.json_parse(text)?,
+            AttributePayload::Bytes(bytes) => {
+                TypedArray::<u8>::new(ctx.clone(), bytes)?.into_value()
+            }
+        };
+        exports.export("default", value)?;
+        Ok(())
+    }
+}
+
+fn store_attribute_payload(ctx: &Ctx<'_>, name: &str, payload: AttributePayload) -> Result<()> {
+    if let Some(store) = ctx.userdata::<AttributePayloads>() {
+        store.map.borrow_mut().insert(name.to_owned(), payload);
+        return Ok(());
+    }
+    let mut map = HashMap::new();
+    map.insert(name.to_owned(), payload);
+    ctx.store_userdata(AttributePayloads {
+        map: RefCell::new(map),
+    })
+    .map_err(|_| Error::Unknown)?;
+    Ok(())
+}
+
+fn prepare_json_text(
+    bytes: &[u8],
+    content_type: Option<&str>,
+    policy_path: &str,
+) -> std::result::Result<String, String> {
+    use vaeljs_module_policy::import_attr::{
+        allow_json_body, enforce_size, require_utf8, strip_utf8_bom, validate_json,
+    };
+    enforce_size(bytes.len()).map_err(|error| error.message)?;
+    allow_json_body(policy_path, content_type).map_err(|error| error.message)?;
+    let text = require_utf8(bytes).map_err(|error| error.message)?;
+    let text = strip_utf8_bom(text);
+    validate_json(text).map_err(|error| error.message)?;
+    Ok(text.to_owned())
+}
+
+fn synthesize_text_module(bytes: &[u8]) -> std::result::Result<String, String> {
+    use vaeljs_module_policy::import_attr::{require_utf8, synthetic_text_module};
+    let text = require_utf8(bytes).map_err(|error| error.message)?;
+    Ok(synthetic_text_module(text))
+}
+
+/// Reads at most [`MAX_ATTRIBUTE_MODULE_BYTES`](vaeljs_module_policy::import_attr::MAX_ATTRIBUTE_MODULE_BYTES)
+/// plus one byte. The extra byte lets [`enforce_size`](vaeljs_module_policy::import_attr::enforce_size)
+/// reject an oversize file without allocating the rest of it.
+fn read_capped_attribute_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let limit = vaeljs_module_policy::import_attr::MAX_ATTRIBUTE_MODULE_BYTES as u64 + 1;
+    let mut bytes = Vec::new();
+    file.by_ref().take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(all(feature = "npm", feature = "remote"))]
+fn load_locked_jsr_raw(npm: &NpmLoader, name: &str) -> Result<Vec<u8>> {
+    let lockfile = npm
+        .lockfile_for_jsr(name)
+        .map_err(|reason| Error::new_loading_message(display_specifier(name), reason))?
+        .ok_or_else(|| {
+            Error::new_loading_message(display_specifier(name), "the JSR module is not pinned")
+        })?;
+    let cas = npm
+        .cas_for_jsr()
+        .map_err(|reason| Error::new_loading_message(display_specifier(name), reason))?;
+    vaeljs_npm::load_locked_url(&lockfile, &cas, name)
+        .map_err(|error| Error::new_loading_message(display_specifier(name), error.to_string()))
+}
+
 #[cfg(feature = "npm")]
 fn load_locked_jsr_bytes(npm: &NpmLoader, name: &str) -> Result<Option<Vec<u8>>> {
     let Some(lockfile) = npm
@@ -1855,6 +2001,124 @@ impl FileLoader {
         set_import_meta_url(&module, name)?;
         Ok(module)
     }
+
+    fn load_typed_attribute<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        module_name: &str,
+        canonical: &str,
+        kind: vaeljs_module_policy::import_attr::ImportAttrKind,
+    ) -> Result<Module<'js, Declared>> {
+        let (bytes, content_type, policy_path) = self.read_attribute_bytes(canonical)?;
+        let module = match kind {
+            vaeljs_module_policy::import_attr::ImportAttrKind::Text => {
+                let source = synthesize_text_module(&bytes).map_err(|error| {
+                    Error::new_loading_message(display_specifier(canonical), error)
+                })?;
+                Module::declare(ctx.clone(), module_name, source.as_str())?
+            }
+            vaeljs_module_policy::import_attr::ImportAttrKind::Json => {
+                let text = prepare_json_text(&bytes, content_type.as_deref(), &policy_path)
+                    .map_err(|error| {
+                        Error::new_loading_message(display_specifier(canonical), error)
+                    })?;
+                store_attribute_payload(ctx, module_name, AttributePayload::Json(text))?;
+                Module::declare_def::<AttributeModule, _>(ctx.clone(), module_name)?
+            }
+            vaeljs_module_policy::import_attr::ImportAttrKind::Bytes => {
+                vaeljs_module_policy::import_attr::enforce_size(bytes.len()).map_err(|error| {
+                    Error::new_loading_message(display_specifier(canonical), error.message)
+                })?;
+                store_attribute_payload(ctx, module_name, AttributePayload::Bytes(bytes))?;
+                Module::declare_def::<AttributeModule, _>(ctx.clone(), module_name)?
+            }
+        };
+        let meta = if canonical.starts_with("https:") || canonical.starts_with("npm:") {
+            canonical.to_owned()
+        } else {
+            local_meta_url(canonical)
+        };
+        set_import_meta_url(&module, &meta)?;
+        Ok(module)
+    }
+
+    fn read_attribute_bytes(&self, canonical: &str) -> Result<(Vec<u8>, Option<String>, String)> {
+        #[cfg(feature = "npm")]
+        if canonical.starts_with("npm://") {
+            let url = Url::parse(canonical).map_err(|error| {
+                Error::new_loading_message(display_specifier(canonical), error.to_string())
+            })?;
+            let bytes = self.npm.read_pinned_bytes(&url).map_err(|reason| {
+                Error::new_loading_message(display_specifier(canonical), reason)
+            })?;
+            return Ok((bytes, None, url.path().to_owned()));
+        }
+        #[cfg(feature = "npm")]
+        if canonical.starts_with("github-pkg:") {
+            let url = Url::parse(canonical).map_err(|error| {
+                Error::new_loading_message(display_specifier(canonical), error.to_string())
+            })?;
+            let Some(cache_root) = self.npm.cache_root() else {
+                return Err(Error::new_loading_message(
+                    display_specifier(canonical),
+                    "no CAS cache directory is configured",
+                ));
+            };
+            let bytes = crate::github_pkg_loader::read_verified_bytes(
+                &url,
+                cache_root,
+                self.npm.manifest_root(),
+            )
+            .map_err(|reason| Error::new_loading_message(display_specifier(canonical), reason))?;
+            let path = vaeljs_npm::parse_github_pkg_url(canonical)
+                .map(|parsed| parsed.path)
+                .unwrap_or_else(|_| url.path().to_owned());
+            return Ok((bytes, None, path));
+        }
+        #[cfg(all(feature = "npm", feature = "remote"))]
+        if self.npm.is_locked_jsr_url(canonical) {
+            let bytes = load_locked_jsr_raw(&self.npm, canonical)?;
+            let path = Url::parse(canonical)
+                .ok()
+                .map(|url| url.path().to_owned())
+                .unwrap_or_else(|| canonical.to_owned());
+            return Ok((bytes, None, path));
+        }
+        #[cfg(feature = "remote")]
+        if !is_windows_drive_path(canonical)
+            && let Ok(url) = Url::parse(canonical)
+            && url.scheme() == "https"
+        {
+            let Some(remote) = &self.remote else {
+                return Err(Error::new_loading_message(
+                    display_specifier(canonical),
+                    "remote module loading is disabled",
+                ));
+            };
+            vaeljs_remote::validate_url(&url).map_err(|error| {
+                Error::new_loading_message(display_specifier(canonical), error.to_string())
+            })?;
+            let fetched = remote.client().fetch(&url).map_err(|error| {
+                Error::new_loading_message(display_specifier(canonical), error.to_string())
+            })?;
+            let path = fetched.final_url.path().to_owned();
+            return Ok((fetched.body, fetched.content_type, path));
+        }
+        #[cfg(feature = "virtual-fs")]
+        if let Some(vfs) = &self.virtual_fs {
+            let bytes = vfs.borrow().read_file(canonical, None).map_err(|error| {
+                Error::new_loading_message(display_specifier(canonical), error.to_string())
+            })?;
+            return Ok((bytes, None, canonical.to_owned()));
+        }
+        let bytes = read_capped_attribute_file(Path::new(canonical)).map_err(|error| {
+            Error::new_loading_message(
+                display_specifier(canonical),
+                format!("cannot read file: {error}"),
+            )
+        })?;
+        Ok((bytes, None, canonical.to_owned()))
+    }
 }
 
 impl Loader for FileLoader {
@@ -1864,6 +2128,11 @@ impl Loader for FileLoader {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> Result<Module<'js, Declared>> {
+        if let Some((kind, canonical)) =
+            vaeljs_module_policy::import_attr::split_typed_module_name(name)
+        {
+            return self.load_typed_attribute(ctx, name, canonical, kind);
+        }
         if name == NATIVE_HOST_OPS_SPECIFIER {
             return Module::declare_def::<crate::host_bridge::HostOpsModule, _>(ctx.clone(), name);
         }

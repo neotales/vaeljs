@@ -523,6 +523,18 @@ impl NpmLoader {
             .map_err(|err| err.to_string())
     }
 
+    /// Reads verified CAS bytes for an attribute import (`json`, `text`, `bytes`).
+    pub(crate) fn read_pinned_bytes(&self, url: &Url) -> Result<Vec<u8>, String> {
+        if !self.options.enabled {
+            return Err("npm module loading is disabled (--no-npm)".to_owned());
+        }
+        let graph_borrow = self.graph.borrow();
+        let graph = graph_borrow
+            .as_ref()
+            .ok_or_else(|| format!("npm module `{url}` is not in the resolved graph"))?;
+        graph.read_pinned_bytes(url).map_err(|err| err.to_string())
+    }
+
     pub(crate) fn cas_for_jsr(&self) -> Result<CasStore, String> {
         self.cas_store()
     }

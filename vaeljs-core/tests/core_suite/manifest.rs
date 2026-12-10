@@ -621,6 +621,7 @@ if (httpsVal !== 42 || ghVal !== "from-gh" || jsrVal !== "from-jsr") {
                 assert_eq!(url, "https://example.test/mod.ts?token=supersecret");
                 Ok(TestRemoteResponse {
                     status: 500,
+                    content_type: None,
                     body: Vec::new(),
                     ..TestRemoteResponse::default()
                 })

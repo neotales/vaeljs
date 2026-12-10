@@ -107,6 +107,7 @@ impl Server {
                 cache_control: reply.cache_control.map(str::to_owned),
                 date: reply.date.map(str::to_owned),
                 age: reply.age.map(str::to_owned),
+                content_type: None,
                 body: reply.body.as_bytes().to_vec(),
             })
         }
@@ -1143,12 +1144,14 @@ fn a_utf8_preflight_rejection_refunds_the_entry_budget() {
         if url.ends_with("bad.js") {
             Ok(TestRemoteResponse {
                 status: 200,
+                content_type: None,
                 body: vec![0xff, 0xfe],
                 ..TestRemoteResponse::default()
             })
         } else {
             Ok(TestRemoteResponse {
                 status: 200,
+                content_type: None,
                 body: b"globalThis.__good = true;\n".to_vec(),
                 ..TestRemoteResponse::default()
             })
@@ -1269,6 +1272,7 @@ fn a_stale_cached_module_revalidates_and_reuses_the_304_body() {
                     status: 200,
                     cache_control: Some("max-age=0".to_string()),
                     etag: Some("\"v1\"".to_string()),
+                    content_type: None,
                     body: b"globalThis.__stale = true;\n".to_vec(),
                     ..TestRemoteResponse::default()
                 })

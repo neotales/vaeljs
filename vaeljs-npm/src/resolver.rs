@@ -960,6 +960,9 @@ impl ResolvedNpmGraph {
                     reason: "relative import escaped package root".to_owned(),
                 });
             }
+            if let Some(url) = attribute_asset_url(ref_pkg, &parsed_target.rel_path)? {
+                return Ok(NpmReferrerResolution::NpmUrl(url));
+            }
             let file = ExportsResolver::classify_file(
                 &ref_pkg.tree,
                 &self.cas,
@@ -986,6 +989,9 @@ impl ResolvedNpmGraph {
                     specifier: specifier.to_owned(),
                     reason: "cross-package `npm://` URL imports are forbidden".to_owned(),
                 });
+            }
+            if let Some(url) = attribute_asset_url(ref_pkg, &parsed_target.rel_path)? {
+                return Ok(NpmReferrerResolution::NpmUrl(url));
             }
             let file = ExportsResolver::classify_file(
                 &ref_pkg.tree,
@@ -1062,7 +1068,11 @@ impl ResolvedNpmGraph {
     /// Resolves `specifier` from an `npm://` referrer.
     ///
     /// `allow_cjs == false` is [`Self::resolve_from_npm_referrer`] plus file
-    /// metadata (`--no-npm-cjs`). `allow_cjs == true` uses
+    /// metadata (`--no-npm-cjs`). Attribute assets (`.json`, `.txt`, `.wasm`,
+    /// and the other names
+    /// [`is_import_attribute_asset`](vaeljs_module_policy::import_attr::is_import_attribute_asset)
+    /// accepts) resolve as [`NpmLoadKind::Asset`] instead of being rejected as
+    /// non-ESM or labelled executable JavaScript. `allow_cjs == true` uses
     /// [`ResolveMode::EsmWithCjs`]: `node`/`import`/`default`, then
     /// `node`/`require`/`default` only on a condition miss, `"main"` over
     /// bundler `"module"`, legacy-`main` extension probe, and
@@ -1076,9 +1086,9 @@ impl ResolvedNpmGraph {
     ) -> Result<NpmResolveOutcome, ResolverError> {
         if !allow_cjs {
             return match self.resolve_from_npm_referrer(referrer, specifier)? {
-                NpmReferrerResolution::NpmUrl(url) => {
-                    Ok(NpmResolveOutcome::NpmModule(self.file_for_url(&url)?))
-                }
+                NpmReferrerResolution::NpmUrl(url) => Ok(NpmResolveOutcome::NpmModule(
+                    self.file_for_referrer_outcome(&url)?,
+                )),
                 NpmReferrerResolution::VaelBuiltin(spec) => {
                     Ok(NpmResolveOutcome::VaelBuiltin(spec))
                 }
@@ -1236,6 +1246,14 @@ impl ResolvedNpmGraph {
         })
     }
 
+    /// Reads verified CAS bytes for `url` without an ESM classification.
+    ///
+    /// Used for `with { type: "json" | "text" | "bytes" }`. The tree manifest
+    /// and file digest are still verified. Native binaries stay excluded.
+    pub fn read_pinned_bytes(&self, url: &Url) -> Result<Vec<u8>, ResolverError> {
+        read_pinned_bytes_impl(self, url)
+    }
+
     fn resolve_npm_referrer_allowing_cjs(
         &self,
         referrer: &Url,
@@ -1272,6 +1290,9 @@ impl ResolvedNpmGraph {
                     reason: "relative import escaped package root".to_owned(),
                 });
             }
+            if let Some(file) = attribute_asset_file(ref_pkg, &parsed_target.rel_path)? {
+                return Ok(NpmResolveOutcome::NpmModule(file));
+            }
             let target = ExportsResolver::classify_npm_path(
                 &ref_pkg.tree,
                 &self.cas,
@@ -1299,6 +1320,9 @@ impl ResolvedNpmGraph {
                     specifier: specifier.to_owned(),
                     reason: "cross-package `npm://` URL imports are forbidden".to_owned(),
                 });
+            }
+            if let Some(file) = attribute_asset_file(ref_pkg, &parsed_target.rel_path)? {
+                return Ok(NpmResolveOutcome::NpmModule(file));
             }
             let target = ExportsResolver::classify_npm_path(
                 &ref_pkg.tree,
@@ -1597,11 +1621,99 @@ impl ResolvedNpmGraph {
         )?;
         file_from_target(pkg, target)
     }
+
+    /// Like [`Self::file_for_url`], but an import-attribute asset is
+    /// [`NpmLoadKind::Asset`] rather than an ESM classification failure.
+    fn file_for_referrer_outcome(&self, url: &Url) -> Result<NpmResolvedFile, ResolverError> {
+        let parsed = parse_virtual_url(url)?;
+        let pkg = self.package_for_identity(&parsed)?;
+        if let Some(file) = attribute_asset_file(pkg, &parsed.rel_path)? {
+            return Ok(file);
+        }
+        self.file_for_url(url)
+    }
 }
 
 enum HashImport {
     File(NpmResolvedFile),
     External(NpmResolvedFile),
+}
+
+/// Reads verified CAS bytes for an `npm://` URL without requiring an ESM
+/// classification.
+///
+/// The package tree is re-verified and the file is read with `O_NOFOLLOW`,
+/// exact size, and SHA-256. Native binaries stay excluded. Callers that want
+/// an executable module still use [`ResolvedNpmGraph::load_module_verified`].
+fn read_pinned_bytes_impl(graph: &ResolvedNpmGraph, url: &Url) -> Result<Vec<u8>, ResolverError> {
+    let parsed = parse_virtual_url(url)?;
+    let pkg = graph.package_for_identity(&parsed)?;
+    let _verified_tree = PackageTree::load_verified(
+        graph.cas.cache_root(),
+        &pkg.registry_origin,
+        &pkg.integrity,
+        Some(&pkg.tree_sha256),
+    )?
+    .ok_or_else(|| ResolverError::UnresolvedTarget {
+        reason: format!("missing .tree manifest for `{}`", pkg.instance_id),
+    })?;
+    if pkg.tree.is_skipped_native(&parsed.rel_path) {
+        return Err(ExportsError::ExcludedNativeBinary {
+            package: pkg.name.to_string(),
+            target: parsed.rel_path,
+        }
+        .into());
+    }
+    let entry =
+        pkg.tree
+            .get_file(&parsed.rel_path)
+            .ok_or_else(|| ExportsError::MissingTargetFile {
+                package: pkg.name.to_string(),
+                target: parsed.rel_path.clone(),
+            })?;
+    Ok(graph.cas.read_verified(&entry.sha256, entry.size)?)
+}
+
+fn attribute_asset_url(
+    pkg: &ResolvedNpmPackage,
+    rel_path: &str,
+) -> Result<Option<Url>, ResolverError> {
+    match ExportsResolver::existing_attribute_asset(&pkg.tree, pkg.name.as_str(), rel_path)? {
+        Some(path) => Ok(Some(pkg.virtual_url(&path)?)),
+        None => Ok(None),
+    }
+}
+
+fn attribute_asset_file(
+    pkg: &ResolvedNpmPackage,
+    rel_path: &str,
+) -> Result<Option<NpmResolvedFile>, ResolverError> {
+    let Some(path) =
+        ExportsResolver::existing_attribute_asset(&pkg.tree, pkg.name.as_str(), rel_path)?
+    else {
+        return Ok(None);
+    };
+    let entry = pkg
+        .tree
+        .get_file(&path)
+        .ok_or_else(|| ExportsError::MissingTargetFile {
+            package: pkg.name.to_string(),
+            target: path.clone(),
+        })?;
+    // The engine loader re-reads the CAS and applies the requested attribute.
+    // Asset is not executable. An untyped import fails closed in
+    // `source_for_kind` and in the ESM classifier; `with { type }` reads the
+    // verified bytes without consulting this kind.
+    let load_kind = NpmLoadKind::Asset;
+    Ok(Some(NpmResolvedFile {
+        url: pkg.virtual_url(&path)?,
+        rel_path: path,
+        sha256: entry.sha256.clone(),
+        size: entry.size,
+        load_kind,
+        package_type: PackageType::Unspecified,
+        is_cjs_extension: false,
+    }))
 }
 
 fn file_from_target(
@@ -3688,6 +3800,55 @@ mod cjs_graph_tests {
         assert!(
             strict.to_string().contains("CommonJS") || strict.to_string().contains("unsupported"),
             "{strict}"
+        );
+    }
+
+    #[test]
+    fn allow_cjs_false_resolves_attribute_assets_as_non_executable() {
+        let mut fix = GraphFix::new();
+        fix.add(
+            "parent",
+            r#"{"name":"parent","type":"module"}"#,
+            &[
+                ("index.js", "export const n = 1;\n"),
+                ("boxes.json", "{\"n\":1}\n"),
+                ("note.txt", "hi\n"),
+                ("mod.wasm", "\0asm"),
+                ("addon.node", "nope"),
+            ],
+            &[],
+        );
+        let referrer = parent("index.js");
+        for (specifier, rel) in [
+            ("./boxes.json", "boxes.json"),
+            ("./note.txt", "note.txt"),
+            ("./mod.wasm", "mod.wasm"),
+        ] {
+            for allow_cjs in [false, true] {
+                let outcome = fix
+                    .graph
+                    .resolve_from_npm_referrer_with_cjs(&referrer, specifier, allow_cjs)
+                    .unwrap_or_else(|err| panic!("{specifier} allow_cjs={allow_cjs}: {err}"));
+                match outcome {
+                    NpmResolveOutcome::NpmModule(file) => {
+                        assert_eq!(file.rel_path, rel, "{specifier}");
+                        assert_eq!(
+                            file.load_kind,
+                            NpmLoadKind::Asset,
+                            "{specifier} allow_cjs={allow_cjs} must not be executable"
+                        );
+                    }
+                    other => panic!("{specifier} => {other:?}"),
+                }
+            }
+        }
+        let node = fix
+            .graph
+            .resolve_from_npm_referrer_with_cjs(&referrer, "./addon.node", false)
+            .expect_err("native addon");
+        assert!(
+            node.to_string().to_ascii_lowercase().contains("native"),
+            "{node}"
         );
     }
 }
