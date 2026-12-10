@@ -13,6 +13,8 @@ fn write(dir: &tempfile::TempDir, name: &str, source: &str) {
 
 fn run(args: &[&std::ffi::OsStr]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
+        .env_remove("VAELJS_ALLOW_REMOTE")
+        .env_remove("VAELJS_NODE_GLOBALS")
         .args(args)
         .output()
         .expect("run vaeljs-lite")
@@ -2939,5 +2941,164 @@ fn install_config_rejects_non_manifests_and_missing_files_before_workspace_insta
     check(
         &["install", "--config", "not-a-manifest.txt"],
         "`--config` must name vael.jsonc or package.json",
+    );
+}
+
+#[cfg(feature = "node-compat")]
+#[test]
+fn node_globals_flag_env_eval_test_and_conflicts() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(
+        &dir,
+        "main.js",
+        "console.log([typeof Buffer, typeof process, typeof TextEncoder].join(\":\"));\n",
+    );
+    let path = dir.path().join("main.js");
+    let path_str = path.to_str().expect("utf-8 path");
+    let absent = "undefined:undefined:undefined\n";
+    let present = "function:object:function\n";
+
+    let off = run(&[std::ffi::OsStr::new(path_str)]);
+    assert_eq!(off.status.code(), Some(0), "{}", stderr(&off));
+    assert_eq!(stdout(&off), absent);
+
+    let flagged = run(&[
+        std::ffi::OsStr::new("--node-globals"),
+        std::ffi::OsStr::new(path_str),
+    ]);
+    assert_eq!(flagged.status.code(), Some(0), "{}", stderr(&flagged));
+    assert_eq!(stdout(&flagged), present);
+
+    let eval_on = run(&[
+        std::ffi::OsStr::new("--node-globals"),
+        std::ffi::OsStr::new("-e"),
+        std::ffi::OsStr::new("console.log(typeof Buffer)"),
+    ]);
+    assert_eq!(eval_on.status.code(), Some(0), "{}", stderr(&eval_on));
+    assert_eq!(stdout(&eval_on), "function\n");
+
+    let env_on = Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
+        .env_remove("VAELJS_ALLOW_REMOTE")
+        .env("VAELJS_NODE_GLOBALS", "1")
+        .arg(path_str)
+        .output()
+        .expect("run vjs-lite");
+    assert_eq!(env_on.status.code(), Some(0), "{}", stderr(&env_on));
+    assert_eq!(stdout(&env_on), present);
+
+    let inline = Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
+        .env_remove("VAELJS_ALLOW_REMOTE")
+        .env_remove("VAELJS_NODE_GLOBALS")
+        .args(["VAELJS_NODE_GLOBALS=1", "-e", "console.log(typeof process)"])
+        .output()
+        .expect("run vjs-lite");
+    assert_eq!(inline.status.code(), Some(0), "{}", stderr(&inline));
+    assert_eq!(stdout(&inline), "object\n");
+
+    let forced_off = Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
+        .env_remove("VAELJS_ALLOW_REMOTE")
+        .env("VAELJS_NODE_GLOBALS", "1")
+        .args(["--no-node-globals", path_str])
+        .output()
+        .expect("run vjs-lite");
+    assert_eq!(forced_off.status.code(), Some(0), "{}", stderr(&forced_off));
+    assert_eq!(stdout(&forced_off), absent);
+
+    let compat_wins = Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
+        .env_remove("VAELJS_ALLOW_REMOTE")
+        .env("VAELJS_NODE_GLOBALS", "1")
+        .args(["--no-node-compat", path_str])
+        .output()
+        .expect("run vjs-lite");
+    assert_eq!(
+        compat_wins.status.code(),
+        Some(0),
+        "{}",
+        stderr(&compat_wins)
+    );
+    assert_eq!(stdout(&compat_wins), absent);
+
+    let both = run(&[
+        std::ffi::OsStr::new("--node-globals"),
+        std::ffi::OsStr::new("--no-node-globals"),
+        std::ffi::OsStr::new(path_str),
+    ]);
+    assert_eq!(both.status.code(), Some(2), "{}", stderr(&both));
+    assert!(
+        stderr(&both).contains("`--node-globals` and `--no-node-globals` cannot be used together"),
+        "{}",
+        stderr(&both)
+    );
+
+    let with_compat = run(&[
+        std::ffi::OsStr::new("--node-globals"),
+        std::ffi::OsStr::new("--no-node-compat"),
+        std::ffi::OsStr::new(path_str),
+    ]);
+    assert_eq!(
+        with_compat.status.code(),
+        Some(2),
+        "{}",
+        stderr(&with_compat)
+    );
+    assert!(
+        stderr(&with_compat).contains("`--node-globals` cannot be used with `--no-node-compat`"),
+        "{}",
+        stderr(&with_compat)
+    );
+
+    let bad_env = Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
+        .env_remove("VAELJS_ALLOW_REMOTE")
+        .env("VAELJS_NODE_GLOBALS", "maybe")
+        .arg(path_str)
+        .output()
+        .expect("run vjs-lite");
+    assert_eq!(bad_env.status.code(), Some(2), "{}", stderr(&bad_env));
+    assert!(
+        stderr(&bad_env).contains("invalid VAELJS_NODE_GLOBALS"),
+        "{}",
+        stderr(&bad_env)
+    );
+    assert!(!stderr(&bad_env).contains("maybe"), "{}", stderr(&bad_env));
+
+    write(
+        &dir,
+        "globals.test.js",
+        "import test from \"vael:test\";\ntest(\"globals\", () => { if (typeof Buffer !== \"function\" || typeof process !== \"object\") throw new Error(\"missing\"); });\n",
+    );
+    let test_path = dir.path().join("globals.test.js");
+    let tested = run(&[
+        std::ffi::OsStr::new("--node-globals"),
+        std::ffi::OsStr::new("test"),
+        test_path.as_os_str(),
+    ]);
+    assert_eq!(tested.status.code(), Some(0), "{}", stderr(&tested));
+
+    let help = run(&[std::ffi::OsStr::new("--help")]);
+    assert!(
+        stdout(&help).contains("--node-globals"),
+        "{}",
+        stdout(&help)
+    );
+    assert!(
+        stdout(&help).contains("--no-node-globals"),
+        "{}",
+        stdout(&help)
+    );
+    assert!(
+        stdout(&help).contains("VAELJS_NODE_GLOBALS"),
+        "{}",
+        stdout(&help)
+    );
+
+    let types = run(&[
+        std::ffi::OsStr::new("--node-globals"),
+        std::ffi::OsStr::new("types"),
+    ]);
+    assert_eq!(types.status.code(), Some(2), "{}", stderr(&types));
+    assert!(
+        stderr(&types).contains("does not accept `--node-globals`"),
+        "{}",
+        stderr(&types)
     );
 }

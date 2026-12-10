@@ -8,3 +8,6 @@ mod node_compat_tier1;
 #[cfg(feature = "node-compat")]
 #[path = "node_compat_suite/node_compat_tier2.rs"]
 mod node_compat_tier2;
+#[cfg(feature = "node-compat")]
+#[path = "node_compat_suite/node_globals.rs"]
+mod node_globals;

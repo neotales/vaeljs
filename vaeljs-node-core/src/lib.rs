@@ -64,8 +64,8 @@ pub mod zlib;
 
 pub use error::{NodeCoreError, NodeCoreErrorCode};
 pub use helpers::{
-    NODE_COMPAT_FACTORY_SOURCE, NPM_CJS_RUNNER_SPECIFIER, NPM_CJS_RUNTIME_SOURCE,
-    NPM_CJS_RUNTIME_SPECIFIER,
+    NODE_COMPAT_FACTORY_SOURCE, NODE_GLOBALS_INSTALL_SOURCE, NPM_CJS_RUNNER_SPECIFIER,
+    NPM_CJS_RUNTIME_SOURCE, NPM_CJS_RUNTIME_SPECIFIER,
 };
 pub use vaeljs_std::crypto;
 pub use vaeljs_std::fs;

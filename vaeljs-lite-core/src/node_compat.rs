@@ -5431,6 +5431,32 @@ pub(super) fn install<'js>(
     Ok(())
 }
 
+/// Installs opt-in Node.js globals from the module objects stored by [`install`].
+///
+/// The module map is passed as an argument and is not published on `globalThis`.
+/// The installer source is a named function declaration invoked as
+/// `({factory})(root)`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn install_globals<'js>(ctx: &Ctx<'js>) -> Result<()> {
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let root = Object::new(ctx.clone())?;
+    root.set("node:process", state.process.clone().restore(ctx)?)?;
+    root.set("node:buffer", state.buffer.clone().restore(ctx)?)?;
+    root.set("node:url", state.url.clone().restore(ctx)?)?;
+    root.set("node:util", state.util.clone().restore(ctx)?)?;
+    root.set("node:crypto", state.crypto.clone().restore(ctx)?)?;
+    root.set("node:perf_hooks", state.perf_hooks.clone().restore(ctx)?)?;
+    root.set("node:stream/web", state.stream_web.clone().restore(ctx)?)?;
+    #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+    root.set("node:timers", state.timers.clone().restore(ctx)?)?;
+    let factory_src = format!("({})", vaeljs_node_core::NODE_GLOBALS_INSTALL_SOURCE);
+    let factory: Function = ctx.eval(factory_src)?;
+    let _: Value = factory.call((root,))?;
+    Ok(())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn cjs_create_require<'js>(ctx: Ctx<'js>, filename: Value<'js>) -> Result<Value<'js>> {
     let state = ctx

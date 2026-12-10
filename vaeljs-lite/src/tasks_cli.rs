@@ -77,6 +77,7 @@ pub(crate) fn parse_tasks_args(
     allow_remote: AllowRemote,
     npm: NpmFlags,
     node_compat: bool,
+    node_globals: crate::NodeGlobals,
 ) -> Result<ParsedTasks, String> {
     let mut index = 0;
     let mut assignments_started = false;
@@ -123,7 +124,7 @@ pub(crate) fn parse_tasks_args(
             index += 1;
             continue;
         }
-        reject_task_runtime_flags(allow_remote, npm, node_compat)?;
+        reject_task_runtime_flags(allow_remote, npm, node_compat, node_globals)?;
         let forwarded = forward_task_args(&args[index + 1..])?;
         return Ok(ParsedTasks::Run {
             name: value.to_owned(),
@@ -135,7 +136,7 @@ pub(crate) fn parse_tasks_args(
     if assignments_started {
         return Err("KEY=VALUE requires a task name".to_string());
     }
-    reject_task_runtime_flags(allow_remote, npm, node_compat)?;
+    reject_task_runtime_flags(allow_remote, npm, node_compat, node_globals)?;
     Ok(ParsedTasks::List { config })
 }
 
@@ -144,10 +145,15 @@ pub(crate) fn reject_task_runtime_flags(
     allow_remote: AllowRemote,
     npm: NpmFlags,
     node_compat: bool,
+    node_globals: crate::NodeGlobals,
 ) -> Result<(), String> {
-    if allow_remote != AllowRemote::Unspecified || !node_compat || npm != NpmFlags::default() {
+    if allow_remote != AllowRemote::Unspecified
+        || !node_compat
+        || npm != NpmFlags::default()
+        || node_globals != crate::NodeGlobals::Unspecified
+    {
         return Err(
-            "`tasks` does not accept `--allow-remote`, `--no-allow-remote`, `--no-node-compat`, `--no-npm`, `--no-npm-cjs`, `--frozen-lockfile`, or `--offline`"
+            "`tasks` does not accept `--allow-remote`, `--no-allow-remote`, `--no-node-compat`, `--node-globals`, `--no-node-globals`, `--no-npm`, `--no-npm-cjs`, `--frozen-lockfile`, or `--offline`"
                 .to_string(),
         );
     }

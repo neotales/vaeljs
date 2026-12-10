@@ -1199,3 +1199,6 @@ try {
     )
     .expect("lite spawn and getBuiltinModule");
 }
+
+#[path = "support/node_globals.rs"]
+mod node_globals;

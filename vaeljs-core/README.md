@@ -33,7 +33,7 @@ fn main() -> Result<(), vaeljs_core::Error> {
 }
 ```
 
-**Configure remote loading (`https:`, `gh:`, `jsr:`), `npm:`, and `node:*` compatibility.** `Runtime::new` is offline by default; opt in via `RuntimeOptions::with_remote` and run HTTPS/GitHub/JSR entrypoints with `Runtime::run_url`.
+**Configure remote loading (`https:`, `gh:`, `jsr:`), `npm:`, and `node:*` compatibility.** `Runtime::new` is offline by default; opt in via `RuntimeOptions::with_remote` and run HTTPS/GitHub/JSR entrypoints with `Runtime::run_url`. Node globals stay off unless `RuntimeOptions::with_node_globals(true)` (CLI: `--node-globals` or `VAELJS_NODE_GLOBALS`; `--no-node-globals` overrides the env var, and `--no-node-compat` suppresses it).
 
 ```rust,no_run
 use vaeljs_core::{RemoteOptions, Runtime, RuntimeOptions};

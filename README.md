@@ -9,7 +9,7 @@ By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0cr
 - **Erasable TypeScript out of the box:** Run `.ts`, `.mts`, `.vts`, `.js`, `.mjs`, and `.vjs` directly without a build step (`enum`, `namespace`, and transforms are rejected; no type-checking).
 - **Explicit `vael:*` standard library:** Canonical specifiers (`vael:http`, `vael:db`, `vael:template`, `vael:fs`, `vael:ssh`, `vael:crypto`, `vael:age`, `vael:cron`, `vael:env`, `vael:dotenv`, `vael:html`, `vael:test`, and platform `vael:os/*`, `vael:win32/*`, `vael:unix/*`, `vael:linux/*`, `vael:darwin/*`, `vael:freebsd/*`).
 - **Zero-`node_modules` `npm:`, remote & `vael.jsonc`:** Content-verified CAS cache, `vael.lock` v1, `.npmrc` scoped auth (`${ENV_VAR}`), `jsr:` / `gh:` / `https:` imports, `vael.jsonc` workspaces, and zero install scripts across both runtimes.
-- **Opt-outable `node:*` compatibility:** Core `node:*` modules (`39` in `vjs`, `30` in `vjs-lite`) enabled by default (`--no-node-compat` to disable).
+- **Opt-outable `node:*` compatibility:** Core `node:*` modules (`39` in `vjs`, `30` in `vjs-lite`) enabled by default (`--no-node-compat` to disable). Node globals stay off unless `--node-globals` or `VAELJS_NODE_GLOBALS` is set; `--no-node-globals` overrides the env var, and `--no-node-compat` suppresses it.
 - **Go-style frameworkless web apps:** Immutable `(req, ctx) => Response` handlers over `vael:http` `ServeMux`, SQLite via `vael:db`, and XSS-safe `vael:template`.
 
 ## Install

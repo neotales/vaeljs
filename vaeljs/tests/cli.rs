@@ -65,6 +65,7 @@ impl Project {
 fn vaeljs_command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_vjs"));
     command.env_remove("VAELJS_ALLOW_REMOTE");
+    command.env_remove("VAELJS_NODE_GLOBALS");
     command
 }
 
@@ -1823,6 +1824,8 @@ Subcommands:
 Options:
   -e, --eval <code>    evaluate code instead of a file
 {remote_options}  --no-node-compat     disable built-in node:* compatibility modules
+  --node-globals       install Node.js globals on globalThis (default: off)
+  --no-node-globals    force Node.js globals off, overriding VAELJS_NODE_GLOBALS
   --config <path>      use an explicit vael.jsonc manifest
   --no-config          disable vael.jsonc discovery
   -h, --help           show this help
@@ -7502,4 +7505,123 @@ fn a_task_can_invoke_vjs_when_its_directory_is_not_on_path() {
         .expect("spawn vaeljs");
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(stdout(&output), "from-task\n");
+}
+
+#[cfg(feature = "node-compat")]
+#[test]
+fn node_globals_flag_env_eval_test_and_conflicts() {
+    let project = Project::new();
+    let file = project.write(
+        "main.js",
+        "console.log([typeof Buffer, typeof process, typeof TextEncoder].join(\":\"));\n",
+    );
+    let path = file.to_str().expect("utf-8 path");
+    let absent = "undefined:undefined:undefined\n";
+    let present = "function:object:function\n";
+
+    let off = run_args(&[path]);
+    assert_eq!(off.status.code(), Some(0), "{}", stderr(&off));
+    assert_eq!(stdout(&off), absent);
+
+    let flagged = run_args(&["--node-globals", path]);
+    assert_eq!(flagged.status.code(), Some(0), "{}", stderr(&flagged));
+    assert_eq!(stdout(&flagged), present);
+
+    let eval_on = run_args(&["--node-globals", "-e", "console.log(typeof Buffer)"]);
+    assert_eq!(eval_on.status.code(), Some(0), "{}", stderr(&eval_on));
+    assert_eq!(stdout(&eval_on), "function\n");
+
+    let env_on = run_args_with_env(&[path], &[("VAELJS_NODE_GLOBALS", "1")]);
+    assert_eq!(env_on.status.code(), Some(0), "{}", stderr(&env_on));
+    assert_eq!(stdout(&env_on), present);
+
+    let inline = vaeljs_command()
+        .args(["VAELJS_NODE_GLOBALS=1", "-e", "console.log(typeof process)"])
+        .output()
+        .expect("spawn vaeljs");
+    assert_eq!(inline.status.code(), Some(0), "{}", stderr(&inline));
+    assert_eq!(stdout(&inline), "object\n");
+
+    let forced_off = run_args_with_env(
+        &["--no-node-globals", path],
+        &[("VAELJS_NODE_GLOBALS", "1")],
+    );
+    assert_eq!(forced_off.status.code(), Some(0), "{}", stderr(&forced_off));
+    assert_eq!(stdout(&forced_off), absent);
+
+    let compat_wins =
+        run_args_with_env(&["--no-node-compat", path], &[("VAELJS_NODE_GLOBALS", "1")]);
+    assert_eq!(
+        compat_wins.status.code(),
+        Some(0),
+        "{}",
+        stderr(&compat_wins)
+    );
+    assert_eq!(stdout(&compat_wins), absent);
+
+    let both = run_args(&["--node-globals", "--no-node-globals", path]);
+    assert_eq!(both.status.code(), Some(2), "{}", stderr(&both));
+    assert!(
+        stderr(&both).contains("`--node-globals` and `--no-node-globals` cannot be used together"),
+        "{}",
+        stderr(&both)
+    );
+
+    let with_compat = run_args(&["--node-globals", "--no-node-compat", path]);
+    assert_eq!(
+        with_compat.status.code(),
+        Some(2),
+        "{}",
+        stderr(&with_compat)
+    );
+    assert!(
+        stderr(&with_compat).contains("`--node-globals` cannot be used with `--no-node-compat`"),
+        "{}",
+        stderr(&with_compat)
+    );
+
+    let bad_env = run_args_with_env(&[path], &[("VAELJS_NODE_GLOBALS", "maybe")]);
+    assert_eq!(bad_env.status.code(), Some(2), "{}", stderr(&bad_env));
+    assert!(
+        stderr(&bad_env).contains("invalid VAELJS_NODE_GLOBALS"),
+        "{}",
+        stderr(&bad_env)
+    );
+    assert!(!stderr(&bad_env).contains("maybe"), "{}", stderr(&bad_env));
+
+    let test_file = project.write(
+        "globals.test.js",
+        "import test from \"vael:test\";\ntest(\"globals\", () => { if (typeof Buffer !== \"function\" || typeof process !== \"object\") throw new Error(\"missing\"); });\n",
+    );
+    let tested = run_args(&[
+        "--node-globals",
+        "test",
+        test_file.to_str().expect("utf-8 test path"),
+    ]);
+    assert_eq!(tested.status.code(), Some(0), "{}", stderr(&tested));
+
+    let help = run_args(&["--help"]);
+    assert!(
+        stdout(&help).contains("--node-globals"),
+        "{}",
+        stdout(&help)
+    );
+    assert!(
+        stdout(&help).contains("--no-node-globals"),
+        "{}",
+        stdout(&help)
+    );
+    assert!(
+        stdout(&help).contains("VAELJS_NODE_GLOBALS"),
+        "{}",
+        stdout(&help)
+    );
+
+    let types = run_args(&["--node-globals", "types"]);
+    assert_eq!(types.status.code(), Some(2), "{}", stderr(&types));
+    assert!(
+        stderr(&types).contains("does not accept `--node-globals`"),
+        "{}",
+        stderr(&types)
+    );
 }

@@ -137,7 +137,7 @@ console.log(res.status, res.json());
 | `vael-template` | Yes | `vael:template` Go `text/template` + Sprig helpers. |
 | `vael-unix` | Yes | All 3 `vael:unix/*` POSIX modules (`rlimit`, `signals`, `user`). |
 | `vael-win32` | Yes | All 8 `vael:win32/*` Windows host modules and `win32/pe`. |
-| `node-compat` | Yes | 39 `node:*` compatibility modules (`--no-node-compat` to disable at runtime). |
+| `node-compat` | Yes | 39 `node:*` compatibility modules (`--no-node-compat` to disable at runtime). Node globals stay off unless `--node-globals` or `VAELJS_NODE_GLOBALS` is set; `--no-node-globals` overrides the env var, and `--no-node-compat` suppresses it. |
 | `npm` | Yes | `npm:`, `package.json`, and `vael.lock` CAS resolution. |
 
 ## Limitations

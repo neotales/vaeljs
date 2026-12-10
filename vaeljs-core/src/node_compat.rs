@@ -4913,10 +4913,15 @@ fn remove_node_bootstrap_global(js: &mut JsRuntime) -> Result<(), String> {
 /// Installs [`ProcessExitState`] in `OpState`, constructs all 39 `node:*` module
 /// objects inside an isolated closure, and eagerly registers and evaluates an
 /// ESM facade with named + default exports for each.
+///
+/// When `node_globals` is true, [`install_globals`] runs after the facades are
+/// registered and before [`NODE_BOOTSTRAP_GLOBAL`] is deleted, so user code and
+/// later `npm:` evaluation see the globals and the bootstrap key does not leak.
 pub(crate) fn install(
     js: &mut JsRuntime,
     exit_state: Rc<RefCell<ProcessExitState>>,
     enable_cjs: bool,
+    node_globals: bool,
 ) -> Result<(), String> {
     js.op_state().borrow_mut().put(exit_state);
     let modules_val = js
@@ -4994,10 +4999,38 @@ pub(crate) fn install(
         }
         Ok(())
     })();
+    #[cfg(not(target_arch = "wasm32"))]
+    let globals_result = if node_globals {
+        install_globals(js)
+    } else {
+        Ok(())
+    };
+    #[cfg(target_arch = "wasm32")]
+    let globals_result = {
+        let _ = node_globals;
+        Ok(())
+    };
     let cleanup_result = remove_node_bootstrap_global(js);
     register_result?;
+    globals_result?;
     cleanup_result?;
     Ok(())
+}
+
+/// Copies opt-in Node.js globals from [`NODE_BOOTSTRAP_GLOBAL`] onto `globalThis`.
+///
+/// Must run while the bootstrap global is still installed. The installer is a
+/// named function declaration invoked as `({factory})(root)` so the expression
+/// is used.
+#[cfg(not(target_arch = "wasm32"))]
+fn install_globals(js: &mut JsRuntime) -> Result<(), String> {
+    let source = format!(
+        "({factory})(globalThis.{NODE_BOOTSTRAP_GLOBAL})",
+        factory = vaeljs_node_core::NODE_GLOBALS_INSTALL_SOURCE,
+    );
+    js.execute_script("<vaeljs:node-globals>", source)
+        .map(|_| ())
+        .map_err(|err| err.to_string())
 }
 
 /// Resolves an exact canonical `node:*` specifier (lowercase `node:` prefix only).

@@ -662,6 +662,7 @@ pub struct RuntimeOptions {
     #[cfg(feature = "npm")]
     npm: NpmOptions,
     node_compat: bool,
+    node_globals: bool,
     #[cfg(feature = "npm")]
     npm_cjs: bool,
     bare_node_specifiers: bool,
@@ -706,6 +707,7 @@ impl RuntimeOptions {
             #[cfg(feature = "npm")]
             npm: NpmOptions::default(),
             node_compat: true,
+            node_globals: false,
             #[cfg(feature = "npm")]
             npm_cjs: true,
             bare_node_specifiers: false,
@@ -837,6 +839,27 @@ impl RuntimeOptions {
     /// the `node-compat` Cargo feature is compiled in.
     pub fn with_node_compat(mut self, enabled: bool) -> Self {
         self.node_compat = enabled;
+        self
+    }
+
+    /// Enables or disables opt-in Node.js globals on `globalThis`.
+    ///
+    /// Defaults to `false`. When `false`, the shared installer is not evaluated
+    /// and `globalThis` is left untouched.
+    ///
+    /// When `true` and `node-compat` is enabled, `installNodeGlobals` runs after
+    /// `node:*` modules are constructed and before user code, `npm:` CommonJS,
+    /// or the entry module is evaluated. The flag is a no-op — it does not crash
+    /// and does not leak helpers — when `node-compat` is disabled, when this
+    /// crate was compiled without the `node-compat` feature, inside a
+    /// `virtual-fs` runtime, or on `wasm32`.
+    ///
+    /// The installed `EventTarget` accepts at most 1024 listeners and rejects
+    /// event type names longer than 1024 characters, both with `TypeError`.
+    /// These bounds are intentional and are not Node's limits.
+    #[must_use]
+    pub fn with_node_globals(mut self, enabled: bool) -> Self {
+        self.node_globals = enabled;
         self
     }
 
@@ -1231,6 +1254,7 @@ impl Runtime {
             #[cfg(feature = "npm")]
             options.npm,
             options.node_compat,
+            options.node_globals,
             #[cfg(feature = "npm")]
             options.npm_cjs,
             options.bare_node_specifiers,
@@ -1370,6 +1394,7 @@ impl Runtime {
             #[cfg(feature = "npm")]
             options.npm,
             options.node_compat,
+            options.node_globals,
             #[cfg(feature = "npm")]
             options.npm_cjs,
             options.bare_node_specifiers,
@@ -1411,6 +1436,7 @@ impl Runtime {
         #[cfg(feature = "remote")] remote_cache_dir: Option<PathBuf>,
         #[cfg(feature = "npm")] npm_options: NpmOptions,
         node_compat: bool,
+        node_globals: bool,
         #[cfg(feature = "npm")] npm_cjs: bool,
         bare_node_specifiers: bool,
         #[cfg(not(target_arch = "wasm32"))] local_cjs_root: Option<PathBuf>,
@@ -1447,6 +1473,11 @@ impl Runtime {
         validate_host_modules(&host_modules, crate::vael::active_specifiers(in_virtual_fs))?;
         let host_table = crate::loader::HostModuleTable::from_modules(&host_modules);
         let node_compat = node_compat && !in_virtual_fs;
+        // `virtual-fs` and `wasm32` never install Node globals. The flag is also
+        // ignored when `node-compat` is compiled out; reading it here keeps those
+        // builds free of unused-variable warnings.
+        #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
+        let _ = node_globals;
         #[cfg(feature = "npm")]
         let npm = {
             let remote_client = remote.as_ref().map(|state| state.client().clone());
@@ -1664,6 +1695,10 @@ impl Runtime {
                             }
                         },
                     )?;
+                    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+                    if node_globals {
+                        crate::node_compat::install_globals(&ctx)?;
+                    }
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         #[cfg(feature = "npm")]

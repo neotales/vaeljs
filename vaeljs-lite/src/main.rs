@@ -28,6 +28,7 @@ const EXIT_STARTUP_FAILURE: u8 = 2;
 
 /// Persistent remote-loading setting for both run and test commands.
 const ALLOW_REMOTE_ENV: &str = "VAELJS_ALLOW_REMOTE";
+const NODE_GLOBALS_ENV: &str = "VAELJS_NODE_GLOBALS";
 
 /// Derives the CLI program name from `argv[0]`, falling back to `default`.
 fn program_name_from_arg0(arg0: Option<&OsStr>, default: &str) -> String {
@@ -76,13 +77,26 @@ fn main() -> ExitCode {
             config,
             npm,
             node_compat,
+            node_globals,
             env,
         } => {
             if let Err(message) = apply_inline_env(&env) {
                 return startup_failure(&prog_name, &message);
             }
-            match resolve_allow_remote(allow_remote) {
-                Ok(allow_remote) => run(&prog_name, input, allow_remote, &config, npm, node_compat),
+            let allow_remote = match resolve_allow_remote(allow_remote) {
+                Ok(allow_remote) => allow_remote,
+                Err(message) => return startup_failure(&prog_name, &message),
+            };
+            match resolve_node_globals(node_globals, node_compat) {
+                Ok(node_globals) => run(
+                    &prog_name,
+                    input,
+                    allow_remote,
+                    &config,
+                    npm,
+                    node_compat,
+                    node_globals,
+                ),
                 Err(message) => startup_failure(&prog_name, &message),
             }
         }
@@ -92,19 +106,25 @@ fn main() -> ExitCode {
             config,
             npm,
             node_compat,
+            node_globals,
             env,
         } => {
             if let Err(message) = apply_inline_env(&env) {
                 return startup_failure(&prog_name, &message);
             }
-            match resolve_allow_remote(allow_remote) {
-                Ok(allow_remote) => run_tests(
+            let allow_remote = match resolve_allow_remote(allow_remote) {
+                Ok(allow_remote) => allow_remote,
+                Err(message) => return startup_failure(&prog_name, &message),
+            };
+            match resolve_node_globals(node_globals, node_compat) {
+                Ok(node_globals) => run_tests(
                     &prog_name,
                     &patterns,
                     allow_remote,
                     &config,
                     npm,
                     node_compat,
+                    node_globals,
                 ),
                 Err(message) => startup_failure(&prog_name, &message),
             }
@@ -173,6 +193,7 @@ enum Command {
         config: ConfigChoice,
         npm: NpmFlags,
         node_compat: bool,
+        node_globals: NodeGlobals,
         /// Inline `KEY=VALUE` assignments, in order. The last write of a key wins.
         env: Vec<(String, String)>,
     },
@@ -182,6 +203,7 @@ enum Command {
         config: ConfigChoice,
         npm: NpmFlags,
         node_compat: bool,
+        node_globals: NodeGlobals,
         /// Inline `KEY=VALUE` assignments, in order. The last write of a key wins.
         env: Vec<(String, String)>,
     },
@@ -296,6 +318,72 @@ fn resolve_allow_remote(choice: AllowRemote) -> Result<bool, String> {
         );
     }
     Ok(enabled)
+}
+
+/// The Node.js global-installer choice made on the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodeGlobals {
+    Unspecified,
+    Enabled,
+    Disabled,
+}
+
+impl NodeGlobals {
+    fn choose(&mut self, requested: Self) -> Result<(), String> {
+        if *self != Self::Unspecified && *self != requested {
+            return Err(
+                "`--node-globals` and `--no-node-globals` cannot be used together".to_string(),
+            );
+        }
+        *self = requested;
+        Ok(())
+    }
+}
+
+fn resolve_node_globals(choice: NodeGlobals, node_compat: bool) -> Result<bool, String> {
+    let configured = match std::env::var_os(NODE_GLOBALS_ENV) {
+        Some(value) => parse_boolean_env(NODE_GLOBALS_ENV, &value)?,
+        None => false,
+    };
+    if choice == NodeGlobals::Enabled && !node_compat {
+        return Err("`--node-globals` cannot be used with `--no-node-compat`".to_string());
+    }
+    if !node_compat || choice == NodeGlobals::Disabled {
+        return Ok(false);
+    }
+    let enabled = match choice {
+        NodeGlobals::Unspecified => configured,
+        NodeGlobals::Enabled => true,
+        NodeGlobals::Disabled => false,
+    };
+    if enabled && !cfg!(feature = "node-compat") {
+        return Err(
+            "`--node-globals` requires `vaeljs-lite` built with the `node-compat` feature"
+                .to_string(),
+        );
+    }
+    Ok(enabled)
+}
+
+fn reject_node_globals_conflict(
+    node_globals: NodeGlobals,
+    node_compat: bool,
+) -> Result<(), String> {
+    if node_globals == NodeGlobals::Enabled && !node_compat {
+        Err("`--node-globals` cannot be used with `--no-node-compat`".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn reject_node_globals_flag(command: &str, node_globals: NodeGlobals) -> Result<(), String> {
+    if node_globals != NodeGlobals::Unspecified {
+        Err(format!(
+            "`{command}` does not accept `--node-globals` or `--no-node-globals`"
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 fn parse_boolean_env(name: &str, value: &OsStr) -> Result<bool, String> {
@@ -442,6 +530,7 @@ fn set_eval(slot: &mut Option<String>, code: String) -> Result<(), String> {
 
 fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
     let mut allow_remote = AllowRemote::Unspecified;
+    let mut node_globals = NodeGlobals::Unspecified;
     let mut config = ConfigChoice::Auto;
     #[cfg_attr(not(feature = "npm"), allow(unused_mut))]
     let mut npm = NpmFlags::default();
@@ -466,6 +555,14 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
             }
             Some("--no-allow-remote") => {
                 allow_remote.choose(AllowRemote::Disabled)?;
+                index += 1;
+            }
+            Some("--node-globals") => {
+                node_globals.choose(NodeGlobals::Enabled)?;
+                index += 1;
+            }
+            Some("--no-node-globals") => {
+                node_globals.choose(NodeGlobals::Disabled)?;
                 index += 1;
             }
             Some("--no-npm") => {
@@ -621,12 +718,14 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
         return Err("`-e`/`--eval` cannot be combined with a file, URL, or subcommand".to_string());
     }
     if let Some(code) = eval {
+        reject_node_globals_conflict(node_globals, node_compat)?;
         return Ok(Command::Run {
             input: Input::Eval(code),
             allow_remote,
             config,
             npm,
             node_compat,
+            node_globals,
             env,
         });
     }
@@ -647,17 +746,27 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
                 if rest.len() != 2 {
                     return Err("expected exactly one input file after `--`".to_string());
                 }
+                reject_node_globals_conflict(node_globals, node_compat)?;
                 return Ok(Command::Run {
                     input: classify_input(&rest[1]),
                     allow_remote,
                     config,
                     npm,
                     node_compat,
+                    node_globals,
                     env,
                 });
             }
             "test" => {
-                return parse_test_args(&rest[1..], allow_remote, config, npm, node_compat, env);
+                return parse_test_args(
+                    &rest[1..],
+                    allow_remote,
+                    config,
+                    npm,
+                    node_compat,
+                    node_globals,
+                    env,
+                );
             }
             "types" => {
                 // `types --help` is a help page, like `test --help`: leading
@@ -671,6 +780,8 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
                         "`types` does not accept inline environment assignments".to_string()
                     );
                 }
+                reject_node_globals_conflict(node_globals, node_compat)?;
+                reject_node_globals_flag("types", node_globals)?;
                 if allow_remote != AllowRemote::Unspecified
                     || config != ConfigChoice::Auto
                     || !node_compat
@@ -696,15 +807,23 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
                     allow_remote,
                     npm,
                     node_compat,
+                    node_globals,
                 )
                 .map(tasks_command);
             }
-            "lsp" => return Err("`lsp` is not available in vjs-lite".to_string()),
-            "db" => return Err("`db` is not available in vjs-lite".to_string()),
+            "lsp" => {
+                reject_node_globals_flag("lsp", node_globals)?;
+                return Err("`lsp` is not available in vjs-lite".to_string());
+            }
+            "db" => {
+                reject_node_globals_flag("db", node_globals)?;
+                return Err("`db` is not available in vjs-lite".to_string());
+            }
             "add" => {
                 if rest.len() == 2 && matches!(rest[1].to_str(), Some("-h" | "--help")) {
                     return Ok(Command::AddHelp);
                 }
+                reject_node_globals_flag("add", node_globals)?;
                 #[cfg(not(all(feature = "remote", feature = "npm")))]
                 {
                     let _ = (config, npm, add_prefix);
@@ -720,6 +839,7 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
                 if rest.len() == 2 && matches!(rest[1].to_str(), Some("-h" | "--help")) {
                     return Ok(Command::InstallHelp);
                 }
+                reject_node_globals_flag("install", node_globals)?;
                 if add_install_cli::install_has_positional(&rest[1..]) {
                     return Err(add_install_cli::install_positionals());
                 }
@@ -748,7 +868,16 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
     if add_prefix.is_set() {
         return Err("`--dev`, `--name`, and `--package-name` are only valid on add".to_string());
     }
-    finish_positional(first, rest, allow_remote, config, npm, node_compat, env)
+    finish_positional(
+        first,
+        rest,
+        allow_remote,
+        config,
+        npm,
+        node_compat,
+        node_globals,
+        env,
+    )
 }
 
 fn tasks_command(parsed: tasks_cli::ParsedTasks) -> Command {
@@ -774,6 +903,7 @@ fn tasks_command(parsed: tasks_cli::ParsedTasks) -> Command {
 /// Reserved words, `--`, help, version, and eval are handled before this.
 /// A syntactic file or an existing regular file never consults tasks. A
 /// directory does not steal a task. `--no-config` skips task lookup.
+#[allow(clippy::too_many_arguments)]
 fn finish_positional(
     first: &OsString,
     rest: &[OsString],
@@ -781,8 +911,10 @@ fn finish_positional(
     config: ConfigChoice,
     npm: NpmFlags,
     node_compat: bool,
+    node_globals: NodeGlobals,
     env: Vec<(String, String)>,
 ) -> Result<Command, String> {
+    reject_node_globals_conflict(node_globals, node_compat)?;
     let too_many = || format!("expected one input file, got {}", rest.len());
     let Some(text) = first.to_str() else {
         if rest.len() > 1 {
@@ -794,6 +926,7 @@ fn finish_positional(
             config,
             npm,
             node_compat,
+            node_globals,
             env,
         ));
     };
@@ -813,11 +946,12 @@ fn finish_positional(
             config,
             npm,
             node_compat,
+            node_globals,
             env,
         ));
     }
     if !matches!(config, ConfigChoice::Disabled) && tasks_cli::task_defined(text, &config)? {
-        tasks_cli::reject_task_runtime_flags(allow_remote, npm, node_compat)?;
+        tasks_cli::reject_task_runtime_flags(allow_remote, npm, node_compat, node_globals)?;
         let args = tasks_cli::forward_task_args(&rest[1..])?;
         return Ok(Command::TasksRun {
             name: text.to_owned(),
@@ -835,6 +969,7 @@ fn finish_positional(
         config,
         npm,
         node_compat,
+        node_globals,
         env,
     ))
 }
@@ -845,6 +980,7 @@ fn file_command(
     config: ConfigChoice,
     npm: NpmFlags,
     node_compat: bool,
+    node_globals: NodeGlobals,
     env: Vec<(String, String)>,
 ) -> Command {
     Command::Run {
@@ -853,6 +989,7 @@ fn file_command(
         config,
         npm,
         node_compat,
+        node_globals,
         env,
     }
 }
@@ -883,6 +1020,7 @@ fn parse_test_args(
     mut config: ConfigChoice,
     #[cfg_attr(not(feature = "npm"), allow(unused_mut))] mut npm: NpmFlags,
     mut node_compat: bool,
+    mut node_globals: NodeGlobals,
     env: Vec<(String, String)>,
 ) -> Result<Command, String> {
     if args.len() == 1 && matches!(args[0].to_str(), Some("-h" | "--help")) {
@@ -915,6 +1053,16 @@ fn parse_test_args(
         }
         if !after_double_dash && value == "--no-allow-remote" {
             allow_remote.choose(AllowRemote::Disabled)?;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && value == "--node-globals" {
+            node_globals.choose(NodeGlobals::Enabled)?;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && value == "--no-node-globals" {
+            node_globals.choose(NodeGlobals::Disabled)?;
             index += 1;
             continue;
         }
@@ -1005,12 +1153,14 @@ fn parse_test_args(
     if patterns.is_empty() {
         return Err("no test files or globs given".to_string());
     }
+    reject_node_globals_conflict(node_globals, node_compat)?;
     Ok(Command::Test {
         patterns,
         allow_remote,
         config,
         npm,
         node_compat,
+        node_globals,
         env,
     })
 }
@@ -1271,9 +1421,12 @@ fn create_runtime(
     resolver: Option<ImportResolver>,
     npm: NpmFlags,
     node_compat: bool,
+    node_globals: bool,
     discover_project_npmrc: bool,
 ) -> Result<Runtime, Error> {
-    let mut options = RuntimeOptions::new().with_node_compat(node_compat);
+    let mut options = RuntimeOptions::new()
+        .with_node_compat(node_compat)
+        .with_node_globals(node_globals);
     #[cfg(feature = "remote")]
     if allow_remote {
         options = options.with_remote(RemoteOptions::new());
@@ -1304,6 +1457,7 @@ fn run(
     config: &ConfigChoice,
     npm: NpmFlags,
     node_compat: bool,
+    node_globals: bool,
 ) -> ExitCode {
     let loaded = match LoadedConfig::from_choice(config) {
         Ok(loaded) => loaded,
@@ -1338,6 +1492,7 @@ fn run(
         resolver,
         npm,
         node_compat,
+        node_globals,
         !matches!(config, ConfigChoice::Disabled),
     ) {
         Ok(runtime) => runtime,
@@ -1423,6 +1578,7 @@ fn run_tests(
     config: &ConfigChoice,
     npm: NpmFlags,
     node_compat: bool,
+    node_globals: bool,
 ) -> ExitCode {
     let loaded = match LoadedConfig::from_choice(config) {
         Ok(loaded) => loaded,
@@ -1461,6 +1617,7 @@ fn run_tests(
             resolver,
             npm,
             node_compat,
+            node_globals,
             !matches!(config, ConfigChoice::Disabled),
         ) {
             Ok(runtime) => runtime,
@@ -1658,6 +1815,8 @@ Subcommands:
 Options:
   -e, --eval <code>    evaluate code instead of a file
 {remote_options}  --no-node-compat     disable built-in node:* compatibility modules
+  --node-globals       install Node.js globals on globalThis (default: off)
+  --no-node-globals    force Node.js globals off, overriding VAELJS_NODE_GLOBALS
   --config <path>      use an explicit vael.jsonc manifest
   --no-config          disable vael.jsonc discovery
   -h, --help           show this help
@@ -1680,8 +1839,8 @@ Docs: https://vaeljs.com/cli/commands/
 #[cfg(test)]
 mod tests {
     use super::{
-        AllowRemote, Command, ConfigChoice, DEFAULT_PROG_NAME, Input, NpmFlags, parse_args,
-        program_name_from_arg0,
+        AllowRemote, Command, ConfigChoice, DEFAULT_PROG_NAME, Input, NodeGlobals, NpmFlags,
+        parse_args, program_name_from_arg0,
     };
     #[cfg(feature = "remote")]
     use super::{classify_input, parse_boolean_env};
@@ -1703,6 +1862,7 @@ mod tests {
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
                 node_compat: true,
+                node_globals: NodeGlobals::Unspecified,
                 env: vec![],
             })
         );
@@ -1719,6 +1879,7 @@ mod tests {
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
                 node_compat: true,
+                node_globals: NodeGlobals::Unspecified,
                 env: vec![],
             })
         );
@@ -1746,6 +1907,7 @@ mod tests {
                 config: ConfigChoice::Explicit(PathBuf::from("custom.jsonc")),
                 npm: NpmFlags::default(),
                 node_compat: true,
+                node_globals: NodeGlobals::Unspecified,
                 env: vec![],
             })
         );
@@ -1757,6 +1919,7 @@ mod tests {
                 config: ConfigChoice::Disabled,
                 npm: NpmFlags::default(),
                 node_compat: true,
+                node_globals: NodeGlobals::Unspecified,
                 env: vec![],
             })
         );
@@ -1768,6 +1931,7 @@ mod tests {
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
                 node_compat: false,
+                node_globals: NodeGlobals::Unspecified,
                 env: vec![],
             })
         );
@@ -1779,6 +1943,7 @@ mod tests {
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
                 node_compat: false,
+                node_globals: NodeGlobals::Unspecified,
                 env: vec![],
             })
         );
@@ -1803,6 +1968,7 @@ mod tests {
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
                 node_compat: true,
+                node_globals: NodeGlobals::Unspecified,
                 env: vec![],
             })
         );
@@ -1814,6 +1980,7 @@ mod tests {
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
                 node_compat: true,
+                node_globals: NodeGlobals::Unspecified,
                 env: vec![],
             })
         );
@@ -1863,6 +2030,7 @@ mod tests {
                     npm_cjs: true,
                 },
                 node_compat: true,
+                node_globals: NodeGlobals::Unspecified,
                 env: vec![],
             })
         );
@@ -1884,6 +2052,7 @@ mod tests {
                     npm_cjs: true,
                 },
                 node_compat: true,
+                node_globals: NodeGlobals::Unspecified,
                 env: vec![],
             })
         );
@@ -2052,6 +2221,7 @@ mod tests {
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
                 node_compat: true,
+                node_globals: NodeGlobals::Unspecified,
                 env: vec![],
             })
         );
@@ -2063,6 +2233,7 @@ mod tests {
                 config: ConfigChoice::Disabled,
                 npm: NpmFlags::default(),
                 node_compat: true,
+                node_globals: NodeGlobals::Unspecified,
                 env: vec![],
             })
         );
@@ -2074,6 +2245,7 @@ mod tests {
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
                 node_compat: false,
+                node_globals: NodeGlobals::Unspecified,
                 env: vec![],
             })
         );
@@ -2112,6 +2284,7 @@ mod tests {
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
                 node_compat: true,
+                node_globals: NodeGlobals::Unspecified,
                 env: env_pairs(&[("MY_VAR", "test")]),
             })
         );
@@ -2123,6 +2296,7 @@ mod tests {
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
                 node_compat: true,
+                node_globals: NodeGlobals::Unspecified,
                 env: env_pairs(&[("A", "1"), ("B", "2")]),
             })
         );
@@ -2134,6 +2308,7 @@ mod tests {
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
                 node_compat: true,
+                node_globals: NodeGlobals::Unspecified,
                 env: env_pairs(&[("FOO", "1"), ("FOO", "")]),
             })
         );
@@ -2201,6 +2376,7 @@ mod tests {
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
                 node_compat: true,
+                node_globals: NodeGlobals::Unspecified,
                 env: vec![],
             })
         );

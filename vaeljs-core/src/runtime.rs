@@ -327,6 +327,7 @@ pub struct RuntimeOptions {
     #[cfg(feature = "npm")]
     npm: NpmOptions,
     node_compat: bool,
+    node_globals: bool,
     #[cfg(feature = "npm")]
     npm_cjs: bool,
     bare_node_specifiers: bool,
@@ -348,6 +349,7 @@ impl Default for RuntimeOptions {
             #[cfg(feature = "npm")]
             npm: NpmOptions::default(),
             node_compat: true,
+            node_globals: false,
             #[cfg(feature = "npm")]
             npm_cjs: true,
             bare_node_specifiers: false,
@@ -427,6 +429,28 @@ impl RuntimeOptions {
     /// Has no effect when compiled without the `node-compat` Cargo feature.
     pub fn with_node_compat(mut self, enabled: bool) -> Self {
         self.node_compat = enabled;
+        self
+    }
+
+    /// Enables or disables opt-in Node.js globals on `globalThis`.
+    ///
+    /// Defaults to `false`. When `false`, this runtime does not evaluate the
+    /// shared installer and leaves `globalThis` untouched: `Buffer`, `process`,
+    /// timers, `URL`, `TextEncoder`, `crypto`, `performance`, streams, and the
+    /// WHATWG event/abort constructors stay absent.
+    ///
+    /// When `true` and `node-compat` is enabled, the shared installer runs before
+    /// user code and before `npm:` CommonJS or the entry module is evaluated.
+    /// The flag is a no-op — it does not crash and does not leak helpers — when
+    /// `node-compat` is disabled, when this crate was compiled without the
+    /// `node-compat` feature, or on `wasm32`.
+    ///
+    /// The installed `EventTarget` accepts at most 1024 listeners and rejects
+    /// event type names longer than 1024 characters, both with `TypeError`.
+    /// These bounds are intentional and are not Node's limits.
+    #[must_use]
+    pub fn with_node_globals(mut self, enabled: bool) -> Self {
+        self.node_globals = enabled;
         self
     }
 
@@ -767,6 +791,7 @@ impl Runtime {
             #[cfg(feature = "npm")]
             options.npm,
             options.node_compat,
+            options.node_globals,
             #[cfg(feature = "npm")]
             options.npm_cjs,
             options.bare_node_specifiers,
@@ -906,6 +931,7 @@ impl Runtime {
             #[cfg(feature = "npm")]
             options.npm,
             options.node_compat,
+            options.node_globals,
             #[cfg(feature = "npm")]
             options.npm_cjs,
             options.bare_node_specifiers,
@@ -952,6 +978,7 @@ impl Runtime {
             None,
             None,
             true,
+            false,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             Rc::new(
                 crate::npm_cjs::NpmCjsPolicy::new(
@@ -981,6 +1008,7 @@ impl Runtime {
         import_resolver: Option<ImportResolver>,
         #[cfg(feature = "npm")] npm_options: NpmOptions,
         node_compat: bool,
+        node_globals: bool,
         #[cfg(feature = "npm")] npm_cjs: bool,
         bare_node_specifiers: bool,
         #[cfg(not(target_arch = "wasm32"))] local_cjs_root: Option<std::path::PathBuf>,
@@ -1048,6 +1076,7 @@ impl Runtime {
             Some(files),
             remote,
             node_compat,
+            node_globals,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             cjs_policy,
             host_config,
@@ -1063,6 +1092,7 @@ impl Runtime {
         loader: Option<Rc<FileModuleLoader>>,
         remote: Option<RemoteClient>,
         node_compat: bool,
+        node_globals: bool,
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))] cjs_policy: Rc<
             crate::npm_cjs::NpmCjsPolicy,
         >,
@@ -1295,9 +1325,16 @@ impl Runtime {
                 let enable_cjs = cjs_should_install(&cjs_policy);
                 #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
                 let enable_cjs = false;
-                crate::node_compat::install(js, exit_state, enable_cjs)
-                    .map_err(Error::NativeBuiltins)?;
+                crate::node_compat::install(
+                    js,
+                    exit_state,
+                    enable_cjs,
+                    node_globals && node_compat,
+                )
+                .map_err(Error::NativeBuiltins)?;
             }
+            #[cfg(not(feature = "node-compat"))]
+            let _ = node_globals;
             Ok(())
         })();
         if oom_flag.load(Ordering::Acquire) {

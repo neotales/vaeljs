@@ -183,6 +183,19 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
 "#,
 );
 
+/// Named installer that copies opt-in Node.js globals onto `globalThis`.
+///
+/// The source is a function declaration, `function installNodeGlobals(nodeModules)`,
+/// not a bare arrow expression. Call sites must invoke it as
+/// `({factory})(root)` so the declaration is a called function expression and
+/// CodeQL `js/useless-expression` stays quiet. Evaluating this script without
+/// calling it installs nothing.
+///
+/// The default runtime never evaluates it. When it does run, it installs
+/// `global`, selected `node:*` exports, and the WHATWG event/abort constructors.
+/// It does not leave helper bindings on `globalThis`.
+pub const NODE_GLOBALS_INSTALL_SOURCE: &str = include_str!("js/node_globals.js");
+
 /// Shared CommonJS runtime evaluated by both engines for confined `npm:`
 /// `require()` and the Phase 2b local entrypoint.
 ///
@@ -649,6 +662,63 @@ mod tests {
             for sym in *symbols {
                 assert!(src.contains(sym), "Tier 2 JS source missing export {sym}");
             }
+        }
+    }
+
+    #[test]
+    fn node_globals_install_source_is_a_named_function() {
+        let src = NODE_GLOBALS_INSTALL_SOURCE;
+        assert!(
+            src.starts_with("function installNodeGlobals("),
+            "installer must be a named function declaration, not a bare expression"
+        );
+        assert!(src.contains("\"use strict\""));
+        assert!(!src.trim_start().starts_with('('));
+        assert!(!src.trim_start().starts_with("async "));
+        for name in [
+            "global",
+            "process",
+            "Buffer",
+            "Blob",
+            "atob",
+            "btoa",
+            "setTimeout",
+            "clearTimeout",
+            "setInterval",
+            "clearInterval",
+            "setImmediate",
+            "clearImmediate",
+            "URL",
+            "URLSearchParams",
+            "TextEncoder",
+            "TextDecoder",
+            "crypto",
+            "webcrypto",
+            "performance",
+            "PerformanceEntry",
+            "PerformanceMark",
+            "PerformanceMeasure",
+            "PerformanceObserver",
+            "ReadableStream",
+            "ReadableStreamDefaultController",
+            "ReadableStreamDefaultReader",
+            "WritableStream",
+            "WritableStreamDefaultController",
+            "WritableStreamDefaultWriter",
+            "TransformStream",
+            "TransformStreamDefaultController",
+            "ByteLengthQueuingStrategy",
+            "CountQueuingStrategy",
+            "DOMException",
+            "Event",
+            "CustomEvent",
+            "EventTarget",
+            "AbortSignal",
+            "AbortController",
+            "defineProperty",
+            "MAX_LISTENERS = 1024",
+        ] {
+            assert!(src.contains(name), "node globals installer missing {name}");
         }
     }
 }
