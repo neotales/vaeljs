@@ -13,6 +13,7 @@ use vaeljs_manifest::MAX_MANIFEST_BYTES;
 use vaeljs_manifest::Manifest;
 use vaeljs_manifest::SpecifierKind;
 use vaeljs_manifest::Support;
+use vaeljs_manifest::read_regular_utf8;
 
 #[test]
 fn parses_every_documented_field() {
@@ -496,6 +497,44 @@ fn from_path_accepts_exactly_the_size_limit() {
     std::fs::write(&path, text).expect("write manifest");
     let manifest = Manifest::from_path(&path).expect("exact limit");
     assert_eq!(manifest.name.as_str(), "@a/b");
+}
+
+#[test]
+fn read_regular_utf8_saturates_usize_max_and_omits_manifest_wording() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("package.json");
+    std::fs::write(&path, "{\"ok\":true}\n").expect("write");
+
+    let text = read_regular_utf8(&path, usize::MAX).expect("usize::MAX does not wrap the cap");
+    assert_eq!(text, "{\"ok\":true}\n");
+
+    let over = read_regular_utf8(&path, 1).expect_err("over the caller limit");
+    assert_eq!(over.kind(), std::io::ErrorKind::FileTooLarge);
+    let message = over.to_string();
+    assert!(message.contains("1-byte"), "{message}");
+    assert!(
+        !message.to_ascii_lowercase().contains("manifest"),
+        "{message}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn read_regular_utf8_rejects_a_symlink_without_manifest_wording() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let real = directory.path().join("real.json");
+    let link = directory.path().join("package.json");
+    std::fs::write(&real, "{}\n").expect("write");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+    let error = read_regular_utf8(&link, 64).expect_err("symlink");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    let message = error.to_string();
+    assert!(message.contains("not a regular file"), "{message}");
+    assert!(
+        !message.to_ascii_lowercase().contains("manifest"),
+        "{message}"
+    );
 }
 
 #[test]

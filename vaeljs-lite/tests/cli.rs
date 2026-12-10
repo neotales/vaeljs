@@ -686,7 +686,7 @@ fn config_and_no_config_flags_and_malformed_manifest_exit_codes() {
     write(&dir, "vael.jsonc", "{ malformed");
     write(
         &dir,
-        "alt/custom.jsonc",
+        "alt/vael.jsonc",
         r#"{ "name": "@lite/alt", "imports": { "dep": "./dep.js" } }"#,
     );
     write(&dir, "alt/dep.js", "export const msg = 'explicit';\n");
@@ -707,7 +707,7 @@ fn config_and_no_config_flags_and_malformed_manifest_exit_codes() {
     );
 
     // `--config <path>` uses explicit manifest and exits 0.
-    let custom = dir.path().join("alt/custom.jsonc");
+    let custom = dir.path().join("alt/vael.jsonc");
     let explicit = run(&[
         std::ffi::OsStr::new("--config"),
         custom.as_os_str(),
@@ -731,7 +731,7 @@ fn config_and_no_config_flags_and_malformed_manifest_exit_codes() {
     );
 
     // Missing `--config` -> exit code 2.
-    let missing = dir.path().join("missing.jsonc");
+    let missing = dir.path().join("missing/vael.jsonc");
     let missing_out = run(&[
         std::ffi::OsStr::new("--config"),
         missing.as_os_str(),
@@ -752,6 +752,242 @@ fn config_and_no_config_flags_and_malformed_manifest_exit_codes() {
         "{}",
         stderr(&conflict)
     );
+}
+
+#[test]
+fn explicit_config_accepts_only_vael_manifest_names_on_run_test_and_tasks() {
+    let manifest = r#"{
+        "name": "@app/foo",
+        "imports": { "dep": "./dep.js" },
+        "tasks": { "build": "echo FROM-FOO" }
+    }"#;
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(&dir, "foo.json", manifest);
+    write(&dir, "package.json", manifest);
+    write(&dir, "dep.js", "export const val = \"from-foo\";\n");
+    write(
+        &dir,
+        "main.js",
+        "import { val } from \"dep\";\nconsole.log(val);\n",
+    );
+    write(
+        &dir,
+        "sample.test.js",
+        "import test from \"vael:test\";\nimport { val } from \"dep\";\ntest(\"cfg\", () => {\n  if (val !== \"from-foo\") throw new Error(\"bad\");\n});\n",
+    );
+    for config in ["foo.json", "package.json"] {
+        let ran = run_in(dir.path(), &["--config", config, "main.js"]);
+        assert_eq!(ran.status.code(), Some(2), "{config}: {}", stderr(&ran));
+        assert!(
+            stderr(&ran).contains("`--config` must name vael.jsonc or vael.json"),
+            "{config}: {}",
+            stderr(&ran)
+        );
+        assert_eq!(stdout(&ran), "", "{config}");
+
+        let tested = run_in(dir.path(), &["--config", config, "test", "sample.test.js"]);
+        assert_eq!(
+            tested.status.code(),
+            Some(2),
+            "{config}: {}",
+            stderr(&tested)
+        );
+        assert!(
+            stderr(&tested).contains("`--config` must name vael.jsonc or vael.json"),
+            "{config}: {}",
+            stderr(&tested)
+        );
+        assert!(!stdout(&tested).contains("ok "), "{config}");
+
+        let listed = run_tasks(dir.path(), &["--config", config, "tasks"]);
+        assert_eq!(
+            listed.status.code(),
+            Some(2),
+            "{config}: {}",
+            stderr(&listed)
+        );
+        assert!(
+            stderr(&listed).contains("`--config` must name vael.jsonc or vael.json"),
+            "{config}: {}",
+            stderr(&listed)
+        );
+        assert!(!stdout(&listed).contains("FROM-FOO"), "{config}");
+    }
+
+    let accept = |file_name: &str, marker: &str, body: &str| {
+        let dir = tempfile::tempdir().expect("temp dir");
+        write(&dir, file_name, body);
+        write(
+            &dir,
+            "dep.js",
+            &format!("export const val = \"{marker}\";\n"),
+        );
+        write(
+            &dir,
+            "main.js",
+            "import { val } from \"dep\";\nconsole.log(val);\n",
+        );
+        write(
+            &dir,
+            "sample.test.js",
+            &format!(
+                "import test from \"vael:test\";\nimport {{ val }} from \"dep\";\ntest(\"cfg\", () => {{\n  if (val !== \"{marker}\") throw new Error(\"bad\");\n}});\n"
+            ),
+        );
+        let ran = run_in(dir.path(), &["--config", file_name, "main.js"]);
+        assert_eq!(ran.status.code(), Some(0), "{file_name}: {}", stderr(&ran));
+        assert_eq!(stdout(&ran), format!("{marker}\n"));
+        let tested = run_in(
+            dir.path(),
+            &["--config", file_name, "test", "sample.test.js"],
+        );
+        assert_eq!(
+            tested.status.code(),
+            Some(0),
+            "{file_name}: {}",
+            stderr(&tested)
+        );
+        assert!(
+            stdout(&tested).contains("ok 1 - cfg"),
+            "{file_name}: {}",
+            stdout(&tested)
+        );
+        let built = run_tasks(dir.path(), &["--config", file_name, "tasks", "build"]);
+        assert_eq!(
+            built.status.code(),
+            Some(0),
+            "{file_name}: {}",
+            stderr(&built)
+        );
+        assert_eq!(stdout(&built), format!("{marker}\n"));
+    };
+    accept(
+        "vael.json",
+        "from-json",
+        r#"{
+            "name": "@app/json",
+            "imports": { "dep": "./dep.js" },
+            "tasks": { "build": "echo from-json" }
+        }"#,
+    );
+    accept(
+        "vael.jsonc",
+        "from-jsonc",
+        r#"{
+            // JSONC comment
+            "name": "@app/jsonc",
+            "imports": { "dep": "./dep.js" },
+            "tasks": { "build": "echo from-jsonc" }
+        }"#,
+    );
+}
+
+#[test]
+fn package_json_scripts_reject_jsonc_while_file_runs_stay_clean() {
+    let bodies = [
+        "{\n  \"scripts\": {\n    // hidden\n    \"greet\": \"echo SECRET-SCRIPT\"\n  }\n}\n",
+        "{\n  \"scripts\": {\n    \"greet\": \"echo SECRET-SCRIPT\",\n  }\n}\n",
+    ];
+    for body in bodies {
+        let dir = tempfile::tempdir().expect("temp dir");
+        write(&dir, "package.json", body);
+        write(&dir, "app.js", "console.log(\"still-ok\");\n");
+        let tasks = run_tasks(dir.path(), &["tasks"]);
+        assert_eq!(tasks.status.code(), Some(2), "{}", stderr(&tasks));
+        assert!(
+            stderr(&tasks).contains("package.json is not valid JSON"),
+            "{}",
+            stderr(&tasks)
+        );
+        assert!(
+            !stderr(&tasks).contains("SECRET-SCRIPT"),
+            "{}",
+            stderr(&tasks)
+        );
+        assert!(!stdout(&tasks).contains("greet"));
+        let ran = run_in(dir.path(), &["app.js"]);
+        assert_eq!(ran.status.code(), Some(0), "{}", stderr(&ran));
+        assert_eq!(stdout(&ran), "still-ok\n");
+    }
+}
+
+#[test]
+fn package_json_task_errors_name_the_cause() {
+    let oversized = tempfile::tempdir().expect("temp dir");
+    fs::write(
+        oversized.path().join("package.json"),
+        vec![b' '; 1024 * 1024 + 1],
+    )
+    .expect("write oversized package.json");
+    let too_big = run_tasks(oversized.path(), &["tasks"]);
+    assert_eq!(too_big.status.code(), Some(2), "{}", stderr(&too_big));
+    assert!(
+        stderr(&too_big).contains("package.json is over the 1048576-byte (1 MiB) limit"),
+        "{}",
+        stderr(&too_big)
+    );
+
+    for body in [
+        "{\"scripts\":[\"echo SECRET-SCRIPT\"]}\n",
+        "{\"scripts\":{\"greet\":1}}\n",
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        write(&dir, "package.json", body);
+        let bad_type = run_tasks(dir.path(), &["tasks"]);
+        assert_eq!(bad_type.status.code(), Some(2), "{}", stderr(&bad_type));
+        assert!(
+            stderr(&bad_type).contains("package.json scripts field is invalid"),
+            "{body}: {}",
+            stderr(&bad_type)
+        );
+        assert!(
+            !stderr(&bad_type).contains("package.json is not valid JSON"),
+            "{body}: {}",
+            stderr(&bad_type)
+        );
+        assert!(
+            !stderr(&bad_type).contains("SECRET-SCRIPT"),
+            "{}",
+            stderr(&bad_type)
+        );
+    }
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    fs::create_dir(directory.path().join("package.json")).expect("package.json directory");
+    let not_file = run_tasks(directory.path(), &["tasks"]);
+    assert_eq!(not_file.status.code(), Some(2), "{}", stderr(&not_file));
+    assert!(
+        stderr(&not_file).contains("package.json is not a regular file"),
+        "{}",
+        stderr(&not_file)
+    );
+
+    #[cfg(unix)]
+    {
+        let linked = tempfile::tempdir().expect("temp dir");
+        fs::write(
+            linked.path().join("real.json"),
+            "{\"scripts\":{\"greet\":\"echo SECRET-SCRIPT\"}}\n",
+        )
+        .expect("write real package.json");
+        std::os::unix::fs::symlink(
+            linked.path().join("real.json"),
+            linked.path().join("package.json"),
+        )
+        .expect("symlink package.json");
+        let symlink = run_tasks(linked.path(), &["tasks"]);
+        assert_eq!(symlink.status.code(), Some(2), "{}", stderr(&symlink));
+        assert!(
+            stderr(&symlink).contains("package.json is not a regular file"),
+            "{}",
+            stderr(&symlink)
+        );
+        assert!(
+            !stderr(&symlink).contains("SECRET-SCRIPT"),
+            "{}",
+            stderr(&symlink)
+        );
+    }
 }
 
 #[test]
@@ -2495,6 +2731,95 @@ fn a_task_can_invoke_vjs_lite_when_its_directory_is_not_on_path() {
     assert_eq!(stdout(&output), "from-task\n");
 }
 
+#[test]
+fn discovers_vael_json_for_run_tasks_and_package_scripts() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(
+        &dir,
+        "vael.json",
+        r#"{
+            "name": "@demo/json",
+            "imports": { "greet": "./lib.js" },
+            "tasks": { "hello": "echo FROM-VAEL", "build": "echo VAEL-WINS" }
+        }"#,
+    );
+    write(&dir, "lib.js", "export const greet = \"hi\";\n");
+    write(
+        &dir,
+        "src/main.js",
+        "import { greet } from \"greet\";\nconsole.log(greet);\n",
+    );
+    write(
+        &dir,
+        "src/greet.test.js",
+        "import test from \"vael:test\";\nimport { greet } from \"greet\";\ntest(\"vael.json import\", () => {\n  if (greet !== \"hi\") throw new Error(\"bad\");\n});\n",
+    );
+    write(
+        &dir,
+        "package.json",
+        r#"{
+            "name": "cli-app",
+            "scripts": {
+                "hello": "echo FROM-PKG",
+                "build": "echo PKG-LOSES",
+                "greet": "echo FROM-PKG",
+                "test": "echo SCRIPT-TEST",
+                "tasks": "echo SCRIPT-TASKS",
+                "types": "echo SCRIPT-TYPES"
+            }
+        }"#,
+    );
+
+    let ran = run_in(dir.path(), &["src/main.js"]);
+    assert_eq!(ran.status.code(), Some(0), "{}", stderr(&ran));
+    assert_eq!(stdout(&ran), "hi\n");
+    let tested = run_in(dir.path(), &["test", "src/greet.test.js"]);
+    assert_eq!(tested.status.code(), Some(0), "{}", stderr(&tested));
+    assert!(
+        stdout(&tested).contains("ok 1 - vael.json import"),
+        "{}",
+        stdout(&tested)
+    );
+
+    let listed = run_tasks(dir.path(), &["tasks"]);
+    assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
+    assert!(
+        stdout(&listed).contains("from package.json"),
+        "{}",
+        stdout(&listed)
+    );
+    assert!(!stdout(&listed).contains("echo"), "{}", stdout(&listed));
+    let shorthand = run_tasks(dir.path(), &["hello"]);
+    assert_eq!(stdout(&shorthand), "FROM-VAEL\n", "{}", stderr(&shorthand));
+    let via_tasks = run_tasks(dir.path(), &["tasks", "hello"]);
+    assert_eq!(stdout(&via_tasks), "FROM-VAEL\n", "{}", stderr(&via_tasks));
+    let pkg = run_tasks(dir.path(), &["greet"]);
+    assert_eq!(stdout(&pkg), "FROM-PKG\n", "{}", stderr(&pkg));
+    let pkg_tasks = run_tasks(dir.path(), &["tasks", "greet"]);
+    assert_eq!(stdout(&pkg_tasks), "FROM-PKG\n", "{}", stderr(&pkg_tasks));
+    let builtin = run_tasks(dir.path(), &["test"]);
+    assert!(!stdout(&builtin).contains("SCRIPT-TEST"));
+    let types = run_tasks(dir.path(), &["types", "--help"]);
+    assert_eq!(types.status.code(), Some(0), "{}", stderr(&types));
+    assert!(!stdout(&types).contains("SCRIPT-TYPES"));
+
+    let only = tempfile::tempdir().expect("temp dir");
+    write(
+        &only,
+        "package.json",
+        r#"{"name":"only-pkg","scripts":{"hello":"echo FROM-PKG"}}"#,
+    );
+    let only_list = run_tasks(only.path(), &["tasks"]);
+    assert_eq!(
+        stdout(&only_list),
+        "hello\tfrom package.json\n",
+        "{}",
+        stderr(&only_list)
+    );
+    let only_run = run_tasks(only.path(), &["hello"]);
+    assert_eq!(stdout(&only_run), "FROM-PKG\n", "{}", stderr(&only_run));
+}
+
 #[cfg(all(feature = "remote", feature = "npm"))]
 fn seed_hello_lock(cache_root: &std::path::Path) -> vaeljs_npm::Lockfile {
     use sha2::Digest as _;
@@ -2871,6 +3196,132 @@ fn workspace_member_install_add_and_run_use_the_root_lockfile_offline() {
 
 #[test]
 #[cfg(all(feature = "remote", feature = "npm"))]
+fn add_accepts_vael_json_and_bare_npm_specifiers() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let cache = root.path().join("cache");
+    let home = root.path().join("home");
+    fs::create_dir_all(&home).expect("home");
+    let lock = seed_hello_lock(&cache.join("vaeljs").join("packages"));
+    let cache_str = cache.to_str().expect("utf-8");
+    let home_str = home.to_str().expect("utf-8");
+    let spawn = |dir: &std::path::Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
+            .current_dir(dir)
+            .args(args)
+            .env("XDG_CACHE_HOME", cache_str)
+            .env("HOME", home_str)
+            .env_remove("VAEL_NPM_REGISTRY")
+            .env_remove("VAELJS_ALLOW_REMOTE")
+            .output()
+            .expect("spawn vjs-lite")
+    };
+
+    let work = root.path().join("json");
+    fs::create_dir_all(&work).unwrap();
+    fs::write(
+        work.join("vael.json"),
+        "{\n  \"name\": \"@app/json\",\n  \"imports\": {}\n}\n",
+    )
+    .unwrap();
+    lock.write_atomic(&work.join("vael.lock")).unwrap();
+    let added = spawn(&work, &["add", "--offline", "hello-vael@1.0.0"]);
+    assert_eq!(added.status.code(), Some(0), "{}", stderr(&added));
+    let manifest = fs::read_to_string(work.join("vael.json")).unwrap();
+    let parsed = vaeljs_manifest::jsonc::parse(&manifest).expect("vael.json stays JSON");
+    assert_eq!(
+        parsed["imports"]["hello-vael"].as_str(),
+        Some("npm:hello-vael@1.0.0")
+    );
+    assert!(!manifest.contains("//"), "{manifest}");
+    assert!(!work.join("vael.jsonc").exists());
+
+    let configured = root.path().join("configured");
+    fs::create_dir_all(&configured).unwrap();
+    fs::write(
+        configured.join("vael.json"),
+        "{\n  \"name\": \"@app/configured\",\n  \"description\": \"keep me\"\n}\n",
+    )
+    .unwrap();
+    lock.write_atomic(&configured.join("vael.lock")).unwrap();
+    let explicit = spawn(
+        &configured,
+        &[
+            "add",
+            "--offline",
+            "--config",
+            "vael.json",
+            "hello-vael@1.0.0",
+        ],
+    );
+    assert_eq!(explicit.status.code(), Some(0), "{}", stderr(&explicit));
+    let explicit_text = fs::read_to_string(configured.join("vael.json")).unwrap();
+    let explicit_json =
+        vaeljs_manifest::jsonc::parse(&explicit_text).expect("explicit vael.json stays JSON");
+    assert_eq!(explicit_json["description"].as_str(), Some("keep me"));
+    assert_eq!(
+        explicit_json["imports"]["hello-vael"].as_str(),
+        Some("npm:hello-vael@1.0.0")
+    );
+    assert!(!configured.join("vael.jsonc").exists());
+
+    let empty = root.path().join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    lock.write_atomic(&empty.join("vael.lock")).unwrap();
+    let created = spawn(
+        &empty,
+        &[
+            "add",
+            "--offline",
+            "--package-name",
+            "@app/empty",
+            "npm:hello-vael@1.0.0",
+        ],
+    );
+    assert_eq!(created.status.code(), Some(0), "{}", stderr(&created));
+    assert!(empty.join("vael.jsonc").is_file());
+    assert!(!empty.join("vael.json").exists());
+
+    let reject = |arg: &str, needle: &str| {
+        let output = spawn(&work, &["add", "--offline", arg]);
+        assert_eq!(output.status.code(), Some(2), "{arg}: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains(needle),
+            "{arg}: {}",
+            stderr(&output)
+        );
+    };
+    reject("ftp:foo", "add does not accept this scheme");
+    reject(
+        "https://example.invalid/pkg",
+        "add does not accept this scheme",
+    );
+    reject("../evil", "not a path");
+    let bare = spawn(&work, &["add", "--offline", "is-number"]);
+    assert_eq!(bare.status.code(), Some(1), "{}", stderr(&bare));
+    assert!(stderr(&bare).contains("is-number"), "{}", stderr(&bare));
+    assert!(
+        !stderr(&bare).contains("need a scheme"),
+        "{}",
+        stderr(&bare)
+    );
+    let ranged = spawn(&work, &["add", "--offline", "picocolors@1.1.1"]);
+    assert_eq!(ranged.status.code(), Some(1), "{}", stderr(&ranged));
+    assert!(
+        stderr(&ranged).contains("picocolors"),
+        "{}",
+        stderr(&ranged)
+    );
+    let scoped = spawn(&work, &["add", "--offline", "@scope/pkg@^2.0.0"]);
+    assert_eq!(scoped.status.code(), Some(1), "{}", stderr(&scoped));
+    assert!(
+        stderr(&scoped).contains("@scope/pkg"),
+        "{}",
+        stderr(&scoped)
+    );
+}
+
+#[test]
+#[cfg(all(feature = "remote", feature = "npm"))]
 fn install_config_rejects_non_manifests_and_missing_files_before_workspace_install() {
     let root = tempfile::tempdir().expect("temp dir");
     let cache = root.path().join("cache");
@@ -2928,11 +3379,11 @@ fn install_config_rejects_non_manifests_and_missing_files_before_workspace_insta
     };
     check(
         &["install", "--offline", "--config", "./not-a-manifest.txt"],
-        "`--config` must name vael.jsonc or package.json",
+        "`--config` must name vael.jsonc, vael.json, or package.json",
     );
     check(
         &["install", "--offline", "--config", "packages/a/notes.txt"],
-        "`--config` must name vael.jsonc or package.json",
+        "`--config` must name vael.jsonc, vael.json, or package.json",
     );
     check(
         &["install", "--offline", "--config", "neighbor/vael.jsonc"],
@@ -2940,8 +3391,81 @@ fn install_config_rejects_non_manifests_and_missing_files_before_workspace_insta
     );
     check(
         &["install", "--config", "not-a-manifest.txt"],
-        "`--config` must name vael.jsonc or package.json",
+        "`--config` must name vael.jsonc, vael.json, or package.json",
     );
+}
+
+#[test]
+#[cfg(all(feature = "remote", feature = "npm"))]
+fn install_config_package_json_does_not_replace_a_non_regular_vael_jsonc() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let work = root.path().join("app");
+    fs::create_dir_all(&work).unwrap();
+    fs::write(work.join("package.json"), "{\"name\":\"app\"}\n").unwrap();
+    fs::create_dir(work.join("vael.jsonc")).unwrap();
+    fs::write(
+        work.join("vael.json"),
+        "{\"name\":\"@app/json\",\"imports\":{\"from-json\":\"npm:from-json@1.0.0\"}}\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
+        .current_dir(&work)
+        .args(["install", "--offline", "--config", "package.json"])
+        .env("XDG_CACHE_HOME", root.path().join("cache"))
+        .env("HOME", root.path().join("home"))
+        .env_remove("VAEL_NPM_REGISTRY")
+        .env_remove("VAELJS_ALLOW_REMOTE")
+        .output()
+        .expect("spawn install --config package.json");
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("manifest path is not a regular file"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        !stderr(&output).contains("from-json"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!work.join("vael.lock").exists());
+}
+
+#[test]
+#[cfg(all(unix, feature = "remote", feature = "npm"))]
+fn install_config_package_json_does_not_replace_a_symlink_vael_jsonc() {
+    let root = tempfile::tempdir().expect("temp dir");
+    let work = root.path().join("app");
+    fs::create_dir_all(&work).unwrap();
+    fs::write(work.join("package.json"), "{\"name\":\"app\"}\n").unwrap();
+    fs::write(work.join("real.jsonc"), "{\"name\":\"@app/real\"}\n").unwrap();
+    std::os::unix::fs::symlink(work.join("real.jsonc"), work.join("vael.jsonc")).unwrap();
+    fs::write(
+        work.join("vael.json"),
+        "{\"name\":\"@app/json\",\"imports\":{\"from-json\":\"npm:from-json@1.0.0\"}}\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
+        .current_dir(&work)
+        .args(["install", "--offline", "--config", "package.json"])
+        .env("XDG_CACHE_HOME", root.path().join("cache"))
+        .env("HOME", root.path().join("home"))
+        .env_remove("VAEL_NPM_REGISTRY")
+        .env_remove("VAELJS_ALLOW_REMOTE")
+        .output()
+        .expect("spawn install --config package.json");
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("manifest path is not a regular file"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        !stderr(&output).contains("from-json"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!work.join("vael.lock").exists());
 }
 
 #[cfg(feature = "node-compat")]

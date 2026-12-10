@@ -1,13 +1,14 @@
 //! Bounded upward manifest discovery.
 //!
-//! Walks upward from a starting directory looking for [`MANIFEST_FILE_NAME`],
-//! bounded by an optional stop directory, [`MAX_DISCOVERY_DEPTH`], and a
-//! canonicalized visited-directory set to prevent symlink loops.
+//! Walks upward from a starting directory looking for [`crate::MANIFEST_FILE_NAME`],
+//! then [`crate::MANIFEST_JSON_FILE_NAME`], bounded by an optional stop directory,
+//! [`MAX_DISCOVERY_DEPTH`], and a canonicalized visited-directory set to
+//! prevent symlink loops.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::{Error, MANIFEST_FILE_NAME, Manifest};
+use crate::{Error, MANIFEST_FILE_NAMES, Manifest};
 
 /// Maximum number of directories inspected during upward manifest discovery
 /// (including the starting directory).
@@ -24,7 +25,12 @@ pub struct DiscoveredManifest {
     pub manifest: Manifest,
 }
 
-/// Searches upward from `start` for [`MANIFEST_FILE_NAME`].
+/// Searches upward from `start` for a project manifest.
+///
+/// Each directory is checked for `vael.jsonc` first, then `vael.json`, before
+/// the walk continues to the parent. A child `vael.json` therefore wins over a
+/// parent `vael.jsonc`. A present but unreadable candidate fails closed and is
+/// not replaced by the other filename or by a parent manifest.
 ///
 /// At most [`MAX_DISCOVERY_DEPTH`] directories are inspected (starting with
 /// `start`). Both `start` and `stop_dir` (when provided) are canonicalized
@@ -69,21 +75,15 @@ pub fn discover_manifest(
             break;
         }
 
-        let candidate = dir.join(MANIFEST_FILE_NAME);
-        match std::fs::symlink_metadata(&candidate) {
-            Ok(_) => {
-                let manifest = Manifest::from_path(&candidate)?;
-                let path =
-                    std::fs::canonicalize(&candidate).map_err(|source| Error::Io { source })?;
-                let manifest_dir = path.parent().map(Path::to_path_buf).unwrap_or(dir);
-                return Ok(Some(DiscoveredManifest {
-                    path,
-                    dir: manifest_dir,
-                    manifest,
-                }));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => return Err(Error::Io { source }),
+        if let Some(candidate) = manifest_in_dir(&dir)? {
+            let manifest = Manifest::from_path(&candidate)?;
+            let path = std::fs::canonicalize(&candidate).map_err(|source| Error::Io { source })?;
+            let manifest_dir = path.parent().map(Path::to_path_buf).unwrap_or(dir);
+            return Ok(Some(DiscoveredManifest {
+                path,
+                dir: manifest_dir,
+                manifest,
+            }));
         }
 
         if canonical_stop.as_ref() == Some(&dir) {
@@ -95,6 +95,24 @@ pub fn discover_manifest(
         current = parent.to_path_buf();
     }
 
+    Ok(None)
+}
+
+/// Returns the first manifest file in `dir`, preferring `vael.jsonc`.
+///
+/// `Ok(None)` means neither filename is present. A directory entry that exists
+/// but cannot be inspected is [`Error::Io`]. The caller loads the returned
+/// path and fails closed if it is a symlink, a directory, or malformed, rather
+/// than trying the other filename.
+pub(crate) fn manifest_in_dir(dir: &Path) -> Result<Option<PathBuf>, Error> {
+    for name in MANIFEST_FILE_NAMES {
+        let candidate = dir.join(name);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => return Ok(Some(candidate)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => return Err(Error::Io { source }),
+        }
+    }
     Ok(None)
 }
 

@@ -20,8 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use vaeljs_manifest::{
-    DiscoveredManifest, GithubPackageSpecifier, Manifest, NormalizedSpecifier,
-    PackageName as ManifestPackageName, discover_manifest, edit_string_member,
+    DiscoveredManifest, GithubPackageSpecifier, MANIFEST_FILE_NAME, MANIFEST_FILE_NAMES,
+    MANIFEST_JSON_FILE_NAME, Manifest, NormalizedSpecifier, PackageName as ManifestPackageName,
+    discover_manifest, edit_string_member,
 };
 use vaeljs_remote::jsr::{PackageId as JsrPackageId, Specifier as JsrSpecifier};
 
@@ -44,8 +45,10 @@ use crate::specifier::{NpmSpecifier, PackageName};
 use crate::tarball::NpmLimits;
 use crate::workspace_install::{LockHome, classify_lock_home};
 
-const MANIFEST_FILE: &str = "vael.jsonc";
 const PACKAGE_JSON: &str = "package.json";
+/// Same nofollow refusal [`vaeljs_manifest::discover_manifest`] surfaces.
+const MANIFEST_NOT_REGULAR: &str =
+    "could not read the manifest: manifest path is not a regular file";
 
 static WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -80,9 +83,10 @@ impl InstallFailure {
 pub struct AddOptions {
     /// Directory the command was run from.
     pub cwd: PathBuf,
-    /// Explicit `--config` path. Must be named `vael.jsonc` or `package.json`.
+    /// Explicit `--config` path. Must be named `vael.jsonc`, `vael.json`, or `package.json`.
     pub config: Option<PathBuf>,
-    /// Import-map key override. Valid only for `vael.jsonc`.
+    /// Import-map key override. Valid for `vael.jsonc` and `vael.json`.
+    /// Rejected for `package.json`.
     pub name: Option<String>,
     /// Package name used only when creating `vael.jsonc`.
     pub package_name: Option<String>,
@@ -100,7 +104,7 @@ pub struct AddOptions {
 pub struct InstallOptions {
     /// Directory the command was run from.
     pub cwd: PathBuf,
-    /// Explicit `--config` path.
+    /// Explicit `--config` path. Must be named `vael.jsonc`, `vael.json`, or `package.json`.
     pub config: Option<PathBuf>,
     /// Refuse missing pins and do not write `vael.lock`.
     pub frozen_lockfile: bool,
@@ -674,8 +678,7 @@ fn standalone_config_layout(
             (Some(config.to_path_buf()), package)
         }
         ManifestKind::PackageJson => {
-            let sibling = dir.join(MANIFEST_FILE);
-            let vael = sibling.is_file().then_some(sibling);
+            let vael = existing_vael_manifest(dir)?;
             (vael, Some(config.to_path_buf()))
         }
     };
@@ -746,10 +749,35 @@ enum ManifestKind {
 
 fn file_kind(path: &Path) -> Result<ManifestKind, InstallFailure> {
     match path.file_name().and_then(|name| name.to_str()) {
-        Some(MANIFEST_FILE) => Ok(ManifestKind::Vael),
+        Some(name) if MANIFEST_FILE_NAMES.contains(&name) => Ok(ManifestKind::Vael),
         Some(PACKAGE_JSON) => Ok(ManifestKind::PackageJson),
-        _ => Err(usage("`--config` must name vael.jsonc or package.json")),
+        _ => Err(usage(
+            "`--config` must name vael.jsonc, vael.json, or package.json",
+        )),
     }
+}
+
+/// A regular `vael.jsonc`, or `vael.json` when `vael.jsonc` is absent.
+///
+/// A present name that is not a regular file fails closed with the same
+/// nofollow error discovery uses. It is not replaced by the other filename.
+/// Symlinks are not followed. `vael.jsonc` wins when both names are regular files.
+fn existing_vael_manifest(dir: &Path) -> Result<Option<PathBuf>, InstallFailure> {
+    for name in MANIFEST_FILE_NAMES {
+        let path = dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => return Ok(Some(path)),
+            Ok(_) => return Err(usage(MANIFEST_NOT_REGULAR)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(usage("could not read the manifest")),
+        }
+    }
+    Ok(None)
+}
+
+/// `vael.json` edits must stay valid JSON. Comments are preserved only in `vael.jsonc`.
+fn manifest_allows_comments(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str()) != Some(MANIFEST_JSON_FILE_NAME)
 }
 
 struct ParsedAdd {
@@ -957,7 +985,7 @@ fn select_add_target(options: &AddOptions) -> Result<ManifestTarget, InstallFail
         default_package_name(&options.cwd)?
     };
     Ok(ManifestTarget::CreateVael {
-        path: options.cwd.join(MANIFEST_FILE),
+        path: options.cwd.join(MANIFEST_FILE_NAME),
         name,
     })
 }
@@ -1356,6 +1384,7 @@ fn write_manifest(
             write_if_unchanged(path, None, &body)
         }
         ManifestTarget::Vael { path, text } => {
+            let allow_comments = manifest_allows_comments(path);
             let mut current = text.clone();
             for add in adds {
                 current = edit_string_member(
@@ -1363,7 +1392,7 @@ fn write_manifest(
                     &["imports"],
                     &add.import_key,
                     &add.stored_value,
-                    true,
+                    allow_comments,
                 )
                 .map_err(|err| usage(err.to_string()))?;
             }
@@ -1373,7 +1402,7 @@ fn write_manifest(
                     &["imports"],
                     &add.import_key,
                     &add.stored_value,
-                    true,
+                    allow_comments,
                 )
                 .map_err(|err| usage(err.to_string()))?;
             }
@@ -1383,7 +1412,7 @@ fn write_manifest(
                     &["imports"],
                     &add.import_key,
                     &add.stored_value,
-                    true,
+                    allow_comments,
                 )
                 .map_err(|err| usage(err.to_string()))?;
             }

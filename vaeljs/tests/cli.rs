@@ -1818,7 +1818,7 @@ Usage:
 Subcommands:
 {add_install_lines}  test <file-or-glob>... — run test files
   types [--profile <v8|lite>] [--out-dir <dir>] — emit .d.ts declarations
-  tasks [name] [args...] — list or run vael.jsonc tasks
+  tasks [name] [args...] — list or run project tasks
   lsp [--stdio] — start the Language Server Protocol server
 {db_line}
 Options:
@@ -1826,8 +1826,8 @@ Options:
 {remote_options}  --no-node-compat     disable built-in node:* compatibility modules
   --node-globals       install Node.js globals on globalThis (default: off)
   --no-node-globals    force Node.js globals off, overriding VAELJS_NODE_GLOBALS
-  --config <path>      use an explicit vael.jsonc manifest
-  --no-config          disable vael.jsonc discovery
+  --config <path>      use an explicit vael.jsonc or vael.json
+  --no-config          disable vael.jsonc and vael.json discovery
   -h, --help           show this help
   -V, --version        show the version
   --                   end option parsing
@@ -4133,6 +4133,38 @@ console.log(`${greet("vael")}:${double(21)}`);
 }
 
 #[test]
+fn discovers_vael_json_for_run_and_test() {
+    let project = Project::new();
+    project.write(
+        "vael.json",
+        r#"{
+            "name": "@demo/json",
+            "imports": { "greet": "./lib.js" }
+        }"#,
+    );
+    project.write("lib.js", "export const greet = \"hi\";\n");
+    let entry = project.write(
+        "src/main.js",
+        "import { greet } from \"greet\";\nconsole.log(greet);\n",
+    );
+    let output = run_file(&entry);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), "hi\n");
+
+    let test_file = project.write(
+        "src/greet.test.js",
+        "import test from \"vael:test\";\nimport { greet } from \"greet\";\ntest(\"vael.json import\", () => {\n  if (greet !== \"hi\") throw new Error(\"bad\");\n});\n",
+    );
+    let tested = run_args(&["test", test_file.to_str().unwrap()]);
+    assert_eq!(tested.status.code(), Some(0), "stderr: {}", stderr(&tested));
+    assert!(
+        stdout(&tested).contains("ok 1 - vael.json import"),
+        "{}",
+        stdout(&tested)
+    );
+}
+
+#[test]
 fn discovers_enclosing_workspace_when_running_from_member_directory() {
     let project = Project::new();
     project.write(
@@ -4279,7 +4311,7 @@ fn config_and_no_config_flags_control_manifest_loading_and_reject_conflicts() {
     let project = Project::new();
     project.write("vael.jsonc", "{ malformed");
     project.write(
-        "alt/custom.jsonc",
+        "alt/vael.jsonc",
         r#"{
             "name": "@custom/app",
             "imports": { "dep": "./dep.ts" }
@@ -4288,7 +4320,7 @@ fn config_and_no_config_flags_control_manifest_loading_and_reject_conflicts() {
     project.write("alt/dep.ts", "export const val = 'from-explicit-config';\n");
     let entry = project.write("main.ts", "import { val } from 'dep';\nconsole.log(val);\n");
     let entry_path = entry.to_str().expect("utf-8 path");
-    let custom_cfg = project.path("alt/custom.jsonc");
+    let custom_cfg = project.path("alt/vael.jsonc");
     let custom_cfg_path = custom_cfg.to_str().expect("utf-8 path");
 
     // `--config <path>` overrides discovery (bypassing the malformed root `vael.jsonc`).
@@ -4306,7 +4338,7 @@ fn config_and_no_config_flags_control_manifest_loading_and_reject_conflicts() {
     );
 
     // Missing explicit `--config` fails closed with exit code 2.
-    let missing = project.path("missing.jsonc");
+    let missing = project.path("missing/vael.jsonc");
     let missing_out = run_args(&["--config", missing.to_str().expect("utf-8"), entry_path]);
     assert_eq!(missing_out.status.code(), Some(2));
     assert!(
@@ -4337,6 +4369,232 @@ fn config_and_no_config_flags_control_manifest_loading_and_reject_conflicts() {
         "{}",
         stderr(&test_conflict)
     );
+}
+
+#[test]
+fn explicit_config_accepts_only_vael_manifest_names_on_run_test_and_tasks() {
+    let manifest = r#"{
+        "name": "@app/foo",
+        "imports": { "dep": "./dep.js" },
+        "tasks": { "build": "echo FROM-FOO" }
+    }"#;
+    let project = Project::new();
+    let dir = project.dir.path();
+    project.write("foo.json", manifest);
+    project.write("package.json", manifest);
+    project.write("dep.js", "export const val = \"from-foo\";\n");
+    project.write(
+        "main.js",
+        "import { val } from \"dep\";\nconsole.log(val);\n",
+    );
+    project.write(
+        "sample.test.js",
+        "import test from \"vael:test\";\nimport { val } from \"dep\";\ntest(\"cfg\", () => {\n  if (val !== \"from-foo\") throw new Error(\"bad\");\n});\n",
+    );
+    for config in ["foo.json", "package.json"] {
+        let ran = run_in(dir, &["--config", config, "main.js"]);
+        assert_eq!(ran.status.code(), Some(2), "{config}: {}", stderr(&ran));
+        assert!(
+            stderr(&ran).contains("`--config` must name vael.jsonc or vael.json"),
+            "{config}: {}",
+            stderr(&ran)
+        );
+        assert_eq!(stdout(&ran), "", "{config}");
+
+        let tested = run_in(dir, &["--config", config, "test", "sample.test.js"]);
+        assert_eq!(
+            tested.status.code(),
+            Some(2),
+            "{config}: {}",
+            stderr(&tested)
+        );
+        assert!(
+            stderr(&tested).contains("`--config` must name vael.jsonc or vael.json"),
+            "{config}: {}",
+            stderr(&tested)
+        );
+        assert!(!stdout(&tested).contains("ok "), "{config}");
+
+        let listed = run_tasks(dir, &["--config", config, "tasks"]);
+        assert_eq!(
+            listed.status.code(),
+            Some(2),
+            "{config}: {}",
+            stderr(&listed)
+        );
+        assert!(
+            stderr(&listed).contains("`--config` must name vael.jsonc or vael.json"),
+            "{config}: {}",
+            stderr(&listed)
+        );
+        assert!(!stdout(&listed).contains("FROM-FOO"), "{config}");
+    }
+
+    let accept = |file_name: &str, marker: &str, body: &str| {
+        let project = Project::new();
+        let dir = project.dir.path();
+        project.write(file_name, body);
+        project.write("dep.js", &format!("export const val = \"{marker}\";\n"));
+        project.write(
+            "main.js",
+            "import { val } from \"dep\";\nconsole.log(val);\n",
+        );
+        project.write(
+            "sample.test.js",
+            &format!(
+                "import test from \"vael:test\";\nimport {{ val }} from \"dep\";\ntest(\"cfg\", () => {{\n  if (val !== \"{marker}\") throw new Error(\"bad\");\n}});\n"
+            ),
+        );
+        let ran = run_in(dir, &["--config", file_name, "main.js"]);
+        assert_eq!(ran.status.code(), Some(0), "{file_name}: {}", stderr(&ran));
+        assert_eq!(stdout(&ran), format!("{marker}\n"));
+        let tested = run_in(dir, &["--config", file_name, "test", "sample.test.js"]);
+        assert_eq!(
+            tested.status.code(),
+            Some(0),
+            "{file_name}: {}",
+            stderr(&tested)
+        );
+        assert!(
+            stdout(&tested).contains("ok 1 - cfg"),
+            "{file_name}: {}",
+            stdout(&tested)
+        );
+        let built = run_tasks(dir, &["--config", file_name, "tasks", "build"]);
+        assert_eq!(
+            built.status.code(),
+            Some(0),
+            "{file_name}: {}",
+            stderr(&built)
+        );
+        assert_eq!(stdout(&built), format!("{marker}\n"));
+    };
+    accept(
+        "vael.json",
+        "from-json",
+        r#"{
+            "name": "@app/json",
+            "imports": { "dep": "./dep.js" },
+            "tasks": { "build": "echo from-json" }
+        }"#,
+    );
+    accept(
+        "vael.jsonc",
+        "from-jsonc",
+        r#"{
+            // JSONC comment
+            "name": "@app/jsonc",
+            "imports": { "dep": "./dep.js" },
+            "tasks": { "build": "echo from-jsonc" }
+        }"#,
+    );
+}
+
+#[test]
+fn package_json_scripts_reject_jsonc_while_file_runs_stay_clean() {
+    let bodies = [
+        "{\n  \"scripts\": {\n    // hidden\n    \"greet\": \"echo SECRET-SCRIPT\"\n  }\n}\n",
+        "{\n  \"scripts\": {\n    \"greet\": \"echo SECRET-SCRIPT\",\n  }\n}\n",
+    ];
+    for body in bodies {
+        let project = Project::new();
+        let dir = project.dir.path();
+        project.write("package.json", body);
+        project.write("app.js", "console.log(\"still-ok\");\n");
+        let tasks = run_tasks(dir, &["tasks"]);
+        assert_eq!(tasks.status.code(), Some(2), "{}", stderr(&tasks));
+        assert!(
+            stderr(&tasks).contains("package.json is not valid JSON"),
+            "{}",
+            stderr(&tasks)
+        );
+        assert!(
+            !stderr(&tasks).contains("SECRET-SCRIPT"),
+            "{}",
+            stderr(&tasks)
+        );
+        assert!(!stdout(&tasks).contains("greet"));
+        let ran = run_in(dir, &["app.js"]);
+        assert_eq!(ran.status.code(), Some(0), "{}", stderr(&ran));
+        assert_eq!(stdout(&ran), "still-ok\n");
+    }
+}
+
+#[test]
+fn package_json_task_errors_name_the_cause() {
+    let oversized = Project::new();
+    fs::write(
+        oversized.dir.path().join("package.json"),
+        vec![b' '; 1024 * 1024 + 1],
+    )
+    .expect("write oversized package.json");
+    let too_big = run_tasks(oversized.dir.path(), &["tasks"]);
+    assert_eq!(too_big.status.code(), Some(2), "{}", stderr(&too_big));
+    assert!(
+        stderr(&too_big).contains("package.json is over the 1048576-byte (1 MiB) limit"),
+        "{}",
+        stderr(&too_big)
+    );
+
+    for body in [
+        "{\"scripts\":[\"echo SECRET-SCRIPT\"]}\n",
+        "{\"scripts\":{\"greet\":1}}\n",
+    ] {
+        let project = Project::new();
+        project.write("package.json", body);
+        let bad_type = run_tasks(project.dir.path(), &["tasks"]);
+        assert_eq!(bad_type.status.code(), Some(2), "{}", stderr(&bad_type));
+        assert!(
+            stderr(&bad_type).contains("package.json scripts field is invalid"),
+            "{body}: {}",
+            stderr(&bad_type)
+        );
+        assert!(
+            !stderr(&bad_type).contains("package.json is not valid JSON"),
+            "{body}: {}",
+            stderr(&bad_type)
+        );
+        assert!(
+            !stderr(&bad_type).contains("SECRET-SCRIPT"),
+            "{}",
+            stderr(&bad_type)
+        );
+    }
+
+    let directory = Project::new();
+    fs::create_dir(directory.dir.path().join("package.json")).expect("package.json directory");
+    let not_file = run_tasks(directory.dir.path(), &["tasks"]);
+    assert_eq!(not_file.status.code(), Some(2), "{}", stderr(&not_file));
+    assert!(
+        stderr(&not_file).contains("package.json is not a regular file"),
+        "{}",
+        stderr(&not_file)
+    );
+
+    #[cfg(unix)]
+    {
+        let linked = Project::new();
+        let root = linked.dir.path();
+        fs::write(
+            root.join("real.json"),
+            "{\"scripts\":{\"greet\":\"echo SECRET-SCRIPT\"}}\n",
+        )
+        .expect("write real package.json");
+        std::os::unix::fs::symlink(root.join("real.json"), root.join("package.json"))
+            .expect("symlink package.json");
+        let symlink = run_tasks(root, &["tasks"]);
+        assert_eq!(symlink.status.code(), Some(2), "{}", stderr(&symlink));
+        assert!(
+            stderr(&symlink).contains("package.json is not a regular file"),
+            "{}",
+            stderr(&symlink)
+        );
+        assert!(
+            !stderr(&symlink).contains("SECRET-SCRIPT"),
+            "{}",
+            stderr(&symlink)
+        );
+    }
 }
 
 #[test]
@@ -5718,11 +5976,11 @@ test("ancestor vael.jsonc all four external schemes", () => {
         };
         check(
             &["install", "--offline", "--config", "./not-a-manifest.txt"],
-            "`--config` must name vael.jsonc or package.json",
+            "`--config` must name vael.jsonc, vael.json, or package.json",
         );
         check(
             &["install", "--offline", "--config", "packages/a/notes.txt"],
-            "`--config` must name vael.jsonc or package.json",
+            "`--config` must name vael.jsonc, vael.json, or package.json",
         );
         check(
             &["install", "--offline", "--config", "neighbor/vael.jsonc"],
@@ -5730,7 +5988,232 @@ test("ancestor vael.jsonc all four external schemes", () => {
         );
         check(
             &["install", "--config", "not-a-manifest.txt"],
-            "`--config` must name vael.jsonc or package.json",
+            "`--config` must name vael.jsonc, vael.json, or package.json",
+        );
+    }
+
+    fn install_refuses_non_regular_vael_jsonc_beside_package_json(
+        work: &Path,
+        cache: &str,
+        home: &str,
+    ) {
+        let output = npm_cmd(work, cache, home)
+            .args(["install", "--offline", "--config", "package.json"])
+            .output()
+            .expect("spawn install --config package.json");
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains("manifest path is not a regular file"),
+            "{}",
+            stderr(&output)
+        );
+        assert!(
+            !stderr(&output).contains("from-json"),
+            "{}",
+            stderr(&output)
+        );
+        assert!(!work.join("vael.lock").exists());
+    }
+
+    #[test]
+    fn install_config_package_json_does_not_replace_a_non_regular_vael_jsonc() {
+        let xdg_cache = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let cache_str = xdg_cache.path().to_str().unwrap();
+        let home_str = home.path().to_str().unwrap();
+        let project = Project::new();
+        let work = project.path("app");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("package.json"), "{\"name\":\"app\"}\n").unwrap();
+        fs::create_dir(work.join("vael.jsonc")).unwrap();
+        fs::write(
+            work.join("vael.json"),
+            "{\"name\":\"@app/json\",\"imports\":{\"from-json\":\"npm:from-json@1.0.0\"}}\n",
+        )
+        .unwrap();
+        install_refuses_non_regular_vael_jsonc_beside_package_json(&work, cache_str, home_str);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_config_package_json_does_not_replace_a_symlink_vael_jsonc() {
+        let xdg_cache = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let cache_str = xdg_cache.path().to_str().unwrap();
+        let home_str = home.path().to_str().unwrap();
+        let project = Project::new();
+        let work = project.path("app");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("package.json"), "{\"name\":\"app\"}\n").unwrap();
+        fs::write(work.join("real.jsonc"), "{\"name\":\"@app/real\"}\n").unwrap();
+        std::os::unix::fs::symlink(work.join("real.jsonc"), work.join("vael.jsonc")).unwrap();
+        fs::write(
+            work.join("vael.json"),
+            "{\"name\":\"@app/json\",\"imports\":{\"from-json\":\"npm:from-json@1.0.0\"}}\n",
+        )
+        .unwrap();
+        install_refuses_non_regular_vael_jsonc_beside_package_json(&work, cache_str, home_str);
+    }
+
+    #[test]
+    fn add_accepts_vael_json_and_bare_npm_specifiers() {
+        let xdg_cache = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let cas = CasStore::new(xdg_cache.path().join("vaeljs").join("packages"));
+        let (sri, tree) = seed_package(
+            &cas,
+            r#"{"name":"hello-vael","version":"1.0.0","type":"module","exports":"./index.mjs"}"#,
+            &[("index.mjs", "export const value = 7;\n")],
+        );
+        let lock = hello_lock(&sri, &tree);
+        let cache_str = xdg_cache.path().to_str().unwrap();
+        let home_str = home.path().to_str().unwrap();
+
+        let project = Project::new();
+        let work = project.path("json");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(
+            work.join("vael.json"),
+            "{\n  \"name\": \"@app/json\",\n  \"imports\": {}\n}\n",
+        )
+        .unwrap();
+        lock.write_atomic(&work.join("vael.lock")).unwrap();
+
+        let added = npm_cmd(&work, cache_str, home_str)
+            .args(["add", "--offline", "hello-vael@1.0.0"])
+            .output()
+            .expect("spawn bare add");
+        assert_eq!(added.status.code(), Some(0), "stderr: {}", stderr(&added));
+        assert!(stdout(&added).contains("npm:hello-vael@1.0.0"));
+        let manifest = fs::read_to_string(work.join("vael.json")).unwrap();
+        let parsed = vaeljs_manifest::jsonc::parse(&manifest).expect("vael.json stays JSON");
+        assert_eq!(
+            parsed["imports"]["hello-vael"].as_str(),
+            Some("npm:hello-vael@1.0.0")
+        );
+        assert!(!manifest.contains("//"), "{manifest}");
+        assert!(!manifest.contains("/*"), "{manifest}");
+        assert!(!work.join("vael.jsonc").exists());
+
+        let configured = project.path("configured");
+        fs::create_dir_all(&configured).unwrap();
+        fs::write(
+            configured.join("vael.json"),
+            "{\n  \"name\": \"@app/configured\",\n  \"description\": \"keep me\"\n}\n",
+        )
+        .unwrap();
+        lock.write_atomic(&configured.join("vael.lock")).unwrap();
+        let explicit = npm_cmd(&configured, cache_str, home_str)
+            .args([
+                "add",
+                "--offline",
+                "--config",
+                "vael.json",
+                "hello-vael@1.0.0",
+            ])
+            .output()
+            .expect("spawn --config vael.json");
+        assert_eq!(
+            explicit.status.code(),
+            Some(0),
+            "stderr: {}",
+            stderr(&explicit)
+        );
+        let explicit_text = fs::read_to_string(configured.join("vael.json")).unwrap();
+        let explicit_json =
+            vaeljs_manifest::jsonc::parse(&explicit_text).expect("explicit vael.json stays JSON");
+        assert_eq!(explicit_json["description"].as_str(), Some("keep me"));
+        assert_eq!(
+            explicit_json["imports"]["hello-vael"].as_str(),
+            Some("npm:hello-vael@1.0.0")
+        );
+        assert!(!explicit_text.contains("//"), "{explicit_text}");
+        assert!(!configured.join("vael.jsonc").exists());
+
+        let empty = project.path("empty");
+        fs::create_dir_all(&empty).unwrap();
+        lock.write_atomic(&empty.join("vael.lock")).unwrap();
+        let created = npm_cmd(&empty, cache_str, home_str)
+            .args([
+                "add",
+                "--offline",
+                "--package-name",
+                "@app/empty",
+                "npm:hello-vael@1.0.0",
+            ])
+            .output()
+            .expect("spawn create");
+        assert_eq!(
+            created.status.code(),
+            Some(0),
+            "stderr: {}",
+            stderr(&created)
+        );
+        assert!(empty.join("vael.jsonc").is_file());
+        assert!(!empty.join("vael.json").exists());
+
+        let reject = |arg: &str, needle: &str| {
+            let output = npm_cmd(&work, cache_str, home_str)
+                .args(["add", "--offline", arg])
+                .output()
+                .expect("spawn rejected add");
+            assert_eq!(output.status.code(), Some(2), "{arg}: {}", stderr(&output));
+            assert!(
+                stderr(&output).contains(needle),
+                "{arg}: {}",
+                stderr(&output)
+            );
+            assert!(
+                !stderr(&output).contains("https://example.invalid"),
+                "{arg}: {}",
+                stderr(&output)
+            );
+        };
+        reject("ftp:foo", "add does not accept this scheme");
+        reject(
+            "https://example.invalid/pkg",
+            "add does not accept this scheme",
+        );
+        reject("../evil", "not a path");
+        let bare = npm_cmd(&work, cache_str, home_str)
+            .args(["add", "--offline", "is-number"])
+            .output()
+            .expect("spawn is-number");
+        assert_eq!(bare.status.code(), Some(1), "stderr: {}", stderr(&bare));
+        assert!(
+            stderr(&bare).contains("is-number"),
+            "bare name should be treated as npm, got {}",
+            stderr(&bare)
+        );
+        assert!(
+            !stderr(&bare).contains("need a scheme"),
+            "{}",
+            stderr(&bare)
+        );
+        let ranged = npm_cmd(&work, cache_str, home_str)
+            .args(["add", "--offline", "picocolors@1.1.1"])
+            .output()
+            .expect("spawn picocolors");
+        assert_eq!(ranged.status.code(), Some(1), "stderr: {}", stderr(&ranged));
+        assert!(
+            stderr(&ranged).contains("picocolors"),
+            "{}",
+            stderr(&ranged)
+        );
+        let scoped = npm_cmd(&work, cache_str, home_str)
+            .args(["add", "--offline", "@scope/pkg@^2.0.0"])
+            .output()
+            .expect("spawn scoped");
+        assert_eq!(scoped.status.code(), Some(1), "stderr: {}", stderr(&scoped));
+        assert!(
+            stderr(&scoped).contains("@scope/pkg"),
+            "{}",
+            stderr(&scoped)
+        );
+        assert!(
+            !stderr(&scoped).contains("need a scheme"),
+            "{}",
+            stderr(&scoped)
         );
     }
 }
@@ -7507,6 +7990,104 @@ fn a_task_can_invoke_vjs_when_its_directory_is_not_on_path() {
         .expect("spawn vaeljs");
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(stdout(&output), "from-task\n");
+}
+
+#[test]
+fn vael_json_tasks_and_package_json_scripts_share_task_precedence() {
+    let project = Project::new();
+    let dir = project.dir.path();
+    fs::write(
+        dir.join("vael.json"),
+        r#"{
+            "name": "@app/json",
+            "tasks": {
+                "hello": "echo FROM-VAEL",
+                "build": "echo VAEL-WINS"
+            }
+        }"#,
+    )
+    .expect("write vael.json");
+    fs::write(
+        dir.join("package.json"),
+        r#"{
+            "name": "cli-app",
+            "scripts": {
+                "hello": "echo FROM-PKG",
+                "build": "echo PKG-LOSES",
+                "greet": "echo FROM-PKG",
+                "test": "echo SCRIPT-TEST",
+                "tasks": "echo SCRIPT-TASKS",
+                "add": "echo SCRIPT-ADD",
+                "install": "echo SCRIPT-INSTALL",
+                "types": "echo SCRIPT-TYPES"
+            }
+        }"#,
+    )
+    .expect("write package.json");
+
+    let listed = run_tasks(dir, &["tasks"]);
+    assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
+    let text = stdout(&listed);
+    assert!(
+        text.contains("hello\n") || text.contains("hello\t"),
+        "{text}"
+    );
+    assert!(
+        text.contains("build\n") || text.contains("build\t"),
+        "{text}"
+    );
+    assert!(text.contains("from package.json"), "{text}");
+    assert!(!text.contains("FROM-PKG"), "{text}");
+    assert!(!text.contains("echo"), "{text}");
+
+    let shorthand = run_tasks(dir, &["hello"]);
+    assert_eq!(shorthand.status.code(), Some(0), "{}", stderr(&shorthand));
+    assert_eq!(stdout(&shorthand), "FROM-VAEL\n");
+
+    let via_tasks = run_tasks(dir, &["tasks", "hello"]);
+    assert_eq!(via_tasks.status.code(), Some(0), "{}", stderr(&via_tasks));
+    assert_eq!(stdout(&via_tasks), "FROM-VAEL\n");
+    let pkg_script = run_tasks(dir, &["greet"]);
+    assert_eq!(pkg_script.status.code(), Some(0), "{}", stderr(&pkg_script));
+    assert_eq!(stdout(&pkg_script), "FROM-PKG\n");
+    let pkg_via_tasks = run_tasks(dir, &["tasks", "greet"]);
+    assert_eq!(
+        pkg_via_tasks.status.code(),
+        Some(0),
+        "{}",
+        stderr(&pkg_via_tasks)
+    );
+    assert_eq!(stdout(&pkg_via_tasks), "FROM-PKG\n");
+
+    let pkg_only = Project::new();
+    let pkg_dir = pkg_only.dir.path();
+    fs::write(
+        pkg_dir.join("package.json"),
+        r#"{"name":"only-pkg","scripts":{"hello":"echo FROM-PKG"}}"#,
+    )
+    .unwrap();
+    let pkg_list = run_tasks(pkg_dir, &["tasks"]);
+    assert_eq!(pkg_list.status.code(), Some(0), "{}", stderr(&pkg_list));
+    assert_eq!(stdout(&pkg_list), "hello\tfrom package.json\n");
+    let pkg_run = run_tasks(pkg_dir, &["hello"]);
+    assert_eq!(pkg_run.status.code(), Some(0), "{}", stderr(&pkg_run));
+    assert_eq!(stdout(&pkg_run), "FROM-PKG\n");
+    let pkg_tasks = run_tasks(pkg_dir, &["tasks", "hello"]);
+    assert_eq!(pkg_tasks.status.code(), Some(0), "{}", stderr(&pkg_tasks));
+    assert_eq!(stdout(&pkg_tasks), "FROM-PKG\n");
+
+    let builtin = run_tasks(dir, &["test"]);
+    assert_ne!(stdout(&builtin), "SCRIPT-TEST\n");
+    assert!(!stdout(&builtin).contains("SCRIPT-TEST"));
+    let types = run_tasks(dir, &["types", "--help"]);
+    assert_eq!(types.status.code(), Some(0), "{}", stderr(&types));
+    assert!(!stdout(&types).contains("SCRIPT-TYPES"));
+    let tasks_cmd = run_tasks(dir, &["tasks"]);
+    assert!(!stdout(&tasks_cmd).contains("SCRIPT-TASKS"));
+
+    project.write("hello", "console.log('file-wins');\n");
+    let file_wins = run_tasks(dir, &["hello"]);
+    assert_eq!(stdout(&file_wins), "file-wins\n", "{}", stderr(&file_wins));
 }
 
 #[cfg(feature = "node-compat")]

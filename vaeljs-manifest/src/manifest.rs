@@ -29,9 +29,24 @@ use crate::specifier::is_windows_drive_path;
 use crate::specifier::normalize_prefix_specifier;
 use crate::specifier::normalize_specifier;
 
-/// The conventional manifest file name searched for by
+/// The preferred manifest file name searched for by
 /// [`crate::discover_manifest`] and [`crate::Workspace::load`].
+///
+/// In a directory that also contains [`MANIFEST_JSON_FILE_NAME`], this file
+/// wins. A `vael.json` in a nearer directory still wins over a `vael.jsonc`
+/// in a parent.
 pub const MANIFEST_FILE_NAME: &str = "vael.jsonc";
+
+/// JSON manifest file name accepted beside [`MANIFEST_FILE_NAME`].
+///
+/// Discovery and workspace member lookup check [`MANIFEST_FILE_NAME`] first,
+/// then this name, in each directory. `vjs add` creates [`MANIFEST_FILE_NAME`]
+/// when neither file exists. An existing `vael.json` is edited in place and
+/// must stay valid JSON (no comments inserted).
+pub const MANIFEST_JSON_FILE_NAME: &str = "vael.json";
+
+/// Manifest filenames in lookup order: JSONC, then JSON.
+pub const MANIFEST_FILE_NAMES: [&str; 2] = [MANIFEST_FILE_NAME, MANIFEST_JSON_FILE_NAME];
 
 /// Maximum manifest bytes accepted by [`Manifest::parse`].
 pub const MAX_MANIFEST_BYTES: usize = jsonc::MAX_JSONC_BYTES;
@@ -240,6 +255,39 @@ impl Manifest {
     }
 }
 
+/// Reads UTF-8 from a regular file, rejecting symlinks and files over `limit`.
+///
+/// Uses the same `O_NOFOLLOW` and reparse-point checks as [`Manifest::from_path`].
+/// The path is not included in the error, and the error does not describe a
+/// manifest, so a caller reading `package.json` can map it without rewriting a
+/// manifest message. `limit` is saturated: `usize::MAX` does not wrap the read
+/// cap to zero.
+///
+/// # Errors
+///
+/// Returns [`std::io::ErrorKind::InvalidInput`] when the path is a symlink or
+/// not a regular file, [`std::io::ErrorKind::InvalidData`] when the bytes are
+/// not UTF-8, [`std::io::ErrorKind::FileTooLarge`] when the file exceeds
+/// `limit`, and other I/O kinds when the file cannot be read.
+pub fn read_regular_utf8(path: impl AsRef<Path>, limit: usize) -> std::io::Result<String> {
+    let file = open_regular_nofollow_labeled(path.as_ref(), "path")?;
+    let mut bytes = Vec::new();
+    let mut limited = file.take((limit as u64).saturating_add(1));
+    limited.read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            format!("the file is over the {limit}-byte limit"),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the file is not valid UTF-8",
+        )
+    })
+}
+
 #[cfg(unix)]
 const fn o_nofollow_flag() -> i32 {
     #[cfg(any(
@@ -318,11 +366,15 @@ fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
 }
 
 fn open_regular_nofollow(path: &Path) -> std::io::Result<File> {
+    open_regular_nofollow_labeled(path, "manifest path")
+}
+
+fn open_regular_nofollow_labeled(path: &Path, label: &str) -> std::io::Result<File> {
     let pre_meta = std::fs::symlink_metadata(path)?;
     if is_symlink_or_reparse(&pre_meta) || !pre_meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "manifest path is not a regular file",
+            format!("{label} is not a regular file"),
         ));
     }
     let mut opts = OpenOptions::new();
@@ -346,7 +398,7 @@ fn open_regular_nofollow(path: &Path) -> std::io::Result<File> {
     if is_symlink_or_reparse(&post_meta) || !post_meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "manifest path is not a regular file",
+            format!("{label} is not a regular file"),
         ));
     }
     #[cfg(unix)]
@@ -355,7 +407,7 @@ fn open_regular_nofollow(path: &Path) -> std::io::Result<File> {
         if (pre_meta.dev(), pre_meta.ino()) != (post_meta.dev(), post_meta.ino()) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "manifest path changed concurrently",
+                format!("{label} changed concurrently"),
             ));
         }
     }

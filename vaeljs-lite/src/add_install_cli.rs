@@ -82,13 +82,14 @@ Usage:
   {prog_name} add [options] <specifier>...
 
 Options:
-  --config <path>      edit this vael.jsonc or package.json
-  --name <key>         import-map key (vael.jsonc only)
+  --config <path>      edit vael.jsonc, vael.json, or package.json
+  --name <key>         import-map key (vael.jsonc or vael.json)
   --package-name <n>   package name when creating vael.jsonc
   --dev, -D            write package.json devDependencies
   --offline            use only vael.lock and the cache
   -h, --help           show this help
 
+A bare name (`is-number`, `pkg@1.2.3`, `@scope/pkg@^2`) is an `npm:` package.
 `jsr:` is pinned in vael.lock. `github:` and `gh:` install public packages.
 Lifecycle scripts are never executed. Nothing creates node_modules.
 Inside a vael.jsonc workspace, a single vael.lock lives beside the workspace root manifest.
@@ -109,7 +110,7 @@ Usage:
   {prog_name} install [options]
 
 Options:
-  --config <path>      read this vael.jsonc or package.json
+  --config <path>      read vael.jsonc, vael.json, or package.json
   --frozen-lockfile    fail if vael.lock does not already pin every dependency
   --offline            use only vael.lock and the cache
   -h, --help           show this help
@@ -240,7 +241,7 @@ pub(crate) fn parse_add_args(
         if !after_double_dash && value.starts_with('-') {
             return Err(format!("unknown option `{value}`"));
         }
-        specifiers.push(value.to_owned());
+        specifiers.push(normalize_add_specifier(value)?);
         index += 1;
     }
     if specifiers.is_empty() {
@@ -325,6 +326,72 @@ pub(crate) fn parse_install_args(
         offline,
         frozen_lockfile,
     })
+}
+
+/// Turns one `add` argument into a specifier `vaeljs-npm` can parse.
+///
+/// A token with no `:` before the first `/` is an npm package name, optionally
+/// with `@range`, and is prefixed with `npm:`. Explicit `npm:`, `jsr:`,
+/// `github:`, and `gh:` are unchanged. Any other scheme, including `http:`,
+/// `https:`, and `file:`, is rejected. The argument is not included in the
+/// error.
+#[cfg(feature = "npm")]
+fn normalize_add_specifier(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.len() > 2048 {
+        return Err("package specifier is empty or too long".to_owned());
+    }
+    if raw
+        .chars()
+        .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return Err("package specifier contains whitespace or a control character".to_owned());
+    }
+    if let Some(scheme) = explicit_scheme(raw)? {
+        return match scheme {
+            "npm" | "jsr" | "github" | "gh" => Ok(raw.to_owned()),
+            _ => Err(
+                "add does not accept this scheme; use `npm:`, `jsr:`, `github:`, or `gh:`"
+                    .to_owned(),
+            ),
+        };
+    }
+    validate_bare_npm(raw)?;
+    Ok(format!("npm:{raw}"))
+}
+
+/// A `:` before the first `/` is a scheme. `@scope/pkg@1` has no scheme.
+///
+/// A colon that is not an alphabetic scheme is rejected rather than treated as
+/// a bare npm name.
+#[cfg(feature = "npm")]
+fn explicit_scheme(raw: &str) -> Result<Option<&str>, String> {
+    let Some(index) = raw.find([':', '/']) else {
+        return Ok(None);
+    };
+    if raw.as_bytes()[index] != b':' || index == 0 {
+        return Ok(None);
+    }
+    let scheme = &raw[..index];
+    if scheme.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return Ok(Some(scheme));
+    }
+    Err("add does not accept this scheme; use `npm:`, `jsr:`, `github:`, or `gh:`".to_owned())
+}
+
+#[cfg(feature = "npm")]
+fn validate_bare_npm(raw: &str) -> Result<(), String> {
+    if raw.contains('\\') || raw.contains("..") || raw.starts_with('.') || raw.starts_with('/') {
+        return Err("package specifier must be an npm package name, not a path".to_owned());
+    }
+    let parsed = vaeljs_npm::NpmSpecifier::parse(&format!("npm:{raw}")).map_err(|_| {
+        "package specifier must be `name[@range]` or `@scope/name[@range]`".to_owned()
+    })?;
+    if parsed.subpath().is_some() {
+        return Err(
+            "add a package, then import the subpath; this specifier names a file".to_owned(),
+        );
+    }
+    Ok(())
 }
 
 /// The diagnostic for `install <specifier>`.

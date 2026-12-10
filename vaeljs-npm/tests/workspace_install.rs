@@ -1055,15 +1055,15 @@ fn install_config_is_validated_before_workspace_classification() {
     let cases = [
         (
             PathBuf::from("./not-a-manifest.txt"),
-            "`--config` must name vael.jsonc or package.json",
+            "`--config` must name vael.jsonc, vael.json, or package.json",
         ),
         (
             root.join("not-a-manifest.txt"),
-            "`--config` must name vael.jsonc or package.json",
+            "`--config` must name vael.jsonc, vael.json, or package.json",
         ),
         (
             root.join("packages/a/notes.txt"),
-            "`--config` must name vael.jsonc or package.json",
+            "`--config` must name vael.jsonc, vael.json, or package.json",
         ),
         (
             root.join("neighbor/vael.jsonc"),
@@ -1071,7 +1071,7 @@ fn install_config_is_validated_before_workspace_classification() {
         ),
         (
             PathBuf::from("not-a-manifest.txt"),
-            "`--config` must name vael.jsonc or package.json",
+            "`--config` must name vael.jsonc, vael.json, or package.json",
         ),
     ];
     for (config, needle) in cases {
@@ -1089,6 +1089,57 @@ fn install_config_is_validated_before_workspace_classification() {
         );
         assert_parent_isolated(&root, &manifest, &package_json, &registry);
     }
+}
+
+fn assert_package_json_config_does_not_replace_vael_jsonc(dir: &Path) {
+    let cache = dir.join("cache");
+    let err = install_project(
+        &install_opts(dir, &cache, Some(dir.join("package.json"))),
+        None::<&MockRegistry>,
+    )
+    .unwrap_err();
+    assert!(err.is_usage(), "{err}");
+    let message = err.to_string();
+    assert!(
+        message.contains("manifest path is not a regular file"),
+        "{message}"
+    );
+    assert!(!message.contains("from-json"), "{message}");
+    assert!(!dir.join(LOCKFILE_NAME).exists());
+}
+
+#[test]
+fn install_config_package_json_does_not_replace_a_non_regular_vael_jsonc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("app");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("package.json"), "{\"name\":\"app\"}\n").unwrap();
+    fs::create_dir(dir.join("vael.jsonc")).unwrap();
+    fs::write(
+        dir.join("vael.json"),
+        "{\"name\":\"@app/json\",\"imports\":{\"from-json\":\"npm:from-json@1.0.0\"}}\n",
+    )
+    .unwrap();
+    assert_package_json_config_does_not_replace_vael_jsonc(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn install_config_package_json_does_not_replace_a_symlink_vael_jsonc() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("app");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("package.json"), "{\"name\":\"app\"}\n").unwrap();
+    fs::write(dir.join("real.jsonc"), "{\"name\":\"@app/real\"}\n").unwrap();
+    symlink(dir.join("real.jsonc"), dir.join("vael.jsonc")).unwrap();
+    fs::write(
+        dir.join("vael.json"),
+        "{\"name\":\"@app/json\",\"imports\":{\"from-json\":\"npm:from-json@1.0.0\"}}\n",
+    )
+    .unwrap();
+    assert_package_json_config_does_not_replace_vael_jsonc(&dir);
 }
 
 struct StaticGithub {

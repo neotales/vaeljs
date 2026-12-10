@@ -5,9 +5,9 @@ use std::fs;
 use std::path::Path;
 
 use vaeljs_manifest::{
-    Error, ImportResolver, MANIFEST_FILE_NAME, MAX_DISCOVERY_DEPTH, MAX_MANIFEST_BYTES,
-    MAX_WORKSPACE_GLOB_ENTRIES, MAX_WORKSPACE_MEMBERS, Manifest, PackageName, ResolvedImport,
-    SpecifierKind, Support, Workspace, discover_manifest,
+    Error, ImportResolver, MANIFEST_FILE_NAME, MANIFEST_JSON_FILE_NAME, MAX_DISCOVERY_DEPTH,
+    MAX_MANIFEST_BYTES, MAX_WORKSPACE_GLOB_ENTRIES, MAX_WORKSPACE_MEMBERS, Manifest, PackageName,
+    ResolvedImport, SpecifierKind, Support, Workspace, discover_manifest, edit_string_member,
 };
 
 fn write_manifest(dir: &Path, body: &str) -> std::path::PathBuf {
@@ -917,4 +917,130 @@ fn rejects_windows_drive_path_injection_in_exports_and_imports() {
             "{bad}: {err}"
         );
     }
+}
+
+#[test]
+fn discovers_vael_json_and_prefers_jsonc_in_the_same_directory() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("project");
+    fs::create_dir_all(&root).expect("create root");
+    let json_path = root.join(MANIFEST_JSON_FILE_NAME);
+    fs::write(&json_path, r#"{"name":"@acme/json"}"#).expect("write vael.json");
+
+    let found = discover_manifest(&root, None)
+        .expect("discover json")
+        .expect("found vael.json");
+    assert_eq!(
+        found.path,
+        fs::canonicalize(&json_path).expect("canonical json")
+    );
+    assert_eq!(found.manifest.name.as_str(), "@acme/json");
+
+    let jsonc_path = root.join(MANIFEST_FILE_NAME);
+    fs::write(&jsonc_path, r#"{"name":"@acme/jsonc"}"#).expect("write vael.jsonc");
+    let preferred = discover_manifest(&root, None)
+        .expect("discover jsonc")
+        .expect("found vael.jsonc");
+    assert_eq!(
+        preferred.path,
+        fs::canonicalize(&jsonc_path).expect("canonical jsonc")
+    );
+    assert_eq!(preferred.manifest.name.as_str(), "@acme/jsonc");
+}
+
+#[test]
+fn child_vael_json_beats_parent_vael_jsonc() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let parent = temp.path().join("parent");
+    let child = parent.join("child");
+    fs::create_dir_all(&child).expect("create child");
+    write_manifest(&parent, r#"{"name":"@acme/parent"}"#);
+    let child_json = child.join(MANIFEST_JSON_FILE_NAME);
+    fs::write(&child_json, r#"{"name":"@acme/child"}"#).expect("write child json");
+
+    let found = discover_manifest(&child, None)
+        .expect("discover child")
+        .expect("child vael.json wins");
+    assert_eq!(
+        found.path,
+        fs::canonicalize(&child_json).expect("canonical child")
+    );
+    assert_eq!(found.manifest.name.as_str(), "@acme/child");
+}
+
+#[test]
+fn malformed_vael_jsonc_does_not_fall_through_to_vael_json() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().join("both");
+    fs::create_dir_all(&dir).expect("create dir");
+    fs::write(dir.join(MANIFEST_FILE_NAME), "{ not json").expect("write bad jsonc");
+    fs::write(
+        dir.join(MANIFEST_JSON_FILE_NAME),
+        r#"{"name":"@acme/json"}"#,
+    )
+    .expect("write json");
+
+    let err = discover_manifest(&dir, None).expect_err("malformed jsonc fails closed");
+    assert!(matches!(err, Error::Jsonc { .. }), "{err}");
+}
+
+#[test]
+fn workspace_loads_vael_json_members_and_prefers_jsonc() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("ws");
+    let json_member = root.join("packages").join("json");
+    let both_member = root.join("packages").join("both");
+    fs::create_dir_all(&json_member).expect("create json member");
+    fs::create_dir_all(&both_member).expect("create both member");
+    write_manifest(
+        &root,
+        r#"{
+            "name": "@app/root",
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    fs::write(
+        json_member.join(MANIFEST_JSON_FILE_NAME),
+        r#"{"name":"@app/json","exports":"./mod.ts"}"#,
+    )
+    .expect("write member json");
+    fs::write(
+        both_member.join(MANIFEST_JSON_FILE_NAME),
+        r#"{"name":"@app/ignored"}"#,
+    )
+    .expect("write ignored json");
+    fs::write(
+        both_member.join(MANIFEST_FILE_NAME),
+        r#"{"name":"@app/jsonc","exports":"./mod.ts"}"#,
+    )
+    .expect("write preferred jsonc");
+
+    let workspace = Workspace::load(root.join(MANIFEST_FILE_NAME)).expect("load workspace");
+    let names: Vec<_> = workspace
+        .members()
+        .map(|member| member.name().as_str().to_owned())
+        .collect();
+    assert_eq!(names, vec!["@app/jsonc".to_owned(), "@app/json".to_owned()]);
+    let json_member = workspace
+        .member(&PackageName::parse("@app/json").expect("name"))
+        .expect("json member");
+    assert!(json_member.manifest_path.ends_with(MANIFEST_JSON_FILE_NAME));
+}
+
+#[test]
+fn vael_json_edit_preserves_valid_json_without_inserting_comments() {
+    let text = "{\n  \"name\": \"@app/demo\",\n  \"imports\": {\n    \"kept\": \"npm:kept@1.0.0\"\n  }\n}\n";
+    let edited = edit_string_member(text, &["imports"], "left-pad", "npm:left-pad@1.2.3", false)
+        .expect("edit json");
+    assert!(!edited.contains("//"), "{edited}");
+    assert!(!edited.contains("/*"), "{edited}");
+    let value: serde_json::Value = serde_json::from_str(&edited).expect("edited document is JSON");
+    assert_eq!(value["name"], "@app/demo");
+    assert_eq!(value["imports"]["kept"], "npm:kept@1.0.0");
+    assert_eq!(value["imports"]["left-pad"], "npm:left-pad@1.2.3");
+
+    let commented = "{\n  // keep\n  \"name\": \"@app/demo\"\n}\n";
+    let err = edit_string_member(commented, &["imports"], "left-pad", "npm:left-pad@1", false)
+        .expect_err("comments are not valid JSON");
+    assert!(matches!(err, Error::Jsonc { .. }), "{err}");
 }
