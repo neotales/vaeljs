@@ -141,12 +141,66 @@ fn find_lockfile(manifest_root: Option<&Path>, referrer: &str) -> Result<Option<
     Ok(None)
 }
 
+/// Directory of a local module referrer, if it names a filesystem path.
+///
+/// Accepts `file:` URLs and raw OS paths, including Windows drive and verbatim
+/// paths. Non-file schemes (`https:`, `http:`, `npm:`, `github-pkg:`, `jsr:`,
+/// `vael:`, `node:`) and an empty referrer are not filesystem locations.
 fn referrer_dir(referrer: &str) -> Option<PathBuf> {
-    let url = Url::parse(referrer).ok()?;
-    if url.scheme() != "file" {
-        return None;
+    crate::npm_loader::local_referrer_dir(referrer).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::referrer_dir;
+
+    #[test]
+    fn referrer_dir_accepts_raw_paths_and_rejects_non_file_schemes() {
+        assert_eq!(
+            referrer_dir("/foo/bar.js").as_deref(),
+            Some(Path::new("/foo"))
+        );
+        assert_eq!(referrer_dir("./bar.js").as_deref(), Some(Path::new(".")));
+        assert!(referrer_dir(r"\\?\C:\Users\app\direct.js").is_some());
+        assert!(referrer_dir(r"C:\Users\app\direct.js").is_some());
+        assert!(referrer_dir("C:/Users/app/direct.js").is_some());
+        for referrer in [
+            "",
+            "https://example.com/a.js",
+            "http://example.com/a.js",
+            "npm://registry.npmjs.org/pkg",
+            "github-pkg://acme/widgets/mod.ts",
+            "jsr:@std/assert",
+            "jsr:@scope/pkg",
+            "vael:fs",
+            "node:fs",
+        ] {
+            assert!(referrer_dir(referrer).is_none(), "{referrer}");
+        }
     }
-    url.to_file_path()
-        .ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf))
+
+    #[test]
+    fn referrer_dir_maps_file_urls_this_os_can_open() {
+        let referrer = "file:///tmp/app/direct.js";
+        let url = url::Url::parse(referrer).unwrap();
+        match url.to_file_path() {
+            Ok(path) => assert_eq!(referrer_dir(referrer).as_deref(), path.parent()),
+            Err(()) => assert!(referrer_dir(referrer).is_none()),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn referrer_dir_splits_windows_drive_and_verbatim_paths() {
+        assert_eq!(
+            referrer_dir(r"C:\Users\app\direct.js").as_deref(),
+            Some(Path::new(r"C:\Users\app"))
+        );
+        assert_eq!(
+            referrer_dir(r"\\?\C:\Users\app\direct.js").as_deref(),
+            Some(Path::new(r"\\?\C:\Users\app"))
+        );
+    }
 }

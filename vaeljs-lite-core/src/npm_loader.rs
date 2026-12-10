@@ -26,7 +26,7 @@ use vaeljs_npm::{
 };
 use vaeljs_remote::{RemoteClient, RemoteOptions};
 
-use crate::loader::is_windows_drive_path;
+use crate::loader::{is_windows_drive_path, is_windows_verbatim_path};
 
 const NPMRC_NAME: &str = ".npmrc";
 
@@ -527,24 +527,18 @@ impl NpmLoader {
         self.cas_store()
     }
 
-    /// Reads `vael.lock` for a file referrer, remembering the directory so a
+    /// Reads `vael.lock` for a local referrer, remembering the directory so a
     /// later `jsr.io` referrer can reuse it. `--no-npm` does not disable this.
+    ///
+    /// QuickJS passes raw OS paths, including Windows drive paths (`C:\...`) and
+    /// verbatim paths (`\\?\C:\...`), not only `file:` URLs. A non-file scheme
+    /// falls back to a directory remembered from an earlier local referrer.
     ///
     /// A `vael.jsonc` workspace member reads the root lockfile via
     /// [`workspace_lock_dir`], not a nearer member file and not an ancestor
     /// outside that workspace.
     pub(crate) fn lockfile_for_jsr(&self, referrer: &str) -> Result<Option<Lockfile>, String> {
-        let file_dir = if let Ok(url) = url::Url::parse(referrer)
-            && url.scheme() == "file"
-            && let Ok(path) = url.to_file_path()
-        {
-            path.parent().map(Path::to_path_buf)
-        } else if referrer.starts_with('/') || referrer.starts_with('.') {
-            Path::new(referrer).parent().map(Path::to_path_buf)
-        } else {
-            None
-        };
-        if let Some(dir) = file_dir
+        if let Some(dir) = local_referrer_dir(referrer).ok()
             && let Some((found, lockfile)) = jsr_lock_near(&dir)?
         {
             *self.jsr_lock_dir.borrow_mut() = Some(found);
@@ -849,11 +843,20 @@ fn pinned_instance_url(
     graph.resolve_instance_entry(&instance_id, subpath).ok()
 }
 
-fn local_referrer_dir(referrer: &str) -> Result<PathBuf, String> {
+/// Directory containing a local module referrer.
+///
+/// QuickJS local module names are raw OS paths, not only `file:` URLs. Windows
+/// verbatim paths (`\\?\C:\...`) are checked before [`Url::parse`], which
+/// rejects `\\?\`, and drive paths (`C:\...`, `C:/...`) are checked before that
+/// parser can treat `C:` as a scheme. Non-file schemes (`https:`, `http:`,
+/// `npm:`, `github-pkg:`, `jsr:`, `vael:`, `node:`) and an empty referrer are
+/// errors so [`NpmLoader::lockfile_for_jsr`] can fall back to a remembered
+/// directory.
+pub(crate) fn local_referrer_dir(referrer: &str) -> Result<PathBuf, String> {
     if referrer.is_empty() {
         return Err("cannot resolve npm dependency from empty referrer".to_owned());
     }
-    let path = if is_windows_drive_path(referrer) {
+    let path = if is_windows_verbatim_path(referrer) || is_windows_drive_path(referrer) {
         PathBuf::from(referrer)
     } else if let Ok(url) = Url::parse(referrer) {
         if url.scheme() != "file" {
@@ -890,4 +893,166 @@ fn find_existing_file_dir(start_dir: &Path, file_name: &str) -> Option<PathBuf> 
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parent_of(referrer: &str) -> PathBuf {
+        Path::new(referrer)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    #[test]
+    fn local_referrer_dir_uses_native_parents_for_raw_paths() {
+        for referrer in [
+            "/foo/bar.js",
+            "./bar.js",
+            "C:/Users/app/direct.js",
+            r"C:\Users\app\direct.js",
+            r"\\?\C:\Users\app\direct.js",
+        ] {
+            assert_eq!(
+                local_referrer_dir(referrer).unwrap(),
+                parent_of(referrer),
+                "{referrer}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_referrer_dir_accepts_file_urls_this_os_can_map() {
+        let referrer = "file:///tmp/app/direct.js";
+        let url = Url::parse(referrer).unwrap();
+        match url.to_file_path() {
+            Ok(path) => {
+                let expected = path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                assert_eq!(local_referrer_dir(referrer).unwrap(), expected);
+            }
+            Err(()) => assert!(local_referrer_dir(referrer).is_err()),
+        }
+    }
+
+    #[test]
+    fn local_referrer_dir_rejects_non_file_schemes() {
+        for referrer in [
+            "https://jsr.io/@std/assert/1.0.13/mod.ts",
+            "http://example.com/a.js",
+            "npm://registry.npmjs.org/pkg/1.0.0/mod.js",
+            "github-pkg://acme/widgets/mod.ts",
+            "jsr:@std/assert@1.0.13",
+            "jsr:@scope/pkg",
+            "vael:foo",
+            "node:fs",
+            "",
+        ] {
+            let error = local_referrer_dir(referrer).expect_err(referrer);
+            assert!(
+                error.contains("non-file") || error.contains("empty"),
+                "{referrer}: {error}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_referrer_dir_splits_windows_drive_and_verbatim_paths() {
+        assert_eq!(
+            local_referrer_dir(r"C:\Users\app\direct.js").unwrap(),
+            PathBuf::from(r"C:\Users\app")
+        );
+        assert_eq!(
+            local_referrer_dir("C:/Users/app/direct.js").unwrap(),
+            PathBuf::from("C:/Users/app")
+        );
+        assert_eq!(
+            local_referrer_dir(r"\\?\C:\Users\app\direct.js").unwrap(),
+            PathBuf::from(r"\\?\C:\Users\app")
+        );
+    }
+
+    fn loader() -> NpmLoader {
+        NpmLoader::new(NpmOptions::new().with_enabled(false), None, None, None)
+    }
+
+    fn write_lock(dir: &Path) {
+        std::fs::write(
+            dir.join("vael.lock"),
+            "{\"version\":2,\"specifiers\":{},\"packages\":{}}\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn lockfile_for_jsr_reads_lock_from_a_raw_os_referrer() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_lock(tmp.path());
+        let canonical = std::fs::canonicalize(tmp.path()).unwrap();
+        let referrer = canonical.join("direct.js");
+        let referrer = referrer.to_str().expect("utf-8 canonical path");
+        let found = loader()
+            .lockfile_for_jsr(referrer)
+            .expect("lock read")
+            .expect("raw OS referrer must discover vael.lock");
+        assert_eq!(found.version, 2);
+
+        let plain = referrer.trim_start_matches(r"\\?\");
+        let file_url = Url::from_file_path(plain).expect("file url");
+        let from_url = loader()
+            .lockfile_for_jsr(file_url.as_str())
+            .expect("file url lock read")
+            .expect("file: referrer must discover vael.lock");
+        assert_eq!(from_url.version, 2);
+
+        #[cfg(windows)]
+        {
+            assert!(
+                referrer.starts_with(r"\\?\") || is_windows_drive_path(referrer),
+                "Windows canonicalize should be a drive or verbatim path, got {referrer}"
+            );
+            let drive = referrer.trim_start_matches(r"\\?\");
+            let from_drive = loader()
+                .lockfile_for_jsr(drive)
+                .expect("drive path lock read")
+                .expect("drive referrer must discover vael.lock");
+            assert_eq!(from_drive.version, 2);
+            if !referrer.starts_with(r"\\?\") {
+                let verbatim = format!(r"\\?\{drive}");
+                let from_verbatim = loader()
+                    .lockfile_for_jsr(&verbatim)
+                    .expect("verbatim lock read")
+                    .expect("verbatim referrer must discover vael.lock");
+                assert_eq!(from_verbatim.version, 2);
+            }
+        }
+    }
+
+    #[test]
+    fn lockfile_for_jsr_ignores_non_file_referrers() {
+        let loader = loader();
+        for referrer in [
+            "https://jsr.io/@std/assert/1.0.13/mod.ts",
+            "http://example.com/a.js",
+            "npm://registry.npmjs.org/left-pad/1.0.0/index.js",
+            "github-pkg://acme/widgets/mod.ts",
+            "jsr:@std/assert@1.0.13",
+            "jsr:@scope/pkg",
+            "vael:fs",
+            "node:fs",
+            "",
+        ] {
+            assert!(
+                loader.lockfile_for_jsr(referrer).unwrap().is_none(),
+                "{referrer}"
+            );
+        }
+    }
 }

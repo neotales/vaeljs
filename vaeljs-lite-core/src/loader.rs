@@ -1221,7 +1221,7 @@ impl Resolver for FileResolver {
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         if self.bare_node_specifiers
             && self.node_compat
-            && is_local_file_referrer(base)
+            && is_local_referrer(base)
             && vaeljs_node_core::canonical::is_known_bare_node_module(name)
         {
             let node_spec = format!("node:{name}");
@@ -1304,7 +1304,7 @@ impl Resolver for FileResolver {
         }
 
         // 4. Local-only resolution (`vael.jsonc`, explicit `npm:`, `package.json`).
-        let local_referrer = !referrer_is_jsr && is_local_file_referrer(base);
+        let local_referrer = !referrer_is_jsr && is_local_referrer(base);
         if local_referrer {
             #[cfg(feature = "manifest")]
             if let Some(resolved) = self.resolve_with_import_resolver(base, name)? {
@@ -1528,6 +1528,32 @@ pub(crate) fn is_windows_drive_path(specifier: &str) -> bool {
         && matches!(bytes[2], b'\\' | b'/')
 }
 
+/// Returns whether `specifier` is a Windows verbatim path (`\\?\C:\...`).
+///
+/// Checked before [`Url::parse`], which rejects `\\?\`.
+pub(crate) fn is_windows_verbatim_path(specifier: &str) -> bool {
+    specifier.starts_with(r"\\?\")
+}
+
+/// Returns whether `referrer` is a local filesystem path or a `file:` URL.
+///
+/// QuickJS names local modules with raw OS paths (`/app/direct.js`,
+/// `C:\app\direct.js`, `\\?\C:\app\direct.js`), not `file:///` URLs. Non-file
+/// schemes (`https:`, `http:`, `npm:`, `github-pkg:`, `jsr:`, `vael:`, `node:`)
+/// are not local. An empty referrer is not local.
+pub(crate) fn is_local_referrer(referrer: &str) -> bool {
+    if referrer.is_empty() {
+        return false;
+    }
+    if is_windows_drive_path(referrer) || is_windows_verbatim_path(referrer) {
+        return true;
+    }
+    match Url::parse(referrer) {
+        Ok(url) => url.scheme() == "file",
+        Err(_) => true,
+    }
+}
+
 fn is_scheme_ci(specifier: &str, target: &str) -> bool {
     specifier
         .split_once(':')
@@ -1565,19 +1591,6 @@ fn is_user_github_pkg(specifier: &str) -> bool {
     specifier
         .get(..11)
         .is_some_and(|head| head.eq_ignore_ascii_case("github-pkg:"))
-}
-
-fn is_local_file_referrer(referrer: &str) -> bool {
-    if referrer.is_empty() {
-        return false;
-    }
-    if is_windows_drive_path(referrer) {
-        return true;
-    }
-    if let Ok(url) = Url::parse(referrer) {
-        return url.scheme() == "file";
-    }
-    true
 }
 
 /// Formats a specifier for an error without credentials, query, or fragment.
@@ -2516,6 +2529,42 @@ mod tests {
         assert!(is_windows_drive_path("c:/work/main.js"));
         assert!(!is_windows_drive_path("vael:assert"));
         assert!(!is_windows_drive_path("C:"));
+    }
+
+    #[test]
+    fn local_referrer_recognizes_windows_paths_on_every_os() {
+        assert!(is_local_referrer(r"\\?\C:\Users\app\direct.js"));
+        assert!(is_local_referrer(r"\\?\UNC\server\share\app\direct.js"));
+        assert!(is_local_referrer(r"C:\Users\app\direct.js"));
+        assert!(is_local_referrer("C:/Users/app/direct.js"));
+        assert!(is_local_referrer("c:/work/main.js"));
+        assert!(is_windows_verbatim_path(r"\\?\C:\Users\app\direct.js"));
+        assert!(!is_windows_verbatim_path(r"C:\Users\app\direct.js"));
+        assert!(!is_local_referrer(""));
+        for referrer in [
+            "https://jsr.io/@std/assert/1.0.13/mod.ts",
+            "http://example.com/a.js",
+            "npm://registry.npmjs.org/pkg",
+            "github-pkg://acme/widgets/mod.ts",
+            "jsr:@std/assert@1.0.13",
+            "jsr:@scope/pkg",
+            "vael:foo",
+            "node:fs",
+        ] {
+            assert!(!is_local_referrer(referrer), "{referrer}");
+        }
+        assert!(is_local_referrer("/foo/bar.js"));
+        assert!(is_local_referrer("./bar.js"));
+        assert!(is_local_referrer("file:///foo/bar.js"));
+    }
+
+    #[test]
+    fn url_parse_rejects_verbatim_paths_and_treats_drive_paths_as_schemes() {
+        assert!(Url::parse(r"\\?\C:\Users\app\direct.js").is_err());
+        let drive = Url::parse(r"C:\Users\app\direct.js").expect("drive path parses as a URL");
+        assert_ne!(drive.scheme(), "file");
+        let slash = Url::parse("C:/Users/app/direct.js").expect("slash drive path parses as a URL");
+        assert_ne!(slash.scheme(), "file");
     }
 
     #[cfg(all(feature = "virtual-fs", feature = "vael-os"))]
