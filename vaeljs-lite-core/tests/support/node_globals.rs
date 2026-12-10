@@ -2,6 +2,7 @@
 
 use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
+#[cfg(feature = "timers")]
 const PROBE: &str = include_str!("../../../tests/js/shared/node_globals_probe.js");
 
 fn run(options: RuntimeOptions, source: &str) -> Result<(), vaeljs_lite_core::Error> {
@@ -47,11 +48,13 @@ fn default_runtime_does_not_install_node_globals() {
 }
 
 #[test]
+#[cfg(feature = "timers")]
 fn node_globals_installs_identity_and_event_abort_primitives() {
     run(RuntimeOptions::new().with_node_globals(true), PROBE).expect("node globals");
 }
 
 #[test]
+#[cfg(feature = "timers")]
 fn abort_signal_timeout_does_not_hang_exit() {
     let start = std::time::Instant::now();
     run(

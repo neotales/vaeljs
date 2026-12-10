@@ -3860,7 +3860,11 @@
         );
     };
 
-    const fsMod = Object.freeze(fsSyncFields);
+    // Node's `require("node:fs")` object is extensible: `graceful-fs` and
+    // `fs-extra` attach symbols and patch `ReadStream`/`WriteStream` on it.
+    // The closures above stay private to this factory; only the facade object
+    // is mutable, matching Node.
+    const fsMod = fsSyncFields;
 
     // -------------------------------------------------------------------------
     // node:crypto
@@ -4422,6 +4426,37 @@
         return name;
     }
 
+    const WEB_CRYPTO_HASH_NAMES = Object.freeze({
+        SHA1: "SHA-1",
+        SHA256: "SHA-256",
+        SHA384: "SHA-384",
+        SHA512: "SHA-512",
+    });
+
+    // WebCrypto's `HmacKeyAlgorithm.hash` is a dictionary (`{ name }`), not
+    // the input string. `jose` compares `key.algorithm.hash.name` directly, so
+    // storing the raw import parameter leaves it undefined and every HMAC
+    // operation fails. SHA-1 is accepted in the dictionary for interoperability,
+    // but the host digest backend only implements SHA-2; an HMAC operation with
+    // SHA-1 therefore fails closed with `NotSupportedError` in `sign`/`verify`.
+    function normalizeWebHashAlgDict(hashAlg) {
+        const raw = normalizeWebAlgName(hashAlg).replace(/-/g, "");
+        const name = WEB_CRYPTO_HASH_NAMES[raw];
+        if (name === undefined) {
+            throw makeNodeError(
+                makeError,
+                "NotSupportedError",
+                `Unsupported digest algorithm: ${normalizeWebAlgName(hashAlg)}`,
+            );
+        }
+        return Object.freeze({ name });
+    }
+
+    function isHostSupportedWebHash(hashAlg) {
+        const raw = normalizeWebAlgName(hashAlg).replace(/-/g, "");
+        return raw === "SHA256" || raw === "SHA384" || raw === "SHA512";
+    }
+
     function toArrayBufferCopy(u8) {
         return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
     }
@@ -4450,6 +4485,28 @@
             throw makeNodeError(makeError, "DataError", `Invalid AES key length: ${bits} bits`);
         }
         return `aes-${bits}-${mode}`;
+    }
+
+    function webCryptoKeyAlgorithm(algName, algorithm, raw, generation) {
+        if (algName === "HMAC") {
+            if (!generation && raw.byteLength === 0) {
+                throw makeNodeError(makeError, "DataError", "Zero-length key is not supported");
+            }
+            const hashSource = typeof algorithm === "object" && algorithm !== null
+                ? ownOpt(algorithm, "hash")
+                : undefined;
+            return Object.freeze({
+                name: algName,
+                hash: normalizeWebHashAlgDict(hashSource),
+                length: raw.byteLength * 8,
+            });
+        }
+        if (algName === "AES-GCM" || algName === "AES-CBC") {
+            return Object.freeze({ name: algName, length: raw.byteLength * 8 });
+        }
+        return Object.freeze(
+            typeof algorithm === "string" ? { name: algName } : { ...algorithm, name: algName },
+        );
     }
 
     function validateAesLengthBits(algorithm) {
@@ -4498,7 +4555,7 @@
                         throw makeNodeError(makeError, "DataError", `Invalid AES key length: ${bits} bits`);
                     }
                 }
-                const meta = typeof algorithm === "string" ? { name: algName } : { ...algorithm, name: algName };
+                const meta = webCryptoKeyAlgorithm(algName, algorithm, raw, false);
                 const key = new CryptoKey("secret", Boolean(extractable), meta, Array.from(keyUsages));
                 webCryptoKeys.set(key, raw);
                 return key;
@@ -4524,7 +4581,7 @@
                     byteLen = algorithm.length / 8;
                 }
                 const raw = host.cryptoRandomBytes(byteLen);
-                const meta = typeof algorithm === "string" ? { name: algName } : { ...algorithm, name: algName };
+                const meta = webCryptoKeyAlgorithm(algName, algorithm, raw, true);
                 const key = new CryptoKey("secret", Boolean(extractable), meta, Array.from(keyUsages));
                 webCryptoKeys.set(key, raw);
                 return key;
@@ -4535,6 +4592,9 @@
                 if (algName !== "HMAC") {
                     throw makeNodeError(makeError, "NotSupportedError", `Unsupported sign algorithm: ${algName}`);
                 }
+                if (!isHostSupportedWebHash(key.algorithm.hash)) {
+                    throw makeNodeError(makeError, "NotSupportedError", "SHA-1 HMAC is not supported");
+                }
                 const hashAlg = normalizeWebHashName(key.algorithm.hash);
                 const mac = createHmacFn(hashAlg, webCryptoKeys.get(key)).update(toBytes(data, "utf8")).digest();
                 return toArrayBufferCopy(mac);
@@ -4544,6 +4604,9 @@
                 assertKeyUsage(key, "verify");
                 if (algName !== "HMAC") {
                     throw makeNodeError(makeError, "NotSupportedError", `Unsupported verify algorithm: ${algName}`);
+                }
+                if (!isHostSupportedWebHash(key.algorithm.hash)) {
+                    throw makeNodeError(makeError, "NotSupportedError", "SHA-1 HMAC is not supported");
                 }
                 const hashAlg = normalizeWebHashName(key.algorithm.hash);
                 const expected = createHmacFn(hashAlg, webCryptoKeys.get(key)).update(toBytes(data, "utf8")).digest();

@@ -722,6 +722,25 @@
         pid: procMeta.pid,
         version: procMeta.version,
         versions: Object.freeze({ ...procMeta.versions }),
+        // Node-compatible capability flags. `require_module` is true because
+        // confined `require(esm)` is supported on both engines; the TLS flags
+        // are true only where the native TLS backend exists (V8).
+        features: Object.freeze({
+            inspector: false,
+            debug: false,
+            uv: false,
+            ipv6: true,
+            tls_alpn: Boolean(isV8),
+            tls_sni: Boolean(isV8),
+            tls_ocsp: false,
+            tls: Boolean(isV8),
+            openssl_is_boringssl: false,
+            cached_builtins: false,
+            require_module: true,
+            dtls: false,
+            quic: false,
+            typescript: "strip",
+        }),
         hrtime,
         stdin: processStdin,
         stdout: processStdout,
