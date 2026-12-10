@@ -860,15 +860,22 @@ fn outside_root() -> LocalCjsError {
 ///
 /// [`LocalCjsRoot::open`] stores the canonical directory (`/private/var/...`
 /// on macOS, `\\?\C:\...` on Windows). Callers may still pass the path they
-/// opened (`/var/...` or `C:\...`). Ancestors at or above that boundary are
-/// canonicalized only to recover the alias. The relative tail is joined
-/// lexically and is never canonicalized; `confined_canonical` still walks each
+/// opened (`/var/...` or `C:\...`). A Windows `path_id` / `__dirname` path is
+/// `C:\...` (or `C:/...` after separator normalization) and is not a component
+/// prefix of `\\?\C:\...`, so that form is re-rooted lexically before any
+/// filesystem walk. Ancestors at or above that boundary are canonicalized
+/// only to recover a remaining alias. The relative tail is joined lexically
+/// and is never canonicalized; `confined_canonical` still walks each
 /// component under the root with `symlink_metadata`.
 impl LocalCjsRoot {
     fn re_root_to_canonical(&self, candidate: &Path) -> Result<PathBuf, LocalCjsError> {
         let normalized = lexical_normalize(candidate);
         if lexical_inside(&self.canonical, &normalized) {
             return Ok(normalized);
+        }
+        #[cfg(windows)]
+        if let Some(re_rooted) = re_root_verbatim_disk(&self.canonical, &normalized) {
+            return Ok(re_rooted);
         }
         let Some(start) = normalized.parent() else {
             return Err(outside_root());
@@ -911,6 +918,28 @@ fn lexical_normalize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// Maps `C:\root\tail` onto a canonical `\\?\C:\root` without touching the filesystem.
+///
+/// `fs::canonicalize` stores `\\?\C:\...`. Runtime `__filename` / `__dirname`
+/// and `require(path.join(__dirname, "x.js"))` pass the stripped `C:\...`
+/// form, which [`LocalCjsRoot::resolve`] then turns into `C:/...`. Those
+/// prefixes are not equal as [`Component`]s, so [`lexical_inside`] misses a
+/// path that is inside the root. Verbatim UNC (`\\?\UNC\...`) is left
+/// unchanged and is not re-rooted here.
+#[cfg(windows)]
+fn re_root_verbatim_disk(canonical: &Path, normalized: &Path) -> Option<PathBuf> {
+    let canonical_text = canonical.to_string_lossy();
+    let stripped = strip_verbatim_disk_prefix(&canonical_text);
+    if stripped.as_str() == canonical_text.as_ref() {
+        return None;
+    }
+    let stripped_root = Path::new(stripped.as_str());
+    if !lexical_inside(stripped_root, normalized) {
+        return None;
+    }
+    join_unwalked_tail(canonical, stripped_root, normalized).ok()
 }
 
 /// Joins the raw, unwalked tail of `full` after `ancestor` onto `canonical`.
@@ -1245,14 +1274,14 @@ mod tests {
     #[test]
     fn windows_separators_stay_inside_and_unc_is_refused() {
         let (_dir, root) = root_with(&[("dist/helper.js", "module.exports = 1;\n")]);
+        // Runtime `__filename` / `__dirname` come from `path_id`, which strips
+        // a Windows `\\?\` drive prefix. `root.path()` is the verbatim
+        // canonical form; passing it as a specifier starts with `\\` and is
+        // refused as UNC before containment is checked.
         let parent = root.path().join("dist/index.js");
-        let parent_id = parent.to_string_lossy();
-        let joined = parent
-            .parent()
-            .unwrap()
-            .join("helper.js")
-            .to_string_lossy()
-            .replace("dist/", "dist\\");
+        let parent_id = path_id(&parent);
+        let joined =
+            path_id(&parent.parent().unwrap().join("helper.js")).replace("dist/", "dist\\");
         let resolved = root
             .resolve(&parent_id, &joined, |_| false)
             .expect("normalized path inside the root");

@@ -6796,11 +6796,22 @@ fn eval_anchors_relative_imports_and_import_meta_to_cwd() {
     );
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let text = stdout(&output);
-    assert!(text.starts_with("7\n"), "{text}");
-    assert!(text.contains("[eval].vts"), "{text}");
+    let mut lines = text.lines();
+    assert_eq!(lines.next(), Some("7"), "{text}");
+    let meta_url = lines.next().unwrap_or("");
+    assert!(meta_url.contains("[eval].vts"), "{text}");
+    // Compare canonical directories, not the rendered URL. Windows may print
+    // an 8.3 short path (`RUNNER~1`) while `canonicalize` expands it.
+    let eval_dir = url::Url::parse(meta_url)
+        .expect("import.meta.url")
+        .to_file_path()
+        .expect("file path")
+        .parent()
+        .expect("eval parent")
+        .canonicalize()
+        .expect("canonicalize eval dir");
     let cwd = project.dir.path().canonicalize().expect("cwd");
-    let rendered = cwd.display().to_string().replace('\\', "/");
-    assert!(text.contains(&rendered), "{text} cwd={rendered}");
+    assert_eq!(eval_dir, cwd, "{text}");
 }
 
 #[test]

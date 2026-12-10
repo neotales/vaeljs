@@ -326,12 +326,33 @@ fn npm_cjs_depth_exceeds_64() {
         .collect();
     let (sri, tree) = seed(&cas, &refs);
     lock_one(project.path(), "cjs-deep", "1.0.0", &sri, &tree);
-    let err = run(
-        project.path(),
-        cache.path(),
-        "import \"npm:cjs-deep@1.0.0\";\n",
-    )
-    .expect_err("depth");
+    // QuickJS's default 256 KiB stack overflows around depth ~55 on arm64 and
+    // Windows MSVC debug builds, before `MAX_REQUIRE_DEPTH` (64). A larger
+    // QuickJS stack needs a larger OS thread stack or the C stack overflows
+    // first and the depth error never fires.
+    let project_path = project.path().to_path_buf();
+    let cache_path = cache.path().to_path_buf();
+    let err = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let main = write_file(
+                &project_path,
+                "main.mjs",
+                "import \"npm:cjs-deep@1.0.0\";\n",
+            );
+            Runtime::with_options(
+                RuntimeOptions::new()
+                    .with_npm_cache_dir(&cache_path)
+                    .with_max_stack_size(4 * 1024 * 1024),
+            )
+            .unwrap()
+            .run_file(&main)
+            .map_err(|error| error.to_string())
+        })
+        .expect("spawn depth thread")
+        .join()
+        .expect("depth thread panicked")
+        .expect_err("depth");
     assert!(
         err.contains("ERR_REQUIRE_DEPTH") || err.contains("maximum depth"),
         "{err}"

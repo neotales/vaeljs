@@ -90,7 +90,14 @@ if (env.VAEL_EXPECT_WIN === "1") {
     if (!env.SystemRoot) exit(6);
     exit(0);
 }
-if (keys.length !== 1) exit(7);
+if (keys.includes("PATH")) exit(8);
+if (keys.includes("HOME")) exit(9);
+// macOS libSystem injects this even when execve receives an explicit envp.
+let observed = keys;
+if (${process.platform === "darwin"}) {
+    observed = keys.filter((k) => k !== "__CF_USER_TEXT_ENCODING");
+}
+if (observed.length !== 1) exit(7);
 exit(0);
 `,
     );
