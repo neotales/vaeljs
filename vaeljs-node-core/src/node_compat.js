@@ -232,22 +232,34 @@
         }
     }
 
+    const MAX_TO_BYTES = 64 * 1024 * 1024;
+
     function toBytes(input, encoding) {
+        let bytes;
         if (typeof input === "string") {
-            return host.bufferDecode(input, normalizeEncoding(encoding, "utf8"));
+            bytes = host.bufferDecode(input, normalizeEncoding(encoding, "utf8"));
+        } else {
+            const view = readViewSlice(input);
+            if (view !== null) {
+                bytes = view;
+            } else if (isRealArrayBuffer(input)) {
+                bytes = new makeUint8Array(input);
+            } else {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    "data must be a string, TypedArray, DataView, or ArrayBuffer",
+                );
+            }
         }
-        const view = readViewSlice(input);
-        if (view !== null) {
-            return view;
+        if (bytes.length > MAX_TO_BYTES) {
+            throw makeNodeError(
+                makeRangeError,
+                "ERR_OUT_OF_RANGE",
+                "data exceeds maximum length of 67108864 bytes",
+            );
         }
-        if (isRealArrayBuffer(input)) {
-            return new makeUint8Array(input);
-        }
-        throw makeNodeError(
-            makeTypeError,
-            "ERR_INVALID_ARG_TYPE",
-            "data must be a string, TypedArray, DataView, or ArrayBuffer",
-        );
+        return bytes;
     }
 
     // -------------------------------------------------------------------------
@@ -2577,6 +2589,110 @@
         host.fsCopyFileSync(src, dest, nativeOpts.force);
     }
 
+    const MAX_RMDIR_RETRIES = 31;
+    const MAX_RMDIR_RETRY_DELAY_MS = 1000;
+
+    function parseRmdirOptions(options) {
+        if (options === undefined || options === null) {
+            return { recursive: false, maxRetries: 0, retryDelay: 100 };
+        }
+        if (typeof options !== "object" || arrayIsArray(options)) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"options\" argument must be of type object");
+        }
+        const recursive = Boolean(ownOpt(options, "recursive"));
+        let maxRetries = ownOpt(options, "maxRetries");
+        if (maxRetries === undefined || maxRetries === null) maxRetries = 0;
+        if (typeof maxRetries !== "number" || !numberIsInteger(maxRetries) || maxRetries < 0 || maxRetries > MAX_RMDIR_RETRIES) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "maxRetries must be an integer in 0..=31");
+        }
+        let retryDelay = ownOpt(options, "retryDelay");
+        if (retryDelay === undefined || retryDelay === null) retryDelay = 100;
+        if (typeof retryDelay !== "number" || !numberIsInteger(retryDelay) || retryDelay < 0 || retryDelay > MAX_RMDIR_RETRY_DELAY_MS) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "retryDelay must be an integer in 0..=1000");
+        }
+        return { recursive, maxRetries, retryDelay };
+    }
+
+    function isRetryableRmdir(err) {
+        const code = err && err.code;
+        return code === "EBUSY" || code === "EMFILE" || code === "ENFILE" || code === "ENOTEMPTY" || code === "EPERM";
+    }
+
+    function delayRmdirRetry(ms) {
+        if (ms <= 0) return Promise.resolve();
+        // timersMod is assigned later in this factory when node:timers exists.
+        if (typeof timersMod !== "undefined" && timersMod && typeof timersMod.setTimeout === "function") {
+            return new Promise((resolve) => {
+                timersMod.setTimeout(resolve, ms);
+            });
+        }
+        return Promise.reject(makeNodeError(
+            makeError,
+            "ERR_NOT_IMPLEMENTED",
+            "rmdir retryDelay requires node:timers",
+        ));
+    }
+
+    function assertRmdirDirectory(stat) {
+        if (!stat || !stat.isDirectory) {
+            throw makeNodeError(makeError, "ENOTDIR", "not a directory, rmdir");
+        }
+    }
+
+    function rmdirOnceSync(resolved, recursive) {
+        const stat = host.fsStatSync(resolved, false);
+        assertRmdirDirectory(stat);
+        host.fsRmSync(resolved, recursive, false);
+    }
+
+    function rmdirSyncImpl(path, options) {
+        const resolved = toFsPath(path);
+        const opts = parseRmdirOptions(options);
+        // Sync retryDelay is not a sleep. The isolate has no sync yield, so
+        // retries run immediately instead of busy-spinning. Async rmdir waits
+        // on node:timers when that module is available.
+        const attempts = opts.recursive ? opts.maxRetries + 1 : 1;
+        let lastErr;
+        for (let i = 0; i < attempts; i++) {
+            try {
+                rmdirOnceSync(resolved, opts.recursive);
+                return;
+            } catch (err) {
+                lastErr = err;
+                if (!opts.recursive || !isRetryableRmdir(err) || i + 1 >= attempts) {
+                    throw err;
+                }
+            }
+        }
+        throw lastErr;
+    }
+
+    async function rmdirOnceAsync(resolved, recursive) {
+        const stat = await host.fsStatAsync(resolved, false);
+        assertRmdirDirectory(stat);
+        await host.fsRmAsync(resolved, recursive, false);
+    }
+
+    async function rmdirAsyncImpl(path, options) {
+        const resolved = toFsPath(path);
+        const opts = parseRmdirOptions(options);
+        const attempts = opts.recursive ? opts.maxRetries + 1 : 1;
+        let lastErr;
+        for (let i = 0; i < attempts; i++) {
+            try {
+                await rmdirOnceAsync(resolved, opts.recursive);
+                return;
+            } catch (err) {
+                lastErr = err;
+                if (!opts.recursive || !isRetryableRmdir(err) || i + 1 >= attempts) {
+                    throw err;
+                }
+                await delayRmdirRetry(opts.retryDelay);
+            }
+        }
+        throw lastErr;
+    }
+
     const fsSyncFields = {
         readFileSync(path, options) {
             const enc = readEncodingOption(options);
@@ -2619,6 +2735,9 @@
             const recursive = Boolean(options && typeof options === "object" && ownOpt(options, "recursive"));
             const force = Boolean(options && typeof options === "object" && ownOpt(options, "force"));
             host.fsRmSync(toFsPath(path), recursive, force);
+        },
+        rmdirSync(path, options) {
+            rmdirSyncImpl(path, options);
         },
         unlinkSync(path) {
             host.fsUnlinkSync(toFsPath(path));
@@ -2690,6 +2809,7 @@
             }
         },
         constants: fsConstants,
+        Dirent,
     };
 
     let fsPromisesMod;
@@ -2978,6 +3098,9 @@
                 const recursive = Boolean(options && typeof options === "object" && ownOpt(options, "recursive"));
                 const force = Boolean(options && typeof options === "object" && ownOpt(options, "force"));
                 await host.fsRmAsync(toFsPath(path), recursive, force);
+            },
+            async rmdir(path, options) {
+                await rmdirAsyncImpl(path, options);
             },
             async unlink(path) {
                 await host.fsUnlinkAsync(toFsPath(path));
@@ -3672,6 +3795,16 @@
             () => fsPromisesMod.rm(resolved, shifted.middle),
         );
     };
+    fsSyncFields.rmdir = function rmdir(path, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        const resolved = resolveCallbackPath(shifted.callback, path);
+        dispatchFsCallback(
+            shifted.callback,
+            false,
+            () => fsSyncFields.rmdirSync(resolved, shifted.middle),
+            () => fsPromisesMod.rmdir(resolved, shifted.middle),
+        );
+    };
     fsSyncFields.unlink = function unlink(path, callback) {
         const resolved = resolveCallbackPath(callback, path);
         dispatchFsCallback(
@@ -3963,8 +4096,253 @@
         return new Hash(host.cryptoHashCreate(assertString(algorithm, "algorithm")));
     }
 
+    const KEY_OBJECT_BRAND = Symbol("keyObject");
+    const keyObjectMaterial = new WeakMap();
+    const keyObjectMeta = new WeakMap();
+
+    function copyKeyBytes(bytes) {
+        const out = new makeUint8Array(bytes.length);
+        typedArraySet(out, bytes);
+        return out;
+    }
+
+    function looksLikePem(text) {
+        return typeof text === "string" && text.includes("-----BEGIN ") && text.includes("-----END ");
+    }
+
+    function pemKind(text) {
+        if (text.includes("PRIVATE KEY")) return "private";
+        if (text.includes("PUBLIC KEY") || text.includes("CERTIFICATE")) return "public";
+        return undefined;
+    }
+
+    function asymmetricTypeFromPem(text) {
+        if (text.includes("BEGIN RSA PRIVATE KEY") || text.includes("BEGIN RSA PUBLIC KEY")) return "rsa";
+        if (text.includes("BEGIN EC PRIVATE KEY") || text.includes("BEGIN EC PUBLIC KEY")) return "ec";
+        return undefined;
+    }
+
+    class KeyObject {
+        constructor(brand, type, bytes, meta) {
+            if (brand !== KEY_OBJECT_BRAND) {
+                throw makeNodeError(makeError, "ERR_INVALID_ARG_TYPE", "The KeyObject constructor is not public");
+            }
+            if (type !== "secret" && type !== "private" && type !== "public") {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "type must be secret, private, or public");
+            }
+            const stored = copyKeyBytes(bytes);
+            keyObjectMaterial.set(this, stored);
+            keyObjectMeta.set(this, {
+                type,
+                asymmetricKeyType: type === "secret" ? undefined : (meta && meta.asymmetricKeyType) || undefined,
+                asymmetricKeyDetails: type === "secret" ? undefined : (meta && meta.asymmetricKeyDetails) || undefined,
+                symmetricKeySize: type === "secret" ? stored.length : undefined,
+            });
+        }
+
+        get type() {
+            const meta = keyObjectMeta.get(this);
+            return meta ? meta.type : undefined;
+        }
+
+        get asymmetricKeyType() {
+            const meta = keyObjectMeta.get(this);
+            return meta ? meta.asymmetricKeyType : undefined;
+        }
+
+        get asymmetricKeyDetails() {
+            const meta = keyObjectMeta.get(this);
+            return meta ? meta.asymmetricKeyDetails : undefined;
+        }
+
+        get symmetricKeySize() {
+            const meta = keyObjectMeta.get(this);
+            return meta ? meta.symmetricKeySize : undefined;
+        }
+
+        export(options) {
+            const stored = keyObjectMaterial.get(this);
+            if (!stored) {
+                throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_KEY_OBJECT", "Invalid key object");
+            }
+            const encoding = options && typeof options === "object" ? ownOpt(options, "encoding") : undefined;
+            if (this.type === "secret") {
+                if (encoding === undefined || encoding === null || encoding === "buffer") {
+                    return toBuffer(copyKeyBytes(stored));
+                }
+                return host.bufferEncode(stored, normalizeEncoding(encoding));
+            }
+            const format = options && typeof options === "object" ? ownOpt(options, "format") : undefined;
+            if (format !== undefined && format !== "pem") {
+                throw makeNodeError(makeError, "ERR_NOT_IMPLEMENTED", "KeyObject export format " + format + " is not implemented");
+            }
+            if (encoding === undefined || encoding === null || encoding === "utf8") {
+                return host.bufferEncode(stored, "utf8");
+            }
+            if (encoding === "buffer") return toBuffer(copyKeyBytes(stored));
+            return host.bufferEncode(stored, normalizeEncoding(encoding));
+        }
+
+        equals(other) {
+            if (!(other instanceof KeyObject)) {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    "The \"otherKey\" argument must be an instance of KeyObject",
+                );
+            }
+            if (other.type !== this.type) return false;
+            const a = keyObjectMaterial.get(this);
+            const b = keyObjectMaterial.get(other);
+            if (!a || !b || a.length !== b.length) return false;
+            return host.cryptoTimingSafeEqual(a, b);
+        }
+    }
+
+    function keyMaterialBytes(key, encoding) {
+        if (key instanceof KeyObject) {
+            const stored = keyObjectMaterial.get(key);
+            if (!stored) {
+                throw makeNodeError(makeError, "ERR_CRYPTO_INVALID_KEY_OBJECT", "Invalid key object");
+            }
+            return copyKeyBytes(stored);
+        }
+        if (typeof key === "string") {
+            return toBytes(key, encoding === undefined ? "utf8" : encoding);
+        }
+        return toBytes(key, "utf8");
+    }
+
+    function createSecretKeyFn(key, encoding) {
+        if (key instanceof KeyObject) {
+            if (key.type !== "secret") {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "createSecretKey expected a secret key");
+            }
+            return key;
+        }
+        if (typeof key === "string" && (encoding === undefined || encoding === null)) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "encoding is required when the key is a string");
+        }
+        const bytes = typeof key === "string" ? toBytes(key, encoding) : toBytes(key, "utf8");
+        if (bytes.length === 0) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "secret key must not be empty");
+        }
+        return new KeyObject(KEY_OBJECT_BRAND, "secret", bytes);
+    }
+
+    function createAsymmetricKey(key, expectedType) {
+        if (key instanceof KeyObject) {
+            if (expectedType === "public" && key.type === "private") {
+                throw makeNodeError(
+                    makeError,
+                    "ERR_NOT_IMPLEMENTED",
+                    "deriving a public key from a private key is not implemented",
+                );
+            }
+            if (key.type !== expectedType) {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "key type does not match " + expectedType);
+            }
+            return key;
+        }
+        let material = key;
+        let format;
+        if (material && typeof material === "object" && !(material instanceof Uint8Array) && !isRealArrayBuffer(material)) {
+            format = ownOpt(material, "format");
+            const inner = ownOpt(material, "key");
+            if (inner !== undefined) material = inner;
+        }
+        let text;
+        if (typeof material === "string") {
+            text = material;
+        } else {
+            const bytes = toBytes(material, "utf8");
+            text = host.bufferEncode(bytes, "utf8");
+        }
+        if (!looksLikePem(text)) {
+            throw makeNodeError(makeError, "ERR_INVALID_ARG_VALUE", "key is not PEM encoded");
+        }
+        const kind = pemKind(text);
+        if (expectedType === "private" && kind !== "private") {
+            throw makeNodeError(makeError, "ERR_INVALID_ARG_VALUE", "key is not a private key");
+        }
+        if (expectedType === "public" && kind === "private") {
+            throw makeNodeError(
+                makeError,
+                "ERR_NOT_IMPLEMENTED",
+                "deriving a public key from a private key is not implemented",
+            );
+        }
+        if (expectedType === "public" && kind !== "public") {
+            throw makeNodeError(makeError, "ERR_INVALID_ARG_VALUE", "key is not a public key");
+        }
+        const bytes = host.bufferDecode(text, "utf8");
+        if (bytes.length > MAX_TO_BYTES) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "data exceeds maximum length of 67108864 bytes");
+        }
+        return new KeyObject(KEY_OBJECT_BRAND, expectedType, bytes, {
+            asymmetricKeyType: asymmetricTypeFromPem(text),
+            asymmetricKeyDetails: undefined,
+            format,
+        });
+    }
+
+    function createPrivateKeyFn(key) {
+        return createAsymmetricKey(key, "private");
+    }
+
+    function createPublicKeyFn(key) {
+        return createAsymmetricKey(key, "public");
+    }
+
+    function acceptCryptoKey(key) {
+        if (key instanceof KeyObject) return keyMaterialBytes(key);
+        if (key && typeof key === "object" && key.key instanceof KeyObject) return keyMaterialBytes(key.key);
+        if (key && typeof key === "object" && ownOpt(key, "key") !== undefined && !(key instanceof Uint8Array)) {
+            return keyMaterialBytes(ownOpt(key, "key"));
+        }
+        return keyMaterialBytes(key);
+    }
+
+    function notImplementedCrypto(name) {
+        throw makeNodeError(makeError, "ERR_NOT_IMPLEMENTED", name + " is not implemented");
+    }
+
+    function createSignFn(algorithm) {
+        assertString(algorithm, "algorithm");
+        const chunks = [];
+        return {
+            update(data, encoding) {
+                chunks.push(toBytes(data, encoding === undefined ? "utf8" : encoding));
+                return this;
+            },
+            sign(key, _encoding) {
+                acceptCryptoKey(key);
+                notImplementedCrypto("crypto.sign");
+            },
+        };
+    }
+
+    function createVerifyFn(algorithm) {
+        assertString(algorithm, "algorithm");
+        const chunks = [];
+        return {
+            update(data, encoding) {
+                chunks.push(toBytes(data, encoding === undefined ? "utf8" : encoding));
+                return this;
+            },
+            verify(key, _signature, _encoding) {
+                acceptCryptoKey(key);
+                notImplementedCrypto("crypto.verify");
+            },
+        };
+    }
+
     function createHmacFn(algorithm, key) {
-        return new Hash(host.cryptoHmacCreate(assertString(algorithm, "algorithm"), toBytes(key, "utf8")));
+        const material = key instanceof KeyObject ? keyMaterialBytes(key) : toBytes(key, "utf8");
+        if (key instanceof KeyObject && key.type !== "secret") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "createHmac key must be a secret KeyObject");
+        }
+        return new Hash(host.cryptoHmacCreate(assertString(algorithm, "algorithm"), material));
     }
 
     function pbkdf2SyncFn(password, salt, iterations, keylen, digest) {
@@ -4303,6 +4681,35 @@
         },
         webcrypto: webcryptoMod,
         constants: cryptoConstants,
+        KeyObject,
+        createSecretKey: createSecretKeyFn,
+        createPrivateKey: createPrivateKeyFn,
+        createPublicKey: createPublicKeyFn,
+        createSign: createSignFn,
+        createVerify: createVerifyFn,
+        sign(algorithm, data, key) {
+            acceptCryptoKey(key);
+            assertString(algorithm, "algorithm");
+            toBytes(data, "utf8");
+            notImplementedCrypto("crypto.sign");
+        },
+        verify(algorithm, data, key, signature) {
+            acceptCryptoKey(key);
+            assertString(algorithm, "algorithm");
+            toBytes(data, "utf8");
+            toBytes(signature, "utf8");
+            notImplementedCrypto("crypto.verify");
+        },
+        publicEncrypt(key, buffer) {
+            acceptCryptoKey(key);
+            toBytes(buffer, "utf8");
+            notImplementedCrypto("crypto.publicEncrypt");
+        },
+        privateDecrypt(key, buffer) {
+            acceptCryptoKey(key);
+            toBytes(buffer, "utf8");
+            notImplementedCrypto("crypto.privateDecrypt");
+        },
     };
 
     if (hasAsyncCrypto) {

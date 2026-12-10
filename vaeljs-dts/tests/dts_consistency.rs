@@ -108,6 +108,7 @@ const V8_SPECIFIERS: &[&str] = &[
     "node:buffer",
     "node:child_process",
     "node:console",
+    "node:constants",
     "node:crypto",
     "node:diagnostics_channel",
     "node:dns",
@@ -140,6 +141,7 @@ const V8_SPECIFIERS: &[&str] = &[
     "node:url",
     "node:util",
     "node:util/types",
+    "node:v8",
     "node:zlib",
 ];
 
@@ -212,6 +214,7 @@ const LITE_SPECIFIERS: &[&str] = &[
     "node:buffer",
     "node:child_process",
     "node:console",
+    "node:constants",
     "node:crypto",
     "node:diagnostics_channel",
     "node:events",
@@ -236,6 +239,7 @@ const LITE_SPECIFIERS: &[&str] = &[
     "node:url",
     "node:util",
     "node:util/types",
+    "node:v8",
     "node:zlib",
 ];
 
@@ -538,14 +542,14 @@ fn profile_specifiers_and_metadata_match_expectations() {
             .iter()
             .filter(|s| s.starts_with("node:"))
             .count(),
-        39
+        41
     );
     assert_eq!(
         lite_expected
             .iter()
             .filter(|s| s.starts_with("node:"))
             .count(),
-        30
+        32
     );
 }
 

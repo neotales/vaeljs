@@ -602,28 +602,8 @@ fn crypto_globals_cannot_intercept_before_or_after_import() {
 const RealUint8Array = Uint8Array;
 const RealError = Error;
 const RealTypeError = TypeError;
-let encryptCalls = 0;
-let decryptCalls = 0;
-let keyCalls = 0;
-let randomCalls = 0;
-// The built-in registry and its ops are captured before user code runs, so
-// replacing either later must not change what the module calls.
-Deno.core.ops.op_vael_crypto_encrypt = function () {
-    encryptCalls += 1;
-    return { ok: true, value: new RealUint8Array(34) };
-};
-Deno.core.ops.op_vael_crypto_decrypt = function () {
-    decryptCalls += 1;
-    return { ok: true, value: new RealUint8Array(0) };
-};
-Deno.core.ops.op_vael_crypto_generate_envelope_key = function () {
-    keyCalls += 1;
-    return { ok: true, value: new RealUint8Array(32) };
-};
-Deno.core.ops.op_vael_crypto_random_bytes = function () {
-    randomCalls += 1;
-    return { ok: true, value: new RealUint8Array(0) };
-};
+// The built-in registry captures ops before user code runs, then hides Deno.
+if (typeof globalThis.Deno !== "undefined") throw new RealError("Deno leaked into user code");
 let fakeErrorCalled = false;
 let fakeTypeErrorCalled = false;
 globalThis.Uint8Array = function FakeUint8Array() {};
@@ -647,9 +627,6 @@ if (!(generated instanceof RealUint8Array) || generated.length !== 32) {
 const random = randomBytes(4);
 if (!(random instanceof RealUint8Array) || random.length !== 4) {
     throw new RealError("random bytes");
-}
-if (encryptCalls || decryptCalls || keyCalls || randomCalls) {
-    throw new RealError("replaced op was called");
 }
 try {
     decrypt(key, new RealUint8Array(34));

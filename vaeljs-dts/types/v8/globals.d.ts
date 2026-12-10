@@ -314,3 +314,21 @@ declare const console: VaelConsole;
  * @since 0.0.0-alpha.0
  */
 declare const Vael: VaelGlobal;
+
+/**
+ * Structured clone, installed only when node globals are enabled
+ * (`--node-globals` / `RuntimeOptions::with_node_globals`).
+ *
+ * Clones plain objects, arrays, `Map`, `Set`, `Date`, `RegExp`, `Error`,
+ * `ArrayBuffer`, typed arrays, `DataView`, and `Blob`. Functions, symbols,
+ * `WeakMap`, `WeakSet`, and `SharedArrayBuffer` throw `DataCloneError`.
+ * `options.transfer` accepts `ArrayBuffer`s and detaches them only after the
+ * clone succeeds. Graphs wider than 65,536 objects or larger than 64 MiB throw.
+ *
+ * @example
+ * ```ts
+ * const cloned = structuredClone({ n: 1, when: new Date(0) });
+ * console.log(cloned.n);
+ * ```
+ */
+declare function structuredClone(value: unknown, options?: { transfer?: ArrayBuffer[] }): unknown;

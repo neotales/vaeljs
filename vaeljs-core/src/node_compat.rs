@@ -78,6 +78,7 @@ use vaeljs_node_core::zlib::{
     brotli_decompress as zlib_brotli_decompress, crc32 as zlib_crc32, deflate as zlib_deflate,
     deflate_raw as zlib_deflate_raw, gunzip as zlib_gunzip, gzip as zlib_gzip,
     inflate as zlib_inflate, inflate_raw as zlib_inflate_raw, unzip as zlib_unzip,
+    zstd_compress as zlib_zstd_compress, zstd_decompress as zlib_zstd_decompress,
 };
 use vaeljs_node_core::{NodeCoreError, NodeCoreErrorCode};
 use zeroize::Zeroizing;
@@ -3335,6 +3336,57 @@ async fn op_node_zlib_brotli_decompress_async(
 }
 
 #[op2]
+#[buffer]
+fn op_node_zlib_zstd_compress_sync<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    data: v8::Local<'s, v8::Value>,
+    level: Option<f64>,
+) -> Result<Vec<u8>, NodeOpError> {
+    let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    let level = parse_opt_nonneg_u32(level, "level")?;
+    zlib_zstd_compress(&bytes, level).map_err(NodeOpError::from_core)
+}
+
+#[op2]
+#[buffer]
+fn op_node_zlib_zstd_decompress_sync<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    data: v8::Local<'s, v8::Value>,
+    max_output: Option<f64>,
+    window_log_max: Option<f64>,
+) -> Result<Vec<u8>, NodeOpError> {
+    let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
+    let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
+    let window_log_max = parse_opt_nonneg_u32(window_log_max, "windowLogMax")?;
+    zlib_zstd_decompress(&bytes, max_output, window_log_max).map_err(NodeOpError::from_core)
+}
+
+#[op2]
+#[buffer]
+async fn op_node_zlib_zstd_compress_async(
+    #[buffer(copy)] bytes: Vec<u8>,
+    level: Option<f64>,
+) -> Result<Vec<u8>, NodeOpError> {
+    let level = parse_opt_nonneg_u32(level, "level")?;
+    run_blocking(move || zlib_zstd_compress(&bytes, level).map_err(NodeOpError::from_core)).await
+}
+
+#[op2]
+#[buffer]
+async fn op_node_zlib_zstd_decompress_async(
+    #[buffer(copy)] bytes: Vec<u8>,
+    max_output: Option<f64>,
+    window_log_max: Option<f64>,
+) -> Result<Vec<u8>, NodeOpError> {
+    let max_output = parse_opt_nonneg_usize(max_output, "maxOutputLength")?;
+    let window_log_max = parse_opt_nonneg_u32(window_log_max, "windowLogMax")?;
+    run_blocking(move || {
+        zlib_zstd_decompress(&bytes, max_output, window_log_max).map_err(NodeOpError::from_core)
+    })
+    .await
+}
+
+#[op2]
 fn op_node_zlib_stream_create(
     state: &mut OpState,
     #[string] kind: String,
@@ -3603,6 +3655,10 @@ deno_core::extension!(
         op_node_zlib_brotli_decompress_sync,
         op_node_zlib_brotli_compress_async,
         op_node_zlib_brotli_decompress_async,
+        op_node_zlib_zstd_compress_sync,
+        op_node_zlib_zstd_decompress_sync,
+        op_node_zlib_zstd_compress_async,
+        op_node_zlib_zstd_decompress_async,
         op_node_zlib_stream_create,
         op_node_zlib_stream_write,
         op_node_zlib_stream_finish,
@@ -3748,6 +3804,8 @@ const FS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("utimesSync"),
     ascii_str!("mkdirSync"),
     ascii_str!("rmSync"),
+    ascii_str!("rmdirSync"),
+    ascii_str!("Dirent"),
     ascii_str!("unlinkSync"),
     ascii_str!("renameSync"),
     ascii_str!("copyFileSync"),
@@ -3781,6 +3839,7 @@ const FS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("access"),
     ascii_str!("mkdtemp"),
     ascii_str!("rm"),
+    ascii_str!("rmdir"),
     ascii_str!("unlink"),
     ascii_str!("rename"),
     ascii_str!("copyFile"),
@@ -3797,6 +3856,7 @@ const FS_PROMISES_EXPORTS: &[FastStaticString] = &[
     ascii_str!("readdir"),
     ascii_str!("mkdir"),
     ascii_str!("rm"),
+    ascii_str!("rmdir"),
     ascii_str!("unlink"),
     ascii_str!("rename"),
     ascii_str!("copyFile"),
@@ -3864,6 +3924,16 @@ const CRYPTO_EXPORTS: &[FastStaticString] = &[
     ascii_str!("getHashes"),
     ascii_str!("webcrypto"),
     ascii_str!("constants"),
+    ascii_str!("KeyObject"),
+    ascii_str!("createSecretKey"),
+    ascii_str!("createPrivateKey"),
+    ascii_str!("createPublicKey"),
+    ascii_str!("createSign"),
+    ascii_str!("createVerify"),
+    ascii_str!("sign"),
+    ascii_str!("verify"),
+    ascii_str!("publicEncrypt"),
+    ascii_str!("privateDecrypt"),
 ];
 
 const EVENTS_EXPORTS: &[FastStaticString] = &[
@@ -4062,6 +4132,12 @@ const ZLIB_EXPORTS: &[FastStaticString] = &[
     ascii_str!("brotliDecompress"),
     ascii_str!("createBrotliCompress"),
     ascii_str!("createBrotliDecompress"),
+    ascii_str!("zstdCompressSync"),
+    ascii_str!("zstdDecompressSync"),
+    ascii_str!("zstdCompress"),
+    ascii_str!("zstdDecompress"),
+    ascii_str!("createZstdCompress"),
+    ascii_str!("createZstdDecompress"),
     ascii_str!("constants"),
     ascii_str!("codes"),
 ];
@@ -4071,6 +4147,7 @@ const ASYNC_HOOKS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("AsyncResource"),
     ascii_str!("executionAsyncId"),
     ascii_str!("triggerAsyncId"),
+    ascii_str!("createHook"),
 ];
 
 const CONSOLE_EXPORTS: &[FastStaticString] = &[
@@ -4256,6 +4333,112 @@ const TTY_EXPORTS: &[FastStaticString] = &[
     ascii_str!("isatty"),
 ];
 
+const CONSTANTS_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("UV_UDP_REUSEADDR"),
+    ascii_str!("SIGHUP"),
+    ascii_str!("SIGINT"),
+    ascii_str!("SIGQUIT"),
+    ascii_str!("SIGILL"),
+    ascii_str!("SIGTRAP"),
+    ascii_str!("SIGABRT"),
+    ascii_str!("SIGBUS"),
+    ascii_str!("SIGFPE"),
+    ascii_str!("SIGKILL"),
+    ascii_str!("SIGUSR1"),
+    ascii_str!("SIGSEGV"),
+    ascii_str!("SIGUSR2"),
+    ascii_str!("SIGPIPE"),
+    ascii_str!("SIGALRM"),
+    ascii_str!("SIGTERM"),
+    ascii_str!("SIGCHLD"),
+    ascii_str!("SIGCONT"),
+    ascii_str!("SIGSTOP"),
+    ascii_str!("SIGTSTP"),
+    ascii_str!("EPERM"),
+    ascii_str!("ENOENT"),
+    ascii_str!("ESRCH"),
+    ascii_str!("EINTR"),
+    ascii_str!("EIO"),
+    ascii_str!("ENXIO"),
+    ascii_str!("E2BIG"),
+    ascii_str!("ENOEXEC"),
+    ascii_str!("EBADF"),
+    ascii_str!("ECHILD"),
+    ascii_str!("EAGAIN"),
+    ascii_str!("ENOMEM"),
+    ascii_str!("EACCES"),
+    ascii_str!("EFAULT"),
+    ascii_str!("EBUSY"),
+    ascii_str!("EEXIST"),
+    ascii_str!("EXDEV"),
+    ascii_str!("ENODEV"),
+    ascii_str!("ENOTDIR"),
+    ascii_str!("EISDIR"),
+    ascii_str!("EINVAL"),
+    ascii_str!("ENFILE"),
+    ascii_str!("EMFILE"),
+    ascii_str!("ENOTTY"),
+    ascii_str!("EFBIG"),
+    ascii_str!("ENOSPC"),
+    ascii_str!("ESPIPE"),
+    ascii_str!("EROFS"),
+    ascii_str!("EPIPE"),
+    ascii_str!("ERANGE"),
+    ascii_str!("ENOSYS"),
+    ascii_str!("ENOTEMPTY"),
+    ascii_str!("ELOOP"),
+    ascii_str!("ETIMEDOUT"),
+    ascii_str!("ECONNREFUSED"),
+    ascii_str!("PRIORITY_LOW"),
+    ascii_str!("PRIORITY_BELOW_NORMAL"),
+    ascii_str!("PRIORITY_NORMAL"),
+    ascii_str!("PRIORITY_ABOVE_NORMAL"),
+    ascii_str!("PRIORITY_HIGH"),
+    ascii_str!("PRIORITY_HIGHEST"),
+    ascii_str!("RTLD_LAZY"),
+    ascii_str!("RTLD_NOW"),
+    ascii_str!("RTLD_GLOBAL"),
+    ascii_str!("RTLD_LOCAL"),
+    ascii_str!("F_OK"),
+    ascii_str!("R_OK"),
+    ascii_str!("W_OK"),
+    ascii_str!("X_OK"),
+    ascii_str!("COPYFILE_EXCL"),
+    ascii_str!("COPYFILE_FICLONE"),
+    ascii_str!("COPYFILE_FICLONE_FORCE"),
+    ascii_str!("OPENSSL_VERSION_NUMBER"),
+    ascii_str!("SSL_OP_ALL"),
+    ascii_str!("SSL_OP_NO_SSLv2"),
+    ascii_str!("SSL_OP_NO_SSLv3"),
+    ascii_str!("SSL_OP_NO_TLSv1"),
+    ascii_str!("SSL_OP_NO_TLSv1_1"),
+    ascii_str!("SSL_OP_NO_TLSv1_2"),
+    ascii_str!("SSL_OP_NO_TLSv1_3"),
+    ascii_str!("RSA_PKCS1_PADDING"),
+    ascii_str!("RSA_PKCS1_OAEP_PADDING"),
+    ascii_str!("RSA_PKCS1_PSS_PADDING"),
+    ascii_str!("POINT_CONVERSION_COMPRESSED"),
+    ascii_str!("POINT_CONVERSION_UNCOMPRESSED"),
+    ascii_str!("defaultCoreCipherList"),
+    ascii_str!("defaultCipherList"),
+];
+
+const V8_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("startupSnapshot"),
+    ascii_str!("Serializer"),
+    ascii_str!("Deserializer"),
+    ascii_str!("cachedDataVersionTag"),
+    ascii_str!("getHeapStatistics"),
+    ascii_str!("getHeapSpaceStatistics"),
+    ascii_str!("getHeapCodeStatistics"),
+    ascii_str!("getHeapSnapshot"),
+    ascii_str!("setFlagsFromString"),
+    ascii_str!("takeCoverage"),
+    ascii_str!("stopCoverage"),
+    ascii_str!("serialize"),
+    ascii_str!("deserialize"),
+];
+
 const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     ("node:path", PATH_EXPORTS),
     ("node:path/posix", PATH_EXPORTS),
@@ -4296,6 +4479,8 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     ("node:perf_hooks", PERF_HOOKS_EXPORTS),
     ("node:module", MODULE_EXPORTS),
     ("node:console", CONSOLE_EXPORTS),
+    ("node:constants", CONSTANTS_EXPORTS),
+    ("node:v8", V8_EXPORTS),
 ];
 
 fn build_v8_node_bootstrap() -> String {
@@ -4338,6 +4523,21 @@ fn build_v8_node_bootstrap() -> String {
     }};
 
     const activeTimers = new Map();
+    async function reportTimerCallbackFailure(err) {{
+        let holdId = 0;
+        let reported = false;
+        try {{
+            holdId = ops.op_node_timer_create();
+            const hold = ops.op_node_timer_wait(holdId, 0);
+            Promise.reject(err);
+            reported = true;
+            await hold;
+        }} catch (_holdErr) {{
+            if (!reported) Promise.reject(err);
+        }} finally {{
+            if (holdId) ops.op_node_timer_cancel(holdId);
+        }}
+    }}
     function startTimer(delayMs, isRepeat, isImmediate, cb) {{
         const id = ops.op_node_timer_create();
         const entry = {{ cancelled: false, hasRef: true, promise: null }};
@@ -4359,7 +4559,16 @@ fn build_v8_node_bootstrap() -> String {
                         activeTimers.delete(id);
                         ops.op_node_timer_cancel(id);
                     }}
-                    cb();
+                    try {{
+                        cb();
+                    }} catch (err) {{
+                        // The wait op has already resolved, so eventLoopHasMoreWork()
+                        // can report idle before V8 queues this rejection. Hold a
+                        // ref'd 0ms op across Promise.reject so vael:test settle
+                        // cannot return before the rejection is dispatched.
+                        await reportTimerCallbackFailure(err);
+                        break;
+                    }}
                     if (!isRepeat) {{
                         break;
                     }}
@@ -4711,6 +4920,10 @@ fn build_v8_node_bootstrap() -> String {
         zlibBrotliDecompressSync: (b, maxOut) => ops.op_node_zlib_brotli_decompress_sync(b, maxOut),
         zlibBrotliCompressAsync: (b, quality, lgwin) => ops.op_node_zlib_brotli_compress_async(rejectSab(b), quality, lgwin),
         zlibBrotliDecompressAsync: (b, maxOut) => ops.op_node_zlib_brotli_decompress_async(rejectSab(b), maxOut),
+        zlibZstdCompressSync: (b, level) => ops.op_node_zlib_zstd_compress_sync(b, level),
+        zlibZstdDecompressSync: (b, maxOut, windowLogMax) => ops.op_node_zlib_zstd_decompress_sync(b, maxOut, windowLogMax),
+        zlibZstdCompressAsync: (b, level) => ops.op_node_zlib_zstd_compress_async(rejectSab(b), level),
+        zlibZstdDecompressAsync: (b, maxOut, windowLogMax) => ops.op_node_zlib_zstd_decompress_async(rejectSab(b), maxOut, windowLogMax),
         zlibStreamCreate: (kind, level, quality, lgwin, maxOut) => ops.op_node_zlib_stream_create(kind, level, quality, lgwin, maxOut),
         zlibStreamWrite: (id, chunk) => ops.op_node_zlib_stream_write(id, chunk),
         zlibStreamFinish: (id) => ops.op_node_zlib_stream_finish(id),

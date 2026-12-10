@@ -1346,7 +1346,7 @@ await server.finished;
         run_js(
             r#"
 import assert from "vael:assert";
-assert.strictEquals(Deno.core.ops.op_vael_http_set_test_timeouts, undefined);
+assert.strictEquals(typeof globalThis.Deno, "undefined");
 "#,
         );
     }
@@ -1362,7 +1362,8 @@ let server;
 const mux = createRouter()
     .get("/ok", () => text("ok"))
     .get("/slow-ack", async () => {
-        await new Promise((r) => Deno.core.createTimer(() => r(), 5));
+        const { setTimeout } = await import("node:timers");
+        await new Promise((r) => setTimeout(r, 5));
         return text("done");
     })
     .post("/shutdown", () => {

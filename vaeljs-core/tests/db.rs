@@ -1044,7 +1044,8 @@ const p3 = db.queryOne("SELECT COUNT(*) AS n FROM items").then((row) => {{
     return row;
 }});
 
-await new Promise((r) => Deno.core.createTimer(() => r(), 50));
+const {{ setTimeout }} = await import("node:timers");
+await new Promise((r) => setTimeout(r, 50));
 if (thirdSettled) {{
     throw new Error("3rd query resolved while max_connections=2 were both held");
 }}

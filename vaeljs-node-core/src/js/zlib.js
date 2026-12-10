@@ -55,6 +55,60 @@
         BROTLI_MAX_WINDOW_BITS: 24,
         BROTLI_DEFAULT_WINDOW: 22,
         BROTLI_PARAM_SIZE_HINT: 5,
+        ZSTD_CLEVEL_DEFAULT: 3,
+        ZSTD_c_compressionLevel: 100,
+        ZSTD_c_windowLog: 101,
+        ZSTD_c_hashLog: 102,
+        ZSTD_c_chainLog: 103,
+        ZSTD_c_searchLog: 104,
+        ZSTD_c_minMatch: 105,
+        ZSTD_c_targetLength: 106,
+        ZSTD_c_strategy: 107,
+        ZSTD_c_enableLongDistanceMatching: 160,
+        ZSTD_c_ldmHashLog: 161,
+        ZSTD_c_ldmMinMatch: 162,
+        ZSTD_c_ldmBucketSizeLog: 163,
+        ZSTD_c_ldmHashRateLog: 164,
+        ZSTD_c_contentSizeFlag: 200,
+        ZSTD_c_checksumFlag: 201,
+        ZSTD_c_dictIDFlag: 202,
+        ZSTD_c_nbWorkers: 400,
+        ZSTD_c_jobSize: 401,
+        ZSTD_c_overlapLog: 402,
+        ZSTD_d_windowLogMax: 100,
+        ZSTD_fast: 1,
+        ZSTD_dfast: 2,
+        ZSTD_greedy: 3,
+        ZSTD_lazy: 4,
+        ZSTD_lazy2: 5,
+        ZSTD_btlazy2: 6,
+        ZSTD_btopt: 7,
+        ZSTD_btultra: 8,
+        ZSTD_btultra2: 9,
+        ZSTD_error_no_error: 0,
+        ZSTD_error_GENERIC: 1,
+        ZSTD_error_prefix_unknown: 10,
+        ZSTD_error_version_unsupported: 12,
+        ZSTD_error_frameParameter_unsupported: 14,
+        ZSTD_error_frameParameter_windowTooLarge: 16,
+        ZSTD_error_corruption_detected: 20,
+        ZSTD_error_checksum_wrong: 22,
+        ZSTD_error_dictionary_corrupted: 30,
+        ZSTD_error_dictionary_wrong: 32,
+        ZSTD_error_dictionaryCreation_failed: 34,
+        ZSTD_error_parameter_unsupported: 40,
+        ZSTD_error_parameter_outOfBound: 42,
+        ZSTD_error_tableLog_tooLarge: 44,
+        ZSTD_error_maxSymbolValue_tooLarge: 46,
+        ZSTD_error_maxSymbolValue_tooSmall: 48,
+        ZSTD_error_stage_wrong: 60,
+        ZSTD_error_init_missing: 62,
+        ZSTD_error_memory_allocation: 64,
+        ZSTD_error_workSpace_tooSmall: 66,
+        ZSTD_error_dstSize_tooSmall: 70,
+        ZSTD_error_srcSize_wrong: 72,
+        ZSTD_error_noForwardProgress_destFull: 80,
+        ZSTD_error_noForwardProgress_inputEmpty: 82,
     });
 
     function parseZlibOptions(options, isCompress) {
@@ -167,6 +221,77 @@
         return formatZlibResult(host.zlibBrotliDecompressSync(bytes, parsed.maxOutput), parsed.info);
     }
 
+    function parseZstdOptions(options, isCompress) {
+        if (options === undefined || options === null) {
+            return { level: undefined, windowLogMax: undefined, maxOutput: undefined, info: false };
+        }
+        if (typeof options !== "object") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "options must be an object");
+        }
+        const info = Boolean(ownOpt(options, "info"));
+        let maxOutput;
+        const maxOut = ownOpt(options, "maxOutputLength");
+        if (maxOut !== undefined && maxOut !== null) {
+            if (typeof maxOut !== "number" || !numberIsInteger(maxOut) || maxOut < 0) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "maxOutputLength must be a non-negative integer");
+            }
+            maxOutput = maxOut;
+        }
+        let level;
+        let windowLogMax;
+        const params = ownOpt(options, "params");
+        if (params !== undefined && params !== null) {
+            if (
+                typeof params !== "object"
+                || arrayIsArray(params)
+                || ArrayBuffer.isView(params)
+                || params instanceof ArrayBuffer
+                || (typeof SharedArrayBuffer === "function" && params instanceof SharedArrayBuffer)
+            ) {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "params must be an object");
+            }
+            // ZSTD_c_compressionLevel and ZSTD_d_windowLogMax are both 100.
+            // Only the parameter for this direction is meaningful.
+            if (isCompress) {
+                const rawLevel = ownOpt(params, zlibConstants.ZSTD_c_compressionLevel);
+                if (rawLevel !== undefined && rawLevel !== null) {
+                    level = readBoundedInt(rawLevel, "ZSTD_c_compressionLevel", 0, 22);
+                }
+            } else {
+                const rawWindow = ownOpt(params, zlibConstants.ZSTD_d_windowLogMax);
+                if (rawWindow !== undefined && rawWindow !== null) {
+                    windowLogMax = readBoundedInt(rawWindow, "ZSTD_d_windowLogMax", 10, 31);
+                }
+            }
+        }
+        if (windowLogMax !== undefined) {
+            const cap = maxOutput === undefined ? 64 * 1024 * 1024 : maxOutput;
+            const windowBytes = windowLogMax >= 31 ? Number.POSITIVE_INFINITY : 2 ** windowLogMax;
+            // Reject before the host allocates a decoder window. A log above 27,
+            // or a window larger than maxOutputLength, fails closed.
+            if (windowLogMax > 27 || windowBytes > cap) {
+                throw makeNodeError(
+                    makeRangeError,
+                    "ERR_OUT_OF_RANGE",
+                    "ZSTD_d_windowLogMax exceeds maxOutputLength",
+                );
+            }
+        }
+        return { level, windowLogMax, maxOutput, info };
+    }
+
+    function zstdCompressSyncFn(buf, options) {
+        const bytes = toBytes(buf, "utf8");
+        const parsed = parseZstdOptions(options, true);
+        return formatZlibResult(host.zlibZstdCompressSync(bytes, parsed.level), parsed.info);
+    }
+
+    function zstdDecompressSyncFn(buf, options) {
+        const bytes = toBytes(buf, "utf8");
+        const parsed = parseZstdOptions(options, false);
+        return formatZlibResult(host.zlibZstdDecompressSync(bytes, parsed.maxOutput, parsed.windowLogMax), parsed.info);
+    }
+
     function crc32Fn(data, value) {
         const bytes = toBytes(data, "utf8");
         let init;
@@ -213,6 +338,8 @@
         unzipSync: unzipSyncFn,
         brotliCompressSync: brotliCompressSyncFn,
         brotliDecompressSync: brotliDecompressSyncFn,
+        zstdCompressSync: zstdCompressSyncFn,
+        zstdDecompressSync: zstdDecompressSyncFn,
         crc32: crc32Fn,
         constants: zlibConstants,
         codes: zlibCodes,
@@ -256,15 +383,24 @@
                 this._isCompress = isCompress;
                 this._id = null;
                 this.bytesWritten = 0;
+                const isZstd = kind === "zstdCompress" || kind === "zstdDecompress";
                 const parsed = kind === "brotliCompress" || kind === "brotliDecompress"
                     ? parseBrotliOptions(options)
-                    : parseZlibOptions(options, isCompress);
+                    : isZstd
+                        ? parseZstdOptions(options, isCompress)
+                        : parseZlibOptions(options, isCompress);
                 this._level = isCompress ? parsed.arg : undefined;
                 this._quality = parsed.quality;
                 this._lgwin = parsed.lgwin;
                 this._maxOutput = parsed.maxOutput;
                 if (kind === "brotliCompress" || kind === "brotliDecompress") {
                     this._level = undefined;
+                }
+                if (isZstd) {
+                    this._level = parsed.level;
+                    this._quality = undefined;
+                    this._lgwin = parsed.windowLogMax;
+                    this._maxOutput = parsed.maxOutput;
                 }
                 this._id = host.zlibStreamCreate(kind, this._level, this._quality, this._lgwin, this._maxOutput);
             }
@@ -477,6 +613,42 @@
 
         zlibFields.brotliCompress = makeBrotliAsyncFn(() => host.zlibBrotliCompressAsync, true);
         zlibFields.brotliDecompress = makeBrotliAsyncFn(() => host.zlibBrotliDecompressAsync, false);
+        function makeZstdAsyncFn(getAsyncFn, isCompress) {
+            return function zstdAsync(buf, optsOrCb, maybeCb) {
+                let options = optsOrCb;
+                let callback = maybeCb;
+                if (typeof optsOrCb === "function") {
+                    callback = optsOrCb;
+                    options = undefined;
+                }
+                if (typeof callback !== "function") {
+                    throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "callback must be a function");
+                }
+                const bytes = toBytes(buf, "utf8");
+                const parsed = parseZstdOptions(options, isCompress);
+                const promise = isCompress
+                    ? getAsyncFn()(bytes, parsed.level)
+                    : getAsyncFn()(bytes, parsed.maxOutput, parsed.windowLogMax);
+                let delivered = false;
+                const deliver = (err, value) => {
+                    if (delivered) return;
+                    delivered = true;
+                    scheduleZlibCallback(callback, err, value, true);
+                };
+                promise.then(
+                    (out) => {
+                        try {
+                            deliver(null, formatZlibResult(out, parsed.info));
+                        } catch (err) {
+                            deliver(err);
+                        }
+                    },
+                    (err) => deliver(err),
+                );
+            };
+        }
+        zlibFields.zstdCompress = makeZstdAsyncFn(() => host.zlibZstdCompressAsync, true);
+        zlibFields.zstdDecompress = makeZstdAsyncFn(() => host.zlibZstdDecompressAsync, false);
         zlibFields.createGzip = (opts) => new ZlibTransformStream("gzip", opts, true);
         zlibFields.createGunzip = (opts) => new ZlibTransformStream("gunzip", opts, false);
         zlibFields.createDeflate = (opts) => new ZlibTransformStream("deflate", opts, true);
@@ -486,6 +658,8 @@
         zlibFields.createUnzip = (opts) => new ZlibTransformStream("unzip", opts, false);
         zlibFields.createBrotliCompress = (opts) => new ZlibTransformStream("brotliCompress", opts, true);
         zlibFields.createBrotliDecompress = (opts) => new ZlibTransformStream("brotliDecompress", opts, false);
+        zlibFields.createZstdCompress = (opts) => new ZlibTransformStream("zstdCompress", opts, true);
+        zlibFields.createZstdDecompress = (opts) => new ZlibTransformStream("zstdDecompress", opts, false);
     }
 
     const zlibMod = Object.freeze(zlibFields);

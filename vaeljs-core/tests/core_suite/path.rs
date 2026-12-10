@@ -396,19 +396,13 @@ try {
     Map.prototype.get = originalMapGet;
 }
 
-// The op functions are captured at shim install. Replacing a property on
-// `Deno.core.ops` after import must not change what path calls.
-const originalCwdOp = Deno.core.ops.op_vael_path_cwd;
-const originalDialectOp = Deno.core.ops.op_vael_path_is_windows;
-try {
-    Deno.core.ops.op_vael_path_cwd = () => { throw new Error("tampered cwd op"); };
-    Deno.core.ops.op_vael_path_is_windows = () => { throw new Error("tampered dialect op"); };
+// User code must not see deno_core's host object. Ops are captured before
+// `globalThis.Deno` is deleted, so path still resolves after that hide.
+if (typeof globalThis.Deno !== "undefined") throw new Error("Deno leaked into user code");
+{
     const native = SEPARATOR === "\\" ? win32 : posix;
-    equal(native.relative(".", "."), "", "relative after op replacement");
-    equal(SEPARATOR, SEPARATOR === "\\" ? win32.sep : posix.sep, "separator after op replacement");
-} finally {
-    Deno.core.ops.op_vael_path_cwd = originalCwdOp;
-    Deno.core.ops.op_vael_path_is_windows = originalDialectOp;
+    equal(native.relative(".", "."), "", "relative after Deno hide");
+    equal(SEPARATOR, SEPARATOR === "\\" ? win32.sep : posix.sep, "separator after Deno hide");
 }
 
 // Lexical results are not authorization. `..` is resolved as text, not against

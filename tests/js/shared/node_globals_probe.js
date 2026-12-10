@@ -37,6 +37,7 @@ const NAMES = [
     "EventTarget",
     "AbortSignal",
     "AbortController",
+    "structuredClone",
 ];
 
 for (const name of NAMES) {
@@ -94,6 +95,7 @@ const enumerable = new Set([
     "clearImmediate",
     "crypto",
     "performance",
+    "structuredClone",
 ]);
 const accessorWithSet = new Set(["process", "Buffer", "performance"]);
 const accessorGetterOnly = new Set(["crypto"]);
@@ -353,3 +355,99 @@ onabortCtl.abort();
 if (onabortFnCalls !== 1) {
     throw new Error(`onabort cleared addEventListener listener: ${onabortFnCalls}`);
 }
+
+if (typeof globalThis.Deno !== "undefined") throw new Error("Deno leaked into user code");
+const argv = globalThis.Deno ? globalThis.Deno.args : process.argv;
+if (!Array.isArray(argv) || typeof argv.indexOf !== "function") throw new Error("chalk argv branch");
+if (argv.indexOf("--definitely-absent-flag") !== -1) throw new Error("unexpected flag");
+
+const clonedDate = structuredClone(new Date(0));
+if (!(clonedDate instanceof Date) || clonedDate.getTime() !== 0) throw new Error("structuredClone Date");
+const cycle = { n: 1 };
+cycle.self = cycle;
+const clonedCycle = structuredClone(cycle);
+if (clonedCycle.self !== clonedCycle || clonedCycle.n !== 1) throw new Error("structuredClone cycle");
+const map = new Map([["a", 1]]);
+const set = new Set([1n, "x"]);
+const clonedMap = structuredClone(map);
+const clonedSet = structuredClone(set);
+if (clonedMap.get("a") !== 1 || !clonedSet.has(1n)) throw new Error("structuredClone Map/Set");
+const cloneSrc = new Uint8Array([1, 2, 3]);
+const clonedBytes = structuredClone(cloneSrc);
+if (!(clonedBytes instanceof Uint8Array) || clonedBytes[2] !== 3 || clonedBytes === cloneSrc) {
+    throw new Error("structuredClone typed array");
+}
+let cloneThrew = false;
+try {
+    structuredClone(() => {});
+} catch (err) {
+    cloneThrew = err instanceof DOMException && err.name === "DataCloneError" && err.code === 25;
+}
+if (!cloneThrew) throw new Error("structuredClone function");
+const buf = new ArrayBuffer(4);
+const bufView = new Uint8Array(buf);
+bufView[0] = 9;
+bufView[3] = 4;
+if (typeof ArrayBuffer.prototype.transfer === "function") {
+    const moved = structuredClone(buf, { transfer: [buf] });
+    if (!(moved instanceof ArrayBuffer) || moved.byteLength !== 4) throw new Error("structuredClone transfer");
+    if (buf.byteLength !== 0) throw new Error("structuredClone transfer did not detach source");
+    const viewBuf = new ArrayBuffer(4);
+    const srcView = new Uint8Array(viewBuf);
+    srcView[0] = 9;
+    srcView[3] = 4;
+    const clonedView = structuredClone(srcView, { transfer: [viewBuf] });
+    if (!(clonedView instanceof Uint8Array) || clonedView[0] !== 9 || clonedView[3] !== 4) {
+        throw new Error("structuredClone view over transferred buffer");
+    }
+    if (viewBuf.byteLength !== 0) throw new Error("structuredClone view transfer did not detach source");
+    if (clonedView.buffer === viewBuf || clonedView.buffer.byteLength !== 4) {
+        throw new Error("structuredClone view was not rebound onto the transferred buffer");
+    }
+} else {
+    let missingTransfer = false;
+    const untouched = new ArrayBuffer(4);
+    try {
+        structuredClone(untouched, { transfer: [untouched] });
+    } catch (err) {
+        missingTransfer = err instanceof DOMException && err.name === "DataCloneError";
+    }
+    if (!missingTransfer || untouched.byteLength !== 4) {
+        throw new Error("structuredClone copied instead of rejecting a missing transfer");
+    }
+}
+const failBuf = new ArrayBuffer(4);
+new Uint8Array(failBuf)[0] = 1;
+let failCloneThrew = false;
+try {
+    structuredClone({ fn() {}, buf: failBuf }, { transfer: [failBuf] });
+} catch (err) {
+    failCloneThrew = err instanceof DOMException && err.name === "DataCloneError";
+}
+if (!failCloneThrew) throw new Error("structuredClone failed clone");
+if (failBuf.byteLength !== 4) throw new Error("structuredClone detached buffer after a failed clone");
+const protoValue = { evil: true };
+const protoSrc = {};
+Object.defineProperty(protoSrc, "__proto__", {
+    value: protoValue,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+});
+protoSrc.ok = 1;
+const protoClone = structuredClone(protoSrc);
+if (Object.getPrototypeOf(protoClone) !== Object.prototype) {
+    throw new Error("structuredClone mutated prototype via __proto__");
+}
+const protoDesc = Object.getOwnPropertyDescriptor(protoClone, "__proto__");
+if (!protoDesc || !Object.prototype.hasOwnProperty.call(protoDesc, "value") || protoDesc.value.evil !== true) {
+    throw new Error("structuredClone dropped own __proto__");
+}
+let dupThrew = false;
+try {
+    const again = new ArrayBuffer(2);
+    structuredClone(again, { transfer: [again, again] });
+} catch (err) {
+    dupThrew = err instanceof DOMException && err.name === "DataCloneError";
+}
+if (!dupThrew) throw new Error("structuredClone duplicate transfer");

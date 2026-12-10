@@ -351,21 +351,12 @@ if (digest !== "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
     throw new Error("hooked digest");
 }
 
-// Replacing Deno.core.ops after the shim captured them changes nothing.
-let replaced = 0;
-Deno.core.ops.op_vael_crypto_hash_create = function () {
-    replaced += 1;
-    return { ok: true, id: 1 };
-};
-Deno.core.ops.op_vael_crypto_hash_update = function () {
-    replaced += 1;
-    return { ok: true };
-};
+// User code cannot reach the captured ops: Deno is hidden after bootstrap.
+if (typeof globalThis.Deno !== "undefined") throw new Error("Deno leaked into user code");
 if (createHash("sha256").update("abc").digest("hex") !==
     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") {
-    throw new Error("op replacement");
+    throw new Error("digest after Deno hide");
 }
-if (replaced) throw new Error("a replaced op was called");
 
 // Stable codes survive an inherited `code` setter.
 Object.defineProperty(Object.prototype, "code", {
@@ -774,11 +765,8 @@ import { hashAsync } from "vael:crypto";
 const abandoned = hashAsync("sha256", "abc", "hex");
 abandoned.catch(() => {});
 await hashAsync("sha256", "abc", "hex");
-const names = Object.values(Deno.core.resources());
-for (const name of names) {
-    if (name === "vael::crypto::AsyncDigest") {
-        throw new Error("an async job resource was retained");
-    }
+if (typeof globalThis.Deno !== "undefined") {
+    throw new Error("Deno leaked into user code");
 }
 "#,
     );

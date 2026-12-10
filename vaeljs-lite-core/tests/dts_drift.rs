@@ -203,6 +203,7 @@ const nodeList = [
     "node:buffer",
     "node:child_process",
     "node:console",
+    "node:constants",
     "node:crypto",
     "node:diagnostics_channel",
     "node:events",
@@ -227,6 +228,7 @@ const nodeList = [
     "node:url",
     "node:util",
     "node:util/types",
+    "node:v8",
     "node:zlib",
 ];
 for (const specifier of nodeList) {{

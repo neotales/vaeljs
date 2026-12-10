@@ -272,6 +272,7 @@ const NODE_ASYNC_HOOKS_DTS: &str = include_str!("../types/node/async_hooks.d.ts"
 const NODE_BUFFER_DTS: &str = include_str!("../types/node/buffer.d.ts");
 const NODE_CHILD_PROCESS_DTS: &str = include_str!("../types/node/child_process.d.ts");
 const NODE_CONSOLE_DTS: &str = include_str!("../types/node/console.d.ts");
+const NODE_CONSTANTS_DTS: &str = include_str!("../types/node/constants.d.ts");
 const NODE_CRYPTO_DTS: &str = include_str!("../types/node/crypto.d.ts");
 const NODE_DIAGNOSTICS_CHANNEL_DTS: &str = include_str!("../types/node/diagnostics_channel.d.ts");
 const NODE_DNS_DTS: &str = include_str!("../types/node/dns.d.ts");
@@ -306,6 +307,7 @@ const NODE_TTY_LITE_DTS: &str = include_str!("../types/node/tty-lite.d.ts");
 const NODE_URL_DTS: &str = include_str!("../types/node/url.d.ts");
 const NODE_UTIL_DTS: &str = include_str!("../types/node/util.d.ts");
 const NODE_UTIL_TYPES_DTS: &str = include_str!("../types/node/util/types.d.ts");
+const NODE_V8_DTS: &str = include_str!("../types/node/v8.d.ts");
 const NODE_ZLIB_DTS: &str = include_str!("../types/node/zlib.d.ts");
 
 const V8_FILES: &[DtsFile] = &[
@@ -710,6 +712,11 @@ const V8_FILES: &[DtsFile] = &[
         content: NODE_CONSOLE_DTS,
     },
     DtsFile {
+        path: "node/constants.d.ts",
+        specifier: Some("node:constants"),
+        content: NODE_CONSTANTS_DTS,
+    },
+    DtsFile {
         path: "node/crypto.d.ts",
         specifier: Some("node:crypto"),
         content: NODE_CRYPTO_DTS,
@@ -868,6 +875,11 @@ const V8_FILES: &[DtsFile] = &[
         path: "node/util/types.d.ts",
         specifier: Some("node:util/types"),
         content: NODE_UTIL_TYPES_DTS,
+    },
+    DtsFile {
+        path: "node/v8.d.ts",
+        specifier: Some("node:v8"),
+        content: NODE_V8_DTS,
     },
     DtsFile {
         path: "node/zlib.d.ts",
@@ -1228,6 +1240,11 @@ const LITE_FILES: &[DtsFile] = &[
         content: NODE_CONSOLE_DTS,
     },
     DtsFile {
+        path: "node/constants.d.ts",
+        specifier: Some("node:constants"),
+        content: NODE_CONSTANTS_DTS,
+    },
+    DtsFile {
         path: "node/crypto.d.ts",
         specifier: Some("node:crypto"),
         content: NODE_CRYPTO_DTS,
@@ -1346,6 +1363,11 @@ const LITE_FILES: &[DtsFile] = &[
         path: "node/util/types.d.ts",
         specifier: Some("node:util/types"),
         content: NODE_UTIL_TYPES_DTS,
+    },
+    DtsFile {
+        path: "node/v8.d.ts",
+        specifier: Some("node:v8"),
+        content: NODE_V8_DTS,
     },
     DtsFile {
         path: "node/zlib.d.ts",
@@ -2687,6 +2709,7 @@ const NODE_ASYNC_HOOKS_EXPORTS: ModuleExports = ModuleExports {
         "AsyncResource",
         "executionAsyncId",
         "triggerAsyncId",
+        "createHook",
     ],
     has_default: true,
 };
@@ -2743,6 +2766,100 @@ const NODE_CONSOLE_EXPORTS: ModuleExports = ModuleExports {
     has_default: true,
 };
 
+const NODE_CONSTANTS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:constants",
+    exports: &[
+        "UV_UDP_REUSEADDR",
+        "SIGHUP",
+        "SIGINT",
+        "SIGQUIT",
+        "SIGILL",
+        "SIGTRAP",
+        "SIGABRT",
+        "SIGBUS",
+        "SIGFPE",
+        "SIGKILL",
+        "SIGUSR1",
+        "SIGSEGV",
+        "SIGUSR2",
+        "SIGPIPE",
+        "SIGALRM",
+        "SIGTERM",
+        "SIGCHLD",
+        "SIGCONT",
+        "SIGSTOP",
+        "SIGTSTP",
+        "EPERM",
+        "ENOENT",
+        "ESRCH",
+        "EINTR",
+        "EIO",
+        "ENXIO",
+        "E2BIG",
+        "ENOEXEC",
+        "EBADF",
+        "ECHILD",
+        "EAGAIN",
+        "ENOMEM",
+        "EACCES",
+        "EFAULT",
+        "EBUSY",
+        "EEXIST",
+        "EXDEV",
+        "ENODEV",
+        "ENOTDIR",
+        "EISDIR",
+        "EINVAL",
+        "ENFILE",
+        "EMFILE",
+        "ENOTTY",
+        "EFBIG",
+        "ENOSPC",
+        "ESPIPE",
+        "EROFS",
+        "EPIPE",
+        "ERANGE",
+        "ENOSYS",
+        "ENOTEMPTY",
+        "ELOOP",
+        "ETIMEDOUT",
+        "ECONNREFUSED",
+        "PRIORITY_LOW",
+        "PRIORITY_BELOW_NORMAL",
+        "PRIORITY_NORMAL",
+        "PRIORITY_ABOVE_NORMAL",
+        "PRIORITY_HIGH",
+        "PRIORITY_HIGHEST",
+        "RTLD_LAZY",
+        "RTLD_NOW",
+        "RTLD_GLOBAL",
+        "RTLD_LOCAL",
+        "F_OK",
+        "R_OK",
+        "W_OK",
+        "X_OK",
+        "COPYFILE_EXCL",
+        "COPYFILE_FICLONE",
+        "COPYFILE_FICLONE_FORCE",
+        "OPENSSL_VERSION_NUMBER",
+        "SSL_OP_ALL",
+        "SSL_OP_NO_SSLv2",
+        "SSL_OP_NO_SSLv3",
+        "SSL_OP_NO_TLSv1",
+        "SSL_OP_NO_TLSv1_1",
+        "SSL_OP_NO_TLSv1_2",
+        "SSL_OP_NO_TLSv1_3",
+        "RSA_PKCS1_PADDING",
+        "RSA_PKCS1_OAEP_PADDING",
+        "RSA_PKCS1_PSS_PADDING",
+        "POINT_CONVERSION_COMPRESSED",
+        "POINT_CONVERSION_UNCOMPRESSED",
+        "defaultCoreCipherList",
+        "defaultCipherList",
+    ],
+    has_default: true,
+};
+
 const NODE_CRYPTO_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:crypto",
     exports: &[
@@ -2766,6 +2883,16 @@ const NODE_CRYPTO_EXPORTS: ModuleExports = ModuleExports {
         "getHashes",
         "webcrypto",
         "constants",
+        "KeyObject",
+        "createSecretKey",
+        "createPrivateKey",
+        "createPublicKey",
+        "createSign",
+        "createVerify",
+        "sign",
+        "verify",
+        "publicEncrypt",
+        "privateDecrypt",
     ],
     has_default: true,
 };
@@ -2925,6 +3052,8 @@ const NODE_FS_EXPORTS: ModuleExports = ModuleExports {
         "utimesSync",
         "mkdirSync",
         "rmSync",
+        "rmdirSync",
+        "Dirent",
         "unlinkSync",
         "renameSync",
         "copyFileSync",
@@ -2958,6 +3087,7 @@ const NODE_FS_EXPORTS: ModuleExports = ModuleExports {
         "access",
         "mkdtemp",
         "rm",
+        "rmdir",
         "unlink",
         "rename",
         "copyFile",
@@ -2978,6 +3108,7 @@ const NODE_FS_PROMISES_EXPORTS: ModuleExports = ModuleExports {
         "readdir",
         "mkdir",
         "rm",
+        "rmdir",
         "unlink",
         "rename",
         "copyFile",
@@ -3446,6 +3577,26 @@ const NODE_UTIL_TYPES_EXPORTS: ModuleExports = ModuleExports {
     has_default: true,
 };
 
+const NODE_V8_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:v8",
+    exports: &[
+        "startupSnapshot",
+        "Serializer",
+        "Deserializer",
+        "cachedDataVersionTag",
+        "getHeapStatistics",
+        "getHeapSpaceStatistics",
+        "getHeapCodeStatistics",
+        "getHeapSnapshot",
+        "setFlagsFromString",
+        "takeCoverage",
+        "stopCoverage",
+        "serialize",
+        "deserialize",
+    ],
+    has_default: true,
+};
+
 const NODE_ZLIB_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:zlib",
     exports: &[
@@ -3477,6 +3628,12 @@ const NODE_ZLIB_EXPORTS: ModuleExports = ModuleExports {
         "brotliDecompress",
         "createBrotliCompress",
         "createBrotliDecompress",
+        "zstdCompressSync",
+        "zstdDecompressSync",
+        "zstdCompress",
+        "zstdDecompress",
+        "createZstdCompress",
+        "createZstdDecompress",
         "constants",
         "codes",
     ],
@@ -3562,6 +3719,7 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_BUFFER_EXPORTS,
     NODE_CHILD_PROCESS_EXPORTS,
     NODE_CONSOLE_EXPORTS,
+    NODE_CONSTANTS_EXPORTS,
     NODE_CRYPTO_EXPORTS,
     NODE_DIAGNOSTICS_CHANNEL_EXPORTS,
     NODE_DNS_EXPORTS,
@@ -3594,6 +3752,7 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_URL_EXPORTS,
     NODE_UTIL_EXPORTS,
     NODE_UTIL_TYPES_EXPORTS,
+    NODE_V8_EXPORTS,
     NODE_ZLIB_EXPORTS,
 ];
 
@@ -3666,6 +3825,7 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_BUFFER_EXPORTS,
     NODE_CHILD_PROCESS_EXPORTS,
     NODE_CONSOLE_EXPORTS,
+    NODE_CONSTANTS_EXPORTS,
     NODE_CRYPTO_EXPORTS,
     NODE_DIAGNOSTICS_CHANNEL_EXPORTS,
     NODE_EVENTS_EXPORTS,
@@ -3690,6 +3850,7 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_URL_EXPORTS,
     NODE_UTIL_EXPORTS,
     NODE_UTIL_TYPES_EXPORTS,
+    NODE_V8_EXPORTS,
     NODE_ZLIB_EXPORTS,
 ];
 
