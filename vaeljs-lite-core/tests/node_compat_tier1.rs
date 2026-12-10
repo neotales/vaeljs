@@ -44,7 +44,7 @@ for (const disabledTimer of ["node:timers", "node:timers/promises"]) {
     } catch {}
     strictEqual(loaded, false, `${disabledTimer} must be rejected without timers feature`);
 }
-strictEqual(all.length, 28);
+strictEqual(all.length, 30);
 "#
     };
     let script = format!(
