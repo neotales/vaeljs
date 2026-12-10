@@ -177,10 +177,20 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
         result["node:dns"] = dnsMod;
         result["node:dns/promises"] = dnsPromisesMod;
     }
+    // Captured before any guest code can replace them. The public
+    // `process.getBuiltinModule` is the authorization table for the root
+    // `require`; a late `Object.prototype.hasOwnProperty.call` or a mutable
+    // `String.prototype.startsWith` could otherwise let guest state widen or
+    // substitute the lookup.
+    const hasOwnIntrinsic = Object.hasOwn;
+    const startsWithIntrinsic = String.prototype.startsWith;
+    const reflectApplyIntrinsic = Reflect.apply;
     function getBuiltinModule(specifier) {
         if (typeof specifier !== "string") return undefined;
-        const key = specifier.startsWith("node:") ? specifier : "node:" + specifier;
-        if (!Object.prototype.hasOwnProperty.call(result, key)) return undefined;
+        const key = reflectApplyIntrinsic(startsWithIntrinsic, specifier, ["node:"])
+            ? specifier
+            : "node:" + specifier;
+        if (!reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [result, key])) return undefined;
         return result[key];
     }
     processMod.getBuiltinModule = getBuiltinModule;

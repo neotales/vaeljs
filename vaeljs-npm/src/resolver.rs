@@ -887,10 +887,9 @@ impl ResolvedNpmGraph {
 
     /// Returns whether `caller` may `createRequire(filename)`.
     ///
-    /// Both URLs must parse as the same package instance, and `filename`'s
-    /// relative path must be an exact file in that instance's [`PackageTree`].
-    /// A path that only shares the instance id, or a file in another instance,
-    /// is not owned.
+    /// Both URLs must parse as the same package instance and the caller must
+    /// be a tree file. The target must be a tree file or a synthetic
+    /// `__create_require__` anchor for a directory containing tree files.
     #[must_use]
     pub fn caller_owns_instance_file(&self, caller: &Url, filename: &Url) -> bool {
         let Ok(caller_parsed) = parse_virtual_url(caller) else {
@@ -905,7 +904,17 @@ impl ResolvedNpmGraph {
         let Ok(pkg) = self.package_for_identity(&file_parsed) else {
             return false;
         };
-        pkg.tree.get_file(&file_parsed.rel_path).is_some()
+        if pkg.tree.get_file(&caller_parsed.rel_path).is_none() {
+            return false;
+        }
+        if pkg.tree.get_file(&file_parsed.rel_path).is_some() {
+            return true;
+        }
+        let Some(dir) = file_parsed.rel_path.strip_suffix("__create_require__") else {
+            return false;
+        };
+        (dir.is_empty() || dir.ends_with('/'))
+            && pkg.tree.files.keys().any(|path| path.starts_with(dir))
     }
 
     /// Classifies an already-resolved `npm://` URL, including CommonJS and JSON.
@@ -1167,6 +1176,14 @@ impl ResolvedNpmGraph {
     ///
     /// Does not treat bare names as Node built-ins. See
     /// [`Self::resolve_cjs_specifier_with_builtins`].
+    ///
+    /// An [`NpmLoadKind::Esm`] file is a **candidate** for synchronous
+    /// evaluation, not a certified safe graph. This method classifies the
+    /// resolved file with require conditions; it does not scan transitive
+    /// static ESM edges, does not reject a graph with top-level await, and does
+    /// not apply the runtime's confined file cap. The host must perform that
+    /// pre-execution validation (and throw `ERR_REQUIRE_ASYNC_MODULE` for TLA)
+    /// before evaluating the module or any of its dependencies.
     pub fn resolve_cjs_specifier(
         &self,
         parent: &Url,
@@ -1243,7 +1260,7 @@ impl ResolvedNpmGraph {
             return Ok(NpmCjsTarget::File(self.resolve_instance_file(
                 &ref_pkg.instance_id,
                 None,
-                ResolveMode::CjsRequire,
+                ResolveMode::CjsRequireEsm,
             )?));
         }
         if is_cjs_directory_specifier(specifier) {
@@ -1471,7 +1488,7 @@ impl ResolvedNpmGraph {
             &self.cas,
             ref_pkg.name.as_str(),
             &parsed_target.rel_path,
-            ResolveMode::CjsRequire,
+            ResolveMode::CjsRequireEsm,
             true,
         )?;
         Ok(NpmCjsTarget::File(file_from_target(ref_pkg, target)?))
@@ -1509,7 +1526,7 @@ impl ResolvedNpmGraph {
             &self.cas,
             ref_pkg.name.as_str(),
             &parsed_target.rel_path,
-            ResolveMode::CjsRequire,
+            ResolveMode::CjsRequireEsm,
             true,
         )?;
         Ok(NpmCjsTarget::File(file_from_target(ref_pkg, target)?))
@@ -1540,7 +1557,7 @@ impl ResolvedNpmGraph {
             &self.cas,
             ref_pkg.name.as_str(),
             &rel,
-            ResolveMode::CjsRequire,
+            ResolveMode::CjsRequireEsm,
             true,
         )?;
         Ok(NpmCjsTarget::File(file_from_target(ref_pkg, target)?))
@@ -1552,7 +1569,7 @@ impl ResolvedNpmGraph {
         ref_pkg: &ResolvedNpmPackage,
         specifier: &str,
     ) -> Result<NpmCjsTarget, ResolverError> {
-        match self.hash_import_target(parent, ref_pkg, specifier, ResolveMode::CjsRequire)? {
+        match self.hash_import_target(parent, ref_pkg, specifier, ResolveMode::CjsRequireEsm)? {
             HashImport::File(file) => Ok(NpmCjsTarget::File(file)),
             HashImport::External(file) => Ok(NpmCjsTarget::File(file)),
         }
@@ -1575,7 +1592,7 @@ impl ResolvedNpmGraph {
             return Ok(NpmCjsTarget::File(self.resolve_instance_file(
                 &ref_pkg.instance_id,
                 subpath.as_deref(),
-                ResolveMode::CjsRequire,
+                ResolveMode::CjsRequireEsm,
             )?));
         }
         let target_id = ref_pkg.resolve_declared_dep(&dep_name).ok_or_else(|| {
@@ -1591,7 +1608,7 @@ impl ResolvedNpmGraph {
         Ok(NpmCjsTarget::File(self.resolve_instance_file(
             target_id,
             subpath.as_deref(),
-            ResolveMode::CjsRequire,
+            ResolveMode::CjsRequireEsm,
         )?))
     }
 
@@ -2204,7 +2221,7 @@ struct ChildPrep {
 
 impl HasPeerNames for ChildPrep {
     fn pkg_name(&self) -> &PackageName {
-        &self.fetch_name
+        &self.bind_name
     }
     fn peers(&self) -> &BTreeSet<PackageName> {
         &self.peer_names
@@ -2352,9 +2369,12 @@ impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
         let peer_names = art
             .package_json
             .peer_dependencies
-            .keys()
-            .map(|name| PackageName::parse(name))
-            .collect::<Result<BTreeSet<_>, _>>()?;
+            .iter()
+            .map(|(name, range)| parse_peer_dependency_spec(name, range))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flat_map(|spec| [spec.bind_name, spec.fetch_name])
+            .collect();
         let art_key = format!("{}@{}", parsed.fetch_name, meta.version);
         Ok(ChildPrep {
             bind_name: parsed.bind_name,
@@ -2471,14 +2491,26 @@ impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
         // Bind direct peerDependencies from `peer_scope`.
         let mut direct_peers = BTreeMap::new();
         for (peer_name_str, range_str) in &package_json.peer_dependencies {
-            let peer_name = PackageName::parse(peer_name_str)?;
-            let range = NpmRange::parse(range_str)?;
+            let spec = parse_peer_dependency_spec(peer_name_str, range_str)?;
+            let peer_name = spec.bind_name;
+            let range = spec.range;
             let is_optional = package_json
                 .peer_dependencies_meta
                 .get(peer_name_str)
                 .is_some_and(|m| m.optional);
 
-            if let Some(&target_id) = peer_scope.get(&peer_name) {
+            // Bindings are keyed by the visible dependency name, never the
+            // fetched package name: distinct aliases may select different
+            // versions. A real-name sibling remains a fallback for aliases.
+            if let Some(&target_id) = peer_scope
+                .get(&peer_name)
+                .or_else(|| peer_scope.get(&spec.fetch_name))
+            {
+                if self.nodes[target_id].name != spec.fetch_name {
+                    return Err(ResolverError::UnresolvedTarget {
+                        reason: format!("peer `{peer_name}` resolves to a different package"),
+                    });
+                }
                 let target_ver_str = &self.nodes[target_id].version;
                 let target_ver = NpmVersion::parse(target_ver_str)?;
                 if !range.matches(&target_ver) {
@@ -2581,7 +2613,7 @@ impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
                     let child_res = self.resolve_artifact_node(&fetch_name, key, &child_peer_scope);
                     match child_res {
                         Ok(child_id) => {
-                            child_peer_scope.insert(fetch_name, child_id);
+                            child_peer_scope.insert(bind_name.clone(), child_id);
                             if is_optional {
                                 resolved_opt_deps.insert(bind_name, Some(child_id));
                             } else {
@@ -3606,7 +3638,28 @@ fn load_locked_package<R: NpmRegistry + ?Sized>(
             .or_else(|| package_json.dependencies.get(dep_name_str))
             .or_else(|| package_json.peer_dependencies.get(dep_name_str))
             .expect("checked by is_declared_dependency");
-        let declared_spec = parse_dependency_spec(dep_name_str, declared_range)?;
+        // Optional wins when the name is in both maps, so a frozen reload
+        // treats a dual-listed optional as optional if another OS omitted it.
+        let is_opt = package_json
+            .optional_dependencies
+            .contains_key(dep_name_str);
+        let is_peer = package_json.peer_dependencies.contains_key(dep_name_str)
+            && !package_json.dependencies.contains_key(dep_name_str)
+            && !is_opt;
+        // A peer-only row must use the same range-only parser as a fresh
+        // install. Otherwise a peer alias to a dist-tag passes frozen reload
+        // although a clean install rejects the declaration, and an empty peer
+        // range fails here after it succeeded on install.
+        let declared_spec = if is_peer {
+            let peer = parse_peer_dependency_spec(dep_name_str, declared_range)?;
+            DependencySpec {
+                bind_name: peer.bind_name,
+                fetch_name: peer.fetch_name,
+                constraint: VersionConstraint::Range(peer.range),
+            }
+        } else {
+            parse_dependency_spec(dep_name_str, declared_range)?
+        };
         let declared_constraint = declared_spec.constraint;
         let child_locked = ctx.lockfile.packages.get(dep_pkg_key).ok_or_else(|| {
             LockfileError::PackageNotFound {
@@ -3634,14 +3687,6 @@ fn load_locked_package<R: NpmRegistry + ?Sized>(
             });
         }
         let bind_name = declared_spec.bind_name;
-        // Optional wins when the name is in both maps, so a frozen reload
-        // treats a dual-listed optional as optional if another OS omitted it.
-        let is_opt = package_json
-            .optional_dependencies
-            .contains_key(dep_name_str);
-        let is_peer = package_json.peer_dependencies.contains_key(dep_name_str)
-            && !package_json.dependencies.contains_key(dep_name_str)
-            && !is_opt;
         let child_id = load_locked_package(&real_name, dep_pkg_key, is_opt, ctx)?;
         if is_opt {
             opt_deps.insert(bind_name, child_id);
@@ -3770,14 +3815,56 @@ pub(crate) fn parse_dependency_spec(
     })
 }
 
+/// A parsed `peerDependencies` entry.
+pub(crate) struct PeerDependencySpec {
+    /// Name used by `require` / `import` (the object key).
+    pub(crate) bind_name: PackageName,
+    /// Registry package to fetch. Equals `bind_name` unless this is an alias.
+    pub(crate) fetch_name: PackageName,
+    /// Peer range. An empty spec is `*`.
+    pub(crate) range: NpmRange,
+}
+
+/// Parses a `peerDependencies` entry.
+///
+/// A peer spec is always a SemVer range, never a registry dist-tag, including
+/// when it is an `npm:` alias. An empty range is `*`, matching npm and
+/// [`NpmRange::parse`]; [`parse_dependency_spec`] rejects it. Install and
+/// frozen-reload validation both go through this function so a peer alias that
+/// a clean install rejects cannot slip through a lockfile reload.
+pub(crate) fn parse_peer_dependency_spec(
+    key: &str,
+    spec: &str,
+) -> Result<PeerDependencySpec, ResolverError> {
+    let bind_name = PackageName::parse(key)?;
+    if let Some(rest) = spec.strip_prefix("npm:") {
+        let (fetch_name, constraint) = parse_npm_alias_target(rest, spec)?;
+        let VersionConstraint::Range(range) = constraint else {
+            return Err(SemverError::InvalidRange {
+                range: spec.to_owned(),
+                reason: "peer dependency must be a SemVer range, not a dist-tag".to_owned(),
+            }
+            .into());
+        };
+        return Ok(PeerDependencySpec {
+            bind_name,
+            fetch_name,
+            range,
+        });
+    }
+    let range = NpmRange::parse(spec)?;
+    Ok(PeerDependencySpec {
+        fetch_name: bind_name.clone(),
+        bind_name,
+        range,
+    })
+}
+
 fn parse_npm_alias_target(
     rest: &str,
     original: &str,
 ) -> Result<(PackageName, VersionConstraint), ResolverError> {
-    if rest.is_empty()
-        || rest.starts_with('/')
-        || rest.contains([' ', '\t', '\n', '\r', '\\', '%', '?', '#'])
-    {
+    if rest.is_empty() || rest.starts_with('/') || rest.contains(['\\', '%', '?', '#']) {
         return Err(alias_error(original, "malformed npm: alias"));
     }
     let (name_str, range_str) = if let Some(after_scope) = rest.strip_prefix('@') {
@@ -3957,6 +4044,61 @@ mod cjs_graph_tests {
     }
 
     #[test]
+    fn directory_anchors_require_existing_owned_tree_paths() {
+        let mut fix = GraphFix::new();
+        fix.add(
+            "parent",
+            r#"{"name":"parent"}"#,
+            &[("src/main.js", ""), ("src/sub/value.js", "")],
+            &[],
+        );
+        let caller = parent("src/main.js");
+        for path in [
+            "__create_require__",
+            "src/__create_require__",
+            "src/sub/__create_require__",
+        ] {
+            assert!(fix.graph.caller_owns_instance_file(&caller, &parent(path)));
+        }
+        for path in [
+            "missing/__create_require__",
+            "src/subdir/__create_require__",
+            "src/not__create_require__",
+        ] {
+            assert!(!fix.graph.caller_owns_instance_file(&caller, &parent(path)));
+        }
+        assert!(
+            !fix.graph
+                .caller_owns_instance_file(&parent("fake.js"), &parent("src/__create_require__"))
+        );
+        let other = build_virtual_url(
+            "registry.npmjs.org",
+            &PackageName::parse("other").unwrap(),
+            "1.0.0",
+            "0",
+            "__create_require__",
+        )
+        .unwrap();
+        assert!(!fix.graph.caller_owns_instance_file(&caller, &other));
+    }
+
+    #[test]
+    fn npm_alias_accepts_prerelease_union() {
+        let spec = parse_dependency_spec(
+            "@typescript/native",
+            "npm:typescript@>=7.1.0-dev.20261009.1 || >=7.1.0-beta <7.1.0-dev",
+        )
+        .unwrap();
+        assert_eq!(spec.fetch_name.as_str(), "typescript");
+        let VersionConstraint::Range(range) = spec.constraint else {
+            panic!("expected range");
+        };
+        assert!(range.matches(&NpmVersion::parse("7.1.0-dev.20261009.1").unwrap()));
+        assert!(range.matches(&NpmVersion::parse("7.1.0-beta").unwrap()));
+        assert!(!range.matches(&NpmVersion::parse("7.1.0-alpha").unwrap()));
+    }
+
+    #[test]
     fn npm_alias_specs_accept_scoped_targets_and_reject_malformed() {
         let alias = parse_dependency_spec("react-is-18", "npm:react-is@^18.3.1").unwrap();
         assert_eq!(alias.bind_name.as_str(), "react-is-18");
@@ -3977,6 +4119,26 @@ mod cjs_graph_tests {
             assert!(
                 parse_dependency_spec("foo", bad).is_err(),
                 "expected `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn peer_specs_require_ranges_and_accept_empty_ranges() {
+        // npm and NpmRange treat an empty peer value as `*`.
+        let empty = parse_peer_dependency_spec("host", "").unwrap();
+        assert_eq!(empty.bind_name.as_str(), "host");
+        assert_eq!(empty.fetch_name.as_str(), "host");
+        assert!(empty.range.matches(&NpmVersion::parse("0.0.1").unwrap()));
+        assert!(empty.range.matches(&NpmVersion::parse("99.0.0").unwrap()));
+
+        // Aliases keep the range-only rule: a dist-tag is rejected.
+        let alias = parse_peer_dependency_spec("alias", "npm:host@^1.2.0").unwrap();
+        assert_eq!(alias.fetch_name.as_str(), "host");
+        for bad in ["latest", "npm:host@latest", "npm:host@next"] {
+            assert!(
+                parse_peer_dependency_spec("host", bad).is_err(),
+                "peer dist-tag `{bad}` must be rejected"
             );
         }
     }
