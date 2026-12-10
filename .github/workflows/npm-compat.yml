@@ -59,7 +59,7 @@ env:
   # Must stay aligned with `workspace.package.rust-version` in Cargo.toml,
   # `eng/size/toolchain`, and the other workflows.
   RUST_TOOLCHAIN: "1.100.0"
-  # Matches publish-npm-types.yml; only used to run the zero-dependency harness.
+  # Pinned for the zero-dependency npm-compat harness only.
   NODE_VERSION: "26.13.0"
 
 jobs:

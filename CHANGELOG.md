@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **Automated `@neotales/types-vaeljs` npm Deployment (`.github/workflows/publish-npm-types.yml`):**
+  - Temporarily removed the tag-driven npm deployment workflow pending npm setup. `eng/build-npm-types.py` and `eng/npm-types/README.md` remain, and `eng/build-npm-types.py --self-test` still runs in `ci.yml` (`fmt-and-lint`).
+
 ## [0.0.0-alpha.11] - 2026-12-08
 
 > **Alpha Pre-Release Notice:** `v0.0.0-alpha.11` supersedes the partial `v0.0.0-alpha.10` crates.io publish (crates 1–11 published; crate #12 `vaeljs-lite-core` failed tarball verification on a cross-crate `include_str!`). The GitHub Release for `v0.0.0-alpha.10` was cancelled, so `v0.0.0-alpha.11` is the full binary + 15-crate release for `vael:keepass`, `.vjs` / `.vts`, post-quantum `vael:age` / `vael:ssh`, and all updated `neotales-*` dependencies. No public API changes from `v0.0.0-alpha.10`. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`.
