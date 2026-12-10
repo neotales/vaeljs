@@ -676,7 +676,7 @@ impl FileResolver {
             Err(Error::new_resolving_message(
                 display_referrer(base),
                 display_specifier(name),
-                "not in vael.lock; run vjs install or pass --allow-remote. jsr: modules require remote module loading",
+                "jsr: modules require remote module loading (feature `remote` is not enabled)",
             ))
         }
         #[cfg(feature = "remote")]
@@ -793,7 +793,7 @@ impl FileResolver {
                     Error::new_resolving_message(
                         display_referrer(base),
                         display_specifier(name),
-                        format!("cannot resolve `{}`: {reason}", display_specifier(npm_spec)),
+                        reason,
                     )
                 })
         }

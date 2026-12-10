@@ -252,7 +252,7 @@
         const denote = Boolean(slashesDenoteHost);
         const slashed = Boolean(out.protocol && SLASHED_PROTOCOLS[out.protocol]);
         const hasSlashSlash = rest.startsWith("//");
-        if (hasSlashSlash && (slashed || denote || out.protocol === null && denote)) {
+        if (hasSlashSlash && (slashed || denote)) {
             out.slashes = true;
             rest = rest.slice(2);
             const slashAt = rest.indexOf("/");

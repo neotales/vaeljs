@@ -919,7 +919,7 @@ fn dir_entry_is_link(entry: &fs::DirEntry, file_type: &fs::FileType) -> Result<b
 ///
 /// Does not include `.` or `..` and does not follow symbolic links. On Windows,
 /// directory junctions and other reparse points are classified as symbolic links
-/// (not directories) via [`is_symlink_or_reparse`], so callers do not treat them
+/// (not directories) via `is_symlink_or_reparse`, so callers do not treat them
 /// as descendable directories. Fails closed with
 /// [`crate::fs::FsErrorCode::InvalidUtf8`] if any entry name is not valid UTF-8.
 ///

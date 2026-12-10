@@ -1441,7 +1441,7 @@ impl ZlibStreamTable {
 
     /// Sync-flushes `id`.
     ///
-    /// Encoder and decoder flushes go through [`BoundedOut`], so the same
+    /// Encoder and decoder flushes go through `BoundedOut`, so the same
     /// incremental output ceiling and compression-ratio cap as [`Self::write`]
     /// apply. A failed flush removes the handle; the caller must not reuse `id`.
     pub fn flush(&mut self, id: u32) -> Result<Vec<u8>, NodeCoreError> {

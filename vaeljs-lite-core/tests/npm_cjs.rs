@@ -375,6 +375,66 @@ fn no_npm_cjs_restores_the_old_error() {
 }
 
 #[test]
+fn no_npm_cjs_error_survives_macos_length_referrer() {
+    let base = tempfile::tempdir().unwrap();
+    // macOS `main.mjs` paths look like
+    // `/private/var/folders/9d/l02zfgrs7c16twd3wbpdmhkc0000gn/T/.tmpXXXXXX/main.mjs`
+    // (76 bytes). QuickJS keeps 255 bytes of the resolving error, so the file
+    // path must stay in that band: long enough that the old redundant
+    // `cannot resolve` prefix truncated the CommonJS reason, short enough that
+    // the reason itself still fits.
+    let canonical_base = fs::canonicalize(base.path()).unwrap();
+    let base_len = canonical_base.to_string_lossy().len();
+    const TARGET_FILE: usize = 76;
+    const FILE_SUFFIX: usize = "/main.mjs".len();
+    let extra = TARGET_FILE.saturating_sub(FILE_SUFFIX + base_len + 1);
+    let project = if extra == 0 {
+        base.path().to_path_buf()
+    } else {
+        base.path().join("p".repeat(extra))
+    };
+    fs::create_dir_all(&project).unwrap();
+    let cache = base.path().join("cache");
+    fs::create_dir_all(&cache).unwrap();
+    let cas = CasStore::new(&cache);
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"cjs-off","version":"1.0.0","main":"index.js"}"#,
+            ),
+            ("index.js", "module.exports = 1;\n"),
+        ],
+    );
+    lock_one(&project, "cjs-off", "1.0.0", &sri, &tree);
+    let main = write_file(
+        &project,
+        "main.mjs",
+        "import x from \"npm:cjs-off@1.0.0\";\n",
+    );
+    let main_len = fs::canonicalize(&main).unwrap().to_string_lossy().len();
+    assert!(
+        (70..=86).contains(&main_len),
+        "canonical main.mjs was {main_len} bytes; want the macOS ~76-byte band"
+    );
+    let err = Runtime::with_options(
+        RuntimeOptions::new()
+            .with_npm_cache_dir(&cache)
+            .with_npm_cjs(false),
+    )
+    .unwrap()
+    .run_file(&main)
+    .expect_err("cjs disabled");
+    assert!(
+        err.to_string()
+            .contains("CommonJS modules (.js without \"type\": \"module\") are not supported"),
+        "path {} bytes; {err}",
+        main.to_string_lossy().len()
+    );
+}
+
+#[test]
 fn dual_package_esm_promotion_extensionless_json_and_bare_builtin() {
     let project = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
@@ -540,13 +600,16 @@ if (globalThis.Buffer !== undefined) throw new Error("polluted");
     );
     write_file(root.path(), "dist/data.json", "{\"n\":4}\n");
     write_file(root.path(), "outside.js", "module.exports = 1;\n");
-    let outside = tempfile::tempdir().unwrap();
-    write_file(outside.path(), "secret.js", "module.exports = 9;\n");
-    std::os::unix::fs::symlink(
-        outside.path().join("secret.js"),
-        root.path().join("dist/escape.js"),
-    )
-    .unwrap();
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        write_file(outside.path(), "secret.js", "module.exports = 9;\n");
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.js"),
+            root.path().join("dist/escape.js"),
+        )
+        .unwrap();
+    }
     write_file(
         root.path(),
         "esm.mjs",

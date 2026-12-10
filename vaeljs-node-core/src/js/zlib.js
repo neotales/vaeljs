@@ -346,18 +346,17 @@
                 if (cb !== undefined && typeof cb !== "function") {
                     throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "callback must be a function");
                 }
-                if (kind === undefined || kind === null) {
-                    kind = this._kind === "brotliCompress" || this._kind === "brotliDecompress"
-                        ? zlibConstants.BROTLI_OPERATION_FLUSH
-                        : zlibConstants.Z_SYNC_FLUSH;
-                } else if (typeof kind !== "number") {
-                    throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "flush kind must be a number");
-                } else if (!isAcceptedFlushKind(kind)) {
-                    throw makeNodeError(
-                        makeRangeError,
-                        "ERR_OUT_OF_RANGE",
-                        "flush kind must be a zlib or brotli flush constant",
-                    );
+                if (kind !== undefined && kind !== null) {
+                    if (typeof kind !== "number") {
+                        throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "flush kind must be a number");
+                    }
+                    if (!isAcceptedFlushKind(kind)) {
+                        throw makeNodeError(
+                            makeRangeError,
+                            "ERR_OUT_OF_RANGE",
+                            "flush kind must be a zlib or brotli flush constant",
+                        );
+                    }
                 }
                 const fail = (err) => {
                     if (typeof cb === "function") {

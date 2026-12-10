@@ -540,13 +540,16 @@ if (globalThis.Buffer !== undefined) throw new Error("polluted");
     );
     write_file(root.path(), "dist/data.json", "{\"n\":4}\n");
     write_file(root.path(), "outside.js", "module.exports = 1;\n");
-    let outside = tempfile::tempdir().unwrap();
-    write_file(outside.path(), "secret.js", "module.exports = 9;\n");
-    std::os::unix::fs::symlink(
-        outside.path().join("secret.js"),
-        root.path().join("dist/escape.js"),
-    )
-    .unwrap();
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        write_file(outside.path(), "secret.js", "module.exports = 9;\n");
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.js"),
+            root.path().join("dist/escape.js"),
+        )
+        .unwrap();
+    }
     write_file(
         root.path(),
         "esm.mjs",

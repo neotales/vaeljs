@@ -47,6 +47,7 @@ impl NpmCjsPolicy {
         }
     }
 
+    #[cfg(feature = "npm")]
     pub(crate) fn mint_facade(&self, url: &str) {
         if url.starts_with("npm://") {
             self.minted_facades.borrow_mut().insert(url.to_owned());

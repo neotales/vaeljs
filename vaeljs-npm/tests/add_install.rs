@@ -424,7 +424,7 @@ fn advisory_lock_contention_fails_closed() {
     let cache = root.path().join("cache");
     fs::create_dir_all(cache.join("locks")).unwrap();
     let canon = fs::canonicalize(&dir).unwrap();
-    let digest = sha256_hex(std::os::unix::ffi::OsStrExt::as_bytes(canon.as_os_str()));
+    let digest = sha256_hex(&path_bytes(&canon));
     let lock_path = cache.join("locks").join(format!("project-{digest}.lock"));
     let held = fs::OpenOptions::new()
         .read(true)
@@ -454,6 +454,19 @@ fn advisory_lock_contention_fails_closed() {
     drop(held);
     let _ = Duration::from_millis(1);
     let _ = thread::current().id();
+}
+
+/// Bytes of a path for the project-lock digest. Matches `install::path_bytes`.
+fn path_bytes(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().into_owned().into_bytes()
+    }
 }
 
 #[test]

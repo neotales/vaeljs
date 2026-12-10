@@ -1,6 +1,6 @@
 // Confined CommonJS runtime shared by vaeljs-core and vaeljs-lite-core.
 //
-// Factory: (cjsHost, getBuiltinModule) => runtime
+// Factory: function createNpmCjsRuntime(cjsHost, getBuiltinModule)
 //
 // Rust resolves and confines. This script evaluates. It does not assign
 // Buffer, process, or timers onto globalThis. globalThis is passed only as
@@ -24,7 +24,7 @@
 //
 // Phase 2B registers this source as vael-npm-cjs:runtime and wires cjsHost.
 // Phase 2b's local entrypoint calls runLocalCjsFile. Do not copy this file.
-(cjsHost, getBuiltinModule) => {
+function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
     const cache = new Map();
     const MAX_REQUIRE_DEPTH = 64;
     let depth = 0;

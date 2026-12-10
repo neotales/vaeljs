@@ -169,6 +169,10 @@ impl LocalCjsRoot {
     /// the path could not be interpreted. A symlink that escapes is `Ok(None)`.
     pub fn gate(&self, filename: &str) -> Result<Option<(String, String)>, LocalCjsError> {
         let path = filename_to_path(filename)?;
+        let path = match self.re_root_to_canonical(&path) {
+            Ok(path) => path,
+            Err(_) => return Ok(None),
+        };
         match self.confined_canonical(&path) {
             Ok(canonical) => {
                 if !canonical.starts_with(&self.canonical) || canonical == self.canonical {
@@ -262,16 +266,17 @@ impl LocalCjsRoot {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| self.canonical.clone())
         };
-        let joined = if Path::new(specifier).is_absolute() {
+        // `/etc/passwd` is not `Path::is_absolute()` on Windows. An absolute
+        // drive path (`C:\...`) is still allowed when it re-roots inside this
+        // root, so `require(path.join(__dirname, "x.js"))` keeps working.
+        let joined = if specifier.starts_with('/') || Path::new(specifier).is_absolute() {
             PathBuf::from(specifier)
         } else {
             lexical_join(&parent_dir, specifier)
         };
+        let joined = self.re_root_to_canonical(&joined)?;
         if !lexical_inside(&self.canonical, &joined) {
-            return Err(LocalCjsError::new(
-                "ERR_UNSUPPORTED",
-                "require() path escaped the confined local CommonJS root",
-            ));
+            return Err(outside_root());
         }
         self.probe(&joined)
     }
@@ -418,13 +423,11 @@ impl LocalCjsRoot {
     }
 
     fn contained_regular_file(&self, lexical: &Path) -> Result<Option<PathBuf>, LocalCjsError> {
-        if !lexical_inside(&self.canonical, lexical) {
-            return Err(LocalCjsError::new(
-                "ERR_UNSUPPORTED",
-                "require() path escaped the confined local CommonJS root",
-            ));
+        let lexical = self.re_root_to_canonical(lexical)?;
+        if !lexical_inside(&self.canonical, &lexical) {
+            return Err(outside_root());
         }
-        match self.confined_canonical(lexical) {
+        match self.confined_canonical(&lexical) {
             Ok(canonical) => {
                 let meta = fs::symlink_metadata(&canonical).map_err(|err| {
                     LocalCjsError::new(
@@ -456,13 +459,11 @@ impl LocalCjsRoot {
     /// directory link within the root still resolves, and the final open still
     /// refuses a swapped symlink.
     fn confined_canonical(&self, candidate: &Path) -> Result<PathBuf, LocalCjsError> {
-        if !lexical_inside(&self.canonical, candidate) {
-            return Err(LocalCjsError::new(
-                "ERR_UNSUPPORTED",
-                "require() path escaped the confined local CommonJS root",
-            ));
+        let candidate = self.re_root_to_canonical(candidate)?;
+        if !lexical_inside(&self.canonical, &candidate) {
+            return Err(outside_root());
         }
-        let relative = relative_components(&self.canonical, candidate)?;
+        let relative = relative_components(&self.canonical, &candidate)?;
         if relative.is_empty() {
             return Err(LocalCjsError::new(
                 "ERR_UNSUPPORTED",
@@ -848,6 +849,96 @@ fn escaped() -> LocalCjsError {
     )
 }
 
+fn outside_root() -> LocalCjsError {
+    LocalCjsError::new(
+        "ERR_UNSUPPORTED",
+        "require() path escaped the confined local CommonJS root",
+    )
+}
+
+/// Maps a caller path onto the canonical root without walking inside it.
+///
+/// [`LocalCjsRoot::open`] stores the canonical directory (`/private/var/...`
+/// on macOS, `\\?\C:\...` on Windows). Callers may still pass the path they
+/// opened (`/var/...` or `C:\...`). Ancestors at or above that boundary are
+/// canonicalized only to recover the alias. The relative tail is joined
+/// lexically and is never canonicalized; `confined_canonical` still walks each
+/// component under the root with `symlink_metadata`.
+impl LocalCjsRoot {
+    fn re_root_to_canonical(&self, candidate: &Path) -> Result<PathBuf, LocalCjsError> {
+        let normalized = lexical_normalize(candidate);
+        if lexical_inside(&self.canonical, &normalized) {
+            return Ok(normalized);
+        }
+        let Some(start) = normalized.parent() else {
+            return Err(outside_root());
+        };
+        let mut ancestor = start.to_path_buf();
+        loop {
+            if let Ok(canon) = fs::canonicalize(&ancestor)
+                && canon == self.canonical
+            {
+                return join_unwalked_tail(&self.canonical, &ancestor, &normalized);
+            }
+            let Some(parent) = ancestor.parent() else {
+                break;
+            };
+            if parent == ancestor {
+                break;
+            }
+            ancestor = parent.to_path_buf();
+        }
+        Err(outside_root())
+    }
+}
+
+/// Lexically normalizes `.` and `..` without touching the filesystem.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::ParentDir) | None => out.push(component.as_os_str()),
+                Some(Component::RootDir | Component::Prefix(_) | Component::CurDir) => {}
+            },
+            Component::Normal(_) | Component::RootDir | Component::Prefix(_) => {
+                out.push(component.as_os_str());
+            }
+        }
+    }
+    out
+}
+
+/// Joins the raw, unwalked tail of `full` after `ancestor` onto `canonical`.
+///
+/// The tail must be non-empty and contain only [`Component::Normal`]. A `..`
+/// or a root component here would let a path escape after the boundary match.
+fn join_unwalked_tail(
+    canonical: &Path,
+    ancestor: &Path,
+    full: &Path,
+) -> Result<PathBuf, LocalCjsError> {
+    let ancestor_comps: Vec<_> = ancestor.components().collect();
+    let full_comps: Vec<_> = full.components().collect();
+    if full_comps.len() <= ancestor_comps.len()
+        || full_comps[..ancestor_comps.len()] != ancestor_comps
+    {
+        return Err(outside_root());
+    }
+    let mut joined = canonical.to_path_buf();
+    for component in full_comps.iter().skip(ancestor_comps.len()) {
+        match component {
+            Component::Normal(part) => joined.push(part),
+            _ => return Err(outside_root()),
+        }
+    }
+    Ok(joined)
+}
+
 fn is_cross_boundary_caller(caller: &str) -> bool {
     let lower = caller.trim().to_ascii_lowercase();
     lower.starts_with("npm:")
@@ -1028,8 +1119,26 @@ fn is_node_addon(path: &Path) -> bool {
     extension_lower(path).as_deref() == Some("node")
 }
 
+/// Identity string for `__filename` and `__dirname`.
+///
+/// Windows `fs::canonicalize` returns a verbatim `\\?\` path. A regular drive
+/// path is stripped to `C:\...` so `require(path.join(__dirname, "x.js"))` does
+/// not start with `\\` and fail `is_unc_specifier`. Verbatim UNC
+/// (`\\?\UNC\...`) is left unchanged.
 fn path_id(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
+    strip_verbatim_disk_prefix(&path.to_string_lossy())
+}
+
+/// `\\?\C:\...` becomes `C:\...`. `\\?\UNC\...` is unchanged.
+fn strip_verbatim_disk_prefix(text: &str) -> String {
+    let Some(rest) = text.strip_prefix(r"\\?\") else {
+        return text.to_owned();
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return rest.to_owned();
+    }
+    text.to_owned()
 }
 
 fn looks_like_bare(specifier: &str) -> bool {
@@ -1253,5 +1362,94 @@ mod tests {
         let bad = File::open(&outside_file).unwrap();
         let err = verify_opened_fd(&bad, root.path()).expect_err("outside fd");
         assert_eq!(err.code, "ERR_UNSUPPORTED");
+    }
+
+    #[test]
+    fn resolve_rejects_slash_absolute_specifier() {
+        let (_dir, root) = root_with(&[("dist/index.js", "module.exports = 1;\n")]);
+        let parent = root.path().join("dist/index.js");
+        let err = root
+            .resolve(&parent.to_string_lossy(), "/etc/passwd", |_| false)
+            .expect_err("absolute slash specifier");
+        assert_eq!(err.code, "ERR_UNSUPPORTED");
+    }
+
+    #[test]
+    fn verbatim_disk_prefix_is_stripped_for_drive_paths_only() {
+        assert_eq!(strip_verbatim_disk_prefix(r"\\?\C:\foo\bar"), r"C:\foo\bar");
+        assert_eq!(
+            strip_verbatim_disk_prefix(r"\\?\UNC\server\share"),
+            r"\\?\UNC\server\share"
+        );
+        assert_eq!(strip_verbatim_disk_prefix(r"C:\foo"), r"C:\foo");
+        assert_eq!(
+            strip_verbatim_disk_prefix("/var/folders/x"),
+            "/var/folders/x"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_alias_root_reroots_without_following_escapes() {
+        let real = tempfile::tempdir().unwrap();
+        let alias_parent = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir_all(real.path().join("dist")).unwrap();
+        fs::write(real.path().join("dist/index.js"), "module.exports = 1;\n").unwrap();
+        fs::write(outside.path().join("secret.js"), "module.exports = 9;\n").unwrap();
+        fs::write(
+            alias_parent.path().join("outside.js"),
+            "module.exports = 3;\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.js"),
+            real.path().join("dist/escape.js"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), real.path().join("legit")).unwrap();
+        let alias_root = alias_parent.path().join("alias_root");
+        std::os::unix::fs::symlink(real.path(), &alias_root).unwrap();
+
+        let root = LocalCjsRoot::open(&alias_root).unwrap();
+        let alias_file = alias_root.join("dist/index.js");
+        let alias_file_s = alias_file.to_string_lossy();
+        assert!(
+            root.gate(&alias_file_s).unwrap().is_some(),
+            "alias path must gate inside the canonical root"
+        );
+        let source = root
+            .read_source(&alias_file_s)
+            .expect("read via alias path");
+        assert!(source.contains("module.exports = 1"));
+
+        let file_escape = alias_root.join("dist/escape.js");
+        let file_err = root
+            .read_source(&file_escape.to_string_lossy())
+            .expect_err("file symlink out of the root");
+        assert_eq!(file_err.code, "ERR_UNSUPPORTED");
+        assert!(root.gate(&file_escape.to_string_lossy()).unwrap().is_none());
+
+        let dir_escape = alias_root.join("legit/secret.js");
+        let dir_err = root
+            .read_source(&dir_escape.to_string_lossy())
+            .expect_err("directory symlink out of the root");
+        assert_eq!(dir_err.code, "ERR_UNSUPPORTED");
+        assert!(root.gate(&dir_escape.to_string_lossy()).unwrap().is_none());
+
+        let lexical_escape = alias_root
+            .join("dist")
+            .join("..")
+            .join("..")
+            .join("outside.js");
+        let lexical_err = root
+            .read_source(&lexical_escape.to_string_lossy())
+            .expect_err("lexical .. must not leave the root");
+        assert_eq!(lexical_err.code, "ERR_UNSUPPORTED");
+        assert!(
+            root.gate(&lexical_escape.to_string_lossy())
+                .unwrap()
+                .is_none()
+        );
     }
 }

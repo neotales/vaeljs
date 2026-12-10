@@ -1466,13 +1466,9 @@ impl Runtime {
 
         #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
         let npm_for_cjs = Rc::clone(&npm);
-        #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
-        let _ = local_cjs_root;
-        #[cfg(all(
-            not(feature = "npm"),
-            feature = "node-compat",
-            not(target_arch = "wasm32")
-        ))]
+        // `local_cjs_root` does not exist on wasm32. When `node-compat` is on
+        // and the target is not wasm32, the closure below reads it.
+        #[cfg(all(not(feature = "node-compat"), not(target_arch = "wasm32")))]
         let _ = local_cjs_root;
 
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]

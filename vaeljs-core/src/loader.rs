@@ -230,7 +230,7 @@ pub(crate) struct FileModuleLoader {
     /// source to the module map, which registers the module under its final
     /// URL and aliases the requested URL to it.
     entry: RefCell<Option<PreparedEntry>>,
-    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
     cjs_minted: RefCell<Option<Rc<RefCell<std::collections::HashSet<String>>>>>,
     /// Observes the requested and final URLs of a remote module before it is
     /// registered.
@@ -274,7 +274,7 @@ impl FileModuleLoader {
             host_modules: HostModuleTable::default(),
             entry: RefCell::new(None),
             final_url_observer: RefCell::new(None),
-            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
             cjs_minted: RefCell::new(None),
         }
     }
@@ -303,13 +303,13 @@ impl FileModuleLoader {
             host_modules: HostModuleTable::default(),
             entry: RefCell::new(None),
             final_url_observer: RefCell::new(None),
-            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
             cjs_minted: RefCell::new(None),
         }
     }
 
     /// Records CJS facade URLs minted by this isolate's loader.
-    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
     pub(crate) fn set_cjs_minted(&self, minted: Rc<RefCell<std::collections::HashSet<String>>>) {
         *self.cjs_minted.borrow_mut() = Some(minted);
     }

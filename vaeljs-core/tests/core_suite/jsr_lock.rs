@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -217,9 +216,13 @@ fn tampered_cas_blob_fails_closed() {
         .get("/mod.ts")
         .unwrap();
     let blob = CasStore::new(&cache).blob_path(&file.sha256).unwrap();
-    let mut perms = fs::metadata(&blob).unwrap().permissions();
-    perms.set_mode(0o644);
-    fs::set_permissions(&blob, perms).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&blob).unwrap().permissions();
+        perms.set_mode(0o644);
+        fs::set_permissions(&blob, perms).unwrap();
+    }
     fs::write(&blob, b"export const tampered = true;\n").unwrap();
     let direct = write_file(
         &dir,
@@ -279,9 +282,13 @@ fn import_map_jsr_with_remote_offline_loads_from_cas_without_network() {
         .get("/mod.ts")
         .unwrap();
     let blob = CasStore::new(&cache).blob_path(&file.sha256).unwrap();
-    let mut perms = fs::metadata(&blob).unwrap().permissions();
-    perms.set_mode(0o644);
-    fs::set_permissions(&blob, perms).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&blob).unwrap().permissions();
+        perms.set_mode(0o644);
+        fs::set_permissions(&blob, perms).unwrap();
+    }
     fs::write(&blob, b"export const tampered = true;\n").unwrap();
     let err = Runtime::with_options(
         RuntimeOptions::new()

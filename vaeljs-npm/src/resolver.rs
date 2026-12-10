@@ -848,7 +848,7 @@ impl ResolvedNpmGraph {
 
     /// Classifies an already-resolved `npm://` URL, including CommonJS and JSON.
     ///
-    /// This does not use [`package_module_format`](vaeljs_module_policy::package_module_format).
+    /// This does not use [`package_module_format`].
     /// `--no-npm-cjs` callers keep [`Self::load_module_verified`].
     pub fn classify_url(&self, url: &Url) -> Result<NpmResolvedFile, ResolverError> {
         let parsed = parse_virtual_url(url)?;
@@ -2604,7 +2604,7 @@ impl ProjectPackageResolver {
     ///
     /// When `allow_cjs` is true, declared npm dependencies resolve with
     /// [`ResolveMode::EsmWithCjs`]. Local project files stay on
-    /// [`package_module_format`](vaeljs_module_policy::package_module_format).
+    /// [`package_module_format`].
     pub fn resolve_specifier_with_cjs(
         &self,
         specifier: &str,

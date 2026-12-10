@@ -12,6 +12,7 @@ use std::rc::Rc;
 use deno_core::JsRuntime;
 use deno_core::OpState;
 use deno_core::op2;
+#[cfg(feature = "npm")]
 use deno_core::url::Url;
 use deno_core::v8;
 use serde::Serialize;
@@ -64,6 +65,7 @@ impl NpmCjsPolicy {
     }
 
     /// Shared mint set so the module loader can record a facade it just emitted.
+    #[cfg(feature = "npm")]
     pub(crate) fn minted_handle(&self) -> Rc<RefCell<HashSet<String>>> {
         Rc::clone(&self.minted_facades)
     }
@@ -447,6 +449,7 @@ fn can_create(policy: &NpmCjsPolicy, filename: &str, caller: Option<&str>) -> Cj
     }
 }
 
+#[cfg(feature = "npm")]
 fn npm_dirname(url: &Url) -> String {
     npm_dirname_str(url.as_str())
 }

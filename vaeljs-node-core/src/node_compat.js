@@ -1976,7 +1976,7 @@
 
     function parseStdioSlot(value) {
         if (value === null || value === undefined) return "pipe";
-        if (typeof value === "number" || (typeof value === "object" && value !== null)) {
+        if (typeof value === "number" || typeof value === "object") {
             unsupportedChild("numeric file descriptors and stream objects are not supported for stdio");
         }
         if (typeof value !== "string") {
