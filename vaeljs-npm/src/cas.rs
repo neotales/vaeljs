@@ -123,6 +123,7 @@ impl CasStore {
                 &version_path,
                 CACHE_LAYOUT_VERSION.as_bytes(),
                 0o644,
+                true,
             );
         }
         Ok(())
@@ -139,10 +140,33 @@ impl CasStore {
     /// Stores `bytes` atomically (`0444` on Unix) in `cas/sha256/<aa>/<bb>/<digest>`.
     ///
     /// If the target CAS blob already exists, its on-disk size and SHA-256
-    /// digest are verified before accepting it; corrupted pre-existing CAS
-    /// blobs fail closed with [`CasError::IntegrityMismatch`] or
-    /// [`CasError::SizeMismatch`].
+    /// digest are verified. A matching blob is reused. A corrupt, truncated, or
+    /// non-regular file at that path is replaced by an atomic rename so a torn
+    /// blob from an earlier crash does not stay wedged. The new blob is
+    /// `fsync`ed before rename.
     pub fn write_verified(&self, bytes: &[u8]) -> Result<CasDigest, CasError> {
+        self.write_verified_inner(bytes, true)
+    }
+
+    /// Stores `bytes` like [`Self::write_verified`], without per-blob `fsync`.
+    ///
+    /// The write is still an atomic temp-file rename with SHA-256 verification,
+    /// `O_NOFOLLOW` reads, and read-only permissions. Callers that ingest a
+    /// tarball use this for member blobs and `fsync` the `.tree` manifest once
+    /// at the end. An existing blob that fails the SHA-256 or size check is
+    /// replaced, so a later retry of the same bytes self-heals a torn file.
+    ///
+    /// This return is not power-loss durable. Blob data and the blob's parent
+    /// directory are not `fsync`ed before the `.tree` rename. A crash after
+    /// `.tree` is durable and before the blob bytes hit disk can leave a
+    /// successful ingest whose next read fails [`CasError::IntegrityMismatch`]
+    /// or [`CasError::NotRegularFile`]. That read still fails closed. Rewriting
+    /// the same bytes replaces the torn blob.
+    pub fn write_verified_deferred(&self, bytes: &[u8]) -> Result<CasDigest, CasError> {
+        self.write_verified_inner(bytes, false)
+    }
+
+    fn write_verified_inner(&self, bytes: &[u8], sync: bool) -> Result<CasDigest, CasError> {
         if bytes.len() > self.max_file_bytes {
             return Err(CasError::TooLarge {
                 size: bytes.len() as u64,
@@ -155,12 +179,26 @@ impl CasStore {
         let target = self.blob_path(&digest)?;
 
         if target.exists() {
-            // Verify existing blob instead of trusting or blindly overwriting corruption.
-            let _existing = read_verified_file(&target, &digest, Some(size), self.max_file_bytes)?;
-            return Ok(CasDigest {
-                sha256: digest,
-                size,
-            });
+            match read_verified_file(&target, &digest, Some(size), self.max_file_bytes) {
+                Ok(_) => {
+                    return Ok(CasDigest {
+                        sha256: digest,
+                        size,
+                    });
+                }
+                // A torn or tampered blob from an earlier crash must not stay
+                // wedged. Replace it. A matching blob was returned above.
+                Err(CasError::IntegrityMismatch { .. })
+                | Err(CasError::SizeMismatch { .. })
+                | Err(CasError::NotRegularFile) => {
+                    atomic_write_file(&self.tmp_dir(), &target, bytes, 0o444, sync)?;
+                    return Ok(CasDigest {
+                        sha256: digest,
+                        size,
+                    });
+                }
+                Err(other) => return Err(other),
+            }
         }
 
         if let Some(parent) = target.parent() {
@@ -169,7 +207,7 @@ impl CasStore {
                 reason: err.to_string(),
             })?;
         }
-        atomic_write_file(&self.tmp_dir(), &target, bytes, 0o444)?;
+        atomic_write_file(&self.tmp_dir(), &target, bytes, 0o444, sync)?;
 
         Ok(CasDigest {
             sha256: digest,
@@ -326,11 +364,15 @@ pub fn read_verified_file(
 
 /// Atomically writes `bytes` into `target` via a private temporary file in
 /// `tmp_dir`, setting `mode` (e.g., `0o444`) on Unix before renaming.
+///
+/// `sync` `fsync`s the temp file before rename. Tarball member blobs pass
+/// `false` and sync the `.tree` commit once; manifest writes pass `true`.
 pub(crate) fn atomic_write_file(
     tmp_dir: &Path,
     target: &Path,
     bytes: &[u8],
     mode: u32,
+    sync: bool,
 ) -> Result<(), CasError> {
     create_dir_mode(tmp_dir, 0o700)?;
     if let Some(parent) = target.parent() {
@@ -360,10 +402,12 @@ pub(crate) fn atomic_write_file(
             operation: "write temp file",
             reason: err.to_string(),
         })?;
-        file.sync_data().map_err(|err| CasError::Io {
-            operation: "sync temp file",
-            reason: err.to_string(),
-        })?;
+        if sync {
+            file.sync_data().map_err(|err| CasError::Io {
+                operation: "sync temp file",
+                reason: err.to_string(),
+            })?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -388,6 +432,57 @@ pub(crate) fn atomic_write_file(
         let _ = fs::remove_file(&tmp_path);
     }
     write_res
+}
+
+/// Best-effort `fsync` of the directory that contains `path`.
+///
+/// The `.tree` file data is `fsync`ed before rename. This call runs only after
+/// that rename has already published the manifest. Parent-directory sync makes
+/// the directory entry durable on filesystems that support it. It is
+/// best-effort: a failure here does not roll the rename back and must not be
+/// reported as a failed ingest.
+///
+/// On Unix the directory is opened read-only and `sync_all` is called.
+/// `ENOSYS`, `EINVAL`, `EBADF`, and `EROFS` are ignored, as is any other open
+/// or sync error, because the bytes are already committed. On Windows,
+/// `File::open` of a directory fails with `ERROR_ACCESS_DENIED` unless
+/// `FILE_FLAG_BACKUP_SEMANTICS` is set, and directory `sync_all` is unsupported
+/// on some filesystems. The open uses that flag and any failure is ignored, so
+/// a successful `.tree` rename is never turned into `CasError::Io`.
+pub(crate) fn sync_parent_dir(path: &Path) -> Result<(), CasError> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    #[cfg(unix)]
+    {
+        match OpenOptions::new().read(true).open(parent) {
+            Ok(dir) => {
+                if let Err(err) = dir.sync_all() {
+                    let _ = err;
+                }
+            }
+            Err(err) => {
+                let _ = err;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows rejects a plain directory open. `FILE_FLAG_BACKUP_SEMANTICS`
+        // is the documented way to open one; failure is still best-effort.
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        if let Ok(dir) = opts.open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
 }
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
@@ -498,5 +593,68 @@ mod tests {
             cas.read_verified(&digest.sha256, digest.size),
             Err(CasError::IntegrityMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn deferred_write_round_trips_and_rejects_tampering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = CasStore::new(tmp.path());
+        let body = b"export const deferred = 1;\n";
+        let digest = cas.write_verified_deferred(body).unwrap();
+        assert_eq!(
+            cas.read_verified(&digest.sha256, digest.size).unwrap(),
+            body
+        );
+        let blob_path = cas.blob_path(&digest.sha256).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&blob_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o444);
+            fs::set_permissions(&blob_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let mut tampered = body.to_vec();
+        tampered[0] = b'X';
+        fs::write(&blob_path, &tampered).unwrap();
+        assert!(matches!(
+            cas.read_verified(&digest.sha256, digest.size),
+            Err(CasError::IntegrityMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn rewrite_self_heals_a_tampered_or_truncated_blob() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = CasStore::new(tmp.path());
+        let body = b"export const healed = 1;\n";
+        let digest = cas.write_verified_deferred(body).unwrap();
+        let blob_path = cas.blob_path(&digest.sha256).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&blob_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        fs::write(&blob_path, &body[..4]).unwrap();
+        let healed = cas.write_verified_deferred(body).unwrap();
+        assert_eq!(healed.sha256, digest.sha256);
+        assert_eq!(
+            cas.read_verified(&digest.sha256, digest.size).unwrap(),
+            body
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&blob_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let mut tampered = body.to_vec();
+        tampered[0] = b'X';
+        fs::write(&blob_path, &tampered).unwrap();
+        let again = cas.write_verified(body).unwrap();
+        assert_eq!(again.sha256, digest.sha256);
+        assert_eq!(
+            cas.read_verified(&digest.sha256, digest.size).unwrap(),
+            body
+        );
     }
 }

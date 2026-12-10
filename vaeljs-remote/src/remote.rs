@@ -532,6 +532,10 @@ pub struct RemoteResponse {
 }
 
 /// One request, including the validators for a conditional GET.
+///
+/// `#[non_exhaustive]` so a later field does not break downstream struct
+/// literals. This crate constructs requests; transports read the public fields.
+#[non_exhaustive]
 pub struct RemoteRequest<'a> {
     /// The URL to request, without a fragment.
     pub url: &'a Url,
@@ -543,6 +547,19 @@ pub struct RemoteRequest<'a> {
     pub if_modified_since: Option<&'a str>,
     /// Optional `Authorization` header value for HTTPS registry requests.
     pub authorization: Option<&'a str>,
+    /// Optional `Accept` header value.
+    ///
+    /// Sent on the initial request and on every conditional revalidation
+    /// (`If-None-Match` / `If-Modified-Since`) of a cached representation, so
+    /// the validator matches the representation that was stored. `None` sends
+    /// no `Accept` header and keeps the historical URL-only cache key, so
+    /// entries written before `Accept` was part of the identity still hit.
+    /// `Some` is a different representation (`Vary: Accept`): it is stored and
+    /// revalidated under its own key and is never served for a request that
+    /// sent a different `Accept`, including none. Callers that need the npm
+    /// abbreviated packument set this to `application/vnd.npm.install-v1+json`
+    /// and must not set it on tarball URLs.
+    pub accept: Option<&'a str>,
 }
 
 /// Performs one request without following redirects.
@@ -758,11 +775,18 @@ impl RemoteClient {
     /// With a cache, the token comes from a persistent per-key revision file
     /// updated under the interprocess lock, so it does not depend on the wall
     /// clock. Without a cache there is nothing to order across processes.
-    fn next_request_generation(&self, url: &Url, deadline: Instant) -> Option<String> {
+    fn next_request_generation(
+        &self,
+        url: &Url,
+        accept: Option<&str>,
+        deadline: Instant,
+    ) -> Option<String> {
         if let Some(cache) = &self.cache {
             // A failed revision means publication ordering is unknown. The
             // fetch may continue, but it must not publish over newer state.
-            return cache.next_revision(url, deadline).ok();
+            // The revision file is per representation, so an abbreviated
+            // packument cannot suppress a full-packument publish.
+            return cache.next_revision_for(url, accept, deadline).ok();
         }
         let revision = self.local_revision.fetch_add(1, Ordering::SeqCst) + 1;
         Some(format!("{revision:020}"))
@@ -791,7 +815,7 @@ impl RemoteClient {
 
     /// Fetches one imported module.
     pub fn fetch(&self, requested: &Url) -> Result<FetchedModule, RemoteError> {
-        self.fetch_impl(requested, false, None, None)
+        self.fetch_impl(requested, false, None, None, None)
     }
 
     /// Fetches one resource, optionally attaching an `Authorization` header to
@@ -806,7 +830,24 @@ impl RemoteClient {
         requested: &Url,
         authorization: Option<&str>,
     ) -> Result<FetchedModule, RemoteError> {
-        self.fetch_impl(requested, false, authorization, None)
+        self.fetch_impl(requested, false, authorization, None, None)
+    }
+
+    /// Fetches one resource, optionally attaching `Authorization` and `Accept`.
+    ///
+    /// [`Self::fetch_with_authorization`] is unchanged and sends no `Accept`.
+    /// `accept` is sent on the initial request and on every conditional
+    /// revalidation of the same representation. A cached body is a hit only
+    /// when it was stored for the same `Accept` (`None` keeps the historical
+    /// URL-only key). An empty value, a non-ASCII byte, or a CR/LF is rejected
+    /// so the header cannot be injected. The rejected value is not echoed.
+    pub fn fetch_with_accept(
+        &self,
+        requested: &Url,
+        authorization: Option<&str>,
+        accept: Option<&str>,
+    ) -> Result<FetchedModule, RemoteError> {
+        self.fetch_impl(requested, false, authorization, None, accept)
     }
 
     /// Fetches one resource with an optional `Authorization` header and a
@@ -821,7 +862,29 @@ impl RemoteClient {
         authorization: Option<&str>,
         allow_redirect: &dyn Fn(&Url) -> bool,
     ) -> Result<FetchedModule, RemoteError> {
-        self.fetch_impl(requested, false, authorization, Some(allow_redirect))
+        self.fetch_impl(requested, false, authorization, Some(allow_redirect), None)
+    }
+
+    /// Like [`Self::fetch_with_scoped_authorization`], also sending `accept` on
+    /// the initial request and on conditional revalidation.
+    ///
+    /// `Authorization` is still stripped on a cross-origin redirect or when
+    /// `allow_redirect` returns false. `Accept` is preserved across those hops
+    /// so a redirected packument keeps the same representation.
+    pub fn fetch_with_scoped_accept(
+        &self,
+        requested: &Url,
+        authorization: Option<&str>,
+        allow_redirect: &dyn Fn(&Url) -> bool,
+        accept: Option<&str>,
+    ) -> Result<FetchedModule, RemoteError> {
+        self.fetch_impl(
+            requested,
+            false,
+            authorization,
+            Some(allow_redirect),
+            accept,
+        )
     }
 
     /// Fetches the entry module before the runtime consumes itself.
@@ -829,7 +892,7 @@ impl RemoteClient {
     /// A failed entry fetch releases its slot, so a preflight failure does not
     /// spend the graph budget.
     pub fn fetch_entry(&self, requested: &Url) -> Result<FetchedModule, RemoteError> {
-        self.fetch_impl(requested, true, None, None)
+        self.fetch_impl(requested, true, None, None, None)
     }
 
     /// Performs one HTTPS GET and does not follow redirects.
@@ -863,6 +926,7 @@ impl RemoteClient {
                     if_none_match: None,
                     if_modified_since: None,
                     authorization: None,
+                    accept: None,
                 },
                 headers,
             )
@@ -909,6 +973,7 @@ impl RemoteClient {
         entry_mode: bool,
         authorization: Option<&str>,
         redirect_auth_filter: Option<&dyn Fn(&Url) -> bool>,
+        accept: Option<&str>,
     ) -> Result<FetchedModule, RemoteError> {
         validate_url(requested)?;
         if authorization
@@ -917,6 +982,12 @@ impl RemoteClient {
             return Err(RemoteError::RequestFailed {
                 url: display_url(requested),
                 reason: "invalid authorization header".to_owned(),
+            });
+        }
+        if accept.is_some_and(|value| !is_safe_accept(value)) {
+            return Err(RemoteError::RequestFailed {
+                url: display_url(requested),
+                reason: "invalid accept header".to_owned(),
             });
         }
         if self.options.timeout.is_zero() {
@@ -942,6 +1013,7 @@ impl RemoteClient {
             &mut admission,
             authorization,
             redirect_auth_filter,
+            accept,
         );
         if result.is_err() && entry_mode {
             // The runtime has not run any module, so no redaction URL from this
@@ -969,13 +1041,15 @@ impl RemoteClient {
         final_url: &Url,
         redirects: u32,
         initial_generation: Option<&str>,
+        accept: Option<&str>,
         deadline: Instant,
     ) {
         if redirects == 0 || redirects > DEFAULT_MAX_REDIRECTS || initial == final_url {
             return;
         }
         if let (Some(generation), Some(cache)) = (initial_generation, &self.cache) {
-            let _ = cache.store_redirect_if_newer(initial, final_url, generation, deadline);
+            let _ =
+                cache.store_redirect_if_newer_for(initial, accept, final_url, generation, deadline);
         }
     }
 
@@ -985,6 +1059,7 @@ impl RemoteClient {
         admission: &mut Admission<'_>,
         authorization: Option<&str>,
         redirect_auth_filter: Option<&dyn Fn(&Url) -> bool>,
+        accept: Option<&str>,
     ) -> Result<FetchedModule, RemoteError> {
         let deadline = Instant::now()
             .checked_add(self.options.timeout)
@@ -1009,9 +1084,9 @@ impl RemoteClient {
             let cached = if bypass_cache {
                 None
             } else {
-                self.cache
-                    .as_ref()
-                    .and_then(|cache| cache.load(&current, self.options.max_module_bytes))
+                self.cache.as_ref().and_then(|cache| {
+                    cache.load_for(&current, accept, self.options.max_module_bytes)
+                })
             };
             if let Some(cached) = &cached
                 && cached.is_fresh(now)
@@ -1023,7 +1098,7 @@ impl RemoteClient {
                         if let (Some(gen0), Some(cache)) =
                             (initial_generation.as_deref(), &self.cache)
                         {
-                            let _ = cache.tombstone_if_newer(&initial, gen0, deadline);
+                            let _ = cache.tombstone_if_newer_for(&initial, accept, gen0, deadline);
                         }
                     } else {
                         self.publish_redirect_pointer(
@@ -1031,6 +1106,7 @@ impl RemoteClient {
                             &current,
                             redirects,
                             initial_generation.as_deref(),
+                            accept,
                             deadline,
                         );
                     }
@@ -1052,7 +1128,7 @@ impl RemoteClient {
             let request_generation = if bypass_cache {
                 None
             } else {
-                self.next_request_generation(&current, deadline)
+                self.next_request_generation(&current, accept, deadline)
             };
             if redirects == 0 {
                 initial_generation = request_generation.clone();
@@ -1072,6 +1148,10 @@ impl RemoteClient {
                     if_none_match: etag,
                     if_modified_since: last_modified,
                     authorization: active_auth,
+                    // Same Accept on the conditional GET. The cached entry was
+                    // loaded for this Accept, so its ETag names this
+                    // representation and not another Vary: Accept body.
+                    accept,
                 })
                 .map_err(|reason| RemoteError::RequestFailed {
                     url: display_url(&current),
@@ -1122,8 +1202,9 @@ impl RemoteClient {
                     (request_generation.as_deref(), &self.cache)
                 {
                     if directives.no_store {
-                        let _ = cache.tombstone_revalidated(
+                        let _ = cache.tombstone_revalidated_for(
                             &current,
+                            accept,
                             &expected_representation,
                             generation,
                             deadline,
@@ -1132,11 +1213,12 @@ impl RemoteClient {
                             && current != initial
                             && let Some(gen0) = initial_generation.as_deref()
                         {
-                            let _ = cache.tombstone_if_newer(&initial, gen0, deadline);
+                            let _ = cache.tombstone_if_newer_for(&initial, accept, gen0, deadline);
                         }
                     } else if cache
-                        .merge_revalidated(
+                        .merge_revalidated_for(
                             &current,
+                            accept,
                             &update,
                             &expected_representation,
                             generation,
@@ -1149,7 +1231,8 @@ impl RemoteClient {
                     {
                         if redirect_no_store {
                             if let Some(gen0) = initial_generation.as_deref() {
-                                let _ = cache.tombstone_if_newer(&initial, gen0, deadline);
+                                let _ =
+                                    cache.tombstone_if_newer_for(&initial, accept, gen0, deadline);
                             }
                         } else {
                             self.publish_redirect_pointer(
@@ -1157,6 +1240,7 @@ impl RemoteClient {
                                 &current,
                                 redirects,
                                 initial_generation.as_deref(),
+                                accept,
                                 deadline,
                             );
                         }
@@ -1180,7 +1264,7 @@ impl RemoteClient {
                         && let (Some(gen0), Some(cache)) =
                             (initial_generation.as_deref(), &self.cache)
                     {
-                        let _ = cache.tombstone_if_newer(&initial, gen0, deadline);
+                        let _ = cache.tombstone_if_newer_for(&initial, accept, gen0, deadline);
                     }
                 }
                 let Some(location) = response.location.as_deref() else {
@@ -1246,12 +1330,12 @@ impl RemoteClient {
                     (request_generation.as_deref(), &self.cache)
             {
                 if directives.no_store {
-                    let _ = cache.tombstone_if_newer(&current, generation, deadline);
+                    let _ = cache.tombstone_if_newer_for(&current, accept, generation, deadline);
                     if redirects > 0
                         && current != initial
                         && let Some(gen0) = initial_generation.as_deref()
                     {
-                        let _ = cache.tombstone_if_newer(&initial, gen0, deadline);
+                        let _ = cache.tombstone_if_newer_for(&initial, accept, gen0, deadline);
                     }
                 } else {
                     let entry = CachedModule {
@@ -1274,13 +1358,16 @@ impl RemoteClient {
                         representation,
                         content_type: response_content_type.clone(),
                     };
-                    if cache.store_if_newer(&current, &entry, deadline).is_ok()
+                    if cache
+                        .store_if_newer_for(&current, accept, &entry, deadline)
+                        .is_ok()
                         && redirects > 0
                         && current != initial
                     {
                         if redirect_no_store {
                             if let Some(gen0) = initial_generation.as_deref() {
-                                let _ = cache.tombstone_if_newer(&initial, gen0, deadline);
+                                let _ =
+                                    cache.tombstone_if_newer_for(&initial, accept, gen0, deadline);
                             }
                         } else {
                             self.publish_redirect_pointer(
@@ -1288,6 +1375,7 @@ impl RemoteClient {
                                 &current,
                                 redirects,
                                 initial_generation.as_deref(),
+                                accept,
                                 deadline,
                             );
                         }
@@ -1354,6 +1442,18 @@ fn request_url(url: &Url) -> Url {
 /// log line even though it is part of the cache key.
 pub fn display_url(url: &Url) -> String {
     diagnostic_url(url).to_string()
+}
+
+/// Returns true when `value` is safe to send as an `Accept` header.
+///
+/// Rejects empty values, non-ASCII bytes, and CR/LF so a caller cannot inject
+/// a second header. The value is not echoed in errors.
+fn is_safe_accept(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() || byte == b' ' || byte == b'\t')
+        && !value.bytes().any(|byte| byte == b'\r' || byte == b'\n')
 }
 
 /// Returns a URL safe to pass to a diagnostic producer.
@@ -1763,40 +1863,74 @@ impl Cache {
     }
 
     /// Returns the canonical cache key: the URL without credentials or a
-    /// fragment.
-    fn key(url: &Url) -> String {
+    /// fragment, plus `Accept` when the request selected a representation.
+    ///
+    /// `accept: None` keeps the historical URL-only key so entries written
+    /// before `Accept` was part of the identity still hit. A present `Accept`
+    /// is a different representation (`Vary: Accept`) and is keyed as
+    /// `{url}\0accept={value}`. The NUL never appears in a file name: the key
+    /// is hashed. A full packument is therefore never served for an abbreviated
+    /// request, and `If-None-Match` / `If-Modified-Since` are taken only from
+    /// the entry stored for the same `Accept`.
+    fn key(url: &Url, accept: Option<&str>) -> String {
         let mut key = url.clone();
         let _ = key.set_username("");
         let _ = key.set_password(None);
         key.set_fragment(None);
-        key.to_string()
+        match accept {
+            Some(accept) => format!("{key}\0accept={accept}"),
+            None => key.to_string(),
+        }
     }
 
-    /// Returns the hashed file name for a URL.
+    /// Returns the hashed file name for a URL and optional `Accept`.
     ///
-    /// Hashing keeps the host, path, and query out of the file name. The key is
-    /// the canonical URL including its query.
-    fn path(&self, url: &Url) -> PathBuf {
-        let digest = Sha256::digest(Self::key(url).as_bytes());
+    /// Hashing keeps the host, path, query, and `Accept` out of the file name.
+    fn path_for(&self, url: &Url, accept: Option<&str>) -> PathBuf {
+        let digest = Sha256::digest(Self::key(url, accept).as_bytes());
         self.dir.join(hex_encode(&digest))
     }
 
-    fn tombstone_path(&self, url: &Url) -> PathBuf {
-        let mut path = self.path(url).into_os_string();
+    /// Returns the hashed file name for a URL with no `Accept`.
+    ///
+    /// Tests use this historical key. Production loads go through
+    /// [`Self::path_for`].
+    #[cfg(test)]
+    fn path(&self, url: &Url) -> PathBuf {
+        self.path_for(url, None)
+    }
+
+    fn tombstone_path_for(&self, url: &Url, accept: Option<&str>) -> PathBuf {
+        let mut path = self.path_for(url, accept).into_os_string();
         path.push(".tomb");
         PathBuf::from(path)
     }
 
-    fn revision_path(&self, url: &Url) -> PathBuf {
-        let mut path = self.path(url).into_os_string();
+    #[cfg(test)]
+    fn tombstone_path(&self, url: &Url) -> PathBuf {
+        self.tombstone_path_for(url, None)
+    }
+
+    fn revision_path_for(&self, url: &Url, accept: Option<&str>) -> PathBuf {
+        let mut path = self.path_for(url, accept).into_os_string();
         path.push(".rev");
         PathBuf::from(path)
     }
 
-    fn redirect_path(&self, url: &Url) -> PathBuf {
-        let mut path = self.path(url).into_os_string();
+    #[cfg(test)]
+    fn revision_path(&self, url: &Url) -> PathBuf {
+        self.revision_path_for(url, None)
+    }
+
+    fn redirect_path_for(&self, url: &Url, accept: Option<&str>) -> PathBuf {
+        let mut path = self.path_for(url, accept).into_os_string();
         path.push(".redir");
         PathBuf::from(path)
+    }
+
+    #[cfg(test)]
+    fn redirect_path(&self, url: &Url) -> PathBuf {
+        self.redirect_path_for(url, None)
     }
 
     /// Opens an entry and reads its bounded header and metadata block.
@@ -1804,8 +1938,17 @@ impl Cache {
     /// The returned reader is positioned at the body and is the same file
     /// handle used for the metadata, so a concurrent rename cannot mix two
     /// entries. The caller must check `expected_length` before allocating.
+    #[cfg(test)]
     fn open_entry(&self, url: &Url) -> Option<(BufReader<File>, CachedModule, usize, String)> {
-        let path = self.path(url);
+        self.open_entry_for(url, None)
+    }
+
+    fn open_entry_for(
+        &self,
+        url: &Url,
+        accept: Option<&str>,
+    ) -> Option<(BufReader<File>, CachedModule, usize, String)> {
+        let path = self.path_for(url, accept);
         let file = open_regular_nofollow(&path).ok()?;
         let mut reader = BufReader::new(file);
         let magic = read_line_bounded(&mut reader, 64)?;
@@ -1825,19 +1968,37 @@ impl Cache {
     }
 
     /// Returns the metadata for an entry, without reading the body.
-    fn read_metadata(&self, url: &Url) -> Option<(CachedModule, usize, String)> {
-        let (_reader, entry, expected_length, expected_digest) = self.open_entry(url)?;
+    fn read_metadata_for(
+        &self,
+        url: &Url,
+        accept: Option<&str>,
+    ) -> Option<(CachedModule, usize, String)> {
+        let (_reader, entry, expected_length, expected_digest) =
+            self.open_entry_for(url, accept)?;
         Some((entry, expected_length, expected_digest))
     }
 
-    /// Loads an entry, returning `None` when it is absent, tombstoned,
-    /// superseded by a newer redirect pointer, corrupt, or oversized.
+    /// Loads an entry stored with no `Accept`.
+    ///
+    /// [`Self::load_for`] is the representation-aware load. This wrapper keeps
+    /// the historical URL-only key for tests.
+    #[cfg(test)]
     fn load(&self, url: &Url, max_body: usize) -> Option<CachedModule> {
-        let tomb = self.read_tombstone_state(url);
+        self.load_for(url, None, max_body)
+    }
+
+    /// Loads the entry for `url` and `accept`.
+    ///
+    /// `accept: None` is the historical URL-only key. A present `Accept` does
+    /// not see that entry, and a URL-only load does not see an abbreviated
+    /// packument. Returns `None` when the entry is absent, tombstoned,
+    /// superseded by a newer redirect pointer, corrupt, or oversized.
+    fn load_for(&self, url: &Url, accept: Option<&str>, max_body: usize) -> Option<CachedModule> {
+        let tomb = self.read_tombstone_state_for(url, accept);
         if matches!(tomb, TombstoneState::Corrupt) {
             return None;
         }
-        let EntryState::Present(entry) = self.load_entry_state(url, max_body) else {
+        let EntryState::Present(entry) = self.load_entry_state_for(url, accept, max_body) else {
             return None;
         };
         if let TombstoneState::Present(tomb_gen) = tomb
@@ -1845,7 +2006,7 @@ impl Cache {
         {
             return None;
         }
-        match self.read_redirect_state(url) {
+        match self.read_redirect_state_for(url, accept) {
             RedirectState::Corrupt => return None,
             RedirectState::Present(redirect)
                 if redirect.generation.as_str() > entry.generation.as_str() =>
@@ -1854,7 +2015,7 @@ impl Cache {
             }
             _ => {}
         }
-        match self.read_tombstone_state(url) {
+        match self.read_tombstone_state_for(url, accept) {
             TombstoneState::Corrupt => return None,
             TombstoneState::Present(tomb_gen) if tomb_gen.as_str() >= entry.generation.as_str() => {
                 return None;
@@ -1865,7 +2026,11 @@ impl Cache {
     }
 
     fn load_entry_state(&self, url: &Url, max_body: usize) -> EntryState {
-        let path = self.path(url);
+        self.load_entry_state_for(url, None, max_body)
+    }
+
+    fn load_entry_state_for(&self, url: &Url, accept: Option<&str>, max_body: usize) -> EntryState {
+        let path = self.path_for(url, accept);
         let file = match open_regular_nofollow(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1973,7 +2138,7 @@ impl Cache {
         validate_url(url)?;
         let mut current = request_url(url);
         let mut visited = BTreeSet::new();
-        visited.insert(Self::key(&current));
+        visited.insert(Self::key(&current, None));
         let mut hops = 0u32;
         loop {
             let tomb = self.read_tombstone_state(&current);
@@ -2029,7 +2194,7 @@ impl Cache {
                 return Ok(None);
             };
             let target = request_url(&redirect.target);
-            let target_key = Self::key(&target);
+            let target_key = Self::key(&target, None);
             if visited.contains(&target_key) {
                 return Err(RemoteError::RedirectLoop {
                     url: display_url(url),
@@ -2054,11 +2219,22 @@ impl Cache {
         }
     }
 
-    /// Acquires the per-key publication lock.
+    /// Acquires the per-key publication lock for a URL with no `Accept`.
+    #[cfg(test)]
     fn lock(&self, url: &Url, deadline: Instant) -> std::io::Result<CacheLock> {
+        self.lock_for(url, None, deadline)
+    }
+
+    /// Acquires the publication lock for one URL and `Accept` representation.
+    fn lock_for(
+        &self,
+        url: &Url,
+        accept: Option<&str>,
+        deadline: Instant,
+    ) -> std::io::Result<CacheLock> {
         ensure_cache_dir_ready(&self.dir)?;
         let deadline = deadline.min(Instant::now() + CACHE_LOCK_BUDGET);
-        let mut lock_path = self.path(url).into_os_string();
+        let mut lock_path = self.path_for(url, accept).into_os_string();
         lock_path.push(".lock");
         let lock_path = PathBuf::from(lock_path);
         #[cfg(windows)]
@@ -2099,9 +2275,24 @@ impl Cache {
     /// and is never removed when the body or tombstone changes. It therefore
     /// remains monotonic across processes even if the system clock moves
     /// backwards.
+    #[cfg(test)]
     fn next_revision(&self, url: &Url, deadline: Instant) -> std::io::Result<String> {
-        let _lock = self.lock(url, deadline)?;
-        let path = self.revision_path(url);
+        self.next_revision_for(url, None, deadline)
+    }
+
+    /// Allocates the next request-order revision for one representation.
+    ///
+    /// `accept: None` uses the historical URL-only revision file. A present
+    /// `Accept` has its own file so generations do not interleave across
+    /// `Vary: Accept` bodies.
+    fn next_revision_for(
+        &self,
+        url: &Url,
+        accept: Option<&str>,
+        deadline: Instant,
+    ) -> std::io::Result<String> {
+        let _lock = self.lock_for(url, accept, deadline)?;
+        let path = self.revision_path_for(url, accept);
         let current = open_regular_nofollow(&path)
             .ok()
             .and_then(|file| {
@@ -2131,7 +2322,11 @@ impl Cache {
     }
 
     fn read_tombstone_state(&self, url: &Url) -> TombstoneState {
-        let file = match open_regular_nofollow(&self.tombstone_path(url)) {
+        self.read_tombstone_state_for(url, None)
+    }
+
+    fn read_tombstone_state_for(&self, url: &Url, accept: Option<&str>) -> TombstoneState {
+        let file = match open_regular_nofollow(&self.tombstone_path_for(url, accept)) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return TombstoneState::Absent;
@@ -2157,7 +2352,11 @@ impl Cache {
     }
 
     fn read_redirect_state(&self, url: &Url) -> RedirectState {
-        let file = match open_regular_nofollow(&self.redirect_path(url)) {
+        self.read_redirect_state_for(url, None)
+    }
+
+    fn read_redirect_state_for(&self, url: &Url, accept: Option<&str>) -> RedirectState {
+        let file = match open_regular_nofollow(&self.redirect_path_for(url, accept)) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return RedirectState::Absent;
@@ -2206,19 +2405,24 @@ impl Cache {
         }
     }
 
-    /// Returns the highest published generation across any valid tombstone,
-    /// redirect pointer, or entry metadata present for `url`.
+    /// Returns the highest published generation for the URL-only representation.
+    #[cfg(test)]
     fn state(&self, url: &Url) -> Option<String> {
+        self.state_for(url, None)
+    }
+
+    /// Returns the highest published generation for one `Accept` representation.
+    fn state_for(&self, url: &Url, accept: Option<&str>) -> Option<String> {
         let mut best: Option<String> = None;
-        if let TombstoneState::Present(generation) = self.read_tombstone_state(url) {
+        if let TombstoneState::Present(generation) = self.read_tombstone_state_for(url, accept) {
             best = Some(best.map_or(generation.clone(), |current| current.max(generation)));
         }
-        if let RedirectState::Present(redirect) = self.read_redirect_state(url) {
+        if let RedirectState::Present(redirect) = self.read_redirect_state_for(url, accept) {
             best = Some(best.map_or(redirect.generation.clone(), |current| {
                 current.max(redirect.generation)
             }));
         }
-        if let Some((entry, _, _)) = self.read_metadata(url) {
+        if let Some((entry, _, _)) = self.read_metadata_for(url, accept) {
             best = Some(best.map_or(entry.generation.clone(), |current| {
                 current.max(entry.generation)
             }));
@@ -2229,36 +2433,48 @@ impl Cache {
     /// Writes an entry atomically, returning a filesystem error on failure.
     #[cfg(test)]
     fn store(&self, url: &Url, entry: &CachedModule) -> std::io::Result<()> {
-        let _lock = self.lock(url, Instant::now() + Duration::from_secs(5))?;
-        self.write_entry(url, entry)?;
-        let _ = std::fs::remove_file(self.tombstone_path(url));
-        let _ = std::fs::remove_file(self.redirect_path(url));
+        let _lock = self.lock_for(url, None, Instant::now() + Duration::from_secs(5))?;
+        self.write_entry_for(url, None, entry)?;
+        let _ = std::fs::remove_file(self.tombstone_path_for(url, None));
+        let _ = std::fs::remove_file(self.redirect_path_for(url, None));
         Ok(())
     }
 
-    /// Publishes a fresh `200` only when its request is newer than the current
-    /// generation, redirect pointer, or tombstone.
+    /// Publishes a fresh `200` for the URL-only representation.
+    #[cfg(test)]
     fn store_if_newer(
         &self,
         url: &Url,
         entry: &CachedModule,
         deadline: Instant,
     ) -> std::io::Result<bool> {
-        let _lock = self.lock(url, deadline)?;
+        self.store_if_newer_for(url, None, entry, deadline)
+    }
+
+    /// Publishes a fresh `200` only when its request is newer than the current
+    /// generation, redirect pointer, or tombstone of the same `Accept`.
+    fn store_if_newer_for(
+        &self,
+        url: &Url,
+        accept: Option<&str>,
+        entry: &CachedModule,
+        deadline: Instant,
+    ) -> std::io::Result<bool> {
+        let _lock = self.lock_for(url, accept, deadline)?;
         if self
-            .state(url)
+            .state_for(url, accept)
             .is_some_and(|current| current.as_str() >= entry.generation.as_str())
         {
             return Ok(false);
         }
-        self.write_entry(url, entry)?;
-        let _ = std::fs::remove_file(self.tombstone_path(url));
-        let _ = std::fs::remove_file(self.redirect_path(url));
+        self.write_entry_for(url, accept, entry)?;
+        let _ = std::fs::remove_file(self.tombstone_path_for(url, accept));
+        let _ = std::fs::remove_file(self.redirect_path_for(url, accept));
         Ok(true)
     }
 
-    /// Publishes a bounded redirect pointer only when its request is newer than
-    /// the current entry, redirect pointer, or tombstone.
+    /// Publishes a bounded redirect pointer for the URL-only representation.
+    #[cfg(test)]
     fn store_redirect_if_newer(
         &self,
         url: &Url,
@@ -2266,16 +2482,29 @@ impl Cache {
         generation: &str,
         deadline: Instant,
     ) -> std::io::Result<bool> {
-        let _lock = self.lock(url, deadline)?;
+        self.store_redirect_if_newer_for(url, None, target, generation, deadline)
+    }
+
+    /// Publishes a bounded redirect pointer only when its request is newer than
+    /// the current entry, redirect pointer, or tombstone of the same `Accept`.
+    fn store_redirect_if_newer_for(
+        &self,
+        url: &Url,
+        accept: Option<&str>,
+        target: &Url,
+        generation: &str,
+        deadline: Instant,
+    ) -> std::io::Result<bool> {
+        let _lock = self.lock_for(url, accept, deadline)?;
         if self
-            .state(url)
+            .state_for(url, accept)
             .is_some_and(|current| current.as_str() >= generation)
         {
             return Ok(false);
         }
-        self.write_redirect(url, target, generation)?;
-        let _ = std::fs::remove_file(self.path(url));
-        let _ = std::fs::remove_file(self.tombstone_path(url));
+        self.write_redirect_for(url, accept, target, generation)?;
+        let _ = std::fs::remove_file(self.path_for(url, accept));
+        let _ = std::fs::remove_file(self.tombstone_path_for(url, accept));
         Ok(true)
     }
 
@@ -2285,6 +2514,7 @@ impl Cache {
     /// Fields absent from the `304` keep the current entry's value, so a newer
     /// `304` built from an old snapshot cannot undo a directive supplied by an
     /// earlier revalidation.
+    #[cfg(test)]
     fn merge_revalidated(
         &self,
         url: &Url,
@@ -2294,11 +2524,40 @@ impl Cache {
         deadline: Instant,
         max_body: usize,
     ) -> std::io::Result<bool> {
-        let _lock = self.lock(url, deadline)?;
-        if !matches!(self.read_tombstone_state(url), TombstoneState::Absent) {
+        self.merge_revalidated_for(
+            url,
+            None,
+            update,
+            expected_representation,
+            generation,
+            deadline,
+            max_body,
+        )
+    }
+
+    /// Merges a `304` into the entry stored for the same `Accept`.
+    ///
+    /// A validator from another representation is never applied: `load_for`
+    /// only returns the matching key, so a mismatched `Accept` is a miss.
+    #[allow(clippy::too_many_arguments)]
+    fn merge_revalidated_for(
+        &self,
+        url: &Url,
+        accept: Option<&str>,
+        update: &RevalidationUpdate,
+        expected_representation: &str,
+        generation: &str,
+        deadline: Instant,
+        max_body: usize,
+    ) -> std::io::Result<bool> {
+        let _lock = self.lock_for(url, accept, deadline)?;
+        if !matches!(
+            self.read_tombstone_state_for(url, accept),
+            TombstoneState::Absent
+        ) {
             return Ok(false);
         }
-        let Some(mut current) = self.load(url, max_body) else {
+        let Some(mut current) = self.load_for(url, accept, max_body) else {
             return Ok(false);
         };
         if current.representation != expected_representation
@@ -2320,9 +2579,9 @@ impl Cache {
             current.last_modified = Some(last_modified.clone());
         }
         current.generation = generation.to_string();
-        self.write_entry(url, &current)?;
-        let _ = std::fs::remove_file(self.tombstone_path(url));
-        let _ = std::fs::remove_file(self.redirect_path(url));
+        self.write_entry_for(url, accept, &current)?;
+        let _ = std::fs::remove_file(self.tombstone_path_for(url, accept));
+        let _ = std::fs::remove_file(self.redirect_path_for(url, accept));
         Ok(true)
     }
 
@@ -2354,18 +2613,23 @@ impl Cache {
 
     /// Publishes a `304` `no-store` tombstone only when the current
     /// representation still matches and its request is not older.
-    fn tombstone_revalidated(
+    /// Publishes a `304` `no-store` tombstone only for the matching `Accept`.
+    fn tombstone_revalidated_for(
         &self,
         url: &Url,
+        accept: Option<&str>,
         expected_representation: &str,
         generation: &str,
         deadline: Instant,
     ) -> std::io::Result<bool> {
-        let _lock = self.lock(url, deadline)?;
-        if !matches!(self.read_tombstone_state(url), TombstoneState::Absent) {
+        let _lock = self.lock_for(url, accept, deadline)?;
+        if !matches!(
+            self.read_tombstone_state_for(url, accept),
+            TombstoneState::Absent
+        ) {
             return Ok(false);
         }
-        let Some((current, _, _)) = self.read_metadata(url) else {
+        let Some((current, _, _)) = self.read_metadata_for(url, accept) else {
             return Ok(false);
         };
         if current.representation != expected_representation
@@ -2373,34 +2637,56 @@ impl Cache {
         {
             return Ok(false);
         }
-        self.write_tombstone(url, generation)?;
-        let _ = std::fs::remove_file(self.path(url));
-        let _ = std::fs::remove_file(self.redirect_path(url));
+        self.write_tombstone_for(url, accept, generation)?;
+        let _ = std::fs::remove_file(self.path_for(url, accept));
+        let _ = std::fs::remove_file(self.redirect_path_for(url, accept));
         Ok(true)
     }
 
-    /// Publishes a `no-store` tombstone only when its request is newer than the
-    /// current generation.
+    /// Publishes a `no-store` tombstone for the URL-only representation.
+    #[cfg(test)]
     fn tombstone_if_newer(
         &self,
         url: &Url,
         generation: &str,
         deadline: Instant,
     ) -> std::io::Result<bool> {
-        let _lock = self.lock(url, deadline)?;
+        self.tombstone_if_newer_for(url, None, generation, deadline)
+    }
+
+    /// Publishes a `no-store` tombstone only when its request is newer than the
+    /// current generation of the same `Accept`.
+    fn tombstone_if_newer_for(
+        &self,
+        url: &Url,
+        accept: Option<&str>,
+        generation: &str,
+        deadline: Instant,
+    ) -> std::io::Result<bool> {
+        let _lock = self.lock_for(url, accept, deadline)?;
         if self
-            .state(url)
+            .state_for(url, accept)
             .is_some_and(|current| current.as_str() >= generation)
         {
             return Ok(false);
         }
-        self.write_tombstone(url, generation)?;
-        let _ = std::fs::remove_file(self.path(url));
-        let _ = std::fs::remove_file(self.redirect_path(url));
+        self.write_tombstone_for(url, accept, generation)?;
+        let _ = std::fs::remove_file(self.path_for(url, accept));
+        let _ = std::fs::remove_file(self.redirect_path_for(url, accept));
         Ok(true)
     }
 
+    #[cfg(test)]
     fn write_tombstone(&self, url: &Url, generation: &str) -> std::io::Result<()> {
+        self.write_tombstone_for(url, None, generation)
+    }
+
+    fn write_tombstone_for(
+        &self,
+        url: &Url,
+        accept: Option<&str>,
+        generation: &str,
+    ) -> std::io::Result<()> {
         ensure_cache_dir_ready(&self.dir)?;
         let temporary = self.dir.join(format!(
             ".tomb-{}-{}-{}",
@@ -2417,7 +2703,7 @@ impl Cache {
             }
             writeln!(file, "{TOMBSTONE_MAGIC}\n{generation}")?;
             drop(file);
-            rename_replacing(&temporary, &self.tombstone_path(url))
+            rename_replacing(&temporary, &self.tombstone_path_for(url, accept))
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&temporary);
@@ -2425,7 +2711,18 @@ impl Cache {
         result
     }
 
+    #[cfg(test)]
     fn write_redirect(&self, url: &Url, target: &Url, generation: &str) -> std::io::Result<()> {
+        self.write_redirect_for(url, None, target, generation)
+    }
+
+    fn write_redirect_for(
+        &self,
+        url: &Url,
+        accept: Option<&str>,
+        target: &Url,
+        generation: &str,
+    ) -> std::io::Result<()> {
         ensure_cache_dir_ready(&self.dir)?;
         let metadata = format!(
             "generation={generation}\ntarget={}\n",
@@ -2452,7 +2749,7 @@ impl Cache {
             }
             write!(file, "{REDIRECT_MAGIC}\n{}\n{metadata}", metadata.len())?;
             drop(file);
-            rename_replacing(&temporary, &self.redirect_path(url))
+            rename_replacing(&temporary, &self.redirect_path_for(url, accept))
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&temporary);
@@ -2460,10 +2757,20 @@ impl Cache {
         result
     }
 
+    #[cfg(test)]
     fn write_entry(&self, url: &Url, entry: &CachedModule) -> std::io::Result<()> {
+        self.write_entry_for(url, None, entry)
+    }
+
+    fn write_entry_for(
+        &self,
+        url: &Url,
+        accept: Option<&str>,
+        entry: &CachedModule,
+    ) -> std::io::Result<()> {
         ensure_cache_dir_ready(&self.dir)?;
         let metadata = entry.metadata();
-        let path = self.path(url);
+        let path = self.path_for(url, accept);
         let temporary = self.dir.join(format!(
             ".tmp-{}-{}-{}",
             std::process::id(),
@@ -2946,6 +3253,9 @@ impl RemoteTransport for UreqTransport {
         if let Some(authorization) = request.authorization {
             call = call.set("Authorization", authorization);
         }
+        if let Some(accept) = request.accept {
+            call = call.set("Accept", accept);
+        }
         let response = match call.call() {
             Ok(response) => response,
             // A 4xx or 5xx response still carries a status, headers, and a
@@ -3006,6 +3316,9 @@ impl RemoteTransport for UreqTransport {
         // Registry auth stays on RemoteRequest. Extra headers cannot inject it.
         if let Some(authorization) = request.authorization {
             call = call.set("Authorization", authorization);
+        }
+        if let Some(accept) = request.accept {
+            call = call.set("Accept", accept);
         }
         for (name, value) in headers {
             if name.eq_ignore_ascii_case("authorization") {
@@ -3201,7 +3514,7 @@ mod tests {
     use super::RemoteTransport;
     use super::hex_encode;
 
-    type SeenRequest = (String, Option<String>, Option<String>);
+    type SeenRequest = (String, Option<String>, Option<String>, Option<String>);
 
     /// Records requested URLs and replies from a queue of responses.
     struct ScriptedTransport {
@@ -3224,6 +3537,7 @@ mod tests {
                 request.url.to_string(),
                 request.if_none_match.map(str::to_owned),
                 request.if_modified_since.map(str::to_owned),
+                request.accept.map(str::to_owned),
             ));
             if self.responses.lock().expect("responses lock").is_empty() {
                 return Err("no scripted response".to_string());
@@ -3294,8 +3608,13 @@ mod tests {
         assert_eq!(
             *saw.seen.lock().expect("seen"),
             [
-                ("https://example.test/start.js".to_string(), None, None),
-                ("https://example.test/next.js".to_string(), None, None)
+                (
+                    "https://example.test/start.js".to_string(),
+                    None,
+                    None,
+                    None
+                ),
+                ("https://example.test/next.js".to_string(), None, None, None)
             ]
         );
     }
@@ -3630,6 +3949,178 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[1].1.as_deref(), Some("\"v1\""));
         assert_eq!(seen[1].2.as_deref(), Some("Wed, 21 Oct 2015 07:28:00 GMT"));
+        assert_eq!(seen[1].3, None);
+    }
+
+    #[test]
+    fn conditional_revalidation_preserves_the_accept_header() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let transport = ScriptedTransport::new(vec![
+            RemoteResponse {
+                status: 200,
+                location: None,
+                declared_length: None,
+                etag: Some("\"abbr\"".to_string()),
+                last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".to_string()),
+                cache_control: Some("max-age=0".to_string()),
+                date: None,
+                age: None,
+                content_type: Some("application/vnd.npm.install-v1+json".to_string()),
+                body: Box::new(std::io::Cursor::new(b"{\"name\":\"pkg\"}".to_vec())),
+            },
+            RemoteResponse {
+                status: 304,
+                location: None,
+                declared_length: None,
+                etag: Some("\"abbr\"".to_string()),
+                last_modified: None,
+                cache_control: Some("max-age=0".to_string()),
+                date: None,
+                age: None,
+                content_type: None,
+                body: Box::new(std::io::Cursor::new(Vec::new())),
+            },
+        ]);
+        let saw = Arc::clone(&transport);
+        let options = RemoteOptions::new().with_cache_dir(dir.path());
+        let url = Url::parse("https://registry.npmjs.org/pkg").expect("url");
+        let accept = "application/vnd.npm.install-v1+json";
+
+        client(options.clone(), Arc::clone(&transport))
+            .fetch_with_accept(&url, None, Some(accept))
+            .expect("first");
+        let second = client(options, Arc::clone(&transport))
+            .fetch_with_accept(&url, None, Some(accept))
+            .expect("revalidated");
+        assert_eq!(second.body, b"{\"name\":\"pkg\"}");
+        let seen = saw.seen.lock().expect("seen");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].3.as_deref(), Some(accept));
+        assert_eq!(seen[1].1.as_deref(), Some("\"abbr\""));
+        assert_eq!(seen[1].2.as_deref(), Some("Wed, 21 Oct 2015 07:28:00 GMT"));
+        assert_eq!(
+            seen[1].3.as_deref(),
+            Some(accept),
+            "conditional revalidation must resend Accept"
+        );
+    }
+
+    #[test]
+    fn fresh_cache_entry_is_not_reused_across_accept_values() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let url = Url::parse("https://registry.npmjs.org/pkg").expect("url");
+        let accept = "application/vnd.npm.install-v1+json";
+        let full = b"{\"name\":\"pkg\",\"versions\":{\"1.0.0\":{}}}";
+        let abbreviated = b"{\"name\":\"pkg\",\"modified\":\"abbr\"}";
+
+        let store_none = ScriptedTransport::new(vec![RemoteResponse {
+            status: 200,
+            location: None,
+            declared_length: None,
+            etag: Some("\"full\"".to_string()),
+            last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".to_string()),
+            cache_control: Some("max-age=3600".to_string()),
+            date: None,
+            age: None,
+            content_type: Some("application/json".to_string()),
+            body: Box::new(std::io::Cursor::new(full.to_vec())),
+        }]);
+        let options = RemoteOptions::new().with_cache_dir(dir.path());
+        client(options.clone(), store_none)
+            .fetch_with_accept(&url, None, None)
+            .expect("store full packument");
+
+        let abbreviated_transport = ScriptedTransport::new(vec![RemoteResponse {
+            status: 200,
+            location: None,
+            declared_length: None,
+            etag: Some("\"abbr\"".to_string()),
+            last_modified: None,
+            cache_control: Some("max-age=3600".to_string()),
+            date: None,
+            age: None,
+            content_type: Some(accept.to_string()),
+            body: Box::new(std::io::Cursor::new(abbreviated.to_vec())),
+        }]);
+        let saw = Arc::clone(&abbreviated_transport);
+        let fetched = client(options, abbreviated_transport)
+            .fetch_with_accept(&url, None, Some(accept))
+            .expect("abbreviated must not reuse the full entry");
+        assert_eq!(fetched.body, abbreviated);
+        let seen = saw.seen.lock().expect("seen");
+        assert_eq!(seen.len(), 1, "a different Accept must contact the origin");
+        assert_eq!(seen[0].1, None, "must not revalidate the other Accept");
+        assert_eq!(seen[0].2, None);
+        assert_eq!(seen[0].3.as_deref(), Some(accept));
+        drop(seen);
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store_accept = ScriptedTransport::new(vec![RemoteResponse {
+            status: 200,
+            location: None,
+            declared_length: None,
+            etag: Some("\"abbr\"".to_string()),
+            last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".to_string()),
+            cache_control: Some("max-age=3600".to_string()),
+            date: None,
+            age: None,
+            content_type: Some(accept.to_string()),
+            body: Box::new(std::io::Cursor::new(abbreviated.to_vec())),
+        }]);
+        let options = RemoteOptions::new().with_cache_dir(dir.path());
+        client(options.clone(), store_accept)
+            .fetch_with_accept(&url, None, Some(accept))
+            .expect("store abbreviated");
+        let full_transport = ScriptedTransport::new(vec![RemoteResponse {
+            status: 200,
+            location: None,
+            declared_length: None,
+            etag: None,
+            last_modified: None,
+            cache_control: Some("max-age=60".to_string()),
+            date: None,
+            age: None,
+            content_type: Some("application/json".to_string()),
+            body: Box::new(std::io::Cursor::new(full.to_vec())),
+        }]);
+        let saw = Arc::clone(&full_transport);
+        let fetched = client(options, full_transport)
+            .fetch(&url)
+            .expect("full fetch must not reuse the abbreviated entry");
+        assert_eq!(fetched.body, full);
+        let seen = saw.seen.lock().expect("seen");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].1, None);
+        assert_eq!(seen[0].3, None);
+    }
+
+    #[test]
+    fn fetch_with_accept_rejects_unsafe_header_without_echoing_it() {
+        let transport = ScriptedTransport::new(vec![]);
+        let client = client(RemoteOptions::new().without_cache(), transport);
+        let url = Url::parse("https://example.test/mod.js").expect("url");
+        let bad = [
+            "application/json\r\nX-Injected: 1",
+            "application/json\nX-Injected: 1",
+            "application/json\0injected",
+            "application/json\u{00e9}",
+        ];
+        for value in bad {
+            let err = client
+                .fetch_with_accept(&url, None, Some(value))
+                .expect_err("unsafe accept");
+            let text = err.to_string();
+            assert!(
+                text.contains("invalid accept header"),
+                "missing rejection: {text}"
+            );
+            assert!(
+                !text.contains(value),
+                "error echoed the rejected accept header: {text}"
+            );
+            assert!(!text.contains("X-Injected"), "{text}");
+            assert!(!text.contains('\u{00e9}'), "{text}");
+        }
     }
 
     #[test]
@@ -4884,6 +5375,7 @@ mod tests {
                     if_none_match: None,
                     if_modified_since: None,
                     authorization: None,
+                    accept: None,
                 })
                 .err()
                 .expect("connection refused");
@@ -4906,6 +5398,7 @@ mod tests {
                     if_none_match: None,
                     if_modified_since: None,
                     authorization: None,
+                    accept: None,
                 })
                 .err()
                 .expect("a self-signed certificate is untrusted");
@@ -4924,6 +5417,7 @@ mod tests {
                     if_none_match: None,
                     if_modified_since: None,
                     authorization: None,
+                    accept: None,
                 })
                 .expect("trusted TLS response");
             assert_eq!(response.status, 200);
@@ -4952,6 +5446,7 @@ mod tests {
                         if_none_match: None,
                         if_modified_since: None,
                         authorization: None,
+                        accept: None,
                     })
                     .expect("TLS response");
                 assert_eq!(response.status, 200);
@@ -4990,6 +5485,7 @@ mod tests {
                     if_none_match: None,
                     if_modified_since: None,
                     authorization: None,
+                    accept: None,
                 })
                 .expect("first response");
             let mut body = Vec::new();
@@ -5004,6 +5500,7 @@ mod tests {
                 if_none_match: None,
                 if_modified_since: None,
                 authorization: None,
+                accept: None,
             });
             assert!(
                 second.is_err(),
@@ -5037,6 +5534,7 @@ mod tests {
                 if_none_match: None,
                 if_modified_since: None,
                 authorization: None,
+                accept: None,
             });
             std::fs::write(marker, "completed").expect("completion marker");
         }

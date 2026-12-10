@@ -21,11 +21,17 @@ use crate::tarball::PackageTree;
 const MAX_PROBE_DEPTH: u8 = 8;
 
 enum ExportHit {
-    Found(String),
+    Found(CjsTarget),
     /// A matching condition was explicitly `null`. Do not fall back.
     Blocked,
     /// No active condition matched.
     Miss,
+}
+
+struct CjsTarget {
+    path: String,
+    /// Trailing-slash or package-root target. Probe `<dir>/index.*`.
+    directory: bool,
 }
 
 pub(super) fn resolve_package_target(
@@ -37,10 +43,18 @@ pub(super) fn resolve_package_target(
     mode: ResolveMode,
 ) -> Result<ResolvedNpmTarget, ExportsError> {
     let rel_path = match &pkg_json.exports {
-        Some(exports) => resolve_exports_for_mode(exports, pkg_name, subpath, mode)?,
+        Some(exports) => {
+            let target = resolve_exports_for_mode(exports, pkg_name, subpath, mode)?;
+            if target.directory {
+                require_probed(tree, cas, pkg_name, &target.path, mode)?
+            } else {
+                target.path
+            }
+        }
         None => resolve_legacy_for_mode(tree, cas, pkg_json, pkg_name, subpath, mode)?,
     };
-    // Exports targets are exact. Legacy resolution already probed when required.
+    // Non-directory export targets stay exact. Directory and legacy targets
+    // were probed above.
     classify_existing(tree, cas, pkg_name, &rel_path, mode)
 }
 
@@ -170,7 +184,7 @@ fn resolve_exports_for_mode(
     pkg_name: &str,
     subpath: Option<&str>,
     mode: ResolveMode,
-) -> Result<String, ExportsError> {
+) -> Result<CjsTarget, ExportsError> {
     let primary = primary_conditions(mode);
     match lookup_exports(exports, pkg_name, subpath, primary)? {
         ExportHit::Found(path) => Ok(path),
@@ -261,6 +275,13 @@ fn lookup_exports(
 fn outcome_to_hit(outcome: TargetOutcome, pkg_name: &str) -> Result<ExportHit, ExportsError> {
     match outcome {
         TargetOutcome::Found(target) => {
+            if target.is_empty() {
+                return Err(ExportsError::InvalidTarget {
+                    package: pkg_name.to_owned(),
+                    target,
+                    reason: "export target is empty".to_owned(),
+                });
+            }
             let rel = target
                 .strip_prefix("./")
                 .ok_or_else(|| ExportsError::InvalidTarget {
@@ -268,9 +289,8 @@ fn outcome_to_hit(outcome: TargetOutcome, pkg_name: &str) -> Result<ExportHit, E
                     target: target.clone(),
                     reason: "export target must start with `./`".to_owned(),
                 })?;
-            Ok(ExportHit::Found(normalize_target_rel(
-                pkg_name, &target, rel,
-            )?))
+            let (path, directory) = normalize_cjs_rel(pkg_name, &target, rel)?;
+            Ok(ExportHit::Found(CjsTarget { path, directory }))
         }
         TargetOutcome::ExplicitNull => Ok(ExportHit::Blocked),
         TargetOutcome::NoMatch => Ok(ExportHit::Miss),
@@ -306,22 +326,30 @@ fn resolve_legacy_for_mode(
 
     match mode {
         ResolveMode::CjsRequire => {
-            if let Some(main) = &pkg_json.main {
-                let clean = legacy_rel(pkg_name, main)?;
+            if let Some(main) = &pkg_json.main
+                && let Some(clean) = legacy_rel(pkg_name, main)?
+            {
                 return require_probed(tree, cas, pkg_name, &clean, mode);
             }
-            first_existing(tree, pkg_name, &["index.js", "index.json", "index.cjs"])
+            first_existing(
+                tree,
+                pkg_name,
+                &["index.js", "index.mjs", "index.json", "index.cjs"],
+            )
         }
         ResolveMode::EsmWithCjs => {
             // Node ignores the bundler `"module"` field. Prefer `"main"` when
             // it is present (css-what). `"module"` remains only when `"main"`
-            // is absent, so a module-only package still has an entry.
-            if let Some(main) = &pkg_json.main {
-                let clean = legacy_rel(pkg_name, main)?;
+            // is absent, so a module-only package still has an entry. An empty
+            // `main` (`csstype`) is absent and falls through to the index probe.
+            if let Some(main) = &pkg_json.main
+                && let Some(clean) = legacy_rel(pkg_name, main)?
+            {
                 return probe_legacy_entry(tree, cas, pkg_name, &clean, mode);
             }
-            if let Some(module_entry) = &pkg_json.module {
-                let clean = legacy_rel(pkg_name, module_entry)?;
+            if let Some(module_entry) = &pkg_json.module
+                && let Some(clean) = legacy_rel(pkg_name, module_entry)?
+            {
                 return probe_legacy_entry(tree, cas, pkg_name, &clean, mode);
             }
             if tree.get_file("index.mjs").is_some() {
@@ -348,9 +376,66 @@ fn resolve_legacy_for_mode(
     }
 }
 
-fn legacy_rel(pkg_name: &str, raw: &str) -> Result<String, ExportsError> {
+/// Normalizes a legacy `main` / `module` target.
+///
+/// `None` means the field is absent for resolution (`""`, `"."`, `"./"`), so
+/// the caller probes the package index. A trailing slash is stripped and the
+/// directory is probed.
+fn legacy_rel(pkg_name: &str, raw: &str) -> Result<Option<String>, ExportsError> {
+    if raw.is_empty() || raw == "." || raw == "./" {
+        return Ok(None);
+    }
     let stripped = raw.strip_prefix("./").unwrap_or(raw);
-    normalize_target_rel(pkg_name, raw, stripped)
+    let (path, directory) = normalize_cjs_rel(pkg_name, raw, stripped)?;
+    if directory && path.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(path))
+}
+
+/// Collapses `.` segments and a trailing slash. Rejects `..`, empty segments,
+/// and `node_modules`. An empty result is the package root.
+fn normalize_cjs_rel(
+    pkg_name: &str,
+    full_target: &str,
+    rel: &str,
+) -> Result<(String, bool), ExportsError> {
+    let directory = rel.is_empty() || rel.ends_with('/');
+    let body = rel.trim_end_matches('/');
+    if body.is_empty() {
+        return Ok((String::new(), true));
+    }
+    let mut parts = Vec::new();
+    for segment in body.split('/') {
+        if segment.is_empty() {
+            return Err(ExportsError::InvalidTarget {
+                package: pkg_name.to_owned(),
+                target: full_target.to_owned(),
+                reason: "target contains an empty segment".to_owned(),
+            });
+        }
+        if segment == "." {
+            continue;
+        }
+        if segment == ".." || segment.eq_ignore_ascii_case("node_modules") {
+            return Err(ExportsError::InvalidTarget {
+                package: pkg_name.to_owned(),
+                target: full_target.to_owned(),
+                reason: "target contains `..` or `node_modules`".to_owned(),
+            });
+        }
+        parts.push(segment);
+    }
+    if parts.is_empty() {
+        return Ok((String::new(), true));
+    }
+    let joined = parts.join("/");
+    validate_subpath(&joined).map_err(|err| ExportsError::InvalidTarget {
+        package: pkg_name.to_owned(),
+        target: full_target.to_owned(),
+        reason: err.to_string(),
+    })?;
+    Ok((joined, directory))
 }
 
 fn probe_legacy_entry(
@@ -452,7 +537,7 @@ fn probe_path(
         }
     }
 
-    let index_names = ["index.js", "index.json", "index.cjs"];
+    let index_names = ["index.js", "index.mjs", "index.json", "index.cjs"];
     for name in index_names {
         let candidate = if rel.is_empty() {
             name.to_owned()

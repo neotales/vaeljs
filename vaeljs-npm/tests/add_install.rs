@@ -688,6 +688,91 @@ fn add_pins_a_github_package_from_a_mock_client() {
 }
 
 #[test]
+fn github_package_npm_aliases_link_and_replay() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("app");
+    fs::create_dir(&dir).unwrap();
+    let cache = root.path().join("cache");
+    fs::write(
+        dir.join("vael.jsonc"),
+        r#"{"name":"@app/demo","imports":{"widget":"github:acme/widgets@v1"}}"#,
+    )
+    .unwrap();
+    let mut registry = MockRegistry::new();
+    registry.publish(
+        "react-is",
+        "18.3.1",
+        r#"{"name":"react-is","version":"18.3.1","main":"index.js"}"#,
+        &[("index.js", "module.exports = 1;\n")],
+    );
+    registry.publish(
+        "@scope/bar",
+        "1.2.3",
+        r#"{"name":"@scope/bar","version":"1.2.3","main":"index.js"}"#,
+        &[("index.js", "module.exports = 2;\n")],
+    );
+    let client = StaticGithub {
+        fetched: github_archive(&[
+            (
+                "vael.jsonc",
+                r#"{"name":"@acme/widgets","exports":"./mod.ts"}"#,
+            ),
+            (
+                "package.json",
+                r#"{"name":"widgets","dependencies":{"react-is-18":"npm:react-is@^18.3.1","scoped-alias":"npm:@scope/bar@1.2.3"}}"#,
+            ),
+            ("mod.ts", "export const value = 1;\n"),
+        ]),
+    };
+    let opts = InstallOptions {
+        cwd: dir.clone(),
+        config: None,
+        frozen_lockfile: false,
+        offline: false,
+        cache_root: cache.clone(),
+    };
+    install_project_with_github(&opts, Some(&registry), Some(&client)).expect("alias install");
+    let lock = Lockfile::read_from_path(&dir.join("vael.lock")).unwrap();
+    assert_eq!(
+        lock.specifiers.get("react-is@^18.3.1").map(String::as_str),
+        Some("react-is@18.3.1")
+    );
+    assert_eq!(
+        lock.specifiers.get("@scope/bar@1.2.3").map(String::as_str),
+        Some("@scope/bar@1.2.3")
+    );
+    let github = lock
+        .github
+        .packages
+        .get("acme/widgets@0123456789abcdef0123456789abcdef01234567")
+        .expect("github pin");
+    assert_eq!(
+        github
+            .dependencies
+            .npm
+            .get("react-is-18")
+            .map(String::as_str),
+        Some("react-is@18.3.1")
+    );
+    assert_eq!(
+        github
+            .dependencies
+            .npm
+            .get("scoped-alias")
+            .map(String::as_str),
+        Some("@scope/bar@1.2.3")
+    );
+    install_project_with_github(&opts, Some(&registry), Some(&client)).expect("replay");
+    let replayed = Lockfile::read_from_path(&dir.join("vael.lock")).unwrap();
+    let again = replayed
+        .github
+        .packages
+        .get("acme/widgets@0123456789abcdef0123456789abcdef01234567")
+        .expect("replayed pin");
+    assert_eq!(again.dependencies.npm, github.dependencies.npm);
+}
+
+#[test]
 fn add_reports_ignored_github_lifecycle_scripts_by_name() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("demo");
@@ -722,4 +807,97 @@ fn add_reports_ignored_github_lifecycle_scripts_by_name() {
     assert!(!stderr.contains("touch"), "{stderr}");
     assert!(!stderr.contains("secret-body"), "{stderr}");
     assert!(!dir.join("proof").exists());
+}
+
+#[test]
+fn install_dual_listed_optional_foreign_platform_is_not_fetched() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("app");
+    fs::create_dir(&dir).unwrap();
+    let cache = root.path().join("cache");
+    // Differing ranges: `dependencies` would install 1.0.0 (this platform);
+    // `optionalDependencies` must win with 2.0.0, which misses every host.
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name":"app","dependencies":{"win-only":"1.0.0"},"optionalDependencies":{"win-only":"2.0.0"}}"#,
+    )
+    .unwrap();
+    let mut registry = MockRegistry::new();
+    registry.publish(
+        "win-only",
+        "1.0.0",
+        r#"{"name":"win-only","version":"1.0.0","main":"index.js"}"#,
+        &[("index.js", "module.exports = 1;\n")],
+    );
+    registry.publish_version(
+        "win-only",
+        "2.0.0",
+        r#"{"name":"win-only","version":"2.0.0","main":"index.js"}"#,
+        &[("index.js", "module.exports = 2;\n")],
+    );
+    registry
+        .packages
+        .get_mut("win-only")
+        .unwrap()
+        .versions
+        .get_mut("2.0.0")
+        .unwrap()
+        .os = Some(vec!["no-such-os".to_owned()]);
+
+    struct CountingRegistry {
+        inner: MockRegistry,
+        packuments: AtomicUsize,
+        tarballs: AtomicUsize,
+    }
+    impl NpmRegistry for CountingRegistry {
+        fn registry_origin(&self) -> &str {
+            self.inner.registry_origin()
+        }
+        fn fetch_packument(&self, package_name: &PackageName) -> Result<Packument, ResolverError> {
+            self.packuments.fetch_add(1, Ordering::SeqCst);
+            self.inner.fetch_packument(package_name)
+        }
+        fn fetch_tarball(
+            &self,
+            tarball_url: &str,
+            integrity: &str,
+        ) -> Result<Vec<u8>, ResolverError> {
+            self.tarballs.fetch_add(1, Ordering::SeqCst);
+            self.inner.fetch_tarball(tarball_url, integrity)
+        }
+    }
+    let wrapped = CountingRegistry {
+        inner: registry,
+        packuments: AtomicUsize::new(0),
+        tarballs: AtomicUsize::new(0),
+    };
+    install_project(
+        &InstallOptions {
+            cwd: dir.clone(),
+            config: None,
+            frozen_lockfile: false,
+            offline: false,
+            cache_root: cache,
+        },
+        Some(&wrapped),
+    )
+    .expect("dual-listed foreign optional must not fail the project");
+    assert!(
+        wrapped.packuments.load(Ordering::SeqCst) >= 1,
+        "the platform filter must read the packument"
+    );
+    assert_eq!(
+        wrapped.tarballs.load(Ordering::SeqCst),
+        0,
+        "neither the required range nor the optional range may fetch a tarball"
+    );
+    if dir.join("vael.lock").is_file() {
+        let text = fs::read_to_string(dir.join("vael.lock")).unwrap();
+        assert!(
+            !text.contains("win-only"),
+            "omitted optional must not be pinned: {text}"
+        );
+    }
 }

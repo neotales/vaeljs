@@ -267,6 +267,10 @@ impl fmt::Display for NpmSpecifier {
 
 /// Splits a bare package specifier (`pkg`, `pkg/sub`, `@scope/pkg`, `@scope/pkg/sub`)
 /// into its validated [`PackageName`] and optional normalized subpath.
+///
+/// A trailing slash on the package name (`process/`, `punycode/`, `@scope/pkg/`)
+/// is the package root, matching Node. `//`, `..`, empty names, and invalid
+/// subpaths are still rejected.
 pub fn split_bare_package_specifier(
     raw: &str,
 ) -> Result<(PackageName, Option<String>), SpecifierError> {
@@ -317,7 +321,8 @@ pub fn split_bare_package_specifier(
 
     let name = PackageName::parse(name_str)?;
     let remainder = &raw[name_str.len()..];
-    let subpath = if remainder.is_empty() {
+    let subpath = if remainder.is_empty() || remainder == "/" {
+        // `pkg/` is the package root entry, same as `pkg`.
         None
     } else if let Some(sub) = remainder.strip_prefix('/') {
         Some(validate_subpath(sub)?)
@@ -670,6 +675,33 @@ mod tests {
         let s4 = NpmSpecifier::parse("npm:pkg@>=1.2.0,<2.0.0").unwrap();
         assert_eq!(s4.constraint_str(), Some(">=1.2.0,<2.0.0"));
         assert!(s4.constraint().is_ok());
+    }
+
+    #[test]
+    fn bare_trailing_slash_is_the_package_root() {
+        let (name, sub) = split_bare_package_specifier("process/").unwrap();
+        assert_eq!(name.as_str(), "process");
+        assert_eq!(sub, None);
+        let (name, sub) = split_bare_package_specifier("punycode/").unwrap();
+        assert_eq!(name.as_str(), "punycode");
+        assert_eq!(sub, None);
+        let (name, sub) = split_bare_package_specifier("@scope/pkg/").unwrap();
+        assert_eq!(name.as_str(), "@scope/pkg");
+        assert_eq!(sub, None);
+        for bad in [
+            "//",
+            "process//",
+            "process/..",
+            "process/foo/",
+            "",
+            "../x",
+            "@scope/",
+        ] {
+            assert!(
+                split_bare_package_specifier(bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
     }
 
     // Unit test category: parser & boundary checks rejecting unsafe inputs.
