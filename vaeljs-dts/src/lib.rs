@@ -11,12 +11,12 @@
 //!
 //! * [`Profile::V8`] targets the full `vjs` (`vaeljs`) binary (`Vael.engine === "vael"`,
 //!   `console.{log,debug,info,warn,error}`, 72 `vael:*` built-in modules — 69 default
-//!   plus 3 opt-in messaging modules — and 39 `node:*` compatibility modules — 111
+//!   plus 3 opt-in messaging modules — and 42 `node:*` compatibility modules — 114
 //!   modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   63 `vael:*` built-in modules, and 30 `node:*` compatibility modules —
-//!   93 modules total).
+//!   63 `vael:*` built-in modules, and 35 `node:*` compatibility modules —
+//!   98 modules total).
 //!
 //! # Example
 //!
@@ -47,11 +47,11 @@ use std::path::{Component, Path, PathBuf};
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
     /// methods, 72 `vael:*` built-ins — 69 default + 3 opt-in messaging — and
-    /// 39 `node:*` compatibility modules — 111 modules total).
+    /// 42 `node:*` compatibility modules — 114 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 63 `vael:*` built-ins, and 30
-    /// `node:*` compatibility modules — 93 modules total).
+    /// `console.{log,debug,info,warn,error}`, 63 `vael:*` built-ins, and 35
+    /// `node:*` compatibility modules — 98 modules total).
     Lite,
 }
 
@@ -281,6 +281,7 @@ const NODE_EVENTS_DTS: &str = include_str!("../types/node/events.d.ts");
 const NODE_FS_DTS: &str = include_str!("../types/node/fs.d.ts");
 const NODE_FS_PROMISES_DTS: &str = include_str!("../types/node/fs-promises.d.ts");
 const NODE_HTTP_DTS: &str = include_str!("../types/node/http.d.ts");
+const NODE_HTTP2_DTS: &str = include_str!("../types/node/http2.d.ts");
 const NODE_HTTPS_DTS: &str = include_str!("../types/node/https.d.ts");
 const NODE_MODULE_DTS: &str = include_str!("../types/node/module.d.ts");
 const NODE_NET_DTS: &str = include_str!("../types/node/net.d.ts");
@@ -755,6 +756,11 @@ const V8_FILES: &[DtsFile] = &[
         path: "node/http.d.ts",
         specifier: Some("node:http"),
         content: NODE_HTTP_DTS,
+    },
+    DtsFile {
+        path: "node/http2.d.ts",
+        specifier: Some("node:http2"),
+        content: NODE_HTTP2_DTS,
     },
     DtsFile {
         path: "node/https.d.ts",
@@ -3165,6 +3171,32 @@ const NODE_HTTP_EXPORTS: ModuleExports = ModuleExports {
     has_default: true,
 };
 
+const NODE_HTTP2_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:http2",
+    exports: &[
+        "connect",
+        "constants",
+        "createServer",
+        "createSecureServer",
+        "getDefaultSettings",
+        "getPackedSettings",
+        "getUnpackedSettings",
+        "performServerHandshake",
+        "sensitiveHeaders",
+        "Http2Session",
+        "ClientHttp2Session",
+        "ServerHttp2Session",
+        "Http2Stream",
+        "ClientHttp2Stream",
+        "ServerHttp2Stream",
+        "Http2Server",
+        "Http2SecureServer",
+        "Http2ServerRequest",
+        "Http2ServerResponse",
+    ],
+    has_default: true,
+};
+
 const NODE_HTTPS_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:https",
     exports: &[
@@ -3758,6 +3790,7 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_FS_EXPORTS,
     NODE_FS_PROMISES_EXPORTS,
     NODE_HTTP_EXPORTS,
+    NODE_HTTP2_EXPORTS,
     NODE_HTTPS_EXPORTS,
     NODE_MODULE_EXPORTS,
     NODE_NET_EXPORTS,

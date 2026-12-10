@@ -40,6 +40,7 @@ pub const SUPPORTED_NODE_MODULES: &[&str] = &[
     "node:tls",
     "node:http",
     "node:https",
+    "node:http2",
     "node:dns",
     "node:dns/promises",
     "node:readline",
@@ -55,7 +56,8 @@ pub const SUPPORTED_NODE_MODULES: &[&str] = &[
 /// entries from [`SUPPORTED_NODE_MODULES`], plus the pure-JavaScript
 /// `"node:readline"`, `"node:readline/promises"`, and `"node:async_hooks"`,
 /// excluding V8-only networking modules (`"node:net"`, `"node:tls"`,
-/// `"node:http"`, `"node:https"`, `"node:dns"`, `"node:dns/promises"`).
+/// `"node:http"`, `"node:https"`, `"node:http2"`, `"node:dns"`,
+/// `"node:dns/promises"`).
 pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = &[
     "node:path",
     "node:path/posix",
@@ -257,13 +259,14 @@ mod tests {
 
     #[test]
     fn lite_supported_list_matches_v8_minus_v8_only_modules() {
-        assert_eq!(SUPPORTED_NODE_MODULES.len(), 41);
+        assert_eq!(SUPPORTED_NODE_MODULES.len(), 42);
         assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 35);
         let v8_only = [
             "node:net",
             "node:tls",
             "node:http",
             "node:https",
+            "node:http2",
             "node:dns",
             "node:dns/promises",
         ];

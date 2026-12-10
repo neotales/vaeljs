@@ -117,6 +117,7 @@ const V8_SPECIFIERS: &[&str] = &[
     "node:fs",
     "node:fs/promises",
     "node:http",
+    "node:http2",
     "node:https",
     "node:module",
     "node:net",
@@ -259,6 +260,7 @@ const V8_ONLY_SPECIFIERS: &[&str] = &[
     "node:dns",
     "node:dns/promises",
     "node:http",
+    "node:http2",
     "node:https",
     "node:net",
     "node:tls",
@@ -542,7 +544,7 @@ fn profile_specifiers_and_metadata_match_expectations() {
             .iter()
             .filter(|s| s.starts_with("node:"))
             .count(),
-        41
+        42
     );
     assert_eq!(
         lite_expected

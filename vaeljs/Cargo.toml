@@ -19,7 +19,7 @@ name = "vjs"
 path = "src/main.rs"
 
 [features]
-default = ["vael-ansi", "vael-archive", "vael-concurrency", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-keepass", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-template", "vael-unix", "vael-win32", "node-compat", "npm"]
+default = ["vael-ansi", "vael-archive", "vael-concurrency", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-keepass", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-template", "vael-unix", "vael-win32", "node-compat", "node-http2", "npm"]
 # Enables `vael:ansi` in `vaeljs-core`. Opt-outable with `--no-default-features`.
 vael-ansi = ["vaeljs-core/vael-ansi"]
 # Enables `vael:archive` in `vaeljs-core`. Opt-outable with `--no-default-features`.
@@ -77,6 +77,9 @@ vael-unix = ["vaeljs-core/vael-unix"]
 vael-win32 = ["vaeljs-core/vael-win32"]
 # Enables `node:*` compatibility modules in `vaeljs-core`. Opt-outable with `--no-default-features`.
 node-compat = ["vaeljs-core/node-compat"]
+# Enables the pure-Rust `node:http2` client in `vaeljs-core`. Opt-outable with
+# `--no-default-features`; it implies `node-compat`.
+node-http2 = ["vaeljs-core/node-http2"]
 # Opt-outable `npm:` and `package.json` CAS-backed module resolution.
 npm = ["vaeljs-core/npm", "dep:vaeljs-npm", "dep:vaeljs-remote"]
 

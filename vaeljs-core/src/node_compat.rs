@@ -4277,6 +4277,29 @@ const HTTPS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("get"),
 ];
 
+#[cfg(feature = "node-http2")]
+const HTTP2_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("connect"),
+    ascii_str!("constants"),
+    ascii_str!("createServer"),
+    ascii_str!("createSecureServer"),
+    ascii_str!("getDefaultSettings"),
+    ascii_str!("getPackedSettings"),
+    ascii_str!("getUnpackedSettings"),
+    ascii_str!("performServerHandshake"),
+    ascii_str!("sensitiveHeaders"),
+    ascii_str!("Http2Session"),
+    ascii_str!("ClientHttp2Session"),
+    ascii_str!("ServerHttp2Session"),
+    ascii_str!("Http2Stream"),
+    ascii_str!("ClientHttp2Stream"),
+    ascii_str!("ServerHttp2Stream"),
+    ascii_str!("Http2Server"),
+    ascii_str!("Http2SecureServer"),
+    ascii_str!("Http2ServerRequest"),
+    ascii_str!("Http2ServerResponse"),
+];
+
 const MODULE_EXPORTS: &[FastStaticString] = &[
     ascii_str!("builtinModules"),
     ascii_str!("createRequire"),
@@ -4486,6 +4509,8 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     ("node:tls", TLS_EXPORTS),
     ("node:http", HTTP_EXPORTS),
     ("node:https", HTTPS_EXPORTS),
+    #[cfg(feature = "node-http2")]
+    ("node:http2", HTTP2_EXPORTS),
     ("node:dns", DNS_EXPORTS),
     ("node:dns/promises", DNS_EXPORTS),
     ("node:tty", TTY_EXPORTS),
@@ -5061,6 +5086,20 @@ fn build_v8_node_bootstrap() -> String {
         tlsSocketAddress: ops.op_node_tls_socket_address,
         tlsServerAddress: ops.op_node_tls_server_address,
         tlsGetPeerCertificate: ops.op_node_tls_get_peer_certificate,
+        http2Connect: (authority, opts) => ops.op_node_http2_connect(authority, normalizeTlsOpts(opts)),
+        http2SessionNext: ops.op_node_http2_session_next,
+        http2SessionPing: ops.op_node_http2_session_ping,
+        http2SessionClose: ops.op_node_http2_session_close,
+        http2SessionDestroy: ops.op_node_http2_session_destroy,
+        http2Request: ops.op_node_http2_request,
+        http2StreamNext: ops.op_node_http2_stream_next,
+        http2StreamWriteReserve: ops.op_node_http2_stream_write_reserve,
+        http2StreamWrite: ops.op_node_http2_stream_write,
+        http2StreamWriteCancel: ops.op_node_http2_stream_write_cancel,
+        http2StreamEnd: ops.op_node_http2_stream_end,
+        http2StreamClose: ops.op_node_http2_stream_close,
+        http2StreamConsume: ops.op_node_http2_stream_consume,
+        http2StreamRelease: ops.op_node_http2_stream_release,
         dnsLookup: ops.op_node_dns_lookup,
         dnsLookupService: ops.op_node_dns_lookup_service,
         dnsGetServers: ops.op_node_dns_get_servers,
@@ -5140,7 +5179,7 @@ fn remove_node_bootstrap_global(js: &mut JsRuntime) -> Result<(), String> {
     Ok(())
 }
 
-/// Installs [`ProcessExitState`] in `OpState`, constructs all 39 `node:*` module
+/// Installs [`ProcessExitState`] in `OpState`, constructs every supported `node:*` module
 /// objects inside an isolated closure, and eagerly registers and evaluates an
 /// ESM facade with named + default exports for each.
 ///
@@ -5265,6 +5304,10 @@ fn install_globals(js: &mut JsRuntime) -> Result<(), String> {
 
 /// Resolves an exact canonical `node:*` specifier (lowercase `node:` prefix only).
 pub(crate) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
+    #[cfg(not(feature = "node-http2"))]
+    if specifier == "node:http2" {
+        return None;
+    }
     vaeljs_node_core::canonical::SUPPORTED_NODE_MODULES
         .iter()
         .copied()

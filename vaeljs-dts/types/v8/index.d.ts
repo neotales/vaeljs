@@ -86,6 +86,7 @@
 /// <reference path="./node/fs.d.ts" />
 /// <reference path="./node/fs-promises.d.ts" />
 /// <reference path="./node/http.d.ts" />
+/// <reference path="./node/http2.d.ts" />
 /// <reference path="./node/https.d.ts" />
 /// <reference path="./node/module.d.ts" />
 /// <reference path="./node/net.d.ts" />

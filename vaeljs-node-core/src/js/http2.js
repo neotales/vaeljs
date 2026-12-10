@@ -1,0 +1,2229 @@
+    // -------------------------------------------------------------------------
+    // node:http2 (V8 only, optional `node-http2` Rust backend)
+    // -------------------------------------------------------------------------
+    let http2Mod = null;
+
+    if (isV8 && netMod !== null && tlsMod !== null && typeof host.http2Connect === "function") {
+        const H2_MAX_HEADER_BYTES = 64 * 1024;
+        const H2_MAX_HEADERS = 256;
+        const H2_MAX_WRITE_CHUNK = 16 * 1024 * 1024;
+        // Upper bound on raw string code units accepted for encoding. Hex needs
+        // two characters per byte, so nothing at or below the 16 MiB byte limit
+        // can exceed this; anything larger is rejected before scanning.
+        const H2_MAX_ENCODING_INPUT_CHARS = H2_MAX_WRITE_CHUNK * 2;
+        const H2_MAX_PACKED_SETTINGS_BYTES = 4096;
+        const H2_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+        const H2_HEADER_VALUE_INVALID_RE = /[\u0000-\u0008\u000a-\u001f\u007f]/;
+        const H2_FORBIDDEN_HEADERS = new Set([
+            "connection",
+            "keep-alive",
+            "proxy-connection",
+            "transfer-encoding",
+            "upgrade",
+        ]);
+        const H2_SENSITIVE_HEADERS = Symbol("sensitiveHeaders");
+
+        // Private routing state. Session/stream ids, header snapshots and ref
+        // state live here rather than in writable own properties, so same-isolate
+        // code cannot retarget another object's native operations by editing them.
+        const h2SessionStates = new WeakMap();
+        const h2StreamStates = new WeakMap();
+        // Capture the intrinsics themselves and invoke them through
+        // `Reflect.apply`, so a guest mutating `WeakMap.prototype` or
+        // `Set.prototype` cannot hijack our routing bookkeeping.
+        const reflectApply = Reflect.apply;
+        const wmGetFn = WeakMap.prototype.get;
+        const wmSetFn = WeakMap.prototype.set;
+        const wmHasFn = WeakMap.prototype.has;
+        const wmDeleteFn = WeakMap.prototype.delete;
+        const setAddFn = Set.prototype.add;
+        const setDeleteFn = Set.prototype.delete;
+        const setHasFn = Set.prototype.has;
+        const setValuesFn = Set.prototype.values;
+        // Native promise continuations must not go through writable
+        // `Promise.prototype` methods: a guest that replaces `.then` could
+        // otherwise run its own handler instead of the one that installs a
+        // native session/stream handle id.
+        const promiseThen = Promise.prototype.then;
+
+        function wmGet(map, key) {
+            return reflectApply(wmGetFn, map, [key]);
+        }
+
+        function wmSet(map, key, value) {
+            return reflectApply(wmSetFn, map, [key, value]);
+        }
+
+        function wmHas(map, key) {
+            return reflectApply(wmHasFn, map, [key]);
+        }
+
+        function wmDelete(map, key) {
+            return reflectApply(wmDeleteFn, map, [key]);
+        }
+
+        function setAdd(set, value) {
+            reflectApply(setAddFn, set, [value]);
+            return set;
+        }
+
+        function setDelete(set, value) {
+            return reflectApply(setDeleteFn, set, [value]);
+        }
+
+        function setHas(set, value) {
+            return reflectApply(setHasFn, set, [value]);
+        }
+
+        function setValues(set) {
+            return reflectApply(setValuesFn, set, []);
+        }
+
+        function applyIntrinsic(fn, receiver, args) {
+            return reflectApply(fn, receiver, args);
+        }
+
+        // Attaches a continuation through the captured intrinsic `then`, so a
+        // guest tampering with `Promise.prototype.then` cannot intercept it.
+        function thenIntrinsic(promise, onFulfilled, onRejected) {
+            return applyIntrinsic(promiseThen, promise, [onFulfilled, onRejected]);
+        }
+
+        function awaitIntrinsic(promise) {
+            return thenIntrinsic(promise, (value) => value, (error) => {
+                throw error;
+            });
+        }
+
+        function ignoreRejection(promise) {
+            thenIntrinsic(promise, undefined, () => {});
+            return promise;
+        }
+
+        // Intrinsic `Promise.prototype.then` still derives its result through the
+        // receiver's species constructor, so that derived promise (and its
+        // payload) must never be trusted for routing. Keep a genuine `Promise`
+        // for wrapping when a real promise is needed internally, and an
+        // untampered integer check for native id validation.
+        const NativePromise = Promise;
+        const numberIsInteger = Number.isInteger;
+        const numberIsSafeInteger = Number.isSafeInteger;
+
+        // A native reservation id is a positive safe integer. Validate it from
+        // the raw completion payload before it is ever used to commit or cancel,
+        // so a substituted fulfillment cannot free another stream's reservation.
+        function isPositiveSafeInteger(value) {
+            return numberIsSafeInteger(value) && value > 0;
+        }
+
+        // Registers a private continuation on a raw native op promise. Only the
+        // handler arguments (the native payload) are used; the derived promise
+        // the intrinsic creates is discarded for routing and merely silenced so
+        // a throwing listener cannot surface as an unhandled rejection.
+        function continueNative(promise, onFulfilled, onRejected) {
+            const derived = thenIntrinsic(promise, onFulfilled, onRejected);
+            try {
+                ignoreRejection(derived);
+            } catch {}
+            return derived;
+        }
+
+        function h2SessionStateOf(value) {
+            const state = wmGet(h2SessionStates, value);
+            if (state === undefined) {
+                throw h2Error("ERR_INVALID_ARG_TYPE", "Expected an Http2Session", makeTypeError);
+            }
+            return state;
+        }
+
+        function h2StreamStateOf(value) {
+            const state = wmGet(h2StreamStates, value);
+            if (state === undefined) {
+                throw h2Error("ERR_INVALID_ARG_TYPE", "Expected an Http2Stream", makeTypeError);
+            }
+            return state;
+        }
+
+        function h2Error(code, message, Ctor) {
+            return makeNodeError(Ctor || makeError, code, message);
+        }
+
+        function h2DestroyedError() {
+            return h2Error("ERR_STREAM_DESTROYED", "Cannot call write after a stream was destroyed");
+        }
+
+        // Module-private: never exposed as a method, so same-isolate code cannot
+        // inject an arbitrary native op/stream id into another object's routing.
+        function trackSessionOp(session, promise) {
+            const state = h2SessionStateOf(session);
+            setAdd(state.pending, promise);
+            if (!state.ref) unrefOpPromise(promise);
+            const drop = () => setDelete(state.pending, promise);
+            thenIntrinsic(promise, drop, drop);
+            return promise;
+        }
+
+        // Settles every waiter registered while the session id was unknown. Each
+        // waiter reads the id from private state; only the readiness signal and
+        // a connect error cross this boundary.
+        function settleConnectWaiters(state, error) {
+            const waiters = state.connectWaiters;
+            state.connectWaiters = [];
+            if (error) {
+                state.connectError = error;
+                for (let i = 0; i < waiters.length; i++) {
+                    try {
+                        waiters[i][1](error);
+                    } catch {}
+                }
+                return;
+            }
+            for (let i = 0; i < waiters.length; i++) {
+                try {
+                    waiters[i][0]();
+                } catch (error) {
+                    try {
+                        waiters[i][1](error);
+                    } catch {}
+                }
+            }
+        }
+
+        // Resolves once the native connect stored its id in private state. The
+        // fulfillment value is intentionally `undefined`; callers read the id
+        // from `h2SessionStateOf(session).id` themselves.
+        function whenConnected(session) {
+            const state = h2SessionStateOf(session);
+            if (state.id !== 0) {
+                return new NativePromise((resolve) => {
+                    resolve();
+                });
+            }
+            const known = state.connectError;
+            if (known !== null) {
+                return new NativePromise((_resolve, reject) => {
+                    reject(known);
+                });
+            }
+            return new NativePromise((resolve, reject) => {
+                state.connectWaiters.push([resolve, reject]);
+            });
+        }
+
+        function setSessionRef(session, refed) {
+            const state = h2SessionStateOf(session);
+            state.ref = Boolean(refed);
+            for (const promise of setValues(state.pending)) {
+                if (state.ref) refOpPromise(promise);
+                else unrefOpPromise(promise);
+            }
+            if (session._timeoutTimer !== null) {
+                if (state.ref) session._timeoutTimer.ref();
+                else session._timeoutTimer.unref();
+            }
+            for (const stream of setValues(state.streams)) {
+                if (stream._timeoutTimer !== null) {
+                    if (state.ref) stream._timeoutTimer.ref();
+                    else stream._timeoutTimer.unref();
+                }
+            }
+        }
+
+        // ----- constants -----------------------------------------------------
+        const h2Constants = objectCreate(null);
+
+        const H2_HEADER_SUFFIXES = [
+            "STATUS", "METHOD", "AUTHORITY", "SCHEME", "PATH", "PROTOCOL",
+            "ACCEPT_ENCODING", "ACCEPT_LANGUAGE", "ACCEPT_RANGES", "ACCEPT",
+            "ACCESS_CONTROL_ALLOW_CREDENTIALS", "ACCESS_CONTROL_ALLOW_HEADERS",
+            "ACCESS_CONTROL_ALLOW_METHODS", "ACCESS_CONTROL_ALLOW_ORIGIN",
+            "ACCESS_CONTROL_EXPOSE_HEADERS", "ACCESS_CONTROL_REQUEST_HEADERS",
+            "ACCESS_CONTROL_REQUEST_METHOD", "AGE", "AUTHORIZATION", "CACHE_CONTROL",
+            "CONNECTION", "CONTENT_DISPOSITION", "CONTENT_ENCODING", "CONTENT_LENGTH",
+            "CONTENT_TYPE", "COOKIE", "DATE", "ETAG", "FORWARDED", "HOST",
+            "IF_MODIFIED_SINCE", "IF_NONE_MATCH", "IF_RANGE", "LAST_MODIFIED",
+            "LINK", "LOCATION", "RANGE", "REFERER", "SERVER", "SET_COOKIE",
+            "STRICT_TRANSPORT_SECURITY", "TRANSFER_ENCODING", "TE",
+            "UPGRADE_INSECURE_REQUESTS", "UPGRADE", "USER_AGENT", "VARY",
+            "X_CONTENT_TYPE_OPTIONS", "X_FRAME_OPTIONS", "KEEP_ALIVE",
+            "PROXY_CONNECTION", "X_XSS_PROTECTION", "ALT_SVC",
+            "CONTENT_SECURITY_POLICY", "EARLY_DATA", "EXPECT_CT", "ORIGIN",
+            "PURPOSE", "TIMING_ALLOW_ORIGIN", "X_FORWARDED_FOR", "PRIORITY",
+            "ACCEPT_CHARSET", "ACCESS_CONTROL_MAX_AGE", "ALLOW",
+            "CONTENT_LANGUAGE", "CONTENT_LOCATION", "CONTENT_MD5", "CONTENT_RANGE",
+            "DNT", "EXPECT", "EXPIRES", "FROM", "IF_MATCH", "IF_UNMODIFIED_SINCE",
+            "MAX_FORWARDS", "PREFER", "PROXY_AUTHENTICATE", "PROXY_AUTHORIZATION",
+            "REFRESH", "RETRY_AFTER", "TRAILER", "TK", "VIA", "WARNING",
+            "WWW_AUTHENTICATE", "HTTP2_SETTINGS",
+        ];
+        const H2_PSEUDO_HEADERS = {
+            STATUS: ":status",
+            METHOD: ":method",
+            AUTHORITY: ":authority",
+            SCHEME: ":scheme",
+            PATH: ":path",
+            PROTOCOL: ":protocol",
+        };
+        for (let i = 0; i < H2_HEADER_SUFFIXES.length; i++) {
+            const suffix = H2_HEADER_SUFFIXES[i];
+            h2Constants["HTTP2_HEADER_" + suffix] = H2_PSEUDO_HEADERS[suffix] ??
+                suffix.toLowerCase().replace(/_/g, "-");
+        }
+
+        const H2_METHOD_SUFFIXES = [
+            "ACL", "BASELINE_CONTROL", "BIND", "CHECKIN", "CHECKOUT", "CONNECT",
+            "COPY", "DELETE", "GET", "HEAD", "LABEL", "LINK", "LOCK", "MERGE",
+            "MKACTIVITY", "MKCALENDAR", "MKCOL", "MKREDIRECTREF", "MKWORKSPACE",
+            "MOVE", "OPTIONS", "ORDERPATCH", "PATCH", "POST", "PRI", "PROPFIND",
+            "PROPPATCH", "PUT", "REBIND", "REPORT", "SEARCH", "TRACE", "UNBIND",
+            "UNCHECKOUT", "UNLINK", "UNLOCK", "UPDATE", "UPDATEREDIRECTREF",
+            "VERSION_CONTROL",
+        ];
+        for (let i = 0; i < H2_METHOD_SUFFIXES.length; i++) {
+            const suffix = H2_METHOD_SUFFIXES[i];
+            h2Constants["HTTP2_METHOD_" + suffix] = suffix.replace(/_/g, "-");
+        }
+
+        const H2_STATUS_VALUES = [
+            ["CONTINUE", 100], ["SWITCHING_PROTOCOLS", 101], ["PROCESSING", 102],
+            ["EARLY_HINTS", 103], ["OK", 200], ["CREATED", 201], ["ACCEPTED", 202],
+            ["NON_AUTHORITATIVE_INFORMATION", 203], ["NO_CONTENT", 204],
+            ["RESET_CONTENT", 205], ["PARTIAL_CONTENT", 206], ["MULTI_STATUS", 207],
+            ["ALREADY_REPORTED", 208], ["IM_USED", 226], ["MULTIPLE_CHOICES", 300],
+            ["MOVED_PERMANENTLY", 301], ["FOUND", 302], ["SEE_OTHER", 303],
+            ["NOT_MODIFIED", 304], ["USE_PROXY", 305], ["TEMPORARY_REDIRECT", 307],
+            ["PERMANENT_REDIRECT", 308], ["BAD_REQUEST", 400], ["UNAUTHORIZED", 401],
+            ["PAYMENT_REQUIRED", 402], ["FORBIDDEN", 403], ["NOT_FOUND", 404],
+            ["METHOD_NOT_ALLOWED", 405], ["NOT_ACCEPTABLE", 406],
+            ["PROXY_AUTHENTICATION_REQUIRED", 407], ["REQUEST_TIMEOUT", 408],
+            ["CONFLICT", 409], ["GONE", 410], ["LENGTH_REQUIRED", 411],
+            ["PRECONDITION_FAILED", 412], ["PAYLOAD_TOO_LARGE", 413],
+            ["URI_TOO_LONG", 414], ["UNSUPPORTED_MEDIA_TYPE", 415],
+            ["RANGE_NOT_SATISFIABLE", 416], ["EXPECTATION_FAILED", 417],
+            ["TEAPOT", 418], ["MISDIRECTED_REQUEST", 421],
+            ["UNPROCESSABLE_ENTITY", 422], ["LOCKED", 423],
+            ["FAILED_DEPENDENCY", 424], ["TOO_EARLY", 425],
+            ["UPGRADE_REQUIRED", 426], ["PRECONDITION_REQUIRED", 428],
+            ["TOO_MANY_REQUESTS", 429], ["REQUEST_HEADER_FIELDS_TOO_LARGE", 431],
+            ["UNAVAILABLE_FOR_LEGAL_REASONS", 451], ["INTERNAL_SERVER_ERROR", 500],
+            ["NOT_IMPLEMENTED", 501], ["BAD_GATEWAY", 502],
+            ["SERVICE_UNAVAILABLE", 503], ["GATEWAY_TIMEOUT", 504],
+            ["HTTP_VERSION_NOT_SUPPORTED", 505], ["VARIANT_ALSO_NEGOTIATES", 506],
+            ["INSUFFICIENT_STORAGE", 507], ["LOOP_DETECTED", 508],
+            ["BANDWIDTH_LIMIT_EXCEEDED", 509], ["NOT_EXTENDED", 510],
+            ["NETWORK_AUTHENTICATION_REQUIRED", 511],
+        ];
+        for (let i = 0; i < H2_STATUS_VALUES.length; i++) {
+            h2Constants["HTTP_STATUS_" + H2_STATUS_VALUES[i][0]] = H2_STATUS_VALUES[i][1];
+        }
+
+        const H2_NUMERIC_CONSTANTS = {
+            NGHTTP2_ERR_FRAME_SIZE_ERROR: -522,
+            NGHTTP2_SESSION_SERVER: 0,
+            NGHTTP2_SESSION_CLIENT: 1,
+            NGHTTP2_STREAM_STATE_IDLE: 1,
+            NGHTTP2_STREAM_STATE_OPEN: 2,
+            NGHTTP2_STREAM_STATE_RESERVED_LOCAL: 3,
+            NGHTTP2_STREAM_STATE_RESERVED_REMOTE: 4,
+            NGHTTP2_STREAM_STATE_HALF_CLOSED_LOCAL: 5,
+            NGHTTP2_STREAM_STATE_HALF_CLOSED_REMOTE: 6,
+            NGHTTP2_STREAM_STATE_CLOSED: 7,
+            NGHTTP2_FLAG_NONE: 0,
+            NGHTTP2_FLAG_END_STREAM: 1,
+            NGHTTP2_FLAG_END_HEADERS: 4,
+            NGHTTP2_FLAG_ACK: 1,
+            NGHTTP2_FLAG_PADDED: 8,
+            NGHTTP2_FLAG_PRIORITY: 32,
+            NGHTTP2_SETTINGS_HEADER_TABLE_SIZE: 1,
+            NGHTTP2_SETTINGS_ENABLE_PUSH: 2,
+            NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS: 3,
+            NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE: 4,
+            NGHTTP2_SETTINGS_MAX_FRAME_SIZE: 5,
+            NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE: 6,
+            NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL: 8,
+            NGHTTP2_NO_ERROR: 0,
+            NGHTTP2_PROTOCOL_ERROR: 1,
+            NGHTTP2_INTERNAL_ERROR: 2,
+            NGHTTP2_FLOW_CONTROL_ERROR: 3,
+            NGHTTP2_SETTINGS_TIMEOUT: 4,
+            NGHTTP2_STREAM_CLOSED: 5,
+            NGHTTP2_FRAME_SIZE_ERROR: 6,
+            NGHTTP2_REFUSED_STREAM: 7,
+            NGHTTP2_CANCEL: 8,
+            NGHTTP2_COMPRESSION_ERROR: 9,
+            NGHTTP2_CONNECT_ERROR: 10,
+            NGHTTP2_ENHANCE_YOUR_CALM: 11,
+            NGHTTP2_INADEQUATE_SECURITY: 12,
+            NGHTTP2_HTTP_1_1_REQUIRED: 13,
+            NGHTTP2_DEFAULT_WEIGHT: 16,
+            DEFAULT_SETTINGS_HEADER_TABLE_SIZE: 4096,
+            DEFAULT_SETTINGS_ENABLE_PUSH: 1,
+            DEFAULT_SETTINGS_MAX_CONCURRENT_STREAMS: 4294967295,
+            DEFAULT_SETTINGS_INITIAL_WINDOW_SIZE: 65535,
+            DEFAULT_SETTINGS_MAX_FRAME_SIZE: 16384,
+            DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE: 65535,
+            DEFAULT_SETTINGS_ENABLE_CONNECT_PROTOCOL: 0,
+            MAX_MAX_FRAME_SIZE: 16777215,
+            MAX_INITIAL_WINDOW_SIZE: 2147483647,
+            MIN_MAX_FRAME_SIZE: 16384,
+            PADDING_STRATEGY_NONE: 0,
+            PADDING_STRATEGY_ALIGNED: 1,
+            PADDING_STRATEGY_MAX: 2,
+            PADDING_STRATEGY_CALLBACK: 1,
+        };
+        const h2NumericKeys = Object.keys(H2_NUMERIC_CONSTANTS);
+        for (let i = 0; i < h2NumericKeys.length; i++) {
+            const key = h2NumericKeys[i];
+            h2Constants[key] = H2_NUMERIC_CONSTANTS[key];
+        }
+        Object.freeze(h2Constants);
+
+        // ----- settings ------------------------------------------------------
+        function getDefaultSettings() {
+            return {
+                headerTableSize: 4096,
+                enablePush: true,
+                initialWindowSize: 65535,
+                maxFrameSize: 16384,
+                maxConcurrentStreams: 4294967295,
+                maxHeaderSize: 65535,
+                maxHeaderListSize: 65535,
+                enableConnectProtocol: false,
+            };
+        }
+
+        const H2_SETTING_FIELDS = [
+            ["headerTableSize", 1, 0, 4294967295, false],
+            ["enablePush", 2, 0, 1, true],
+            ["maxConcurrentStreams", 3, 0, 4294967295, false],
+            ["initialWindowSize", 4, 0, 2147483647, false],
+            ["maxFrameSize", 5, 16384, 16777215, false],
+            ["maxHeaderListSize", 6, 0, 4294967295, false],
+            ["enableConnectProtocol", 8, 0, 1, true],
+        ];
+
+        function settingNumber(name, value, min, max, isBool) {
+            if (isBool) {
+                if (value === true) return 1;
+                if (value === false) return 0;
+                if (value === 1 || value === 0) return value;
+                throw h2Error(
+                    "ERR_HTTP2_INVALID_SETTING_VALUE",
+                    `Invalid value for setting "${name}": ${String(value)}`,
+                    makeRangeError,
+                );
+            }
+            const num = Number(value);
+            if (!numberIsInteger(num) || num < min || num > max) {
+                throw h2Error(
+                    "ERR_HTTP2_INVALID_SETTING_VALUE",
+                    `Invalid value for setting "${name}": ${String(value)}`,
+                    makeRangeError,
+                );
+            }
+            return num;
+        }
+
+        function getPackedSettings(settings) {
+            const opts = settings && typeof settings === "object" ? settings : {};
+            const records = [];
+            for (let i = 0; i < H2_SETTING_FIELDS.length; i++) {
+                const field = H2_SETTING_FIELDS[i];
+                const name = field[0];
+                if (!hasOwn(opts, name) || opts[name] === undefined) continue;
+                records.push([field[1], settingNumber(name, opts[name], field[2], field[3], field[4])]);
+            }
+            const out = Buffer.alloc(records.length * 6);
+            for (let i = 0; i < records.length; i++) {
+                const id = records[i][0];
+                const value = records[i][1];
+                out[i * 6] = (id >>> 8) & 0xff;
+                out[i * 6 + 1] = id & 0xff;
+                out[i * 6 + 2] = (value >>> 24) & 0xff;
+                out[i * 6 + 3] = (value >>> 16) & 0xff;
+                out[i * 6 + 4] = (value >>> 8) & 0xff;
+                out[i * 6 + 5] = value & 0xff;
+            }
+            return out;
+        }
+
+        function getUnpackedSettings(buffer) {
+            const view = readViewSlice(buffer);
+            if (view === null) {
+                throw h2Error(
+                    "ERR_INVALID_ARG_TYPE",
+                    "The \"buffer\" argument must be a Buffer, TypedArray, or DataView",
+                    makeTypeError,
+                );
+            }
+            if (isSharedArrayBuffer(view.buffer)) {
+                throw h2Error(
+                    "ERR_INVALID_ARG_TYPE",
+                    "The \"buffer\" argument must not be backed by a SharedArrayBuffer",
+                    makeTypeError,
+                );
+            }
+            if (view.length > H2_MAX_PACKED_SETTINGS_BYTES) {
+                throw h2Error(
+                    "ERR_HTTP2_INVALID_PACKED_SETTINGS_LENGTH",
+                    `Packed settings must not exceed ${H2_MAX_PACKED_SETTINGS_BYTES} bytes`,
+                    makeRangeError,
+                );
+            }
+            if (view.length % 6 !== 0) {
+                throw h2Error(
+                    "ERR_HTTP2_INVALID_PACKED_SETTINGS_LENGTH",
+                    "Packed settings length must be a multiple of six",
+                    makeRangeError,
+                );
+            }
+            const out = {};
+            for (let offset = 0; offset < view.length; offset += 6) {
+                const id = (view[offset] << 8) | view[offset + 1];
+                const value = ((view[offset + 2] << 24) | (view[offset + 3] << 16) |
+                    (view[offset + 4] << 8) | view[offset + 5]) >>> 0;
+                for (let i = 0; i < H2_SETTING_FIELDS.length; i++) {
+                    const field = H2_SETTING_FIELDS[i];
+                    if (field[1] !== id) continue;
+                    if (field[4]) {
+                        if (value !== 0 && value !== 1) {
+                            throw h2Error(
+                                "ERR_HTTP2_INVALID_SETTING_VALUE",
+                                `Invalid value for setting "${field[0]}": ${value}`,
+                                makeRangeError,
+                            );
+                        }
+                        out[field[0]] = value !== 0;
+                    } else {
+                        if (value < field[2] || value > field[3]) {
+                            throw h2Error(
+                                "ERR_HTTP2_INVALID_SETTING_VALUE",
+                                `Invalid value for setting "${field[0]}": ${value}`,
+                                makeRangeError,
+                            );
+                        }
+                        out[field[0]] = value;
+                    }
+                }
+            }
+            return out;
+        }
+
+        // ----- header validation --------------------------------------------
+        function validateH2HeaderName(name) {
+            if (typeof name !== "string" || name.length === 0 || !H2_HEADER_NAME_RE.test(name)) {
+                throw h2Error(
+                    "ERR_INVALID_HTTP_TOKEN",
+                    `Header name must be a valid HTTP token ["${String(name)}"]`,
+                    makeTypeError,
+                );
+            }
+        }
+
+        function stringifyH2HeaderValue(name, value) {
+            if (value === undefined) {
+                throw h2Error(
+                    "ERR_HTTP2_INVALID_HEADER_VALUE",
+                    `Invalid value "undefined" for header "${name}"`,
+                    makeTypeError,
+                );
+            }
+            const text = String(value);
+            if (H2_HEADER_VALUE_INVALID_RE.test(text)) {
+                throw h2Error(
+                    "ERR_INVALID_CHAR",
+                    `Invalid character in header content ["${name}"]`,
+                    makeTypeError,
+                );
+            }
+            if (text.length > 0 &&
+                (text.charCodeAt(0) === 32 || text.charCodeAt(0) === 9 ||
+                    text.charCodeAt(text.length - 1) === 32 || text.charCodeAt(text.length - 1) === 9)) {
+                throw h2Error(
+                    "ERR_INVALID_CHAR",
+                    `Header "${name}" must not begin or end with whitespace`,
+                    makeTypeError,
+                );
+            }
+            return text;
+        }
+
+        // Single append path for every outgoing header pair. The field count and
+        // the cumulative byte budget are both checked before anything is pushed,
+        // so pseudo-headers, singleton fields and multi-value array entries all
+        // respect the same limit.
+        function appendHeaderPair(collector, name, value) {
+            if (collector.pairs.length >= H2_MAX_HEADERS) {
+                throw h2Error(
+                    "ERR_HTTP2_HEADER_LIST_SIZE",
+                    "HTTP/2 request exceeds 256 header fields",
+                );
+            }
+            collector.total += Buffer.byteLength(name, "utf8") + Buffer.byteLength(value, "utf8");
+            if (collector.total > H2_MAX_HEADER_BYTES) {
+                throw h2Error(
+                    "ERR_HTTP2_HEADER_LIST_SIZE",
+                    "HTTP/2 request headers exceed 64 KiB",
+                );
+            }
+            collector.pairs.push([name, value]);
+        }
+
+        function normalizeH2Headers(headers) {
+            const input = headers === undefined || headers === null ? {} : headers;
+            if (typeof input !== "object" || arrayIsArray(input)) {
+                throw h2Error(
+                    "ERR_INVALID_ARG_TYPE",
+                    "The \"headers\" argument must be an object",
+                    makeTypeError,
+                );
+            }
+            let sensitive = [];
+            const symbols = Object.getOwnPropertySymbols(input);
+                for (let i = 0; i < symbols.length; i++) {
+                if (symbols[i] !== H2_SENSITIVE_HEADERS) continue;
+                const list = input[symbols[i]];
+                if (!arrayIsArray(list)) {
+                    throw h2Error(
+                        "ERR_INVALID_ARG_TYPE",
+                        "http2.sensitiveHeaders must be an array of header names",
+                        makeTypeError,
+                    );
+                }
+                sensitive = [];
+                if (list.length > 256) {
+                    throw h2Error("ERR_INVALID_ARG_VALUE", "Too many sensitive header names");
+                }
+                for (let j = 0; j < list.length; j++) {
+                    if (typeof list[j] !== "string" || list[j].length === 0 || list[j].length > 256) {
+                        throw h2Error(
+                            "ERR_INVALID_ARG_TYPE",
+                            "http2.sensitiveHeaders entries must be non-empty strings",
+                            makeTypeError,
+                        );
+                    }
+                    if (list[j][0] === ":") {
+                        throw h2Error("ERR_INVALID_ARG_VALUE", "Pseudo-headers cannot be marked sensitive");
+                    }
+                    sensitive.push(list[j].toLowerCase());
+                }
+            }
+            const collector = { pairs: [], total: 0 };
+            const names = Object.keys(input);
+            if (names.length > H2_MAX_HEADERS) {
+                throw h2Error("ERR_HTTP2_HEADER_LIST_SIZE", "HTTP/2 request exceeds 256 header fields");
+            }
+            for (let i = 0; i < names.length; i++) {
+                const name = names[i];
+                const value = input[name];
+                if (name.length > 0 && name.charCodeAt(0) === 58) {
+                    if (name !== ":method" && name !== ":path" && name !== ":scheme" &&
+                        name !== ":authority" && name !== ":protocol" && name !== ":status") {
+                        throw h2Error(
+                            "ERR_HTTP2_INVALID_PSEUDOHEADER",
+                            `Invalid HTTP/2 pseudo-header: "${name}"`,
+                            makeTypeError,
+                        );
+                    }
+                    if (name === ":status") {
+                        throw h2Error(
+                            "ERR_HTTP2_INVALID_PSEUDOHEADER",
+                            ":status is a response-only pseudo-header",
+                            makeTypeError,
+                        );
+                    }
+                    if (name === ":protocol") {
+                        throw h2Error(
+                            "ERR_NOT_IMPLEMENTED",
+                            "extended CONNECT (:protocol) is not supported",
+                        );
+                    }
+                    if (arrayIsArray(value)) {
+                        throw h2Error(
+                            "ERR_HTTP2_HEADER_SINGLE_VALUE",
+                            `Header field "${name}" must only have a single value`,
+                            makeTypeError,
+                        );
+                    }
+                    appendHeaderPair(collector, name, stringifyH2HeaderValue(name, value));
+                    continue;
+                }
+                validateH2HeaderName(name);
+                const lower = name.toLowerCase();
+                if (H2_FORBIDDEN_HEADERS.has(lower)) {
+                    throw h2Error(
+                        "ERR_HTTP2_INVALID_CONNECTION_HEADERS",
+                        `HTTP/1 Connection specific headers are forbidden: "${name}"`,
+                        makeTypeError,
+                    );
+                }
+                if (lower === "te") {
+                    const values = arrayIsArray(value) ? value : [value];
+                    for (let j = 0; j < values.length; j++) {
+                        if (String(values[j]).toLowerCase() !== "trailers") {
+                            throw h2Error(
+                                "ERR_HTTP2_INVALID_CONNECTION_HEADERS",
+                                `HTTP/1 Connection specific headers are forbidden: "${name}"`,
+                                makeTypeError,
+                            );
+                        }
+                    }
+                    appendHeaderPair(collector, lower, stringifyH2HeaderValue(name, "trailers"));
+                    continue;
+                }
+                if (lower === "content-length" || lower === "host") {
+                    if (arrayIsArray(value)) {
+                        throw h2Error(
+                            "ERR_HTTP2_HEADER_SINGLE_VALUE",
+                            `Header field "${name}" must only have a single value`,
+                            makeTypeError,
+                        );
+                    }
+                    const text = stringifyH2HeaderValue(name, value);
+                    if (lower === "content-length" && !/^[0-9]+$/.test(text)) {
+                        throw h2Error(
+                            "ERR_HTTP2_INVALID_HEADER_VALUE",
+                            `Invalid content-length value for "${name}"`,
+                            makeTypeError,
+                        );
+                    }
+                    appendHeaderPair(collector, lower, text);
+                    continue;
+                }
+                const values = arrayIsArray(value) ? value : [value];
+                for (let j = 0; j < values.length; j++) {
+                    appendHeaderPair(collector, lower, stringifyH2HeaderValue(name, values[j]));
+                }
+            }
+            const out = collector.pairs;
+            for (let i = 0; i < out.length; i++) {
+                Object.freeze(out[i]);
+            }
+            Object.freeze(out);
+            Object.freeze(sensitive);
+            return { pairs: out, sensitive };
+        }
+
+        function headersFromPairs(pairs) {
+            const out = objectCreate(null);
+            for (let i = 0; i < pairs.length; i++) {
+                const name = pairs[i][0];
+                const value = pairs[i][1];
+                if (name === "set-cookie") {
+                    if (!hasOwn(out, name)) defineDataProp(out, name, [value]);
+                    else out[name].push(value);
+                } else if (hasOwn(out, name)) {
+                    const existing = out[name];
+                    if (arrayIsArray(existing)) existing.push(value);
+                    else defineDataProp(out, name, [existing, value]);
+                } else {
+                    defineDataProp(out, name, value);
+                }
+            }
+            return out;
+        }
+
+        function h2HexDigit(code) {
+            if (code >= 48 && code <= 57) return code - 48;
+            if (code >= 97 && code <= 102) return code - 87;
+            if (code >= 65 && code <= 70) return code - 55;
+            return -1;
+        }
+
+        // Node's base64 and base64url decoders accept both the standard and the
+        // URL-safe alphabets, and skip any other character. Keeping a single
+        // table for both modes makes sizing and encoding agree with Node and
+        // with each other.
+        function h2Base64Value(code) {
+            if (code >= 65 && code <= 90) return code - 65;
+            if (code >= 97 && code <= 122) return code - 71;
+            if (code >= 48 && code <= 57) return code + 4;
+            if (code === 43 || code === 45) return 62; // "+" or "-"
+            if (code === 47 || code === 95) return 63; // "/" or "_"
+            return -1;
+        }
+
+        // Exact encoded byte length of a string, computed by scanning code units
+        // only. This runs before the write budget is reserved, so it must not
+        // allocate a Buffer or call into the host `Buffer.byteLength` (which
+        // copies the string across the Rust boundary).
+        //
+        // Work is bounded before any reservation: the raw code-unit count is
+        // capped, and each decoder stops as soon as the byte count can no longer
+        // fit the 16 MiB write limit. A huge malformed hex/base64 prefix can
+        // therefore neither scan unbounded input nor size an oversized copy.
+        function h2StringByteLength(text, encoding) {
+            const enc = normalizeEncoding(encoding, "utf8");
+            if (text.length > H2_MAX_ENCODING_INPUT_CHARS) {
+                throw h2StringLimitError();
+            }
+            if (enc === "utf16le") return requireWriteBytes(text.length * 2);
+            if (enc === "latin1" || enc === "ascii") {
+                return requireWriteBytes(text.length);
+            }
+            if (enc === "hex") {
+                let bytes = 0;
+                // Node decodes hex over the low byte of each code unit and stops
+                // at the first invalid pair.
+                for (let i = 0; i + 1 < text.length; i += 2) {
+                    if (h2HexDigit(text.charCodeAt(i) & 0xff) < 0 ||
+                        h2HexDigit(text.charCodeAt(i + 1) & 0xff) < 0) {
+                        break;
+                    }
+                    bytes = requireWriteBytes(bytes + 1);
+                }
+                return bytes;
+            }
+            if (enc === "base64" || enc === "base64url") {
+                let units = 0;
+                for (let i = 0; i < text.length; i++) {
+                    // Node's decode table is indexed by the low byte of each
+                    // code unit.
+                    const code = text.charCodeAt(i) & 0xff;
+                    if (code === 61) break; // "=" padding terminates the payload
+                    if (h2Base64Value(code) >= 0) {
+                        units += 1;
+                        requireWriteBytes((units * 3) >>> 2);
+                    }
+                }
+                return (units * 3) >>> 2;
+            }
+            let bytes = 0;
+            for (let i = 0; i < text.length; i++) {
+                const code = text.charCodeAt(i);
+                if (code < 0x80) {
+                    bytes += 1;
+                } else if (code < 0x800) {
+                    bytes += 2;
+                } else if (code >= 0xd800 && code <= 0xdfff) {
+                    const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+                    if (code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+                        bytes += 4;
+                        i += 1;
+                    } else {
+                        // Any lone surrogate encodes as U+FFFD.
+                        bytes += 3;
+                    }
+                } else {
+                    // BMP code point.
+                    bytes += 3;
+                }
+                requireWriteBytes(bytes);
+            }
+            return bytes;
+        }
+
+        function requireWriteBytes(bytes) {
+            if (bytes > H2_MAX_WRITE_CHUNK) throw h2StringLimitError();
+            return bytes;
+        }
+
+        function h2StringLimitError() {
+            return h2Error(
+                "ERR_OUT_OF_RANGE",
+                "HTTP/2 write chunk exceeds 16 MiB limit",
+                makeRangeError,
+            );
+        }
+
+        // Pure-JS encoders: each writes straight into a caller-sized
+        // `Uint8Array` and reports the exact byte count. No string ever crosses
+        // the host FFI boundary, so a large malformed input cannot trigger an
+        // unbudgeted native copy.
+        function h2EncodeUtf8(text, out) {
+            let o = 0;
+            for (let i = 0; i < text.length; i++) {
+                const code = text.charCodeAt(i);
+                if (code < 0x80) {
+                    out[o++] = code;
+                } else if (code < 0x800) {
+                    out[o++] = 0xc0 | (code >> 6);
+                    out[o++] = 0x80 | (code & 0x3f);
+                } else if (code >= 0xd800 && code <= 0xdfff) {
+                    const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+                    if (code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+                        const point = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+                        out[o++] = 0xf0 | (point >> 18);
+                        out[o++] = 0x80 | ((point >> 12) & 0x3f);
+                        out[o++] = 0x80 | ((point >> 6) & 0x3f);
+                        out[o++] = 0x80 | (point & 0x3f);
+                        i += 1;
+                    } else {
+                        out[o++] = 0xef;
+                        out[o++] = 0xbf;
+                        out[o++] = 0xbd;
+                    }
+                } else {
+                    out[o++] = 0xe0 | (code >> 12);
+                    out[o++] = 0x80 | ((code >> 6) & 0x3f);
+                    out[o++] = 0x80 | (code & 0x3f);
+                }
+            }
+            return o;
+        }
+
+        function h2EncodeUtf16Le(text, out) {
+            let o = 0;
+            for (let i = 0; i < text.length; i++) {
+                const code = text.charCodeAt(i);
+                out[o++] = code & 0xff;
+                out[o++] = (code >> 8) & 0xff;
+            }
+            return o;
+        }
+
+        function h2EncodeSingleByte(text, out) {
+            let o = 0;
+            for (let i = 0; i < text.length; i++) {
+                out[o++] = text.charCodeAt(i) & 0xff;
+            }
+            return o;
+        }
+
+        function h2EncodeHex(text, out) {
+            let o = 0;
+            for (let i = 0; i + 1 < text.length; i += 2) {
+                const hi = h2HexDigit(text.charCodeAt(i) & 0xff);
+                if (hi < 0) break;
+                const lo = h2HexDigit(text.charCodeAt(i + 1) & 0xff);
+                if (lo < 0) break;
+                out[o++] = (hi << 4) | lo;
+            }
+            return o;
+        }
+
+        function h2EncodeBase64(text, out) {
+            let o = 0;
+            let group = 0;
+            let acc = 0;
+            for (let i = 0; i < text.length; i++) {
+                // Node indexes its decode table by the low byte of each code
+                // unit, so non-ASCII code units can alias alphabet characters.
+                const code = text.charCodeAt(i) & 0xff;
+                if (code === 61) break; // "=" terminates the payload
+                const value = h2Base64Value(code);
+                if (value < 0) continue;
+                acc = (acc << 6) | value;
+                group += 1;
+                if (group === 4) {
+                    out[o++] = (acc >> 16) & 0xff;
+                    out[o++] = (acc >> 8) & 0xff;
+                    out[o++] = acc & 0xff;
+                    acc = 0;
+                    group = 0;
+                }
+            }
+            if (group === 2) {
+                out[o++] = (acc >> 4) & 0xff;
+            } else if (group === 3) {
+                out[o++] = (acc >> 10) & 0xff;
+                out[o++] = (acc >> 2) & 0xff;
+            }
+            return o;
+        }
+
+        // Encodes `text` into exactly `expectedLen` bytes, the length
+        // `h2StringByteLength` computed before the write budget was reserved.
+        // The string is never handed to a host op.
+        function encodeH2String(text, encoding, expectedLen) {
+            const enc = normalizeEncoding(encoding, "utf8");
+            const out = new makeUint8Array(expectedLen);
+            let written;
+            if (enc === "utf16le") written = h2EncodeUtf16Le(text, out);
+            else if (enc === "latin1" || enc === "ascii") written = h2EncodeSingleByte(text, out);
+            else if (enc === "hex") written = h2EncodeHex(text, out);
+            else if (enc === "base64" || enc === "base64url") written = h2EncodeBase64(text, out);
+            else written = h2EncodeUtf8(text, out);
+            if (written !== expectedLen) {
+                // Sizing and encoding are pure functions of the same input, so a
+                // mismatch means an internal bug rather than guest data.
+                throw h2Error(
+                    "ERR_INVALID_ARG_VALUE",
+                    "HTTP/2 string encoding produced an unexpected length",
+                );
+            }
+            return out;
+        }
+
+        // Validates type, shared backing and size without copying or encoding.
+        // Called before the write budget is reserved so oversized or unsafe
+        // chunks never allocate anything.
+        function h2WriteByteLength(chunk, encoding) {
+            if (typeof chunk === "string") {
+                return h2StringByteLength(chunk, encoding);
+            }
+            const view = readViewSlice(chunk);
+            if (view !== null) {
+                if (isSharedArrayBuffer(view.buffer)) {
+                    throw h2Error(
+                        "ERR_INVALID_ARG_TYPE",
+                        "HTTP/2 writes must not use a SharedArrayBuffer",
+                        makeTypeError,
+                    );
+                }
+                if (view.length > H2_MAX_WRITE_CHUNK) {
+                    throw h2Error(
+                        "ERR_OUT_OF_RANGE",
+                        "HTTP/2 write chunk exceeds 16 MiB limit",
+                        makeRangeError,
+                    );
+                }
+                return view.length;
+            }
+            if (isRealArrayBuffer(chunk)) {
+                if (isSharedArrayBuffer(chunk)) {
+                    throw h2Error(
+                        "ERR_INVALID_ARG_TYPE",
+                        "HTTP/2 writes must not use a SharedArrayBuffer",
+                        makeTypeError,
+                    );
+                }
+                if (chunk.byteLength > H2_MAX_WRITE_CHUNK) {
+                    throw h2Error(
+                        "ERR_OUT_OF_RANGE",
+                        "HTTP/2 write chunk exceeds 16 MiB limit",
+                        makeRangeError,
+                    );
+                }
+                return chunk.byteLength;
+            }
+            throw h2Error(
+                "ERR_INVALID_ARG_TYPE",
+                "data must be a string, TypedArray, DataView, or ArrayBuffer",
+                makeTypeError,
+            );
+        }
+
+        function h2WriteBytes(chunk, encoding, byteLen) {
+            // Type, shared backing and the 16 MiB limit were enforced by
+            // `h2WriteByteLength` before the budget was reserved. Strings are
+            // encoded in pure JS into exactly `byteLen` bytes so no string ever
+            // crosses the host FFI boundary; binary chunks are sliced once here.
+            // The native op then performs the single charged copy.
+            const bytes = typeof chunk === "string"
+                ? encodeH2String(chunk, encoding, byteLen)
+                : toBytes(chunk, encoding);
+            if (isSharedArrayBuffer(bytes.buffer)) {
+                throw h2Error(
+                    "ERR_INVALID_ARG_TYPE",
+                    "HTTP/2 writes must not use a SharedArrayBuffer",
+                    makeTypeError,
+                );
+            }
+            if (bytes.length > H2_MAX_WRITE_CHUNK) {
+                throw h2Error(
+                    "ERR_OUT_OF_RANGE",
+                    "HTTP/2 write chunk exceeds 16 MiB limit",
+                    makeRangeError,
+                );
+            }
+            return bytes;
+        }
+
+        // ----- session -------------------------------------------------------
+        class Http2Session extends EventEmitter {
+            constructor() {
+                super();
+                this.destroyed = false;
+                this.closed = false;
+                this.connecting = false;
+                this.timeout = 0;
+                this._timeoutTimer = null;
+                this._closeEmitted = false;
+                wmSet(h2SessionStates, this, {
+                    id: 0,
+                    ref: true,
+                    pending: new Set(),
+                    closeRequested: false,
+                    // True once this object initiated close/destroy, so a native
+                    // "terminal state lost" error from the pump is the expected
+                    // end of an intentionally torn-down session.
+                    closedLocally: false,
+                    streams: new Set(),
+                    pingPending: false,
+                    // Private waiters settled by the direct continuation on the
+                    // raw connect op. No derived promise is ever consulted for
+                    // the routing id.
+                    connectWaiters: [],
+                    connectError: null,
+                    localSettings: getDefaultSettings(),
+                });
+            }
+
+            _touch() {
+                if (!(this.timeout > 0) || timersMod === null || this.destroyed) return;
+                if (this._timeoutTimer !== null) {
+                    timersMod.clearTimeout(this._timeoutTimer);
+                    this._timeoutTimer = null;
+                }
+                this._timeoutTimer = timersMod.setTimeout(() => {
+                    this._timeoutTimer = null;
+                    if (!this.destroyed) this.emit("timeout");
+                }, this.timeout);
+                if (!h2SessionStateOf(this).ref) {
+                    this._timeoutTimer.unref();
+                }
+            }
+
+            _emitClose(destroyStreams) {
+                if (this._closeEmitted) return;
+                this._closeEmitted = true;
+                this.closed = true;
+                this.destroyed = true;
+                if (this._timeoutTimer !== null && timersMod !== null) {
+                    timersMod.clearTimeout(this._timeoutTimer);
+                    this._timeoutTimer = null;
+                }
+                const state = h2SessionStateOf(this);
+                if (destroyStreams && state.streams.size > 0) {
+                    const active = Array.from(state.streams);
+                    state.streams.clear();
+                    const error = h2Error("ERR_HTTP2_STREAM_ERROR", "HTTP/2 session closed");
+                    for (let i = 0; i < active.length; i++) {
+                        if (active[i].destroyed) continue;
+                        // A stream whose response already ended is not a failure;
+                        // only tear down unfinished exchanges with an error.
+                        if (active[i].readableEnded) active[i].destroy();
+                        else active[i].destroy(error);
+                    }
+                }
+                this.emit("close");
+            }
+
+            setTimeout(msecs, callback) {
+                const timeout = Number(msecs);
+                if (this._timeoutTimer !== null && timersMod !== null) {
+                    timersMod.clearTimeout(this._timeoutTimer);
+                    this._timeoutTimer = null;
+                }
+                this.timeout = timeout;
+                if (timeout > 0) this._touch();
+                if (typeof callback === "function") this.once("timeout", callback);
+                return this;
+            }
+
+            ref() {
+                setSessionRef(this, true);
+                return this;
+            }
+
+            unref() {
+                setSessionRef(this, false);
+                return this;
+            }
+        }
+
+        class ClientHttp2Session extends Http2Session {
+            constructor(authority, options) {
+                super();
+                this.connecting = true;
+                this.alpnProtocol = false;
+                this.encrypted = false;
+                this.protocol = null;
+                this.socket = null;
+                const state = h2SessionStateOf(this);
+                state.authority = String(authority);
+                state.options = options && typeof options === "object" ? options : {};
+                const local = getDefaultSettings();
+                if (state.options.settings && typeof state.options.settings === "object") {
+                    const names = Object.keys(state.options.settings);
+                    for (let i = 0; i < names.length; i++) {
+                        const name = names[i];
+                        if (hasOwn(local, name)) local[name] = state.options.settings[name];
+                    }
+                }
+                state.localSettings = local;
+                this._startConnect();
+            }
+
+            _startConnect() {
+                const state = h2SessionStateOf(this);
+                if (typeof state.options.createConnection === "function") {
+                    const error = h2Error(
+                        "ERR_NOT_IMPLEMENTED",
+                        "node:http2 connect() does not support createConnection() yet",
+                    );
+                    settleConnectWaiters(state, error);
+                    scheduleMicrotask(() => {
+                        this.connecting = false;
+                        this.destroyed = true;
+                        try {
+                            this.emit("error", error);
+                        } finally {
+                            this._emitClose(true);
+                        }
+                    });
+                    return;
+                }
+                const options = { ...state.options };
+                delete options.createConnection;
+                let rawConnect;
+                try {
+                    rawConnect = host.http2Connect(state.authority, options);
+                } catch (error) {
+                    settleConnectWaiters(state, error);
+                    this.connecting = false;
+                    this.destroyed = true;
+                    throw error;
+                }
+                trackSessionOp(this, rawConnect);
+                // Register the continuation directly on the raw host promise. The
+                // derived promise the intrinsic creates is discarded: only this
+                // callback may install `state.id`, and it validates the native
+                // payload instead of trusting a species-constructed fulfillment.
+                continueNative(
+                    rawConnect,
+                    (info) => {
+                        const nativeId = info !== null && typeof info === "object" &&
+                            numberIsInteger(info.id) && info.id > 0
+                            ? info.id
+                            : 0;
+                        if (this.destroyed) {
+                            if (nativeId > 0) ignoreRejection(host.http2SessionDestroy(nativeId));
+                            settleConnectWaiters(state, h2Error(
+                                "ERR_HTTP2_INVALID_SESSION",
+                                "The session has been destroyed",
+                            ));
+                            return;
+                        }
+                        if (nativeId === 0) {
+                            // A native connect always reports a positive integer
+                            // session id. Anything else is a forged or truncated
+                            // payload and must not become routing authority.
+                            const error = h2Error(
+                                "ERR_HTTP2_SESSION_ERROR",
+                                "HTTP/2 connect did not report a native session id",
+                            );
+                            this.connecting = false;
+                            this.destroyed = true;
+                            settleConnectWaiters(state, error);
+                            try {
+                                this.emit("error", error);
+                            } finally {
+                                this._emitClose(true);
+                            }
+                            return;
+                        }
+                        state.id = nativeId;
+                        this.connecting = false;
+                        this.alpnProtocol = info.alpnProtocol ?? false;
+                        this.encrypted = Boolean(info.encrypted);
+                        this.protocol = info.protocol ?? null;
+                        this.socket = createSessionSocket(this, info);
+                        settleConnectWaiters(state, null);
+                        this.emit("connect", this, this.socket);
+                        this._pump();
+                    },
+                    (error) => {
+                        this.connecting = false;
+                        this.destroyed = true;
+                        settleConnectWaiters(state, error);
+                        try {
+                            this.emit("error", error);
+                        } finally {
+                            this._emitClose(true);
+                        }
+                    },
+                );
+            }
+
+            async _pump() {
+                const state = h2SessionStateOf(this);
+                while (!this.destroyed) {
+                    let event;
+                    try {
+                        event = await awaitIntrinsic(trackSessionOp(this, host.http2SessionNext(state.id)));
+                    } catch (error) {
+                        // A caller-initiated close/destroy removes the native
+                        // terminal state on purpose; the resulting lost-state
+                        // error is the expected end of that session, not a fault.
+                        if (state.closedLocally && error && error.code === "ERR_HTTP2_SESSION_ERROR") {
+                            this._emitClose(true);
+                            break;
+                        }
+                        if (!this.destroyed) this.emit("error", error);
+                        this._emitClose(true);
+                        break;
+                    }
+                    if (event === null) {
+                        if (!state.closeRequested) this._emitClose(true);
+                        break;
+                    }
+                    this._touch();
+                    if (event.type === "goaway") {
+                        this.emit("goaway", event.code, event.lastStreamId, null);
+                    } else if (event.type === "error") {
+                        this.emit(
+                            "error",
+                            h2Error(event.code || "ERR_HTTP2_STREAM_ERROR", event.message || "HTTP/2 session error"),
+                        );
+                    } else if (event.type === "close") {
+                        if (!state.closeRequested) this._emitClose(true);
+                        break;
+                    }
+                }
+            }
+
+            request(headers, options) {
+                const state = h2SessionStateOf(this);
+                if (this.destroyed) {
+                    throw h2Error("ERR_HTTP2_INVALID_SESSION", "The session has been destroyed");
+                }
+                if (state.closeRequested) {
+                    throw h2Error("ERR_HTTP2_INVALID_SESSION", "The session is closing");
+                }
+                const normalized = normalizeH2Headers(headers);
+                const opts = options && typeof options === "object" ? options : {};
+                const stream = new ClientHttp2Stream(this, normalized, opts);
+                setAdd(state.streams, stream);
+                if (state.id !== 0) {
+                    issueRequest(this, stream, state.id);
+                    return stream;
+                }
+                if (state.connectError !== null) {
+                    const error = state.connectError;
+                    scheduleMicrotask(() => stream.destroy(error));
+                    return stream;
+                }
+                // Before connect, wait for the id the native completion stored in
+                // private state. The thunk reads `state.id` itself; no derived
+                // promise payload is treated as routing authority.
+                state.connectWaiters.push([
+                    () => issueRequest(this, stream, state.id),
+                    (error) => stream.destroy(error),
+                ]);
+                return stream;
+            }
+
+            settings(settings, callback) {
+                let opts = settings;
+                let cb = callback;
+                if (typeof settings === "function") {
+                    cb = settings;
+                    opts = undefined;
+                }
+                const state = h2SessionStateOf(this);
+                try {
+                    getPackedSettings(opts);
+                } catch (error) {
+                    if (typeof cb === "function") {
+                        scheduleMicrotask(() => cb(error));
+                        return;
+                    }
+                    throw error;
+                }
+                const names = opts && typeof opts === "object"
+                    ? Object.keys(opts).filter((name) => opts[name] !== undefined)
+                    : [];
+                if (names.length > 0) {
+                    // h2 0.4.21 exposes no general client SETTINGS sender. Applying
+                    // only some fields and ACKing the rest would fabricate success.
+                    const error = h2Error(
+                        "ERR_NOT_IMPLEMENTED",
+                        "session.settings() updates are not supported in Phase 1; pass settings to connect()",
+                    );
+                    if (typeof cb === "function") {
+                        scheduleMicrotask(() => cb(error));
+                        return;
+                    }
+                    throw error;
+                }
+                const deliver = () => {
+                    this._touch();
+                    if (typeof cb === "function") {
+                        scheduleMicrotask(() => cb(null, { ...state.localSettings }, 0));
+                    }
+                };
+                if (this.destroyed) {
+                    const error = h2Error("ERR_HTTP2_INVALID_SESSION", "The session has been destroyed");
+                    if (typeof cb === "function") {
+                        scheduleMicrotask(() => cb(error));
+                        return;
+                    }
+                    throw error;
+                }
+                if (state.id === 0) {
+                    if (state.connectError !== null) {
+                        const error = state.connectError;
+                        if (typeof cb === "function") {
+                            scheduleMicrotask(() => cb(error));
+                            return;
+                        }
+                        throw error;
+                    }
+                    thenIntrinsic(whenConnected(this), deliver, (error) => {
+                        if (typeof cb === "function") cb(error);
+                    });
+                    return;
+                }
+                deliver();
+            }
+
+            ping(payload, callback) {
+                let cb = callback;
+                let hasPayload = payload !== undefined;
+                if (typeof payload === "function") {
+                    cb = payload;
+                    hasPayload = false;
+                }
+                if (typeof cb !== "function") {
+                    throw h2Error("ERR_INVALID_ARG_TYPE", "callback must be a function", makeTypeError);
+                }
+                if (hasPayload) {
+                    // h2 0.4.21 PINGs are opaque and drop the payload, so accepting
+                    // one would silently discard caller data.
+                    throw h2Error(
+                        "ERR_NOT_IMPLEMENTED",
+                        "custom PING payloads are not supported by the Phase 1 HTTP/2 client",
+                    );
+                }
+                const state = h2SessionStateOf(this);
+                if (this.destroyed) {
+                    throw h2Error("ERR_HTTP2_INVALID_SESSION", "The session has been destroyed");
+                }
+                if (state.pingPending) return false;
+                state.pingPending = true;
+                const run = async () => {
+                    if (state.id === 0) await awaitIntrinsic(whenConnected(this));
+                    const duration = await awaitIntrinsic(trackSessionOp(this, host.http2SessionPing(state.id)));
+                    this._touch();
+                    cb(null, duration, null);
+                };
+                thenIntrinsic(
+                    thenIntrinsic(run(), undefined, (error) => cb(error)),
+                    () => {
+                        state.pingPending = false;
+                    },
+                    () => {
+                        state.pingPending = false;
+                    },
+                );
+                return true;
+            }
+
+            goaway(_code, _lastStreamID, _opaqueData) {
+                throw h2Error(
+                    "ERR_NOT_IMPLEMENTED",
+                    "client GOAWAY control is not supported by the Phase 1 HTTP/2 client",
+                );
+            }
+
+            close(callback) {
+                const cb = typeof callback === "function" ? callback : null;
+                if (this.destroyed) {
+                    if (cb) scheduleMicrotask(cb);
+                    return;
+                }
+                const state = h2SessionStateOf(this);
+                if (state.closeRequested) {
+                    if (cb) {
+                        if (this._closeEmitted) scheduleMicrotask(cb);
+                        else this.once("close", cb);
+                    }
+                    return;
+                }
+                state.closeRequested = true;
+                state.closedLocally = true;
+                const yieldTick = () => new Promise((resolve) => {
+                    if (timersMod !== null) timersMod.setTimeout(resolve, 0);
+                    else scheduleMicrotask(resolve);
+                });
+                const waitForAttach = async () => {
+                    // A request created in the same turn as close() may not have
+                    // reached the native table yet; let it attach so the graceful
+                    // drain sees it.
+                    for (;;) {
+                        let pending = false;
+                        for (const stream of setValues(state.streams)) {
+                            const streamState = h2StreamStateOf(stream);
+                            if (!stream.destroyed && streamState.sid === 0) {
+                                pending = true;
+                                break;
+                            }
+                        }
+                        if (!pending) return;
+                        await yieldTick();
+                    }
+                };
+                const waitForReadableEnd = async () => {
+                    // Native drain only guarantees the frames are delivered. Let
+                    // the JS pump consume buffered response data and emit `end`
+                    // before the session emits `close`.
+                    for (;;) {
+                        let pending = false;
+                        for (const stream of setValues(state.streams)) {
+                            if (!stream.destroyed && !stream.readableEnded) {
+                                pending = true;
+                                break;
+                            }
+                        }
+                        if (!pending) return;
+                        await yieldTick();
+                    }
+                };
+                const run = async () => {
+                    await waitForAttach();
+                    let sessionId = state.id;
+                    if (sessionId === 0 && state.connectError === null && !this.destroyed) {
+                        // Still connecting: wait for the private id, not a derived
+                        // promise payload.
+                        try {
+                            await awaitIntrinsic(whenConnected(this));
+                        } catch {}
+                        sessionId = state.id;
+                    }
+                    if (sessionId !== 0) {
+                        try {
+                            await awaitIntrinsic(trackSessionOp(this, host.http2SessionClose(sessionId)));
+                        } catch (error) {
+                            if (!this.destroyed) this.emit("error", error);
+                        }
+                    }
+                    await waitForReadableEnd();
+                    this._emitClose(true);
+                    if (cb) cb();
+                };
+                run();
+            }
+
+            destroy(error, callback) {
+                let err = error;
+                let cb = callback;
+                if (typeof error === "function") {
+                    cb = error;
+                    err = undefined;
+                }
+                if (this.destroyed) {
+                    if (cb) scheduleMicrotask(cb);
+                    return;
+                }
+                const state = h2SessionStateOf(this);
+                state.closedLocally = true;
+                if (state.id !== 0) ignoreRejection(trackSessionOp(this, host.http2SessionDestroy(state.id)));
+                try {
+                    if (err) this.emit("error", err);
+                } finally {
+                    this._emitClose(true);
+                }
+                if (cb) scheduleMicrotask(cb);
+            }
+        }
+
+        // Native socket facade built from the connect op's own payload. It does
+        // not carry or decide routing ids.
+        function createSessionSocket(session, info) {
+            const socket = {
+                encrypted: session.encrypted,
+                alpnProtocol: session.alpnProtocol,
+                remoteAddress: info.remoteAddress ?? undefined,
+                remotePort: info.remotePort ?? undefined,
+                localAddress: info.localAddress ?? undefined,
+                localPort: info.localPort ?? undefined,
+                remoteFamily: info.remoteAddress && info.remoteAddress.indexOf(":") !== -1 ? "IPv6" : "IPv4",
+                destroy: () => session.destroy(),
+                address: () => ({
+                    address: info.localAddress ?? "0.0.0.0",
+                    family: info.localAddress && info.localAddress.indexOf(":") !== -1 ? "IPv6" : "IPv4",
+                    port: info.localPort ?? 0,
+                }),
+                getPeerCertificate: () => ({}),
+            };
+            socket.setTimeout = (ms, cb) => {
+                session.setTimeout(ms, cb);
+                return socket;
+            };
+            socket.ref = () => {
+                session.ref();
+                return socket;
+            };
+            socket.unref = () => {
+                session.unref();
+                return socket;
+            };
+            return socket;
+        }
+
+        // Issues the native request with a session id read from private state,
+        // then installs the native stream id only inside this direct
+        // continuation on the raw host op promise. A derived promise's payload is
+        // never consulted for routing.
+        function issueRequest(session, stream, sessionId) {
+            if (session.destroyed) {
+                stream.destroy(h2Error("ERR_HTTP2_INVALID_SESSION", "The session has been destroyed"));
+                return;
+            }
+            const streamState = h2StreamStateOf(stream);
+            let rawRequest;
+            try {
+                rawRequest = host.http2Request(
+                    sessionId,
+                    streamState.pairs,
+                    streamState.sensitive,
+                    streamState.endStream,
+                );
+            } catch (error) {
+                stream.destroy(error);
+                return;
+            }
+            trackSessionOp(session, rawRequest);
+            continueNative(
+                rawRequest,
+                (streamId) => attachStream(stream, streamId),
+                (error) => stream.destroy(error),
+            );
+        }
+
+        // ----- streams -------------------------------------------------------
+        class Http2Stream extends Duplex {
+            constructor(options) {
+                super({ allowHalfOpen: true, ...(options && typeof options === "object" ? options : {}) });
+                this.id = 0;
+                this.rstCode = undefined;
+                this.aborted = false;
+                this.headers = undefined;
+                this.sentHeaders = undefined;
+                this._timeoutTimer = null;
+                wmSet(h2StreamStates, this, {
+                    session: null,
+                    sid: 0,
+                    attached: false,
+                    pairs: Object.freeze([]),
+                    sensitive: Object.freeze([]),
+                    endStream: false,
+                    writes: new Set(),
+                    pendingWrites: [],
+                    endRequested: false,
+                    finalCallback: null,
+                    closeCode: null,
+                    nativeClosed: false,
+                    sendFinished: false,
+                    recvEnded: false,
+                    pumping: false,
+                    paused: false,
+                    restart: false,
+                });
+            }
+
+            get session() {
+                return h2StreamStateOf(this).session;
+            }
+
+            _read() {
+                const state = h2StreamStateOf(this);
+                if (state.paused && typeof this._startPump === "function") {
+                    state.paused = false;
+                    if (state.pumping) {
+                        // The pump is between `push(false)` and its finally
+                        // block; ask it to resume instead of losing the wakeup.
+                        state.restart = true;
+                        return;
+                    }
+                    this._startPump();
+                }
+            }
+
+            _acknowledgeData(chunk) {
+                if (chunk === null || chunk === undefined) return;
+                let bytes;
+                if (typeof chunk === "string") {
+                    const rs = this[kReadableState];
+                    try {
+                        bytes = Buffer.byteLength(chunk, rs && rs.encoding ? rs.encoding : "utf8");
+                    } catch {
+                        bytes = chunk.length;
+                    }
+                } else if (typeof chunk.byteLength === "number") {
+                    bytes = chunk.byteLength;
+                } else {
+                    return;
+                }
+                if (bytes > 0) this._acknowledgeBytes(bytes);
+            }
+
+            _acknowledgeBytes(bytes) {
+                const state = h2StreamStateOf(this);
+                const session = state.session;
+                if (state.sid === 0 || session === null || session.destroyed) return;
+                const count = bytes >>> 0;
+                if (count === 0) return;
+                // Fire-and-forget: errors mean the stream/session already ended.
+                ignoreRejection(trackSessionOp(session,
+                    host.http2StreamConsume(h2SessionStateOf(session).id, state.sid, count),
+                ));
+            }
+
+            emit(eventName, ...args) {
+                if (eventName === "data" && args.length > 0) this._acknowledgeData(args[0]);
+                return super.emit(eventName, ...args);
+            }
+
+            read(size) {
+                const chunk = super.read(size);
+                if (chunk !== null && chunk !== undefined) this._acknowledgeData(chunk);
+                return chunk;
+            }
+
+            async *[Symbol.asyncIterator]() {
+                const iterator = super[Symbol.asyncIterator]();
+                for await (const chunk of iterator) {
+                    this._acknowledgeData(chunk);
+                    yield chunk;
+                }
+            }
+
+            _touch() {
+                if (!(this.timeout > 0) || timersMod === null || this.destroyed) return;
+                if (this._timeoutTimer !== null) {
+                    timersMod.clearTimeout(this._timeoutTimer);
+                    this._timeoutTimer = null;
+                }
+                this._timeoutTimer = timersMod.setTimeout(() => {
+                    this._timeoutTimer = null;
+                    if (!this.destroyed) this.emit("timeout");
+                }, this.timeout);
+                const session = h2StreamStateOf(this).session;
+                if (session && !h2SessionStateOf(session).ref) {
+                    this._timeoutTimer.unref();
+                }
+            }
+
+            _clearTimeout() {
+                if (this._timeoutTimer !== null && timersMod !== null) {
+                    timersMod.clearTimeout(this._timeoutTimer);
+                    this._timeoutTimer = null;
+                }
+            }
+
+            setTimeout(msecs, callback) {
+                const timeout = Number(msecs);
+                this._clearTimeout();
+                this.timeout = timeout;
+                if (timeout > 0) this._touch();
+                if (typeof callback === "function") this.once("timeout", callback);
+                return this;
+            }
+
+            close(code = 0, callback) {
+                let closeCode = code;
+                let cb = callback;
+                if (typeof code === "function") {
+                    cb = code;
+                    closeCode = 0;
+                }
+                if (this.destroyed) {
+                    if (typeof cb === "function") scheduleMicrotask(cb);
+                    return;
+                }
+                const state = h2StreamStateOf(this);
+                state.closeCode = Number(closeCode) || 0;
+                if (state.closeCode !== 0) {
+                    this.rstCode = state.closeCode;
+                    this.aborted = true;
+                }
+                this.destroy();
+                if (typeof cb === "function") scheduleMicrotask(cb);
+            }
+
+            _destroy(error, callback) {
+                const state = h2StreamStateOf(this);
+                const session = state.session;
+                this._clearTimeout();
+                const pending = Array.from(state.writes);
+                state.writes.clear();
+                for (let i = 0; i < pending.length; i++) pending[i](h2DestroyedError());
+                if (state.pendingWrites.length > 0) {
+                    const queued = state.pendingWrites;
+                    state.pendingWrites = [];
+                    for (let i = 0; i < queued.length; i++) queued[i][3](h2DestroyedError());
+                }
+                if (typeof state.finalCallback === "function") {
+                    const finalCallback = state.finalCallback;
+                    state.finalCallback = null;
+                    finalCallback(h2DestroyedError());
+                }
+                const cleanFinish = state.closeCode === null && state.sendFinished && state.recvEnded;
+                const sessionId = session && state.sid !== 0
+                    ? h2SessionStateOf(session).id
+                    : 0;
+                const willSendClose = !state.nativeClosed && !cleanFinish &&
+                    state.sid !== 0 && session && !session.destroyed;
+                if (willSendClose) {
+                    state.nativeClosed = true;
+                    const code = state.closeCode === null ? 8 : state.closeCode;
+                    ignoreRejection(trackSessionOp(session,
+                        host.http2StreamClose(sessionId, state.sid, code),
+                    ));
+                } else if (sessionId !== 0 && session && !session.destroyed) {
+                    // Clean finish or an already-terminal remote reset: drop the
+                    // native consume/finished bookkeeping without another RST.
+                    ignoreRejection(trackSessionOp(session,
+                        host.http2StreamRelease(sessionId, state.sid),
+                    ));
+                }
+                if (session) {
+                    setDelete(h2SessionStateOf(session).streams, this);
+                }
+                callback(error || null);
+            }
+        }
+
+        class ClientHttp2Stream extends Http2Stream {
+            constructor(session, normalized, options) {
+                // `decodeStrings: false` keeps `Writable` from eagerly encoding
+                // string chunks into `Buffer`s before `_write`: the chunk must
+                // be sized and admitted against the write budget first.
+                super({ autoDestroy: true, allowHalfOpen: true, decodeStrings: false });
+                const state = h2StreamStateOf(this);
+                state.session = session;
+                state.pairs = normalized.pairs;
+                state.sensitive = normalized.sensitive;
+                state.endStream = Boolean(options && options.endStream);
+            }
+
+            _write(chunk, encoding, callback) {
+                const state = h2StreamStateOf(this);
+                let byteLen;
+                try {
+                    byteLen = h2WriteByteLength(chunk, encoding);
+                } catch (error) {
+                    callback(error);
+                    return;
+                }
+                let settled = false;
+                const done = (error) => {
+                    if (settled) return;
+                    settled = true;
+                    state.writes.delete(done);
+                    callback(error);
+                };
+                state.writes.add(done);
+                if (this.destroyed) {
+                    done(h2DestroyedError());
+                    return;
+                }
+                if (state.sid === 0) {
+                    // Hold the caller's chunk/encoding until attach. Validation
+                    // happened above; the budget reservation and the single copy
+                    // happen later in `sendStreamWrite`.
+                    state.pendingWrites.push([chunk, encoding, byteLen, done]);
+                    return;
+                }
+                thenIntrinsic(
+                    sendStreamWrite(this, state, chunk, encoding, byteLen),
+                    (error) => done(error),
+                );
+            }
+
+            _final(callback) {
+                const state = h2StreamStateOf(this);
+                const session = state.session;
+                if (this.destroyed) {
+                    callback(h2DestroyedError());
+                    return;
+                }
+                if (state.endStream) {
+                    // The request headers carried END_STREAM; finish the writable
+                    // side locally so autoDestroy can reclaim the stream.
+                    state.sendFinished = true;
+                    callback();
+                    return;
+                }
+                const done = (error) => {
+                    if (state.finalCallback === done) state.finalCallback = null;
+                    if (!error) {
+                        state.sendFinished = true;
+                        this._touch();
+                        session._touch();
+                    }
+                    callback(error);
+                };
+                state.finalCallback = done;
+                if (state.sid === 0) {
+                    state.endRequested = true;
+                    return;
+                }
+                thenIntrinsic(
+                    trackSessionOp(session,
+                        host.http2StreamEnd(h2SessionStateOf(session).id, state.sid),
+                    ),
+                    () => done(),
+                    (error) => done(error),
+                );
+            }
+
+            _startPump() {
+                const state = h2StreamStateOf(this);
+                if (state.pumping || this.destroyed) return;
+                state.pumping = true;
+                const settle = () => {
+                    state.pumping = false;
+                    if (state.restart && !this.destroyed) {
+                        state.restart = false;
+                        this._startPump();
+                    }
+                };
+                thenIntrinsic(
+                    thenIntrinsic(this._pumpLoop(), undefined, (error) => {
+                        this.destroy(error);
+                    }),
+                    settle,
+                    settle,
+                );
+            }
+
+            async _pumpLoop() {
+                const state = h2StreamStateOf(this);
+                const session = state.session;
+                while (!this.destroyed && !state.paused) {
+                    let event;
+                    try {
+                        event = await awaitIntrinsic(trackSessionOp(session,
+                            host.http2StreamNext(h2SessionStateOf(session).id, state.sid),
+                        ));
+                    } catch (error) {
+                        this.destroy(error);
+                        return;
+                    }
+                    if (event === null) {
+                        // A missing native stream is only clean EOF if an
+                        // explicit End event was already delivered. Otherwise it
+                        // means the finished-event queue was discarded.
+                        if (!state.recvEnded) {
+                            this.destroy(h2Error(
+                                "ERR_HTTP2_STREAM_CANCEL",
+                                "HTTP/2 stream state was discarded before END_STREAM",
+                            ));
+                            return;
+                        }
+                        if (!this.readableEnded) this.push(null);
+                        return;
+                    }
+                    this._touch();
+                    session._touch();
+                    if (event.type === "headers") {
+                        const headers = headersFromPairs(event.headers);
+                        defineDataProp(headers, ":status", event.status);
+                        this.emit("headers", headers, event.status);
+                    } else if (event.type === "response") {
+                        const headers = headersFromPairs(event.headers);
+                        defineDataProp(headers, ":status", event.status);
+                        this.headers = headers;
+                        this.emit("response", headers);
+                    } else if (event.type === "data") {
+                        const chunk = Buffer.from(event.data);
+                        if (!this.push(chunk)) {
+                            state.paused = true;
+                            return;
+                        }
+                    } else if (event.type === "trailers") {
+                        this.emit("trailers", headersFromPairs(event.headers));
+                    } else if (event.type === "end") {
+                        state.recvEnded = true;
+                        if (!this.readableEnded) this.push(null);
+                        return;
+                    } else if (event.type === "reset") {
+                        state.nativeClosed = true;
+                        this.rstCode = event.code;
+                        this.aborted = true;
+                        if (event.code === 0 || event.code === 8) {
+                            this.destroy();
+                        } else {
+                            this.destroy(h2Error(
+                                "ERR_HTTP2_STREAM_ERROR",
+                                `HTTP/2 stream reset with code ${event.code}`,
+                            ));
+                        }
+                        return;
+                    } else if (event.type === "error") {
+                        state.nativeClosed = true;
+                        if (typeof event.reason === "number") this.rstCode = event.reason;
+                        this.destroy(h2Error(
+                            event.code || "ERR_HTTP2_STREAM_ERROR",
+                            event.message || "HTTP/2 stream error",
+                        ));
+                        return;
+                    } else {
+                        throw new Error("unknown HTTP/2 stream event type: " + String(event.type));
+                    }
+                }
+            }
+        }
+
+        // Reserve isolate-wide write budget, encode/slice once, then commit.
+        // Module-private so no guest-visible method can route writes; resolves
+        // to `null` on success or an Error to hand to the write callback.
+        //
+        // The reservation id is consumed only inside the raw native completion
+        // handler. A derived promise's species-constructed fulfillment must never
+        // become routing authority for a commit or a cancel.
+        async function sendStreamWrite(stream, state, chunk, encoding, byteLen) {
+            const session = state.session;
+            if (session === null || state.sid === 0) return h2DestroyedError();
+            const sessionId = h2SessionStateOf(session).id;
+            const streamId = state.sid;
+            let rawReserve;
+            try {
+                rawReserve = host.http2StreamWriteReserve(sessionId, streamId, byteLen);
+            } catch (error) {
+                return error;
+            }
+            // Track ref state privately; the derived promise is never used for
+            // routing.
+            trackSessionOp(session, rawReserve);
+            return new NativePromise((resolve) => {
+                // Cancels the given reservation, but only for this session and
+                // stream, then settles with `error`.
+                const cancel = (reservationId, error) => {
+                    let rawCancel;
+                    try {
+                        rawCancel = host.http2StreamWriteCancel(sessionId, streamId, reservationId);
+                    } catch {
+                        resolve(error);
+                        return;
+                    }
+                    trackSessionOp(session, rawCancel);
+                    continueNative(rawCancel, () => resolve(error), () => resolve(error));
+                };
+                continueNative(
+                    rawReserve,
+                    (reservationId) => {
+                        if (!isPositiveSafeInteger(reservationId)) {
+                            // A native reserve always reports a positive integer
+                            // reservation id. Anything else must not be used to
+                            // commit or cancel.
+                            resolve(h2Error(
+                                "ERR_HTTP2_STREAM_ERROR",
+                                "HTTP/2 write reservation did not report a native reservation id",
+                            ));
+                            return;
+                        }
+                        let data;
+                        try {
+                            data = h2WriteBytes(chunk, encoding, byteLen);
+                        } catch (error) {
+                            // Encoding failed after admission: release the budget.
+                            cancel(reservationId, error);
+                            return;
+                        }
+                        if (stream.destroyed) {
+                            cancel(reservationId, h2DestroyedError());
+                            return;
+                        }
+                        let rawWrite;
+                        try {
+                            rawWrite = host.http2StreamWrite(sessionId, streamId, reservationId, data);
+                        } catch (error) {
+                            // Nothing was queued: release the reservation.
+                            cancel(reservationId, error);
+                            return;
+                        }
+                        trackSessionOp(session, rawWrite);
+                        continueNative(
+                            rawWrite,
+                            () => {
+                                stream._touch();
+                                session._touch();
+                                resolve(null);
+                            },
+                            (error) => resolve(error),
+                        );
+                    },
+                    (error) => resolve(error),
+                );
+            });
+        }
+
+        // Replays writes that arrived before native attachment, in order, so a
+        // later `end` op can never overtake an earlier data write.
+        async function replayPendingWrites(stream, state, pending) {
+            for (let i = 0; i < pending.length; i++) {
+                const entry = pending[i];
+                const error = await sendStreamWrite(stream, state, entry[0], entry[1], entry[2]);
+                entry[3](error || undefined);
+            }
+        }
+
+        // Module-private native attachment. The stream id is never writable by
+        // same-isolate callers, so ops cannot be retargeted to another stream.
+        function attachStream(stream, streamId) {
+            const state = h2StreamStateOf(stream);
+            const session = state.session;
+            if (!numberIsInteger(streamId) || streamId <= 0) {
+                // The native request op always reports a positive integer stream
+                // id. A forged or truncated payload must not install one.
+                stream.destroy(h2Error(
+                    "ERR_HTTP2_STREAM_ERROR",
+                    "HTTP/2 request did not report a native stream id",
+                ));
+                return;
+            }
+            if (stream.destroyed) {
+                const code = state.closeCode === null ? 8 : state.closeCode;
+                ignoreRejection(trackSessionOp(session,
+                    host.http2StreamClose(h2SessionStateOf(session).id, streamId, code),
+                ));
+                return;
+            }
+            state.sid = streamId;
+            stream.id = streamId;
+            state.attached = true;
+            if (state.endStream && !stream.writableEnded && !stream.destroyed) {
+                stream.end();
+            }
+            const pending = state.pendingWrites;
+            state.pendingWrites = [];
+            // Preserve write-before-end ordering: the native queue reserves
+            // capacity, so a later end op could otherwise overtake a write.
+            let chain = replayPendingWrites(stream, state, pending);
+            if (!state.endStream && state.endRequested && typeof state.finalCallback === "function") {
+                const finalCallback = state.finalCallback;
+                state.finalCallback = null;
+                chain = thenIntrinsic(
+                    chain,
+                    () => thenIntrinsic(
+                        trackSessionOp(session,
+                            host.http2StreamEnd(h2SessionStateOf(session).id, streamId),
+                        ),
+                        () => finalCallback(),
+                        (error) => finalCallback(error),
+                    ),
+                    (error) => finalCallback(error),
+                );
+            }
+            ignoreRejection(chain);
+            stream._startPump();
+        }
+
+        class ServerHttp2Stream extends Http2Stream {}
+
+        // ----- servers -------------------------------------------------------
+        class Http2Server extends netMod.Server {
+            constructor(options, requestListener) {
+                let opts = {};
+                let listener = requestListener;
+                if (typeof options === "function") {
+                    listener = options;
+                } else if (options && typeof options === "object") {
+                    opts = options;
+                }
+                super(opts);
+                this.timeout = 0;
+                this.keepAliveTimeout = 5000;
+                if (typeof listener === "function") this.on("request", listener);
+            }
+
+            listen() {
+                throw h2Error(
+                    "ERR_NOT_IMPLEMENTED",
+                    "node:http2 server listen() is not implemented in this build",
+                );
+            }
+
+            setTimeout(msecs = 120000, callback) {
+                this.timeout = msecs;
+                if (typeof callback === "function") this.on("timeout", callback);
+                return this;
+            }
+        }
+
+        class Http2SecureServer extends tlsMod.Server {
+            constructor(options, requestListener) {
+                let opts = {};
+                let listener = requestListener;
+                if (typeof options === "function") {
+                    listener = options;
+                } else if (options && typeof options === "object") {
+                    opts = options;
+                }
+                super(opts);
+                this.timeout = 0;
+                this.keepAliveTimeout = 5000;
+                if (typeof listener === "function") this.on("request", listener);
+            }
+
+            listen() {
+                throw h2Error(
+                    "ERR_NOT_IMPLEMENTED",
+                    "node:http2 server listen() is not implemented in this build",
+                );
+            }
+
+            setTimeout(msecs = 120000, callback) {
+                this.timeout = msecs;
+                if (typeof callback === "function") this.on("timeout", callback);
+                return this;
+            }
+        }
+
+        class Http2ServerRequest extends Readable {
+            constructor(options) {
+                super(options);
+                this.aborted = false;
+                this.httpVersion = "2.0";
+                this.httpVersionMajor = 2;
+                this.httpVersionMinor = 0;
+                this.headers = objectCreate(null);
+                this.trailers = objectCreate(null);
+                this.rawHeaders = [];
+                this.method = undefined;
+                this.url = undefined;
+                this.authority = undefined;
+                this.scheme = undefined;
+            }
+        }
+
+        class Http2ServerResponse extends Writable {
+            constructor() {
+                super();
+            }
+        }
+
+        function createServer(options, requestListener) {
+            return new Http2Server(options, requestListener);
+        }
+
+        function createSecureServer(options, requestListener) {
+            return new Http2SecureServer(options, requestListener);
+        }
+
+        function connect(authority, options, listener) {
+            let opts = options;
+            let cb = listener;
+            if (typeof options === "function") {
+                cb = options;
+                opts = undefined;
+            }
+            const session = new ClientHttp2Session(authority, opts);
+            if (typeof cb === "function") session.once("connect", cb);
+            return session;
+        }
+
+        function performServerHandshake() {
+            throw h2Error(
+                "ERR_NOT_IMPLEMENTED",
+                "node:http2 performServerHandshake() is not implemented in this build",
+            );
+        }
+
+        http2Mod = Object.freeze({
+            connect,
+            constants: h2Constants,
+            createServer,
+            createSecureServer,
+            getDefaultSettings,
+            getPackedSettings,
+            getUnpackedSettings,
+            performServerHandshake,
+            sensitiveHeaders: H2_SENSITIVE_HEADERS,
+            Http2Session,
+            ClientHttp2Session,
+            ServerHttp2Session: Http2Session,
+            Http2Stream,
+            ClientHttp2Stream,
+            ServerHttp2Stream,
+            Http2Server,
+            Http2SecureServer,
+            Http2ServerRequest,
+            Http2ServerResponse,
+        });
+    }

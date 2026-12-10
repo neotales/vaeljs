@@ -1103,6 +1103,7 @@ await new Promise((resolve, reject) => {
 
 #[test]
 fn v8_node_tier2_remaining_modules_and_zero_global_leakage() {
+    let expected_builtin_modules = if cfg!(feature = "node-http2") { 42 } else { 41 };
     let script = r#"
 import assert from "node:assert/strict";
 import {
@@ -1190,7 +1191,7 @@ assert.equal(await qPromise, "answer-42");
 rlp.close();
 
 // node:module
-assert.equal(nodeModule.builtinModules.length, 41);
+assert.equal(nodeModule.builtinModules.length, __EXPECTED_BUILTIN_MODULES__);
 assert.equal(nodeModule.isBuiltin("node:net"), true);
 assert.equal(nodeModule.isBuiltin("net"), true);
 assert.equal(nodeModule.isBuiltin("vael:fs"), false);
@@ -1209,8 +1210,12 @@ const c = new Console({ stdout: sink, stderr: sink });
 c.log("hello", 123);
 assert.ok(logged.join("").includes("hello 123"));
 "#;
+    let script = script.replace(
+        "__EXPECTED_BUILTIN_MODULES__",
+        &expected_builtin_modules.to_string(),
+    );
 
-    assert_eq!(run_js(script).expect("remaining tier2 test"), None);
+    assert_eq!(run_js(&script).expect("remaining tier2 test"), None);
 }
 
 #[test]
@@ -1612,4 +1617,2508 @@ await new Promise((r) => pipeServer.close(r));
     );
 
     assert_eq!(run_js(&script).expect("final tier2 regression test"), None);
+}
+
+// ---------------------------------------------------------------------------
+// node:http2 (optional `node-http2` feature)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "node-http2")]
+mod http2_tier2 {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[derive(Clone, Copy)]
+    enum H2Mode {
+        Echo,
+        Fixed(&'static str),
+        EarlyResponse,
+        Reset(u32),
+        LargeBody(usize),
+        FlowControlledBody(usize),
+        Delay(u64),
+        Hang,
+        IgnoreBody,
+        CloseImmediately,
+        ResetInsteadOfTrailers,
+    }
+
+    struct H2TestServer {
+        port: u16,
+        stop: tokio::sync::watch::Sender<bool>,
+        join: Option<std::thread::JoinHandle<()>>,
+        received: Arc<Mutex<Vec<u8>>>,
+        done: Arc<AtomicBool>,
+        sent: Arc<AtomicUsize>,
+        sent_paused: Arc<AtomicUsize>,
+        resets: Arc<AtomicUsize>,
+    }
+
+    impl H2TestServer {
+        fn shutdown(mut self) {
+            let _ = self.stop.send(true);
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    fn bind_test_listener() -> (std::net::TcpListener, u16) {
+        let listener =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind h2 test listener");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking h2 test listener");
+        let port = listener.local_addr().expect("h2 listener addr").port();
+        (listener, port)
+    }
+
+    async fn serve_h2<S>(
+        socket: S,
+        mode: H2Mode,
+        received: Arc<Mutex<Vec<u8>>>,
+        done: Arc<AtomicBool>,
+        sent: Arc<AtomicUsize>,
+        sent_paused: Arc<AtomicUsize>,
+        resets: Arc<AtomicUsize>,
+    ) where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let Ok(mut connection) = h2::server::handshake(socket).await else {
+            return;
+        };
+        if matches!(mode, H2Mode::CloseImmediately) {
+            return;
+        }
+        while let Some(accepted) = connection.accept().await {
+            let Ok((request, mut respond)) = accepted else {
+                break;
+            };
+            let received = Arc::clone(&received);
+            let done = Arc::clone(&done);
+            let sent = Arc::clone(&sent);
+            let sent_paused = Arc::clone(&sent_paused);
+            let resets = Arc::clone(&resets);
+            tokio::spawn(async move {
+                match mode {
+                    H2Mode::Echo => {
+                        let (_parts, mut body) = request.into_parts();
+                        let mut payload = Vec::new();
+                        while let Some(chunk) = body.data().await {
+                            let Ok(chunk) = chunk else {
+                                return;
+                            };
+                            let _ = body.flow_control().release_capacity(chunk.len());
+                            payload.extend_from_slice(&chunk);
+                        }
+                        let response = http::Response::builder()
+                            .status(200)
+                            .header("x-echo", "yes")
+                            .header("content-type", "text/plain")
+                            .body(())
+                            .expect("h2 test response");
+                        let Ok(mut send) = respond.send_response(response, false) else {
+                            return;
+                        };
+                        if send.send_data(bytes::Bytes::from(payload), false).is_err() {
+                            return;
+                        }
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("x-trailer", http::HeaderValue::from_static("done"));
+                        let _ = send.send_trailers(trailers);
+                    }
+                    H2Mode::Fixed(text) => {
+                        let (_parts, mut body) = request.into_parts();
+                        while let Some(chunk) = body.data().await {
+                            let Ok(chunk) = chunk else {
+                                return;
+                            };
+                            let _ = body.flow_control().release_capacity(chunk.len());
+                        }
+                        let response = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "text/plain")
+                            .body(())
+                            .expect("h2 fixed response");
+                        let Ok(mut send) = respond.send_response(response, false) else {
+                            return;
+                        };
+                        let _ = send.send_data(bytes::Bytes::from_static(text.as_bytes()), true);
+                    }
+                    H2Mode::EarlyResponse => {
+                        let (_parts, mut body) = request.into_parts();
+                        let response = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "text/plain")
+                            .body(())
+                            .expect("h2 early response");
+                        let Ok(mut send) = respond.send_response(response, false) else {
+                            return;
+                        };
+                        // Send END_STREAM with the first response chunk, before the
+                        // upload has completed. The request body must remain writable.
+                        if send
+                            .send_data(bytes::Bytes::from_static(b"early"), true)
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let mut payload = Vec::new();
+                        loop {
+                            match body.data().await {
+                                Some(Ok(chunk)) => {
+                                    let _ = body.flow_control().release_capacity(chunk.len());
+                                    payload.extend_from_slice(&chunk);
+                                }
+                                Some(Err(_error)) => {
+                                    break;
+                                }
+                                None => {
+                                    break;
+                                }
+                            }
+                        }
+                        if let Ok(mut slot) = received.lock() {
+                            *slot = payload;
+                        }
+                        done.store(true, Ordering::SeqCst);
+                    }
+                    H2Mode::Reset(code) => {
+                        let (_parts, mut body) = request.into_parts();
+                        while let Some(chunk) = body.data().await {
+                            let Ok(chunk) = chunk else {
+                                break;
+                            };
+                            let _ = body.flow_control().release_capacity(chunk.len());
+                        }
+                        let response = http::Response::builder()
+                            .status(200)
+                            .body(())
+                            .expect("h2 reset response");
+                        let Ok(mut send) = respond.send_response(response, false) else {
+                            return;
+                        };
+                        let _ = send.send_data(bytes::Bytes::from_static(b"reset"), false);
+                        send.send_reset(h2::Reason::from(code));
+                    }
+                    H2Mode::LargeBody(size) => {
+                        let (_parts, mut body) = request.into_parts();
+                        while let Some(chunk) = body.data().await {
+                            let Ok(chunk) = chunk else {
+                                break;
+                            };
+                            let _ = body.flow_control().release_capacity(chunk.len());
+                        }
+                        let response = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/octet-stream")
+                            .body(())
+                            .expect("h2 large response");
+                        let Ok(mut send) = respond.send_response(response, false) else {
+                            return;
+                        };
+                        let block = vec![b'x'; 16 * 1024];
+                        let mut remaining = size;
+                        while remaining > 0 {
+                            let take = remaining.min(block.len());
+                            if send
+                                .send_data(bytes::Bytes::copy_from_slice(&block[..take]), false)
+                                .is_err()
+                            {
+                                return;
+                            }
+                            remaining -= take;
+                        }
+                        let _ = send.send_data(bytes::Bytes::new(), true);
+                    }
+                    H2Mode::FlowControlledBody(size) => {
+                        let (_parts, mut body) = request.into_parts();
+                        while let Some(chunk) = body.data().await {
+                            let Ok(chunk) = chunk else {
+                                break;
+                            };
+                            let _ = body.flow_control().release_capacity(chunk.len());
+                        }
+                        let response = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/octet-stream")
+                            .body(())
+                            .expect("h2 flow-controlled response");
+                        let Ok(mut send) = respond.send_response(response, false) else {
+                            return;
+                        };
+                        let block = vec![b'x'; 16 * 1024];
+                        let mut remaining = size;
+                        let mut total = 0usize;
+                        let started = std::time::Instant::now();
+                        while remaining > 0 {
+                            let want = remaining.min(block.len());
+                            send.reserve_capacity(want);
+                            let granted = loop {
+                                match std::future::poll_fn(|cx| send.poll_capacity(cx)).await {
+                                    Some(Ok(n)) if n > 0 => break n,
+                                    Some(Ok(_)) => continue,
+                                    Some(Err(_)) | None => return,
+                                }
+                            };
+                            let take = granted.min(want);
+                            if send
+                                .send_data(bytes::Bytes::copy_from_slice(&block[..take]), false)
+                                .is_err()
+                            {
+                                return;
+                            }
+                            sent.fetch_add(take, Ordering::SeqCst);
+                            total += take;
+                            // Sample only the first 300 ms of the client's 700 ms
+                            // paused window, so a frame sent after the client resumes
+                            // cannot be counted as paused-phase output.
+                            if started.elapsed() < Duration::from_millis(300) {
+                                sent_paused.store(total, Ordering::SeqCst);
+                            }
+                            remaining -= take;
+                        }
+                        let _ = send.send_data(bytes::Bytes::new(), true);
+                    }
+                    H2Mode::Delay(millis) => {
+                        let (_parts, mut body) = request.into_parts();
+                        while let Some(chunk) = body.data().await {
+                            let Ok(chunk) = chunk else {
+                                break;
+                            };
+                            let _ = body.flow_control().release_capacity(chunk.len());
+                        }
+                        tokio::time::sleep(Duration::from_millis(millis)).await;
+                        let response = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "text/plain")
+                            .body(())
+                            .expect("h2 delayed response");
+                        let Ok(mut send) = respond.send_response(response, false) else {
+                            return;
+                        };
+                        let _ = send.send_data(bytes::Bytes::from_static(b"delayed"), true);
+                    }
+                    H2Mode::Hang => {
+                        let is_after = request.uri().path() == "/after";
+                        let (_parts, mut body) = request.into_parts();
+                        if is_after {
+                            let response = http::Response::builder()
+                                .status(200)
+                                .body(())
+                                .expect("h2 response");
+                            let _ = respond.send_response(response, true);
+                        } else {
+                            // Keep the upload half open and observe the peer's RST.
+                            while let Some(chunk) = body.data().await {
+                                match chunk {
+                                    Ok(chunk) => {
+                                        let _ = body.flow_control().release_capacity(chunk.len());
+                                    }
+                                    Err(_) => {
+                                        resets.fetch_add(1, Ordering::SeqCst);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    H2Mode::IgnoreBody => {
+                        let is_after = request.uri().path() == "/after";
+                        let (_parts, body) = request.into_parts();
+                        if is_after {
+                            let response = http::Response::builder()
+                                .status(200)
+                                .body(())
+                                .expect("h2 after response");
+                            let _ = respond.send_response(response, true);
+                            return;
+                        }
+                        let response = http::Response::builder()
+                            .status(200)
+                            .body(())
+                            .expect("h2 ignore-body response");
+                        let Ok(send) = respond.send_response(response, false) else {
+                            return;
+                        };
+                        // Keep both the upload receiver and the response sender
+                        // alive without consuming request DATA, so the client's
+                        // send window stalls with the write budget held.
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        drop(send);
+                        drop(body);
+                    }
+                    H2Mode::ResetInsteadOfTrailers => {
+                        let (_parts, mut body) = request.into_parts();
+                        while let Some(chunk) = body.data().await {
+                            let Ok(chunk) = chunk else {
+                                break;
+                            };
+                            let _ = body.flow_control().release_capacity(chunk.len());
+                        }
+                        let response = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "text/plain")
+                            .body(())
+                            .expect("h2 reset-instead-of-trailers response");
+                        let Ok(mut send) = respond.send_response(response, false) else {
+                            return;
+                        };
+                        let _ = send.send_data(bytes::Bytes::from_static(b"partial-body"), false);
+                        // A mid-stream reset must not be delivered as clean EOF.
+                        send.send_reset(h2::Reason::INTERNAL_ERROR);
+                    }
+                    H2Mode::CloseImmediately => {}
+                }
+            });
+        }
+    }
+
+    fn spawn_h2c_server(mode: H2Mode) -> H2TestServer {
+        let (listener, port) = bind_test_listener();
+        let (stop, mut stop_rx) = tokio::sync::watch::channel(false);
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let sent = Arc::new(AtomicUsize::new(0));
+        let sent_paused = Arc::new(AtomicUsize::new(0));
+        let resets = Arc::new(AtomicUsize::new(0));
+        let received_task = Arc::clone(&received);
+        let done_task = Arc::clone(&done);
+        let sent_task = Arc::clone(&sent);
+        let sent_paused_task = Arc::clone(&sent_paused);
+        let resets_task = Arc::clone(&resets);
+        let join = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("h2c server runtime");
+            runtime.block_on(async move {
+                let listener =
+                    tokio::net::TcpListener::from_std(listener).expect("tokio h2c listener");
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        accepted = listener.accept() => {
+                            if let Ok((socket, _)) = accepted {
+                                tokio::spawn(serve_h2(
+                                    socket,
+                                    mode,
+                                    Arc::clone(&received_task),
+                                    Arc::clone(&done_task),
+                                    Arc::clone(&sent_task),
+                                    Arc::clone(&sent_paused_task),
+                                    Arc::clone(&resets_task),
+                                ));
+                            }
+                        }
+                    }
+                }
+            });
+        });
+        H2TestServer {
+            port,
+            stop,
+            join: Some(join),
+            received,
+            done,
+            sent,
+            sent_paused,
+            resets,
+        }
+    }
+
+    fn spawn_h2_tls_server(cert_pem: &str, key_pem: &str, mode: H2Mode) -> H2TestServer {
+        use rustls_pki_types::pem::PemObject;
+        use tokio_rustls::TlsAcceptor;
+
+        let cert = rustls_pki_types::CertificateDer::from_pem_slice(cert_pem.as_bytes())
+            .expect("server certificate pem");
+        let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+            .expect("server key pem");
+        #[allow(deprecated)]
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("server tls versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .expect("server tls cert/key");
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = TlsAcceptor::from(std::sync::Arc::new(config));
+
+        let (listener, port) = bind_test_listener();
+        let (stop, mut stop_rx) = tokio::sync::watch::channel(false);
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let sent = Arc::new(AtomicUsize::new(0));
+        let sent_paused = Arc::new(AtomicUsize::new(0));
+        let resets = Arc::new(AtomicUsize::new(0));
+        let received_task = Arc::clone(&received);
+        let done_task = Arc::clone(&done);
+        let sent_task = Arc::clone(&sent);
+        let sent_paused_task = Arc::clone(&sent_paused);
+        let resets_task = Arc::clone(&resets);
+        let join = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("h2 tls server runtime");
+            runtime.block_on(async move {
+                let listener =
+                    tokio::net::TcpListener::from_std(listener).expect("tokio h2 tls listener");
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        accepted = listener.accept() => {
+                            if let Ok((socket, _)) = accepted {
+                                let acceptor = acceptor.clone();
+                                let received = Arc::clone(&received_task);
+                                let done = Arc::clone(&done_task);
+                                let sent = Arc::clone(&sent_task);
+                                let sent_paused = Arc::clone(&sent_paused_task);
+                                let resets = Arc::clone(&resets_task);
+                                tokio::spawn(async move {
+                                    if let Ok(tls) = acceptor.accept(socket).await {
+                                        serve_h2(tls, mode, received, done, sent, sent_paused, resets)
+                                            .await;
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+        });
+        H2TestServer {
+            port,
+            stop,
+            join: Some(join),
+            received,
+            done,
+            sent,
+            sent_paused,
+            resets,
+        }
+    }
+
+    /// A trusted TLS listener that advertises no ALPN protocol at all.
+    fn spawn_tls_without_alpn(cert_pem: &str, key_pem: &str) -> H2TestServer {
+        use rustls_pki_types::pem::PemObject;
+        use tokio::io::AsyncReadExt;
+        use tokio_rustls::TlsAcceptor;
+
+        let cert = rustls_pki_types::CertificateDer::from_pem_slice(cert_pem.as_bytes())
+            .expect("server certificate pem");
+        let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+            .expect("server key pem");
+        #[allow(deprecated)]
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("server tls versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .expect("server tls cert/key");
+        let acceptor = TlsAcceptor::from(std::sync::Arc::new(config));
+
+        let (listener, port) = bind_test_listener();
+        let (stop, mut stop_rx) = tokio::sync::watch::channel(false);
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let sent = Arc::new(AtomicUsize::new(0));
+        let sent_paused = Arc::new(AtomicUsize::new(0));
+        let resets = Arc::new(AtomicUsize::new(0));
+        let received_task = Arc::clone(&received);
+        let join = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("no-alpn tls server runtime");
+            runtime.block_on(async move {
+                let listener =
+                    tokio::net::TcpListener::from_std(listener).expect("tokio no-alpn listener");
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        accepted = listener.accept() => {
+                            if let Ok((socket, _)) = accepted {
+                                let acceptor = acceptor.clone();
+                                let received = Arc::clone(&received_task);
+                                tokio::spawn(async move {
+                                    if let Ok(mut tls) = acceptor.accept(socket).await {
+                                        let mut buf = vec![0u8; 4096];
+                                        let read = tokio::time::timeout(
+                                            Duration::from_millis(500),
+                                            tls.read(&mut buf),
+                                        )
+                                        .await;
+                                        if let Ok(Ok(n)) = read
+                                            && let Ok(mut slot) = received.lock()
+                                        {
+                                            slot.extend_from_slice(&buf[..n]);
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+        });
+        H2TestServer {
+            port,
+            stop,
+            join: Some(join),
+            received,
+            done,
+            sent,
+            sent_paused,
+            resets,
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Raw HTTP/2 peer
+    //
+    // h2 0.4.21 discards the HPACK never-indexed flag when decoding
+    // ("TODO: Track that this should never be indexed"), so a peer built on h2
+    // can never observe `sensitiveHeaders` through `HeaderValue::is_sensitive`.
+    // These peers speak the wire format directly: HEADERS payload lengths expose
+    // HPACK dynamic-table reuse, and hand-built frames let a test send a real
+    // GOAWAY or a corrupt frame.
+    // ---------------------------------------------------------------------
+
+    #[derive(Clone, Copy)]
+    enum RawPeerMode {
+        /// Answer every request with `200`/END_STREAM and record HEADERS
+        /// payload lengths in arrival order.
+        Record,
+        /// Send a GOAWAY carrying the given error code.
+        Goaway(u32),
+        /// Send a SETTINGS frame whose payload is not a multiple of six bytes.
+        Corrupt,
+    }
+
+    struct RawH2Peer {
+        port: u16,
+        stop: tokio::sync::watch::Sender<bool>,
+        join: Option<std::thread::JoinHandle<()>>,
+        headers_payloads: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl RawH2Peer {
+        fn shutdown(mut self) {
+            let _ = self.stop.send(true);
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    async fn write_h2_frame<S>(socket: &mut S, kind: u8, flags: u8, stream_id: u32, payload: &[u8])
+    where
+        S: tokio::io::AsyncWrite + Unpin,
+    {
+        use tokio::io::AsyncWriteExt;
+        let len = payload.len();
+        let mut header = [0u8; 9];
+        header[0] = ((len >> 16) & 0xff) as u8;
+        header[1] = ((len >> 8) & 0xff) as u8;
+        header[2] = (len & 0xff) as u8;
+        header[3] = kind;
+        header[4] = flags;
+        header[5..].copy_from_slice(&(stream_id & 0x7fff_ffff).to_be_bytes());
+        if socket.write_all(&header).await.is_err() {
+            return;
+        }
+        if !payload.is_empty() && socket.write_all(payload).await.is_err() {
+            return;
+        }
+        let _ = socket.flush().await;
+    }
+
+    async fn serve_raw_h2_peer(
+        mut socket: tokio::net::TcpStream,
+        mode: RawPeerMode,
+        headers_payloads: Arc<Mutex<Vec<usize>>>,
+    ) {
+        use tokio::io::AsyncReadExt;
+        let mut preface = [0u8; 24];
+        if socket.read_exact(&mut preface).await.is_err() {
+            return;
+        }
+        // The h2 client handshake completes on receiving the server SETTINGS.
+        write_h2_frame(&mut socket, 0x4, 0, 0, &[]).await;
+        match mode {
+            RawPeerMode::Goaway(code) => {
+                let mut payload = Vec::with_capacity(8);
+                payload.extend_from_slice(&0u32.to_be_bytes());
+                payload.extend_from_slice(&code.to_be_bytes());
+                write_h2_frame(&mut socket, 0x7, 0, 0, &payload).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                return;
+            }
+            RawPeerMode::Corrupt => {
+                // Three bytes is not a whole SETTINGS record: FRAME_SIZE_ERROR.
+                write_h2_frame(&mut socket, 0x4, 0, 0, &[0, 1, 2]).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                return;
+            }
+            RawPeerMode::Record => {}
+        }
+        loop {
+            let mut header = [0u8; 9];
+            if socket.read_exact(&mut header).await.is_err() {
+                return;
+            }
+            let len =
+                ((header[0] as usize) << 16) | ((header[1] as usize) << 8) | header[2] as usize;
+            let kind = header[3];
+            let flags = header[4];
+            let stream_id = u32::from_be_bytes([header[5] & 0x7f, header[6], header[7], header[8]]);
+            let mut payload = vec![0u8; len];
+            if len > 0 && socket.read_exact(&mut payload).await.is_err() {
+                return;
+            }
+            match kind {
+                0x4 => {
+                    if flags & 0x1 == 0 {
+                        write_h2_frame(&mut socket, 0x4, 0x1, 0, &[]).await;
+                    }
+                }
+                0x1 => {
+                    if flags & 0x4 != 0
+                        && let Ok(mut slot) = headers_payloads.lock()
+                    {
+                        slot.push(len);
+                    }
+                    // A single indexed byte selects static entry 8 (`:status: 200`).
+                    write_h2_frame(&mut socket, 0x1, 0x5, stream_id, &[0x88]).await;
+                }
+                0x6 => {
+                    if flags & 0x1 == 0 {
+                        let echo = payload.clone();
+                        write_h2_frame(&mut socket, 0x6, 0x1, 0, &echo).await;
+                    }
+                }
+                0x7 => return,
+                _ => {}
+            }
+        }
+    }
+
+    fn spawn_raw_h2_peer(mode: RawPeerMode) -> RawH2Peer {
+        let (listener, port) = bind_test_listener();
+        let (stop, mut stop_rx) = tokio::sync::watch::channel(false);
+        let headers_payloads = Arc::new(Mutex::new(Vec::new()));
+        let payloads_task = Arc::clone(&headers_payloads);
+        let join = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("raw h2 peer runtime");
+            runtime.block_on(async move {
+                let listener =
+                    tokio::net::TcpListener::from_std(listener).expect("tokio raw h2 peer");
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        accepted = listener.accept() => {
+                            if let Ok((socket, _)) = accepted {
+                                tokio::spawn(serve_raw_h2_peer(
+                                    socket,
+                                    mode,
+                                    Arc::clone(&payloads_task),
+                                ));
+                            }
+                        }
+                    }
+                }
+            });
+        });
+        RawH2Peer {
+            port,
+            stop,
+            join: Some(join),
+            headers_payloads,
+        }
+    }
+
+    /// Accepts TCP connections but never speaks HTTP/2, so every connect op
+    /// stays parked on the handshake while holding its admission permit.
+    struct PausedListener {
+        port: u16,
+        stop: tokio::sync::watch::Sender<bool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl PausedListener {
+        fn shutdown(mut self) {
+            let _ = self.stop.send(true);
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    fn spawn_paused_listener() -> PausedListener {
+        let (listener, port) = bind_test_listener();
+        let (stop, mut stop_rx) = tokio::sync::watch::channel(false);
+        let join = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("paused listener runtime");
+            runtime.block_on(async move {
+                let listener =
+                    tokio::net::TcpListener::from_std(listener).expect("tokio paused listener");
+                let mut held = Vec::new();
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        accepted = listener.accept() => {
+                            if let Ok((socket, _)) = accepted {
+                                held.push(socket);
+                            }
+                        }
+                    }
+                }
+                drop(held);
+            });
+        });
+        PausedListener {
+            port,
+            stop,
+            join: Some(join),
+        }
+    }
+
+    fn h2_constants_and_fail_closed_script() -> &'static str {
+        r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import { Buffer } from "node:buffer";
+
+assert.equal(typeof http2.connect, "function");
+assert.equal(typeof http2.createServer, "function");
+assert.equal(typeof http2.createSecureServer, "function");
+assert.equal(typeof http2.getDefaultSettings, "function");
+assert.equal(typeof http2.sensitiveHeaders, "symbol");
+assert.deepEqual(Object.keys(http2).sort(), [
+    "ClientHttp2Session",
+    "ClientHttp2Stream",
+    "Http2SecureServer",
+    "Http2Server",
+    "Http2ServerRequest",
+    "Http2ServerResponse",
+    "Http2Session",
+    "Http2Stream",
+    "ServerHttp2Session",
+    "ServerHttp2Stream",
+    "connect",
+    "constants",
+    "createSecureServer",
+    "createServer",
+    "getDefaultSettings",
+    "getPackedSettings",
+    "getUnpackedSettings",
+    "performServerHandshake",
+    "sensitiveHeaders",
+]);
+assert.equal(Object.keys(http2.constants).length, 240);
+assert.equal(http2.constants.HTTP2_HEADER_STATUS, ":status");
+assert.equal(http2.constants.HTTP2_HEADER_METHOD, ":method");
+assert.equal(http2.constants.HTTP2_HEADER_AUTHORITY, ":authority");
+assert.equal(http2.constants.HTTP2_HEADER_SCHEME, ":scheme");
+assert.equal(http2.constants.HTTP2_HEADER_PATH, ":path");
+assert.equal(http2.constants.HTTP2_HEADER_SET_COOKIE, "set-cookie");
+assert.equal(http2.constants.HTTP2_METHOD_GET, "GET");
+assert.equal(http2.constants.HTTP2_METHOD_VERSION_CONTROL, "VERSION-CONTROL");
+assert.equal(http2.constants.HTTP_STATUS_OK, 200);
+assert.equal(http2.constants.HTTP_STATUS_NETWORK_AUTHENTICATION_REQUIRED, 511);
+assert.equal(http2.constants.NGHTTP2_CANCEL, 8);
+assert.equal(http2.constants.NGHTTP2_ERR_FRAME_SIZE_ERROR, -522);
+
+const defaults = http2.getDefaultSettings();
+assert.equal(defaults.headerTableSize, 4096);
+assert.equal(defaults.initialWindowSize, 65535);
+assert.equal(defaults.maxFrameSize, 16384);
+assert.equal(defaults.maxConcurrentStreams, 4294967295);
+assert.equal(defaults.enablePush, true);
+
+const packed = http2.getPackedSettings({ maxConcurrentStreams: 100, initialWindowSize: 1000 });
+assert.ok(packed instanceof Uint8Array);
+assert.equal(packed.length, 12);
+const unpacked = http2.getUnpackedSettings(packed);
+assert.equal(unpacked.maxConcurrentStreams, 100);
+assert.equal(unpacked.initialWindowSize, 1000);
+assert.throws(() => http2.getPackedSettings({ maxFrameSize: 1 }), /maxFrameSize/);
+assert.throws(() => http2.getUnpackedSettings(Buffer.from([0, 1])), /multiple of six/);
+
+const httpServer = http2.createServer();
+assert.ok(httpServer instanceof http2.Http2Server);
+assert.throws(() => httpServer.listen(0), /not implemented/i);
+const secureServer = http2.createSecureServer({});
+assert.ok(secureServer instanceof http2.Http2SecureServer);
+assert.throws(() => secureServer.listen(0), /not implemented/i);
+assert.throws(() => http2.performServerHandshake(), /not implemented/i);
+
+assert.equal(typeof http2.Http2ServerRequest, "function");
+assert.equal(typeof http2.Http2ServerResponse, "function");
+
+const headerSession = http2.connect("http://127.0.0.1:1");
+headerSession.on("error", () => {});
+assert.throws(
+    () => headerSession.request({ ":method": "GET", "bad name": "x" }),
+    { code: "ERR_INVALID_HTTP_TOKEN" },
+);
+assert.throws(
+    () => headerSession.request({ ":method": "GET", ":path": "/", connection: "close" }),
+    { code: "ERR_HTTP2_INVALID_CONNECTION_HEADERS" },
+);
+assert.throws(
+    () => headerSession.request({ ":method": "GET", ":path": "/", te: "gzip" }),
+    { code: "ERR_HTTP2_INVALID_CONNECTION_HEADERS" },
+);
+assert.throws(
+    () => headerSession.request({ ":method": "GET", ":unknown": "x" }),
+    { code: "ERR_HTTP2_INVALID_PSEUDOHEADER" },
+);
+assert.throws(
+    () => headerSession.request({ ":method": "GET", ":status": 200 }),
+    { code: "ERR_HTTP2_INVALID_PSEUDOHEADER" },
+);
+assert.throws(
+    () => headerSession.request({ ":method": "GET", ":path": "/", " x": "y" }),
+    { code: "ERR_INVALID_HTTP_TOKEN" },
+);
+headerSession.destroy();
+"#
+    }
+
+    #[test]
+    fn v8_node_http2_constants_settings_and_server_fail_closed() {
+        assert_eq!(
+            run_js(h2_constants_and_fail_closed_script()).expect("http2 constants test"),
+            None
+        );
+    }
+
+    #[test]
+    fn v8_node_http2_h2c_client_request_and_trailers() {
+        let server = spawn_h2c_server(H2Mode::Echo);
+        let port = server.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import {{ Buffer }} from "node:buffer";
+import timers from "node:timers";
+
+await new Promise((resolve, reject) => {{
+    const session = http2.connect("http://127.0.0.1:{port}");
+    session.on("error", reject);
+    session.on("connect", () => {{
+        assert.equal(session.encrypted, false);
+        const request = session.request({{
+            ":method": "POST",
+            ":path": "/echo",
+            "content-type": "text/plain",
+        }});
+        let headers = null;
+        let trailers = null;
+        let body = "";
+        request.on("error", reject);
+        request.on("response", (value) => {{ headers = value; }});
+        request.on("trailers", (value) => {{ trailers = value; }});
+        request.on("data", (chunk) => {{ body += Buffer.from(chunk).toString("utf8"); }});
+        request.on("end", () => {{
+            try {{
+                assert.equal(headers[":status"], 200);
+                assert.equal(headers["x-echo"], "yes");
+                assert.equal(headers["content-type"], "text/plain");
+                assert.equal(body, "hello-h2c");
+                assert.equal(trailers["x-trailer"], "done");
+                session.close();
+                resolve();
+            }} catch (error) {{
+                reject(error);
+            }}
+        }});
+        request.end("hello-h2c");
+    }});
+}});
+"#,
+            port = port
+        );
+        let result = run_js(&script);
+        server.shutdown();
+        assert_eq!(result.expect("http2 h2c test"), None);
+    }
+
+    #[test]
+    fn v8_node_http2_string_writes_use_bounded_pure_js_encoding() {
+        let server = spawn_h2c_server(H2Mode::Echo);
+        let port = server.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import {{ Buffer }} from "node:buffer";
+
+const encodings = [
+    ["hello-h2c", "utf8", "68656c6c6f2d683263"],
+    ["héllo😀", "utf-8", "68c3a96c6c6ff09f9880"],
+    ["héllo", "latin1", "68e96c6c6f"],
+    ["héllo", "binary", "68e96c6c6f"],
+    ["\u00ff\u0080A", "ascii", "ff8041"],
+    ["aé😀", "utf16le", "6100e9003dd800de"],
+    ["aé😀", "ucs2", "6100e9003dd800de"],
+    ["aé😀", "ucs-2", "6100e9003dd800de"],
+    ["aé😀", "utf-16le", "6100e9003dd800de"],
+    ["aabbzzcc", "hex", "aabb"],
+    ["aG!VsbG8=", "base64", "68656c6c6f"],
+    ["aGVsbG8_", "base64url", "68656c6c6f3f"],
+    ["\ud800x", "utf8", "efbfbd78"],
+    ["a\udc00", "utf8", "61efbfbd"],
+];
+
+function send(session, body, encoding) {{
+    return new Promise((resolve, reject) => {{
+        const stream = session.request({{ ":method": "POST", ":path": "/echo" }});
+        let status = 0;
+        let hex = "";
+        stream.on("error", reject);
+        stream.on("response", (headers) => {{ status = headers[":status"]; }});
+        stream.on("data", (chunk) => {{ hex += Buffer.from(chunk).toString("hex"); }});
+        stream.on("end", () => resolve({{ status, hex, id: stream.id }}));
+        stream.end(body, encoding);
+    }});
+}}
+
+const session = http2.connect("http://127.0.0.1:{port}");
+await new Promise((resolve, reject) => {{
+    session.on("connect", resolve);
+    session.on("error", reject);
+}});
+
+for (const [body, encoding, expected] of encodings) {{
+    const result = await send(session, body, encoding);
+    assert.equal(result.status, 200, encoding);
+    assert.ok(result.id > 0, `${{encoding}} stream was not attached`);
+    assert.equal(result.hex, expected, `${{encoding}} bytes differ`);
+}}
+
+// A guest-installed species constructor makes the intrinsic `then` derive a
+// promise whose settlement it controls. The module must never treat that
+// payload as routing authority: a forged connect result is rejected, and a
+// request registered under a forged species still routes with the native ids.
+class ForgedSpecies extends Promise {{
+    static get [Symbol.species]() {{ return Promise; }}
+    static constructed = 0;
+    constructor(executor) {{
+        ForgedSpecies.constructed += 1;
+        super((resolve, reject) => executor(() => resolve("forged routing payload"), reject));
+    }}
+}}
+const originalSpecies = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
+function withForgedSpecies(run) {{
+    Object.defineProperty(Promise, Symbol.species, {{
+        configurable: true,
+        get() {{ return ForgedSpecies; }},
+    }});
+    try {{
+        return run();
+    }} finally {{
+        if (originalSpecies) Object.defineProperty(Promise, Symbol.species, originalSpecies);
+        else delete Promise[Symbol.species];
+    }}
+}}
+
+// 1. A forged connect payload cannot become a session id: connect fails closed
+//    instead of emitting `connect` with attacker-chosen routing state.
+{{
+    const forgedSession = withForgedSpecies(
+        () => http2.connect("http://127.0.0.1:{port}"),
+    );
+    let connected = false;
+    forgedSession.on("connect", () => {{ connected = true; }});
+    const error = await new Promise((resolve) => forgedSession.on("error", resolve));
+    assert.equal(connected, false, "forged connect payload was treated as a session");
+    assert.equal(error.code, "ERR_HTTP2_SESSION_ERROR", error.code);
+    assert.equal(forgedSession.destroyed, true);
+    assert.equal(forgedSession.connecting, false);
+    assert.ok(ForgedSpecies.constructed > 0, "species was never consulted");
+}}
+
+// 2. A request registered under a forged species still routes with the native
+//    stream id, and the derived promise's forged payload is never used.
+{{
+    const forgedStream = withForgedSpecies(
+        () => session.request({{ ":method": "POST", ":path": "/echo" }}),
+    );
+    let hex = "";
+    let status = 0;
+    const attached = await new Promise((resolve, reject) => {{
+        forgedStream.on("error", reject);
+        forgedStream.on("response", (headers) => {{ status = headers[":status"]; }});
+        forgedStream.on("data", (chunk) => {{ hex += Buffer.from(chunk).toString("hex"); }});
+        forgedStream.on("end", () => resolve({{ id: forgedStream.id }}));
+        forgedStream.end("species-safe", "utf8");
+    }});
+    assert.equal(status, 200);
+    assert.equal(hex, Buffer.from("species-safe", "utf8").toString("hex"));
+    assert.ok(attached.id > 0, "stream id was not installed from the native request");
+    assert.equal(forgedStream.id, attached.id);
+}}
+
+// A malformed base64 input above the raw input cap is rejected before any
+// scan or copy, even though it would decode to zero bytes.
+{{
+    const oversized = "!".repeat(32 * 1024 * 1024 + 1);
+    const error = await new Promise((resolve) => {{
+        const stream = session.request({{ ":method": "POST", ":path": "/echo" }});
+        stream.on("error", resolve);
+        stream.on("end", () => resolve(null));
+        stream.resume();
+        stream.end(oversized, "base64");
+    }});
+    assert.ok(error, "oversized string write must fail");
+    assert.equal(error.code, "ERR_OUT_OF_RANGE", error.code);
+}}
+
+session.close();
+"#,
+            port = port
+        );
+        let result = run_js(&script);
+        server.shutdown();
+        assert_eq!(result.expect("http2 encoding test"), None);
+    }
+
+    #[test]
+    fn v8_node_http2_headers_only_and_pre_attach_end_finish_cleanly() {
+        let server = spawn_h2c_server(H2Mode::Echo);
+        let port = server.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import timers from "node:timers";
+
+function withTimeout(promise, ms, label) {{
+    return new Promise((resolve, reject) => {{
+        const timer = timers.setTimeout(() => reject(new Error(label)), ms);
+        promise.then(
+            (value) => {{ timers.clearTimeout(timer); resolve(value); }},
+            (error) => {{ timers.clearTimeout(timer); reject(error); }},
+        );
+    }});
+}}
+
+const session = http2.connect("http://127.0.0.1:{port}");
+await withTimeout(new Promise((resolve, reject) => {{
+    session.on("connect", resolve);
+    session.on("error", reject);
+}}), 2000, "connect");
+
+// 1. Request headers that carry END_STREAM still finish the writable side and
+//    allow the stream to destroy and emit close after the response ends.
+{{
+    const stream = session.request({{ ":method": "GET", ":path": "/headers-only" }}, {{ endStream: true }});
+    const events = [];
+    stream.on("finish", () => events.push("finish"));
+    stream.on("close", () => events.push("close"));
+    stream.on("data", () => {{}});
+    await withTimeout(new Promise((resolve, reject) => {{
+        stream.on("error", reject);
+        stream.on("close", resolve);
+    }}), 2000, "headers-only stream did not close");
+    assert.deepEqual(events, ["finish", "close"]);
+    assert.equal(stream.writableEnded, true);
+    assert.equal(stream.readableEnded, true);
+    assert.equal(stream.destroyed, true);
+}}
+
+// 2. Calling end() before the native request attaches must settle its callback
+//    exactly once and still finish the writable side.
+{{
+    const stream = session.request({{ ":method": "POST", ":path": "/pre-attach" }});
+    const closed = new Promise((resolve, reject) => {{
+        stream.on("close", resolve);
+        stream.on("error", reject);
+    }});
+    stream.resume();
+    let calls = 0;
+    const ended = new Promise((resolve) => {{
+        stream.end(() => {{ calls += 1; resolve(); }});
+    }});
+    assert.equal(stream.id, 0, "expected the request to still be pre-attachment");
+    await withTimeout(ended, 2000, "pre-attach end callback did not settle");
+    assert.equal(calls, 1);
+    assert.equal(stream.writableEnded, true);
+    assert.equal(stream.writableFinished, true);
+    await withTimeout(closed, 2000, "pre-attach stream did not close");
+    assert.equal(stream.destroyed, true);
+}}
+
+session.close();
+"#,
+            port = port
+        );
+        let result = run_js(&script);
+        server.shutdown();
+        assert_eq!(result.expect("http2 headers-only lifecycle test"), None);
+    }
+
+    #[test]
+    fn v8_node_http2_public_sensitive_headers_contract() {
+        let server = spawn_h2c_server(H2Mode::Echo);
+        let port = server.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import timers from "node:timers";
+
+function withTimeout(promise, ms, label) {{
+    return new Promise((resolve, reject) => {{
+        const timer = timers.setTimeout(() => reject(new Error(label)), ms);
+        promise.then(
+            (value) => {{ timers.clearTimeout(timer); resolve(value); }},
+            (error) => {{ timers.clearTimeout(timer); reject(error); }},
+        );
+    }});
+}}
+
+const session = http2.connect("http://127.0.0.1:{port}");
+await withTimeout(new Promise((resolve, reject) => {{
+    session.on("connect", resolve);
+    session.on("error", reject);
+}}), 2000, "connect");
+
+assert.equal(typeof http2.sensitiveHeaders, "symbol");
+
+// Pseudo-headers cannot be marked sensitive, and invalid list entries are
+// rejected before a stream is allocated.
+assert.throws(
+    () => session.request({{
+        ":method": "GET",
+        ":path": "/",
+        [http2.sensitiveHeaders]: [":path"],
+    }}),
+    {{ code: "ERR_INVALID_ARG_VALUE" }},
+);
+assert.throws(
+    () => session.request({{
+        ":method": "GET",
+        ":path": "/",
+        [http2.sensitiveHeaders]: [""],
+    }}),
+    {{ code: "ERR_INVALID_ARG_TYPE" }},
+);
+
+// An ordinary list is accepted and the request still completes normally.
+const request = session.request({{
+    ":method": "GET",
+    ":path": "/sensitive",
+    "authorization": "Bearer test-value",
+    "x-public": "yes",
+    [http2.sensitiveHeaders]: ["authorization"],
+}}, {{ endStream: true }});
+let status = 0;
+request.on("response", (headers) => {{ status = headers[":status"]; }});
+request.on("data", () => {{}});
+await withTimeout(new Promise((resolve, reject) => {{
+    request.on("close", resolve);
+    request.on("error", reject);
+}}), 2000, "sensitive-header request did not close");
+assert.equal(status, 200);
+
+session.close();
+"#,
+            port = port
+        );
+        let result = run_js(&script);
+        server.shutdown();
+        assert_eq!(result.expect("http2 sensitive headers test"), None);
+    }
+
+    #[test]
+    fn v8_node_http2_tls_client_alpn_and_fail_closed() {
+        let (cert_pem, key_pem) = generate_localhost_cert();
+        let cert_js = serde_json::to_string(&cert_pem).expect("cert json");
+        let server = spawn_h2_tls_server(&cert_pem, &key_pem, H2Mode::Echo);
+        let port = server.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import {{ Buffer }} from "node:buffer";
+
+const certPem = {cert_js};
+
+// 1. A trusted custom CA supplied as a Buffer negotiates ALPN "h2".
+await new Promise((resolve, reject) => {{
+    const session = http2.connect("https://127.0.0.1:{port}", {{
+        ca: Buffer.from(certPem, "utf8"),
+        servername: "localhost",
+    }});
+    session.on("error", reject);
+    session.on("connect", () => {{
+        try {{
+            assert.equal(session.encrypted, true);
+            assert.equal(session.alpnProtocol, "h2");
+            assert.ok(session.socket && session.socket.encrypted === true);
+        }} catch (error) {{
+            reject(error);
+            return;
+        }}
+        const request = session.request({{ ":method": "GET", ":path": "/tls" }});
+        let body = "";
+        request.on("error", reject);
+        request.on("data", (chunk) => {{ body += Buffer.from(chunk).toString("utf8"); }});
+        request.on("end", () => {{
+            try {{
+                assert.equal(body, "hello-tls");
+                session.close();
+                resolve();
+            }} catch (error) {{
+                reject(error);
+            }}
+        }});
+        request.end("hello-tls");
+    }});
+}});
+
+// 2. Without the custom CA the self-signed certificate fails closed.
+await new Promise((resolve, reject) => {{
+    const session = http2.connect("https://127.0.0.1:{port}", {{
+        servername: "localhost",
+    }});
+    session.on("connect", () => {{
+        session.destroy();
+        reject(new Error("expected untrusted self-signed certificate to be rejected"));
+    }});
+    session.on("error", (error) => {{
+        try {{
+            // An unknown issuer is not a hostname mismatch. Reporting the
+            // altname code here loses the real certificate failure.
+            assert.notEqual(error.code, "ERR_TLS_CERT_ALTNAME_INVALID");
+            assert.equal(error.code, "UNABLE_TO_VERIFY_LEAF_SIGNATURE");
+            resolve();
+        }} catch (failure) {{
+            reject(failure);
+        }}
+    }});
+}});
+"#,
+            port = port,
+            cert_js = cert_js
+        );
+        let result = run_js(&script);
+        server.shutdown();
+        assert_eq!(result.expect("http2 tls test"), None);
+    }
+
+    #[test]
+    fn v8_node_http2_tls_requires_h2_alpn_before_sending_preface() {
+        let (cert_pem, key_pem) = generate_localhost_cert();
+        let cert_js = serde_json::to_string(&cert_pem).expect("cert json");
+        let server = spawn_tls_without_alpn(&cert_pem, &key_pem);
+        let port = server.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import {{ Buffer }} from "node:buffer";
+
+const certPem = {cert_js};
+await new Promise((resolve, reject) => {{
+    const session = http2.connect("https://127.0.0.1:{port}", {{
+        ca: Buffer.from(certPem, "utf8"),
+        servername: "localhost",
+    }});
+    session.on("connect", () => {{
+        reject(new Error("a peer without ALPN must not establish an h2 session"));
+    }});
+    session.on("error", (error) => {{
+        try {{
+            assert.equal(error.code, "ERR_HTTP2_NEGOTIATION_FAILED");
+            resolve();
+        }} catch (failure) {{
+            reject(failure);
+        }}
+    }});
+}});
+"#,
+            port = port,
+            cert_js = cert_js
+        );
+        let result = run_js(&script);
+        std::thread::sleep(Duration::from_millis(700));
+        let received = server.received.lock().expect("received lock").clone();
+        server.shutdown();
+        assert!(
+            !received
+                .windows(14)
+                .any(|window| window == b"PRI * HTTP/2.0"),
+            "client sent an HTTP/2 preface before ALPN was enforced: {received:?}"
+        );
+        assert_eq!(result.expect("http2 no-alpn test"), None);
+    }
+
+    #[test]
+    fn v8_node_http2_scheme_and_authority_validation_fails_before_connect() {
+        let script = r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+
+async function expectConnectError(authority, options, code) {
+    await new Promise((resolve, reject) => {
+        const session = http2.connect(authority, options);
+        session.on("connect", () => reject(new Error("unexpected connect for " + authority)));
+        session.on("error", (error) => {
+            try {
+                assert.equal(error.code, code, "unexpected code for " + JSON.stringify(authority));
+                resolve();
+            } catch (failure) {
+                reject(failure);
+            }
+        });
+    });
+}
+
+// Scheme conflicts and unsupported protocols.
+await expectConnectError("https://127.0.0.1:1", { protocol: "http" }, "ERR_INVALID_PROTOCOL");
+await expectConnectError("http://127.0.0.1:1", { protocol: "https" }, "ERR_INVALID_PROTOCOL");
+await expectConnectError("ws://127.0.0.1:1", undefined, "ERR_INVALID_PROTOCOL");
+await expectConnectError("wss://127.0.0.1:1", undefined, "ERR_INVALID_PROTOCOL");
+await expectConnectError("ftp://127.0.0.1:1", undefined, "ERR_INVALID_PROTOCOL");
+await expectConnectError("127.0.0.1:1", { protocol: "ftp" }, "ERR_INVALID_PROTOCOL");
+
+// Malformed authorities are rejected before any socket is created.
+await expectConnectError("", undefined, "ERR_INVALID_ARG_VALUE");
+await expectConnectError("   ", undefined, "ERR_INVALID_ARG_VALUE");
+await expectConnectError("http:127.0.0.1:1", undefined, "ERR_INVALID_PROTOCOL");
+await expectConnectError("https:127.0.0.1:1", undefined, "ERR_INVALID_PROTOCOL");
+await expectConnectError("http://", undefined, "ERR_INVALID_ARG_VALUE");
+await expectConnectError("http://127.0.0.1:notaport", undefined, "ERR_INVALID_ARG_VALUE");
+await expectConnectError("http://[::1", undefined, "ERR_INVALID_ARG_VALUE");
+await expectConnectError("[::1", undefined, "ERR_INVALID_ARG_VALUE");
+await expectConnectError("127.0.0.1:1:2", undefined, "ERR_INVALID_ARG_VALUE");
+await expectConnectError("127.0.0.1:99999", undefined, "ERR_SOCKET_BAD_PORT");
+await expectConnectError("http://127.0.0.1:0", undefined, "ERR_SOCKET_BAD_PORT");
+await expectConnectError("127.0.0.1:1", { port: 0 }, "ERR_SOCKET_BAD_PORT");
+"#;
+        assert_eq!(run_js(script).expect("http2 scheme test"), None);
+    }
+
+    #[test]
+    fn v8_node_http2_settings_goaway_and_ping_are_honest() {
+        let server = spawn_h2c_server(H2Mode::Echo);
+        let port = server.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import {{ Buffer }} from "node:buffer";
+
+const session = http2.connect("http://127.0.0.1:{port}");
+await new Promise((resolve, reject) => {{
+    session.on("connect", resolve);
+    session.on("error", reject);
+}});
+
+assert.throws(() => session.goaway(0, 0), {{ code: "ERR_NOT_IMPLEMENTED" }});
+assert.throws(
+    () => session.settings({{ maxConcurrentStreams: 1 }}),
+    {{ code: "ERR_NOT_IMPLEMENTED" }},
+);
+await new Promise((resolve, reject) => {{
+    session.settings((error, settings, duration) => {{
+        try {{
+            assert.equal(error, null);
+            assert.equal(settings.initialWindowSize, 65535);
+            assert.equal(duration, 0);
+            resolve();
+        }} catch (failure) {{
+            reject(failure);
+        }}
+    }});
+}});
+
+// A custom PING payload is rejected rather than silently discarded.
+assert.throws(
+    () => session.ping(Buffer.alloc(8), () => {{}}),
+    {{ code: "ERR_NOT_IMPLEMENTED" }},
+);
+
+await new Promise((resolve, reject) => {{
+    const accepted = session.ping((error, duration, payload) => {{
+        try {{
+            assert.equal(error, null);
+            assert.ok(typeof duration === "number" && duration >= 0);
+            assert.equal(payload, null);
+            resolve();
+        }} catch (failure) {{
+            reject(failure);
+        }}
+    }});
+    assert.equal(accepted, true);
+}});
+
+session.close();
+"#,
+            port = port
+        );
+        let result = run_js(&script);
+        server.shutdown();
+        assert_eq!(result.expect("http2 settings/goaway/ping test"), None);
+    }
+
+    #[test]
+    fn v8_node_http2_graceful_close_waits_for_active_request() {
+        let server = spawn_h2c_server(H2Mode::Delay(150));
+        let port = server.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+
+const events = [];
+const session = http2.connect("http://127.0.0.1:{port}");
+await new Promise((resolve, reject) => {{
+    session.on("connect", resolve);
+    session.on("error", reject);
+}});
+
+const request = session.request({{ ":method": "GET", ":path": "/slow" }}, {{ endStream: true }});
+let body = "";
+request.on("data", (chunk) => {{ body += chunk.toString("utf8"); }});
+request.on("end", () => {{ events.push("end"); }});
+await new Promise((resolve, reject) => {{
+    request.on("error", reject);
+    session.close(() => {{
+        events.push("close");
+        resolve();
+    }});
+}});
+assert.equal(body, "delayed");
+assert.deepEqual(events, ["end", "close"]);
+"#,
+            port = port
+        );
+        let result = run_js(&script);
+        server.shutdown();
+        assert_eq!(result.expect("http2 graceful close test"), None);
+    }
+
+    #[test]
+    fn v8_node_http2_reset_preserves_numeric_code_and_cancel_is_not_an_error() {
+        let server = spawn_h2c_server(H2Mode::Reset(2));
+        let port = server.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+
+const session = http2.connect("http://127.0.0.1:{port}");
+await new Promise((resolve, reject) => {{
+    session.on("connect", resolve);
+    session.on("error", reject);
+}});
+const request = session.request({{ ":method": "GET", ":path": "/reset" }}, {{ endStream: true }});
+await new Promise((resolve, reject) => {{
+    request.on("end", () => reject(new Error("unexpected clean end")));
+    request.on("error", (error) => {{
+        try {{
+            assert.equal(error.code, "ERR_HTTP2_STREAM_ERROR");
+            assert.equal(request.rstCode, 2);
+            assert.equal(request.aborted, true);
+            resolve();
+        }} catch (failure) {{
+            reject(failure);
+        }}
+    }});
+}});
+session.destroy();
+"#,
+            port = port
+        );
+        let result = run_js(&script);
+        server.shutdown();
+        assert_eq!(result.expect("http2 numeric reset test"), None);
+
+        let server = spawn_h2c_server(H2Mode::Reset(8));
+        let port = server.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+
+const session = http2.connect("http://127.0.0.1:{port}");
+await new Promise((resolve, reject) => {{
+    session.on("connect", resolve);
+    session.on("error", reject);
+}});
+const request = session.request({{ ":method": "GET", ":path": "/cancel" }}, {{ endStream: true }});
+let sawError = false;
+request.on("error", () => {{ sawError = true; }});
+await new Promise((resolve, reject) => {{
+    request.on("close", () => {{
+        try {{
+            assert.equal(sawError, false);
+            assert.equal(request.rstCode, 8);
+            assert.equal(request.aborted, true);
+            resolve();
+        }} catch (failure) {{
+            reject(failure);
+        }}
+    }});
+}});
+session.destroy();
+"#,
+            port = port
+        );
+        let result = run_js(&script);
+        server.shutdown();
+        assert_eq!(result.expect("http2 cancel test"), None);
+    }
+
+    #[test]
+    fn v8_node_http2_lifetime_stream_permits_are_reused() {
+        let server = spawn_h2c_server(H2Mode::Fixed("ok"));
+        let port = server.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+
+const session = http2.connect("http://127.0.0.1:{port}");
+await new Promise((resolve, reject) => {{
+    session.on("connect", resolve);
+    session.on("error", reject);
+}});
+
+function once() {{
+    return new Promise((resolve, reject) => {{
+        const stream = session.request({{ ":method": "GET", ":path": "/seq" }}, {{ endStream: true }});
+        let body = "";
+        stream.on("error", reject);
+        stream.on("data", (chunk) => {{ body += chunk.toString("utf8"); }});
+        stream.on("end", () => {{
+            try {{
+                assert.equal(body, "ok");
+                resolve();
+            }} catch (error) {{
+                reject(error);
+            }}
+        }});
+    }});
+}}
+
+// More than the 4096 lifetime stream cap in total, in bounded waves.
+for (let start = 0; start < 4200; start += 100) {{
+    const jobs = [];
+    for (let i = 0; i < 100 && start + i < 4200; i++) jobs.push(once());
+    await Promise.all(jobs);
+}}
+session.close();
+"#,
+            port = port
+        );
+        let result = run_js(&script);
+        server.shutdown();
+        assert_eq!(result.expect("http2 lifetime permits test"), None);
+    }
+
+    #[test]
+    fn v8_node_http2_abandoned_streams_release_permits() {
+        let server = spawn_h2c_server(H2Mode::Hang);
+        let port = server.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import timers from "node:timers";
+
+const session = http2.connect("http://127.0.0.1:{port}");
+await new Promise((resolve, reject) => {{
+    session.on("connect", resolve);
+    session.on("error", reject);
+}});
+
+async function abandon() {{
+    const stream = session.request({{ ":method": "GET", ":path": "/hang" }});
+    stream.on("error", () => {{}});
+    for (let i = 0; i < 100 && stream.id === 0; i++) {{
+        await new Promise((resolve) => timers.setTimeout(resolve, 1));
+    }}
+    assert.ok(stream.id > 0, "stream did not attach");
+    stream.destroy();
+}}
+
+// Exceed the 4096 lifetime stream cap in bounded waves. If permits leaked,
+// the later requests would fail before reaching 4200 abandoned streams.
+for (let start = 0; start < 4200; start += 10) {{
+    const jobs = [];
+    for (let i = 0; i < 10 && start + i < 4200; i++) jobs.push(abandon());
+    await Promise.all(jobs);
+    // Give cancellation commands and peer RSTs room to drain between waves.
+    await new Promise((resolve) => timers.setTimeout(resolve, 5));
+}}
+
+// Give the peer time to observe the cancellation frames before the fresh
+// request proves the session still has stream capacity.
+await new Promise((resolve) => timers.setTimeout(resolve, 200));
+
+// A fresh stream still succeeds after the abandoned streams.
+const request = session.request({{ ":method": "GET", ":path": "/after" }});
+request.on("data", () => {{}});
+await new Promise((resolve, reject) => {{
+    request.on("end", resolve);
+    request.on("error", reject);
+    request.end();
+}});
+await new Promise((resolve) => timers.setTimeout(resolve, 200));
+session.destroy();
+"#,
+            port = port
+        );
+        let result = run_js(&script);
+        let mut resets = server.resets.load(Ordering::SeqCst);
+        for _ in 0..500 {
+            resets = server.resets.load(Ordering::SeqCst);
+            if resets >= 4096 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        server.shutdown();
+        assert_eq!(result.expect("http2 abandoned stream test"), None);
+        assert!(
+            resets >= 4096,
+            "peer observed only {resets} of 4200 abandoned-stream resets"
+        );
+    }
+
+    #[test]
+    fn v8_node_http2_paused_reader_bounds_buffering() {
+        let server = spawn_h2c_server(H2Mode::LargeBody(1024 * 1024));
+        let port = server.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import timers from "node:timers";
+
+const session = http2.connect("http://127.0.0.1:{port}");
+await new Promise((resolve, reject) => {{
+    session.on("connect", resolve);
+    session.on("error", reject);
+}});
+
+const request = session.request({{ ":method": "GET", ":path": "/large" }}, {{ endStream: true }});
+request.pause();
+await new Promise((resolve) => timers.setTimeout(resolve, 200));
+assert.ok(
+    request.readableLength <= 256 * 1024,
+    "paused reader buffered too much: " + request.readableLength,
+);
+let total = 0;
+request.on("data", (chunk) => {{ total += chunk.length; }});
+const done = new Promise((resolve, reject) => {{
+    request.on("end", resolve);
+    request.on("error", reject);
+}});
+request.resume();
+await done;
+assert.equal(total, 1024 * 1024);
+session.close();
+"#,
+            port = port
+        );
+        let result = run_js(&script);
+        server.shutdown();
+        assert_eq!(result.expect("http2 paused reader test"), None);
+    }
+
+    #[test]
+    fn v8_node_http2_early_response_does_not_end_the_upload() {
+        let server = spawn_h2c_server(H2Mode::EarlyResponse);
+        let port = server.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import timers from "node:timers";
+
+function withTimeout(promise, ms, label) {{
+    return new Promise((resolve, reject) => {{
+        const timer = timers.setTimeout(() => reject(new Error(label)), ms);
+        promise.then(
+            (value) => {{ timers.clearTimeout(timer); resolve(value); }},
+            (error) => {{ timers.clearTimeout(timer); reject(error); }},
+        );
+    }});
+}}
+
+const session = http2.connect("http://127.0.0.1:{port}");
+await withTimeout(new Promise((resolve, reject) => {{
+    session.on("connect", resolve);
+    session.on("error", reject);
+}}), 2000, "connect");
+const request = session.request({{ ":method": "POST", ":path": "/early" }});
+const responseSeen = new Promise((resolve) => request.once("response", resolve));
+const responseEnded = new Promise((resolve) => request.once("end", resolve));
+const closed = new Promise((resolve, reject) => {{
+    request.on("close", resolve);
+    request.on("error", reject);
+}});
+let responseBody = "";
+request.on("data", (chunk) => {{ responseBody += chunk.toString("utf8"); }});
+request.write("first");
+await responseSeen;
+// The peer sends END_STREAM with the response before the upload ends. The
+// readable half may finish, but the writable half must remain usable.
+await withTimeout(responseEnded, 2000, "early response did not end");
+assert.equal(request.readableEnded, true);
+assert.equal(request.destroyed, false, "remote END_STREAM must not destroy the upload half");
+assert.equal(responseBody, "early");
+for (let i = 0; i < 20; i++) {{
+    request.write("0123456789");
+}}
+request.end("tail");
+await withTimeout(new Promise((resolve, reject) => {{
+    request.on("finish", resolve);
+    request.on("error", reject);
+}}), 2000, "upload did not finish after the early response");
+await withTimeout(closed, 2000, "early-response stream did not close");
+assert.equal(request.writableEnded, true);
+assert.equal(request.destroyed, true);
+session.close();
+"#,
+            port = port
+        );
+        let result = run_js(&script);
+        let mut received = Vec::new();
+        for _ in 0..500 {
+            if server.done.load(Ordering::SeqCst) {
+                received = server.received.lock().expect("received lock").clone();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        server.shutdown();
+        assert_eq!(result.expect("http2 early response test"), None);
+        let expected = format!("first{}{}", "0123456789".repeat(20), "tail");
+        assert_eq!(String::from_utf8_lossy(&received), expected);
+    }
+
+    #[test]
+    fn v8_node_http2_remote_termination_releases_session_permits() {
+        let server = spawn_h2c_server(H2Mode::CloseImmediately);
+        let port = server.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import timers from "node:timers";
+
+// More sequential sessions than the 128-session cap. A remote close must
+// release the native session permit without an explicit session.destroy().
+for (let i = 0; i < 150; i++) {{
+    await new Promise((resolve, reject) => {{
+        const session = http2.connect("http://127.0.0.1:{port}");
+        let settled = false;
+        const timer = timers.setTimeout(() => {{
+            if (settled) return;
+            settled = true;
+            session.destroy();
+            reject(new Error("remote close was not observed"));
+        }}, 2000);
+        const finish = (error) => {{
+            if (settled) return;
+            settled = true;
+            timers.clearTimeout(timer);
+            if (error) reject(error);
+            else resolve();
+        }};
+        session.on("connect", () => {{}});
+        session.on("error", (error) => {{
+            // The remote server may reset the connection; only the session cap
+            // means a permit was not released. Wait for close to settle the case.
+            if (error.code === "ERR_HTTP2_SESSION_LIMIT") finish(error);
+        }});
+        session.on("close", () => {{
+            try {{
+                assert.equal(session.destroyed, true);
+                finish();
+            }} catch (error) {{
+                finish(error);
+            }}
+        }});
+    }});
+    // Let the native driver remove the session slot before the next connect.
+    await new Promise((resolve) => timers.setTimeout(resolve, 0));
+}}
+"#,
+            port = port
+        );
+        let result = run_js(&script);
+        server.shutdown();
+        assert_eq!(result.expect("http2 remote termination test"), None);
+    }
+
+    #[test]
+    fn v8_node_http2_unref_lets_event_loop_exit() {
+        let server = spawn_h2c_server(H2Mode::Hang);
+        let port = server.port;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let script = format!(
+                r#"
+import http2 from "node:http2";
+
+const session = http2.connect("http://127.0.0.1:{port}");
+await new Promise((resolve, reject) => {{
+    session.on("connect", resolve);
+    session.on("error", reject);
+}});
+session.unref();
+"#,
+                port = port
+            );
+            let _ = tx.send(run_js(&script).is_ok());
+        });
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(ok) => assert!(ok, "unref script failed"),
+            Err(_) => {
+                server.shutdown();
+                panic!("session.unref() did not let the event loop exit");
+            }
+        }
+        server.shutdown();
+    }
+
+    #[test]
+    fn v8_node_http2_unref_timers_do_not_hold_the_event_loop() {
+        let server = spawn_h2c_server(H2Mode::Hang);
+        let port = server.port;
+        let script_for = |body: &str| {
+            let template = r#"
+import http2 from "node:http2";
+import timers from "node:timers";
+
+const session = http2.connect("http://127.0.0.1:__PORT__");
+await new Promise((resolve, reject) => {
+    session.on("connect", resolve);
+    session.on("error", reject);
+});
+__BODY__
+"#;
+            template
+                .replace("__PORT__", &port.to_string())
+                .replace("__BODY__", body)
+        };
+        let cases = [
+            (
+                "session timer before unref",
+                "session.setTimeout(60000);\nsession.unref();",
+            ),
+            (
+                "session timer after unref",
+                "session.unref();\nsession.setTimeout(60000);",
+            ),
+            (
+                "stream timer before unref",
+                r#"const stream = session.request({ ":method": "GET", ":path": "/hang" });
+stream.on("error", () => {});
+stream.setTimeout(60000);
+session.unref();"#,
+            ),
+            (
+                "stream timer after unref",
+                r#"const stream = session.request({ ":method": "GET", ":path": "/hang" });
+stream.on("error", () => {});
+session.unref();
+stream.setTimeout(60000);"#,
+            ),
+        ];
+
+        let mut failure = None;
+        for (label, body) in cases {
+            let script = script_for(body);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(run_js(&script).is_ok());
+            });
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(true) => {}
+                Ok(false) => {
+                    failure = Some(format!("{label} script failed"));
+                    break;
+                }
+                Err(_) => {
+                    failure = Some(format!("{label} held the event loop open"));
+                    break;
+                }
+            }
+        }
+        server.shutdown();
+        if let Some(failure) = failure {
+            panic!("{failure}");
+        }
+    }
+
+    #[test]
+    fn v8_node_http2_receive_credit_follows_consumption() {
+        let body_size = 2 * 1024 * 1024;
+        let server = spawn_h2c_server(H2Mode::FlowControlledBody(body_size));
+        let port = server.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import timers from "node:timers";
+
+const session = http2.connect("http://127.0.0.1:{port}");
+await new Promise((resolve, reject) => {{
+    session.on("connect", resolve);
+    session.on("error", reject);
+}});
+const request = session.request({{ ":method": "GET", ":path": "/flow" }}, {{ endStream: true }});
+request.pause();
+// Stay paused longer than the 300 ms server-side sample window so a frame
+// sent after resume cannot be counted as paused-phase output.
+await new Promise((resolve) => timers.setTimeout(resolve, 700));
+assert.ok(
+    request.readableLength <= 128 * 1024,
+    "paused reader buffered " + request.readableLength,
+);
+let total = 0;
+request.on("data", (chunk) => {{ total += chunk.length; }});
+const ended = new Promise((resolve, reject) => {{
+    request.on("end", resolve);
+    request.on("error", reject);
+}});
+request.resume();
+await ended;
+assert.equal(total, {body_size});
+session.close();
+"#,
+            port = port,
+            body_size = body_size
+        );
+        let result = run_js(&script);
+        let paused_sent = server.sent_paused.load(Ordering::SeqCst);
+        let mut final_sent = server.sent.load(Ordering::SeqCst);
+        for _ in 0..200 {
+            final_sent = server.sent.load(Ordering::SeqCst);
+            if final_sent >= body_size {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        server.shutdown();
+        assert_eq!(result.expect("http2 consumption credit test"), None);
+        assert!(
+            paused_sent > 0,
+            "server sent no data while the reader was paused; the sample window missed the flow-control check"
+        );
+        assert!(
+            paused_sent <= 128 * 1024,
+            "server sent {paused_sent} bytes while the reader was paused (flow-control credit released before consumption)"
+        );
+        assert_eq!(final_sent, body_size, "server did not finish after resume");
+    }
+    #[test]
+    fn v8_node_http2_end_stream_finishes_writable_and_reclaims_stream() {
+        let server = spawn_h2c_server(H2Mode::Fixed("ok"));
+        let port = server.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import timers from "node:timers";
+
+const session = http2.connect("http://127.0.0.1:{port}");
+await new Promise((resolve, reject) => {{
+    session.on("connect", resolve);
+    session.on("error", reject);
+}});
+const request = session.request({{ ":method": "GET", ":path": "/end" }}, {{ endStream: true }});
+let body = "";
+let finishEvent = false;
+let endCallback = false;
+request.on("finish", () => {{ finishEvent = true; }});
+request.on("data", (chunk) => {{ body += chunk.toString("utf8"); }});
+request.end(() => {{ endCallback = true; }});
+await new Promise((resolve, reject) => {{
+    request.on("close", resolve);
+    request.on("error", reject);
+}});
+assert.equal(body, "ok");
+assert.equal(request.writableEnded, true);
+assert.equal(request.writableFinished, true);
+assert.equal(request.destroyed, true);
+assert.equal(finishEvent, true);
+assert.equal(endCallback, true);
+await new Promise((resolve, reject) => {{
+    const timer = timers.setTimeout(() => reject(new Error("session.close() hung")), 1000);
+    session.close(() => {{
+        timers.clearTimeout(timer);
+        resolve();
+    }});
+}});
+"#,
+            port = port
+        );
+        let result = run_js(&script);
+        server.shutdown();
+        assert_eq!(result.expect("http2 endStream writable test"), None);
+    }
+    #[test]
+    fn v8_node_http2_receive_credit_follows_manual_reads() {
+        let body_size = 256 * 1024;
+        let server = spawn_h2c_server(H2Mode::FlowControlledBody(body_size));
+        let port = server.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import timers from "node:timers";
+
+const session = http2.connect("http://127.0.0.1:{port}");
+await new Promise((resolve, reject) => {{
+    session.on("connect", resolve);
+    session.on("error", reject);
+}});
+const request = session.request({{ ":method": "GET", ":path": "/flow-read" }}, {{ endStream: true }});
+let total = 0;
+request.on("readable", () => {{
+    let chunk;
+    while ((chunk = request.read()) !== null) {{
+        total += chunk.length;
+    }}
+}});
+await new Promise((resolve, reject) => {{
+    request.on("end", resolve);
+    request.on("error", reject);
+}});
+assert.equal(total, {body_size});
+session.close();
+"#,
+            port = port,
+            body_size = body_size
+        );
+        let result = run_js(&script);
+        server.shutdown();
+        assert_eq!(result.expect("http2 manual read credit test"), None);
+    }
+
+    #[test]
+    fn v8_node_http2_write_budget_reservation_cancels_on_stream_destroy() {
+        let server = spawn_h2c_server(H2Mode::IgnoreBody);
+        let port = server.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import {{ Buffer }} from "node:buffer";
+import timers from "node:timers";
+
+function withTimeout(promise, ms, label) {{
+    return new Promise((resolve, reject) => {{
+        const timer = timers.setTimeout(() => reject(new Error(label)), ms);
+        promise.then(
+            (value) => {{ timers.clearTimeout(timer); resolve(value); }},
+            (error) => {{ timers.clearTimeout(timer); reject(error); }},
+        );
+    }});
+}}
+
+const session = http2.connect("http://127.0.0.1:{port}");
+await withTimeout(new Promise((resolve, reject) => {{
+    session.on("connect", resolve);
+    session.on("error", reject);
+}}), 3000, "connect");
+
+// The first stream holds the isolate's entire 16 MiB write budget in a
+// stalled upload: the peer never consumes the request body.
+const first = session.request({{ ":method": "POST", ":path": "/stall" }});
+first.on("error", () => {{}});
+const big = Buffer.alloc(16 * 1024 * 1024, 0x61);
+await withTimeout(new Promise((resolve, reject) => {{
+    first.write(big, (error) => {{ if (error) reject(error); else resolve(); }});
+}}), 5000, "first write was not admitted");
+
+// A concurrent write on a different stream must wait for budget instead of
+// copying and completing outside the isolate cap.
+const second = session.request({{ ":method": "POST", ":path": "/blocked" }});
+second.on("error", () => {{}});
+let secondSettled = false;
+const secondDone = new Promise((resolve) => {{
+    second.write(Buffer.alloc(1024 * 1024, 0x62), (error) => {{
+        secondSettled = true;
+        resolve(error);
+    }});
+}});
+await new Promise((resolve) => timers.setTimeout(resolve, 300));
+assert.equal(secondSettled, false, "second write bypassed the exhausted write budget");
+
+// Destroying the waiting stream cancels its reservation immediately.
+second.destroy();
+await withTimeout(new Promise((resolve) => second.on("close", resolve)), 3000,
+    "destroyed waiting stream did not close");
+await withTimeout(secondDone, 3000, "blocked write callback did not settle");
+
+// Dropping the stalled upload returns the budget; later work still succeeds.
+first.destroy();
+await withTimeout(new Promise((resolve) => first.on("close", resolve)), 3000,
+    "stalled stream did not close");
+const third = session.request({{ ":method": "GET", ":path": "/after" }}, {{ endStream: true }});
+third.on("data", () => {{}});
+await withTimeout(new Promise((resolve, reject) => {{
+    third.on("end", resolve);
+    third.on("error", reject);
+}}), 3000, "write budget was not released after the stalled stream closed");
+session.destroy();
+"#,
+            port = port
+        );
+        let result = run_js(&script);
+        server.shutdown();
+        assert_eq!(result.expect("http2 write budget reservation test"), None);
+    }
+
+    #[test]
+    fn v8_node_http2_sensitive_headers_are_never_indexed_on_the_wire() {
+        let server = spawn_raw_h2_peer(RawPeerMode::Record);
+        let port = server.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import timers from "node:timers";
+
+function withTimeout(promise, ms, label) {{
+    return new Promise((resolve, reject) => {{
+        const timer = timers.setTimeout(() => reject(new Error(label)), ms);
+        promise.then(
+            (value) => {{ timers.clearTimeout(timer); resolve(value); }},
+            (error) => {{ timers.clearTimeout(timer); reject(error); }},
+        );
+    }});
+}}
+
+const VALUE = "s".repeat(32);
+
+async function repeat(path, extra) {{
+    const session = http2.connect("http://127.0.0.1:{port}");
+    await withTimeout(new Promise((resolve, reject) => {{
+        session.on("connect", resolve);
+        session.on("error", reject);
+    }}), 2000, "connect " + path);
+    for (let i = 0; i < 2; i++) {{
+        const request = session.request({{
+            ":method": "GET",
+            ":path": path,
+            ...extra,
+        }}, {{ endStream: true }});
+        request.on("data", () => {{}});
+        await withTimeout(new Promise((resolve, reject) => {{
+            request.on("end", resolve);
+            request.on("error", reject);
+        }}), 2000, "request " + path);
+    }}
+    await withTimeout(new Promise((resolve) => session.close(resolve)), 2000, "close " + path);
+}}
+
+// Each session repeats the identical request, so the only HPACK saving between
+// request 1 and request 2 is dynamic-table reuse: `:authority` in every case,
+// plus the custom header only when it is indexable.
+await repeat("/baseline", {{}});
+await repeat("/secret", {{ "x-secret": VALUE, [http2.sensitiveHeaders]: ["x-secret"] }});
+await repeat("/public", {{ "x-publik": VALUE }});
+"#,
+            port = port
+        );
+        let result = run_js(&script);
+        let payloads = server.headers_payloads.lock().expect("payloads").clone();
+        server.shutdown();
+        assert_eq!(result.expect("http2 sensitive wire test"), None);
+        assert_eq!(
+            payloads.len(),
+            6,
+            "expected two HEADERS frames per session: {payloads:?}"
+        );
+        let delta = |first: usize, second: usize| first as i64 - second as i64;
+        let baseline = delta(payloads[0], payloads[1]);
+        let secret = delta(payloads[2], payloads[3]);
+        let public = delta(payloads[4], payloads[5]);
+        assert!(
+            payloads[2] > payloads[0] + 16 && payloads[4] > payloads[0] + 16,
+            "the custom headers were not encoded as literals: {payloads:?}"
+        );
+        assert!(
+            baseline > 0,
+            "the repeated request reused nothing; the probe cannot observe HPACK reuse"
+        );
+        assert_eq!(
+            secret, baseline,
+            "a sensitive header was indexed: repeated requests saved {secret} bytes, \
+             baseline saves {baseline} ({payloads:?})"
+        );
+        assert!(
+            public > baseline + 8,
+            "a non-sensitive header was not indexed, so the probe did not validate itself: \
+             repeated requests saved {public} bytes vs baseline {baseline} ({payloads:?})"
+        );
+    }
+
+    #[test]
+    fn v8_node_http2_peer_goaway_and_corrupt_frame_are_distinguished() {
+        let goaway = spawn_raw_h2_peer(RawPeerMode::Goaway(1));
+        let goaway_port = goaway.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import timers from "node:timers";
+
+// A peer-sent GOAWAY is a protocol event, not a transport failure.
+await new Promise((resolve, reject) => {{
+    const session = http2.connect("http://127.0.0.1:{port}");
+    const timer = timers.setTimeout(() => reject(new Error("GOAWAY was not delivered")), 3000);
+    session.on("error", (error) => {{
+        timers.clearTimeout(timer);
+        reject(error);
+    }});
+    session.on("goaway", (code, lastStreamId, opaqueData) => {{
+        timers.clearTimeout(timer);
+        try {{
+            assert.equal(code, 1);
+            assert.equal(lastStreamId, null);
+            assert.equal(opaqueData, null);
+            resolve();
+        }} catch (failure) {{
+            reject(failure);
+        }}
+    }});
+}});
+"#,
+            port = goaway_port
+        );
+        let result = run_js(&script);
+        goaway.shutdown();
+        assert_eq!(result.expect("http2 peer goaway test"), None);
+
+        let corrupt = spawn_raw_h2_peer(RawPeerMode::Corrupt);
+        let corrupt_port = corrupt.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import timers from "node:timers";
+
+// A malformed frame is a local protocol error, never a received GOAWAY.
+await new Promise((resolve, reject) => {{
+    const session = http2.connect("http://127.0.0.1:{port}");
+    let sawGoaway = false;
+    const timer = timers.setTimeout(
+        () => reject(new Error("the corrupt frame was not reported")),
+        3000,
+    );
+    session.on("goaway", () => {{ sawGoaway = true; }});
+    session.on("error", (error) => {{
+        timers.clearTimeout(timer);
+        try {{
+            assert.equal(sawGoaway, false, "a corrupt frame must not look like a received GOAWAY");
+            assert.equal(error.code, "ERR_HTTP2_STREAM_ERROR");
+            resolve();
+        }} catch (failure) {{
+            reject(failure);
+        }}
+    }});
+}});
+"#,
+            port = corrupt_port
+        );
+        let result = run_js(&script);
+        corrupt.shutdown();
+        assert_eq!(result.expect("http2 corrupt frame test"), None);
+    }
+
+    #[test]
+    fn v8_node_http2_midstream_reset_is_not_a_clean_end() {
+        let server = spawn_h2c_server(H2Mode::ResetInsteadOfTrailers);
+        let port = server.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import timers from "node:timers";
+
+function withTimeout(promise, ms, label) {{
+    return new Promise((resolve, reject) => {{
+        const timer = timers.setTimeout(() => reject(new Error(label)), ms);
+        promise.then(
+            (value) => {{ timers.clearTimeout(timer); resolve(value); }},
+            (error) => {{ timers.clearTimeout(timer); reject(error); }},
+        );
+    }});
+}}
+
+const session = http2.connect("http://127.0.0.1:{port}");
+await withTimeout(new Promise((resolve, reject) => {{
+    session.on("connect", resolve);
+    session.on("error", reject);
+}}), 2000, "connect");
+
+// The peer sends response headers and data, then RST_STREAM(INTERNAL_ERROR)
+// where clean trailers/END_STREAM belong.
+const request = session.request({{ ":method": "POST", ":path": "/trailers" }});
+let body = "";
+let ended = false;
+request.on("data", (chunk) => {{ body += chunk.toString("utf8"); }});
+request.on("end", () => {{ ended = true; }});
+request.end("upload");
+await withTimeout(new Promise((resolve, reject) => {{
+    request.on("error", (error) => {{
+        try {{
+            assert.equal(error.code, "ERR_HTTP2_STREAM_ERROR");
+            assert.equal(request.rstCode, 2);
+            assert.equal(request.aborted, true);
+            resolve();
+        }} catch (failure) {{
+            reject(failure);
+        }}
+    }});
+}}), 3000, "a mid-stream reset did not surface as an error");
+assert.equal(ended, false, "a mid-stream reset must not look like a clean end");
+// The reset may discard data that was still buffered for delivery; that lost
+// tail is exactly why it must surface as an error and never as clean EOF.
+assert.ok(body === "" || body === "partial-body", "unexpected body " + JSON.stringify(body));
+session.destroy();
+"#,
+            port = port
+        );
+        let result = run_js(&script);
+        server.shutdown();
+        assert_eq!(result.expect("http2 mid-stream reset test"), None);
+    }
+
+    #[test]
+    fn v8_node_http2_overlapping_connects_are_admission_capped() {
+        let listener = spawn_paused_listener();
+        let port = listener.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import timers from "node:timers";
+
+// The peer accepts TCP but never completes the HTTP/2 handshake, so each
+// connect op holds its admission permit without becoming a live session.
+const LIMIT = 128;
+const sessions = [];
+for (let i = 0; i < LIMIT; i++) {{
+    const session = http2.connect("http://127.0.0.1:{port}");
+    session.on("error", () => {{}});
+    // Detached so a still-pending handshake cannot hold the event loop.
+    session.unref();
+    sessions.push(session);
+}}
+// Let every connect reach and hold its permit before the extra attempt.
+await new Promise((resolve) => timers.setTimeout(resolve, 300));
+
+const blocked = http2.connect("http://127.0.0.1:{port}");
+blocked.unref();
+await new Promise((resolve, reject) => {{
+    const timer = timers.setTimeout(
+        () => reject(new Error("the 129th connect was not rejected promptly")),
+        2000,
+    );
+    blocked.on("connect", () => {{
+        timers.clearTimeout(timer);
+        reject(new Error("the 129th connect was admitted past the session cap"));
+    }});
+    blocked.on("error", (error) => {{
+        timers.clearTimeout(timer);
+        try {{
+            assert.equal(error.code, "ERR_HTTP2_SESSION_LIMIT");
+            resolve();
+        }} catch (failure) {{
+            reject(failure);
+        }}
+    }});
+}});
+
+for (const session of sessions) session.destroy();
+blocked.destroy();
+"#,
+            port = port
+        );
+        let result = run_js(&script);
+        listener.shutdown();
+        assert_eq!(result.expect("http2 overlapping connect test"), None);
+    }
+
+    #[test]
+    fn v8_node_http2_close_then_destroy_tears_down() {
+        let server = spawn_h2c_server(H2Mode::Delay(300));
+        let port = server.port;
+        let script = format!(
+            r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import timers from "node:timers";
+
+function withTimeout(promise, ms, label) {{
+    return new Promise((resolve, reject) => {{
+        const timer = timers.setTimeout(() => reject(new Error(label)), ms);
+        promise.then(
+            (value) => {{ timers.clearTimeout(timer); resolve(value); }},
+            (error) => {{ timers.clearTimeout(timer); reject(error); }},
+        );
+    }});
+}}
+
+const session = http2.connect("http://127.0.0.1:{port}");
+await withTimeout(new Promise((resolve, reject) => {{
+    session.on("connect", resolve);
+    session.on("error", reject);
+}}), 2000, "connect");
+
+const request = session.request({{ ":method": "GET", ":path": "/slow" }}, {{ endStream: true }});
+const requestErrors = [];
+request.on("error", (error) => requestErrors.push(error));
+request.on("data", () => {{}});
+
+// A graceful close must not cancel an active request.
+session.close();
+await new Promise((resolve) => timers.setTimeout(resolve, 60));
+assert.equal(session.destroyed, false, "close() must not destroy the session immediately");
+assert.equal(request.destroyed, false, "close() must not cancel an active request");
+assert.equal(requestErrors.length, 0, "close() must not error an active request");
+
+// An explicit destroy ends the drain and tears the session down.
+session.destroy();
+await withTimeout(new Promise((resolve) => {{
+    if (session.destroyed) resolve();
+    else session.on("close", resolve);
+}}), 2000, "session did not close after destroy()");
+assert.equal(session.destroyed, true);
+assert.equal(request.destroyed, true);
+"#,
+            port = port
+        );
+        let result = run_js(&script);
+        server.shutdown();
+        assert_eq!(result.expect("http2 close-then-destroy test"), None);
+    }
 }
