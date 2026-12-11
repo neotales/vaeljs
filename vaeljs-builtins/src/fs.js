@@ -34,6 +34,9 @@ function installFs(host) {
     const safeInteger = Number.isSafeInteger;
     const finite = Number.isFinite;
     const Uint8 = Uint8Array;
+    const typedArrayByteLength = descriptor(prototype(Uint8.prototype), "byteLength").get;
+    const arrayBufferIsView = ArrayBuffer.isView;
+    function byteLength(view) { return apply(typedArrayByteLength, view, []); }
     const nativeSubarray = Function.prototype.call.bind(Uint8Array.prototype.subarray);
     const byteSet = Function.prototype.call.bind(Uint8Array.prototype.set);
     const weakHas = Function.prototype.call.bind(WeakSet.prototype.has);
@@ -73,12 +76,6 @@ function installFs(host) {
         if (method === "throw") return generatorThrow(iterator, value);
         return generatorNext(iterator, value);
     }
-    function racePair(first, second) {
-        return new NativePromise((resolve, reject) => {
-            promiseThen(first, resolve, reject);
-            promiseThen(second, resolve, reject);
-        });
-    }
     const regexGetters = [];
     for (const [name, flag] of [
         ["hasIndices", "d"], ["global", "g"], ["ignoreCase", "i"], ["multiline", "m"],
@@ -107,6 +104,7 @@ function installFs(host) {
         if (typeof host.path[key] !== "function") throw new NativeTypeError("Invalid fs path intrinsic");
     }
     const isProxy = host.isProxy;
+    const isOrdinaryObject = host.isOrdinaryObject;
     const pathOps = host.path;
     const Readable = host.ReadableStream;
     const Writable = host.WritableStream;
@@ -292,7 +290,10 @@ function installFs(host) {
     function options(value, allowed) {
         const result = create(null);
         if (value === undefined) return result;
-        if (!object(value) || isProxy(value) || (prototype(value) !== objectPrototype && prototype(value) !== null)) {
+        if (!object(value) || typeof value !== "object" || isProxy(value) ||
+            (isOrdinaryObject && !apply(isOrdinaryObject, host, [value])) ||
+            arrayIsArray(value) || arrayBufferIsView(value) ||
+            (prototype(value) !== objectPrototype && prototype(value) !== null)) {
             throw new NativeTypeError("Expected plain options");
         }
         const names = keys(value);
@@ -333,7 +334,7 @@ function installFs(host) {
     function bytes(value, copy = true) {
         // Hook must reject detached, shared, resizable, OOB and proxy views.
         const view = host.bytes(value, false);
-        if (copy && view.length > 33554432) throw failure("TOO_LARGE");
+        if (copy && byteLength(view) > 33554432) throw failure("TOO_LARGE");
         return copy ? host.bytes(view, true) : view;
     }
     function subarray(value, start, end) {
@@ -395,6 +396,23 @@ function installFs(host) {
     Object.setPrototypeOf(schemas, null);
     const twoPaths = new Set(["copy", "copyFile", "move", "link", "ensureLink", "ensureSymlink", "symlink", "rename"]);
     const writeOps = new Set(["writeFile", "writeTextFile", "writeFileAtomic"]);
+    function anchorNativePath(raw) {
+        if (!host.isWindows) {
+            if (startsWith(raw, "/")) return raw;
+            const cwd = callSync("cwd", {});
+            return cwd + (endsWith(cwd, "/") ? "" : "/") + raw;
+        }
+        // Never resolve the caller suffix: symlink/.. belongs to the kernel.
+        if (regexTest(/^(?:[/\\]{2}|[a-z]:[/\\])/i, raw)) return raw;
+        const cwd = callSync("cwd", {});
+        if (regexTest(/^[a-z]:/i, raw)) {
+            const drive = stringSlice(raw, 0, 2);
+            const base = lower(stringSlice(cwd, 0, 2)) === lower(drive) ? cwd : drive;
+            return base + (regexTest(/[/\\]$/, base) ? "" : "\\") + stringSlice(raw, 2);
+        }
+        if (regexTest(/^[/\\]/, raw)) return pathOps.parse(cwd).root + stringSlice(raw, 1);
+        return cwd + (regexTest(/[/\\]$/, cwd) ? "" : "\\") + raw;
+    }
     function prepare(op, args, sync) {
         const request = create(null);
         const schema = schemas[op];
@@ -404,19 +422,17 @@ function installFs(host) {
         arity(args, required, required + (hasOptional ? 1 : 0));
         if (required > 0) {
             request.path = path(args[0]);
-            // Resolve only after checking syntax that normalization would erase.
-            const terminalDot = regexTest(host.isWindows ? /[/\\]\.$/ : /\/\.$/, request.path);
+            // Validate raw terminal syntax before anchoring.
+            const terminalDot = regexTest(host.isWindows ? /[/\\]\.[/\\]*$/ : /\/\.\/*$/, request.path);
             if ((op === "lstat" || op === "rm" || op === "writeFileAtomic") && terminalDot) throw failure("INVALID_PATH");
             if (op === "writeFileAtomic" &&
                 (request.path === "." || regexTest(host.isWindows ? /[/\\]$/ : /\/$/, request.path))) throw failure("INVALID_PATH");
-            if (sync === false && op !== "symlink" && op !== "ensureSymlink") request.path = pathOps.resolve(request.path);
             if (op === "lstat" || op === "rm") {
                 request.path = pathOps.stripTrailing(request.path);
             }
         }
         if (setHas(twoPaths, op)) {
             request.to = path(args[1]);
-            if (!sync) request.to = pathOps.resolve(request.to);
         }
         if (op === "chmod") request.mode = integer(args[1], 0o7777);
         if (op === "chown") {
@@ -441,7 +457,7 @@ function installFs(host) {
                 }
             } else request.data = bytes(args[1]);
             if (op === "writeTextFile" && !request.stream && typeof args[1] !== "string") throw new NativeTypeError("Expected text");
-            if (!request.stream && opts.maxBytes !== undefined && request.data.length > opts.maxBytes) throw failure("TOO_LARGE");
+            if (!request.stream && opts.maxBytes !== undefined && byteLength(request.data) > opts.maxBytes) throw failure("TOO_LARGE");
             if (op !== "writeFileAtomic") {
                 if (opts.append === undefined) opts.append = false;
                 if (opts.create === undefined) opts.create = true;
@@ -449,7 +465,6 @@ function installFs(host) {
                 if (opts.append && opts.createNew) throw failure("INVALID_ARGUMENT");
             }
             if (op === "writeFileAtomic") {
-                if (regexTest(host.isWindows ? /(?:[/\\]|[/\\]\.)$/ : /(?:\/|\/\.)$/, request.path)) throw failure("INVALID_PATH");
                 if (opts.sync === undefined) opts.sync = true;
                 if (opts.overwrite === undefined) opts.overwrite = true;
             }
@@ -483,24 +498,39 @@ function installFs(host) {
     function cancellation(signal) {
         const token = record({ aborted: false });
         let cause;
-        let wake;
-        const waiting = new NativePromise(resolve => { wake = resolve; });
         const observe = () => {
             const state = host.signalState(signal);
             if (state.aborted && !token.aborted) {
-                cause = state.reason; token.aborted = true; wake();
+                cause = state.reason;
+                token.aborted = true;
             }
         };
-        if (signal !== undefined) observe();
         const check = () => {
             if (signal !== undefined) observe();
             if (token.aborted) throw dataError(new NativeError("Filesystem operation aborted"), "AbortError", "VAEL_FS_ABORTED", cause, true);
         };
-        check();
-        const unsubscribe = signal === undefined ? () => {} : host.subscribe(signal, observe);
-        observeIfPresent();
-        function observeIfPresent() { if (signal !== undefined) observe(); }
-        return { token, check, waiting, unsubscribe };
+        // While native work is outstanding, update its token but wait for it
+        // to settle. While reading, wake only the current read, then detach.
+        async function dispatch(run) {
+            if (signal === undefined) return run();
+            const unsubscribe = host.subscribe(signal, observe);
+            try { check(); return await run(); }
+            finally { unsubscribe(); }
+        }
+        async function read(reader) {
+            if (signal === undefined) return reader.read();
+            let unsubscribe;
+            try {
+                return await new NativePromise((resolve, reject) => {
+                    unsubscribe = host.subscribe(signal, () => {
+                        try { check(); } catch (error) { reject(error); }
+                    });
+                    check();
+                    promiseThen(promiseResolve(reader.read()), resolve, reject);
+                });
+            } finally { if (unsubscribe) unsubscribe(); }
+        }
+        return { token, check, dispatch, read };
     }
     async function streamWrite(op, request, cancel) {
         cancel.check();
@@ -511,13 +541,13 @@ function installFs(host) {
         let failed = true;
         let primary;
         try {
-            token = await callAsync("open", {
+            token = await cancel.dispatch(() => callAsync("open", {
                 path: request.path,
                 options: record({ ...request.options, read: false, write: true, truncate: !request.options.append }),
-            }, cancel.token);
+            }, cancel.token));
             for (;;) {
                 cancel.check();
-                const chunk = await racePair(reader.read(), promiseThen(cancel.waiting, () => { cancel.check(); }));
+                const chunk = await cancel.read(reader);
                 cancel.check();
                 if (chunk.done) {
                     if (pending) throw failure("INVALID_UTF8");
@@ -532,13 +562,14 @@ function installFs(host) {
                     if (last >= 0xd800 && last <= 0xdbff) { pending = stringSlice(value, -1); value = stringSlice(value, 0, -1); }
                     data = encodeBounded(value, minimum(1048576, (request.options.maxBytes ?? Infinity) - total));
                 } else data = bytes(chunk.value, false);
-                if (data.length > 1048576 || total + data.length > (request.options.maxBytes ?? Infinity)) throw failure("TOO_LARGE");
-                total += data.length;
-                for (let offset = 0; offset < data.length;) {
+                const length = byteLength(data);
+                if (length > 1048576 || total + length > (request.options.maxBytes ?? Infinity)) throw failure("TOO_LARGE");
+                total += length;
+                for (let offset = 0; offset < length;) {
                     cancel.check();
-                    const slice = subarray(data, offset, minimum(offset + 65536, data.length));
-                    const count = await host.resourceAsync(token, "write", { data: bytes(slice) }, cancel.token);
-                    if (!safeInteger(count) || count <= 0 || count > slice.length) throw failure("IO");
+                    const slice = subarray(data, offset, minimum(offset + 65536, length));
+                    const count = await cancel.dispatch(() => host.resourceAsync(token, "write", { data: bytes(slice) }, cancel.token));
+                    if (!safeInteger(count) || count <= 0 || count > byteLength(slice)) throw failure("IO");
                     offset += count;
                 }
             }
@@ -567,12 +598,14 @@ function installFs(host) {
         // Async function body executes validation/snapshot immediately at call.
         const request = prepare(op, args, false);
         const cancel = cancellation(request.options.signal);
-        try {
-            cancel.check();
-            const value = request.stream ? await streamWrite(op, request, cancel) : await callAsync(op, request, cancel.token);
-            cancel.check();
-            return result(op, value, request);
-        } finally { cancel.unsubscribe(); }
+        cancel.check();
+        if (request.path !== undefined && op !== "symlink" && op !== "ensureSymlink") request.path = anchorNativePath(request.path);
+        if (request.to !== undefined) request.to = anchorNativePath(request.to);
+        if (request.options.dir !== undefined) request.options.dir = anchorNativePath(request.options.dir);
+        const value = request.stream ? await streamWrite(op, request, cancel) :
+            await cancel.dispatch(() => callAsync(op, request, cancel.token));
+        cancel.check();
+        return result(op, value, request);
     }
 
     function state(receiver, direction, internal = false) {
@@ -586,9 +619,9 @@ function installFs(host) {
         if (op === "read" || op === "write") {
             arity(args, 1);
             let data = bytes(args[0], false);
-            if (data.length > 1048576) throw failure("TOO_LARGE");
+            if (byteLength(data) > 1048576) throw failure("TOO_LARGE");
             if (op === "write") data = bytes(data);
-            return op === "read" ? { data, length: data.length } : { data };
+            return op === "read" ? { data, length: byteLength(data) } : { data };
         }
         if (op === "truncate") { arity(args, 0, 1); return { len: args[0] === undefined ? 0 : integer(args[0]) }; }
         if (op === "utime") { arity(args, 2); return { atime: time(args[0]), mtime: time(args[1]) }; }
@@ -601,11 +634,11 @@ function installFs(host) {
         if (op === "read") {
             // Owned host bytes return to engine thread, never a borrowed pointer.
             const current = bytes(target, false);
-            if (current.length !== request.length) throw new NativeTypeError("Read buffer changed");
+            if (byteLength(current) !== request.length) throw new NativeTypeError("Read buffer changed");
             if (value === null) return request.length === 0 ? 0 : null;
-            if (value.length > current.length) throw failure("IO");
+            if (byteLength(value) > byteLength(current)) throw failure("IO");
             byteSet(current, value);
-            return value.length;
+            return byteLength(value);
         }
         return value;
     }
@@ -692,8 +725,8 @@ function installFs(host) {
                     async write(value) {
                         try {
                             const data = bytes(value);
-                            for (let offset = 0; offset < data.length;) {
-                                const n = await resource(receiver, "write", [subarray(data, offset, minimum(offset + 65536, data.length))], false, true);
+                            for (let offset = 0; offset < byteLength(data);) {
+                                const n = await resource(receiver, "write", [subarray(data, offset, minimum(offset + 65536, byteLength(data)))], false, true);
                                 if (n <= 0) throw failure("IO");
                                 offset += n;
                             }
@@ -824,9 +857,13 @@ function installFs(host) {
     }
     function* walkStart(args) {
         arity(args, 1, 2);
-        const root = pathOps.normalize(path(args[0]));
+        const raw = path(args[0]);
         const opts = options(args[1], walkKeys);
-        yield* walkEffects(root, opts);
+        let meta;
+        try { meta = yield ["lstat", { path: raw, options: {} }]; }
+        catch (error) { throw new WalkError(hostError(error), raw); }
+        const root = pathOps.normalize(raw);
+        yield* walkEffects(root, opts, undefined, undefined, false, raw === root ? meta : undefined);
     }
     const compileGlob = createFsGlob(failure, host.encode, host.isWindows);
     function* globStart(args) {

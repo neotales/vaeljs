@@ -19,6 +19,7 @@ brotli.workspace = true
 zstd = { workspace = true }
 crc32fast.workspace = true
 flate2.workspace = true
+vaeljs-builtins = { workspace = true, features = ["web-intrinsics"] }
 vaeljs-std = { workspace = true, features = ["crypto", "fs", "os"] }
 thiserror.workspace = true
 idna.workspace = true

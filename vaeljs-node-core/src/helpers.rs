@@ -4,14 +4,42 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
+use vaeljs_builtins::web_intrinsics::{STREAM_WEB_JS, WEB_GLOBALS_JS};
 use vaeljs_std::crypto::envelope::random_bytes;
 use vaeljs_std::fs::{FsError, FsErrorCode};
 
 use crate::error::{NodeCoreError, NodeCoreErrorCode, map_io_error};
 
+// Unlike concat!, this accepts source constants from another crate. Keep the
+// public factory sources as &'static str without joining at runtime.
+macro_rules! concat_sources {
+    ($($part:expr),+ $(,)?) => {{
+        const LEN: usize = 0 $(+ ($part).len())+;
+        const SOURCE: [u8; LEN] = {
+            let parts = [$($part),+];
+            let mut source = [0; LEN];
+            let mut offset = 0;
+            let mut part = 0;
+            while part < parts.len() {
+                let bytes = parts[part].as_bytes();
+                let (_, tail) = source.split_at_mut(offset);
+                let (target, _) = tail.split_at_mut(bytes.len());
+                target.copy_from_slice(bytes);
+                offset += bytes.len();
+                part += 1;
+            }
+            source
+        };
+        match std::str::from_utf8(&SOURCE) {
+            Ok(source) => source,
+            Err(_) => panic!("concatenating strings preserves UTF-8"),
+        }
+    }};
+}
+
 macro_rules! build_node_compat_factory {
     ($v8_net_section:expr) => {
-        concat!(
+        concat_sources!(
             "(host) => {\n",
             include_str!("node_compat.js"),
             "\n",
@@ -35,7 +63,7 @@ macro_rules! build_node_compat_factory {
             "\n",
             include_str!("js/child_process.js"),
             "\n",
-            include_str!("js/stream_web.js"),
+            STREAM_WEB_JS,
             "\n",
             include_str!("js/timers.js"),
             "\n",
@@ -321,7 +349,7 @@ macro_rules! lazy_group_factory {
 /// Non-core modules (`fs`, `child_process`, `stream`, `http`, `http2`, `net`,
 /// `tls`, `dns`, `zlib`, `readline`, `worker_threads`, etc.) are constructed on
 /// first access through the host-supplied `loadGroup(group)` callback.
-pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat!(
+pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     "(host, loadGroup) => {\n",
     include_str!("node_compat.js"),
     "\n",
@@ -349,7 +377,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat!(
     "\n",
     include_str!("js/timers.js"),
     "\n",
-    include_str!("js/stream_web.js"),
+    STREAM_WEB_JS,
     "\n",
     include_str!("js/perf_hooks.js"),
     "\n",
@@ -847,7 +875,7 @@ pub fn lazy_node_group_source(group: &str, is_v8: bool) -> Option<&'static str> 
 /// Installed by default whenever `node-compat` is enabled (including inside
 /// `node:worker_threads` workers). Does not install Node-only globals
 /// (`global`, `process`, `Buffer`, `setImmediate`, `clearImmediate`).
-pub const WEB_GLOBALS_INSTALL_SOURCE: &str = include_str!("js/web_globals.js");
+pub const WEB_GLOBALS_INSTALL_SOURCE: &str = WEB_GLOBALS_JS;
 
 /// Named installer that copies opt-in Node.js globals onto `globalThis`.
 ///

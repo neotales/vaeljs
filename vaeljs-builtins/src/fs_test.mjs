@@ -28,7 +28,85 @@ const typedPrototype = Object.getPrototypeOf(Uint8Array.prototype);
 const typedBuffer = Object.getOwnPropertyDescriptor(typedPrototype, "buffer").get;
 const typedOffset = Object.getOwnPropertyDescriptor(typedPrototype, "byteOffset").get;
 const typedLength = Object.getOwnPropertyDescriptor(typedPrototype, "byteLength").get;
+const sizeOf = Function.prototype.call.bind(typedLength);
 const typedSet = Function.prototype.call.bind(Uint8Array.prototype.set);
+test("native paths preserve symlink parent components in sync and async operations", async () => {
+    for (const suffix of ["Sync", ""]) {
+        const f = fixture();
+        f.file("marker", "ok");
+        for (const raw of ["alias/../marker", "/root/alias/../marker"]) {
+            for (const op of ["readTextFile", "rm", "move", "writeFile"]) {
+                const args = op === "move" ? [raw, raw + "-dest"] :
+                    op === "writeFile" ? [raw, encode("ok")] : [raw];
+                await f.fs[op + suffix](...args);
+                const request = f.effects.filter(([name]) => name === op).at(-1)[1];
+                const expected = suffix || raw.startsWith("/") ? raw : "/root/" + raw;
+                assert.equal(request.path, expected);
+                if (op === "move") assert.equal(request.to, expected + "-dest");
+            }
+        }
+    }
+});
+test("native async path anchoring preserves Windows drive and UNC suffixes", async () => {
+    const f = fixture();
+    let cwd = "C:\\root";
+    const fs = install({
+        ...f.host, isWindows: true, path: { ...win32, stripTrailing: f.host.path.stripTrailing },
+        sync: () => cwd,
+        async(op, request) { f.effects.push([op, request]); },
+    });
+    for (const [raw, expected] of [
+        ["C:/alias/../marker", "C:/alias/../marker"],
+        ["\\\\server\\share\\alias\\..\\marker", "\\\\server\\share\\alias\\..\\marker"],
+        ["c:alias/../marker", "C:\\root\\alias/../marker"],
+        ["D:alias/../marker", "D:\\alias/../marker"],
+        ["\\alias/../marker", "C:\\alias/../marker"],
+        ["alias/../marker", "C:\\root\\alias/../marker"],
+    ]) {
+        await fs.move(raw, raw + "-dest");
+        const [, request] = f.effects.at(-1);
+        assert.equal(request.path, expected);
+        assert.equal(request.to, expected + "-dest");
+    }
+    cwd = "\\\\server\\share\\root";
+    await fs.symlink("alias/../marker", "\\new-link");
+    const [, request] = f.effects.at(-1);
+    assert.equal(request.path, "alias/../marker");
+    assert.equal(request.to, "\\\\server\\share\\new-link");
+});
+test("walk validates raw roots before lexical normalization", async () => {
+    for (const raw of ["../root", "a/../root"]) {
+        const f = fixture();
+        const sync = f.host.sync;
+        f.host.sync = (op, request) => {
+            if (op === "lstat" && request.path === raw) throw code("INVALID_PATH");
+            return sync(op, request);
+        };
+        f.host.async = async (op, request) => f.host.sync(op, request);
+        assert.throws(() => f.fs.walkSync(raw).next(), coded("INVALID_PATH"));
+        await assert.rejects(f.fs.walk(raw).next(), coded("INVALID_PATH"));
+    }
+});
+test("options reject re-prototyped exotics without consulting toStringTag", () => {
+    const f = fixture();
+    for (const value of [[], new Date(), /x/, new Map(), new Set(), new Error(), Promise.resolve(), new Number(1), new ArrayBuffer(0)]) {
+        Object.setPrototypeOf(value, Object.prototype);
+        assert.throws(() => f.fs.openSync("x", value), TypeError);
+    }
+    let touched = 0;
+    const value = Object.create(null, { [Symbol.toStringTag]: { get() { touched++; throw new Error(); } } });
+    assert.throws(() => f.fs.openSync("x", value), TypeError);
+    assert.equal(touched, 0);
+});
+test("glob rejects oversized UTF-16 before encoding", () => {
+    let encoded = false;
+    const compile = Function(source("fs_glob.js") + "\nreturn createFsGlob;")()(
+        code, () => { encoded = true; throw new Error("must not encode"); }, false);
+    assert.throws(() => compile("x".repeat(16385), {}, { work: 0 }), coded("TOO_LARGE"));
+    assert.equal(encoded, false);
+    const compileUtf8 = Function(source("fs_glob.js") + "\nreturn createFsGlob;")()(code, encode, false);
+    assert.throws(() => compileUtf8("é".repeat(8193), {}, { work: 0 }), coded("TOO_LARGE"));
+});
 function fixture() {
     const nodes = new Map([["/", { kind: "dir" }], ["/root", { kind: "dir" }]]);
     const effects = [];
@@ -105,13 +183,13 @@ function fixture() {
             } else if (request.options.createNew) throw code("ALREADY_EXISTS");
             if (entry.kind === "dir") throw code("IS_A_DIRECTORY");
             if (request.options.truncate) entry.data = new Uint8Array();
-            const token = { entry, offset: request.options.append ? entry.data.length : 0, options: request.options };
+            const token = { entry, offset: request.options.append ? sizeOf(entry.data) : 0, options: request.options };
             resources.add(token);
             return token;
         }
         if (op === "readFile" || op === "readTextFile") {
             const data = node(request.path, true)[1].data;
-            if (data.length > (request.options.maxBytes ?? Infinity)) throw code("TOO_LARGE");
+            if (sizeOf(data) > (request.options.maxBytes ?? Infinity)) throw code("TOO_LARGE");
             return data.slice();
         }
         if (op === "writeFile" || op === "writeTextFile" || op === "writeFileAtomic") {
@@ -131,14 +209,14 @@ function fixture() {
         if (op === "read") {
             const data = token.entry.data;
             if (!request.length) return new Uint8Array();
-            if (token.offset === data.length) return null;
+            if (token.offset === sizeOf(data)) return null;
             const chunk = data.slice(token.offset, token.offset + request.length);
-            token.offset += chunk.length;
+            token.offset += sizeOf(chunk);
             return chunk;
         }
         if (op === "write") {
-            const length = Math.min(partial, request.data.length);
-            const data = new Uint8Array(Math.max(token.entry.data.length, token.offset + length));
+            const length = Math.min(partial, sizeOf(request.data));
+            const data = new Uint8Array(Math.max(sizeOf(token.entry.data), token.offset + length));
             data.set(token.entry.data);
             data.set(request.data.subarray(0, length), token.offset);
             token.entry.data = data;
@@ -151,6 +229,11 @@ function fixture() {
     }
     const host = {
         isProxy: types.isProxy,
+        isOrdinaryObject: value => !types.isProxy(value) && !Array.isArray(value) &&
+            !ArrayBuffer.isView(value) && !types.isDate(value) && !types.isRegExp(value) &&
+            !types.isMap(value) && !types.isSet(value) && !types.isNativeError(value) &&
+            !types.isPromise(value) && !types.isBoxedPrimitive(value) &&
+            !types.isAnyArrayBuffer(value),
         isWindows: false,
         path: { ...posix, resolve: normalize, stripTrailing: value => value === "/" ? value : value.replace(/\/+$/, "") },
         ReadableStream, WritableStream, disposeSymbol: Symbol.dispose,
@@ -413,6 +496,70 @@ test("streams: byte partial writes, 64 KiB slicing, backpressure and auto cleanu
     assert.ok(f.effects.filter(([op]) => op === "resource:write").every(([, request]) => request.data.length <= 65536));
     assert.equal(input.locked, false); assert.equal(f.resources.size, 0);
     assert.equal(f.effects.filter(([op]) => op === "open").length, 1);
+});
+test("streams: only the pending read retains its abort subscription", async () => {
+    const f = fixture();
+    const signal = new AbortController().signal;
+    const active = new Set();
+    const subscribe = f.host.subscribe;
+    let peak = 0;
+    f.host.subscribe = (observed, callback) => {
+        const id = {};
+        const detach = subscribe(observed, callback);
+        active.add(id);
+        peak = Math.max(peak, active.size);
+        return () => { active.delete(id); detach(); };
+    };
+    const acquire = f.host.streamReader;
+    const readListeners = new Set();
+    let readListener;
+    f.host.streamReader = (value, lock) => {
+        const reader = acquire(value, lock);
+        if (!lock) return reader;
+        const read = reader.read;
+        reader.read = () => {
+            assert.equal(active.size, 1);
+            [readListener] = active;
+            readListeners.add(readListener);
+            return read();
+        };
+        return reader;
+    };
+    f.before = async op => {
+        if (op === "resource:write") assert.equal(active.has(readListener), false);
+    };
+    await f.fs.writeFile("out", stream(Array.from({ length: 100 }, () => new Uint8Array([1]))), { signal });
+    assert.equal(readListeners.size, 101); // Includes the EOF read.
+    assert.equal(peak, 1);
+    assert.equal(active.size, 0);
+});
+test("typed-array bounds ignore polluted length and byteLength getters", async () => {
+    const f = fixture();
+    const payload = encode("abc");
+    const input = stream([payload]);
+    const text = stream(["abc"]);
+    const target = new Uint8Array(3);
+    let traps = 0;
+    try {
+        for (const name of ["length", "byteLength"]) {
+            Object.defineProperty(Uint8Array.prototype, name, {
+                configurable: true, get() { traps++; throw new Error("typed-array length trap"); },
+            });
+        }
+        assert.throws(() => f.fs.writeFileSync("out", payload, { maxBytes: 2 }), coded("TOO_LARGE"));
+        f.fs.writeFileSync("out", payload, { maxBytes: 3 });
+        await f.fs.writeTextFile("out", "abc", { maxBytes: 3 });
+        await f.fs.writeFile("out", input, { maxBytes: 3 });
+        await f.fs.writeTextFile("out", text, { maxBytes: 3 });
+        const file = f.fs.openSync("out");
+        try { assert.equal(await file.read(target), 3); }
+        finally { file.close(); }
+    } finally {
+        delete Uint8Array.prototype.length;
+        delete Uint8Array.prototype.byteLength;
+    }
+    assert.equal(traps, 0);
+    assert.deepEqual(target, payload);
 });
 test("streams: split surrogate pairs and empty chunks", async () => {
     const f = fixture();
@@ -904,7 +1051,7 @@ test("async path validation precedes resolution on POSIX and Windows", async () 
             path: { ...win32, resolve: (...values) => win32.resolve("C:\\root", ...values),
                 stripTrailing: value => value.replace(/[/\\]+$/, "") },
         }) : f.fs;
-        for (const value of windows ? ["dir\\.", "dir/."] : ["dir/."]) {
+        for (const value of windows ? ["dir\\.", "dir/.", "dir\\./\\"] : ["dir/.", "dir/.///"]) {
             await assert.rejects(() => fs.rm(value), coded("INVALID_PATH"));
             await assert.rejects(() => fs.lstat(value), coded("INVALID_PATH"));
             await assert.rejects(() => fs.writeFileAtomic(value, "data"), coded("INVALID_PATH"));

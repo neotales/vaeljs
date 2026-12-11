@@ -11,6 +11,9 @@
 //!
 //! * `isProxy(value) -> boolean`: native, total, zero traps, including revoked
 //!   and nested proxies. Required, never replace with JS reflection.
+//! * `isOrdinaryObject(value) -> boolean`: optional, native and trap-free.
+//!   Reject objects with exotic internal brands even if re-prototyped. The
+//!   facade still checks prototypes, own keys and data descriptors.
 //! * `urlParts(value) -> null | {protocol, username, password, hostname, port,
 //!   pathname, search, hash}`: intrinsic URL brand check; strings in every field.
 //!   No duck typing/getters. Must work without public global URL.
@@ -48,7 +51,12 @@
 //! utime `atime/mtime` (epoch seconds), writes `data` (owned Uint8Array).
 //! Helpers use `{}`; umask mutation uses `{mask}`. `create` carries explicit
 //! open flags. Backend implements ensure/copy/move/temp/isdir/isfile semantics.
-//! Async paths are resolved at invocation, except relative symlink targets.
+//! Native async path operands are anchored to cwd at invocation without
+//! collapsing `.` or `..`; symlink target text stays literal. Adapters must
+//! not apply lexical `resolve` to these paths (including the `to` operand).
+//! Iterator and temp-dir paths that need native cwd anchoring must retain
+//! their unsimplified suffixes too. VFS must validate raw path components
+//! before lexical normalization, including the initial walk root.
 //! Signals stay on the engine thread; never send JS `options.signal` to workers.
 //! Cancellation is null or `{aborted:boolean}` shared by reference on the JS
 //! thread: bridge it to an engine-neutral atomic flag, observing mutations.
@@ -220,6 +228,9 @@ pub const FACADE_JS: &str = concat!(
 
 /// Identity-preserving ESM wrapper, without a default export.
 pub const ESM_JS: &str = include_str!("fs.esm.js");
+
+/// Shared lexical path factory expression for filesystem adapters.
+pub const PATH_FACTORY_SOURCE: &str = concat!("(\n", include_str!("path.js"), "\n)");
 
 #[cfg(test)]
 mod tests {

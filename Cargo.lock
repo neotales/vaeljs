@@ -5285,6 +5285,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "url",
+ "vaeljs-builtins",
  "vaeljs-std",
  "zstd",
 ]
