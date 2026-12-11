@@ -6,6 +6,39 @@ use std::path::{Path, PathBuf};
 
 use crate::archive::error::{ArchiveError, map_getrandom_error, map_io_error};
 
+fn gated_create_dir(path: &Path) -> io::Result<()> {
+    #[cfg(feature = "fs")]
+    let _gate = crate::fs::creation_gate();
+    fs::create_dir(path)
+}
+
+fn gated_create_dir_all(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match gated_create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                gated_create_dir_all(parent)?;
+            }
+            match gated_create_dir(path) {
+                Ok(()) => Ok(()),
+                Err(_) if path.is_dir() => Ok(()),
+                Err(err) => Err(err),
+            }
+        }
+        Err(_) if path.is_dir() => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn gated_open(opts: &OpenOptions, path: &Path) -> io::Result<File> {
+    #[cfg(feature = "fs")]
+    let _gate = crate::fs::creation_gate();
+    opts.open(path)
+}
+
 /// Validates and normalizes an archive-internal entry path.
 ///
 /// Rejects:
@@ -213,7 +246,7 @@ pub(crate) fn ensure_safe_dest_root(dest_dir: &Path) -> Result<PathBuf, ArchiveE
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(dest_dir).map_err(map_io_error)?;
+            gated_create_dir_all(dest_dir).map_err(map_io_error)?;
             let meta = fs::symlink_metadata(dest_dir).map_err(map_io_error)?;
             if is_symlink_or_reparse(&meta) || !meta.is_dir() {
                 return Err(ArchiveError::UnsafePath {
@@ -249,7 +282,7 @@ pub(crate) fn ensure_safe_dir_chain(
                     return Err(ArchiveError::AlreadyExists);
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => match fs::create_dir(&cur) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => match gated_create_dir(&cur) {
                 Ok(()) => {}
                 Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
                     let meta = fs::symlink_metadata(&cur).map_err(map_io_error)?;
@@ -345,7 +378,7 @@ pub(crate) fn open_safe_extract_file(
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
 
-    let file = opts.open(&target).map_err(|err| {
+    let file = gated_open(&opts, &target).map_err(|err| {
         #[cfg(unix)]
         if err.raw_os_error() == Some(libc::ELOOP) {
             return ArchiveError::UnsafePath {
@@ -485,7 +518,7 @@ pub(crate) fn create_unique_temp_file(dir: &Path) -> Result<(TempFileGuard, File
             use std::os::unix::fs::OpenOptionsExt as _;
             opts.mode(0o600);
         }
-        match opts.open(&candidate) {
+        match gated_open(&opts, &candidate) {
             Ok(file) => {
                 return Ok((
                     TempFileGuard {
