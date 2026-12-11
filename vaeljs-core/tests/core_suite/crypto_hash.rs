@@ -652,7 +652,7 @@ const pending = hashAsync("sha256", big, "hex").then((value) => {
     return value;
 });
 const order = [];
-queueMicrotask(() => { order.push(resolved ? "after" : "before"); });
+Promise.resolve().then(() => { order.push(resolved ? "after" : "before"); });
 const value = await pending;
 if (order[0] !== "before") throw new Error("the hash blocked the isolate: " + order[0]);
 if (value !== createHash("sha256").update(big).digest("hex")) throw new Error("responsive digest");

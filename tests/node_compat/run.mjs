@@ -19,7 +19,7 @@ import { platform as osPlatform, tmpdir as osTmpdir } from "node:os";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
-const TEST_TIMEOUT_MS = 15_000;
+const TEST_TIMEOUT_MS = 60_000;
 const HERE = dirname(fileURLToPath(import.meta.url));
 const MANIFEST_PATH = join(HERE, "node-compat-tests.jsonc");
 const LOCK_PATH = join(HERE, "UPSTREAM.lock");

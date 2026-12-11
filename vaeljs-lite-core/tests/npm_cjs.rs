@@ -384,11 +384,11 @@ fn npm_cjs_depth_exceeds_64() {
     // QuickJS's default 256 KiB stack overflows around depth ~55 on arm64 and
     // Windows MSVC debug builds, before `MAX_REQUIRE_DEPTH` (64). A larger
     // QuickJS stack needs a larger OS thread stack or the C stack overflows
-    // first and the depth error never fires.
+    // first. The CJS wrapper also requires extra headroom on MSVC debug builds.
     let project_path = project.path().to_path_buf();
     let cache_path = cache.path().to_path_buf();
     let err = std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
+        .stack_size(16 * 1024 * 1024)
         .spawn(move || {
             let main = write_file(
                 &project_path,
@@ -398,7 +398,7 @@ fn npm_cjs_depth_exceeds_64() {
             Runtime::with_options(
                 RuntimeOptions::new()
                     .with_npm_cache_dir(&cache_path)
-                    .with_max_stack_size(4 * 1024 * 1024),
+                    .with_max_stack_size(12 * 1024 * 1024),
             )
             .unwrap()
             .run_file(&main)
