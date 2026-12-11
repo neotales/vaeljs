@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.15] - 2026-12-11
+
+> **Alpha Pre-Release & Breaking Change Notice:** `vael:fs` switches to the async-first `@neotales/fs@0.0.0` API. Migrate synchronous callers to `*Sync` and replace removed APIs before upgrading. Public Rust and JavaScript APIs remain unstable. `latest.txt` stays at `v0.0.0-alpha.14` until the alpha.15 release assets are available over HTTPS.
+
+### Breaking Changes
+
+- **Unsuffixed I/O is async.** Await operations such as `readFile`, `readTextFile`, `writeFile`, `writeTextFile`, `writeFileAtomic`, `stat`, `lstat`, `mkdir`, `copyFile`, `rename`, and `realpath`, or use their `*Sync` counterparts for blocking I/O. Directory, walk, and glob iterators use `for await...of` in their async forms.
+- **`remove` was removed.** Use `await rm(path)` or `rmSync(path)`; both accept an optional options argument.
+- **`exists` was removed, with no `existsSync` replacement.** Perform the intended operation directly to avoid a check-then-use race. Handle errors with the trap-free `isNotFoundError`, `isAlreadyExistsError`, and `isPermissionDeniedError` predicates or the typed `NotFoundError`, `AlreadyExistsError`, `SubdirectoryMoveError`, and `WalkError` classes with stable `VAEL_FS_*` codes.
+- **The array-returning `readDir` was removed.** Use `readdir` or `readdirSync` for async or sync iterables of frozen `DirEntry` records, respectively.
+- **Import from `"vael:fs"`.** All 81 runtime exports and 22 TypeScript types are available from the root module. `"vael:fs/acl"` remains independent.
+
+### Added
+
+- `@neotales/fs@0.0.0` API parity on `vjs` (V8), `vjs-lite` (QuickJS), and `wasm32` with `virtual-fs`. `open` and `create` (and their `*Sync` variants) return `FsFile` handles with `readable`/`writable` Web Streams, `[Symbol.dispose]`, and `lock`/`unlock` with native advisory locking.
+- Added `walk`, `expandGlob`, recursive `copy` and `move`; `ensureDir`, `ensureFile`, `ensureLink`, `ensureSymlink`, and `emptyDir`; `mktemp` and `mkdtemp`; `chmod`, `chown`, `link`, `symlink`, `readlink`, `truncate`, and `utime`; and `isdir` and `isfile`, all with `*Sync` variants. Also added `cwd`, `uid`, `gid`, and `umask`.
+- `FileInfo` now includes `Date` timestamps and Unix metadata alongside `modifiedMs` and `readonly`.
+
+### Changed
+
+- Kept strict UTF-8, `maxBytes` caps on both async and sync reads and writes, and `copyFile`'s `overwrite: false` default. Under `--no-node-compat`, `FsFile` uses private Web intrinsics without exposing new globals.
+- Native no-clobber moves use atomic `RENAME_NOREPLACE` on Linux and `MoveFileExW(..., 0)` on Windows. Unix recursive copy and emptying pin directories with `openat`/`unlinkat`. Workers cannot change the process umask through `vael:fs` or `vael:unix/user`.
+- `virtual-fs` uses stable inodes and preserves quota accounting across file operations.
+
+### Fixed
+
+- Replaced timing assumptions with a deterministic completion barrier in the worker backlog test, addressing a macOS ARM64 flake.
+- Made `eng/ci-targeted-run.sh` compatible with macOS bash 3.2.
+
 ## [0.0.0-alpha.14] - 2026-12-11
 
 > **Alpha Pre-Release Notice:** `v0.0.0-alpha.14` adds HTTP/2 clients, worker threads, default Web/WinterCG globals, and expanded npm compatibility across V8 and QuickJS. **Behavior change:** Web globals are now enabled without `--node-globals`; use `--no-node-compat` to suppress both Web globals and Node compatibility. Node-specific globals remain opt-in. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`. `latest.txt` names `v0.0.0-alpha.14`.
@@ -469,7 +498,9 @@ Unpublished release tag superseded by [`0.0.0-alpha.3`](#000-alpha3---2026-12-03
 - Pre-release APIs across Rust crates and `vael:*` modules may change before `0.1.0` and `1.0.0`.
 - **Explicitly deferred beyond `0.0.0-alpha.0`:** crates.io publishing (`publish = false`), network DB drivers (Postgres, MySQL, MariaDB, and SQL Server remain feature-deferred), `vael:os/dirs`, `vael:fs/acl`, `vael:archive`, `vjs lsp`, and cute dragon mascot / logo assets.
 
-[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.13...HEAD
+[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.15...HEAD
+[0.0.0-alpha.15]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.14...v0.0.0-alpha.15
+[0.0.0-alpha.14]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.13...v0.0.0-alpha.14
 [0.0.0-alpha.13]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.12...v0.0.0-alpha.13
 [0.0.0-alpha.12]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.11...v0.0.0-alpha.12
 [0.0.0-alpha.11]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.10...v0.0.0-alpha.11

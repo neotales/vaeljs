@@ -55,7 +55,7 @@ build, and versioned dev-dependencies):
 | 5 | `vaeljs-dbapi` | `vaeljs-dbapi/` | — | — |
 | 6 | `vaeljs-messaging-core` | `vaeljs-messaging-core/` | — | — |
 | 7 | `vaeljs-manifest` | `vaeljs-manifest/` | `vaeljs-module-policy` | — |
-| 8 | `vaeljs-node-core` | `vaeljs-node-core/` | `vaeljs-std` | — |
+| 8 | `vaeljs-node-core` | `vaeljs-node-core/` | `vaeljs-builtins`, `vaeljs-std` | — |
 | 9 | `vaeljs-remote` | `vaeljs-remote/` | `vaeljs-manifest` | — |
 | 10 | `vaeljs-lsp` | `vaeljs-lsp/` | `vaeljs-dts`, `vaeljs-manifest`, `vaeljs-module-policy`, `vaeljs-node-core` | — |
 | 11 | `vaeljs-npm` | `vaeljs-npm/` | `vaeljs-manifest`, `vaeljs-module-policy`, `vaeljs-remote` | — |
