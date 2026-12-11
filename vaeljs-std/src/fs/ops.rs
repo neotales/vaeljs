@@ -191,7 +191,7 @@ const fn unix_o_nofollow() -> i32 {
     }
 }
 
-fn is_symlink_or_reparse(meta: &Metadata) -> bool {
+pub(crate) fn is_symlink_or_reparse(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;
@@ -201,6 +201,210 @@ fn is_symlink_or_reparse(meta: &Metadata) -> bool {
         }
     }
     meta.file_type().is_symlink()
+}
+
+/// Serialize only exclusive creation, never an open of an existing FIFO.
+pub(crate) fn open_with_creation_gate(
+    open: &OpenOptions,
+    path: &Path,
+    create: bool,
+    create_new: bool,
+) -> io::Result<File> {
+    if create_new {
+        let _gate = super::creation_gate();
+        return open.open(path);
+    }
+    let mut existing = open.clone();
+    existing.create(false).create_new(false);
+    loop {
+        match existing.open(path) {
+            Err(e) if create && e.kind() == io::ErrorKind::NotFound => {}
+            result => return result,
+        }
+        let result = {
+            let _gate = super::creation_gate();
+            open.clone().create_new(true).open(path)
+        };
+        match result {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                // A dangling link occupies the name, but opening its referent
+                // still returns NotFound. Preserve create-through-link semantics
+                // without spinning or waiting for a FIFO peer under the gate.
+                if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                    #[cfg(unix)]
+                    {
+                        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+                        use std::os::unix::fs::OpenOptionsExt;
+                        let result = {
+                            let _gate = super::creation_gate();
+                            open.clone().custom_flags(libc::O_NONBLOCK).open(path)
+                        };
+                        match result {
+                            Err(err) if err.raw_os_error() == Some(libc::ENXIO) => continue,
+                            Err(err) => return Err(err),
+                            Ok(file) => {
+                                let mut flags = fcntl_getfl(&file)?;
+                                flags.remove(OFlags::NONBLOCK);
+                                fcntl_setfl(&file, flags)?;
+                                return Ok(file);
+                            }
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    return open.open(path);
+                }
+            }
+            result => return result,
+        }
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) fn rename_noreplace_windows(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{
+        ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_NOT_SAME_DEVICE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let wide = |path: &Path| -> io::Result<Vec<u16>> {
+        let mut value: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if value.contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        value.push(0);
+        Ok(value)
+    };
+    let from = wide(from)?;
+    let to = wide(to)?;
+    // SAFETY: Both pointers refer to live NUL-terminated UTF-16 buffers.
+    // Flags zero forbid replacement atomically; no existence check is involved.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error().map(|code| code as u32) {
+        Some(ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS) => Err(io::ErrorKind::AlreadyExists.into()),
+        Some(ERROR_NOT_SAME_DEVICE) => Err(io::ErrorKind::CrossesDevices.into()),
+        _ => Err(error),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn pin_windows_entry(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    // Deny delete sharing while the caller uses the checked name. Open the
+    // terminal reparse point itself so the caller can reject or copy the link.
+    OpenOptions::new()
+        // Attribute-only opens do not enforce sharing modes.
+        .access_mode(FILE_READ_DATA | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+#[cfg(unix)]
+pub(crate) mod pinned {
+    use super::*;
+    use rustix::{
+        fd::BorrowedFd,
+        fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat, fstat, openat, statat, unlinkat},
+        io::Errno,
+    };
+    use std::os::unix::ffi::OsStrExt;
+
+    pub(crate) fn fs_error(error: Errno) -> FsError {
+        map_io_error(error.into())
+    }
+
+    pub(crate) fn lstat(parent: BorrowedFd<'_>, name: &Path) -> rustix::io::Result<Stat> {
+        statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
+    }
+
+    pub(crate) fn open_dir(parent: BorrowedFd<'_>, name: &Path) -> rustix::io::Result<File> {
+        openat(
+            parent,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map(File::from)
+    }
+
+    pub(crate) fn same_entry(left: &Stat, right: &Stat) -> bool {
+        left.st_dev == right.st_dev && left.st_ino == right.st_ino
+    }
+
+    pub(crate) fn verify(opened: &Stat, expected: &Stat) -> Result<(), FsError> {
+        if !same_entry(opened, expected)
+            || FileType::from_raw_mode(opened.st_mode) != FileType::from_raw_mode(expected.st_mode)
+        {
+            return Err(FsError::InvalidPath {
+                reason: "directory entry changed during operation",
+                source: None,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sorted_names(dir: &File, cap: usize) -> Result<Vec<String>, FsError> {
+        let too_large = || FsError::TooLarge {
+            limit: cap as u64,
+            actual: None,
+        };
+        let mut names = Vec::new();
+        for item in Dir::read_from(dir).map_err(fs_error)? {
+            let item = item.map_err(fs_error)?;
+            let name = item.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            if names.len() >= cap {
+                return Err(too_large());
+            }
+            let name = name.to_str().map_err(|_| FsError::InvalidUtf8 {
+                reason: "entry name is not UTF-8",
+            })?;
+            names.try_reserve(1).map_err(|_| too_large())?;
+            names.push(name.to_owned());
+        }
+        names.sort_unstable();
+        Ok(names)
+    }
+
+    pub(crate) fn remove(parent: BorrowedFd<'_>, name: &Path, depth: usize) -> Result<(), FsError> {
+        use rustix::fd::AsFd;
+
+        let expected = lstat(parent, name).map_err(fs_error)?;
+        if FileType::from_raw_mode(expected.st_mode) != FileType::Directory {
+            // unlinkat never follows a terminal link.
+            return unlinkat(parent, name, AtFlags::empty()).map_err(fs_error);
+        }
+        if depth >= MAX_CP_DEPTH {
+            return Err(FsError::InvalidArgument {
+                reason: "directory removal exceeded maximum depth",
+            });
+        }
+        let dir = open_dir(parent, name).map_err(fs_error)?;
+        verify(&fstat(&dir).map_err(fs_error)?, &expected)?;
+        for item in Dir::read_from(&dir).map_err(fs_error)? {
+            let item = item.map_err(fs_error)?;
+            let name = item.file_name().to_bytes();
+            if !matches!(name, b"." | b"..") {
+                remove(
+                    dir.as_fd(),
+                    Path::new(std::ffi::OsStr::from_bytes(name)),
+                    depth + 1,
+                )?;
+            }
+        }
+        verify(&lstat(parent, name).map_err(fs_error)?, &expected)?;
+        unlinkat(parent, name, AtFlags::REMOVEDIR).map_err(fs_error)
+    }
 }
 
 fn map_copy_dest_open_error(to: &Path, err: io::Error) -> FsError {

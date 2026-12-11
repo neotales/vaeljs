@@ -192,11 +192,8 @@ impl FileResourceTable {
             use std::os::unix::fs::OpenOptionsExt;
             open.mode(options.mode.unwrap_or(0o666));
         }
-        let file = {
-            let _gate = creation_gate();
-            open.open(path)
-                .map_err(|e| ops::map_open_file_error(path, e))?
-        };
+        let file = ops::open_with_creation_gate(&open, path, options.create, options.create_new)
+            .map_err(|e| ops::map_open_file_error(path, e))?;
         if file.metadata().map_err(map_io_error)?.is_dir() {
             return Err(map_io_error(std::io::ErrorKind::IsADirectory.into()));
         }
