@@ -53,6 +53,16 @@ fn interrupt_budget_and_memory_and_stack_bounds_abort_cleanly() {
         .expect_err("deep recursion should throw");
     assert!(!err.to_string().is_empty());
 
+    let mut zero_stack_rt =
+        Runtime::with_options(RuntimeOptions::new().with_max_stack_size(0)).expect("rt");
+    let err = zero_stack_rt
+        .run_source("rec.js", "function f(n) { return f(n + 1) + 1; } f(0);")
+        .expect_err("deep recursion should throw");
+    assert!(
+        err.to_string().contains("Maximum call stack size exceeded"),
+        "{err}"
+    );
+
     let mut mem_rt =
         Runtime::with_options(RuntimeOptions::new().with_memory_limit(8 * 1024 * 1024))
             .expect("rt");

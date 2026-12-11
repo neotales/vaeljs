@@ -927,6 +927,8 @@ impl RuntimeOptions {
     /// additionally clamped to at most 256 KiB (which is also the `wasm32`
     /// default when unset) so deep recursion throws `RangeError` rather than
     /// overflowing the 1 MiB Wasm shadow stack.
+    /// Guest stack enforcement arms after built-in installation completes, with
+    /// the 256 KiB cap active throughout on `wasm32`.
     pub fn with_max_stack_size(mut self, bytes: usize) -> Self {
         #[cfg(target_arch = "wasm32")]
         let clamped = bytes.clamp(MIN_STACK_SIZE_BYTES, MAX_WASM_STACK_SIZE_BYTES);
@@ -1793,9 +1795,8 @@ impl Runtime {
         );
         #[cfg(not(target_arch = "wasm32"))]
         let effective_max_stack_size = max_stack_size.map(|bytes| bytes.max(MIN_STACK_SIZE_BYTES));
-        if let Some(bytes) = effective_max_stack_size {
-            runtime.set_max_stack_size(bytes);
-        }
+        #[cfg(target_arch = "wasm32")]
+        runtime.set_max_stack_size(MAX_WASM_STACK_SIZE_BYTES);
         let rejections = Rc::new(RefCell::new(RejectionState::default()));
         #[cfg(feature = "virtual-fs")]
         let allow_host_workers = virtual_fs.is_none();
@@ -2107,6 +2108,13 @@ impl Runtime {
                 .map_err(|err| Error::Init {
                     message: err.to_string(),
                 })?;
+        }
+        if let Some(bytes) = effective_max_stack_size {
+            built
+                ._runtime
+                .as_ref()
+                .expect("QuickJS runtime")
+                .set_max_stack_size(bytes);
         }
         Ok(built)
     }
