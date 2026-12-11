@@ -2103,13 +2103,28 @@ impl FileModuleLoader {
                 ))));
             }
         };
-        let mut follow =
-            |parent: &str, spec: &str| crate::npm_cjs::cjs_reexport_child(&self.npm, parent, spec);
+        let discovery_budget = vaeljs_npm::CjsDiscoveryBudget::default();
+        let discovery_files = std::cell::RefCell::new(std::collections::HashMap::new());
+        let mut resolve = |parent: &str, spec: &str| {
+            crate::npm_cjs::cjs_reexport_resolve(
+                &self.npm,
+                &discovery_files,
+                parent,
+                spec,
+                &discovery_budget,
+            )
+        };
+        let mut read =
+            |key: &str| crate::npm_cjs::cjs_reexport_read(&self.npm, &discovery_files, key);
+        let follow = crate::npm_cjs::CjsReexportFollow {
+            resolve: &mut resolve,
+            read: &mut read,
+        };
         let prepared = match crate::npm_cjs::source_for_kind(
             module_specifier.as_str(),
             bytes,
             &file,
-            &mut follow,
+            follow,
         ) {
             Ok(prepared) => prepared,
             Err(reason) => {

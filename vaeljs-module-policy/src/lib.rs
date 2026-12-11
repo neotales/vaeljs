@@ -34,10 +34,14 @@ pub mod typescript;
 
 #[cfg(feature = "cjs-exports")]
 pub use cjs_exports::{
-    CjsExportScan, extract_cjs_named_exports, looks_like_esm_syntax, named_exports_following,
+    CJS_REEXPORT_MAX_DEPTH, CJS_REEXPORT_MAX_FILES, CjsExportScan, MAX_CJS_EXPORT_SOURCE_BYTES,
+    MAX_REEXPORT_ATTEMPTS, MAX_REEXPORT_TOTAL_BYTES, extract_cjs_named_exports,
+    looks_like_esm_syntax, named_exports_following, named_exports_following_resolved,
     scan_cjs_exports,
 };
-pub use cjs_exports::{js_string_literal, render_cjs_facade, render_json_facade};
+pub use cjs_exports::{
+    CjsReexportTarget, js_string_literal, render_cjs_facade, render_json_facade,
+};
 #[cfg(feature = "cjs-exports")]
 pub use esm_static::{EsmStaticEdge, EsmStaticScan, scan_esm_static};
 

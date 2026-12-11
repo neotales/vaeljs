@@ -343,6 +343,19 @@ impl NpmRange {
     ) -> Option<&'a NpmVersion> {
         candidates.into_iter().filter(|v| self.matches(v)).max()
     }
+
+    /// Returns the single exact version when this range is a lone `Op::Exact`
+    /// comparator (e.g. `1.2.3`, `=1.2.3`, `v1.2.3`).
+    pub(crate) fn exact_version(&self) -> Option<&NpmVersion> {
+        if self.clauses.len() == 1
+            && self.clauses[0].len() == 1
+            && self.clauses[0][0].op == Op::Exact
+        {
+            Some(&self.clauses[0][0].version)
+        } else {
+            None
+        }
+    }
 }
 
 impl fmt::Display for NpmRange {
@@ -385,6 +398,25 @@ impl VersionConstraint {
             range: raw.to_owned(),
             reason: "not a valid npm SemVer range or dist-tag".to_owned(),
         })
+    }
+
+    /// Returns a URL-safe single-version or dist-tag path segment when this
+    /// constraint identifies exactly one registry tag or concrete SemVer version.
+    pub(crate) fn single_version_path_segment(&self) -> Option<String> {
+        match self {
+            Self::DistTag(tag) => {
+                if !tag.is_empty()
+                    && tag != "."
+                    && tag != ".."
+                    && !tag.contains(['/', '\\', '?', '#', '%', '@'])
+                {
+                    Some(tag.clone())
+                } else {
+                    None
+                }
+            }
+            Self::Range(range) => range.exact_version().map(|v| v.to_string()),
+        }
     }
 }
 
@@ -1119,6 +1151,26 @@ mod tests {
         assert_eq!(
             VersionConstraint::parse("latest").unwrap(),
             VersionConstraint::DistTag("latest".to_owned())
+        );
+        assert_eq!(
+            VersionConstraint::parse("latest")
+                .unwrap()
+                .single_version_path_segment()
+                .as_deref(),
+            Some("latest")
+        );
+        assert_eq!(
+            VersionConstraint::parse("=v16.5.1")
+                .unwrap()
+                .single_version_path_segment()
+                .as_deref(),
+            Some("16.5.1")
+        );
+        assert_eq!(
+            VersionConstraint::parse("^16.5.1")
+                .unwrap()
+                .single_version_path_segment(),
+            None
         );
         assert!(VersionConstraint::parse("1.2.3.4").is_err());
         assert!(NpmRange::parse("^18446744073709551615.0.0").is_err());

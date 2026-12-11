@@ -241,6 +241,14 @@ impl NpmLoader {
         self.cas_root.as_deref()
     }
 
+    #[cfg(test)]
+    pub(crate) fn graph_cas_verified_read_count(&self) -> Option<usize> {
+        self.graph
+            .borrow()
+            .as_ref()
+            .map(|graph| graph.cas().verified_read_count())
+    }
+
     /// Directory of the configured manifest, when the runtime has one.
     pub(crate) fn manifest_root(&self) -> Option<&Path> {
         self.manifest_root.as_deref()
@@ -488,8 +496,29 @@ impl NpmLoader {
             .as_ref()
             .ok_or_else(|| format!("npm module `{url}` is not in the resolved graph"))?;
         let file = graph.classify_url(url).map_err(|err| err.to_string())?;
-        let bytes = graph.read_url_bytes(url).map_err(|err| err.to_string())?;
+        let bytes = graph
+            .read_resolved_file_bytes(&file, usize::MAX)
+            .map_err(|err| err.to_string())?;
         Ok((file, bytes))
+    }
+
+    /// Reads verified CAS bytes for an already-classified `NpmResolvedFile`
+    /// without re-running `package.json` classification or re-reading `.tree`.
+    pub(crate) fn read_resolved_cjs_file(
+        &self,
+        file: &NpmResolvedFile,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, String> {
+        if !self.options.enabled {
+            return Err("npm module loading is disabled (--no-npm)".to_owned());
+        }
+        let graph_borrow = self.graph.borrow();
+        let graph = graph_borrow
+            .as_ref()
+            .ok_or_else(|| format!("npm module `{}` is not in the resolved graph", file.url))?;
+        graph
+            .read_resolved_file_bytes(file, max_bytes)
+            .map_err(|err| err.to_string())
     }
 
     /// Confined `require()` resolution for an `npm://` parent.
@@ -507,6 +536,26 @@ impl NpmLoader {
                     reason: format!("npm module `{parent}` is not in the resolved graph"),
                 })?;
         graph.resolve_cjs_specifier_with_builtins(parent, specifier, is_bare_node_builtin)
+    }
+
+    /// Confined `require()` resolution for an `npm://` parent during CJS
+    /// re-export discovery, debiting non-cached metadata reads against `budget`.
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    pub(crate) fn resolve_cjs_specifier_with_budget(
+        &self,
+        parent: &Url,
+        specifier: &str,
+        is_bare_node_builtin: impl Fn(&str) -> bool,
+        budget: &vaeljs_npm::CjsDiscoveryBudget,
+    ) -> Result<NpmCjsTarget, vaeljs_npm::ResolverError> {
+        let graph_borrow = self.graph.borrow();
+        let graph =
+            graph_borrow
+                .as_ref()
+                .ok_or_else(|| vaeljs_npm::ResolverError::UnresolvedTarget {
+                    reason: format!("npm module `{parent}` is not in the resolved graph"),
+                })?;
+        graph.resolve_cjs_specifier_with_budget(parent, specifier, is_bare_node_builtin, budget)
     }
 
     /// Loads and content-verifies a virtual `npm://` module from [`CasStore`].

@@ -2,7 +2,7 @@
 //! `NpmGraphResolver`, verified module loader, and `ProjectPackageResolver`
 //! for bare imports from `package.json` without `node_modules`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -12,14 +12,14 @@ use vaeljs_module_policy::{ModuleFormat, NpmLoadKind, PackageType, package_modul
 
 use crate::cas::{CasError, CasStore, read_bounded_regular_file, sha256_hex};
 use crate::exports::{
-    ExportsError, ExportsResolver, NpmImportTarget, ResolveMode, ResolvedNpmTarget,
-    nearest_project_package_type,
+    CjsDiscoveryBudget, ExportsError, ExportsResolver, NpmImportTarget, PackageMetaCache,
+    ResolveMode, ResolvedNpmTarget, RootExportOutcome, nearest_project_package_type,
 };
 use crate::lockfile::{LockedPackage, Lockfile, LockfileError};
 use crate::npmrc::{NpmrcConfig, NpmrcError};
 use crate::package_json::{
-    MAX_PACKAGE_JSON_BYTES, PackageJson, PackageJsonError, PeerDependencyMeta, ScriptAudit,
-    TargetPlatform,
+    CasPackageJsonError, MAX_PACKAGE_JSON_BYTES, PackageJson, PackageJsonError, PeerDependencyMeta,
+    ScriptAudit, TargetPlatform, read_package_json_from_cas,
 };
 use crate::semver::{NpmRange, NpmVersion, SemverError, VersionConstraint};
 use crate::specifier::{
@@ -111,7 +111,7 @@ pub enum ResolverError {
         actual: Option<String>,
     },
 
-    /// Resolved package tarball `package.json` `"version"` did not match the locked version.
+    /// Resolved package tarball `package.json` `"version"` did not match the expected version.
     #[error(
         "tarball package.json version mismatch for `{package}`: expected `{expected}`, got `{actual}`"
     )]
@@ -124,6 +124,11 @@ pub enum ResolverError {
     /// Graph exceeded [`NpmLimits::max_graph_packages`].
     #[error("npm dependency graph exceeded {limit}-package limit")]
     GraphLimitExceeded { limit: usize },
+
+    /// Resolution exceeded the cumulative graph work-step budget
+    /// (`16 * max_graph_packages`).
+    #[error("npm dependency resolution exceeded {limit}-step work budget")]
+    WorkBudgetExceeded { limit: usize },
 
     /// Referrer tried to import an undeclared bare package or disallowed scheme.
     #[error("disallowed import `{specifier}` from `{referrer}`: {reason}")]
@@ -156,6 +161,15 @@ pub enum ResolverError {
     /// Resolution refused because offline/non-remote mode cannot fetch missing packages.
     #[error("offline npm resolution failed: {reason}")]
     Offline { reason: String },
+}
+
+impl From<CasPackageJsonError> for ResolverError {
+    fn from(err: CasPackageJsonError) -> Self {
+        match err {
+            CasPackageJsonError::Cas(e) => Self::Cas(e),
+            CasPackageJsonError::PackageJson(e) => Self::PackageJson(e),
+        }
+    }
 }
 
 /// Distribution metadata for one version inside an npm packument.
@@ -278,6 +292,30 @@ impl Packument {
     }
 }
 
+/// Source endpoint provenance for a fetched [`Packument`].
+///
+/// Controls how [`NpmGraphResolver`] caches the returned [`Packument`]:
+/// only [`Self::Full`] is eligible for the package-wide cache (`/<pkg>`), while
+/// [`Self::SingleVersion`] and [`Self::Unknown`] stay scoped to the single
+/// constraint that requested them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackumentProvenance {
+    /// Complete packument returned by the package endpoint (`/<pkg>`), safe
+    /// to reuse across all version constraints for that package in one
+    /// resolution.
+    Full,
+    /// Single-version fallback response (`/<pkg>/<version_or_tag>`), cached
+    /// only for the requesting constraint and marking the full endpoint as
+    /// oversized for the remainder of the resolution.
+    SingleVersion,
+    /// Provenance is unknown (for example, from a legacy
+    /// [`NpmRegistry::fetch_packument_for_constraint`] override that may return
+    /// a constraint-scoped single-version packument). Cached only for the
+    /// requesting constraint; never promoted to the full-package cache and
+    /// never treated as evidence that `/<pkg>` is oversized.
+    Unknown,
+}
+
 /// Engine-neutral registry backend used by [`NpmGraphResolver`].
 ///
 /// Implementations may read from an offline cache, a test mock, or (when the
@@ -294,6 +332,76 @@ pub trait NpmRegistry {
 
     /// Fetches the abbreviated packument for `package_name`.
     fn fetch_packument(&self, package_name: &PackageName) -> Result<Packument, ResolverError>;
+
+    /// Fetches packument metadata for `package_name` scoped to `constraint`.
+    ///
+    /// Defaults to [`Self::fetch_packument`]. Legacy registry implementations
+    /// overriding only this method may return a single-version fallback
+    /// packument without dist-tags; callers using this method receive
+    /// [`PackumentProvenance::Unknown`] from the default
+    /// [`Self::fetch_packument_for_constraint_with_provenance`] implementation so
+    /// partial responses stay constraint-scoped and never poison the
+    /// full-package cache.
+    fn fetch_packument_for_constraint(
+        &self,
+        package_name: &PackageName,
+        _constraint: &VersionConstraint,
+    ) -> Result<Packument, ResolverError> {
+        self.fetch_packument(package_name)
+    }
+
+    /// Fetches packument metadata for `package_name` scoped to `constraint` and
+    /// reports explicit endpoint provenance (`Full`, `SingleVersion`, or
+    /// `Unknown`).
+    ///
+    /// Only [`PackumentProvenance::Full`] responses are reused across other
+    /// constraints for the same package; [`PackumentProvenance::SingleVersion`]
+    /// and [`PackumentProvenance::Unknown`] remain constraint-scoped.
+    ///
+    /// The default implementation delegates to
+    /// [`Self::fetch_packument_for_constraint`] and conservatively tags the
+    /// result as [`PackumentProvenance::Unknown`] so legacy implementations
+    /// returning single-version fallbacks cannot poison the full-package cache.
+    /// Implementations that guarantee full packuments (such as
+    /// [`RemoteNpmRegistry`] when hitting `/<pkg>`) should override this
+    /// method (and/or [`Self::fetch_packument_for_constraint_observed`]) to
+    /// return [`PackumentProvenance::Full`].
+    ///
+    /// When `full_known_oversized` is `true`, implementations that already saw
+    /// the full packument exceed the size cap skip hitting `/<pkg>` again.
+    fn fetch_packument_for_constraint_with_provenance(
+        &self,
+        package_name: &PackageName,
+        constraint: &VersionConstraint,
+        _full_known_oversized: bool,
+    ) -> Result<(Packument, PackumentProvenance), ResolverError> {
+        self.fetch_packument_for_constraint(package_name, constraint)
+            .map(|pack| (pack, PackumentProvenance::Unknown))
+    }
+
+    /// Like [`Self::fetch_packument_for_constraint_with_provenance`], and
+    /// sets `*full_oversized = true` as soon as the full `/<pkg>` endpoint
+    /// fails due to size limits (even when no single-version fallback exists or
+    /// the fallback fails).
+    ///
+    /// Defaults to delegating to
+    /// [`Self::fetch_packument_for_constraint_with_provenance`] so backends
+    /// overriding either legacy or provenance methods continue working
+    /// unchanged.
+    fn fetch_packument_for_constraint_observed(
+        &self,
+        package_name: &PackageName,
+        constraint: &VersionConstraint,
+        full_known_oversized: bool,
+        full_oversized: &mut bool,
+    ) -> Result<(Packument, PackumentProvenance), ResolverError> {
+        let _ = full_oversized;
+        self.fetch_packument_for_constraint_with_provenance(
+            package_name,
+            constraint,
+            full_known_oversized,
+        )
+    }
 
     /// Fetches raw `.tgz` bytes for `tarball_url` (expected to match `integrity`).
     fn fetch_tarball(&self, tarball_url: &str, integrity: &str) -> Result<Vec<u8>, ResolverError>;
@@ -403,6 +511,174 @@ impl RemoteNpmRegistry {
     }
 }
 
+impl RemoteNpmRegistry {
+    fn fetch_packument_endpoint_bytes(
+        &self,
+        package_name: &PackageName,
+        relative_path: &str,
+    ) -> Result<Vec<u8>, PackumentFetchFailure> {
+        let base_url = self
+            .base_registry_url_for_package(package_name)
+            .map_err(PackumentFetchFailure::Other)?;
+        let url = base_url.join(relative_path).map_err(|err| {
+            PackumentFetchFailure::Other(ResolverError::Registry {
+                package: package_name.to_string(),
+                reason: err.to_string(),
+            })
+        })?;
+        let matched = self
+            .npmrc
+            .auth_with_scope_for_url(&url)
+            .map_err(|err| PackumentFetchFailure::Other(err.into()))?;
+        let auth_header = matched.map(|(auth, _)| auth.authorization_header_value());
+        let matched_prefix = matched.map(|(_, prefix)| prefix);
+        let accept = Some(NPM_ABBREVIATED_PACKUMENT_ACCEPT);
+        let authorization = auth_header.as_deref().map(|header| header.as_str());
+        let fetched =
+            fetch_packument_response(&self.client, &url, authorization, matched_prefix, accept);
+        // Older registries reject the abbreviated media type with 406. Retry
+        // once without `Accept` so a full packument can still be parsed.
+        let fetched = match fetched {
+            Err(vaeljs_remote::RemoteError::HttpStatus { status: 406, .. }) => {
+                fetch_packument_response(&self.client, &url, authorization, matched_prefix, None)
+            }
+            other => other,
+        };
+        let fetched = match fetched {
+            Ok(fetched) => fetched,
+            Err(vaeljs_remote::RemoteError::HttpStatus { status: 404, .. }) => {
+                return Err(PackumentFetchFailure::HttpNotFound(
+                    ResolverError::Registry {
+                        package: package_name.to_string(),
+                        reason: "registry returned HTTP 404".to_owned(),
+                    },
+                ));
+            }
+            Err(err) => {
+                let is_size_limit = matches!(
+                    err,
+                    vaeljs_remote::RemoteError::DeclaredLengthExceeded { .. }
+                        | vaeljs_remote::RemoteError::BodyLimitExceeded { .. }
+                );
+                let mapped = ResolverError::Registry {
+                    package: package_name.to_string(),
+                    reason: err.to_string(),
+                };
+                return Err(if is_size_limit {
+                    PackumentFetchFailure::SizeExceeded(mapped)
+                } else {
+                    PackumentFetchFailure::Other(mapped)
+                });
+            }
+        };
+        if let Some(content_type) = fetched.content_type.as_deref()
+            && let Some(reported) = unexpected_packument_content_type(content_type)
+        {
+            return Err(PackumentFetchFailure::Other(ResolverError::Registry {
+                package: package_name.to_string(),
+                reason: format!("unexpected packument content-type `{reported}`"),
+            }));
+        }
+        if fetched.body.len() > self.limits.max_packument_bytes {
+            return Err(PackumentFetchFailure::SizeExceeded(
+                ResolverError::Registry {
+                    package: package_name.to_string(),
+                    reason: format!(
+                        "packument exceeds {}-byte limit",
+                        self.limits.max_packument_bytes
+                    ),
+                },
+            ));
+        }
+        Ok(fetched.body)
+    }
+
+    fn fetch_packument_raw(
+        &self,
+        package_name: &PackageName,
+    ) -> Result<Packument, PackumentFetchFailure> {
+        let encoded_name = encode_registry_package_name(package_name);
+        let body = self.fetch_packument_endpoint_bytes(package_name, &encoded_name)?;
+        Packument::parse_bytes(&body, self.limits.max_packument_bytes)
+            .map_err(PackumentFetchFailure::Other)
+    }
+
+    fn fetch_single_version_packument(
+        &self,
+        package_name: &PackageName,
+        constraint: &VersionConstraint,
+        version_or_tag: &str,
+    ) -> Result<Packument, ResolverError> {
+        let encoded_name = encode_registry_package_name(package_name);
+        let encoded_ver = encode_registry_path_segment(version_or_tag);
+        let body = match self
+            .fetch_packument_endpoint_bytes(package_name, &format!("{encoded_name}/{encoded_ver}"))
+        {
+            Ok(body) => body,
+            Err(PackumentFetchFailure::HttpNotFound(_)) => {
+                return Err(ResolverError::NoMatchingVersion {
+                    package: package_name.to_string(),
+                    constraint: constraint.to_string(),
+                });
+            }
+            Err(PackumentFetchFailure::SizeExceeded(err) | PackumentFetchFailure::Other(err)) => {
+                return Err(err);
+            }
+        };
+        let meta: PackumentVersion =
+            serde_json::from_slice(&body).map_err(|err| ResolverError::Registry {
+                package: package_name.to_string(),
+                reason: format!("invalid packument version JSON: {err}"),
+            })?;
+        let parsed_ver = NpmVersion::parse(&meta.version)?;
+        if let VersionConstraint::Range(range) = constraint
+            && !range.matches(&parsed_ver)
+        {
+            return Err(ResolverError::NoMatchingVersion {
+                package: package_name.to_string(),
+                constraint: constraint.to_string(),
+            });
+        }
+        let mut dist_tags = BTreeMap::new();
+        if let VersionConstraint::DistTag(tag) = constraint {
+            dist_tags.insert(tag.clone(), meta.version.clone());
+        }
+        let mut versions = BTreeMap::new();
+        versions.insert(meta.version.clone(), meta);
+        Ok(Packument {
+            name: package_name.as_str().to_owned(),
+            dist_tags,
+            versions,
+        })
+    }
+}
+
+enum PackumentFetchFailure {
+    SizeExceeded(ResolverError),
+    HttpNotFound(ResolverError),
+    Other(ResolverError),
+}
+
+fn encode_registry_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02x}"));
+        }
+    }
+    out
+}
+
+fn encode_registry_package_name(package_name: &PackageName) -> String {
+    if let Some(scope) = package_name.scope() {
+        format!("@{scope}%2f{}", package_name.unscoped_name())
+    } else {
+        package_name.as_str().to_owned()
+    }
+}
+
 impl NpmRegistry for RemoteNpmRegistry {
     fn registry_origin(&self) -> &str {
         &self.origin
@@ -422,46 +698,76 @@ impl NpmRegistry for RemoteNpmRegistry {
     }
 
     fn fetch_packument(&self, package_name: &PackageName) -> Result<Packument, ResolverError> {
-        let encoded_name = if let Some(scope) = package_name.scope() {
-            format!("@{scope}%2f{}", package_name.unscoped_name())
-        } else {
-            package_name.as_str().to_owned()
-        };
-        let base_url = self.base_registry_url_for_package(package_name)?;
-        let url = base_url
-            .join(&encoded_name)
-            .map_err(|err| ResolverError::Registry {
-                package: package_name.to_string(),
-                reason: err.to_string(),
-            })?;
-        let matched = self.npmrc.auth_with_scope_for_url(&url)?;
-        let auth_header = matched.map(|(auth, _)| auth.authorization_header_value());
-        let matched_prefix = matched.map(|(_, prefix)| prefix);
-        let accept = Some(NPM_ABBREVIATED_PACKUMENT_ACCEPT);
-        let authorization = auth_header.as_deref().map(|header| header.as_str());
-        let fetched =
-            fetch_packument_response(&self.client, &url, authorization, matched_prefix, accept);
-        // Older registries reject the abbreviated media type with 406. Retry
-        // once without `Accept` so a full packument can still be parsed.
-        let fetched = match fetched {
-            Err(vaeljs_remote::RemoteError::HttpStatus { status: 406, .. }) => {
-                fetch_packument_response(&self.client, &url, authorization, matched_prefix, None)
-            }
-            other => other,
+        match self.fetch_packument_raw(package_name) {
+            Ok(pack) => Ok(pack),
+            Err(
+                PackumentFetchFailure::SizeExceeded(err)
+                | PackumentFetchFailure::HttpNotFound(err)
+                | PackumentFetchFailure::Other(err),
+            ) => Err(err),
         }
-        .map_err(|err| ResolverError::Registry {
-            package: package_name.to_string(),
-            reason: err.to_string(),
-        })?;
-        if let Some(content_type) = fetched.content_type.as_deref()
-            && let Some(reported) = unexpected_packument_content_type(content_type)
-        {
+    }
+
+    fn fetch_packument_for_constraint(
+        &self,
+        package_name: &PackageName,
+        constraint: &VersionConstraint,
+    ) -> Result<Packument, ResolverError> {
+        self.fetch_packument_for_constraint_with_provenance(package_name, constraint, false)
+            .map(|(pack, _)| pack)
+    }
+
+    fn fetch_packument_for_constraint_with_provenance(
+        &self,
+        package_name: &PackageName,
+        constraint: &VersionConstraint,
+        full_known_oversized: bool,
+    ) -> Result<(Packument, PackumentProvenance), ResolverError> {
+        let mut ignored = false;
+        self.fetch_packument_for_constraint_observed(
+            package_name,
+            constraint,
+            full_known_oversized,
+            &mut ignored,
+        )
+    }
+
+    fn fetch_packument_for_constraint_observed(
+        &self,
+        package_name: &PackageName,
+        constraint: &VersionConstraint,
+        full_known_oversized: bool,
+        full_oversized: &mut bool,
+    ) -> Result<(Packument, PackumentProvenance), ResolverError> {
+        if full_known_oversized {
+            if let Some(ver_seg) = constraint.single_version_path_segment() {
+                return self
+                    .fetch_single_version_packument(package_name, constraint, &ver_seg)
+                    .map(|pack| (pack, PackumentProvenance::SingleVersion));
+            }
             return Err(ResolverError::Registry {
                 package: package_name.to_string(),
-                reason: format!("unexpected packument content-type `{reported}`"),
+                reason: format!(
+                    "packument exceeds {}-byte limit",
+                    self.limits.max_packument_bytes
+                ),
             });
         }
-        Packument::parse_bytes(&fetched.body, self.limits.max_packument_bytes)
+        match self.fetch_packument_raw(package_name) {
+            Ok(pack) => Ok((pack, PackumentProvenance::Full)),
+            Err(PackumentFetchFailure::SizeExceeded(err)) => {
+                *full_oversized = true;
+                if let Some(ver_seg) = constraint.single_version_path_segment() {
+                    self.fetch_single_version_packument(package_name, constraint, &ver_seg)
+                        .map(|pack| (pack, PackumentProvenance::SingleVersion))
+                } else {
+                    Err(err)
+                }
+            }
+            Err(PackumentFetchFailure::HttpNotFound(err) | PackumentFetchFailure::Other(err)) => {
+                Err(err)
+            }
+        }
     }
 
     fn fetch_tarball(&self, tarball_url: &str, _integrity: &str) -> Result<Vec<u8>, ResolverError> {
@@ -719,6 +1025,8 @@ pub struct ResolvedNpmGraph {
     registry_origin: String,
     registry_host: String,
     cas: CasStore,
+    /// Verified parsed `package.json` metadata cache keyed by CAS `(sha256, size)`.
+    meta_cache: PackageMetaCache,
     /// Maps root request `(name, constraint_str)` -> resolved `instance_id` (or `None` if omitted optional root).
     roots: BTreeMap<(PackageName, String), Option<String>>,
     /// All canonical package instances keyed by `instance_id` (`name@version~ctx`).
@@ -746,6 +1054,7 @@ impl ResolvedNpmGraph {
             registry_origin: origin,
             registry_host,
             cas,
+            meta_cache: PackageMetaCache::default(),
             roots: BTreeMap::new(),
             instances: BTreeMap::new(),
             by_url_identity: BTreeMap::new(),
@@ -760,6 +1069,12 @@ impl ResolvedNpmGraph {
     /// Returns the registry host used in virtual `npm://` URLs.
     pub fn registry_host(&self) -> &str {
         &self.registry_host
+    }
+
+    /// Returns the [`CasStore`] backing this resolved graph.
+    #[must_use]
+    pub fn cas(&self) -> &CasStore {
+        &self.cas
     }
 
     /// Returns all root request mappings `(name, constraint_str) -> Option<instance_id>`.
@@ -845,7 +1160,7 @@ impl ResolvedNpmGraph {
             return self.resolve_instance_entry(instance_id, subpath);
         }
         Ok(self
-            .resolve_instance_file(instance_id, subpath, ResolveMode::EsmWithCjs)?
+            .resolve_instance_file(instance_id, subpath, ResolveMode::EsmWithCjs, None)?
             .url)
     }
 
@@ -933,13 +1248,15 @@ impl ResolvedNpmGraph {
         .ok_or_else(|| ResolverError::UnresolvedTarget {
             reason: format!("missing .tree manifest for `{}`", pkg.instance_id),
         })?;
-        let target = ExportsResolver::classify_npm_path(
+        let target = ExportsResolver::classify_npm_path_cached(
             &pkg.tree,
             &self.cas,
             pkg.name.as_str(),
             &parsed.rel_path,
             ResolveMode::EsmWithCjs,
             false,
+            Some(&self.meta_cache),
+            None,
         )?;
         file_from_target(pkg, target)
     }
@@ -948,6 +1265,56 @@ impl ResolvedNpmGraph {
     pub fn read_url_bytes(&self, url: &Url) -> Result<Vec<u8>, ResolverError> {
         let file = self.classify_url(url)?;
         Ok(self.cas.read_verified(&file.sha256, file.size)?)
+    }
+
+    /// Reads verified CAS bytes for an already-classified [`NpmResolvedFile`]
+    /// without re-running `package.json` classification or re-reading `.tree`.
+    ///
+    /// Verifies that `file.url` belongs to an instance in this graph, matches
+    /// `file.rel_path`, is not an excluded native binary, and matches the
+    /// pinned `(sha256, size)` in that instance's verified [`PackageTree`], then
+    /// performs a single bounded verified CAS read capped at
+    /// `min(cas.max_file_bytes(), max_bytes)`.
+    pub fn read_resolved_file_bytes(
+        &self,
+        file: &NpmResolvedFile,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ResolverError> {
+        let parsed = parse_virtual_url(&file.url)?;
+        let pkg = self.package_for_identity(&parsed)?;
+        if parsed.rel_path != file.rel_path {
+            return Err(ResolverError::UnresolvedTarget {
+                reason: format!(
+                    "resolved file path `{}` does not match URL `{}`",
+                    file.rel_path, file.url
+                ),
+            });
+        }
+        if pkg.tree.is_skipped_native(&file.rel_path) {
+            return Err(ExportsError::ExcludedNativeBinary {
+                package: pkg.name.to_string(),
+                target: file.rel_path.clone(),
+            }
+            .into());
+        }
+        let entry =
+            pkg.tree
+                .get_file(&file.rel_path)
+                .ok_or_else(|| ExportsError::MissingTargetFile {
+                    package: pkg.name.to_string(),
+                    target: file.rel_path.clone(),
+                })?;
+        if entry.sha256 != file.sha256 || entry.size != file.size {
+            return Err(ResolverError::UnresolvedTarget {
+                reason: format!(
+                    "resolved file `{}` does not match pinned tree entry",
+                    file.url
+                ),
+            });
+        }
+        Ok(self
+            .cas
+            .read_verified_bounded(&entry.sha256, entry.size, max_bytes)?)
     }
 
     /// Resolves a package `instance_id` and optional `subpath` to a virtual `npm://` URL.
@@ -962,12 +1329,13 @@ impl ResolvedNpmGraph {
                 .ok_or_else(|| ResolverError::UnresolvedTarget {
                     reason: format!("unknown package instance `{instance_id}`"),
                 })?;
-        let file = ExportsResolver::resolve_package_entry(
+        let file = ExportsResolver::resolve_package_entry_cached(
             &pkg.tree,
             &self.cas,
             &pkg.package_json,
             pkg.name.as_str(),
             subpath,
+            Some(&self.meta_cache),
         )?;
         pkg.virtual_url(&file.rel_path)
     }
@@ -1034,11 +1402,12 @@ impl ResolvedNpmGraph {
             if let Some(url) = attribute_asset_url(ref_pkg, &parsed_target.rel_path)? {
                 return Ok(NpmReferrerResolution::NpmUrl(url));
             }
-            let file = ExportsResolver::classify_file(
+            let file = ExportsResolver::classify_file_cached(
                 &ref_pkg.tree,
                 &self.cas,
                 ref_pkg.name.as_str(),
                 &parsed_target.rel_path,
+                Some(&self.meta_cache),
             )?;
             return Ok(NpmReferrerResolution::NpmUrl(
                 ref_pkg.virtual_url(&file.rel_path)?,
@@ -1064,11 +1433,12 @@ impl ResolvedNpmGraph {
             if let Some(url) = attribute_asset_url(ref_pkg, &parsed_target.rel_path)? {
                 return Ok(NpmReferrerResolution::NpmUrl(url));
             }
-            let file = ExportsResolver::classify_file(
+            let file = ExportsResolver::classify_file_cached(
                 &ref_pkg.tree,
                 &self.cas,
                 ref_pkg.name.as_str(),
                 &parsed_target.rel_path,
+                Some(&self.meta_cache),
             )?;
             return Ok(NpmReferrerResolution::NpmUrl(
                 ref_pkg.virtual_url(&file.rel_path)?,
@@ -1077,12 +1447,13 @@ impl ResolvedNpmGraph {
 
         // `#...` subpath import against this package's `"imports"`.
         if specifier.starts_with('#') {
-            let resolved = ExportsResolver::resolve_package_import(
+            let resolved = ExportsResolver::resolve_package_import_cached(
                 &ref_pkg.tree,
                 &self.cas,
                 &ref_pkg.package_json,
                 ref_pkg.name.as_str(),
                 specifier,
+                Some(&self.meta_cache),
             )?;
             match resolved {
                 crate::exports::PackageImportTarget::InternalFile(file) => {
@@ -1216,6 +1587,31 @@ impl ResolvedNpmGraph {
         specifier: &str,
         is_bare_node_builtin: impl Fn(&str) -> bool,
     ) -> Result<NpmCjsTarget, ResolverError> {
+        self.resolve_cjs_specifier_impl(parent, specifier, is_bare_node_builtin, None)
+    }
+
+    /// Like [`Self::resolve_cjs_specifier_with_builtins`], charging any
+    /// non-cached nested `package.json` CAS reads against `budget`.
+    ///
+    /// Cached manifest hits (such as repeated alias probes of the same manifest
+    /// blob) neither re-open CAS files nor debit `budget`.
+    pub fn resolve_cjs_specifier_with_budget(
+        &self,
+        parent: &Url,
+        specifier: &str,
+        is_bare_node_builtin: impl Fn(&str) -> bool,
+        budget: &CjsDiscoveryBudget,
+    ) -> Result<NpmCjsTarget, ResolverError> {
+        self.resolve_cjs_specifier_impl(parent, specifier, is_bare_node_builtin, Some(budget))
+    }
+
+    fn resolve_cjs_specifier_impl(
+        &self,
+        parent: &Url,
+        specifier: &str,
+        is_bare_node_builtin: impl Fn(&str) -> bool,
+        budget: Option<&CjsDiscoveryBudget>,
+    ) -> Result<NpmCjsTarget, ResolverError> {
         if let Some(reason) = cjs_specifier_refusal(specifier) {
             return Err(ResolverError::DisallowedImport {
                 referrer: parent.to_string(),
@@ -1250,32 +1646,38 @@ impl ResolvedNpmGraph {
         let ref_pkg = self.package_for_identity(&parsed_ref)?;
 
         if has_scheme_prefix_ci(specifier, "npm://") {
-            return self.resolve_cjs_virtual_url(parent, &parsed_ref, ref_pkg, specifier);
+            return self.resolve_cjs_virtual_url(parent, &parsed_ref, ref_pkg, specifier, budget);
         }
         // `require(".")` is the package entry (exports `"."` / `main`), matching
-        // the confined-CJS contract used by dual-package probes. `require("./")`,
-        // `require("./sub/")`, and `require("..")` are directory indexes. A URL
-        // join of `./` produces an empty segment that `validate_subpath` rejects.
+        // the confined-CJS contract used by dual-package probes. Root-normalizing
+        // relative specifiers (`require("./")` at package root, `require("..")`
+        // from depth 1, `require("../..")` from depth 2) also resolve the
+        // package entry via `resolve_cjs_package_root`, falling back to legacy
+        // `main`/index probing only on condition miss (never on explicit `null`
+        // denial). Nested directory specifiers such as `require("./sub/")`
+        // probe that subdirectory's `package.json` / `index.*`. A URL join of
+        // `./` produces an empty segment that `validate_subpath` rejects.
         if specifier == "." {
             return Ok(NpmCjsTarget::File(self.resolve_instance_file(
                 &ref_pkg.instance_id,
                 None,
                 ResolveMode::CjsRequireEsm,
+                budget,
             )?));
         }
-        if is_cjs_directory_specifier(specifier) {
-            return self.resolve_cjs_directory(parent, &parsed_ref, ref_pkg, specifier);
-        }
-        if specifier.starts_with("./") || specifier.starts_with("../") {
-            return self.resolve_cjs_relative(parent, &parsed_ref, ref_pkg, specifier);
+        if is_cjs_directory_specifier(specifier)
+            || specifier.starts_with("./")
+            || specifier.starts_with("../")
+        {
+            return self.resolve_cjs_relative(parent, &parsed_ref, ref_pkg, specifier, budget);
         }
         if specifier.starts_with('#') {
-            return self.resolve_cjs_hash_import(parent, ref_pkg, specifier);
+            return self.resolve_cjs_hash_import(parent, ref_pkg, specifier, budget);
         }
         if is_bare_node_builtin(specifier) {
             return Ok(NpmCjsTarget::NodeBuiltin(format!("node:{specifier}")));
         }
-        self.resolve_cjs_bare(parent, ref_pkg, specifier)
+        self.resolve_cjs_bare(parent, ref_pkg, specifier, budget)
     }
 
     /// Reads and content-verifies a resolved virtual `npm://` URL directly from
@@ -1306,11 +1708,12 @@ impl ResolvedNpmGraph {
             reason: format!("missing .tree manifest for `{instance_id}`"),
         })?;
 
-        let classified = ExportsResolver::classify_file(
+        let classified = ExportsResolver::classify_file_cached(
             &pkg.tree,
             &self.cas,
             pkg.name.as_str(),
             &parsed.rel_path,
+            Some(&self.meta_cache),
         )?;
         let entry =
             pkg.tree
@@ -1376,13 +1779,15 @@ impl ResolvedNpmGraph {
             if let Some(file) = attribute_asset_file(ref_pkg, &parsed_target.rel_path)? {
                 return Ok(NpmResolveOutcome::NpmModule(file));
             }
-            let target = ExportsResolver::classify_npm_path(
+            let target = ExportsResolver::classify_npm_path_cached(
                 &ref_pkg.tree,
                 &self.cas,
                 ref_pkg.name.as_str(),
                 &parsed_target.rel_path,
                 ResolveMode::EsmWithCjs,
                 false,
+                Some(&self.meta_cache),
+                None,
             )?;
             return Ok(NpmResolveOutcome::NpmModule(file_from_target(
                 ref_pkg, target,
@@ -1407,13 +1812,15 @@ impl ResolvedNpmGraph {
             if let Some(file) = attribute_asset_file(ref_pkg, &parsed_target.rel_path)? {
                 return Ok(NpmResolveOutcome::NpmModule(file));
             }
-            let target = ExportsResolver::classify_npm_path(
+            let target = ExportsResolver::classify_npm_path_cached(
                 &ref_pkg.tree,
                 &self.cas,
                 ref_pkg.name.as_str(),
                 &parsed_target.rel_path,
                 ResolveMode::EsmWithCjs,
                 false,
+                Some(&self.meta_cache),
+                None,
             )?;
             return Ok(NpmResolveOutcome::NpmModule(file_from_target(
                 ref_pkg, target,
@@ -1438,6 +1845,7 @@ impl ResolvedNpmGraph {
                 &ref_pkg.instance_id,
                 subpath.as_deref(),
                 ResolveMode::EsmWithCjs,
+                None,
             )?;
             return Ok(NpmResolveOutcome::NpmModule(file));
         }
@@ -1455,6 +1863,7 @@ impl ResolvedNpmGraph {
             target_id,
             subpath.as_deref(),
             ResolveMode::EsmWithCjs,
+            None,
         )?))
     }
 
@@ -1464,6 +1873,7 @@ impl ResolvedNpmGraph {
         parsed_ref: &ParsedVirtualUrl,
         ref_pkg: &ResolvedNpmPackage,
         specifier: &str,
+        budget: Option<&CjsDiscoveryBudget>,
     ) -> Result<NpmCjsTarget, ResolverError> {
         let target_url = Url::parse(specifier).map_err(|err| ResolverError::DisallowedImport {
             referrer: parent.to_string(),
@@ -1483,13 +1893,15 @@ impl ResolvedNpmGraph {
                 reason: "cross-package `npm://` URL imports are forbidden".to_owned(),
             });
         }
-        let target = ExportsResolver::classify_npm_path(
+        let target = ExportsResolver::classify_npm_path_cached(
             &ref_pkg.tree,
             &self.cas,
             ref_pkg.name.as_str(),
             &parsed_target.rel_path,
             ResolveMode::CjsRequireEsm,
             true,
+            Some(&self.meta_cache),
+            budget,
         )?;
         Ok(NpmCjsTarget::File(file_from_target(ref_pkg, target)?))
     }
@@ -1500,47 +1912,16 @@ impl ResolvedNpmGraph {
         parsed_ref: &ParsedVirtualUrl,
         ref_pkg: &ResolvedNpmPackage,
         specifier: &str,
+        budget: Option<&CjsDiscoveryBudget>,
     ) -> Result<NpmCjsTarget, ResolverError> {
-        let joined = parent
-            .join(specifier)
-            .map_err(|err| ResolverError::DisallowedImport {
-                referrer: parent.to_string(),
-                specifier: specifier.to_owned(),
-                reason: err.to_string(),
-            })?;
-        let parsed_target =
-            parse_virtual_url(&joined).map_err(|err| ResolverError::DisallowedImport {
-                referrer: parent.to_string(),
-                specifier: specifier.to_owned(),
-                reason: err.to_string(),
-            })?;
-        if !parsed_ref.same_instance(&parsed_target) {
+        if specifier.contains(['%', '?', '#']) || specifier.chars().any(char::is_control) {
             return Err(ResolverError::DisallowedImport {
                 referrer: parent.to_string(),
                 specifier: specifier.to_owned(),
-                reason: "relative import escaped package root".to_owned(),
+                reason: "relative import contains forbidden character (`%`, `?`, `#`, or control)"
+                    .to_owned(),
             });
         }
-        let target = ExportsResolver::classify_npm_path(
-            &ref_pkg.tree,
-            &self.cas,
-            ref_pkg.name.as_str(),
-            &parsed_target.rel_path,
-            ResolveMode::CjsRequireEsm,
-            true,
-        )?;
-        Ok(NpmCjsTarget::File(file_from_target(ref_pkg, target)?))
-    }
-
-    /// Resolves `require(".")`, `require("..")`, `require("./")`, and
-    /// `require("./sub/")` to `<dir>/index.{js,mjs,cjs,json}` inside the package.
-    fn resolve_cjs_directory(
-        &self,
-        parent: &Url,
-        parsed_ref: &ParsedVirtualUrl,
-        ref_pkg: &ResolvedNpmPackage,
-        specifier: &str,
-    ) -> Result<NpmCjsTarget, ResolverError> {
         let parent_dir = match parsed_ref.rel_path.rsplit_once('/') {
             Some((dir, _)) => dir,
             None => "",
@@ -1552,15 +1933,63 @@ impl ResolvedNpmGraph {
                 reason,
             }
         })?;
-        let target = ExportsResolver::classify_npm_path(
+        if rel.is_empty() {
+            return self.resolve_cjs_package_root(ref_pkg, budget);
+        }
+        let clean = validate_subpath(&rel).map_err(|err| ResolverError::DisallowedImport {
+            referrer: parent.to_string(),
+            specifier: specifier.to_owned(),
+            reason: err.to_string(),
+        })?;
+        let target = ExportsResolver::classify_npm_path_cached(
             &ref_pkg.tree,
             &self.cas,
             ref_pkg.name.as_str(),
-            &rel,
+            &clean,
             ResolveMode::CjsRequireEsm,
             true,
+            Some(&self.meta_cache),
+            budget,
         )?;
         Ok(NpmCjsTarget::File(file_from_target(ref_pkg, target)?))
+    }
+
+    /// Resolves a relative CJS specifier that normalized to the package root
+    /// (such as `require("../..")` or `require("..")` from a nested file) to `.`
+    /// (`exports["."]` / `main` / `index.*`), preserving explicit conditional
+    /// `null` denial without falling back to legacy `main` or `index.*`.
+    fn resolve_cjs_package_root(
+        &self,
+        ref_pkg: &ResolvedNpmPackage,
+        budget: Option<&CjsDiscoveryBudget>,
+    ) -> Result<NpmCjsTarget, ResolverError> {
+        match ExportsResolver::resolve_package_root_outcome_cached(
+            &ref_pkg.tree,
+            &self.cas,
+            &ref_pkg.package_json,
+            ref_pkg.name.as_str(),
+            ResolveMode::CjsRequireEsm,
+            Some(&self.meta_cache),
+            budget,
+        )? {
+            RootExportOutcome::Found(target) => {
+                Ok(NpmCjsTarget::File(file_from_target(ref_pkg, target)?))
+            }
+            RootExportOutcome::Blocked(err) => Err(err.into()),
+            RootExportOutcome::Miss => {
+                let target = ExportsResolver::classify_npm_path_cached(
+                    &ref_pkg.tree,
+                    &self.cas,
+                    ref_pkg.name.as_str(),
+                    "",
+                    ResolveMode::CjsRequireEsm,
+                    true,
+                    Some(&self.meta_cache),
+                    budget,
+                )?;
+                Ok(NpmCjsTarget::File(file_from_target(ref_pkg, target)?))
+            }
+        }
     }
 
     fn resolve_cjs_hash_import(
@@ -1568,8 +1997,15 @@ impl ResolvedNpmGraph {
         parent: &Url,
         ref_pkg: &ResolvedNpmPackage,
         specifier: &str,
+        budget: Option<&CjsDiscoveryBudget>,
     ) -> Result<NpmCjsTarget, ResolverError> {
-        match self.hash_import_target(parent, ref_pkg, specifier, ResolveMode::CjsRequireEsm)? {
+        match self.hash_import_target(
+            parent,
+            ref_pkg,
+            specifier,
+            ResolveMode::CjsRequireEsm,
+            budget,
+        )? {
             HashImport::File(file) => Ok(NpmCjsTarget::File(file)),
             HashImport::External(file) => Ok(NpmCjsTarget::File(file)),
         }
@@ -1580,6 +2016,7 @@ impl ResolvedNpmGraph {
         parent: &Url,
         ref_pkg: &ResolvedNpmPackage,
         specifier: &str,
+        budget: Option<&CjsDiscoveryBudget>,
     ) -> Result<NpmCjsTarget, ResolverError> {
         let (dep_name, subpath) = split_bare_package_specifier(specifier).map_err(|err| {
             ResolverError::DisallowedImport {
@@ -1593,6 +2030,7 @@ impl ResolvedNpmGraph {
                 &ref_pkg.instance_id,
                 subpath.as_deref(),
                 ResolveMode::CjsRequireEsm,
+                budget,
             )?));
         }
         let target_id = ref_pkg.resolve_declared_dep(&dep_name).ok_or_else(|| {
@@ -1609,6 +2047,7 @@ impl ResolvedNpmGraph {
             target_id,
             subpath.as_deref(),
             ResolveMode::CjsRequireEsm,
+            budget,
         )?))
     }
 
@@ -1619,7 +2058,7 @@ impl ResolvedNpmGraph {
         specifier: &str,
         mode: ResolveMode,
     ) -> Result<NpmResolveOutcome, ResolverError> {
-        match self.hash_import_target(referrer, ref_pkg, specifier, mode)? {
+        match self.hash_import_target(referrer, ref_pkg, specifier, mode, None)? {
             HashImport::File(file) | HashImport::External(file) => {
                 Ok(NpmResolveOutcome::NpmModule(file))
             }
@@ -1632,14 +2071,17 @@ impl ResolvedNpmGraph {
         ref_pkg: &ResolvedNpmPackage,
         specifier: &str,
         mode: ResolveMode,
+        budget: Option<&CjsDiscoveryBudget>,
     ) -> Result<HashImport, ResolverError> {
-        let resolved = ExportsResolver::resolve_package_import_target(
+        let resolved = ExportsResolver::resolve_package_import_target_cached(
             &ref_pkg.tree,
             &self.cas,
             &ref_pkg.package_json,
             ref_pkg.name.as_str(),
             specifier,
             mode,
+            Some(&self.meta_cache),
+            budget,
         )?;
         match resolved {
             NpmImportTarget::Internal(target) => {
@@ -1659,6 +2101,7 @@ impl ResolvedNpmGraph {
                     target_id,
                     subpath.as_deref(),
                     mode,
+                    budget,
                 )?))
             }
         }
@@ -1669,6 +2112,7 @@ impl ResolvedNpmGraph {
         instance_id: &str,
         subpath: Option<&str>,
         mode: ResolveMode,
+        budget: Option<&CjsDiscoveryBudget>,
     ) -> Result<NpmResolvedFile, ResolverError> {
         let pkg =
             self.instances
@@ -1676,13 +2120,15 @@ impl ResolvedNpmGraph {
                 .ok_or_else(|| ResolverError::UnresolvedTarget {
                     reason: format!("unknown package instance `{instance_id}`"),
                 })?;
-        let target = ExportsResolver::resolve_package_target(
+        let target = ExportsResolver::resolve_package_target_cached(
             &pkg.tree,
             &self.cas,
             &pkg.package_json,
             pkg.name.as_str(),
             subpath,
             mode,
+            Some(&self.meta_cache),
+            budget,
         )?;
         file_from_target(pkg, target)
     }
@@ -1725,13 +2171,15 @@ impl ResolvedNpmGraph {
     fn file_for_url(&self, url: &Url) -> Result<NpmResolvedFile, ResolverError> {
         let parsed = parse_virtual_url(url)?;
         let pkg = self.package_for_identity(&parsed)?;
-        let target = ExportsResolver::classify_npm_path(
+        let target = ExportsResolver::classify_npm_path_cached(
             &pkg.tree,
             &self.cas,
             pkg.name.as_str(),
             &parsed.rel_path,
             ResolveMode::EsmOnly,
             false,
+            Some(&self.meta_cache),
+            None,
         )?;
         file_from_target(pkg, target)
     }
@@ -1854,7 +2302,7 @@ fn is_cjs_directory_specifier(specifier: &str) -> bool {
 /// Joins `specifier` onto the directory of the requiring file.
 ///
 /// `..` that leaves the package root is rejected. `.` segments and a trailing
-/// slash collapse. The result may be empty, which probes the package index.
+/// slash collapse. The result may be empty, which probes the package root.
 fn join_cjs_directory(parent_dir: &str, specifier: &str) -> Result<String, String> {
     let mut parts: Vec<&str> = if parent_dir.is_empty() {
         Vec::new()
@@ -1878,6 +2326,7 @@ fn join_cjs_directory(parent_dir: &str, specifier: &str) -> Result<String, Strin
         if segment.eq_ignore_ascii_case("node_modules")
             || segment.contains('\\')
             || segment.contains('\0')
+            || has_windows_drive_prefix(segment)
         {
             return Err("relative directory import is not allowed".to_owned());
         }
@@ -1998,9 +2447,14 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
         let mut state = ResolutionState {
             resolver: self,
             packuments: BTreeMap::new(),
+            single_packuments: BTreeMap::new(),
+            oversized_full_packuments: BTreeSet::new(),
             artifacts: BTreeMap::new(),
             nodes: Vec::new(),
             active_stack: Vec::new(),
+            completed_by_art: BTreeMap::new(),
+            resolution_steps: 0,
+            max_resolution_steps: self.limits.max_graph_packages.saturating_mul(16),
         };
 
         // Step 1: Select and load root artifacts upfront so sibling roots can see
@@ -2008,11 +2462,27 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
         struct PreparedRoot {
             request: NpmRootRequest,
             artifact_key: Option<String>,
-            pass: u8,
+            required_peers: BTreeSet<PackageName>,
+            optional_peers: BTreeSet<PackageName>,
+        }
+        impl HasPeerNames for PreparedRoot {
+            fn pkg_name(&self) -> &PackageName {
+                &self.request.name
+            }
+            fn required_peers(&self) -> &BTreeSet<PackageName> {
+                &self.required_peers
+            }
+            fn optional_peers(&self) -> &BTreeSet<PackageName> {
+                &self.optional_peers
+            }
+            fn is_present(&self) -> bool {
+                self.artifact_key.is_some()
+            }
         }
         let mut prepared = Vec::with_capacity(requests.len());
 
         for req in requests {
+            state.charge_step(1)?;
             // Packument `os` / `cpu` / `libc` is checked before `load_artifact`
             // so a foreign root never fetches a tarball or charges the graph
             // budget. Optional roots omit select and download failures the same
@@ -2025,7 +2495,8 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
                         prepared.push(PreparedRoot {
                             request: req.clone(),
                             artifact_key: None,
-                            pass: 0,
+                            required_peers: BTreeSet::new(),
+                            optional_peers: BTreeSet::new(),
                         });
                         continue;
                     }
@@ -2041,7 +2512,8 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
                     prepared.push(PreparedRoot {
                         request: req.clone(),
                         artifact_key: None,
-                        pass: 0,
+                        required_peers: BTreeSet::new(),
+                        optional_peers: BTreeSet::new(),
                     });
                     continue;
                 }
@@ -2059,7 +2531,8 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
                         prepared.push(PreparedRoot {
                             request: req.clone(),
                             artifact_key: None,
-                            pass: 0,
+                            required_peers: BTreeSet::new(),
+                            optional_peers: BTreeSet::new(),
                         });
                         continue;
                     }
@@ -2075,7 +2548,8 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
                     prepared.push(PreparedRoot {
                         request: req.clone(),
                         artifact_key: None,
-                        pass: 0,
+                        required_peers: BTreeSet::new(),
+                        optional_peers: BTreeSet::new(),
                     });
                     continue;
                 }
@@ -2087,46 +2561,134 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
                 });
             }
             let art_key = format!("{}@{}", req.name, meta.version);
-            let pass = if !art.package_json.peer_dependencies.is_empty() {
-                2
-            } else if !art.package_json.dependencies.is_empty()
-                || !art.package_json.optional_dependencies.is_empty()
-            {
-                1
-            } else {
-                0
-            };
+            let (required_peers, optional_peers) = collect_peer_names(
+                &state.artifacts[&art_key].package_json,
+                &mut state.resolution_steps,
+                state.max_resolution_steps,
+            )?;
             prepared.push(PreparedRoot {
                 request: req.clone(),
                 artifact_key: Some(art_key),
-                pass,
+                required_peers,
+                optional_peers,
             });
         }
 
-        // Resolve leaf roots first, then non-peer roots, then peer-requiring roots
-        // so sibling peer visibility works regardless of specifier order.
+        // Topologically order roots by direct peer dependencies (so e.g. `react`
+        // precedes `react-dom`, which precedes `@radix-ui/react-primitive`, and
+        // `eslint` precedes `@eslint-community/eslint-utils`), and lazily defer
+        // roots whose transitive dependencies need another unresolved root as a peer
+        // using an indexed lookup and explicit work stack (no recursion).
+        let root_order = topo_order_children(&prepared, &mut state)?;
+        let mut roots_by_name: HashMap<PackageName, Vec<usize>> =
+            HashMap::with_capacity(prepared.len());
+        for (j, item) in prepared.iter().enumerate() {
+            if item.artifact_key.is_some() {
+                roots_by_name
+                    .entry(item.request.name.clone())
+                    .or_default()
+                    .push(j);
+            }
+        }
         let mut root_peer_scope: BTreeMap<PackageName, usize> = BTreeMap::new();
         let mut root_node_ids: Vec<Option<usize>> = vec![None; prepared.len()];
+        let mut visiting_roots = vec![false; prepared.len()];
+        let mut done_roots = vec![false; prepared.len()];
 
-        for pass in 0u8..=2 {
-            for (idx, item) in prepared.iter().enumerate() {
-                if item.pass != pass {
+        struct RootFrame {
+            idx: usize,
+            deferred_roots: BTreeSet<usize>,
+        }
+        let mut work_stack: Vec<RootFrame> = Vec::new();
+
+        for start_idx in root_order {
+            if done_roots[start_idx] {
+                continue;
+            }
+            if prepared[start_idx].artifact_key.is_none() {
+                done_roots[start_idx] = true;
+                continue;
+            }
+            visiting_roots[start_idx] = true;
+            work_stack.push(RootFrame {
+                idx: start_idx,
+                deferred_roots: BTreeSet::new(),
+            });
+
+            while let Some(top) = work_stack.last_mut() {
+                let idx = top.idx;
+                if done_roots[idx] {
+                    visiting_roots[idx] = false;
+                    work_stack.pop();
                     continue;
                 }
-                let Some(art_key) = &item.artifact_key else {
+                let Some(art_key) = prepared[idx].artifact_key.as_deref() else {
+                    done_roots[idx] = true;
+                    visiting_roots[idx] = false;
+                    work_stack.pop();
                     continue;
                 };
-                let node_id =
-                    state.resolve_artifact_node(&item.request.name, art_key, &root_peer_scope)?;
-                root_node_ids[idx] = Some(node_id);
-                root_peer_scope
-                    .entry(item.request.name.clone())
-                    .or_insert(node_id);
+                state.charge_step(1)?;
+                let checkpoint = state.nodes.len();
+                match state.resolve_artifact_node(
+                    &prepared[idx].request.name,
+                    art_key,
+                    &root_peer_scope,
+                ) {
+                    Ok(node_id) => {
+                        root_node_ids[idx] = Some(node_id);
+                        root_peer_scope
+                            .entry(prepared[idx].request.name.clone())
+                            .or_insert(node_id);
+                        done_roots[idx] = true;
+                        visiting_roots[idx] = false;
+                        work_stack.pop();
+                    }
+                    Err(NodeResolveErr::MissingPeer(info)) => {
+                        let MissingPeerInfo {
+                            err,
+                            bind_name,
+                            fetch_name,
+                        } = *info;
+                        state.truncate_to(checkpoint);
+                        state.charge_step(1)?;
+                        // Prefer a root matching the visible binding name, falling
+                        // back to the real fetch name only when no alias root exists.
+                        let find_eligible = |target: &PackageName| -> Option<usize> {
+                            roots_by_name.get(target).and_then(|indices| {
+                                indices
+                                    .iter()
+                                    .copied()
+                                    .find(|&j| !done_roots[j] && !visiting_roots[j])
+                            })
+                        };
+                        let candidate = find_eligible(&bind_name).or_else(|| {
+                            (fetch_name != bind_name)
+                                .then(|| find_eligible(&fetch_name))
+                                .flatten()
+                        });
+                        if let Some(peer_idx) = candidate
+                            && top.deferred_roots.insert(peer_idx)
+                        {
+                            visiting_roots[peer_idx] = true;
+                            work_stack.push(RootFrame {
+                                idx: peer_idx,
+                                deferred_roots: BTreeSet::new(),
+                            });
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    Err(NodeResolveErr::Fatal(err)) => {
+                        state.truncate_to(checkpoint);
+                        return Err(err);
+                    }
+                }
             }
         }
 
-        // Step 2: Fixed-point computation of transitive peer bindings and `<ctx>`.
-        compute_contexts(&mut state.nodes);
+        // Step 2: Change-driven, budgeted fixed-point computation of transitive peer bindings and `<ctx>`.
+        compute_contexts(&mut state)?;
 
         // Step 3: Canonical deduplication by `<name>@<version>~<ctx>`.
         let mut instances = BTreeMap::new();
@@ -2203,6 +2765,7 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
             registry_origin: origin,
             registry_host,
             cas: self.ingestor.cas().clone(),
+            meta_cache: PackageMetaCache::default(),
             roots,
             instances,
             by_url_identity,
@@ -2216,15 +2779,22 @@ struct ChildPrep {
     fetch_name: PackageName,
     art_key: Option<String>,
     is_optional: bool,
-    peer_names: BTreeSet<PackageName>,
+    required_peers: BTreeSet<PackageName>,
+    optional_peers: BTreeSet<PackageName>,
 }
 
 impl HasPeerNames for ChildPrep {
     fn pkg_name(&self) -> &PackageName {
         &self.bind_name
     }
-    fn peers(&self) -> &BTreeSet<PackageName> {
-        &self.peer_names
+    fn required_peers(&self) -> &BTreeSet<PackageName> {
+        &self.required_peers
+    }
+    fn optional_peers(&self) -> &BTreeSet<PackageName> {
+        &self.optional_peers
+    }
+    fn is_present(&self) -> bool {
+        self.art_key.is_some()
     }
 }
 
@@ -2252,8 +2822,43 @@ struct WorkingNode {
     dependencies: BTreeMap<PackageName, usize>,
     optional_dependencies: BTreeMap<PackageName, Option<usize>>,
     direct_peers: BTreeMap<PackageName, Option<usize>>,
-    transitive_peers: BTreeMap<PackageName, Option<usize>>,
+    transitive_peers: BTreeSet<(PackageName, Option<usize>)>,
     ctx: String,
+}
+
+struct MissingPeerInfo {
+    err: ResolverError,
+    bind_name: PackageName,
+    fetch_name: PackageName,
+}
+
+enum NodeResolveErr {
+    Fatal(ResolverError),
+    MissingPeer(Box<MissingPeerInfo>),
+}
+
+impl From<ResolverError> for NodeResolveErr {
+    fn from(err: ResolverError) -> Self {
+        Self::Fatal(err)
+    }
+}
+
+impl From<SemverError> for NodeResolveErr {
+    fn from(err: SemverError) -> Self {
+        Self::Fatal(err.into())
+    }
+}
+
+struct MemoEntry {
+    name: PackageName,
+    node_id: usize,
+    external_peers: Vec<(PackageName, Option<usize>)>,
+}
+
+struct NodeOutcome {
+    node_id: usize,
+    min_cycle_depth: usize,
+    external_peers: BTreeMap<PackageName, Option<usize>>,
 }
 
 struct StackFrame {
@@ -2263,21 +2868,96 @@ struct StackFrame {
     node_id: usize,
 }
 
+enum ConstraintSelectionCache {
+    Matched(Box<PackumentVersion>, NpmVersion),
+    NoMatch,
+}
+
+fn charge_step_counter(
+    steps: &mut usize,
+    max_steps: usize,
+    cost: usize,
+) -> Result<(), ResolverError> {
+    *steps = steps.saturating_add(cost);
+    if *steps > max_steps {
+        return Err(ResolverError::WorkBudgetExceeded { limit: max_steps });
+    }
+    Ok(())
+}
+
+/// Collects required and optional peer dependency names for `package_json`,
+/// charging the work budget before inspecting/parsing each peer entry.
+fn collect_peer_names(
+    package_json: &PackageJson,
+    steps: &mut usize,
+    max_steps: usize,
+) -> Result<(BTreeSet<PackageName>, BTreeSet<PackageName>), ResolverError> {
+    let mut required_peers = BTreeSet::new();
+    let mut optional_peers = BTreeSet::new();
+    for (name, range) in &package_json.peer_dependencies {
+        charge_step_counter(steps, max_steps, 1)?;
+        let is_opt = package_json
+            .peer_dependencies_meta
+            .get(name)
+            .is_some_and(|m| m.optional);
+        let peer_spec = parse_peer_dependency_spec(name, range)?;
+        if is_opt {
+            optional_peers.insert(peer_spec.bind_name);
+            optional_peers.insert(peer_spec.fetch_name);
+        } else {
+            required_peers.insert(peer_spec.bind_name);
+            required_peers.insert(peer_spec.fetch_name);
+        }
+    }
+    for name in &required_peers {
+        optional_peers.remove(name);
+    }
+    Ok((required_peers, optional_peers))
+}
+
 struct ResolutionState<'a, R: NpmRegistry + ?Sized> {
     resolver: &'a NpmGraphResolver<'a, R>,
     packuments: BTreeMap<PackageName, Packument>,
+    single_packuments: BTreeMap<(PackageName, String), ConstraintSelectionCache>,
+    oversized_full_packuments: BTreeSet<PackageName>,
     artifacts: BTreeMap<String, LoadedArtifact>,
     nodes: Vec<WorkingNode>,
     active_stack: Vec<StackFrame>,
+    completed_by_art: BTreeMap<String, Vec<MemoEntry>>,
+    resolution_steps: usize,
+    max_resolution_steps: usize,
 }
 
 impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
-    fn get_packument(&mut self, name: &PackageName) -> Result<&Packument, ResolverError> {
-        if !self.packuments.contains_key(name) {
-            let pack = self.resolver.registry.fetch_packument(name)?;
-            self.packuments.insert(name.clone(), pack);
+    fn charge_step(&mut self, cost: usize) -> Result<(), ResolverError> {
+        charge_step_counter(&mut self.resolution_steps, self.max_resolution_steps, cost)
+    }
+
+    fn cache_constraint_selection(
+        cache: &mut BTreeMap<(PackageName, String), ConstraintSelectionCache>,
+        constraint_key: (PackageName, String),
+        select_res: &Result<(PackumentVersion, NpmVersion), ResolverError>,
+    ) {
+        match select_res {
+            Ok((meta, parsed)) => {
+                cache.insert(
+                    constraint_key,
+                    ConstraintSelectionCache::Matched(Box::new(meta.clone()), parsed.clone()),
+                );
+            }
+            Err(ResolverError::NoMatchingVersion { .. }) => {
+                cache.insert(constraint_key, ConstraintSelectionCache::NoMatch);
+            }
+            Err(_) => {}
         }
-        Ok(&self.packuments[name])
+    }
+
+    fn truncate_to(&mut self, checkpoint_nodes: usize) {
+        self.nodes.truncate(checkpoint_nodes);
+        self.active_stack.clear();
+        for entries in self.completed_by_art.values_mut() {
+            entries.retain(|entry| entry.node_id < checkpoint_nodes);
+        }
     }
 
     fn select_version(
@@ -2285,9 +2965,61 @@ impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
         name: &PackageName,
         constraint: &VersionConstraint,
     ) -> Result<(PackumentVersion, NpmVersion), ResolverError> {
-        let pack = self.get_packument(name)?;
-        let (meta, parsed) = pack.select_version(name, constraint)?;
-        Ok((meta.clone(), parsed))
+        if let Some(pack) = self.packuments.get(name) {
+            let (meta, parsed) = pack.select_version(name, constraint)?;
+            return Ok((meta.clone(), parsed));
+        }
+        let constraint_key = (name.clone(), constraint.to_string());
+        if let Some(cached) = self.single_packuments.get(&constraint_key) {
+            return match cached {
+                ConstraintSelectionCache::Matched(meta, parsed) => {
+                    Ok((meta.as_ref().clone(), parsed.clone()))
+                }
+                ConstraintSelectionCache::NoMatch => Err(ResolverError::NoMatchingVersion {
+                    package: name.to_string(),
+                    constraint: constraint.to_string(),
+                }),
+            };
+        }
+        let full_known_oversized = self.oversized_full_packuments.contains(name);
+        let mut observed_full_oversized = false;
+        let fetch_res = self
+            .resolver
+            .registry
+            .fetch_packument_for_constraint_observed(
+                name,
+                constraint,
+                full_known_oversized,
+                &mut observed_full_oversized,
+            );
+        if observed_full_oversized {
+            self.oversized_full_packuments.insert(name.clone());
+        }
+        let (pack, provenance) = fetch_res?;
+        let select_res = pack
+            .select_version(name, constraint)
+            .map(|(meta, parsed)| (meta.clone(), parsed));
+        match provenance {
+            PackumentProvenance::Full => {
+                self.packuments.insert(name.clone(), pack);
+            }
+            PackumentProvenance::SingleVersion => {
+                self.oversized_full_packuments.insert(name.clone());
+                Self::cache_constraint_selection(
+                    &mut self.single_packuments,
+                    constraint_key,
+                    &select_res,
+                );
+            }
+            PackumentProvenance::Unknown => {
+                Self::cache_constraint_selection(
+                    &mut self.single_packuments,
+                    constraint_key,
+                    &select_res,
+                );
+            }
+        }
+        select_res
     }
 
     /// Selects and, when required, downloads one child dependency.
@@ -2311,7 +3043,8 @@ impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
             fetch_name: fetch_name.clone(),
             art_key: None,
             is_optional: true,
-            peer_names: BTreeSet::new(),
+            required_peers: BTreeSet::new(),
+            optional_peers: BTreeSet::new(),
         };
         let meta = match self.select_version(&parsed.fetch_name, &parsed.constraint) {
             Ok((meta, _)) => meta,
@@ -2319,7 +3052,6 @@ impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
                 if is_optional {
                     return Ok(omitted.clone());
                 }
-                self.active_stack.pop();
                 return Err(err);
             }
         };
@@ -2332,7 +3064,6 @@ impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
             if is_optional {
                 return Ok(omitted.clone());
             }
-            self.active_stack.pop();
             return Err(ResolverError::UnsupportedPlatform {
                 package: parsed.fetch_name.to_string(),
                 version: meta.version,
@@ -2346,7 +3077,6 @@ impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
                 if is_optional {
                     return Ok(omitted.clone());
                 }
-                self.active_stack.pop();
                 return Err(err);
             }
         };
@@ -2358,7 +3088,6 @@ impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
             if is_optional {
                 return Ok(omitted.clone());
             }
-            self.active_stack.pop();
             return Err(ResolverError::UnsupportedPlatform {
                 package: parsed.fetch_name.to_string(),
                 version: meta.version.clone(),
@@ -2366,22 +3095,19 @@ impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
                 cpu: platform.cpu,
             });
         }
-        let peer_names = art
-            .package_json
-            .peer_dependencies
-            .iter()
-            .map(|(name, range)| parse_peer_dependency_spec(name, range))
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flat_map(|spec| [spec.bind_name, spec.fetch_name])
-            .collect();
         let art_key = format!("{}@{}", parsed.fetch_name, meta.version);
+        let (required_peers, optional_peers) = collect_peer_names(
+            &self.artifacts[&art_key].package_json,
+            &mut self.resolution_steps,
+            self.max_resolution_steps,
+        )?;
         Ok(ChildPrep {
             bind_name: parsed.bind_name,
             fetch_name: parsed.fetch_name,
             art_key: Some(art_key),
             is_optional,
-            peer_names,
+            required_peers,
+            optional_peers,
         })
     }
 
@@ -2439,13 +3165,22 @@ impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
         let pkg_entry = tree
             .get_file("package.json")
             .ok_or(TarballError::MissingPackageJson)?;
-        let pkg_bytes = cas.read_verified(&pkg_entry.sha256, pkg_entry.size)?;
-        let package_json = PackageJson::parse_bytes(&pkg_bytes)?;
+        let package_json = read_package_json_from_cas(cas, &pkg_entry.sha256, pkg_entry.size)?;
 
         if package_json.name.as_deref() != Some(name.as_str()) {
             return Err(ResolverError::PackageIdentityMismatch {
                 expected: name.to_string(),
                 actual: package_json.name.clone(),
+            });
+        }
+        if package_json.version.as_deref() != Some(meta.version.as_str()) {
+            return Err(ResolverError::PackageVersionMismatch {
+                package: name.to_string(),
+                expected: meta.version.clone(),
+                actual: package_json
+                    .version
+                    .clone()
+                    .unwrap_or_else(|| "<missing>".to_owned()),
             });
         }
 
@@ -2477,7 +3212,48 @@ impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
         name: &PackageName,
         art_key: &str,
         peer_scope: &BTreeMap<PackageName, usize>,
-    ) -> Result<usize, ResolverError> {
+    ) -> Result<usize, NodeResolveErr> {
+        Ok(self
+            .resolve_artifact_node_inner(name, art_key, peer_scope)?
+            .node_id)
+    }
+
+    fn resolve_artifact_node_inner(
+        &mut self,
+        name: &PackageName,
+        art_key: &str,
+        peer_scope: &BTreeMap<PackageName, usize>,
+    ) -> Result<NodeOutcome, NodeResolveErr> {
+        self.charge_step(1)?;
+        // Reuse an already-completed node whenever every external peer observed
+        // across its entire resolved subgraph matches the caller's `peer_scope`.
+        // This collapses diamond DAGs (e.g. `es-abstract`) from exponential
+        // path expansion to one node per unique `(name, version, peer_bindings)`
+        // while preserving strict peer-context isolation.
+        if let Some(entries) = self.completed_by_art.get(art_key) {
+            for entry in entries {
+                charge_step_counter(&mut self.resolution_steps, self.max_resolution_steps, 1)?;
+                if entry.name != *name {
+                    continue;
+                }
+                let mut matches_all = true;
+                for (peer, expected) in &entry.external_peers {
+                    charge_step_counter(&mut self.resolution_steps, self.max_resolution_steps, 1)?;
+                    if peer_scope.get(peer).copied() != *expected {
+                        matches_all = false;
+                        break;
+                    }
+                }
+                if matches_all {
+                    return Ok(NodeOutcome {
+                        node_id: entry.node_id,
+                        min_cycle_depth: usize::MAX,
+                        external_peers: entry.external_peers.iter().cloned().collect(),
+                    });
+                }
+            }
+        }
+
         let art = &self.artifacts[art_key];
         let registry_origin = art.registry_origin.clone();
         let registry_host = art.registry_host.clone();
@@ -2490,9 +3266,12 @@ impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
 
         // Bind direct peerDependencies from `peer_scope`.
         let mut direct_peers = BTreeMap::new();
+        let mut own_external_peers = BTreeMap::new();
         for (peer_name_str, range_str) in &package_json.peer_dependencies {
+            self.charge_step(1)?;
             let spec = parse_peer_dependency_spec(peer_name_str, range_str)?;
             let peer_name = spec.bind_name;
+            let fetch_name = spec.fetch_name;
             let range = spec.range;
             let is_optional = package_json
                 .peer_dependencies_meta
@@ -2502,55 +3281,89 @@ impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
             // Bindings are keyed by the visible dependency name, never the
             // fetched package name: distinct aliases may select different
             // versions. A real-name sibling remains a fallback for aliases.
-            if let Some(&target_id) = peer_scope
-                .get(&peer_name)
-                .or_else(|| peer_scope.get(&spec.fetch_name))
-            {
-                if self.nodes[target_id].name != spec.fetch_name {
+            let matched_target = if let Some(&target_id) = peer_scope.get(&peer_name) {
+                own_external_peers.insert(peer_name.clone(), Some(target_id));
+                Some(target_id)
+            } else {
+                own_external_peers.insert(peer_name.clone(), None);
+                if fetch_name != peer_name {
+                    if let Some(&target_id) = peer_scope.get(&fetch_name) {
+                        own_external_peers.insert(fetch_name.clone(), Some(target_id));
+                        Some(target_id)
+                    } else {
+                        own_external_peers.insert(fetch_name.clone(), None);
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            if let Some(target_id) = matched_target {
+                if self.nodes[target_id].name != fetch_name {
+                    if is_optional {
+                        direct_peers.insert(peer_name, None);
+                        continue;
+                    }
                     return Err(ResolverError::UnresolvedTarget {
                         reason: format!("peer `{peer_name}` resolves to a different package"),
-                    });
+                    }
+                    .into());
                 }
                 let target_ver_str = &self.nodes[target_id].version;
                 let target_ver = NpmVersion::parse(target_ver_str)?;
                 if !range.matches(&target_ver) {
+                    if is_optional {
+                        direct_peers.insert(peer_name, None);
+                        continue;
+                    }
                     return Err(ResolverError::PeerDependencyMismatch {
                         package: name.to_string(),
                         version,
                         peer: peer_name.to_string(),
                         range: range_str.clone(),
                         found_version: target_ver_str.clone(),
-                    });
+                    }
+                    .into());
                 }
                 direct_peers.insert(peer_name, Some(target_id));
             } else if is_optional {
                 direct_peers.insert(peer_name, None);
             } else {
-                return Err(ResolverError::MissingPeerDependency {
-                    package: name.to_string(),
-                    version,
-                    peer: peer_name.to_string(),
-                    range: range_str.clone(),
-                });
+                let peer_str = peer_name.to_string();
+                return Err(NodeResolveErr::MissingPeer(Box::new(MissingPeerInfo {
+                    err: ResolverError::MissingPeerDependency {
+                        package: name.to_string(),
+                        version,
+                        peer: peer_str,
+                        range: range_str.clone(),
+                    },
+                    bind_name: peer_name,
+                    fetch_name,
+                })));
             }
         }
 
         // Cycle check on active resolution stack.
-        if let Some(frame) = self
-            .active_stack
-            .iter()
-            .find(|f| &f.name == name && f.version == version && f.direct_peers == direct_peers)
-        {
-            return Ok(frame.node_id);
+        if let Some((frame_idx, frame)) = self.active_stack.iter().enumerate().find(|(_, f)| {
+            &f.name == name && f.version == version && f.direct_peers == direct_peers
+        }) {
+            return Ok(NodeOutcome {
+                node_id: frame.node_id,
+                min_cycle_depth: frame_idx,
+                external_peers: own_external_peers,
+            });
         }
 
         if self.nodes.len() >= self.resolver.limits.max_graph_packages {
             return Err(ResolverError::GraphLimitExceeded {
                 limit: self.resolver.limits.max_graph_packages,
-            });
+            }
+            .into());
         }
 
         let node_id = self.nodes.len();
+        let my_depth = self.active_stack.len();
         self.nodes.push(WorkingNode {
             registry_origin,
             registry_host,
@@ -2564,7 +3377,7 @@ impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
             dependencies: BTreeMap::new(),
             optional_dependencies: BTreeMap::new(),
             direct_peers: direct_peers.clone(),
-            transitive_peers: BTreeMap::new(),
+            transitive_peers: BTreeSet::new(),
             ctx: "0".to_owned(),
         });
         self.active_stack.push(StackFrame {
@@ -2574,180 +3387,542 @@ impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
             node_id,
         });
 
-        // Pre-prepare all dependencies & optionalDependencies so siblings with peers
-        // are ordered after siblings they peer-depend on regardless of alphabetical order.
-        let mut children = Vec::new();
+        let body_result = (|| -> Result<NodeOutcome, NodeResolveErr> {
+            // Pre-prepare all dependencies & optionalDependencies so siblings with peers
+            // are ordered after siblings they peer-depend on regardless of alphabetical order.
+            let mut children = Vec::new();
+            let mut resolved_opt_deps = BTreeMap::new();
 
-        // npm: a name in `optionalDependencies` overrides the same name in
-        // `dependencies`. Resolve it once, as optional, using the optional range.
-        for (dep_str, range_str) in &package_json.dependencies {
-            if package_json.optional_dependencies.contains_key(dep_str) {
-                continue;
-            }
-            children.push(self.prepare_child(dep_str, range_str, false)?);
-        }
-
-        for (dep_str, range_str) in &package_json.optional_dependencies {
-            children.push(self.prepare_child(dep_str, range_str, true)?);
-        }
-
-        // Order children so packages without peer dependencies (or not peering on siblings)
-        // resolve before siblings that peer-depend on them.
-        let child_order = topo_order_children(&children);
-        let mut child_peer_scope = peer_scope.clone();
-        child_peer_scope.insert(name.clone(), node_id);
-
-        let mut resolved_deps = BTreeMap::new();
-        let mut resolved_opt_deps = BTreeMap::new();
-
-        for idx in child_order {
-            let child = &children[idx];
-            match &child.art_key {
-                None => {
-                    resolved_opt_deps.insert(child.bind_name.clone(), None);
+            // npm: a name in `optionalDependencies` overrides the same name in
+            // `dependencies`. Resolve it once, as optional, using the optional range.
+            for (dep_str, range_str) in &package_json.dependencies {
+                if package_json.optional_dependencies.contains_key(dep_str) {
+                    continue;
                 }
-                Some(key) => {
-                    let fetch_name = child.fetch_name.clone();
-                    let bind_name = child.bind_name.clone();
-                    let is_optional = child.is_optional;
-                    let child_res = self.resolve_artifact_node(&fetch_name, key, &child_peer_scope);
-                    match child_res {
-                        Ok(child_id) => {
-                            child_peer_scope.insert(bind_name.clone(), child_id);
-                            if is_optional {
-                                resolved_opt_deps.insert(bind_name, Some(child_id));
-                            } else {
-                                resolved_deps.insert(bind_name, child_id);
+                self.charge_step(1)?;
+                children.push(self.prepare_child(dep_str, range_str, false)?);
+            }
+
+            for (dep_str, range_str) in &package_json.optional_dependencies {
+                self.charge_step(1)?;
+                let prep = self.prepare_child(dep_str, range_str, true)?;
+                if prep.art_key.is_none() {
+                    // Omit missing/incompatible optional dependencies immediately
+                    // rather than passing dead entries through topological ordering.
+                    resolved_opt_deps.insert(prep.bind_name, None);
+                } else {
+                    children.push(prep);
+                }
+            }
+
+            // Order children so packages without peer dependencies (or not peering on siblings)
+            // resolve before siblings that peer-depend on them.
+            let child_order = topo_order_children(&children, self)?;
+            let mut child_peer_scope = peer_scope.clone();
+            child_peer_scope.insert(name.clone(), node_id);
+            let mut locally_bound = BTreeSet::from([name.clone()]);
+
+            let mut resolved_deps = BTreeMap::new();
+            let mut min_cycle_depth = my_depth;
+            let mut self_external_peers = own_external_peers;
+
+            for idx in child_order {
+                let child = &children[idx];
+                match &child.art_key {
+                    None => {
+                        resolved_opt_deps.insert(child.bind_name.clone(), None);
+                    }
+                    Some(key) => {
+                        let fetch_name = child.fetch_name.clone();
+                        let bind_name = child.bind_name.clone();
+                        let is_optional = child.is_optional;
+                        let child_outcome =
+                            self.resolve_artifact_node_inner(&fetch_name, key, &child_peer_scope)?;
+                        min_cycle_depth = min_cycle_depth.min(child_outcome.min_cycle_depth);
+                        for (p_name, _) in child_outcome.external_peers {
+                            if !locally_bound.contains(&p_name) {
+                                self_external_peers
+                                    .insert(p_name.clone(), peer_scope.get(&p_name).copied());
                             }
                         }
-                        Err(e) => {
-                            self.active_stack.pop();
-                            return Err(e);
+                        child_peer_scope.insert(bind_name.clone(), child_outcome.node_id);
+                        locally_bound.insert(bind_name.clone());
+                        if is_optional {
+                            resolved_opt_deps.insert(bind_name, Some(child_outcome.node_id));
+                        } else {
+                            resolved_deps.insert(bind_name, child_outcome.node_id);
+                        }
+                    }
+                }
+            }
+
+            self.nodes[node_id].dependencies = resolved_deps;
+            self.nodes[node_id].optional_dependencies = resolved_opt_deps;
+            Ok(NodeOutcome {
+                node_id,
+                min_cycle_depth,
+                external_peers: self_external_peers,
+            })
+        })();
+
+        self.active_stack.pop();
+        let outcome = body_result?;
+        if outcome.min_cycle_depth >= my_depth {
+            self.completed_by_art
+                .entry(art_key.to_owned())
+                .or_default()
+                .push(MemoEntry {
+                    name: name.clone(),
+                    node_id: outcome.node_id,
+                    external_peers: outcome
+                        .external_peers
+                        .iter()
+                        .map(|(k, v)| (k.clone(), *v))
+                        .collect(),
+                });
+        }
+        Ok(outcome)
+    }
+}
+
+/// Iterative Kahn's topological ordering in `O(N log N + E)` with deterministic
+/// slice-index tie-breaking and source-SCC cycle breaking, bounded against `state`.
+fn topo_order_children<T, R>(
+    children: &[T],
+    state: &mut ResolutionState<'_, R>,
+) -> Result<Vec<usize>, ResolverError>
+where
+    T: HasPeerNames,
+    R: NpmRegistry + ?Sized,
+{
+    #[derive(Clone, Copy)]
+    struct TopoEdge {
+        dependent: usize,
+        optional: bool,
+        removed: bool,
+    }
+
+    let n = children.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let mut providers: HashMap<&str, Vec<usize>> = HashMap::with_capacity(n);
+    for (idx, item) in children.iter().enumerate() {
+        if item.is_present() {
+            providers
+                .entry(item.pkg_name().as_str())
+                .or_default()
+                .push(idx);
+        }
+    }
+    let mut dependents: Vec<Vec<TopoEdge>> = vec![Vec::new(); n];
+    let mut indegree: Vec<usize> = vec![0; n];
+    for (i, item) in children.iter().enumerate() {
+        if !item.is_present() {
+            continue;
+        }
+        let mut seen_providers: HashMap<usize, usize> = HashMap::new();
+        for peer_name in item.required_peers() {
+            if let Some(prov_indices) = providers.get(peer_name.as_str()) {
+                for &j in prov_indices {
+                    if j != i {
+                        if let Some(&edge_idx) = seen_providers.get(&j) {
+                            dependents[j][edge_idx].optional = false;
+                        } else {
+                            state.charge_step(1)?;
+                            let edge_idx = dependents[j].len();
+                            dependents[j].push(TopoEdge {
+                                dependent: i,
+                                optional: false,
+                                removed: false,
+                            });
+                            seen_providers.insert(j, edge_idx);
+                            indegree[i] += 1;
                         }
                     }
                 }
             }
         }
-
-        self.active_stack.pop();
-        self.nodes[node_id].dependencies = resolved_deps;
-        self.nodes[node_id].optional_dependencies = resolved_opt_deps;
-        Ok(node_id)
-    }
-}
-
-fn topo_order_children<T>(children: &[T]) -> Vec<usize>
-where
-    T: HasPeerNames,
-{
-    let n = children.len();
-    let mut visited = vec![false; n];
-    let mut visiting = vec![false; n];
-    let mut order = Vec::with_capacity(n);
-
-    fn dfs<T: HasPeerNames>(
-        idx: usize,
-        children: &[T],
-        visited: &mut [bool],
-        visiting: &mut [bool],
-        order: &mut Vec<usize>,
-    ) {
-        if visited[idx] || visiting[idx] {
-            return;
-        }
-        visiting[idx] = true;
-        for (j, other) in children.iter().enumerate() {
-            if j != idx && children[idx].peers().contains(other.pkg_name()) {
-                dfs(j, children, visited, visiting, order);
+        for peer_name in item.optional_peers() {
+            if item.required_peers().contains(peer_name) {
+                continue;
+            }
+            if let Some(prov_indices) = providers.get(peer_name.as_str()) {
+                for &j in prov_indices {
+                    if j != i && !seen_providers.contains_key(&j) {
+                        state.charge_step(1)?;
+                        let edge_idx = dependents[j].len();
+                        dependents[j].push(TopoEdge {
+                            dependent: i,
+                            optional: true,
+                            removed: false,
+                        });
+                        seen_providers.insert(j, edge_idx);
+                        indegree[i] += 1;
+                    }
+                }
             }
         }
-        visiting[idx] = false;
-        visited[idx] = true;
-        order.push(idx);
     }
+    let mut ready = BTreeSet::new();
+    for (i, &deg) in indegree.iter().enumerate() {
+        if deg == 0 {
+            ready.insert(i);
+        }
+    }
+    let mut emitted = vec![false; n];
+    let mut order = Vec::with_capacity(n);
 
-    for i in 0..n {
-        dfs(i, children, &mut visited, &mut visiting, &mut order);
+    // Scratch buffers for iterative Tarjan SCC computation when `ready` is empty.
+    let mut indices = vec![usize::MAX; n];
+    let mut lowlink = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut scc_of = vec![usize::MAX; n];
+    let mut tarjan_stack = Vec::with_capacity(n);
+    let mut dfs_stack: Vec<(usize, usize)> = Vec::with_capacity(n);
+
+    while order.len() < n {
+        while ready.is_empty() {
+            // Compute SCCs on the remaining un-emitted subgraph via iterative Tarjan,
+            // locate all source SCCs (zero incoming edges from other remaining SCCs),
+            // and break a cycle inside each source SCC (preferring an optional peer edge).
+            indices.fill(usize::MAX);
+            on_stack.fill(false);
+            scc_of.fill(usize::MAX);
+            tarjan_stack.clear();
+            dfs_stack.clear();
+            let mut next_index = 0usize;
+            let mut sccs: Vec<Vec<usize>> = Vec::new();
+
+            for start in 0..n {
+                if emitted[start] || indices[start] != usize::MAX {
+                    continue;
+                }
+                state.charge_step(1)?;
+                indices[start] = next_index;
+                lowlink[start] = next_index;
+                next_index += 1;
+                on_stack[start] = true;
+                tarjan_stack.push(start);
+                dfs_stack.push((start, 0));
+
+                while let Some((u, edge_cursor)) = dfs_stack.last_mut() {
+                    let u = *u;
+                    if *edge_cursor < dependents[u].len() {
+                        let edge = dependents[u][*edge_cursor];
+                        *edge_cursor += 1;
+                        if edge.removed || emitted[edge.dependent] {
+                            continue;
+                        }
+                        state.charge_step(1)?;
+                        let w = edge.dependent;
+                        if indices[w] == usize::MAX {
+                            indices[w] = next_index;
+                            lowlink[w] = next_index;
+                            next_index += 1;
+                            on_stack[w] = true;
+                            tarjan_stack.push(w);
+                            dfs_stack.push((w, 0));
+                        } else if on_stack[w] {
+                            lowlink[u] = lowlink[u].min(indices[w]);
+                        }
+                    } else {
+                        dfs_stack.pop();
+                        if let Some(&(parent, _)) = dfs_stack.last() {
+                            lowlink[parent] = lowlink[parent].min(lowlink[u]);
+                        }
+                        if lowlink[u] == indices[u] {
+                            let scc_id = sccs.len();
+                            let mut comp = Vec::new();
+                            while let Some(v) = tarjan_stack.pop() {
+                                on_stack[v] = false;
+                                scc_of[v] = scc_id;
+                                comp.push(v);
+                                if v == u {
+                                    break;
+                                }
+                            }
+                            comp.sort_unstable();
+                            sccs.push(comp);
+                        }
+                    }
+                }
+            }
+
+            let mut scc_has_incoming = vec![false; sccs.len()];
+            for u in 0..n {
+                if emitted[u] {
+                    continue;
+                }
+                let su = scc_of[u];
+                for edge in &dependents[u] {
+                    if !edge.removed && !emitted[edge.dependent] {
+                        let sv = scc_of[edge.dependent];
+                        if su != sv {
+                            scc_has_incoming[sv] = true;
+                        }
+                    }
+                }
+            }
+
+            let mut source_sccs: Vec<usize> = (0..sccs.len())
+                .filter(|&id| !scc_has_incoming[id])
+                .collect();
+            source_sccs.sort_by_key(|&id| sccs[id][0]);
+
+            for scc_id in source_sccs {
+                let comp = &sccs[scc_id];
+                let mut best_opt: Option<(usize, usize, usize)> = None;
+                for &u in comp {
+                    for (edge_idx, edge) in dependents[u].iter().enumerate() {
+                        if !edge.removed
+                            && !emitted[edge.dependent]
+                            && edge.optional
+                            && scc_of[edge.dependent] == scc_id
+                        {
+                            let cand = (edge.dependent, u, edge_idx);
+                            if best_opt.is_none_or(|cur| (cand.0, cand.1) < (cur.0, cur.1)) {
+                                best_opt = Some(cand);
+                            }
+                        }
+                    }
+                }
+                if let Some((v, u, edge_idx)) = best_opt {
+                    dependents[u][edge_idx].removed = true;
+                    indegree[v] -= 1;
+                    if indegree[v] == 0 {
+                        ready.insert(v);
+                    }
+                } else {
+                    let v = comp[0];
+                    for &u in comp {
+                        for edge in &mut dependents[u] {
+                            if !edge.removed && edge.dependent == v {
+                                edge.removed = true;
+                            }
+                        }
+                    }
+                    indegree[v] = 0;
+                    ready.insert(v);
+                }
+            }
+        }
+
+        let Some(u) = ready.pop_first() else {
+            break;
+        };
+        if emitted[u] {
+            continue;
+        }
+        emitted[u] = true;
+        order.push(u);
+        for edge in &dependents[u] {
+            if !edge.removed && !emitted[edge.dependent] {
+                indegree[edge.dependent] -= 1;
+                if indegree[edge.dependent] == 0 {
+                    ready.insert(edge.dependent);
+                }
+            }
+        }
     }
-    order
+    Ok(order)
 }
 
 trait HasPeerNames {
     fn pkg_name(&self) -> &PackageName;
-    fn peers(&self) -> &BTreeSet<PackageName>;
+    fn required_peers(&self) -> &BTreeSet<PackageName>;
+    fn optional_peers(&self) -> &BTreeSet<PackageName>;
+    fn is_present(&self) -> bool;
 }
 
-fn compute_contexts(nodes: &mut [WorkingNode]) {
-    let n = nodes.len();
-    for node in nodes.iter_mut() {
-        node.transitive_peers = node.direct_peers.clone();
+fn compute_node_ctx(i: usize, nodes: &[WorkingNode]) -> String {
+    if nodes[i].transitive_peers.is_empty() {
+        return "0".to_owned();
+    }
+    let mut entries = BTreeSet::new();
+    for (p_name, p_target) in &nodes[i].transitive_peers {
+        match p_target {
+            Some(tid) => {
+                let t = &nodes[*tid];
+                entries.insert(format!("{p_name}={}@{}~{}", t.name, t.version, t.ctx));
+            }
+            None => {
+                entries.insert(format!("{p_name}=<omitted>"));
+            }
+        }
+    }
+    let mut canonical = String::new();
+    for entry in entries {
+        canonical.push_str(&entry);
+        canonical.push('\n');
+    }
+    let hash = sha256_hex(canonical.as_bytes());
+    format!("p{}", &hash[..32])
+}
+
+fn compute_contexts<R: NpmRegistry + ?Sized>(
+    state: &mut ResolutionState<'_, R>,
+) -> Result<(), ResolverError> {
+    let n = state.nodes.len();
+    if n == 0 {
+        return Ok(());
+    }
+    let mut owned_children: Vec<BTreeSet<usize>> = Vec::with_capacity(n);
+    let mut reverse_dep_parents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n {
+        state.charge_step(1)?;
+        let mut owned = BTreeSet::new();
+        let dep_ids: Vec<usize> = state.nodes[i]
+            .dependencies
+            .values()
+            .copied()
+            .chain(
+                state.nodes[i]
+                    .optional_dependencies
+                    .values()
+                    .flatten()
+                    .copied(),
+            )
+            .collect();
+        for cid in dep_ids {
+            if owned.insert(cid) {
+                state.charge_step(1)?;
+                reverse_dep_parents[cid].push(i);
+            }
+        }
+        owned_children.push(owned);
+        state.nodes[i].transitive_peers = state.nodes[i]
+            .direct_peers
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
     }
 
-    // Fixed-point propagation of transitive external peers + ctx hashes across cycles.
-    for _ in 0..=(n * 2) {
-        let mut changed = false;
+    // Phase 1: Change-driven bottom-up delta propagation of transitive external peers.
+    // Preserves every distinct `(peer_name, resolved_target_opt)` observation rather
+    // than collapsing by peer name with first-wins, so an omitted optional peer in
+    // one child never shadows a bound external peer in another child.
+    let mut pending_delta: Vec<Vec<(PackageName, Option<usize>)>> = Vec::with_capacity(n);
+    let mut queue = VecDeque::with_capacity(n);
+    let mut in_queue = vec![false; n];
+    for node in state.nodes.iter() {
+        let delta: Vec<_> = node.transitive_peers.iter().cloned().collect();
+        pending_delta.push(delta);
+    }
+    for i in (0..n).rev() {
+        if !pending_delta[i].is_empty() {
+            in_queue[i] = true;
+            queue.push_back(i);
+        }
+    }
 
-        // 1. Propagate child transitive_peers (excluding peers satisfied directly by `i` itself).
-        for i in 0..n {
-            let owned_children: BTreeSet<usize> = nodes[i]
-                .dependencies
-                .values()
-                .copied()
-                .chain(nodes[i].optional_dependencies.values().flatten().copied())
-                .collect();
+    while let Some(c) = queue.pop_front() {
+        in_queue[c] = false;
+        let delta = std::mem::take(&mut pending_delta[c]);
+        if delta.is_empty() {
+            continue;
+        }
+        state.charge_step(1)?;
+        for &p in &reverse_dep_parents[c] {
+            state.charge_step(1 + delta.len() / 16)?;
+            let mut parent_grew = false;
+            for (p_name, p_target) in &delta {
+                let is_owned =
+                    p_target.is_some_and(|tid| tid == p || owned_children[p].contains(&tid));
+                if !is_owned
+                    && state.nodes[p]
+                        .transitive_peers
+                        .insert((p_name.clone(), *p_target))
+                {
+                    pending_delta[p].push((p_name.clone(), *p_target));
+                    parent_grew = true;
+                }
+            }
+            if parent_grew && !in_queue[p] {
+                in_queue[p] = true;
+                queue.push_back(p);
+            }
+        }
+    }
 
-            let mut next_peers = nodes[i].direct_peers.clone();
-            for &child_id in &owned_children {
-                let child_peers = nodes[child_id].transitive_peers.clone();
-                for (p_name, p_target) in child_peers {
-                    let is_owned =
-                        p_target.is_some_and(|tid| tid == i || owned_children.contains(&tid));
-                    if !is_owned {
-                        next_peers.entry(p_name).or_insert(p_target);
+    // Phase 2: Topological + change-driven worklist computation of `ctx` hashes
+    // along reverse peer edges (`Some(tid) -> user`).
+    let mut reverse_peer_users: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut indegree = vec![0usize; n];
+    for i in 0..n {
+        let tids: Vec<usize> = {
+            let mut seen_tids = BTreeSet::new();
+            state.nodes[i]
+                .transitive_peers
+                .iter()
+                .filter_map(|(_, p_target)| {
+                    p_target.filter(|&tid| tid != i && seen_tids.insert(tid))
+                })
+                .collect()
+        };
+        for tid in tids {
+            state.charge_step(1)?;
+            reverse_peer_users[tid].push(i);
+            indegree[i] += 1;
+        }
+    }
+
+    let mut ready = BTreeSet::new();
+    for (i, &deg) in indegree.iter().enumerate() {
+        if deg == 0 {
+            ready.insert(i);
+        }
+    }
+    let mut topo_order = Vec::with_capacity(n);
+    let mut in_topo = vec![false; n];
+    while let Some(u) = ready.pop_first() {
+        in_topo[u] = true;
+        topo_order.push(u);
+        for &v in &reverse_peer_users[u] {
+            indegree[v] -= 1;
+            if indegree[v] == 0 {
+                ready.insert(v);
+            }
+        }
+    }
+
+    for &i in &topo_order {
+        state.charge_step(1 + state.nodes[i].transitive_peers.len() / 16)?;
+        state.nodes[i].ctx = compute_node_ctx(i, &state.nodes);
+    }
+
+    if topo_order.len() < n {
+        let mut work = VecDeque::new();
+        let mut queued = vec![false; n];
+        let mut recomputes = vec![0usize; n];
+        for (i, &done) in in_topo.iter().enumerate() {
+            if !done {
+                queued[i] = true;
+                work.push_back(i);
+            }
+        }
+        while let Some(i) = work.pop_front() {
+            queued[i] = false;
+            if recomputes[i] >= 3 {
+                continue;
+            }
+            recomputes[i] += 1;
+            state.charge_step(1 + state.nodes[i].transitive_peers.len() / 16)?;
+            let new_ctx = compute_node_ctx(i, &state.nodes);
+            if new_ctx != state.nodes[i].ctx {
+                state.nodes[i].ctx = new_ctx;
+                for &user in &reverse_peer_users[i] {
+                    state.charge_step(1)?;
+                    if recomputes[user] < 3 && !queued[user] {
+                        queued[user] = true;
+                        work.push_back(user);
                     }
                 }
             }
-            if next_peers != nodes[i].transitive_peers {
-                nodes[i].transitive_peers = next_peers;
-                changed = true;
-            }
-        }
-
-        // 2. Recompute ctx tokens from transitive_peers.
-        for i in 0..n {
-            let new_ctx = if nodes[i].transitive_peers.is_empty() {
-                "0".to_owned()
-            } else {
-                let mut canonical = String::new();
-                for (p_name, p_target) in &nodes[i].transitive_peers {
-                    use std::fmt::Write as _;
-                    match p_target {
-                        Some(tid) => {
-                            let t = &nodes[*tid];
-                            let _ = writeln!(
-                                canonical,
-                                "{}={}@{}~{}",
-                                p_name, t.name, t.version, t.ctx
-                            );
-                        }
-                        None => {
-                            let _ = writeln!(canonical, "{p_name}=<omitted>");
-                        }
-                    }
-                }
-                let hash = sha256_hex(canonical.as_bytes());
-                format!("p{}", &hash[..32])
-            };
-            if new_ctx != nodes[i].ctx {
-                nodes[i].ctx = new_ctx;
-                changed = true;
-            }
-        }
-
-        if !changed {
-            break;
         }
     }
+
+    Ok(())
 }
 
 /// Resolution result for a specifier evaluated by [`ProjectPackageResolver`].
@@ -3521,7 +4696,8 @@ fn load_locked_package<R: NpmRegistry + ?Sized>(
             let tarball_url = if !locked.tarball_url.is_empty() {
                 locked.tarball_url.clone()
             } else {
-                let packument = reg.fetch_packument(expected_name)?;
+                let constraint = VersionConstraint::parse(&locked.version)?;
+                let packument = reg.fetch_packument_for_constraint(expected_name, &constraint)?;
                 let meta = packument.versions.get(&locked.version).ok_or_else(|| {
                     ResolverError::NoMatchingVersion {
                         package: expected_name.to_string(),
@@ -3549,8 +4725,7 @@ fn load_locked_package<R: NpmRegistry + ?Sized>(
     let pkg_entry = tree
         .get_file("package.json")
         .ok_or(TarballError::MissingPackageJson)?;
-    let pkg_bytes = ctx.cas.read_verified(&pkg_entry.sha256, pkg_entry.size)?;
-    let package_json = PackageJson::parse_bytes(&pkg_bytes)?;
+    let package_json = read_package_json_from_cas(ctx.cas, &pkg_entry.sha256, pkg_entry.size)?;
 
     if package_json.name.as_deref() != Some(expected_name.as_str()) {
         return Err(ResolverError::PackageIdentityMismatch {
@@ -4430,5 +5605,353 @@ mod cjs_graph_tests {
             node.to_string().to_ascii_lowercase().contains("native"),
             "{node}"
         );
+    }
+
+    #[test]
+    fn relative_dot_dot_resolves_to_package_root_and_rejects_escape() {
+        let mut fix = GraphFix::new();
+        fix.add(
+            "protobufjs",
+            r#"{"name":"protobufjs","main":"index.js"}"#,
+            &[
+                ("index.js", "exports.root = true;\n"),
+                (
+                    "ext/descriptor/index.js",
+                    "module.exports = require('../..');\n",
+                ),
+                ("google/protobuf/descriptor.json", "{}\n"),
+            ],
+            &[],
+        );
+        fix.add(
+            "exports-pkg",
+            r#"{"name":"exports-pkg","exports":{".":{"require":"./dist/entry.cjs","default":"./dist/entry.cjs"}}}"#,
+            &[
+                ("dist/entry.cjs", "exports.ok = true;\n"),
+                ("sub/deep/mod.cjs", "module.exports = require('../..');\n"),
+            ],
+            &[],
+        );
+
+        let proto_nested = build_virtual_url(
+            "registry.npmjs.org",
+            &PackageName::parse("protobufjs").unwrap(),
+            "1.0.0",
+            "0",
+            "ext/descriptor/index.js",
+        )
+        .unwrap();
+        for spec in ["../..", "../../", "../../."] {
+            let target = file_of(
+                fix.graph
+                    .resolve_cjs_specifier(&proto_nested, spec)
+                    .unwrap(),
+            );
+            assert_eq!(target.rel_path, "index.js", "{spec}");
+        }
+        let json_rel = file_of(
+            fix.graph
+                .resolve_cjs_specifier(&proto_nested, "../../google/protobuf/descriptor.json")
+                .unwrap(),
+        );
+        assert_eq!(json_rel.rel_path, "google/protobuf/descriptor.json");
+
+        for escape in ["../../..", "../../../etc/passwd", "../%2e%2e/etc/passwd"] {
+            assert!(
+                fix.graph
+                    .resolve_cjs_specifier(&proto_nested, escape)
+                    .is_err(),
+                "expected `{escape}` to fail closed"
+            );
+        }
+
+        let exports_nested = build_virtual_url(
+            "registry.npmjs.org",
+            &PackageName::parse("exports-pkg").unwrap(),
+            "1.0.0",
+            "0",
+            "sub/deep/mod.cjs",
+        )
+        .unwrap();
+        let entry = file_of(
+            fix.graph
+                .resolve_cjs_specifier(&exports_nested, "../..")
+                .unwrap(),
+        );
+        assert_eq!(entry.rel_path, "dist/entry.cjs");
+        assert!(
+            fix.graph
+                .resolve_cjs_specifier(&exports_nested, "../../../etc/passwd")
+                .is_err()
+        );
+    }
+
+    // Unit-test Case 3: exercises internal `resolve_cjs_specifier` directly on synthetic
+    // `GraphFix` fixtures to verify `Blocked` vs `Miss` preservation on conditional `"."` roots.
+    #[test]
+    fn blocked_conditional_root_exports_never_fall_back_on_relative_dot_dot() {
+        let mut fix = GraphFix::new();
+        fix.add(
+            "blocked-require",
+            r#"{"name":"blocked-require","main":"index.js","exports":{".":{"require":null,"import":"./esm.mjs"}}}"#,
+            &[
+                ("index.js", "exports.legacy = true;\n"),
+                ("esm.mjs", "export const esm = true;\n"),
+                ("sub/deep/mod.cjs", "module.exports = require('../..');\n"),
+            ],
+            &[],
+        );
+        fix.add(
+            "blocked-nested-require",
+            r#"{"name":"blocked-nested-require","main":"index.js","exports":{".":{"node":{"require":null,"default":"./index.js"}}}}"#,
+            &[
+                ("index.js", "exports.legacy = true;\n"),
+                ("sub/deep/mod.cjs", "module.exports = require('../..');\n"),
+            ],
+            &[],
+        );
+        fix.add(
+            "blocked-shorthand",
+            r#"{"name":"blocked-shorthand","main":"index.js","exports":{"require":null,"import":"./esm.mjs"}}"#,
+            &[
+                ("index.js", "exports.legacy = true;\n"),
+                ("esm.mjs", "export const esm = true;\n"),
+                ("sub/deep/mod.cjs", "module.exports = require('../..');\n"),
+            ],
+            &[],
+        );
+        fix.add(
+            "miss-import-only",
+            r#"{"name":"miss-import-only","main":"index.js","exports":{".":{"import":"./esm.mjs"}}}"#,
+            &[
+                ("index.js", "exports.legacy = true;\n"),
+                ("esm.mjs", "export const esm = true;\n"),
+                ("sub/deep/mod.cjs", "module.exports = require('../..');\n"),
+            ],
+            &[],
+        );
+        fix.add(
+            "miss-absent-dot",
+            r#"{"name":"miss-absent-dot","main":"index.js","exports":{"./sub":"./sub.js"}}"#,
+            &[
+                ("index.js", "exports.legacy = true;\n"),
+                ("sub.js", "exports.sub = true;\n"),
+                ("sub/deep/mod.cjs", "module.exports = require('../..');\n"),
+            ],
+            &[],
+        );
+
+        for blocked_pkg in [
+            "blocked-require",
+            "blocked-nested-require",
+            "blocked-shorthand",
+        ] {
+            let referrer = build_virtual_url(
+                "registry.npmjs.org",
+                &PackageName::parse(blocked_pkg).unwrap(),
+                "1.0.0",
+                "0",
+                "sub/deep/mod.cjs",
+            )
+            .unwrap();
+            for spec in ["../..", "../../", "../../."] {
+                let err = fix
+                    .graph
+                    .resolve_cjs_specifier(&referrer, spec)
+                    .expect_err("explicit `require: null` must stay blocked");
+                assert!(
+                    matches!(
+                        err,
+                        ResolverError::Exports(ExportsError::PackagePathNotExported { .. })
+                    ),
+                    "{blocked_pkg} {spec} unexpected error: {err:?}"
+                );
+            }
+        }
+
+        for miss_pkg in ["miss-import-only", "miss-absent-dot"] {
+            let referrer = build_virtual_url(
+                "registry.npmjs.org",
+                &PackageName::parse(miss_pkg).unwrap(),
+                "1.0.0",
+                "0",
+                "sub/deep/mod.cjs",
+            )
+            .unwrap();
+            let target = file_of(fix.graph.resolve_cjs_specifier(&referrer, "../..").unwrap());
+            assert_eq!(target.rel_path, "index.js", "{miss_pkg}");
+        }
+    }
+
+    // Unit-test Case 1 & 3: exercises private `ResolutionState` memo lookup charging and
+    // `ConstraintSelectionCache` for `PackumentProvenance::Unknown`.
+    #[test]
+    fn memo_lookup_charges_before_cloning_and_unknown_provenance_caches_single_selection() {
+        use std::cell::Cell;
+
+        struct MultiVerLegacyRegistry {
+            calls: Cell<usize>,
+        }
+        impl NpmRegistry for MultiVerLegacyRegistry {
+            fn registry_origin(&self) -> &str {
+                "https://registry.npmjs.org"
+            }
+            fn fetch_packument(
+                &self,
+                package_name: &PackageName,
+            ) -> Result<Packument, ResolverError> {
+                Err(ResolverError::Registry {
+                    package: package_name.to_string(),
+                    reason: "must not fetch full endpoint".to_owned(),
+                })
+            }
+            fn fetch_packument_for_constraint(
+                &self,
+                package_name: &PackageName,
+                _constraint: &VersionConstraint,
+            ) -> Result<Packument, ResolverError> {
+                self.calls.set(self.calls.get() + 1);
+                let mut versions = BTreeMap::new();
+                for v in ["1.0.0", "1.2.0", "2.0.0", "2.5.0"] {
+                    versions.insert(
+                        v.to_owned(),
+                        PackumentVersion {
+                            version: v.to_owned(),
+                            dist: PackumentDist {
+                                tarball: format!(
+                                    "https://registry.npmjs.org/{package_name}/-/{package_name}-{v}.tgz"
+                                ),
+                                integrity: Some("sha512-dummy".to_owned()),
+                                shasum: None,
+                            },
+                            dependencies: BTreeMap::new(),
+                            optional_dependencies: BTreeMap::new(),
+                            peer_dependencies: BTreeMap::new(),
+                            peer_dependencies_meta: BTreeMap::new(),
+                            os: None,
+                            cpu: None,
+                            libc: None,
+                        },
+                    );
+                }
+                Ok(Packument {
+                    name: package_name.to_string(),
+                    dist_tags: BTreeMap::new(),
+                    versions,
+                })
+            }
+            fn fetch_tarball(
+                &self,
+                _url: &str,
+                _integrity: &str,
+            ) -> Result<Vec<u8>, ResolverError> {
+                unreachable!()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = MultiVerLegacyRegistry {
+            calls: Cell::new(0),
+        };
+        let resolver = NpmGraphResolver::new(&reg, CasStore::new(tmp.path()));
+        let mut state = ResolutionState {
+            resolver: &resolver,
+            packuments: BTreeMap::new(),
+            single_packuments: BTreeMap::new(),
+            oversized_full_packuments: BTreeSet::new(),
+            artifacts: BTreeMap::new(),
+            nodes: Vec::new(),
+            active_stack: Vec::new(),
+            completed_by_art: BTreeMap::new(),
+            resolution_steps: 0,
+            max_resolution_steps: 5,
+        };
+
+        // 1. Memo bucket with 4 candidates (each with 20 external peers) stops inside
+        //    the first candidate at step 5 without touching later candidates or cloning.
+        let pkg_name = PackageName::parse("shared").unwrap();
+        let art_key = "shared@1.0.0";
+        let big_peers: Vec<(PackageName, Option<usize>)> = (0..20)
+            .map(|i| (PackageName::parse(&format!("peer-{i}")).unwrap(), Some(i)))
+            .collect();
+        state.completed_by_art.insert(
+            art_key.to_owned(),
+            (0..4)
+                .map(|node_id| MemoEntry {
+                    name: pkg_name.clone(),
+                    node_id,
+                    external_peers: big_peers.clone(),
+                })
+                .collect(),
+        );
+        let mut matching_scope = BTreeMap::new();
+        for (p, id) in &big_peers {
+            matching_scope.insert(p.clone(), id.unwrap());
+        }
+        let err = match state.resolve_artifact_node_inner(&pkg_name, art_key, &matching_scope) {
+            Ok(_) => panic!("memo lookup must trip 5-step budget before inspecting all peers"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            NodeResolveErr::Fatal(ResolverError::WorkBudgetExceeded { limit: 5 })
+        ));
+        assert_eq!(state.resolution_steps, 6);
+
+        // With sufficient budget, matching candidate succeeds cleanly.
+        state.resolution_steps = 0;
+        state.max_resolution_steps = 100;
+        let outcome = match state.resolve_artifact_node_inner(&pkg_name, art_key, &matching_scope) {
+            Ok(outcome) => outcome,
+            Err(_) => panic!("memo lookup should succeed within 100-step budget"),
+        };
+        assert_eq!(outcome.node_id, 0);
+        // 1 (entry fn) + 1 (candidate 0) + 20 (external peers) = 22 steps.
+        assert_eq!(state.resolution_steps, 22);
+
+        // 2. PackumentProvenance::Unknown caches only the matched single version or NoMatch,
+        //    never promotes to `packuments`, and resolves distinct constraints accurately.
+        let pkg = PackageName::parse("legacy-multi").unwrap();
+        let c1 = VersionConstraint::parse("^1.0.0").unwrap();
+        let c2 = VersionConstraint::parse("^2.0.0").unwrap();
+        let c_miss = VersionConstraint::parse("^9.0.0").unwrap();
+
+        let (m1, _) = state.select_version(&pkg, &c1).unwrap();
+        assert_eq!(m1.version, "1.2.0");
+        assert!(
+            state.packuments.is_empty(),
+            "Unknown must never promote to Full"
+        );
+        assert_eq!(reg.calls.get(), 1);
+
+        // Repeated ^1.0.0 hits constraint-scoped cache without another registry call.
+        let (m1_again, _) = state.select_version(&pkg, &c1).unwrap();
+        assert_eq!(m1_again.version, "1.2.0");
+        assert_eq!(reg.calls.get(), 1);
+
+        // Distinct ^2.0.0 still queries registry because Unknown is not in `packuments`.
+        let (m2, _) = state.select_version(&pkg, &c2).unwrap();
+        assert_eq!(m2.version, "2.5.0");
+        assert!(state.packuments.is_empty());
+        assert_eq!(reg.calls.get(), 2);
+
+        // Missing constraint caches NoMatch without storing multi-version Packument.
+        let miss_err = state.select_version(&pkg, &c_miss).unwrap_err();
+        assert!(matches!(miss_err, ResolverError::NoMatchingVersion { .. }));
+        assert_eq!(reg.calls.get(), 3);
+        let miss_again = state.select_version(&pkg, &c_miss).unwrap_err();
+        assert!(matches!(
+            miss_again,
+            ResolverError::NoMatchingVersion { .. }
+        ));
+        assert_eq!(reg.calls.get(), 3);
+        assert!(matches!(
+            state.single_packuments.get(&(pkg.clone(), "^1.0.0".to_owned())),
+            Some(ConstraintSelectionCache::Matched(m, _)) if m.version == "1.2.0"
+        ));
+        assert!(matches!(
+            state.single_packuments.get(&(pkg, "^9.0.0".to_owned())),
+            Some(ConstraintSelectionCache::NoMatch)
+        ));
     }
 }

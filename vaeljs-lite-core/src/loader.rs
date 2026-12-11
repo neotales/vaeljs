@@ -2049,9 +2049,24 @@ impl FileLoader {
             .npm
             .load_classified(url)
             .map_err(|reason| Error::new_loading_message(display_specifier(name), reason))?;
-        let mut follow =
-            |parent: &str, spec: &str| crate::npm_cjs::cjs_reexport_child(&self.npm, parent, spec);
-        let prepared = crate::npm_cjs::source_for_kind(name, bytes, &file, &mut follow)
+        let discovery_budget = vaeljs_npm::CjsDiscoveryBudget::default();
+        let discovery_files = std::cell::RefCell::new(std::collections::HashMap::new());
+        let mut resolve = |parent: &str, spec: &str| {
+            crate::npm_cjs::cjs_reexport_resolve(
+                &self.npm,
+                &discovery_files,
+                parent,
+                spec,
+                &discovery_budget,
+            )
+        };
+        let mut read =
+            |key: &str| crate::npm_cjs::cjs_reexport_read(&self.npm, &discovery_files, key);
+        let follow = crate::npm_cjs::CjsReexportFollow {
+            resolve: &mut resolve,
+            read: &mut read,
+        };
+        let prepared = crate::npm_cjs::source_for_kind(name, bytes, &file, follow)
             .map_err(|reason| Error::new_loading_message(display_specifier(name), reason))?;
         let source = match prepared {
             crate::npm_cjs::NpmBytes::JavaScript(bytes) => bytes,

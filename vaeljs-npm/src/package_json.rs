@@ -20,6 +20,7 @@ use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use vaeljs_module_policy::PackageType;
 
+use crate::cas::{CasError, CasStore};
 use crate::specifier::PackageName;
 
 /// Maximum byte size accepted for a `package.json` file (1 MiB).
@@ -294,6 +295,39 @@ pub struct PackageJson {
     pub scripts: BTreeMap<String, String>,
     /// Whether `"gypfile": true` is set.
     pub gypfile: bool,
+}
+
+#[derive(Debug)]
+pub(crate) enum CasPackageJsonError {
+    Cas(CasError),
+    PackageJson(PackageJsonError),
+}
+
+/// Reads and parses a `package.json` stored in `cas`, rejecting declared sizes
+/// above [`MAX_PACKAGE_JSON_BYTES`] BEFORE opening or reading bytes from disk.
+pub(crate) fn read_package_json_from_cas(
+    cas: &CasStore,
+    sha256: &str,
+    declared_size: u64,
+) -> Result<PackageJson, CasPackageJsonError> {
+    if declared_size > MAX_PACKAGE_JSON_BYTES as u64 {
+        return Err(CasPackageJsonError::PackageJson(
+            PackageJsonError::TooLarge {
+                size: usize::try_from(declared_size).unwrap_or(usize::MAX),
+            },
+        ));
+    }
+    let bytes = cas
+        .read_verified_bounded(sha256, declared_size, MAX_PACKAGE_JSON_BYTES)
+        .map_err(|err| match err {
+            CasError::TooLarge { size, .. } => {
+                CasPackageJsonError::PackageJson(PackageJsonError::TooLarge {
+                    size: usize::try_from(size).unwrap_or(usize::MAX),
+                })
+            }
+            other => CasPackageJsonError::Cas(other),
+        })?;
+    PackageJson::parse_bytes(&bytes).map_err(CasPackageJsonError::PackageJson)
 }
 
 impl PackageJson {

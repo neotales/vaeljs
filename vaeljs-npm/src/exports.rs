@@ -5,20 +5,172 @@
 //! Confined CJS treats `"node"` as an active condition. Priority is JSON key
 //! insertion order from `package.json`, not the order of the condition array.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
 use vaeljs_module_policy::{ModuleFormat, NpmLoadKind, PackageType, package_module_format};
 
 use crate::cas::{CasError, CasStore, read_bounded_regular_file};
-use crate::package_json::{ExportsField, MAX_PACKAGE_JSON_BYTES, PackageJson, PackageJsonError};
+use crate::package_json::{
+    CasPackageJsonError, ExportsField, MAX_PACKAGE_JSON_BYTES, PackageJson, PackageJsonError,
+    read_package_json_from_cas,
+};
 use crate::specifier::{
     PackageName, SpecifierError, split_bare_package_specifier, validate_subpath,
 };
 
 #[path = "cjs_mode.rs"]
 mod cjs_mode;
-use crate::tarball::PackageTree;
+use crate::tarball::{PackageTree, TreeFileEntry};
+pub(crate) use cjs_mode::RootExportOutcome;
+
+/// Default cumulative byte budget for non-cached `package.json` metadata reads
+/// during one CJS re-export discovery pass (4 MiB).
+pub const MAX_CJS_DISCOVERY_METADATA_BYTES: usize = 4 * 1024 * 1024;
+
+/// Cumulative byte budget for non-cached `package.json` metadata reads
+/// during CJS re-export discovery.
+///
+/// Repeated probes that hit the resolved graph's verified metadata cache do not
+/// re-open CAS blobs and do not debit this budget.
+#[derive(Debug)]
+pub struct CjsDiscoveryBudget {
+    max_bytes: usize,
+    used_bytes: AtomicUsize,
+}
+
+impl Default for CjsDiscoveryBudget {
+    fn default() -> Self {
+        Self::new(MAX_CJS_DISCOVERY_METADATA_BYTES)
+    }
+}
+
+impl CjsDiscoveryBudget {
+    /// Creates a discovery metadata byte budget capped at `max_bytes`.
+    #[must_use]
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            used_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    /// Returns the configured byte limit.
+    #[must_use]
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// Returns the number of non-cached metadata bytes debited so far.
+    #[must_use]
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Returns the remaining unspent metadata byte budget.
+    #[must_use]
+    pub fn remaining_bytes(&self) -> usize {
+        self.max_bytes.saturating_sub(self.used_bytes())
+    }
+
+    pub(crate) fn try_debit(&self, bytes: u64) -> bool {
+        let Ok(add) = usize::try_from(bytes) else {
+            return false;
+        };
+        let mut cur = self.used_bytes.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = cur.checked_add(add) else {
+                return false;
+            };
+            if next > self.max_bytes {
+                return false;
+            }
+            match self.used_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+}
+
+const MAX_PACKAGE_META_CACHE_ENTRIES: usize = 4_096;
+
+type PackageMetaCacheMap = HashMap<(String, u64), Arc<PackageJson>>;
+
+#[derive(Clone, Default)]
+pub(crate) struct PackageMetaCache {
+    entries: Arc<Mutex<PackageMetaCacheMap>>,
+}
+
+impl std::fmt::Debug for PackageMetaCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PackageMetaCache").finish_non_exhaustive()
+    }
+}
+
+pub(crate) fn load_package_json_cached(
+    cas: &CasStore,
+    pkg_name: &str,
+    rel_path: &str,
+    entry: &TreeFileEntry,
+    cache: Option<&PackageMetaCache>,
+    budget: Option<&CjsDiscoveryBudget>,
+) -> Result<Arc<PackageJson>, ExportsError> {
+    // Reject oversized manifests BEFORE touching CAS, cache, or budget.
+    if entry.size > MAX_PACKAGE_JSON_BYTES as u64 {
+        return Err(ExportsError::InvalidConfig {
+            package: pkg_name.to_owned(),
+            reason: format!(
+                "invalid `{rel_path}`: {}",
+                PackageJsonError::TooLarge {
+                    size: usize::try_from(entry.size).unwrap_or(usize::MAX),
+                }
+            ),
+        });
+    }
+    let key = (entry.sha256.clone(), entry.size);
+    if let Some(cache) = cache
+        && let Ok(guard) = cache.entries.lock()
+        && let Some(parsed) = guard.get(&key)
+    {
+        return Ok(Arc::clone(parsed));
+    }
+    if let Some(budget) = budget
+        && !budget.try_debit(entry.size)
+    {
+        return Err(ExportsError::InvalidConfig {
+            package: pkg_name.to_owned(),
+            reason: format!(
+                "CJS discovery metadata budget ({}-byte limit) exceeded reading `{rel_path}`",
+                budget.max_bytes()
+            ),
+        });
+    }
+    let parsed =
+        read_package_json_from_cas(cas, &entry.sha256, entry.size).map_err(|err| match err {
+            CasPackageJsonError::Cas(cas_err) => ExportsError::Cas(cas_err),
+            CasPackageJsonError::PackageJson(pkg_err) => ExportsError::InvalidConfig {
+                package: pkg_name.to_owned(),
+                reason: format!("invalid `{rel_path}`: {pkg_err}"),
+            },
+        })?;
+    let arc = Arc::new(parsed);
+    if let Some(cache) = cache
+        && let Ok(mut guard) = cache.entries.lock()
+        && guard.len() < MAX_PACKAGE_META_CACHE_ENTRIES
+    {
+        guard.insert(key, Arc::clone(&arc));
+    }
+    Ok(arc)
+}
 
 /// Export/import conditions for [`ResolveMode::EsmOnly`] (`--no-npm-cjs`).
 ///
@@ -216,11 +368,22 @@ impl ExportsResolver {
         pkg_name: &str,
         subpath: Option<&str>,
     ) -> Result<ResolvedPackageFile, ExportsError> {
+        Self::resolve_package_entry_cached(tree, cas, pkg_json, pkg_name, subpath, None)
+    }
+
+    pub(crate) fn resolve_package_entry_cached(
+        tree: &PackageTree,
+        cas: &CasStore,
+        pkg_json: &PackageJson,
+        pkg_name: &str,
+        subpath: Option<&str>,
+        cache: Option<&PackageMetaCache>,
+    ) -> Result<ResolvedPackageFile, ExportsError> {
         let rel_path = match &pkg_json.exports {
             Some(exports) => resolve_exports_field(exports, pkg_name, subpath)?,
             None => resolve_legacy_fallback(tree, pkg_json, pkg_name, subpath)?,
         };
-        classify_tree_file(tree, cas, pkg_name, &rel_path)
+        classify_tree_file_cached(tree, cas, pkg_name, &rel_path, cache)
     }
 
     /// Resolves an `"exports"` field to a normalized package-relative target
@@ -247,8 +410,19 @@ impl ExportsResolver {
         pkg_name: &str,
         specifier: &str,
     ) -> Result<PackageImportTarget, ExportsError> {
+        Self::resolve_package_import_cached(tree, cas, pkg_json, pkg_name, specifier, None)
+    }
+
+    pub(crate) fn resolve_package_import_cached(
+        tree: &PackageTree,
+        cas: &CasStore,
+        pkg_json: &PackageJson,
+        pkg_name: &str,
+        specifier: &str,
+        cache: Option<&PackageMetaCache>,
+    ) -> Result<PackageImportTarget, ExportsError> {
         resolve_import_impl(
-            Some((tree, cas)),
+            Some((tree, cas, cache)),
             None,
             pkg_json,
             pkg_name,
@@ -288,6 +462,17 @@ impl ExportsResolver {
         pkg_name: &str,
         rel_path: &str,
     ) -> Result<PackageType, ExportsError> {
+        Self::nearest_package_type_cached(tree, cas, pkg_name, rel_path, None, None)
+    }
+
+    pub(crate) fn nearest_package_type_cached(
+        tree: &PackageTree,
+        cas: &CasStore,
+        pkg_name: &str,
+        rel_path: &str,
+        cache: Option<&PackageMetaCache>,
+        budget: Option<&CjsDiscoveryBudget>,
+    ) -> Result<PackageType, ExportsError> {
         let mut dir = match rel_path.rsplit_once('/') {
             Some((parent, _)) => parent,
             None => "",
@@ -300,13 +485,8 @@ impl ExportsResolver {
                 format!("{dir}/package.json")
             };
             if let Some(entry) = tree.get_file(&candidate) {
-                let bytes = cas.read_verified(&entry.sha256, entry.size)?;
-                let parsed = PackageJson::parse_bytes(&bytes).map_err(|err| {
-                    ExportsError::InvalidConfig {
-                        package: pkg_name.to_owned(),
-                        reason: format!("invalid `{candidate}`: {err}"),
-                    }
-                })?;
+                let parsed =
+                    load_package_json_cached(cas, pkg_name, &candidate, entry, cache, budget)?;
                 return Ok(parsed.package_type);
             }
             if dir.is_empty() {
@@ -329,7 +509,17 @@ impl ExportsResolver {
         pkg_name: &str,
         rel_path: &str,
     ) -> Result<ResolvedPackageFile, ExportsError> {
-        classify_tree_file(tree, cas, pkg_name, rel_path)
+        Self::classify_file_cached(tree, cas, pkg_name, rel_path, None)
+    }
+
+    pub(crate) fn classify_file_cached(
+        tree: &PackageTree,
+        cas: &CasStore,
+        pkg_name: &str,
+        rel_path: &str,
+        cache: Option<&PackageMetaCache>,
+    ) -> Result<ResolvedPackageFile, ExportsError> {
+        classify_tree_file_cached(tree, cas, pkg_name, rel_path, cache)
     }
 
     /// Returns `rel_path` when it is an import-attribute asset that exists in
@@ -378,11 +568,44 @@ impl ExportsResolver {
         subpath: Option<&str>,
         mode: ResolveMode,
     ) -> Result<ResolvedNpmTarget, ExportsError> {
+        Self::resolve_package_target_cached(
+            tree, cas, pkg_json, pkg_name, subpath, mode, None, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_package_target_cached(
+        tree: &PackageTree,
+        cas: &CasStore,
+        pkg_json: &PackageJson,
+        pkg_name: &str,
+        subpath: Option<&str>,
+        mode: ResolveMode,
+        cache: Option<&PackageMetaCache>,
+        budget: Option<&CjsDiscoveryBudget>,
+    ) -> Result<ResolvedNpmTarget, ExportsError> {
         if mode == ResolveMode::EsmOnly {
-            let file = Self::resolve_package_entry(tree, cas, pkg_json, pkg_name, subpath)?;
+            let file =
+                Self::resolve_package_entry_cached(tree, cas, pkg_json, pkg_name, subpath, cache)?;
             return target_from_esm_file(tree, pkg_name, file);
         }
-        cjs_mode::resolve_package_target(tree, cas, pkg_json, pkg_name, subpath, mode)
+        cjs_mode::resolve_package_target(
+            tree, cas, pkg_json, pkg_name, subpath, mode, cache, budget,
+        )
+    }
+
+    /// Resolves a package root while preserving `Blocked` (explicit `null`)
+    /// vs `Miss` (no matching condition or absent `"."` entry).
+    pub(crate) fn resolve_package_root_outcome_cached(
+        tree: &PackageTree,
+        cas: &CasStore,
+        pkg_json: &PackageJson,
+        pkg_name: &str,
+        mode: ResolveMode,
+        cache: Option<&PackageMetaCache>,
+        budget: Option<&CjsDiscoveryBudget>,
+    ) -> Result<RootExportOutcome, ExportsError> {
+        cjs_mode::resolve_package_root_outcome(tree, cas, pkg_json, pkg_name, mode, cache, budget)
     }
 
     /// Classifies `rel_path` inside `tree`.
@@ -400,11 +623,25 @@ impl ExportsResolver {
         mode: ResolveMode,
         probe: bool,
     ) -> Result<ResolvedNpmTarget, ExportsError> {
+        Self::classify_npm_path_cached(tree, cas, pkg_name, rel_path, mode, probe, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn classify_npm_path_cached(
+        tree: &PackageTree,
+        cas: &CasStore,
+        pkg_name: &str,
+        rel_path: &str,
+        mode: ResolveMode,
+        probe: bool,
+        cache: Option<&PackageMetaCache>,
+        budget: Option<&CjsDiscoveryBudget>,
+    ) -> Result<ResolvedNpmTarget, ExportsError> {
         if mode == ResolveMode::EsmOnly {
-            let file = Self::classify_file(tree, cas, pkg_name, rel_path)?;
+            let file = Self::classify_file_cached(tree, cas, pkg_name, rel_path, cache)?;
             return target_from_esm_file(tree, pkg_name, file);
         }
-        cjs_mode::classify_npm_path(tree, cas, pkg_name, rel_path, mode, probe)
+        cjs_mode::classify_npm_path(tree, cas, pkg_name, rel_path, mode, probe, cache, budget)
     }
 
     /// Resolves a `#...` import under `mode`.
@@ -419,7 +656,25 @@ impl ExportsResolver {
         specifier: &str,
         mode: ResolveMode,
     ) -> Result<NpmImportTarget, ExportsError> {
-        cjs_mode::resolve_package_import_target(tree, cas, pkg_json, pkg_name, specifier, mode)
+        Self::resolve_package_import_target_cached(
+            tree, cas, pkg_json, pkg_name, specifier, mode, None, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_package_import_target_cached(
+        tree: &PackageTree,
+        cas: &CasStore,
+        pkg_json: &PackageJson,
+        pkg_name: &str,
+        specifier: &str,
+        mode: ResolveMode,
+        cache: Option<&PackageMetaCache>,
+        budget: Option<&CjsDiscoveryBudget>,
+    ) -> Result<NpmImportTarget, ExportsError> {
+        cjs_mode::resolve_package_import_target(
+            tree, cas, pkg_json, pkg_name, specifier, mode, cache, budget,
+        )
     }
 }
 
@@ -438,7 +693,7 @@ pub enum NpmImportTarget {
 }
 
 fn resolve_import_impl(
-    package_store: Option<(&PackageTree, &CasStore)>,
+    package_store: Option<(&PackageTree, &CasStore, Option<&PackageMetaCache>)>,
     project_root: Option<&Path>,
     pkg_json: &PackageJson,
     pkg_name: &str,
@@ -473,8 +728,8 @@ fn resolve_import_impl(
 
     if let Some(rel) = target.strip_prefix("./") {
         let clean = normalize_target_rel(pkg_name, &target, rel)?;
-        if let Some((tree, cas)) = package_store {
-            let resolved = classify_tree_file(tree, cas, pkg_name, &clean)?;
+        if let Some((tree, cas, cache)) = package_store {
+            let resolved = classify_tree_file_cached(tree, cas, pkg_name, &clean, cache)?;
             return Ok(PackageImportTarget::InternalFile(resolved));
         }
         let (classify_path, package_type) = match project_root {
@@ -578,11 +833,12 @@ pub(crate) fn nearest_project_package_type(
     Ok(root_package_type)
 }
 
-fn classify_tree_file(
+fn classify_tree_file_cached(
     tree: &PackageTree,
     cas: &CasStore,
     pkg_name: &str,
     rel_path: &str,
+    cache: Option<&PackageMetaCache>,
 ) -> Result<ResolvedPackageFile, ExportsError> {
     if tree.is_skipped_native(rel_path) {
         return Err(ExportsError::ExcludedNativeBinary {
@@ -596,7 +852,8 @@ fn classify_tree_file(
             target: rel_path.to_owned(),
         });
     }
-    let package_type = ExportsResolver::nearest_package_type(tree, cas, pkg_name, rel_path)?;
+    let package_type =
+        ExportsResolver::nearest_package_type_cached(tree, cas, pkg_name, rel_path, cache, None)?;
     let format = package_module_format(Path::new(rel_path), package_type).map_err(|reason| {
         ExportsError::UnsupportedModuleFormat {
             package: pkg_name.to_owned(),

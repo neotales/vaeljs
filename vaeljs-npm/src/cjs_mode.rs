@@ -14,9 +14,10 @@ use std::path::Path;
 use vaeljs_module_policy::{NpmLoadKind, npm_load_kind};
 
 use super::{
-    ACTIVE_CONDITIONS, ExportsError, ExportsField, NODE_IMPORT_CONDITIONS, NpmImportTarget,
-    PackageJson, REQUIRE_CONDITIONS, ResolveMode, ResolvedNpmTarget, TargetOutcome,
-    normalize_target_rel, resolve_map_lookup_outcome, resolve_target_outcome,
+    ACTIVE_CONDITIONS, CjsDiscoveryBudget, ExportsError, ExportsField, NODE_IMPORT_CONDITIONS,
+    NpmImportTarget, PackageJson, PackageMetaCache, REQUIRE_CONDITIONS, ResolveMode,
+    ResolvedNpmTarget, TargetOutcome, load_package_json_cached, normalize_target_rel,
+    resolve_map_lookup_outcome, resolve_target_outcome,
 };
 use crate::cas::CasStore;
 use crate::specifier::{has_windows_drive_prefix, split_bare_package_specifier, validate_subpath};
@@ -38,6 +39,13 @@ struct CjsTarget {
     directory: bool,
 }
 
+pub(crate) enum RootExportOutcome {
+    Found(ResolvedNpmTarget),
+    Blocked(ExportsError),
+    Miss,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_package_target(
     tree: &PackageTree,
     cas: &CasStore,
@@ -45,23 +53,74 @@ pub(super) fn resolve_package_target(
     pkg_name: &str,
     subpath: Option<&str>,
     mode: ResolveMode,
+    cache: Option<&PackageMetaCache>,
+    budget: Option<&CjsDiscoveryBudget>,
 ) -> Result<ResolvedNpmTarget, ExportsError> {
     let rel_path = match &pkg_json.exports {
         Some(exports) => {
             let target = resolve_exports_for_mode(exports, pkg_name, subpath, mode)?;
             if target.directory {
-                require_probed(tree, cas, pkg_name, &target.path, mode)?
+                require_probed(tree, cas, pkg_name, &target.path, mode, cache, budget)?
             } else {
                 target.path
             }
         }
-        None => resolve_legacy_for_mode(tree, cas, pkg_json, pkg_name, subpath, mode)?,
+        None => {
+            resolve_legacy_for_mode(tree, cas, pkg_json, pkg_name, subpath, mode, cache, budget)?
+        }
     };
     // Non-directory export targets stay exact. Directory and legacy targets
     // were probed above.
-    classify_existing(tree, cas, pkg_name, &rel_path, mode)
+    classify_existing(tree, cas, pkg_name, &rel_path, mode, cache, budget)
 }
 
+pub(super) fn resolve_package_root_outcome(
+    tree: &PackageTree,
+    cas: &CasStore,
+    pkg_json: &PackageJson,
+    pkg_name: &str,
+    mode: ResolveMode,
+    cache: Option<&PackageMetaCache>,
+    budget: Option<&CjsDiscoveryBudget>,
+) -> Result<RootExportOutcome, ExportsError> {
+    let Some(exports) = &pkg_json.exports else {
+        let rel_path =
+            resolve_legacy_for_mode(tree, cas, pkg_json, pkg_name, None, mode, cache, budget)?;
+        return Ok(RootExportOutcome::Found(classify_existing(
+            tree, cas, pkg_name, &rel_path, mode, cache, budget,
+        )?));
+    };
+    let primary = primary_conditions(mode);
+    let target = match lookup_exports(exports, pkg_name, None, primary)? {
+        ExportHit::Found(path) => path,
+        ExportHit::Blocked => return Ok(RootExportOutcome::Blocked(not_exported(pkg_name, None))),
+        ExportHit::Miss => {
+            if mode == ResolveMode::EsmWithCjs {
+                match lookup_exports(exports, pkg_name, None, REQUIRE_CONDITIONS)? {
+                    ExportHit::Found(path) => path,
+                    ExportHit::Blocked => {
+                        return Ok(RootExportOutcome::Blocked(not_exported(pkg_name, None)));
+                    }
+                    ExportHit::Miss => {
+                        return Ok(RootExportOutcome::Miss);
+                    }
+                }
+            } else {
+                return Ok(RootExportOutcome::Miss);
+            }
+        }
+    };
+    let rel_path = if target.directory {
+        require_probed(tree, cas, pkg_name, &target.path, mode, cache, budget)?
+    } else {
+        target.path
+    };
+    Ok(RootExportOutcome::Found(classify_existing(
+        tree, cas, pkg_name, &rel_path, mode, cache, budget,
+    )?))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn classify_npm_path(
     tree: &PackageTree,
     cas: &CasStore,
@@ -69,21 +128,33 @@ pub(super) fn classify_npm_path(
     rel_path: &str,
     mode: ResolveMode,
     probe: bool,
+    cache: Option<&PackageMetaCache>,
+    budget: Option<&CjsDiscoveryBudget>,
 ) -> Result<ResolvedNpmTarget, ExportsError> {
     reject_native(pkg_name, rel_path, tree)?;
     let resolved = if probe {
-        probe_path(tree, cas, pkg_name, rel_path, mode, 0, &mut BTreeSet::new())?.ok_or_else(
-            || ExportsError::MissingTargetFile {
-                package: pkg_name.to_owned(),
-                target: rel_path.to_owned(),
-            },
+        probe_path(
+            tree,
+            cas,
+            pkg_name,
+            rel_path,
+            mode,
+            0,
+            &mut BTreeSet::new(),
+            cache,
+            budget,
         )?
+        .ok_or_else(|| ExportsError::MissingTargetFile {
+            package: pkg_name.to_owned(),
+            target: rel_path.to_owned(),
+        })?
     } else {
         rel_path.to_owned()
     };
-    classify_existing(tree, cas, pkg_name, &resolved, mode)
+    classify_existing(tree, cas, pkg_name, &resolved, mode, cache, budget)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_package_import_target(
     tree: &PackageTree,
     cas: &CasStore,
@@ -91,6 +162,8 @@ pub(super) fn resolve_package_import_target(
     pkg_name: &str,
     specifier: &str,
     mode: ResolveMode,
+    cache: Option<&PackageMetaCache>,
+    budget: Option<&CjsDiscoveryBudget>,
 ) -> Result<NpmImportTarget, ExportsError> {
     if !specifier.starts_with('#') || specifier == "#" || specifier.starts_with("#/") {
         return Err(ExportsError::PackageImportNotDefined {
@@ -148,7 +221,7 @@ pub(super) fn resolve_package_import_target(
     if let Some(rel) = target.strip_prefix("./") {
         let clean = normalize_target_rel(pkg_name, &target, rel)?;
         let probe = matches!(mode, ResolveMode::CjsRequire | ResolveMode::CjsRequireEsm);
-        let resolved = classify_npm_path(tree, cas, pkg_name, &clean, mode, probe)?;
+        let resolved = classify_npm_path(tree, cas, pkg_name, &clean, mode, probe, cache, budget)?;
         return Ok(NpmImportTarget::Internal(resolved));
     }
     if target.starts_with('/') || target.starts_with("../") {
@@ -301,6 +374,7 @@ fn outcome_to_hit(outcome: TargetOutcome, pkg_name: &str) -> Result<ExportHit, E
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_legacy_for_mode(
     tree: &PackageTree,
     cas: &CasStore,
@@ -308,6 +382,8 @@ fn resolve_legacy_for_mode(
     pkg_name: &str,
     subpath: Option<&str>,
     mode: ResolveMode,
+    cache: Option<&PackageMetaCache>,
+    budget: Option<&CjsDiscoveryBudget>,
 ) -> Result<String, ExportsError> {
     if let Some(sub) = subpath {
         let clean = validate_subpath(sub).map_err(|err| ExportsError::InvalidTarget {
@@ -322,7 +398,7 @@ fn resolve_legacy_for_mode(
         // [`classify_npm_path`].
         return match mode {
             ResolveMode::CjsRequire | ResolveMode::CjsRequireEsm | ResolveMode::EsmWithCjs => {
-                require_probed(tree, cas, pkg_name, &clean, mode)
+                require_probed(tree, cas, pkg_name, &clean, mode, cache, budget)
             }
             ResolveMode::EsmOnly => Ok(clean),
         };
@@ -333,7 +409,7 @@ fn resolve_legacy_for_mode(
             if let Some(main) = &pkg_json.main
                 && let Some(clean) = legacy_rel(pkg_name, main)?
             {
-                return require_probed(tree, cas, pkg_name, &clean, mode);
+                return require_probed(tree, cas, pkg_name, &clean, mode, cache, budget);
             }
             first_existing(
                 tree,
@@ -349,12 +425,12 @@ fn resolve_legacy_for_mode(
             if let Some(main) = &pkg_json.main
                 && let Some(clean) = legacy_rel(pkg_name, main)?
             {
-                return probe_legacy_entry(tree, cas, pkg_name, &clean, mode);
+                return probe_legacy_entry(tree, cas, pkg_name, &clean, mode, cache, budget);
             }
             if let Some(module_entry) = &pkg_json.module
                 && let Some(clean) = legacy_rel(pkg_name, module_entry)?
             {
-                return probe_legacy_entry(tree, cas, pkg_name, &clean, mode);
+                return probe_legacy_entry(tree, cas, pkg_name, &clean, mode, cache, budget);
             }
             if tree.get_file("index.mjs").is_some() {
                 return Ok("index.mjs".to_owned());
@@ -448,11 +524,13 @@ fn probe_legacy_entry(
     pkg_name: &str,
     rel: &str,
     mode: ResolveMode,
+    cache: Option<&PackageMetaCache>,
+    budget: Option<&CjsDiscoveryBudget>,
 ) -> Result<String, ExportsError> {
     if tree.get_file(rel).is_some() {
         return Ok(rel.to_owned());
     }
-    require_probed(tree, cas, pkg_name, rel, mode)
+    require_probed(tree, cas, pkg_name, rel, mode, cache, budget)
 }
 
 fn require_probed(
@@ -461,13 +539,24 @@ fn require_probed(
     pkg_name: &str,
     rel: &str,
     mode: ResolveMode,
+    cache: Option<&PackageMetaCache>,
+    budget: Option<&CjsDiscoveryBudget>,
 ) -> Result<String, ExportsError> {
     reject_native(pkg_name, rel, tree)?;
-    probe_path(tree, cas, pkg_name, rel, mode, 0, &mut BTreeSet::new())?.ok_or_else(|| {
-        ExportsError::MissingTargetFile {
-            package: pkg_name.to_owned(),
-            target: rel.to_owned(),
-        }
+    probe_path(
+        tree,
+        cas,
+        pkg_name,
+        rel,
+        mode,
+        0,
+        &mut BTreeSet::new(),
+        cache,
+        budget,
+    )?
+    .ok_or_else(|| ExportsError::MissingTargetFile {
+        package: pkg_name.to_owned(),
+        target: rel.to_owned(),
     })
 }
 
@@ -487,6 +576,7 @@ fn first_existing(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn probe_path(
     tree: &PackageTree,
     cas: &CasStore,
@@ -495,6 +585,8 @@ fn probe_path(
     mode: ResolveMode,
     depth: u8,
     seen_pkg_json: &mut BTreeSet<String>,
+    cache: Option<&PackageMetaCache>,
+    budget: Option<&CjsDiscoveryBudget>,
 ) -> Result<Option<String>, ExportsError> {
     if depth > MAX_PROBE_DEPTH {
         return Ok(None);
@@ -525,17 +617,20 @@ fn probe_path(
     if seen_pkg_json.insert(pkg_json_path.clone())
         && let Some(entry) = tree.get_file(&pkg_json_path)
     {
-        let bytes = cas.read_verified(&entry.sha256, entry.size)?;
-        let parsed =
-            PackageJson::parse_bytes(&bytes).map_err(|err| ExportsError::InvalidConfig {
-                package: pkg_name.to_owned(),
-                reason: format!("invalid `{pkg_json_path}`: {err}"),
-            })?;
+        let parsed = load_package_json_cached(cas, pkg_name, &pkg_json_path, entry, cache, budget)?;
         if let Some(nested) = nested_entry(&parsed, mode) {
             let joined = join_package_rel(pkg_name, rel, nested)?;
-            if let Some(found) =
-                probe_path(tree, cas, pkg_name, &joined, mode, depth + 1, seen_pkg_json)?
-            {
+            if let Some(found) = probe_path(
+                tree,
+                cas,
+                pkg_name,
+                &joined,
+                mode,
+                depth + 1,
+                seen_pkg_json,
+                cache,
+                budget,
+            )? {
                 return Ok(Some(found));
             }
         }
@@ -628,6 +723,8 @@ fn classify_existing(
     pkg_name: &str,
     rel_path: &str,
     mode: ResolveMode,
+    cache: Option<&PackageMetaCache>,
+    budget: Option<&CjsDiscoveryBudget>,
 ) -> Result<ResolvedNpmTarget, ExportsError> {
     reject_native(pkg_name, rel_path, tree)?;
     let entry = tree
@@ -636,7 +733,9 @@ fn classify_existing(
             package: pkg_name.to_owned(),
             target: rel_path.to_owned(),
         })?;
-    let package_type = super::ExportsResolver::nearest_package_type(tree, cas, pkg_name, rel_path)?;
+    let package_type = super::ExportsResolver::nearest_package_type_cached(
+        tree, cas, pkg_name, rel_path, cache, budget,
+    )?;
     let load_kind = npm_load_kind(Path::new(rel_path), package_type).map_err(|reason| {
         ExportsError::UnsupportedModuleFormat {
             package: pkg_name.to_owned(),
