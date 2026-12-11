@@ -4,7 +4,17 @@ import process from "node:process";
 import { tmpdir } from "node:os";
 import { platform } from "vael:os";
 import { join } from "vael:path";
-import { exists, mkdir, realpath, remove, writeTextFile } from "vael:fs";
+import { isNotFoundError, statSync, mkdirSync, realpathSync, rmSync, writeTextFileSync } from "vael:fs";
+/** Return whether a path exists; propagate other filesystem errors. */
+function pathExists(path) {
+    try {
+        statSync(path);
+        return true;
+    } catch (error) {
+        if (isNotFoundError(error)) return false;
+        throw error;
+    }
+}
 import { v4 } from "vael:uuid";
 import * as execMod from "vael:exec";
 import {
@@ -61,7 +71,7 @@ const VJS_BIN = process.argv[0];
 
 function withTempDir(fn) {
     const root = join(tmpdir(), `vaeljs-exec-test-${v4()}`);
-    mkdir(root, { recursive: true });
+    mkdirSync(root, { recursive: true });
     let threw = false;
     try {
         return fn(root);
@@ -69,15 +79,15 @@ function withTempDir(fn) {
         threw = true;
         throw err;
     } finally {
-        if (exists(root)) {
+        if (pathExists(root)) {
             if (threw) {
                 try {
-                    remove(root, { recursive: true });
+                    rmSync(root, { recursive: true });
                 } catch {
                     // Never mask the original failure thrown by `fn`.
                 }
             } else {
-                remove(root, { recursive: true });
+                rmSync(root, { recursive: true });
             }
         }
     }
@@ -215,7 +225,7 @@ test("execSync and runSync execute binaries, decode Output, and resist shell inj
     withTempDir((dir) => {
         // Filenames with shell metacharacters must be passed verbatim as argv without shell execution.
         const dangerousScript = join(dir, "safe; echo INJECTED.js");
-        writeTextFile(dangerousScript, 'console.log("SAFE_ARGV_ONLY");\n');
+        writeTextFileSync(dangerousScript, 'console.log("SAFE_ARGV_ONLY");\n');
 
         const safeOut = execSync([VJS_BIN, dangerousScript]).validate();
         assert.strictEquals(safeOut.text().trim(), "SAFE_ARGV_ONLY");
@@ -230,7 +240,7 @@ test("execSync and runSync execute binaries, decode Output, and resist shell inj
 test("Output.validate throws CommandError and missing binaries throw NotFoundOnPathError", () => {
     withTempDir((dir) => {
         const failScript = join(dir, "fail7.js");
-        writeTextFile(
+        writeTextFileSync(
             failScript,
             'import process from "node:process";\nconsole.error("stderr-line");\nprocess.exit(7);\n',
         );
@@ -274,10 +284,10 @@ test("Output.validate throws CommandError and missing binaries throw NotFoundOnP
 test("envClear, env, cwd, stdin piping, and timeout work deterministically", () => {
     withTempDir((dir) => {
         const workDir = join(dir, "work");
-        mkdir(workDir, { recursive: true });
+        mkdirSync(workDir, { recursive: true });
 
         const envScript = join(dir, "env_check.js");
-        writeTextFile(
+        writeTextFileSync(
             envScript,
             [
                 'import process from "node:process";',
@@ -293,7 +303,7 @@ test("envClear, env, cwd, stdin piping, and timeout work deterministically", () 
         const prevInherited = process.env.VAEL_TEST_INHERITED;
         process.env.VAEL_TEST_INHERITED = "from-parent";
         try {
-            const absBin = realpath(whichSync(VJS_BIN));
+            const absBin = realpathSync(whichSync(VJS_BIN));
             assert.ok(typeof absBin === "string" && absBin.length > 0);
             const out = cmd(absBin)
                 .arg(envScript)
@@ -309,7 +319,7 @@ test("envClear, env, cwd, stdin piping, and timeout work deterministically", () 
             assert.strictEquals(parsed.keep, "yes");
             assert.strictEquals(parsed.removed, null);
             assert.strictEquals(parsed.inherited, null);
-            assert.strictEquals(realpath(parsed.cwd), realpath(workDir));
+            assert.strictEquals(realpathSync(parsed.cwd), realpathSync(workDir));
         } finally {
             if (prevInherited === undefined) {
                 delete process.env.VAEL_TEST_INHERITED;
@@ -324,7 +334,7 @@ test("envClear, env, cwd, stdin piping, and timeout work deterministically", () 
         assert.ok(stdinOut.text().includes("vael-stdin-line"));
 
         const slowScript = join(dir, "slow.js");
-        writeTextFile(slowScript, "const end = Date.now() + 5000;\nwhile (Date.now() < end) {}\n");
+        writeTextFileSync(slowScript, "const end = Date.now() + 5000;\nwhile (Date.now() < end) {}\n");
 
         const timedOut = execSync([VJS_BIN, slowScript], { timeout: 100, killGrace: 50 });
         assert.strictEquals(timedOut.timedOut, true);
@@ -380,7 +390,7 @@ test("lockFileSync enforces exclusive/shared locks, nonBlocking, unlock, and Sym
 });
 
 test("PathFinder registry and global/per-instance command loggers work across engines", () => {
-    const absSelf = realpath(whichSync(VJS_BIN));
+    const absSelf = realpathSync(whichSync(VJS_BIN));
     try {
         const pf = new PathFinder();
         pf.set("SelfTool", {
@@ -449,9 +459,9 @@ test("PathFinder registry and global/per-instance command loggers work across en
         withTempDir((dir) => {
             const marker = join(dir, "vetoed.txt");
             const script = join(dir, "write_marker.js");
-            writeTextFile(
+            writeTextFileSync(
                 script,
-                `import { writeTextFile } from "vael:fs"; writeTextFile(${JSON.stringify(marker)}, "ran");`,
+                `import { writeTextFileSync } from "vael:fs"; writeTextFileSync(${JSON.stringify(marker)}, "ran");`,
             );
             assert.throws(
                 () =>
@@ -462,7 +472,7 @@ test("PathFinder registry and global/per-instance command loggers work across en
                         .outputSync(),
                 Error,
             );
-            assert.strictEquals(exists(marker), false);
+            assert.strictEquals(pathExists(marker), false);
         });
     } finally {
         clearLoggers();
@@ -485,7 +495,7 @@ test("async exec, which, lockFile, and spawn APIs", async () => {
     assert.strictEquals(childOut.success, true);
 
     const dir = join(tmpdir(), `vaeljs-exec-async-${v4()}`);
-    mkdir(dir, { recursive: true });
+    mkdirSync(dir, { recursive: true });
     try {
         const lock = await execMod.lockFile(join(dir, "async.lock"), {
             mode: "exclusive",
@@ -494,6 +504,6 @@ test("async exec, which, lockFile, and spawn APIs", async () => {
         assert.ok(lock instanceof FileLock);
         lock.unlock();
     } finally {
-        remove(dir, { recursive: true });
+        rmSync(dir, { recursive: true });
     }
 });

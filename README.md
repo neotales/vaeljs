@@ -81,7 +81,7 @@ Built-ins are imported strictly by canonical `vael:*` or `node:*` specifiers (ba
 | `vael:redis`, `vael:nats`, `vael:amqp` | Opt-in (`vael-redis`, `vael-nats`, `vael-amqp`, or `vael-messaging`) pure-Rust Redis RESP2/3, NATS + JetStream, and AMQP 0-9-1 clients over TCP/rustls | `vjs` (opt-in) | [all modules](https://vaeljs.com/modules/overview/) |
 | `vael:template` | Go `text/template` + Sprig helpers with `htmlEscape` | Both | [vael:template](https://vaeljs.com/modules/vael-template/) |
 | `vael:archive` | Hardened `tar`, `tar.gz`, `tar.zst`, and `zip` pack/unpack/list/read/extract/create (8 sync + 4 async) | Both | [vael:archive](https://vaeljs.com/modules/vael-archive/) |
-| `vael:fs`, `vael:fs/acl` | Bounded sync filesystem ops, `writeFileAtomic`, POSIX modes/ACLs, xattrs, and Windows DACLs | Both | [vael:fs](https://vaeljs.com/modules/vael-fs/) |
+| `vael:fs`, `vael:fs/acl` | Async-first filesystem ops with `*Sync` counterparts, `writeFileAtomic`/`writeFileAtomicSync`, POSIX modes/ACLs, xattrs, and Windows DACLs | Both | [vael:fs](https://vaeljs.com/modules/vael-fs/) |
 | `vael:ssh` | Async-first (`connect` / `conn.exec` / `conn.sftp.*`) and `*Sync` (`connectSync` / `execSync` / `conn.sftp.*Sync`), `agentSocket` / Windows pipe agent, mandatory host trust (`hostKey` / `knownHosts`) | Both | [vael:ssh](https://vaeljs.com/modules/vael-ssh/) |
 | `vael:crypto` | AES-GCM/CBC, SHA-2, HMAC, BLAKE2b/2s/3, PBKDF2, bcrypt, Shamir (18 sync + 7 async) | Both | [vael:crypto](https://vaeljs.com/modules/vael-crypto/) |
 | `vael:age` | X25519 binary age v1 encryption & decryption | `vjs` | [vael:age](https://vaeljs.com/modules/vael-age/) |
@@ -183,3 +183,5 @@ The VaelJS documentation site lives at [**vaeljs.com**](https://vaeljs.com) and 
 ## Licence 📜
 
 [MIT](LICENSE.md). See [LICENSE.md](LICENSE.md). Third-party notices ship in [`vaeljs-core/THIRD_PARTY_NOTICES.md`](vaeljs-core/THIRD_PARTY_NOTICES.md), [`vaeljs-lite-core/THIRD_PARTY_NOTICES.md`](vaeljs-lite-core/THIRD_PARTY_NOTICES.md), and [`vaeljs-dbapi/THIRD_PARTY_NOTICES.md`](vaeljs-dbapi/THIRD_PARTY_NOTICES.md).
+
+`vael:fs` provides async-first I/O and `*Sync` counterparts, including `rm`/`rmSync`, `readdir`/`readdirSync`, `FsFile`, `walk`, `expandGlob`, `writeFileAtomic`/`writeFileAtomicSync`, and the `isNotFoundError`, `isAlreadyExistsError`, and `isPermissionDeniedError` predicates. The wasm32 virtual filesystem exposes the same API, with unsupported native capabilities reported as errors.

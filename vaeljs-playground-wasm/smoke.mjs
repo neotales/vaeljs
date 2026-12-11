@@ -266,19 +266,20 @@ console.log(u4[14], u7[14]);
     entry: "/main.ts",
     files: {
       "/main.ts": `
-import { exists, lstat, mkdir, readDir, readTextFile, realpath, writeFile, writeTextFile } from "vael:fs";
-mkdir("/notes");
-writeTextFile("/notes/hello.txt", "hello virtual fs");
-writeFile("/notes/raw.bin", new Uint8Array([0xff, 0x00]));
-if (!exists("/notes/hello.txt")) throw new Error("missing file");
-if (readTextFile("/notes/hello.txt") !== "hello virtual fs") throw new Error("bad read");
-if (lstat("/notes/hello.txt").size !== 16) throw new Error("bad lstat");
-if (realpath("./notes/hello.txt") !== "/notes/hello.txt") throw new Error("bad realpath");
-const entries = readDir("/notes");
+import * as fs from "vael:fs";
+for (const name of ["exists", "remove", "readDir"]) if (name in fs) throw new Error("obsolete export");
+fs.mkdirSync("/notes");
+fs.writeTextFileSync("/notes/hello.txt", "hello virtual fs");
+fs.writeFileSync("/notes/raw.bin", new Uint8Array([0xff, 0x00]));
+if (!fs.statSync("/notes/hello.txt").isFile) throw new Error("missing file");
+if (fs.readTextFileSync("/notes/hello.txt") !== "hello virtual fs") throw new Error("bad read");
+if (fs.lstatSync("/notes/hello.txt").size !== 16) throw new Error("bad fs.lstatSync");
+if (fs.realpathSync("./notes/hello.txt") !== "/notes/hello.txt") throw new Error("bad fs.realpathSync");
+const entries = [...fs.readdirSync("/notes")];
 if (entries.length !== 2 || entries[0].name !== "hello.txt") throw new Error("bad readDir");
 let code = "";
 try {
-  readTextFile("../etc/passwd");
+  fs.readTextFileSync("../etc/passwd");
 } catch (err) {
   code = err.code;
 }
@@ -369,8 +370,8 @@ test("fails", () => assert(false, "expected failure"));
     entry: "/dyn.js",
     files: {
       "/dyn.js": `
-import { writeTextFile } from "vael:fs";
-writeTextFile("/gen.ts", "(".repeat(70000));
+import { writeTextFileSync } from "vael:fs";
+writeTextFileSync("/gen.ts", "(".repeat(70000));
 await import("/gen.ts");
 `,
     },

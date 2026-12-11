@@ -3,7 +3,7 @@
 
 import test from "vael:test";
 import assert from "vael:assert";
-import { readTextFile } from "vael:fs";
+import { readTextFileSync } from "vael:fs";
 import { dirname, join } from "vael:path";
 import { fileURLToPath } from "node:url";
 
@@ -16,7 +16,7 @@ const POLICY_SHA1 =
 
 /** Read a vendored WPT script relative to the WebCryptoAPI vector directory. */
 function readScript(relativePath) {
-    return readTextFile(join(WEB_CRYPTO_DIR, relativePath));
+    return readTextFileSync(join(WEB_CRYPTO_DIR, relativePath));
 }
 
 /** Compare two `BufferSource` values byte-for-byte. */

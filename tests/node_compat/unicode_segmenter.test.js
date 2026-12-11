@@ -7,7 +7,7 @@
 
 import test from "vael:test";
 import assert from "vael:assert";
-import { readTextFile } from "vael:fs";
+import { readTextFileSync } from "vael:fs";
 import { dirname, join } from "vael:path";
 import { fileURLToPath } from "node:url";
 
@@ -84,7 +84,7 @@ const KNOWN_SENTENCE_TAILORING = new Map();
  * @returns {Array<{ text: string, boundaries: number[] }>}
  */
 function readVectors(file) {
-    return readTextFile(join(BASE, file))
+    return readTextFileSync(join(BASE, file))
         .split(/\r?\n/)
         .flatMap((line) => {
             const content = line.split("#", 1)[0].trim();

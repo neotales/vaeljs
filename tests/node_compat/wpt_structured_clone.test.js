@@ -3,7 +3,7 @@
 
 import test from "vael:test";
 import assert from "vael:assert";
-import { readTextFile } from "vael:fs";
+import { readTextFileSync } from "vael:fs";
 import { dirname, join } from "vael:path";
 import { fileURLToPath } from "node:url";
 
@@ -196,8 +196,8 @@ function createBuffer(type, length, options) {
  */
 function loadBatteryTests() {
     const assertions = createAssertions();
-    const batterySource = readTextFile(join(BATTERY_DIR, "structured-clone-battery-of-tests.js"));
-    const harnessSource = readTextFile(join(BATTERY_DIR, "structured-clone-battery-of-tests-harness.js"));
+    const batterySource = readTextFileSync(join(BATTERY_DIR, "structured-clone-battery-of-tests.js"));
+    const harnessSource = readTextFileSync(join(BATTERY_DIR, "structured-clone-battery-of-tests-harness.js"));
 
     const batteryFactory = new Function(
         "structuredCloneBatteryOfTests",

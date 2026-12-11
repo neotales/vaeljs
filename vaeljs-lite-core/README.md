@@ -216,7 +216,7 @@ fn run_with_manifest() -> Result<(), Box<dyn std::error::Error>> {
 | `vael-fetch` | Yes | `vael:fetch` SSRF-guarded sync + async `fetch`/`download` with `AbortSignal` & progress (`vaeljs-std/fetch`; global WHATWG `fetch()` uses this backend via `HostReactor` with loopback/private IPs permitted). |
 | `vael-fmt` | Yes | `vael:fmt` and subpaths `bytes`, `duration`, `inspect`, `printf`, `strip-ansi-code`. |
 | `vael-freebsd` | Yes | Both `vael:freebsd/*` modules (`jails`, `rc`; native-only). |
-| `vael-fs` | Yes | `vael:fs` and `vael:fs/acl` synchronous filesystem/ACL ops (`vaeljs-std/fs`). |
+| `vael-fs` | Yes | `vael:fs` async-first filesystem ops with `*Sync` counterparts and `vael:fs/acl` ACL ops (`vaeljs-std/fs`). |
 | `vael-html` | Yes | `vael:html` synchronous HTML5 parser, CSS selector queries, and DOM manipulation (Wasm-compatible). |
 | `vael-linux` | Yes | All 4 `vael:linux/*` modules (`keyring`, `libsecret`, `mounts`, `systemd`; native-only). |
 | `vael-os` | Yes | `vael:os` (pure constants), `vael:os/dirs`, and native-only host `vael:os/{release,user,signals,sysinfo,proc}`. |
@@ -282,3 +282,5 @@ cargo doc -p vaeljs-lite-core --no-deps
 
 ## Licence 📜
 MIT. See [LICENSE.md](LICENSE.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+`vael:fs` provides async-first I/O and `*Sync` counterparts, including `rm`/`rmSync`, `readdir`/`readdirSync`, `FsFile`, `walk`, `expandGlob`, `writeFileAtomic`/`writeFileAtomicSync`, and the `isNotFoundError`, `isAlreadyExistsError`, and `isPermissionDeniedError` predicates. The wasm32 virtual filesystem exposes the same API, with unsupported native capabilities reported as errors.

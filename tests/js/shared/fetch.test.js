@@ -2,7 +2,17 @@ import test from "vael:test";
 import assert from "vael:assert";
 import { tmpdir } from "node:os";
 import { join } from "vael:path";
-import { exists, mkdir, remove } from "vael:fs";
+import { isNotFoundError, statSync, mkdirSync, rmSync } from "vael:fs";
+/** Return whether a path exists; propagate other filesystem errors. */
+function pathExists(path) {
+    try {
+        statSync(path);
+        return true;
+    } catch (error) {
+        if (isNotFoundError(error)) return false;
+        throw error;
+    }
+}
 import { v4 } from "vael:uuid";
 import * as fetchMod from "vael:fetch";
 import { FetchError, download, downloadSync, fetch, fetchSync } from "vael:fetch";
@@ -11,7 +21,7 @@ const EXPECTED_EXPORTS = ["FetchError", "download", "downloadSync", "fetch", "fe
 
 function withTempDir(fn) {
     const root = join(tmpdir(), `vaeljs-fetch-test-${v4()}`);
-    mkdir(root, { recursive: true });
+    mkdirSync(root, { recursive: true });
     let threw = false;
     try {
         return fn(root);
@@ -19,15 +29,15 @@ function withTempDir(fn) {
         threw = true;
         throw err;
     } finally {
-        if (exists(root)) {
+        if (pathExists(root)) {
             if (threw) {
                 try {
-                    remove(root, { recursive: true });
+                    rmSync(root, { recursive: true });
                 } catch {
                     // Never mask the original failure thrown by `fn`.
                 }
             } else {
-                remove(root, { recursive: true });
+                rmSync(root, { recursive: true });
             }
         }
     }
@@ -233,7 +243,7 @@ test("downloadSync enforces SSRF blocking, URL validation, and SHA-256 option va
             "VAEL_FETCH_INVALID_OPTION",
         );
 
-        assert.strictEquals(exists(dest), false, "failed download must not create destination file");
+        assert.strictEquals(pathExists(dest), false, "failed download must not create destination file");
     });
 });
 
@@ -258,7 +268,7 @@ test("async fetch and download reject SSRF and invalid options", async () => {
     );
 
     const dir = join(tmpdir(), `vaeljs-fetch-async-${v4()}`);
-    mkdir(dir, { recursive: true });
+    mkdirSync(dir, { recursive: true });
     try {
         const dest = join(dir, "dl.bin");
         await assertFetchRejects(
@@ -268,8 +278,8 @@ test("async fetch and download reject SSRF and invalid options", async () => {
                 }),
             "VAEL_FETCH_INVALID_OPTION",
         );
-        assert.strictEquals(exists(dest), false);
+        assert.strictEquals(pathExists(dest), false);
     } finally {
-        remove(dir, { recursive: true });
+        rmSync(dir, { recursive: true });
     }
 });

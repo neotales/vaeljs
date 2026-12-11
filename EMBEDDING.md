@@ -260,3 +260,5 @@ Unshipped standalone examples live under `examples/` (excluded from the root Car
 | **`vael:db` & `vael:db/migrate`** | Yes (`sqlite`..`all`) | Off (zero-Tokio default) | Yes (`vael-db`..`vael-db-all`) | **No** | Requires Tokio + SQLite/network drivers; compiled out on `wasm32`. |
 | **Native-only V8 modules** (`vael:age`, `vael:cron`, `vael:http`, `vael:stdio`, `vael:{redis,nats,amqp}`, `node:{net,tls,http,https,dns*,readline*,async_hooks}`) | Yes | No | No | **No** | Require V8, Tokio, Hyper, or `vaeljs-messaging-core`. |
 | **Dependencies (`tokio`, `deno_core`, `v8`)** | Tokio + V8 | **0 Tokio, 0 V8** | **Opt-in Tokio, 0 V8** | **0 Tokio, 0 V8** | Preserves `vjs-lite` and Wasm isolation invariants. |
+
+`vael:fs` provides async-first I/O and `*Sync` counterparts, including `rm`/`rmSync`, `readdir`/`readdirSync`, `FsFile`, `walk`, `expandGlob`, `writeFileAtomic`/`writeFileAtomicSync`, and the `isNotFoundError`, `isAlreadyExistsError`, and `isPermissionDeniedError` predicates. The wasm32 virtual filesystem exposes the same API, with unsupported native capabilities reported as errors.

@@ -1,6 +1,6 @@
 import { type Database, openSqlite } from "vael:db";
 import { up } from "vael:db/migrate";
-import { mkdir } from "vael:fs";
+import { mkdirSync } from "vael:fs";
 import { dirname, join } from "vael:path";
 import { argv } from "node:process";
 import { fileURLToPath } from "node:url";
@@ -101,7 +101,7 @@ const isDirectRun = argv.some(
 
 if (isDirectRun) {
   const dbPath = join(HERE, "data", "tasks.db");
-  mkdir(dirname(dbPath), { recursive: true });
+  mkdirSync(dirname(dbPath), { recursive: true });
   await using db = await openSqlite<TasksDb>(dbPath);
   const summary = await runTasksWorkflow(db, MIGRATIONS_DIR);
   console.log(

@@ -1,6 +1,16 @@
 import test from "vael:test";
 import assert from "vael:assert";
-import { exists, mkdir, remove } from "vael:fs";
+import { isNotFoundError, statSync, mkdirSync, rmSync } from "vael:fs";
+/** Return whether a path exists; propagate other filesystem errors. */
+function pathExists(path: string): boolean {
+    try {
+        statSync(path);
+        return true;
+    } catch (error) {
+        if (isNotFoundError(error)) return false;
+        throw error;
+    }
+}
 import { tempDir } from "vael:os/dirs";
 import { join } from "vael:path";
 import { v4 } from "vael:uuid";
@@ -153,7 +163,7 @@ test("darwin/plist rejects malformed payloads and invalid inputs safely", () => 
 
 test("darwin/plist XML and binary file helpers round-trip on native OS", async () => {
   const dir = join(tempDir(), `vael-plist-${v4()}`);
-  mkdir(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true });
   try {
     const xmlPath = join(dir, "sample.plist");
     const binPath = join(dir, "sample.bplist");
@@ -177,8 +187,8 @@ test("darwin/plist XML and binary file helpers round-trip on native OS", async (
     await writeXmlFile(xmlPath, { ...payload, Enabled: false });
     assertPlistEqual(await readFile(xmlPath), { ...payload, Enabled: false });
   } finally {
-    if (exists(dir)) {
-      remove(dir, { recursive: true });
+    if (pathExists(dir)) {
+      rmSync(dir, { recursive: true });
     }
   }
 });
