@@ -23,10 +23,13 @@
 //!   follows directory symbolic links or Windows junctions, checks the entry cap
 //!   before materializing a directory, and fails closed past
 //!   [`MAX_READDIR_DEPTH`] or [`MAX_READDIR_ENTRIES`].
-//! * [`utimes`] sets access and modification times via [`std::fs::File::set_times`].
-//!   Regular files are opened for write so Windows receives `FILE_WRITE_ATTRIBUTES`.
-//!   Directories fall back to a read-only open, which works on Unix for owned
-//!   directories and may fail on Windows (no `FILE_FLAG_BACKUP_SEMANTICS`).
+//! * [`utimes`] uses [`std::fs::File::set_times`], with Windows directory backup
+//!   semantics and write-attributes access.
+//! * Additive parity DTOs preserve Node's legacy struct literals. Acquire a
+//!   [`FileLease`] before scheduling handle work; no table mutex spans I/O.
+//! * [`ProcessFsContext`] carries host worker provenance across scheduling.
+//!   [`creation_gate`] is the innermost process-wide lock. Other first-party
+//!   creation paths must integrate it before exposing process-mask mutation.
 //!
 //! # Example
 //!
@@ -51,8 +54,33 @@
 pub mod acl;
 mod error;
 mod fd;
+mod metadata;
 mod ops;
+mod parity;
+mod process_ctx;
+mod resource;
 mod types;
+mod walk;
+pub use parity::{
+    copy_file_with_options, read_text_file_cancellable, symlink_with_options,
+    write_text_file_cancellable,
+};
+
+pub use metadata::{FsFileInfo, fstat_rich, lstat_rich, stat_rich};
+pub use parity::{
+    AtomicFileOptions, CopyTreeOptions, MakeTempOptions, MoveOptions, WriteFileOptions, chown,
+    copy_entry, empty_dir, ensure_dir, ensure_file, ensure_link, ensure_symlink, isdir, isfile,
+    link, mkdir_with_mode, mkdtemp, mktemp, move_entry, read_file_cancellable, readdir_sorted, rm,
+    utime, write_file_atomic_cancellable, write_file_atomic_with_options, write_file_cancellable,
+    write_file_with_options, write_text_file_with_options,
+};
+pub use process_ctx::{ProcessFsContext, creation_gate, cwd, gid, uid, umask};
+pub use resource::{
+    FileHandleId, FileLease, FileReservation, FileResourceTable, MAX_FILE_RESOURCES,
+    MAX_HANDLE_BYTES, OpenHandleOptions,
+};
+pub use vaeljs_builtins::fs::{JS_EXPORTS, TYPE_EXPORTS};
+pub use walk::{NativeWalk, NativeWalkOptions, WalkEntry, WalkError};
 
 pub use error::{FsError, FsErrorCode};
 pub use fd::{

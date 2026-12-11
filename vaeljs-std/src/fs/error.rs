@@ -17,6 +17,12 @@ use thiserror::Error;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[non_exhaustive]
 pub enum FsErrorCode {
+    /// Cancellation observed.
+    Aborted,
+    /// Closed, foreign, busy, or inappropriate-access resource.
+    BadResource,
+    /// Capability unavailable on this platform or filesystem.
+    Unsupported,
     /// Target file, directory, or path component does not exist.
     NotFound,
     /// Target entry already exists when exclusive creation was requested.
@@ -46,6 +52,9 @@ impl FsErrorCode {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Aborted => "VAEL_FS_ABORTED",
+            Self::BadResource => "VAEL_FS_BAD_RESOURCE",
+            Self::Unsupported => "VAEL_FS_UNSUPPORTED",
             Self::NotFound => "VAEL_FS_NOT_FOUND",
             Self::AlreadyExists => "VAEL_FS_ALREADY_EXISTS",
             Self::PermissionDenied => "VAEL_FS_PERMISSION_DENIED",
@@ -76,43 +85,58 @@ impl fmt::Display for FsErrorCode {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum FsError {
+    /// Cancellation observed; partial ordinary writes may remain.
+    #[error("filesystem operation aborted")]
+    Aborted,
+    /// Invalid resource state or access.
+    #[error("filesystem resource is unavailable")]
+    BadResource,
+    /// Capability unavailable.
+    #[error("filesystem capability unsupported: {reason}")]
+    Unsupported {
+        /// Static, path-redacted explanation.
+        reason: &'static str,
+    },
+    /// Distinguished high-level directory move refusal.
+    #[error("cannot move a directory into itself or its descendant")]
+    SubdirectoryMove,
     /// Target file, directory, or parent path was not found.
-    #[error("filesystem entry not found: {source}")]
+    #[error("filesystem entry not found")]
     NotFound {
         /// Underlying OS error.
         #[source]
         source: io::Error,
     },
     /// Target path already exists and overwriting was not permitted.
-    #[error("filesystem entry already exists: {source}")]
+    #[error("filesystem entry already exists")]
     AlreadyExists {
         /// Underlying OS error.
         #[source]
         source: io::Error,
     },
     /// Operating system denied permission for the requested operation.
-    #[error("permission denied: {source}")]
+    #[error("permission denied")]
     PermissionDenied {
         /// Underlying OS error.
         #[source]
         source: io::Error,
     },
     /// Target is a directory where a file or non-directory was expected.
-    #[error("target path is a directory: {source}")]
+    #[error("target path is a directory")]
     IsADirectory {
         /// Underlying OS error.
         #[source]
         source: io::Error,
     },
     /// A path component is not a directory where a directory was expected.
-    #[error("path component is not a directory: {source}")]
+    #[error("path component is not a directory")]
     NotADirectory {
         /// Underlying OS error.
         #[source]
         source: io::Error,
     },
     /// Directory is not empty and `recursive` was `false`.
-    #[error("directory is not empty: {source}")]
+    #[error("directory is not empty")]
     DirectoryNotEmpty {
         /// Underlying OS error.
         #[source]
@@ -163,6 +187,10 @@ impl FsError {
     #[must_use]
     pub const fn code(&self) -> FsErrorCode {
         match self {
+            Self::Aborted => FsErrorCode::Aborted,
+            Self::BadResource => FsErrorCode::BadResource,
+            Self::Unsupported { .. } => FsErrorCode::Unsupported,
+            Self::SubdirectoryMove => FsErrorCode::InvalidArgument,
             Self::NotFound { .. } => FsErrorCode::NotFound,
             Self::AlreadyExists { .. } => FsErrorCode::AlreadyExists,
             Self::PermissionDenied { .. } => FsErrorCode::PermissionDenied,
@@ -176,6 +204,17 @@ impl FsError {
             Self::Io { .. } => FsErrorCode::Io,
         }
     }
+
+    /// Whether the preserved OS cause is EXDEV; never parse public messages.
+    pub fn is_cross_device(&self) -> bool {
+        matches!(self, Self::Io { source: Some(error), .. }
+            if error.kind() == io::ErrorKind::CrossesDevices)
+    }
+
+    /// Constructs a path-redacted capability failure.
+    pub const fn unsupported(reason: &'static str) -> Self {
+        Self::Unsupported { reason }
+    }
 }
 
 pub(crate) fn map_io_error(err: io::Error) -> FsError {
@@ -186,20 +225,21 @@ pub(crate) fn map_io_error(err: io::Error) -> FsError {
         io::ErrorKind::IsADirectory => FsError::IsADirectory { source: err },
         io::ErrorKind::NotADirectory => FsError::NotADirectory { source: err },
         io::ErrorKind::DirectoryNotEmpty => FsError::DirectoryNotEmpty { source: err },
+        io::ErrorKind::Unsupported => FsError::unsupported("operating system capability"),
         io::ErrorKind::InvalidFilename => FsError::InvalidPath {
             reason: "invalid filename or path component",
             source: Some(err),
         },
         _ => FsError::Io {
-            reason: err.to_string(),
+            reason: "operating system operation failed".to_owned(),
             source: Some(err),
         },
     }
 }
 
 pub(crate) fn map_getrandom_error(err: getrandom::Error) -> FsError {
-    let reason = if let Some(errno) = err.raw_os_error() {
-        format!("CSPRNG failed while generating temporary file name (OS error {errno})")
+    let reason = if err.raw_os_error().is_some() {
+        "CSPRNG failed while generating temporary file name".to_owned()
     } else if err == getrandom::Error::UNSUPPORTED {
         "CSPRNG is unsupported on this platform".to_owned()
     } else if err == getrandom::Error::ERRNO_NOT_POSITIVE {
