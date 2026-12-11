@@ -705,6 +705,26 @@ workerTest("terminate resolves and emits exit", async () => {
     }
 });
 
+workerTest("terminate during online emits exit once without later lifecycle events", async () => {
+    const worker = new Worker("setTimeout(() => {}, 60000);", { eval: true });
+    const events = [];
+    let termination;
+    worker.on("online", () => {
+        events.push("online");
+        termination = worker.terminate();
+    });
+    worker.on("error", () => events.push("error"));
+    worker.on("exit", () => events.push("exit"));
+    try {
+        await eventOnce(worker, "online");
+        await termination;
+        await new Promise((resolve) => delay(resolve, 20));
+        assert.equals(events, ["online", "exit"]);
+    } finally {
+        await worker.terminate();
+    }
+});
+
 workerTest("a Worker that finishes normally exits with code 0", async () => {
     const run = startWorker(`parentPort.postMessage({ done: true });
         parentPort.close();`);

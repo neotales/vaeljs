@@ -2065,10 +2065,12 @@
         let pendingThrow = null;
         try {
             for (;;) {
+                if (state.exited || state.nativeReleased) break;
                 let event;
                 try {
                     event = await hostWorkerNextEvent(state.id);
                 } catch (err) {
+                    if (state.exited || state.nativeReleased) break;
                     if (pendingThrow === null) pendingThrow = err;
                     state.exitCode = state.exitCode === null ? 1 : state.exitCode;
                     break;
@@ -2077,6 +2079,7 @@
                     if (state.exitCode === null) state.exitCode = 0;
                     break;
                 }
+                if (state.exited || state.nativeReleased) break;
                 try {
                     const eventType = ownOpt(event, "type");
                     if (eventType === "online") {
