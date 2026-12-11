@@ -73,6 +73,18 @@ impl Request {
     fn max_bytes(&self) -> Option<u64> {
         self.options["maxBytes"].as_u64()
     }
+    pub fn staged_bytes(&self, op: &str, token: u32, input_len: usize) -> usize {
+        match (token, op) {
+            (0, "readFile" | "readTextFile") => {
+                // Charge the entire budget for a read that could grow beyond
+                // it, excluding every other admitted nonempty buffer job.
+                let limit = STAGING_LIMIT as u64;
+                self.max_bytes().unwrap_or(limit).min(limit) as usize
+            }
+            (_, "read") => self.length,
+            _ => input_len,
+        }
+    }
     fn open_options(&self) -> OpenHandleOptions {
         OpenHandleOptions {
             read: self.boolean("read", true),
@@ -121,14 +133,10 @@ pub(super) struct Backend {
 }
 impl Backend {
     pub fn new() -> Self {
-        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
-        let worker = crate::worker_threads::is_worker();
-        #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
-        let worker = false;
         Self {
             table: Arc::new(FileResourceTable::new()),
             state: Mutex::new(State::default()),
-            context: ProcessFsContext::new(worker),
+            context: ProcessFsContext::new(super::is_worker()),
         }
     }
     pub fn shutdown(&self) {
@@ -155,19 +163,20 @@ impl Backend {
             flag.store(true, Ordering::Release);
         }
     }
-    pub fn budget(self: &Arc<Self>, bytes: usize) -> Result<Permit, FsError> {
+    pub fn budget(self: &Arc<Self>, bytes: usize, queued: bool) -> Result<Permit, FsError> {
         let mut state = lock(&self.state);
         if state.shutdown {
             return Err(FsError::BadResource);
         }
-        if state.dispatches >= 256 || bytes > STAGING_LIMIT - state.staged {
+        if (queued && state.dispatches >= 256) || bytes > STAGING_LIMIT - state.staged {
             return Err(too_large());
         }
-        state.dispatches += 1;
+        state.dispatches += usize::from(queued);
         state.staged += bytes;
         Ok(Permit {
             backend: Arc::clone(self),
             bytes,
+            queued,
         })
     }
     fn token(&self) -> Result<u32, FsError> {
@@ -393,11 +402,12 @@ impl Backend {
 pub(super) struct Permit {
     backend: Arc<Backend>,
     bytes: usize,
+    queued: bool,
 }
 impl Drop for Permit {
     fn drop(&mut self) {
         let mut state = lock(&self.backend.state);
-        state.dispatches -= 1;
+        state.dispatches -= usize::from(self.queued);
         state.staged -= self.bytes;
     }
 }
@@ -511,15 +521,25 @@ mod tests {
     #[test]
     fn fs_dispatch_admission_caps_held_jobs_and_releases_on_drop() {
         let backend = Arc::new(Backend::new());
-        let permits: Vec<_> = (0..256).map(|_| backend.budget(0).unwrap()).collect();
-        assert!(matches!(backend.budget(0), Err(FsError::TooLarge { .. })));
+        let permits: Vec<_> = (0..256).map(|_| backend.budget(0, true).unwrap()).collect();
+        assert!(matches!(
+            backend.budget(0, true),
+            Err(FsError::TooLarge { .. })
+        ));
+        assert!(backend.budget(0, false).is_ok(), "sync cleanup can run");
         drop(permits);
-        let permit = backend.budget(STAGING_LIMIT).unwrap();
-        assert!(matches!(backend.budget(1), Err(FsError::TooLarge { .. })));
+        let permit = backend.budget(STAGING_LIMIT, true).unwrap();
+        assert!(matches!(
+            backend.budget(1, false),
+            Err(FsError::TooLarge { .. })
+        ));
         drop(permit);
-        assert!(backend.budget(1).is_ok());
+        assert!(backend.budget(1, false).is_ok());
         backend.shutdown();
-        assert!(matches!(backend.budget(0), Err(FsError::BadResource)));
+        assert!(matches!(
+            backend.budget(0, false),
+            Err(FsError::BadResource)
+        ));
     }
 
     // Private binding budget: reaching tiny cursor limits through the public

@@ -8,6 +8,7 @@ pub(crate) const HOST_JS: &str = r#"(() => {
     const cancelOp = ops.op_vael_fs_cancel;
     const register = ops.op_vael_fs_register;
     const isProxy = ops.op_vael_fs_is_proxy;
+    const isOrdinaryObject = ops.op_vael_fs_is_ordinary_object;
     const byteOp = ops.op_vael_fs_bytes;
     const encodeOp = ops.op_vael_fs_encode;
     const decodeOp = ops.op_vael_fs_decode;
@@ -26,27 +27,16 @@ pub(crate) const HOST_JS: &str = r#"(() => {
     const setEach = Function.prototype.call.bind(Set.prototype.forEach);
     const NativeSet = Set;
     const ErrorCtor = Error;
-    const TypeErrorCtor = TypeError;
     const RegExpExec = Function.prototype.call.bind(RegExp.prototype.exec);
     const stringSlice = Function.prototype.call.bind(String.prototype.slice);
+    const lower = Function.prototype.call.bind(String.prototype.toLowerCase);
     const subscriptions = new WeakMap();
     let api;
     let path;
-    let urlParts = () => null;
-    let signalState = () => null;
-    let subscribe = () => { throw new TypeErrorCtor("Expected AbortSignal"); };
-    let reader = () => null;
+    let urlParts, signalState, subscribe, reader, Readable, Writable;
     let pendingStreamOpen = false;
-    function unsupported() {
-        const error = new ErrorCtor("Filesystem streams are unavailable");
-        define(error, "name", { __proto__: null, value: "Error",
-            writable: true, configurable: true });
-        define(error, "code", { __proto__: null, value: "VAEL_FS_UNSUPPORTED",
-            enumerable: true, writable: true, configurable: true });
-        throw error;
-    }
-    let Readable = unsupported;
-    let Writable = unsupported;
+    const isWindows = ops.op_vael_path_is_windows();
+    const urlFields = ["protocol", "username", "password", "hostname", "port", "pathname", "search", "hash"];
     function field(value, key) {
         const d = descriptor(value, key);
         return d === undefined ? undefined : d.value;
@@ -81,15 +71,22 @@ pub(crate) const HOST_JS: &str = r#"(() => {
             }
         }
         dto.options = options;
-        // Temp directory paths are not resolved by the shared prepare(), and
-        // iteration effects can contain relative paths. Snapshot before dispatch.
         return dto;
     }
-    function capturePaths(op, dto) {
-        const p = paths();
-        if (dto.path && op !== "symlink" && op !== "ensureSymlink") dto.path = p.resolve(dto.path);
-        if (dto.to) dto.to = p.resolve(dto.to);
-        if (dto.options.dir) dto.options.dir = p.resolve(dto.options.dir);
+    function anchorIteratorPath(raw) {
+        // Iterator effects bypass the shared scalar path capture. Anchor only
+        // the cwd prefix; never simplify the suffix before native lookup.
+        if (!isWindows && raw[0] === "/") return raw;
+        if (isWindows && RegExpExec(/^(?:[/\\]{2}|[a-z]:[/\\])/i, raw)) return raw;
+        const cwd = unwrap(syncOp("cwd", { __proto__: null }, undefined, 0));
+        if (!isWindows) return cwd + (RegExpExec(/\/$/, cwd) ? "" : "/") + raw;
+        if (RegExpExec(/^[a-z]:/i, raw)) {
+            const drive = stringSlice(raw, 0, 2);
+            const base = lower(stringSlice(cwd, 0, 2)) === lower(drive) ? cwd : drive;
+            return base + (RegExpExec(/[/\\]$/, base) ? "" : "\\") + stringSlice(raw, 2);
+        }
+        if (RegExpExec(/^[/\\]/, raw)) return paths().parse(cwd).root + stringSlice(raw, 1);
+        return cwd + (RegExpExec(/[/\\]$/, cwd) ? "" : "\\") + raw;
     }
     function paths() {
         if (!path) path = Vael.getBuiltInModule("vael:path");
@@ -100,7 +97,9 @@ pub(crate) const HOST_JS: &str = r#"(() => {
         if (streamOpen) pendingStreamOpen = false;
         const dto = wire(request);
         if (streamOpen) dto.streamWrite = true;
-        if (token === 0) capturePaths(op, dto);
+        if (token === 0 && (op === "directoryOpen" || op === "stat" || op === "lstat" || op === "realpath")) {
+            dto.path = anchorIteratorPath(dto.path);
+        }
         const id = unwrap(submit(op, dto, field(request, "data"), token));
         let state;
         if (cancellation !== null && cancellation !== undefined) {
@@ -141,7 +140,7 @@ pub(crate) const HOST_JS: &str = r#"(() => {
         finally { if (state) setDelete(state.ids, id); }
     }
     const host = {
-        __proto__: null, isProxy,
+        __proto__: null, isProxy, isOrdinaryObject,
         urlParts(value) { return urlParts(value); },
         signalState(value) { return signalState(value); },
         subscribe(signal, callback) { return subscribe(signal, callback); },
@@ -160,7 +159,7 @@ pub(crate) const HOST_JS: &str = r#"(() => {
         ReadableStream: function (...args) { return construct(Readable, args); },
         WritableStream: function (...args) { return construct(Writable, args); },
         disposeSymbol: Symbol.dispose,
-        isWindows: Deno.core.ops.op_vael_path_is_windows(),
+        isWindows,
         path: {
             __proto__: null,
             resolve(...args) { return apply(paths().resolve, undefined, args); },
@@ -185,43 +184,112 @@ pub(crate) const HOST_JS: &str = r#"(() => {
     };
     define(globalThis, "__vaelFsSignalHooks", { __proto__: null, configurable: true,
         value(stateHook, subscribeHook) { signalState = stateHook; subscribe = subscribeHook; } });
-    define(globalThis, "__vaelFsConfigure", { __proto__: null, configurable: true, value() {
-        const URLCtor = globalThis.URL;
-        if (typeof URLCtor === "function") {
-            const fields = ["protocol", "username", "password", "hostname", "port", "pathname", "search", "hash"];
-            const getters = create(null);
-            for (let i = 0; i < fields.length; i++) getters[fields[i]] = descriptor(URLCtor.prototype, fields[i]).get;
-            urlParts = value => {
-                if (isProxy(value)) return null;
-                try {
-                    const result = create(null);
-                    for (let i = 0; i < fields.length; i++) result[fields[i]] = call(getters[fields[i]], value, []);
-                    return result;
-                } catch { return null; }
-            };
+    define(globalThis, "__vaelFsConfigure", { __proto__: null, configurable: true, value(privateWeb) {
+        const publicStreams = typeof globalThis.ReadableStream === "function" &&
+            typeof globalThis.ReadableStreamDefaultReader === "function" &&
+            typeof globalThis.WritableStream === "function";
+        const publicUrl = typeof globalThis.URL === "function";
+        const fallback = publicStreams && publicUrl && signalState ? null : privateWeb(ops.op_vael_fs_parse_url, urlFields);
+        const URLCtor = publicUrl ? globalThis.URL : fallback.URL;
+        const getters = create(null);
+        for (let i = 0; i < urlFields.length; i++) getters[urlFields[i]] = descriptor(URLCtor.prototype, urlFields[i]).get;
+        urlParts = value => {
+            if (isProxy(value)) return null;
+            try {
+                const result = create(null);
+                for (let i = 0; i < urlFields.length; i++) result[urlFields[i]] = call(getters[urlFields[i]], value, []);
+                return result;
+            } catch { return null; }
+        };
+        if (!signalState) {
+            signalState = fallback.signalState;
+            subscribe = fallback.subscribe;
         }
-        if (typeof globalThis.ReadableStream === "function") {
-            Readable = globalThis.ReadableStream;
-            Writable = globalThis.WritableStream;
-            const locked = descriptor(Readable.prototype, "locked").get;
-            const getReader = Readable.prototype.getReader;
-            const prototype = globalThis.ReadableStreamDefaultReader.prototype;
-            const read = prototype.read, cancel = prototype.cancel, release = prototype.releaseLock;
-            reader = (value, acquire) => {
-                if (isProxy(value)) return null;
-                try { call(locked, value, []); } catch { return null; }
-                if (!acquire) return true;
-                const actual = call(getReader, value, []);
-                return { __proto__: null, read: bind(read, actual),
-                    cancel: bind(cancel, actual), releaseLock: bind(release, actual) };
-            };
-        }
+        const streams = publicStreams ? globalThis : fallback;
+        Readable = streams.ReadableStream;
+        Writable = streams.WritableStream;
+        const locked = descriptor(Readable.prototype, "locked").get;
+        const getReader = Readable.prototype.getReader;
+        const prototype = streams.ReadableStreamDefaultReader.prototype;
+        const read = prototype.read, cancel = prototype.cancel, release = prototype.releaseLock;
+        reader = (value, acquire) => {
+            if (isProxy(value)) return null;
+            try { call(locked, value, []); } catch { return null; }
+            if (!acquire) return true;
+            const actual = call(getReader, value, []);
+            return { __proto__: null, read: bind(read, actual),
+                cancel: bind(cancel, actual), releaseLock: bind(release, actual) };
+        };
     } });
     return host;
 })()"#;
 
-pub(crate) const CONFIGURE_JS: &str = r#"(() => {
-    globalThis.__vaelFsConfigure();
+pub(crate) fn configure_js() -> String {
+    use vaeljs_builtins::web_intrinsics::{STREAM_WEB_JS, WEB_GLOBALS_JS};
+    [
+        r#"(() => {
+    globalThis.__vaelFsConfigure((parseUrl, urlFields) => {
+        // The shared installer writes only into this lexical namespace.
+        const globalThis = Object.create(null);
+        const fnCallBind = fn => Function.prototype.call.bind(fn);
+        const makeTypeError = TypeError, makeRangeError = RangeError, makeError = Error;
+        const makeWeakMap = WeakMap, makeSet = Set;
+        const numberIsFinite = Number.isFinite;
+        const weakMapGet = fnCallBind(WeakMap.prototype.get);
+        const weakMapSet = fnCallBind(WeakMap.prototype.set);
+        const objectCreate = Object.create, objectFreeze = Object.freeze;
+        const getPrototypeOf = Object.getPrototypeOf;
+        const ownOpt = (obj, key) => Object.hasOwn(obj, key) ? obj[key] : undefined;
+        const makeNodeError = (Ctor, code, message) => {
+            const error = new Ctor(message);
+            Object.defineProperty(error, "code", { __proto__: null, value: code });
+            return error;
+        };
+        "#,
+        STREAM_WEB_JS,
+        r#"
+        // Only the URL accessors used by fs are needed in this private profile.
+        const urlState = new WeakMap();
+        class URL {
+            constructor(input) { weakMapSet(urlState, this, parseUrl(String(input))); }
+        }
+        for (const key of urlFields) {
+            Object.defineProperty(URL.prototype, key, { __proto__: null, get() {
+                const fields = weakMapGet(urlState, this);
+                if (fields === undefined) throw new TypeError("Expected URL");
+                return fields[key];
+            } });
+        }
+        let signalState, subscribe;
+        const modules = {
+            __proto__: null,
+            "node:stream/web": streamWebMod,
+            "node:url": { __proto__: null, URL },
+            __vaelWebGlobals: { __proto__: null, bindAbort(Signal, _Controller, add, remove) {
+                const aborted = fnCallBind(Object.getOwnPropertyDescriptor(Signal.prototype, "aborted").get);
+                const reason = fnCallBind(Object.getOwnPropertyDescriptor(Signal.prototype, "reason").get);
+                const noop = () => {};
+                signalState = value => {
+                    if (!add(value, noop)) return null;
+                    remove(value, noop);
+                    return { __proto__: null, aborted: aborted(value), reason: reason(value) };
+                };
+                subscribe = (signal, callback) => {
+                    if (!add(signal, callback)) throw new TypeError("Expected AbortSignal");
+                    return () => remove(signal, callback);
+                };
+            } },
+        };
+        ("#,
+        WEB_GLOBALS_JS,
+        r#")(modules);
+        globalThis.signalState = signalState;
+        globalThis.subscribe = subscribe;
+        return globalThis;
+    });
     delete globalThis.__vaelFsConfigure;
     delete globalThis.__vaelFsSignalHooks;
-})()"#;
+})()"#,
+    ]
+    .concat()
+}

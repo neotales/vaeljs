@@ -10,10 +10,17 @@ use vaeljs_std::fs::{FileHandleId, FsError};
 
 #[path = "fs_dispatch.rs"]
 mod dispatch;
-use dispatch::{Backend, Output, Request};
+use dispatch::{Backend, Output, Permit, Request};
 #[path = "fs_intrinsics.rs"]
 mod intrinsics;
-pub(crate) use intrinsics::{CONFIGURE_JS, HOST_JS};
+pub(crate) use intrinsics::{HOST_JS, configure_js};
+
+pub(crate) fn is_worker() -> bool {
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    return crate::worker_threads::is_worker();
+    #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
+    false
+}
 
 #[derive(Debug, thiserror::Error, deno_error::JsError)]
 #[class(generic)]
@@ -23,10 +30,9 @@ pub(crate) use intrinsics::{CONFIGURE_JS, HOST_JS};
 struct FsAllocationError;
 
 struct Job {
-    task: tokio::task::JoinHandle<Result<Output, FsError>>,
+    task: tokio::task::JoinHandle<(Result<Output, FsError>, Permit)>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
     target: Option<ReadTarget>,
-    permit: dispatch::Permit,
 }
 
 struct ReadTarget {
@@ -123,14 +129,10 @@ fn checked_view<'s>(
 }
 
 fn snapshot(
-    scope: &v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
+    view: v8::Local<'_, v8::Uint8Array>,
+    buffer: v8::Local<'_, v8::ArrayBuffer>,
 ) -> Result<Vec<u8>, JsErrorBox> {
-    let (view, buffer) = checked_view(scope, value)?;
     let len = view.byte_length();
-    // Scalar write limits are checked by the shared facade before this hook.
-    // Decoding a delivered unbounded whole-file read must not inherit that
-    // input staging limit.
     let mut data = Vec::new();
     data.try_reserve_exact(len)
         .map_err(|_| JsErrorBox::from_err(FsAllocationError))?;
@@ -140,9 +142,7 @@ fn snapshot(
             return Err(JsErrorBox::type_error("Read buffer changed"));
         }
     } else {
-        // V8 copy_contents converts the destination length to i32. A delivered
-        // unbounded whole-file read may exceed that range; copy its fixed,
-        // private backing store safely rather than panicking at the FFI seam.
+        // V8 copy_contents converts the destination length to i32.
         let store = buffer.get_backing_store();
         let start = view.byte_offset();
         let end = start
@@ -163,15 +163,74 @@ fn op_vael_fs_is_proxy(value: v8::Local<v8::Value>) -> bool {
     value.is_proxy()
 }
 
+#[op2(fast)]
+fn op_vael_fs_is_ordinary_object(value: v8::Local<v8::Value>) -> bool {
+    // V8 brand predicates inspect the receiver, not its prototype, constructor,
+    // or toStringTag. Reject proxies first, even before the array brand check.
+    value.is_object()
+        && !value.is_proxy()
+        && !value.is_function()
+        && !value.is_array()
+        && !value.is_arguments_object()
+        && !value.is_date()
+        && !value.is_reg_exp()
+        && !value.is_native_error()
+        && !value.is_promise()
+        && !value.is_map()
+        && !value.is_set()
+        && !value.is_weak_map()
+        && !value.is_weak_set()
+        && !value.is_map_iterator()
+        && !value.is_set_iterator()
+        && !value.is_generator_object()
+        && !value.is_array_buffer()
+        && !value.is_shared_array_buffer()
+        && !value.is_array_buffer_view()
+        && !value.is_big_int_object()
+        && !value.is_boolean_object()
+        && !value.is_number_object()
+        && !value.is_string_object()
+        && !value.is_symbol_object()
+        && !value.is_module_namespace_object()
+        && !value.is_wasm_memory_object()
+        && !value.is_wasm_module_object()
+        && v8::Local::<v8::Object>::try_from(value).is_ok_and(|object| !object.is_api_wrapper())
+}
+
+#[op2]
+#[serde]
+fn op_vael_fs_parse_url(#[string] input: &str) -> Result<deno_core::serde_json::Value, JsErrorBox> {
+    let url =
+        deno_core::url::Url::parse(input).map_err(|_| JsErrorBox::type_error("Invalid URL"))?;
+    Ok(deno_core::serde_json::json!({
+        "protocol": format!("{}:", url.scheme()),
+        "username": url.username(),
+        "password": url.password().unwrap_or(""),
+        "hostname": url.host_str().unwrap_or(""),
+        "port": url.port().map_or_else(String::new, |port| port.to_string()),
+        "pathname": url.path(),
+        "search": url.query().filter(|query| !query.is_empty()).map_or_else(String::new, |query| format!("?{query}")),
+        "hash": url.fragment().filter(|hash| !hash.is_empty()).map_or_else(String::new, |hash| format!("#{hash}")),
+    }))
+}
+
 #[op2]
 fn op_vael_fs_bytes<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    state: &mut OpState,
     value: v8::Local<'s, v8::Value>,
     copy: bool,
 ) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
     let (view, buffer) = checked_view(scope, value)?;
     if copy {
-        let data = snapshot(scope, value)?;
+        // This snapshot is handed back to V8, not retained by the backend.
+        // Charge the copy before allocating, until the backing store transfers.
+        let _permit = state
+            .borrow::<FsState>()
+            .backend
+            .budget(view.byte_length(), false)
+            .map_err(|_| JsErrorBox::from_err(FsAllocationError))?;
+        let data = snapshot(view, buffer)?;
         Ok(bytes(scope, data))
     } else {
         Ok(
@@ -185,16 +244,31 @@ fn op_vael_fs_bytes<'s>(
 #[op2]
 fn op_vael_fs_encode<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    state: &mut OpState,
     value: v8::Local<'s, v8::Value>,
 ) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
     let text = v8::Local::<v8::String>::try_from(value)
         .map_err(|_| JsErrorBox::type_error("Expected string"))?;
     // Write without REPLACE_INVALID_UTF8: unpaired surrogates produce invalid
     // UTF-8, which is refused rather than silently changed to U+FFFD.
-    let mut data = vec![0; text.utf8_length(scope) + 4];
-    let len = text.write_utf8_v2(scope, &mut data, v8::WriteFlags::default(), None);
+    let size = text.utf8_length(scope);
+    let _permit = match state.borrow::<FsState>().backend.budget(size, false) {
+        Ok(permit) => permit,
+        Err(error) => return Ok(outcome(scope, Err(error))),
+    };
+    let mut data = Vec::new();
+    data.try_reserve_exact(size)
+        .map_err(|_| JsErrorBox::from_err(FsAllocationError))?;
+    data.resize(size, 0);
+    let mut processed = 0;
+    let len = text.write_utf8_v2(
+        scope,
+        &mut data,
+        v8::WriteFlags::default(),
+        Some(&mut processed),
+    );
     data.truncate(len);
-    if std::str::from_utf8(&data).is_err() {
+    if processed != text.length() || std::str::from_utf8(&data).is_err() {
         return Ok(outcome(
             scope,
             Err(FsError::InvalidUtf8 {
@@ -210,13 +284,21 @@ fn op_vael_fs_decode<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
 ) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
-    let data = snapshot(scope, value)?;
-    let result = String::from_utf8(data)
-        .map(|text| Output::Json(text.into()))
-        .map_err(|_| FsError::InvalidUtf8 {
+    let (view, _) = checked_view(scope, value)?;
+    // Decode directly into a V8 string. A whole-file result can be large;
+    // don't allocate another Rust Vec or String just to marshal it.
+    let mut scratch = [0; v8::TYPED_ARRAY_MAX_SIZE_IN_HEAP];
+    let data = view.get_contents(&mut scratch);
+    let result = if std::str::from_utf8(data).is_ok() {
+        let text = v8::String::new_from_utf8(scope, data, v8::NewStringType::Normal)
+            .ok_or_else(|| JsErrorBox::from_err(FsAllocationError))?;
+        Ok(text.into())
+    } else {
+        Err(FsError::InvalidUtf8 {
             reason: "invalid text",
-        });
-    Ok(outcome(scope, result))
+        })
+    };
+    Ok(outcome_value(scope, result))
 }
 
 fn output<'s>(scope: &mut v8::PinScope<'s, '_>, value: Output) -> v8::Local<'s, v8::Value> {
@@ -231,6 +313,14 @@ fn outcome<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     result: Result<Output, FsError>,
 ) -> v8::Local<'s, v8::Value> {
+    let result = result.map(|value| output(scope, value));
+    outcome_value(scope, result)
+}
+
+fn outcome_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    result: Result<v8::Local<'s, v8::Value>, FsError>,
+) -> v8::Local<'s, v8::Value> {
     let null = v8::null(scope);
     let object = v8::Object::with_prototype_and_properties(scope, null.into(), &[], &[]);
     set(
@@ -241,7 +331,6 @@ fn outcome<'s>(
     );
     match result {
         Ok(value) => {
-            let value = output(scope, value);
             set(scope, object, "value", value);
         }
         Err(error) => {
@@ -264,17 +353,37 @@ fn outcome<'s>(
     object.into()
 }
 
-fn request<'s>(
+fn admit_request<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    backend: &Arc<Backend>,
+    op: &str,
+    token: u32,
     value: v8::Local<'s, v8::Value>,
     data: v8::Local<'s, v8::Value>,
-) -> Result<Request, JsErrorBox> {
+    queued: bool,
+) -> Result<Result<(Request, Permit), FsError>, JsErrorBox> {
     let mut request: Request = deno_core::serde_v8::from_v8(scope, value)
         .map_err(|_| JsErrorBox::type_error("Invalid filesystem request"))?;
-    if !data.is_undefined() {
-        request.data = snapshot(scope, data)?;
+    let input = if token != 0 && op == "read" {
+        let (view, _) = checked_view(scope, data)?;
+        if view.byte_length() != request.length {
+            return Err(JsErrorBox::type_error("Read buffer changed"));
+        }
+        None
+    } else if data.is_undefined() {
+        None
+    } else {
+        Some(checked_view(scope, data)?)
+    };
+    let input_len = input.map_or(0, |(view, _)| view.byte_length());
+    let permit = match backend.budget(request.staged_bytes(op, token, input_len), queued) {
+        Ok(permit) => permit,
+        Err(error) => return Ok(Err(error)),
+    };
+    if let Some((view, buffer)) = input {
+        request.data = snapshot(view, buffer)?;
     }
-    Ok(request)
+    Ok(Ok((request, permit)))
 }
 
 #[op2]
@@ -286,13 +395,11 @@ fn op_vael_fs_sync<'s>(
     data: v8::Local<'s, v8::Value>,
     #[smi] token: u32,
 ) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
-    let request_data = if token != 0 && op == "read" {
-        v8::undefined(scope).into()
-    } else {
-        data
-    };
-    let request = request(scope, value, request_data)?;
     let backend = &state.borrow::<FsState>().backend;
+    let (request, _permit) = match admit_request(scope, backend, &op, token, value, data, false)? {
+        Ok(admitted) => admitted,
+        Err(error) => return Ok(outcome(scope, Err(error))),
+    };
     let result = if token == 0 {
         backend.dispatch(&op, request, &std::sync::atomic::AtomicBool::new(false))
     } else {
@@ -310,36 +417,12 @@ fn op_vael_fs_submit<'s>(
     data: v8::Local<'s, v8::Value>,
     #[smi] token: u32,
 ) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
-    let undefined = v8::undefined(scope).into();
-    let mut request = request(scope, value, undefined)?;
-    let input_len = if data.is_undefined() || (token != 0 && op == "read") {
-        0
-    } else {
-        checked_view(scope, data)?.0.byte_length()
-    };
-    let staged = match op.as_str() {
-        "readFile" | "readTextFile" if token == 0 => {
-            // Reserve the full staging budget for an unbounded read. It
-            // may grow beyond that budget only as the sole buffer job;
-            // bounded/small reads can share their declared upper bounds.
-            request.options["maxBytes"]
-                .as_u64()
-                .unwrap_or(32 * 1024 * 1024)
-                .min(32 * 1024 * 1024) as usize
-        }
-        "read" if token != 0 => request.length,
-        _ => input_len,
-    };
     let fs = state.borrow_mut::<FsState>();
-    // Admission precedes the Rust byte copy, not just spawn_blocking. A
-    // rejected 33rd MiB must never transiently exceed a full staging budget.
-    let permit = match fs.backend.budget(staged) {
-        Ok(permit) => permit,
+    let (request, permit) = match admit_request(scope, &fs.backend, &op, token, value, data, true)?
+    {
+        Ok(admitted) => admitted,
         Err(error) => return Ok(outcome(scope, Err(error))),
     };
-    if !data.is_undefined() && !(token != 0 && op == "read") {
-        request.data = snapshot(scope, data)?;
-    }
     let result = (|| {
         // Acquire on the V8 thread before the job can be queued.
         let lease = if token == 0 {
@@ -372,11 +455,13 @@ fn op_vael_fs_submit<'s>(
         let id = fs.next_job;
         fs.backend.register_cancel(id, Arc::clone(&cancel));
         let task = driver.spawn_blocking(move || {
-            if let Some(lease) = lease {
+            let result = if let Some(lease) = lease {
                 dispatch::resource(lease, &op, request, &work_cancel, true)
             } else {
                 backend.dispatch(&op, request, &work_cancel)
-            }
+            };
+            // The task owns admission even if its join future is cancelled.
+            (result, permit)
         });
         fs.jobs.insert(
             id,
@@ -384,7 +469,6 @@ fn op_vael_fs_submit<'s>(
                 task,
                 cancel,
                 target,
-                permit,
             },
         );
         Ok(Output::Json(id.into()))
@@ -395,7 +479,7 @@ fn op_vael_fs_submit<'s>(
 struct AsyncOutcome {
     result: Result<Output, FsError>,
     target: Option<ReadTarget>,
-    _permit: Option<dispatch::Permit>,
+    _permit: Option<Permit>,
 }
 impl<'a> ToV8<'a> for AsyncOutcome {
     type Error = JsErrorBox;
@@ -430,12 +514,16 @@ async fn op_vael_fs_join(state: Rc<RefCell<OpState>>, #[smi] id: u32) -> AsyncOu
             _permit: None,
         };
     };
-    let result = job.task.await.unwrap_or_else(|_| {
-        Err(FsError::Io {
-            reason: "filesystem worker failed".into(),
-            source: None,
-        })
-    });
+    let (result, permit) = match job.task.await {
+        Ok((result, permit)) => (result, Some(permit)),
+        Err(_) => (
+            Err(FsError::Io {
+                reason: "filesystem worker failed".into(),
+                source: None,
+            }),
+            None,
+        ),
+    };
     state
         .borrow()
         .borrow::<FsState>()
@@ -444,7 +532,7 @@ async fn op_vael_fs_join(state: Rc<RefCell<OpState>>, #[smi] id: u32) -> AsyncOu
     AsyncOutcome {
         result,
         target: job.target,
-        _permit: Some(job.permit),
+        _permit: permit,
     }
 }
 
@@ -482,6 +570,8 @@ deno_core::extension!(
     vaeljs_fs,
     ops = [
         op_vael_fs_is_proxy,
+        op_vael_fs_is_ordinary_object,
+        op_vael_fs_parse_url,
         op_vael_fs_bytes,
         op_vael_fs_encode,
         op_vael_fs_decode,

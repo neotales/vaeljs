@@ -2030,7 +2030,7 @@ impl Runtime {
             #[cfg(not(feature = "node-compat"))]
             let _ = node_globals;
             let scrub_web_globals = !cfg!(feature = "node-compat") || !node_compat;
-            js.execute_script("<vaeljs:fs-intrinsics>", crate::fs::CONFIGURE_JS)
+            js.execute_script("<vaeljs:fs-intrinsics>", crate::fs::configure_js())
                 .map_err(|error| Error::Core(error.into()))?;
             // `deno_core` and the builtin scripts close over `Deno.core` during
             // install. User and npm code must not see a truthy `globalThis.Deno`

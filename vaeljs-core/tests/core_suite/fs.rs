@@ -119,15 +119,26 @@ await rejects(fs.readFile(root + "/invalid", {maxBytes: 0}), "VAEL_FS_TOO_LARGE"
 fn fs_unbounded_read_can_exceed_staging_budget_as_sole_buffer_job() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("large");
+    let small = directory.path().join("small");
+    fs::write(&small, "small").unwrap();
     let file = fs::File::create(&path).unwrap();
     file.set_len(33 * 1024 * 1024).unwrap();
     let path = serde_json::to_string(path.to_str().unwrap()).unwrap();
+    let small = serde_json::to_string(small.to_str().unwrap()).unwrap();
     run_js(&format!(
         r#"
 import * as fs from "vael:fs";
-const bytes = await fs.readFile({path});
+const pending = fs.readFile({path});
+let syncError, asyncError;
+try {{ fs.readFileSync({small}, {{maxBytes: 5}}); }} catch (error) {{ syncError = error; }}
+try {{ await fs.readFile({small}, {{maxBytes: 5}}); }} catch (error) {{ asyncError = error; }}
+const bytes = await pending;
+if (syncError?.code !== "VAEL_FS_TOO_LARGE" || asyncError?.code !== "VAEL_FS_TOO_LARGE") {{
+    throw new Error("large-read lane was not exclusive");
+}}
 if (bytes.length !== 33 * 1024 * 1024) throw new Error("unbounded native read was capped");
 if (fs.readTextFileSync({path}).length !== bytes.length) throw new Error("large strict decode");
+if (await fs.readTextFile({small}) !== "small") throw new Error("large-read lane was not released");
 let error;
 try {{ await fs.readFile({path}, {{maxBytes: 32 * 1024 * 1024}}); }} catch (caught) {{ error = caught; }}
 if (error?.code !== "VAEL_FS_TOO_LARGE") throw new Error("explicit read limit");
@@ -361,12 +372,24 @@ fn fs_aggregate_staging_cap_is_held_until_delivery_and_reusable() {
 import { release } from "vael:fs-test-pressure";
 const handles = [];
 for (let i = 0; i < 33; i++) handles.push(fs.openSync(fifoRoot + "/" + i));
+fs.writeTextFileSync(root + "/source", "x");
+const regular = fs.openSync(root + "/source");
 const data = new Uint8Array(1048576);
 // Native reads cannot complete until this JS turn opens the latch. Unlike
 // regular-file writes, this deterministically pins 32 MiB on every machine.
 const pending = handles.map(handle => handle.read(data));
+let readError, writeError, handleReadError, textError;
+try { fs.readFileSync(root + "/source"); } catch (error) { readError = error; }
+try { fs.writeFileSync(root + "/blocked", new Uint8Array(1)); } catch (error) { writeError = error; }
+try { regular.readSync(new Uint8Array(1)); } catch (error) { handleReadError = error; }
+try { fs.writeTextFileSync(root + "/blocked-text", "x"); } catch (error) { textError = error; }
 release();
 const results = await Promise.allSettled(pending);
+regular.close();
+for (const error of [readError, writeError, handleReadError, textError]) {
+    check(error?.code === "VAEL_FS_TOO_LARGE", "sync staging must share the async budget");
+}
+check(!fs.isfileSync(root + "/blocked") && !fs.isfileSync(root + "/blocked-text"));
 check(results.filter(result => result.status === "fulfilled").length === 32);
 check(results[32].status === "rejected" && results[32].reason.code === "VAEL_FS_TOO_LARGE");
 check(await handles[32].read(new Uint8Array(1)) === 1, "staging reservation leaked");
@@ -535,6 +558,7 @@ fs.emptyDirSync(root + "/new/deep"); check(fs.isdirSync(root + "/new/deep"));
 fn fs_directory_batches_order_and_walk_glob_errors() {
     fixture(
         r#"
+import { normalize } from "vael:path";
 fs.mkdirSync(root + "/sub");
 for (let i = 0; i < 520; i++) fs.writeTextFileSync(root + "/" + i.toString().padStart(3, "0") + ".txt", "");
 fs.writeTextFileSync(root + "/sub/inner.txt", "x");
@@ -553,12 +577,56 @@ check(walked.length === 520);
 check([...fs.walkSync(root, {match: []})].length === 0);
 const lazy = fs.walkSync(root + "/missing");
 const error = throws(() => lazy.next(), fs.WalkError);
-check(error.root === root + "/missing" && error.cause instanceof fs.NotFoundError);
+check(normalize(error.root) === normalize(root + "/missing") && error.cause instanceof fs.NotFoundError);
 const iterator = fs.walk(root);
 const [first, second] = await Promise.all([iterator.next(), iterator.next()]);
-check(first.value.path === root && second.value.name === "000.txt");
+check(first.value.path === normalize(root) && second.value.name === "000.txt");
 await iterator.return();
 check((await iterator.next()).done);
+"#,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn fs_sync_and_async_preserve_native_symlink_parent_components() {
+    fixture(
+        r#"
+fs.mkdirSync(root + "/real/nested", {recursive: true});
+fs.symlinkSync("real/nested", root + "/alias", {type: "dir"});
+const native = root + "/real/marker", lexical = root + "/marker";
+const throughLink = root + "/alias/../marker";
+fs.writeTextFileSync(native, "native");
+fs.writeTextFileSync(lexical, "lexical");
+check(fs.readTextFileSync(throughLink) === "native");
+check(await fs.readTextFile(throughLink) === "native", "async read changed native lookup");
+fs.rmSync(throughLink);
+check(!fs.isfileSync(native) && fs.isfileSync(lexical));
+fs.writeTextFileSync(native, "native");
+await fs.rm(throughLink);
+check(!fs.isfileSync(native) && fs.readTextFileSync(lexical) === "lexical");
+await fs.copyFile(lexical, root + "/alias/../copy");
+check(fs.readTextFileSync(root + "/real/copy") === "lexical" && !fs.isfileSync(root + "/copy"));
+"#,
+    );
+}
+
+#[test]
+fn fs_options_reject_reprototyped_exotics() {
+    fixture(
+        r#"
+for (const value of [
+    new Date(), /pattern/, new Map(), new Set(), new Error(), Promise.resolve(),
+    [], new Uint8Array(), Object(1), Object(false), Object(""), Object(1n), Object(Symbol()),
+]) {
+    Object.setPrototypeOf(value, Object.prototype);
+    throws(() => fs.openSync(root, value), TypeError);
+}
+let invoked = false;
+const date = Object.setPrototypeOf(new Date(), null);
+Object.defineProperty(date, Symbol.toStringTag, {get() { invoked = true; throw new Error(); }});
+throws(() => fs.openSync(root, date), TypeError);
+check(!invoked);
 "#,
     );
 }
@@ -593,13 +661,30 @@ fn fs_minimal_runtime_keeps_facade_and_hides_bootstrap() {
     fixture_options(
         r#"
 check(!("Deno" in globalThis) && !("__bootstrap" in globalThis));
-check(typeof globalThis.URL === "undefined" && typeof globalThis.AbortSignal === "undefined");
+for (const name of ["URL", "AbortSignal", "ReadableStream", "WritableStream"]) {
+    check(globalThis[name] === undefined, name + " leaked globally");
+}
 await fs.writeTextFile(root + "/file", "minimal");
 check(fs.readTextFileSync(root + "/file") === "minimal");
 await rejects(fs.readFile(root + "/file", {signal: {aborted: false}}), TypeError);
-const handle = fs.openSync(root + "/file");
-throws(() => handle.readable, "VAEL_FS_UNSUPPORTED");
-handle.close();
+const input = fs.openSync(root + "/file");
+const reader = input.readable.getReader();
+const {value, done} = await reader.read();
+check(!done && value instanceof Uint8Array && value.length === 7 && value[0] === 109);
+check((await reader.read()).done);
+reader.releaseLock();
+input.close();
+const output = fs.createSync(root + "/output");
+const writer = output.writable.getWriter();
+await writer.write(value);
+await writer.close();
+output.close();
+check(fs.readTextFileSync(root + "/output") === "minimal");
+const streamInput = fs.openSync(root + "/output");
+await fs.writeFile(root + "/copied", streamInput.readable);
+streamInput.close();
+check(fs.readTextFileSync(root + "/copied") === "minimal");
+check(globalThis.ReadableStream === undefined && globalThis.WritableStream === undefined);
 check(Object.keys(fs).length === 81);
 "#,
         RuntimeOptions::new().with_node_compat(false),
@@ -768,6 +853,31 @@ const message = await new Promise((resolve, reject) => {
 });
 check(Number.isInteger(message.old) && message.code === "VAEL_FS_INVALID_ARGUMENT");
 await worker.terminate();
+"#,
+    );
+}
+
+#[cfg(all(unix, feature = "node-compat", feature = "vael-unix"))]
+#[test]
+fn fs_unix_user_worker_can_query_but_cannot_mutate_process_umask() {
+    fixture(
+        r#"
+import { Worker } from "node:worker_threads";
+const worker = new Worker(`
+    import { umask } from "vael:unix/user";
+    import { parentPort } from "node:worker_threads";
+    const old = umask();
+    let code;
+    try { umask(0o027); umask(old); } catch (error) { code = error.code; }
+    parentPort.postMessage({old, code, after: umask()});
+    parentPort.close();
+`, {eval: true});
+const message = await new Promise((resolve, reject) => {
+    worker.once("message", resolve); worker.once("error", reject);
+});
+await worker.terminate();
+check(Number.isInteger(message.old) && message.old === message.after);
+check(message.code === "VAEL_UNIX_PERMISSION_DENIED", "worker mask mutation was not refused");
 "#,
     );
 }

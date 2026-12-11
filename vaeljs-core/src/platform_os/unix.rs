@@ -316,7 +316,7 @@ async fn op_vael_unix_user_get_group(
 fn op_vael_unix_user_umask(#[scoped] mask: JsInput<OptU32Arg>) -> JsOutcome<u32> {
     match mask.into_result() {
         Err(e) => JsOutcome(Err(e)),
-        Ok(OptU32Arg(m)) => JsOutcome::from_res(user::umask(m)),
+        Ok(OptU32Arg(m)) => JsOutcome::from_res(user::umask_for_role(crate::fs::is_worker(), m)),
     }
 }
 
