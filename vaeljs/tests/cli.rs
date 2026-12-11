@@ -8106,12 +8106,13 @@ fn node_globals_flag_env_eval_test_and_conflicts() {
         "console.log([typeof Buffer, typeof process, typeof TextEncoder].join(\":\"));\n",
     );
     let path = file.to_str().expect("utf-8 path");
-    let absent = "undefined:undefined:undefined\n";
+    let default_layer = "undefined:undefined:function\n";
+    let no_compat = "undefined:undefined:undefined\n";
     let present = "function:object:function\n";
 
     let off = run_args(&[path]);
     assert_eq!(off.status.code(), Some(0), "{}", stderr(&off));
-    assert_eq!(stdout(&off), absent);
+    assert_eq!(stdout(&off), default_layer);
 
     let flagged = run_args(&["--node-globals", path]);
     assert_eq!(flagged.status.code(), Some(0), "{}", stderr(&flagged));
@@ -8137,7 +8138,7 @@ fn node_globals_flag_env_eval_test_and_conflicts() {
         &[("VAELJS_NODE_GLOBALS", "1")],
     );
     assert_eq!(forced_off.status.code(), Some(0), "{}", stderr(&forced_off));
-    assert_eq!(stdout(&forced_off), absent);
+    assert_eq!(stdout(&forced_off), default_layer);
 
     let compat_wins =
         run_args_with_env(&["--no-node-compat", path], &[("VAELJS_NODE_GLOBALS", "1")]);
@@ -8147,7 +8148,7 @@ fn node_globals_flag_env_eval_test_and_conflicts() {
         "{}",
         stderr(&compat_wins)
     );
-    assert_eq!(stdout(&compat_wins), absent);
+    assert_eq!(stdout(&compat_wins), no_compat);
 
     let both = run_args(&["--node-globals", "--no-node-globals", path]);
     assert_eq!(both.status.code(), Some(2), "{}", stderr(&both));

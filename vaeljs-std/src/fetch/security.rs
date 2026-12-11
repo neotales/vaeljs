@@ -2,7 +2,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,12 @@ pub(crate) fn is_cross_origin_stripped_header(name: &str) -> bool {
     name.eq_ignore_ascii_case("authorization")
         || name.eq_ignore_ascii_case("proxy-authorization")
         || name.eq_ignore_ascii_case("cookie")
+}
+
+/// Returns `true` if `name` is a transport-reserved HTTP framing header.
+#[must_use]
+pub(crate) fn is_forbidden_framing_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("transfer-encoding")
 }
 
 /// Returns `true` if `byte` is an RFC 7230 / RFC 9110 HTTP token byte (`tchar`).
@@ -235,6 +241,16 @@ pub(crate) fn redact_url(url: &Url) -> String {
     clean.to_string()
 }
 
+/// Redacts a raw URL string for `Debug` formatting, collapsing unparseable inputs
+/// so credentials or query tokens cannot leak.
+#[must_use]
+pub(crate) fn redact_url_str(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(parsed) => redact_url(&parsed),
+        Err(_) => "[REDACTED_INVALID_URL]".to_owned(),
+    }
+}
+
 /// Parses and validates an initial request URL, appending `query` pairs safely
 /// and running SSRF literal-host checks.
 pub(crate) fn validate_and_prepare_initial_url(
@@ -434,6 +450,76 @@ impl SsrfGuardResolver {
             max_dns_timeout: MAX_DNS_TIMEOUT,
         }
     }
+
+    pub(crate) fn resolve_cancellable(
+        &self,
+        netloc: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> io::Result<Vec<SocketAddr>> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "fetch cancelled",
+            ));
+        }
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        let dns_timeout = remaining.min(self.max_dns_timeout);
+        if dns_timeout.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "DNS resolution timed out",
+            ));
+        }
+        let slot = DnsSlotGuard::try_acquire().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::WouldBlock, "too many concurrent DNS lookups")
+        })?;
+        let host = netloc.to_owned();
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("vaeljs-fetch-dns".to_owned())
+            .spawn(move || {
+                let _slot = slot;
+                let res = host.to_socket_addrs().map(|iter| iter.collect::<Vec<_>>());
+                let _ = tx.send(res);
+            })?;
+        let dns_deadline = Instant::now() + dns_timeout;
+        loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "fetch cancelled",
+                ));
+            }
+            let Some(rem) = dns_deadline.checked_duration_since(Instant::now()) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "DNS resolution timed out",
+                ));
+            };
+            let slice = if cancel.is_some() {
+                rem.min(Duration::from_millis(50))
+            } else {
+                rem
+            };
+            match rx.recv_timeout(slice) {
+                Ok(Ok(addrs)) => return filter_resolved_addrs(addrs, self.allow_private_ips),
+                Ok(Err(err)) => return Err(err),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if cancel.is_none() || Instant::now() >= dns_deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "DNS resolution timed out",
+                        ));
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::other(
+                        "DNS resolution worker exited unexpectedly",
+                    ));
+                }
+            }
+        }
+    }
 }
 
 const MAX_INFLIGHT_DNS_LOOKUPS: usize = 64;
@@ -469,37 +555,7 @@ impl Drop for DnsSlotGuard {
 
 impl ureq::Resolver for SsrfGuardResolver {
     fn resolve(&self, netloc: &str) -> io::Result<Vec<SocketAddr>> {
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        let dns_timeout = remaining.min(self.max_dns_timeout);
-        if dns_timeout.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "DNS resolution timed out",
-            ));
-        }
-        let slot = DnsSlotGuard::try_acquire().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::WouldBlock, "too many concurrent DNS lookups")
-        })?;
-        let host = netloc.to_owned();
-        let (tx, rx) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("vaeljs-fetch-dns".to_owned())
-            .spawn(move || {
-                let _slot = slot;
-                let res = host.to_socket_addrs().map(|iter| iter.collect::<Vec<_>>());
-                let _ = tx.send(res);
-            })?;
-        match rx.recv_timeout(dns_timeout) {
-            Ok(Ok(addrs)) => filter_resolved_addrs(addrs, self.allow_private_ips),
-            Ok(Err(err)) => Err(err),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "DNS resolution timed out",
-            )),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other(
-                "DNS resolution worker exited unexpectedly",
-            )),
-        }
+        self.resolve_cancellable(netloc, None)
     }
 }
 

@@ -197,8 +197,8 @@ fn module_contract_and_no_global_fetch() {
 import { FetchError, download, downloadSync, fetch, fetchSync } from "vael:fetch";
 import * as ns from "vael:fetch";
 
-if (globalThis.fetch !== undefined) {
-    throw new Error("globalThis.fetch must never be installed");
+if (typeof globalThis.fetch !== "function" || globalThis.fetch === fetch) {
+    throw new Error("globalThis.fetch must be the standard WHATWG fetch, distinct from vael:fetch");
 }
 const list = Vael.getBuiltInModulesList();
 if (!list.includes("vael:fetch")) throw new Error("vael:fetch missing from list");

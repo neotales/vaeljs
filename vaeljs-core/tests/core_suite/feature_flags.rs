@@ -452,9 +452,6 @@ if (!list.includes("vael:fetch")) {
 if (list.includes("fetch")) {
     throw new Error(`a bare fetch name is listed: ${JSON.stringify(list)}`);
 }
-if (globalThis.fetch !== undefined) {
-    throw new Error("globalThis.fetch must never be installed");
-}
 const registry = Vael.getBuiltInModule("vael:fetch");
 if (registry === undefined || typeof registry !== "object" || !Object.isFrozen(registry)) {
     throw new Error("the fetch registry object is missing or unfrozen");
@@ -465,6 +462,9 @@ if (Vael.getBuiltInModule("fetch") !== undefined) {
 const namespace = await import("vael:fetch");
 if (namespace === registry) {
     throw new Error("the ES module namespace must be distinct from the registry object");
+}
+if (globalThis.fetch === namespace.fetch) {
+    throw new Error("globalThis.fetch must remain distinct from vael:fetch");
 }
 if (namespace.fetch !== registry.fetch || namespace.fetchSync !== registry.fetchSync) {
     throw new Error("the namespace export is not the registry function");

@@ -1341,56 +1341,137 @@
         },
     });
 
-    async function collectStreamChunks(stream) {
-        const chunks = [];
-        let total = 0;
-        const iterable = stream && typeof stream.getReader === "function"
-            ? stream.values()
-            : stream;
-        if (!iterable || typeof iterable[Symbol.asyncIterator] !== "function") {
-            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "stream must be an AsyncIterable or ReadableStream");
-        }
-        for await (const chunk of iterable) {
-            const bytes = typeof chunk === "string"
-                ? host.bufferDecode(chunk, "utf8")
-                : toBytes(chunk, "utf8");
-            chunks.push(bytes);
-            total += bytes.length;
-        }
-        const out = new Buffer(total);
-        let offset = 0;
-        for (let i = 0; i < chunks.length; i++) {
-            out.set(chunks[i], offset);
-            offset += chunks[i].length;
-        }
-        return out;
-    }
+    const streamConsumersMod = (() => {
+        const promiseThen = fnCallBind(Promise.prototype.then);
+        const symbolAsyncIterator = Symbol.asyncIterator;
+        const jsonParse = JSON.parse;
+        const weakMapDelete = fnCallBind(WeakMap.prototype.delete);
+        const hostBufferDecode = host.bufferDecode;
+        const hostBufferEncode = host.bufferEncode;
+        const MAX_CONSUMER_CHUNKS = 65536;
+        const kPrivateBytes = new makeWeakMap();
 
-    const streamConsumersMod = Object.freeze({
-        async arrayBuffer(stream) {
-            const buf = await collectStreamChunks(stream);
-            return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-        },
-        async blob(stream) {
-            const buf = await collectStreamChunks(stream);
-            return new Blob([buf]);
-        },
-        async buffer(stream) {
-            return collectStreamChunks(stream);
-        },
-        async bytes(stream) {
-            const buf = await collectStreamChunks(stream);
-            return new makeUint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-        },
-        async json(stream) {
-            const str = await streamConsumersMod.text(stream);
-            return JSON.parse(str);
-        },
-        async text(stream) {
-            const buf = await collectStreamChunks(stream);
-            return buf.toString("utf8");
-        },
-    });
+        // Opaque tokens protect private backing-store views from species/thenable mutation prior to adoption;
+        // same-realm confidentiality of public returned objects is out of scope for ECMAScript promises (isolate via separate Runtime / Worker realms).
+        function makeByteBox(bytes) {
+            const tok = objectCreate(null);
+            weakMapSet(kPrivateBytes, tok, bytes);
+            return tok;
+        }
+
+        function takeByteBox(tok) {
+            const bytes = weakMapGet(kPrivateBytes, tok);
+            weakMapDelete(kPrivateBytes, tok);
+            if (bytes === undefined) {
+                throw new makeTypeError("Invalid internal byte token");
+            }
+            return bytes;
+        }
+
+        async function collectStreamChunksBox(
+            stream,
+            maxBytes = MAX_TO_BYTES,
+            limitMessage = "Stream consumer output exceeds maximum allowed bytes",
+        ) {
+            let buf = null;
+            let capacity = 0;
+            let total = 0;
+            let chunkCount = 0;
+            const iterable = stream && typeof stream.getReader === "function"
+                ? stream.values()
+                : stream;
+            if (!iterable || typeof iterable[symbolAsyncIterator] !== "function") {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "stream must be an AsyncIterable or ReadableStream");
+            }
+
+            const ensureCapacity = (needed) => {
+                if (needed <= capacity) return;
+                let nextCap = capacity > 0 ? capacity * 2 : 4096;
+                if (nextCap < needed) nextCap = needed;
+                if (maxBytes !== undefined && nextCap > maxBytes) nextCap = maxBytes;
+                const nextBuf = new makeUint8Array(nextCap);
+                if (buf !== null && total > 0) {
+                    typedArraySet(nextBuf, new makeUint8Array(taBufferOf(buf), taByteOffsetOf(buf), total), 0);
+                }
+                buf = nextBuf;
+                capacity = nextCap;
+            };
+
+            for await (const chunk of iterable) {
+                chunkCount += 1;
+                if (chunkCount > MAX_CONSUMER_CHUNKS) {
+                    throw makeNodeError(
+                        makeRangeError,
+                        "ERR_OUT_OF_RANGE",
+                        `Stream exceeded maximum chunk count (${MAX_CONSUMER_CHUNKS})`,
+                    );
+                }
+                let bytes;
+                if (typeof chunk === "string") {
+                    if (chunk.length === 0) continue;
+                    if (maxBytes !== undefined && chunk.length > maxBytes - total) {
+                        throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", limitMessage);
+                    }
+                    bytes = hostBufferDecode(chunk, "utf8");
+                } else {
+                    bytes = toBytes(chunk, "utf8");
+                }
+                const len = taByteLengthOf(bytes);
+                if (len === 0) continue;
+                if (maxBytes !== undefined && len > maxBytes - total) {
+                    throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", limitMessage);
+                }
+                ensureCapacity(total + len);
+                typedArraySet(buf, bytes, total);
+                total += len;
+            }
+
+            let out;
+            if (buf === null || total === 0) {
+                out = new makeUint8Array(0);
+            } else if (capacity === total) {
+                out = buf;
+            } else {
+                out = new makeUint8Array(total);
+                typedArraySet(out, new makeUint8Array(taBufferOf(buf), taByteOffsetOf(buf), total), 0);
+            }
+            return makeByteBox(out);
+        }
+
+        const consumers = {
+            arrayBuffer(stream) {
+                return promiseThen(collectStreamChunksBox(stream), (tok) => taBufferOf(takeByteBox(tok)));
+            },
+            blob(stream) {
+                return promiseThen(
+                    collectStreamChunksBox(stream, MAX_BLOB_BYTES, "Blob size exceeds maximum allowed bytes"),
+                    (tok) => createBlobFromPrivateBytes(takeByteBox(tok), ""),
+                );
+            },
+            buffer(stream) {
+                return promiseThen(collectStreamChunksBox(stream), (tok) => {
+                    const u8 = takeByteBox(tok);
+                    return new Buffer(taBufferOf(u8), taByteOffsetOf(u8), taByteLengthOf(u8));
+                });
+            },
+            bytes(stream) {
+                return promiseThen(collectStreamChunksBox(stream), (tok) => takeByteBox(tok));
+            },
+            json(stream) {
+                return promiseThen(
+                    collectStreamChunksBox(stream),
+                    (tok) => jsonParse(hostBufferEncode(takeByteBox(tok), "utf8")),
+                );
+            },
+            text(stream) {
+                return promiseThen(
+                    collectStreamChunksBox(stream),
+                    (tok) => hostBufferEncode(takeByteBox(tok), "utf8"),
+                );
+            },
+        };
+        return objectFreeze(consumers);
+    })();
 
     Stream.Stream = Stream;
     Stream.Readable = Readable;

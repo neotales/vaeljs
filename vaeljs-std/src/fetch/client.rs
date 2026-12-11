@@ -1,5 +1,6 @@
 //! Blocking HTTP fetch and streaming atomic download implementation.
 
+use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -13,14 +14,16 @@ use zeroize::Zeroize;
 use crate::fetch::error::FetchError;
 use crate::fetch::security::{
     SsrfGuardResolver, constant_time_eq_32, format_sha256_hex, is_cross_origin_stripped_header,
-    is_sensitive_header_name, normalize_method, parse_expected_sha256, redact_url,
-    validate_and_prepare_initial_url, validate_bearer_token, validate_download_max_bytes,
-    validate_header_name, validate_header_value, validate_max_redirects,
-    validate_max_response_bytes, validate_redirect_url, validate_timeout, validate_user_agent,
+    is_forbidden_framing_header, is_sensitive_header_name, normalize_method, parse_expected_sha256,
+    redact_url, validate_and_prepare_initial_url, validate_bearer_token,
+    validate_download_max_bytes, validate_header_name, validate_header_value,
+    validate_max_redirects, validate_max_response_bytes, validate_redirect_url, validate_timeout,
+    validate_user_agent,
 };
 use crate::fetch::types::{
     DEFAULT_USER_AGENT, DOWNLOAD_CHUNK_BYTES, DownloadOptions, DownloadProgress, DownloadResult,
-    FetchBody, FetchOptions, FetchRequest, FetchResponse,
+    FetchBody, FetchOptions, FetchRequest, FetchResponse, MAX_REQUEST_BODY_BYTES,
+    MAX_REQUEST_HEADER_BYTES, MAX_REQUEST_HEADERS, RedirectPolicy,
 };
 
 /// Monotonic counter ensuring unique sibling temporary file names within a process.
@@ -66,6 +69,7 @@ pub fn fetch_sync(url: &str, opts: &FetchOptions) -> Result<FetchResponse, Fetch
         active_headers,
         body_bytes,
         opts.max_redirects,
+        opts.redirect,
         opts.allow_private_ips,
         deadline,
     )?;
@@ -198,6 +202,7 @@ pub fn download_sync_cancellable(
         active_headers,
         None,
         opts.max_redirects,
+        RedirectPolicy::Follow,
         opts.allow_private_ips,
         deadline,
     )?;
@@ -337,59 +342,165 @@ pub fn download_sync_cancellable(
     })
 }
 
-fn prepare_headers(
+pub(crate) fn prepare_headers(
     raw_headers: &[(String, String)],
     bearer_token: Option<&str>,
     user_agent: Option<&str>,
 ) -> Result<Vec<(String, String)>, FetchError> {
+    if raw_headers.len() > MAX_REQUEST_HEADERS {
+        return Err(FetchError::InvalidOption {
+            reason: "too many request headers (maximum is 256)",
+        });
+    }
+    let mut total_bytes: usize = 0;
     let mut headers = Vec::with_capacity(raw_headers.len() + 2);
     for (name, value) in raw_headers {
+        if is_forbidden_framing_header(name) {
+            return Err(FetchError::InvalidOption {
+                reason: "caller-supplied Content-Length and Transfer-Encoding headers are forbidden",
+            });
+        }
         validate_header_name(name)?;
         validate_header_value(value)?;
+        total_bytes = total_bytes
+            .checked_add(name.len())
+            .and_then(|n| n.checked_add(value.len()))
+            .filter(|&n| n <= MAX_REQUEST_HEADER_BYTES)
+            .ok_or(FetchError::InvalidOption {
+                reason: "request headers exceed 64 KiB limit",
+            })?;
         headers.push((name.clone(), value.clone()));
     }
     if let Some(token) = bearer_token {
         validate_bearer_token(token)?;
         if !has_header(&headers, "authorization") {
-            headers.push(("Authorization".to_owned(), format!("Bearer {token}")));
+            let val = format!("Bearer {token}");
+            if headers.len() >= MAX_REQUEST_HEADERS {
+                return Err(FetchError::InvalidOption {
+                    reason: "too many request headers (maximum is 256)",
+                });
+            }
+            total_bytes = total_bytes
+                .checked_add("Authorization".len())
+                .and_then(|n| n.checked_add(val.len()))
+                .filter(|&n| n <= MAX_REQUEST_HEADER_BYTES)
+                .ok_or(FetchError::InvalidOption {
+                    reason: "request headers exceed 64 KiB limit",
+                })?;
+            headers.push(("Authorization".to_owned(), val));
         }
     }
     if let Some(ua) = user_agent {
         validate_user_agent(ua)?;
         if !has_header(&headers, "user-agent") {
+            if headers.len() >= MAX_REQUEST_HEADERS {
+                return Err(FetchError::InvalidOption {
+                    reason: "too many request headers (maximum is 256)",
+                });
+            }
+            total_bytes = total_bytes
+                .checked_add("User-Agent".len())
+                .and_then(|n| n.checked_add(ua.len()))
+                .filter(|&n| n <= MAX_REQUEST_HEADER_BYTES)
+                .ok_or(FetchError::InvalidOption {
+                    reason: "request headers exceed 64 KiB limit",
+                })?;
+            let _ = total_bytes;
             headers.push(("User-Agent".to_owned(), ua.to_owned()));
         }
     }
     Ok(headers)
 }
 
-fn prepare_body(
+struct BoundedJsonWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl io::Write for BoundedJsonWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let next = self
+            .buf
+            .len()
+            .checked_add(data.len())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "body too large"))?;
+        if next > self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "request body exceeds 64 MiB limit",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn prepare_body<'a>(
     method: &str,
-    body: &FetchBody,
+    body: &'a FetchBody,
     headers: &mut Vec<(String, String)>,
-) -> Result<Option<Vec<u8>>, FetchError> {
+) -> Result<Option<Cow<'a, [u8]>>, FetchError> {
     match body {
         FetchBody::None => Ok(None),
         FetchBody::Bytes(bytes) => {
             reject_body_on_get_or_head(method)?;
-            Ok(Some(bytes.clone()))
+            if bytes.len() > MAX_REQUEST_BODY_BYTES {
+                return Err(FetchError::InvalidOption {
+                    reason: "request body exceeds 64 MiB limit",
+                });
+            }
+            Ok(Some(Cow::Borrowed(bytes.as_slice())))
         }
         FetchBody::Text(text) => {
             reject_body_on_get_or_head(method)?;
-            Ok(Some(text.as_bytes().to_vec()))
+            if text.len() > MAX_REQUEST_BODY_BYTES {
+                return Err(FetchError::InvalidOption {
+                    reason: "request body exceeds 64 MiB limit",
+                });
+            }
+            Ok(Some(Cow::Borrowed(text.as_bytes())))
         }
         FetchBody::Json(value) => {
             reject_body_on_get_or_head(method)?;
-            let serialized = serde_json::to_vec(value).map_err(|err| FetchError::InvalidJson {
-                reason: err.to_string(),
+            let mut writer = BoundedJsonWriter {
+                buf: Vec::new(),
+                limit: MAX_REQUEST_BODY_BYTES,
+            };
+            serde_json::to_writer(&mut writer, value).map_err(|err| {
+                if err.is_io() {
+                    FetchError::InvalidOption {
+                        reason: "request body exceeds 64 MiB limit",
+                    }
+                } else {
+                    FetchError::InvalidJson {
+                        reason: err.to_string(),
+                    }
+                }
             })?;
+            let serialized = writer.buf;
             if !has_header(headers, "content-type") {
+                if headers.len() >= MAX_REQUEST_HEADERS {
+                    return Err(FetchError::InvalidOption {
+                        reason: "too many request headers (maximum is 256)",
+                    });
+                }
+                let header_bytes: usize = headers.iter().map(|(k, v)| k.len() + v.len()).sum();
+                let ct_bytes = "Content-Type".len() + "application/json; charset=utf-8".len();
+                if header_bytes.saturating_add(ct_bytes) > MAX_REQUEST_HEADER_BYTES {
+                    return Err(FetchError::InvalidOption {
+                        reason: "request headers exceed 64 KiB limit",
+                    });
+                }
                 headers.push((
                     "Content-Type".to_owned(),
                     "application/json; charset=utf-8".to_owned(),
                 ));
             }
-            Ok(Some(serialized))
+            Ok(Some(Cow::Owned(serialized)))
         }
     }
 }
@@ -431,8 +542,9 @@ fn execute_with_redirects(
     mut current_url: Url,
     mut method: String,
     mut headers: Vec<(String, String)>,
-    mut body: Option<Vec<u8>>,
+    mut body: Option<Cow<'_, [u8]>>,
     max_redirects: usize,
+    redirect_policy: RedirectPolicy,
     allow_private_ips: bool,
     deadline: Instant,
 ) -> Result<(ureq::Response, Url, bool), FetchError> {
@@ -467,49 +579,68 @@ fn execute_with_redirects(
         };
 
         let status = response.status();
-        if matches!(status, 301 | 302 | 303 | 307 | 308)
-            && let Some(location) = response.header("location")
-        {
-            if redirects_followed >= max_redirects {
-                break Err(FetchError::TooManyRedirects {
-                    url: redact_url(&current_url),
-                    limit: max_redirects,
-                });
-            }
+        if is_redirect_status(status) {
+            match redirect_policy {
+                RedirectPolicy::Follow => {
+                    if let Some(location) = response.header("location") {
+                        if redirects_followed >= max_redirects {
+                            break Err(FetchError::TooManyRedirects {
+                                url: redact_url(&current_url),
+                                limit: max_redirects,
+                            });
+                        }
 
-            let next_url = match validate_redirect_url(&current_url, location, allow_private_ips) {
-                Ok(next) => next,
-                Err(err) => break Err(err),
-            };
+                        let next_url = match validate_redirect_url(
+                            &current_url,
+                            location,
+                            allow_private_ips,
+                        ) {
+                            Ok(next) => next,
+                            Err(err) => break Err(err),
+                        };
 
-            if next_url.origin() != current_url.origin() {
-                headers.retain_mut(|(name, value)| {
-                    if is_cross_origin_stripped_header(name) || name.eq_ignore_ascii_case("host") {
-                        value.zeroize();
-                        false
-                    } else {
-                        true
+                        if next_url.origin() != current_url.origin() {
+                            headers.retain_mut(|(name, value)| {
+                                if is_cross_origin_stripped_header(name)
+                                    || name.eq_ignore_ascii_case("host")
+                                {
+                                    value.zeroize();
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                        }
+
+                        match status {
+                            303 if method != "GET" && method != "HEAD" => {
+                                method = "GET".to_owned();
+                                body = None;
+                                strip_body_headers(&mut headers);
+                            }
+                            301 | 302 if method == "POST" => {
+                                method = "GET".to_owned();
+                                body = None;
+                                strip_body_headers(&mut headers);
+                            }
+                            _ => {}
+                        }
+
+                        current_url = next_url;
+                        redirects_followed += 1;
+                        continue;
                     }
-                });
-            }
-
-            match status {
-                303 if method != "GET" && method != "HEAD" => {
-                    method = "GET".to_owned();
-                    body = None;
-                    strip_body_headers(&mut headers);
                 }
-                301 | 302 if method == "POST" => {
-                    method = "GET".to_owned();
-                    body = None;
-                    strip_body_headers(&mut headers);
+                RedirectPolicy::Manual => {
+                    break Ok((response, current_url, redirects_followed > 0));
                 }
-                _ => {}
+                RedirectPolicy::Error => {
+                    break Err(FetchError::Network {
+                        url: redact_url(&current_url),
+                        reason: "redirect disallowed by redirect policy",
+                    });
+                }
             }
-
-            current_url = next_url;
-            redirects_followed += 1;
-            continue;
         }
 
         break Ok((response, current_url, redirects_followed > 0));
@@ -524,7 +655,11 @@ fn execute_with_redirects(
     result
 }
 
-fn strip_body_headers(headers: &mut Vec<(String, String)>) {
+pub(crate) const fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+pub(crate) fn strip_body_headers(headers: &mut Vec<(String, String)>) {
     headers.retain(|(name, _)| {
         !name.eq_ignore_ascii_case("content-length") && !name.eq_ignore_ascii_case("content-type")
     });

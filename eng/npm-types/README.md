@@ -4,10 +4,10 @@ Official TypeScript declaration (`.d.ts`) package for the [VaelJS](https://vaelj
 
 Includes both ambient profile entry points and per-module ECMAScript Module (ESM) type re-exports for:
 
-- **`vjs`** (V8 runtime): globals (`Vael`, `console`; browser Web APIs are absent) plus **80** built-in modules (**41** `vael:*` + **39** `node:*`)
-- **`vjs-lite`** (QuickJS runtime): globals (`Vael`, `console`; browser Web APIs are absent) plus **62** built-in modules (**32** `vael:*` + **30** `node:*`)
+- **`vjs`** (V8 runtime): globals (`Vael`, `console`, and default Web / WinterCG globals such as `fetch`, `Request`, `Response`, `Headers`, `AbortController`, `EventTarget`, `crypto`, `URL`, `ReadableStream`, `Blob`, `File`, `FormData`, `TextEncoder`/`TextDecoder`, `structuredClone`, timers, `queueMicrotask`; opt-in Node-specific globals like `Buffer`/`process`/`global`/`setImmediate` require `--node-globals`) plus **80** built-in modules (**41** `vael:*` + **39** `node:*`)
+- **`vjs-lite`** (QuickJS runtime): globals (`Vael`, `console`, and default Web / WinterCG globals; opt-in Node-specific globals require `--node-globals`) plus **62** built-in modules (**32** `vael:*` + **30** `node:*`)
 
-Browser Web APIs are intentionally absent; runtime APIs are provided via `vael:*` and `node:*` built-in modules.
+By default, runtime Web / WinterCG globals are active whenever node compatibility is enabled (`--no-node-compat` disables both `node:*` modules and these Web globals), while Node-specific globals (`Buffer`, `process`, `global`, `setImmediate`, `clearImmediate`) remain opt-in behind `--node-globals`; core runtime APIs are also exposed via `vael:*` and `node:*` built-in modules.
 
 ## Install
 
@@ -29,12 +29,12 @@ bun add -d @neotales/types-vaeljs@alpha
 
 | Entry point | Runtime profile | Included declarations |
 | :--- | :--- | :--- |
-| `@neotales/types-vaeljs` | `vjs` (V8) | Full `vjs` globals (`Vael`, `console`) + `vael:*` + `node:*` |
-| `@neotales/types-vaeljs/v8` | `vjs` (V8) | Full `vjs` globals (`Vael`, `console`) + `vael:*` + `node:*` |
-| `@neotales/types-vaeljs/lite` | `vjs-lite` (QuickJS) | `vjs-lite` globals + `vael:*` + `node:*` |
-| `@neotales/types-vaeljs/vael` | `vjs` (V8) | `vjs` globals (`Vael`, `console`) + `vael:*` (omits `node:*`, still declares `VaelConsole` — set `"lib": ["ESNext"]` and do not pair with `@types/node` or `bun-types`) |
-| `@neotales/types-vaeljs/v8/vael` | `vjs` (V8) | Explicit `vjs` globals (`Vael`, `console`) + `vael:*` (omits `node:*`, still declares `VaelConsole`) |
-| `@neotales/types-vaeljs/lite/vael` | `vjs-lite` (QuickJS) | `vjs-lite` globals (`Vael`, `console`) + `vael:*` (omits `node:*`, still declares `VaelConsole`) |
+| `@neotales/types-vaeljs` | `vjs` (V8) | Full `vjs` globals (`Vael`, `console`, default Web/WinterCG globals) + `vael:*` + `node:*` |
+| `@neotales/types-vaeljs/v8` | `vjs` (V8) | Full `vjs` globals (`Vael`, `console`, default Web/WinterCG globals) + `vael:*` + `node:*` |
+| `@neotales/types-vaeljs/lite` | `vjs-lite` (QuickJS) | `vjs-lite` globals (`Vael`, `console`, default Web/WinterCG globals) + `vael:*` + `node:*` |
+| `@neotales/types-vaeljs/vael` | `vjs` (V8) | `vjs` globals (`Vael`, `console`) + `vael:*` (omits `node:*` and Web globals; still declares `VaelConsole` — set `"lib": ["ESNext"]` and do not pair with `@types/node` or `bun-types`) |
+| `@neotales/types-vaeljs/v8/vael` | `vjs` (V8) | Explicit `vjs` globals (`Vael`, `console`) + `vael:*` (omits `node:*` and Web globals; still declares `VaelConsole`) |
+| `@neotales/types-vaeljs/lite/vael` | `vjs-lite` (QuickJS) | `vjs-lite` globals (`Vael`, `console`) + `vael:*` (omits `node:*` and Web globals; still declares `VaelConsole`) |
 | `@neotales/types-vaeljs/vael/modules` | `vjs` (V8) | Ambient `vael:*` modules **only** (no `Vael`/`console` globals and no `node:*` — conflict-free alongside `@types/node`, `bun-types`, and DOM `lib`) |
 | `@neotales/types-vaeljs/v8/vael/modules` | `vjs` (V8) | Explicit V8 ambient `vael:*` modules **only** |
 | `@neotales/types-vaeljs/lite/vael/modules` | `vjs-lite` (QuickJS) | QuickJS (`vjs-lite`) ambient `vael:*` modules **only** |

@@ -47,29 +47,47 @@ const ALL_25 = [
     "node:zlib",
 ];
 
-// 1. Zero ambient globalThis leakage.
+// 1. Node-only globals stay absent by default while default Web globals are present.
 for (const name of [
+    "global",
     "process",
     "Buffer",
+    "setImmediate",
+    "clearImmediate",
+    "Deno",
+]) {
+    if (globalThis[name] !== undefined) {
+        throw new Error(`globalThis.${name} leaked by default: ${typeof globalThis[name]}`);
+    }
+}
+for (const name of [
     "URL",
     "URLSearchParams",
     "setTimeout",
     "clearTimeout",
     "setInterval",
     "clearInterval",
-    "setImmediate",
-    "clearImmediate",
     "ReadableStream",
     "WritableStream",
     "TransformStream",
     "TextEncoder",
     "TextDecoder",
     "crypto",
+    "Crypto",
+    "SubtleCrypto",
+    "CryptoKey",
     "atob",
     "btoa",
+    "Blob",
+    "File",
+    "FormData",
+    "Headers",
+    "Request",
+    "Response",
+    "fetch",
 ]) {
-    if (globalThis[name] !== undefined) {
-        throw new Error(`globalThis.${name} leaked: ${typeof globalThis[name]}`);
+    if (globalThis[name] === undefined) {
+        throw new Error(`globalThis.${name} missing by default`);
     }
 }
 

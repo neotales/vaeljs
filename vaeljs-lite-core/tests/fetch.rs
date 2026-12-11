@@ -17,8 +17,17 @@ fn run_js(source: &str) {
 fn feature_off_rejects_vael_fetch_import_and_registry() {
     run_js(
         r#"
-if ("fetch" in globalThis) {
-    throw new Error("globalThis.fetch must never be installed");
+if (typeof globalThis.fetch !== "function") {
+    throw new Error("globalThis.fetch must be installed when node-compat is enabled");
+}
+let fetchRejected = false;
+try {
+    await globalThis.fetch("http://127.0.0.1:1/");
+} catch (err) {
+    fetchRejected = err instanceof TypeError && err.message.includes("not available in this build");
+}
+if (!fetchRejected) {
+    throw new Error("globalThis.fetch must reject with TypeError when vael-fetch is disabled");
 }
 const list = Vael.getBuiltInModulesList();
 if (list.includes("vael:fetch") || list.includes("fetch")) {
@@ -242,10 +251,13 @@ mod enabled {
     fn exports_identity_and_primordial_isolation() {
         run_js(
             r#"
-if ("fetch" in globalThis) {
-    throw new Error("globalThis.fetch must never be installed");
+if (typeof globalThis.fetch !== "function") {
+    throw new Error("globalThis.fetch must be installed");
 }
 const ns = await import("vael:fetch");
+if (globalThis.fetch === ns.fetch) {
+    throw new Error("globalThis.fetch must remain distinct from vael:fetch");
+}
 const reg = Vael.getBuiltInModule("vael:fetch");
 if (Object.keys(ns).sort().join(",") !== "FetchError,download,downloadSync,fetch,fetchSync") {
     throw new Error(`unexpected exports: ${Object.keys(ns).sort().join(",")}`);
@@ -707,5 +719,432 @@ if (!(optTypeErr instanceof TypeError)) {{
         assert!(!file_bad_sha.exists());
         assert!(!file_404.exists());
         assert!(!file_cb_err.exists());
+    }
+
+    #[test]
+    fn lite_whatwg_fetch_loopback_http_redirects_bodies_headers_abort_and_ssrf() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let server_handle = thread::spawn(move || {
+            while !shutdown_bg.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if shutdown_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let req = read_http_request(&mut stream);
+                    let reply = match req.target.as_str() {
+                        "/get" => {
+                            let mut r =
+                                ScriptedReply::json(br#"{"ok":true,"msg":"hello"}"#.to_vec());
+                            r.headers.push(("X-Multi".to_owned(), "alpha".to_owned()));
+                            r.headers.push(("X-Multi".to_owned(), "beta".to_owned()));
+                            r.headers
+                                .push(("Set-Cookie".to_owned(), "sid=111; Path=/".to_owned()));
+                            r.headers
+                                .push(("Set-Cookie".to_owned(), "pref=dark; HttpOnly".to_owned()));
+                            r
+                        }
+                        "/echo" => {
+                            let ct = req
+                                .headers
+                                .get("content-type")
+                                .cloned()
+                                .unwrap_or_else(|| "application/octet-stream".to_owned());
+                            ScriptedReply {
+                                status: 200,
+                                reason: "OK",
+                                headers: vec![("Content-Type".to_owned(), ct)],
+                                body: req.body,
+                                delay: Duration::ZERO,
+                            }
+                        }
+                        "/redir" => ScriptedReply::redirect(302, "/final"),
+                        "/final" => ScriptedReply::ok(b"arrived".to_vec()),
+                        "/slow" => ScriptedReply {
+                            status: 200,
+                            reason: "OK",
+                            headers: vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                            body: b"too-late".to_vec(),
+                            delay: Duration::from_millis(300),
+                        },
+                        _ => ScriptedReply {
+                            status: 404,
+                            reason: "Not Found",
+                            headers: vec![],
+                            body: b"missing".to_vec(),
+                            delay: Duration::ZERO,
+                        },
+                    };
+                    if !reply.delay.is_zero() {
+                        thread::sleep(reply.delay);
+                    }
+                    let _ = write_http_reply(&mut stream, &reply);
+                    let _ = stream.shutdown(Shutdown::Both);
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let script = format!(
+            r#"
+import {{ fetch as vaelFetch, FetchError }} from "vael:fetch";
+
+const base = {base_json};
+
+// 1. GET + Headers + multi-value + getSetCookie + JSON/clone/bodyUsed
+const getRes = await fetch(`${{base}}/get`);
+if (getRes.status !== 200 || !getRes.ok || getRes.redirected !== false) {{
+    throw new Error("GET metadata mismatch");
+}}
+if (getRes.headers.get("X-MULTI") !== "alpha, beta") {{
+    throw new Error("multi header mismatch: " + getRes.headers.get("X-MULTI"));
+}}
+const cookies = getRes.headers.getSetCookie();
+if (cookies.length !== 2 || cookies[0] !== "sid=111; Path=/" || cookies[1] !== "pref=dark; HttpOnly") {{
+    throw new Error("getSetCookie mismatch: " + JSON.stringify(cookies));
+}}
+const clone1 = getRes.clone();
+const clone2 = getRes.clone();
+const clone3 = getRes.clone();
+const clone4 = getRes.clone();
+const json = await getRes.json();
+if (!json.ok || json.msg !== "hello") throw new Error("json mismatch");
+if (!getRes.bodyUsed) throw new Error("bodyUsed must be true");
+let doubleRead = false;
+try {{ await getRes.text(); }} catch (e) {{ doubleRead = e instanceof TypeError; }}
+if (!doubleRead) throw new Error("double read must reject with TypeError");
+if (await clone1.text() !== '{{"ok":true,"msg":"hello"}}') throw new Error("clone1 text");
+if (new TextDecoder().decode(await clone2.arrayBuffer()) !== '{{"ok":true,"msg":"hello"}}') throw new Error("clone2 ab");
+if (new TextDecoder().decode(await clone3.bytes()) !== '{{"ok":true,"msg":"hello"}}') throw new Error("clone3 bytes");
+if (await (await clone4.blob()).text() !== '{{"ok":true,"msg":"hello"}}') throw new Error("clone4 blob");
+
+// 2. ReadableStream response body reading
+const streamRes = await fetch(`${{base}}/get`);
+const reader = streamRes.body.getReader();
+const chunk = await reader.read();
+if (chunk.done || new TextDecoder().decode(chunk.value) !== '{{"ok":true,"msg":"hello"}}') {{
+    throw new Error("stream body chunk mismatch");
+}}
+if (!(await reader.read()).done) throw new Error("stream body EOF mismatch");
+
+// 3. POST string, Uint8Array, URLSearchParams, Blob, FormData, ReadableStream
+const strPost = await fetch(`${{base}}/echo`, {{ method: "POST", body: "hello-str" }});
+if (await strPost.text() !== "hello-str") throw new Error("POST string");
+
+const u8Post = await fetch(`${{base}}/echo`, {{ method: "POST", body: new Uint8Array([1, 2, 3]) }});
+const u8Back = await u8Post.bytes();
+if (u8Back.length !== 3 || u8Back[0] !== 1 || u8Back[2] !== 3) throw new Error("POST Uint8Array");
+
+const uspPost = await fetch(`${{base}}/echo`, {{ method: "POST", body: new URLSearchParams({{ x: "1", y: "two" }}) }});
+const uspFd = await uspPost.formData();
+if (uspFd.get("x") !== "1" || uspFd.get("y") !== "two") throw new Error("POST URLSearchParams/formData");
+
+const blobPost = await fetch(`${{base}}/echo`, {{ method: "POST", body: new Blob(["blob-data"], {{ type: "text/plain" }}) }});
+if (await blobPost.text() !== "blob-data") throw new Error("POST Blob");
+
+const fd = new FormData();
+fd.append("field", "val");
+fd.append("file", new File(["file-bytes"], "doc.txt", {{ type: "text/plain" }}));
+const fdPost = await fetch(`${{base}}/echo`, {{ method: "POST", body: fd }});
+const fdParsed = await fdPost.formData();
+if (fdParsed.get("field") !== "val") throw new Error("POST FormData field");
+const uploaded = fdParsed.get("file");
+if (!(uploaded instanceof File) || uploaded.name !== "doc.txt" || await uploaded.text() !== "file-bytes") {{
+    throw new Error("POST FormData File");
+}}
+
+const reqStream = new ReadableStream({{
+    start(c) {{
+        c.enqueue(new TextEncoder().encode("part1-"));
+        c.enqueue(new TextEncoder().encode("part2"));
+        c.close();
+    }},
+}});
+const streamPost = await fetch(`${{base}}/echo`, {{ method: "POST", body: reqStream }});
+if (await streamPost.text() !== "part1-part2") throw new Error("POST ReadableStream");
+
+// 4. Redirect modes: follow, manual, error
+const followed = await fetch(`${{base}}/redir`);
+if (!followed.redirected || followed.url !== `${{base}}/final` || await followed.text() !== "arrived") {{
+    throw new Error("redirect follow failed");
+}}
+const manual = await fetch(`${{base}}/redir`, {{ redirect: "manual" }});
+if (manual.status !== 302 || manual.redirected !== false || manual.headers.get("location") !== "/final") {{
+    throw new Error("redirect manual failed");
+}}
+let redirErr = false;
+try {{ await fetch(`${{base}}/redir`, {{ redirect: "error" }}); }} catch (e) {{ redirErr = e instanceof TypeError; }}
+if (!redirErr) throw new Error("redirect error must reject with TypeError");
+
+// 5. AbortSignal pre-aborted & mid-flight abort
+const preAc = new AbortController();
+preAc.abort("early");
+let preCaught = null;
+try {{ await fetch(`${{base}}/get`, {{ signal: preAc.signal }}); }} catch (e) {{ preCaught = e; }}
+if (preCaught !== "early") throw new Error("pre-aborted fetch failed");
+
+const midAc = new AbortController();
+const t0 = Date.now();
+setTimeout(() => midAc.abort("mid-flight"), 25);
+let midCaught = null;
+try {{ await fetch(`${{base}}/slow`, {{ signal: midAc.signal }}); }} catch (e) {{ midCaught = e; }}
+if (midCaught !== "mid-flight") throw new Error("mid-flight abort failed: " + midCaught);
+if (Date.now() - t0 >= 250) throw new Error("mid-flight abort waited for slow server");
+
+// 6. vael:fetch SSRF regression: blocks loopback while global fetch succeeds
+let ssrfBlocked = false;
+try {{
+    await vaelFetch(`${{base}}/get`);
+}} catch (e) {{
+    ssrfBlocked = e instanceof FetchError && e.code === "VAEL_FETCH_SSRF_BLOCKED";
+}}
+if (!ssrfBlocked) throw new Error("vael:fetch did not block loopback SSRF");
+"#,
+            base_json = js_str(&base),
+        );
+
+        let result = std::panic::catch_unwind(|| run_js(&script));
+        shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+        let _ = server_handle.join();
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    #[cfg(feature = "node-compat")]
+    #[test]
+    fn lite_whatwg_fetch_streaming_upload_abort_headers_and_worker_terminate() {
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let server_handle = thread::spawn(move || {
+            let _ = listener.set_nonblocking(false);
+            while !shutdown_bg.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if shutdown_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let stop = Arc::clone(&shutdown_bg);
+                thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let req = read_http_request(&mut stream);
+                    match req.target.as_str() {
+                        "/stream" => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nfirst\r\n",
+                            );
+                            let _ = stream.flush();
+                            thread::sleep(Duration::from_millis(180));
+                            let _ = stream.write_all(b"4\r\nlast\r\n0\r\n\r\n");
+                            let _ = stream.flush();
+                        }
+                        "/redir-noloc" => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            let _ = stream.flush();
+                        }
+                        "/echo-headers" => {
+                            let mut pairs: Vec<String> = req
+                                .headers
+                                .iter()
+                                .map(|(k, v)| format!("{k}:{v}"))
+                                .collect();
+                            pairs.sort();
+                            let body = pairs.join("\n").into_bytes();
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&body);
+                            let _ = stream.flush();
+                        }
+                        "/stalled" => {
+                            while !stop.load(Ordering::Acquire) {
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                        }
+                        _ => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                    let _ = stream.shutdown(Shutdown::Both);
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let script = format!(
+            r#"
+import {{ Worker }} from "node:worker_threads";
+
+const base = {base_json};
+
+// 1. Live streaming: headers + first chunk arrive BEFORE delayed "last" chunk.
+const t0 = Date.now();
+const streamRes = await fetch(`${{base}}/stream`);
+const headersMs = Date.now() - t0;
+if (headersMs >= 150) {{
+    throw new Error(`expected header-first fetch resolution before delayed tail, got ${{headersMs}}ms`);
+}}
+const reader = streamRes.body.getReader();
+const c1 = await reader.read();
+const firstMs = Date.now() - t0;
+if (c1.done || new TextDecoder().decode(c1.value) !== "first") {{
+    throw new Error("expected initial chunk 'first'");
+}}
+if (firstMs >= 150) {{
+    throw new Error(`expected first chunk before delayed tail, got ${{firstMs}}ms`);
+}}
+const c2 = await reader.read();
+if (c2.done || new TextDecoder().decode(c2.value) !== "last") {{
+    throw new Error("expected trailing chunk 'last'");
+}}
+if (!(await reader.read()).done) throw new Error("expected EOF after streaming chunks");
+
+// 2. Post-header abort rejects live Response consumption immediately.
+const postAc = new AbortController();
+const abortRes = await fetch(`${{base}}/stream`, {{ signal: postAc.signal }});
+setTimeout(() => postAc.abort("post-header-abort"), 30);
+let postErr = null;
+try {{
+    await abortRes.text();
+}} catch (e) {{
+    postErr = e;
+}}
+if (postErr !== "post-header-abort") {{
+    throw new Error("expected post-header abort reason, got " + postErr);
+}}
+
+// 3. Never-ending upload ReadableStream + abort settles promptly and cancels reader.
+let uploadCancelled = false;
+let cancelReason = null;
+const neverStream = new ReadableStream({{
+    pull() {{
+        return new Promise(() => {{}});
+    }},
+    cancel(reason) {{
+        uploadCancelled = true;
+        cancelReason = reason;
+    }},
+}});
+const upAc = new AbortController();
+setTimeout(() => upAc.abort("upload-aborted"), 25);
+const upT0 = Date.now();
+let upErr = null;
+try {{
+    await fetch(`${{base}}/echo-headers`, {{
+        method: "POST",
+        body: neverStream,
+        signal: upAc.signal,
+    }});
+}} catch (e) {{
+    upErr = e;
+}}
+if (upErr !== "upload-aborted") throw new Error("unexpected upload abort err: " + upErr);
+if (!uploadCancelled || cancelReason !== "upload-aborted") {{
+    throw new Error(`expected upload reader cancel with abort reason, got ${{uploadCancelled}} ${{cancelReason}}`);
+}}
+if (Date.now() - upT0 >= 250) throw new Error("upload stream abort stalled");
+
+// 4. Location-less 302 with redirect: "error" rejects with TypeError.
+let noLocErr = false;
+try {{
+    await fetch(`${{base}}/redir-noloc`, {{ redirect: "error" }});
+}} catch (e) {{
+    noLocErr = e instanceof TypeError;
+}}
+if (!noLocErr) throw new Error("location-less 302 with redirect:'error' must reject TypeError");
+
+// 5. Immutable headers on fetched HTTP/data responses & clones; framing headers stripped.
+let immErr = false;
+try {{ streamRes.headers.set("x-mut", "1"); }} catch (e) {{ immErr = e instanceof TypeError; }}
+if (!immErr) throw new Error("fetched HTTP headers must be immutable");
+
+const dataRes = await fetch("data:text/plain;charset=utf-8,hi");
+let dataImmErr = false;
+try {{ dataRes.headers.append("x-a", "1"); }} catch (e) {{ dataImmErr = e instanceof TypeError; }}
+if (!dataImmErr) throw new Error("fetched data: headers must be immutable");
+const mutableRes = new Response("ok");
+mutableRes.headers.set("x-mut", "yes");
+if (mutableRes.headers.get("x-mut") !== "yes") throw new Error("Response ctor headers must stay mutable");
+
+const hdrRes = await fetch(`${{base}}/echo-headers`, {{
+    method: "POST",
+    headers: {{
+        "Transfer-Encoding": "chunked",
+        "Content-Length": "9999",
+        "X-Custom": "kept",
+    }},
+    body: "ab",
+}});
+const httpClone = hdrRes.clone();
+let cloneImmErr = false;
+try {{ httpClone.headers.delete("content-type"); }} catch (e) {{ cloneImmErr = e instanceof TypeError; }}
+if (!cloneImmErr) throw new Error("cloned HTTP headers must remain immutable");
+const sentHeaders = await hdrRes.text();
+if (sentHeaders.includes("transfer-encoding:")) {{
+    throw new Error("outbound Transfer-Encoding should be stripped: " + sentHeaders);
+}}
+if (!sentHeaders.includes("content-length:2") || !sentHeaders.includes("x-custom:kept")) {{
+    throw new Error("unexpected outbound headers: " + sentHeaders);
+}}
+
+// 6. Worker termination mid-stalled fetch exits < 1s.
+const worker = new Worker(
+    `import {{ parentPort }} from "node:worker_threads";
+     parentPort.postMessage("armed");
+     fetch(${{JSON.stringify(base)}} + "/stalled").catch(() => {{}});`,
+    {{ eval: true }},
+);
+await new Promise((resolve) => {{
+    worker.once("message", (m) => {{ if (m === "armed") resolve(); }});
+}});
+await new Promise((resolve) => setTimeout(resolve, 25));
+const wT0 = Date.now();
+const exited = new Promise((resolve) => worker.once("exit", resolve));
+const code = await worker.terminate();
+await exited;
+if (code !== 1 || Date.now() - wT0 >= 1000) {{
+    throw new Error(`worker termination during stalled fetch failed: code=${{code}} elapsed=${{Date.now() - wT0}}ms`);
+}}
+"#,
+            base_json = js_str(&base),
+        );
+
+        let started = Instant::now();
+        let result = std::panic::catch_unwind(|| {
+            let mut runtime = vaeljs_lite_core::Runtime::with_options(
+                vaeljs_lite_core::RuntimeOptions::new().with_worker_host(true),
+            )
+            .expect("worker host runtime");
+            runtime
+                .run_source("lite-fetch-streaming-test.js", &script)
+                .expect("lite fetch streaming test");
+        });
+        shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+        let _ = server_handle.join();
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

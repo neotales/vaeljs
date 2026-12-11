@@ -1198,6 +1198,20 @@ declare module "node:buffer" {
      * @since 0.0.0-alpha.2
      */
     slice(start?: number, end?: number, contentType?: string): Blob;
+    /**
+     * Stream the `Blob` contents as a `ReadableStream<Uint8Array>`.
+     *
+     * @example
+     * ```ts
+     * import { Blob } from "node:buffer";
+     *
+     * const blob = new Blob(["hello"]);
+     * const reader = blob.stream().getReader();
+     * console.log((await reader.read()).done);
+     * ```
+     * @since 0.0.0-alpha.14
+     */
+    stream(): import("node:stream/web").ReadableStream<Uint8Array>;
   }
 
   /**

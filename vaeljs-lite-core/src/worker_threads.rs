@@ -1555,6 +1555,7 @@ struct WorkerMailbox {
 /// the live worker table.
 pub(crate) struct WorkerHost {
     budget: WorkerBudget,
+    fetch_tree_budget: Arc<crate::reactor::CompletionTreeBudget>,
     ports: Arc<Mutex<PortTable>>,
     workers: Mutex<HashMap<u64, Arc<WorkerRecord>>>,
     slots: Mutex<HashMap<u64, WorkerSlot>>,
@@ -1582,6 +1583,9 @@ impl WorkerHost {
         environments.insert(isolate_id, WorkerEnvironmentData::default());
         Self {
             budget: WorkerBudget::new(),
+            fetch_tree_budget: crate::reactor::CompletionTreeBudget::new(
+                crate::reactor::MAX_COMPLETION_QUEUE_BYTES,
+            ),
             ports: Arc::new(Mutex::new(PortTable::default())),
             workers: Mutex::new(HashMap::new()),
             slots: Mutex::new(HashMap::new()),
@@ -1591,6 +1595,10 @@ impl WorkerHost {
             next_isolate_id: AtomicU64::new(isolate_id + 1),
             policy,
         }
+    }
+
+    pub(crate) fn fetch_tree_budget(&self) -> Arc<crate::reactor::CompletionTreeBudget> {
+        Arc::clone(&self.fetch_tree_budget)
     }
 
     /// The root isolate's identity.
@@ -4435,7 +4443,6 @@ mod tests {
         let full_completions = Arc::new(crate::reactor::CompletionQueue::new());
         let res = full_completions
             .try_reserve(crate::reactor::MAX_COMPLETION_QUEUE_BYTES)
-            .ok()
             .expect("reserve full completion queue");
 
         {

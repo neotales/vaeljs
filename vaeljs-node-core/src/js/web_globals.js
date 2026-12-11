@@ -1,0 +1,1676 @@
+function installWebGlobals(nodeModules) {
+    "use strict";
+
+    // Default Web / WinterCG globals. Evaluated whenever `node-compat` is
+    // enabled (including in node:worker_threads workers). Node-specific globals
+    // stay strictly separated in `installNodeGlobals`.
+    // The call site invokes it as a parenthesized function expression so the
+    // declaration is not a discarded arrow (CodeQL js/useless-expression, #514).
+
+    const MAX_LISTENERS = 1024;
+    const MAX_EVENT_TYPE_LENGTH = 1024;
+    const hasOwn = Object.prototype.hasOwnProperty;
+    const defineProperty = Object.defineProperty;
+    const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+    const objectKeys = Object.keys;
+    const reflectOwnKeys = Reflect.ownKeys;
+    const makeWeakMap = WeakMap;
+    const makeMap = Map;
+    const makeSet = Set;
+    const weakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
+    const weakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);
+    const mapGet = Function.prototype.call.bind(Map.prototype.get);
+    const mapSet = Function.prototype.call.bind(Map.prototype.set);
+    const mapHas = Function.prototype.call.bind(Map.prototype.has);
+    const mapDelete = Function.prototype.call.bind(Map.prototype.delete);
+    const mapClear = Function.prototype.call.bind(Map.prototype.clear);
+    const mapForEach = Function.prototype.call.bind(Map.prototype.forEach);
+    const setAdd = Function.prototype.call.bind(Set.prototype.add);
+    const setHas = Function.prototype.call.bind(Set.prototype.has);
+    const setDelete = Function.prototype.call.bind(Set.prototype.delete);
+    const setClear = Function.prototype.call.bind(Set.prototype.clear);
+    const setForEach = Function.prototype.call.bind(Set.prototype.forEach);
+    const setSize = Function.prototype.call.bind(getOwnPropertyDescriptor(Set.prototype, "size").get);
+
+    function defineData(target, key, value) {
+        defineProperty(target, key, {
+            value: value,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+        });
+    }
+
+    function defineGlobal(name, value, enumerable) {
+        if (value === undefined) {
+            return;
+        }
+        const existing = Object.getOwnPropertyDescriptor(globalThis, name);
+        if (existing && existing.configurable === false) {
+            return;
+        }
+        Object.defineProperty(globalThis, name, {
+            value: value,
+            writable: true,
+            configurable: true,
+            enumerable: enumerable,
+        });
+    }
+
+    function defineReplaceable(name, value, enumerable) {
+        if (value === undefined) {
+            return;
+        }
+        const existing = Object.getOwnPropertyDescriptor(globalThis, name);
+        if (existing && existing.configurable === false) {
+            return;
+        }
+        let current = value;
+        Object.defineProperty(globalThis, name, {
+            configurable: true,
+            enumerable: enumerable,
+            get: function getValue() {
+                return current;
+            },
+            set: function setValue(next) {
+                current = next;
+            },
+        });
+    }
+
+    function defineGetter(name, value, enumerable) {
+        if (value === undefined || value === null) {
+            return;
+        }
+        const existing = Object.getOwnPropertyDescriptor(globalThis, name);
+        if (existing && existing.configurable === false) {
+            return;
+        }
+        Object.defineProperty(globalThis, name, {
+            configurable: true,
+            enumerable: enumerable,
+            get: function getValue() {
+                return value;
+            },
+        });
+    }
+
+    function readModule(key) {
+        if (nodeModules === null || nodeModules === undefined) {
+            return undefined;
+        }
+        if (typeof nodeModules !== "object" && typeof nodeModules !== "function") {
+            return undefined;
+        }
+        if (!hasOwn.call(nodeModules, key)) {
+            return undefined;
+        }
+        const mod = nodeModules[key];
+        if (mod === null || mod === undefined) {
+            return undefined;
+        }
+        return mod;
+    }
+
+    function readExport(mod, name) {
+        if (mod === null || mod === undefined) {
+            return undefined;
+        }
+        if (typeof mod !== "object" && typeof mod !== "function") {
+            return undefined;
+        }
+        if (hasOwn.call(mod, name)) {
+            return mod[name];
+        }
+        const fallback = mod.default;
+        if (
+            fallback !== null &&
+            fallback !== undefined &&
+            fallback !== mod &&
+            (typeof fallback === "object" || typeof fallback === "function") &&
+            hasOwn.call(fallback, name)
+        ) {
+            return fallback[name];
+        }
+        return undefined;
+    }
+
+    function installExport(mod, name, enumerable) {
+        defineGlobal(name, readExport(mod, name), enumerable);
+    }
+
+    const webBag = readModule("__vaelWebGlobals");
+
+    const bufferMod = readModule("node:buffer");
+    const bufferCtor = readExport(bufferMod, "Buffer");
+    installExport(bufferMod, "Blob", false);
+    installExport(bufferMod, "atob", true);
+    installExport(bufferMod, "btoa", true);
+
+    const fileCtor = readExport(webBag, "File");
+    const getBlobState = readExport(webBag, "getBlobState");
+    const getFileState = readExport(webBag, "getFileState");
+    const createBlobFromPrivateBytes = readExport(webBag, "createBlobFromPrivateBytes");
+    const createFileFromPrivateBytes = readExport(webBag, "createFileFromPrivateBytes");
+    defineGlobal("File", fileCtor, false);
+    defineGlobal("FormData", readExport(webBag, "FormData"), false);
+    defineGlobal("Headers", readExport(webBag, "Headers"), false);
+    defineGlobal("Request", readExport(webBag, "Request"), false);
+    defineGlobal("Response", readExport(webBag, "Response"), false);
+    defineGlobal("fetch", readExport(webBag, "fetch"), true);
+
+    const timersMod = readModule("node:timers");
+    const timerSetTimeout = readExport(timersMod, "setTimeout");
+    const timerClearTimeout = readExport(timersMod, "clearTimeout");
+    installExport(timersMod, "setTimeout", true);
+    installExport(timersMod, "clearTimeout", true);
+    installExport(timersMod, "setInterval", true);
+    installExport(timersMod, "clearInterval", true);
+
+    const urlMod = readModule("node:url");
+    installExport(urlMod, "URL", false);
+    installExport(urlMod, "URLSearchParams", false);
+
+    const utilMod = readModule("node:util");
+    installExport(utilMod, "TextEncoder", false);
+    installExport(utilMod, "TextDecoder", false);
+
+    const cryptoMod = readModule("node:crypto");
+    const webcrypto = readExport(cryptoMod, "webcrypto");
+    defineGetter("crypto", webcrypto, true);
+    defineGlobal("Crypto", readExport(webBag, "Crypto"), false);
+    defineGlobal("SubtleCrypto", readExport(webBag, "SubtleCrypto"), false);
+    defineGlobal("CryptoKey", readExport(webBag, "CryptoKey"), false);
+
+    const perfMod = readModule("node:perf_hooks");
+    defineReplaceable("performance", readExport(perfMod, "performance"), true);
+    installExport(perfMod, "PerformanceEntry", false);
+    installExport(perfMod, "PerformanceMark", false);
+    installExport(perfMod, "PerformanceMeasure", false);
+    installExport(perfMod, "PerformanceObserver", false);
+
+    const streamWebMod = readModule("node:stream/web");
+    installExport(streamWebMod, "ReadableStream", false);
+    installExport(streamWebMod, "ReadableStreamDefaultController", false);
+    installExport(streamWebMod, "ReadableStreamDefaultReader", false);
+    installExport(streamWebMod, "WritableStream", false);
+    installExport(streamWebMod, "WritableStreamDefaultController", false);
+    installExport(streamWebMod, "WritableStreamDefaultWriter", false);
+    installExport(streamWebMod, "TransformStream", false);
+    installExport(streamWebMod, "TransformStreamDefaultController", false);
+    installExport(streamWebMod, "ByteLengthQueuingStrategy", false);
+    installExport(streamWebMod, "CountQueuingStrategy", false);
+
+    if (typeof globalThis.queueMicrotask !== "function") {
+        defineGlobal(
+            "queueMicrotask",
+            function queueMicrotask(callback) {
+                if (typeof callback !== "function") {
+                    throw new TypeError("Argument 1 is not callable.");
+                }
+                Promise.resolve().then(callback);
+            },
+            true,
+        );
+    }
+
+    // Legacy WebIDL name → code table, including the historical aliases
+    // QuickJS's built-in DOMException already exposes.
+    const DOM_EXCEPTION_CODES = {
+        IndexSizeError: 1,
+        DOMStringSizeError: 2,
+        HierarchyRequestError: 3,
+        WrongDocumentError: 4,
+        InvalidCharacterError: 5,
+        NoDataAllowedError: 6,
+        NoModificationAllowedError: 7,
+        NotFoundError: 8,
+        NotSupportedError: 9,
+        InUseAttributeError: 10,
+        InvalidStateError: 11,
+        SyntaxError: 12,
+        InvalidModificationError: 13,
+        NamespaceError: 14,
+        InvalidAccessError: 15,
+        ValidationError: 16,
+        TypeMismatchError: 17,
+        SecurityError: 18,
+        NetworkError: 19,
+        AbortError: 20,
+        URLMismatchError: 21,
+        QuotaExceededError: 22,
+        TimeoutError: 23,
+        InvalidNodeTypeError: 24,
+        DataCloneError: 25,
+    };
+
+    const DOM_EXCEPTION_ERR = [
+        ["INDEX_SIZE_ERR", 1],
+        ["DOMSTRING_SIZE_ERR", 2],
+        ["HIERARCHY_REQUEST_ERR", 3],
+        ["WRONG_DOCUMENT_ERR", 4],
+        ["INVALID_CHARACTER_ERR", 5],
+        ["NO_DATA_ALLOWED_ERR", 6],
+        ["NO_MODIFICATION_ALLOWED_ERR", 7],
+        ["NOT_FOUND_ERR", 8],
+        ["NOT_SUPPORTED_ERR", 9],
+        ["INUSE_ATTRIBUTE_ERR", 10],
+        ["INVALID_STATE_ERR", 11],
+        ["SYNTAX_ERR", 12],
+        ["INVALID_MODIFICATION_ERR", 13],
+        ["NAMESPACE_ERR", 14],
+        ["INVALID_ACCESS_ERR", 15],
+        ["VALIDATION_ERR", 16],
+        ["TYPE_MISMATCH_ERR", 17],
+        ["SECURITY_ERR", 18],
+        ["NETWORK_ERR", 19],
+        ["ABORT_ERR", 20],
+        ["URL_MISMATCH_ERR", 21],
+        ["QUOTA_EXCEEDED_ERR", 22],
+        ["TIMEOUT_ERR", 23],
+        ["INVALID_NODE_TYPE_ERR", 24],
+        ["DATA_CLONE_ERR", 25],
+    ];
+
+    function defineDomConstant(target, name, code) {
+        Object.defineProperty(target, name, {
+            value: code,
+            writable: false,
+            enumerable: true,
+            configurable: false,
+        });
+    }
+
+    function installDomExceptionConstants(ctor) {
+        for (let i = 0; i < DOM_EXCEPTION_ERR.length; i++) {
+            const pair = DOM_EXCEPTION_ERR[i];
+            defineDomConstant(ctor, pair[0], pair[1]);
+            defineDomConstant(ctor.prototype, pair[0], pair[1]);
+        }
+    }
+
+    function domExceptionCode(name) {
+        if (typeof name !== "string") {
+            return 0;
+        }
+        if (!hasOwn.call(DOM_EXCEPTION_CODES, name)) {
+            return 0;
+        }
+        return DOM_EXCEPTION_CODES[name];
+    }
+
+    let DomExceptionCtor = globalThis.DOMException;
+    if (typeof DomExceptionCtor !== "function") {
+        class DOMException extends Error {
+            constructor(message = "", name = "Error") {
+                const msg = message === undefined ? "" : String(message);
+                const errName = name === undefined || name === "" ? "Error" : String(name);
+                super(msg);
+                this.name = errName;
+                this.message = msg;
+                Object.defineProperty(this, "code", {
+                    value: domExceptionCode(errName),
+                    writable: true,
+                    configurable: true,
+                    enumerable: false,
+                });
+            }
+        }
+        installDomExceptionConstants(DOMException);
+        DomExceptionCtor = DOMException;
+        defineGlobal("DOMException", DOMException, false);
+    }
+
+    function nowMs() {
+        const perf = globalThis.performance;
+        if (perf !== null && perf !== undefined && typeof perf.now === "function") {
+            try {
+                const value = perf.now();
+                if (typeof value === "number" && Number.isFinite(value)) {
+                    return value;
+                }
+            } catch (_err) {
+                // Fall through to Date.now when the host clock throws.
+            }
+        }
+        return Date.now();
+    }
+
+    function eventType(type) {
+        const text = String(type);
+        if (text.length > MAX_EVENT_TYPE_LENGTH) {
+            throw new TypeError("Event type exceeds the maximum length");
+        }
+        return text;
+    }
+
+    function boolFlag(value) {
+        return Boolean(value);
+    }
+
+    const eventState = new WeakMap();
+
+    function eventRecord(event) {
+        let record = eventState.get(event);
+        if (record === undefined) {
+            record = {
+                type: "",
+                bubbles: false,
+                cancelable: false,
+                composed: false,
+                defaultPrevented: false,
+                timeStamp: 0,
+                target: null,
+                currentTarget: null,
+                eventPhase: 0,
+                stopPropagationFlag: false,
+                stopImmediatePropagationFlag: false,
+                dispatching: false,
+            };
+            eventState.set(event, record);
+        }
+        return record;
+    }
+
+    class Event {
+        constructor(type, init = {}) {
+            if (new.target === undefined) {
+                throw new TypeError("Event constructor requires 'new'");
+            }
+            const options = init === null || init === undefined ? {} : init;
+            if (typeof options !== "object") {
+                throw new TypeError("Event init must be an object");
+            }
+            const record = eventRecord(this);
+            record.type = eventType(type);
+            record.bubbles = boolFlag(options.bubbles);
+            record.cancelable = boolFlag(options.cancelable);
+            record.composed = boolFlag(options.composed);
+            record.timeStamp = nowMs();
+            Object.defineProperty(this, "isTrusted", {
+                value: false,
+                writable: false,
+                configurable: true,
+                enumerable: true,
+            });
+        }
+
+        get type() {
+            return eventRecord(this).type;
+        }
+
+        get bubbles() {
+            return eventRecord(this).bubbles;
+        }
+
+        get cancelable() {
+            return eventRecord(this).cancelable;
+        }
+
+        get composed() {
+            return eventRecord(this).composed;
+        }
+
+        get defaultPrevented() {
+            return eventRecord(this).defaultPrevented;
+        }
+
+        get timeStamp() {
+            return eventRecord(this).timeStamp;
+        }
+
+        get target() {
+            return eventRecord(this).target;
+        }
+
+        get currentTarget() {
+            return eventRecord(this).currentTarget;
+        }
+
+        get srcElement() {
+            return eventRecord(this).target;
+        }
+
+        get eventPhase() {
+            return eventRecord(this).eventPhase;
+        }
+
+        get cancelBubble() {
+            return eventRecord(this).stopPropagationFlag;
+        }
+
+        set cancelBubble(value) {
+            if (value) {
+                this.stopPropagation();
+            }
+        }
+
+        get returnValue() {
+            return !eventRecord(this).defaultPrevented;
+        }
+
+        set returnValue(value) {
+            if (!value) {
+                this.preventDefault();
+            }
+        }
+
+        preventDefault() {
+            const record = eventRecord(this);
+            if (record.cancelable) {
+                record.defaultPrevented = true;
+            }
+        }
+
+        stopPropagation() {
+            eventRecord(this).stopPropagationFlag = true;
+        }
+
+        stopImmediatePropagation() {
+            const record = eventRecord(this);
+            record.stopPropagationFlag = true;
+            record.stopImmediatePropagationFlag = true;
+        }
+
+        composedPath() {
+            const target = eventRecord(this).target;
+            if (target === null || target === undefined) {
+                return [];
+            }
+            return [target];
+        }
+    }
+
+    Event.NONE = 0;
+    Event.CAPTURING_PHASE = 1;
+    Event.AT_TARGET = 2;
+    Event.BUBBLING_PHASE = 3;
+
+    class CustomEvent extends Event {
+        constructor(type, init = {}) {
+            super(type, init);
+            const detail = init === null || init === undefined ? null : init.detail;
+            Object.defineProperty(this, "detail", {
+                value: detail === undefined ? null : detail,
+                writable: false,
+                configurable: true,
+                enumerable: true,
+            });
+        }
+    }
+
+    const listenerState = new makeWeakMap();
+
+    function listenerBucket(target) {
+        let bucket = weakMapGet(listenerState, target);
+        if (bucket === undefined) {
+            bucket = { count: 0, types: new makeMap() };
+            weakMapSet(listenerState, target, bucket);
+        }
+        return bucket;
+    }
+
+    function captureFlag(options) {
+        if (options === true) {
+            return true;
+        }
+        if (options !== null && typeof options === "object" && hasOwn.call(options, "capture") && options.capture === true) {
+            return true;
+        }
+        return false;
+    }
+
+    function onceFlag(options) {
+        return options !== null && typeof options === "object" && hasOwn.call(options, "once") && options.once === true;
+    }
+
+    function signalOption(options) {
+        if (options === null || typeof options !== "object") {
+            return undefined;
+        }
+        if (!hasOwn.call(options, "signal")) {
+            return undefined;
+        }
+        return options.signal;
+    }
+
+    function invokeListener(target, listener, event) {
+        if (typeof listener === "function") {
+            listener.call(target, event);
+            return;
+        }
+        if (
+            listener !== null &&
+            typeof listener === "object" &&
+            typeof listener.handleEvent === "function"
+        ) {
+            listener.handleEvent(event);
+        }
+    }
+
+    class EventTarget {
+        constructor() {
+            if (new.target === undefined) {
+                throw new TypeError("EventTarget constructor requires 'new'");
+            }
+            listenerBucket(this);
+        }
+
+        addEventListener(type, listener, options) {
+            if (listener === null || listener === undefined) {
+                return;
+            }
+            const callable =
+                typeof listener === "function" ||
+                (typeof listener === "object" && typeof listener.handleEvent === "function");
+            if (!callable) {
+                return;
+            }
+            const name = eventType(type);
+            const capture = captureFlag(options);
+            const signal = signalOption(options);
+            if (signal !== undefined && signal !== null) {
+                if (typeof signal !== "object" || typeof signal.addEventListener !== "function") {
+                    throw new TypeError("options.signal must be an AbortSignal");
+                }
+                if (signal.aborted === true) {
+                    return;
+                }
+            }
+            const bucket = listenerBucket(this);
+            let list = mapGet(bucket.types, name);
+            if (list === undefined) {
+                list = [];
+                mapSet(bucket.types, name, list);
+            }
+            for (let i = 0; i < list.length; i++) {
+                const existing = list[i];
+                if (existing.listener === listener && existing.capture === capture) {
+                    return;
+                }
+            }
+            if (bucket.count >= MAX_LISTENERS) {
+                throw new TypeError("EventTarget listener cap exceeded");
+            }
+            const entry = {
+                listener: listener,
+                capture: capture,
+                once: onceFlag(options),
+                signal: undefined,
+                abortFollow: undefined,
+                usedEventFallback: false,
+            };
+            defineData(list, list.length, entry);
+            bucket.count += 1;
+            if (signal !== undefined && signal !== null && typeof signal.addEventListener === "function") {
+                const target = this;
+                const remove = function removeFollowedListener() {
+                    target.removeEventListener(name, listener, capture);
+                };
+                entry.signal = signal;
+                entry.abortFollow = remove;
+                if (!addAbortAlgorithm(signal, remove)) {
+                    entry.usedEventFallback = true;
+                    signal.addEventListener("abort", remove, { once: true });
+                }
+            }
+        }
+
+        removeEventListener(type, listener, options) {
+            if (listener === null || listener === undefined) {
+                return;
+            }
+            const name = eventType(type);
+            const capture = captureFlag(options);
+            const bucket = weakMapGet(listenerState, this);
+            if (bucket === undefined) {
+                return;
+            }
+            const list = mapGet(bucket.types, name);
+            if (list === undefined) {
+                return;
+            }
+            for (let i = 0; i < list.length; i++) {
+                const entry = list[i];
+                if (entry.listener === listener && entry.capture === capture) {
+                    const next = [];
+                    for (let j = 0; j < list.length; j++) {
+                        if (j !== i) {
+                            defineData(next, next.length, list[j]);
+                        }
+                    }
+                    bucket.count -= 1;
+                    if (next.length === 0) {
+                        mapDelete(bucket.types, name);
+                    } else {
+                        mapSet(bucket.types, name, next);
+                    }
+                    if (entry.abortFollow !== undefined && entry.signal !== undefined) {
+                        const sig = entry.signal;
+                        const fn = entry.abortFollow;
+                        const usedFallback = entry.usedEventFallback;
+                        entry.signal = undefined;
+                        entry.abortFollow = undefined;
+                        if (usedFallback) {
+                            if (typeof sig.removeEventListener === "function") {
+                                sig.removeEventListener("abort", fn, false);
+                            }
+                        } else {
+                            removeAbortAlgorithm(sig, fn);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
+        dispatchEvent(event) {
+            if (!(event instanceof Event)) {
+                throw new TypeError("Failed to execute 'dispatchEvent': parameter 1 is not of type 'Event'");
+            }
+            const record = eventRecord(event);
+            if (record.dispatching) {
+                throw new DomExceptionCtor("The event is already being dispatched", "InvalidStateError");
+            }
+            const name = record.type;
+            const bucket = listenerBucket(this);
+            const list = mapGet(bucket.types, name);
+            const snapshot = [];
+            if (list !== undefined) {
+                for (let k = 0; k < list.length; k++) {
+                    defineData(snapshot, k, list[k]);
+                }
+            }
+            record.dispatching = true;
+            record.target = this;
+            record.currentTarget = this;
+            record.eventPhase = Event.AT_TARGET;
+            try {
+                for (let i = 0; i < snapshot.length; i++) {
+                    if (record.stopImmediatePropagationFlag) {
+                        break;
+                    }
+                    const entry = snapshot[i];
+                    const live = mapGet(bucket.types, name);
+                    if (live === undefined) {
+                        continue;
+                    }
+                    let stillLive = false;
+                    for (let m = 0; m < live.length; m++) {
+                        if (live[m] === entry) {
+                            stillLive = true;
+                            break;
+                        }
+                    }
+                    if (!stillLive) {
+                        continue;
+                    }
+                    if (entry.once) {
+                        this.removeEventListener(name, entry.listener, entry.capture);
+                    }
+                    try {
+                        invokeListener(this, entry.listener, event);
+                    } catch (err) {
+                        reportListenerException(err);
+                    }
+                }
+            } finally {
+                record.currentTarget = null;
+                record.eventPhase = Event.NONE;
+                record.dispatching = false;
+            }
+            return !record.defaultPrevented;
+        }
+    }
+
+    const kAbortConstruct = Symbol("vael.abort.signal");
+    const signalState = new makeWeakMap();
+
+    function abortReason(reason, name, message) {
+        if (arguments.length > 0 && reason !== undefined) {
+            return reason;
+        }
+        return new DomExceptionCtor(message, name);
+    }
+
+    function listenerErrorText(error) {
+        if (error instanceof Error) {
+            const name = typeof error.name === "string" && error.name.length > 0 ? error.name : "Error";
+            const message = typeof error.message === "string" ? error.message : "";
+            return message.length > 0 ? name + ": " + message : name;
+        }
+        try {
+            return String(error);
+        } catch (_err) {
+            return "listener exception";
+        }
+    }
+
+    function reportListenerException(error) {
+        const report = function reportListenerExceptionNow() {
+            try {
+                const reporter = globalThis.reportError;
+                if (typeof reporter === "function") {
+                    reporter(error);
+                    return;
+                }
+            } catch (_err) {
+                // A throwing reportError must not become fatal.
+            }
+            try {
+                const proc = globalThis.process;
+                if (proc !== null && proc !== undefined && typeof proc.emit === "function") {
+                    if (proc.emit("uncaughtException", error) === true) {
+                        return;
+                    }
+                }
+            } catch (_err) {
+                return;
+            }
+            try {
+                const con = globalThis.console;
+                if (con !== null && con !== undefined && typeof con.error === "function") {
+                    con.error(listenerErrorText(error));
+                }
+            } catch (_err) {
+                // Reporting is best-effort.
+            }
+        };
+        try {
+            if (typeof queueMicrotask === "function") {
+                queueMicrotask(report);
+                return;
+            }
+        } catch (_err) {
+            // Fall through to a synchronous report.
+        }
+        report();
+    }
+
+    function addAbortAlgorithm(signal, algorithm) {
+        const state = weakMapGet(signalState, signal);
+        if (state === undefined) {
+            return false;
+        }
+        if (state.aborted) {
+            try {
+                algorithm();
+            } catch (err) {
+                reportListenerException(err);
+            }
+            return true;
+        }
+        setAdd(state.algorithms, algorithm);
+        return true;
+    }
+
+    function removeAbortAlgorithm(signal, algorithm) {
+        const state = weakMapGet(signalState, signal);
+        if (state === undefined) {
+            return;
+        }
+        setDelete(state.algorithms, algorithm);
+    }
+
+    function markAborted(signal, reason) {
+        const state = weakMapGet(signalState, signal);
+        if (state === undefined || state.aborted) {
+            return;
+        }
+        state.aborted = true;
+        state.reason = reason;
+        if (state.timer !== undefined && typeof timerClearTimeout === "function") {
+            const timer = state.timer;
+            state.timer = undefined;
+            try {
+                timerClearTimeout(timer);
+            } catch (_err) {
+                // Clearing the timeout must not skip abort steps.
+            }
+        }
+        const algorithms = state.algorithms;
+        state.algorithms = new makeSet();
+        setForEach(algorithms, (algorithm) => {
+            try {
+                algorithm();
+            } catch (err) {
+                reportListenerException(err);
+            }
+        });
+        setClear(algorithms);
+        signal.dispatchEvent(new Event("abort"));
+    }
+
+    class AbortSignal extends EventTarget {
+        constructor(token) {
+            super();
+            if (token !== kAbortConstruct) {
+                throw new TypeError("Illegal constructor");
+            }
+            weakMapSet(signalState, this, {
+                aborted: false,
+                reason: undefined,
+                timer: undefined,
+                onabort: null,
+                onabortHandler: null,
+                algorithms: new makeSet(),
+            });
+        }
+
+        get aborted() {
+            const state = weakMapGet(signalState, this);
+            return state !== undefined && state.aborted === true;
+        }
+
+        get reason() {
+            const state = weakMapGet(signalState, this);
+            if (state === undefined || state.aborted !== true) {
+                return undefined;
+            }
+            return state.reason;
+        }
+
+        get onabort() {
+            const state = weakMapGet(signalState, this);
+            if (state === undefined || state.onabort === null || state.onabort === undefined) {
+                return null;
+            }
+            return state.onabort;
+        }
+
+        set onabort(value) {
+            const state = weakMapGet(signalState, this);
+            if (state === undefined) {
+                return;
+            }
+            if (state.onabortHandler !== null) {
+                this.removeEventListener("abort", state.onabortHandler);
+                state.onabortHandler = null;
+            }
+            if (typeof value !== "function") {
+                state.onabort = null;
+                return;
+            }
+            state.onabort = value;
+            const signal = this;
+            const handler = function onabortAttribute(event) {
+                const current = weakMapGet(signalState, signal);
+                const fn = current === undefined ? null : current.onabort;
+                if (typeof fn === "function") {
+                    fn.call(signal, event);
+                }
+            };
+            state.onabortHandler = handler;
+            this.addEventListener("abort", handler);
+        }
+
+        throwIfAborted() {
+            const state = weakMapGet(signalState, this);
+            if (state !== undefined && state.aborted) {
+                throw state.reason;
+            }
+        }
+
+        static abort(reason) {
+            const signal = new AbortSignal(kAbortConstruct);
+            markAborted(
+                signal,
+                abortReason(reason, "AbortError", "This operation was aborted"),
+            );
+            return signal;
+        }
+
+        static timeout(ms) {
+            const delay = Number(ms);
+            if (!Number.isFinite(delay) || delay < 0) {
+                throw new TypeError("AbortSignal.timeout milliseconds must be a finite number >= 0");
+            }
+            if (typeof timerSetTimeout !== "function") {
+                throw new TypeError("AbortSignal.timeout requires timers");
+            }
+            const signal = new AbortSignal(kAbortConstruct);
+            const state = weakMapGet(signalState, signal);
+            const handle = timerSetTimeout(function onTimeout() {
+                markAborted(
+                    signal,
+                    new DomExceptionCtor(
+                        "The operation was aborted due to timeout",
+                        "TimeoutError",
+                    ),
+                );
+            }, delay);
+            state.timer = handle;
+            if (handle !== null && handle !== undefined && typeof handle.unref === "function") {
+                handle.unref();
+            }
+            return signal;
+        }
+
+        static any(signals) {
+            if (signals === null || signals === undefined || typeof signals[Symbol.iterator] !== "function") {
+                throw new TypeError("AbortSignal.any signals must be iterable");
+            }
+            const list = [];
+            for (const signal of signals) {
+                if (!(signal instanceof AbortSignal)) {
+                    throw new TypeError("AbortSignal.any signals must contain AbortSignal objects");
+                }
+                if (signal.aborted) {
+                    return AbortSignal.abort(signal.reason);
+                }
+                defineData(list, list.length, signal);
+            }
+            const combined = new AbortSignal(kAbortConstruct);
+            if (list.length === 0) {
+                return combined;
+            }
+            const follows = [];
+            for (let i = 0; i < list.length; i++) {
+                const source = list[i];
+                const follow = function followSource() {
+                    markAborted(combined, source.reason);
+                };
+                addAbortAlgorithm(source, follow);
+                defineData(follows, follows.length, { source: source, follow: follow });
+            }
+            addAbortAlgorithm(combined, function cleanupFollows() {
+                for (let i = 0; i < follows.length; i++) {
+                    removeAbortAlgorithm(follows[i].source, follows[i].follow);
+                }
+            });
+            return combined;
+        }
+    }
+
+    class AbortController {
+        constructor() {
+            if (new.target === undefined) {
+                throw new TypeError("AbortController constructor requires 'new'");
+            }
+            const signal = new AbortSignal(kAbortConstruct);
+            Object.defineProperty(this, "signal", {
+                value: signal,
+                writable: false,
+                configurable: false,
+                enumerable: true,
+            });
+        }
+
+        abort(reason) {
+            markAborted(
+                this.signal,
+                reason === undefined
+                    ? new DomExceptionCtor("This operation was aborted", "AbortError")
+                    : reason,
+            );
+        }
+    }
+
+    const bindAbortFn = readExport(webBag, "bindAbort");
+    if (typeof bindAbortFn === "function") {
+        bindAbortFn(AbortSignal, AbortController, addAbortAlgorithm, removeAbortAlgorithm);
+    }
+
+    defineGlobal("Event", Event, false);
+    defineGlobal("CustomEvent", CustomEvent, false);
+    defineGlobal("EventTarget", EventTarget, false);
+    defineGlobal("AbortSignal", AbortSignal, false);
+    defineGlobal("AbortController", AbortController, false);
+
+    const STRUCTURED_CLONE_MAX_DEPTH = 100;
+    const STRUCTURED_CLONE_MAX_NODES = 65536;
+    const STRUCTURED_CLONE_MAX_BYTES = 64 * 1024 * 1024;
+    const STRUCTURED_CLONE_MAX_TRANSFER_ITEMS = 4096;
+    const makeArrayBuffer = ArrayBuffer;
+    const makeUint8Array = Uint8Array;
+    const makeDataView = DataView;
+    const makeError = Error;
+    const makeEvalError = EvalError;
+    const makeRangeError = RangeError;
+    const makeReferenceError = ReferenceError;
+    const makeSyntaxError = SyntaxError;
+    const makeTypeError = TypeError;
+    const makeURIError = URIError;
+    const makeAggregateError = typeof AggregateError === "function" ? AggregateError : null;
+    const makeDate = Date;
+    const makeRegExp = RegExp;
+    const makeArray = Array;
+    const stringCoerce = String;
+    const objectCreate = Object.create;
+    const arrayIsArray = Array.isArray;
+    const numberIsInteger = Number.isInteger;
+    const objectGetPrototypeOf = Object.getPrototypeOf;
+    const objectIsPrototypeOf = Function.prototype.call.bind(Object.prototype.isPrototypeOf);
+    const errorPrototype = makeError.prototype;
+    const regExpProto = makeRegExp.prototype;
+    const domExceptionPrototype = typeof DomExceptionCtor === "function"
+        ? DomExceptionCtor.prototype
+        : null;
+    const ERROR_SUBTYPES = [
+        [makeEvalError, makeEvalError.prototype],
+        [makeRangeError, makeRangeError.prototype],
+        [makeReferenceError, makeReferenceError.prototype],
+        [makeSyntaxError, makeSyntaxError.prototype],
+        [makeTypeError, makeTypeError.prototype],
+        [makeURIError, makeURIError.prototype],
+    ];
+    if (makeAggregateError !== null) {
+        ERROR_SUBTYPES.push([makeAggregateError, makeAggregateError.prototype]);
+    }
+    const dateGetTime = Function.prototype.call.bind(Date.prototype.getTime);
+    const regExpSource = Function.prototype.call.bind(getOwnPropertyDescriptor(RegExp.prototype, "source").get);
+    const regExpFlags = Function.prototype.call.bind(getOwnPropertyDescriptor(RegExp.prototype, "flags").get);
+    const uint8Set = Function.prototype.call.bind(makeUint8Array.prototype.set);
+    const bufferProto = typeof bufferCtor === "function" ? bufferCtor.prototype : null;
+    const arrayBufferTransfer = typeof makeArrayBuffer === "function"
+        && typeof makeArrayBuffer.prototype.transfer === "function"
+        ? Function.prototype.call.bind(makeArrayBuffer.prototype.transfer)
+        : null;
+    const arrayBufferByteLength = typeof makeArrayBuffer === "function"
+        && getOwnPropertyDescriptor(makeArrayBuffer.prototype, "byteLength")
+        && typeof getOwnPropertyDescriptor(makeArrayBuffer.prototype, "byteLength").get === "function"
+        ? Function.prototype.call.bind(getOwnPropertyDescriptor(makeArrayBuffer.prototype, "byteLength").get)
+        : null;
+    const arrayBufferDetached = typeof makeArrayBuffer === "function"
+        && getOwnPropertyDescriptor(makeArrayBuffer.prototype, "detached")
+        && typeof getOwnPropertyDescriptor(makeArrayBuffer.prototype, "detached").get === "function"
+        ? Function.prototype.call.bind(getOwnPropertyDescriptor(makeArrayBuffer.prototype, "detached").get)
+        : null;
+    const typedArrayProto = typeof makeUint8Array === "function"
+        ? objectGetPrototypeOf(makeUint8Array.prototype)
+        : null;
+    const taBuffer = typedArrayProto
+        ? Function.prototype.call.bind(getOwnPropertyDescriptor(typedArrayProto, "buffer").get)
+        : null;
+    const taByteOffset = typedArrayProto
+        ? Function.prototype.call.bind(getOwnPropertyDescriptor(typedArrayProto, "byteOffset").get)
+        : null;
+    const taByteLength = typedArrayProto
+        ? Function.prototype.call.bind(getOwnPropertyDescriptor(typedArrayProto, "byteLength").get)
+        : null;
+    const taLength = typedArrayProto
+        ? Function.prototype.call.bind(getOwnPropertyDescriptor(typedArrayProto, "length").get)
+        : null;
+    const taSymbolToStringTag = typedArrayProto
+        ? Function.prototype.call.bind(getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag).get)
+        : null;
+    const dvProto = typeof makeDataView === "function" ? makeDataView.prototype : null;
+    const dvBuffer = dvProto
+        ? Function.prototype.call.bind(getOwnPropertyDescriptor(dvProto, "buffer").get)
+        : null;
+    const dvByteOffset = dvProto
+        ? Function.prototype.call.bind(getOwnPropertyDescriptor(dvProto, "byteOffset").get)
+        : null;
+    const dvByteLength = dvProto
+        ? Function.prototype.call.bind(getOwnPropertyDescriptor(dvProto, "byteLength").get)
+        : null;
+    const TYPED_ARRAY_CTORS = [
+        "Int8Array",
+        "Uint8Array",
+        "Uint8ClampedArray",
+        "Int16Array",
+        "Uint16Array",
+        "Int32Array",
+        "Uint32Array",
+        "Float32Array",
+        "Float64Array",
+        "BigInt64Array",
+        "BigUint64Array",
+        "Float16Array",
+    ];
+    const typedArrayByTag = new makeMap();
+    const typedArrayByProto = new makeMap();
+    for (let i = 0; i < TYPED_ARRAY_CTORS.length; i++) {
+        const ctorName = TYPED_ARRAY_CTORS[i];
+        const Ctor = globalThis[ctorName];
+        if (typeof Ctor === "function" && Ctor.prototype) {
+            mapSet(typedArrayByTag, ctorName, Ctor);
+            mapSet(typedArrayByProto, Ctor.prototype, Ctor);
+        }
+    }
+
+    function dataCloneError(message) {
+        const err = new DomExceptionCtor(message, "DataCloneError");
+        if (typeof err.code !== "number") {
+            try {
+                defineProperty(err, "code", { value: 25, configurable: true });
+            } catch (_ignored) {
+                err.code = 25;
+            }
+        }
+        return err;
+    }
+
+    function isRealArrayBufferValue(value) {
+        if (!arrayBufferByteLength || value === null || typeof value !== "object") return false;
+        try {
+            arrayBufferByteLength(value);
+            return true;
+        } catch (_ignored) {
+            return false;
+        }
+    }
+
+    function tryReadDataView(value) {
+        if (!dvBuffer || value === null || typeof value !== "object") return null;
+        try {
+            return dvBuffer(value);
+        } catch (_ignored) {
+            return null;
+        }
+    }
+
+    function chargeNode(budget) {
+        budget.nodes += 1;
+        if (budget.nodes > STRUCTURED_CLONE_MAX_NODES) {
+            throw dataCloneError("structuredClone exceeded maximum object count");
+        }
+    }
+
+    function chargeBytes(budget, n) {
+        const size = typeof n === "number" && n > 0 ? n : 0;
+        budget.bytes += size;
+        if (budget.bytes + budget.transferBytes > STRUCTURED_CLONE_MAX_BYTES) {
+            throw new makeRangeError("structuredClone exceeded maximum cloned size");
+        }
+    }
+
+    function defineErrorField(target, key, value, enumerable) {
+        const desc = objectCreate(null);
+        desc.value = value;
+        desc.writable = true;
+        desc.enumerable = enumerable;
+        desc.configurable = true;
+        defineProperty(target, key, desc);
+    }
+
+    function isDetachedBuffer(buf) {
+        if (isRealArrayBufferValue(buf) && arrayBufferDetached && arrayBufferDetached(buf)) {
+            return true;
+        }
+        try {
+            new makeUint8Array(buf, 0, 0);
+            return false;
+        } catch (_err) {
+            return true;
+        }
+    }
+
+    function isArrayIndexKey(key) {
+        if (typeof key !== "string" || key.length === 0 || key.length > 10) return false;
+        const n = Number(key);
+        return numberIsInteger(n) && n >= 0 && n < 0xffffffff && String(n) === key;
+    }
+
+    function makePlaceholder(kind, source, extra) {
+        const placeholder = Object.create(null);
+        placeholder.kind = kind;
+        placeholder.source = source;
+        if (extra) {
+            placeholder.ctor = extra.ctor;
+            placeholder.offset = extra.offset;
+            placeholder.length = extra.length;
+            placeholder.byteLength = extra.byteLength;
+        }
+        return placeholder;
+    }
+
+    function structuredCloneValue(value, seen, depth, transferSet, placeholders, budget) {
+        if (depth > STRUCTURED_CLONE_MAX_DEPTH) {
+            throw dataCloneError("structuredClone exceeded maximum depth");
+        }
+        if (value === null || value === undefined) return value;
+        const t = typeof value;
+        if (t === "boolean" || t === "number" || t === "string" || t === "bigint") return value;
+        if (t === "function" || t === "symbol") {
+            throw dataCloneError("structuredClone cannot clone " + t);
+        }
+        if (t !== "object") {
+            throw dataCloneError("structuredClone cannot clone " + t);
+        }
+        if (mapHas(seen, value)) return mapGet(seen, value);
+
+        if (isRealArrayBufferValue(value)) {
+            chargeNode(budget);
+            if (isDetachedBuffer(value)) {
+                throw dataCloneError("Cannot clone a detached ArrayBuffer");
+            }
+            if (setHas(transferSet, value)) {
+                const placeholder = makePlaceholder("buffer", value);
+                setAdd(placeholders, placeholder);
+                mapSet(seen, value, placeholder);
+                return placeholder;
+            }
+            const byteLen = arrayBufferByteLength(value);
+            chargeBytes(budget, byteLen);
+            const copy = new makeArrayBuffer(byteLen);
+            if (byteLen > 0) {
+                uint8Set(new makeUint8Array(copy), new makeUint8Array(value, 0, byteLen));
+            }
+            mapSet(seen, value, copy);
+            return copy;
+        }
+        if (typeof SharedArrayBuffer === "function" && value instanceof SharedArrayBuffer) {
+            throw dataCloneError("SharedArrayBuffer cannot be cloned");
+        }
+        if (value instanceof makeDate) {
+            chargeNode(budget);
+            const copy = new makeDate(dateGetTime(value));
+            mapSet(seen, value, copy);
+            return copy;
+        }
+        if (objectIsPrototypeOf(regExpProto, value)) {
+            chargeNode(budget);
+            const copy = new makeRegExp(regExpSource(value), regExpFlags(value));
+            // HTML StructuredSerializeInternal resets RegExp.lastIndex to 0 on clone
+            // rather than copying value.lastIndex (which may hold an arbitrary object).
+            mapSet(seen, value, copy);
+            return copy;
+        }
+        const blobPrivate = typeof getBlobState === "function" ? getBlobState(value) : undefined;
+        if (blobPrivate !== undefined) {
+            chargeNode(budget);
+            const byteLen = taByteLength(blobPrivate.bytes);
+            chargeBytes(budget, byteLen);
+            const copiedBytes = new makeUint8Array(byteLen);
+            if (byteLen > 0) {
+                uint8Set(copiedBytes, blobPrivate.bytes);
+            }
+            const fileMeta = typeof getFileState === "function" ? getFileState(value) : undefined;
+            const copy = fileMeta !== undefined
+                ? createFileFromPrivateBytes(copiedBytes, fileMeta.name, blobPrivate.type, fileMeta.lastModified)
+                : createBlobFromPrivateBytes(copiedBytes, blobPrivate.type);
+            mapSet(seen, value, copy);
+            return copy;
+        }
+        if (domExceptionPrototype !== null && objectIsPrototypeOf(domExceptionPrototype, value)) {
+            chargeNode(budget);
+            const copy = new DomExceptionCtor(stringCoerce(value.message), stringCoerce(value.name));
+            mapSet(seen, value, copy);
+            return copy;
+        }
+        if (objectIsPrototypeOf(errorPrototype, value)) {
+            chargeNode(budget);
+            let errorCtor = makeError;
+            for (let i = 0; i < ERROR_SUBTYPES.length; i++) {
+                if (objectIsPrototypeOf(ERROR_SUBTYPES[i][1], value)) {
+                    errorCtor = ERROR_SUBTYPES[i][0];
+                    break;
+                }
+            }
+            let hasOwnMessage = false;
+            let messageText = "";
+            if (hasOwn.call(value, "message")) {
+                const msgDesc = getOwnPropertyDescriptor(value, "message");
+                const rawMsg = msgDesc && hasOwn.call(msgDesc, "value") ? msgDesc.value : value.message;
+                if (rawMsg !== undefined) {
+                    hasOwnMessage = true;
+                    messageText = typeof rawMsg === "string" ? rawMsg : stringCoerce(rawMsg);
+                }
+            }
+            const isAggregate = makeAggregateError !== null && errorCtor === makeAggregateError;
+            const copy = isAggregate
+                ? (hasOwnMessage ? new makeAggregateError([], messageText) : new makeAggregateError([]))
+                : (hasOwnMessage ? new errorCtor(messageText) : new errorCtor());
+            if (hasOwn.call(value, "name")) {
+                const nameDesc = getOwnPropertyDescriptor(value, "name");
+                const rawName = nameDesc && hasOwn.call(nameDesc, "value") ? nameDesc.value : value.name;
+                if (rawName !== undefined) {
+                    defineErrorField(
+                        copy,
+                        "name",
+                        typeof rawName === "string" ? rawName : stringCoerce(rawName),
+                        false,
+                    );
+                }
+            }
+            mapSet(seen, value, copy);
+            if (hasOwn.call(value, "cause")) {
+                const causeDesc = getOwnPropertyDescriptor(value, "cause");
+                const rawCause = causeDesc && hasOwn.call(causeDesc, "value") ? causeDesc.value : value.cause;
+                const clonedCause = structuredCloneValue(
+                    rawCause,
+                    seen,
+                    depth + 1,
+                    transferSet,
+                    placeholders,
+                    budget,
+                );
+                defineErrorField(copy, "cause", clonedCause, false);
+            }
+            if (hasOwn.call(value, "code")) {
+                const codeDesc = getOwnPropertyDescriptor(value, "code");
+                const rawCode = codeDesc && hasOwn.call(codeDesc, "value") ? codeDesc.value : value.code;
+                if (rawCode !== undefined) {
+                    const clonedCode = structuredCloneValue(
+                        rawCode,
+                        seen,
+                        depth + 1,
+                        transferSet,
+                        placeholders,
+                        budget,
+                    );
+                    defineErrorField(copy, "code", clonedCode, true);
+                }
+            }
+            if (isAggregate && hasOwn.call(value, "errors")) {
+                const errorsDesc = getOwnPropertyDescriptor(value, "errors");
+                const rawErrors = errorsDesc && hasOwn.call(errorsDesc, "value") ? errorsDesc.value : value.errors;
+                const clonedErrors = structuredCloneValue(
+                    rawErrors,
+                    seen,
+                    depth + 1,
+                    transferSet,
+                    placeholders,
+                    budget,
+                );
+                defineErrorField(copy, "errors", clonedErrors, false);
+            }
+            return copy;
+        }
+        const dvSrcBuf = tryReadDataView(value);
+        if (dvSrcBuf !== null) {
+            chargeNode(budget);
+            if (isDetachedBuffer(dvSrcBuf)) {
+                throw dataCloneError("Cannot clone a DataView with a detached ArrayBuffer");
+            }
+            const off = dvByteOffset(value);
+            const byteLen = dvByteLength(value);
+            if (setHas(transferSet, dvSrcBuf)) {
+                const placeholder = makePlaceholder("dataview", dvSrcBuf, {
+                    offset: off,
+                    length: byteLen,
+                    byteLength: byteLen,
+                });
+                setAdd(placeholders, placeholder);
+                mapSet(seen, value, placeholder);
+                return placeholder;
+            }
+            chargeBytes(budget, byteLen);
+            const dst = new makeArrayBuffer(byteLen);
+            if (byteLen > 0) {
+                uint8Set(new makeUint8Array(dst), new makeUint8Array(dvSrcBuf, off, byteLen));
+            }
+            const copy = new makeDataView(dst);
+            mapSet(seen, value, copy);
+            return copy;
+        }
+        const taTag = taSymbolToStringTag ? taSymbolToStringTag(value) : undefined;
+        if (taTag !== undefined) {
+            const isBuffer = bufferProto !== null && objectIsPrototypeOf(bufferProto, value);
+            const intrinsicCtor = isBuffer
+                ? bufferCtor
+                : (mapGet(typedArrayByTag, taTag) || mapGet(typedArrayByProto, objectGetPrototypeOf(value)) || makeUint8Array);
+            chargeNode(budget);
+            const srcBuf = taBuffer(value);
+            if (srcBuf && isDetachedBuffer(srcBuf)) {
+                throw dataCloneError("Cannot clone a TypedArray with a detached ArrayBuffer");
+            }
+            const off = taByteOffset(value);
+            const byteLen = taByteLength(value);
+            const len = taLength(value);
+            if (srcBuf && setHas(transferSet, srcBuf)) {
+                const placeholder = makePlaceholder(isBuffer ? "buffer-view" : "typed", srcBuf, {
+                    ctor: intrinsicCtor,
+                    offset: off,
+                    length: len,
+                    byteLength: byteLen,
+                });
+                setAdd(placeholders, placeholder);
+                mapSet(seen, value, placeholder);
+                return placeholder;
+            }
+            chargeBytes(budget, byteLen);
+            const dst = new makeArrayBuffer(byteLen);
+            if (byteLen > 0) {
+                uint8Set(new makeUint8Array(dst), new makeUint8Array(srcBuf, off, byteLen));
+            }
+            const copy = new intrinsicCtor(dst);
+            mapSet(seen, value, copy);
+            return copy;
+        }
+        if (value instanceof Map) {
+            chargeNode(budget);
+            const copy = new makeMap();
+            mapSet(seen, value, copy);
+            mapForEach(value, (entryValue, entryKey) => {
+                chargeNode(budget);
+                mapSet(
+                    copy,
+                    structuredCloneValue(entryKey, seen, depth + 1, transferSet, placeholders, budget),
+                    structuredCloneValue(entryValue, seen, depth + 1, transferSet, placeholders, budget),
+                );
+            });
+            return copy;
+        }
+        if (value instanceof Set) {
+            chargeNode(budget);
+            const copy = new makeSet();
+            mapSet(seen, value, copy);
+            setForEach(value, (entry) => {
+                chargeNode(budget);
+                setAdd(copy, structuredCloneValue(entry, seen, depth + 1, transferSet, placeholders, budget));
+            });
+            return copy;
+        }
+        if (typeof WeakMap === "function" && value instanceof WeakMap) {
+            throw dataCloneError("WeakMap cannot be cloned");
+        }
+        if (typeof WeakSet === "function" && value instanceof WeakSet) {
+            throw dataCloneError("WeakSet cannot be cloned");
+        }
+        if (arrayIsArray(value)) {
+            chargeNode(budget);
+            const copy = new makeArray(value.length);
+            mapSet(seen, value, copy);
+            const keys = objectKeys(value);
+            if (keys.length > STRUCTURED_CLONE_MAX_NODES - budget.nodes) {
+                throw dataCloneError("structuredClone exceeded maximum object count");
+            }
+            for (let i = 0; i < keys.length; i++) {
+                const key = keys[i];
+                chargeNode(budget);
+                if (!isArrayIndexKey(key)) continue;
+                defineData(copy, key, structuredCloneValue(value[key], seen, depth + 1, transferSet, placeholders, budget));
+            }
+            return copy;
+        }
+        const proto = objectGetPrototypeOf(value);
+        if (proto !== Object.prototype && proto !== null) {
+            throw dataCloneError("structuredClone cannot clone this object");
+        }
+        chargeNode(budget);
+        const copy = {};
+        mapSet(seen, value, copy);
+        const own = reflectOwnKeys(value);
+        if (own.length > STRUCTURED_CLONE_MAX_NODES - budget.nodes) {
+            throw dataCloneError("structuredClone exceeded maximum object count");
+        }
+        for (let i = 0; i < own.length; i++) {
+            const key = own[i];
+            chargeNode(budget);
+            if (typeof key !== "string") continue;
+            const desc = getOwnPropertyDescriptor(value, key);
+            if (!desc || desc.enumerable === false) continue;
+            defineData(
+                copy,
+                key,
+                structuredCloneValue(value[key], seen, depth + 1, transferSet, placeholders, budget),
+            );
+        }
+        return copy;
+    }
+
+    function validateTransferList(options, budget) {
+        const transferSet = new makeSet();
+        if (options === undefined || options === null) return transferSet;
+        if (typeof options !== "object") {
+            throw new makeTypeError("options must be an object");
+        }
+        if (!hasOwn.call(options, "transfer") || options.transfer === undefined) return transferSet;
+        const list = options.transfer;
+        if (list === null || typeof list[Symbol.iterator] !== "function") {
+            throw dataCloneError("options.transfer must be an iterable of ArrayBuffer");
+        }
+        let count = 0;
+        for (const item of list) {
+            count += 1;
+            if (count > STRUCTURED_CLONE_MAX_TRANSFER_ITEMS) {
+                throw dataCloneError("structuredClone transfer list exceeds maximum item count");
+            }
+            if (!arrayBufferTransfer) {
+                throw dataCloneError("ArrayBuffer.prototype.transfer is not available");
+            }
+            if (!isRealArrayBufferValue(item)) {
+                throw dataCloneError("options.transfer contains a non-ArrayBuffer");
+            }
+            if (isDetachedBuffer(item)) {
+                throw dataCloneError("options.transfer contains a detached ArrayBuffer");
+            }
+            if (setHas(transferSet, item)) {
+                throw dataCloneError("options.transfer contains a duplicate ArrayBuffer");
+            }
+            budget.transferBytes += arrayBufferByteLength(item);
+            if (budget.transferBytes > STRUCTURED_CLONE_MAX_BYTES) {
+                throw new makeRangeError("structuredClone transfer list exceeds maximum byte size");
+            }
+            chargeNode(budget);
+            setAdd(transferSet, item);
+        }
+        return transferSet;
+    }
+
+    function materializePlaceholder(placeholder, moved) {
+        if (placeholder.kind === "buffer") return moved;
+        if (placeholder.kind === "dataview") {
+            return new makeDataView(moved, placeholder.offset, placeholder.byteLength);
+        }
+        const Ctor = placeholder.ctor;
+        if (typeof Ctor === "function") {
+            try {
+                return new Ctor(moved, placeholder.offset, placeholder.length);
+            } catch (_ignored) {
+                if (placeholder.kind === "buffer-view") {
+                    return new Ctor(moved, placeholder.offset, placeholder.length);
+                }
+            }
+        }
+        return new makeUint8Array(moved, placeholder.offset, placeholder.length);
+    }
+
+    function rewritePlaceholders(value, placeholders, movedBySource, seen) {
+        if (value === null || value === undefined || typeof value !== "object") return value;
+        if (setHas(placeholders, value)) {
+            const moved = mapGet(movedBySource, value.source);
+            return materializePlaceholder(value, moved);
+        }
+        if (setHas(seen, value)) return value;
+        setAdd(seen, value);
+        if (value instanceof Map) {
+            const entries = [];
+            mapForEach(value, (entryValue, entryKey) => {
+                defineData(entries, entries.length, [entryKey, entryValue]);
+            });
+            mapClear(value);
+            for (let i = 0; i < entries.length; i++) {
+                const pair = entries[i];
+                mapSet(
+                    value,
+                    rewritePlaceholders(pair[0], placeholders, movedBySource, seen),
+                    rewritePlaceholders(pair[1], placeholders, movedBySource, seen),
+                );
+            }
+            return value;
+        }
+        if (value instanceof Set) {
+            const entries = [];
+            setForEach(value, (entry) => {
+                defineData(entries, entries.length, entry);
+            });
+            setClear(value);
+            for (let i = 0; i < entries.length; i++) {
+                setAdd(value, rewritePlaceholders(entries[i], placeholders, movedBySource, seen));
+            }
+            return value;
+        }
+        if (arrayIsArray(value)) {
+            const keys = objectKeys(value);
+            for (let i = 0; i < keys.length; i++) {
+                const key = keys[i];
+                if (!isArrayIndexKey(key)) continue;
+                const desc = getOwnPropertyDescriptor(value, key);
+                if (!desc || !hasOwn.call(desc, "value")) continue;
+                defineData(value, key, rewritePlaceholders(desc.value, placeholders, movedBySource, seen));
+            }
+            return value;
+        }
+        if (objectIsPrototypeOf(errorPrototype, value)) {
+            const errKeys = ["cause", "code", "errors"];
+            for (let i = 0; i < errKeys.length; i++) {
+                const key = errKeys[i];
+                if (!hasOwn.call(value, key)) continue;
+                const desc = getOwnPropertyDescriptor(value, key);
+                if (!desc || !hasOwn.call(desc, "value")) continue;
+                const nextVal = rewritePlaceholders(desc.value, placeholders, movedBySource, seen);
+                if (nextVal !== desc.value) {
+                    defineErrorField(value, key, nextVal, desc.enumerable !== false);
+                }
+            }
+            return value;
+        }
+        const proto = objectGetPrototypeOf(value);
+        if (proto === Object.prototype || proto === null) {
+            const keys = objectKeys(value);
+            for (let i = 0; i < keys.length; i++) {
+                const key = keys[i];
+                const desc = getOwnPropertyDescriptor(value, key);
+                if (!desc || !hasOwn.call(desc, "value")) continue;
+                defineData(value, key, rewritePlaceholders(desc.value, placeholders, movedBySource, seen));
+            }
+        }
+        return value;
+    }
+
+    function commitTransfers(transferSet, placeholders, cloned) {
+        const movedBySource = new makeMap();
+        setForEach(transferSet, (buf) => {
+            mapSet(movedBySource, buf, arrayBufferTransfer(buf));
+        });
+        return rewritePlaceholders(cloned, placeholders, movedBySource, new makeSet());
+    }
+
+    function structuredClone(value, options) {
+        const budget = { nodes: 0, bytes: 0, transferBytes: 0 };
+        const transferSet = validateTransferList(options, budget);
+        const placeholders = new makeSet();
+        const cloned = structuredCloneValue(value, new makeMap(), 0, transferSet, placeholders, budget);
+        if (setSize(transferSet) === 0) return cloned;
+        let actualTransferBytes = 0;
+        const liveBufferBytes = new makeMap();
+        setForEach(transferSet, (buf) => {
+            if (isDetachedBuffer(buf)) {
+                throw dataCloneError("options.transfer contains a detached ArrayBuffer");
+            }
+            const bufBytes = arrayBufferByteLength(buf);
+            mapSet(liveBufferBytes, buf, bufBytes);
+            actualTransferBytes += bufBytes;
+            if (actualTransferBytes > STRUCTURED_CLONE_MAX_BYTES) {
+                throw new makeRangeError("structuredClone transfer list exceeds maximum byte size");
+            }
+        });
+        setForEach(placeholders, (ph) => {
+            if (ph.kind !== "buffer") {
+                const bufBytes = mapGet(liveBufferBytes, ph.source);
+                if (ph.offset + ph.byteLength > bufBytes) {
+                    throw new makeRangeError("structuredClone view exceeds transferred ArrayBuffer bounds");
+                }
+            }
+        });
+        if (budget.bytes + actualTransferBytes > STRUCTURED_CLONE_MAX_BYTES) {
+            throw new makeRangeError("structuredClone exceeded maximum cloned size");
+        }
+        return commitTransfers(transferSet, placeholders, cloned);
+    }
+
+    defineGlobal("structuredClone", structuredClone, true);
+}

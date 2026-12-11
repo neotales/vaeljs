@@ -236,6 +236,7 @@ struct WorkerRuntimeRole {
     host_enabled: bool,
     node_globals: bool,
     memory_limit: Option<usize>,
+    web_fetch_tree_budget: Arc<crate::node_compat::WebFetchTreeBudget>,
     environment: Mutex<WorkerEnvironmentData>,
     process_env: HashMap<String, String>,
     uncaught: Mutex<Option<UncaughtError>>,
@@ -623,6 +624,7 @@ pub fn spawn_worker(
         WorkerEnvironmentData::default(),
         HashMap::new(),
         Vec::new(),
+        crate::node_compat::WebFetchTreeBudget::new(crate::node_compat::MAX_WEB_FETCH_NATIVE_BYTES),
     )
 }
 
@@ -652,9 +654,11 @@ pub fn spawn_worker_with_policy(
         WorkerEnvironmentData::default(),
         HashMap::new(),
         Vec::new(),
+        crate::node_compat::WebFetchTreeBudget::new(crate::node_compat::MAX_WEB_FETCH_NATIVE_BYTES),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_worker_inner(
     budget: &WorkerBudget,
     group: Arc<WorkerGroupState>,
@@ -663,6 +667,7 @@ fn spawn_worker_inner(
     environment: WorkerEnvironmentData,
     process_env: HashMap<String, String>,
     blocked_builtins: Vec<String>,
+    web_fetch_tree_budget: Arc<crate::node_compat::WebFetchTreeBudget>,
 ) -> Result<V8Worker, WorkerSpawnError> {
     if options.depth == 0 || options.depth > MAX_WORKER_DEPTH {
         return Err(WorkerSpawnError::DepthExceeded);
@@ -696,6 +701,7 @@ fn spawn_worker_inner(
                 host_enabled: options.host_enabled,
                 node_globals: options.node_globals,
                 memory_limit: options.memory_limit,
+                web_fetch_tree_budget,
                 environment: Mutex::new(environment.clone()),
                 process_env,
                 uncaught: Mutex::new(None),
@@ -1027,9 +1033,25 @@ pub(crate) struct WorkerHostState {
     host_enabled: bool,
     node_globals: bool,
     memory_limit: Option<usize>,
+    web_fetch_tree_budget: Arc<crate::node_compat::WebFetchTreeBudget>,
     entry_policy: WorkerEntryPolicy,
     environment: WorkerEnvironmentData,
     blocked_builtins: Vec<String>,
+}
+
+pub(crate) fn web_fetch_limits(
+    state: &OpState,
+) -> (Option<usize>, Arc<crate::node_compat::WebFetchTreeBudget>) {
+    if let Some(role) = current_role() {
+        return (role.memory_limit, Arc::clone(&role.web_fetch_tree_budget));
+    }
+    if let Some(host) = state.try_borrow::<WorkerHostState>() {
+        return (host.memory_limit, Arc::clone(&host.web_fetch_tree_budget));
+    }
+    (
+        None,
+        crate::node_compat::WebFetchTreeBudget::new(crate::node_compat::MAX_WEB_FETCH_NATIVE_BYTES),
+    )
 }
 
 /// Installs worker identity into the shared `node:worker_threads` module and,
@@ -1063,6 +1085,14 @@ pub(crate) fn install(js: &mut deno_core::JsRuntime) -> Result<(), String> {
                 host_enabled: config.host_enabled,
                 node_globals: config.node_globals,
                 memory_limit: config.memory_limit,
+                web_fetch_tree_budget: role.as_ref().map_or_else(
+                    || {
+                        crate::node_compat::WebFetchTreeBudget::new(
+                            crate::node_compat::MAX_WEB_FETCH_NATIVE_BYTES,
+                        )
+                    },
+                    |r| Arc::clone(&r.web_fetch_tree_budget),
+                ),
                 entry_policy: config.entry_policy,
                 environment: WorkerEnvironmentData::default(),
                 blocked_builtins: role.as_ref().map_or_else(
@@ -1529,6 +1559,7 @@ fn op_vael_worker_spawn<'s, 'i>(
         host_enabled,
         node_globals,
         host_memory_limit,
+        web_fetch_tree_budget,
         depth,
         environment,
         entry_policy,
@@ -1566,6 +1597,7 @@ fn op_vael_worker_spawn<'s, 'i>(
             host.host_enabled,
             host.node_globals,
             host.memory_limit,
+            Arc::clone(&host.web_fetch_tree_budget),
             depth,
             environment,
             host.entry_policy,
@@ -1613,6 +1645,7 @@ fn op_vael_worker_spawn<'s, 'i>(
         environment,
         descriptor.env,
         blocked_builtins,
+        web_fetch_tree_budget,
     ) {
         Ok(mut worker) => {
             let thread_id = worker.thread_id();
@@ -3928,6 +3961,9 @@ mod worker_host_regression_tests {
             host_enabled: false,
             node_globals: false,
             memory_limit: None,
+            web_fetch_tree_budget: crate::node_compat::WebFetchTreeBudget::new(
+                crate::node_compat::MAX_WEB_FETCH_NATIVE_BYTES,
+            ),
             entry_policy: WorkerEntryPolicy::local(),
             environment: WorkerEnvironmentData::default(),
             blocked_builtins: Vec::new(),

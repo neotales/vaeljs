@@ -26,17 +26,25 @@
 //!   sensitive headers never appear in [`FetchError`] or option `Debug` output.
 
 mod client;
+mod decode;
 mod error;
 mod security;
+mod stream;
 mod types;
 
 pub use client::{download_sync, download_sync_cancellable, fetch_request_sync, fetch_sync};
 pub use error::{FetchError, FetchErrorCode};
+pub use stream::{
+    FetchBodyReader, FetchCancelToken, FetchStreamResponse, fetch_stream_open,
+    fetch_stream_open_with_budget, fetch_stream_open_with_deadline,
+};
 pub use types::{
     DEFAULT_DOWNLOAD_MAX_BYTES, DEFAULT_MAX_REDIRECTS, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_TIMEOUT,
     DEFAULT_USER_AGENT, DOWNLOAD_CHUNK_BYTES, DownloadOptions, DownloadProgress, DownloadResult,
-    FetchBody, FetchOptions, FetchRequest, FetchResponse, MAX_ALLOWED_DOWNLOAD_BYTES,
-    MAX_ALLOWED_REDIRECTS, MAX_ALLOWED_RESPONSE_BYTES, MAX_DNS_TIMEOUT, MAX_TIMEOUT,
+    FetchBody, FetchMemoryBudget, FetchOptions, FetchRequest, FetchResponse,
+    MAX_ALLOWED_DOWNLOAD_BYTES, MAX_ALLOWED_REDIRECTS, MAX_ALLOWED_RESPONSE_BYTES, MAX_DNS_TIMEOUT,
+    MAX_REQUEST_BODY_BYTES, MAX_REQUEST_HEADER_BYTES, MAX_REQUEST_HEADERS,
+    MAX_RESPONSE_HEADER_BYTES, MAX_RESPONSE_HEADERS, MAX_TIMEOUT, RedirectPolicy,
 };
 pub use zeroize::Zeroizing;
 

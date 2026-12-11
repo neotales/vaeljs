@@ -7,15 +7,7 @@ use vaeljs_dts::{
     parse_declared_exports, render_bundle, write_types_dir,
 };
 
-const ALWAYS_FORBIDDEN_GLOBALS: &[&str] = &[
-    "Deno",
-    "Bun",
-    "window",
-    "document",
-    "require",
-    "fetch",
-    "setTimeout",
-];
+const ALWAYS_FORBIDDEN_GLOBALS: &[&str] = &["Deno", "Bun", "window", "document", "require"];
 
 const VAEL_AND_GLOBAL_FORBIDDEN: &[&str] = &[
     "Deno",
@@ -27,6 +19,18 @@ const VAEL_AND_GLOBAL_FORBIDDEN: &[&str] = &[
     "require",
     "fetch",
     "setTimeout",
+];
+
+const GLOBALS_DTS_FORBIDDEN: &[&str] = &[
+    "Deno",
+    "Bun",
+    "process",
+    "Buffer",
+    "setImmediate",
+    "clearImmediate",
+    "window",
+    "document",
+    "require",
 ];
 
 const V8_SPECIFIERS: &[&str] = &[
@@ -463,7 +467,10 @@ fn assert_no_forbidden_globals(label: &str, source: &str, is_node_module: bool) 
         }
     }
 
-    let list = if is_node_module {
+    let is_globals_dts = label.ends_with("::globals.d.ts");
+    let list = if is_globals_dts {
+        GLOBALS_DTS_FORBIDDEN
+    } else if is_node_module {
         ALWAYS_FORBIDDEN_GLOBALS
     } else {
         VAEL_AND_GLOBAL_FORBIDDEN
@@ -653,28 +660,79 @@ fn declared_exports_match_expected_exports_one_to_one_for_both_profiles() {
 
 #[test]
 fn globals_and_index_match_profile_surfaces() {
+    let expected_web_globals = [
+        "ReadableStream",
+        "ReadableStreamDefaultController",
+        "ReadableStreamDefaultReader",
+        "WritableStream",
+        "WritableStreamDefaultController",
+        "WritableStreamDefaultWriter",
+        "TransformStream",
+        "TransformStreamDefaultController",
+        "ByteLengthQueuingStrategy",
+        "CountQueuingStrategy",
+        "crypto",
+        "Crypto",
+        "SubtleCrypto",
+        "CryptoKey",
+        "TextEncoder",
+        "TextDecoder",
+        "atob",
+        "btoa",
+        "URL",
+        "URLSearchParams",
+        "Blob",
+        "File",
+        "FormData",
+        "Event",
+        "CustomEvent",
+        "EventTarget",
+        "AbortController",
+        "AbortSignal",
+        "DOMException",
+        "structuredClone",
+        "queueMicrotask",
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "performance",
+        "PerformanceEntry",
+        "PerformanceMark",
+        "PerformanceMeasure",
+        "PerformanceObserver",
+        "fetch",
+        "Headers",
+        "Request",
+        "Response",
+    ];
+    let forbidden_node_only_globals = ["process", "Buffer", "setImmediate", "clearImmediate"];
+
     let v8_globals = globals_dts(Profile::V8);
     assert!(v8_globals.contains("readonly engine: \"vael\";"));
     assert!(
-        !v8_globals.contains("declare function fetch")
-            && !v8_globals.contains("declare const fetch"),
-        "V8 globals.d.ts must never declare ambient global fetch"
+        v8_globals.contains("declare function fetch("),
+        "V8 globals.d.ts must declare ambient global fetch"
     );
-    let v8_globals_sanitized = v8_globals.replace("vael:crypto", "vael:");
-    for forbidden_node_global in [
-        "process",
-        "Buffer",
-        "URL",
-        "setTimeout",
-        "ReadableStream",
-        "TextEncoder",
-        "crypto",
-    ] {
+    assert!(
+        !v8_globals.contains("declare const global")
+            && !v8_globals.contains("declare var global")
+            && !v8_globals.contains("declare let global"),
+        "V8 globals.d.ts must never declare opt-in Node global `global`"
+    );
+    for expected in expected_web_globals {
         assert!(
-            !contains_identifier_word(&v8_globals_sanitized, forbidden_node_global),
-            "V8 globals.d.ts must never declare `{forbidden_node_global}`"
+            contains_identifier_word(v8_globals, expected),
+            "V8 globals.d.ts missing default Web global `{expected}`"
         );
     }
+    for forbidden_node_global in forbidden_node_only_globals {
+        assert!(
+            !contains_identifier_word(v8_globals, forbidden_node_global),
+            "V8 globals.d.ts must never declare opt-in Node global `{forbidden_node_global}`"
+        );
+    }
+
     for method in ["log(", "debug(", "info(", "warn(", "error("] {
         assert!(
             v8_globals.contains(method),
@@ -699,25 +757,45 @@ fn globals_and_index_match_profile_surfaces() {
     let lite_globals = globals_dts(Profile::Lite);
     assert!(lite_globals.contains("readonly engine: \"vael-lite\";"));
     assert!(
-        !lite_globals.contains("declare function fetch")
-            && !lite_globals.contains("declare const fetch"),
-        "Lite globals.d.ts must never declare ambient global fetch"
+        lite_globals.contains("declare function fetch("),
+        "Lite globals.d.ts must declare ambient global fetch"
     );
-    let lite_globals_sanitized = lite_globals.replace("vael:crypto", "vael:");
-    for forbidden_node_global in [
-        "process",
-        "Buffer",
-        "URL",
-        "setTimeout",
-        "ReadableStream",
-        "TextEncoder",
-        "crypto",
-    ] {
+    assert!(
+        !lite_globals.contains("declare const global")
+            && !lite_globals.contains("declare var global")
+            && !lite_globals.contains("declare let global"),
+        "Lite globals.d.ts must never declare opt-in Node global `global`"
+    );
+    for expected in expected_web_globals {
         assert!(
-            !contains_identifier_word(&lite_globals_sanitized, forbidden_node_global),
-            "Lite globals.d.ts must never declare `{forbidden_node_global}`"
+            contains_identifier_word(lite_globals, expected),
+            "Lite globals.d.ts missing default Web global `{expected}`"
         );
     }
+    for forbidden_node_global in forbidden_node_only_globals {
+        assert!(
+            !contains_identifier_word(lite_globals, forbidden_node_global),
+            "Lite globals.d.ts must never declare opt-in Node global `{forbidden_node_global}`"
+        );
+    }
+    for forbidden_ctor in [
+        "new (): CryptoKey;",
+        "new (): SubtleCrypto;",
+        "new (): Crypto;",
+        "new CryptoKey(",
+        "new SubtleCrypto(",
+        "new Crypto(",
+    ] {
+        assert!(
+            !v8_globals.contains(forbidden_ctor),
+            "V8 globals.d.ts must not allow direct `{forbidden_ctor}`"
+        );
+        assert!(
+            !lite_globals.contains(forbidden_ctor),
+            "Lite globals.d.ts must not allow direct `{forbidden_ctor}`"
+        );
+    }
+
     for method in ["log(", "debug(", "info(", "warn(", "error("] {
         assert!(
             lite_globals.contains(method),

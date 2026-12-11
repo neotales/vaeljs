@@ -444,6 +444,7 @@ again();
     );
 }
 
+#[cfg(feature = "node-compat")]
 #[test]
 fn a_throwing_queued_job_fails() {
     let mut runtime = Runtime::new().expect("runtime");

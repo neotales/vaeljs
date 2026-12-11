@@ -76,7 +76,8 @@ test("vael:fetch registry, module namespace, and global isolation", async () => 
     assert.ok(list.includes("vael:fetch"), "vael:fetch missing from Vael.getBuiltInModulesList()");
     assert.ok(!list.includes("fetch"), "bare fetch must not be listed");
 
-    assert.strictEquals(typeof globalThis.fetch, "undefined", "globalThis.fetch must not exist");
+    assert.strictEquals(typeof globalThis.fetch, "function", "globalThis.fetch must exist by default");
+    assert.ok(globalThis.fetch !== fetch, "globalThis.fetch must stay distinct from vael:fetch");
 
     const reg = Vael.getBuiltInModule("vael:fetch");
     assert.ok(reg !== undefined && typeof reg === "object");

@@ -25,7 +25,7 @@ use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use rquickjs::{
     Array, Ctx, Exception, Function, JsLifetime, Object, Persistent, Promise, Result,
@@ -88,6 +88,12 @@ use vaeljs_node_core::zlib::{
     zstd_compress as zlib_zstd_compress, zstd_decompress as zlib_zstd_decompress,
 };
 use vaeljs_node_core::{NodeCoreError, NodeCoreErrorCode};
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+use vaeljs_std::fetch::{
+    DEFAULT_TIMEOUT, FetchBody, FetchBodyReader, FetchCancelToken, FetchError, FetchMemoryBudget,
+    FetchOptions, MAX_REQUEST_BODY_BYTES, MAX_REQUEST_HEADER_BYTES, MAX_REQUEST_HEADERS,
+    RedirectPolicy, fetch_stream_open_with_budget,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::native::{freeze_native, make_coded_error, set_null_proto};
@@ -780,6 +786,7 @@ pub(super) struct NodeCompatState {
     pub(super) constants: Persistent<Object<'static>>,
     pub(super) v8: Persistent<Object<'static>>,
     pub(super) worker_threads: Persistent<Object<'static>>,
+    pub(super) web_globals: Persistent<Value<'static>>,
     /// Worker-owned environment store shared with `vael:env`; `None` on the main
     /// thread, where reads go to the live process environment.
     pub(super) worker_env: Option<Rc<RefCell<crate::vael::SharedEnvStore>>>,
@@ -1462,22 +1469,103 @@ fn host_buffer_is_ascii<'js>(ctx: Ctx<'js>, bytes: Value<'js>) -> Result<bool> {
     })
 }
 
-fn host_url_file_to_path(ctx: Ctx<'_>, url_str: String) -> Result<String> {
+fn lite_bounded_url_string<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    field_name: &str,
+    max_bytes: usize,
+    use_input_too_large_error: bool,
+) -> Result<String> {
+    match crate::native::js_string_to_bounded_utf8(ctx, value, max_bytes) {
+        Ok(s) => Ok(s),
+        Err(crate::native::BoundedStringError::NotString) => {
+            if use_input_too_large_error {
+                Err(Exception::throw_type(
+                    ctx,
+                    &format!("{field_name} must be a string"),
+                ))
+            } else {
+                Err(throw_with_code(
+                    ctx,
+                    Some("TypeError"),
+                    Some("ERR_INVALID_URL"),
+                    &format!("{field_name} must be a string"),
+                ))
+            }
+        }
+        Err(crate::native::BoundedStringError::TooLarge) => {
+            if use_input_too_large_error {
+                Err(throw_core_error(
+                    ctx,
+                    NodeCoreError::InputTooLarge {
+                        limit: max_bytes,
+                        actual: None,
+                    },
+                ))
+            } else {
+                Err(throw_with_code(
+                    ctx,
+                    Some("TypeError"),
+                    Some("ERR_INVALID_URL"),
+                    &format!("URL input exceeds maximum length of {max_bytes} bytes"),
+                ))
+            }
+        }
+        Err(crate::native::BoundedStringError::Engine) => Err(Exception::throw_type(
+            ctx,
+            &format!("failed to read {field_name} string"),
+        )),
+    }
+}
+
+fn host_url_file_to_path<'js>(ctx: Ctx<'js>, url_val: Value<'js>) -> Result<String> {
+    let url_str = lite_bounded_url_string(
+        &ctx,
+        &url_val,
+        "url",
+        vaeljs_node_core::url::MAX_URL_BYTES,
+        true,
+    )?;
     file_url_to_path(&url_str)
         .map_err(|e| throw_core_error(&ctx, e))
         .and_then(|p| path_to_string(&ctx, p))
 }
 
-fn host_url_path_to_file(ctx: Ctx<'_>, path_str: String) -> Result<String> {
+fn host_url_path_to_file<'js>(ctx: Ctx<'js>, path_val: Value<'js>) -> Result<String> {
+    let path_str = lite_bounded_url_string(
+        &ctx,
+        &path_val,
+        "path",
+        vaeljs_node_core::url::MAX_URL_BYTES,
+        true,
+    )?;
     path_to_file_url(&path_str).map_err(|e| throw_core_error(&ctx, e))
 }
 
 fn host_url_parse<'js>(
     ctx: Ctx<'js>,
-    input: String,
-    base: Opt<Option<String>>,
+    input_val: Value<'js>,
+    base_val: Opt<Value<'js>>,
 ) -> Result<Object<'js>> {
-    let parsed = parse_url(&input, base.0.flatten().as_deref()).map_err(|e| {
+    let input = lite_bounded_url_string(
+        &ctx,
+        &input_val,
+        "input",
+        vaeljs_node_core::url::MAX_URL_BYTES,
+        false,
+    )?;
+    let base = match base_val.0 {
+        None => None,
+        Some(v) if v.is_null() || v.is_undefined() => None,
+        Some(v) => Some(lite_bounded_url_string(
+            &ctx,
+            &v,
+            "base",
+            vaeljs_node_core::url::MAX_URL_BYTES,
+            false,
+        )?),
+    };
+    let parsed = parse_url(&input, base.as_deref()).map_err(|e| {
         throw_with_code(
             &ctx,
             Some("TypeError"),
@@ -1490,10 +1578,25 @@ fn host_url_parse<'js>(
 
 fn host_url_update<'js>(
     ctx: Ctx<'js>,
-    href: String,
-    component: String,
-    value: String,
+    href_val: Value<'js>,
+    component_val: Value<'js>,
+    value_val: Value<'js>,
 ) -> Result<Object<'js>> {
+    let href = lite_bounded_url_string(
+        &ctx,
+        &href_val,
+        "href",
+        vaeljs_node_core::url::MAX_URL_BYTES,
+        false,
+    )?;
+    let component = lite_bounded_url_string(&ctx, &component_val, "component", 64, false)?;
+    let value = lite_bounded_url_string(
+        &ctx,
+        &value_val,
+        "value",
+        vaeljs_node_core::url::MAX_URL_BYTES,
+        false,
+    )?;
     let comp = UrlComponent::parse(&component)
         .ok_or_else(|| Exception::throw_type(&ctx, "invalid URL component"))?;
     let parsed = update_url(&href, comp, &value).map_err(|e| {
@@ -2833,7 +2936,6 @@ fn core_error_outcome<'js>(
     Ok(crate::reactor::JsOutcome::Reject(val))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn rejected_promise<'js>(ctx: &Ctx<'js>, err: Value<'js>) -> Result<Value<'js>> {
     let (promise, _, reject) = Promise::new(ctx)?;
     let _ = reject.call::<_, Value<'js>>((err,))?;
@@ -4827,6 +4929,1773 @@ fn host_timer_unref(reactor: &Rc<RefCell<crate::reactor::HostReactor>>, id: f64)
     reactor.borrow_mut().set_timer_unref(id, true);
 }
 
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+const MAX_LITE_WEB_FETCH_ACTIVE_JOBS: usize = 32;
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+const MAX_LITE_WEB_FETCH_QUEUED_JOBS: usize = 64;
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+const MAX_OPEN_LITE_WEB_FETCH_STREAMS: usize = 64;
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+const WEB_FETCH_CHUNK_BYTES: usize = 64 * 1024;
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+const MAX_LITE_WEB_FETCH_NATIVE_BYTES: usize = crate::reactor::MAX_COMPLETION_QUEUE_BYTES;
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+struct LiteFetchMemoryBudget {
+    completions: Arc<crate::reactor::CompletionQueue>,
+    cap_bytes: usize,
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+impl FetchMemoryBudget for LiteFetchMemoryBudget {
+    fn try_reserve(&self, bytes: usize) -> bool {
+        self.completions.try_reserve_budget(bytes, self.cap_bytes)
+    }
+
+    fn release(&self, bytes: usize) {
+        self.completions.release_budget(bytes);
+    }
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+struct QueuedLiteFetchPayload {
+    url: String,
+    method: String,
+    headers: Vec<(String, String)>,
+    body: Option<Vec<u8>>,
+    redirect: RedirectPolicy,
+    _reservation: crate::reactor::ByteReservation,
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+struct PendingLiteStart {
+    op_id: u64,
+    cancel: FetchCancelToken,
+    cancel_hook_id: Option<u64>,
+    payload: Mutex<Option<QueuedLiteFetchPayload>>,
+    aborted: AtomicBool,
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+impl PendingLiteStart {
+    fn abort(&self, completions: &crate::reactor::CompletionQueue) {
+        self.aborted.store(true, Ordering::Release);
+        if let Some(hook_id) = self.cancel_hook_id {
+            completions.unregister_cancel_hook(hook_id);
+        }
+        self.cancel.cancel();
+        let _ = self
+            .payload
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+struct OpenLiteStream {
+    cancel: FetchCancelToken,
+    cancel_hook_id: Option<u64>,
+    deadline: Instant,
+    deadline_timer_id: Mutex<Option<u64>>,
+    reader: Mutex<Option<FetchBodyReader>>,
+    aborted: AtomicBool,
+    reading: AtomicBool,
+    current_read_op: Mutex<Option<u64>>,
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+impl OpenLiteStream {
+    fn disarm_deadline_timer(&self, completions: &crate::reactor::CompletionQueue) {
+        if let Some(timer_id) = self
+            .deadline_timer_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            completions.cancel_deadline_callback(timer_id);
+        }
+    }
+
+    fn abort(&self, completions: &crate::reactor::CompletionQueue) -> Option<u64> {
+        self.aborted.store(true, Ordering::Release);
+        if let Some(hook_id) = self.cancel_hook_id {
+            completions.unregister_cancel_hook(hook_id);
+        }
+        self.disarm_deadline_timer(completions);
+        self.cancel.cancel();
+        if let Ok(mut guard) = self.reader.try_lock() {
+            *guard = None;
+        }
+        self.current_read_op
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    fn is_expired_at(&self, now: Instant) -> bool {
+        now >= self.deadline
+            || self
+                .reader
+                .try_lock()
+                .ok()
+                .is_some_and(|g| g.as_ref().is_some_and(FetchBodyReader::is_expired))
+    }
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+impl Drop for OpenLiteStream {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+#[derive(Default)]
+struct LiteWebFetchTables {
+    starts: HashMap<u32, Arc<PendingLiteStart>>,
+    streams: HashMap<u32, Arc<OpenLiteStream>>,
+}
+
+#[cfg(all(test, feature = "vael-fetch", not(target_arch = "wasm32")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiteReadRaceStage {
+    AfterReadBeforeClaim,
+    AfterClaimBeforeAbortCheck,
+}
+
+#[cfg(all(test, feature = "vael-fetch", not(target_arch = "wasm32")))]
+type LiteReadRaceHook = (LiteReadRaceStage, Box<dyn FnOnce() + Send>);
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+pub(crate) struct WebFetchLiteState {
+    fetch_limit: usize,
+    // Never acquired during `shutdown()`; serializes lazy worker pool initialization
+    // so `register_cancel_hook` can safely run without holding `self.pool`.
+    pool_init: Mutex<()>,
+    pool: Mutex<Option<crate::reactor::WorkerPool>>,
+    pool_closed: AtomicBool,
+    active_jobs: AtomicUsize,
+    queued_jobs: AtomicUsize,
+    tables: Mutex<LiteWebFetchTables>,
+    #[cfg(test)]
+    stream_deadline_override_ms: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    read_race_hook: Mutex<Option<LiteReadRaceHook>>,
+    #[cfg(test)]
+    start_handoff_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LiteWebFetchStats {
+    pub(crate) active_jobs: usize,
+    pub(crate) queued_jobs: usize,
+    pub(crate) open_streams: usize,
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+struct LiteQueuedJobGuard {
+    state: Arc<WebFetchLiteState>,
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+impl Drop for LiteQueuedJobGuard {
+    fn drop(&mut self) {
+        self.state.queued_jobs.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+struct LiteActiveJobGuard {
+    state: Arc<WebFetchLiteState>,
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+impl Drop for LiteActiveJobGuard {
+    fn drop(&mut self) {
+        self.state.active_jobs.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+struct LiteReadingGuard {
+    stream: Arc<OpenLiteStream>,
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+impl Drop for LiteReadingGuard {
+    fn drop(&mut self) {
+        self.stream.reading.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+struct CancelHookGuard<'a> {
+    completions: &'a crate::reactor::CompletionQueue,
+    hook_id: Option<u64>,
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+impl Drop for CancelHookGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.hook_id.take() {
+            self.completions.unregister_cancel_hook(id);
+        }
+    }
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+fn string_pair_retained_bytes(pairs: &[(String, String)], vec_cap: usize) -> Option<usize> {
+    let mut total = vec_cap.checked_mul(std::mem::size_of::<(String, String)>())?;
+    for (k, v) in pairs {
+        total = total.checked_add(k.capacity())?.checked_add(v.capacity())?;
+    }
+    Some(total)
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+fn shrink_chunk_to_fit(mut chunk: Vec<u8>) -> Vec<u8> {
+    if chunk.capacity() > chunk.len() {
+        chunk = chunk.into_boxed_slice().into_vec();
+    }
+    chunk
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+fn define_own_data_prop<'js>(
+    ctx: &Ctx<'js>,
+    obj: &Object<'js>,
+    name: &str,
+    value: Value<'js>,
+) -> Result<()> {
+    let c_key = std::ffi::CString::new(name).map_err(|_| rquickjs::Error::Unknown)?;
+    let raw = ctx.as_raw().as_ptr();
+    // SAFETY: `raw` is the live JSContext for `ctx`; `obj` and `value` are valid
+    // JSValues tied to `'js`; `JS_DefinePropertyValueStr` takes ownership of the
+    // duplicated value reference and defines an own data property without invoking
+    // inherited prototype setters.
+    let rc = unsafe {
+        qjs::JS_DefinePropertyValueStr(
+            raw,
+            obj.as_raw(),
+            c_key.as_ptr(),
+            qjs::JS_DupValue(raw, value.as_raw()),
+            qjs::JS_PROP_C_W_E as i32,
+        )
+    };
+    if rc < 0 {
+        return Err(if ctx.has_exception() {
+            rquickjs::Error::Exception
+        } else {
+            rquickjs::Error::Unknown
+        });
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+fn define_own_array_elem<'js>(
+    ctx: &Ctx<'js>,
+    arr: &Array<'js>,
+    idx: u32,
+    value: Value<'js>,
+) -> Result<()> {
+    let raw = ctx.as_raw().as_ptr();
+    // SAFETY: `raw` is the live JSContext for `ctx`; `arr` and `value` are valid
+    // JSValues tied to `'js`; `JS_DefinePropertyValueUint32` takes ownership of the
+    // duplicated value reference and defines an own indexed element without
+    // triggering inherited `Array.prototype` accessors.
+    let rc = unsafe {
+        qjs::JS_DefinePropertyValueUint32(
+            raw,
+            arr.as_raw(),
+            idx,
+            qjs::JS_DupValue(raw, value.as_raw()),
+            qjs::JS_PROP_C_W_E as i32,
+        )
+    };
+    if rc < 0 {
+        return Err(if ctx.has_exception() {
+            rquickjs::Error::Exception
+        } else {
+            rquickjs::Error::Unknown
+        });
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+impl WebFetchLiteState {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(memory_limit: Option<usize>) -> Arc<Self> {
+        Self::new(memory_limit)
+    }
+
+    fn new(memory_limit: Option<usize>) -> Arc<Self> {
+        Arc::new(Self {
+            fetch_limit: memory_limit.map_or(MAX_LITE_WEB_FETCH_NATIVE_BYTES, |m| {
+                m.min(MAX_LITE_WEB_FETCH_NATIVE_BYTES)
+            }),
+            pool_init: Mutex::new(()),
+            pool: Mutex::new(None),
+            pool_closed: AtomicBool::new(false),
+            active_jobs: AtomicUsize::new(0),
+            queued_jobs: AtomicUsize::new(0),
+            tables: Mutex::new(LiteWebFetchTables::default()),
+            #[cfg(test)]
+            stream_deadline_override_ms: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            read_race_hook: Mutex::new(None),
+            #[cfg(test)]
+            start_handoff_hook: Mutex::new(None),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_stream_deadline_override_for_test(&self, ms: u64) {
+        self.stream_deadline_override_ms
+            .store(ms, Ordering::Release);
+    }
+
+    fn effective_timeout(&self) -> Duration {
+        #[cfg(test)]
+        {
+            let override_ms = self.stream_deadline_override_ms.load(Ordering::Acquire);
+            if override_ms > 0 {
+                return Duration::from_millis(override_ms);
+            }
+        }
+        DEFAULT_TIMEOUT
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_read_race_hook_for_test(
+        &self,
+        stage: LiteReadRaceStage,
+        hook: Box<dyn FnOnce() + Send>,
+    ) {
+        *self
+            .read_race_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((stage, hook));
+    }
+
+    #[cfg(test)]
+    fn run_read_race_hook_for_test(&self, stage: LiteReadRaceStage) {
+        let hook = {
+            let mut guard = self
+                .read_race_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_some_and(|(s, _)| *s == stage) {
+                guard.take().map(|(_, h)| h)
+            } else {
+                None
+            }
+        };
+        if let Some(h) = hook {
+            h();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_start_handoff_hook_for_test(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self
+            .start_handoff_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    #[cfg(test)]
+    fn run_start_handoff_hook_for_test(&self) {
+        let hook = self
+            .start_handoff_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(h) = hook {
+            h();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_all_streams_and_abort_for_test(
+        &self,
+        completions: &crate::reactor::CompletionQueue,
+    ) {
+        let streams: Vec<Arc<OpenLiteStream>> = {
+            let mut tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
+            tables.streams.drain().map(|(_, s)| s).collect()
+        };
+        for stream in streams {
+            if let Some(op_id) = stream.abort(completions) {
+                enqueue_aborted_read_op(completions, op_id, "Fetch request was aborted");
+            }
+        }
+    }
+
+    fn shutdown(&self, completions: &crate::reactor::CompletionQueue) {
+        self.pool_closed.store(true, Ordering::Release);
+        if let Some(mut pool) = self.pool.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            pool.shutdown();
+        }
+        let (starts, streams): (Vec<Arc<PendingLiteStart>>, Vec<Arc<OpenLiteStream>>) = {
+            let mut tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                tables.starts.drain().map(|(_, s)| s).collect(),
+                tables.streams.drain().map(|(_, s)| s).collect(),
+            )
+        };
+        for start in starts {
+            start.abort(completions);
+        }
+        for stream in streams {
+            if let Some(op_id) = stream.abort(completions) {
+                enqueue_aborted_read_op(completions, op_id, "Fetch request was aborted");
+            }
+        }
+    }
+
+    fn reap_expired_locked(
+        tables: &mut LiteWebFetchTables,
+        now: Instant,
+    ) -> Vec<Arc<OpenLiteStream>> {
+        let expired_ids: Vec<u32> = tables
+            .streams
+            .iter()
+            .filter_map(|(&id, stream)| stream.is_expired_at(now).then_some(id))
+            .collect();
+        expired_ids
+            .into_iter()
+            .filter_map(|id| tables.streams.remove(&id))
+            .collect()
+    }
+
+    fn reap_expired_streams(&self, completions: &crate::reactor::CompletionQueue) -> Vec<u64> {
+        let now = Instant::now();
+        let expired = {
+            let mut tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
+            Self::reap_expired_locked(&mut tables, now)
+        };
+        let mut aborted_ops = Vec::new();
+        for stream in expired {
+            if let Some(op_id) = stream.abort(completions) {
+                aborted_ops.push(op_id);
+            }
+        }
+        aborted_ops
+    }
+
+    fn submit_job(
+        self: &Arc<Self>,
+        completions: &Arc<crate::reactor::CompletionQueue>,
+        job: Box<dyn FnOnce(LiteQueuedJobGuard) + Send>,
+    ) -> std::result::Result<(), crate::reactor::WorkerDispatchError> {
+        self.submit_job_inner(
+            completions,
+            job,
+            #[cfg(test)]
+            None,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn submit_job_inner(
+        self: &Arc<Self>,
+        completions: &Arc<crate::reactor::CompletionQueue>,
+        job: Box<dyn FnOnce(LiteQueuedJobGuard) + Send>,
+        #[cfg(test)] pre_lock_hook: Option<Box<dyn FnOnce() + Send>>,
+        #[cfg(test)] pre_register_hook: Option<Box<dyn FnOnce() + Send>>,
+    ) -> std::result::Result<(), crate::reactor::WorkerDispatchError> {
+        if self.pool_closed.load(Ordering::Acquire) || completions.is_cancelled() {
+            return Err(crate::reactor::WorkerDispatchError::Closed);
+        }
+
+        let need_init = self
+            .pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none();
+        #[cfg(test)]
+        let mut pre_lock_hook = pre_lock_hook;
+        #[cfg(test)]
+        let mut pre_register_hook = pre_register_hook;
+        if need_init {
+            #[cfg(test)]
+            if let Some(hook) = pre_lock_hook.take() {
+                hook();
+            }
+            let _init_guard = self.pool_init.lock().unwrap_or_else(|e| e.into_inner());
+            if self.pool_closed.load(Ordering::Acquire) || completions.is_cancelled() {
+                return Err(crate::reactor::WorkerDispatchError::Closed);
+            }
+            let still_none = self
+                .pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none();
+            if still_none {
+                let pool = crate::reactor::WorkerPool::spawn_named(
+                    "vael-lite-fetch",
+                    MAX_LITE_WEB_FETCH_ACTIVE_JOBS,
+                    MAX_LITE_WEB_FETCH_QUEUED_JOBS,
+                )
+                .map_err(|_| crate::reactor::WorkerDispatchError::Closed)?;
+                #[cfg(test)]
+                if let Some(hook) = pre_register_hook.take() {
+                    hook();
+                }
+                // Register teardown hook strictly BEFORE publishing `pool` to `self.pool`
+                // and WITHOUT holding `self.pool` so an already-cancelled queue firing the
+                // hook synchronously cannot re-enter `self.pool` and self-deadlock.
+                let state_weak = Arc::downgrade(self);
+                let comp_weak = Arc::downgrade(completions);
+                let registered = completions.register_cancel_hook(Arc::new(move || {
+                    if let (Some(st), Some(comp)) = (state_weak.upgrade(), comp_weak.upgrade()) {
+                        st.shutdown(&comp);
+                    }
+                }));
+                let Some(hook_id) = registered else {
+                    drop(pool);
+                    self.shutdown(completions);
+                    return Err(crate::reactor::WorkerDispatchError::Closed);
+                };
+                let mut pool_guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+                if self.pool_closed.load(Ordering::Acquire) || completions.is_cancelled() {
+                    drop(pool_guard);
+                    completions.unregister_cancel_hook(hook_id);
+                    drop(pool);
+                    self.shutdown(completions);
+                    return Err(crate::reactor::WorkerDispatchError::Closed);
+                }
+                *pool_guard = Some(pool);
+            }
+        }
+        #[cfg(test)]
+        drop((pre_lock_hook, pre_register_hook));
+
+        let pool_guard = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if self.pool_closed.load(Ordering::Acquire) || completions.is_cancelled() {
+            return Err(crate::reactor::WorkerDispatchError::Closed);
+        }
+        self.queued_jobs.fetch_add(1, Ordering::AcqRel);
+        let qguard = LiteQueuedJobGuard {
+            state: Arc::clone(self),
+        };
+        let Some(pool) = pool_guard.as_ref() else {
+            drop(qguard);
+            return Err(crate::reactor::WorkerDispatchError::Closed);
+        };
+        pool.submit(Box::new(move || job(qguard)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submit_noop_for_test(
+        self: &Arc<Self>,
+        completions: &Arc<crate::reactor::CompletionQueue>,
+    ) -> std::result::Result<(), crate::reactor::WorkerDispatchError> {
+        self.submit_job_inner(completions, Box::new(|_qguard| {}), None, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submit_noop_with_pre_lock_hook_for_test(
+        self: &Arc<Self>,
+        completions: &Arc<crate::reactor::CompletionQueue>,
+        pre_lock_hook: Box<dyn FnOnce() + Send>,
+    ) -> std::result::Result<(), crate::reactor::WorkerDispatchError> {
+        self.submit_job_inner(
+            completions,
+            Box::new(|_qguard| {}),
+            Some(pre_lock_hook),
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submit_noop_with_pre_register_hook_for_test(
+        self: &Arc<Self>,
+        completions: &Arc<crate::reactor::CompletionQueue>,
+        pre_register_hook: Box<dyn FnOnce() + Send>,
+    ) -> std::result::Result<(), crate::reactor::WorkerDispatchError> {
+        self.submit_job_inner(
+            completions,
+            Box::new(|_qguard| {}),
+            None,
+            Some(pre_register_hook),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_expired_dummy_stream_for_test(&self, request_id: u32) {
+        let entry = Arc::new(OpenLiteStream {
+            cancel: FetchCancelToken::new(),
+            cancel_hook_id: None,
+            deadline: Instant::now() - Duration::from_secs(1),
+            deadline_timer_id: Mutex::new(None),
+            reader: Mutex::new(None),
+            aborted: AtomicBool::new(false),
+            reading: AtomicBool::new(false),
+            current_read_op: Mutex::new(None),
+        });
+        self.tables
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .streams
+            .insert(request_id, entry);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_expired_stream_with_pending_op_for_test(
+        &self,
+        request_id: u32,
+        op_id: u64,
+    ) {
+        let entry = Arc::new(OpenLiteStream {
+            cancel: FetchCancelToken::new(),
+            cancel_hook_id: None,
+            deadline: Instant::now() - Duration::from_secs(1),
+            deadline_timer_id: Mutex::new(None),
+            reader: Mutex::new(None),
+            aborted: AtomicBool::new(false),
+            reading: AtomicBool::new(true),
+            current_read_op: Mutex::new(Some(op_id)),
+        });
+        self.tables
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .streams
+            .insert(request_id, entry);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> LiteWebFetchStats {
+        LiteWebFetchStats {
+            active_jobs: self.active_jobs.load(Ordering::Acquire),
+            queued_jobs: self.queued_jobs.load(Ordering::Acquire),
+            open_streams: self
+                .tables
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .streams
+                .len(),
+        }
+    }
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+#[derive(Clone)]
+pub(crate) struct LiteWebFetchTracker {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) state: Arc<WebFetchLiteState>,
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+unsafe impl<'js> rquickjs::JsLifetime<'js> for LiteWebFetchTracker {
+    type Changed<'to> = LiteWebFetchTracker;
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+#[allow(clippy::too_many_arguments)]
+fn host_web_fetch_start<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    web_fetch: &Arc<WebFetchLiteState>,
+    url_val: Value<'js>,
+    method_val: Value<'js>,
+    headers: Array<'js>,
+    body: Value<'js>,
+    redirect_val: Value<'js>,
+    request_id: u32,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let deadline = Instant::now() + web_fetch.effective_timeout();
+        if let Some(vael_state) = ctx.userdata::<crate::vael::VaelState>()
+            && vael_state.in_virtual_fs
+        {
+            let err = make_error_value(
+                ctx,
+                Some("TypeError"),
+                None,
+                "fetch is not available in this build",
+            )?;
+            return rejected_promise(ctx, err);
+        }
+
+        let url = match crate::native::js_string_to_bounded_utf8(
+            ctx,
+            &url_val,
+            vaeljs_node_core::url::MAX_URL_BYTES,
+        ) {
+            Ok(s) => s,
+            Err(_) => {
+                let err =
+                    make_error_value(ctx, Some("TypeError"), None, "invalid or oversized URL")?;
+                return rejected_promise(ctx, err);
+            }
+        };
+        let method = match crate::native::js_string_to_bounded_utf8(ctx, &method_val, 64) {
+            Ok(s) => s,
+            Err(_) => {
+                let err = make_error_value(ctx, Some("TypeError"), None, "invalid HTTP method")?;
+                return rejected_promise(ctx, err);
+            }
+        };
+        let redirect = match crate::native::js_string_to_bounded_utf8(ctx, &redirect_val, 16) {
+            Ok(s) => s,
+            Err(_) => {
+                let err = make_error_value(ctx, Some("TypeError"), None, "Invalid redirect mode")?;
+                return rejected_promise(ctx, err);
+            }
+        };
+
+        let redirect_policy = match redirect.as_str() {
+            "follow" => RedirectPolicy::Follow,
+            "manual" => RedirectPolicy::Manual,
+            "error" => RedirectPolicy::Error,
+            _ => {
+                let err = make_error_value(ctx, Some("TypeError"), None, "Invalid redirect mode")?;
+                return rejected_promise(ctx, err);
+            }
+        };
+
+        let hdr_count = array_length(ctx, &headers)?;
+        if hdr_count > MAX_REQUEST_HEADERS {
+            let err = make_error_value(
+                ctx,
+                Some("RangeError"),
+                Some("ERR_OUT_OF_RANGE"),
+                &format!("too many request headers (limit {MAX_REQUEST_HEADERS})"),
+            )?;
+            return rejected_promise(ctx, err);
+        }
+        let mut header_pairs = Vec::with_capacity(hdr_count);
+        let mut header_bytes = 0usize;
+        for idx in 0..hdr_count {
+            let index = u32::try_from(idx).unwrap_or(u32::MAX);
+            let item = own_array_element(
+                ctx,
+                &headers,
+                index,
+                "header entries must be plain array elements",
+            )?
+            .ok_or_else(|| Exception::throw_type(ctx, "invalid header tuple"))?;
+            let Some(pair) = item.as_array() else {
+                let err = make_error_value(ctx, Some("TypeError"), None, "invalid header tuple")?;
+                return rejected_promise(ctx, err);
+            };
+            let n_val = own_array_element(
+                ctx,
+                pair,
+                0,
+                "header entry key must be a plain array element",
+            )?
+            .ok_or_else(|| Exception::throw_type(ctx, "invalid header tuple"))?;
+            let v_val = own_array_element(
+                ctx,
+                pair,
+                1,
+                "header entry value must be a plain array element",
+            )?
+            .ok_or_else(|| Exception::throw_type(ctx, "invalid header tuple"))?;
+            let remaining = MAX_REQUEST_HEADER_BYTES.saturating_sub(header_bytes);
+            let Ok(name) = crate::native::js_string_to_bounded_utf8(ctx, &n_val, remaining) else {
+                let err = make_error_value(
+                    ctx,
+                    Some("RangeError"),
+                    Some("ERR_OUT_OF_RANGE"),
+                    "request headers exceed maximum byte limit",
+                )?;
+                return rejected_promise(ctx, err);
+            };
+            header_bytes = header_bytes.saturating_add(name.len());
+            let remaining = MAX_REQUEST_HEADER_BYTES.saturating_sub(header_bytes);
+            let Ok(val) = crate::native::js_string_to_bounded_utf8(ctx, &v_val, remaining) else {
+                let err = make_error_value(
+                    ctx,
+                    Some("RangeError"),
+                    Some("ERR_OUT_OF_RANGE"),
+                    "request headers exceed maximum byte limit",
+                )?;
+                return rejected_promise(ctx, err);
+            };
+            header_bytes = header_bytes.saturating_add(val.len());
+            header_pairs.push((name, val));
+        }
+
+        let mut reactor_ref = reactor.borrow_mut();
+        if !reactor_ref.allow_host_workers() {
+            let err = make_error_value(
+                ctx,
+                Some("TypeError"),
+                None,
+                "fetch is not available in this build",
+            )?;
+            return rejected_promise(ctx, err);
+        }
+        let completions = reactor_ref.completions_handle();
+        let reaped_ops = web_fetch.reap_expired_streams(&completions);
+        cancel_aborted_read_ops(ctx, &mut reactor_ref, reaped_ops)?;
+
+        let Some(header_retained) =
+            string_pair_retained_bytes(&header_pairs, header_pairs.capacity())
+        else {
+            let err = make_error_value(
+                ctx,
+                Some("RangeError"),
+                Some("ERR_OUT_OF_RANGE"),
+                "request headers exceed maximum byte limit",
+            )?;
+            return rejected_promise(ctx, err);
+        };
+        let req_meta_bytes = url
+            .capacity()
+            .checked_add(method.capacity())
+            .and_then(|n| n.checked_add(header_retained))
+            .ok_or_else(|| Exception::throw_range(ctx, "request size overflow"))?;
+
+        let (fetch_body, req_reservation) = if body.is_null() || body.is_undefined() {
+            match completions.reserve_bytes_with_cap(req_meta_bytes, web_fetch.fetch_limit) {
+                Ok(res) => (None, res),
+                Err(crate::reactor::ReserveFailure::QueueFull) => {
+                    let err = make_error_value(
+                        ctx,
+                        Some("RangeError"),
+                        Some("ERR_OUT_OF_RANGE"),
+                        "fetch native memory budget exceeded",
+                    )?;
+                    return rejected_promise(ctx, err);
+                }
+                Err(crate::reactor::ReserveFailure::Closed) => {
+                    let err =
+                        make_error_value(ctx, Some("TypeError"), None, "runtime is shutting down")?;
+                    return rejected_promise(ctx, err);
+                }
+            }
+        } else {
+            type BodyResResult = std::result::Result<
+                (Option<Vec<u8>>, crate::reactor::ByteReservation),
+                (&'static str, &'static str),
+            >;
+            let reserved: Result<BodyResResult> = with_uint8_array_bytes_non_shared(
+                ctx,
+                &body,
+                "body must be a Uint8Array",
+                |slice| {
+                    if slice.len() > MAX_REQUEST_BODY_BYTES {
+                        return Ok(Err((
+                            "RangeError",
+                            "request body exceeds maximum byte limit",
+                        )));
+                    }
+                    let Some(total_bytes) = req_meta_bytes.checked_add(slice.len()) else {
+                        return Ok(Err(("RangeError", "request size overflow")));
+                    };
+                    let resv = match completions
+                        .reserve_bytes_with_cap(total_bytes, web_fetch.fetch_limit)
+                    {
+                        Ok(r) => r,
+                        Err(crate::reactor::ReserveFailure::QueueFull) => {
+                            return Ok(Err(("RangeError", "fetch native memory budget exceeded")));
+                        }
+                        Err(crate::reactor::ReserveFailure::Closed) => {
+                            return Ok(Err(("TypeError", "runtime is shutting down")));
+                        }
+                    };
+                    let mut out = Vec::new();
+                    if out.try_reserve_exact(slice.len()).is_err() {
+                        return Ok(Err(("RangeError", "request body allocation failed")));
+                    }
+                    out.extend_from_slice(slice);
+                    Ok(Ok((Some(out), resv)))
+                },
+            );
+            match reserved? {
+                Ok(pair) => pair,
+                Err((kind, msg)) => {
+                    let err = make_error_value(ctx, Some(kind), None, msg)?;
+                    return rejected_promise(ctx, err);
+                }
+            }
+        };
+
+        {
+            let tables = web_fetch.tables.lock().unwrap_or_else(|e| e.into_inner());
+            if tables.streams.len() >= MAX_OPEN_LITE_WEB_FETCH_STREAMS {
+                drop(tables);
+                drop(req_reservation);
+                let err = make_error_value(
+                    ctx,
+                    Some("RangeError"),
+                    Some("ERR_OUT_OF_RANGE"),
+                    "too many open fetch streams",
+                )?;
+                return rejected_promise(ctx, err);
+            }
+            if tables.starts.len()
+                >= MAX_LITE_WEB_FETCH_ACTIVE_JOBS + MAX_LITE_WEB_FETCH_QUEUED_JOBS
+            {
+                drop(tables);
+                drop(req_reservation);
+                let err = make_error_value(
+                    ctx,
+                    Some("RangeError"),
+                    Some("ERR_OUT_OF_RANGE"),
+                    "too many active fetch requests",
+                )?;
+                return rejected_promise(ctx, err);
+            }
+            if tables.streams.contains_key(&request_id) || tables.starts.contains_key(&request_id) {
+                drop(tables);
+                drop(req_reservation);
+                let err = make_error_value(
+                    ctx,
+                    Some("RangeError"),
+                    Some("ERR_OUT_OF_RANGE"),
+                    "duplicate fetch request id",
+                )?;
+                return rejected_promise(ctx, err);
+            }
+        }
+
+        let cancel_token = FetchCancelToken::new();
+        let hook_token = cancel_token.clone();
+        let Some(cancel_hook_id) = completions.register_cancel_hook(Arc::new(move || {
+            hook_token.cancel();
+        })) else {
+            drop(req_reservation);
+            let err = make_error_value(ctx, Some("TypeError"), None, "runtime is shutting down")?;
+            return rejected_promise(ctx, err);
+        };
+        let mut hook_guard = CancelHookGuard {
+            completions: &completions,
+            hook_id: Some(cancel_hook_id),
+        };
+
+        let op_cancel_token = cancel_token.clone();
+        let (op_id, promise) = reactor_ref.create_promise(
+            ctx,
+            false,
+            Some(crate::reactor::CancelHandle::Custom(Box::new(move || {
+                op_cancel_token.cancel();
+            }))),
+        )?;
+
+        let registered_hook_id = hook_guard.hook_id;
+        let entry = Arc::new(PendingLiteStart {
+            op_id,
+            cancel: cancel_token,
+            cancel_hook_id: registered_hook_id,
+            payload: Mutex::new(Some(QueuedLiteFetchPayload {
+                url,
+                method,
+                headers: header_pairs,
+                body: fetch_body,
+                redirect: redirect_policy,
+                _reservation: req_reservation,
+            })),
+            aborted: AtomicBool::new(false),
+        });
+        {
+            let mut tables = web_fetch.tables.lock().unwrap_or_else(|e| e.into_inner());
+            if tables.streams.contains_key(&request_id) || tables.starts.contains_key(&request_id) {
+                drop(tables);
+                let _ = reactor_ref.cancel_op(op_id);
+                let err = make_error_value(
+                    ctx,
+                    Some("RangeError"),
+                    Some("ERR_OUT_OF_RANGE"),
+                    "duplicate fetch request id",
+                )?;
+                return rejected_promise(ctx, err);
+            }
+            tables.starts.insert(request_id, Arc::clone(&entry));
+            hook_guard.hook_id = None;
+        }
+
+        let worker_wf = Arc::clone(web_fetch);
+        let worker_entry = Arc::clone(&entry);
+        let worker_completions = Arc::clone(&completions);
+        let job = Box::new(move |qguard: LiteQueuedJobGuard| {
+            worker_wf.active_jobs.fetch_add(1, Ordering::AcqRel);
+            drop(qguard);
+            let _active = LiteActiveJobGuard {
+                state: Arc::clone(&worker_wf),
+            };
+
+            if worker_entry.aborted.load(Ordering::Acquire) || worker_entry.cancel.is_cancelled() {
+                worker_wf
+                    .tables
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .starts
+                    .remove(&request_id);
+                worker_entry.abort(&worker_completions);
+                return;
+            }
+            let Some(payload) = worker_entry
+                .payload
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            else {
+                worker_wf
+                    .tables
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .starts
+                    .remove(&request_id);
+                worker_entry.abort(&worker_completions);
+                return;
+            };
+
+            let QueuedLiteFetchPayload {
+                url,
+                method,
+                headers,
+                body,
+                redirect,
+                _reservation,
+            } = payload;
+            let opts = FetchOptions {
+                method,
+                headers,
+                body: match body {
+                    Some(bytes) => FetchBody::Bytes(bytes),
+                    None => FetchBody::None,
+                },
+                max_redirects: 20,
+                max_response_bytes: MAX_LITE_WEB_FETCH_NATIVE_BYTES,
+                allow_private_ips: true,
+                redirect,
+                ..Default::default()
+            };
+            let memory_budget: Arc<dyn FetchMemoryBudget> = Arc::new(LiteFetchMemoryBudget {
+                completions: Arc::clone(&worker_completions),
+                cap_bytes: worker_wf.fetch_limit,
+            });
+            let res = fetch_stream_open_with_budget(
+                &url,
+                &opts,
+                deadline,
+                &worker_entry.cancel,
+                Some(memory_budget),
+            );
+            drop(opts);
+            drop(_reservation);
+
+            match res {
+                Ok(mut stream_resp) => {
+                    stream_resp.status_text.shrink_to_fit();
+                    stream_resp.url.shrink_to_fit();
+                    stream_resp.headers.shrink_to_fit();
+                    for (k, v) in &mut stream_resp.headers {
+                        k.shrink_to_fit();
+                        v.shrink_to_fit();
+                    }
+                    let hdr_bytes = string_pair_retained_bytes(
+                        &stream_resp.headers,
+                        stream_resp.headers.capacity(),
+                    )
+                    .and_then(|n| n.checked_add(stream_resp.status_text.capacity()))
+                    .and_then(|n| n.checked_add(stream_resp.url.capacity()))
+                    .unwrap_or(usize::MAX);
+                    let hdr_res = match worker_completions
+                        .reserve_bytes_with_cap(hdr_bytes, worker_wf.fetch_limit)
+                    {
+                        Ok(r) => r,
+                        Err(crate::reactor::ReserveFailure::QueueFull) => {
+                            let still_registered = worker_wf
+                                .tables
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .starts
+                                .remove(&request_id);
+                            if let Some(hook_id) = worker_entry.cancel_hook_id {
+                                worker_completions.unregister_cancel_hook(hook_id);
+                            }
+                            drop(stream_resp);
+                            if still_registered.is_some()
+                                && !worker_entry.aborted.load(Ordering::Acquire)
+                                && !worker_entry.cancel.is_cancelled()
+                            {
+                                worker_completions.push_resolve(
+                                    op_id,
+                                    Box::new(|ctx| {
+                                        let val = make_error_value(
+                                            ctx,
+                                            Some("RangeError"),
+                                            Some("ERR_OUT_OF_RANGE"),
+                                            "fetch completion queue byte budget exceeded",
+                                        )?;
+                                        Ok(crate::reactor::JsOutcome::Reject(val))
+                                    }),
+                                );
+                            }
+                            return;
+                        }
+                        Err(crate::reactor::ReserveFailure::Closed) => {
+                            let _ = worker_wf
+                                .tables
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .starts
+                                .remove(&request_id);
+                            if let Some(hook_id) = worker_entry.cancel_hook_id {
+                                worker_completions.unregister_cancel_hook(hook_id);
+                            }
+                            drop(stream_resp);
+                            return;
+                        }
+                    };
+
+                    let status = stream_resp.status;
+                    let status_text = stream_resp.status_text;
+                    let final_url = stream_resp.url;
+                    let redirected = stream_resp.redirected;
+                    let resp_headers = stream_resp.headers;
+                    let body_reader = stream_resp.body;
+
+                    // Atomically transition `request_id` from `starts` to `streams` under
+                    // ONE lock after budget reservation so cancellation never misses both maps.
+                    enum HandoffOutcome {
+                        Cancelled,
+                        TooManyStreams(Arc<OpenLiteStream>),
+                        EmptyBody,
+                        NoBody,
+                        Active(Arc<OpenLiteStream>),
+                    }
+                    #[cfg(test)]
+                    worker_wf.run_start_handoff_hook_for_test();
+                    let (expired, outcome) = {
+                        let mut tables = worker_wf.tables.lock().unwrap_or_else(|e| e.into_inner());
+                        let expired =
+                            WebFetchLiteState::reap_expired_locked(&mut tables, Instant::now());
+                        let still_pending = tables.starts.remove(&request_id);
+                        let aborted = still_pending.is_none()
+                            || worker_entry.aborted.load(Ordering::Acquire)
+                            || worker_entry.cancel.is_cancelled()
+                            || worker_wf.pool_closed.load(Ordering::Acquire)
+                            || worker_completions.is_cancelled();
+                        let outcome = if aborted {
+                            drop(body_reader);
+                            HandoffOutcome::Cancelled
+                        } else if let Some(reader) = body_reader {
+                            if reader.is_eof() {
+                                // Immediate EOF (e.g. Content-Length: 0): drop reader now
+                                // so zero stream slots or deadline timers are allocated.
+                                drop(reader);
+                                HandoffOutcome::EmptyBody
+                            } else {
+                                let stream_entry = Arc::new(OpenLiteStream {
+                                    cancel: worker_entry.cancel.clone(),
+                                    cancel_hook_id: worker_entry.cancel_hook_id,
+                                    deadline,
+                                    deadline_timer_id: Mutex::new(None),
+                                    reader: Mutex::new(Some(reader)),
+                                    aborted: AtomicBool::new(false),
+                                    reading: AtomicBool::new(false),
+                                    current_read_op: Mutex::new(None),
+                                });
+                                if tables.streams.len() >= MAX_OPEN_LITE_WEB_FETCH_STREAMS {
+                                    HandoffOutcome::TooManyStreams(stream_entry)
+                                } else {
+                                    tables.streams.insert(request_id, Arc::clone(&stream_entry));
+                                    HandoffOutcome::Active(stream_entry)
+                                }
+                            }
+                        } else {
+                            HandoffOutcome::NoBody
+                        };
+                        (expired, outcome)
+                    };
+                    for exp in expired {
+                        if let Some(reaped_op_id) = exp.abort(&worker_completions) {
+                            enqueue_aborted_read_op(
+                                &worker_completions,
+                                reaped_op_id,
+                                "Fetch request timed out",
+                            );
+                        }
+                    }
+
+                    let (body_id, empty_body) = match outcome {
+                        HandoffOutcome::Cancelled => {
+                            if let Some(hook_id) = worker_entry.cancel_hook_id {
+                                worker_completions.unregister_cancel_hook(hook_id);
+                            }
+                            drop(hdr_res);
+                            return;
+                        }
+                        HandoffOutcome::TooManyStreams(stream_entry) => {
+                            drop(hdr_res);
+                            let _ = stream_entry.abort(&worker_completions);
+                            worker_completions.push_resolve(
+                                op_id,
+                                Box::new(|ctx| {
+                                    let val = make_error_value(
+                                        ctx,
+                                        Some("RangeError"),
+                                        Some("ERR_OUT_OF_RANGE"),
+                                        "too many open fetch streams",
+                                    )?;
+                                    Ok(crate::reactor::JsOutcome::Reject(val))
+                                }),
+                            );
+                            return;
+                        }
+                        HandoffOutcome::EmptyBody => {
+                            if let Some(hook_id) = worker_entry.cancel_hook_id {
+                                worker_completions.unregister_cancel_hook(hook_id);
+                            }
+                            (None, true)
+                        }
+                        HandoffOutcome::NoBody => {
+                            if let Some(hook_id) = worker_entry.cancel_hook_id {
+                                worker_completions.unregister_cancel_hook(hook_id);
+                            }
+                            (None, false)
+                        }
+                        HandoffOutcome::Active(stream_entry) => {
+                            // Register unrefed reactor deadline reaper AFTER releasing `tables`
+                            // lock so synchronous immediate invocation on cancelled queues never
+                            // re-enters `tables` on the same thread.
+                            let reaper_wf = Arc::downgrade(&worker_wf);
+                            let reaper_stream = Arc::downgrade(&stream_entry);
+                            let reaper_comp = Arc::downgrade(&worker_completions);
+                            let timer_id = worker_completions.register_deadline_callback(
+                                deadline,
+                                Box::new(move || {
+                                    let (Some(wf), Some(stream_arc), Some(comp)) = (
+                                        reaper_wf.upgrade(),
+                                        reaper_stream.upgrade(),
+                                        reaper_comp.upgrade(),
+                                    ) else {
+                                        return;
+                                    };
+                                    let removed = {
+                                        let mut tables =
+                                            wf.tables.lock().unwrap_or_else(|e| e.into_inner());
+                                        let is_same = tables
+                                            .streams
+                                            .get(&request_id)
+                                            .is_some_and(|entry| Arc::ptr_eq(entry, &stream_arc));
+                                        if is_same {
+                                            tables.streams.remove(&request_id)
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(expired) = removed
+                                        && let Some(reaped_op_id) = expired.abort(&comp)
+                                    {
+                                        enqueue_aborted_read_op(
+                                            &comp,
+                                            reaped_op_id,
+                                            "Fetch request timed out",
+                                        );
+                                    }
+                                }),
+                            );
+                            if let Some(tid) = timer_id {
+                                *stream_entry
+                                    .deadline_timer_id
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = Some(tid);
+                                if stream_entry.aborted.load(Ordering::Acquire) {
+                                    stream_entry.disarm_deadline_timer(&worker_completions);
+                                }
+                            }
+                            (Some(request_id), false)
+                        }
+                    };
+
+                    worker_completions.push_resolve(
+                        op_id,
+                        Box::new(move |ctx| {
+                            let _hold = hdr_res;
+                            let obj = Object::new(ctx.clone())?;
+                            set_null_proto(ctx, &obj)?;
+                            define_own_data_prop(
+                                ctx,
+                                &obj,
+                                "status",
+                                Value::new_float(ctx.clone(), f64::from(status)),
+                            )?;
+                            define_own_data_prop(
+                                ctx,
+                                &obj,
+                                "statusText",
+                                rquickjs::String::from_str(ctx.clone(), &status_text)?.into_value(),
+                            )?;
+                            define_own_data_prop(
+                                ctx,
+                                &obj,
+                                "url",
+                                rquickjs::String::from_str(ctx.clone(), &final_url)?.into_value(),
+                            )?;
+                            define_own_data_prop(
+                                ctx,
+                                &obj,
+                                "redirected",
+                                Value::new_bool(ctx.clone(), redirected),
+                            )?;
+                            let hdrs = Array::new(ctx.clone())?;
+                            for (idx, (name, value)) in resp_headers.into_iter().enumerate() {
+                                let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
+                                let pair = Array::new(ctx.clone())?;
+                                let name_val =
+                                    rquickjs::String::from_str(ctx.clone(), &name)?.into_value();
+                                let value_val =
+                                    rquickjs::String::from_str(ctx.clone(), &value)?.into_value();
+                                define_own_array_elem(ctx, &pair, 0, name_val)?;
+                                define_own_array_elem(ctx, &pair, 1, value_val)?;
+                                define_own_array_elem(ctx, &hdrs, idx_u32, pair.into_value())?;
+                            }
+                            define_own_data_prop(ctx, &obj, "headers", hdrs.into_value())?;
+                            let body_id_val = match body_id {
+                                Some(id) => Value::new_float(ctx.clone(), f64::from(id)),
+                                None => Value::new_null(ctx.clone()),
+                            };
+                            define_own_data_prop(ctx, &obj, "bodyId", body_id_val)?;
+                            define_own_data_prop(
+                                ctx,
+                                &obj,
+                                "emptyBody",
+                                Value::new_bool(ctx.clone(), empty_body),
+                            )?;
+                            Ok(crate::reactor::JsOutcome::Resolve(obj.into_value()))
+                        }),
+                    );
+                }
+                Err(err) => {
+                    let still_registered = worker_wf
+                        .tables
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .starts
+                        .remove(&request_id);
+                    if let Some(hook_id) = worker_entry.cancel_hook_id {
+                        worker_completions.unregister_cancel_hook(hook_id);
+                    }
+                    if still_registered.is_none()
+                        || worker_entry.aborted.load(Ordering::Acquire)
+                        || worker_entry.cancel.is_cancelled()
+                    {
+                        return;
+                    }
+                    let msg = match err {
+                        FetchError::Cancelled => "Fetch request was aborted".to_owned(),
+                        other => other.to_string(),
+                    };
+                    worker_completions.push_resolve(
+                        op_id,
+                        Box::new(move |ctx| {
+                            let val = make_error_value(ctx, Some("TypeError"), None, &msg)?;
+                            Ok(crate::reactor::JsOutcome::Reject(val))
+                        }),
+                    );
+                }
+            }
+        });
+
+        if let Err(err) = web_fetch.submit_job(&completions, job) {
+            {
+                let mut tables = web_fetch.tables.lock().unwrap_or_else(|e| e.into_inner());
+                tables.starts.remove(&request_id);
+            }
+            entry.abort(&completions);
+            let _ = reactor_ref.cancel_op(op_id);
+            let msg = match err {
+                crate::reactor::WorkerDispatchError::QueueFull => "worker pool queue is full",
+                crate::reactor::WorkerDispatchError::Closed => "runtime is shutting down",
+            };
+            let val = make_error_value(ctx, Some("TypeError"), None, msg)?;
+            return rejected_promise(ctx, val);
+        }
+
+        Ok(promise.into_value())
+    })
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+fn enqueue_aborted_read_op(
+    completions: &crate::reactor::CompletionQueue,
+    op_id: u64,
+    message: &'static str,
+) {
+    completions.push_resolve(
+        op_id,
+        Box::new(move |ctx| {
+            let val = make_error_value(ctx, Some("TypeError"), None, message)?;
+            Ok(crate::reactor::JsOutcome::Reject(val))
+        }),
+    );
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+fn cancel_aborted_read_ops<'js>(
+    ctx: &Ctx<'js>,
+    reactor: &mut crate::reactor::HostReactor,
+    op_ids: Vec<u64>,
+) -> Result<()> {
+    for op_id in op_ids {
+        if let Some(pending) = reactor.cancel_op(op_id) {
+            let err = make_error_value(ctx, Some("TypeError"), None, "Fetch request timed out")?;
+            let reject = pending.reject.restore(ctx)?;
+            let _ = reject.call::<_, Value<'js>>((err,));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+fn push_web_fetch_read_outcome(
+    completions: &crate::reactor::CompletionQueue,
+    op_id: u64,
+    chunk: Vec<u8>,
+    eof: bool,
+    hold: Option<crate::reactor::ByteReservation>,
+) {
+    completions.push_resolve(
+        op_id,
+        Box::new(move |ctx| {
+            let _hold = hold;
+            let out = Object::new(ctx.clone())?;
+            set_null_proto(ctx, &out)?;
+            let chunk_val = if chunk.is_empty() {
+                Value::new_null(ctx.clone())
+            } else {
+                TypedArray::<u8>::new(ctx.clone(), chunk)?.into_value()
+            };
+            define_own_data_prop(ctx, &out, "chunk", chunk_val)?;
+            define_own_data_prop(ctx, &out, "done", Value::new_bool(ctx.clone(), eof))?;
+            Ok(crate::reactor::JsOutcome::Resolve(out.into_value()))
+        }),
+    );
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+fn host_web_fetch_read<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    web_fetch: &Arc<WebFetchLiteState>,
+    body_id: u32,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let mut reactor_ref = reactor.borrow_mut();
+        let completions = reactor_ref.completions_handle();
+        let reaped_ops = web_fetch.reap_expired_streams(&completions);
+        cancel_aborted_read_ops(ctx, &mut reactor_ref, reaped_ops)?;
+
+        let stream = {
+            let tables = web_fetch.tables.lock().unwrap_or_else(|e| e.into_inner());
+            tables.streams.get(&body_id).cloned()
+        };
+        let Some(stream) = stream else {
+            let err = make_error_value(ctx, Some("TypeError"), None, "Fetch request was aborted")?;
+            return rejected_promise(ctx, err);
+        };
+        if stream.aborted.load(Ordering::Acquire) || stream.cancel.is_cancelled() {
+            let err = make_error_value(ctx, Some("TypeError"), None, "Fetch request was aborted")?;
+            return rejected_promise(ctx, err);
+        }
+        if stream.reading.swap(true, Ordering::AcqRel) {
+            let err = make_error_value(
+                ctx,
+                Some("TypeError"),
+                None,
+                "fetch body stream read already in progress",
+            )?;
+            return rejected_promise(ctx, err);
+        }
+        let reading_guard = LiteReadingGuard {
+            stream: Arc::clone(&stream),
+        };
+
+        let cancel_handle = stream.cancel.clone();
+        let (op_id, promise) = reactor_ref.create_promise(
+            ctx,
+            false,
+            Some(crate::reactor::CancelHandle::Custom(Box::new(move || {
+                cancel_handle.cancel();
+            }))),
+        )?;
+        {
+            *stream
+                .current_read_op
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(op_id);
+        }
+
+        let worker_wf = Arc::clone(web_fetch);
+        let worker_stream = Arc::clone(&stream);
+        let worker_completions = Arc::clone(&completions);
+        let job = Box::new(move |qguard: LiteQueuedJobGuard| {
+            worker_wf.active_jobs.fetch_add(1, Ordering::AcqRel);
+            drop(qguard);
+            let _active = LiteActiveJobGuard {
+                state: Arc::clone(&worker_wf),
+            };
+            // Release `reading_guard` strictly *before* pushing any JS completion into
+            // `worker_completions`: otherwise JS can wake, receive the resolved chunk,
+            // and invoke the next `reader.read()` before this worker thread returns and drops
+            // its locals (`stream.reading` still true -> spurious "read already in progress").
+            let mut reading_guard = Some(reading_guard);
+
+            if worker_stream.aborted.load(Ordering::Acquire) || worker_stream.cancel.is_cancelled()
+            {
+                let _ = worker_wf
+                    .tables
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .streams
+                    .remove(&body_id);
+                let claimed_op = worker_stream.abort(&worker_completions);
+                drop(reading_guard.take());
+                if let Some(claimed_op) = claimed_op {
+                    enqueue_aborted_read_op(
+                        &worker_completions,
+                        claimed_op,
+                        "Fetch request was aborted",
+                    );
+                }
+                return;
+            }
+
+            let res = {
+                let mut reader_guard = worker_stream
+                    .reader
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let Some(reader) = reader_guard.as_mut() else {
+                    drop(reader_guard);
+                    let _ = worker_wf
+                        .tables
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .streams
+                        .remove(&body_id);
+                    let claimed_op = worker_stream.abort(&worker_completions);
+                    drop(reading_guard.take());
+                    if let Some(claimed_op) = claimed_op {
+                        enqueue_aborted_read_op(
+                            &worker_completions,
+                            claimed_op,
+                            "Fetch request was aborted",
+                        );
+                    }
+                    return;
+                };
+                let r = reader.read_chunk(WEB_FETCH_CHUNK_BYTES);
+                match &r {
+                    Ok((_, true)) | Err(_) => {
+                        *reader_guard = None;
+                    }
+                    Ok((_, false)) => {}
+                }
+                r
+            };
+
+            #[cfg(test)]
+            worker_wf.run_read_race_hook_for_test(LiteReadRaceStage::AfterReadBeforeClaim);
+
+            // Single-owner settlement: whoever takes `Some(op_id)` out of
+            // `current_read_op` owns settling that op on `worker_completions`.
+            let claimed_op = worker_stream
+                .current_read_op
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let Some(claimed_op) = claimed_op else {
+                let _ = worker_wf
+                    .tables
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .streams
+                    .remove(&body_id);
+                let _ = worker_stream.abort(&worker_completions);
+                return;
+            };
+
+            #[cfg(test)]
+            worker_wf.run_read_race_hook_for_test(LiteReadRaceStage::AfterClaimBeforeAbortCheck);
+
+            if worker_stream.aborted.load(Ordering::Acquire) || worker_stream.cancel.is_cancelled()
+            {
+                let _ = worker_wf
+                    .tables
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .streams
+                    .remove(&body_id);
+                let _ = worker_stream.abort(&worker_completions);
+                drop(reading_guard.take());
+                enqueue_aborted_read_op(
+                    &worker_completions,
+                    claimed_op,
+                    "Fetch request was aborted",
+                );
+                return;
+            }
+
+            match res {
+                Ok((chunk, eof)) => {
+                    let chunk = shrink_chunk_to_fit(chunk);
+                    if eof {
+                        let _ = worker_wf
+                            .tables
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .streams
+                            .remove(&body_id);
+                        if let Some(hook_id) = worker_stream.cancel_hook_id {
+                            worker_completions.unregister_cancel_hook(hook_id);
+                        }
+                        worker_stream.disarm_deadline_timer(&worker_completions);
+                    }
+                    let cap = chunk.capacity();
+                    let resv_res = if cap > 0 {
+                        Some(worker_completions.reserve_bytes_with_cap(cap, worker_wf.fetch_limit))
+                    } else {
+                        None
+                    };
+                    match resv_res.transpose() {
+                        Ok(chunk_res) => {
+                            drop(reading_guard.take());
+                            push_web_fetch_read_outcome(
+                                &worker_completions,
+                                claimed_op,
+                                chunk,
+                                eof,
+                                chunk_res,
+                            );
+                        }
+                        Err(crate::reactor::ReserveFailure::QueueFull) => {
+                            drop(chunk);
+                            let _ = worker_wf
+                                .tables
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .streams
+                                .remove(&body_id);
+                            let _ = worker_stream.abort(&worker_completions);
+                            drop(reading_guard.take());
+                            worker_completions.push_resolve(
+                                claimed_op,
+                                Box::new(|ctx| {
+                                    let val = make_error_value(
+                                        ctx,
+                                        Some("RangeError"),
+                                        Some("ERR_OUT_OF_RANGE"),
+                                        "fetch completion queue byte budget exceeded",
+                                    )?;
+                                    Ok(crate::reactor::JsOutcome::Reject(val))
+                                }),
+                            );
+                        }
+                        Err(crate::reactor::ReserveFailure::Closed) => {
+                            drop(chunk);
+                            let _ = worker_wf
+                                .tables
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .streams
+                                .remove(&body_id);
+                            let _ = worker_stream.abort(&worker_completions);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = worker_wf
+                        .tables
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .streams
+                        .remove(&body_id);
+                    let _ = worker_stream.abort(&worker_completions);
+                    let msg = match err {
+                        FetchError::Cancelled => "Fetch request was aborted".to_owned(),
+                        other => other.to_string(),
+                    };
+                    drop(reading_guard.take());
+                    worker_completions.push_resolve(
+                        claimed_op,
+                        Box::new(move |ctx| {
+                            let val = make_error_value(ctx, Some("TypeError"), None, &msg)?;
+                            Ok(crate::reactor::JsOutcome::Reject(val))
+                        }),
+                    );
+                }
+            }
+        });
+
+        if let Err(err) = web_fetch.submit_job(&completions, job) {
+            let claimed = stream
+                .current_read_op
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let _ = web_fetch
+                .tables
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .streams
+                .remove(&body_id);
+            let _ = stream.abort(&completions);
+            if let Some(claimed_op) = claimed {
+                let _ = reactor_ref.cancel_op(claimed_op);
+            } else {
+                let _ = reactor_ref.cancel_op(op_id);
+            }
+            let msg = match err {
+                crate::reactor::WorkerDispatchError::QueueFull => "worker pool queue is full",
+                crate::reactor::WorkerDispatchError::Closed => "runtime is shutting down",
+            };
+            let val = make_error_value(ctx, Some("TypeError"), None, msg)?;
+            return rejected_promise(ctx, val);
+        }
+
+        Ok(promise.into_value())
+    })
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+fn host_web_fetch_cancel<'js>(
+    ctx: &Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    web_fetch: &Arc<WebFetchLiteState>,
+    request_id: u32,
+) -> Result<()> {
+    let completions = reactor.borrow().completions_handle();
+    let (start_entry, stream_entry) = {
+        let mut tables = web_fetch.tables.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            tables.starts.remove(&request_id),
+            tables.streams.remove(&request_id),
+        )
+    };
+    if let Some(entry) = start_entry {
+        entry.abort(&completions);
+        if let Some(pending) = reactor.borrow_mut().cancel_op(entry.op_id) {
+            let err = make_error_value(ctx, Some("TypeError"), None, "Fetch request was aborted")?;
+            let reject = pending.reject.restore(ctx)?;
+            let _ = reject.call::<_, Value<'js>>((err,));
+        }
+    }
+    if let Some(stream) = stream_entry
+        && let Some(read_op_id) = stream.abort(&completions)
+        && let Some(pending) = reactor.borrow_mut().cancel_op(read_op_id)
+    {
+        let err = make_error_value(ctx, Some("TypeError"), None, "Fetch request was aborted")?;
+        let reject = pending.reject.restore(ctx)?;
+        let _ = reject.call::<_, Value<'js>>((err,));
+    }
+    Ok(())
+}
+
 /// Evaluates [`vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE`] with QuickJS host
 /// bindings and stores the resulting module objects in context userdata.
 #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
@@ -4838,6 +6707,7 @@ pub(super) fn install<'js>(
     stdout: Option<crate::runtime::StdoutSink>,
     stderr: Option<crate::runtime::StdoutSink>,
     force_tty: Option<bool>,
+    memory_limit: Option<usize>,
     enable_cjs: bool,
     #[cfg(not(target_arch = "wasm32"))] worker_install: Option<
         &crate::worker_threads::WorkerInstall,
@@ -4859,6 +6729,10 @@ pub(super) fn install<'js>(
     host.set("hasAsyncZlib", cfg!(not(target_arch = "wasm32")))?;
     host.set("hasAsyncCrypto", cfg!(not(target_arch = "wasm32")))?;
     host.set("hasAsyncChildProcess", cfg!(not(target_arch = "wasm32")))?;
+    host.set(
+        "webFetchAvailable",
+        cfg!(all(feature = "vael-fetch", not(target_arch = "wasm32"))),
+    )?;
 
     host.set("pathInfo", Function::new(ctx.clone(), host_path_info)?)?;
     host.set("pathJoin", Function::new(ctx.clone(), host_path_join)?)?;
@@ -5706,6 +7580,82 @@ pub(super) fn install<'js>(
         }
     }
 
+    #[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+    {
+        let web_fetch = WebFetchLiteState::new(memory_limit);
+        let _ = ctx.store_userdata(LiteWebFetchTracker {
+            state: Arc::clone(&web_fetch),
+        });
+        let wf_start = Arc::clone(&web_fetch);
+        let wf_reactor_start = Rc::clone(reactor);
+        host.set(
+            "webFetchStart",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      url: Value<'js>,
+                      method: Value<'js>,
+                      headers: Array<'js>,
+                      body: Value<'js>,
+                      redirect: Value<'js>,
+                      request_id: u32| {
+                    host_web_fetch_start(
+                        ctx,
+                        &wf_reactor_start,
+                        &wf_start,
+                        url,
+                        method,
+                        headers,
+                        body,
+                        redirect,
+                        request_id,
+                    )
+                },
+            )?,
+        )?;
+        let wf_read = Arc::clone(&web_fetch);
+        let wf_reactor_read = Rc::clone(reactor);
+        host.set(
+            "webFetchRead",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, body_id: u32| {
+                host_web_fetch_read(ctx, &wf_reactor_read, &wf_read, body_id)
+            })?,
+        )?;
+        let wf_cancel = Arc::clone(&web_fetch);
+        let wf_reactor_cancel = Rc::clone(reactor);
+        host.set(
+            "webFetchCancel",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, request_id: u32| {
+                host_web_fetch_cancel(&ctx, &wf_reactor_cancel, &wf_cancel, request_id)
+            })?,
+        )?;
+    }
+
+    #[cfg(not(all(feature = "vael-fetch", not(target_arch = "wasm32"))))]
+    {
+        let _ = memory_limit;
+        host.set(
+            "webFetchStart",
+            Function::new(ctx.clone(), |ctx: Ctx<'js>, _args: Rest<Value<'js>>| {
+                let _ = Exception::throw_type(&ctx, "fetch is not available in this build");
+                let exc = ctx.catch();
+                rejected_promise(&ctx, exc)
+            })?,
+        )?;
+        host.set(
+            "webFetchRead",
+            Function::new(ctx.clone(), |ctx: Ctx<'js>, _args: Rest<Value<'js>>| {
+                let _ = Exception::throw_type(&ctx, "fetch is not available in this build");
+                let exc = ctx.catch();
+                rejected_promise(&ctx, exc)
+            })?,
+        )?;
+        host.set(
+            "webFetchCancel",
+            Function::new(ctx.clone(), |_request_id: u32| {})?,
+        )?;
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     if enable_cjs {
         host.set(
@@ -5722,9 +7672,11 @@ pub(super) fn install<'js>(
     }
 
     freeze_native(ctx, &host)?;
-    let factory_src = format!("({})", vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE);
-    let factory: Function<'js> = ctx.eval(factory_src)?;
-    let root: Object<'js> = factory.call((host,))?;
+    let root: Object<'js> = {
+        let factory_src = format!("({})", vaeljs_node_core::NODE_COMPAT_LITE_FACTORY_SOURCE);
+        let factory: Function<'js> = ctx.eval(factory_src)?;
+        factory.call((host,))?
+    };
     let freeze: Function = ctx.eval(
         "(obj) => { if (obj && typeof Object.freeze === \"function\" && !Object.isFrozen(obj)) Object.freeze(obj); }",
     )?;
@@ -5789,6 +7741,7 @@ pub(super) fn install<'js>(
         constants: get_mod("node:constants")?,
         v8: get_mod("node:v8")?,
         worker_threads: get_mod("node:worker_threads")?,
+        web_globals: Persistent::save(ctx, root.get::<_, Value<'js>>("__vaelWebGlobals")?),
         worker_env: if is_worker {
             ctx.userdata::<crate::vael::VaelState>()
                 .map(|s| Rc::clone(&s.env_store))
@@ -5850,6 +7803,31 @@ pub(super) fn install_process_env<'js>(
     Ok(())
 }
 
+/// Installs default Web / WinterCG globals from the module objects stored by [`install`].
+///
+/// Always runs during `node-compat` setup on both native and `wasm32` (including
+/// `node:worker_threads` workers). Does not install Node-specific globals
+/// (`global`, `process`, `Buffer`, `setImmediate`, `clearImmediate`).
+pub(super) fn install_web_globals<'js>(ctx: &Ctx<'js>) -> Result<()> {
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let root = Object::new(ctx.clone())?;
+    root.set("__vaelWebGlobals", state.web_globals.clone().restore(ctx)?)?;
+    root.set("node:buffer", state.buffer.clone().restore(ctx)?)?;
+    root.set("node:url", state.url.clone().restore(ctx)?)?;
+    root.set("node:util", state.util.clone().restore(ctx)?)?;
+    root.set("node:crypto", state.crypto.clone().restore(ctx)?)?;
+    root.set("node:perf_hooks", state.perf_hooks.clone().restore(ctx)?)?;
+    root.set("node:stream/web", state.stream_web.clone().restore(ctx)?)?;
+    #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+    root.set("node:timers", state.timers.clone().restore(ctx)?)?;
+    let factory_src = format!("({})", vaeljs_node_core::WEB_GLOBALS_INSTALL_SOURCE);
+    let factory: Function = ctx.eval(factory_src)?;
+    let _: Value = factory.call((root,))?;
+    Ok(())
+}
+
 /// Installs opt-in Node.js globals from the module objects stored by [`install`].
 ///
 /// The module map is passed as an argument and is not published on `globalThis`.
@@ -5863,11 +7841,6 @@ pub(super) fn install_globals<'js>(ctx: &Ctx<'js>) -> Result<()> {
     let root = Object::new(ctx.clone())?;
     root.set("node:process", state.process.clone().restore(ctx)?)?;
     root.set("node:buffer", state.buffer.clone().restore(ctx)?)?;
-    root.set("node:url", state.url.clone().restore(ctx)?)?;
-    root.set("node:util", state.util.clone().restore(ctx)?)?;
-    root.set("node:crypto", state.crypto.clone().restore(ctx)?)?;
-    root.set("node:perf_hooks", state.perf_hooks.clone().restore(ctx)?)?;
-    root.set("node:stream/web", state.stream_web.clone().restore(ctx)?)?;
     #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
     root.set("node:timers", state.timers.clone().restore(ctx)?)?;
     let factory_src = format!("({})", vaeljs_node_core::NODE_GLOBALS_INSTALL_SOURCE);

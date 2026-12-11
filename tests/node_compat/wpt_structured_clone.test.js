@@ -12,12 +12,6 @@ const BATTERY_DIR = join(HERE, "vendor", "wpt", "structured-clone");
 
 const REASON_BOXED =
     "VaelJS structuredClone rejects boxed Boolean/String/Number/BigInt wrapper objects with DataCloneError";
-const REASON_REGEXP_LASTINDEX =
-    "VaelJS structuredClone preserves RegExp.lastIndex where WPT requires the clone to reset it to 0";
-const REASON_ERROR_FIELDS =
-    "VaelJS structuredClone does not preserve own `message`/`cause` fields on Error objects";
-const REASON_PLATFORM_OBJECTS =
-    "VaelJS does not expose File/Response and Blob instances are rejected by structuredClone";
 const REASON_ARRAY_PROPS =
     "VaelJS structuredClone drops non-index own properties from Array instances";
 const REASON_PROTOTYPE =
@@ -57,56 +51,10 @@ const BOXED_PRIMITIVES = new Set([
     "Object Number objects",
 ]);
 
-/** Descriptions whose failure is a documented RegExp `lastIndex` limitation. */
-const REGEXP_LAST_INDEX = new Set([
-    "RegExp flags and lastIndex",
-    "Array RegExp object, RegExp flags and lastIndex",
-    "Object RegExp object, RegExp flags and lastIndex",
-]);
-
-/** Descriptions whose failure is a documented Error-field limitation. */
-const ERROR_FIELDS = new Set([
-    "Empty Error object",
-    "Error object",
-    "EvalError object",
-    "RangeError object",
-    "ReferenceError object",
-    "SyntaxError object",
-    "TypeError object",
-    "URIError object",
-]);
-
-/** Descriptions that fail because File/Response are absent and Blob clone support is incomplete. */
-const PLATFORM_OBJECTS = new Set([
-    "Blob basic",
-    "Blob unpaired high surrogate (invalid utf-8)",
-    "Blob unpaired low surrogate (invalid utf-8)",
-    "Blob paired surrogates (invalid utf-8)",
-    "Blob empty",
-    "Blob NUL",
-    "Array Blob object, Blob basic",
-    "Array Blob object, Blob unpaired high surrogate (invalid utf-8)",
-    "Array Blob object, Blob unpaired low surrogate (invalid utf-8)",
-    "Array Blob object, Blob paired surrogates (invalid utf-8)",
-    "Array Blob object, Blob empty",
-    "Array Blob object, Blob NUL",
-    "Array Blob object, two Blobs",
-    "Object Blob object, Blob basic",
-    "Object Blob object, Blob unpaired high surrogate (invalid utf-8)",
-    "Object Blob object, Blob unpaired low surrogate (invalid utf-8)",
-    "Object Blob object, Blob paired surrogates (invalid utf-8)",
-    "Object Blob object, Blob empty",
-    "Object Blob object, Blob NUL",
-    "File basic",
-    "A subclass instance will deserialize as its closest serializable superclass",
-    "Serializing a non-serializable platform object fails",
-]);
-
 /** Single-case structural clone limitations. */
 const STRUCTURAL_LIMITATIONS = new Map([
     ["Array with non-index property", REASON_ARRAY_PROPS],
     ["Object with property on prototype", REASON_PROTOTYPE],
-    ["An object whose interface is deleted from the global must still deserialize", REASON_PLATFORM_OBJECTS],
     ["Resizable ArrayBuffer", REASON_RESIZABLE],
     ["Serializing OOB TypedArray throws", REASON_OOB],
     ["Serializing OOB DataView throws", REASON_OOB],
@@ -123,11 +71,6 @@ function isDataCloneError(error) {
 /** Match a harness assertion failure with an exact message. */
 function isAssertionError(error, message) {
     return error?.name === "Error" && String(error?.message ?? "") === message;
-}
-
-/** Match the documented missing-platform-constructor failure. */
-function isReferenceError(error, name) {
-    return error?.name === "ReferenceError" && String(error?.message ?? "") === `${name} is not defined`;
 }
 
 /** Match Lite's documented lack of growable SharedArrayBuffer allocation hooks. */
@@ -162,9 +105,6 @@ function limitationReason(description, growable) {
     const structural = STRUCTURAL_LIMITATIONS.get(description);
     if (structural !== undefined) return structural;
     if (BOXED_PRIMITIVES.has(description)) return REASON_BOXED;
-    if (REGEXP_LAST_INDEX.has(description)) return REASON_REGEXP_LASTINDEX;
-    if (ERROR_FIELDS.has(description)) return REASON_ERROR_FIELDS;
-    if (PLATFORM_OBJECTS.has(description)) return REASON_PLATFORM_OBJECTS;
     if (description === "Growable SharedArrayBuffer" && !growable.supported) return REASON_LITE_SAB;
     return null;
 }
@@ -175,22 +115,6 @@ function limitationReason(description, growable) {
  */
 function matchesLimitation(description, reason, error) {
     if (reason === REASON_BOXED) return isDataCloneError(error);
-    if (reason === REASON_REGEXP_LASTINDEX) {
-        return isAssertionError(error, "assert_equals: 2 !== 0 lastIndex");
-    }
-    if (reason === REASON_ERROR_FIELDS) {
-        if (description === "Empty Error object") {
-            return isAssertionError(error, "assert_equals: true !== false Checking message existence");
-        }
-        return isAssertionError(error, 'assert_equals: undefined !== "my cause" Checking cause');
-    }
-    if (reason === REASON_PLATFORM_OBJECTS) {
-        if (description === "An object whose interface is deleted from the global must still deserialize") {
-            return isDataCloneError(error);
-        }
-        const missingConstructor = description === "Serializing a non-serializable platform object fails" ? "Response" : "File";
-        return isReferenceError(error, missingConstructor);
-    }
     if (reason === REASON_ARRAY_PROPS) {
         return error?.name === "Error" && /^assert_equals: undefined !== "bar"\s*$/.test(String(error?.message ?? ""));
     }

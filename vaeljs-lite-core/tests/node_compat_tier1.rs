@@ -110,9 +110,12 @@ strictEqual(typeof workerThreadsMod.MessageChannel, "function");
 strictEqual(typeof WorkerMessageChannel, "function");
 strictEqual(typeof zlibMod.gzipSync, "function");
 
-// Zero ambient global leakage
-for (const key of ["process", "Buffer", "URL", "setTimeout", "ReadableStream", "TextEncoder", "crypto"]) {{
-    strictEqual(globalThis[key], undefined, `globalThis.${{key}} must be undefined`);
+// Default layer: Web globals present, Node-specific globals absent
+for (const key of ["global", "process", "Buffer", "setImmediate", "clearImmediate"]) {{
+    strictEqual(globalThis[key], undefined, `globalThis.${{key}} must remain undefined by default`);
+}}
+for (const key of ["URL", "ReadableStream", "TextEncoder", "crypto", "Crypto", "SubtleCrypto", "CryptoKey", "File", "FormData", "Headers", "Request", "Response", "fetch"]) {{
+    strictEqual(globalThis[key] !== undefined, true, `globalThis.${{key}} must be present by default`);
 }}
 
 // Dynamic import of all supported Lite modules

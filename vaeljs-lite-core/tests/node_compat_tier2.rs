@@ -106,26 +106,26 @@ strictEqual(typeof consoleTime, "function");
 strictEqual(typeof consoleTimeEnd, "function");
 strictEqual(nodeConsoleDefault.Console, Console);
 
-// Zero ambient global leakage
+// Default layer: Web globals present; Node-only globals & internal exports absent
 for (const key of [
-    "performance",
-    "PerformanceEntry",
-    "PerformanceMark",
-    "PerformanceMeasure",
-    "PerformanceObserver",
     "Channel",
     "TracingChannel",
     "require",
+    "global",
     "process",
     "Buffer",
-    "URL",
-    "setTimeout",
-    "ReadableStream",
-    "TextEncoder",
-    "crypto",
+    "setImmediate",
+    "clearImmediate",
 ]) {
-    strictEqual(globalThis[key], undefined, `globalThis.${key} must be undefined`);
+    strictEqual(globalThis[key], undefined, `globalThis.${key} must be undefined by default`);
 }
+strictEqual(globalThis.performance, performance);
+strictEqual(globalThis.PerformanceObserver, PerformanceObserver);
+strictEqual(typeof globalThis.fetch, "function");
+strictEqual(typeof globalThis.URL, "function");
+strictEqual(typeof globalThis.ReadableStream, "function");
+strictEqual(typeof globalThis.TextEncoder, "function");
+strictEqual(typeof globalThis.crypto, "object");
 
 // Dynamic import of all Lite-supported node:* modules (36 with `timers`, 34 without)
 const supported = [

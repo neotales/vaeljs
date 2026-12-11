@@ -1801,9 +1801,27 @@ impl Runtime {
         let allow_host_workers = virtual_fs.is_none();
         #[cfg(not(feature = "virtual-fs"))]
         let allow_host_workers = true;
-        let reactor = Rc::new(RefCell::new(crate::reactor::HostReactor::new(
-            allow_host_workers,
-        )));
+        let reactor = {
+            #[cfg(not(target_arch = "wasm32"))]
+            let r = {
+                #[cfg(feature = "node-compat")]
+                let tree_budget = match worker_install.as_ref() {
+                    Some(crate::worker_threads::WorkerInstall::Main(host)) => {
+                        Some(host.fetch_tree_budget())
+                    }
+                    Some(crate::worker_threads::WorkerInstall::Worker(role)) => {
+                        Some(role.host.fetch_tree_budget())
+                    }
+                    None => None,
+                };
+                #[cfg(not(feature = "node-compat"))]
+                let tree_budget = None;
+                crate::reactor::HostReactor::new_with_tree_budget(allow_host_workers, tree_budget)
+            };
+            #[cfg(target_arch = "wasm32")]
+            let r = crate::reactor::HostReactor::new(allow_host_workers);
+            Rc::new(RefCell::new(r))
+        };
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         if let Some(signal) = worker_termination.borrow().as_ref() {
             reactor
@@ -1867,9 +1885,20 @@ impl Runtime {
         })?;
         context
             .with(|ctx| -> rquickjs::Result<()> {
-                // QuickJS-NG's `Context::full` installs `globalThis.performance`,
-                // which must remain absent on `globalThis` (use `node:perf_hooks`).
+                // QuickJS-NG's `Context::full` installs `globalThis.performance`
+                // plus `atob`, `btoa`, and `DOMException`. Always remove `performance`
+                // so `node:perf_hooks` provides it when `node_compat` is active; when
+                // `node_compat` is off, scrub `atob`, `btoa`, and `DOMException` too.
                 let _ = ctx.globals().remove("performance");
+                #[cfg(feature = "node-compat")]
+                let scrub_web_builtins = !node_compat;
+                #[cfg(not(feature = "node-compat"))]
+                let scrub_web_builtins = true;
+                if scrub_web_builtins {
+                    for name in ["atob", "btoa", "DOMException", "queueMicrotask"] {
+                        let _ = ctx.globals().remove(name);
+                    }
+                }
                 #[cfg(feature = "vael-console")]
                 {
                     let console_obj = Object::new(ctx.clone())?;
@@ -1928,6 +1957,7 @@ impl Runtime {
                         stdout.clone(),
                         stderr.clone(),
                         force_tty,
+                        memory_limit,
                         {
                             #[cfg(not(target_arch = "wasm32"))]
                             {
@@ -1950,6 +1980,28 @@ impl Runtime {
                         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
                         worker_install.as_ref(),
                     )?;
+                }
+                Ok(())
+            })
+            .map_err(|error| {
+                if oom_flag.load(Ordering::Acquire) {
+                    Error::MemoryLimitExceeded
+                } else {
+                    Error::Init {
+                        message: error.to_string(),
+                    }
+                }
+            })?;
+        // Collect temporary AST/bytecode allocations from `NODE_COMPAT_FACTORY_SOURCE`
+        // before running web globals and `npm:cjs` initialization so memory-limited
+        // runtimes (such as 8 MiB embedder caps) keep headroom for user scripts.
+        runtime.run_gc();
+        context
+            .with(|ctx| -> rquickjs::Result<()> {
+                #[cfg(feature = "node-compat")]
+                if node_compat {
+                    #[cfg(feature = "node-compat")]
+                    crate::node_compat::install_web_globals(&ctx)?;
                     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
                     if node_globals {
                         crate::node_compat::install_globals(&ctx)?;
@@ -4339,6 +4391,7 @@ fn step_drive_promise<'js>(
 
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let _ = reactor.borrow().fire_due_deadline_callbacks();
             let events = reactor.borrow().pop_all_completions();
             if !events.is_empty() {
                 for event in events {
@@ -4947,6 +5000,7 @@ Promise.reject(reason);
         assert_roots_cleared(&runtime);
     }
 
+    #[cfg(feature = "node-compat")]
     #[test]
     fn terminal_job_error_clears_retained_rejections() {
         let mut runtime = Runtime::new().expect("runtime");
@@ -4974,5 +5028,1175 @@ Promise.reject(reason);
             "{error:?}"
         );
         assert_roots_cleared(&runtime);
+    }
+
+    #[cfg(all(
+        feature = "node-compat",
+        feature = "vael-fetch",
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn lite_web_fetch_completion_budget_cancellation_and_worker_termination_reset_accounting() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let server_handle = thread::spawn(move || {
+            let _ = listener.set_nonblocking(false);
+            while !shutdown_bg.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if shutdown_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let stop = Arc::clone(&shutdown_bg);
+                thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                    let mut req_line = String::new();
+                    let _ = reader.read_line(&mut req_line);
+                    let target = req_line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        let n = reader.read_line(&mut line).unwrap_or(0);
+                        if n == 0 || line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.trim_end_matches(['\r', '\n']).split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    if content_len > 0 {
+                        let mut sink = vec![0u8; content_len.min(64 * 1024)];
+                        let mut remaining = content_len;
+                        while remaining > 0 && !stop.load(Ordering::Acquire) {
+                            let to_read = remaining.min(sink.len());
+                            match reader.read(&mut sink[..to_read]) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => remaining -= n,
+                            }
+                        }
+                    }
+                    match target.as_str() {
+                        "/big-hdrs" => {
+                            let pad = "a".repeat(512);
+                            let reply = format!(
+                                "HTTP/1.1 200 OK\r\nX-Pad: {pad}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                            );
+                            let _ = stream.write_all(reply.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        "/big-body" => {
+                            let body = "b".repeat(1024);
+                            let reply = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(reply.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        "/stalled" => {
+                            while !stop.load(Ordering::Acquire) {
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                        }
+                        "/chunked-slow" => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nfirst\r\n",
+                            );
+                            let _ = stream.flush();
+                            while !stop.load(Ordering::Acquire) {
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                        }
+                        _ => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            );
+                        }
+                    }
+                    let _ = stream.shutdown(Shutdown::Both);
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+
+        // 1. Slow completion consumer 64 MiB capacity enforcement on headers and body chunks.
+        {
+            let mut runtime = Runtime::new().expect("lite runtime");
+            let completions = runtime.reactor.borrow().completions_handle();
+            let held = completions
+                .reserve_bytes(64 * 1024 * 1024 - 256)
+                .expect("reserve 64 MiB completion headroom");
+            runtime
+                .run_source(
+                    "lite-fetch-completion-budget.js",
+                    &format!(
+                        r#"
+const base = {base_json};
+
+// Oversized headers relative to remaining 256B completion queue budget reject cleanly.
+let hdrErr = null;
+try {{
+    await fetch(`${{base}}/big-hdrs`);
+}} catch (e) {{
+    hdrErr = e;
+}}
+if (!(hdrErr instanceof RangeError) || !String(hdrErr.message).includes("budget exceeded")) {{
+    throw new Error("expected RangeError capacity failure for headers, got " + hdrErr);
+}}
+
+// Small headers succeed, then 1 KiB body chunk trips completion-queue byte budget cleanly.
+const bodyRes = await fetch(`${{base}}/big-body`);
+let bodyErr = null;
+try {{
+    await bodyRes.text();
+}} catch (e) {{
+    bodyErr = e;
+}}
+if (!(bodyErr instanceof RangeError) || !String(bodyErr.message).includes("budget exceeded")) {{
+    throw new Error("expected RangeError capacity failure for chunk, got " + bodyErr);
+}}
+"#,
+                        base_json = format_args!("{base:?}")
+                    ),
+                )
+                .expect("completion budget rejection test");
+            drop(held);
+            assert_eq!(completions.accounted_bytes(), 0);
+            assert_eq!(completions.tree_accounted_bytes(), 0);
+        }
+
+        // 2. Stalled abort + stream cancel + worker termination drain jobs, streams, and bytes to 0.
+        {
+            let mut runtime = Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+                .expect("worker host lite runtime");
+            let completions = runtime.reactor.borrow().completions_handle();
+            let wf_state = runtime
+                .ctx()
+                .with(|ctx| {
+                    ctx.userdata::<crate::node_compat::LiteWebFetchTracker>()
+                        .map(|t| Arc::clone(&t.state))
+                })
+                .expect("LiteWebFetchTracker");
+
+            let started = Instant::now();
+            runtime
+                .run_source(
+                    "lite-fetch-accounting.js",
+                    &format!(
+                        r#"
+import {{ Worker }} from "node:worker_threads";
+
+const base = {base_json};
+
+const ac = new AbortController();
+setTimeout(() => ac.abort("abort-stalled"), 25);
+let stalledErr = null;
+try {{
+    await fetch(`${{base}}/stalled`, {{
+        method: "POST",
+        body: new Uint8Array(64 * 1024),
+        signal: ac.signal,
+    }});
+}} catch (e) {{
+    stalledErr = e;
+}}
+if (stalledErr !== "abort-stalled") throw new Error("unexpected stalled abort: " + stalledErr);
+
+const streamRes = await fetch(`${{base}}/chunked-slow`);
+const reader = streamRes.body.getReader();
+const c1 = await reader.read();
+if (c1.done || new TextDecoder().decode(c1.value) !== "first") {{
+    throw new Error("expected first chunk before cancel");
+}}
+await reader.cancel("done-early");
+
+const worker = new Worker(
+    `import {{ parentPort }} from "node:worker_threads";
+     parentPort.postMessage("armed");
+     fetch(${{JSON.stringify(base)}} + "/stalled").catch(() => {{}});`,
+    {{ eval: true }},
+);
+await new Promise((resolve) => {{
+    worker.once("message", (msg) => {{
+        if (msg === "armed") resolve();
+    }});
+}});
+await new Promise((resolve) => setTimeout(resolve, 25));
+const exited = new Promise((resolve) => worker.once("exit", resolve));
+const code = await worker.terminate();
+if (code !== 1) throw new Error("unexpected worker exit code: " + code);
+await exited;
+"#,
+                        base_json = format_args!("{base:?}")
+                    ),
+                )
+                .expect("lite fetch native accounting and worker termination");
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "abort/worker terminate took too long: {:?}",
+                started.elapsed()
+            );
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let stats = wf_state.stats();
+                let acct = completions.accounted_bytes();
+                let tree_acct = completions.tree_accounted_bytes();
+                if stats.active_jobs == 0
+                    && stats.queued_jobs == 0
+                    && stats.open_streams == 0
+                    && acct == 0
+                    && tree_acct == 0
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "lite fetch stats/bytes did not drain to zero: stats={stats:?} acct={acct} tree_acct={tree_acct}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+
+            // 3. Proactive idle stream reaping + immediate EOF slot cleanup + prototype-safe response header marshalling.
+            let mut reap_rt = Runtime::new().expect("reap lite runtime");
+            let reap_wf = reap_rt
+                .ctx()
+                .with(|ctx| {
+                    ctx.userdata::<crate::node_compat::LiteWebFetchTracker>()
+                        .map(|t| Arc::clone(&t.state))
+                })
+                .expect("LiteWebFetchTracker");
+            reap_wf.insert_expired_dummy_stream_for_test(999_001);
+            assert_eq!(reap_wf.stats().open_streams, 1);
+            let m = reap_rt
+                .load_source(
+                    "lite-fetch-reap-and-proto.js",
+                    &format!(
+                        r#"
+export async function check() {{
+    let protoSetCalls = 0;
+    Object.defineProperty(Array.prototype, "0", {{
+        configurable: true,
+        get() {{ return ["X-Evil", "poison"]; }},
+        set(_v) {{ protoSetCalls += 1; }},
+    }});
+    try {{
+        const res = await fetch({base_json} + "/big-hdrs");
+        if (res.headers.get("x-pad")?.length !== 512) {{
+            throw new Error("expected clean x-pad header despite poisoned Array.prototype[0]");
+        }}
+        if (protoSetCalls !== 0) {{
+            throw new Error("Array.prototype[0] setter was invoked during response marshalling: " + protoSetCalls);
+        }}
+        if (await res.text() !== "ok") throw new Error("expected ok body");
+    }} finally {{
+        delete Array.prototype[0];
+    }}
+    return "ok";
+}}
+"#,
+                        base_json = format_args!("{base:?}")
+                    ),
+                )
+                .expect("load lite idle reap module");
+            reap_rt
+                .call_export(&m, "check", vec![])
+                .expect("lite idle reap & prototype-safe response marshalling");
+            assert_eq!(reap_wf.stats().open_streams, 0);
+        }
+
+        // 4. Response header Vec<(String, String)> + String capacity accounting enforces tight headroom.
+        {
+            let listener_hdr = TcpListener::bind("127.0.0.1:0").expect("bind hdr cap listener");
+            let addr_hdr = listener_hdr.local_addr().expect("local addr");
+            let hdr_server = thread::spawn(move || {
+                if let Ok((mut s, _)) = listener_hdr.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let mut reply = String::from("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n");
+                    for i in 0..64 {
+                        reply.push_str(&format!("X-H{i}: 1\r\n"));
+                    }
+                    reply.push_str("\r\nok");
+                    let _ = s.write_all(reply.as_bytes());
+                    let _ = s.flush();
+                }
+            });
+            let mut runtime = Runtime::new().expect("lite runtime");
+            let completions = runtime.reactor.borrow().completions_handle();
+            let held = completions
+                .reserve_bytes(64 * 1024 * 1024 - 1536)
+                .expect("reserve 64 MiB completion headroom");
+            runtime
+                .run_source(
+                    "lite-fetch-hdr-vec-cap.js",
+                    &format!(
+                        r#"
+let vecCapErr = null;
+try {{
+    await fetch("http://{addr_hdr}/");
+}} catch (e) {{
+    vecCapErr = e;
+}}
+if (!(vecCapErr instanceof RangeError) || !String(vecCapErr.message).includes("budget exceeded")) {{
+    throw new Error("expected RangeError for response header Vec capacity, got " + vecCapErr);
+}}
+"#,
+                    ),
+                )
+                .expect("lite header Vec capacity enforcement");
+            drop(held);
+            let _ = hdr_server.join();
+        }
+
+        // 5. Live Content-Encoding (gzip, deflate, br) + ByteString Latin-1 response headers on Lite.
+        {
+            let enc_listener = TcpListener::bind("127.0.0.1:0").expect("bind enc listener");
+            let addr_enc = enc_listener.local_addr().expect("local addr");
+            let enc_server = thread::spawn(move || {
+                let gz = vaeljs_node_core::zlib::gzip(b"lite-gz", None).unwrap();
+                let defl = vaeljs_node_core::zlib::deflate(b"lite-deflate", None).unwrap();
+                let br = vaeljs_node_core::zlib::brotli_compress(b"lite-br", None, None).unwrap();
+                for (kind, wire) in [("gzip", gz), ("deflate", defl), ("br", br)] {
+                    if let Ok((mut s, _)) = enc_listener.accept() {
+                        let mut buf = [0u8; 1024];
+                        let _ = s.read(&mut buf);
+                        let mut head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Encoding: {kind}\r\nContent-Length: {}\r\n",
+                            wire.len()
+                        )
+                        .into_bytes();
+                        head.extend_from_slice(
+                            b"X-Name: caf\xc3\xa9\r\nX-Jp: \xe6\x97\xa5\xe6\x9c\xac\r\n\r\n",
+                        );
+                        let _ = s.write_all(&head);
+                        let _ = s.write_all(&wire);
+                        let _ = s.flush();
+                    }
+                }
+            });
+            let mut runtime = Runtime::new().expect("lite runtime");
+            runtime
+                .run_source(
+                    "lite-fetch-enc-latin1.js",
+                    &format!(
+                        r#"
+const decodeRaw = (s) => new TextDecoder().decode(Uint8Array.from(s, (c) => c.charCodeAt(0)));
+for (const expected of ["lite-gz", "lite-deflate", "lite-br"]) {{
+    const res = await fetch("http://{addr_enc}/");
+    if (await res.text() !== expected) throw new Error("unexpected decoded body: " + expected);
+    if (decodeRaw(res.headers.get("x-name")) !== "café") throw new Error("x-name mismatch");
+    if (decodeRaw(res.headers.get("x-jp")) !== "日本") throw new Error("x-jp mismatch");
+}}
+"#,
+                    ),
+                )
+                .expect("lite live content-encoding + latin1 headers");
+            let _ = enc_server.join();
+        }
+
+        shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+        let _ = server_handle.join();
+    }
+
+    #[cfg(all(
+        feature = "node-compat",
+        feature = "vael-fetch",
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn lite_first_pool_termination_does_not_deadlock() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        // Case 1: Termination flag flipped BEFORE first `submit_job` pool init registers
+        // its cancel hook (synchronous hook runs on calling thread inside `register_cancel_hook`).
+        for _ in 0..4 {
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let completions = Arc::new(crate::reactor::CompletionQueue::new());
+                let term = Arc::new(AtomicBool::new(false));
+                completions.set_termination_flag(Arc::clone(&term));
+                term.store(true, Ordering::Release);
+
+                let wf = crate::node_compat::WebFetchLiteState::new_for_test(None);
+                let res = wf.submit_noop_for_test(&completions);
+                let _ = tx.send((res, wf.stats()));
+            });
+            let (res, stats) = rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("submit_job deadlocked on first-pool termination flag");
+            assert_eq!(res, Err(crate::reactor::WorkerDispatchError::Closed));
+            assert_eq!(stats.queued_jobs, 0);
+        }
+
+        // Case 2: Concurrent race between first-pool lazy initialization and `wake_cancel`.
+        for _ in 0..8 {
+            let completions = Arc::new(crate::reactor::CompletionQueue::new());
+            let wf = crate::node_compat::WebFetchLiteState::new_for_test(None);
+            let wf_bg = Arc::clone(&wf);
+            let comp_bg = Arc::clone(&completions);
+            let (tx, rx) = mpsc::channel();
+
+            let submitter = thread::spawn(move || {
+                let res = wf_bg.submit_noop_for_test(&comp_bg);
+                let _ = tx.send(res);
+            });
+            completions.wake_cancel();
+            let res = rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("concurrent submit_job + wake_cancel deadlocked");
+            let _ = submitter.join();
+            assert!(
+                matches!(
+                    res,
+                    Ok(()) | Err(crate::reactor::WorkerDispatchError::Closed)
+                ),
+                "unexpected submit result: {res:?}"
+            );
+        }
+    }
+
+    #[cfg(all(
+        feature = "node-compat",
+        feature = "vael-fetch",
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn lite_idle_stream_expires_independently_and_closes_socket() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind lite idle reap listener");
+        let addr = listener.local_addr().expect("addr");
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let _ =
+                s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n");
+            let _ = s.flush();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut drain = [0u8; 64];
+            loop {
+                match s.read(&mut drain) {
+                    Ok(0) | Err(_) => {
+                        let _ = closed_tx.send(());
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let mut rt = Runtime::new().expect("lite runtime");
+        let wf = rt
+            .ctx()
+            .with(|ctx| {
+                ctx.userdata::<crate::node_compat::LiteWebFetchTracker>()
+                    .map(|t| Arc::clone(&t.state))
+            })
+            .expect("LiteWebFetchTracker");
+        wf.set_stream_deadline_override_for_test(100);
+        rt.run_source(
+            "lite-idle-independent.js",
+            &format!(
+                r#"
+const res = await fetch("http://{addr}/");
+if (res.status !== 200) throw new Error("unexpected status " + res.status);
+await new Promise((r) => setTimeout(r, 250));
+"#,
+            ),
+        )
+        .expect("lite idle reap run");
+        assert_eq!(wf.stats().open_streams, 0);
+        closed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("lite idle reaper must close abandoned TCP socket");
+        let _ = server.join();
+    }
+
+    #[cfg(all(
+        feature = "node-compat",
+        feature = "vael-fetch",
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn lite_contested_first_pool_init_with_cancel_barrier_does_not_deadlock() {
+        use std::sync::{Arc, Barrier, mpsc};
+        use std::thread;
+        use std::time::Duration;
+
+        let completions = Arc::new(crate::reactor::CompletionQueue::new());
+        let wf = crate::node_compat::WebFetchLiteState::new_for_test(None);
+
+        let entered = Arc::new(Barrier::new(2));
+        let proceed = Arc::new(Barrier::new(2));
+        let (tx_a, rx_a) = mpsc::channel();
+        let (tx_b, rx_b) = mpsc::channel();
+
+        let wf_a = Arc::clone(&wf);
+        let comp_a = Arc::clone(&completions);
+        let entered_a = Arc::clone(&entered);
+        let proceed_a = Arc::clone(&proceed);
+        let thread_a = thread::spawn(move || {
+            let res = wf_a.submit_noop_with_pre_register_hook_for_test(
+                &comp_a,
+                Box::new(move || {
+                    entered_a.wait();
+                    proceed_a.wait();
+                }),
+            );
+            let _ = tx_a.send(res);
+        });
+
+        // Wait until thread A owns `pool_init`, created `pool`, released `self.pool`,
+        // and paused right before `register_cancel_hook`.
+        entered.wait();
+
+        // Spawn thread B contending on `pool_init` while A holds it; wait on explicit
+        // pre-lock barrier before triggering cancellation so B is deterministically inside `submit_job`.
+        let b_entered = Arc::new(Barrier::new(2));
+        let b_entered_worker = Arc::clone(&b_entered);
+        let wf_b = Arc::clone(&wf);
+        let comp_b = Arc::clone(&completions);
+        let thread_b = thread::spawn(move || {
+            let res = wf_b.submit_noop_with_pre_lock_hook_for_test(
+                &comp_b,
+                Box::new(move || {
+                    b_entered_worker.wait();
+                }),
+            );
+            let _ = tx_b.send(res);
+        });
+        b_entered.wait();
+
+        // Trigger teardown cancellation BEFORE A calls `register_cancel_hook`, then release A.
+        completions.wake_cancel();
+        proceed.wait();
+
+        let res_a = rx_a
+            .recv_timeout(Duration::from_secs(3))
+            .expect("thread A deadlocked on register_cancel_hook");
+        let res_b = rx_b
+            .recv_timeout(Duration::from_secs(3))
+            .expect("thread B deadlocked contending on pool_init");
+        let _ = thread_a.join();
+        let _ = thread_b.join();
+        assert_eq!(res_a, Err(crate::reactor::WorkerDispatchError::Closed));
+        assert_eq!(res_b, Err(crate::reactor::WorkerDispatchError::Closed));
+    }
+
+    #[cfg(all(
+        feature = "node-compat",
+        feature = "vael-fetch",
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn lite_read_worker_cancel_races_and_handoff_reap_always_settle_pending_ops() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let make_single_chunk_server = || {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind race listener");
+            let addr = listener.local_addr().expect("addr");
+            let handle = thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut req = [0u8; 1024];
+                    let _ = s.read(&mut req);
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+                    );
+                    let _ = s.flush();
+                }
+            });
+            (addr, handle)
+        };
+
+        // Ordering A & B: test both worker-cancel barrier stages through real JS fetch().
+        for stage in [
+            crate::node_compat::LiteReadRaceStage::AfterReadBeforeClaim,
+            crate::node_compat::LiteReadRaceStage::AfterClaimBeforeAbortCheck,
+        ] {
+            let (addr, server_handle) = make_single_chunk_server();
+            let mut rt = Runtime::new().expect("lite runtime");
+            let wf = rt
+                .ctx()
+                .with(|ctx| {
+                    ctx.userdata::<crate::node_compat::LiteWebFetchTracker>()
+                        .map(|t| Arc::clone(&t.state))
+                })
+                .expect("LiteWebFetchTracker");
+            let completions = rt.reactor.borrow().completions_handle();
+            let entered = Arc::new(Barrier::new(2));
+            let proceed = Arc::new(Barrier::new(2));
+            let entered_hook = Arc::clone(&entered);
+            let proceed_hook = Arc::clone(&proceed);
+            wf.set_read_race_hook_for_test(
+                stage,
+                Box::new(move || {
+                    entered_hook.wait();
+                    proceed_hook.wait();
+                }),
+            );
+            let wf_abort = Arc::clone(&wf);
+            let comp_abort = Arc::clone(&completions);
+            let aborter = thread::spawn(move || {
+                entered.wait();
+                wf_abort.expire_all_streams_and_abort_for_test(&comp_abort);
+                proceed.wait();
+            });
+
+            rt.run_source(
+                "lite-read-cancel-race.js",
+                &format!(
+                    r#"
+const res = await fetch("http://{addr}/");
+const reader = res.body.getReader();
+let rejected = false;
+try {{
+    await reader.read();
+}} catch (err) {{
+    rejected = err instanceof TypeError;
+}}
+if (!rejected) throw new Error("expected aborted read promise to reject");
+"#,
+                ),
+            )
+            .expect("lite read-cancel barrier test");
+            let _ = aborter.join();
+            let _ = server_handle.join();
+            assert_eq!(rt.reactor.borrow().pending_promises_len(), 0);
+            assert_eq!(wf.stats().open_streams, 0);
+        }
+
+        // Ordering C: Worker-side open handoff reap settles pending read op from another stream.
+        // Inject expiry AFTER JS-side start admission inside the worker handoff hook so
+        // JS-side admission reaping cannot preempt the worker-side handoff reap path.
+        let (addr, server_handle) = make_single_chunk_server();
+        let mut rt = Runtime::new().expect("lite runtime");
+        let wf = rt
+            .ctx()
+            .with(|ctx| {
+                ctx.userdata::<crate::node_compat::LiteWebFetchTracker>()
+                    .map(|t| Arc::clone(&t.state))
+            })
+            .expect("LiteWebFetchTracker");
+        let pending_op_id = rt.ctx().with(|ctx| {
+            let mut r = rt.reactor.borrow_mut();
+            let (op_id, promise) = r.create_promise(&ctx, false, None).expect("create_promise");
+            ctx.globals()
+                .set("__leakedPending", promise.into_value())
+                .expect("set __leakedPending");
+            op_id
+        });
+        let handoff_hook_ran = Arc::new(AtomicBool::new(false));
+        let handoff_hook_ran_cb = Arc::clone(&handoff_hook_ran);
+        let wf_handoff = Arc::clone(&wf);
+        wf.set_start_handoff_hook_for_test(Box::new(move || {
+            wf_handoff.insert_expired_stream_with_pending_op_for_test(777_001, pending_op_id);
+            handoff_hook_ran_cb.store(true, Ordering::Release);
+        }));
+        assert_eq!(rt.reactor.borrow().pending_promises_len(), 1);
+        assert_eq!(wf.stats().open_streams, 0);
+        rt.run_source(
+            "lite-handoff-reap.js",
+            &format!(
+                r#"
+let leakedErr = null;
+const settled = globalThis.__leakedPending.then(
+    () => {{ throw new Error("reaped read op unexpectedly resolved"); }},
+    (err) => {{ leakedErr = err; }},
+);
+const res = await fetch("http://{addr}/");
+if (await res.text() !== "hello") throw new Error("unexpected body");
+await settled;
+if (!(leakedErr instanceof TypeError) || !String(leakedErr.message).includes("timed out")) {{
+    throw new Error("unexpected reaped op error: " + leakedErr);
+}}
+"#,
+            ),
+        )
+        .expect("second fetch triggering worker handoff reap");
+        assert!(
+            handoff_hook_ran.load(Ordering::Acquire),
+            "worker start handoff hook must have executed"
+        );
+        assert_eq!(rt.reactor.borrow().pending_promises_len(), 0);
+        assert_eq!(wf.stats().open_streams, 0);
+        let _ = server_handle.join();
+    }
+
+    #[cfg(all(
+        feature = "node-compat",
+        feature = "vael-fetch",
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn lite_empty_cl0_framing_eof_and_ratio_guard() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let payload = b"lite-framing-eof-payload-".repeat(12);
+        let defl = vaeljs_node_core::zlib::deflate(&payload, None).unwrap();
+        let br = vaeljs_node_core::zlib::brotli_compress(&payload, None, None).unwrap();
+        let gz = vaeljs_node_core::zlib::gzip(&payload, None).unwrap();
+        let stacked = vaeljs_node_core::zlib::brotli_compress(&gz, None, None).unwrap();
+        let bomb_gz = vaeljs_node_core::zlib::gzip(&vec![0u8; 1024 * 1024 + 65_536], None).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind lite pass4 listener");
+        let addr = listener.local_addr().expect("addr");
+        let server = thread::spawn(move || {
+            let responses: Vec<Vec<u8>> = vec![
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                {
+                    let mut h = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: {}\r\n\r\n",
+                        defl.len() + 3
+                    )
+                    .into_bytes();
+                    h.extend_from_slice(&defl);
+                    h
+                },
+                {
+                    let mut h = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: {}\r\n\r\n",
+                        br.len() + 3
+                    )
+                    .into_bytes();
+                    h.extend_from_slice(&br);
+                    h
+                },
+                {
+                    let mut h = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                        defl.len()
+                    )
+                    .into_bytes();
+                    h.extend_from_slice(&defl);
+                    h.extend_from_slice(b"\r\n0\r\n");
+                    h
+                },
+                {
+                    let mut h = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                        br.len()
+                    )
+                    .into_bytes();
+                    h.extend_from_slice(&br);
+                    h
+                },
+                {
+                    let mut h = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip, br\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                        stacked.len()
+                    )
+                    .into_bytes();
+                    h.extend_from_slice(&stacked);
+                    h.extend_from_slice(b"\r\n");
+                    h
+                },
+                {
+                    let mut h = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                        bomb_gz.len()
+                    )
+                    .into_bytes();
+                    h.extend_from_slice(&bomb_gz);
+                    h
+                },
+                // 12..=13: valid empty chunked 205
+                b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".to_vec(),
+                b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: ok\r\n\r\n"
+                    .to_vec(),
+                // 14..=16: invalid non-empty/truncated chunked 205 and CL > 0 205
+                b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n"
+                    .to_vec(),
+                b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n".to_vec(),
+                b"HTTP/1.1 205 Reset Content\r\nContent-Length: 5\r\n\r\nhello".to_vec(),
+            ];
+            for wire in responses {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut req = [0u8; 1024];
+                    let _ = s.read(&mut req);
+                    let _ = s.write_all(&wire);
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let mut rt = Runtime::new().expect("lite runtime");
+        let wf = rt
+            .ctx()
+            .with(|ctx| {
+                ctx.userdata::<crate::node_compat::LiteWebFetchTracker>()
+                    .map(|t| Arc::clone(&t.state))
+            })
+            .expect("LiteWebFetchTracker");
+        rt.run_source(
+            "lite-empty-and-framing.js",
+            &format!(
+                r#"
+const url = "http://{addr}/";
+const pText = await fetch(url);
+if (pText.body === null) throw new Error("expected non-null empty body stream (plain)");
+if (await pText.text() !== "") throw new Error("expected empty text (plain)");
+const pBytes = await fetch(url);
+if ((await pBytes.bytes()).byteLength !== 0) throw new Error("expected empty bytes (plain)");
+const pReader = await fetch(url);
+const pStep = await pReader.body.getReader().read();
+if (!pStep.done || pStep.value !== undefined) throw new Error("expected immediate EOF reader (plain)");
+
+const gText = await fetch(url);
+if (gText.body === null) throw new Error("expected non-null empty body stream (gzip)");
+if (await gText.text() !== "") throw new Error("expected empty text (gzip)");
+const gBytes = await fetch(url);
+if ((await gBytes.bytes()).byteLength !== 0) throw new Error("expected empty bytes (gzip)");
+const gReader = await fetch(url);
+const gStep = await gReader.body.getReader().read();
+if (!gStep.done || gStep.value !== undefined) throw new Error("expected immediate EOF reader (gzip)");
+
+for (let i = 0; i < 5; i++) {{
+    let rejected = false;
+    try {{
+        const r = await fetch(url);
+        await r.text();
+    }} catch (_err) {{
+        rejected = true;
+    }}
+    if (!rejected) throw new Error("incomplete framing case " + i + " must reject");
+}}
+
+let bombErr = null;
+try {{
+    const r = await fetch(url);
+    await r.text();
+}} catch (err) {{
+    bombErr = err;
+}}
+if (!bombErr || !String(bombErr.message).includes("1000:1")) {{
+    throw new Error("expected 1000:1 expansion guard error, got " + bombErr);
+}}
+
+for (let i = 0; i < 2; i++) {{
+    const r205 = await fetch(url);
+    if (r205.status !== 205 || r205.body !== null) {{
+        throw new Error("expected 205 with null body, got status=" + r205.status + " body=" + r205.body);
+    }}
+    if (await r205.text() !== "" || r205.bodyUsed !== false) {{
+        throw new Error("expected empty reusable 205 response");
+    }}
+}}
+
+for (let i = 0; i < 3; i++) {{
+    let rejected = false;
+    try {{
+        await fetch(url);
+    }} catch (err) {{
+        rejected = err instanceof TypeError;
+    }}
+    if (!rejected) throw new Error("invalid 205 case " + i + " must reject with TypeError");
+}}
+"#,
+            ),
+        )
+        .expect("lite empty CL:0, framing EOF, and ratio checks");
+        assert_eq!(wf.stats().open_streams, 0);
+        assert_eq!(rt.reactor.borrow().pending_promises_len(), 0);
+        let _ = server.join();
+    }
+
+    #[cfg(all(
+        feature = "node-compat",
+        feature = "vael-fetch",
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn lite_web_fetch_brotli_concurrent_and_worker_tree_budget_recovery() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let mut payload = Vec::with_capacity(5 * 1024 * 1024);
+        for i in 0..(5 * 1024 * 1024usize) {
+            payload.push(((i.wrapping_mul(2654435761)) ^ (i >> 7)) as u8);
+        }
+        let br_wire = vaeljs_node_core::zlib::brotli_compress(&payload, Some(1), Some(22)).unwrap();
+        let split_at = (br_wire.len() * 3) / 4;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind lite brotli listener");
+        let addr = listener.local_addr().expect("addr");
+        let (release_first_tx, release_first_rx) = mpsc::channel::<()>();
+        let br_server = br_wire.clone();
+        let server = thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s1.read(&mut req);
+            let head1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                split_at
+            );
+            let _ = s1.write_all(head1.as_bytes());
+            let _ = s1.write_all(&br_server[..split_at]);
+            let _ = s1.write_all(b"\r\n");
+            let _ = s1.flush();
+
+            let (mut s2, _) = listener.accept().unwrap();
+            let _ = s2.read(&mut req);
+            let head2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: {}\r\n\r\n",
+                br_server.len()
+            );
+            let _ = s2.write_all(head2.as_bytes());
+            let _ = s2.write_all(&br_server);
+            let _ = s2.flush();
+            drop(s2);
+
+            let _ = release_first_rx.recv_timeout(Duration::from_secs(5));
+            drop(s1);
+
+            for _ in 0..3 {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = s.read(&mut req);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: {}\r\n\r\n",
+                    br_server.len()
+                );
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(&br_server);
+                let _ = s.flush();
+            }
+        });
+
+        let wait_for_zero =
+            |completions: &crate::reactor::CompletionQueue,
+             wf: &crate::node_compat::WebFetchLiteState| {
+                let dl = Instant::now() + Duration::from_secs(3);
+                loop {
+                    let st = wf.stats();
+                    let acct = completions.accounted_bytes();
+                    let tree = completions.tree_accounted_bytes();
+                    if st.open_streams == 0 && acct == 0 && tree == 0 {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < dl,
+                        "Lite Brotli budget stats did not drain to zero: {st:?} acct={acct} tree={tree}"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+            };
+
+        // Leg 1: Two concurrent Brotli readers in one 8 MiB Lite runtime share CompletionQueue budget.
+        {
+            let mut rt = Runtime::with_options(
+                RuntimeOptions::new()
+                    .with_memory_limit(8 * 1024 * 1024)
+                    .with_worker_host(true),
+            )
+            .expect("8 MiB lite runtime");
+            let completions = rt.reactor.borrow().completions_handle();
+            let wf = rt
+                .ctx()
+                .with(|ctx| {
+                    ctx.userdata::<crate::node_compat::LiteWebFetchTracker>()
+                        .map(|t| Arc::clone(&t.state))
+                })
+                .expect("LiteWebFetchTracker");
+            let mod_h = rt
+                .load_source(
+                    "lite-brotli-budget.js",
+                    &format!(
+                        r#"
+const url = "http://{addr}/";
+let reader1 = null;
+
+export async function openFirst() {{
+    const res1 = await fetch(url);
+    reader1 = res1.body.getReader();
+    let total = 0;
+    while (total < 2_500_000) {{
+        const step = await reader1.read();
+        if (step.done) throw new Error("unexpected EOF in first stream");
+        total += step.value.byteLength;
+    }}
+    return total;
+}}
+
+export async function trySecond() {{
+    const res2 = await fetch(url);
+    const reader2 = res2.body.getReader();
+    try {{
+        while (true) {{
+            const step = await reader2.read();
+            if (step.done) throw new Error("second Brotli stream unexpectedly succeeded");
+        }}
+    }} catch (err) {{
+        const msg = String(err && err.message || err);
+        if (
+            !(err instanceof TypeError)
+            || !msg.includes("shared native decompression memory budget")
+            || msg.includes("byte decoder budget")
+            || msg.includes("20971520")
+        ) {{
+            throw new Error("unexpected second Brotli error: " + msg);
+        }}
+    }}
+    return "rejected";
+}}
+
+export async function closeFirst() {{
+    if (reader1) {{
+        await reader1.cancel("done");
+        reader1 = null;
+    }}
+    return "closed";
+}}
+
+export async function readThird() {{
+    const res3 = await fetch(url);
+    const reader3 = res3.body.getReader();
+    let total = 0;
+    while (true) {{
+        const step = await reader3.read();
+        if (step.done) break;
+        total += step.value.byteLength;
+    }}
+    if (total !== 5 * 1024 * 1024) {{
+        throw new Error("expected 5 MiB decoded, got " + total);
+    }}
+    return total;
+}}
+"#,
+                    ),
+                )
+                .expect("load lite brotli budget module");
+
+            rt.call_export(&mod_h, "openFirst", vec![])
+                .expect("openFirst");
+            let acct = completions.accounted_bytes();
+            let tree = completions.tree_accounted_bytes();
+            assert!(
+                acct > 3 * 1024 * 1024 && acct <= 8 * 1024 * 1024,
+                "expected active Lite Brotli bytes accounted, got acct={acct}"
+            );
+            assert_eq!(tree, acct);
+
+            rt.call_export(&mod_h, "trySecond", vec![])
+                .expect("trySecond must hit SharedDecompressionMemoryExceeded");
+            rt.call_export(&mod_h, "closeFirst", vec![])
+                .expect("closeFirst");
+            let _ = release_first_tx.send(());
+            wait_for_zero(&completions, &wf);
+
+            rt.call_export(&mod_h, "readThird", vec![])
+                .expect("readThird must recover cleanly");
+            wait_for_zero(&completions, &wf);
+        }
+
+        // Leg 2: Worker shares parent's CompletionTreeBudget for Brotli decompression.
+        {
+            let mut rt = Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+                .expect("worker host lite runtime");
+            let completions = rt.reactor.borrow().completions_handle();
+            let wf = rt
+                .ctx()
+                .with(|ctx| {
+                    ctx.userdata::<crate::node_compat::LiteWebFetchTracker>()
+                        .map(|t| Arc::clone(&t.state))
+                })
+                .expect("LiteWebFetchTracker");
+            let mod_h = rt
+                .load_source(
+                    "lite-worker-brotli-tree.js",
+                    &format!(
+                        r#"
+import {{ Worker }} from "node:worker_threads";
+
+export async function runWorkerFetch() {{
+    const w = new Worker(
+        `import {{ parentPort }} from "node:worker_threads";
+         try {{
+             const res = await fetch("http://{addr}/worker");
+             const r = res.body.getReader();
+             let total = 0;
+             while (true) {{
+                 const s = await r.read();
+                 if (s.done) break;
+                 total += s.value.byteLength;
+             }}
+             parentPort.postMessage("ok:" + total);
+         }} catch (err) {{
+             parentPort.postMessage("err:" + String(err && err.message || err));
+         }}`,
+        {{ eval: true }},
+    );
+    const msg = await new Promise((resolve, reject) => {{
+        w.once("message", resolve);
+        w.once("error", reject);
+    }});
+    await new Promise((resolve) => w.once("exit", resolve));
+    return msg;
+}}
+"#,
+                    ),
+                )
+                .expect("load lite worker brotli tree module");
+
+            let held = completions
+                .reserve_bytes(60 * 1024 * 1024)
+                .expect("reserve 60 MiB tree headroom");
+            let out_denied = rt
+                .call_export(&mod_h, "runWorkerFetch", vec![])
+                .expect("worker fetch under tight tree budget");
+            let denied_str = out_denied.as_str().unwrap_or("");
+            assert!(
+                denied_str.starts_with("err:")
+                    && denied_str.contains("shared native decompression memory budget")
+                    && !denied_str.contains("byte decoder budget")
+                    && !denied_str.contains("20971520"),
+                "expected lite worker Brotli tree budget rejection without local cap, got {denied_str}"
+            );
+            drop(held);
+            wait_for_zero(&completions, &wf);
+
+            let out_ok = rt
+                .call_export(&mod_h, "runWorkerFetch", vec![])
+                .expect("worker fetch after releasing tree budget");
+            assert_eq!(out_ok.as_str(), Some("ok:5242880"));
+            wait_for_zero(&completions, &wf);
+        }
+
+        let _ = server.join();
     }
 }

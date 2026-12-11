@@ -3479,12 +3479,13 @@ fn node_globals_flag_env_eval_test_and_conflicts() {
     );
     let path = dir.path().join("main.js");
     let path_str = path.to_str().expect("utf-8 path");
-    let absent = "undefined:undefined:undefined\n";
+    let default_layer = "undefined:undefined:function\n";
+    let no_compat = "undefined:undefined:undefined\n";
     let present = "function:object:function\n";
 
     let off = run(&[std::ffi::OsStr::new(path_str)]);
     assert_eq!(off.status.code(), Some(0), "{}", stderr(&off));
-    assert_eq!(stdout(&off), absent);
+    assert_eq!(stdout(&off), default_layer);
 
     let flagged = run(&[
         std::ffi::OsStr::new("--node-globals"),
@@ -3526,7 +3527,7 @@ fn node_globals_flag_env_eval_test_and_conflicts() {
         .output()
         .expect("run vjs-lite");
     assert_eq!(forced_off.status.code(), Some(0), "{}", stderr(&forced_off));
-    assert_eq!(stdout(&forced_off), absent);
+    assert_eq!(stdout(&forced_off), default_layer);
 
     let compat_wins = Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
         .env_remove("VAELJS_ALLOW_REMOTE")
@@ -3540,7 +3541,7 @@ fn node_globals_flag_env_eval_test_and_conflicts() {
         "{}",
         stderr(&compat_wins)
     );
-    assert_eq!(stdout(&compat_wins), absent);
+    assert_eq!(stdout(&compat_wins), no_compat);
 
     let both = run(&[
         std::ffi::OsStr::new("--node-globals"),

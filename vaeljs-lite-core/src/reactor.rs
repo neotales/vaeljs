@@ -8,7 +8,9 @@
 #![forbid(unsafe_code)]
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
@@ -89,6 +91,99 @@ pub(crate) struct CompletionEvent {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+#[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+pub(crate) struct CompletionTreeBudget {
+    max_bytes: usize,
+    used_bytes: Mutex<usize>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CompletionTreeBudget {
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    pub(crate) fn new(max_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_bytes,
+            used_bytes: Mutex::new(0),
+        })
+    }
+
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    fn try_reserve(&self, bytes: usize) -> bool {
+        let mut guard = self.used_bytes.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(next) = guard.checked_add(bytes) else {
+            return false;
+        };
+        if next > self.max_bytes {
+            return false;
+        }
+        *guard = next;
+        true
+    }
+
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    fn release(&self, bytes: usize) {
+        let mut guard = self.used_bytes.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = guard.saturating_sub(bytes);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn used_bytes(&self) -> usize {
+        *self.used_bytes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+pub(crate) struct ByteReservation {
+    completions: Arc<CompletionQueue>,
+    bytes: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ByteReservation {
+    fn drop(&mut self) {
+        self.completions.release_reserved_with_tree(self.bytes);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type CancelHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Boxed one-shot callback scheduled on [`CompletionQueue`] to fire at an
+/// unrefed monotonic [`Instant`] without requiring the `timers` feature.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(
+    not(all(feature = "node-compat", feature = "vael-fetch")),
+    allow(dead_code)
+)]
+pub(crate) type DeadlineCallback = Box<dyn FnOnce() + Send>;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct DeadlineCallbackEntry {
+    deadline: Instant,
+    id: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Ord for DeadlineCallbackEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.deadline
+            .cmp(&other.deadline)
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PartialOrd for DeadlineCallbackEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct CompletionQueueInner {
     events: VecDeque<CompletionEvent>,
@@ -97,10 +192,16 @@ struct CompletionQueueInner {
     closed: bool,
     cancelled: bool,
     termination: Option<Arc<AtomicBool>>,
+    next_cancel_hook_id: u64,
+    cancel_hooks: HashMap<u64, CancelHook>,
+    next_deadline_id: u64,
+    deadline_callbacks: HashMap<u64, (Instant, DeadlineCallback)>,
+    deadline_heap: BinaryHeap<Reverse<DeadlineCallbackEntry>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReserveFailure {
     Closed,
     QueueFull,
@@ -164,6 +265,7 @@ pub(crate) struct CompletionQueue {
     inner: Mutex<CompletionQueueInner>,
     condvar: Condvar,
     park_entries: AtomicU64,
+    tree_budget: Option<Arc<CompletionTreeBudget>>,
     #[cfg(feature = "tokio-reactor")]
     tokio_notify: Arc<tokio::sync::Notify>,
 }
@@ -171,11 +273,19 @@ pub(crate) struct CompletionQueue {
 #[cfg(not(target_arch = "wasm32"))]
 impl CompletionQueue {
     /// Creates an open, empty completion queue.
+    #[allow(dead_code)]
     pub(crate) fn new() -> Self {
+        Self::new_with_tree_budget(None)
+    }
+
+    /// Creates an open, empty completion queue linked to a shared worker-tree
+    /// byte budget.
+    pub(crate) fn new_with_tree_budget(tree_budget: Option<Arc<CompletionTreeBudget>>) -> Self {
         Self {
             inner: Mutex::new(CompletionQueueInner::default()),
             condvar: Condvar::new(),
             park_entries: AtomicU64::new(0),
+            tree_budget,
             #[cfg(feature = "tokio-reactor")]
             tokio_notify: Arc::new(tokio::sync::Notify::new()),
         }
@@ -194,30 +304,233 @@ impl CompletionQueue {
     /// Binds an external worker termination flag checked under lock before parking.
     #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
     pub(crate) fn set_termination_flag(&self, flag: Arc<AtomicBool>) {
+        let hooks: Vec<CancelHook> = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let already_terminated = flag.load(Ordering::Acquire);
+            guard.termination = Some(flag);
+            if already_terminated {
+                guard.cancelled = true;
+                guard.cancel_hooks.drain().map(|(_, h)| h).collect()
+            } else {
+                return;
+            }
+        };
+        for hook in hooks {
+            hook();
+        }
+        self.condvar.notify_all();
+        #[cfg(feature = "tokio-reactor")]
+        self.tokio_notify.notify_waiters();
+    }
+
+    /// Registers a cancellation callback fired immediately upon reactor teardown
+    /// (`wake_cancel` / `close_and_clear` / `cancel_all`). If cancellation was
+    /// already requested, runs `hook` immediately and returns `None`.
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    pub(crate) fn register_cancel_hook(&self, hook: CancelHook) -> Option<u64> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let already_terminated = flag.load(Ordering::Acquire);
-        guard.termination = Some(flag);
-        if already_terminated {
-            guard.cancelled = true;
+        if guard.closed
+            || guard.cancelled
+            || guard
+                .termination
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
             drop(guard);
-            self.condvar.notify_all();
-            #[cfg(feature = "tokio-reactor")]
-            self.tokio_notify.notify_waiters();
+            hook();
+            return None;
+        }
+        guard.next_cancel_hook_id = guard.next_cancel_hook_id.wrapping_add(1).max(1);
+        let id = guard.next_cancel_hook_id;
+        guard.cancel_hooks.insert(id, hook);
+        Some(id)
+    }
+
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    pub(crate) fn unregister_cancel_hook(&self, id: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.cancel_hooks.remove(&id);
+    }
+
+    pub(crate) fn cancel_registered_hooks(&self) {
+        let hooks: Vec<CancelHook> = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.cancel_hooks.drain().map(|(_, h)| h).collect()
+        };
+        for hook in hooks {
+            hook();
         }
     }
 
-    /// Permanently marks this queue cancelled and wakes all blocked waiters.
+    /// Permanently marks this queue cancelled, triggers registered hooks, and
+    /// wakes all blocked waiters.
     #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
     pub(crate) fn wake_cancel(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.cancelled = true;
-        drop(guard);
+        let (hooks, dropped_cbs): (Vec<CancelHook>, Vec<DeadlineCallback>) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.cancelled = true;
+            guard.deadline_heap.clear();
+            let dropped = guard
+                .deadline_callbacks
+                .drain()
+                .map(|(_, (_, cb))| cb)
+                .collect();
+            let hooks = guard.cancel_hooks.drain().map(|(_, h)| h).collect();
+            (hooks, dropped)
+        };
+        drop(dropped_cbs);
+        for hook in hooks {
+            hook();
+        }
         self.condvar.notify_all();
         #[cfg(feature = "tokio-reactor")]
         {
             self.tokio_notify.notify_waiters();
             self.tokio_notify.notify_one();
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prune_stale_deadline_head(guard: &mut CompletionQueueInner) {
+        while guard
+            .deadline_heap
+            .peek()
+            .is_some_and(|Reverse(entry)| !guard.deadline_callbacks.contains_key(&entry.id))
+        {
+            guard.deadline_heap.pop();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn compact_deadlines_if_needed(guard: &mut CompletionQueueInner) {
+        Self::prune_stale_deadline_head(guard);
+        let threshold = guard
+            .deadline_callbacks
+            .len()
+            .saturating_mul(2)
+            .saturating_add(16);
+        if guard.deadline_heap.len() > threshold {
+            guard.deadline_heap = guard
+                .deadline_callbacks
+                .iter()
+                .map(|(&id, (deadline, _))| {
+                    Reverse(DeadlineCallbackEntry {
+                        deadline: *deadline,
+                        id,
+                    })
+                })
+                .collect();
+        }
+    }
+
+    /// Registers an unrefed one-shot callback to run on the JS event loop once
+    /// `deadline` arrives. If the queue is already closed/cancelled, runs `cb`
+    /// immediately (outside lock) and returns `None`.
+    #[cfg_attr(
+        not(all(feature = "node-compat", feature = "vael-fetch")),
+        allow(dead_code)
+    )]
+    pub(crate) fn register_deadline_callback(
+        &self,
+        deadline: Instant,
+        cb: DeadlineCallback,
+    ) -> Option<u64> {
+        let (id, notify_earlier) = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed
+                || guard.cancelled
+                || guard
+                    .termination
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                drop(guard);
+                cb();
+                return None;
+            }
+            Self::prune_stale_deadline_head(&mut guard);
+            let prev_earliest = guard
+                .deadline_heap
+                .peek()
+                .map(|Reverse(entry)| entry.deadline);
+            guard.next_deadline_id = guard.next_deadline_id.wrapping_add(1).max(1);
+            let id = guard.next_deadline_id;
+            guard.deadline_callbacks.insert(id, (deadline, cb));
+            guard
+                .deadline_heap
+                .push(Reverse(DeadlineCallbackEntry { deadline, id }));
+            Self::compact_deadlines_if_needed(&mut guard);
+            (id, prev_earliest.is_none_or(|prev| deadline < prev))
+        };
+        if notify_earlier {
+            self.condvar.notify_one();
+            #[cfg(feature = "tokio-reactor")]
+            self.tokio_notify.notify_one();
+        }
+        Some(id)
+    }
+
+    #[cfg_attr(
+        not(all(feature = "node-compat", feature = "vael-fetch")),
+        allow(dead_code)
+    )]
+    pub(crate) fn cancel_deadline_callback(&self, id: u64) {
+        let cb = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let removed = guard.deadline_callbacks.remove(&id).map(|(_, cb)| cb);
+            Self::compact_deadlines_if_needed(&mut guard);
+            removed
+        };
+        drop(cb);
+    }
+
+    pub(crate) fn next_deadline_callback_at(&self) -> Option<Instant> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_stale_deadline_head(&mut guard);
+        guard
+            .deadline_heap
+            .peek()
+            .map(|Reverse(entry)| entry.deadline)
+    }
+
+    pub(crate) fn fire_due_deadline_callbacks(&self, now: Instant) -> usize {
+        let due: Vec<DeadlineCallback> = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut collected = Vec::new();
+            loop {
+                Self::prune_stale_deadline_head(&mut guard);
+                let Some(Reverse(entry)) = guard.deadline_heap.peek().copied() else {
+                    break;
+                };
+                if entry.deadline > now {
+                    break;
+                }
+                guard.deadline_heap.pop();
+                if let Some((_, cb)) = guard.deadline_callbacks.remove(&entry.id) {
+                    collected.push(cb);
+                }
+            }
+            Self::compact_deadlines_if_needed(&mut guard);
+            collected
+        };
+        let count = due.len();
+        for cb in due {
+            cb();
+        }
+        count
+    }
+
+    pub(crate) fn clear_deadline_callbacks(&self) {
+        let dropped: Vec<DeadlineCallback> = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.deadline_heap.clear();
+            guard
+                .deadline_callbacks
+                .drain()
+                .map(|(_, (_, cb))| cb)
+                .collect()
+        };
+        drop(dropped);
     }
 
     /// Returns `true` if cancellation or worker termination was requested.
@@ -267,10 +580,111 @@ impl CompletionQueue {
         })
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn reserve_bytes(
+        self: &Arc<Self>,
+        bytes: usize,
+    ) -> std::result::Result<ByteReservation, ReserveFailure> {
+        self.reserve_bytes_with_cap(bytes, MAX_COMPLETION_QUEUE_BYTES)
+    }
+
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    fn try_reserve_inner(
+        &self,
+        bytes: usize,
+        cap_bytes: usize,
+    ) -> std::result::Result<(), ReserveFailure> {
+        let effective_cap = cap_bytes.min(MAX_COMPLETION_QUEUE_BYTES);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed
+            || guard.cancelled
+            || guard
+                .termination
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(ReserveFailure::Closed);
+        }
+        let Some(total) = guard
+            .queued_bytes
+            .checked_add(guard.reserved_bytes)
+            .and_then(|used| used.checked_add(bytes))
+        else {
+            return Err(ReserveFailure::QueueFull);
+        };
+        if total > effective_cap {
+            return Err(ReserveFailure::QueueFull);
+        }
+        if let Some(tree) = &self.tree_budget
+            && !tree.try_reserve(bytes)
+        {
+            return Err(ReserveFailure::QueueFull);
+        }
+        guard.reserved_bytes += bytes;
+        Ok(())
+    }
+
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    pub(crate) fn reserve_bytes_with_cap(
+        self: &Arc<Self>,
+        bytes: usize,
+        cap_bytes: usize,
+    ) -> std::result::Result<ByteReservation, ReserveFailure> {
+        self.try_reserve_inner(bytes, cap_bytes)?;
+        Ok(ByteReservation {
+            completions: Arc::clone(self),
+            bytes,
+        })
+    }
+
+    #[cfg_attr(
+        not(all(feature = "node-compat", feature = "vael-fetch")),
+        allow(dead_code)
+    )]
+    pub(crate) fn try_reserve_budget(&self, bytes: usize, cap_bytes: usize) -> bool {
+        bytes == 0 || self.try_reserve_inner(bytes, cap_bytes).is_ok()
+    }
+
+    #[cfg_attr(
+        not(all(feature = "node-compat", feature = "vael-fetch")),
+        allow(dead_code)
+    )]
+    pub(crate) fn release_budget(&self, bytes: usize) {
+        if bytes > 0 {
+            self.release_reserved_with_tree(bytes);
+        }
+    }
+
     #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
     fn release_reserved(&self, bytes: usize) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.reserved_bytes = guard.reserved_bytes.saturating_sub(bytes);
+    }
+
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    fn release_reserved_with_tree(&self, bytes: usize) {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.reserved_bytes = guard.reserved_bytes.saturating_sub(bytes);
+        }
+        if let Some(tree) = &self.tree_budget {
+            tree.release(bytes);
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn accounted_bytes(&self) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.queued_bytes.saturating_add(guard.reserved_bytes)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn tree_accounted_bytes(&self) -> usize {
+        self.tree_budget
+            .as_ref()
+            .map_or_else(|| self.accounted_bytes(), |tree| tree.used_bytes())
     }
 
     #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
@@ -405,17 +819,33 @@ impl CompletionQueue {
         let _ = self.condvar.wait_timeout(guard, timeout);
     }
 
-    /// Marks the queue closed, drains all queued events under the lock, wakes
-    /// any waiter, and drops the drained events AFTER unlocking so converter
+    /// Marks the queue closed, drains all queued events and cancel hooks under
+    /// the lock, fires cancel hooks and drops drained events AFTER unlocking so
     /// destructors never acquire other locks while `self.inner` is held.
     pub(crate) fn close_and_clear(&self) {
-        let drained: Vec<CompletionEvent> = {
+        let (drained, hooks, dropped_cbs): (
+            Vec<CompletionEvent>,
+            Vec<CancelHook>,
+            Vec<DeadlineCallback>,
+        ) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.closed = true;
             guard.cancelled = true;
             guard.queued_bytes = 0;
-            guard.events.drain(..).collect()
+            guard.deadline_heap.clear();
+            let dropped_cbs = guard
+                .deadline_callbacks
+                .drain()
+                .map(|(_, (_, cb))| cb)
+                .collect();
+            let drained = guard.events.drain(..).collect();
+            let hooks = guard.cancel_hooks.drain().map(|(_, h)| h).collect();
+            (drained, hooks, dropped_cbs)
         };
+        drop(dropped_cbs);
+        for hook in hooks {
+            hook();
+        }
         self.condvar.notify_all();
         #[cfg(feature = "tokio-reactor")]
         {
@@ -515,44 +945,82 @@ impl WorkerPool {
         count: usize,
         max_queued: usize,
     ) -> std::io::Result<Self> {
+        Self::spawn_named_with(count, max_queued, |idx, entry| {
+            std::thread::Builder::new()
+                .name(format!("{name_prefix}-{idx}"))
+                .spawn(entry)
+        })
+    }
+
+    fn spawn_named_with<F>(count: usize, max_queued: usize, mut spawner: F) -> std::io::Result<Self>
+    where
+        F: FnMut(usize, Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
+    {
+        struct PartialPoolGuard {
+            shared: Arc<WorkerPoolShared>,
+            handles: Vec<std::thread::JoinHandle<()>>,
+            committed: bool,
+        }
+
+        impl Drop for PartialPoolGuard {
+            fn drop(&mut self) {
+                if !self.committed {
+                    {
+                        let mut guard = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.closed = true;
+                        guard.jobs.clear();
+                    }
+                    self.shared.condvar.notify_all();
+                    for handle in self.handles.drain(..) {
+                        let _ = handle.join();
+                    }
+                }
+            }
+        }
+
         let count = count.max(1);
         let shared = Arc::new(WorkerPoolShared {
             queue: Mutex::new(WorkerPoolQueue::default()),
             condvar: Condvar::new(),
         });
-        let mut handles = Vec::with_capacity(count);
+        let mut guard = PartialPoolGuard {
+            shared: Arc::clone(&shared),
+            handles: Vec::with_capacity(count),
+            committed: false,
+        };
         for idx in 0..count {
             let worker_shared = Arc::clone(&shared);
-            let handle = std::thread::Builder::new()
-                .name(format!("{name_prefix}-{idx}"))
-                .spawn(move || {
-                    loop {
-                        let job = {
-                            let mut guard = worker_shared
-                                .queue
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            loop {
-                                if let Some(job) = guard.jobs.pop_front() {
-                                    break Some(job);
-                                }
-                                if guard.closed {
-                                    break None;
-                                }
-                                guard = worker_shared
-                                    .condvar
-                                    .wait(guard)
-                                    .unwrap_or_else(|e| e.into_inner());
+            let entry: Box<dyn FnOnce() + Send> = Box::new(move || {
+                loop {
+                    let job = {
+                        let mut queue_guard = worker_shared
+                            .queue
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(job) = queue_guard.jobs.pop_front() {
+                                break Some(job);
                             }
-                        };
-                        let Some(job) = job else {
-                            break;
-                        };
-                        job();
-                    }
-                })?;
-            handles.push(handle);
+                            if queue_guard.closed {
+                                break None;
+                            }
+                            queue_guard = worker_shared
+                                .condvar
+                                .wait(queue_guard)
+                                .unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let Some(job) = job else {
+                        break;
+                    };
+                    job();
+                }
+            });
+            let handle = spawner(idx, entry)?;
+            guard.handles.push(handle);
         }
+        guard.committed = true;
+        let handles = std::mem::take(&mut guard.handles);
         Ok(Self {
             shared,
             handles,
@@ -633,31 +1101,39 @@ impl HostReactor {
     /// When `allow_host_workers` is `false` (for example in `virtual-fs` mode),
     /// the lazy [`WorkerPool`] will never be initialized or spawn OS threads.
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+    #[allow(dead_code)]
     pub(crate) fn new(allow_host_workers: bool) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self::new_with_tree_budget(allow_host_workers, None)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self {}
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    pub(crate) fn new_with_tree_budget(
+        allow_host_workers: bool,
+        tree_budget: Option<Arc<CompletionTreeBudget>>,
+    ) -> Self {
         Self {
-            #[cfg(not(target_arch = "wasm32"))]
             id: NEXT_REACTOR_ID.fetch_add(1, Ordering::Relaxed),
             #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
             timers: crate::timers::TimerQueue::new(),
-            #[cfg(not(target_arch = "wasm32"))]
-            completions: Arc::new(CompletionQueue::new()),
-            #[cfg(not(target_arch = "wasm32"))]
+            completions: Arc::new(CompletionQueue::new_with_tree_budget(tree_budget)),
             pending_promises: HashMap::new(),
-            #[cfg(not(target_arch = "wasm32"))]
             in_flight_cancels: HashMap::new(),
-            #[cfg(not(target_arch = "wasm32"))]
             streams: HashMap::new(),
-            #[cfg(not(target_arch = "wasm32"))]
             workers: None,
-            #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
+            #[cfg(feature = "tokio-reactor")]
             embedder_tokio: None,
-            #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
+            #[cfg(feature = "tokio-reactor")]
             lazy_tokio: None,
-            #[cfg(not(target_arch = "wasm32"))]
             next_op_id: 1,
-            #[cfg(not(target_arch = "wasm32"))]
             in_flight_refed_count: 0,
-            #[cfg(not(target_arch = "wasm32"))]
             allow_host_workers,
         }
     }
@@ -950,6 +1426,7 @@ impl HostReactor {
     /// Triggers cancellation on all in-flight operations without waiting.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn cancel_all(&mut self) {
+        self.completions.cancel_registered_hooks();
         for (_, handle) in self.in_flight_cancels.drain() {
             handle.trigger();
         }
@@ -989,13 +1466,29 @@ impl HostReactor {
         false
     }
 
-    /// Computes the next bounded sleep duration until the earliest timer deadline
-    /// or `max_slice`.
+    /// Computes the next bounded sleep duration until the earliest timer or
+    /// native deadline callback, or `max_slice`.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(feature = "tokio-reactor"), allow(dead_code))]
     pub(crate) fn next_wait_duration(&mut self, max_slice: Duration) -> Duration {
-        #[cfg(feature = "timers")]
-        let wait_dur = match self.timers.next_deadline() {
+        let js_deadline = {
+            #[cfg(feature = "timers")]
+            {
+                self.timers.next_deadline()
+            }
+            #[cfg(not(feature = "timers"))]
+            {
+                None
+            }
+        };
+        let native_deadline = self.completions.next_deadline_callback_at();
+        let earliest = match (js_deadline, native_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        match earliest {
             Some(deadline) => {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if !self.pending_promises.is_empty() || !self.streams.is_empty() {
@@ -1005,11 +1498,12 @@ impl HostReactor {
                 }
             }
             None => max_slice,
-        };
-        #[cfg(not(feature = "timers"))]
-        let wait_dur = max_slice;
+        }
+    }
 
-        wait_dur
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn fire_due_deadline_callbacks(&self) -> usize {
+        self.completions.fire_due_deadline_callbacks(Instant::now())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1107,6 +1601,12 @@ impl HostReactor {
         self.timers.pop_next_due(now)
     }
 
+    /// Returns the number of currently pending async JS promises.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn pending_promises_len(&self) -> usize {
+        self.pending_promises.len()
+    }
+
     /// Cancels all in-flight ops, shuts down workers, closes the completion
     /// queue, and drops all `Persistent` handles while the QuickJS `Context`
     /// is still alive.
@@ -1132,6 +1632,7 @@ impl HostReactor {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.cancel_all();
+            self.completions.clear_deadline_callbacks();
             let _ = self.completions.pop_all();
             self.pending_promises.clear();
             self.streams.clear();
@@ -1368,5 +1869,81 @@ mod tests {
         assert_eq!(err, WorkerDispatchError::Closed);
         assert!(reactor.workers.is_none());
         reactor.shutdown_and_clear();
+    }
+
+    #[test]
+    fn partial_pool_spawn_failure_closes_and_joins_already_spawned_workers() {
+        let active_threads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entered_threads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let res = WorkerPool::spawn_named_with(4, 8, |idx, entry| {
+            if idx == 2 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "simulated spawn failure",
+                ));
+            }
+            let active = Arc::clone(&active_threads);
+            let entered = Arc::clone(&entered_threads);
+            std::thread::Builder::new()
+                .name(format!("partial-test-{idx}"))
+                .spawn(move || {
+                    active.fetch_add(1, Ordering::AcqRel);
+                    entered.fetch_add(1, Ordering::AcqRel);
+                    entry();
+                    active.fetch_sub(1, Ordering::AcqRel);
+                })
+        });
+
+        assert!(
+            res.is_err(),
+            "partial spawn failure must fail pool creation"
+        );
+        assert_eq!(
+            active_threads.load(Ordering::Acquire),
+            0,
+            "all already-spawned worker threads must be joined before spawn returns Err"
+        );
+    }
+
+    #[test]
+    fn deadline_heap_compacts_when_cancelled_entries_accumulate_behind_live_head() {
+        let queue = CompletionQueue::new();
+        let now = Instant::now();
+        let fired_live = Arc::new(AtomicBool::new(false));
+        let fired_live_cb = Arc::clone(&fired_live);
+        let live_id = queue
+            .register_deadline_callback(
+                now + Duration::from_secs(60),
+                Box::new(move || {
+                    fired_live_cb.store(true, Ordering::Release);
+                }),
+            )
+            .expect("register live deadline");
+
+        for i in 0..1000u64 {
+            let id = queue
+                .register_deadline_callback(now + Duration::from_secs(120 + i), Box::new(|| {}))
+                .expect("register trailing deadline");
+            queue.cancel_deadline_callback(id);
+            let inner = queue.inner.lock().unwrap();
+            assert_eq!(inner.deadline_callbacks.len(), 1);
+            assert!(
+                inner.deadline_heap.len() <= 2 + 16,
+                "stale cancelled deadlines accumulated unboundedly: heap_len={}",
+                inner.deadline_heap.len()
+            );
+        }
+
+        assert_eq!(
+            queue.fire_due_deadline_callbacks(now + Duration::from_secs(61)),
+            1
+        );
+        assert!(fired_live.load(Ordering::Acquire));
+        let inner = queue.inner.lock().unwrap();
+        assert_eq!(inner.deadline_callbacks.len(), 0);
+        assert_eq!(inner.deadline_heap.len(), 0);
+        drop(inner);
+        queue.cancel_deadline_callback(live_id);
     }
 }

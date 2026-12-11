@@ -1,17 +1,19 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 use vaeljs_std::fetch::{
-    DEFAULT_USER_AGENT, DownloadOptions, DownloadProgress, FetchBody, FetchError, FetchErrorCode,
-    FetchOptions, FetchRequest, Zeroizing, download_sync, download_sync_cancellable,
-    fetch_request_sync, fetch_sync,
+    DEFAULT_USER_AGENT, DownloadOptions, DownloadProgress, FetchBody, FetchCancelToken, FetchError,
+    FetchErrorCode, FetchMemoryBudget, FetchOptions, FetchRequest, FetchResponse,
+    MAX_REQUEST_BODY_BYTES, MAX_REQUEST_HEADERS, RedirectPolicy, Zeroizing, download_sync,
+    download_sync_cancellable, fetch_request_sync, fetch_stream_open,
+    fetch_stream_open_with_budget, fetch_stream_open_with_deadline, fetch_sync,
 };
 
 #[derive(Clone, Debug)]
@@ -895,4 +897,1285 @@ fn download_sync_cancellable_aborts_before_commit_on_callback_error_or_cancel_fl
     assert_eq!(err2.code(), FetchErrorCode::Io);
     assert!(!dest2.exists());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn redirect_policy_manual_and_error_behave_per_spec() {
+    let server = TestServer::spawn(2, |_, _| ScriptedReply::redirect(302, "/next-hop"));
+
+    // Manual returns 302 directly with location and redirected == false.
+    let manual = fetch_sync(
+        &server.url("/start"),
+        &FetchOptions {
+            allow_private_ips: true,
+            redirect: RedirectPolicy::Manual,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(manual.status, 302);
+    assert!(!manual.redirected);
+    assert_eq!(manual.url, server.url("/start"));
+    assert_eq!(manual.header("location"), Some("/next-hop"));
+
+    // Error rejects 3xx redirects cleanly.
+    let err = fetch_sync(
+        &server.url("/start"),
+        &FetchOptions {
+            allow_private_ips: true,
+            redirect: RedirectPolicy::Error,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), FetchErrorCode::Network);
+}
+
+#[test]
+fn redirect_policy_error_rejects_locationless_3xx_in_sync_and_stream() {
+    for status in [301u16, 302, 303, 307, 308] {
+        let server = TestServer::spawn(2, move |_, _| ScriptedReply {
+            status,
+            reason: "Redirect Without Location",
+            headers: Vec::new(),
+            body: Vec::new(),
+            delay: Duration::ZERO,
+            omit_content_length: false,
+        });
+
+        let err_sync = fetch_sync(
+            &server.url("/no-location"),
+            &FetchOptions {
+                allow_private_ips: true,
+                redirect: RedirectPolicy::Error,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_sync.code(), FetchErrorCode::Network);
+
+        let token = FetchCancelToken::new();
+        let err_stream = fetch_stream_open(
+            &server.url("/no-location"),
+            &FetchOptions {
+                allow_private_ips: true,
+                redirect: RedirectPolicy::Error,
+                ..Default::default()
+            },
+            &token,
+        )
+        .unwrap_err();
+        assert_eq!(err_stream.code(), FetchErrorCode::Network);
+    }
+}
+
+#[test]
+fn stream_open_is_header_first_handles_slow_ttfb_chunked_1xx_and_cancel() {
+    // 1. Slow TTFB (120ms > 50ms IO poll slice) succeeds + header-first returns before delayed chunk.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("addr");
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut req_buf = [0u8; 2048];
+        let _ = stream.read(&mut req_buf);
+        // Simulate TTFB > 50ms poll slice
+        thread::sleep(Duration::from_millis(120));
+        stream
+            .write_all(
+                b"HTTP/1.1 103 Early Hints\r\nLink: </pre.js>\r\n\r\n\
+HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n\
+5\r\nfirst\r\n",
+            )
+            .unwrap();
+        stream.flush().unwrap();
+        thread::sleep(Duration::from_millis(200));
+        let _ = stream.write_all(b"4\r\nlast\r\n0\r\n\r\n");
+        let _ = stream.flush();
+    });
+
+    let token = FetchCancelToken::new();
+    let t0 = Instant::now();
+    let resp = fetch_stream_open(
+        &format!("http://{addr}/stream"),
+        &FetchOptions {
+            allow_private_ips: true,
+            ..Default::default()
+        },
+        &token,
+    )
+    .expect("stream open");
+    // Headers settled BEFORE the 200ms second chunk arrived.
+    let open_elapsed = t0.elapsed();
+    assert!(
+        open_elapsed < Duration::from_millis(260),
+        "open waited for delayed body chunk: {open_elapsed:?}"
+    );
+    assert_eq!(resp.status, 200);
+    let mut reader = resp.body.expect("body reader present");
+    let (first, first_eof) = reader.read_chunk(1024).unwrap();
+    assert!(!first_eof);
+    assert_eq!(first, b"first");
+    assert!(
+        t0.elapsed() < Duration::from_millis(260),
+        "first chunk waited for second chunk: {:?}",
+        t0.elapsed()
+    );
+    let (second, second_eof) = reader.read_chunk(1024).unwrap();
+    assert_eq!(second, b"last");
+    if !second_eof {
+        let (tail, tail_eof) = reader.read_chunk(1024).unwrap();
+        assert!(tail.is_empty());
+        assert!(tail_eof);
+    }
+    let (after_eof, done_again) = reader.read_chunk(1024).unwrap();
+    assert!(after_eof.is_empty());
+    assert!(done_again);
+    drop(reader);
+    let _ = handle.join();
+
+    // 2. Active cancel unblocks stalled stream read immediately.
+    let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind cancel");
+    let addr2 = listener2.local_addr().expect("addr2");
+    let server_stop = Arc::new(AtomicBool::new(false));
+    let server_stop_bg = Arc::clone(&server_stop);
+    let handle2 = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener2.accept() {
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.read(&mut req_buf);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhi");
+            let _ = stream.flush();
+            while !server_stop_bg.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    });
+
+    let token2 = FetchCancelToken::new();
+    let resp2 = fetch_stream_open_with_deadline(
+        &format!("http://{addr2}/stall"),
+        &FetchOptions {
+            allow_private_ips: true,
+            ..Default::default()
+        },
+        Instant::now() + Duration::from_secs(10),
+        &token2,
+    )
+    .expect("open stall");
+    let mut reader2 = resp2.body.expect("reader");
+    let (head, head_eof) = reader2.read_chunk(64).unwrap();
+    assert!(!head_eof);
+    assert_eq!(head, b"hi");
+    let token2_killer = token2.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(40));
+        token2_killer.cancel();
+    });
+    let cancel_t0 = Instant::now();
+    let err = reader2.read_chunk(64).unwrap_err();
+    assert_eq!(err.code(), FetchErrorCode::Cancelled);
+    assert!(
+        cancel_t0.elapsed() < Duration::from_millis(500),
+        "cancel took too long: {:?}",
+        cancel_t0.elapsed()
+    );
+    server_stop.store(true, Ordering::Release);
+    let _ = handle2.join();
+}
+
+#[test]
+fn framing_headers_and_request_limits_are_enforced_and_debug_is_redacted() {
+    // 1. Outbound framing headers rejected case-insensitively on both sync and stream.
+    let token = FetchCancelToken::new();
+    for bad in [
+        "Content-Length",
+        "content-length",
+        "Transfer-Encoding",
+        "transfer-encoding",
+    ] {
+        let opts = FetchOptions {
+            headers: vec![(bad.to_owned(), "123".to_owned())],
+            allow_private_ips: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            fetch_sync("http://127.0.0.1:1/", &opts).unwrap_err().code(),
+            FetchErrorCode::InvalidOption
+        );
+        assert_eq!(
+            fetch_stream_open("http://127.0.0.1:1/", &opts, &token)
+                .unwrap_err()
+                .code(),
+            FetchErrorCode::InvalidOption
+        );
+    }
+
+    // 2. Request header count limit enforced natively.
+    let too_many_headers: Vec<(String, String)> = (0..=MAX_REQUEST_HEADERS)
+        .map(|i| (format!("X-H-{i}"), "v".to_owned()))
+        .collect();
+    let err = fetch_sync(
+        "http://127.0.0.1:1/",
+        &FetchOptions {
+            headers: too_many_headers,
+            allow_private_ips: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), FetchErrorCode::InvalidOption);
+
+    // 3. Request body limit enforced cleanly.
+    let err = fetch_sync(
+        "http://127.0.0.1:1/",
+        &FetchOptions {
+            method: "POST".to_owned(),
+            body: FetchBody::Bytes(vec![0u8; MAX_REQUEST_BODY_BYTES + 1]),
+            allow_private_ips: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), FetchErrorCode::InvalidOption);
+
+    // 4. Redacting Debug formatter on FetchBody, FetchRequest, FetchResponse, FetchStreamResponse.
+    let body_dbg = format!(
+        "{:?}",
+        FetchBody::Text("super-secret-body-token".to_owned())
+    );
+    assert!(!body_dbg.contains("super-secret-body-token"), "{body_dbg}");
+
+    let req = FetchRequest {
+        url: "https://example.test/api?token=secret-query-val#frag".to_owned(),
+        options: FetchOptions {
+            method: "POST".to_owned(),
+            headers: vec![
+                (
+                    "Authorization".to_owned(),
+                    "Bearer top-secret-jwt".to_owned(),
+                ),
+                ("X-Trace".to_owned(), "public-id".to_owned()),
+            ],
+            body: FetchBody::Bytes(b"raw-secret-bytes".to_vec()),
+            ..Default::default()
+        },
+    };
+    let req_dbg = format!("{req:?}");
+    assert!(!req_dbg.contains("secret-query-val"), "{req_dbg}");
+    assert!(!req_dbg.contains("top-secret-jwt"), "{req_dbg}");
+    assert!(!req_dbg.contains("raw-secret-bytes"), "{req_dbg}");
+    assert!(req_dbg.contains("public-id"), "{req_dbg}");
+
+    let resp = FetchResponse {
+        status: 200,
+        status_text: "OK".to_owned(),
+        ok: true,
+        url: "https://example.test/api?access_token=leak-me".to_owned(),
+        redirected: false,
+        headers: vec![
+            ("Set-Cookie".to_owned(), "sid=supersecretcookie".to_owned()),
+            ("Content-Type".to_owned(), "text/plain".to_owned()),
+        ],
+        body: b"private-response-payload".to_vec(),
+    };
+    let resp_dbg = format!("{resp:?}");
+    assert!(!resp_dbg.contains("leak-me"), "{resp_dbg}");
+    assert!(!resp_dbg.contains("supersecretcookie"), "{resp_dbg}");
+    assert!(!resp_dbg.contains("private-response-payload"), "{resp_dbg}");
+    assert!(!resp_dbg.contains("text/plain"), "{resp_dbg}");
+    assert!(resp_dbg.contains("Set-Cookie"), "{resp_dbg}");
+    assert!(resp_dbg.contains("Content-Type"), "{resp_dbg}");
+
+    // 5. Wire smuggling defenses: ambiguous CL+TE and conflicting CL rejected by streaming reader.
+    let smuggle = TcpListener::bind("127.0.0.1:0").expect("bind smuggle");
+    let s_addr = smuggle.local_addr().unwrap();
+    let s_handle = thread::spawn(move || {
+        for reply in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello",
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 9\r\n\r\nhello",
+        ] {
+            if let Ok((mut s, _)) = smuggle.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(reply.as_bytes());
+                let _ = s.flush();
+            }
+        }
+    });
+    for _ in 0..2 {
+        let err = fetch_stream_open(
+            &format!("http://{s_addr}/smuggle"),
+            &FetchOptions {
+                allow_private_ips: true,
+                ..Default::default()
+            },
+            &token,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), FetchErrorCode::Network);
+    }
+    let _ = s_handle.join();
+}
+
+fn read_all_chunks(
+    reader: &mut vaeljs_std::fetch::FetchBodyReader,
+    max_len: usize,
+) -> Result<Vec<u8>, FetchError> {
+    let mut out = Vec::new();
+    loop {
+        let (chunk, eof) = reader.read_chunk(max_len)?;
+        out.extend_from_slice(&chunk);
+        if eof {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn encode_gzip(data: &[u8]) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+fn encode_zlib(data: &[u8]) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+fn encode_raw_deflate(data: &[u8]) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::DeflateEncoder;
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+fn encode_brotli(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut enc = brotli::CompressorWriter::new(&mut out, 4096, 5, 22);
+        enc.write_all(data).unwrap();
+    }
+    out
+}
+
+#[test]
+fn content_encoding_decodes_gzip_deflate_brotli_stacked_and_delayed_chunks() {
+    let payload = b"hello vaeljs streaming decoder! ".repeat(24);
+    let mut multi_gzip = encode_gzip(b"part-one-");
+    multi_gzip.extend_from_slice(&encode_gzip(b"part-two"));
+
+    let stacked_gzip_then_br = encode_brotli(&encode_gzip(&payload));
+
+    let cases: Vec<(&'static str, Vec<u8>, Vec<u8>)> = vec![
+        ("gzip", encode_gzip(&payload), payload.clone()),
+        ("x-gzip", encode_gzip(&payload), payload.clone()),
+        ("gzip", multi_gzip, b"part-one-part-two".to_vec()),
+        ("deflate", encode_zlib(&payload), payload.clone()),
+        ("deflate", encode_raw_deflate(&payload), payload.clone()),
+        ("br", encode_brotli(&payload), payload.clone()),
+        ("gzip, br", stacked_gzip_then_br, payload.clone()),
+        ("identity", payload.clone(), payload.clone()),
+        ("x-custom-unknown", payload.clone(), payload.clone()),
+    ];
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind encoding server");
+    let addr = listener.local_addr().expect("addr");
+    let server_cases: Vec<(&'static str, Vec<u8>)> = cases
+        .iter()
+        .map(|(enc, wire, _)| (*enc, wire.clone()))
+        .collect();
+    let handle = thread::spawn(move || {
+        for (enc, wire) in server_cases {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 1024];
+                let _ = stream.read(&mut req);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: {enc}\r\nContent-Length: {}\r\n\r\n",
+                    wire.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&wire);
+                let _ = stream.flush();
+            }
+        }
+    });
+
+    for (enc, _, expected) in &cases {
+        let token = FetchCancelToken::new();
+        let resp = fetch_stream_open(
+            &format!("http://{addr}/enc"),
+            &FetchOptions {
+                allow_private_ips: true,
+                ..Default::default()
+            },
+            &token,
+        )
+        .unwrap_or_else(|e| panic!("open failed for {enc}: {e}"));
+        let mut reader = resp.body.expect("body reader");
+        let got = read_all_chunks(&mut reader, 64)
+            .unwrap_or_else(|e| panic!("read failed for {enc}: {e}"));
+        assert_eq!(&got, expected, "mismatch for Content-Encoding: {enc}");
+    }
+    let _ = handle.join();
+
+    // Delayed streaming chunked gzip: first decoded part arrives BEFORE second wire chunk.
+    let big_first = b"FIRST-PART-VISIBLE-IMMEDIATELY-".repeat(128);
+    let big_second = b"SECOND-PART-AFTER-DELAY-".repeat(128);
+    let mut full_raw = big_first.clone();
+    full_raw.extend_from_slice(&big_second);
+    let gz_wire = encode_gzip(&full_raw);
+    let split_at = gz_wire.len() / 2;
+    let first_half = gz_wire[..split_at].to_vec();
+    let second_half = gz_wire[split_at..].to_vec();
+
+    let d_listener = TcpListener::bind("127.0.0.1:0").expect("bind delayed gzip");
+    let d_addr = d_listener.local_addr().unwrap();
+    let d_handle = thread::spawn(move || {
+        let (mut s, _) = d_listener.accept().unwrap();
+        let mut req = [0u8; 1024];
+        let _ = s.read(&mut req);
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+            first_half.len()
+        );
+        let _ = s.write_all(head.as_bytes());
+        let _ = s.write_all(&first_half);
+        let _ = s.write_all(b"\r\n");
+        let _ = s.flush();
+        thread::sleep(Duration::from_millis(200));
+        let tail = format!("{:x}\r\n", second_half.len());
+        let _ = s.write_all(tail.as_bytes());
+        let _ = s.write_all(&second_half);
+        let _ = s.write_all(b"\r\n0\r\n\r\n");
+        let _ = s.flush();
+    });
+
+    let token = FetchCancelToken::new();
+    let t0 = Instant::now();
+    let resp = fetch_stream_open(
+        &format!("http://{d_addr}/delayed-gz"),
+        &FetchOptions {
+            allow_private_ips: true,
+            ..Default::default()
+        },
+        &token,
+    )
+    .unwrap();
+    assert!(t0.elapsed() < Duration::from_millis(160));
+    let mut reader = resp.body.unwrap();
+    let (first_decoded, first_eof) = reader.read_chunk(16 * 1024).unwrap();
+    assert!(!first_eof);
+    assert!(!first_decoded.is_empty());
+    assert!(
+        t0.elapsed() < Duration::from_millis(180),
+        "delayed gzip waited for EOF before emitting first bytes: {:?}",
+        t0.elapsed()
+    );
+    let mut combined = first_decoded;
+    combined.extend_from_slice(&read_all_chunks(&mut reader, 16 * 1024).unwrap());
+    assert_eq!(combined, full_raw);
+    let _ = d_handle.join();
+}
+
+#[test]
+fn content_encoding_rejects_corrupt_truncated_and_over_limit_bodies() {
+    let gz_trunc = {
+        let full = encode_gzip(b"hello world compressed payload");
+        full[..full.len() - 4].to_vec()
+    };
+    let br_trunc = {
+        let full = encode_brotli(b"hello brotli payload");
+        full[..full.len().saturating_sub(2).max(1)].to_vec()
+    };
+    let deflate_bad = b"not valid deflate bytes at all!".to_vec();
+    let over_limit_gz = encode_gzip(&vec![b'A'; 4096]);
+
+    let cases = vec![
+        ("gzip", gz_trunc, 4096usize, FetchErrorCode::Network),
+        ("br", br_trunc, 4096usize, FetchErrorCode::Network),
+        ("deflate", deflate_bad, 4096usize, FetchErrorCode::Network),
+        ("gzip", over_limit_gz, 64usize, FetchErrorCode::BodyTooLarge),
+    ];
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind bad enc");
+    let addr = listener.local_addr().unwrap();
+    let server_cases: Vec<(&'static str, Vec<u8>)> = cases
+        .iter()
+        .map(|(enc, wire, _, _)| (*enc, wire.clone()))
+        .collect();
+    let handle = thread::spawn(move || {
+        for (enc, wire) in server_cases {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: {enc}\r\nContent-Length: {}\r\n\r\n",
+                    wire.len()
+                );
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(&wire);
+                let _ = s.flush();
+            }
+        }
+        // Extra case: Content-Encoding: gzip with Content-Length: 0 yields empty EOF.
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n",
+            );
+            let _ = s.flush();
+        }
+    });
+
+    for (enc, _, limit, expected_code) in &cases {
+        let token = FetchCancelToken::new();
+        let resp = fetch_stream_open(
+            &format!("http://{addr}/bad"),
+            &FetchOptions {
+                allow_private_ips: true,
+                max_response_bytes: *limit,
+                ..Default::default()
+            },
+            &token,
+        )
+        .unwrap();
+        let mut reader = resp.body.unwrap();
+        let err = read_all_chunks(&mut reader, 4096).unwrap_err();
+        assert_eq!(
+            err.code(),
+            *expected_code,
+            "wrong error for {enc} (limit {limit}): {err}"
+        );
+    }
+
+    let token = FetchCancelToken::new();
+    let empty_resp = fetch_stream_open(
+        &format!("http://{addr}/empty-gz"),
+        &FetchOptions {
+            allow_private_ips: true,
+            ..Default::default()
+        },
+        &token,
+    )
+    .unwrap();
+    if let Some(mut r) = empty_resp.body {
+        let (buf, eof) = r.read_chunk(1024).unwrap();
+        assert!(buf.is_empty());
+        assert!(eof);
+    }
+    let _ = handle.join();
+}
+
+#[test]
+fn wire_framing_hardening_latin1_1byte_reads_chunk_ext_trailers_1xx_redaction_and_expiry() {
+    // 1. Latin-1 / ByteString response headers preserve UTF-8 octets & raw 0xFF without loss.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind framing server");
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        // Req 0: Latin-1 headers + Debug redaction check.
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let mut raw = Vec::new();
+            raw.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+            raw.extend_from_slice(b"X-Name: caf\xc3\xa9\r\n");
+            raw.extend_from_slice(b"X-Jp: \xe6\x97\xa5\xe6\x9c\xac\r\n");
+            raw.extend_from_slice(b"X-Raw: \xff\r\n");
+            raw.extend_from_slice(b"Set-Cookie: sid=top-secret-cookie\r\n");
+            raw.extend_from_slice(b"Content-Length: 2\r\n\r\nok");
+            let _ = s.write_all(&raw);
+            let _ = s.flush();
+        }
+        // Req 1: 1-byte-at-a-time fragmented head + chunk extensions + valid trailer.
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let wire =
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Fragmented: yes\r\n\r\n\
+5;ext=1;quoted=\"a\\;b\"\r\nhello\r\n0;fin\r\nX-Trailer: ok\r\n\r\n";
+            for byte in wire {
+                let _ = s.write_all(&[*byte]);
+                let _ = s.flush();
+            }
+        }
+        // Req 2: Invalid chunk extension syntax.
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;=bad\r\nhello\r\n0\r\n\r\n");
+        }
+        // Req 3: Invalid trailer header syntax.
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nBad Header: x\r\n\r\n");
+        }
+        // Req 4: Invalid 1xx interim header syntax.
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(b"HTTP/1.1 103 Early\r\nBad Header: x\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        }
+        // Req 5: Idle stream expiry test (server holds open while deadline passes).
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhi");
+            let _ = s.flush();
+            thread::sleep(Duration::from_millis(120));
+        }
+    });
+
+    let token = FetchCancelToken::new();
+    // 1. ByteString headers & FetchStreamResponse Debug redaction.
+    let resp0 = fetch_stream_open(
+        &format!("http://{addr}/latin1"),
+        &FetchOptions {
+            allow_private_ips: true,
+            ..Default::default()
+        },
+        &token,
+    )
+    .unwrap();
+    let stream_dbg = format!("{resp0:?}");
+    assert!(!stream_dbg.contains("top-secret-cookie"), "{stream_dbg}");
+    assert!(stream_dbg.contains("Set-Cookie"), "{stream_dbg}");
+    assert!(stream_dbg.contains("X-Name"), "{stream_dbg}");
+
+    let header_bytes = |name: &str| -> Vec<u8> {
+        resp0
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .expect(name)
+            .1
+            .chars()
+            .map(|c| c as u8)
+            .collect()
+    };
+    assert_eq!(header_bytes("X-Name"), b"caf\xc3\xa9");
+    assert_eq!(header_bytes("X-Jp"), b"\xe6\x97\xa5\xe6\x9c\xac");
+    assert_eq!(header_bytes("X-Raw"), b"\xff");
+    let mut r0 = resp0.body.unwrap();
+    assert_eq!(read_all_chunks(&mut r0, 64).unwrap(), b"ok");
+
+    // 2. Fragmented 1-byte reads + valid chunk extensions + valid trailer.
+    let resp1 = fetch_stream_open(
+        &format!("http://{addr}/frag"),
+        &FetchOptions {
+            allow_private_ips: true,
+            ..Default::default()
+        },
+        &token,
+    )
+    .unwrap();
+    assert_eq!(
+        resp1
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("X-Fragmented"))
+            .unwrap()
+            .1,
+        "yes"
+    );
+    let mut r1 = resp1.body.unwrap();
+    assert_eq!(read_all_chunks(&mut r1, 64).unwrap(), b"hello");
+
+    // 3. Invalid chunk extension fails closed.
+    let resp2 = fetch_stream_open(
+        &format!("http://{addr}/bad-ext"),
+        &FetchOptions {
+            allow_private_ips: true,
+            ..Default::default()
+        },
+        &token,
+    )
+    .unwrap();
+    assert_eq!(
+        read_all_chunks(&mut resp2.body.unwrap(), 64)
+            .unwrap_err()
+            .code(),
+        FetchErrorCode::Network
+    );
+
+    // 4. Invalid trailer header fails closed.
+    let resp3 = fetch_stream_open(
+        &format!("http://{addr}/bad-trailer"),
+        &FetchOptions {
+            allow_private_ips: true,
+            ..Default::default()
+        },
+        &token,
+    )
+    .unwrap();
+    assert_eq!(
+        read_all_chunks(&mut resp3.body.unwrap(), 64)
+            .unwrap_err()
+            .code(),
+        FetchErrorCode::Network
+    );
+
+    // 5. Invalid 1xx interim header fails closed during stream open.
+    let err4 = fetch_stream_open(
+        &format!("http://{addr}/bad-1xx"),
+        &FetchOptions {
+            allow_private_ips: true,
+            ..Default::default()
+        },
+        &token,
+    )
+    .unwrap_err();
+    assert_eq!(err4.code(), FetchErrorCode::Network);
+
+    // 6. Idle deadline expiration surfaced by `is_expired()`.
+    let resp5 = fetch_stream_open_with_deadline(
+        &format!("http://{addr}/expiry"),
+        &FetchOptions {
+            allow_private_ips: true,
+            ..Default::default()
+        },
+        Instant::now() + Duration::from_millis(60),
+        &token,
+    )
+    .unwrap();
+    let reader5 = resp5.body.unwrap();
+    assert!(!reader5.is_expired());
+    thread::sleep(Duration::from_millis(80));
+    assert!(reader5.is_expired());
+    drop(reader5);
+
+    let _ = handle.join();
+}
+
+#[test]
+fn pass4_framing_eof_empty_ratio_and_strict_metadata() {
+    let payload = b"complete-encoded-payload-".repeat(16);
+    let deflate_wire = encode_raw_deflate(&payload);
+    let br_wire = encode_brotli(&payload);
+    let gz_wire = encode_gzip(&payload);
+    let stacked_gz_br_wire = encode_brotli(&gz_wire);
+
+    let mut deflate_plus_garbage = deflate_wire.clone();
+    deflate_plus_garbage.extend_from_slice(b"EXTRA");
+    let mut br_plus_garbage = br_wire.clone();
+    br_plus_garbage.extend_from_slice(b"EXTRA");
+
+    // 1000:1 expansion ratio bomb > 1 MiB floor (~1.05 MiB uncompressed zeros in ~1.1 KiB gzip).
+    let ratio_bomb_gz = encode_gzip(&vec![0u8; 1024 * 1024 + 65_536]);
+    let huge_chunk_bws = " ".repeat(8 * 1024);
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind pass4 listener");
+    let addr = listener.local_addr().unwrap();
+
+    let handle = thread::spawn(move || {
+        // 0: 200 Content-Length: 0 plain
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            let _ = s.flush();
+        }
+        // 1: 200 Content-Length: 0 + Content-Encoding: gzip
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n",
+            );
+            let _ = s.flush();
+        }
+        // 2: Complete deflate inside truncated Content-Length
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: {}\r\n\r\n",
+                deflate_wire.len() + 4
+            );
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(&deflate_wire);
+            let _ = s.flush();
+        }
+        // 3: Complete brotli inside truncated Content-Length
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: {}\r\n\r\n",
+                br_wire.len() + 3
+            );
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(&br_wire);
+            let _ = s.flush();
+        }
+        // 4: Complete deflate inside incomplete chunked response (missing final chunk CRLF / 0\r\n\r\n)
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                deflate_wire.len()
+            );
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(&deflate_wire);
+            let _ = s.flush();
+        }
+        // 5: Complete brotli inside incomplete chunked response (missing 0\r\n\r\n)
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                br_wire.len()
+            );
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(&br_wire);
+            let _ = s.write_all(b"\r\n0\r\n"); // missing final CRLF!
+            let _ = s.flush();
+        }
+        // 6: Stacked gzip, br inside truncated chunked framing
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip, br\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                stacked_gz_br_wire.len()
+            );
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(&stacked_gz_br_wire);
+            let _ = s.write_all(b"\r\n"); // no 0\r\n\r\n!
+            let _ = s.flush();
+        }
+        // 7: Trailing bytes after complete deflate stream
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: {}\r\n\r\n",
+                deflate_plus_garbage.len()
+            );
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(&deflate_plus_garbage);
+            let _ = s.flush();
+        }
+        // 8: Trailing bytes after complete brotli stream
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: {}\r\n\r\n",
+                br_plus_garbage.len()
+            );
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(&br_plus_garbage);
+            let _ = s.flush();
+        }
+        // 9: Expansion ratio bomb (>1000:1 above 1 MiB floor)
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                ratio_bomb_gz.len()
+            );
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(&ratio_bomb_gz);
+            let _ = s.flush();
+        }
+        // 10: 204 No Content with Transfer-Encoding: chunked (must reject)
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(
+                b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            );
+            let _ = s.flush();
+        }
+        // 11: 204 No Content with Content-Length: 5 (must reject)
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\nhello");
+            let _ = s.flush();
+        }
+        // 12: Chunked response with huge leading BWS before chunk extension
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let body = format!("1{huge_chunk_bws};x=1\r\na\r\n0\r\n\r\n");
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+            let _ = s.write_all(body.as_bytes());
+            let _ = s.flush();
+        }
+        // 13: Chunked response with trailing BWS after extension without `;`
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;ext=1   \r\na\r\n0\r\n\r\n",
+            );
+            let _ = s.flush();
+        }
+        // 14: 205 Reset Content with valid empty chunked framing (must succeed with body: None)
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(
+                b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            );
+            let _ = s.flush();
+        }
+        // 15: 205 Reset Content with valid empty chunked framing + trailers (must succeed with body: None)
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(
+                b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: ok\r\n\r\n",
+            );
+            let _ = s.flush();
+        }
+        // 16: 205 Reset Content with Content-Length: 0 (must succeed with body: None)
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(b"HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n");
+            let _ = s.flush();
+        }
+        // 17: 205 Reset Content with non-empty chunked payload (must reject)
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(
+                b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n",
+            );
+            let _ = s.flush();
+        }
+        // 18: 205 Reset Content with truncated chunked framing (missing final CRLF, must reject)
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(
+                b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n",
+            );
+            let _ = s.flush();
+        }
+        // 19: 205 Reset Content with malformed chunked trailer (must reject)
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(
+                b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nBadTrailer\r\n\r\n",
+            );
+            let _ = s.flush();
+        }
+        // 20: 205 Reset Content with Content-Length: 5 (must reject)
+        {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(b"HTTP/1.1 205 Reset Content\r\nContent-Length: 5\r\n\r\nhello");
+            let _ = s.flush();
+        }
+    });
+
+    let token = FetchCancelToken::new();
+    let opts = FetchOptions {
+        allow_private_ips: true,
+        ..Default::default()
+    };
+
+    // 0 & 1: Content-Length: 0 (plain and gzip) are clean EOF, never expired
+    for path in ["/empty-plain", "/empty-gz"] {
+        let resp = fetch_stream_open(&format!("http://{addr}{path}"), &opts, &token).unwrap();
+        let mut reader = resp.body.expect("Content-Length: 0 returns reader at EOF");
+        assert!(reader.is_eof());
+        assert!(!reader.is_expired());
+        let (chunk, eof) = reader.read_chunk(1024).unwrap();
+        assert!(chunk.is_empty());
+        assert!(eof);
+    }
+
+    // 2..=8: All incomplete framing and trailing garbage fail closed
+    for path in [
+        "/trunc-cl-deflate",
+        "/trunc-cl-br",
+        "/trunc-chunk-deflate",
+        "/trunc-chunk-br",
+        "/trunc-stacked-gzip-br",
+        "/trailing-deflate",
+        "/trailing-br",
+    ] {
+        let resp = fetch_stream_open(&format!("http://{addr}{path}"), &opts, &token).unwrap();
+        let err =
+            read_all_chunks(&mut resp.body.unwrap(), 4096).expect_err(&format!("{path} must fail"));
+        assert_eq!(err.code(), FetchErrorCode::Network, "{path}: {err}");
+    }
+
+    // 9: Expansion ratio bomb emits distinct error naming 1000:1 and 1048576
+    let resp_bomb = fetch_stream_open(&format!("http://{addr}/ratio-bomb"), &opts, &token).unwrap();
+    let bomb_err = read_all_chunks(&mut resp_bomb.body.unwrap(), 65_536).unwrap_err();
+    assert_eq!(bomb_err.code(), FetchErrorCode::BodyTooLarge);
+    let bomb_msg = bomb_err.to_string();
+    assert!(
+        bomb_msg.contains("1000:1") && bomb_msg.contains("1048576"),
+        "expected distinct expansion ratio message, got: {bomb_msg}"
+    );
+
+    // 10 & 11: 204 with Transfer-Encoding or Content-Length rejected at head validation
+    for path in ["/204-chunked", "/204-cl"] {
+        let err = fetch_stream_open(&format!("http://{addr}{path}"), &opts, &token)
+            .expect_err(&format!("{path} must fail"));
+        assert_eq!(err.code(), FetchErrorCode::Network, "{path}: {err}");
+    }
+
+    // 12 & 13: Chunk extension BWS limits / trailing BWS rejected
+    for path in ["/huge-bws", "/trailing-ext-bws"] {
+        let resp = fetch_stream_open(&format!("http://{addr}{path}"), &opts, &token).unwrap();
+        let err =
+            read_all_chunks(&mut resp.body.unwrap(), 1024).expect_err(&format!("{path} must fail"));
+        assert_eq!(err.code(), FetchErrorCode::Network, "{path}: {err}");
+    }
+
+    // 14..=16: Valid zero-content 205 (empty chunked, empty chunked + trailer, CL: 0) -> body: None
+    for path in ["/205-chunked-empty", "/205-chunked-trailer", "/205-cl0"] {
+        let resp = fetch_stream_open(&format!("http://{addr}{path}"), &opts, &token)
+            .unwrap_or_else(|e| panic!("{path} should succeed, got: {e}"));
+        assert_eq!(resp.status, 205, "{path}");
+        assert!(resp.body.is_none(), "{path} must preserve null body");
+    }
+
+    // 17..=20: Non-empty/malformed chunked 205 and CL > 0 205 must reject
+    for path in [
+        "/205-chunked-nonempty",
+        "/205-chunked-truncated",
+        "/205-chunked-bad-trailer",
+        "/205-cl5",
+    ] {
+        let err = fetch_stream_open(&format!("http://{addr}{path}"), &opts, &token)
+            .expect_err(&format!("{path} must fail"));
+        assert_eq!(err.code(), FetchErrorCode::Network, "{path}: {err}");
+    }
+
+    let _ = handle.join();
+}
+
+#[test]
+fn brotli_shared_memory_budget_bounds_concurrent_readers_and_recovers_on_close() {
+    struct SharedTestBudget {
+        max_bytes: usize,
+        used_bytes: AtomicUsize,
+    }
+
+    impl SharedTestBudget {
+        fn new(max_bytes: usize) -> Arc<Self> {
+            Arc::new(Self {
+                max_bytes,
+                used_bytes: AtomicUsize::new(0),
+            })
+        }
+
+        fn used(&self) -> usize {
+            self.used_bytes.load(Ordering::Acquire)
+        }
+    }
+
+    impl FetchMemoryBudget for SharedTestBudget {
+        fn try_reserve(&self, bytes: usize) -> bool {
+            let mut cur = self.used_bytes.load(Ordering::Acquire);
+            loop {
+                let Some(next) = cur.checked_add(bytes) else {
+                    return false;
+                };
+                if next > self.max_bytes {
+                    return false;
+                }
+                match self.used_bytes.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return true,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+
+        fn release(&self, bytes: usize) {
+            self.used_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+
+    let mut payload = Vec::with_capacity(5 * 1024 * 1024);
+    for i in 0..(5 * 1024 * 1024usize) {
+        payload.push(((i.wrapping_mul(2654435761)) ^ (i >> 7)) as u8);
+    }
+    let mut br_wire = Vec::new();
+    {
+        let mut enc = brotli::CompressorWriter::new(&mut br_wire, 64 * 1024, 1, 22);
+        enc.write_all(&payload).unwrap();
+    }
+    let split_at = (br_wire.len() * 3) / 4;
+    assert!(split_at > 1024);
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind shared budget listener");
+    let addr = listener.local_addr().expect("addr");
+    let (release_first_tx, release_first_rx) = std::sync::mpsc::channel::<()>();
+    let br_server = br_wire.clone();
+    let server = thread::spawn(move || {
+        // Connection 1: send first half in chunked framing and keep open until signaled.
+        let (mut s1, _) = listener.accept().unwrap();
+        let mut req = [0u8; 1024];
+        let _ = s1.read(&mut req);
+        let head1 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+            split_at
+        );
+        let _ = s1.write_all(head1.as_bytes());
+        let _ = s1.write_all(&br_server[..split_at]);
+        let _ = s1.write_all(b"\r\n");
+        let _ = s1.flush();
+
+        // Connection 2: send full chunked Brotli stream (will reject on concurrent shared cap).
+        let (mut s2, _) = listener.accept().unwrap();
+        let _ = s2.read(&mut req);
+        let head2 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: {}\r\n\r\n",
+            br_server.len()
+        );
+        let _ = s2.write_all(head2.as_bytes());
+        let _ = s2.write_all(&br_server);
+        let _ = s2.flush();
+        drop(s2);
+
+        // Wait until test drops reader 1 before ending connection 1.
+        let _ = release_first_rx.recv_timeout(Duration::from_secs(5));
+        drop(s1);
+
+        // Connection 3: full valid Brotli response after reader 1 closed (must recover).
+        let (mut s3, _) = listener.accept().unwrap();
+        let _ = s3.read(&mut req);
+        let head3 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: {}\r\n\r\n",
+            br_server.len()
+        );
+        let _ = s3.write_all(head3.as_bytes());
+        let _ = s3.write_all(&br_server);
+        let _ = s3.flush();
+    });
+
+    // 6 MiB shared budget fits one lgwin=22 (~4 MiB) Brotli decoder, rejects two concurrent ones.
+    let shared_budget = SharedTestBudget::new(6 * 1024 * 1024);
+    let budget_dyn: Arc<dyn FetchMemoryBudget> = Arc::clone(&shared_budget) as _;
+    let token = FetchCancelToken::new();
+    let opts = FetchOptions {
+        allow_private_ips: true,
+        ..Default::default()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    let resp1 = fetch_stream_open_with_budget(
+        &format!("http://{addr}/first"),
+        &opts,
+        deadline,
+        &token,
+        Some(Arc::clone(&budget_dyn)),
+    )
+    .unwrap();
+    let mut reader1 = resp1.body.unwrap();
+    let mut read1_bytes = 0usize;
+    while read1_bytes < 2_500_000 {
+        let (chunk1, eof1) = reader1.read_chunk(64 * 1024).unwrap();
+        assert!(!chunk1.is_empty());
+        assert!(!eof1);
+        read1_bytes += chunk1.len();
+    }
+    let live_after_first = shared_budget.used();
+    assert!(
+        live_after_first > 3 * 1024 * 1024 && live_after_first <= 6 * 1024 * 1024,
+        "expected reader1 Brotli cells (~4 MiB) accounted in shared budget, got {live_after_first}"
+    );
+
+    // Second concurrent open reader hits shared 6 MiB cap -> SharedDecompressionMemoryExceeded.
+    let resp2 = fetch_stream_open_with_budget(
+        &format!("http://{addr}/second"),
+        &opts,
+        deadline,
+        &token,
+        Some(Arc::clone(&budget_dyn)),
+    )
+    .unwrap();
+    let mut reader2 = resp2.body.unwrap();
+    let err2 = read_all_chunks(&mut reader2, 4096).expect_err("second concurrent Brotli must fail");
+    assert!(
+        matches!(err2, FetchError::SharedDecompressionMemoryExceeded { .. }),
+        "expected SharedDecompressionMemoryExceeded, got: {err2:?}"
+    );
+    assert_eq!(err2.code(), FetchErrorCode::BodyTooLarge);
+    let err2_msg = err2.to_string();
+    assert!(
+        err2_msg.contains("shared native decompression memory budget")
+            && !err2_msg.contains("byte decoder budget")
+            && !err2_msg.contains("34603008"),
+        "shared-budget refusal must not report unrelated local cap: {err2_msg}"
+    );
+    drop(reader2);
+    assert_eq!(
+        shared_budget.used(),
+        live_after_first,
+        "failed reader2 must roll back/release all cells without disturbing reader1"
+    );
+
+    // Close reader 1 -> shared budget drops cleanly back to 0.
+    drop(reader1);
+    let _ = release_first_tx.send(());
+    assert_eq!(shared_budget.used(), 0);
+
+    // Third reader succeeds completely once budget is freed, then returns budget to 0.
+    let resp3 = fetch_stream_open_with_budget(
+        &format!("http://{addr}/third"),
+        &opts,
+        deadline,
+        &token,
+        Some(budget_dyn),
+    )
+    .unwrap();
+    let decoded3 = read_all_chunks(&mut resp3.body.unwrap(), 16 * 1024).unwrap();
+    assert_eq!(decoded3, payload);
+    assert_eq!(shared_budget.used(), 0);
+
+    let _ = server.join();
 }

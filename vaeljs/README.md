@@ -121,7 +121,7 @@ console.log(res.status, res.json());
 | `vael-env` | Yes | `vael:env` process env store, `PATH` helpers, expansion, and `EnvDiff`. |
 | `vael-error` | Yes | `vael:error` tagged errors, `Panic`, cause chains, and formatting. |
 | `vael-exec` | Yes | `vael:exec` argv-only process execution, `which`, and file locking. |
-| `vael-fetch` | Yes | `vael:fetch` SSRF-guarded HTTP fetch and atomic streaming download. |
+| `vael-fetch` | Yes | `vael:fetch` SSRF-guarded HTTP fetch and atomic streaming download (`allow_private_ips: false` default; global WHATWG `fetch` uses `node-compat` + `vael-fetch` and permits loopback/private IPs). |
 | `vael-fmt` | Yes | `vael:fmt` and its 5 subpaths (`bytes`, `duration`, `inspect`, `printf`, `strip-ansi-code`). |
 | `vael-freebsd` | Yes | Both `vael:freebsd/*` modules (`jails`, `rc`). |
 | `vael-html` | Yes | `vael:html` HTML5 parser, CSS selector queries, and DOM manipulation. |
@@ -137,7 +137,7 @@ console.log(res.status, res.json());
 | `vael-template` | Yes | `vael:template` Go `text/template` + Sprig helpers. |
 | `vael-unix` | Yes | All 3 `vael:unix/*` POSIX modules (`rlimit`, `signals`, `user`). |
 | `vael-win32` | Yes | All 8 `vael:win32/*` Windows host modules and `win32/pe`. |
-| `node-compat` | Yes | Core `node:*` compatibility modules (`42` without `node-http2`, including `node:worker_threads`; `--no-node-compat` to disable at runtime); add `node-http2` for `43` total. Node globals stay off unless `--node-globals` or `VAELJS_NODE_GLOBALS` is set; `--no-node-globals` overrides the env var, and `--no-node-compat` suppresses it. |
+| `node-compat` | Yes | `42` core `node:*` compatibility modules (including `node:worker_threads`, excluding `node:http2`; `--no-node-compat` to disable at runtime) plus default Web/WinterCG globals (`fetch`/`Headers`/`Request`/`Response`, `crypto`/`Crypto`/`SubtleCrypto`/`CryptoKey`, Web Streams, `URL`, `File`, `FormData`, `TextEncoder`, `AbortController`, timers, `performance`, `structuredClone`); add `node-http2` for `43` total. Opt-in Node-specific globals (`global`, `process`, `Buffer`, `setImmediate`, `clearImmediate`) stay off unless `--node-globals` or `VAELJS_NODE_GLOBALS` is set; `--no-node-globals` overrides the env var, and `--no-node-compat` suppresses both layers. |
 | `node-http2` | Yes | Pure-Rust HTTP/2 client for `node:http2`; implies `node-compat`, but `node-compat` alone does not enable it. Server constructors fail closed in Phase 1. |
 | `npm` | Yes | `npm:`, `package.json`, and `vael.lock` CAS resolution. |
 

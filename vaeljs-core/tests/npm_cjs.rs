@@ -170,7 +170,7 @@ exports.tryEscape = function () {
 import def, { add } from "npm:cjs-basic@1.0.0";
 if (globalThis.Buffer !== undefined) throw new Error("Buffer polluted");
 if (globalThis.process !== undefined) throw new Error("process polluted");
-if (globalThis.setTimeout !== undefined) throw new Error("timer polluted");
+if (globalThis.setImmediate !== undefined) throw new Error("setImmediate polluted");
 if (add(1, 2) !== 3) throw new Error("named export");
 if (def.add(2, 3) !== 5) throw new Error("default export");
 if (def.jsonName !== "box") throw new Error("json " + def.jsonName);
@@ -1278,7 +1278,7 @@ if (typeof Readable !== "function") throw new Error("esm Readable");
 if (typeof strictEqual !== "function") throw new Error("esm assert");
 if (globalThis.Buffer !== undefined) throw new Error("Buffer leaked");
 if (globalThis.process !== undefined) throw new Error("process leaked");
-if (globalThis.setTimeout !== undefined) throw new Error("timer leaked");
+if (globalThis.setImmediate !== undefined) throw new Error("setImmediate leaked");
 if (globalThis.EventEmitter !== undefined) throw new Error("EventEmitter leaked");
 const s = shape;
 if (!s.shadow.bufferFn || !s.shadow.processFn || !s.shadow.timerFn || !s.shadow.globalOk || !s.shadow.hi) {

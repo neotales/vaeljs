@@ -51,6 +51,15 @@ const NAMES = [
     "EventTarget",
     "AbortSignal",
     "AbortController",
+    "File",
+    "FormData",
+    "Headers",
+    "Request",
+    "Response",
+    "fetch",
+    "Crypto",
+    "SubtleCrypto",
+    "CryptoKey",
     "structuredClone",
 ];
 
@@ -82,6 +91,8 @@ if (globalThis.URLSearchParams !== urlNs.URLSearchParams) throw new Error("URLSe
 if (globalThis.TextEncoder !== utilNs.TextEncoder) throw new Error("TextEncoder identity");
 if (globalThis.TextDecoder !== utilNs.TextDecoder) throw new Error("TextDecoder identity");
 if (globalThis.crypto !== cryptoNs.webcrypto) throw new Error("crypto identity");
+if (!(globalThis.crypto instanceof globalThis.Crypto)) throw new Error("crypto instanceof Crypto");
+if (!(globalThis.crypto.subtle instanceof globalThis.SubtleCrypto)) throw new Error("subtle instanceof SubtleCrypto");
 if (typeof globalThis.crypto.getRandomValues !== "function") throw new Error("crypto.getRandomValues");
 if (typeof globalThis.crypto.randomUUID !== "function") throw new Error("crypto.randomUUID");
 if (globalThis.crypto.subtle === undefined || globalThis.crypto.subtle === null) {
@@ -111,6 +122,7 @@ const enumerable = new Set([
     "clearImmediate",
     "crypto",
     "performance",
+    "fetch",
     "structuredClone",
 ]);
 const accessorWithSet = new Set(["process", "Buffer", "performance"]);
