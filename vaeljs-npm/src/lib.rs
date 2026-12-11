@@ -61,8 +61,9 @@ pub use semver as npm_semver;
 
 pub use cas::{CasDigest, CasError, CasStore, sha256_hex};
 pub use exports::{
-    ACTIVE_CONDITIONS, ExportsError, ExportsResolver, NODE_IMPORT_CONDITIONS, NpmImportTarget,
-    PackageImportTarget, REQUIRE_CONDITIONS, ResolveMode, ResolvedNpmTarget, ResolvedPackageFile,
+    ACTIVE_CONDITIONS, CjsDiscoveryBudget, ExportsError, ExportsResolver,
+    MAX_CJS_DISCOVERY_METADATA_BYTES, NODE_IMPORT_CONDITIONS, NpmImportTarget, PackageImportTarget,
+    REQUIRE_CONDITIONS, ResolveMode, ResolvedNpmTarget, ResolvedPackageFile,
 };
 pub use github_install::{
     FetchedGithubPackage, GithubArchiveIngestor, GithubPackageClient, GithubPkgImport,
@@ -97,8 +98,8 @@ pub use package_json::{
 pub use resolver::{
     DEFAULT_REGISTRY_ORIGIN, LoadedNpmModule, MAX_DISCOVERY_DEPTH, NpmCjsTarget, NpmGraphResolver,
     NpmReferrerResolution, NpmRegistry, NpmResolveOutcome, NpmResolvedFile, NpmRootRequest,
-    Packument, PackumentDist, PackumentVersion, ProjectPackageResolver, ProjectResolution,
-    RemoteNpmRegistry, ResolvedNpmGraph, ResolvedNpmPackage, ResolverError,
+    Packument, PackumentDist, PackumentProvenance, PackumentVersion, ProjectPackageResolver,
+    ProjectResolution, RemoteNpmRegistry, ResolvedNpmGraph, ResolvedNpmPackage, ResolverError,
     load_locked_npm_package, resolve_requests_with_lockfile,
     resolve_requests_with_lockfile_and_npmrc,
 };

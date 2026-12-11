@@ -70,6 +70,14 @@ pub struct NpmLimits {
     /// Maximum packument JSON size in bytes (default 16 MiB).
     pub max_packument_bytes: usize,
     /// Maximum resolved package instances in one graph (default 2,048).
+    ///
+    /// Also derives the cumulative graph-resolution work budget
+    /// (`16 * max_graph_packages` steps, defaulting to 32,768), which bounds
+    /// registry queries, manifest preparation, dependency edges, memoization
+    /// comparisons, root deferrals, topological ordering, and peer-context
+    /// propagation before
+    /// [`ResolverError::WorkBudgetExceeded`](crate::ResolverError::WorkBudgetExceeded)
+    /// is returned.
     pub max_graph_packages: usize,
 }
 

@@ -8,7 +8,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use sha2::{Digest, Sha256};
 
@@ -70,6 +71,7 @@ pub struct CasDigest {
 pub struct CasStore {
     cache_root: PathBuf,
     max_file_bytes: usize,
+    read_count: Arc<AtomicUsize>,
 }
 
 impl CasStore {
@@ -78,7 +80,18 @@ impl CasStore {
         Self {
             cache_root: cache_root.into(),
             max_file_bytes: DEFAULT_MAX_CAS_FILE_BYTES,
+            read_count: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Returns the total number of disk-backed verified reads attempted via
+    /// [`Self::read_verified`] or [`Self::read_verified_bounded`] across all
+    /// clones of this store.
+    ///
+    /// Pre-read size rejections and cache hits do not increment this counter.
+    #[must_use]
+    pub fn verified_read_count(&self) -> usize {
+        self.read_count.load(Ordering::Relaxed)
     }
 
     /// Overrides the maximum file size accepted on CAS reads and writes.
@@ -223,19 +236,33 @@ impl CasStore {
         expected_sha256_hex: &str,
         expected_size: u64,
     ) -> Result<Vec<u8>, CasError> {
+        self.read_verified_bounded(expected_sha256_hex, expected_size, self.max_file_bytes)
+    }
+
+    /// Reads a CAS object like [`Self::read_verified`], rejecting objects
+    /// whose `expected_size` or on-disk size exceeds `min(self.max_file_bytes, max_bytes)`
+    /// BEFORE reading bytes from disk.
+    pub fn read_verified_bounded(
+        &self,
+        expected_sha256_hex: &str,
+        expected_size: u64,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, CasError> {
         validate_sha256_hex(expected_sha256_hex)?;
-        if expected_size > self.max_file_bytes as u64 {
+        let effective_limit = self.max_file_bytes.min(max_bytes);
+        if expected_size > effective_limit as u64 {
             return Err(CasError::TooLarge {
                 size: expected_size,
-                limit: self.max_file_bytes as u64,
+                limit: effective_limit as u64,
             });
         }
         let path = self.blob_path(expected_sha256_hex)?;
+        self.read_count.fetch_add(1, Ordering::Relaxed);
         match read_verified_file(
             &path,
             expected_sha256_hex,
             Some(expected_size),
-            self.max_file_bytes,
+            effective_limit,
         ) {
             Err(CasError::Io {
                 operation: "open", ..

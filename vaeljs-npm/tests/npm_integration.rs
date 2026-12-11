@@ -3492,3 +3492,2008 @@ fn peer_alias_to_a_dist_tag_is_rejected_on_install() {
         "{err}"
     );
 }
+
+#[test]
+fn root_peer_topo_order_or_ranges_and_optional_alias_peers_resolve() {
+    use vaeljs_npm::{NpmRootRequest, VersionConstraint};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(tmp.path());
+    let mut reg = MockRegistry::new();
+
+    // Bug 1a: `eslint` has an optional peer `jiti`, so `eslint` and `utils` both
+    // have non-empty `peerDependencies`; `react-dom` peers on `react`, so
+    // `react-dom` and `@radix-ui/react-primitive` both have non-empty `peerDependencies`.
+    reg.publish_simple(
+        "react",
+        "19.3.1",
+        true,
+        r#"{"name":"react","version":"19.3.1","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const ver = '19.3.1';\n")],
+    );
+    reg.publish_simple(
+        "react-dom",
+        "19.3.1",
+        true,
+        r#"{"name":"react-dom","version":"19.3.1","type":"module","main":"index.js","peerDependencies":{"react":"^19.3.1"}}"#,
+        &[("index.js", "import 'react'; export const dom = true;\n")],
+    );
+    reg.publish_simple(
+        "@radix-ui/react-primitive",
+        "2.2.3",
+        true,
+        r#"{"name":"@radix-ui/react-primitive","version":"2.2.3","type":"module","main":"index.js","peerDependencies":{"react":"^16.8 || ^17.0 || ^18.0 || ^19.0 || ^19.0.0-rc","react-dom":"^16.8 || ^17.0 || ^18.0 || ^19.0 || ^19.0.0-rc"}}"#,
+        &[("index.js", "import 'react-dom'; export const Primitive = {};\n")],
+    );
+    reg.publish_simple(
+        "eslint",
+        "10.16.0",
+        true,
+        r#"{"name":"eslint","version":"10.16.0","type":"module","main":"index.js","peerDependencies":{"jiti":"*"},"peerDependenciesMeta":{"jiti":{"optional":true}}}"#,
+        &[("index.js", "export const lint = true;\n")],
+    );
+    reg.publish_simple(
+        "@eslint-community/eslint-utils",
+        "4.10.1",
+        true,
+        r#"{"name":"@eslint-community/eslint-utils","version":"4.10.1","type":"module","main":"index.js","peerDependencies":{"eslint":"^6.0.0 || ^7.0.0 || >=8.0.0"}}"#,
+        &[("index.js", "import 'eslint'; export const util = true;\n")],
+    );
+    // Transitive root peer test: `wrapper` has no direct `peerDependencies`,
+    // depends on `@eslint-community/eslint-utils`, and appears BEFORE `eslint`.
+    reg.publish_simple(
+        "eslint-wrapper",
+        "1.0.0",
+        true,
+        r#"{"name":"eslint-wrapper","version":"1.0.0","type":"module","main":"index.js","dependencies":{"@eslint-community/eslint-utils":"4.10.1"}}"#,
+        &[("index.js", "export * from '@eslint-community/eslint-utils';\n")],
+    );
+    // Bug 1b: optional `npm:` alias peer incompatible with present `typescript@6.0.3`
+    // must be omitted cleanly instead of failing with `PeerDependencyMismatch`.
+    reg.publish_simple(
+        "typescript",
+        "6.0.3",
+        true,
+        r#"{"name":"typescript","version":"6.0.3","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const ts = '6.0.3';\n")],
+    );
+    reg.publish_simple(
+        "@typescript-eslint/typescript-estree",
+        "8.75.0",
+        true,
+        r#"{"name":"@typescript-eslint/typescript-estree","version":"8.75.0","type":"module","main":"index.js","peerDependencies":{"typescript":">=4.8.4 <6.1.0","@typescript/native":"npm:typescript@>=7.1.0-dev.20261009.1 || >=7.1.0-beta <7.1.0-dev"},"peerDependenciesMeta":{"@typescript/native":{"optional":true}}}"#,
+        &[("index.js", "import 'typescript'; export const parse = true;\n")],
+    );
+    // Incompatible non-alias optional peer must also be omitted cleanly without failing.
+    reg.publish_simple(
+        "opt-incompatible",
+        "1.0.0",
+        true,
+        r#"{"name":"opt-incompatible","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"react":"^18.0.0"},"peerDependenciesMeta":{"react":{"optional":true}}}"#,
+        &[("index.js", "export const ok = true;\n")],
+    );
+
+    let resolver = NpmGraphResolver::new(&reg, cas);
+    let req = |name: &str, ver: &str| NpmRootRequest {
+        name: PackageName::parse(name).unwrap(),
+        constraint: VersionConstraint::parse(ver).unwrap(),
+        optional: false,
+    };
+
+    // Put peer-requiring package BEFORE its peers (just like `npm_loader` and alphabetical BTreeMap!).
+    let graph = resolver
+        .resolve_requests(&[
+            req("@radix-ui/react-primitive", "2.2.3"),
+            req("react", "19.3.1"),
+            req("react-dom", "19.3.1"),
+            req("eslint-wrapper", "1.0.0"),
+            req("eslint", "10.16.0"),
+            req("@typescript-eslint/typescript-estree", "8.75.0"),
+            req("typescript", "6.0.3"),
+            req("opt-incompatible", "1.0.0"),
+        ])
+        .expect("root peer topological ordering and optional peers must resolve");
+
+    let prim = graph
+        .instances()
+        .values()
+        .find(|p| p.name.as_str() == "@radix-ui/react-primitive")
+        .unwrap();
+    assert!(
+        prim.peer_dependencies
+            .get(&PackageName::parse("react-dom").unwrap())
+            .and_then(|v| v.as_deref())
+            .is_some_and(|id| id.starts_with("react-dom@19.3.1")),
+        "{:?}",
+        prim.peer_dependencies
+    );
+
+    let estree = graph
+        .instances()
+        .values()
+        .find(|p| p.name.as_str() == "@typescript-eslint/typescript-estree")
+        .unwrap();
+    assert_eq!(
+        estree
+            .peer_dependencies
+            .get(&PackageName::parse("@typescript/native").unwrap()),
+        Some(&None),
+        "incompatible optional alias peer must be omitted"
+    );
+
+    let opt_incomp = graph
+        .instances()
+        .values()
+        .find(|p| p.name.as_str() == "opt-incompatible")
+        .unwrap();
+    assert_eq!(
+        opt_incomp
+            .peer_dependencies
+            .get(&PackageName::parse("react").unwrap()),
+        Some(&None),
+        "incompatible optional peer must be omitted"
+    );
+}
+
+#[test]
+fn twenty_layer_diamond_graph_dedups_and_preserves_peer_isolation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(tmp.path());
+    let mut reg = MockRegistry::new();
+
+    // 20-layer diamond: layer i depends on both layer (i+1)-a and (i+1)-b.
+    // Without memoization, DFS visits 2^20 = 1,048,576 paths and exceeds 2048!
+    reg.publish_simple(
+        "d-leaf",
+        "1.0.0",
+        true,
+        r#"{"name":"d-leaf","version":"1.0.0","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const v = 1;\n")],
+    );
+    reg.publish_simple(
+        "d-19-a",
+        "1.0.0",
+        true,
+        r#"{"name":"d-19-a","version":"1.0.0","type":"module","main":"index.js","dependencies":{"d-leaf":"1.0.0"}}"#,
+        &[("index.js", "export const a = 1;\n")],
+    );
+    reg.publish_simple(
+        "d-19-b",
+        "1.0.0",
+        true,
+        r#"{"name":"d-19-b","version":"1.0.0","type":"module","main":"index.js","dependencies":{"d-leaf":"1.0.0"}}"#,
+        &[("index.js", "export const b = 1;\n")],
+    );
+    for layer in (1..19).rev() {
+        let next_a = format!("d-{}-a", layer + 1);
+        let next_b = format!("d-{}-b", layer + 1);
+        for side in ['a', 'b'] {
+            let name = format!("d-{layer}-{side}");
+            let pj = format!(
+                r#"{{"name":"{name}","version":"1.0.0","type":"module","main":"index.js","dependencies":{{"{next_a}":"1.0.0","{next_b}":"1.0.0"}}}}"#
+            );
+            reg.publish_simple(
+                &name,
+                "1.0.0",
+                true,
+                &pj,
+                &[("index.js", "export const ok = true;\n")],
+            );
+        }
+    }
+    reg.publish_simple(
+        "d-root",
+        "1.0.0",
+        true,
+        r#"{"name":"d-root","version":"1.0.0","type":"module","main":"index.js","dependencies":{"d-1-a":"1.0.0","d-1-b":"1.0.0"}}"#,
+        &[("index.js", "export const root = true;\n")],
+    );
+
+    let resolver = NpmGraphResolver::new(&reg, cas.clone());
+    let spec = NpmSpecifier::parse("npm:d-root@1.0.0").unwrap();
+    let graph = resolver
+        .resolve_specifiers(&[spec])
+        .expect("20-layer diamond must resolve well within 2048 node limit");
+    // 1 root + 19*2 intermediates + 1 leaf = 40 unique instances.
+    assert_eq!(graph.instances().len(), 40);
+
+    // Also verify memoization preserves distinct peer contexts when a shared
+    // subgraph transitively consumes different peer versions.
+    let mut peer_reg = MockRegistry::new();
+    peer_reg.publish_simple(
+        "peer-host",
+        "1.0.0",
+        false,
+        r#"{"name":"peer-host","version":"1.0.0","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const v = 1;\n")],
+    );
+    peer_reg.publish_simple(
+        "peer-host",
+        "2.0.0",
+        true,
+        r#"{"name":"peer-host","version":"2.0.0","type":"module","main":"index.js"}"#,
+        &[("index.js", "export const v = 2;\n")],
+    );
+    peer_reg.publish_simple(
+        "peer-leaf",
+        "1.0.0",
+        true,
+        r#"{"name":"peer-leaf","version":"1.0.0","type":"module","main":"index.js","peerDependencies":{"peer-host":"*"}}"#,
+        &[("index.js", "import 'peer-host'; export const leaf = true;\n")],
+    );
+    peer_reg.publish_simple(
+        "shared-mid",
+        "1.0.0",
+        true,
+        r#"{"name":"shared-mid","version":"1.0.0","type":"module","main":"index.js","dependencies":{"peer-leaf":"1.0.0"}}"#,
+        &[("index.js", "import 'peer-leaf'; export const mid = true;\n")],
+    );
+    peer_reg.publish_simple(
+        "app-v1",
+        "1.0.0",
+        true,
+        r#"{"name":"app-v1","version":"1.0.0","type":"module","main":"index.js","dependencies":{"peer-host":"1.0.0","shared-mid":"1.0.0"}}"#,
+        &[("index.js", "export const a = 1;\n")],
+    );
+    peer_reg.publish_simple(
+        "app-v2",
+        "1.0.0",
+        true,
+        r#"{"name":"app-v2","version":"1.0.0","type":"module","main":"index.js","dependencies":{"peer-host":"2.0.0","shared-mid":"1.0.0"}}"#,
+        &[("index.js", "export const a = 2;\n")],
+    );
+    let peer_resolver = NpmGraphResolver::new(&peer_reg, cas);
+    let peer_graph = peer_resolver
+        .resolve_specifiers(&[
+            NpmSpecifier::parse("npm:app-v1@1.0.0").unwrap(),
+            NpmSpecifier::parse("npm:app-v2@1.0.0").unwrap(),
+        ])
+        .unwrap();
+    let mid_instances: Vec<_> = peer_graph
+        .instances()
+        .values()
+        .filter(|p| p.name.as_str() == "shared-mid")
+        .collect();
+    assert_eq!(
+        mid_instances.len(),
+        2,
+        "shared subgraph with differing transitive peers must not collapse across peer contexts"
+    );
+}
+
+#[test]
+fn oversized_packument_falls_back_to_single_version_endpoint() {
+    use std::io::Cursor;
+    use std::sync::{Arc, Mutex};
+
+    use vaeljs_npm::{NpmRootRequest, RemoteNpmRegistry, VersionConstraint};
+    use vaeljs_remote::{
+        RemoteClient, RemoteOptions, RemoteRequest, RemoteResponse, RemoteTransport,
+    };
+
+    struct OversizedPackTransport {
+        seen_urls: Mutex<Vec<String>>,
+    }
+    impl RemoteTransport for OversizedPackTransport {
+        fn get(&self, request: &RemoteRequest<'_>) -> Result<RemoteResponse, String> {
+            let url_str = request.url.to_string();
+            self.seen_urls.lock().unwrap().push(url_str.clone());
+            if url_str.ends_with("/giant") {
+                return Ok(RemoteResponse {
+                    status: 200,
+                    location: None,
+                    declared_length: Some(25_822_546),
+                    etag: None,
+                    last_modified: None,
+                    cache_control: Some("no-store".to_owned()),
+                    date: None,
+                    age: None,
+                    content_type: Some("application/vnd.npm.install-v1+json".to_owned()),
+                    body: Box::new(Cursor::new(Vec::new())),
+                });
+            }
+            if url_str.ends_with("/giant/16.5.1") || url_str.ends_with("/giant/latest") {
+                let body = br#"{
+                    "name":"giant",
+                    "version":"16.5.1",
+                    "dependencies":{"dep":"^1.0.0"},
+                    "peerDependencies":{"react":"^19.0.0"},
+                    "peerDependenciesMeta":{"react":{"optional":true}},
+                    "dist":{"tarball":"https://registry.npmjs.org/giant/-/giant-16.5.1.tgz","integrity":"sha512-x"}
+                }"#
+                .to_vec();
+                return Ok(RemoteResponse {
+                    status: 200,
+                    location: None,
+                    declared_length: Some(body.len() as u64),
+                    etag: None,
+                    last_modified: None,
+                    cache_control: Some("no-store".to_owned()),
+                    date: None,
+                    age: None,
+                    content_type: Some("application/json".to_owned()),
+                    body: Box::new(Cursor::new(body)),
+                });
+            }
+            Ok(RemoteResponse {
+                status: 404,
+                location: None,
+                declared_length: Some(0),
+                etag: None,
+                last_modified: None,
+                cache_control: Some("no-store".to_owned()),
+                date: None,
+                age: None,
+                content_type: Some("application/json".to_owned()),
+                body: Box::new(Cursor::new(Vec::new())),
+            })
+        }
+    }
+
+    let transport = Arc::new(OversizedPackTransport {
+        seen_urls: Mutex::new(Vec::new()),
+    });
+    let client =
+        RemoteClient::with_transport(RemoteOptions::new().without_cache(), transport.clone());
+    let registry = RemoteNpmRegistry::with_client("https://registry.npmjs.org", client);
+    let pkg = PackageName::parse("giant").unwrap();
+
+    // Direct `fetch_packument` stays bounded by 16 MiB.
+    assert!(registry.fetch_packument(&pkg).is_err());
+
+    // Exact version and dist-tag fall back to `/<pkg>/<version_or_tag>` under 16 MiB.
+    let exact = registry
+        .fetch_packument_for_constraint(&pkg, &VersionConstraint::parse("16.5.1").unwrap())
+        .expect("exact version fallback");
+    assert_eq!(
+        exact.versions["16.5.1"]
+            .dependencies
+            .get("dep")
+            .map(String::as_str),
+        Some("^1.0.0")
+    );
+    assert!(exact.versions["16.5.1"].peer_dependencies_meta["react"].optional);
+
+    let latest = registry
+        .fetch_packument_for_constraint(&pkg, &VersionConstraint::parse("latest").unwrap())
+        .expect("dist-tag fallback");
+    assert_eq!(
+        latest.dist_tags.get("latest").map(String::as_str),
+        Some("16.5.1")
+    );
+
+    // Arbitrary SemVer ranges still respect the 16 MiB cap rather than guessing.
+    assert!(
+        registry
+            .fetch_packument_for_constraint(&pkg, &VersionConstraint::parse("^16.0.0").unwrap())
+            .is_err()
+    );
+
+    // Ensure `NpmRootRequest` constraint works end-to-end.
+    let req =
+        NpmRootRequest::from_specifier(&NpmSpecifier::parse("npm:giant@16.5.1").unwrap()).unwrap();
+    assert_eq!(req.constraint.to_string(), "16.5.1");
+    let seen = transport.seen_urls.lock().unwrap();
+    assert!(seen.iter().any(|u| u.ends_with("/giant/16.5.1")));
+    assert!(seen.iter().any(|u| u.ends_with("/giant/latest")));
+}
+
+#[test]
+fn transitive_alias_peer_retry_handles_both_orders_and_preserves_precedence() {
+    let mut reg = MockRegistry::new();
+    reg.publish_simple(
+        "wrapper",
+        "1.0.0",
+        true,
+        r#"{"name":"wrapper","version":"1.0.0","exports":"./index.js","dependencies":{"consumer":"1.0.0"}}"#,
+        &[("index.js", "module.exports = require('consumer');\n")],
+    );
+    reg.publish_simple(
+        "consumer",
+        "1.0.0",
+        true,
+        r#"{"name":"consumer","version":"1.0.0","exports":"./index.js","peerDependencies":{"host-alias":"npm:host@^1.0.0"}}"#,
+        &[("index.js", "module.exports = require('host-alias');\n")],
+    );
+    reg.publish_simple(
+        "host",
+        "1.0.0",
+        false,
+        r#"{"name":"host","version":"1.0.0","exports":"./index.js"}"#,
+        &[("index.js", "module.exports = { ver: '1.0.0' };\n")],
+    );
+    reg.publish_simple(
+        "host",
+        "2.0.0",
+        true,
+        r#"{"name":"host","version":"2.0.0","exports":"./index.js"}"#,
+        &[("index.js", "module.exports = { ver: '2.0.0' };\n")],
+    );
+    reg.publish_simple(
+        "host-alias",
+        "1.0.0",
+        true,
+        r#"{"name":"host-alias","version":"1.0.0","exports":"./index.js"}"#,
+        &[("index.js", "module.exports = { realAliasPkg: true };\n")],
+    );
+
+    for specs in [
+        ["npm:wrapper@1.0.0", "npm:host@1.0.0"],
+        ["npm:host@1.0.0", "npm:wrapper@1.0.0"],
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = CasStore::new(tmp.path());
+        let resolver = NpmGraphResolver::new(&reg, cas);
+        let parsed: Vec<_> = specs
+            .iter()
+            .map(|s| NpmSpecifier::parse(s).unwrap())
+            .collect();
+        let graph = resolver.resolve_specifiers(&parsed).unwrap();
+        let consumer = graph
+            .instances()
+            .values()
+            .find(|p| p.name.as_str() == "consumer")
+            .expect("consumer instance");
+        let bound = consumer
+            .peer_dependencies
+            .get(&PackageName::parse("host-alias").unwrap())
+            .and_then(|v| v.as_deref());
+        assert_eq!(bound, Some("host@1.0.0~0"), "{specs:?}");
+    }
+
+    // Precedence: if a sibling root actually matches the binding name `host-alias`,
+    // retry must prefer `host-alias` over falling back to `host`, regardless of order.
+    for specs in [
+        [
+            "npm:wrapper@1.0.0",
+            "npm:host-alias@1.0.0",
+            "npm:host@1.0.0",
+        ],
+        [
+            "npm:wrapper@1.0.0",
+            "npm:host@1.0.0",
+            "npm:host-alias@1.0.0",
+        ],
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = CasStore::new(tmp.path());
+        let resolver = NpmGraphResolver::new(&reg, cas);
+        let parsed: Vec<_> = specs
+            .iter()
+            .map(|s| NpmSpecifier::parse(s).unwrap())
+            .collect();
+        let err = resolver
+            .resolve_specifiers(&parsed)
+            .expect_err("visible host-alias must not be bypassed in favor of host");
+        assert!(
+            matches!(err, ResolverError::UnresolvedTarget { ref reason } if reason.contains("different package")),
+            "{specs:?}: {err:?}"
+        );
+    }
+
+    // Incompatible `host@2.0.0` still surfaces `PeerDependencyMismatch` on `host-alias`.
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(tmp.path());
+    let resolver = NpmGraphResolver::new(&reg, cas);
+    let err = resolver
+        .resolve_specifiers(&[
+            NpmSpecifier::parse("npm:wrapper@1.0.0").unwrap(),
+            NpmSpecifier::parse("npm:host@2.0.0").unwrap(),
+        ])
+        .expect_err("host@2.0.0 fails ^1.0.0 peer constraint");
+    assert!(
+        matches!(
+            err,
+            ResolverError::PeerDependencyMismatch {
+                ref peer,
+                ref found_version,
+                ..
+            } if peer == "host-alias" && found_version == "2.0.0"
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn shared_parent_with_incompatible_optional_and_required_peer_preserves_distinct_contexts() {
+    let mut reg = MockRegistry::new();
+    for ver in ["1.0.0", "2.0.0"] {
+        reg.publish_simple(
+            "p",
+            ver,
+            ver == "2.0.0",
+            &format!(r#"{{"name":"p","version":"{ver}","exports":"./index.js"}}"#),
+            &[("index.js", &format!("exports.ver = '{ver}';\n"))],
+        );
+    }
+    // `a-opt-child` sorts before `b-req-child`; its optional peer `p` rejects both 1.0.0 and 2.0.0
+    // so it always resolves `p` to None, while `b-req-child` binds `p` to 1.0.0 or 2.0.0.
+    reg.publish_simple(
+        "a-opt-child",
+        "1.0.0",
+        true,
+        r#"{"name":"a-opt-child","version":"1.0.0","exports":"./index.js","peerDependencies":{"p":"^99.0.0"},"peerDependenciesMeta":{"p":{"optional":true}}}"#,
+        &[("index.js", "exports.opt = true;\n")],
+    );
+    reg.publish_simple(
+        "b-req-child",
+        "1.0.0",
+        true,
+        r#"{"name":"b-req-child","version":"1.0.0","exports":"./index.js","peerDependencies":{"p":"^1.0.0 || ^2.0.0"}}"#,
+        &[("index.js", "module.exports = require('p');\n")],
+    );
+    reg.publish_simple(
+        "shared-parent",
+        "1.0.0",
+        true,
+        r#"{"name":"shared-parent","version":"1.0.0","exports":"./index.js","dependencies":{"a-opt-child":"1.0.0","b-req-child":"1.0.0"}}"#,
+        &[("index.js", "exports.req = require('b-req-child');\n")],
+    );
+    reg.publish_simple(
+        "outer-v1",
+        "1.0.0",
+        true,
+        r#"{"name":"outer-v1","version":"1.0.0","exports":"./index.js","dependencies":{"p":"1.0.0","shared-parent":"1.0.0"}}"#,
+        &[("index.js", "exports.shared = require('shared-parent');\n")],
+    );
+    reg.publish_simple(
+        "outer-v2",
+        "1.0.0",
+        true,
+        r#"{"name":"outer-v2","version":"1.0.0","exports":"./index.js","dependencies":{"p":"2.0.0","shared-parent":"1.0.0"}}"#,
+        &[("index.js", "exports.shared = require('shared-parent');\n")],
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(tmp.path());
+    let resolver = NpmGraphResolver::new(&reg, cas);
+    let graph = resolver
+        .resolve_specifiers(&[
+            NpmSpecifier::parse("npm:outer-v1@1.0.0").unwrap(),
+            NpmSpecifier::parse("npm:outer-v2@1.0.0").unwrap(),
+        ])
+        .unwrap();
+
+    let p_name = PackageName::parse("p").unwrap();
+    let sp_name = PackageName::parse("shared-parent").unwrap();
+    let req_name = PackageName::parse("b-req-child").unwrap();
+    let opt_name = PackageName::parse("a-opt-child").unwrap();
+
+    let sp_for_outer = |outer_name: &str| -> String {
+        graph
+            .instances()
+            .values()
+            .find(|p| p.name.as_str() == outer_name)
+            .expect("outer package")
+            .dependencies[&sp_name]
+            .clone()
+    };
+    let sp1 = sp_for_outer("outer-v1");
+    let sp2 = sp_for_outer("outer-v2");
+    assert_ne!(
+        sp1, sp2,
+        "shared-parent instances under outer-v1 and outer-v2 must not collide"
+    );
+
+    let req1 = &graph.instances()[&sp1].dependencies[&req_name];
+    let req2 = &graph.instances()[&sp2].dependencies[&req_name];
+    assert_ne!(req1, req2);
+    assert_eq!(
+        graph.instances()[req1].peer_dependencies[&p_name].as_deref(),
+        Some("p@1.0.0~0")
+    );
+    assert_eq!(
+        graph.instances()[req2].peer_dependencies[&p_name].as_deref(),
+        Some("p@2.0.0~0")
+    );
+
+    for sp_id in [&sp1, &sp2] {
+        let opt_id = &graph.instances()[sp_id].dependencies[&opt_name];
+        assert!(graph.instances()[opt_id].peer_dependencies[&p_name].is_none());
+    }
+}
+
+#[test]
+fn cumulative_work_budget_caps_wide_manifests_and_optional_roots_and_topo_orders_cleanly() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingRegistry {
+        inner: MockRegistry,
+        packument_calls: AtomicUsize,
+    }
+
+    impl NpmRegistry for CountingRegistry {
+        fn registry_origin(&self) -> &str {
+            self.inner.registry_origin()
+        }
+
+        fn fetch_packument(&self, package_name: &PackageName) -> Result<Packument, ResolverError> {
+            self.packument_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.fetch_packument(package_name)
+        }
+
+        fn fetch_tarball(
+            &self,
+            tarball_url: &str,
+            integrity: &str,
+        ) -> Result<Vec<u8>, ResolverError> {
+            self.inner.fetch_tarball(tarball_url, integrity)
+        }
+    }
+
+    let mut base = MockRegistry::new();
+    let mut opt_map = String::new();
+    for i in 0..50 {
+        let name = format!("opt-{i:02}");
+        base.publish_simple(
+            &name,
+            "1.0.0",
+            true,
+            &format!(r#"{{"name":"{name}","version":"1.0.0","exports":"./index.js"}}"#),
+            &[("index.js", "exports.ok = true;\n")],
+        );
+        if i < 40 {
+            if !opt_map.is_empty() {
+                opt_map.push(',');
+            }
+            opt_map.push_str(&format!(r#""{name}":"1.0.0""#));
+        }
+    }
+    base.publish_simple(
+        "wide",
+        "1.0.0",
+        true,
+        &format!(
+            r#"{{"name":"wide","version":"1.0.0","exports":"./index.js","optionalDependencies":{{{opt_map}}}}}"#
+        ),
+        &[("index.js", "exports.wide = true;\n")],
+    );
+
+    // Wide optionalDependencies inside a single node must fail before fetching all 40 children.
+    let tmp1 = tempfile::tempdir().unwrap();
+    let reg1 = CountingRegistry {
+        inner: base,
+        packument_calls: AtomicUsize::new(0),
+    };
+    let resolver1 =
+        NpmGraphResolver::new(&reg1, CasStore::new(tmp1.path())).with_limits(NpmLimits {
+            max_graph_packages: 2,
+            ..NpmLimits::default()
+        });
+    let err1 = resolver1
+        .resolve_specifiers(&[NpmSpecifier::parse("npm:wide@1.0.0").unwrap()])
+        .expect_err("wide optional manifest must trip cumulative step budget");
+    assert!(matches!(
+        err1,
+        ResolverError::WorkBudgetExceeded { limit: 32 }
+    ));
+    assert!(
+        reg1.packument_calls.load(Ordering::Relaxed) < 35,
+        "step budget must stop before fetching all 40 optional deps: {}",
+        reg1.packument_calls.load(Ordering::Relaxed)
+    );
+
+    // Wide optional root request list must also fail before fetching all 50 roots.
+    reg1.packument_calls.store(0, Ordering::Relaxed);
+    let tmp2 = tempfile::tempdir().unwrap();
+    let resolver2 =
+        NpmGraphResolver::new(&reg1, CasStore::new(tmp2.path())).with_limits(NpmLimits {
+            max_graph_packages: 2,
+            ..NpmLimits::default()
+        });
+    let roots: Vec<_> = (0..50)
+        .map(|i| vaeljs_npm::NpmRootRequest {
+            name: PackageName::parse(&format!("opt-{i:02}")).unwrap(),
+            constraint: vaeljs_npm::VersionConstraint::parse("1.0.0").unwrap(),
+            optional: true,
+        })
+        .collect();
+    let err2 = resolver2
+        .resolve_requests(&roots)
+        .expect_err("wide root list must trip cumulative step budget");
+    assert!(matches!(
+        err2,
+        ResolverError::WorkBudgetExceeded { limit: 32 }
+    ));
+    assert!(
+        reg1.packument_calls.load(Ordering::Relaxed) < 35,
+        "step budget must stop before fetching all 50 optional roots: {}",
+        reg1.packument_calls.load(Ordering::Relaxed)
+    );
+
+    // Iterative Kahn topological sort over sibling chains + mutual peer cycle.
+    let mut topo_reg = MockRegistry::new();
+    let mut top_deps = Vec::new();
+    for i in 0..25 {
+        let name = format!("c-{i:02}");
+        top_deps.push(format!(r#""{name}":"1.0.0""#));
+        let peers = match i {
+            20 => r#","peerDependencies":{"c-05":"1.0.0"}"#,
+            5 => r#","peerDependencies":{"c-15":"1.0.0"}"#,
+            15 => r#","peerDependencies":{"c-00":"1.0.0"}"#,
+            _ => "",
+        };
+        topo_reg.publish_simple(
+            &name,
+            "1.0.0",
+            true,
+            &format!(r#"{{"name":"{name}","version":"1.0.0","exports":"./index.js"{peers}}}"#),
+            &[("index.js", "exports.ok = true;\n")],
+        );
+    }
+    topo_reg.publish_simple(
+        "cyc-a",
+        "1.0.0",
+        true,
+        r#"{"name":"cyc-a","version":"1.0.0","exports":"./index.js","peerDependencies":{"cyc-b":"1.0.0"},"peerDependenciesMeta":{"cyc-b":{"optional":true}}}"#,
+        &[("index.js", "exports.a = true;\n")],
+    );
+    topo_reg.publish_simple(
+        "cyc-b",
+        "1.0.0",
+        true,
+        r#"{"name":"cyc-b","version":"1.0.0","exports":"./index.js","peerDependencies":{"cyc-a":"1.0.0"}}"#,
+        &[("index.js", "exports.b = true;\n")],
+    );
+    top_deps.push(r#""cyc-a":"1.0.0""#.to_owned());
+    top_deps.push(r#""cyc-b":"1.0.0""#.to_owned());
+    topo_reg.publish_simple(
+        "top",
+        "1.0.0",
+        true,
+        &format!(
+            r#"{{"name":"top","version":"1.0.0","exports":"./index.js","dependencies":{{{}}}}}"#,
+            top_deps.join(",")
+        ),
+        &[("index.js", "exports.top = true;\n")],
+    );
+
+    let tmp3 = tempfile::tempdir().unwrap();
+    let graph = NpmGraphResolver::new(&topo_reg, CasStore::new(tmp3.path()))
+        .resolve_specifiers(&[NpmSpecifier::parse("npm:top@1.0.0").unwrap()])
+        .unwrap();
+    let c05 = graph
+        .instances()
+        .values()
+        .find(|p| p.name.as_str() == "c-05")
+        .unwrap();
+    let c20 = graph
+        .instances()
+        .values()
+        .find(|p| p.name.as_str() == "c-20")
+        .unwrap();
+    assert_eq!(
+        c20.peer_dependencies[&PackageName::parse("c-05").unwrap()].as_deref(),
+        Some(c05.instance_id.as_str())
+    );
+    let cyc_a = graph
+        .instances()
+        .values()
+        .find(|p| p.name.as_str() == "cyc-a")
+        .unwrap();
+    let cyc_b = graph
+        .instances()
+        .values()
+        .find(|p| p.name.as_str() == "cyc-b")
+        .unwrap();
+    assert!(
+        cyc_a.peer_dependencies[&PackageName::parse("cyc-b").unwrap()].is_none(),
+        "deterministic Kahn cycle-breaker selects cyc-a first and omits its optional peer cyc-b"
+    );
+    assert_eq!(
+        cyc_b.peer_dependencies[&PackageName::parse("cyc-a").unwrap()].as_deref(),
+        Some(cyc_a.instance_id.as_str())
+    );
+}
+
+#[test]
+fn oversized_packument_end_to_end_remembers_full_endpoint_provenance_and_strips_redirect_auth() {
+    use std::io::Cursor;
+    use std::sync::{Arc, Mutex};
+
+    use vaeljs_npm::{NpmRootRequest, NpmrcConfig, RemoteNpmRegistry, VersionConstraint};
+    use vaeljs_remote::{
+        RemoteClient, RemoteOptions, RemoteRequest, RemoteResponse, RemoteTransport,
+    };
+
+    let (giant_tgz, giant_sri) = build_tgz(&[
+        TarEntrySpec::dir("package/"),
+        TarEntrySpec::file(
+            "package/package.json",
+            br#"{"name":"giant","version":"16.5.1","exports":"./index.js"}"#.to_vec(),
+        ),
+        TarEntrySpec::file("package/index.js", b"exports.giant = true;\n".to_vec()),
+    ]);
+    let (single_tgz, single_sri) = build_tgz(&[
+        TarEntrySpec::dir("package/"),
+        TarEntrySpec::file(
+            "package/package.json",
+            br#"{"name":"single","version":"1.0.0","exports":"./index.js"}"#.to_vec(),
+        ),
+        TarEntrySpec::file("package/index.js", b"exports.single = true;\n".to_vec()),
+    ]);
+
+    let giant_meta = format!(
+        r#"{{"name":"giant","version":"16.5.1","dist":{{"tarball":"https://registry.npmjs.org/giant/-/giant-16.5.1.tgz","integrity":"{giant_sri}"}}}}"#
+    )
+    .into_bytes();
+    let single_full = format!(
+        r#"{{"name":"single","dist-tags":{{}},"versions":{{"1.0.0":{{"version":"1.0.0","dist":{{"tarball":"https://registry.npmjs.org/single/-/single-1.0.0.tgz","integrity":"{single_sri}"}}}}}}}}"#
+    )
+    .into_bytes();
+
+    struct ProvenanceTransport {
+        requests: Mutex<Vec<(String, Option<String>)>>,
+        giant_meta: Vec<u8>,
+        giant_tgz: Vec<u8>,
+        single_full: Vec<u8>,
+        single_tgz: Vec<u8>,
+    }
+
+    impl RemoteTransport for ProvenanceTransport {
+        fn get(&self, request: &RemoteRequest<'_>) -> Result<RemoteResponse, String> {
+            let url = request.url.as_str().to_owned();
+            self.requests
+                .lock()
+                .unwrap()
+                .push((url.clone(), request.authorization.map(str::to_owned)));
+
+            let ok = |ct: &str, body: Vec<u8>| -> Result<RemoteResponse, String> {
+                Ok(RemoteResponse {
+                    status: 200,
+                    location: None,
+                    declared_length: Some(body.len() as u64),
+                    etag: None,
+                    last_modified: None,
+                    cache_control: Some("no-store".to_owned()),
+                    date: None,
+                    age: None,
+                    content_type: Some(ct.to_owned()),
+                    body: Box::new(Cursor::new(body)),
+                })
+            };
+
+            match url.as_str() {
+                "https://registry.npmjs.org/giant" => Ok(RemoteResponse {
+                    status: 200,
+                    location: None,
+                    declared_length: Some(25_822_546),
+                    etag: None,
+                    last_modified: None,
+                    cache_control: Some("no-store".to_owned()),
+                    date: None,
+                    age: None,
+                    content_type: Some("application/vnd.npm.install-v1+json".to_owned()),
+                    body: Box::new(Cursor::new(Vec::new())),
+                }),
+                "https://registry.npmjs.org/giant/16.5.1" => Ok(RemoteResponse {
+                    status: 302,
+                    location: Some("https://cdn.example.invalid/giant-16.5.1.json".to_owned()),
+                    declared_length: Some(0),
+                    etag: None,
+                    last_modified: None,
+                    cache_control: Some("no-store".to_owned()),
+                    date: None,
+                    age: None,
+                    content_type: Some("application/json".to_owned()),
+                    body: Box::new(Cursor::new(Vec::new())),
+                }),
+                "https://cdn.example.invalid/giant-16.5.1.json"
+                | "https://registry.npmjs.org/giant/latest" => {
+                    ok("application/json", self.giant_meta.clone())
+                }
+                "https://registry.npmjs.org/giant/bad-tag" => {
+                    ok("text/html", b"<html>nope</html>".to_vec())
+                }
+                "https://registry.npmjs.org/giant/-/giant-16.5.1.tgz" => {
+                    ok("application/octet-stream", self.giant_tgz.clone())
+                }
+                "https://registry.npmjs.org/single" => ok(
+                    "application/vnd.npm.install-v1+json",
+                    self.single_full.clone(),
+                ),
+                "https://registry.npmjs.org/single/-/single-1.0.0.tgz" => {
+                    ok("application/octet-stream", self.single_tgz.clone())
+                }
+                _ => Ok(RemoteResponse {
+                    status: 404,
+                    location: None,
+                    declared_length: Some(0),
+                    etag: None,
+                    last_modified: None,
+                    cache_control: Some("no-store".to_owned()),
+                    date: None,
+                    age: None,
+                    content_type: Some("application/json".to_owned()),
+                    body: Box::new(Cursor::new(Vec::new())),
+                }),
+            }
+        }
+    }
+
+    let project = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::write(
+        home.path().join(".npmrc"),
+        "//registry.npmjs.org/:_authToken=${TEST_NPM_TOK}\n",
+    )
+    .unwrap();
+    let npmrc = NpmrcConfig::load_for_project(project.path(), Some(home.path()), &|key| {
+        (key == "TEST_NPM_TOK").then(|| "tok_secret".to_owned())
+    })
+    .unwrap();
+
+    let transport = Arc::new(ProvenanceTransport {
+        requests: Mutex::new(Vec::new()),
+        giant_meta,
+        giant_tgz,
+        single_full,
+        single_tgz,
+    });
+    let client =
+        RemoteClient::with_transport(RemoteOptions::new().without_cache(), transport.clone());
+    let registry =
+        RemoteNpmRegistry::with_client_and_npmrc("https://registry.npmjs.org", client, npmrc, true);
+
+    let cas_dir = tempfile::tempdir().unwrap();
+    let resolver = NpmGraphResolver::new(&registry, CasStore::new(cas_dir.path()));
+    let giant_pkg = PackageName::parse("giant").unwrap();
+    let single_pkg = PackageName::parse("single").unwrap();
+    let graph = resolver
+        .resolve_requests(&[
+            NpmRootRequest {
+                name: giant_pkg.clone(),
+                constraint: VersionConstraint::parse("16.5.1").unwrap(),
+                optional: false,
+            },
+            NpmRootRequest {
+                name: giant_pkg.clone(),
+                constraint: VersionConstraint::parse("latest").unwrap(),
+                optional: false,
+            },
+            NpmRootRequest {
+                name: single_pkg.clone(),
+                constraint: VersionConstraint::parse("1.0.0").unwrap(),
+                optional: false,
+            },
+            NpmRootRequest {
+                name: single_pkg.clone(),
+                constraint: VersionConstraint::parse("^1.0.0").unwrap(),
+                optional: false,
+            },
+        ])
+        .unwrap();
+    assert!(graph.instances().contains_key("giant@16.5.1~0"));
+    assert!(graph.instances().contains_key("single@1.0.0~0"));
+
+    // Cross-origin redirect on single-version endpoint strips Authorization header,
+    // `/giant` was attempted once (`oversized_full_packuments` skipped retrying it for `latest`),
+    // and `/single` was cached as `Full` despite having 1 version and empty `dist-tags`.
+    {
+        let log = transport.requests.lock().unwrap();
+        assert_eq!(
+            log.iter()
+                .filter(|(u, _)| u == "https://registry.npmjs.org/giant")
+                .count(),
+            1
+        );
+        assert_eq!(
+            log.iter()
+                .filter(|(u, _)| u == "https://registry.npmjs.org/single")
+                .count(),
+            1
+        );
+        assert!(
+            log.iter()
+                .any(|(u, auth)| u == "https://registry.npmjs.org/giant/16.5.1"
+                    && auth.as_deref() == Some("Bearer tok_secret"))
+        );
+        assert!(log.iter().any(
+            |(u, auth)| u == "https://cdn.example.invalid/giant-16.5.1.json" && auth.is_none()
+        ));
+    }
+
+    // Wrong fallback content-type fails closed.
+    let cas_dir2 = tempfile::tempdir().unwrap();
+    let resolver2 = NpmGraphResolver::new(&registry, CasStore::new(cas_dir2.path()));
+    let bad_ct = resolver2
+        .resolve_requests(&[NpmRootRequest {
+            name: giant_pkg,
+            constraint: VersionConstraint::parse("bad-tag").unwrap(),
+            optional: false,
+        }])
+        .expect_err("text/html fallback response must be rejected");
+    assert!(bad_ct.to_string().contains("content-type"), "{bad_ct}");
+}
+
+#[test]
+fn unlocked_tarball_version_mismatch_fails_closed() {
+    let mut reg = MockRegistry::new();
+    let (tgz, sri) = build_tgz(&[
+        TarEntrySpec::dir("package/"),
+        TarEntrySpec::file(
+            "package/package.json",
+            br#"{"name":"spoof","version":"2.0.0","exports":"./index.js"}"#.to_vec(),
+        ),
+        TarEntrySpec::file("package/index.js", b"exports.spoof = true;\n".to_vec()),
+    ]);
+    reg.publish(
+        "spoof",
+        "1.0.0",
+        &[("latest", "1.0.0")],
+        MockPackageVersion {
+            version: "1.0.0".to_owned(),
+            tgz,
+            integrity: Some(sri),
+            dependencies: BTreeMap::new(),
+            optional_dependencies: BTreeMap::new(),
+            peer_dependencies: BTreeMap::new(),
+            peer_dependencies_meta: BTreeMap::new(),
+            os: None,
+            cpu: None,
+            libc: None,
+        },
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let resolver = NpmGraphResolver::new(&reg, CasStore::new(tmp.path()));
+    let err = resolver
+        .resolve_specifiers(&[NpmSpecifier::parse("npm:spoof@1.0.0").unwrap()])
+        .expect_err("tarball package.json version mismatch must fail closed");
+    assert!(
+        matches!(
+            err,
+            ResolverError::PackageVersionMismatch {
+                ref package,
+                ref expected,
+                ref actual,
+            } if package == "spoof" && expected == "1.0.0" && actual == "2.0.0"
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn legacy_fetch_packument_for_constraint_defaults_to_unknown_provenance_and_stays_constraint_scoped()
+ {
+    let mut base = MockRegistry::new();
+    base.publish_simple(
+        "root-a",
+        "1.0.0",
+        true,
+        r#"{"name":"root-a","version":"1.0.0","exports":"./index.js","dependencies":{"dual-legacy":"1.0.0"}}"#,
+        &[("index.js", "export const a = 1;\n")],
+    );
+    base.publish_simple(
+        "root-b",
+        "1.0.0",
+        true,
+        r#"{"name":"root-b","version":"1.0.0","exports":"./index.js","dependencies":{"dual-legacy":"2.0.0"}}"#,
+        &[("index.js", "export const b = 2;\n")],
+    );
+    base.publish_simple(
+        "dual-legacy",
+        "1.0.0",
+        false,
+        r#"{"name":"dual-legacy","version":"1.0.0","exports":"./index.js"}"#,
+        &[("index.js", "export const v = '1.0.0';\n")],
+    );
+    base.publish_simple(
+        "dual-legacy",
+        "2.0.0",
+        false,
+        r#"{"name":"dual-legacy","version":"2.0.0","exports":"./index.js"}"#,
+        &[("index.js", "export const v = '2.0.0';\n")],
+    );
+
+    // Custom registry implementing ONLY legacy `fetch_packument_for_constraint`
+    // (leaving `fetch_packument_for_constraint_with_provenance` at the trait
+    // default, which must return `PackumentProvenance::Unknown`).
+    struct LegacyConstraintOnlyRegistry {
+        inner: MockRegistry,
+    }
+
+    impl NpmRegistry for LegacyConstraintOnlyRegistry {
+        fn registry_origin(&self) -> &str {
+            self.inner.registry_origin()
+        }
+
+        fn fetch_packument(&self, package_name: &PackageName) -> Result<Packument, ResolverError> {
+            if package_name.as_str() == "dual-legacy" {
+                return Err(ResolverError::Registry {
+                    package: package_name.to_string(),
+                    reason: "unexpected full packument fetch for legacy-scoped package".to_owned(),
+                });
+            }
+            self.inner.fetch_packument(package_name)
+        }
+
+        fn fetch_packument_for_constraint(
+            &self,
+            package_name: &PackageName,
+            constraint: &vaeljs_npm::VersionConstraint,
+        ) -> Result<Packument, ResolverError> {
+            if package_name.as_str() != "dual-legacy" {
+                return self.inner.fetch_packument(package_name);
+            }
+            let raw = constraint.to_string();
+            let full = self.inner.fetch_packument(package_name)?;
+            let want = match raw.as_str() {
+                "1.0.0" => "1.0.0",
+                "2.0.0" => "2.0.0",
+                other => {
+                    return Err(ResolverError::Registry {
+                        package: package_name.to_string(),
+                        reason: format!("unexpected constraint {other}"),
+                    });
+                }
+            };
+            let ver = full.versions.get(want).unwrap();
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "name": "dual-legacy",
+                "dist-tags": {},
+                "versions": {
+                    want: {
+                        "version": ver.version,
+                        "dist": {
+                            "tarball": ver.dist.tarball,
+                            "integrity": ver.dist.integrity,
+                        }
+                    }
+                }
+            }))
+            .unwrap();
+            Packument::parse_bytes(&bytes, 16 * 1024 * 1024)
+        }
+
+        fn fetch_tarball(
+            &self,
+            tarball_url: &str,
+            integrity: &str,
+        ) -> Result<Vec<u8>, ResolverError> {
+            self.inner.fetch_tarball(tarball_url, integrity)
+        }
+    }
+
+    let reg = LegacyConstraintOnlyRegistry { inner: base };
+    let (p, provenance) = reg
+        .fetch_packument_for_constraint_with_provenance(
+            &PackageName::parse("dual-legacy").unwrap(),
+            &vaeljs_npm::VersionConstraint::parse("1.0.0").unwrap(),
+            false,
+        )
+        .unwrap();
+    assert_eq!(provenance, vaeljs_npm::PackumentProvenance::Unknown);
+    assert!(p.versions.contains_key("1.0.0"));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let resolver = NpmGraphResolver::new(&reg, CasStore::new(tmp.path()));
+    let graph = resolver
+        .resolve_specifiers(&[
+            NpmSpecifier::parse("npm:root-a@1.0.0").unwrap(),
+            NpmSpecifier::parse("npm:root-b@1.0.0").unwrap(),
+        ])
+        .expect("Unknown provenance packuments must stay constraint-scoped per constraint");
+
+    let dual = PackageName::parse("dual-legacy").unwrap();
+    let root_a_id = graph
+        .root_instance_id(&PackageName::parse("root-a").unwrap(), "1.0.0")
+        .unwrap();
+    let root_b_id = graph
+        .root_instance_id(&PackageName::parse("root-b").unwrap(), "1.0.0")
+        .unwrap();
+    let a_dep = graph.instances()[root_a_id]
+        .resolve_declared_dep(&dual)
+        .unwrap();
+    let b_dep = graph.instances()[root_b_id]
+        .resolve_declared_dep(&dual)
+        .unwrap();
+    assert_eq!(graph.instances()[a_dep].version, "1.0.0");
+    assert_eq!(graph.instances()[b_dep].version, "2.0.0");
+}
+
+#[test]
+fn remote_registry_records_full_oversize_immediately_across_optional_and_bad_tag_fallbacks() {
+    use std::io::Cursor;
+    use std::sync::{Arc, Mutex};
+    use vaeljs_remote::{
+        RemoteClient, RemoteOptions, RemoteRequest, RemoteResponse, RemoteTransport,
+    };
+
+    let (giant_tgz, giant_sri) = build_tgz(&[
+        TarEntrySpec::dir("package/"),
+        TarEntrySpec::file(
+            "package/package.json",
+            br#"{"name":"giant","version":"16.5.1","exports":"./index.js"}"#.to_vec(),
+        ),
+        TarEntrySpec::file("package/index.js", b"exports.giant = true;\n".to_vec()),
+    ]);
+    let giant_meta = format!(
+        r#"{{"name":"giant","version":"16.5.1","dist":{{"tarball":"https://registry.npmjs.org/giant/-/giant-16.5.1.tgz","integrity":"{giant_sri}"}}}}"#
+    )
+    .into_bytes();
+
+    struct ImmediateOversizeTransport {
+        requests: Mutex<Vec<String>>,
+        giant_meta: Vec<u8>,
+        giant_tgz: Vec<u8>,
+    }
+
+    impl RemoteTransport for ImmediateOversizeTransport {
+        fn get(&self, request: &RemoteRequest<'_>) -> Result<RemoteResponse, String> {
+            let url = request.url.as_str().to_owned();
+            self.requests.lock().unwrap().push(url.clone());
+
+            let ok = |ct: &str, body: Vec<u8>| -> Result<RemoteResponse, String> {
+                Ok(RemoteResponse {
+                    status: 200,
+                    location: None,
+                    declared_length: Some(body.len() as u64),
+                    etag: None,
+                    last_modified: None,
+                    cache_control: Some("no-store".to_owned()),
+                    date: None,
+                    age: None,
+                    content_type: Some(ct.to_owned()),
+                    body: Box::new(Cursor::new(body)),
+                })
+            };
+
+            match url.as_str() {
+                "https://registry.npmjs.org/giant" => Ok(RemoteResponse {
+                    status: 200,
+                    location: None,
+                    declared_length: Some(25_822_546),
+                    etag: None,
+                    last_modified: None,
+                    cache_control: Some("no-store".to_owned()),
+                    date: None,
+                    age: None,
+                    content_type: Some("application/vnd.npm.install-v1+json".to_owned()),
+                    body: Box::new(Cursor::new(Vec::new())),
+                }),
+                "https://registry.npmjs.org/giant/bad-tag" => Ok(RemoteResponse {
+                    status: 404,
+                    location: None,
+                    declared_length: Some(0),
+                    etag: None,
+                    last_modified: None,
+                    cache_control: Some("no-store".to_owned()),
+                    date: None,
+                    age: None,
+                    content_type: Some("application/json".to_owned()),
+                    body: Box::new(Cursor::new(Vec::new())),
+                }),
+                "https://registry.npmjs.org/giant/16.5.1" => {
+                    ok("application/json", self.giant_meta.clone())
+                }
+                "https://registry.npmjs.org/giant/-/giant-16.5.1.tgz" => {
+                    ok("application/octet-stream", self.giant_tgz.clone())
+                }
+                _ => panic!("unexpected URL: {url}"),
+            }
+        }
+    }
+
+    let transport = Arc::new(ImmediateOversizeTransport {
+        requests: Mutex::new(Vec::new()),
+        giant_meta,
+        giant_tgz,
+    });
+    let client =
+        RemoteClient::with_transport(RemoteOptions::new().without_cache(), transport.clone());
+    let registry = vaeljs_npm::RemoteNpmRegistry::with_client("https://registry.npmjs.org", client);
+
+    let cas_dir = tempfile::tempdir().unwrap();
+    let resolver = NpmGraphResolver::new(&registry, CasStore::new(cas_dir.path()));
+    let giant = PackageName::parse("giant").unwrap();
+    let graph = resolver
+        .resolve_requests(&[
+            // 1. Optional semver range: hits /giant, fails with SizeExceeded, omitted.
+            vaeljs_npm::NpmRootRequest {
+                name: giant.clone(),
+                constraint: vaeljs_npm::VersionConstraint::parse("^1.0.0").unwrap(),
+                optional: true,
+            },
+            // 2. Optional bad dist-tag: MUST NOT re-request /giant; tries /giant/bad-tag and fails/omits.
+            vaeljs_npm::NpmRootRequest {
+                name: giant.clone(),
+                constraint: vaeljs_npm::VersionConstraint::parse("bad-tag").unwrap(),
+                optional: true,
+            },
+            // 3. Required exact version: MUST NOT re-request /giant; resolves directly via /giant/16.5.1.
+            vaeljs_npm::NpmRootRequest {
+                name: giant.clone(),
+                constraint: vaeljs_npm::VersionConstraint::parse("16.5.1").unwrap(),
+                optional: false,
+            },
+        ])
+        .expect("required exact version must succeed after optional oversize/fallback omissions");
+
+    assert!(graph.root_instance_id(&giant, "16.5.1").is_some());
+    assert!(graph.root_instance_id(&giant, "^1.0.0").is_none());
+    assert!(graph.root_instance_id(&giant, "bad-tag").is_none());
+
+    let reqs = transport.requests.lock().unwrap();
+    let full_count = reqs
+        .iter()
+        .filter(|u| u.as_str() == "https://registry.npmjs.org/giant")
+        .count();
+    assert_eq!(
+        full_count, 1,
+        "full /giant endpoint must only be attempted once even when first attempt fails optional range; reqs={reqs:?}"
+    );
+}
+
+#[test]
+fn package_json_cas_prechecks_size_caches_verified_reads_and_enforces_discovery_budget() {
+    use vaeljs_npm::{
+        CjsDiscoveryBudget, ExportsError, ExportsResolver, MAX_PACKAGE_JSON_BYTES, PackageTree,
+        TreeFileEntry,
+    };
+
+    // Part 1: Oversized `sub/package.json` entry rejected BEFORE touching CAS bytes.
+    let cas_dir = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cas_dir.path());
+    let mut tree_files = BTreeMap::new();
+    tree_files.insert(
+        "sub/package.json".to_owned(),
+        TreeFileEntry {
+            sha256: "a".repeat(64),
+            size: (MAX_PACKAGE_JSON_BYTES + 1) as u64,
+        },
+    );
+    tree_files.insert(
+        "sub/index.js".to_owned(),
+        TreeFileEntry {
+            sha256: "b".repeat(64),
+            size: 10,
+        },
+    );
+    let oversized_tree = PackageTree {
+        version: 1,
+        integrity: "sha512-dummy".to_owned(),
+        files: tree_files,
+        skipped_native: Vec::new(),
+        has_binding_gyp: false,
+        tree_sha256: String::new(),
+    };
+    let reads_before = cas.verified_read_count();
+    let err = ExportsResolver::nearest_package_type(&oversized_tree, &cas, "pkg", "sub/index.js")
+        .expect_err("oversized package.json entry must fail before CAS read");
+    assert!(
+        matches!(err, ExportsError::InvalidConfig { .. }),
+        "expected InvalidConfig for oversized package.json, got {err:?}"
+    );
+    assert_eq!(
+        cas.verified_read_count(),
+        reads_before,
+        "oversized package.json must be rejected BEFORE calling CAS read"
+    );
+
+    // Part 2: Verified `package.json` caching across repeated alias probes + 4 MiB discovery budget.
+    let pad_bytes = 900 * 1024;
+    let make_padded_pkg = |label: &str| -> String {
+        let pad = label.repeat(pad_bytes / label.len());
+        format!(r#"{{"name":"{label}","main":"./mod.js","_pad":"{pad}"}}"#)
+    };
+    let mut reg = MockRegistry::new();
+    let d1_json = make_padded_pkg("d1");
+    let d2_json = make_padded_pkg("d2");
+    let d3_json = make_padded_pkg("d3");
+    let d4_json = make_padded_pkg("d4");
+    let d5_json = make_padded_pkg("d5");
+    reg.publish_simple(
+        "big-meta",
+        "1.0.0",
+        true,
+        r#"{"name":"big-meta","version":"1.0.0","exports":{"./index.js":"./index.js"}}"#,
+        &[
+            ("index.js", "module.exports = 1;\n"),
+            ("d1/package.json", &d1_json),
+            ("d1/mod.js", "exports.d = 1;\n"),
+            ("d1/nested/entry.js", "exports.n = 1;\n"),
+            ("d2/package.json", &d2_json),
+            ("d2/mod.js", "exports.d = 2;\n"),
+            ("d3/package.json", &d3_json),
+            ("d3/mod.js", "exports.d = 3;\n"),
+            ("d4/package.json", &d4_json),
+            ("d4/mod.js", "exports.d = 4;\n"),
+            ("d5/package.json", &d5_json),
+            ("d5/mod.js", "exports.d = 5;\n"),
+        ],
+    );
+
+    let graph_cas_dir = tempfile::tempdir().unwrap();
+    let graph_cas = CasStore::new(graph_cas_dir.path());
+    let resolver = NpmGraphResolver::new(&reg, graph_cas.clone());
+    let graph = resolver
+        .resolve_specifiers(&[NpmSpecifier::parse("npm:big-meta@1.0.0/index.js").unwrap()])
+        .unwrap();
+    let parent_url = graph
+        .resolve_root_specifier_with_cjs(
+            &NpmSpecifier::parse("npm:big-meta@1.0.0/index.js").unwrap(),
+            true,
+        )
+        .unwrap();
+
+    let budget = CjsDiscoveryBudget::default();
+    let reads_before_d1 = graph_cas.verified_read_count();
+    let target_d1 = graph
+        .resolve_cjs_specifier_with_budget(&parent_url, "./d1", |_| false, &budget)
+        .expect("./d1 resolves within budget");
+    assert!(matches!(target_d1, vaeljs_npm::NpmCjsTarget::File(_)));
+    let reads_after_d1 = graph_cas.verified_read_count();
+    let used_after_d1 = budget.used_bytes();
+    assert!(
+        used_after_d1 >= d1_json.len(),
+        "budget must charge d1/package.json"
+    );
+    assert_eq!(
+        reads_after_d1,
+        reads_before_d1 + 1,
+        "first ./d1 probe reads d1/package.json once from CAS"
+    );
+
+    // Repeated alias probes mentioning d1/ must hit the graph's verified PackageMetaCache
+    // without re-reading d1/package.json from CAS or re-charging the discovery budget.
+    for spec in [
+        "./d1",
+        "./d1/",
+        "./d1/mod",
+        "./d1/mod.js",
+        "./d1/nested/entry",
+        "./d1/nested/entry.js",
+        "./d1",
+        "./d1/",
+        "./d1/mod",
+        "./d1/nested/entry",
+    ] {
+        let resolved = graph
+            .resolve_cjs_specifier_with_budget(&parent_url, spec, |_| false, &budget)
+            .unwrap_or_else(|e| panic!("repeated probe {spec} failed: {e:?}"));
+        assert!(matches!(resolved, vaeljs_npm::NpmCjsTarget::File(_)));
+    }
+    assert_eq!(
+        graph_cas.verified_read_count(),
+        reads_after_d1,
+        "repeated alias probes must not trigger extra CAS reads"
+    );
+    assert_eq!(
+        budget.used_bytes(),
+        used_after_d1,
+        "cache hits must not debit discovery budget again"
+    );
+
+    // Distinct ~900 KiB manifests d2..d4 fit within 4 MiB (~3.6 MiB total); d5 (~4.5 MiB) exceeds budget.
+    for spec in ["./d2", "./d3", "./d4"] {
+        let resolved = graph
+            .resolve_cjs_specifier_with_budget(&parent_url, spec, |_| false, &budget)
+            .unwrap_or_else(|e| panic!("{spec} must fit within 4 MiB budget: {e:?}"));
+        assert!(matches!(resolved, vaeljs_npm::NpmCjsTarget::File(_)));
+    }
+    let reads_before_d5 = graph_cas.verified_read_count();
+    let err = graph
+        .resolve_cjs_specifier_with_budget(&parent_url, "./d5", |_| false, &budget)
+        .expect_err("./d5 exceeds 4 MiB CjsDiscoveryBudget and must fail");
+    assert!(
+        matches!(
+            err,
+            ResolverError::Exports(ExportsError::InvalidConfig { ref reason, .. })
+                if reason.contains("budget")
+        ),
+        "expected Exports(InvalidConfig) on metadata budget exhaustion, got {err:?}"
+    );
+    assert_eq!(
+        graph_cas.verified_read_count(),
+        reads_before_d5,
+        "budget exhaustion must reject BEFORE reading d5/package.json from CAS"
+    );
+}
+
+#[test]
+fn source_scc_cycle_breaking_orders_optional_peer_providers_before_consumers() {
+    // 1. Sibling children in `topo_order_children`: `aaa-consumer` sorts alphabetically BEFORE
+    // providers `bbb-prov-a` and `ccc-prov-b`, so a naive index-based cycle breaker would emit
+    // `aaa-consumer` before its provider `bbb-prov-a` exists. Source-SCC cycle breaking must
+    // isolate `{bbb-prov-a, ccc-prov-b}` as a source SCC and emit providers before `aaa-consumer`:
+    //   1a) without outer `bbb-prov-a` (must resolve, not fail!)
+    //   1b) with outer `bbb-prov-a@1.0.0` (`aaa-consumer` must bind sibling `bbb-prov-a@2.0.0`)
+    //   1c) asymmetric required/optional cycle: `bbb-prov-a` requires `ccc-prov-b`, `ccc-prov-b` optional-peers `bbb-prov-a`
+    let mut reg = MockRegistry::new();
+    reg.publish_simple(
+        "outer-parent",
+        "1.0.0",
+        true,
+        r#"{"name":"outer-parent","version":"1.0.0","exports":"./index.js","dependencies":{"bbb-prov-a":"1.0.0","host":"1.0.0"}}"#,
+        &[("index.js", "exports.outer = 1;\n")],
+    );
+    reg.publish_simple(
+        "host",
+        "1.0.0",
+        true,
+        r#"{"name":"host","version":"1.0.0","exports":"./index.js","dependencies":{"aaa-consumer":"1.0.0","bbb-prov-a":"2.0.0","ccc-prov-b":"2.0.0"}}"#,
+        &[("index.js", "exports.host = 1;\n")],
+    );
+    reg.publish_simple(
+        "aaa-consumer",
+        "1.0.0",
+        true,
+        r#"{"name":"aaa-consumer","version":"1.0.0","exports":"./index.js","peerDependencies":{"bbb-prov-a":"^2.0.0"}}"#,
+        &[("index.js", "exports.c = 1;\n")],
+    );
+    reg.publish_simple(
+        "bbb-prov-a",
+        "1.0.0",
+        false,
+        r#"{"name":"bbb-prov-a","version":"1.0.0","exports":"./index.js"}"#,
+        &[("index.js", "exports.a = '1.0.0';\n")],
+    );
+    reg.publish_simple(
+        "bbb-prov-a",
+        "2.0.0",
+        true,
+        r#"{"name":"bbb-prov-a","version":"2.0.0","exports":"./index.js","peerDependencies":{"ccc-prov-b":"2.0.0"},"peerDependenciesMeta":{"ccc-prov-b":{"optional":true}}}"#,
+        &[("index.js", "exports.a = '2.0.0';\n")],
+    );
+    reg.publish_simple(
+        "ccc-prov-b",
+        "2.0.0",
+        true,
+        r#"{"name":"ccc-prov-b","version":"2.0.0","exports":"./index.js","peerDependencies":{"bbb-prov-a":"2.0.0"},"peerDependenciesMeta":{"bbb-prov-a":{"optional":true}}}"#,
+        &[("index.js", "exports.b = '2.0.0';\n")],
+    );
+
+    let bbb_pkg = PackageName::parse("bbb-prov-a").unwrap();
+    let ccc_pkg = PackageName::parse("ccc-prov-b").unwrap();
+
+    // 1a) Without outer provider: must succeed and bind aaa-consumer -> bbb-prov-a@2.0.0.
+    let tmp_a = tempfile::tempdir().unwrap();
+    let resolver_a = NpmGraphResolver::new(&reg, CasStore::new(tmp_a.path()));
+    let graph_a = resolver_a
+        .resolve_specifiers(&[NpmSpecifier::parse("npm:host@1.0.0").unwrap()])
+        .expect(
+            "consumer + optional-peer provider cycle must resolve cleanly without outer provider",
+        );
+    let consumer_a = graph_a
+        .instances()
+        .values()
+        .find(|n| n.name.as_str() == "aaa-consumer")
+        .unwrap();
+    let consumer_a_bbb = consumer_a.peer_dependencies[&bbb_pkg]
+        .as_deref()
+        .expect("aaa-consumer must bind bbb-prov-a@2.0.0");
+    assert_eq!(graph_a.instances()[consumer_a_bbb].version, "2.0.0");
+    let bbb_a = &graph_a.instances()[consumer_a_bbb];
+    let ccc_a = graph_a
+        .instances()
+        .values()
+        .find(|n| n.name.as_str() == "ccc-prov-b")
+        .unwrap();
+    assert!(
+        bbb_a.peer_dependencies[&ccc_pkg].is_some() || ccc_a.peer_dependencies[&bbb_pkg].is_some(),
+        "second provider emitted in the optional-peer source SCC must bind its sibling"
+    );
+
+    // 1b) With outer bbb-prov-a@1.0.0: host's consumer MUST bind sibling bbb-prov-a@2.0.0, NOT outer 1.0.0.
+    let tmp_b = tempfile::tempdir().unwrap();
+    let resolver_b = NpmGraphResolver::new(&reg, CasStore::new(tmp_b.path()));
+    let graph_b = resolver_b
+        .resolve_specifiers(&[NpmSpecifier::parse("npm:outer-parent@1.0.0").unwrap()])
+        .expect(
+            "consumer with outer 1.0.0 and sibling 2.0.0 optional-cycle must bind sibling 2.0.0",
+        );
+    let consumer_b = graph_b
+        .instances()
+        .values()
+        .find(|n| n.name.as_str() == "aaa-consumer")
+        .unwrap();
+    let consumer_b_bbb = consumer_b.peer_dependencies[&bbb_pkg]
+        .as_deref()
+        .expect("aaa-consumer must bind sibling bbb-prov-a@2.0.0");
+    assert_eq!(
+        graph_b.instances()[consumer_b_bbb].version,
+        "2.0.0",
+        "aaa-consumer must receive sibling bbb-prov-a@2.0.0 rather than leaking outer 1.0.0"
+    );
+
+    // 1c) Asymmetric required/optional cycle in source SCC + root-level deferral ordering.
+    let mut asym_reg = MockRegistry::new();
+    asym_reg.publish_simple(
+        "host",
+        "1.0.0",
+        true,
+        r#"{"name":"host","version":"1.0.0","exports":"./index.js","dependencies":{"aaa-consumer":"1.0.0","bbb-prov-a":"1.0.0","ccc-prov-b":"1.0.0"}}"#,
+        &[("index.js", "exports.h = 1;\n")],
+    );
+    asym_reg.publish_simple(
+        "aaa-consumer",
+        "1.0.0",
+        true,
+        r#"{"name":"aaa-consumer","version":"1.0.0","exports":"./index.js","peerDependencies":{"bbb-prov-a":"1.0.0"}}"#,
+        &[("index.js", "exports.c = 1;\n")],
+    );
+    asym_reg.publish_simple(
+        "bbb-prov-a",
+        "1.0.0",
+        true,
+        r#"{"name":"bbb-prov-a","version":"1.0.0","exports":"./index.js","peerDependencies":{"ccc-prov-b":"1.0.0"}}"#,
+        &[("index.js", "exports.a = 1;\n")],
+    );
+    asym_reg.publish_simple(
+        "ccc-prov-b",
+        "1.0.0",
+        true,
+        r#"{"name":"ccc-prov-b","version":"1.0.0","exports":"./index.js","peerDependencies":{"bbb-prov-a":"1.0.0"},"peerDependenciesMeta":{"bbb-prov-a":{"optional":true}}}"#,
+        &[("index.js", "exports.b = 1;\n")],
+    );
+
+    let tmp_c = tempfile::tempdir().unwrap();
+    let resolver_c = NpmGraphResolver::new(&asym_reg, CasStore::new(tmp_c.path()));
+    let graph_c = resolver_c
+        .resolve_specifiers(&[NpmSpecifier::parse("npm:host@1.0.0").unwrap()])
+        .expect("optional-edge-first breaking inside source SCC must satisfy required bbb-prov-a -> ccc-prov-b");
+    let consumer_c = graph_c
+        .instances()
+        .values()
+        .find(|n| n.name.as_str() == "aaa-consumer")
+        .unwrap();
+    let bbb_c_id = consumer_c.peer_dependencies[&bbb_pkg].as_deref().unwrap();
+    assert!(
+        graph_c.instances()[bbb_c_id].peer_dependencies[&ccc_pkg].is_some(),
+        "bbb-prov-a's required peer ccc-prov-b must be bound after breaking ccc -> bbb optional edge"
+    );
+
+    // Root-level deferral: root[0]=aaa-consumer (requires bbb-prov-a), root[1]=bbb-prov-a (optional ccc-prov-b),
+    // root[2]=ccc-prov-b (optional bbb-prov-a). Must resolve cleanly!
+    let tmp_r = tempfile::tempdir().unwrap();
+    let resolver_r = NpmGraphResolver::new(&reg, CasStore::new(tmp_r.path()));
+    let graph_r = resolver_r
+        .resolve_specifiers(&[
+            NpmSpecifier::parse("npm:aaa-consumer@1.0.0").unwrap(),
+            NpmSpecifier::parse("npm:bbb-prov-a@2.0.0").unwrap(),
+            NpmSpecifier::parse("npm:ccc-prov-b@2.0.0").unwrap(),
+        ])
+        .expect("root-level consumer + optional-peer provider cycle must resolve cleanly");
+    let root_c_id = graph_r
+        .root_instance_id(&PackageName::parse("aaa-consumer").unwrap(), "1.0.0")
+        .unwrap();
+    let root_c_bbb = graph_r.instances()[root_c_id].peer_dependencies[&bbb_pkg]
+        .as_deref()
+        .unwrap();
+    assert_eq!(graph_r.instances()[root_c_bbb].version, "2.0.0");
+}
+
+#[test]
+fn graph_limit_exceeded_is_distinct_from_work_budget_and_handles_deep_deferred_roots() {
+    let mut reg = MockRegistry::new();
+    // 30-node reverse-ordered peer-deferred root chain + transitive `compute_contexts` propagation.
+    let count = 30usize;
+    for i in 0..count {
+        let name = format!("chain-{i:02}");
+        let pkg_json = if i + 1 < count {
+            let next = format!("chain-{:02}", i + 1);
+            format!(
+                r#"{{"name":"{name}","version":"1.0.0","exports":"./index.js","peerDependencies":{{"{next}":"1.0.0"}}}}"#
+            )
+        } else {
+            format!(r#"{{"name":"{name}","version":"1.0.0","exports":"./index.js"}}"#)
+        };
+        reg.publish_simple(
+            &name,
+            "1.0.0",
+            true,
+            &pkg_json,
+            &[("index.js", "exports.v = 1;\n")],
+        );
+    }
+    let specs: Vec<NpmSpecifier> = (0..count)
+        .map(|i| NpmSpecifier::parse(&format!("npm:chain-{i:02}@1.0.0")).unwrap())
+        .collect();
+
+    let tmp_ok = tempfile::tempdir().unwrap();
+    let resolver_ok = NpmGraphResolver::new(&reg, CasStore::new(tmp_ok.path()));
+    let graph = resolver_ok
+        .resolve_specifiers(&specs)
+        .expect("30-root reverse-ordered peer chain must resolve iteratively within work budget");
+    assert_eq!(graph.instances().len(), count);
+
+    // Tight max_graph_packages = 2 on a 3-package chain triggers GraphLimitExceeded { limit: 2 },
+    // distinct from WorkBudgetExceeded.
+    reg.publish_simple(
+        "lim-a",
+        "1.0.0",
+        true,
+        r#"{"name":"lim-a","version":"1.0.0","exports":"./index.js","dependencies":{"lim-b":"1.0.0"}}"#,
+        &[("index.js", "exports.a = 1;\n")],
+    );
+    reg.publish_simple(
+        "lim-b",
+        "1.0.0",
+        true,
+        r#"{"name":"lim-b","version":"1.0.0","exports":"./index.js","dependencies":{"lim-c":"1.0.0"}}"#,
+        &[("index.js", "exports.b = 1;\n")],
+    );
+    reg.publish_simple(
+        "lim-c",
+        "1.0.0",
+        true,
+        r#"{"name":"lim-c","version":"1.0.0","exports":"./index.js"}"#,
+        &[("index.js", "exports.c = 1;\n")],
+    );
+    let limits = NpmLimits {
+        max_graph_packages: 2,
+        ..NpmLimits::default()
+    };
+    let tmp_lim = tempfile::tempdir().unwrap();
+    let resolver_lim =
+        NpmGraphResolver::new(&reg, CasStore::new(tmp_lim.path())).with_limits(limits);
+    let err = resolver_lim
+        .resolve_specifiers(&[NpmSpecifier::parse("npm:lim-a@1.0.0").unwrap()])
+        .expect_err("3-or-more distinct instances must trigger GraphLimitExceeded { limit: 2 }");
+    assert!(
+        matches!(err, ResolverError::GraphLimitExceeded { limit: 2 }),
+        "expected GraphLimitExceeded {{ limit: 2 }}, got {err:?}"
+    );
+    let work_err = ResolverError::WorkBudgetExceeded { limit: 32 };
+    assert_ne!(work_err.to_string(), err.to_string());
+}
+
+#[test]
+fn read_resolved_file_bytes_performs_single_cas_read_without_manifest_reread_and_rejects_tamper() {
+    use vaeljs_module_policy::NpmLoadKind;
+    use vaeljs_npm::{CjsDiscoveryBudget, NpmCjsTarget};
+
+    let mut reg = MockRegistry::new();
+    reg.publish_simple(
+        "target-pkg",
+        "1.0.0",
+        true,
+        r#"{"name":"target-pkg","version":"1.0.0","main":"index.js"}"#,
+        &[
+            ("index.js", "exports.ok = 1;\n"),
+            (
+                "sub/package.json",
+                r#"{"name":"target-sub","type":"commonjs"}"#,
+            ),
+            ("sub/mod.js", "exports.x = 42;\n"),
+        ],
+    );
+
+    let publish_sat = |reg: &mut MockRegistry, pkg: &str, count: usize| {
+        let root_manifest = format!(r#"{{"name":"{pkg}","version":"1.0.0","main":"p0/index.js"}}"#);
+        let mut entries = vec![
+            TarEntrySpec::dir("package/"),
+            TarEntrySpec::file("package/package.json", root_manifest.into_bytes()),
+        ];
+        for i in 0..count {
+            let sub_pkg = format!(r#"{{"name":"{pkg}-sub-{i}","type":"commonjs"}}"#);
+            entries.push(TarEntrySpec::file(
+                format!("package/p{i}/package.json"),
+                sub_pkg.into_bytes(),
+            ));
+            entries.push(TarEntrySpec::file(
+                format!("package/p{i}/index.js"),
+                b"exports.v = 1;\n".to_vec(),
+            ));
+        }
+        let (tgz, sri) = build_tgz(&entries);
+        reg.publish(
+            pkg,
+            "1.0.0",
+            &[("latest", "1.0.0")],
+            MockPackageVersion {
+                version: "1.0.0".to_owned(),
+                tgz,
+                integrity: Some(sri),
+                dependencies: BTreeMap::new(),
+                optional_dependencies: BTreeMap::new(),
+                peer_dependencies: BTreeMap::new(),
+                peer_dependencies_meta: BTreeMap::new(),
+                os: None,
+                cpu: None,
+                libc: None,
+            },
+        );
+    };
+    publish_sat(&mut reg, "sat-a", 2100);
+    publish_sat(&mut reg, "sat-b", 2100);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let graph = NpmGraphResolver::new(&reg, CasStore::new(tmp.path()))
+        .resolve_specifiers(&[
+            NpmSpecifier::parse("npm:target-pkg@1.0.0").unwrap(),
+            NpmSpecifier::parse("npm:sat-a@1.0.0").unwrap(),
+            NpmSpecifier::parse("npm:sat-b@1.0.0").unwrap(),
+        ])
+        .expect("resolve graph");
+
+    // Saturate PackageMetaCache (>4,096 distinct package.json SHA-256 blobs)
+    // BEFORE resolving target-pkg so target-pkg/sub/package.json stays uncached.
+    for pkg in ["sat-a", "sat-b"] {
+        for i in 0..2100 {
+            let sat_spec = NpmSpecifier::parse(&format!("npm:{pkg}@1.0.0/p{i}/index.js")).unwrap();
+            graph
+                .resolve_root_specifier_with_cjs(&sat_spec, true)
+                .expect("saturate meta cache");
+        }
+    }
+
+    let parent_url = graph
+        .resolve_root_specifier_with_cjs(
+            &NpmSpecifier::parse("npm:target-pkg@1.0.0").unwrap(),
+            true,
+        )
+        .unwrap();
+    let budget = CjsDiscoveryBudget::default();
+    let NpmCjsTarget::File(file) = graph
+        .resolve_cjs_specifier_with_budget(&parent_url, "./sub/mod.js", |_| false, &budget)
+        .unwrap()
+    else {
+        panic!("expected CJS file target");
+    };
+    assert_eq!(file.load_kind, NpmLoadKind::CommonJs);
+    assert!(
+        budget.used_bytes() > 0,
+        "target-pkg/sub/package.json must miss saturated cache and charge discovery budget"
+    );
+
+    let before = graph.cas().verified_read_count();
+    let bytes = graph
+        .read_resolved_file_bytes(&file, 1024)
+        .expect("read resolved file bytes");
+    let after = graph.cas().verified_read_count();
+    assert_eq!(bytes, b"exports.x = 42;\n");
+    assert_eq!(
+        after - before,
+        1,
+        "read_resolved_file_bytes must perform exactly 1 verified CAS read without manifest rereads"
+    );
+
+    // Enforce caller max_bytes bound cleanly.
+    let err = graph
+        .read_resolved_file_bytes(&file, 4)
+        .expect_err("byte bound must reject larger files");
+    assert!(err.to_string().contains("byte limit") || err.to_string().contains("4"));
+
+    // Forged / mismatched NpmResolvedFile metadata must be rejected.
+    let mut forged = file.clone();
+    forged.sha256 = "0".repeat(64);
+    assert!(graph.read_resolved_file_bytes(&forged, 1024).is_err());
+
+    let mut wrong_size = file.clone();
+    wrong_size.size += 1;
+    assert!(graph.read_resolved_file_bytes(&wrong_size, 1024).is_err());
+
+    let mut wrong_url = file;
+    wrong_url.url = graph
+        .resolve_root_specifier_with_cjs(
+            &NpmSpecifier::parse("npm:sat-a@1.0.0/p0/index.js").unwrap(),
+            true,
+        )
+        .unwrap();
+    assert!(graph.read_resolved_file_bytes(&wrong_url, 1024).is_err());
+}
+
+#[test]
+fn unknown_provenance_registry_preserves_multi_constraint_resolution() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct UnknownProvenanceReg<'a> {
+        inner: &'a MockRegistry,
+        multi_fetches: AtomicUsize,
+    }
+
+    impl NpmRegistry for UnknownProvenanceReg<'_> {
+        fn registry_origin(&self) -> &str {
+            self.inner.registry_origin()
+        }
+
+        fn fetch_packument(&self, package_name: &PackageName) -> Result<Packument, ResolverError> {
+            self.inner.fetch_packument(package_name)
+        }
+
+        fn fetch_packument_for_constraint(
+            &self,
+            package_name: &PackageName,
+            constraint: &vaeljs_npm::VersionConstraint,
+        ) -> Result<Packument, ResolverError> {
+            let mut p = self.inner.fetch_packument(package_name)?;
+            if package_name.as_str() == "multi" {
+                self.multi_fetches.fetch_add(1, Ordering::Relaxed);
+                // Filter to a constraint-scoped subset while relying on the
+                // default `Unknown` provenance: if `Unknown` were ever promoted
+                // to `Full`, the second distinct constraint `^2.0.0` would fail
+                // instead of refetching.
+                let c1 = vaeljs_npm::VersionConstraint::parse("^1.0.0").unwrap();
+                let c2 = vaeljs_npm::VersionConstraint::parse("^2.0.0").unwrap();
+                if constraint == &c1 {
+                    p.versions.retain(|k, _| k.starts_with("1."));
+                } else if constraint == &c2 {
+                    p.versions.retain(|k, _| k.starts_with("2."));
+                }
+            }
+            Ok(p)
+        }
+
+        fn fetch_tarball(
+            &self,
+            tarball_url: &str,
+            integrity: &str,
+        ) -> Result<Vec<u8>, ResolverError> {
+            self.inner.fetch_tarball(tarball_url, integrity)
+        }
+    }
+
+    let mut inner = MockRegistry::new();
+    inner.publish_simple(
+        "multi",
+        "1.2.0",
+        false,
+        r#"{"name":"multi","version":"1.2.0","exports":"./index.js"}"#,
+        &[("index.js", "export const v = '1.2.0';\n")],
+    );
+    inner.publish_simple(
+        "multi",
+        "2.1.0",
+        true,
+        r#"{"name":"multi","version":"2.1.0","exports":"./index.js"}"#,
+        &[("index.js", "export const v = '2.1.0';\n")],
+    );
+    inner.publish_simple(
+        "host-a",
+        "1.0.0",
+        true,
+        r#"{"name":"host-a","version":"1.0.0","exports":"./index.js","dependencies":{"multi":"^1.0.0"}}"#,
+        &[("index.js", "export const a = 1;\n")],
+    );
+    inner.publish_simple(
+        "host-b",
+        "1.0.0",
+        true,
+        r#"{"name":"host-b","version":"1.0.0","exports":"./index.js","dependencies":{"multi":"^2.0.0"}}"#,
+        &[("index.js", "export const b = 2;\n")],
+    );
+    inner.publish_simple(
+        "host-c",
+        "1.0.0",
+        true,
+        r#"{"name":"host-c","version":"1.0.0","exports":"./index.js","dependencies":{"multi":"^1.0.0"}}"#,
+        &[("index.js", "export const c = 3;\n")],
+    );
+
+    let reg = UnknownProvenanceReg {
+        inner: &inner,
+        multi_fetches: AtomicUsize::new(0),
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let graph = NpmGraphResolver::new(&reg, CasStore::new(tmp.path()))
+        .resolve_specifiers(&[
+            NpmSpecifier::parse("npm:host-a@1.0.0").unwrap(),
+            NpmSpecifier::parse("npm:host-b@1.0.0").unwrap(),
+            NpmSpecifier::parse("npm:host-c@1.0.0").unwrap(),
+        ])
+        .expect("Unknown provenance multi-constraint graph must resolve cleanly");
+
+    let ha = graph
+        .root_instance_id(&PackageName::parse("host-a").unwrap(), "1.0.0")
+        .unwrap();
+    let hb = graph
+        .root_instance_id(&PackageName::parse("host-b").unwrap(), "1.0.0")
+        .unwrap();
+    let hc = graph
+        .root_instance_id(&PackageName::parse("host-c").unwrap(), "1.0.0")
+        .unwrap();
+    let multi_pkg = PackageName::parse("multi").unwrap();
+    let dep_a = &graph.instances()[ha].dependencies[&multi_pkg];
+    let dep_b = &graph.instances()[hb].dependencies[&multi_pkg];
+    let dep_c = &graph.instances()[hc].dependencies[&multi_pkg];
+    assert_eq!(graph.instances()[dep_a].version, "1.2.0");
+    assert_eq!(graph.instances()[dep_b].version, "2.1.0");
+    assert_eq!(graph.instances()[dep_c].version, "1.2.0");
+    assert_eq!(
+        reg.multi_fetches.load(Ordering::Relaxed),
+        2,
+        "Unknown provenance must fetch once per distinct constraint (`^1.0.0` cached, `^2.0.0` refetched)"
+    );
+}

@@ -5,6 +5,8 @@
 //! `globalThis`.
 
 use std::cell::RefCell;
+#[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -874,7 +876,11 @@ pub(crate) fn runtime_module_source() -> String {
 }
 
 #[cfg(feature = "npm")]
-type CjsReexportFollow<'a> = &'a mut dyn FnMut(&str, &str) -> Option<(String, String)>;
+pub(crate) struct CjsReexportFollow<'a> {
+    pub(crate) resolve:
+        &'a mut dyn FnMut(&str, &str) -> Option<vaeljs_module_policy::CjsReexportTarget>,
+    pub(crate) read: &'a mut dyn FnMut(&str) -> Option<String>,
+}
 
 /// Turns classified npm bytes into either real ESM or a facade.
 #[cfg(feature = "npm")]
@@ -928,19 +934,27 @@ fn looks_like_esm(_source: &str) -> bool {
     false
 }
 
-/// Loads one relative CJS re-export inside the same package, or `None` on a miss.
+/// Resolves one relative CJS re-export inside the same package without reading
+/// child source bytes, debiting non-cached `package.json` metadata reads
+/// against `budget`, or returns `None` on a miss.
+///
+/// Records the resolved [`NpmResolvedFile`] handle under its canonical URL so a
+/// subsequent [`cjs_reexport_read`] performs one direct bounded CAS read instead
+/// of re-running `classify_url` or re-reading manifest files.
 #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
-pub(crate) fn cjs_reexport_child(
+pub(crate) fn cjs_reexport_resolve(
     npm: &crate::npm_loader::NpmLoader,
+    resolved_files: &RefCell<HashMap<String, NpmResolvedFile>>,
     parent: &str,
     spec: &str,
-) -> Option<(String, String)> {
+    budget: &vaeljs_npm::CjsDiscoveryBudget,
+) -> Option<vaeljs_module_policy::CjsReexportTarget> {
     if !(spec.starts_with("./") || spec.starts_with("../")) {
         return None;
     }
     let parent_url = Url::parse(parent).ok()?;
     let target = npm
-        .resolve_cjs_specifier(&parent_url, spec, |_| false)
+        .resolve_cjs_specifier_with_budget(&parent_url, spec, |_| false, budget)
         .ok()?;
     let NpmCjsTarget::File(file) = target else {
         return None;
@@ -948,14 +962,36 @@ pub(crate) fn cjs_reexport_child(
     if !matches!(file.load_kind, NpmLoadKind::CommonJs) {
         return None;
     }
-    let (_loaded, bytes) = npm.load_classified(&file.url).ok()?;
-    let source = String::from_utf8(bytes).ok()?;
-    Some((file.url.to_string(), source))
+    let key = file.url.to_string();
+    let declared_bytes = file.size;
+    resolved_files.borrow_mut().insert(key.clone(), file);
+    Some(vaeljs_module_policy::CjsReexportTarget {
+        key,
+        declared_bytes,
+    })
+}
+
+/// Reads verified UTF-8 source for one canonical CJS re-export URL resolved by
+/// [`cjs_reexport_resolve`] via a single bounded CAS read, with zero extra
+/// `classify_url` or manifest reads.
+#[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
+pub(crate) fn cjs_reexport_read(
+    npm: &crate::npm_loader::NpmLoader,
+    resolved_files: &RefCell<HashMap<String, NpmResolvedFile>>,
+    key: &str,
+) -> Option<String> {
+    let file = resolved_files.borrow_mut().remove(key)?;
+    #[cfg(feature = "cjs-exports")]
+    let max_bytes = vaeljs_module_policy::MAX_CJS_EXPORT_SOURCE_BYTES;
+    #[cfg(not(feature = "cjs-exports"))]
+    let max_bytes = 2 * 1024 * 1024;
+    let bytes = npm.read_resolved_cjs_file(&file, max_bytes).ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 #[cfg(all(feature = "npm", feature = "cjs-exports"))]
 fn named_exports(url: &str, source: &str, follow: CjsReexportFollow<'_>) -> Vec<String> {
-    vaeljs_module_policy::named_exports_following(url, source, follow)
+    vaeljs_module_policy::named_exports_following_resolved(url, source, follow.resolve, follow.read)
 }
 
 #[cfg(all(feature = "npm", not(feature = "cjs-exports")))]
@@ -1419,5 +1455,199 @@ fn hex_nibble(byte: u8) -> Option<u8> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "npm",
+    feature = "node-compat",
+    not(target_arch = "wasm32")
+))]
+mod tests {
+    use std::collections::HashMap;
+    use std::io::Write;
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use sha2::{Digest, Sha512};
+    use vaeljs_npm::{
+        CasStore, CjsDiscoveryBudget, DEFAULT_REGISTRY_ORIGIN, LockedPackage, Lockfile, NpmLimits,
+        TarballIngestor,
+    };
+
+    use super::*;
+    use crate::npm_loader::NpmOptions;
+
+    fn tar_header(name: &str, size: usize) -> [u8; 512] {
+        let mut header = [0u8; 512];
+        let name_bytes = name.as_bytes();
+        header[..name_bytes.len().min(100)]
+            .copy_from_slice(&name_bytes[..name_bytes.len().min(100)]);
+        header[100..108].copy_from_slice(b"0000644\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let size_str = format!("{size:011o}\0");
+        header[124..136].copy_from_slice(size_str.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].copy_from_slice(b"        ");
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        let csum = format!("{sum:06o}\0 ");
+        header[148..156].copy_from_slice(csum.as_bytes());
+        header
+    }
+
+    fn seed_pkg(cas: &CasStore, files: Vec<(String, String)>) -> (String, String) {
+        let mut tar = Vec::new();
+        for (rel, content) in files {
+            let full = format!("package/{rel}");
+            let bytes = content.as_bytes();
+            tar.extend_from_slice(&tar_header(&full, bytes.len()));
+            tar.extend_from_slice(bytes);
+            let pad = (512 - (bytes.len() % 512)) % 512;
+            tar.resize(tar.len() + pad, 0);
+        }
+        tar.resize(tar.len() + 1024, 0);
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&tar).unwrap();
+        let tgz = gz.finish().unwrap();
+        let sri = format!("sha512-{}", BASE64_STANDARD.encode(Sha512::digest(&tgz)));
+        let tree = TarballIngestor::new(cas.clone(), NpmLimits::default())
+            .ingest(DEFAULT_REGISTRY_ORIGIN, &sri, &tgz)
+            .expect("ingest");
+        (sri, tree.tree_sha256)
+    }
+
+    fn lock_entry(lock: &mut Lockfile, name: &str, version: &str, sri: &str, tree: &str) {
+        lock.specifiers
+            .insert(format!("{name}@{version}"), format!("{name}@{version}"));
+        lock.packages.insert(
+            format!("{name}@{version}"),
+            LockedPackage {
+                version: version.to_owned(),
+                integrity: sri.to_owned(),
+                tree_sha256: Some(tree.to_owned()),
+                tarball_url: format!("https://registry.npmjs.org/{name}/-/{version}.tgz"),
+                dependencies: Default::default(),
+            },
+        );
+    }
+
+    // Unit test justified by code-ergonomics.md § Testing Cases 1 & 2: observes internal
+    // `cas().verified_read_count()` directly on `cjs_reexport_read` after saturating
+    // the 4,096-entry `PackageMetaCache`.
+    #[test]
+    fn cjs_reexport_read_performs_zero_extra_manifest_reads_when_cache_saturated() {
+        let project = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let cas = CasStore::new(cache.path());
+
+        let (t_sri, t_tree) = seed_pkg(
+            &cas,
+            vec![
+                (
+                    "package.json".to_owned(),
+                    r#"{"name":"target-pkg","version":"1.0.0","main":"index.js"}"#.to_owned(),
+                ),
+                (
+                    "index.js".to_owned(),
+                    "Object.assign(exports, require('./sub/target.js'));\n".to_owned(),
+                ),
+                (
+                    "sub/package.json".to_owned(),
+                    r#"{"name":"target-sub","type":"commonjs"}"#.to_owned(),
+                ),
+                (
+                    "sub/target.js".to_owned(),
+                    "exports.fromTarget = 77;\n".to_owned(),
+                ),
+            ],
+        );
+
+        let build_sat_files = |prefix: &str, count: usize| -> Vec<(String, String)> {
+            let mut files = Vec::with_capacity(count * 2 + 1);
+            files.push((
+                "package.json".to_owned(),
+                format!(r#"{{"name":"{prefix}","version":"1.0.0","main":"p0/index.js"}}"#),
+            ));
+            for i in 0..count {
+                files.push((
+                    format!("p{i}/package.json"),
+                    format!(r#"{{"name":"{prefix}-sub-{i}","type":"commonjs"}}"#),
+                ));
+                files.push((format!("p{i}/index.js"), "exports.x = 1;\n".to_owned()));
+            }
+            files
+        };
+        let (a_sri, a_tree) = seed_pkg(&cas, build_sat_files("sat-a", 2100));
+        let (b_sri, b_tree) = seed_pkg(&cas, build_sat_files("sat-b", 2100));
+
+        let mut lock = Lockfile::new();
+        lock_entry(&mut lock, "target-pkg", "1.0.0", &t_sri, &t_tree);
+        lock_entry(&mut lock, "sat-a", "1.0.0", &a_sri, &a_tree);
+        lock_entry(&mut lock, "sat-b", "1.0.0", &b_sri, &b_tree);
+        lock.write_atomic(&project.path().join("vael.lock"))
+            .unwrap();
+
+        let npm = NpmLoader::new(
+            NpmOptions::new()
+                .with_cache_dir(cache.path())
+                .with_offline(true),
+            None,
+            None,
+            Some(project.path().to_path_buf()),
+        );
+        let referrer = Url::from_file_path(project.path().join("main.mjs"))
+            .unwrap()
+            .to_string();
+        // Saturate PackageMetaCache (>4,096 distinct package.json SHA-256 entries)
+        // BEFORE resolving target-pkg so target-pkg/package.json and
+        // target-pkg/sub/package.json cannot enter the cache and remain misses.
+        for pkg in ["sat-a", "sat-b"] {
+            for i in 0..2100 {
+                npm.resolve_npm_specifier(&format!("npm:{pkg}@1.0.0/p{i}/index.js"), &referrer)
+                    .expect("saturate cache");
+            }
+        }
+
+        let parent_url = npm
+            .resolve_npm_specifier("npm:target-pkg@1.0.0", &referrer)
+            .expect("resolve root");
+
+        let budget = CjsDiscoveryBudget::default();
+        let resolved_files = RefCell::new(HashMap::new());
+        let target = cjs_reexport_resolve(
+            &npm,
+            &resolved_files,
+            parent_url.as_str(),
+            "./sub/target.js",
+            &budget,
+        )
+        .expect("resolve reexport");
+        assert!(
+            budget.used_bytes() > 0,
+            "target-pkg/sub/package.json must miss saturated PackageMetaCache and debit budget"
+        );
+
+        let reads_before = npm.graph_cas_verified_read_count().expect("graph");
+        let source = cjs_reexport_read(&npm, &resolved_files, &target.key)
+            .expect("read resolved cjs target");
+        let reads_after = npm.graph_cas_verified_read_count().expect("graph");
+
+        assert_eq!(source, "exports.fromTarget = 77;\n");
+        assert_eq!(
+            reads_after - reads_before,
+            1,
+            "cjs_reexport_read must perform exactly one verified CAS read (source file only, zero manifest reads)"
+        );
+        assert!(
+            cjs_reexport_read(&npm, &resolved_files, &target.key).is_none(),
+            "resolved handle must be consumed on first read"
+        );
     }
 }

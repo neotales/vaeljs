@@ -2692,3 +2692,392 @@ if (probe.hooksDuringThrow !== 0) fail("guest prototype/global hooks ran", Strin
     )
     .expect("CJS resolution errors carry an own code despite poisoned guest hooks");
 }
+
+#[test]
+fn cjs_facade_supports_undefined_require_npm_throwing_getters_null_and_reexport_dedup() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"facade-hygiene","version":"1.0.0","main":"index.js"}"#,
+            ),
+            (
+                "index.js",
+                r#"
+class BaseExports {
+  get protoOk() { return "from-proto"; }
+  get protoThrows() { throw new Error("inherited-boom"); }
+}
+const exp = new BaseExports();
+Object.defineProperty(exp, "native", {
+  enumerable: true,
+  get() { throw new Error("native-boom"); },
+});
+exp.undefined = 42;
+exp.requireNpm = "pkg-requireNpm";
+Object.defineProperty(exp, "znative", {
+  enumerable: true,
+  get() { throw new Error("znative-boom"); },
+});
+Object.defineProperty(exp, "okGetter", {
+  enumerable: true,
+  get() { return 7; },
+});
+if (false) {
+  exports.toString = 1;
+  exports.protoOk = 1;
+  exports.protoThrows = 1;
+  exports.native = 1;
+  exports.undefined = 1;
+  exports.requireNpm = 1;
+  exports.znative = 1;
+  exports.okGetter = 1;
+}
+module.exports = exp;
+"#,
+            ),
+            (
+                "null-exports.js",
+                r#"
+if (true) {
+  module.exports = null;
+} else {
+  exports.native = 1;
+  exports.undefined = 2;
+  exports.requireNpm = 3;
+  exports.znative = 4;
+}
+"#,
+            ),
+            (
+                "reexport.js",
+                r#"
+function __exportStar(m, t) { Object.assign(t, m); }
+__exportStar(require("./sub/target"), exports);
+__exportStar(require("./sub/target.js"), exports);
+__exportStar(require("./sub/../sub/target.js"), exports);
+"#,
+            ),
+            ("sub/target.js", "exports.reexportedVal = 99;\n"),
+        ],
+    );
+    lock_one(project.path(), "facade-hygiene", "1.0.0", &sri, &tree);
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+import def, {
+  native,
+  undefined as undefExport,
+  requireNpm as reqNpmExport,
+  znative,
+  okGetter,
+  protoOk,
+  protoThrows,
+  toString as protoToString,
+} from "npm:facade-hygiene@1.0.0";
+if (def == null) throw new Error("missing default");
+if (native !== undefined) throw new Error("throwing own getter native: " + String(native));
+if (undefExport !== 42) throw new Error("undefined export: " + String(undefExport));
+if (reqNpmExport !== "pkg-requireNpm") throw new Error("requireNpm export: " + String(reqNpmExport));
+if (znative !== undefined) throw new Error("throwing own getter znative: " + String(znative));
+if (okGetter !== 7) throw new Error("normal getter: " + String(okGetter));
+if (protoOk !== "from-proto") throw new Error("inherited getter: " + String(protoOk));
+if (protoThrows !== undefined) throw new Error("throwing inherited getter: " + String(protoThrows));
+if (protoToString !== undefined) throw new Error("Object.prototype property leaked: " + String(protoToString));
+
+import nullDef, {
+  native as nullNative,
+  undefined as nullUndef,
+  requireNpm as nullReqNpm,
+  znative as nullZnative,
+} from "npm:facade-hygiene@1.0.0/null-exports.js";
+if (nullDef !== null) throw new Error("expected null default");
+if (nullNative !== undefined || nullUndef !== undefined || nullReqNpm !== undefined || nullZnative !== undefined) {
+  throw new Error("null exports must yield undefined named exports");
+}
+
+import { reexportedVal } from "npm:facade-hygiene@1.0.0/reexport.js";
+if (reexportedVal !== 99) throw new Error("reexport dedup failed: " + String(reexportedVal));
+"#,
+    )
+    .expect("facade hygiene and reexport dedup must succeed");
+}
+
+#[test]
+fn regex_after_return_passes_cjs_and_esm_and_runtime_imports_named_exports() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+
+    let heavy_regex = "\\(\\)".repeat(400);
+    let cjs_body = format!("function f() {{ return /{heavy_regex}/; }}\nexports.ok = 1;\n");
+    let esm_body = format!("function g() {{ return /{heavy_regex}/; }}\nexport const esmOk = 2;\n");
+
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"re-after-return","version":"1.0.0","exports":{".":"./index.cjs","./esm.mjs":"./esm.mjs"}}"#,
+            ),
+            ("index.cjs", &cjs_body),
+            ("esm.mjs", &esm_body),
+        ],
+    );
+    lock_one(project.path(), "re-after-return", "1.0.0", &sri, &tree);
+
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+import { ok } from "npm:re-after-return@1.0.0";
+import { esmOk } from "npm:re-after-return@1.0.0/esm.mjs";
+if (ok !== 1 || esmOk !== 2) {
+  throw new Error(`unexpected named exports: ok=${ok}, esmOk=${esmOk}`);
+}
+"#,
+    )
+    .expect("valid regex after return with escaped parens must pass CJS and ESM screening");
+}
+
+#[test]
+fn cjs_reexport_discovery_caches_large_manifests_and_enforces_metadata_budget() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+
+    let pad_len = 900 * 1024usize;
+    let make_padded_pkg = |label: &str| -> String {
+        let pad = label.repeat(pad_len / label.len());
+        format!(r#"{{"name":"{label}","main":"./mod.js","_pad":"{pad}"}}"#)
+    };
+
+    let d1_json = make_padded_pkg("d1");
+    let d2_json = make_padded_pkg("d2");
+    let d3_json = make_padded_pkg("d3");
+    let d4_json = make_padded_pkg("d4");
+    let d5_json = make_padded_pkg("d5");
+
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"reexport-budget","version":"1.0.0","exports":{"./cached.cjs":"./cached.cjs","./overflow.cjs":"./overflow.cjs"}}"#,
+            ),
+            (
+                "cached.cjs",
+                "Object.assign(exports, require('./d1'), require('./d1/'), require('./d1/mod'), require('./d1/mod.js'), require('./d1/extra'), require('./d1/extra.js'));\n",
+            ),
+            (
+                "overflow.cjs",
+                "Object.assign(exports, require('./d1'), require('./d2'), require('./d3'), require('./d4'), require('./d5'));\n",
+            ),
+            ("d1/package.json", &d1_json),
+            ("d1/mod.js", "exports.cached = 7;\nexports.fromD1 = 1;\n"),
+            ("d1/extra.js", "exports.extra = 8;\n"),
+            ("d2/package.json", &d2_json),
+            ("d2/mod.js", "exports.fromD2 = 2;\n"),
+            ("d3/package.json", &d3_json),
+            ("d3/mod.js", "exports.fromD3 = 3;\n"),
+            ("d4/package.json", &d4_json),
+            ("d4/mod.js", "exports.fromD4 = 4;\n"),
+            ("d5/package.json", &d5_json),
+            ("d5/mod.js", "exports.fromD5 = 5;\n"),
+        ],
+    );
+    lock_one(project.path(), "reexport-budget", "1.0.0", &sri, &tree);
+
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+import { cached, extra } from "npm:reexport-budget@1.0.0/cached.cjs";
+if (cached !== 7 || extra !== 8) {
+  throw new Error(`unexpected cached reexports: ${cached}, ${extra}`);
+}
+"#,
+    )
+    .expect("repeated aliases of cached 900 KiB manifest must discover all exports within budget");
+
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+import { fromD1 } from "npm:reexport-budget@1.0.0/overflow.cjs";
+if (fromD1 !== 1) throw new Error("expected fromD1=1");
+"#,
+    )
+    .expect("first 4 manifests stay within 4 MiB discovery budget");
+
+    let err = run(
+        project.path(),
+        cache.path(),
+        r#"import { fromD5 } from "npm:reexport-budget@1.0.0/overflow.cjs";"#,
+    )
+    .expect_err("5th distinct 900 KiB manifest must be stopped by 4 MiB discovery budget");
+    assert!(
+        err.contains("fromD5") || err.contains("export"),
+        "expected missing named export after budget cap, got: {err}"
+    );
+}
+
+#[test]
+fn ternary_regex_literal_passes_cjs_and_esm_and_runtime_imports_named_exports() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+
+    let heavy_regex = "\\(\\)".repeat(400);
+    let cjs_body = format!("const r = true ? /{heavy_regex}/ : /x/;\nexports.ok = 1;\n");
+    let esm_body = format!("const r = true ? /{heavy_regex}/ : /x/;\nexport const esmOk = 2;\n");
+
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"re-after-ternary","version":"1.0.0","exports":{".":"./index.cjs","./esm.mjs":"./esm.mjs"}}"#,
+            ),
+            ("index.cjs", &cjs_body),
+            ("esm.mjs", &esm_body),
+        ],
+    );
+    lock_one(project.path(), "re-after-ternary", "1.0.0", &sri, &tree);
+
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+import { ok } from "npm:re-after-ternary@1.0.0";
+import { esmOk } from "npm:re-after-ternary@1.0.0/esm.mjs";
+if (ok !== 1 || esmOk !== 2) {
+  throw new Error(`unexpected named exports: ok=${ok}, esmOk=${esmOk}`);
+}
+"#,
+    )
+    .expect("regex after ternary ? must pass CJS and ESM guards");
+}
+
+#[test]
+fn reexport_discovery_budget_holds_end_to_end_when_package_meta_cache_is_saturated() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+
+    let pad = " ".repeat(1000 * 1024);
+    let d_pkgs: Vec<String> = (1..=5)
+        .map(|k| format!(r#"{{"_id":"d{k}","type":"commonjs","_pad":"{pad}"}}"#))
+        .collect();
+
+    let (t_sri, t_tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"budget-sat","version":"1.0.0","main":"index.js"}"#,
+            ),
+            (
+                "index.js",
+                r#"
+Object.assign(exports, require("./d1/mod.js"));
+Object.assign(exports, require("./d2/mod.js"));
+Object.assign(exports, require("./d3/mod.js"));
+Object.assign(exports, require("./d4/mod.js"));
+Object.assign(exports, require("./d5/mod.js"));
+"#,
+            ),
+            ("d1/package.json", &d_pkgs[0]),
+            ("d1/mod.js", "exports.fromD1 = 1;\n"),
+            ("d2/package.json", &d_pkgs[1]),
+            ("d2/mod.js", "exports.fromD2 = 2;\n"),
+            ("d3/package.json", &d_pkgs[2]),
+            ("d3/mod.js", "exports.fromD3 = 3;\n"),
+            ("d4/package.json", &d_pkgs[3]),
+            ("d4/mod.js", "exports.fromD4 = 4;\n"),
+            ("d5/package.json", &d_pkgs[4]),
+            ("d5/mod.js", "exports.fromD5 = 5;\n"),
+        ],
+    );
+
+    // Two pure-ESM packages statically importing 2,100 subdirs each (= 4,200 distinct
+    // package.json SHA-256 entries > 4,096) fill PackageMetaCache fast without runtime loops.
+    let build_sat = |prefix: &str, count: usize| -> Vec<(String, String)> {
+        let mut out = Vec::with_capacity(count * 2 + 2);
+        out.push((
+            "package.json".to_owned(),
+            format!(
+                r#"{{"name":"{prefix}","version":"1.0.0","type":"module","exports":"./entry.mjs"}}"#
+            ),
+        ));
+        let mut entry = String::new();
+        for i in 0..count {
+            entry.push_str(&format!("import \"./g{i}/m.mjs\";\n"));
+            out.push((
+                format!("g{i}/package.json"),
+                format!(r#"{{"name":"{prefix}-g{i}","type":"module"}}"#),
+            ));
+            out.push((format!("g{i}/m.mjs"), "export const x = 1;\n".to_owned()));
+        }
+        entry.push_str("export const ok = 1;\n");
+        out.push(("entry.mjs".to_owned(), entry));
+        out
+    };
+    let sat_a_owned = build_sat("sat-e2e-a", 2100);
+    let sat_b_owned = build_sat("sat-e2e-b", 2100);
+    let sat_a_refs: Vec<(&str, &str)> = sat_a_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let sat_b_refs: Vec<(&str, &str)> = sat_b_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let (a_sri, a_tree) = seed(&cas, &sat_a_refs);
+    let (b_sri, b_tree) = seed(&cas, &sat_b_refs);
+
+    let mut lock = vaeljs_npm::Lockfile::new();
+    for (name, sri, tree) in [
+        ("budget-sat", t_sri, t_tree),
+        ("sat-e2e-a", a_sri, a_tree),
+        ("sat-e2e-b", b_sri, b_tree),
+    ] {
+        lock.specifiers
+            .insert(format!("{name}@1.0.0"), format!("{name}@1.0.0"));
+        lock.packages.insert(
+            format!("{name}@1.0.0"),
+            vaeljs_npm::LockedPackage {
+                version: "1.0.0".to_owned(),
+                integrity: sri,
+                tree_sha256: Some(tree),
+                tarball_url: format!("https://registry.npmjs.org/{name}/-/1.0.0.tgz"),
+                dependencies: Default::default(),
+            },
+        );
+    }
+    lock.write_atomic(&project.path().join("vael.lock"))
+        .unwrap();
+
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+// Saturate PackageMetaCache (>4,096 distinct entries) before resolving budget-sat.
+import "npm:sat-e2e-a@1.0.0";
+import "npm:sat-e2e-b@1.0.0";
+const mod = await import("npm:budget-sat@1.0.0");
+if (mod.fromD1 !== 1 || mod.fromD2 !== 2 || mod.fromD3 !== 3 || mod.fromD4 !== 4) {
+  throw new Error("expected first 4 subdirs within discovery metadata budget");
+}
+if ("fromD5" in mod) {
+  throw new Error("expected d5 skipped after discovery metadata budget cap");
+}
+"#,
+    )
+    .expect("first 4 subdirs must pass and d5 must be skipped after discovery budget even with cache saturated");
+}
