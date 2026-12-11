@@ -562,7 +562,7 @@ const namespace = await import("vael:fs");
 if (namespace === registry) {
     throw new Error("the ES module namespace must be distinct from the registry object");
 }
-if (namespace.readFile !== registry.readFile || namespace.exists !== registry.exists) {
+if (namespace.readFile !== registry.readFile || namespace.rm !== registry.rm) {
     throw new Error("the namespace exports do not match the registry");
 }
 

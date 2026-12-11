@@ -215,6 +215,10 @@ pub(super) struct VaelState {
     /// The frozen public `vael:fs` object, when the feature is selected.
     #[cfg(feature = "vael-fs")]
     pub(super) fs: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(feature = "vael-fs")]
+    pub(super) fs_state: std::sync::Arc<crate::fs::FsState>,
+    #[cfg(any(feature = "vael-fs", feature = "virtual-fs"))]
+    pub(super) fs_signal_hooks: RefCell<Option<Persistent<Object<'static>>>>,
     /// Frozen `vael:fs/acl` object, when `vael-fs` is enabled outside VFS mode.
     #[cfg(feature = "vael-fs")]
     pub(super) fs_acl: RefCell<Option<Persistent<Object<'static>>>>,
@@ -887,6 +891,10 @@ pub(super) fn install<'js>(
         fmt_strip_ansi_code: RefCell::new(None),
         #[cfg(feature = "vael-fs")]
         fs: RefCell::new(None),
+        #[cfg(feature = "vael-fs")]
+        fs_state: std::sync::Arc::new(crate::fs::FsState::new(worker_env.is_some())),
+        #[cfg(any(feature = "vael-fs", feature = "virtual-fs"))]
+        fs_signal_hooks: RefCell::new(None),
         #[cfg(feature = "vael-fs")]
         fs_acl: RefCell::new(None),
         #[cfg(feature = "vael-html")]
