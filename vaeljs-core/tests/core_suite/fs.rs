@@ -8,7 +8,769 @@
 
 use std::fs;
 
-use vaeljs_core::Runtime;
+use vaeljs_core::{Runtime, RuntimeOptions};
+
+fn fixture(source: &str) {
+    fixture_options(source, RuntimeOptions::new());
+}
+
+fn fixture_options(source: &str, options: RuntimeOptions) {
+    let directory = tempfile::tempdir().expect("fixture");
+    let root = serde_json::to_string(directory.path().to_str().unwrap()).unwrap();
+    let script = format!(
+        r#"
+import * as fs from "vael:fs";
+const root = {root};
+function check(value, message = "assertion failed") {{ if (!value) throw new Error(message); }}
+function throws(fn, expected) {{
+    let error;
+    try {{ fn(); }} catch (caught) {{ error = caught; }}
+    check(error !== undefined, "expected throw");
+    check(typeof expected === "string" ? error.code === expected : error instanceof expected,
+        "unexpected error: " + error + " code=" + error.code + " expected=" + expected);
+    return error;
+}}
+async function rejects(promise, expected) {{
+    let error;
+    try {{ await promise; }} catch (caught) {{ error = caught; }}
+    check(error !== undefined, "expected rejection");
+    check(typeof expected === "string" ? error.code === expected : error instanceof expected,
+        "unexpected rejection: " + error);
+    return error;
+}}
+{source}
+"#,
+    );
+    Runtime::with_options(options)
+        .expect("runtime")
+        .run_source("fs-parity.mjs", &script)
+        .expect("filesystem contract");
+}
+
+#[test]
+fn fs_inventory_matches_shared_contract_exactly() {
+    let expected = serde_json::to_string(vaeljs_builtins::fs::JS_EXPORTS).unwrap();
+    fixture(&format!(
+        "check(JSON.stringify(Object.keys(fs)) === JSON.stringify({expected}));"
+    ));
+}
+
+#[test]
+fn fs_path_pairs_and_metadata_round_trip() {
+    fixture(
+        r#"
+const file = root + "/file";
+await fs.writeTextFile(file, "\uFEFFhello");
+check(await fs.readTextFile(file) === "\uFEFFhello", "BOM");
+check(fs.readTextFileSync(file) === "\uFEFFhello");
+const data = await fs.readFile(file);
+check(data instanceof Uint8Array && data.length === 8);
+await fs.writeFile(file, new Uint8Array([1, 2]), { append: true });
+check(fs.statSync(file).size === 10);
+await fs.truncate(file, 4);
+await fs.utime(file, 1234567, new Date(1234568000));
+const info = await fs.stat(file);
+check(Object.isFrozen(info) && Object.getPrototypeOf(info) === null);
+check(info.size === 4 && info.mtime instanceof Date && info.atime instanceof Date);
+check(info.mtime.getTime() === 1234568000 && info.modifiedMs === 1234568000);
+check((await fs.stat(file)).mtime !== info.mtime);
+await fs.rename(file, root + "/renamed");
+check(await fs.isfile(root + "/renamed"));
+check(!(await fs.isdir(root + "/renamed")));
+check(!(await fs.isfile(root + "/absent")));
+await fs.rm(root + "/renamed");
+await rejects(fs.stat(file), fs.NotFoundError);
+"#,
+    );
+}
+
+#[test]
+fn fs_strict_validation_and_error_transport() {
+    fixture(
+        r#"
+for (const fn of [() => fs.statSync(), () => fs.statSync(root, 1),
+    () => fs.statSync({href: "file:///"}), () => fs.mkdirSync(root, null),
+    () => fs.mkdirSync(root, {bad: true}), () => fs.mkdirSync(root, {recursive: 1}),
+    () => fs.mkdirSync(root, Object.defineProperty({}, "recursive", {get() { throw 1; }, enumerable: true})),
+    () => fs.mkdirSync(root, Object.create({recursive: true}))]) throws(fn, TypeError);
+throws(() => fs.truncateSync(root + "/missing", -1), RangeError);
+throws(() => fs.chmodSync(root, 0o10000), RangeError);
+throws(() => fs.utimeSync(root, Infinity, 0), RangeError);
+throws(() => fs.statSync(""), "VAEL_FS_INVALID_PATH");
+throws(() => fs.writeTextFileSync(root + "/bad", "\uD800"), "VAEL_FS_INVALID_UTF8");
+check(!fs.isfileSync(root + "/bad"));
+throws(() => fs.writeFileSync(root + "/bad", new Uint8Array(), {append: true, createNew: true}),
+    "VAEL_FS_INVALID_ARGUMENT");
+const pending = fs.stat();
+check(pending instanceof Promise);
+await rejects(pending, TypeError);
+const error = throws(() => fs.statSync(root + "/private-name"), fs.NotFoundError);
+check(!error.message.includes(root) && !error.message.includes("private-name"));
+check(Object.hasOwn(error, "code") && error.code === "VAEL_FS_NOT_FOUND");
+fs.writeFileSync(root + "/invalid", new Uint8Array([255]));
+throws(() => fs.readTextFileSync(root + "/invalid"), "VAEL_FS_INVALID_UTF8");
+await rejects(fs.readTextFile(root + "/invalid"), "VAEL_FS_INVALID_UTF8");
+await rejects(fs.readFile(root + "/invalid", {maxBytes: 0}), "VAEL_FS_TOO_LARGE");
+"#,
+    );
+}
+
+#[test]
+fn fs_unbounded_read_can_exceed_staging_budget_as_sole_buffer_job() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("large");
+    let file = fs::File::create(&path).unwrap();
+    file.set_len(33 * 1024 * 1024).unwrap();
+    let path = serde_json::to_string(path.to_str().unwrap()).unwrap();
+    run_js(&format!(
+        r#"
+import * as fs from "vael:fs";
+const bytes = await fs.readFile({path});
+if (bytes.length !== 33 * 1024 * 1024) throw new Error("unbounded native read was capped");
+if (fs.readTextFileSync({path}).length !== bytes.length) throw new Error("large strict decode");
+let error;
+try {{ await fs.readFile({path}, {{maxBytes: 32 * 1024 * 1024}}); }} catch (caught) {{ error = caught; }}
+if (error?.code !== "VAEL_FS_TOO_LARGE") throw new Error("explicit read limit");
+"#
+    ));
+}
+
+#[test]
+fn fs_host_transport_uses_captured_primordials() {
+    fixture(
+        r#"
+fs.writeTextFileSync(root + "/file", "before");
+const originalIterator = Array.prototype[Symbol.iterator];
+const originalFreeze = Object.freeze, originalKeys = Reflect.ownKeys;
+const originalGet = WeakMap.prototype.get;
+let traps = 0;
+Object.defineProperty(Object.prototype, "data", {configurable: true, get() { traps++; throw 1; }});
+Array.prototype[Symbol.iterator] = () => { traps++; throw 2; };
+Object.freeze = () => { traps++; throw 3; };
+Reflect.ownKeys = () => { traps++; throw 4; };
+WeakMap.prototype.get = () => { traps++; throw 5; };
+try {
+    await fs.writeTextFile(root + "/file", "after");
+    check(await fs.readTextFile(root + "/file") === "after");
+    const file = fs.openSync(root + "/file");
+    check(file.statSync().size === 5);
+    file.close();
+    check(traps === 0, "host transport consulted user-replaced primordial");
+} finally {
+    delete Object.prototype.data;
+    Array.prototype[Symbol.iterator] = originalIterator;
+    Object.freeze = originalFreeze; Reflect.ownKeys = originalKeys;
+    WeakMap.prototype.get = originalGet;
+}
+"#,
+    );
+}
+
+#[test]
+fn fs_predicates_never_invoke_proxy_traps_or_getters() {
+    fixture(
+        r#"
+let calls = 0;
+const proxy = new Proxy({}, { get() { calls++; throw 1; }, getOwnPropertyDescriptor() { calls++; throw 1; },
+    getPrototypeOf() { calls++; throw 1; }, ownKeys() { calls++; throw 1; } });
+const revoked = Proxy.revocable({}, {}); revoked.revoke();
+for (const value of [null, undefined, 1, "ENOENT", proxy, revoked.proxy, new Proxy(proxy, {}),
+    {get code() { calls++; throw 1; }}, Object.create({code: "ENOENT"})]) {
+    check(!fs.isNotFoundError(value) && !fs.isAlreadyExistsError(value) && !fs.isPermissionDeniedError(value));
+}
+throws(() => fs.statSync(proxy), TypeError);
+throws(() => fs.mkdirSync(root, proxy), TypeError);
+throws(() => fs.writeFileSync(root + "/bad", new Proxy(new Uint8Array(), {})), TypeError);
+check(calls === 0, "user inspection");
+const branded = new fs.NotFoundError("custom"); branded.code = "changed";
+check(fs.isNotFoundError(branded));
+check(fs.isNotFoundError({code: "ENOENT"}));
+check(fs.isAlreadyExistsError({code: "EEXIST"}));
+check(fs.isPermissionDeniedError({code: "EPERM"}));
+"#,
+    );
+}
+
+#[test]
+fn fs_file_lifecycle_offsets_access_and_disposal() {
+    fixture(
+        r#"
+const path = root + "/file";
+const file = fs.openSync(path, {read: true, write: true, create: true});
+check(!("rid" in file) && !("fd" in file) && Object.keys(file).length === 0);
+check(file.writeSync(new Uint8Array([1, 2, 3])) === 3);
+await file.sync(); file.syncSync(); await file.syncData(); file.syncDataSync();
+await file.truncate(6); file.truncateSync(5);
+await file.utime(1234567, 1234568); file.utimeSync(1234567, 1234568);
+check((await file.stat()).size === 5 && file.statSync().modifiedMs === 1234568000);
+check(file.isTerminal() === false);
+throws(() => file.setRaw(true), "VAEL_FS_UNSUPPORTED");
+file[Symbol.dispose](); file.close();
+throws(() => file.statSync(), "VAEL_FS_BAD_RESOURCE");
+await rejects(file.stat(), "VAEL_FS_BAD_RESOURCE");
+await rejects(file.write(new Uint8Array()), "VAEL_FS_BAD_RESOURCE");
+const readOnly = await fs.open(path);
+throws(() => readOnly.writeSync(new Uint8Array()), "VAEL_FS_BAD_RESOURCE");
+const buffer = new Uint8Array(7).fill(99);
+check(await readOnly.read(buffer) === 5);
+check(buffer[0] === 1 && buffer[2] === 3 && buffer[4] === 0 && buffer[5] === 99);
+check(readOnly.readSync(buffer) === null);
+check(await readOnly.read(new Uint8Array()) === 0);
+readOnly.close();
+const writeOnly = await fs.create(root + "/created");
+await rejects(writeOnly.read(new Uint8Array()), "VAEL_FS_BAD_RESOURCE");
+const detached = writeOnly.writeSync;
+throws(() => detached(new Uint8Array()), "VAEL_FS_BAD_RESOURCE");
+writeOnly.close();
+"#,
+    );
+}
+
+#[test]
+fn fs_file_busy_refusal_and_snapshot_at_invocation() {
+    fixture(
+        r#"
+const file = await fs.create(root + "/file");
+const data = new Uint8Array([1, 2, 3]);
+const pending = file.write(data); data.fill(9);
+throws(() => file.close(), "VAEL_FS_BAD_RESOURCE");
+throws(() => file.statSync(), "VAEL_FS_BAD_RESOURCE");
+await rejects(file.stat(), "VAEL_FS_BAD_RESOURCE");
+check(await pending === 3);
+file.close();
+check(fs.readFileSync(root + "/file").join() === "1,2,3");
+const pathData = new Uint8Array([4, 5, 6]);
+const write = fs.writeFile(root + "/snapshot", pathData); pathData.fill(0);
+await write;
+check(fs.readFileSync(root + "/snapshot").join() === "4,5,6");
+"#,
+    );
+}
+
+#[cfg(feature = "node-compat")]
+#[test]
+fn fs_byte_brands_and_pending_read_detachment() {
+    fixture(
+        r#"
+const path = root + "/file";
+fs.writeTextFileSync(path, "hello");
+const file = await fs.open(path);
+for (const value of [new Int8Array(1), new DataView(new ArrayBuffer(1)),
+    new Uint8Array(new SharedArrayBuffer(1)),
+    new Uint8Array(new ArrayBuffer(8, {maxByteLength: 16}))]) {
+    throws(() => file.readSync(value), TypeError);
+    await rejects(file.read(value), TypeError);
+}
+const detached = new Uint8Array(2);
+structuredClone(detached.buffer, {transfer: [detached.buffer]});
+throws(() => file.readSync(detached), TypeError);
+const target = new Uint8Array(3);
+const pending = file.read(target);
+structuredClone(target.buffer, {transfer: [target.buffer]});
+await rejects(pending, TypeError);
+check((await file.stat()).size === 5, "lease released after detachment");
+throws(() => file.readSync(new Uint8Array(1048577)), "VAEL_FS_TOO_LARGE");
+file.close();
+const bytes = new Uint8Array([1, 2, 3]);
+Object.defineProperties(bytes, {buffer: {get() { throw 1; }}, length: {get() { throw 1; }},
+    byteOffset: {get() { throw 1; }}, constructor: {get() { throw 1; }}});
+fs.writeFileSync(root + "/intrinsic", bytes);
+check(fs.readFileSync(root + "/intrinsic").join() === "1,2,3");
+"#,
+    );
+}
+
+#[test]
+fn fs_resource_cap_is_before_side_effects_and_slots_recover() {
+    fixture(
+        r#"
+const handles = [];
+for (let i = 0; i < 256; i++) handles.push(fs.createSync(root + "/" + i));
+throws(() => fs.createSync(root + "/overflow"), "VAEL_FS_TOO_LARGE");
+check(!fs.isfileSync(root + "/overflow"));
+throws(() => fs.mktempSync({dir: root}), "VAEL_FS_TOO_LARGE");
+handles[0].close();
+const next = fs.createSync(root + "/next"); next.close();
+for (const handle of handles) handle.close();
+check((await fs.stat(root)).isDirectory);
+"#,
+    );
+}
+
+#[test]
+fn fs_dispatch_pressure_settles_every_promise_with_stable_errors() {
+    fixture(
+        r#"
+const pending = [];
+// Eager native completions may release admission during submission. The exact
+// 256-permit boundary is tested with held native reservations separately.
+for (let i = 0; i < 600; i++) pending.push(fs.stat(root).then(() => "ok", e => e.code));
+const values = await Promise.all(pending);
+check(values.every(v => v === "ok" || v === "VAEL_FS_TOO_LARGE"));
+"#,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn fs_aggregate_staging_cap_is_held_until_delivery_and_reusable() {
+    use std::{
+        io::Write,
+        sync::{Arc, Condvar, Mutex},
+    };
+    use vaeljs_core::{HostModule, HostValue};
+    let directory = tempfile::tempdir().unwrap();
+    let latch = Arc::new((Mutex::new(false), Condvar::new()));
+    let mut peers = Vec::new();
+    for index in 0..33 {
+        let path = directory.path().join(index.to_string());
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let latch = Arc::clone(&latch);
+        peers.push(std::thread::spawn(move || {
+            let mut writer = fs::File::create(path).unwrap();
+            let (mutex, condition) = &*latch;
+            let mut released = mutex.lock().unwrap();
+            while !*released {
+                released = condition.wait(released).unwrap();
+            }
+            let _ = writer.write_all(&[1]);
+        }));
+    }
+    struct Release(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            *self.0.0.lock().unwrap() = true;
+            self.0.1.notify_all();
+        }
+    }
+    let cleanup = Release(Arc::clone(&latch));
+    let release = HostModule::new("vael:fs-test-pressure").with_sync_fn("release", move |_, _| {
+        *latch.0.lock().unwrap() = true;
+        latch.1.notify_all();
+        Ok(HostValue::Undefined)
+    });
+    let fifo_root = serde_json::to_string(directory.path().to_str().unwrap()).unwrap();
+    let source = format!("const fifoRoot = {fifo_root};")
+        + r#"
+import { release } from "vael:fs-test-pressure";
+const handles = [];
+for (let i = 0; i < 33; i++) handles.push(fs.openSync(fifoRoot + "/" + i));
+const data = new Uint8Array(1048576);
+// Native reads cannot complete until this JS turn opens the latch. Unlike
+// regular-file writes, this deterministically pins 32 MiB on every machine.
+const pending = handles.map(handle => handle.read(data));
+release();
+const results = await Promise.allSettled(pending);
+check(results.filter(result => result.status === "fulfilled").length === 32);
+check(results[32].status === "rejected" && results[32].reason.code === "VAEL_FS_TOO_LARGE");
+check(await handles[32].read(new Uint8Array(1)) === 1, "staging reservation leaked");
+for (const handle of handles) handle.close();
+"#;
+    fixture_options(&source, RuntimeOptions::new().with_host_module(release));
+    drop(cleanup);
+    for peer in peers {
+        peer.join().unwrap();
+    }
+}
+
+#[cfg(feature = "node-compat")]
+#[test]
+fn fs_url_intrinsics_survive_global_and_prototype_mutation() {
+    fixture(
+        r#"
+const url = new URL("file://" + root + "/file");
+const intrinsic = URL;
+globalThis.URL = undefined;
+Object.defineProperty(intrinsic.prototype, "pathname", {get() { throw 1; }});
+await fs.writeTextFile(url, "url");
+check(fs.readTextFileSync(url) === "url");
+throws(() => fs.statSync({href: "file:///" }), TypeError);
+for (const value of ["https://example.com/", "file://remote/file", "file:///a%2fb", "file:///a?x"]) {
+    throws(() => fs.statSync(new intrinsic(value)), "VAEL_FS_INVALID_PATH");
+}
+check(!("Deno" in globalThis) && !("__bootstrap" in globalThis));
+"#,
+    );
+}
+
+#[cfg(feature = "node-compat")]
+#[test]
+fn fs_signal_brand_preabort_and_sync_refusal() {
+    fixture(
+        r#"
+const controller = new AbortController();
+const reason = {reason: "untouched"};
+controller.abort(reason);
+const error = await rejects(fs.writeTextFile(root + "/bad", "x", {signal: controller.signal}), "VAEL_FS_ABORTED");
+check(error.name === "AbortError" && error.cause === reason && !fs.isfileSync(root + "/bad"));
+throws(() => fs.writeTextFileSync(root + "/bad", "x", {signal: controller.signal}), "VAEL_FS_INVALID_ARGUMENT");
+await rejects(fs.readFile(root, {signal: {aborted: false}}), TypeError);
+await rejects(fs.readFile(root, {signal: Object.create(AbortSignal.prototype)}), TypeError);
+fs.writeTextFileSync(root + "/ok", "ok", {signal: undefined});
+globalThis.AbortSignal = undefined;
+check(await fs.readTextFile(root + "/ok", {signal: new AbortController().signal}) === "ok");
+"#,
+    );
+}
+
+#[cfg(feature = "node-compat")]
+#[test]
+fn fs_stream_writes_text_boundaries_limits_and_abort() {
+    fixture(
+        r#"
+await fs.writeFile(root + "/bytes", new ReadableStream({
+    start(c) { c.enqueue(new Uint8Array([1, 2])); c.enqueue(new Uint8Array([3])); c.close(); },
+}));
+check(fs.readFileSync(root + "/bytes").join() === "1,2,3");
+await fs.writeTextFile(root + "/text", new ReadableStream({
+    start(c) { c.enqueue("a\uD83D"); c.enqueue("\uDE00b"); c.close(); },
+}));
+check(fs.readTextFileSync(root + "/text") === "a😀b");
+await rejects(fs.writeFile(root + "/limit", new ReadableStream({
+    start(c) { c.enqueue(new Uint8Array([1, 2, 3])); c.close(); },
+}), {maxBytes: 2}), "VAEL_FS_TOO_LARGE");
+check(fs.statSync(root + "/limit").size === 0);
+await rejects(fs.writeFile(root + "/wrong", new ReadableStream({
+    start(c) { c.enqueue("bad"); c.close(); },
+})), TypeError);
+await rejects(fs.writeTextFile(root + "/surrogate", new ReadableStream({
+    start(c) { c.enqueue("\uD800"); c.close(); },
+})), "VAEL_FS_INVALID_UTF8");
+let cancelled = false;
+const controller = new AbortController();
+const stream = new ReadableStream({cancel() { cancelled = true; return new Promise(() => {}); }});
+const pending = fs.writeFile(root + "/aborted", stream, {signal: controller.signal});
+setTimeout(() => controller.abort("stop"), 10);
+const error = await rejects(pending, "VAEL_FS_ABORTED");
+check(error.cause === "stop" && cancelled && !stream.locked);
+// A failed stream releases its temporary resource.
+const handle = fs.createSync(root + "/after"); handle.close();
+"#,
+    );
+}
+
+#[cfg(all(unix, feature = "node-compat"))]
+#[test]
+fn fs_stream_mode_applies_on_handle_while_open_mode_is_creation_only() {
+    fixture(
+        r#"
+const path = root + "/file";
+fs.writeTextFileSync(path, "old");
+fs.chmodSync(path, 0o600);
+const handle = await fs.open(path, {write: true, mode: 0o640});
+check((handle.statSync().mode & 0o777) === 0o600);
+handle.close();
+await fs.writeFile(path, new ReadableStream({start(c) { c.close(); }}), {mode: 0o640});
+check((fs.statSync(path).mode & 0o777) === 0o640 && fs.statSync(path).size === 0);
+"#,
+    );
+}
+
+#[cfg(feature = "node-compat")]
+#[test]
+fn fs_file_streams_cache_ownership_and_auto_close_false() {
+    fixture(
+        r#"
+const path = root + "/file";
+const output = await fs.create(path);
+const stream = output.writable;
+check(stream === output.writable);
+throws(() => output.writeSync(new Uint8Array()), "VAEL_FS_BAD_RESOURCE");
+const writer = stream.getWriter();
+await writer.write(new Uint8Array([1, 2, 3])); await writer.close();
+check((await output.stat()).size === 3);
+output.close();
+const input = await fs.open(path);
+const readable = input.readable;
+check(readable === input.readable);
+throws(() => input.readSync(new Uint8Array()), "VAEL_FS_BAD_RESOURCE");
+const reader = readable.getReader();
+check((await reader.read()).value.join() === "1,2,3");
+check((await reader.read()).done);
+check(input.statSync().size === 3);
+input.close();
+const another = await fs.open(path);
+const active = another.readable.getReader();
+another.close();
+await rejects(active.read(), "VAEL_FS_BAD_RESOURCE");
+"#,
+    );
+}
+
+#[test]
+fn fs_atomic_copy_move_ensure_and_temps() {
+    fixture(
+        r#"
+const file = root + "/file";
+await fs.ensureDir(root + "/a/b");
+await fs.ensureFile(file); fs.writeTextFileSync(file, "retained");
+fs.ensureFileSync(file); check(fs.readTextFileSync(file) === "retained");
+await fs.writeFileAtomic(file, "\uFEFFatomic");
+check(await fs.readTextFile(file) === "\uFEFFatomic");
+await rejects(fs.writeFileAtomic(file, "no", {overwrite: false}), fs.AlreadyExistsError);
+await fs.copyFile(file, root + "/copy");
+await rejects(fs.copyFile(file, root + "/copy"), fs.AlreadyExistsError);
+await rejects(fs.copyFile(file, file, {overwrite: true}), "VAEL_FS_INVALID_ARGUMENT");
+await fs.copy(root + "/a", root + "/tree");
+await fs.move(root + "/tree", root + "/moved");
+check(fs.isdirSync(root + "/moved/b"));
+const refusal = await rejects(fs.move(root + "/a", root + "/a/b/child"), fs.SubdirectoryMoveError);
+check(refusal.code === "VAEL_FS_INVALID_ARGUMENT" && !refusal.message.includes(root));
+const temp = await fs.mktemp({dir: root, prefix: "pre", suffix: ".tmp"});
+const dir = fs.mkdtempSync({dir: root, prefix: "dir"});
+check(/pre[0-9a-f]{32}\.tmp$/.test(temp) && fs.isfileSync(temp) && fs.isdirSync(dir));
+await fs.emptyDir(root + "/a"); check([...fs.readdirSync(root + "/a")].length === 0);
+fs.emptyDirSync(root + "/new/deep"); check(fs.isdirSync(root + "/new/deep"));
+"#,
+    );
+}
+
+#[test]
+fn fs_directory_batches_order_and_walk_glob_errors() {
+    fixture(
+        r#"
+fs.mkdirSync(root + "/sub");
+for (let i = 0; i < 520; i++) fs.writeTextFileSync(root + "/" + i.toString().padStart(3, "0") + ".txt", "");
+fs.writeTextFileSync(root + "/sub/inner.txt", "x");
+fs.writeTextFileSync(root + "/\uE000", "");
+fs.writeTextFileSync(root + "/\u{10000}", "");
+const sync = [...fs.readdirSync(root)];
+const async = []; for await (const entry of fs.readdir(root)) async.push(entry);
+check(sync.length === 523 && JSON.stringify(sync) === JSON.stringify(async));
+check(sync.at(-2).name === "\uE000" && sync.at(-1).name === "\u{10000}", "UTF-8 sort");
+check(sync.every(entry => Object.isFrozen(entry) && Object.keys(entry).length === 4));
+const matches = []; for await (const entry of fs.expandGlob("**/*.txt", {root})) matches.push(entry);
+check(matches.length === 521 && matches.every(entry => Object.isFrozen(entry)));
+check([...fs.expandGlobSync("missing*", {root})].length === 0);
+const walked = [...fs.walkSync(root, {maxDepth: 1, includeDirs: false, exts: ["txt"]})];
+check(walked.length === 520);
+check([...fs.walkSync(root, {match: []})].length === 0);
+const lazy = fs.walkSync(root + "/missing");
+const error = throws(() => lazy.next(), fs.WalkError);
+check(error.root === root + "/missing" && error.cause instanceof fs.NotFoundError);
+const iterator = fs.walk(root);
+const [first, second] = await Promise.all([iterator.next(), iterator.next()]);
+check(first.value.path === root && second.value.name === "000.txt");
+await iterator.return();
+check((await iterator.next()).done);
+"#,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn fs_links_cycles_and_no_follow_helpers() {
+    fixture(
+        r#"
+fs.mkdirSync(root + "/dir");
+fs.writeTextFileSync(root + "/dir/file", "safe");
+await fs.link(root + "/dir/file", root + "/hard");
+await fs.ensureLink(root + "/dir/file", root + "/hard");
+await fs.symlink("dir", root + "/alias");
+check(await fs.readlink(root + "/alias") === "dir");
+await fs.ensureSymlink("dir", root + "/alias");
+throws(() => fs.emptyDirSync(root + "/alias/"), "VAEL_FS_NOT_A_DIRECTORY");
+throws(() => fs.ensureFileSync(root + "/alias/file/../file"), "VAEL_FS_NOT_A_DIRECTORY");
+fs.symlinkSync("..", root + "/dir/cycle");
+const paths = [...fs.walkSync(root, {followSymlinks: true, canonicalize: false})];
+check(paths.length < 20 && paths.some(entry => entry.name === "cycle"));
+await fs.rm(root + "/alias/", {recursive: true});
+check(fs.readTextFileSync(root + "/dir/file") === "safe");
+check(fs.lstatSync(root + "/dir/cycle").isSymlink);
+throws(() => fs.lstatSync(root + "/dir/cycle/."), "VAEL_FS_INVALID_PATH");
+"#,
+    );
+}
+
+#[test]
+fn fs_minimal_runtime_keeps_facade_and_hides_bootstrap() {
+    fixture_options(
+        r#"
+check(!("Deno" in globalThis) && !("__bootstrap" in globalThis));
+check(typeof globalThis.URL === "undefined" && typeof globalThis.AbortSignal === "undefined");
+await fs.writeTextFile(root + "/file", "minimal");
+check(fs.readTextFileSync(root + "/file") === "minimal");
+await rejects(fs.readFile(root + "/file", {signal: {aborted: false}}), TypeError);
+const handle = fs.openSync(root + "/file");
+throws(() => handle.readable, "VAEL_FS_UNSUPPORTED");
+handle.close();
+check(Object.keys(fs).length === 81);
+"#,
+        RuntimeOptions::new().with_node_compat(false),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn fs_process_helpers_report_native_values_without_mutating_mask() {
+    fixture(
+        r#"
+check(typeof fs.cwd() === "string" && fs.cwd().length > 0);
+check(Number.isSafeInteger(fs.uid()) && Number.isSafeInteger(fs.gid()));
+check(Number.isSafeInteger(fs.umask()) && fs.umask() <= 0o777);
+throws(() => fs.umask(0o1000), RangeError);
+"#,
+    );
+}
+
+#[cfg(all(unix, feature = "node-compat"))]
+#[test]
+fn fs_slow_native_read_and_write_do_not_block_timers() {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    for writing in [false, true] {
+        let fifo = dir.path().join(if writing { "write" } else { "read" });
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let other = fifo.clone();
+        let peer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            if writing {
+                let mut bytes = Vec::new();
+                std::fs::File::open(other)
+                    .unwrap()
+                    .read_to_end(&mut bytes)
+                    .unwrap();
+                assert_eq!(bytes, b"slow");
+            } else {
+                std::fs::File::create(other)
+                    .unwrap()
+                    .write_all(b"slow")
+                    .unwrap();
+            }
+        });
+        let path = serde_json::to_string(fifo.to_str().unwrap()).unwrap();
+        let operation = if writing {
+            format!("await fs.writeTextFile({path}, 'slow');")
+        } else {
+            format!("if (await fs.readTextFile({path}) !== 'slow') throw new Error('read');")
+        };
+        let result = Runtime::new().unwrap().run_source(
+            "slow-fs.mjs",
+            &format!(
+                r#"
+import * as fs from "vael:fs";
+let fired = false;
+setTimeout(() => {{ fired = true; }}, 10);
+{operation}
+if (!fired) throw new Error("native disk I/O blocked timer");
+"#
+            ),
+        );
+        peer.join().unwrap();
+        result.expect("nonblocking native I/O");
+    }
+}
+
+#[cfg(all(unix, feature = "node-compat"))]
+#[test]
+fn fs_mid_native_read_abort_collects_blocking_work() {
+    use std::io::Write;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let other = fifo.clone();
+    let peer = std::thread::spawn(move || {
+        let mut file = std::fs::File::create(other).unwrap();
+        // The first slice is consumed before abort; the next kernel read may
+        // block. Cancellation must be checked again when that syscall returns.
+        let _ = file.write_all(b"first");
+        std::thread::sleep(Duration::from_millis(150));
+        let _ = file.write_all(b"second");
+    });
+    let path = serde_json::to_string(fifo.to_str().unwrap()).unwrap();
+    let result = Runtime::new().unwrap().run_source("abort-fs.mjs", &format!(r#"
+import * as fs from "vael:fs";
+const controller = new AbortController();
+const pending = fs.readFile({path}, {{signal: controller.signal}});
+setTimeout(() => controller.abort("native-stop"), 30);
+let error;
+try {{ await pending; }} catch (caught) {{ error = caught; }}
+if (error?.code !== "VAEL_FS_ABORTED" || error.cause !== "native-stop") throw new Error("native cancellation");
+"#));
+    peer.join().unwrap();
+    result.expect("native cancellation bridge");
+}
+
+#[cfg(all(unix, feature = "node-compat"))]
+#[test]
+fn fs_native_lock_wait_is_async_and_handle_stays_busy() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("locked");
+    let file = std::fs::File::create(&path).unwrap();
+    file.lock().unwrap();
+    let unlock = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        file.unlock().unwrap();
+    });
+    let path = serde_json::to_string(path.to_str().unwrap()).unwrap();
+    let result = Runtime::new().unwrap().run_source(
+        "lock-fs.mjs",
+        &format!(
+            r#"
+import * as fs from "vael:fs";
+const file = fs.openSync({path});
+let fired = false;
+setTimeout(() => {{ fired = true; }}, 10);
+const pending = file.lock();
+let busy = false;
+try {{ file.close(); }} catch (error) {{ busy = error.code === "VAEL_FS_BAD_RESOURCE"; }}
+if (!busy) throw new Error("close while waiting lock");
+await pending;
+if (!fired) throw new Error("lock blocked timer");
+await file.unlock();
+file.lockSync(false); file.unlockSync();
+file.close();
+"#
+        ),
+    );
+    unlock.join().unwrap();
+    result.expect("async native locks");
+}
+
+#[cfg(all(unix, feature = "node-compat"))]
+#[test]
+fn fs_worker_can_query_but_cannot_mutate_process_umask() {
+    fixture(
+        r#"
+import { Worker } from "node:worker_threads";
+const worker = new Worker(`
+    import * as fs from "vael:fs";
+    import { parentPort } from "node:worker_threads";
+    const old = fs.umask();
+    let code;
+    try { fs.umask(old); } catch (error) { code = error.code; }
+    parentPort.postMessage({old, code});
+    parentPort.close();
+`, {eval: true});
+const message = await new Promise((resolve, reject) => {
+    worker.once("message", resolve); worker.once("error", reject);
+});
+check(Number.isInteger(message.old) && message.code === "VAEL_FS_INVALID_ARGUMENT");
+await worker.terminate();
+"#,
+    );
+}
 
 fn run_js(source: &str) {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -34,22 +796,11 @@ if (Object.isFrozen(registry) !== true) throw new Error("registry is not frozen"
 if (Object.isExtensible(fsMod) !== false) throw new Error("namespace is extensible");
 if ("default" in fsMod) throw new Error("unexpected default export");
 
-const expected = [
-    "copyFile",
-    "exists",
-    "lstat",
-    "mkdir",
-    "readDir",
-    "readFile",
-    "readTextFile",
-    "realpath",
-    "remove",
-    "rename",
-    "stat",
-    "writeFile",
-    "writeFileAtomic",
-    "writeTextFile",
-];
+const expected = Object.keys(registry);
+if (expected.length !== 81) throw new Error("expected exactly 81 values");
+for (const name of ["exists", "existsSync", "remove", "readDir", "default"]) {
+    if (name in registry) throw new Error("legacy export");
+}
 const exported = Object.keys(fsMod).sort();
 const registered = Object.keys(registry).sort();
 if (JSON.stringify(exported) !== JSON.stringify(expected)) {
@@ -77,7 +828,7 @@ try {
 }
 if (!bareRejected) throw new Error("bare fs import was accepted");
 
-for (const name of ["fs", "__vaelFs"]) {
+for (const name of ["fs", "__vaelFs", "__vaelFsConfigure", "__vaelFsSignalHooks", "Deno", "__bootstrap"]) {
     if (name in globalThis) throw new Error(`${name} leaked onto globalThis`);
 }
 "#,
@@ -106,7 +857,7 @@ fn stat_lstat_realpath_and_remove_handle_symlinks() {
 
     let script = format!(
         r#"
-import {{ exists, lstat, realpath, remove, stat }} from "vael:fs";
+import {{ isfileSync, isdirSync, lstatSync as lstat, realpathSync as realpath, rmSync as remove, statSync as stat }} from "vael:fs";
 
 const targetFile = {target_file:?};
 const linkFile = {link_file:?};
@@ -128,7 +879,7 @@ if (!lDirSlash.isSymlink || lDirSlash.isDirectory) {{
     throw new Error(`unexpected lstat(linkDir + "/"): ${{JSON.stringify(lDirSlash)}}`);
 }}
 
-if (exists(dangling) !== false) throw new Error("exists(dangling) must be false");
+if (isfileSync(dangling) !== false) throw new Error("dangling is not a file");
 const lDangling = lstat(dangling);
 if (!lDangling.isSymlink) throw new Error("lstat(dangling) must report isSymlink");
 
@@ -138,8 +889,8 @@ if (realpath(linkFile) !== realpath(targetFile)) {{
 
 // Removing symlink with trailing slash must unlink only the symlink, not targetDir contents.
 remove(linkDir + "/", {{ recursive: true }});
-if (!exists(targetFile)) throw new Error("removing linkDir/ deleted targetFile!");
-if (exists(linkDir)) throw new Error("linkDir still exists after remove");
+if (!isfileSync(targetFile)) throw new Error("removing linkDir/ deleted targetFile!");
+if (isdirSync(linkDir)) throw new Error("linkDir still exists after remove");
 "#
     );
 

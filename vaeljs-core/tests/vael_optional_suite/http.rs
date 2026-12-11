@@ -460,7 +460,7 @@ if ({is_unix}) {{
 
         let js = format!(
             r#"
-import {{ writeTextFile }} from "vael:fs";
+import {{ writeTextFileSync as writeTextFile }} from "vael:fs";
 import {{
     createRouter,
     json,
@@ -642,7 +642,7 @@ await server.finished;
 
         let js = format!(
             r#"
-import {{ writeTextFile }} from "vael:fs";
+import {{ writeTextFileSync as writeTextFile }} from "vael:fs";
 import {{ serve, text }} from "vael:http";
 
 let abortCb = null;
@@ -715,7 +715,7 @@ await server.finished;
 
         let js = format!(
             r#"
-import {{ writeTextFile }} from "vael:fs";
+import {{ writeTextFileSync as writeTextFile }} from "vael:fs";
 import {{ createRouter, serve, text }} from "vael:http";
 
 let releaseSlow;
@@ -962,7 +962,7 @@ try {
 
         let js = format!(
             r#"
-import {{ writeTextFile }} from "vael:fs";
+import {{ writeTextFileSync as writeTextFile }} from "vael:fs";
 import {{ createRouter, response, httpError, serve }} from "vael:http";
 
 let server;
@@ -1140,7 +1140,7 @@ await server.finished;
     fn live_server_rejects_oversized_chunked_body_without_oom() {
         let (_dir, addr, handle) = spawn_test_server(
             r#"
-import { writeTextFile } from "vael:fs";
+import { writeTextFileSync as writeTextFile } from "vael:fs";
 import { createRouter, json, serve } from "vael:http";
 
 let server;
@@ -1228,7 +1228,7 @@ await server.finished;
     fn live_server_reuses_keep_alive_connections_sequentially_and_concurrently() {
         let (_dir, addr, handle) = spawn_test_server(
             r#"
-import { writeTextFile } from "vael:fs";
+import { writeTextFileSync as writeTextFile } from "vael:fs";
 import { createRouter, serve, text } from "vael:http";
 
 let server;
@@ -1355,7 +1355,7 @@ assert.strictEquals(typeof globalThis.Deno, "undefined");
     fn live_server_handles_connection_churn_and_abrupt_disconnects_without_permit_leak() {
         let (_dir, addr, handle) = spawn_test_server(
             r#"
-import { writeTextFile } from "vael:fs";
+import { writeTextFileSync as writeTextFile } from "vael:fs";
 import { createRouter, serve, text } from "vael:http";
 
 let server;

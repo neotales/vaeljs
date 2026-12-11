@@ -376,7 +376,7 @@ fn dropping_runtime_kills_and_reaps_undisposed_child() {
             &main,
             format!(
                 r#"
-import {{ writeTextFile }} from "vael:fs";
+import {{ writeTextFileSync as writeTextFile }} from "vael:fs";
 import {{ spawn }} from "vael:exec";
 
 const child = spawn("/bin/sh", ["-c", "sleep 30"]);

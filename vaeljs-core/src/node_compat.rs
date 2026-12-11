@@ -6844,13 +6844,32 @@ pub(crate) fn install(
 fn install_web_globals(js: &mut JsRuntime) -> Result<(), String> {
     static SCRIPT: OnceLock<&'static str> = OnceLock::new();
     let source: &'static str = SCRIPT.get_or_init(|| {
-        Box::leak(
-            format!(
-                "({factory})(globalThis.{NODE_BOOTSTRAP_GLOBAL})",
-                factory = vaeljs_node_core::WEB_GLOBALS_INSTALL_SOURCE,
-            )
-            .into_boxed_str(),
-        )
+        // The shared AbortSignal accessors intentionally tolerate unbranded
+        // receivers. Filesystem validation needs its private WeakMap brand,
+        // not instanceof or public getters. Capture abort algorithms directly
+        // so overwritten event methods cannot intercept cancellation.
+        let factory = vaeljs_node_core::WEB_GLOBALS_INSTALL_SOURCE.replace(
+            "class AbortSignal extends EventTarget {",
+            r#"globalThis.__vaelFsSignalHooks(
+                value => {
+                    const state = weakMapGet(signalState, value);
+                    return state === undefined ? null :
+                        { __proto__: null, aborted: state.aborted, reason: state.reason };
+                },
+                (signal, callback) => {
+                    addAbortAlgorithm(signal, callback);
+                    let active = true;
+                    return () => {
+                        if (active) {
+                            active = false;
+                            removeAbortAlgorithm(signal, callback);
+                        }
+                    };
+                },
+            );
+            class AbortSignal extends EventTarget {"#,
+        );
+        Box::leak(format!("({factory})(globalThis.{NODE_BOOTSTRAP_GLOBAL})",).into_boxed_str())
     });
     js.execute_script("<vaeljs:web-globals>", source)
         .map(|_| ())
