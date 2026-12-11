@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.14] - 2026-12-11
+
+> **Alpha Pre-Release Notice:** `v0.0.0-alpha.14` adds HTTP/2 clients, worker threads, default Web/WinterCG globals, and expanded npm compatibility across V8 and QuickJS. **Behavior change:** Web globals are now enabled without `--node-globals`; use `--no-node-compat` to suppress both Web globals and Node compatibility. Node-specific globals remain opt-in. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`. `latest.txt` still names `v0.0.0-alpha.13` until the new release assets are live.
+
+### Added
+
+- **HTTP/2, Worker Threads & QuickJS Parity:**
+  - Added the Wave 2 `node:http2` client on `vjs`, behind the default-on `node-http2` feature, and `node:worker_threads` across `vjs` and `vjs-lite` (`Worker`, `MessageChannel`, `MessagePort`, `BroadcastChannel`).
+  - Added QuickJS `Intl.Segmenter`, `WeakRef`, `FinalizationRegistry`, WebCrypto `CryptoKey` / `SubtleCrypto`, Top-Level Await, and worker port transfer support.
+- **Default Web/WinterCG Globals (`vjs`, `vjs-lite`):**
+  - Enabled streaming WHATWG `fetch` / `Headers` / `Request` / `Response`, `crypto` / `Crypto` / `SubtleCrypto` / `CryptoKey`, Web Streams, `TextEncoder` / `TextDecoder`, `URL` / `URLSearchParams`, `Blob` / `File` / `FormData`, `Event` / `CustomEvent` / `EventTarget`, `AbortController` / `AbortSignal`, `DOMException`, `structuredClone`, `MessageChannel` / `MessagePort` / `BroadcastChannel`, `queueMicrotask`, timers, and `performance` by default.
+  - Kept Node-specific globals (`global`, `process`, `Buffer`, `setImmediate` / `clearImmediate`) opt-in via `--node-globals` / `VAELJS_NODE_GLOBALS`; `--no-node-compat` suppresses both layers.
+- **Expanded `node:*` APIs for Top-1000 npm Parity:**
+  - Added pure-Rust `idna` `node:url` `domainToASCII` / `domainToUnicode` and `urlToHttpOptions`; `node:module` `Module` and inert `_extensions` / `require.extensions` / `_findPath`; `node:util` `aborted(signal, resource)` and linear `parseEnv`; `node:process` `emitWarning` / `sourceMapsEnabled` / `setSourceMapsEnabled`; and `node:buffer` `SlowBuffer`.
+  - Added fail-closed `node:child_process` `exec` / `execSync` (`ERR_UNSUPPORTED`), frozen `node:constants` / `fs.constants` prototype, and V8 `node:events` / `stream` / `module` default parity.
+- **Reproducible Benchmarks & Upstream Compatibility:**
+  - Added tracked `eng/bench/` benchmarks with a quiet-CPU baseline in `eng/bench/results.jsonl`, plus the upstream Node compatibility adapter `eng/node-compat/adapt.mjs` (32/32 passing, zero stale skips on both engines).
+
+### Changed
+
+- **Runtime & I/O Performance:**
+  - Added lazy `node:*` / `vael:*` factory loading with `OnceLock` source caches (measured `vjs` cold startup 3.44× faster at 27.28 ms; `vjs-lite` 19.88 ms), HTTP/1.1 response framing/coalescing and `TCP_NODELAY`, 32 MiB filesystem preallocation, and `EventEmitter` own-property initialization.
+- **npm & CJS Resolution Hardening:**
+  - Added source-SCC cycle breaking and Kahn topological peer resolution, transitive `npm:` alias peer retry, budgeted diamond memoization, `../..` root fallback, single-version fallback for oversized packuments, bounded CJS export discovery, pre-parse JS/TS structural preflight, and an engine-native zero-argument default-parameter CJS wrapper.
+  - Empirical compatibility with `--node-globals`: Top 100 **100/100 `vjs` / 90/100 `vjs-lite`**, Top 500 **441/500 / 425/500**, and Top 1000 **846/1000 / 820/1000**.
+- **Dependencies:**
+  - Upgraded workspace `serde`-fixed `neotales-*` dependencies and added `idna 1.1.0`.
+
+### Fixed
+
+- Hardened KeePass handle/promise boundaries, Lite `fetch` / `download` cancel/abort ordering, and QuickJS/V8 `MessagePort` / `BroadcastChannel` bounds and transfer safety.
+- Fixed `--no-default-features` / `wasm32` configuration gates, rustdoc warnings, crate-root packaging preflight, and `tests/js/shared/fs.test.js` `TMPDIR` handling.
+
 ## [0.0.0-alpha.13] - 2026-12-10
 
 > **Alpha Pre-Release Notice:** `v0.0.0-alpha.13` adds opt-in `--node-globals`, ES2025/TC39 `import ... with { type: "json" | "text" | "bytes" }` across V8 and QuickJS, hidden `globalThis.Deno` / `globalThis.__bootstrap` on V8, expanded `node:*` APIs (41 `node:*` modules on `vjs`, 32 on `vjs-lite`), CJS/ESM interop with confined synchronous `require(esm)`, `vaeljs-remote` / `vaeljs-npm` resolution and caching optimizations, and `vael.json` / `package.json` CLI UX improvements. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`. `latest.txt` names `v0.0.0-alpha.13`.
