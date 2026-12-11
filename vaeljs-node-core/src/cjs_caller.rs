@@ -224,4 +224,37 @@ mod tests {
             Some("/tmp/root/esm.mjs")
         );
     }
+
+    #[test]
+    fn parser_ignores_non_frames_and_keeps_url_ports_and_schemes() {
+        // Text that is not an `at` frame is not a caller, even if it looks
+        // like one after the three-space indent QuickJS emits.
+        assert_eq!(
+            first_external_caller("garbage\n    at <anonymous> (<input>:1:1)\n").as_deref(),
+            Some(UNTRUSTED_CALLER)
+        );
+        // A function name may be `at`; the parenthesised location still wins.
+        assert_eq!(
+            first_external_caller("    at at (npm://registry.npmjs.org/pkg/1.0.0/0/x.mjs:1:1)\n")
+                .as_deref(),
+            Some("npm://registry.npmjs.org/pkg/1.0.0/0/x.mjs")
+        );
+        // The line/column stripper must not eat a registry port.
+        assert_eq!(
+            first_external_caller(
+                "    at x (npm://registry.npmjs.org:443/pkg/1.0.0/0/x.mjs:1:1)\n"
+            )
+            .as_deref(),
+            Some("npm://registry.npmjs.org:443/pkg/1.0.0/0/x.mjs")
+        );
+        // An untrusted frame is returned immediately; a real frame behind it
+        // is never treated as the caller.
+        let stack = "\
+    at x (<input>:1:1)\n\
+    at y (npm://registry.npmjs.org/pkg/1.0.0/0/x.mjs:1:1)\n";
+        assert_eq!(
+            first_external_caller(stack).as_deref(),
+            Some(UNTRUSTED_CALLER)
+        );
+    }
 }

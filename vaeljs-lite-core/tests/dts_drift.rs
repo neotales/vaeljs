@@ -200,6 +200,7 @@ for (const specifier of list) {{
 const nodeList = [
     "node:assert",
     "node:assert/strict",
+    "node:async_hooks",
     "node:buffer",
     "node:child_process",
     "node:console",
@@ -217,6 +218,8 @@ const nodeList = [
     "node:perf_hooks",
     "node:process",
     "node:querystring",
+    "node:readline",
+    "node:readline/promises",
     "node:stream",
     "node:stream/consumers",
     "node:stream/promises",

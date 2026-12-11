@@ -463,32 +463,88 @@ pub fn npm_url_to_virtual_path(url_str: &str) -> Result<PathBuf, NodeCoreError> 
 
 /// Maps a `createRequire` filename back to a canonical `npm://` URL.
 ///
-/// Accepts an `npm://` URL or the virtual path from [`npm_url_to_virtual_path`].
-/// Anything else, including `file:` URLs and real filesystem paths, returns
-/// `None` so the caller keeps its existing fail-closed check.
-#[must_use]
-pub fn confined_npm_filename(filename: &str) -> Option<String> {
+/// Accepts an `npm://` URL or a virtual path below [`VAEL_NPM_VIRTUAL_ROOT`].
+/// A virtual path is normalized for platform separators before the directory
+/// check, so `dir + path.sep` also anchors a `createRequire` (the native
+/// separator may be `\`).
+///
+/// Returns `Ok(None)` for input that is not npm input at all (`file:` URLs and
+/// real filesystem paths), so the caller can fall back to its local check.
+/// Returns `Err` when the input *is* npm input — it starts with `npm://` or a
+/// component-delimited virtual root — but is malformed, or when it contains a
+/// control character. Callers must fail closed on `Err`; they must not re-parse
+/// the raw text, because that would accept a spelling this helper rejected.
+#[must_use = "an npm filename that looks like npm input but fails to map must be refused"]
+pub fn confined_npm_filename(filename: &str) -> Result<Option<String>, NodeCoreError> {
+    // Reject control characters before trimming: `trim()` would silently accept
+    // a value whose control prefix/suffix is not part of the path.
+    if filename.chars().any(char::is_control) {
+        return Err(NodeCoreError::InvalidUrl {
+            reason: "confined npm filename contains a control character",
+        });
+    }
     let trimmed = filename.trim();
     if trimmed.starts_with("npm://") {
-        return canonical_npm_url(trimmed).ok();
+        return canonical_npm_url(trimmed).map(Some);
     }
-    virtual_path_to_npm_url(trimmed).ok()
+    // Virtual paths arrive through the platform path layer, so normalize both
+    // separators before deciding whether the last component is a directory.
+    // Raw `npm://` URLs above keep strict, separator-free URL syntax.
+    let forward = trimmed.replace('\\', "/");
+    if !is_confined_virtual_path(&forward) {
+        return Ok(None);
+    }
+    let candidate = if forward.ends_with('/') {
+        format!("{forward}__create_require__")
+    } else {
+        forward
+    };
+    virtual_path_to_npm_url(&candidate).map(Some)
+}
+
+/// Returns whether `path` is [`VAEL_NPM_VIRTUAL_ROOT`] or a path below it.
+///
+/// The prefix must end at a component boundary: `/__vael_npm__evil` is not a
+/// confined virtual path. `path` is expected to use `/` separators.
+fn is_confined_virtual_path(path: &str) -> bool {
+    path == VAEL_NPM_VIRTUAL_ROOT
+        || path
+            .strip_prefix(VAEL_NPM_VIRTUAL_ROOT)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn virtual_path_to_npm_url(path: &str) -> Result<String, NodeCoreError> {
     let forward = path.replace('\\', "/");
     let rest = forward
         .strip_prefix(VAEL_NPM_VIRTUAL_ROOT)
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
         .ok_or(NodeCoreError::InvalidUrl {
             reason: "path is not a confined npm virtual path",
         })?;
-    let rest = rest.strip_prefix('/').unwrap_or(rest);
-    if rest.is_empty() {
+    // Normalize the virtual filesystem spelling before building a URL. The
+    // path layer can produce `..` for a directory anchor (`src/../`), and URL
+    // parsing would otherwise collapse it invisibly. Popping past the virtual
+    // root is an escape, not a filename.
+    let mut components: Vec<&str> = Vec::new();
+    for component in rest.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if components.pop().is_none() {
+                    return Err(NodeCoreError::InvalidUrl {
+                        reason: "confined npm virtual path escapes its root",
+                    });
+                }
+            }
+            other => components.push(other),
+        }
+    }
+    if components.is_empty() {
         return Err(NodeCoreError::InvalidUrl {
             reason: "confined npm virtual path is missing a package",
         });
     }
-    canonical_npm_url(&format!("npm://{rest}"))
+    canonical_npm_url(&format!("npm://{}", components.join("/")))
 }
 
 fn canonical_npm_url(url_str: &str) -> Result<String, NodeCoreError> {
@@ -498,6 +554,23 @@ fn canonical_npm_url(url_str: &str) -> Result<String, NodeCoreError> {
     {
         return Err(NodeCoreError::InvalidUrl {
             reason: "npm URL is empty, too long, or contains a control character",
+        });
+    }
+    // The WHATWG parser resolves `.` / `..` and their percent-encoded spellings
+    // before `path_segments` is available, so a literal segment check after
+    // parsing cannot see them. Reject the raw spelling first: a URL whose
+    // segments collapse is not the same instance/path the text claims.
+    if url_str
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+        || url_str.as_bytes().windows(3).any(|window| {
+            window[0] == b'%'
+                && window[1].eq_ignore_ascii_case(&b'2')
+                && window[2].eq_ignore_ascii_case(&b'e')
+        })
+    {
+        return Err(NodeCoreError::InvalidUrl {
+            reason: "npm URL path contains a dot segment",
         });
     }
     let parsed = Url::parse(url_str).map_err(|_| NodeCoreError::InvalidUrl {
@@ -675,12 +748,21 @@ mod tests {
             )
         );
         assert_eq!(
-            confined_npm_filename(path.to_str().unwrap()).as_deref(),
+            confined_npm_filename(path.to_str().unwrap())
+                .unwrap()
+                .as_deref(),
             Some(url)
         );
-        assert_eq!(confined_npm_filename(url).as_deref(), Some(url));
-        assert!(confined_npm_filename("file:///tmp/x.js").is_none());
-        assert!(confined_npm_filename("/tmp/x.js").is_none());
+        assert_eq!(confined_npm_filename(url).unwrap().as_deref(), Some(url));
+        assert_eq!(confined_npm_filename("file:///tmp/x.js").unwrap(), None);
+        assert_eq!(confined_npm_filename("/tmp/x.js").unwrap(), None);
+        assert_eq!(confined_npm_filename("/__vael_npm__evil/x").unwrap(), None);
+        assert!(confined_npm_filename("/__vael_npm__/").is_err());
+        assert!(
+            confined_npm_filename("npm://registry.npmjs.org/pkg/1.0.0/0/../escape.js").is_err()
+        );
+        assert!(confined_npm_filename("npm://bad").is_err());
+        assert!(confined_npm_filename("npm://registry.npmjs.org/pkg/1.0.0/0/ind\n ex.js").is_err());
         assert!(file_url_to_path("npm://registry.npmjs.org/pkg/1.0.0/0/../escape.js").is_err());
         assert!(file_url_to_path("npm://registry.npmjs.org:443/pkg/1.0.0/0/index.js").is_ok());
         for scheme in [
@@ -715,7 +797,7 @@ mod tests {
                 "fileURLToPath accepted {url:?}"
             );
             assert!(
-                confined_npm_filename(url).is_none(),
+                confined_npm_filename(url).is_err(),
                 "confined filename accepted {url:?}"
             );
         }

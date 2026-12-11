@@ -341,70 +341,114 @@
         zstdCompressSync: zstdCompressSyncFn,
         zstdDecompressSync: zstdDecompressSyncFn,
         crc32: crc32Fn,
+        Z_MIN_CHUNK: zlibConstants.Z_MIN_CHUNK,
         constants: zlibConstants,
         codes: zlibCodes,
     };
 
-    if (hasAsyncZlib) {
-        const MAX_ZLIB_STREAM_BYTES = 64 * 1024 * 1024;
-        const acceptedFlushKinds = new Set([
-            zlibConstants.Z_NO_FLUSH,
-            zlibConstants.Z_PARTIAL_FLUSH,
-            zlibConstants.Z_SYNC_FLUSH,
-            zlibConstants.Z_FULL_FLUSH,
-            zlibConstants.Z_FINISH,
-            zlibConstants.Z_BLOCK,
-            zlibConstants.BROTLI_OPERATION_PROCESS,
-            zlibConstants.BROTLI_OPERATION_FLUSH,
-            zlibConstants.BROTLI_OPERATION_FINISH,
-            zlibConstants.BROTLI_OPERATION_EMIT_METADATA,
-        ]);
+    const MAX_ZLIB_STREAM_BYTES = 64 * 1024 * 1024;
+    // The legacy constructors are the direct-manipulation surface used by
+    // `pngjs`'s `sync-inflate`. Their one-shot and stream outputs share a fixed
+    // 16 MiB ceiling so a caller cannot turn a small compressed payload into an
+    // unbounded allocation, even with an explicit `maxOutputLength`.
+    const LEGACY_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+    const acceptedFlushKinds = new Set([
+        zlibConstants.Z_NO_FLUSH,
+        zlibConstants.Z_PARTIAL_FLUSH,
+        zlibConstants.Z_SYNC_FLUSH,
+        zlibConstants.Z_FULL_FLUSH,
+        zlibConstants.Z_FINISH,
+        zlibConstants.Z_BLOCK,
+        zlibConstants.BROTLI_OPERATION_PROCESS,
+        zlibConstants.BROTLI_OPERATION_FLUSH,
+        zlibConstants.BROTLI_OPERATION_FINISH,
+        zlibConstants.BROTLI_OPERATION_EMIT_METADATA,
+    ]);
 
-        function isAcceptedFlushKind(kind) {
-            return typeof kind === "number" && numberIsInteger(kind) && acceptedFlushKinds.has(kind);
+    function isAcceptedFlushKind(kind) {
+        return typeof kind === "number" && numberIsInteger(kind) && acceptedFlushKinds.has(kind);
+    }
+
+    // Invoke `callback` from `scheduleMicrotask` (preferring `queueMicrotask`),
+    // never from the codec promise's rejection handler. A throw inside the
+    // user callback is an uncaught exception in that job and must not be
+    // caught and delivered again as a zlib error.
+    function scheduleZlibCallback(callback, err, value, passValue) {
+        scheduleMicrotask(() => {
+            if (passValue) callback(err, value);
+            else if (err) callback(err);
+            else callback();
+        });
+    }
+
+    // Resolve the legacy output ceiling once, before any codec allocation.
+    // A caller may ask for less; asking for more fails closed rather than
+    // silently decompressing past the documented 16 MiB bound.
+    function boundedLegacyMaxOutput(requested) {
+        if (requested === undefined) return LEGACY_MAX_OUTPUT_BYTES;
+        if (requested > LEGACY_MAX_OUTPUT_BYTES) {
+            throw makeNodeError(
+                makeRangeError,
+                "ERR_OUT_OF_RANGE",
+                "maxOutputLength must not exceed " + LEGACY_MAX_OUTPUT_BYTES + " for legacy zlib streams",
+            );
         }
+        return requested;
+    }
 
-        // Invoke `callback` from `scheduleMicrotask` (preferring `queueMicrotask`),
-        // never from the codec promise's rejection handler. A throw inside the
-        // user callback is an uncaught exception in that job and must not be
-        // caught and delivered again as a zlib error.
-        function scheduleZlibCallback(callback, err, value, passValue) {
-            scheduleMicrotask(() => {
-                if (passValue) callback(err, value);
-                else if (err) callback(err);
-                else callback();
-            });
+    function parseZlibTransformConfig(kind, options, isCompress) {
+        const isZstd = kind === "zstdCompress" || kind === "zstdDecompress";
+        const parsed = kind === "brotliCompress" || kind === "brotliDecompress"
+            ? parseBrotliOptions(options)
+            : isZstd
+                ? parseZstdOptions(options, isCompress)
+                : parseZlibOptions(options, isCompress);
+        let level = isCompress ? parsed.arg : undefined;
+        let quality = parsed.quality;
+        let lgwin = parsed.lgwin;
+        let maxOutput = parsed.maxOutput;
+        if (kind === "brotliCompress" || kind === "brotliDecompress") {
+            level = undefined;
         }
+        if (isZstd) {
+            level = parsed.level;
+            quality = undefined;
+            lgwin = parsed.windowLogMax;
+        }
+        return { level, quality, lgwin, maxOutput };
+    }
 
-        class ZlibTransformStream extends Transform {
-            constructor(kind, options, isCompress) {
-                super(options);
-                this._kind = kind;
-                this._isCompress = isCompress;
-                this._id = null;
-                this.bytesWritten = 0;
-                const isZstd = kind === "zstdCompress" || kind === "zstdDecompress";
-                const parsed = kind === "brotliCompress" || kind === "brotliDecompress"
-                    ? parseBrotliOptions(options)
-                    : isZstd
-                        ? parseZstdOptions(options, isCompress)
-                        : parseZlibOptions(options, isCompress);
-                this._level = isCompress ? parsed.arg : undefined;
-                this._quality = parsed.quality;
-                this._lgwin = parsed.lgwin;
-                this._maxOutput = parsed.maxOutput;
-                if (kind === "brotliCompress" || kind === "brotliDecompress") {
-                    this._level = undefined;
-                }
-                if (isZstd) {
-                    this._level = parsed.level;
-                    this._quality = undefined;
-                    this._lgwin = parsed.windowLogMax;
-                    this._maxOutput = parsed.maxOutput;
-                }
-                this._id = host.zlibStreamCreate(kind, this._level, this._quality, this._lgwin, this._maxOutput);
-            }
-            _release(id) {
+    function initZlibTransformState(stream, kind, options, isCompress, legacy) {
+        stream._kind = kind;
+        stream._isCompress = isCompress;
+        stream._id = null;
+        stream.bytesWritten = 0;
+        stream._syncChunks = null;
+        stream._syncTransform = null;
+        const config = parseZlibTransformConfig(kind, options, isCompress);
+        stream._level = config.level;
+        stream._quality = config.quality;
+        stream._lgwin = config.lgwin;
+        stream._maxOutput = legacy && !isCompress
+            ? boundedLegacyMaxOutput(config.maxOutput)
+            : config.maxOutput;
+        if (hasAsyncZlib) {
+            stream._id = host.zlibStreamCreate(
+                kind,
+                stream._level,
+                stream._quality,
+                stream._lgwin,
+                stream._maxOutput,
+            );
+        }
+    }
+
+    class ZlibTransformStream extends Transform {
+        constructor(kind, options, isCompress, legacy) {
+            super(options);
+            initZlibTransformState(this, kind, options, isCompress, Boolean(legacy));
+        }
+        _release(id) {
                 if (id == null) return;
                 try {
                     host.zlibStreamDestroy(id);
@@ -433,6 +477,16 @@
                     ));
                     return;
                 }
+                if (id == null) {
+                    // No native stream backend (wasm32). Buffer and transform
+                    // once at flush so legacy constructors still behave as a
+                    // codec rather than as the inherited pass-through.
+                    if (this._syncChunks === null) this._syncChunks = [];
+                    this._syncChunks.push(bytes);
+                    this.bytesWritten += bytes.length;
+                    callback(null);
+                    return;
+                }
                 let out;
                 try {
                     out = host.zlibStreamWrite(id, bytes);
@@ -452,6 +506,22 @@
                 const id = this._id;
                 this._id = null;
                 if (id == null) {
+                    const chunks = this._syncChunks;
+                    this._syncChunks = null;
+                    if (chunks === null || chunks.length === 0 || typeof this._syncTransform !== "function") {
+                        callback(null);
+                        return;
+                    }
+                    let out;
+                    try {
+                        out = this._syncTransform(chunks);
+                    } catch (err) {
+                        callback(err);
+                        return;
+                    }
+                    if (out && out.length > 0) {
+                        this.push(toBuffer(out));
+                    }
                     callback(null);
                     return;
                 }
@@ -532,6 +602,7 @@
             }
         }
 
+    if (hasAsyncZlib) {
         function makeZlibAsyncFn(getAsyncFn, getSyncFn, isCompress) {
             return function zlibAsync(buf, optsOrCb, maybeCb) {
                 let options = optsOrCb;
@@ -660,6 +731,295 @@
         zlibFields.createBrotliDecompress = (opts) => new ZlibTransformStream("brotliDecompress", opts, false);
         zlibFields.createZstdCompress = (opts) => new ZlibTransformStream("zstdCompress", opts, true);
         zlibFields.createZstdDecompress = (opts) => new ZlibTransformStream("zstdDecompress", opts, false);
+    }
+
+    // -------------------------------------------------------------------------
+    // Legacy callable + newable zlib constructors
+    // -------------------------------------------------------------------------
+    // Node exposes `zlib.Inflate`, `zlib.Deflate`, ... as constructors that
+    // can be invoked without `new` and, importantly for `pngjs`'s
+    // `sync-inflate`, as `zlib.Inflate.call(this, opts)`. Each one also keeps
+    // the low-level `_handle.writeSync` / `_processChunk` surface used by that
+    // sync path.
+    function concatUint8(chunks) {
+        let total = 0;
+        for (let i = 0; i < chunks.length; i++) total += chunks[i].length;
+        const out = new makeUint8Array(total);
+        let offset = 0;
+        for (let i = 0; i < chunks.length; i++) {
+            out.set(chunks[i], offset);
+            offset += chunks[i].length;
+        }
+        return out;
+    }
+
+    function legacyZlibParse(def, options) {
+        if (def.optionsKind === "brotli") {
+            const parsed = parseBrotliOptions(options);
+            return {
+                level: undefined,
+                quality: parsed.quality,
+                lgwin: parsed.lgwin,
+                maxOutput: def.isCompress ? undefined : boundedLegacyMaxOutput(parsed.maxOutput),
+            };
+        }
+        if (def.optionsKind === "zstd") {
+            const parsed = parseZstdOptions(options, def.isCompress);
+            return {
+                level: parsed.level,
+                quality: undefined,
+                lgwin: parsed.windowLogMax,
+                maxOutput: def.isCompress ? undefined : boundedLegacyMaxOutput(parsed.maxOutput),
+            };
+        }
+        const parsed = parseZlibOptions(options, def.isCompress);
+        return {
+            level: def.isCompress ? parsed.arg : undefined,
+            quality: undefined,
+            lgwin: undefined,
+            maxOutput: def.isCompress ? undefined : boundedLegacyMaxOutput(parsed.maxOutput),
+        };
+    }
+
+    function legacyZlibSync(def, bytes, options) {
+        const parsed = legacyZlibParse(def, options);
+        if (def.optionsKind === "brotli") {
+            return def.isCompress
+                ? host.zlibBrotliCompressSync(bytes, parsed.quality, parsed.lgwin)
+                : host.zlibBrotliDecompressSync(bytes, parsed.maxOutput);
+        }
+        if (def.optionsKind === "zstd") {
+            return def.isCompress
+                ? host.zlibZstdCompressSync(bytes, parsed.level)
+                : host.zlibZstdDecompressSync(bytes, parsed.maxOutput, parsed.lgwin);
+        }
+        return host[def.hostSync](bytes, def.isCompress ? parsed.level : parsed.maxOutput);
+    }
+
+    function legacyZlibAsync(def, bytes, options, callback) {
+        const parsed = legacyZlibParse(def, options);
+        let delivered = false;
+        // Share the normal zlib completion mechanism: convert the codec result
+        // first, then schedule the user callback exactly once. A throw from the
+        // callback stays in that microtask instead of being caught and reused
+        // as a second, bogus error delivery.
+        const deliver = (err, value) => {
+            if (delivered) return;
+            delivered = true;
+            scheduleZlibCallback(callback, err, value, true);
+        };
+        let promise;
+        if (def.optionsKind === "brotli") {
+            promise = def.isCompress
+                ? host.zlibBrotliCompressAsync(bytes, parsed.quality, parsed.lgwin)
+                : host.zlibBrotliDecompressAsync(bytes, parsed.maxOutput);
+        } else if (def.optionsKind === "zstd") {
+            promise = def.isCompress
+                ? host.zlibZstdCompressAsync(bytes, parsed.level)
+                : host.zlibZstdDecompressAsync(bytes, parsed.maxOutput, parsed.lgwin);
+        } else if (typeof host[def.hostAsync] === "function") {
+            promise = host[def.hostAsync](bytes, def.isCompress ? parsed.level : parsed.maxOutput);
+        } else {
+            promise = Promise.resolve().then(() => legacyZlibSync(def, bytes, options));
+        }
+        promise.then(
+            (out) => {
+                try {
+                    deliver(null, toBuffer(out));
+                } catch (err) {
+                    deliver(err);
+                }
+            },
+            (err) => deliver(err),
+        );
+    }
+
+    function legacyZlibClose(stream) {
+        const id = stream._id;
+        stream._id = null;
+        if (id != null) {
+            try {
+                host.zlibStreamDestroy(id);
+            } catch (_err) {
+                // Idempotent: a finished stream already dropped its handle.
+            }
+        }
+        stream._pendingOutput = null;
+        stream._pendingOutputOffset = 0;
+        stream._pendingInputChunks = null;
+    }
+
+    function legacyZlibWriteSync(stream, flushFlag, chunk, inOff, inLen, out, outOff, outLen) {
+        if (inLen > 0) {
+            const view = toBytes(chunk).slice(inOff, inOff + inLen);
+            if (stream._pendingInputChunks === null) stream._pendingInputChunks = [];
+            stream._pendingInputChunks.push(view);
+            stream._legacyFinished = false;
+        }
+        if (stream._pendingOutput === null) {
+            if (stream._legacyFinished) return [0, outLen];
+            const input = stream._pendingInputChunks === null
+                ? new makeUint8Array(0)
+                : concatUint8(stream._pendingInputChunks);
+            stream._pendingInputChunks = [];
+            try {
+                stream._pendingOutput = toBuffer(legacyZlibSync(stream._legacyDefinition, input, stream._legacyOptions));
+                stream._pendingOutputOffset = 0;
+            } catch (err) {
+                stream._hadError = true;
+                stream.emit("error", err);
+                return [0, outLen];
+            }
+            stream._legacyFinished = true;
+        }
+        const remaining = stream._pendingOutput.length - stream._pendingOutputOffset;
+        const copied = remaining < outLen ? remaining : outLen;
+        if (copied > 0) {
+            out.set(stream._pendingOutput.subarray(stream._pendingOutputOffset, stream._pendingOutputOffset + copied), outOff);
+            stream._pendingOutputOffset += copied;
+        }
+        if (stream._pendingOutputOffset >= stream._pendingOutput.length) {
+            stream._pendingOutput = null;
+            stream._pendingOutputOffset = 0;
+        }
+        return [0, outLen - copied];
+    }
+
+    function legacyZlibChunkSize(options) {
+        const opts = options && typeof options === "object" ? options : {};
+        return numberIsInteger(opts.chunkSize) && opts.chunkSize >= zlibConstants.Z_MIN_CHUNK
+            ? opts.chunkSize
+            : zlibConstants.Z_DEFAULT_CHUNK;
+    }
+
+    function initLegacyZlibStream(stream, def, options, baseInitialized) {
+        // Validate and allocate the legacy buffer before the native codec
+        // handle exists on the `.call` path. An integer `chunkSize` can pass
+        // the local minimum check yet exceed `Buffer`'s maximum length, so the
+        // allocation is where an oversized value fails. The `new` path already
+        // owns a handle from the base constructor; both call sites release it
+        // when this throws, so a failed construction never leaks a handle.
+        const chunkSize = legacyZlibChunkSize(options);
+        const buffer = Buffer.allocUnsafe(chunkSize);
+        if (!baseInitialized) {
+            // The `zlib.Inflate.call(this, opts)` pattern receives an object
+            // that was never run through `Transform`, so initialize the stream
+            // base before installing the codec state.
+            Transform.call(stream, options);
+            initZlibTransformState(stream, def.kind, options, def.isCompress, true);
+        }
+        stream._legacyDefinition = def;
+        stream._legacyOptions = options;
+        stream._chunkSize = chunkSize;
+        stream._offset = 0;
+        stream._buffer = buffer;
+        stream._finishFlushFlag = zlibConstants.Z_FINISH;
+        stream._hadError = false;
+        stream._legacyFinished = false;
+        stream._pendingOutput = null;
+        stream._pendingOutputOffset = 0;
+        stream._pendingInputChunks = null;
+        // Only used when the host has no incremental codec table (wasm32).
+        stream._syncTransform = (chunks) => legacyZlibSync(def, concatUint8(chunks), options);
+        stream._handle = {
+            writeSync(flushFlag, chunk, inOff, inLen, out, outOff, outLen) {
+                return legacyZlibWriteSync(stream, flushFlag, chunk, inOff, inLen, out, outOff, outLen);
+            },
+            close() {
+                legacyZlibClose(stream);
+            },
+        };
+    }
+
+    function makeLegacyZlibConstructor(def) {
+        class LegacyZlibImpl extends ZlibTransformStream {
+            constructor(options) {
+                super(def.kind, options, def.isCompress, true);
+                try {
+                    initLegacyZlibStream(this, def, options, true);
+                } catch (err) {
+                    // The base constructor already acquired the native handle;
+                    // release it so a failed construction cannot leak.
+                    legacyZlibClose(this);
+                    throw err;
+                }
+            }
+            _processChunk(chunk, flushFlag, callback) {
+                let cb = callback;
+                if (typeof flushFlag === "function") {
+                    cb = flushFlag;
+                }
+                const bytes = toBytes(chunk, "utf8");
+                if (typeof cb === "function") {
+                    try {
+                        legacyZlibAsync(def, bytes, this._legacyOptions, cb);
+                    } catch (err) {
+                        scheduleZlibCallback(cb, err, undefined, true);
+                    }
+                    return undefined;
+                }
+                return toBuffer(legacyZlibSync(def, bytes, this._legacyOptions));
+            }
+            _destroy(err, callback) {
+                legacyZlibClose(this);
+                callback(err);
+            }
+        }
+        // Node's legacy constructors ignore a receiver that is not an instance
+        // and construct a new stream instead. `zlib.Inflate()` is a method call
+        // on the (frozen) module object, so `installLegacyCallable`'s
+        // "reuse any object receiver" rule would try to initialise that frozen
+        // object. Check `instanceof` explicitly, which also preserves the
+        // `zlib.Inflate.call(this, opts)` subclass pattern used by `pngjs`.
+        function legacy(options) {
+            if (new.target) {
+                const target = new.target === legacy ? LegacyZlibImpl : new.target;
+                return Reflect.construct(LegacyZlibImpl, [options], target);
+            }
+            if (this instanceof legacy) {
+                if (this._legacyDefinition) legacyZlibClose(this);
+                try {
+                    initLegacyZlibStream(this, def, options, false);
+                } catch (err) {
+                    // Release any handle acquired before initialization failed.
+                    legacyZlibClose(this);
+                    throw err;
+                }
+                return this;
+            }
+            return new legacy(options);
+        }
+        objectDefineProperty(legacy, "name", {
+            value: def.name,
+            configurable: true,
+        });
+        Object.setPrototypeOf(legacy, LegacyZlibImpl);
+        legacy.prototype = LegacyZlibImpl.prototype;
+        objectDefineProperty(LegacyZlibImpl.prototype, "constructor", {
+            value: legacy,
+            writable: true,
+            configurable: true,
+            enumerable: false,
+        });
+        return legacy;
+    }
+
+    const ZLIB_LEGACY_DEFINITIONS = [
+        { name: "Deflate", kind: "deflate", isCompress: true, optionsKind: "zlib", hostSync: "zlibDeflateSync", hostAsync: "zlibDeflateAsync" },
+        { name: "Inflate", kind: "inflate", isCompress: false, optionsKind: "zlib", hostSync: "zlibInflateSync", hostAsync: "zlibInflateAsync" },
+        { name: "Gzip", kind: "gzip", isCompress: true, optionsKind: "zlib", hostSync: "zlibGzipSync", hostAsync: "zlibGzipAsync" },
+        { name: "Gunzip", kind: "gunzip", isCompress: false, optionsKind: "zlib", hostSync: "zlibGunzipSync", hostAsync: "zlibGunzipAsync" },
+        { name: "DeflateRaw", kind: "deflateRaw", isCompress: true, optionsKind: "zlib", hostSync: "zlibDeflateRawSync", hostAsync: "zlibDeflateRawAsync" },
+        { name: "InflateRaw", kind: "inflateRaw", isCompress: false, optionsKind: "zlib", hostSync: "zlibInflateRawSync", hostAsync: "zlibInflateRawAsync" },
+        { name: "Unzip", kind: "unzip", isCompress: false, optionsKind: "zlib", hostSync: "zlibUnzipSync", hostAsync: "zlibUnzipAsync" },
+        { name: "BrotliCompress", kind: "brotliCompress", isCompress: true, optionsKind: "brotli", hostSync: "zlibBrotliCompressSync", hostAsync: "zlibBrotliCompressAsync" },
+        { name: "BrotliDecompress", kind: "brotliDecompress", isCompress: false, optionsKind: "brotli", hostSync: "zlibBrotliDecompressSync", hostAsync: "zlibBrotliDecompressAsync" },
+        { name: "ZstdCompress", kind: "zstdCompress", isCompress: true, optionsKind: "zstd", hostSync: "zlibZstdCompressSync", hostAsync: "zlibZstdCompressAsync" },
+        { name: "ZstdDecompress", kind: "zstdDecompress", isCompress: false, optionsKind: "zstd", hostSync: "zlibZstdDecompressSync", hostAsync: "zlibZstdDecompressAsync" },
+    ];
+    for (let i = 0; i < ZLIB_LEGACY_DEFINITIONS.length; i++) {
+        const def = ZLIB_LEGACY_DEFINITIONS[i];
+        zlibFields[def.name] = makeLegacyZlibConstructor(def);
     }
 
     const zlibMod = Object.freeze(zlibFields);

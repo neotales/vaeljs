@@ -233,6 +233,9 @@ pub(crate) fn resolve_to_object<'js>(
     match resolve_host(policy, parent, specifier) {
         Ok(resolved) => {
             let obj = Object::new(ctx.clone())?;
+            // Host-produced records must not dispatch guest-installed setters
+            // when their fields are populated through QuickJS's `set` API.
+            obj.set_prototype(None)?;
             obj.set("kind", resolved.kind)?;
             obj.set("id", resolved.id)?;
             if let Some(dirname) = resolved.dirname {
@@ -288,12 +291,6 @@ fn resolve_host(
                 is_known_bare_node_module,
             ) {
                 Ok(target) => target,
-                Err(vaeljs_npm::ResolverError::Exports(vaeljs_npm::ExportsError::RequireEsm {
-                    path,
-                    ..
-                })) => {
-                    return esm_require_resolved(policy, parent, &path);
-                }
                 Err(err) => return Err(map_resolver_error(err)),
             };
             return match target {
@@ -363,34 +360,6 @@ fn builtin_resolved(policy: &NpmCjsPolicy, id: String) -> Result<Resolved, HostE
 }
 
 #[cfg(feature = "npm")]
-fn esm_require_resolved(
-    policy: &NpmCjsPolicy,
-    parent: &str,
-    rel_path: &str,
-) -> Result<Resolved, HostError> {
-    let parent_url = url::Url::parse(parent).map_err(|err| HostError {
-        code: "ERR_INVALID_ARG_VALUE",
-        message: err.to_string(),
-    })?;
-    let mut parsed =
-        vaeljs_npm::specifier::parse_virtual_url(&parent_url).map_err(|err| HostError {
-            code: "ERR_INVALID_ARG_VALUE",
-            message: err.to_string(),
-        })?;
-    parsed.rel_path = rel_path.to_owned();
-    let target = parsed.to_url().map_err(|err| HostError {
-        code: "ERR_INVALID_ARG_VALUE",
-        message: err.to_string(),
-    })?;
-    policy.authorize(target.as_str());
-    Ok(Resolved {
-        kind: "esm".to_owned(),
-        id: target.to_string(),
-        dirname: Some(npm_dirname(target.as_str())),
-    })
-}
-
-#[cfg(feature = "npm")]
 fn file_resolved(file: NpmResolvedFile) -> Result<Resolved, HostError> {
     let kind = match file.load_kind {
         NpmLoadKind::Json => "json",
@@ -405,15 +374,7 @@ fn file_resolved(file: NpmResolvedFile) -> Result<Resolved, HostError> {
                 ),
             });
         }
-        NpmLoadKind::Esm(_) => {
-            return Err(HostError {
-                code: "ERR_REQUIRE_ESM",
-                message: format!(
-                    "cannot require() ECMAScript module `{}`: ERR_REQUIRE_ESM",
-                    file.url
-                ),
-            });
-        }
+        NpmLoadKind::Esm(_) => "esm",
     };
     Ok(Resolved {
         kind: kind.to_owned(),
@@ -525,8 +486,27 @@ pub(crate) fn can_create<'js>(
     caller: Option<&str>,
 ) -> rquickjs::Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
-    let owned = vaeljs_node_core::url::confined_npm_filename(filename);
-    let filename = owned.as_deref().unwrap_or(filename);
+    #[cfg(feature = "npm")]
+    if filename == "/"
+        && caller.is_some_and(|caller| npm_caller_owns_file(policy, caller, Some(caller)))
+    {
+        obj.set("allowed", true)?;
+        obj.set("parentId", "/")?;
+        obj.set("dirname", "/")?;
+        return Ok(obj);
+    }
+    let owned = match vaeljs_node_core::url::confined_npm_filename(filename) {
+        Ok(Some(owned)) => owned,
+        // Not npm input at all: keep the raw text for the local-root check.
+        Ok(None) => filename.to_owned(),
+        // Looks like npm input but is malformed: fail closed rather than
+        // re-parsing the raw text as a local path or URL.
+        Err(_) => {
+            obj.set("allowed", false)?;
+            return Ok(obj);
+        }
+    };
+    let filename = owned.as_str();
     if filename.starts_with("npm://") {
         #[cfg(feature = "npm")]
         let allowed = npm_caller_owns_file(policy, filename, caller);
@@ -840,15 +820,27 @@ fn host_error_from_catch(ctx: &Ctx<'_>, id: &str, err: &rquickjs::Error) -> Host
     }
 }
 
+/// Throws an intrinsic `Error` carrying `code` as an own data property.
+///
+/// The error and its `code` are created through native QuickJS calls only: no
+/// guest script runs, no global is looked up, and the property is defined with
+/// `[[DefineOwnProperty]]` so a poisoned `Object.prototype` getter/setter or a
+/// replaced `Object.defineProperty` cannot observe or intercept the throw.
 pub(crate) fn throw_coded<'js>(ctx: &Ctx<'js>, code: &str, message: &str) -> rquickjs::Error {
-    let script = format!(
-        "(function(code, message) {{ const err = new Error(message); err.code = code; throw err; }})({}, {})",
-        vaeljs_module_policy::js_string_literal(code),
-        vaeljs_module_policy::js_string_literal(message),
-    );
-    match ctx.eval::<Value, _>(script) {
-        Err(err) => err,
-        Ok(_) => rquickjs::Error::Exception,
+    let err = match rquickjs::Exception::from_message(ctx.clone(), message) {
+        Ok(err) => err,
+        Err(err) => return err,
+    };
+    let object = err.into_object();
+    match object.prop(
+        "code",
+        rquickjs::object::Property::from(code)
+            .writable()
+            .enumerable()
+            .configurable(),
+    ) {
+        Ok(()) => ctx.throw(object.into_value()),
+        Err(_) => rquickjs::Error::Exception,
     }
 }
 

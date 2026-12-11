@@ -63,7 +63,7 @@
 //!   stdout/stderr (when `vael-console` is enabled; minimal `log`/`error` when
 //!   opted out).
 //! * A minimal `Vael` global reports `engine` `"vael-lite"`. With default
-//!   features enabled, Lite ships 62 built-in modules: 32 canonical `vael:*`
+//!   features enabled, Lite ships 67 built-in modules: 32 canonical `vael:*`
 //!   modules (`vael:ansi`, `vael:archive`, `vael:assert`, `vael:chars`,
 //!   `vael:concurrency`, `vael:console`, `vael:crypto`, `vael:error`,
 //!   `vael:exec`, `vael:fetch`, `vael:fmt`, `vael:fmt/bytes`,
@@ -72,7 +72,7 @@
 //!   `vael:os/dirs`, `vael:path`, `vael:resilience`, `vael:resilience/http`,
 //!   `vael:results`, `vael:slices`, `vael:ssh`, `vael:strings`,
 //!   `vael:template`, `vael:test`, `vael:uuid`, `vael:uuid/v4`, and
-//!   `vael:uuid/v7`) plus 30 `node:*` compatibility modules (`node-compat`),
+//!   `vael:uuid/v7`) plus 35 `node:*` compatibility modules (`node-compat`),
 //!   with both sync and `HostReactor`-backed async surfaces. Opt-in
 //!   `tokio-reactor` and `vael-db`..`vael-db-all` add `vael:db` and
 //!   `vael:db/migrate` on non-`wasm32` targets without putting Tokio in default
@@ -107,10 +107,9 @@
 //!   `virtual-fs` mode for yielding ops), background host workers are disabled
 //!   and unresolved external awaits fail closed instead of hanging.
 //! * **V8-only modules are absent.** `vael:age`, `vael:cron`, `vael:stdio`,
-//!   and Tier 2 network/readline/async-hooks `node:*` modules (`node:net`,
-//!   `node:tls`, `node:http`, `node:https`, `node:dns`, `node:dns/promises`,
-//!   `node:readline`, `node:readline/promises`, `node:async_hooks`) are not
-//!   importable here, and the `Vael` list does not claim them.
+//!   and Tier 2 network `node:*` modules (`node:net`, `node:tls`, `node:http`,
+//!   `node:https`, `node:dns`, `node:dns/promises`) are not importable here,
+//!   and the `Vael` list does not claim them.
 //! * **No sandbox.** Permissions, host capabilities, and isolation are not
 //!   implemented (outside opt-in `virtual-fs` path/module confinement).
 //!
@@ -146,6 +145,8 @@ mod fs_acl;
 mod host_bridge;
 #[cfg(feature = "vael-html")]
 mod html;
+#[cfg(feature = "intl-segmenter")]
+mod intl_segmenter;
 #[cfg(all(feature = "vael-keepass", not(target_arch = "wasm32")))]
 mod keepass;
 #[cfg(any(

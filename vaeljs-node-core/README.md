@@ -53,7 +53,7 @@ fn main() -> Result<(), vaeljs_node_core::NodeCoreError> {
 
 ## Scope
 
-`vaeljs-node-core` implements the safe (`#![forbid(unsafe_code)]`), synchronous, cross-platform Rust primitives and shared strict-ESM JS factory source (`NODE_COMPAT_FACTORY_SOURCE`) shared by `vaeljs-core` (V8, 42 `node:*` modules) and `vaeljs-lite-core` (QuickJS, 33 `node:*` modules). It has zero JavaScript engine dependencies (`v8`, `deno_core`, `rquickjs`) and zero `tokio` dependencies.
+`vaeljs-node-core` implements the safe (`#![forbid(unsafe_code)]`), synchronous, cross-platform Rust primitives and shared strict-ESM JS factory source (`NODE_COMPAT_FACTORY_SOURCE`) shared by `vaeljs-core` (V8, 43 `node:*` modules) and `vaeljs-lite-core` (QuickJS, 36 `node:*` modules). It has zero JavaScript engine dependencies (`v8`, `deno_core`, `rquickjs`) and zero `tokio` dependencies.
 
 * **`buffer`**: Bounded encoding/decoding (`utf8`, `hex`, `base64`, `base64url`, `latin1`, `ascii`, `utf16le`) plus `is_utf8` / `is_ascii`.
 * **`canonical`**: Authoritative specifier lists (`SUPPORTED_NODE_MODULES`, `SUPPORTED_LITE_NODE_MODULES`) and bare-name guard (`is_known_bare_node_module`) so bare names like `"fs"` are never silently aliased to `vael:*`.
@@ -66,7 +66,7 @@ fn main() -> Result<(), vaeljs_node_core::NodeCoreError> {
 
 ## Limitations
 
-* **Synchronous Rust primitives:** Async Tier 1 (`node:fs/promises`, `node:timers`, `node:timers/promises`), streaming `spawn` host adapters, and V8-only Tier 2 (`node:net`, `node:tls`, `node:http`, `node:https`, `node:dns`, `node:dns/promises`, `node:readline`, `node:readline/promises`, `node:async_hooks`) event-loop and Tokio/TLS adapters live in `vaeljs-core` and `vaeljs-lite-core`, not in this crate.
+* **Synchronous Rust primitives:** Async Tier 1 (`node:fs/promises`, `node:timers`, `node:timers/promises`), streaming `spawn` host adapters, and V8-only Tier 2 (`node:net`, `node:tls`, `node:http`, `node:http2`, `node:https`, `node:dns`, `node:dns/promises`) event-loop and Tokio/TLS adapters live in `vaeljs-core` and `vaeljs-lite-core`, not in this crate.
 * **Bounded inputs and outputs:** Path lengths (`MAX_SINGLE_PATH_BYTES`, `MAX_AGGREGATE_PATH_BYTES`), buffer encode/decode sizes, and zlib output/expansion ratios enforce hard ceilings and return `NodeCoreError`.
 
 ## Verification

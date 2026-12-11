@@ -30,26 +30,126 @@
 //   { allowed: boolean, dirname?: string }
 //   True only for an npm:// URL this isolate's loader minted as a CJS facade.
 //
+// require.cache is caller-scoped: a module sees only records from its own
+// resolved package instance (the `/` sentinel sees an empty cache), and
+// `module.children` never carries a foreign instance's module record. Node
+// exposes one process-wide cache; this runtime narrows it so a resident module
+// cannot lend another instance its bound `require`.
+//
 // Phase 2B registers this source as vael-npm-cjs:runtime and wires cjsHost.
 // Phase 2b's local entrypoint calls runLocalCjsFile. Do not copy this file.
 function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
-    const cache = new Map();
+    // Captured before user code runs. Everything below that touches a string,
+    // an object, or a cache key uses these boot-captured operations instead of
+    // a guest-mutable prototype lookup. `Reflect.apply` is captured so every
+    // boot-captured getter and method is invoked with it; `stackGetter.call(err)`
+    // would look up `call` on the guest realm after guest code runs.
+    const applyIntrinsic = Reflect.apply;
+    const objectCreate = Object.create;
+    const objectDefineProperty = Object.defineProperty;
+    const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+    const reflectDefineProperty = Reflect.defineProperty;
+    const reflectOwnKeys = Reflect.ownKeys;
+    const objectHasOwn = Object.hasOwn;
+    const objectKeys = Object.keys;
+    const stringStartsWith = String.prototype.startsWith;
+    const stringIndexOf = String.prototype.indexOf;
+    const stringSlice = String.prototype.slice;
+    const stringCharCodeAt = String.prototype.charCodeAt;
+    const stringLastIndexOf = String.prototype.lastIndexOf;
+    const mathMax = Math.max;
+    const NativeString = String;
+    const NativeFunction = Function;
+    const NativeError = Error;
+    const NativeTypeError = TypeError;
+    const NativeProxy = Proxy;
+    const NativeURL = typeof URL === "function" ? URL : undefined;
+
+    function hasOwn(object, key) {
+        return applyIntrinsic(objectHasOwn, undefined, [object, key]);
+    }
+    function startsWith(text, prefix) {
+        return applyIntrinsic(stringStartsWith, text, [prefix]);
+    }
+    function indexOf(text, needle) {
+        return applyIntrinsic(stringIndexOf, text, [needle]);
+    }
+    function indexOfFrom(text, needle, from) {
+        return applyIntrinsic(stringIndexOf, text, [needle, from]);
+    }
+    function slice(text, start, end) {
+        return applyIntrinsic(stringSlice, text, [start, end]);
+    }
+    function charCodeAt(text, index) {
+        return applyIntrinsic(stringCharCodeAt, text, [index]);
+    }
+    function lastIndexOf(text, needle) {
+        return applyIntrinsic(stringLastIndexOf, text, [needle]);
+    }
+    // Data descriptor with no prototype of its own. `Object.defineProperty`
+    // reads the descriptor's fields through the prototype chain, so an object
+    // literal would let a guest `Object.prototype.value` (or `get`/`set`/...)
+    // accessor observe or reshape every definition this runtime performs.
+    // Every field is an own property of a null-prototype object instead.
+    function dataDescriptor(value, writable, enumerable, configurable) {
+        const desc = objectCreate(null);
+        desc.value = value;
+        desc.writable = writable;
+        desc.enumerable = enumerable;
+        desc.configurable = configurable;
+        return desc;
+    }
+
+    function defineDataProp(target, key, value, writable = true, enumerable = true, configurable = true) {
+        const desc = objectCreate(null);
+        desc.value = value;
+        desc.writable = writable;
+        desc.enumerable = enumerable;
+        desc.configurable = configurable;
+        objectDefineProperty(target, key, desc);
+    }
+
+    // Offset of the `nth` "/" in `text` at or after `from`, or -1. Counting
+    // delimiters keeps scope parsing free of `String.prototype.split` (which
+    // consults the separator's `Symbol.split`) and of `Array.prototype` species
+    // construction; both are guest-mutable.
+    function slashOffset(text, from, nth) {
+        let offset = from;
+        let found = -1;
+        for (let count = 0; count < nth; count += 1) {
+            found = indexOfFrom(text, "/", offset);
+            if (found === -1) return -1;
+            offset = found + 1;
+        }
+        return found;
+    }
+
+    // Isolated cache storage. Each package instance scope owns a null-prototype
+    // object; there is no shared Map, so no Map.prototype method is dispatched
+    // after guest code runs. `cacheStores` maps scope -> store, `cacheViews`
+    // maps scope -> the guest-facing scoped view.
+    const cacheStores = objectCreate(null);
+    const cacheViews = objectCreate(null);
     const MAX_REQUIRE_DEPTH = 64;
     let depth = 0;
-    // Captured before user code runs. QuickJS installs prepareStackTrace and
-    // stackTraceLimit as accessors on Error; build_backtrace calls the hook
-    // and stores its return value, which the stack getter then echoes. V8 does
-    // not use that string for caller ownership, but a hook or a short limit
-    // still fails closed here so neither engine parses a script-shaped stack.
-    const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+    // QuickJS installs prepareStackTrace and stackTraceLimit as accessors on
+    // Error; build_backtrace calls the hook and stores its return value, which
+    // the stack getter then echoes. V8 does not use that string for caller
+    // ownership, but a hook or a short limit still fails closed here so neither
+    // engine parses a script-shaped stack.
+    const getOwnPropertyDescriptor = objectGetOwnPropertyDescriptor;
     const getPrototypeOf = Object.getPrototypeOf;
-    const NativeError = globalThis.Error;
     const stackGetter = getOwnPropertyDescriptor(NativeError.prototype, "stack")?.get;
     const bootPrepare = getOwnPropertyDescriptor(NativeError, "prepareStackTrace");
     const bootLimit = getOwnPropertyDescriptor(NativeError, "stackTraceLimit");
     const bootPrepareGet = bootPrepare && bootPrepare.get;
     const bootLimitGet = bootLimit && bootLimit.get;
     const bootLimitSet = bootLimit && bootLimit.set;
+    // The builtin lookup is captured once. Re-reading
+    // `process.getBuiltinModule` later would let changed guest state authorize
+    // a non-builtin or substitute a value for another caller's root require().
+    const nativeGetBuiltin = typeof getBuiltinModule === "function" ? getBuiltinModule : undefined;
+    const builtinTable = objectCreate(null);
     const POS_INF = 1 / 0;
     const NEG_INF = -1 / 0;
     const MIN_STACK_LIMIT = 16;
@@ -71,7 +171,7 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
     // boot and keeps its data property so the raised limit stays visible.
     if (typeof bootLimitSet === "function") {
         try {
-            bootLimitSet.call(NativeError, 128);
+            applyIntrinsic(bootLimitSet, NativeError, [128]);
         } catch (_err) {}
     } else if (bootLimit && bootLimit.writable === true) {
         try {
@@ -89,7 +189,7 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
 
     function readBoot(getter, target) {
         if (typeof getter !== "function") return undefined;
-        return getter.call(target);
+        return applyIntrinsic(getter, target, []);
     }
 
     function dormantBootPrepare(target, descriptor) {
@@ -173,7 +273,7 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         if (typeof stackGetter !== "function") return " ";
         try {
             const err = new NativeError();
-            const stack = stackGetter.call(err);
+            const stack = applyIntrinsic(stackGetter, err, []);
             return typeof stack === "string" && stack.length > 0 ? stack : null;
         } catch (_err) {
             return null;
@@ -181,13 +281,13 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
     }
 
     function makeError(code, message) {
-        const err = new Error(message);
-        err.code = code;
+        const err = new NativeError(message);
+        defineDataProp(err, "code", code);
         return err;
     }
 
     function filenameToId(filename) {
-        if (typeof URL === "function" && filename instanceof URL) {
+        if (NativeURL !== undefined && filename instanceof NativeURL) {
             return filename.href;
         }
         if (typeof filename !== "string" || filename.length === 0) {
@@ -197,18 +297,55 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
     }
 
     function dirnameOf(id) {
-        const slash = Math.max(id.lastIndexOf("/"), id.lastIndexOf("\\"));
-        return slash <= 0 ? id : id.slice(0, slash);
+        const slash = mathMax(lastIndexOf(id, "/"), lastIndexOf(id, "\\"));
+        return slash <= 0 ? id : slice(id, 0, slash);
+    }
+
+    // Cache scope for a module id. Every canonical npm id is
+    // `npm://<host>/<name>/<version>/<ctx>/<rel>`; the scope is everything up
+    // to and including `<ctx>`. Non-npm ids (the local CommonJS root) share a
+    // single `"local"` scope so that feature keeps one cache. Returns null for
+    // an npm-looking id that cannot be decomposed; callers fail closed.
+    //
+    // Parsing walks `/` offsets with the boot-captured `startsWith`, `indexOf`,
+    // and `slice`. `String.prototype.split` would consult the separator's
+    // `Symbol.split` and `Array.prototype.slice` would run species
+    // construction; a guest that replaces either one must not be able to change
+    // which scope a record is filed under, nor make one hook observe the ids.
+    function instanceScope(id) {
+        if (typeof id !== "string" || !startsWith(id, "npm://")) return "local";
+        const rest = slice(id, "npm://".length);
+        // The host is the first segment and must be non-empty.
+        const hostEnd = indexOf(rest, "/");
+        if (hostEnd <= 0) return null;
+        // A scoped name is two segments (`@scope/name`), so it needs one more
+        // delimiter between the host and the version than an unscoped name.
+        const scoped = startsWith(slice(rest, hostEnd + 1), "@");
+        const nameEnd = slashOffset(rest, hostEnd + 1, scoped ? 2 : 1);
+        if (nameEnd === -1) return null;
+        const versionEnd = slashOffset(rest, nameEnd + 1, 1);
+        if (versionEnd === -1) return null;
+        const ctxEnd = slashOffset(rest, versionEnd + 1, 1);
+        const ctx = ctxEnd === -1 ? slice(rest, versionEnd + 1) : slice(rest, versionEnd + 1, ctxEnd);
+        return (
+            slice(rest, 0, hostEnd) +
+            "/" +
+            slice(rest, hostEnd + 1, nameEnd) +
+            "/" +
+            slice(rest, nameEnd + 1, versionEnd) +
+            "/" +
+            ctx
+        );
     }
 
     function stripBomAndShebang(source) {
         let text = source;
-        if (text.charCodeAt(0) === 0xfeff) {
-            text = text.slice(1);
+        if (charCodeAt(text, 0) === 0xfeff) {
+            text = slice(text, 1);
         }
-        if (text.startsWith("#!")) {
-            const nl = text.indexOf("\n");
-            text = nl === -1 ? "" : text.slice(nl + 1);
+        if (startsWith(text, "#!")) {
+            const nl = indexOf(text, "\n");
+            text = nl === -1 ? "" : slice(text, nl + 1);
         }
         return text;
     }
@@ -234,12 +371,17 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
     }
 
     function builtinModule(id) {
-        if (typeof getBuiltinModule !== "function") return undefined;
+        if (nativeGetBuiltin === undefined) return undefined;
+        if (hasOwn(builtinTable, id)) return builtinTable[id];
+        let raw;
         try {
-            return cjsBuiltinValue(id, getBuiltinModule(id));
+            raw = applyIntrinsic(nativeGetBuiltin, undefined, [id]);
         } catch (_err) {
             return undefined;
         }
+        const value = cjsBuiltinValue(id, raw);
+        builtinTable[id] = value;
+        return value;
     }
 
     function wrapperBindings() {
@@ -259,8 +401,15 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
     }
 
     function compile(id, body) {
-        const sourceUrl = String(id).replace(/[\r\n\u2028\u2029]/g, "");
-        return new Function(
+        const rawId = NativeString(id);
+        let sourceUrl = "";
+        for (let i = 0; i < rawId.length; i += 1) {
+            const code = charCodeAt(rawId, i);
+            if (code !== 0x0a && code !== 0x0d && code !== 0x2028 && code !== 0x2029) {
+                sourceUrl += slice(rawId, i, i + 1);
+            }
+        }
+        return new NativeFunction(
             "Buffer",
             "process",
             "global",
@@ -294,47 +443,143 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         );
     }
 
-    const cacheProxy = new Proxy(cache, {
-        get(target, prop) {
-            if (typeof prop !== "string") return undefined;
-            return target.get(prop);
-        },
-        set(target, prop, value) {
-            if (typeof prop !== "string") return true;
-            target.set(prop, value);
+    // Scope-isolated cache storage. Each record lives in the store for its own
+    // package instance, so even a caller that knows a foreign id can neither
+    // read another instance's record nor add one to its own view. An id that
+    // cannot be decomposed gets an uncached throwaway store and fails closed
+    // for cycles.
+    function cacheStoreFor(scope) {
+        if (typeof scope !== "string") return objectCreate(null);
+        if (hasOwn(cacheStores, scope)) return cacheStores[scope];
+        const store = objectCreate(null);
+        objectDefineProperty(cacheStores, scope, dataDescriptor(store, false, false, false));
+        return store;
+    }
+
+    // Caller-scoped cache view. Node exposes one global `require.cache`, but a
+    // resident record carries a `require` already bound to its own package
+    // instance. Sharing that store across unrelated instances would lend out
+    // another instance's resolver and private exports. The traps use captured
+    // intrinsics and never dispatch a Map method over shared state: a foreign
+    // read, write, delete, or enumeration is ignored rather than forwarded.
+    function cacheViewFor(scope) {
+        if (hasOwn(cacheViews, scope)) return cacheViews[scope];
+        const store = cacheStoreFor(scope);
+        // The handler is a null-prototype object holding every trap as an own
+        // data property. A trap left missing would be resolved through the
+        // handler's prototype chain — guest-writable `Object.prototype` — and a
+        // guest accessor there would be invoked as that trap, receiving the raw
+        // backing store as its target. Nothing but our own traps can be
+        // reached, and the target's prototype cannot be replaced.
+        const handler = objectCreate(null);
+        handler.get = function get(target, prop) {
+            if (typeof prop !== "string" || instanceScope(prop) !== scope) return undefined;
+            const stored = objectGetOwnPropertyDescriptor(target, prop);
+            return stored === undefined ? undefined : stored.value;
+        };
+        handler.set = function set(target, prop, value) {
+            if (typeof prop !== "string" || instanceScope(prop) !== scope) return false;
+            const stored = objectGetOwnPropertyDescriptor(target, prop);
+            if (stored === undefined) return reflectDefineProperty(target, prop, dataDescriptor(value, true, true, true));
+            if (!stored.writable) return false;
+            return reflectDefineProperty(target, prop, dataDescriptor(value, stored.writable, stored.enumerable, stored.configurable));
+        };
+        handler.has = function has(target, prop) {
+            return typeof prop === "string" && instanceScope(prop) === scope && hasOwn(target, prop);
+        };
+        handler.deleteProperty = function deleteProperty(target, prop) {
+            if (typeof prop !== "string" || instanceScope(prop) !== scope) return true;
+            if (hasOwn(target, prop)) delete target[prop];
             return true;
-        },
-        has(target, prop) {
-            return typeof prop === "string" && target.has(prop);
-        },
-        deleteProperty(target, prop) {
-            if (typeof prop === "string") target.delete(prop);
+        };
+        handler.defineProperty = function defineProperty(target, prop, descriptor) {
+            if (typeof prop !== "string" || instanceScope(prop) !== scope) return false;
+            if (descriptor === null || typeof descriptor !== "object"
+                || hasOwn(descriptor, "get") || hasOwn(descriptor, "set")) return false;
+            const clean = objectCreate(null);
+            if (hasOwn(descriptor, "value")) clean.value = descriptor.value;
+            if (hasOwn(descriptor, "writable")) clean.writable = descriptor.writable;
+            if (hasOwn(descriptor, "enumerable")) clean.enumerable = descriptor.enumerable;
+            if (hasOwn(descriptor, "configurable")) clean.configurable = descriptor.configurable;
+            return reflectDefineProperty(target, prop, clean);
+        };
+        handler.ownKeys = function ownKeys(target) {
+            const keys = applyIntrinsic(reflectOwnKeys, undefined, [target]);
+            const scoped = [];
+            for (let i = 0; i < keys.length; i += 1) {
+                if (instanceScope(keys[i]) === scope) {
+                    // Define the element instead of assigning at the index: an
+                    // inherited numeric setter on `Array.prototype` would
+                    // otherwise intercept the key and leave this list empty.
+                    objectDefineProperty(scoped, scoped.length, dataDescriptor(keys[i], true, true, true));
+                }
+            }
+            return scoped;
+        };
+        handler.getOwnPropertyDescriptor = function getOwnPropertyDescriptor(target, prop) {
+            if (typeof prop !== "string" || instanceScope(prop) !== scope || !hasOwn(target, prop)) {
+                return undefined;
+            }
+            const stored = objectGetOwnPropertyDescriptor(target, prop);
+            if (stored === undefined) return undefined;
+            const desc = objectCreate(null);
+            desc.value = stored.value;
+            desc.writable = stored.writable;
+            desc.enumerable = stored.enumerable;
+            desc.configurable = stored.configurable;
+            return desc;
+        };
+        // The view is a flat, extensible bag of ids: it has no prototype to
+        // report, refuses prototype changes, and cannot be made non-extensible
+        // (which would freeze the target's invariants under the guest).
+        handler.getPrototypeOf = function getPrototypeOf() {
+            return null;
+        };
+        handler.setPrototypeOf = function setPrototypeOf() {
+            return false;
+        };
+        handler.isExtensible = function isExtensible() {
             return true;
-        },
-        ownKeys(target) {
-            return Array.from(target.keys());
-        },
-        getOwnPropertyDescriptor(target, prop) {
-            if (typeof prop !== "string" || !target.has(prop)) return undefined;
-            return {
-                configurable: true,
-                enumerable: true,
-                writable: true,
-                value: target.get(prop),
-            };
-        },
-    });
+        };
+        handler.preventExtensions = function preventExtensions() {
+            return false;
+        };
+        const view = new NativeProxy(store, handler);
+        objectDefineProperty(cacheViews, scope, dataDescriptor(view, false, false, false));
+        return view;
+    }
 
     function makeRequire(parentId, parentModule) {
+        const isRoot = parentId === "/";
+        // The parent scope is captured once from `parentId` and never re-read
+        // from the guest-writable `parentModule.id`. A package that mutates its
+        // own `module.id` to a foreign id still cannot have a foreign record
+        // pushed into `module.children`.
+        const parentScope = isRoot ? null : instanceScope(parentId);
+        function resolveTarget(specifier) {
+            if (isRoot) {
+                const id = startsWith(specifier, "node:") ? specifier : "node:" + specifier;
+                // Resolve the authorized builtin exactly once. The value travels
+                // with the result so require() does not look it up a second time.
+                const value = builtinModule(id);
+                if (value === undefined) {
+                    throw makeError("ERR_MODULE_NOT_FOUND", "built-in module not found");
+                }
+                return { kind: "builtin", id: id, value: value };
+            }
+            return cjsHost.resolveCjs(parentId, specifier);
+        }
         function require(specifier) {
             if (typeof specifier !== "string") {
                 throw makeError("ERR_INVALID_ARG_TYPE", "require() specifier must be a string");
             }
-            const resolved = cjsHost.resolveCjs(parentId, specifier);
+            const resolved = resolveTarget(specifier);
             if (!resolved || typeof resolved.id !== "string") {
                 throw makeError("ERR_INVALID_ARG_VALUE", "cjsHost.resolveCjs returned an invalid result");
             }
             if (resolved.kind === "builtin") {
+                // The root sentinel already resolved and authorized this value.
+                if (resolved.value !== undefined) return resolved.value;
                 const mod = builtinModule(resolved.id);
                 if (mod === undefined) {
                     throw makeError(
@@ -348,7 +593,7 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
                 return loadJson(resolved.id, resolved.dirname);
             }
             if (resolved.kind === "cjs") {
-                return loadCjs(resolved.id, resolved.dirname, parentModule);
+                return loadCjs(resolved.id, resolved.dirname, parentModule, parentScope);
             }
             if (resolved.kind === "esm") {
                 return loadEsm(resolved.id);
@@ -356,7 +601,7 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
             throw makeError("ERR_INVALID_ARG_VALUE", "cjsHost.resolveCjs returned unknown kind");
         }
 
-        require.resolve = function resolve(specifier, options) {
+        const resolve = function resolve(specifier, options) {
             if (options && options.paths != null && options.paths.length !== 0) {
                 throw makeError(
                     "ERR_UNSUPPORTED",
@@ -366,45 +611,55 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
             if (typeof specifier !== "string") {
                 throw makeError("ERR_INVALID_ARG_TYPE", "require.resolve specifier must be a string");
             }
-            const resolved = cjsHost.resolveCjs(parentId, specifier);
+            const resolved = resolveTarget(specifier);
             if (!resolved || typeof resolved.id !== "string") {
                 throw makeError("ERR_INVALID_ARG_VALUE", "cjsHost.resolveCjs returned an invalid result");
             }
             return resolved.id;
         };
-        require.cache = cacheProxy;
-        require.main = undefined;
+        defineDataProp(require, "resolve", resolve);
+        defineDataProp(resolve, "paths", function paths() { return []; });
+        // A root sentinel has no package authority: it gets an empty cache and
+        // never a view over modules loaded by a package instance.
+        if (isRoot) {
+            defineDataProp(require, "cache", objectCreate(null));
+        } else {
+            defineDataProp(require, "cache", parentScope === null ? objectCreate(null) : cacheViewFor(parentScope));
+        }
+        defineDataProp(require, "main", undefined);
         return require;
     }
 
     function loadJson(id, dirname) {
-        if (cache.has(id)) return cache.get(id).exports;
+        const store = cacheStoreFor(instanceScope(id));
+        if (hasOwn(store, id)) return store[id].exports;
         const source = cjsHost.loadCjsSource(id);
         if (typeof source !== "string") {
             throw makeError("ERR_INVALID_ARG_TYPE", "cjsHost.loadCjsSource must return a string");
         }
         const parsed = JSON.parse(stripBomAndShebang(source));
-        cache.set(id, {
-            exports: parsed,
-            id: id,
-            filename: id,
-            path: dirname || dirnameOf(id),
-            loaded: true,
-            children: [],
-            paths: [],
-        });
+        const entry = objectCreate(null);
+        defineDataProp(entry, "exports", parsed);
+        defineDataProp(entry, "id", id);
+        defineDataProp(entry, "filename", id);
+        defineDataProp(entry, "path", dirname || dirnameOf(id));
+        defineDataProp(entry, "loaded", true);
+        defineDataProp(entry, "children", []);
+        defineDataProp(entry, "paths", []);
+        defineDataProp(store, id, entry);
         return parsed;
     }
 
     function namespaceValue(ns) {
-        if (ns != null && typeof ns === "object" && Object.hasOwn(ns, "module.exports")) {
+        if (ns != null && typeof ns === "object" && hasOwn(ns, "module.exports")) {
             return ns["module.exports"];
         }
         return ns;
     }
 
     function loadEsm(id) {
-        const cached = cache.get(id);
+        const store = cacheStoreFor(instanceScope(id));
+        const cached = hasOwn(store, id) ? store[id] : undefined;
         if (cached) {
             if (cached.evaluating) {
                 throw makeError(
@@ -420,18 +675,17 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
                 "cannot require() an ECMAScript module: ERR_REQUIRE_ESM",
             );
         }
-        const entry = {
-            exports: undefined,
-            ns: null,
-            evaluating: true,
-            id: id,
-            filename: id,
-            path: dirnameOf(id),
-            loaded: false,
-            children: [],
-            paths: [],
-        };
-        cache.set(id, entry);
+        const entry = objectCreate(null);
+        defineDataProp(entry, "exports", undefined);
+        defineDataProp(entry, "ns", null);
+        defineDataProp(entry, "evaluating", true);
+        defineDataProp(entry, "id", id);
+        defineDataProp(entry, "filename", id);
+        defineDataProp(entry, "path", dirnameOf(id));
+        defineDataProp(entry, "loaded", false);
+        defineDataProp(entry, "children", []);
+        defineDataProp(entry, "paths", []);
+        defineDataProp(store, id, entry);
         try {
             const ns = cjsHost.requireEsm(id);
             entry.ns = ns;
@@ -441,15 +695,16 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
             entry.exports = value;
             return value;
         } catch (err) {
-            cache.delete(id);
+            delete store[id];
             throw err;
         }
     }
 
-    function loadCjs(id, dirname, parentModule) {
+    function loadCjs(id, dirname, parentModule, parentScope) {
+        const store = cacheStoreFor(instanceScope(id));
         // Node cycle rule: a re-entrant require returns the partial exports
         // and does not consume another depth slot.
-        if (cache.has(id)) return cache.get(id).exports;
+        if (hasOwn(store, id)) return store[id].exports;
         if (depth >= MAX_REQUIRE_DEPTH) {
             throw makeError(
                 "ERR_REQUIRE_DEPTH",
@@ -457,21 +712,37 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
             );
         }
         const dir = dirname || dirnameOf(id);
-        const entry = {
-            exports: {},
-            id: id,
-            filename: id,
-            path: dir,
-            loaded: false,
-            children: [],
-            paths: [],
-            require: null,
-        };
+        const entry = objectCreate(null);
+        defineDataProp(entry, "exports", objectCreate(null));
+        defineDataProp(entry, "id", id);
+        defineDataProp(entry, "filename", id);
+        defineDataProp(entry, "path", dir);
+        defineDataProp(entry, "loaded", false);
+        defineDataProp(entry, "children", []);
+        defineDataProp(entry, "paths", []);
+        defineDataProp(entry, "require", null);
         const childRequire = makeRequire(id, entry);
-        entry.require = childRequire;
-        cache.set(id, entry);
+        defineDataProp(entry, "require", childRequire);
+        defineDataProp(store, id, entry);
         if (parentModule && parentModule.children) {
-            parentModule.children.push(entry);
+            // Do not hand a package a foreign instance's module record: it
+            // carries that instance's bound `require`. `parentScope` is the
+            // immutable scope captured by makeRequire, so a package that
+            // rewrites `module.id` cannot make a foreign child look local.
+            // Same-scope entries (including every local-root module) are kept.
+            if (parentScope !== null && parentScope === instanceScope(id)) {
+                // Define an own element instead of assigning at the index: an
+                // inherited numeric setter on a guest-modified `Array.prototype`
+                // would receive the child record, and with it the child's bound
+                // `require`. The null-prototype descriptor keeps inherited
+                // `value`/`writable`/... accessors out of the definition too.
+                const children = parentModule.children;
+                objectDefineProperty(
+                    children,
+                    children.length,
+                    dataDescriptor(entry, true, true, true),
+                );
+            }
         }
         depth += 1;
         try {
@@ -484,11 +755,17 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
             if (typeof fn !== "function") {
                 throw makeError("ERR_INVALID_ARG_TYPE", "CJS wrapper did not compile");
             }
-            fn.call(entry.exports, entry.exports, childRequire, entry, id, dir);
+            applyIntrinsic(fn, entry.exports, [
+                entry.exports,
+                childRequire,
+                entry,
+                id,
+                dir,
+            ]);
             entry.loaded = true;
             return entry.exports;
         } catch (err) {
-            cache.delete(id);
+            delete store[id];
             throw err;
         } finally {
             depth -= 1;
@@ -518,7 +795,7 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
     }
 
     function requireNpm(url) {
-        if (typeof url !== "string" || url.length === 0 || !url.startsWith("npm://")) {
+        if (typeof url !== "string" || url.length === 0 || !startsWith(url, "npm://")) {
             throw makeError(
                 "ERR_UNSUPPORTED",
                 "requireNpm only accepts a minted npm:// facade URL",
@@ -531,7 +808,7 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
                 "requireNpm URL was not minted by this loader",
             );
         }
-        return loadCjs(url, gate.dirname || dirnameOf(url), null);
+        return loadCjs(url, gate.dirname || dirnameOf(url), null, null);
     }
 
     function createRequireForParent(filename) {
@@ -541,7 +818,7 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
 
     function runLocalCjsFile(absPath) {
         const gate = gateOrThrow(absPath);
-        return loadCjs(gate.parentId, gate.dirname, null);
+        return loadCjs(gate.parentId, gate.dirname, null, null);
     }
 
     return {

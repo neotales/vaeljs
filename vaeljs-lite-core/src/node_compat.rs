@@ -4,10 +4,11 @@
 //! and `HostReactor`-backed asynchronous QuickJS host functions into
 //! [`vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE`], stores the resulting
 //! module objects in context-local [`NodeCompatState`] userdata, and serves the
-//! 30 Lite-supported `node:*` modules via `Module::declare_def`. V8-only Tier 2
-//! modules (`node:net`, `node:tls`, `node:http`, `node:https`, `node:dns`,
-//! `node:dns/promises`, `node:readline`, `node:readline/promises`, and
-//! `node:async_hooks`) are excluded here.
+//! 36 Lite-supported `node:*` modules via `Module::declare_def`. V8-only
+//! networking modules (`node:net`, `node:tls`, `node:http`, `node:https`,
+//! `node:http2`, `node:dns`, and `node:dns/promises`) are excluded here;
+//! `node:readline`, `node:readline/promises`, and `node:async_hooks` are pure
+//! JavaScript and shared with the V8 runtime.
 
 use std::cell::RefCell;
 #[cfg(not(target_arch = "wasm32"))]
@@ -151,6 +152,7 @@ const PROCESS_EXPORTS: &[&str] = &[
     "pid",
     "version",
     "versions",
+    "features",
     "hrtime",
     "stdin",
     "stdout",
@@ -429,6 +431,8 @@ const STREAM_EXPORTS: &[&str] = &[
     "isErrored",
     "isReadable",
     "isWritable",
+    "getDefaultHighWaterMark",
+    "setDefaultHighWaterMark",
     "promises",
     "consumers",
 ];
@@ -503,6 +507,17 @@ const ZLIB_EXPORTS: &[&str] = &[
     "createBrotliCompress",
     #[cfg(not(target_arch = "wasm32"))]
     "createBrotliDecompress",
+    "Deflate",
+    "Inflate",
+    "Gzip",
+    "Gunzip",
+    "DeflateRaw",
+    "InflateRaw",
+    "Unzip",
+    "BrotliCompress",
+    "BrotliDecompress",
+    "ZstdCompress",
+    "ZstdDecompress",
     "zstdCompressSync",
     "zstdDecompressSync",
     #[cfg(not(target_arch = "wasm32"))]
@@ -513,6 +528,7 @@ const ZLIB_EXPORTS: &[&str] = &[
     "createZstdCompress",
     #[cfg(not(target_arch = "wasm32"))]
     "createZstdDecompress",
+    "Z_MIN_CHUNK",
     "constants",
     "codes",
 ];
@@ -673,6 +689,24 @@ const PERF_HOOKS_EXPORTS: &[&str] = &[
     "constants",
     "performance",
 ];
+const ASYNC_HOOKS_EXPORTS: &[&str] = &[
+    "AsyncLocalStorage",
+    "AsyncResource",
+    "executionAsyncId",
+    "triggerAsyncId",
+    "createHook",
+];
+const READLINE_EXPORTS: &[&str] = &[
+    "Interface",
+    "clearLine",
+    "clearScreenDown",
+    "createInterface",
+    "cursorTo",
+    "emitKeypressEvents",
+    "moveCursor",
+    "promises",
+];
+const READLINE_PROMISES_EXPORTS: &[&str] = &["Interface", "Readline", "createInterface"];
 const TTY_EXPORTS: &[&str] = &["isatty"];
 const MODULE_EXPORTS: &[&str] = &[
     "builtinModules",
@@ -740,6 +774,9 @@ pub(super) struct NodeCompatState {
     pub(super) tty: Persistent<Object<'static>>,
     pub(super) module: Persistent<Object<'static>>,
     pub(super) console: Persistent<Object<'static>>,
+    pub(super) readline: Persistent<Object<'static>>,
+    pub(super) readline_promises: Persistent<Object<'static>>,
+    pub(super) async_hooks: Persistent<Object<'static>>,
     pub(super) constants: Persistent<Object<'static>>,
     pub(super) v8: Persistent<Object<'static>>,
     pub(super) worker_threads: Persistent<Object<'static>>,
@@ -5746,6 +5783,9 @@ pub(super) fn install<'js>(
         tty: get_mod("node:tty")?,
         module: get_mod("node:module")?,
         console: get_mod("node:console")?,
+        readline: get_mod("node:readline")?,
+        readline_promises: get_mod("node:readline/promises")?,
+        async_hooks: get_mod("node:async_hooks")?,
         constants: get_mod("node:constants")?,
         v8: get_mod("node:v8")?,
         worker_threads: get_mod("node:worker_threads")?,
@@ -5961,6 +6001,13 @@ node_module_def!(NodePerfHooksModule, PERF_HOOKS_EXPORTS, perf_hooks);
 node_module_def!(NodeTtyModule, TTY_EXPORTS, tty);
 node_module_def!(NodeModuleModule, MODULE_EXPORTS, module);
 node_module_def!(NodeConsoleModule, CONSOLE_EXPORTS, console);
+node_module_def!(NodeReadlineModule, READLINE_EXPORTS, readline);
+node_module_def!(
+    NodeReadlinePromisesModule,
+    READLINE_PROMISES_EXPORTS,
+    readline_promises
+);
+node_module_def!(NodeAsyncHooksModule, ASYNC_HOOKS_EXPORTS, async_hooks);
 node_module_def!(NodeConstantsModule, CONSTANTS_EXPORTS, constants);
 node_module_def!(NodeV8Module, V8_NODE_EXPORTS, v8);
 node_module_def!(
@@ -6026,6 +6073,13 @@ pub(super) fn declare_module<'js>(
         "node:tty" => Module::declare_def::<NodeTtyModule, _>(ctx.clone(), canonical),
         "node:module" => Module::declare_def::<NodeModuleModule, _>(ctx.clone(), canonical),
         "node:console" => Module::declare_def::<NodeConsoleModule, _>(ctx.clone(), canonical),
+        "node:readline" => Module::declare_def::<NodeReadlineModule, _>(ctx.clone(), canonical),
+        "node:readline/promises" => {
+            Module::declare_def::<NodeReadlinePromisesModule, _>(ctx.clone(), canonical)
+        }
+        "node:async_hooks" => {
+            Module::declare_def::<NodeAsyncHooksModule, _>(ctx.clone(), canonical)
+        }
         "node:constants" => Module::declare_def::<NodeConstantsModule, _>(ctx.clone(), canonical),
         "node:v8" => Module::declare_def::<NodeV8Module, _>(ctx.clone(), canonical),
         "node:worker_threads" => {

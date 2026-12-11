@@ -107,6 +107,7 @@ struct NetSocketEntry {
 
 struct TcpSocketCtrl {
     nodelay: bool,
+    nodelay_pending: bool,
     keepalive: bool,
     keepalive_delay_ms: u64,
 }
@@ -225,6 +226,18 @@ impl NetOpError {
             code,
             message: message.into(),
         }
+    }
+
+    /// Stable Node-style error code, reused by callers that wrap TLS setup.
+    #[cfg(feature = "node-http2")]
+    pub(crate) fn code(&self) -> &'static str {
+        self.code
+    }
+
+    /// Human-readable message, preserved when wrapping TLS setup failures.
+    #[cfg(feature = "node-http2")]
+    pub(crate) fn message(&self) -> &str {
+        &self.message
     }
 }
 
@@ -454,6 +467,8 @@ pub(crate) struct NetListenOpts {
 }
 
 fn insert_tcp_socket(inner: &Arc<NetInner>, stream: TcpStream) -> Result<u32, NetOpError> {
+    // Match `node:net`: Nagle's algorithm remains enabled unless requested.
+    let _ = stream.set_nodelay(false);
     let addr = tcp_socket_addr_info(&stream);
     let (r, w) = stream.into_split();
     let (cancel, _) = watch::channel(false);
@@ -463,6 +478,7 @@ fn insert_tcp_socket(inner: &Arc<NetInner>, stream: TcpStream) -> Result<u32, Ne
         writer: Arc::new(AsyncMutex::new(Some(NetWriteHalf::Tcp(w)))),
         tcp_ctrl: Some(Arc::new(StdMutex::new(TcpSocketCtrl {
             nodelay: false,
+            nodelay_pending: false,
             keepalive: false,
             keepalive_delay_ms: 0,
         }))),
@@ -478,6 +494,38 @@ fn insert_tcp_socket(inner: &Arc<NetInner>, stream: TcpStream) -> Result<u32, Ne
     }
     map.insert(id, entry);
     Ok(id)
+}
+
+fn apply_pending_nodelay(entry: &NetSocketEntry, stream: &TcpStream) {
+    let Some(ctrl) = &entry.tcp_ctrl else { return };
+    let Ok(mut ctrl) = ctrl.lock() else { return };
+    if !ctrl.nodelay_pending {
+        return;
+    }
+    let _ = stream.set_nodelay(ctrl.nodelay);
+    ctrl.nodelay_pending = false;
+}
+
+fn set_tcp_socket_nodelay(entry: &NetSocketEntry, nodelay: bool) {
+    let Some(ref ctrl) = entry.tcp_ctrl else {
+        return;
+    };
+    let Ok(mut c) = ctrl.lock() else { return };
+    c.nodelay = nodelay;
+    let mut applied = false;
+    if let Ok(guard) = entry.reader.try_lock()
+        && let Some(NetReadHalf::Tcp(ref r)) = *guard
+    {
+        let _ = r.as_ref().set_nodelay(nodelay);
+        applied = true;
+    }
+    if let Ok(guard) = entry.writer.try_lock()
+        && let Some(NetWriteHalf::Tcp(ref w)) = *guard
+    {
+        let _ = w.as_ref().set_nodelay(nodelay);
+        applied = true;
+    }
+    c.nodelay_pending = !applied;
 }
 
 fn check_table_cap<T>(
@@ -610,7 +658,10 @@ pub(crate) async fn op_node_net_socket_read(
         return Ok(ReadBytesOutcome::Eof);
     };
     match half {
-        NetReadHalf::Tcp(r) => read_with_cancel(r, &mut rx).await,
+        NetReadHalf::Tcp(r) => {
+            apply_pending_nodelay(&entry, r.as_ref());
+            read_with_cancel(r, &mut rx).await
+        }
         #[cfg(unix)]
         NetReadHalf::Unix(r) => read_with_cancel(r, &mut rx).await,
     }
@@ -647,7 +698,10 @@ pub(crate) async fn op_node_net_socket_write(
         ));
     };
     match half {
-        NetWriteHalf::Tcp(w) => write_all_stream(w, &bytes).await,
+        NetWriteHalf::Tcp(w) => {
+            apply_pending_nodelay(&entry, w.as_ref());
+            write_all_stream(w, &bytes).await
+        }
         #[cfg(unix)]
         NetWriteHalf::Unix(w) => write_all_stream(w, &bytes).await,
     }
@@ -703,16 +757,7 @@ pub(crate) fn op_node_net_socket_set_nodelay(state: &mut OpState, socket_id: u32
         .ok()
         .and_then(|m| m.get(&socket_id).cloned());
     if let Some(entry) = entry {
-        if let Some(ref ctrl) = entry.tcp_ctrl
-            && let Ok(mut c) = ctrl.lock()
-        {
-            c.nodelay = nodelay;
-        }
-        if let Ok(guard) = entry.reader.try_lock()
-            && let Some(NetReadHalf::Tcp(ref r)) = *guard
-        {
-            let _ = r.as_ref().set_nodelay(nodelay);
-        }
+        set_tcp_socket_nodelay(&entry, nodelay);
     }
 }
 
@@ -987,15 +1032,15 @@ impl ServerCertVerifier for InsecureNoVerify {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(untagged)]
-enum PemOrArray {
+pub(crate) enum PemOrArray {
     Single(String),
     Many(Vec<String>),
 }
 
 impl PemOrArray {
-    fn into_vec(self) -> Vec<String> {
+    pub(crate) fn into_vec(self) -> Vec<String> {
         match self {
             Self::Single(s) => vec![s],
             Self::Many(v) => v,
@@ -1003,25 +1048,25 @@ impl PemOrArray {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TlsConnectOpts {
     #[serde(default)]
-    servername: Option<String>,
+    pub(crate) servername: Option<String>,
     #[serde(default)]
-    reject_unauthorized: Option<bool>,
+    pub(crate) reject_unauthorized: Option<bool>,
     #[serde(default)]
-    ca: Option<PemOrArray>,
+    pub(crate) ca: Option<PemOrArray>,
     #[serde(default)]
-    cert: Option<PemOrArray>,
+    pub(crate) cert: Option<PemOrArray>,
     #[serde(default)]
-    key: Option<String>,
+    pub(crate) key: Option<String>,
     #[serde(default, rename = "ALPNProtocols")]
-    alpn_protocols: Option<Vec<String>>,
+    pub(crate) alpn_protocols: Option<Vec<String>>,
     #[serde(default)]
-    min_version: Option<String>,
+    pub(crate) min_version: Option<String>,
     #[serde(default)]
-    max_version: Option<String>,
+    pub(crate) max_version: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1073,6 +1118,30 @@ fn parse_pem_certs(pems: &[String]) -> Result<Vec<CertificateDer<'static>>, NetO
     Ok(certs)
 }
 
+fn validate_pem_list(pems: &[String]) -> Result<(), NetOpError> {
+    let total = pems
+        .iter()
+        .try_fold(0usize, |total, pem| total.checked_add(pem.len()))
+        .ok_or_else(|| node_err("ERR_OUT_OF_RANGE", "PEM input exceeds 1 MiB limit"))?;
+    if total > MAX_PEM_INPUT_BYTES {
+        return Err(node_err(
+            "ERR_OUT_OF_RANGE",
+            "PEM input exceeds 1 MiB limit",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_pem_option(pems: &PemOrArray) -> Result<Vec<CertificateDer<'static>>, NetOpError> {
+    match pems {
+        PemOrArray::Single(pem) => parse_pem_certs(std::slice::from_ref(pem)),
+        PemOrArray::Many(pems) => {
+            validate_pem_list(pems)?;
+            parse_pem_certs(pems)
+        }
+    }
+}
+
 fn select_protocol_versions(
     min_v: Option<&str>,
     max_v: Option<&str>,
@@ -1100,7 +1169,9 @@ fn select_protocol_versions(
     }
 }
 
-fn build_tls_client_config(opts: &TlsConnectOpts) -> Result<Arc<rustls::ClientConfig>, NetOpError> {
+pub(crate) fn build_tls_client_config(
+    opts: &TlsConnectOpts,
+) -> Result<Arc<rustls::ClientConfig>, NetOpError> {
     let versions =
         select_protocol_versions(opts.min_version.as_deref(), opts.max_version.as_deref())?;
     // Deliberately use the pure-Rust `ring` provider (`rustls 0.23.48` deprecated it in favor of `aws-lc-rs`).
@@ -1128,10 +1199,7 @@ fn build_tls_client_config(opts: &TlsConnectOpts) -> Result<Arc<rustls::ClientCo
                     "PEM key input exceeds 1 MiB limit",
                 ));
             }
-            let certs = parse_pem_certs(&match cert_pems {
-                PemOrArray::Single(s) => vec![s.clone()],
-                PemOrArray::Many(v) => v.clone(),
-            })?;
+            let certs = parse_pem_option(cert_pems)?;
             let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
                 .map_err(|_| node_err("ERR_OSSL_EVP_BAD_DECRYPT", "Invalid client private key"))?;
             cfg.with_client_auth_cert(certs, key)
@@ -1142,11 +1210,7 @@ fn build_tls_client_config(opts: &TlsConnectOpts) -> Result<Arc<rustls::ClientCo
     } else {
         let mut roots = rustls::RootCertStore::empty();
         if let Some(ref ca) = opts.ca {
-            let ca_list = match ca {
-                PemOrArray::Single(s) => vec![s.clone()],
-                PemOrArray::Many(v) => v.clone(),
-            };
-            for cert in parse_pem_certs(&ca_list)? {
+            for cert in parse_pem_option(ca)? {
                 roots
                     .add(cert)
                     .map_err(|_| node_err("ERR_TLS_CERT_ALTNAME_INVALID", "Invalid CA cert"))?;
@@ -1162,10 +1226,7 @@ fn build_tls_client_config(opts: &TlsConnectOpts) -> Result<Arc<rustls::ClientCo
                     "PEM key input exceeds 1 MiB limit",
                 ));
             }
-            let certs = parse_pem_certs(&match cert_pems {
-                PemOrArray::Single(s) => vec![s.clone()],
-                PemOrArray::Many(v) => v.clone(),
-            })?;
+            let certs = parse_pem_option(cert_pems)?;
             let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
                 .map_err(|_| node_err("ERR_OSSL_EVP_BAD_DECRYPT", "Invalid client private key"))?;
             cfg.with_client_auth_cert(certs, key)
@@ -2420,4 +2481,66 @@ pub(crate) async fn op_node_dns_udp_query(
     }
 
     Err(last_err.unwrap_or_else(|| node_err("ECONNREFUSED", "no reachable DNS servers")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tcp_set_nodelay_applies_while_reader_is_parked() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let inner = Arc::new(NetInner::default());
+        let id = insert_tcp_socket(&inner, stream).unwrap();
+        let entry = inner.sockets.lock().unwrap().get(&id).unwrap().clone();
+        let reader = entry.reader.lock().await;
+        for value in [true, false, true] {
+            set_tcp_socket_nodelay(&entry, value);
+            let Some(NetReadHalf::Tcp(reader_tcp)) = reader.as_ref() else {
+                panic!("expected TCP reader");
+            };
+            assert_eq!(reader_tcp.as_ref().nodelay().unwrap(), value);
+        }
+        drop(reader);
+        drop(peer);
+    }
+
+    #[tokio::test]
+    async fn tcp_set_nodelay_replays_after_simultaneous_locks() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let inner = Arc::new(NetInner::default());
+        let id = insert_tcp_socket(&inner, stream).unwrap();
+        let entry = inner.sockets.lock().unwrap().get(&id).unwrap().clone();
+        let reader = entry.reader.lock().await;
+        let writer = entry.writer.lock().await;
+
+        set_tcp_socket_nodelay(&entry, true);
+        {
+            let ctrl = entry.tcp_ctrl.as_ref().unwrap().lock().unwrap();
+            assert!(ctrl.nodelay_pending);
+        }
+        let Some(NetReadHalf::Tcp(r)) = reader.as_ref() else {
+            panic!("expected TCP reader");
+        };
+        assert!(!r.as_ref().nodelay().unwrap());
+
+        drop(writer);
+        apply_pending_nodelay(&entry, r.as_ref());
+        assert!(r.as_ref().nodelay().unwrap());
+        {
+            let ctrl = entry.tcp_ctrl.as_ref().unwrap().lock().unwrap();
+            assert!(!ctrl.nodelay_pending);
+        }
+
+        drop(reader);
+        drop(peer);
+    }
 }

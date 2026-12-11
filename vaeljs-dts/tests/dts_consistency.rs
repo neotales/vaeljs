@@ -117,6 +117,7 @@ const V8_SPECIFIERS: &[&str] = &[
     "node:fs",
     "node:fs/promises",
     "node:http",
+    "node:http2",
     "node:https",
     "node:module",
     "node:net",
@@ -212,6 +213,7 @@ const LITE_SPECIFIERS: &[&str] = &[
     "vael:win32/shortcut",
     "node:assert",
     "node:assert/strict",
+    "node:async_hooks",
     "node:buffer",
     "node:child_process",
     "node:console",
@@ -229,6 +231,8 @@ const LITE_SPECIFIERS: &[&str] = &[
     "node:perf_hooks",
     "node:process",
     "node:querystring",
+    "node:readline",
+    "node:readline/promises",
     "node:stream",
     "node:stream/consumers",
     "node:stream/promises",
@@ -255,14 +259,12 @@ const V8_ONLY_SPECIFIERS: &[&str] = &[
     "vael:nats",
     "vael:redis",
     "vael:stdio",
-    "node:async_hooks",
     "node:dns",
     "node:dns/promises",
     "node:http",
+    "node:http2",
     "node:https",
     "node:net",
-    "node:readline",
-    "node:readline/promises",
     "node:tls",
 ];
 
@@ -544,14 +546,14 @@ fn profile_specifiers_and_metadata_match_expectations() {
             .iter()
             .filter(|s| s.starts_with("node:"))
             .count(),
-        42
+        43
     );
     assert_eq!(
         lite_expected
             .iter()
             .filter(|s| s.starts_with("node:"))
             .count(),
-        33
+        36
     );
 }
 

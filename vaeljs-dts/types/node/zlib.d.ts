@@ -240,6 +240,9 @@ declare module "node:zlib" {
     /**
      * Destroy the stream.
      *
+     * Releases the underlying codec handle. Legacy streams release the same
+     * handle through `close()` or `_handle.close()`.
+     *
      * @example
      * ```ts
      * import { createGzip } from "node:zlib";
@@ -250,6 +253,174 @@ declare module "node:zlib" {
      * @since 0.0.0-alpha.2
      */
     destroy(error?: Error): this;
+  }
+
+  /**
+   * Low-level synchronous handle exposed by legacy zlib streams.
+   *
+   * This is the `pngjs` `sync-inflate` escape hatch, not part of the
+   * `create*` factory surface. Close it with `close()` when finished.
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export interface ZlibLegacyHandle {
+    /**
+     * Write a bounded input slice synchronously, copying decoded output into
+     * `out`.
+     *
+     * Codec failures — including the legacy 16 MiB decoded-output ceiling or a
+     * smaller caller `maxOutputLength` — are reported by emitting `"error"` on
+     * the owning stream and returning `[0, outLen]`; they are not thrown. An
+     * unhandled `"error"` (no listener) surfaces as a throw from `emit`.
+     *
+     * @returns A `[status, remaining]` pair. `remaining` is unused room in
+     * `out`; it is `0` when the internal output buffer filled the slice.
+     * @throws {TypeError} when `chunk` is not a supported byte source.
+     * @throws {RangeError} when the bytes copied into `out` starting at
+     * `outOff` exceed `out.length`.
+     * @example
+     * ```ts
+     * import { Inflate, deflateSync, constants } from "node:zlib";
+     *
+     * const inflate = new Inflate({ chunkSize: 64 });
+     * const compressed = deflateSync("hello");
+     * const [, remaining] = inflate._handle.writeSync(
+     *   constants.Z_FINISH, compressed, 0, compressed.length,
+     *   inflate._buffer, 0, inflate._chunkSize,
+     * );
+     * console.log(remaining);
+     * inflate._handle.close();
+     * ```
+     * @since 0.0.0-alpha.14
+     */
+    writeSync(
+      flushFlag: number,
+      chunk: InputType,
+      inOff: number,
+      inLen: number,
+      out: Uint8Array,
+      outOff: number,
+      outLen: number,
+    ): [number, number];
+    /**
+     * Release the underlying codec handle. Safe to call more than once.
+     *
+     * @example
+     * ```ts
+     * import { Inflate } from "node:zlib";
+     *
+     * const inflate = new Inflate();
+     * inflate._handle.close();
+     * ```
+     * @since 0.0.0-alpha.14
+     */
+    close(): void;
+  }
+
+  /**
+   * Incremental transform returned by the legacy `zlib.Deflate`,
+   * `zlib.Inflate`, and sibling constructors.
+   *
+   * Adds the `_processChunk` and `_handle` escape hatches used by packages
+   * such as `pngjs` on top of the normal {@link ZlibStream} write/end/flush/
+   * destroy lifecycle. Legacy decompressors bound output to 16 MiB.
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export interface ZlibLegacyStream extends ZlibStream {
+    /**
+     * Internal synchronous one-shot entry point used by legacy callers such as
+     * `pngjs`'s sync inflate.
+     *
+     * With a callback, the result is delivered asynchronously exactly once and
+     * the method returns `undefined`. Without one, the compressed or
+     * decompressed bytes are returned synchronously.
+     *
+     * Legacy decompression uses the constructor's `maxOutputLength` when it is
+     * smaller than 16 MiB, and otherwise caps decoded output at 16 MiB. A
+     * declared limit above 16 MiB is rejected when the stream is constructed.
+     * There is no separate legacy input bound on this one-shot path; 16 MiB is
+     * the decoded-output ceiling, not an input limit.
+     *
+     * @param chunk Input bytes.
+     * @param flushFlag Optional flush constant; omitted when the second argument is the callback.
+     * @param callback Optional asynchronous completion callback.
+     * @returns Synchronous result bytes, or `undefined` when `callback` is given.
+     * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` in the synchronous
+     * form when decoded output exceeds the 16 MiB ceiling or caller limit. The
+     * callback form delivers the same error as its first argument.
+     * @throws {TypeError} when the input is not a supported byte source.
+     * @example
+     * ```ts
+     * import { Inflate, deflateSync, constants } from "node:zlib";
+     *
+     * const inflate = new Inflate();
+     * const out = inflate._processChunk(deflateSync("hello"), constants.Z_FINISH);
+     * console.log(out.length);
+     * inflate.destroy();
+     * ```
+     * @since 0.0.0-alpha.14
+     */
+    _processChunk(
+      chunk: InputType,
+      flushFlag?: number | ((error: Error | null, result?: Uint8Array) => void),
+      callback?: (error: Error | null, result?: Uint8Array) => void,
+    ): Uint8Array | undefined;
+    /**
+     * Low-level handle used by `pngjs`'s synchronous inflate path.
+     *
+     * @since 0.0.0-alpha.14
+     */
+    _handle: ZlibLegacyHandle;
+  }
+
+  /**
+   * Legacy zlib constructor that is both callable and newable.
+   *
+   * Supports `new zlib.Inflate(options)`, `zlib.Inflate(options)`, and the
+   * `zlib.Inflate.call(this, options)` pattern used by `pngjs`.
+   *
+   * Every instance owns a codec handle. Destroy it with `destroy()`/`close()`,
+   * or with `_handle.close()` when using only the synchronous path, so the
+   * 256-handle isolate limit is not exhausted.
+   *
+   * @throws {RangeError} with `code` `"ERR_OUT_OF_RANGE"` when a decompression
+   * `maxOutputLength` exceeds 16 MiB or is invalid.
+   * @throws {TypeError} when options have an invalid shape.
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export interface ZlibLegacyConstructor {
+    /**
+     * Construct with `new`.
+     *
+     * @example
+     * ```ts
+     * import { Inflate } from "node:zlib";
+     *
+     * const inflate = new Inflate({ chunkSize: 64 });
+     * inflate.end();
+     * inflate.destroy();
+     * ```
+     * @since 0.0.0-alpha.14
+     */
+    new (options?: ZlibOptions): ZlibLegacyStream;
+    /**
+     * Construct without `new`.
+     *
+     * @example
+     * ```ts
+     * import { Inflate } from "node:zlib";
+     *
+     * const inflate = Inflate({ chunkSize: 64 });
+     * inflate.end();
+     * inflate.destroy();
+     * ```
+     * @since 0.0.0-alpha.14
+     */
+    (options?: ZlibOptions): ZlibLegacyStream;
+    /** Shared prototype. @since 0.0.0-alpha.14 */
+    readonly prototype: ZlibLegacyStream;
   }
 
   /**
@@ -1328,6 +1499,80 @@ declare module "node:zlib" {
   export function createZstdDecompress(options?: ZlibOptions): ZlibStream;
 
   /**
+   * Legacy deflate constructor (callable and newable).
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export const Deflate: ZlibLegacyConstructor;
+  /**
+   * Legacy inflate constructor (callable and newable).
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export const Inflate: ZlibLegacyConstructor;
+  /**
+   * Legacy gzip constructor (callable and newable).
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export const Gzip: ZlibLegacyConstructor;
+  /**
+   * Legacy gunzip constructor (callable and newable).
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export const Gunzip: ZlibLegacyConstructor;
+  /**
+   * Legacy raw-deflate constructor (callable and newable).
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export const DeflateRaw: ZlibLegacyConstructor;
+  /**
+   * Legacy raw-inflate constructor (callable and newable).
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export const InflateRaw: ZlibLegacyConstructor;
+  /**
+   * Legacy unzip constructor (callable and newable).
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export const Unzip: ZlibLegacyConstructor;
+  /**
+   * Legacy Brotli-compress constructor (callable and newable).
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export const BrotliCompress: ZlibLegacyConstructor;
+  /**
+   * Legacy Brotli-decompress constructor (callable and newable).
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export const BrotliDecompress: ZlibLegacyConstructor;
+  /**
+   * Legacy Zstd-compress constructor (callable and newable).
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export const ZstdCompress: ZlibLegacyConstructor;
+  /**
+   * Legacy Zstd-decompress constructor (callable and newable).
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export const ZstdDecompress: ZlibLegacyConstructor;
+
+  /**
+   * Minimum chunk size accepted by legacy zlib streams (`64`).
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export const Z_MIN_CHUNK: number;
+
+  /**
    * Bidirectional zlib status code map (`Z_OK` -> `0`, `"0"` -> `"Z_OK"`, etc.).
    *
    * @since 0.0.0-alpha.2
@@ -1412,6 +1657,30 @@ declare module "node:zlib" {
     createZstdCompress: typeof createZstdCompress;
     /** Create a Zstd decompress transform. */
     createZstdDecompress: typeof createZstdDecompress;
+    /** Legacy deflate constructor. @since 0.0.0-alpha.14 */
+    Deflate: typeof Deflate;
+    /** Legacy inflate constructor. @since 0.0.0-alpha.14 */
+    Inflate: typeof Inflate;
+    /** Legacy gzip constructor. @since 0.0.0-alpha.14 */
+    Gzip: typeof Gzip;
+    /** Legacy gunzip constructor. @since 0.0.0-alpha.14 */
+    Gunzip: typeof Gunzip;
+    /** Legacy raw-deflate constructor. @since 0.0.0-alpha.14 */
+    DeflateRaw: typeof DeflateRaw;
+    /** Legacy raw-inflate constructor. @since 0.0.0-alpha.14 */
+    InflateRaw: typeof InflateRaw;
+    /** Legacy unzip constructor. @since 0.0.0-alpha.14 */
+    Unzip: typeof Unzip;
+    /** Legacy Brotli-compress constructor. @since 0.0.0-alpha.14 */
+    BrotliCompress: typeof BrotliCompress;
+    /** Legacy Brotli-decompress constructor. @since 0.0.0-alpha.14 */
+    BrotliDecompress: typeof BrotliDecompress;
+    /** Legacy Zstd-compress constructor. @since 0.0.0-alpha.14 */
+    ZstdCompress: typeof ZstdCompress;
+    /** Legacy Zstd-decompress constructor. @since 0.0.0-alpha.14 */
+    ZstdDecompress: typeof ZstdDecompress;
+    /** Minimum legacy zlib chunk size (`64`). @since 0.0.0-alpha.14 */
+    readonly Z_MIN_CHUNK: number;
   };
   /**
    * Default export object providing all `node:zlib` functions, stream factories, and constants.

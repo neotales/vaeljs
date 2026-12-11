@@ -2082,6 +2082,168 @@ if (typeof plain !== "string" || plain.indexOf("depd-stack") === -1) {
 }
 
 #[test]
+fn error_capture_stack_trace_runs_prepare_stack_trace_lazily() {
+    let mut runtime = Runtime::new().expect("runtime");
+    runtime
+        .run_source(
+            "capture-stack.js",
+            r#"
+Error.prepareStackTrace = function (_err, stack) { return stack; };
+const target = {};
+Error.captureStackTrace(target);
+if (!Array.isArray(target.stack)) {
+    throw new Error("captureStackTrace did not run prepareStackTrace");
+}
+const site = target.stack[0];
+if (typeof site.getFileName !== "function" || typeof site.isEval !== "function") {
+    throw new Error("call sites missing");
+}
+function userCallSite() {
+    const captured = {};
+    Error.captureStackTrace(captured);
+    if (captured.stack[0].getFunctionName() !== "userCallSite") {
+        throw new Error("shim frame was not trimmed: " + captured.stack[0].getFunctionName());
+    }
+}
+userCallSite();
+for (const invalid of [null, 1, "x", true]) {
+    let threw = false;
+    try { Error.captureStackTrace(invalid); } catch (error) { threw = error instanceof TypeError; }
+    if (!threw) throw new Error("invalid capture target must throw TypeError");
+}
+
+function inner() {
+    const holder = {};
+    Error.captureStackTrace(holder, inner);
+    const names = holder.stack.map((entry) => entry.getFunctionName()).filter(Boolean);
+    if (names.indexOf("inner") !== -1) {
+        throw new Error("constructorOpt did not trim: " + names.join(","));
+    }
+}
+function outer() { inner(); }
+outer();
+
+// The property is a configurable accessor: assigning replaces it.
+target.stack = "replaced";
+if (target.stack !== "replaced") throw new Error("stack setter missing");
+
+Error.prepareStackTrace = undefined;
+const plain = {};
+Error.captureStackTrace(plain);
+if (typeof plain.stack !== "string" || plain.stack.indexOf("capture-stack") === -1) {
+    throw new Error("raw string stack missing");
+}
+"#,
+        )
+        .expect("Error.captureStackTrace honors prepareStackTrace");
+}
+
+#[cfg(feature = "intl-segmenter")]
+#[test]
+fn intl_segmenter_grapheme_word_sentence_and_utf16_indices() {
+    let mut runtime = Runtime::new().expect("runtime");
+    runtime
+        .run_source(
+            "intl-segmenter.js",
+            r#"
+if (typeof Intl !== "object" || typeof Intl.Segmenter !== "function") {
+    throw new Error("Intl.Segmenter missing");
+}
+
+function pairs(segmenter, input) {
+    return Array.from(segmenter.segment(input), (entry) => [entry.segment, entry.index]);
+}
+
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+const ascii = pairs(graphemes, "a😀b");
+if (JSON.stringify(ascii) !== JSON.stringify([["a", 0], ["😀", 1], ["b", 3]])) {
+    throw new Error("astral graphemes: " + JSON.stringify(ascii));
+}
+
+const family = "👨‍👩‍👧‍👦";
+const familySegments = Array.from(graphemes.segment(family));
+if (familySegments.length !== 1 || familySegments[0].index !== 0 || familySegments[0].segment !== family) {
+    throw new Error("ZWJ family was split");
+}
+const flag = pairs(graphemes, "🇺🇸");
+if (flag.length !== 1 || flag[0][0] !== "🇺🇸" || flag[0][1] !== 0) {
+    throw new Error("flag was split: " + JSON.stringify(flag));
+}
+const accented = pairs(graphemes, "café");
+if (JSON.stringify(accented.map((entry) => entry[0])) !== JSON.stringify(["c", "a", "f", "é"])) {
+    throw new Error("accented graphemes: " + JSON.stringify(accented));
+}
+
+const segments = graphemes.segment("a😀b");
+if (segments.containing(0).segment !== "a") throw new Error("containing(0)");
+if (segments.containing(1).segment !== "😀") throw new Error("containing(1)");
+if (segments.containing(2).segment !== "😀") throw new Error("containing(2) surrogate");
+if (segments.containing(3).segment !== "b") throw new Error("containing(3)");
+if (segments.containing(4) !== undefined) throw new Error("containing out of range");
+if (segments.containing(-1) !== undefined) throw new Error("containing negative");
+
+const words = new Intl.Segmenter("en-US", { granularity: "word" });
+const wordSegments = Array.from(words.segment("Hello, world!"));
+const wordText = wordSegments.map((entry) => entry.segment).join("");
+if (wordText !== "Hello, world!") throw new Error("word segmentation lost input");
+for (const entry of wordSegments) {
+    if (typeof entry.isWordLike !== "boolean") throw new Error("isWordLike missing");
+}
+const hello = wordSegments.find((entry) => entry.segment === "Hello");
+const comma = wordSegments.find((entry) => entry.segment === ",");
+if (!hello || hello.isWordLike !== true) throw new Error("Hello not word-like");
+if (!comma || comma.isWordLike !== false) throw new Error("comma is word-like");
+
+const sentences = new Intl.Segmenter(undefined, { granularity: "sentence" });
+const sentenceSegments = Array.from(sentences.segment("One. Two!"));
+if (sentenceSegments.map((entry) => entry.segment).join("") !== "One. Two!") {
+    throw new Error("sentence segmentation lost input");
+}
+if (sentenceSegments.length < 2) throw new Error("sentence boundaries missing");
+
+const resolved = words.resolvedOptions();
+if (resolved.granularity !== "word" || resolved.locale !== "en-US") {
+    throw new Error("resolvedOptions: " + JSON.stringify(resolved));
+}
+if (Intl.Segmenter.supportedLocalesOf(["en-US"]).length !== 1) {
+    throw new Error("supportedLocalesOf");
+}
+let threw = false;
+try {
+    new Intl.Segmenter(undefined, { granularity: "graphemes" });
+} catch (err) {
+    threw = err instanceof RangeError;
+}
+if (!threw) throw new Error("invalid granularity accepted");
+threw = false;
+try {
+    Intl.Segmenter();
+} catch (err) {
+    threw = err instanceof TypeError;
+}
+if (!threw) throw new Error("Segmenter.call accepted");
+"#,
+        )
+        .expect("Intl.Segmenter grapheme/word/sentence and UTF-16 indices");
+}
+
+#[cfg(not(feature = "intl-segmenter"))]
+#[test]
+fn intl_segmenter_is_absent_without_feature() {
+    let mut runtime = Runtime::new().expect("runtime");
+    runtime
+        .run_source(
+            "intl-absent.js",
+            r#"
+if (typeof Intl !== "undefined" && Intl !== null && typeof Intl.Segmenter === "function") {
+    throw new Error("Intl.Segmenter installed without the feature");
+}
+"#,
+        )
+        .expect("Intl.Segmenter is absent without the feature");
+}
+
+#[test]
 fn prepare_stack_trace_accessor_cannot_recurse() {
     let mut runtime = Runtime::new().expect("runtime");
     runtime

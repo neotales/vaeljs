@@ -40,6 +40,7 @@ pub const SUPPORTED_NODE_MODULES: &[&str] = &[
     "node:tls",
     "node:http",
     "node:https",
+    "node:http2",
     "node:dns",
     "node:dns/promises",
     "node:readline",
@@ -53,10 +54,11 @@ pub const SUPPORTED_NODE_MODULES: &[&str] = &[
 /// Canonical `node:*` module specifiers supported in the QuickJS (`vaeljs-lite`) runtime.
 ///
 /// Includes all Tier 1 synchronous, Web-compatible, and worker-offloaded async
-/// entries from [`SUPPORTED_NODE_MODULES`], excluding V8-only Tier 2 modules
-/// (`"node:net"`, `"node:tls"`, `"node:http"`, `"node:https"`, `"node:dns"`,
-/// `"node:dns/promises"`, `"node:readline"`, `"node:readline/promises"`,
-/// `"node:async_hooks"`).
+/// entries from [`SUPPORTED_NODE_MODULES`], plus the pure-JavaScript
+/// `"node:readline"`, `"node:readline/promises"`, and `"node:async_hooks"`,
+/// excluding V8-only networking modules (`"node:net"`, `"node:tls"`,
+/// `"node:http"`, `"node:https"`, `"node:http2"`, `"node:dns"`,
+/// `"node:dns/promises"`).
 pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = &[
     "node:path",
     "node:path/posix",
@@ -88,6 +90,9 @@ pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = &[
     "node:tty",
     "node:module",
     "node:console",
+    "node:readline",
+    "node:readline/promises",
+    "node:async_hooks",
     "node:constants",
     "node:v8",
     "node:worker_threads",
@@ -256,18 +261,16 @@ mod tests {
 
     #[test]
     fn lite_supported_list_matches_v8_minus_v8_only_modules() {
-        assert_eq!(SUPPORTED_NODE_MODULES.len(), 42);
-        assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 33);
+        assert_eq!(SUPPORTED_NODE_MODULES.len(), 43);
+        assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 36);
         let v8_only = [
             "node:net",
             "node:tls",
             "node:http",
             "node:https",
+            "node:http2",
             "node:dns",
             "node:dns/promises",
-            "node:readline",
-            "node:readline/promises",
-            "node:async_hooks",
         ];
         for spec in SUPPORTED_LITE_NODE_MODULES {
             assert!(is_supported_node_module(spec));

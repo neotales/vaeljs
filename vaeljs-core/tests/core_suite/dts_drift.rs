@@ -155,6 +155,7 @@ const nodeList = [
     "node:fs",
     "node:fs/promises",
     "node:http",
+    "node:http2",
     "node:https",
     "node:module",
     "node:net",

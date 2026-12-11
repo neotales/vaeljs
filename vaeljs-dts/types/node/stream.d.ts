@@ -463,6 +463,10 @@ declare module "node:stream" {
     static readonly isReadable: typeof isReadable;
     /** Check whether a stream is writable. @since 0.0.0-alpha.2 */
     static readonly isWritable: typeof isWritable;
+    /** Get the default high-water mark for byte or object mode. @since 0.0.0-alpha.14 */
+    static readonly getDefaultHighWaterMark: typeof getDefaultHighWaterMark;
+    /** Set the default high-water mark for byte or object mode. @since 0.0.0-alpha.14 */
+    static readonly setDefaultHighWaterMark: typeof setDefaultHighWaterMark;
     /** Promise-based stream helpers. @since 0.0.0-alpha.2 */
     static readonly promises: StreamPromises;
     /** Stream consumer helpers. @since 0.0.0-alpha.2 */
@@ -1600,6 +1604,40 @@ declare module "node:stream" {
    * @since 0.0.0-alpha.2
    */
   export function isWritable(stream: unknown): boolean;
+
+  /**
+   * Return the default high-water mark used for new streams.
+   *
+   * @param objectMode Select the object-mode default (`16`) instead of the byte default (`16384`).
+   * @returns The current default high-water mark.
+   * @example
+   * ```ts
+   * import { getDefaultHighWaterMark } from "node:stream";
+   *
+   * console.log(getDefaultHighWaterMark()); // 16384
+   * console.log(getDefaultHighWaterMark(true)); // 16
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  export function getDefaultHighWaterMark(objectMode?: boolean): number;
+
+  /**
+   * Change the default high-water mark used for subsequently constructed streams.
+   *
+   * @param objectMode Select the object-mode default instead of the byte default.
+   * @param value Non-negative integer high-water mark.
+   * @throws {TypeError} when `value` is not a number.
+   * @throws {RangeError} when `value` is not a non-negative integer.
+   * @example
+   * ```ts
+   * import { getDefaultHighWaterMark, setDefaultHighWaterMark } from "node:stream";
+   *
+   * setDefaultHighWaterMark(false, 32768);
+   * console.log(getDefaultHighWaterMark()); // 32768
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  export function setDefaultHighWaterMark(objectMode: boolean, value: number): void;
 
   /**
    * Promise-based stream utilities (`node:stream/promises`).

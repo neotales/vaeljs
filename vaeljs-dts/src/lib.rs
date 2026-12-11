@@ -11,12 +11,12 @@
 //!
 //! * [`Profile::V8`] targets the full `vjs` (`vaeljs`) binary (`Vael.engine === "vael"`,
 //!   `console.{log,debug,info,warn,error}`, 72 `vael:*` built-in modules — 69 default
-//!   plus 3 opt-in messaging modules — and 39 `node:*` compatibility modules — 111
+//!   plus 3 opt-in messaging modules — and 43 `node:*` compatibility modules — 115
 //!   modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   63 `vael:*` built-in modules, and 30 `node:*` compatibility modules —
-//!   93 modules total).
+//!   63 `vael:*` built-in modules, and 36 `node:*` compatibility modules —
+//!   99 modules total).
 //!
 //! # Example
 //!
@@ -47,11 +47,11 @@ use std::path::{Component, Path, PathBuf};
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
     /// methods, 72 `vael:*` built-ins — 69 default + 3 opt-in messaging — and
-    /// 39 `node:*` compatibility modules — 111 modules total).
+    /// 43 `node:*` compatibility modules — 115 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 63 `vael:*` built-ins, and 30
-    /// `node:*` compatibility modules — 93 modules total).
+    /// `console.{log,debug,info,warn,error}`, 63 `vael:*` built-ins, and 36
+    /// `node:*` compatibility modules — 99 modules total).
     Lite,
 }
 
@@ -281,6 +281,7 @@ const NODE_EVENTS_DTS: &str = include_str!("../types/node/events.d.ts");
 const NODE_FS_DTS: &str = include_str!("../types/node/fs.d.ts");
 const NODE_FS_PROMISES_DTS: &str = include_str!("../types/node/fs-promises.d.ts");
 const NODE_HTTP_DTS: &str = include_str!("../types/node/http.d.ts");
+const NODE_HTTP2_DTS: &str = include_str!("../types/node/http2.d.ts");
 const NODE_HTTPS_DTS: &str = include_str!("../types/node/https.d.ts");
 const NODE_MODULE_DTS: &str = include_str!("../types/node/module.d.ts");
 const NODE_NET_DTS: &str = include_str!("../types/node/net.d.ts");
@@ -758,6 +759,11 @@ const V8_FILES: &[DtsFile] = &[
         content: NODE_HTTP_DTS,
     },
     DtsFile {
+        path: "node/http2.d.ts",
+        specifier: Some("node:http2"),
+        content: NODE_HTTP2_DTS,
+    },
+    DtsFile {
         path: "node/https.d.ts",
         specifier: Some("node:https"),
         content: NODE_HTTPS_DTS,
@@ -1231,6 +1237,11 @@ const LITE_FILES: &[DtsFile] = &[
         content: NODE_ASSERT_STRICT_DTS,
     },
     DtsFile {
+        path: "node/async_hooks.d.ts",
+        specifier: Some("node:async_hooks"),
+        content: NODE_ASYNC_HOOKS_DTS,
+    },
+    DtsFile {
         path: "node/buffer.d.ts",
         specifier: Some("node:buffer"),
         content: NODE_BUFFER_DTS,
@@ -1314,6 +1325,16 @@ const LITE_FILES: &[DtsFile] = &[
         path: "node/querystring.d.ts",
         specifier: Some("node:querystring"),
         content: NODE_QUERYSTRING_DTS,
+    },
+    DtsFile {
+        path: "node/readline.d.ts",
+        specifier: Some("node:readline"),
+        content: NODE_READLINE_DTS,
+    },
+    DtsFile {
+        path: "node/readline/promises.d.ts",
+        specifier: Some("node:readline/promises"),
+        content: NODE_READLINE_PROMISES_DTS,
     },
     DtsFile {
         path: "node/stream.d.ts",
@@ -3161,6 +3182,32 @@ const NODE_HTTP_EXPORTS: ModuleExports = ModuleExports {
     has_default: true,
 };
 
+const NODE_HTTP2_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:http2",
+    exports: &[
+        "connect",
+        "constants",
+        "createServer",
+        "createSecureServer",
+        "getDefaultSettings",
+        "getPackedSettings",
+        "getUnpackedSettings",
+        "performServerHandshake",
+        "sensitiveHeaders",
+        "Http2Session",
+        "ClientHttp2Session",
+        "ServerHttp2Session",
+        "Http2Stream",
+        "ClientHttp2Stream",
+        "ServerHttp2Stream",
+        "Http2Server",
+        "Http2SecureServer",
+        "Http2ServerRequest",
+        "Http2ServerResponse",
+    ],
+    has_default: true,
+};
+
 const NODE_HTTPS_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:https",
     exports: &[
@@ -3340,6 +3387,7 @@ const NODE_PROCESS_EXPORTS: ModuleExports = ModuleExports {
         "pid",
         "version",
         "versions",
+        "features",
         "hrtime",
         "stdin",
         "stdout",
@@ -3413,6 +3461,8 @@ const NODE_STREAM_EXPORTS: ModuleExports = ModuleExports {
         "isErrored",
         "isReadable",
         "isWritable",
+        "getDefaultHighWaterMark",
+        "setDefaultHighWaterMark",
         "promises",
         "consumers",
     ],
@@ -3667,12 +3717,24 @@ const NODE_ZLIB_EXPORTS: ModuleExports = ModuleExports {
         "brotliDecompress",
         "createBrotliCompress",
         "createBrotliDecompress",
+        "Deflate",
+        "Inflate",
+        "Gzip",
+        "Gunzip",
+        "DeflateRaw",
+        "InflateRaw",
+        "Unzip",
+        "BrotliCompress",
+        "BrotliDecompress",
+        "ZstdCompress",
+        "ZstdDecompress",
         "zstdCompressSync",
         "zstdDecompressSync",
         "zstdCompress",
         "zstdDecompress",
         "createZstdCompress",
         "createZstdDecompress",
+        "Z_MIN_CHUNK",
         "constants",
         "codes",
     ],
@@ -3767,6 +3829,7 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_FS_EXPORTS,
     NODE_FS_PROMISES_EXPORTS,
     NODE_HTTP_EXPORTS,
+    NODE_HTTP2_EXPORTS,
     NODE_HTTPS_EXPORTS,
     NODE_MODULE_EXPORTS,
     NODE_NET_EXPORTS,
@@ -3862,6 +3925,7 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     WIN32_SHORTCUT_EXPORTS,
     NODE_ASSERT_EXPORTS,
     NODE_ASSERT_STRICT_EXPORTS,
+    NODE_ASYNC_HOOKS_EXPORTS,
     NODE_BUFFER_EXPORTS,
     NODE_CHILD_PROCESS_EXPORTS,
     NODE_CONSOLE_EXPORTS,
@@ -3879,6 +3943,8 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_PERF_HOOKS_LITE_EXPORTS,
     NODE_PROCESS_EXPORTS,
     NODE_QUERYSTRING_EXPORTS,
+    NODE_READLINE_EXPORTS,
+    NODE_READLINE_PROMISES_EXPORTS,
     NODE_STREAM_EXPORTS,
     NODE_STREAM_CONSUMERS_EXPORTS,
     NODE_STREAM_PROMISES_EXPORTS,

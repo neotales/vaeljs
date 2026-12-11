@@ -1710,6 +1710,10 @@ impl Runtime {
         if node_compat {
             extensions.push(crate::worker_threads::vaeljs_worker_threads::init());
         }
+        #[cfg(all(feature = "node-http2", not(target_arch = "wasm32")))]
+        if node_compat {
+            extensions.push(crate::node_http2::vaeljs_node_http2::init());
+        }
         #[cfg(not(feature = "node-compat"))]
         let _ = node_compat;
         extensions.push(vaeljs_host_plugin::init());
