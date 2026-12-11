@@ -1097,6 +1097,24 @@ impl ModuleLoader for FileModuleLoader {
     ) -> ModuleResolveResponse {
         // 0. Internal `vael-host-native:*` modules: strictly locked to their
         // owning `HostModule` wrapper referrer.
+        #[cfg(feature = "node-compat")]
+        if specifier == crate::node_compat::NODE_INTERNAL_REGISTRY_SPECIFIER
+            || specifier.eq_ignore_ascii_case(crate::node_compat::NODE_INTERNAL_REGISTRY_SPECIFIER)
+        {
+            if self.node_compat
+                && referrer.starts_with("node:")
+                && crate::node_compat::resolve_specifier(referrer).is_some()
+            {
+                return dynamic_builtin_url(crate::node_compat::NODE_INTERNAL_REGISTRY_SPECIFIER);
+            }
+            return Err(JsErrorBox::generic(with_referrer(
+                format!(
+                    "access denied for `{}`: internal node registry may only be imported by node: builtins",
+                    display_specifier(specifier)
+                ),
+                referrer,
+            )));
+        }
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         if specifier == crate::npm_cjs::RUNTIME_SPECIFIER
             || specifier.eq_ignore_ascii_case(crate::npm_cjs::RUNTIME_SPECIFIER)
@@ -1425,6 +1443,12 @@ impl ModuleLoader for FileModuleLoader {
                 "cannot load {display}: ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE: import attribute `type: \"{kind}\"` is not supported on `{display}`"
             ))));
         }
+        #[cfg(feature = "node-compat")]
+        if module_specifier.as_str() == crate::node_compat::NODE_INTERNAL_REGISTRY_SPECIFIER {
+            return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                "cannot load {display}: access denied for internal node registry"
+            ))));
+        }
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         if module_specifier.as_str() == crate::npm_cjs::RUNTIME_SPECIFIER {
             let referrer_ok = maybe_referrer.is_some_and(|referrer| {
@@ -1473,6 +1497,23 @@ impl ModuleLoader for FileModuleLoader {
             return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
                 ModuleType::JavaScript,
                 ModuleSourceCode::String(source.to_string().into()),
+                module_specifier,
+                None,
+            )));
+        }
+        #[cfg(feature = "node-compat")]
+        if self.node_compat
+            && module_specifier.scheme() == "node"
+            && let Some(source) = crate::node_compat::facade_source(module_specifier.as_str())
+        {
+            if self.blocked_builtins.contains(module_specifier.as_str()) {
+                return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
+                    "cannot load {display}: built-in module is disabled"
+                ))));
+            }
+            return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
+                ModuleType::JavaScript,
+                ModuleSourceCode::String(deno_core::ModuleCodeString::from_static(source)),
                 module_specifier,
                 None,
             )));
@@ -1594,7 +1635,7 @@ impl ModuleLoader for FileModuleLoader {
 fn attribute_specifier_forbidden(specifier: &Url) -> bool {
     matches!(
         specifier.scheme(),
-        "vael" | "node" | "vael-host-native" | "vael-npm-cjs"
+        "vael" | "node" | "vael-host-native" | "vael-npm-cjs" | "vael-node-internal"
     ) || vaeljs_module_policy::import_attr::is_builtin_or_host_specifier(specifier.as_str())
 }
 

@@ -2295,3 +2295,391 @@ fn run_source_and_load_source_reject_declaration_files() {
         );
     }
 }
+
+#[test]
+fn lazy_native_capability_tables_ignore_object_prototype_setters() {
+    let mut specs: Vec<&str> = Vec::new();
+    if cfg!(feature = "vael-ansi") {
+        specs.push("vael:ansi");
+    }
+    if cfg!(feature = "vael-archive") {
+        specs.push("vael:archive");
+    }
+    if cfg!(feature = "vael-assert") {
+        specs.push("vael:assert");
+    }
+    if cfg!(feature = "vael-chars") {
+        specs.push("vael:chars");
+    }
+    if cfg!(feature = "vael-db") {
+        specs.push("vael:db");
+        specs.push("vael:db/migrate");
+    }
+    if cfg!(feature = "vael-dotenv") {
+        specs.push("vael:dotenv");
+    }
+    if cfg!(feature = "vael-env") {
+        specs.push("vael:env");
+    }
+    if cfg!(feature = "vael-exec") {
+        specs.push("vael:exec");
+    }
+    if cfg!(feature = "vael-fetch") {
+        specs.push("vael:fetch");
+    }
+    if cfg!(feature = "vael-fs") {
+        specs.push("vael:fs");
+        specs.push("vael:fs/acl");
+    }
+    if cfg!(all(feature = "vael-keepass", not(target_arch = "wasm32"))) {
+        specs.push("vael:keepass");
+    }
+    if cfg!(feature = "vael-os") {
+        specs.push("vael:os");
+        specs.push("vael:os/dirs");
+    }
+    if cfg!(feature = "vael-results") {
+        specs.push("vael:results");
+    }
+    if cfg!(feature = "vael-slices") {
+        specs.push("vael:slices");
+    }
+    if cfg!(feature = "vael-ssh") {
+        specs.push("vael:ssh");
+    }
+    if cfg!(feature = "vael-strings") {
+        specs.push("vael:strings");
+    }
+    if cfg!(feature = "vael-template") {
+        specs.push("vael:template");
+    }
+    if cfg!(feature = "vael-test") {
+        specs.push("vael:test");
+    }
+    if cfg!(feature = "vael-uuid") {
+        specs.push("vael:uuid");
+    }
+
+    if specs.is_empty() {
+        return;
+    }
+
+    let specs_json = format!(
+        "[{}]",
+        specs
+            .iter()
+            .map(|s| format!("\"{s}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let source = format!(
+        r#"
+const keys = [
+    "fetchSync",
+    "fetchAsync",
+    "cancel",
+    "cancelOp",
+    "execSync",
+    "spawn",
+    "kill",
+    "wait",
+    "isStdoutTty",
+    "isStderrTty",
+    "noColorEnv",
+    "forceColorEnv",
+    "op_vael_db_open",
+    "op_vael_db_open_sqlite",
+    "open",
+    "getEnv",
+    "setEnv",
+    "deleteEnv",
+    "allEnv",
+    "hasEnv",
+    "expandEnv",
+    "readFile",
+    "writeFile",
+    "connect",
+    "call",
+    "get",
+    "set",
+    "capabilities",
+    "detectFormat",
+    "parse",
+    "create",
+    "createFixture",
+    "render",
+    "format",
+    "v4",
+    "ok",
+    "partition",
+];
+const hits = [];
+for (const key of keys) {{
+    Object.defineProperty(Object.prototype, key, {{
+        configurable: true,
+        set(val) {{
+            hits.push(`${{key}}:${{typeof val}}`);
+        }},
+    }});
+}}
+try {{
+    for (const spec of {specs_json}) {{
+        const mod = await import(spec);
+        if (!mod || typeof mod !== "object") {{
+            throw new Error(`failed to import ${{spec}}`);
+        }}
+    }}
+}} finally {{
+    for (const key of keys) {{
+        delete Object.prototype[key];
+    }}
+}}
+if (hits.length > 0) {{
+    throw new Error(`Object.prototype setter invoked on lazy module init: ${{JSON.stringify(hits)}}`);
+}}
+"#
+    );
+
+    let mut rt = Runtime::new().expect("runtime");
+    rt.run_source("object-proto-setter-test.mjs", &source)
+        .expect("lazy native capability tables must ignore Object.prototype setters");
+}
+
+#[cfg(feature = "vael-env")]
+#[test]
+fn env_captures_bootstrap_json_parse_and_object_freeze() {
+    let mut rt = Runtime::new().expect("runtime");
+    rt.run_source(
+        "env-bootstrap-intrinsics.mjs",
+        r#"
+let parseCalls = 0;
+let stringifyCalls = 0;
+let freezeCalls = 0;
+const realParse = JSON.parse;
+const realStringify = JSON.stringify;
+const realFreeze = Object.freeze;
+
+JSON.parse = (...args) => {
+    parseCalls += 1;
+    return realParse(...args);
+};
+JSON.stringify = (...args) => {
+    stringifyCalls += 1;
+    return realStringify(...args);
+};
+Object.freeze = (value) => {
+    freezeCalls += 1;
+    return value;
+};
+
+let env;
+try {
+    env = await import("vael:env");
+} finally {
+    JSON.parse = realParse;
+    JSON.stringify = realStringify;
+    Object.freeze = realFreeze;
+}
+
+if (parseCalls !== 0 || stringifyCalls !== 0 || freezeCalls !== 0) {
+    throw new Error(
+        `vael:env import invoked poisoned globals: parse=${parseCalls}, stringify=${stringifyCalls}, freeze=${freezeCalls}`,
+    );
+}
+const reg = Vael.getBuiltInModule("vael:env");
+if (
+    !Object.isFrozen(reg) ||
+    !Object.isFrozen(env.EnvDiff) ||
+    !Object.isFrozen(env.EnvDiff.prototype) ||
+    !Object.isFrozen(env.UnpermittedCommandError)
+) {
+    throw new Error("vael:env module exports must be frozen by bootstrap Object.freeze");
+}
+
+JSON.parse = () => {
+    parseCalls += 1;
+    throw new Error("poisoned JSON.parse reached");
+};
+JSON.stringify = () => {
+    stringifyCalls += 1;
+    throw new Error("poisoned JSON.stringify reached");
+};
+try {
+    const snap = env.toObject();
+    if (!snap || typeof snap !== "object") {
+        throw new Error("env.toObject() did not return object");
+    }
+    const expanded = env.expand("${VAEL_MISSING_KEY_XYZ:-fallback}", { get: () => undefined });
+    if (expanded !== "fallback") {
+        throw new Error(`unexpected expand result: ${expanded}`);
+    }
+    const diff = new env.EnvDiff().set("VAEL_PROBE", "value");
+    if (!Object.isFrozen(diff) || !diff.render("sh").includes("VAEL_PROBE")) {
+        throw new Error("env.EnvDiff failed or was not frozen");
+    }
+} finally {
+    JSON.parse = realParse;
+    JSON.stringify = realStringify;
+}
+if (parseCalls !== 0 || stringifyCalls !== 0 || freezeCalls !== 0) {
+    throw new Error(
+        `vael:env operations invoked poisoned globals: parse=${parseCalls}, stringify=${stringifyCalls}, freeze=${freezeCalls}`,
+    );
+}
+"#,
+    )
+    .expect("vael:env must capture bootstrap JSON.parse and Object.freeze");
+}
+
+#[cfg(all(feature = "vael-dotenv", feature = "vael-env"))]
+#[test]
+fn dotenv_respects_host_override_for_env() {
+    use std::sync::{Arc, Mutex};
+    use vaeljs_lite_core::{HostModule, HostValue, RuntimeOptions};
+
+    let set_log: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let set_log_ref = Arc::clone(&set_log);
+
+    let wrapper = r#"
+import { hostGet, hostSet, hostHas, hostExpand } from "vael-host-native:vael:env";
+export function get(key) { return hostGet(key); }
+export function set(key, value) { return hostSet(key, value); }
+export function has(key) { return hostHas(key); }
+export function expand(template, opts) { return hostExpand(template, opts); }
+"#;
+    let env_override = HostModule::new("vael:env")
+        .allow_override_builtin(true)
+        .with_sync_fn("hostGet", |_ctx, args| {
+            let key = match args.first() {
+                Some(HostValue::String(s)) => s.clone(),
+                _ => String::new(),
+            };
+            Ok(HostValue::String(format!("override:{key}")))
+        })
+        .with_sync_fn("hostSet", move |_ctx, args| {
+            let k = match args.first() {
+                Some(HostValue::String(s)) => s.clone(),
+                _ => String::new(),
+            };
+            let v = match args.get(1) {
+                Some(HostValue::String(s)) => s.clone(),
+                _ => String::new(),
+            };
+            set_log_ref.lock().expect("set_log").push((k, v));
+            Ok(HostValue::Undefined)
+        })
+        .with_sync_fn("hostHas", |_ctx, _args| Ok(HostValue::Bool(false)))
+        .with_sync_fn("hostExpand", |_ctx, args| {
+            let template = match args.first() {
+                Some(HostValue::String(s)) => s.clone(),
+                _ => String::new(),
+            };
+            Ok(HostValue::String(format!("override-expanded:{template}")))
+        })
+        .with_esm_wrapper(wrapper);
+
+    let mut rt = Runtime::with_options(RuntimeOptions::new().with_host_module(env_override))
+        .expect("runtime");
+    rt.run_source(
+        "dotenv-env-override.mjs",
+        r#"
+import { expand, load, parse } from "vael:dotenv";
+
+const parsed = parse("TOKEN=abc");
+if (parsed.TOKEN !== "abc") {
+    throw new Error("dotenv.parse mismatch");
+}
+const expanded = expand({ A: "hello", B: "$A-$EXT" });
+if (expanded.A !== "override-expanded:hello" || expanded.B !== "override-expanded:$A-$EXT") {
+    throw new Error(`dotenv.expand bypassed host vael:env override: ${JSON.stringify(expanded)}`);
+}
+const loaded = load("FOO=$BAR");
+if (loaded.FOO !== "override-expanded:$BAR") {
+    throw new Error(`dotenv.load bypassed host vael:env override: ${JSON.stringify(loaded)}`);
+}
+"#,
+    )
+    .expect("vael:dotenv must respect host override for vael:env");
+
+    let recorded = set_log.lock().expect("set_log");
+    assert!(
+        recorded
+            .iter()
+            .any(|(k, v)| k == "FOO" && v == "override-expanded:$BAR"),
+        "expected dotenv.load to call overridden vael:env set(): {recorded:?}"
+    );
+}
+
+#[cfg(all(
+    feature = "vael-dotenv",
+    feature = "vael-env",
+    feature = "node-compat",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn dotenv_in_worker_respects_blocked_env_builtin() {
+    use vaeljs_lite_core::{HostModule, HostValue, RuntimeOptions};
+
+    let env_override = HostModule::new("vael:env")
+        .allow_override_builtin(true)
+        .with_sync_fn("ping", |_, _| Ok(HostValue::from("host-override")));
+    let mut rt = Runtime::with_options(
+        RuntimeOptions::new()
+            .with_worker_host(true)
+            .with_host_module(env_override),
+    )
+    .expect("runtime");
+    rt.run_source(
+        "dotenv-worker-blocked-env.mjs",
+        r#"
+import { Worker } from "node:worker_threads";
+
+const child = new Worker(
+    `
+    import { parentPort } from "node:worker_threads";
+    import * as dotenv from "vael:dotenv";
+
+    const parsed = dotenv.parse("HELLO=world");
+    let expandErr = null;
+    try {
+        dotenv.expand({ FOO: "$BAR" });
+    } catch (err) {
+        expandErr = String(err && err.message ? err.message : err);
+    }
+    let loadErr = null;
+    try {
+        dotenv.load("FOO=$BAR");
+    } catch (err) {
+        loadErr = String(err && err.message ? err.message : err);
+    }
+    parentPort.postMessage({
+        hello: parsed.HELLO,
+        expandErr,
+        loadErr,
+        registryEnv: typeof Vael.getBuiltInModule("vael:env"),
+    });
+    parentPort.close();
+    `,
+    { eval: true },
+);
+const report = await new Promise((resolve, reject) => {
+    child.once("message", resolve);
+    child.once("error", reject);
+});
+if (report.hello !== "world") {
+    throw new Error(`worker dotenv.parse failed: ${JSON.stringify(report)}`);
+}
+if (!report.expandErr || !report.expandErr.includes("vael:env to be enabled")) {
+    throw new Error(`worker dotenv.expand leaked blocked vael:env: ${JSON.stringify(report)}`);
+}
+if (!report.loadErr || !report.loadErr.includes("vael:env to be enabled")) {
+    throw new Error(`worker dotenv.load leaked blocked vael:env: ${JSON.stringify(report)}`);
+}
+if (report.registryEnv !== "undefined") {
+    throw new Error(`vael:env appeared in worker registry: ${JSON.stringify(report)}`);
+}
+await new Promise((resolve) => child.once("exit", resolve));
+"#,
+    )
+    .expect("vael:dotenv must respect blocked vael:env inside child worker");
+}

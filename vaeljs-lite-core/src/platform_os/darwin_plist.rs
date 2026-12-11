@@ -738,22 +738,6 @@ impl ModuleDef for DarwinPlistModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        let state = ctx
-            .userdata::<crate::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let Some(obj) = state.darwin_plist.as_ref() else {
-            return Err(throw_coded_error(
-                ctx,
-                None,
-                "VAEL_UNSUPPORTED_PLATFORM",
-                "module vael:darwin/plist is unavailable in this sandbox",
-            ));
-        };
-        let object = obj.clone().restore(ctx)?;
-        for name in PLIST_EXPORTS {
-            let val: Value<'js> = object.get(*name)?;
-            exports.export(*name, val)?;
-        }
-        Ok(())
+        crate::vael::export_platform_builtin(ctx, exports, PLIST_SPECIFIER, PLIST_EXPORTS)
     }
 }

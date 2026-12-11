@@ -22,7 +22,7 @@ function installVaelDbMigrate(host) {
 
     const DbError = host.DbError;
     const getHandle = host.getHandle;
-    const dbFreeze = Object.freeze;
+    const dbFreeze = typeof host.objectFreeze === "function" ? host.objectFreeze : Object.freeze;
     const dbIsArray = Array.isArray;
 
     function unwrap(outcome) {

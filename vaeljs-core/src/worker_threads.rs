@@ -69,7 +69,7 @@ use crate::error::Error as RuntimeError;
 use crate::runtime::{Runtime, RuntimeOptions};
 
 /// Marks a worker runtime as a broker for the shared JavaScript installer.
-const HOST_INSTALLER_SOURCE: &str = include_str!("js/worker_threads_host.js");
+pub(crate) const HOST_INSTALLER_SOURCE: &str = include_str!("js/worker_threads_host.js");
 const MAX_TRANSFER_LIST: usize = 256;
 const MAX_DIAGNOSTIC_NAME_BYTES: usize = 256;
 const MAX_DIAGNOSTIC_MESSAGE_BYTES: usize = 16 * 1024;
@@ -1128,9 +1128,27 @@ pub(crate) fn install(js: &mut deno_core::JsRuntime) -> Result<(), String> {
         "resourceLimits": resource_limits,
     });
     let script = format!(
-        "{HOST_INSTALLER_SOURCE}(globalThis.{}, {});",
-        crate::node_compat::NODE_BOOTSTRAP_GLOBAL,
-        config_json
+        r#"((root, config) => {{
+    const eventsMod = root["node:events"];
+    const processMod = root["node:process"];
+    const wtEnv = root.__vaelWorkerEnv;
+    const loadHost = root.__vaelLoadWorkerHost;
+    const bootEventEmitter = wtEnv && typeof wtEnv.EventEmitterCtor === "function"
+        ? wtEnv.EventEmitterCtor
+        : eventsMod.EventEmitter;
+    root.__vaelSetWorkerHostInit((wtMod) => {{
+        const installer = loadHost();
+        installer({{ __proto__: null, "node:worker_threads": wtMod, "node:events": eventsMod, "node:process": processMod, EventEmitter: bootEventEmitter }}, config, wtEnv);
+    }});
+    {eager_worker_init}
+}})(globalThis.{bootstrap}, {config});"#,
+        bootstrap = crate::node_compat::NODE_BOOTSTRAP_GLOBAL,
+        config = config_json,
+        eager_worker_init = if role.is_some() {
+            r#"root["node:worker_threads"] = root.__vaelGetBuiltin("node:worker_threads");"#
+        } else {
+            ""
+        }
     );
     js.execute_script("<vaeljs:worker-threads-host>", script)
         .map_err(|err| err.to_string())?;

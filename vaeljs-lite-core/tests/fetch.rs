@@ -1147,4 +1147,623 @@ if (code !== 1 || Date.now() - wT0 >= 1000) {{
         }
         assert!(started.elapsed() < Duration::from_secs(5));
     }
+
+    #[test]
+    fn poisoned_define_property_and_object_create_do_not_leak_fetch_response() {
+        let server = TestServer::spawn(2, |_idx, _req| ScriptedReply {
+            status: 200,
+            reason: "OK",
+            headers: vec![
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+                ("X-Vael-Token".to_owned(), "ok".to_owned()),
+            ],
+            body: br#"{"hello":"world"}"#.to_vec(),
+            delay: Duration::ZERO,
+        });
+        let url_json = serde_json::to_string(&server.url("/probe")).expect("url json");
+        let script = format!(
+            r#"
+let defineCalls = 0;
+let createCalls = 0;
+let freezeCalls = 0;
+let parseCalls = 0;
+const seenTargets = [];
+
+const realDefineProperty = Object.defineProperty;
+const realCreate = Object.create;
+const realFreeze = Object.freeze;
+const realParse = JSON.parse;
+
+function installPoison() {{
+    Object.defineProperty = function (target, key, desc) {{
+        defineCalls += 1;
+        seenTargets.push(target);
+        return realDefineProperty.call(Object, target, key, desc);
+    }};
+    Object.create = function (proto, props) {{
+        createCalls += 1;
+        return realCreate.call(Object, proto, props);
+    }};
+    Object.freeze = function (value) {{
+        freezeCalls += 1;
+        return realFreeze.call(Object, value);
+    }};
+    JSON.parse = function (...args) {{
+        parseCalls += 1;
+        return realParse.apply(JSON, args);
+    }};
+}}
+
+function restorePoison() {{
+    Object.defineProperty = realDefineProperty;
+    Object.create = realCreate;
+    Object.freeze = realFreeze;
+    JSON.parse = realParse;
+}}
+
+installPoison();
+let fetchMod;
+try {{
+    fetchMod = await import("vael:fetch");
+}} finally {{
+    restorePoison();
+}}
+
+if (defineCalls !== 0 || createCalls !== 0 || freezeCalls !== 0 || parseCalls !== 0 || seenTargets.length !== 0) {{
+    throw new Error(
+        `vael:fetch first import invoked poisoned globals: define=${{defineCalls}}, create=${{createCalls}}, freeze=${{freezeCalls}}, parse=${{parseCalls}}`,
+    );
+}}
+
+let syncRes;
+let asyncRes;
+let errProbe;
+let decoded;
+installPoison();
+try {{
+    syncRes = fetchMod.fetchSync({url_json}, {{ allowPrivateIps: true }});
+    asyncRes = await fetchMod.fetch({url_json}, {{ allowPrivateIps: true }});
+    decoded = syncRes.json();
+    const bodyCopy = asyncRes.body;
+    const bytesCopy = asyncRes.bytes();
+    if (bodyCopy.length !== bytesCopy.length) {{
+        throw new Error("body/bytes length mismatch");
+    }}
+    errProbe = new fetchMod.FetchError("VAEL_FETCH_NETWORK", "probe");
+}} finally {{
+    restorePoison();
+}}
+
+if (
+    defineCalls !== 0 ||
+    createCalls !== 0 ||
+    freezeCalls !== 0 ||
+    parseCalls !== 0 ||
+    seenTargets.includes(syncRes) ||
+    seenTargets.includes(asyncRes) ||
+    seenTargets.includes(errProbe)
+) {{
+    throw new Error(
+        `vael:fetch operations invoked poisoned globals: define=${{defineCalls}}, create=${{createCalls}}, freeze=${{freezeCalls}}, parse=${{parseCalls}}`,
+    );
+}}
+
+if (!Object.isFrozen(syncRes) || !Object.isFrozen(syncRes.headers)) {{
+    throw new Error("FetchResponse or headers were not frozen");
+}}
+if (decoded.hello !== "world" || asyncRes.header("x-vael-token") !== "ok") {{
+    throw new Error("unexpected response body or header");
+}}
+if (syncRes.headerValues("X-Vael-Token").length !== 1 || errProbe.code !== "VAEL_FETCH_NETWORK") {{
+    throw new Error("unexpected headerValues or FetchError");
+}}
+"#
+        );
+        run_js(&script);
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[test]
+    fn async_fetch_ignores_object_then_and_promise_species() {
+        let server = TestServer::spawn(6, |idx, _req| {
+            if idx == 3 || idx == 5 {
+                ScriptedReply {
+                    status: 404,
+                    reason: "Not Found",
+                    headers: vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    body: b"missing".to_vec(),
+                    delay: Duration::ZERO,
+                }
+            } else {
+                ScriptedReply::json(br#"{"hello":"world"}"#.to_vec())
+            }
+        });
+        let dir = tempdir().expect("temp dir");
+        let download_path = dir.path().join("downloaded.json");
+        let download_path_json =
+            serde_json::to_string(download_path.to_str().expect("utf8 path")).expect("path json");
+        let missing_path = dir.path().join("missing.json");
+        let missing_path_json =
+            serde_json::to_string(missing_path.to_str().expect("utf8 path")).expect("path json");
+        let url_json = serde_json::to_string(&server.url("/probe")).expect("url json");
+        let script = format!(
+            r#"
+import * as fetchMod from "vael:fetch";
+
+const seen = [];
+const speciesSeen = [];
+const realThenDesc = Object.getOwnPropertyDescriptor(Object.prototype, "then");
+const realPromise = globalThis.Promise;
+const realSpeciesDesc = Object.getOwnPropertyDescriptor(realPromise, Symbol.species);
+const realProtoThen = realPromise.prototype.then;
+
+function installObjectThen() {{
+    Object.defineProperty(Object.prototype, "then", {{
+        configurable: true,
+        get() {{
+            seen.push(this);
+            return undefined;
+        }},
+    }});
+}}
+
+function restoreObjectThen() {{
+    if (realThenDesc) {{
+        Object.defineProperty(Object.prototype, "then", realThenDesc);
+    }} else {{
+        delete Object.prototype.then;
+    }}
+}}
+
+function installPromiseSpecies() {{
+    Object.defineProperty(realPromise, Symbol.species, {{
+        configurable: true,
+        value: class FakePromise extends realPromise {{
+            constructor(exec) {{
+                super((res, rej) => exec((v) => {{
+                    speciesSeen.push(v);
+                    res(v);
+                }}, rej));
+            }}
+        }},
+    }});
+}}
+
+function restorePromiseSpecies() {{
+    if (realSpeciesDesc) {{
+        Object.defineProperty(realPromise, Symbol.species, realSpeciesDesc);
+    }} else {{
+        delete realPromise[Symbol.species];
+    }}
+}}
+
+function assertNoLeak(label) {{
+    if (seen.length !== 0) {{
+        throw new Error(`${{label}}: Object.prototype.then fired ${{seen.length}} times`);
+    }}
+    for (const item of speciesSeen) {{
+        if (item !== undefined) {{
+            throw new Error(`${{label}}: Promise[Symbol.species] observed ${{typeof item}}`);
+        }}
+    }}
+}}
+
+// 1. Object.prototype.then alone
+installObjectThen();
+let res1;
+try {{
+    res1 = await fetchMod.fetch({url_json}, {{ allowPrivateIps: true }});
+}} finally {{
+    restoreObjectThen();
+}}
+assertNoLeak("object-then-only");
+const proto = Object.getPrototypeOf(res1);
+const thenDesc = Object.getOwnPropertyDescriptor(proto, "then");
+if (
+    !thenDesc ||
+    thenDesc.value !== undefined ||
+    thenDesc.writable !== false ||
+    thenDesc.enumerable !== false ||
+    thenDesc.configurable !== false
+) {{
+    throw new Error(`FetchResponse.prototype.then descriptor not hardened: ${{JSON.stringify(thenDesc)}}`);
+}}
+if (res1.json().hello !== "world") {{
+    throw new Error("object-then-only: unexpected json body");
+}}
+
+// 2. Promise[Symbol.species] alone
+seen.length = 0;
+speciesSeen.length = 0;
+installPromiseSpecies();
+let res2;
+try {{
+    res2 = await fetchMod.fetch({url_json}, {{ allowPrivateIps: true }});
+}} finally {{
+    restorePromiseSpecies();
+}}
+assertNoLeak("species-only");
+if (res2.json().hello !== "world") {{
+    throw new Error("species-only: unexpected json body");
+}}
+
+// 3. Combined Object.prototype.then + Promise[Symbol.species] + Promise.prototype.then + globalThis.Promise
+seen.length = 0;
+speciesSeen.length = 0;
+installObjectThen();
+installPromiseSpecies();
+realPromise.prototype.then = function (onFulfilled, onRejected) {{
+    seen.push(this);
+    return realProtoThen.call(this, onFulfilled, onRejected);
+}};
+globalThis.Promise = class FakeGlobalPromise {{
+    constructor() {{
+        throw new Error("globalThis.Promise must not be consulted");
+    }}
+}};
+let res3;
+let res404;
+let dl;
+let downloadRejected = false;
+try {{
+    res3 = await fetchMod.fetch({url_json}, {{ allowPrivateIps: true }});
+    res404 = await fetchMod.fetch({url_json}, {{ allowPrivateIps: true }});
+    dl = await fetchMod.download({url_json}, {download_path_json}, {{ allowPrivateIps: true }});
+    try {{
+        await fetchMod.download({url_json}, {missing_path_json}, {{ allowPrivateIps: true }});
+    }} catch (err) {{
+        if (err && err.code === "VAEL_FETCH_HTTP_STATUS" && err.status === 404) {{
+            downloadRejected = true;
+        }} else {{
+            throw err;
+        }}
+    }}
+}} finally {{
+    globalThis.Promise = realPromise;
+    realPromise.prototype.then = realProtoThen;
+    restorePromiseSpecies();
+    restoreObjectThen();
+}}
+assertNoLeak("combined");
+if (
+    res3.json().hello !== "world" ||
+    res404.status !== 404 ||
+    res404.ok !== false ||
+    dl.status !== 200 ||
+    Object.getPrototypeOf(dl) !== null ||
+    !downloadRejected
+) {{
+    throw new Error("combined: unexpected fetch/download outcome");
+}}
+"#
+        );
+        run_js(&script);
+        assert_eq!(server.requests().len(), 6);
+    }
+
+    #[test]
+    fn async_fetch_and_download_ignore_throwing_promise_species() {
+        let server = TestServer::spawn(6, |idx, _req| {
+            if idx == 2 {
+                ScriptedReply {
+                    status: 404,
+                    reason: "Not Found",
+                    headers: vec![("Content-Type".to_owned(), "text/plain".to_owned())],
+                    body: b"missing".to_vec(),
+                    delay: Duration::ZERO,
+                }
+            } else {
+                ScriptedReply::json(br#"{"hello":"world"}"#.to_vec())
+            }
+        });
+        let closed_listener = TcpListener::bind("127.0.0.1:0").expect("bind closed port");
+        let closed_addr = closed_listener.local_addr().expect("closed local addr");
+        drop(closed_listener);
+        let closed_url_json =
+            serde_json::to_string(&format!("http://{closed_addr}/closed")).expect("closed url");
+
+        let dir = tempdir().expect("temp dir");
+        let download_path = dir.path().join("downloaded.json");
+        let download_path_json =
+            serde_json::to_string(download_path.to_str().expect("utf8 path")).expect("path json");
+        let missing_path = dir.path().join("missing.json");
+        let missing_path_json =
+            serde_json::to_string(missing_path.to_str().expect("utf8 path")).expect("path json");
+        let aborted_path = dir.path().join("aborted.json");
+        let aborted_path_json =
+            serde_json::to_string(aborted_path.to_str().expect("utf8 path")).expect("path json");
+        let url_json = serde_json::to_string(&server.url("/probe")).expect("url json");
+        let script = format!(
+            r#"
+import * as fetchMod from "vael:fetch";
+
+// Suspend the top-level async module once before mutating Promise[Symbol.species]
+// so QuickJS's async-module wrapper attaches its completion handlers first;
+// subsequent `await`s inside the module use `perform_promise_then`.
+await Promise.resolve();
+
+const realPromise = globalThis.Promise;
+const realSpeciesDesc = Object.getOwnPropertyDescriptor(realPromise, Symbol.species);
+
+Object.defineProperty(realPromise, Symbol.species, {{
+    configurable: true,
+    get() {{
+        throw new Error("species boom");
+    }},
+}});
+
+let res;
+let dl;
+let fetchRejected = false;
+let downloadRejected = false;
+let fetchPreSubRejected = false;
+let downloadPreSubRejected = false;
+try {{
+    res = await fetchMod.fetch({url_json}, {{ allowPrivateIps: true }});
+    dl = await fetchMod.download({url_json}, {download_path_json}, {{ allowPrivateIps: true }});
+
+    try {{
+        await fetchMod.download({url_json}, {missing_path_json}, {{ allowPrivateIps: true }});
+    }} catch (err) {{
+        if (err && err.code === "VAEL_FETCH_HTTP_STATUS" && err.status === 404) {{
+            downloadRejected = true;
+        }} else {{
+            throw err;
+        }}
+    }}
+
+    try {{
+        await fetchMod.fetch({closed_url_json}, {{ allowPrivateIps: true }});
+    }} catch (err) {{
+        if (err && err.code === "VAEL_FETCH_NETWORK") {{
+            fetchRejected = true;
+        }} else {{
+            throw err;
+        }}
+    }}
+
+    // Exercise the pre-subscription catch path as well (signal.addEventListener throws
+    // after host start, before promiseThen attaches reactions).
+    try {{
+        await fetchMod.fetch({url_json}, {{
+            allowPrivateIps: true,
+            signal: {{
+                aborted: false,
+                addEventListener() {{
+                    throw new Error("listener boom");
+                }},
+            }},
+        }});
+    }} catch (err) {{
+        if (err && err.message === "listener boom") {{
+            fetchPreSubRejected = true;
+        }} else {{
+            throw err;
+        }}
+    }}
+
+    try {{
+        await fetchMod.download({url_json}, {aborted_path_json}, {{
+            allowPrivateIps: true,
+            signal: {{
+                aborted: false,
+                addEventListener() {{
+                    throw new Error("dl listener boom");
+                }},
+            }},
+        }});
+    }} catch (err) {{
+        if (err && err.message === "dl listener boom") {{
+            downloadPreSubRejected = true;
+        }} else {{
+            throw err;
+        }}
+    }}
+}} finally {{
+    if (realSpeciesDesc) {{
+        Object.defineProperty(realPromise, Symbol.species, realSpeciesDesc);
+    }} else {{
+        delete realPromise[Symbol.species];
+    }}
+}}
+
+if (
+    res.json().hello !== "world" ||
+    dl.status !== 200 ||
+    !fetchRejected ||
+    !downloadRejected ||
+    !fetchPreSubRejected ||
+    !downloadPreSubRejected
+) {{
+    throw new Error("unexpected outcome under throwing Promise[Symbol.species]");
+}}
+"#
+        );
+        let mut runtime = super::Runtime::new().expect("runtime");
+        runtime
+            .load_source("fetch-throwing-species-test.js", &script)
+            .expect("fetch test module must drain cleanly with zero unhandled rejections");
+        runtime
+            .load_source("fetch-followup.js", "export const ok = 1;")
+            .expect("runtime must remain clean with no leaked reactor ops");
+    }
+
+    #[test]
+    fn async_fetch_and_download_handle_sync_abort_then_throw_in_add_event_listener() {
+        // Hold any accepted socket open until after `load_source` returns so an
+        // uncancelled reactor op would stall runtime drain instead of releasing.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind held loopback");
+        let addr = listener.local_addr().expect("held local addr");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let accept_handle = thread::spawn(move || {
+            let mut held_streams = Vec::new();
+            while !shutdown_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if shutdown_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        held_streams.push(stream);
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        struct ListenerGuard {
+            addr: SocketAddr,
+            shutdown: Arc<AtomicBool>,
+            handle: Option<thread::JoinHandle<()>>,
+        }
+        impl Drop for ListenerGuard {
+            fn drop(&mut self) {
+                self.shutdown.store(true, Ordering::Release);
+                let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+                if let Some(handle) = self.handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+        let _listener_guard = ListenerGuard {
+            addr,
+            shutdown,
+            handle: Some(accept_handle),
+        };
+
+        let dir = tempdir().expect("temp dir");
+        let dl_path = dir.path().join("sync-abort-throw.bin");
+        let dl_path_json =
+            serde_json::to_string(dl_path.to_str().expect("utf8 path")).expect("path json");
+        let url_json = serde_json::to_string(&format!("http://{addr}/held")).expect("url json");
+
+        let script = format!(
+            r#"
+import * as fetchMod from "vael:fetch";
+
+let removeCalls = 0;
+let addedListener = null;
+let removedType = null;
+let removedListener = null;
+let fetchErr = null;
+
+try {{
+    await fetchMod.fetch({url_json}, {{
+        allowPrivateIps: true,
+        timeoutMs: 5000,
+        signal: {{
+            aborted: false,
+            reason: new Error("sync abort reason"),
+            addEventListener(type, listener) {{
+                addedListener = listener;
+                listener();
+                throw new Error("sync abort then throw");
+            }},
+            removeEventListener(type, listener) {{
+                removeCalls += 1;
+                removedType = type;
+                removedListener = listener;
+            }},
+        }},
+    }});
+}} catch (err) {{
+    fetchErr = err;
+}}
+
+if (!fetchErr || fetchErr.message !== "sync abort then throw") {{
+    throw new Error(`expected registration error for fetch, got: ${{fetchErr}}`);
+}}
+if (removeCalls !== 1 || removedType !== "abort" || removedListener !== addedListener) {{
+    throw new Error(`expected best-effort removeEventListener cleanup, got calls=${{removeCalls}} type=${{removedType}}`);
+}}
+
+let fetchNoRemoveErr = null;
+try {{
+    await fetchMod.fetch({url_json}, {{
+        allowPrivateIps: true,
+        timeoutMs: 5000,
+        signal: {{
+            aborted: false,
+            reason: new Error("sync abort reason no remove"),
+            addEventListener(_type, listener) {{
+                listener();
+                throw new Error("sync abort then throw no remove");
+            }},
+        }},
+    }});
+}} catch (err) {{
+    fetchNoRemoveErr = err;
+}}
+if (!fetchNoRemoveErr || fetchNoRemoveErr.message !== "sync abort then throw no remove") {{
+    throw new Error(`expected registration error without removeEventListener, got: ${{fetchNoRemoveErr}}`);
+}}
+
+let dlRemoveAttempted = false;
+let dlErr = null;
+try {{
+    await fetchMod.download({url_json}, {dl_path_json}, {{
+        allowPrivateIps: true,
+        timeoutMs: 5000,
+        signal: {{
+            aborted: false,
+            reason: new Error("dl sync abort reason"),
+            addEventListener(_type, listener) {{
+                listener();
+                throw new Error("dl sync abort then throw");
+            }},
+            removeEventListener() {{
+                dlRemoveAttempted = true;
+                throw new Error("cleanup boom");
+            }},
+        }},
+    }});
+}} catch (err) {{
+    dlErr = err;
+}}
+
+if (!dlRemoveAttempted) {{
+    throw new Error("expected download catch to attempt best-effort removeEventListener cleanup");
+}}
+if (!dlErr || dlErr.message !== "dl sync abort then throw") {{
+    throw new Error(`expected registration error for download (cleanup error must be swallowed), got: ${{dlErr}}`);
+}}
+
+let syncAbortOnlyErr = null;
+const abortReason = new Error("abort only reason");
+try {{
+    await fetchMod.fetch({url_json}, {{
+        allowPrivateIps: true,
+        timeoutMs: 5000,
+        signal: {{
+            aborted: false,
+            reason: abortReason,
+            addEventListener(_type, listener) {{
+                listener();
+            }},
+        }},
+    }});
+}} catch (err) {{
+    syncAbortOnlyErr = err;
+}}
+if (syncAbortOnlyErr !== abortReason) {{
+    throw new Error(`expected abortReason when addEventListener fires abort without throwing, got: ${{syncAbortOnlyErr}}`);
+}}
+"#
+        );
+
+        let started = std::time::Instant::now();
+        let mut runtime = super::Runtime::new().expect("runtime");
+        runtime
+            .load_source("fetch-sync-abort-throw-test.js", &script)
+            .expect(
+                "sync abort + throw during registration must drain with zero unhandled rejections",
+            );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "reactor op was not released immediately (elapsed {:?})",
+            started.elapsed()
+        );
+        runtime
+            .load_source("fetch-sync-abort-followup.js", "export const ok = 1;")
+            .expect("runtime must remain clean with no leaked reactor ops");
+    }
 }

@@ -92,7 +92,7 @@
                             : ch === "\t" ? "tab"
                             : ch === "\x7f" || ch === "\b" ? "backspace"
                             : ch === "\x1b" ? "escape"
-                            : code < 27 ? String.fromCharCode(code + 96)
+                            : code < 27 ? stringFromCharCode(code + 96)
                             : ch.toLowerCase(),
                         ctrl: code > 0 && code < 27 && ch !== "\r" && ch !== "\n" && ch !== "\t",
                         meta: false,
@@ -412,7 +412,7 @@
         class PromisesInterface extends ReadlineInterface {
             question(query, options) {
                 if (this.closed) {
-                    return Promise.reject(
+                    return bootPromiseReject(
                         makeNodeError(makeError, "ERR_USE_AFTER_CLOSE", "readline was closed"),
                     );
                 }
@@ -422,7 +422,7 @@
                     const err = new makeError("The operation was aborted");
                     err.name = "AbortError";
                     defineDataProp(err, "code", "ABORT_ERR");
-                    return Promise.reject(err);
+                    return bootPromiseReject(err);
                 }
                 return new Promise((resolve, reject) => {
                     let abortSub = null;
@@ -497,7 +497,7 @@
                 for (let i = 0; i < ops.length; i++) {
                     ops[i]();
                 }
-                return Promise.resolve();
+                return bootPromiseResolve();
             }
         }
 

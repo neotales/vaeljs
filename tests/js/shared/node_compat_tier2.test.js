@@ -41,22 +41,16 @@ import nodeConsoleDefault, {
     timeEnd as nodeConsoleTimeEnd,
 } from "node:console";
 
-test("zero ambient globals on globalThis for Tier 2 Node surfaces", () => {
-    const forbiddenGlobals = [
+test("default Web globals present while opt-in Node and Tier 2 globals stay absent", () => {
+    const expectedWebGlobals = [
         "performance",
         "PerformanceEntry",
         "PerformanceMark",
         "PerformanceMeasure",
         "PerformanceObserver",
-        "Channel",
-        "TracingChannel",
-        "require",
-        "process",
-        "Buffer",
         "URL",
         "setTimeout",
         "setInterval",
-        "setImmediate",
         "TextEncoder",
         "TextDecoder",
         "ReadableStream",
@@ -64,6 +58,24 @@ test("zero ambient globals on globalThis for Tier 2 Node surfaces", () => {
         "TransformStream",
         "Blob",
         "crypto",
+    ];
+    for (const key of expectedWebGlobals) {
+        vaelAssert.ok(
+            globalThis[key] !== undefined,
+            `globalThis.${key} must be defined by default`,
+        );
+    }
+
+    const forbiddenGlobals = [
+        "Channel",
+        "TracingChannel",
+        "require",
+        "process",
+        "Buffer",
+        "global",
+        "setImmediate",
+        "clearImmediate",
+        "Deno",
     ];
     for (const key of forbiddenGlobals) {
         vaelAssert.strictEquals(

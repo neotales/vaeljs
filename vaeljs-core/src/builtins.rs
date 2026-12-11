@@ -128,7 +128,12 @@
 //! both the named and default export. In every
 //! case the ES module namespace is a separate object from the registry object.
 
+use std::borrow::Cow;
+use std::sync::OnceLock;
+
 use deno_core::url::Url;
+use deno_core::{FastString, op2, v8};
+use deno_error::JsErrorBox;
 
 /// Installs the global `Vael` object and the built-in module registry.
 ///
@@ -180,17 +185,8 @@ const NATIVE_ENTRIES_TOKEN: &str = "// __VAEL_NATIVE_ENTRIES__";
 /// never appears in JavaScript.
 const NATIVE_STRINGS_TOKEN: &str = "// __VAEL_NATIVE_STRINGS_ENTRY__";
 
-/// The marker replaced with the shared `vael:assert` factory source.
-const ASSERT_IMPL_TOKEN: &str = "// __VAEL_ASSERT_IMPL__";
-
-/// The marker replaced with the `ansi` implementation source.
-const ANSI_IMPL_TOKEN: &str = "// __VAEL_ANSI_IMPL__";
-
 /// The marker replaced with the `ansi` registry entry.
 const ANSI_REGISTRY_TOKEN: &str = "// __VAEL_ANSI_REGISTRY_ENTRY__";
-
-/// The marker replaced with the `archive` implementation source.
-const ARCHIVE_IMPL_TOKEN: &str = "// __VAEL_ARCHIVE_IMPL__";
 
 /// The marker replaced with the `archive` registry entry.
 const ARCHIVE_REGISTRY_TOKEN: &str = "// __VAEL_ARCHIVE_REGISTRY_ENTRY__";
@@ -199,54 +195,20 @@ const ARCHIVE_REGISTRY_TOKEN: &str = "// __VAEL_ARCHIVE_REGISTRY_ENTRY__";
 #[cfg(feature = "vael-archive")]
 const ARCHIVE_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/archive.js"), "\n)");
 
-/// The marker replaced with [`vaeljs_std::keepass::JS_FACADE`] when `vael-keepass` is enabled.
-///
-/// The facade lives in `vaeljs-std` so this crate does not `include_str!` a
-/// file outside its package root.
-const KEEPASS_IMPL_TOKEN: &str = "// __VAEL_KEEPASS_IMPL__";
-
 /// The marker replaced with the `keepass` registry entry.
 const KEEPASS_REGISTRY_TOKEN: &str = "// __VAEL_KEEPASS_REGISTRY_ENTRY__";
-
-/// The marker replaced with the `fs/acl` implementation source.
-const FS_ACL_IMPL_TOKEN: &str = "// __VAEL_FS_ACL_IMPL__";
 
 /// The `vael:fs/acl` factory source.
 const FS_ACL_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/fs-acl.js"), "\n)");
 
-/// The marker replaced with the `fmt` implementation source.
-const FMT_IMPL_TOKEN: &str = "// __VAEL_FMT_IMPL__";
-
 /// The marker replaced with the `fmt` registry entries.
 const FMT_REGISTRY_TOKEN: &str = "// __VAEL_FMT_REGISTRY_ENTRIES__";
-
-/// The marker replaced with the shared `vael:path` factory source.
-const PATH_IMPL_TOKEN: &str = "// __VAEL_PATH_IMPL__";
-
-/// The marker replaced with the shared `vael:test` factory source.
-const TEST_IMPL_TOKEN: &str = "// __VAEL_TEST_IMPL__";
-
-/// The marker replaced with the separate `slices` implementation source.
-///
-/// The implementation is not part of [`VAEL_SHIM_SOURCE`]. It is compiled in
-/// only when `vael-slices` is enabled, so a disabled build does not carry its
-/// bytes.
-const SLICES_IMPL_TOKEN: &str = "// __VAEL_SLICES_IMPL__";
 
 /// The marker replaced with the `slices` registry entry.
 const SLICES_REGISTRY_TOKEN: &str = "// __VAEL_SLICES_REGISTRY_ENTRY__";
 
-/// The marker replaced with the `db` implementation source.
-///
-/// The implementation is not part of [`VAEL_SHIM_SOURCE`]. It is compiled in
-/// only when `vael-db` is enabled, so a disabled build does not carry its bytes.
-const DB_IMPL_TOKEN: &str = "// __VAEL_DB_IMPL__";
-
 /// The marker replaced with the `db` registry entry.
 const DB_REGISTRY_TOKEN: &str = "// __VAEL_DB_REGISTRY_ENTRY__";
-
-/// The marker replaced with the `env` implementation source.
-const ENV_IMPL_TOKEN: &str = "// __VAEL_ENV_IMPL__";
 
 /// The marker replaced with the `env` registry entry.
 const ENV_REGISTRY_TOKEN: &str = "// __VAEL_ENV_REGISTRY_ENTRY__";
@@ -255,18 +217,12 @@ const ENV_REGISTRY_TOKEN: &str = "// __VAEL_ENV_REGISTRY_ENTRY__";
 #[cfg(feature = "vael-env")]
 const ENV_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/env.js"), "\n)");
 
-/// The marker replaced with the `dotenv` implementation source.
-const DOTENV_IMPL_TOKEN: &str = "// __VAEL_DOTENV_IMPL__";
-
 /// The marker replaced with the `dotenv` registry entry.
 const DOTENV_REGISTRY_TOKEN: &str = "// __VAEL_DOTENV_REGISTRY_ENTRY__";
 
 /// The `vael:dotenv` factory source, compiled in only when `vael-dotenv` is enabled.
 #[cfg(feature = "vael-dotenv")]
 const DOTENV_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/dotenv.js"), "\n)");
-
-/// The marker replaced with the `exec` implementation source.
-const EXEC_IMPL_TOKEN: &str = "// __VAEL_EXEC_IMPL__";
 
 /// The marker replaced with the `exec` registry entry.
 const EXEC_REGISTRY_TOKEN: &str = "// __VAEL_EXEC_REGISTRY_ENTRY__";
@@ -275,18 +231,12 @@ const EXEC_REGISTRY_TOKEN: &str = "// __VAEL_EXEC_REGISTRY_ENTRY__";
 #[cfg(feature = "vael-exec")]
 const EXEC_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/exec.js"), "\n)");
 
-/// The marker replaced with the `fetch` implementation source.
-const FETCH_IMPL_TOKEN: &str = "// __VAEL_FETCH_IMPL__";
-
 /// The marker replaced with the `fetch` registry entry.
 const FETCH_REGISTRY_TOKEN: &str = "// __VAEL_FETCH_REGISTRY_ENTRY__";
 
 /// The `vael:fetch` factory source, compiled in only when `vael-fetch` is enabled.
 #[cfg(feature = "vael-fetch")]
 const FETCH_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/fetch.js"), "\n)");
-
-/// The marker replaced with the `html` implementation source.
-const HTML_IMPL_TOKEN: &str = "// __VAEL_HTML_IMPL__";
 
 /// The marker replaced with the `html` registry entry.
 const HTML_REGISTRY_TOKEN: &str = "// __VAEL_HTML_REGISTRY_ENTRY__";
@@ -295,9 +245,6 @@ const HTML_REGISTRY_TOKEN: &str = "// __VAEL_HTML_REGISTRY_ENTRY__";
 #[cfg(feature = "vael-html")]
 const HTML_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/html.js"), "\n)");
 
-/// The marker replaced with the `http` implementation source.
-const HTTP_IMPL_TOKEN: &str = "// __VAEL_HTTP_IMPL__";
-
 /// The marker replaced with the `http` registry entry.
 const HTTP_REGISTRY_TOKEN: &str = "// __VAEL_HTTP_REGISTRY_ENTRY__";
 
@@ -305,51 +252,35 @@ const HTTP_REGISTRY_TOKEN: &str = "// __VAEL_HTTP_REGISTRY_ENTRY__";
 #[cfg(feature = "vael-http")]
 const HTTP_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/http.js"), "\n)");
 
-/// The marker replaced with the `template` implementation source.
-const TEMPLATE_IMPL_TOKEN: &str = "// __VAEL_TEMPLATE_IMPL__";
-
 /// The marker replaced with the `template` registry entry.
 const TEMPLATE_REGISTRY_TOKEN: &str = "// __VAEL_TEMPLATE_REGISTRY_ENTRY__";
 
-/// The marker replaced with the `unix` implementation source.
-const UNIX_IMPL_TOKEN: &str = "// __VAEL_UNIX_IMPL__";
 /// The marker replaced with the `unix` registry entries.
 const UNIX_REGISTRY_TOKEN: &str = "// __VAEL_UNIX_REGISTRY_ENTRIES__";
 #[cfg(feature = "vael-unix")]
 const UNIX_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/unix.js"), "\n)");
 
-/// The marker replaced with the `linux` implementation source.
-const LINUX_IMPL_TOKEN: &str = "// __VAEL_LINUX_IMPL__";
 /// The marker replaced with the `linux` registry entries.
 const LINUX_REGISTRY_TOKEN: &str = "// __VAEL_LINUX_REGISTRY_ENTRIES__";
 #[cfg(feature = "vael-linux")]
 const LINUX_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/linux.js"), "\n)");
 
-/// The marker replaced with the `darwin` implementation source.
-const DARWIN_IMPL_TOKEN: &str = "// __VAEL_DARWIN_IMPL__";
 /// The marker replaced with the `darwin` registry entries.
 const DARWIN_REGISTRY_TOKEN: &str = "// __VAEL_DARWIN_REGISTRY_ENTRIES__";
 #[cfg(feature = "vael-darwin")]
 const DARWIN_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/darwin.js"), "\n)");
 
-/// The marker replaced with the `freebsd` implementation source.
-const FREEBSD_IMPL_TOKEN: &str = "// __VAEL_FREEBSD_IMPL__";
 /// The marker replaced with the `freebsd` registry entries.
 const FREEBSD_REGISTRY_TOKEN: &str = "// __VAEL_FREEBSD_REGISTRY_ENTRIES__";
 #[cfg(feature = "vael-freebsd")]
 const FREEBSD_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/freebsd.js"), "\n)");
 
-/// The marker replaced with the `os-facades` implementation source.
-const OS_FACADES_IMPL_TOKEN: &str = "// __VAEL_OS_FACADES_IMPL__";
 /// The marker replaced with the `os/keyring` registry entry.
 const OS_FACADES_KEYRING_REGISTRY_TOKEN: &str = "// __VAEL_OS_FACADES_KEYRING_REGISTRY_ENTRY__";
 /// The marker replaced with the `os/service` registry entry.
 const OS_FACADES_SERVICE_REGISTRY_TOKEN: &str = "// __VAEL_OS_FACADES_SERVICE_REGISTRY_ENTRY__";
 #[cfg(feature = "vael-os-facades")]
 const OS_FACADES_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/os-facades.js"), "\n)");
-
-/// The marker replaced with the `win32` implementation source.
-const WIN32_IMPL_TOKEN: &str = "// __VAEL_WIN32_IMPL__";
 
 /// The marker replaced with the `win32` registry entries.
 const WIN32_REGISTRY_TOKEN: &str = "// __VAEL_WIN32_REGISTRY_ENTRIES__";
@@ -358,33 +289,21 @@ const WIN32_REGISTRY_TOKEN: &str = "// __VAEL_WIN32_REGISTRY_ENTRIES__";
 #[cfg(feature = "vael-win32")]
 const WIN32_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/win32.js"), "\n)");
 
-const REDIS_IMPL_TOKEN: &str = "// __VAEL_REDIS_IMPL__";
 const REDIS_REGISTRY_TOKEN: &str = "// __VAEL_REDIS_REGISTRY_ENTRY__";
-const NATS_IMPL_TOKEN: &str = "// __VAEL_NATS_IMPL__";
 const NATS_REGISTRY_TOKEN: &str = "// __VAEL_NATS_REGISTRY_ENTRY__";
-const AMQP_IMPL_TOKEN: &str = "// __VAEL_AMQP_IMPL__";
 const AMQP_REGISTRY_TOKEN: &str = "// __VAEL_AMQP_REGISTRY_ENTRY__";
-
-/// The marker replaced with the `error` implementation source.
-const ERROR_IMPL_TOKEN: &str = "// __VAEL_ERROR_IMPL__";
 
 /// The marker replaced with the `error` registry entry.
 const ERROR_REGISTRY_TOKEN: &str = "// __VAEL_ERROR_REGISTRY_ENTRY__";
 
-/// The marker replaced with the `results` implementation source.
-const RESULTS_IMPL_TOKEN: &str = "// __VAEL_RESULTS_IMPL__";
-
 /// The marker replaced with the `results` registry entry.
 const RESULTS_REGISTRY_TOKEN: &str = "// __VAEL_RESULTS_REGISTRY_ENTRY__";
-
-/// The marker replaced with the `concurrency` implementation source.
-const CONCURRENCY_IMPL_TOKEN: &str = "// __VAEL_CONCURRENCY_IMPL__";
 
 /// The marker replaced with the `concurrency` registry entry.
 const CONCURRENCY_REGISTRY_TOKEN: &str = "// __VAEL_CONCURRENCY_REGISTRY_ENTRY__";
 
-/// The marker replaced with the `resilience` implementation source.
-const RESILIENCE_IMPL_TOKEN: &str = "// __VAEL_RESILIENCE_IMPL__";
+/// Marker replaced with lazy group registrations for enabled optional `vael:*` modules.
+const LAZY_FACTORIES_TOKEN: &str = "// __VAEL_LAZY_FACTORIES__";
 
 /// The marker replaced with the `resilience` registry entries.
 const RESILIENCE_REGISTRY_TOKEN: &str = "// __VAEL_RESILIENCE_REGISTRY_ENTRIES__";
@@ -409,467 +328,567 @@ const RESILIENCE_REGISTRY_TOKEN: &str = "// __VAEL_RESILIENCE_REGISTRY_ENTRIES__
 /// `chars.toUpper` and `chars.toLower`, and reads the native object through the
 /// same entries global.
 /// A disabled module's registry entry, loader entry, and name are all absent.
-pub(crate) fn vael_shim() -> String {
-    let shim = VAEL_SHIM_SOURCE
-        .replace(
-            OS_PLATFORM_TOKEN,
-            &js_string(vaeljs_builtins::os::platform()),
-        )
-        .replace(OS_ARCH_TOKEN, &js_string(vaeljs_builtins::os::arch()))
-        .replace(
-            OS_WINDOWS_TOKEN,
-            if vaeljs_builtins::os::WINDOWS { "true" } else { "false" },
-        )
-        .replace(
-            OS_LINUX_TOKEN,
-            if vaeljs_builtins::os::LINUX { "true" } else { "false" },
-        )
-        .replace(
-            OS_DARWIN_TOKEN,
-            if vaeljs_builtins::os::DARWIN { "true" } else { "false" },
-        )
-        .replace(
-            OS_FREEBSD_TOKEN,
-            if vaeljs_builtins::os::FREEBSD { "true" } else { "false" },
-        )
-        .replace(
-            OS_UNIX_TOKEN,
-            if vaeljs_builtins::os::UNIX { "true" } else { "false" },
-        )
-        .replace(OS_EOL_TOKEN, &js_string(vaeljs_builtins::os::EOL))
-        .replace(OS_PATH_SEP_TOKEN, &js_string(vaeljs_builtins::os::PATH_SEP))
-        .replace(OS_DIR_SEP_TOKEN, &js_string(vaeljs_builtins::os::DIR_SEP))
-        .replace(OS_DEV_NULL_TOKEN, &js_string(vaeljs_builtins::os::DEV_NULL))
-        .replace(OS_EXE_EXT_TOKEN, &js_string(vaeljs_builtins::os::EXE_EXT))
-        .replace(
-            ASSERT_IMPL_TOKEN,
-            &format!(
-                "const assert = (\n{}\n)({{\n        isNativePromise: Deno.core.isPromise,\n        observePromise: cryptoOps.op_vael_assert_observe_promise,\n    }});",
-                vaeljs_builtins::assert::FACTORY_SOURCE,
-            ),
-        )
-        .replace(
-            PATH_IMPL_TOKEN,
-            &format!(
-                "const pathOps = Deno.core.ops;\n    // Capture the op functions once before user code runs; replacing a\n    // property on `Deno.core.ops` later must not change what path calls.\n    const path = (\n{}\n)({{\n        isWindows: pathOps.op_vael_path_is_windows(),\n        readCwd: pathOps.op_vael_path_cwd,\n    }});",
-                vaeljs_builtins::path::FACTORY_SOURCE,
-            ),
-        )
-        .replace(
-            TEST_IMPL_TOKEN,
-            &format!(
-                "const testCore = Deno.core;\n    const coreIsPromise = testCore.isPromise;\n    const coreCreateTimer = testCore.createTimer;\n    const coreCancelTimer = testCore.cancelTimer;\n    const testHarness = (\n{}\n)({{\n        isNativePromise: coreIsPromise,\n        observePromise: cryptoOps.op_vael_assert_observe_promise,\n        print: testCore.print,\n        createTimer: coreCreateTimer,\n        cancelTimer: coreCancelTimer,\n        setUnhandledRejectionHandler: testCore.setUnhandledPromiseRejectionHandler,\n        eventLoopHasMoreWork: testCore.eventLoopHasMoreWork,\n    }});",
-                vaeljs_builtins::test::FACTORY_SOURCE,
-            ),
-        )
-        .replace(
-            FS_ACL_IMPL_TOKEN,
-            &format!("const fsAcl = (\n{FS_ACL_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"),
+/// Returns the cached shim with the build target's `os` constants substituted
+/// and the selected built-in source and registration spliced in using a single
+/// template pass.
+pub(crate) fn vael_shim() -> &'static str {
+    static SHIM: OnceLock<&'static str> = OnceLock::new();
+    SHIM.get_or_init(|| Box::leak(build_vael_shim().into_boxed_str()))
+}
+
+/// Compiles and executes a trusted `&'static str` script inside V8 without
+/// consulting `globalThis.eval`.
+pub(crate) fn eval_static_v8<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    src: &'static str,
+    err_label: &str,
+) -> Result<v8::Local<'s, v8::Value>, String> {
+    let code = FastString::from_static(src)
+        .v8_string(scope)
+        .map_err(|_| format!("cannot allocate {err_label} source"))?;
+    v8::tc_scope!(let tc, scope);
+    let Some(script) = v8::Script::compile(tc, code, None) else {
+        let msg = tc.exception().map_or_else(
+            || format!("{err_label} compile failed"),
+            |e| e.to_rust_string_lossy(tc),
         );
-
-    #[cfg(feature = "vael-archive")]
-    let shim = shim
-        .replace(
-            ARCHIVE_IMPL_TOKEN,
-            &format!("const archive = (\n{ARCHIVE_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"),
-        )
-        .replace(ARCHIVE_REGISTRY_TOKEN, "[\"vael:archive\", archive],");
-    #[cfg(not(feature = "vael-archive"))]
-    let shim = shim
-        .replace(ARCHIVE_IMPL_TOKEN, "")
-        .replace(ARCHIVE_REGISTRY_TOKEN, "");
-
-    #[cfg(feature = "vael-keepass")]
-    let shim = shim
-        .replace(
-            KEEPASS_IMPL_TOKEN,
-            &format!(
-                "const keepass = ((\n{}\n))({{ call: Deno.core.ops.op_vael_keepass_call, save: Deno.core.ops.op_vael_keepass_save, saveSync: Deno.core.ops.op_vael_keepass_save_sync, saveFile: Deno.core.ops.op_vael_keepass_save_file, saveFileSync: Deno.core.ops.op_vael_keepass_save_file_sync, open: Deno.core.ops.op_vael_keepass_open, openFile: Deno.core.ops.op_vael_keepass_open_file, revealAttachment: Deno.core.ops.op_vael_keepass_reveal_attachment }});",
-                vaeljs_std::keepass::JS_FACADE
-            ),
-        )
-        .replace(KEEPASS_REGISTRY_TOKEN, "[\"vael:keepass\", keepass],");
-    #[cfg(not(feature = "vael-keepass"))]
-    let shim = shim
-        .replace(KEEPASS_IMPL_TOKEN, "")
-        .replace(KEEPASS_REGISTRY_TOKEN, "");
-
-    #[cfg(feature = "vael-ansi")]
-    let shim = shim
-        .replace(
-            ANSI_IMPL_TOKEN,
-            &format!(
-                "const ansi = (\n{}\n)({{\n        getEnv: Deno.core.ops.op_vael_ansi_fmt_get_env,\n        isStdoutTty: Deno.core.ops.op_vael_ansi_is_stdout_tty,\n    }});",
-                vaeljs_builtins::ansi::INSTALLER_SOURCE,
-            ),
-        )
-        .replace(ANSI_REGISTRY_TOKEN, "[\"vael:ansi\", ansi],");
-    #[cfg(not(feature = "vael-ansi"))]
-    let shim = shim
-        .replace(ANSI_IMPL_TOKEN, "")
-        .replace(ANSI_REGISTRY_TOKEN, "");
-
-    #[cfg(feature = "vael-fmt")]
-    let shim = shim
-        .replace(
-            FMT_IMPL_TOKEN,
-            &format!(
-                "const fmtBundle = (\n{}\n)({{\n        writeStdout: Deno.core.ops.op_vael_fmt_write_stdout,\n        getEnv: Deno.core.ops.op_vael_ansi_fmt_get_env,\n    }});",
-                vaeljs_builtins::fmt::INSTALLER_SOURCE,
-            ),
-        )
-        .replace(
-            FMT_REGISTRY_TOKEN,
-            "[\"vael:fmt\", fmtBundle[\"vael:fmt\"]],\n        [\"vael:fmt/bytes\", fmtBundle[\"vael:fmt/bytes\"]],\n        [\"vael:fmt/duration\", fmtBundle[\"vael:fmt/duration\"]],\n        [\"vael:fmt/inspect\", fmtBundle[\"vael:fmt/inspect\"]],\n        [\"vael:fmt/printf\", fmtBundle[\"vael:fmt/printf\"]],\n        [\"vael:fmt/strip-ansi-code\", fmtBundle[\"vael:fmt/strip-ansi-code\"]],",
+        return Err(msg);
+    };
+    let Some(value) = script.run(tc) else {
+        let msg = tc.exception().map_or_else(
+            || format!("{err_label} evaluation failed"),
+            |e| e.to_rust_string_lossy(tc),
         );
-    #[cfg(not(feature = "vael-fmt"))]
-    let shim = shim
-        .replace(FMT_IMPL_TOKEN, "")
-        .replace(FMT_REGISTRY_TOKEN, "");
+        return Err(msg);
+    };
+    Ok(value)
+}
 
-    #[cfg(feature = "vael-chars")]
-    let shim = shim.replace(
-        NATIVE_ENTRIES_TOKEN,
-        &format!("...globalThis.{},", crate::chars::NATIVE_ENTRIES_GLOBAL),
-    );
-    #[cfg(not(feature = "vael-chars"))]
-    let shim = shim.replace(NATIVE_ENTRIES_TOKEN, "");
-
-    #[cfg(feature = "vael-strings")]
-    let shim = shim.replace(
-        NATIVE_STRINGS_TOKEN,
-        &format!("...globalThis.{},", crate::strings::NATIVE_ENTRIES_GLOBAL),
-    );
-    #[cfg(not(feature = "vael-strings"))]
-    let shim = shim.replace(NATIVE_STRINGS_TOKEN, "");
-
-    #[cfg(feature = "vael-slices")]
-    let shim = shim
-        .replace(
-            SLICES_IMPL_TOKEN,
-            &format!(
-                "const slices = (\n{}\n)(globalThis.{}.find((entry) => entry[0] === \"vael:chars\")[1]);",
-                vaeljs_builtins::slices::FACTORY_SOURCE,
-                crate::chars::NATIVE_ENTRIES_GLOBAL,
-            ),
+fn wrap_lazy_vael_factory(body: &str) -> &'static str {
+    Box::leak(
+        format!(
+            r#"(v) => {{
+    "use strict";
+    const {{
+        Deno, ops, coreIsPromise, coreCreateTimer, coreCancelTimer, observePromise,
+        print, setUnhandledRejectionHandler, eventLoopHasMoreWork,
+        defineProperty, freeze, makeError, makeRangeError, makeTypeError,
+        makeUint8Array, typedArrayIndexOf, typedArraySet, typedArrayByteLength,
+        typedArrayToStringTag, uint8Slice, stringToLowerCase,
+        os, mapGet, mapSet, mapDelete,
+        weakMapGet, weakMapSet, weakMapHas, weakMapDelete,
+        weakSetAdd, weakSetHas, weakSetDelete,
+        promiseThen, unwrapUnit, engine, getBuiltIn, getVaelChars,
+        WeakMap, Map, Set, Promise, Error, TypeError, RangeError, Uint8Array,
+        Array, Object, Math, JSON, Symbol, Reflect, FinalizationRegistry, Number, String,
+    }} = v;
+    const makeBag = (src) => {{
+        const out = Object.create(null);
+        const keys = Object.keys(src);
+        for (let i = 0; i < keys.length; i += 1) {{
+            const k = keys[i];
+            out[k] = src[k];
+        }}
+        return freeze(out);
+    }};
+{body}
+}}"#
         )
-        .replace(SLICES_REGISTRY_TOKEN, "[\"vael:slices\", slices],");
-    #[cfg(not(feature = "vael-slices"))]
-    let shim = shim
-        .replace(SLICES_IMPL_TOKEN, "")
-        .replace(SLICES_REGISTRY_TOKEN, "");
+        .into_boxed_str(),
+    )
+}
 
-    #[cfg(feature = "vael-db")]
-    let shim = shim
-        .replace(
-            DB_IMPL_TOKEN,
-            &format!(
-                "const dbHandles = new WeakMap();\n    const dbWeakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);\n    const dbWeakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);\n    const dbOps = Deno.core.ops;\n    const db = (\n{}\n)({{ ops: dbOps, isProxy: dbOps.op_vael_db_is_proxy, registerHandle: (handle, meta) => dbWeakMapSet(dbHandles, handle, meta) }});\n    const dbMigrate = (\n{}\n)({{ ops: dbOps, isProxy: dbOps.op_vael_db_is_proxy, DbError: db.DbError, getHandle: (handle) => dbWeakMapGet(dbHandles, handle) }});",
-                vaeljs_builtins::db::INSTALLER_SOURCE,
-                vaeljs_builtins::db::MIGRATE_INSTALLER_SOURCE,
-            ),
-        )
-        .replace(
-            DB_REGISTRY_TOKEN,
-            "[\"vael:db\", db],\n        [\"vael:db/migrate\", dbMigrate],",
+macro_rules! cached_lazy_vael {
+    ($body:expr) => {{
+        static SRC: OnceLock<&'static str> = OnceLock::new();
+        *SRC.get_or_init(|| wrap_lazy_vael_factory(&$body))
+    }};
+}
+
+/// Returns the lazy ECMAScript factory wrapper source for `group`, or `None` if
+/// unknown or disabled at compile time.
+pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
+    match group {
+        "assert" => Some(cached_lazy_vael!(format!(
+            "return makeBag({{ __proto__: null, \"vael:assert\": (\n{}\n)(makeBag({{ __proto__: null, isNativePromise: coreIsPromise, observePromise }})) }});",
+            vaeljs_builtins::assert::FACTORY_SOURCE
+        ))),
+        "path" => Some(cached_lazy_vael!(format!(
+            "return makeBag({{ __proto__: null, \"vael:path\": (\n{}\n)(makeBag({{ __proto__: null, isWindows: ops.op_vael_path_is_windows(), readCwd: ops.op_vael_path_cwd }})) }});",
+            vaeljs_builtins::path::FACTORY_SOURCE
+        ))),
+        "test" => Some(cached_lazy_vael!(format!(
+            "const h = (\n{}\n)(makeBag({{ __proto__: null, isNativePromise: coreIsPromise, observePromise, print, createTimer: coreCreateTimer, cancelTimer: coreCancelTimer, setUnhandledRejectionHandler, eventLoopHasMoreWork, flushUnhandledRejections: undefined }}));\nreturn makeBag({{ __proto__: null, modules: makeBag({{ __proto__: null, \"vael:test\": h.module }}), ensureHandler: h.ensureHandler }});",
+            vaeljs_builtins::test::FACTORY_SOURCE
+        ))),
+        "fs_acl" => Some(cached_lazy_vael!(format!(
+            "return makeBag({{ __proto__: null, \"vael:fs/acl\": (\n{FS_ACL_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }})) }});"
+        ))),
+        #[cfg(feature = "vael-archive")]
+        "archive" => Some(cached_lazy_vael!(format!(
+            "return makeBag({{ __proto__: null, \"vael:archive\": (\n{ARCHIVE_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }})) }});"
+        ))),
+        #[cfg(feature = "vael-keepass")]
+        "keepass" => Some(cached_lazy_vael!(format!(
+            "return makeBag({{ __proto__: null, \"vael:keepass\": ((\n{}\n))(makeBag({{ __proto__: null, call: ops.op_vael_keepass_call, save: ops.op_vael_keepass_save, saveSync: ops.op_vael_keepass_save_sync, saveFile: ops.op_vael_keepass_save_file, saveFileSync: ops.op_vael_keepass_save_file_sync, open: ops.op_vael_keepass_open, openFile: ops.op_vael_keepass_open_file, revealAttachment: ops.op_vael_keepass_reveal_attachment, jsonParse: JSON.parse, jsonStringify: JSON.stringify, objectFreeze: freeze, objectDefineProperty: defineProperty, objectCreate: Object.create, WeakMap, weakMapGet, weakMapSet, weakMapDelete, Promise, promiseThen, symbolToStringTag: Symbol.toStringTag }})) }});",
+            vaeljs_std::keepass::JS_FACADE
+        ))),
+        #[cfg(feature = "vael-ansi")]
+        "ansi" => Some(cached_lazy_vael!(format!(
+            "return makeBag({{ __proto__: null, \"vael:ansi\": (\n{}\n)(makeBag({{ __proto__: null, getEnv: ops.op_vael_ansi_fmt_get_env, isStdoutTty: ops.op_vael_ansi_is_stdout_tty }})) }});",
+            vaeljs_builtins::ansi::INSTALLER_SOURCE
+        ))),
+        #[cfg(feature = "vael-fmt")]
+        "fmt" => Some(cached_lazy_vael!(format!(
+            "return makeBag((\n{}\n)(makeBag({{ __proto__: null, writeStdout: ops.op_vael_fmt_write_stdout, getEnv: ops.op_vael_ansi_fmt_get_env }})));",
+            vaeljs_builtins::fmt::INSTALLER_SOURCE
+        ))),
+        #[cfg(feature = "vael-slices")]
+        "slices" => Some(cached_lazy_vael!(format!(
+            "return makeBag({{ __proto__: null, \"vael:slices\": (\n{}\n)(getVaelChars()) }});",
+            vaeljs_builtins::slices::FACTORY_SOURCE
+        ))),
+        #[cfg(feature = "vael-db")]
+        "db" => Some(cached_lazy_vael!(format!(
+            "const dbHandles = new WeakMap();\nconst db = (\n{}\n)(makeBag({{ __proto__: null, ops, isProxy: ops.op_vael_db_is_proxy, WeakMap, weakMapGet, weakMapSet, objectFreeze: freeze, registerHandle: (handle, meta) => weakMapSet(dbHandles, handle, meta) }}));\nconst dbMigrate = (\n{}\n)(makeBag({{ __proto__: null, ops, isProxy: ops.op_vael_db_is_proxy, DbError: db.DbError, objectFreeze: freeze, getHandle: (handle) => weakMapGet(dbHandles, handle) }}));\nreturn makeBag({{ __proto__: null, \"vael:db\": db, \"vael:db/migrate\": dbMigrate }});",
+            vaeljs_builtins::db::INSTALLER_SOURCE,
+            vaeljs_builtins::db::MIGRATE_INSTALLER_SOURCE
+        ))),
+        #[cfg(feature = "vael-env")]
+        "env" => Some(cached_lazy_vael!(format!(
+            "return makeBag({{ __proto__: null, \"vael:env\": (\n{ENV_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }})) }});"
+        ))),
+        #[cfg(feature = "vael-dotenv")]
+        "dotenv" => Some(cached_lazy_vael!(format!(
+            "return makeBag({{ __proto__: null, \"vael:dotenv\": (\n{DOTENV_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, env: {} }})) }});",
+            if cfg!(feature = "vael-env") {
+                "getBuiltIn(\"vael:env\") ?? null"
+            } else {
+                "null"
+            }
+        ))),
+        #[cfg(feature = "vael-exec")]
+        "exec" => Some(cached_lazy_vael!(format!(
+            "return makeBag({{ __proto__: null, \"vael:exec\": (\n{EXEC_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }})) }});"
+        ))),
+        #[cfg(feature = "vael-fetch")]
+        "fetch" => Some(cached_lazy_vael!(format!(
+            "return makeBag({{ __proto__: null, \"vael:fetch\": (\n{FETCH_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, makeUint8Array, taByteLength: typedArrayByteLength, uint8Set: typedArraySet, typedArrayIndexOf, typedArrayToStringTag, uint8Slice, stringToLowerCase }})) }});"
+        ))),
+        #[cfg(feature = "vael-html")]
+        "html" => Some(cached_lazy_vael!(format!(
+            "return makeBag({{ __proto__: null, \"vael:html\": (\n{HTML_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }})) }});"
+        ))),
+        #[cfg(feature = "vael-http")]
+        "http" => Some(cached_lazy_vael!(format!(
+            "return makeBag({{ __proto__: null, \"vael:http\": (\n{HTTP_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }})) }});"
+        ))),
+        #[cfg(feature = "vael-template")]
+        "template" => Some(cached_lazy_vael!(format!(
+            "{}\nreturn makeBag({{ __proto__: null, \"vael:template\": template }});",
+            include_str!("builtins/template.js")
+        ))),
+        #[cfg(feature = "vael-unix")]
+        "unix" => Some(cached_lazy_vael!(format!(
+            "const m = (\n{UNIX_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:unix/rlimit\": m.rlimit, \"vael:unix/signals\": m.signals, \"vael:unix/user\": m.user }});"
+        ))),
+        #[cfg(feature = "vael-linux")]
+        "linux" => Some(cached_lazy_vael!(format!(
+            "const m = (\n{LINUX_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:linux/keyring\": m.keyring, \"vael:linux/libsecret\": m.libsecret, \"vael:linux/mounts\": m.mounts, \"vael:linux/systemd\": m.systemd }});"
+        ))),
+        #[cfg(feature = "vael-darwin")]
+        "darwin" => Some(cached_lazy_vael!(format!(
+            "const m = (\n{DARWIN_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:darwin/keychain\": m.keychain, \"vael:darwin/launchd\": m.launchd, \"vael:darwin/plist\": m.plist }});"
+        ))),
+        #[cfg(feature = "vael-freebsd")]
+        "freebsd" => Some(cached_lazy_vael!(format!(
+            "const m = (\n{FREEBSD_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:freebsd/jails\": m.jails, \"vael:freebsd/rc\": m.rc }});"
+        ))),
+        #[cfg(feature = "vael-os-facades")]
+        "os_facades" => Some(cached_lazy_vael!(format!(
+            "const m = (\n{OS_FACADES_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:os/keyring\": m.keyring, \"vael:os/service\": m.service }});"
+        ))),
+        #[cfg(feature = "vael-win32")]
+        "win32" => Some(cached_lazy_vael!(format!(
+            "const m = (\n{WIN32_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }}));\nreturn makeBag({{ __proto__: null, \"vael:win32/accounts\": m.accounts, \"vael:win32/cred\": m.cred, \"vael:win32/env\": m.env, \"vael:win32/pe\": m.pe, \"vael:win32/registry\": m.registry, \"vael:win32/scheduler\": m.scheduler, \"vael:win32/service\": m.service, \"vael:win32/shortcut\": m.shortcut }});"
+        ))),
+        #[cfg(feature = "vael-redis")]
+        "redis" => Some(cached_lazy_vael!(format!(
+            "{}\nreturn makeBag({{ __proto__: null, \"vael:redis\": redis }});",
+            crate::messaging::REDIS_IMPL_SOURCE
+        ))),
+        #[cfg(feature = "vael-nats")]
+        "nats" => Some(cached_lazy_vael!(format!(
+            "{}\nreturn makeBag({{ __proto__: null, \"vael:nats\": nats }});",
+            crate::messaging::NATS_IMPL_SOURCE
+        ))),
+        #[cfg(feature = "vael-amqp")]
+        "amqp" => Some(cached_lazy_vael!(format!(
+            "{}\nreturn makeBag({{ __proto__: null, \"vael:amqp\": amqp }});",
+            crate::messaging::AMQP_IMPL_SOURCE
+        ))),
+        #[cfg(feature = "vael-error")]
+        "error" => Some(cached_lazy_vael!(format!(
+            "return makeBag({{ __proto__: null, \"vael:error\": (\n{}\n)(makeBag({{ __proto__: null }})) }});",
+            vaeljs_builtins::error::INSTALLER_SOURCE
+        ))),
+        #[cfg(feature = "vael-results")]
+        "results" => Some(cached_lazy_vael!(format!(
+            "return makeBag({{ __proto__: null, \"vael:results\": (\n{}\n)(makeBag({{ __proto__: null, error: getBuiltIn(\"vael:error\"), getModule: undefined, isNativePromise: coreIsPromise, createCancellationSource: undefined }})) }});",
+            vaeljs_builtins::results::INSTALLER_SOURCE
+        ))),
+        #[cfg(feature = "vael-concurrency")]
+        "concurrency" => Some(cached_lazy_vael!(format!(
+            "return makeBag({{ __proto__: null, \"vael:concurrency\": (\n{}\n)(makeBag({{ __proto__: null, error: getBuiltIn(\"vael:error\"), results: getBuiltIn(\"vael:results\"), getModule: undefined, isNativePromise: coreIsPromise, createTimer: (ms, onFire, unref) => coreCreateTimer(onFire, ms, undefined, false, !unref, false), cancelTimer: (timer) => coreCancelTimer(timer) }})) }});",
+            vaeljs_builtins::concurrency::INSTALLER_SOURCE
+        ))),
+        #[cfg(feature = "vael-resilience")]
+        "resilience" => Some(cached_lazy_vael!(format!(
+            "return makeBag((\n{}\n)(makeBag({{ __proto__: null, error: getBuiltIn(\"vael:error\"), results: getBuiltIn(\"vael:results\"), concurrency: getBuiltIn(\"vael:concurrency\"), getModule: undefined, nowMs: ops.op_vael_monotonic_now_ms }})));",
+            vaeljs_builtins::resilience::INSTALLER_SOURCE
+        ))),
+        _ => None,
+    }
+}
+
+#[op2(reentrant)]
+pub fn op_vael_load_factory<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    #[string] group: &str,
+) -> Result<v8::Local<'s, v8::Value>, JsErrorBox> {
+    let Some(src) = lazy_vael_factory_source(group) else {
+        return Err(JsErrorBox::type_error(format!(
+            "unknown or disabled built-in module group: {group}"
+        )));
+    };
+    eval_static_v8(scope, src, group).map_err(JsErrorBox::generic)
+}
+
+deno_core::extension!(
+    vaeljs_builtins_lazy,
+    ops = [op_vael_load_factory],
+    docs = "Private on-demand static script loader for built-in vael:* modules."
+);
+
+fn build_lazy_factories_init() -> String {
+    let mut out = String::from("function registerEnabledLazyGroups(registerLazy) {\n");
+    if cfg!(feature = "vael-archive") {
+        out.push_str("        registerLazy(\"archive\", [\"vael:archive\"]);\n");
+    }
+    if cfg!(feature = "vael-keepass") {
+        out.push_str("        registerLazy(\"keepass\", [\"vael:keepass\"]);\n");
+    }
+    if cfg!(feature = "vael-ansi") {
+        out.push_str("        registerLazy(\"ansi\", [\"vael:ansi\"]);\n");
+    }
+    if cfg!(feature = "vael-fmt") {
+        out.push_str("        registerLazy(\"fmt\", [\"vael:fmt\", \"vael:fmt/bytes\", \"vael:fmt/duration\", \"vael:fmt/inspect\", \"vael:fmt/printf\", \"vael:fmt/strip-ansi-code\"]);\n");
+    }
+    if cfg!(feature = "vael-slices") {
+        out.push_str("        registerLazy(\"slices\", [\"vael:slices\"]);\n");
+    }
+    if cfg!(feature = "vael-db") {
+        out.push_str("        registerLazy(\"db\", [\"vael:db\", \"vael:db/migrate\"]);\n");
+    }
+    if cfg!(feature = "vael-env") {
+        out.push_str("        registerLazy(\"env\", [\"vael:env\"]);\n");
+    }
+    if cfg!(feature = "vael-dotenv") {
+        out.push_str("        registerLazy(\"dotenv\", [\"vael:dotenv\"]);\n");
+    }
+    if cfg!(feature = "vael-exec") {
+        out.push_str("        registerLazy(\"exec\", [\"vael:exec\"]);\n");
+    }
+    if cfg!(feature = "vael-fetch") {
+        out.push_str("        registerLazy(\"fetch\", [\"vael:fetch\"]);\n");
+    }
+    if cfg!(feature = "vael-html") {
+        out.push_str("        registerLazy(\"html\", [\"vael:html\"]);\n");
+    }
+    if cfg!(feature = "vael-http") {
+        out.push_str("        registerLazy(\"http\", [\"vael:http\"]);\n");
+    }
+    if cfg!(feature = "vael-template") {
+        out.push_str("        registerLazy(\"template\", [\"vael:template\"]);\n");
+    }
+    if cfg!(feature = "vael-unix") {
+        out.push_str("        registerLazy(\"unix\", [\"vael:unix/rlimit\", \"vael:unix/signals\", \"vael:unix/user\"]);\n");
+    }
+    if cfg!(feature = "vael-linux") {
+        out.push_str("        registerLazy(\"linux\", [\"vael:linux/keyring\", \"vael:linux/libsecret\", \"vael:linux/mounts\", \"vael:linux/systemd\"]);\n");
+    }
+    if cfg!(feature = "vael-darwin") {
+        out.push_str("        registerLazy(\"darwin\", [\"vael:darwin/keychain\", \"vael:darwin/launchd\", \"vael:darwin/plist\"]);\n");
+    }
+    if cfg!(feature = "vael-freebsd") {
+        out.push_str(
+            "        registerLazy(\"freebsd\", [\"vael:freebsd/jails\", \"vael:freebsd/rc\"]);\n",
         );
-    #[cfg(not(feature = "vael-db"))]
-    let shim = shim
-        .replace(DB_IMPL_TOKEN, "")
-        .replace(DB_REGISTRY_TOKEN, "");
-
-    #[cfg(feature = "vael-env")]
-    let shim = shim
-        .replace(
-            ENV_IMPL_TOKEN,
-            &format!("const envMod = (\n{ENV_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"),
-        )
-        .replace(ENV_REGISTRY_TOKEN, "[\"vael:env\", envMod],");
-    #[cfg(not(feature = "vael-env"))]
-    let shim = shim
-        .replace(ENV_IMPL_TOKEN, "")
-        .replace(ENV_REGISTRY_TOKEN, "");
-
-    #[cfg(feature = "vael-dotenv")]
-    let shim = shim
-        .replace(
-            DOTENV_IMPL_TOKEN,
-            &format!(
-                "const dotenvMod = (\n{DOTENV_IMPL_SOURCE}\n)({{ ops: Deno.core.ops, env: {} }});",
-                if cfg!(feature = "vael-env") {
-                    "envMod"
-                } else {
-                    "null"
-                }
-            ),
-        )
-        .replace(DOTENV_REGISTRY_TOKEN, "[\"vael:dotenv\", dotenvMod],");
-    #[cfg(not(feature = "vael-dotenv"))]
-    let shim = shim
-        .replace(DOTENV_IMPL_TOKEN, "")
-        .replace(DOTENV_REGISTRY_TOKEN, "");
-
-    #[cfg(feature = "vael-exec")]
-    let shim = shim
-        .replace(
-            EXEC_IMPL_TOKEN,
-            &format!("const execMod = (\n{EXEC_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"),
-        )
-        .replace(EXEC_REGISTRY_TOKEN, "[\"vael:exec\", execMod],");
-    #[cfg(not(feature = "vael-exec"))]
-    let shim = shim
-        .replace(EXEC_IMPL_TOKEN, "")
-        .replace(EXEC_REGISTRY_TOKEN, "");
-
-    #[cfg(feature = "vael-fetch")]
-    let shim = shim
-        .replace(
-            FETCH_IMPL_TOKEN,
-            &format!("const fetchMod = (\n{FETCH_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"),
-        )
-        .replace(FETCH_REGISTRY_TOKEN, "[\"vael:fetch\", fetchMod],");
-    #[cfg(not(feature = "vael-fetch"))]
-    let shim = shim
-        .replace(FETCH_IMPL_TOKEN, "")
-        .replace(FETCH_REGISTRY_TOKEN, "");
-
-    #[cfg(feature = "vael-html")]
-    let shim = shim
-        .replace(
-            HTML_IMPL_TOKEN,
-            &format!("const htmlMod = (\n{HTML_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"),
-        )
-        .replace(HTML_REGISTRY_TOKEN, "[\"vael:html\", htmlMod],");
-    #[cfg(not(feature = "vael-html"))]
-    let shim = shim
-        .replace(HTML_IMPL_TOKEN, "")
-        .replace(HTML_REGISTRY_TOKEN, "");
-
-    #[cfg(feature = "vael-http")]
-    let shim = shim
-        .replace(
-            HTTP_IMPL_TOKEN,
-            &format!("const http = (\n{HTTP_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"),
-        )
-        .replace(HTTP_REGISTRY_TOKEN, "[\"vael:http\", http],");
-    #[cfg(not(feature = "vael-http"))]
-    let shim = shim
-        .replace(HTTP_IMPL_TOKEN, "")
-        .replace(HTTP_REGISTRY_TOKEN, "");
-
-    #[cfg(feature = "vael-template")]
-    let shim = shim
-        .replace(TEMPLATE_IMPL_TOKEN, include_str!("builtins/template.js"))
-        .replace(TEMPLATE_REGISTRY_TOKEN, "[\"vael:template\", template],");
-    #[cfg(not(feature = "vael-template"))]
-    let shim = shim
-        .replace(TEMPLATE_IMPL_TOKEN, "")
-        .replace(TEMPLATE_REGISTRY_TOKEN, "");
-
-    #[cfg(feature = "vael-unix")]
-    let shim = shim
-        .replace(
-            UNIX_IMPL_TOKEN,
-            &format!("const unixMod = (\n{UNIX_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"),
-        )
-        .replace(
-            UNIX_REGISTRY_TOKEN,
-            "[\"vael:unix/rlimit\", unixMod.rlimit],\n\
-             [\"vael:unix/signals\", unixMod.signals],\n\
-             [\"vael:unix/user\", unixMod.user],",
+    }
+    if cfg!(feature = "vael-os-facades") {
+        out.push_str(
+            "        registerLazy(\"os_facades\", [\"vael:os/keyring\", \"vael:os/service\"]);\n",
         );
-    #[cfg(not(feature = "vael-unix"))]
-    let shim = shim
-        .replace(UNIX_IMPL_TOKEN, "")
-        .replace(UNIX_REGISTRY_TOKEN, "");
+    }
+    if cfg!(feature = "vael-win32") {
+        out.push_str("        registerLazy(\"win32\", [\"vael:win32/accounts\", \"vael:win32/cred\", \"vael:win32/env\", \"vael:win32/pe\", \"vael:win32/registry\", \"vael:win32/scheduler\", \"vael:win32/service\", \"vael:win32/shortcut\"]);\n");
+    }
+    if cfg!(feature = "vael-redis") {
+        out.push_str("        registerLazy(\"redis\", [\"vael:redis\"]);\n");
+    }
+    if cfg!(feature = "vael-nats") {
+        out.push_str("        registerLazy(\"nats\", [\"vael:nats\"]);\n");
+    }
+    if cfg!(feature = "vael-amqp") {
+        out.push_str("        registerLazy(\"amqp\", [\"vael:amqp\"]);\n");
+    }
+    if cfg!(feature = "vael-error") {
+        out.push_str("        registerLazy(\"error\", [\"vael:error\"]);\n");
+    }
+    if cfg!(feature = "vael-results") {
+        out.push_str("        registerLazy(\"results\", [\"vael:results\"]);\n");
+    }
+    if cfg!(feature = "vael-concurrency") {
+        out.push_str("        registerLazy(\"concurrency\", [\"vael:concurrency\"]);\n");
+    }
+    if cfg!(feature = "vael-resilience") {
+        out.push_str("        registerLazy(\"resilience\", [\"vael:resilience\", \"vael:resilience/http\"]);\n");
+    }
+    out.push_str("    }");
+    out
+}
 
-    #[cfg(feature = "vael-linux")]
-    let shim = shim
-        .replace(
-            LINUX_IMPL_TOKEN,
-            &format!("const linuxMod = (\n{LINUX_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"),
-        )
-        .replace(
-            LINUX_REGISTRY_TOKEN,
-            "[\"vael:linux/keyring\", linuxMod.keyring],\n\
-             [\"vael:linux/libsecret\", linuxMod.libsecret],\n\
-             [\"vael:linux/mounts\", linuxMod.mounts],\n\
-             [\"vael:linux/systemd\", linuxMod.systemd],",
-        );
-    #[cfg(not(feature = "vael-linux"))]
-    let shim = shim
-        .replace(LINUX_IMPL_TOKEN, "")
-        .replace(LINUX_REGISTRY_TOKEN, "");
+fn substitute_vael_token(token: &str) -> Option<Cow<'static, str>> {
+    match token {
+        OS_PLATFORM_TOKEN => Some(Cow::Owned(js_string(vaeljs_builtins::os::platform()))),
+        OS_ARCH_TOKEN => Some(Cow::Owned(js_string(vaeljs_builtins::os::arch()))),
+        OS_WINDOWS_TOKEN => Some(Cow::Borrowed(if vaeljs_builtins::os::WINDOWS {
+            "true"
+        } else {
+            "false"
+        })),
+        OS_LINUX_TOKEN => Some(Cow::Borrowed(if vaeljs_builtins::os::LINUX {
+            "true"
+        } else {
+            "false"
+        })),
+        OS_DARWIN_TOKEN => Some(Cow::Borrowed(if vaeljs_builtins::os::DARWIN {
+            "true"
+        } else {
+            "false"
+        })),
+        OS_FREEBSD_TOKEN => Some(Cow::Borrowed(if vaeljs_builtins::os::FREEBSD {
+            "true"
+        } else {
+            "false"
+        })),
+        OS_UNIX_TOKEN => Some(Cow::Borrowed(if vaeljs_builtins::os::UNIX {
+            "true"
+        } else {
+            "false"
+        })),
+        OS_EOL_TOKEN => Some(Cow::Owned(js_string(vaeljs_builtins::os::EOL))),
+        OS_PATH_SEP_TOKEN => Some(Cow::Owned(js_string(vaeljs_builtins::os::PATH_SEP))),
+        OS_DIR_SEP_TOKEN => Some(Cow::Owned(js_string(vaeljs_builtins::os::DIR_SEP))),
+        OS_DEV_NULL_TOKEN => Some(Cow::Owned(js_string(vaeljs_builtins::os::DEV_NULL))),
+        OS_EXE_EXT_TOKEN => Some(Cow::Owned(js_string(vaeljs_builtins::os::EXE_EXT))),
+        LAZY_FACTORIES_TOKEN => Some(Cow::Owned(build_lazy_factories_init())),
+        ARCHIVE_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-archive") {
+            "[\"vael:archive\", null],"
+        } else {
+            ""
+        })),
+        KEEPASS_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-keepass") {
+            "[\"vael:keepass\", null],"
+        } else {
+            ""
+        })),
+        ANSI_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-ansi") {
+            "[\"vael:ansi\", null],"
+        } else {
+            ""
+        })),
+        FMT_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-fmt") {
+            "[\"vael:fmt\", null],\n        [\"vael:fmt/bytes\", null],\n        [\"vael:fmt/duration\", null],\n        [\"vael:fmt/inspect\", null],\n        [\"vael:fmt/printf\", null],\n        [\"vael:fmt/strip-ansi-code\", null],"
+        } else {
+            ""
+        })),
+        NATIVE_ENTRIES_TOKEN => {
+            #[cfg(feature = "vael-chars")]
+            {
+                Some(Cow::Owned(format!(
+                    "...globalThis.{},",
+                    crate::chars::NATIVE_ENTRIES_GLOBAL
+                )))
+            }
+            #[cfg(not(feature = "vael-chars"))]
+            {
+                Some(Cow::Borrowed(""))
+            }
+        }
+        NATIVE_STRINGS_TOKEN => {
+            #[cfg(feature = "vael-strings")]
+            {
+                Some(Cow::Owned(format!(
+                    "...globalThis.{},",
+                    crate::strings::NATIVE_ENTRIES_GLOBAL
+                )))
+            }
+            #[cfg(not(feature = "vael-strings"))]
+            {
+                Some(Cow::Borrowed(""))
+            }
+        }
+        SLICES_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-slices") {
+            "[\"vael:slices\", null],"
+        } else {
+            ""
+        })),
+        DB_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-db") {
+            "[\"vael:db\", null],\n        [\"vael:db/migrate\", null],"
+        } else {
+            ""
+        })),
+        ENV_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-env") {
+            "[\"vael:env\", null],"
+        } else {
+            ""
+        })),
+        DOTENV_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-dotenv") {
+            "[\"vael:dotenv\", null],"
+        } else {
+            ""
+        })),
+        EXEC_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-exec") {
+            "[\"vael:exec\", null],"
+        } else {
+            ""
+        })),
+        FETCH_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-fetch") {
+            "[\"vael:fetch\", null],"
+        } else {
+            ""
+        })),
+        HTML_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-html") {
+            "[\"vael:html\", null],"
+        } else {
+            ""
+        })),
+        HTTP_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-http") {
+            "[\"vael:http\", null],"
+        } else {
+            ""
+        })),
+        TEMPLATE_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-template") {
+            "[\"vael:template\", null],"
+        } else {
+            ""
+        })),
+        UNIX_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-unix") {
+            "[\"vael:unix/rlimit\", null],\n             [\"vael:unix/signals\", null],\n             [\"vael:unix/user\", null],"
+        } else {
+            ""
+        })),
+        LINUX_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-linux") {
+            "[\"vael:linux/keyring\", null],\n             [\"vael:linux/libsecret\", null],\n             [\"vael:linux/mounts\", null],\n             [\"vael:linux/systemd\", null],"
+        } else {
+            ""
+        })),
+        DARWIN_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-darwin") {
+            "[\"vael:darwin/keychain\", null],\n             [\"vael:darwin/launchd\", null],\n             [\"vael:darwin/plist\", null],"
+        } else {
+            ""
+        })),
+        FREEBSD_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-freebsd") {
+            "[\"vael:freebsd/jails\", null],\n             [\"vael:freebsd/rc\", null],"
+        } else {
+            ""
+        })),
+        OS_FACADES_KEYRING_REGISTRY_TOKEN => {
+            Some(Cow::Borrowed(if cfg!(feature = "vael-os-facades") {
+                "[\"vael:os/keyring\", null],"
+            } else {
+                ""
+            }))
+        }
+        OS_FACADES_SERVICE_REGISTRY_TOKEN => {
+            Some(Cow::Borrowed(if cfg!(feature = "vael-os-facades") {
+                "[\"vael:os/service\", null],"
+            } else {
+                ""
+            }))
+        }
+        WIN32_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-win32") {
+            "[\"vael:win32/accounts\", null],\n             [\"vael:win32/cred\", null],\n             [\"vael:win32/env\", null],\n             [\"vael:win32/pe\", null],\n             [\"vael:win32/registry\", null],\n             [\"vael:win32/scheduler\", null],\n             [\"vael:win32/service\", null],\n             [\"vael:win32/shortcut\", null],"
+        } else {
+            ""
+        })),
+        REDIS_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-redis") {
+            "[\"vael:redis\", null],"
+        } else {
+            ""
+        })),
+        NATS_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-nats") {
+            "[\"vael:nats\", null],"
+        } else {
+            ""
+        })),
+        AMQP_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-amqp") {
+            "[\"vael:amqp\", null],"
+        } else {
+            ""
+        })),
+        ERROR_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-error") {
+            "[\"vael:error\", null],"
+        } else {
+            ""
+        })),
+        RESULTS_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-results") {
+            "[\"vael:results\", null],"
+        } else {
+            ""
+        })),
+        CONCURRENCY_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-concurrency") {
+            "[\"vael:concurrency\", null],"
+        } else {
+            ""
+        })),
+        RESILIENCE_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-resilience") {
+            "[\"vael:resilience\", null],\n        [\"vael:resilience/http\", null],"
+        } else {
+            ""
+        })),
+        _ => None,
+    }
+}
 
-    #[cfg(feature = "vael-darwin")]
-    let shim = shim
-        .replace(
-            DARWIN_IMPL_TOKEN,
-            &format!("const darwinMod = (\n{DARWIN_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"),
-        )
-        .replace(
-            DARWIN_REGISTRY_TOKEN,
-            "[\"vael:darwin/keychain\", darwinMod.keychain],\n\
-             [\"vael:darwin/launchd\", darwinMod.launchd],\n\
-             [\"vael:darwin/plist\", darwinMod.plist],",
-        );
-    #[cfg(not(feature = "vael-darwin"))]
-    let shim = shim
-        .replace(DARWIN_IMPL_TOKEN, "")
-        .replace(DARWIN_REGISTRY_TOKEN, "");
-
-    #[cfg(feature = "vael-freebsd")]
-    let shim = shim
-        .replace(
-            FREEBSD_IMPL_TOKEN,
-            &format!("const freebsdMod = (\n{FREEBSD_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"),
-        )
-        .replace(
-            FREEBSD_REGISTRY_TOKEN,
-            "[\"vael:freebsd/jails\", freebsdMod.jails],\n\
-             [\"vael:freebsd/rc\", freebsdMod.rc],",
-        );
-    #[cfg(not(feature = "vael-freebsd"))]
-    let shim = shim
-        .replace(FREEBSD_IMPL_TOKEN, "")
-        .replace(FREEBSD_REGISTRY_TOKEN, "");
-
-    #[cfg(feature = "vael-os-facades")]
-    let shim = shim
-        .replace(
-            OS_FACADES_IMPL_TOKEN,
-            &format!(
-                "const osFacadesMod = (\n{OS_FACADES_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"
-            ),
-        )
-        .replace(
-            OS_FACADES_KEYRING_REGISTRY_TOKEN,
-            "[\"vael:os/keyring\", osFacadesMod.keyring],",
-        )
-        .replace(
-            OS_FACADES_SERVICE_REGISTRY_TOKEN,
-            "[\"vael:os/service\", osFacadesMod.service],",
-        );
-    #[cfg(not(feature = "vael-os-facades"))]
-    let shim = shim
-        .replace(OS_FACADES_IMPL_TOKEN, "")
-        .replace(OS_FACADES_KEYRING_REGISTRY_TOKEN, "")
-        .replace(OS_FACADES_SERVICE_REGISTRY_TOKEN, "");
-
-    #[cfg(feature = "vael-win32")]
-    let shim = shim
-        .replace(
-            WIN32_IMPL_TOKEN,
-            &format!("const win32Mod = (\n{WIN32_IMPL_SOURCE}\n)({{ ops: Deno.core.ops }});"),
-        )
-        .replace(
-            WIN32_REGISTRY_TOKEN,
-            "[\"vael:win32/accounts\", win32Mod.accounts],\n\
-             [\"vael:win32/cred\", win32Mod.cred],\n\
-             [\"vael:win32/env\", win32Mod.env],\n\
-             [\"vael:win32/pe\", win32Mod.pe],\n\
-             [\"vael:win32/registry\", win32Mod.registry],\n\
-             [\"vael:win32/scheduler\", win32Mod.scheduler],\n\
-             [\"vael:win32/service\", win32Mod.service],\n\
-             [\"vael:win32/shortcut\", win32Mod.shortcut],",
-        );
-    #[cfg(not(feature = "vael-win32"))]
-    let shim = shim
-        .replace(WIN32_IMPL_TOKEN, "")
-        .replace(WIN32_REGISTRY_TOKEN, "");
-
-    #[cfg(feature = "vael-redis")]
-    let shim = shim
-        .replace(REDIS_IMPL_TOKEN, crate::messaging::REDIS_IMPL_SOURCE)
-        .replace(REDIS_REGISTRY_TOKEN, "[\"vael:redis\", redis],");
-    #[cfg(not(feature = "vael-redis"))]
-    let shim = shim
-        .replace(REDIS_IMPL_TOKEN, "")
-        .replace(REDIS_REGISTRY_TOKEN, "");
-
-    #[cfg(feature = "vael-nats")]
-    let shim = shim
-        .replace(NATS_IMPL_TOKEN, crate::messaging::NATS_IMPL_SOURCE)
-        .replace(NATS_REGISTRY_TOKEN, "[\"vael:nats\", nats],");
-    #[cfg(not(feature = "vael-nats"))]
-    let shim = shim
-        .replace(NATS_IMPL_TOKEN, "")
-        .replace(NATS_REGISTRY_TOKEN, "");
-
-    #[cfg(feature = "vael-amqp")]
-    let shim = shim
-        .replace(AMQP_IMPL_TOKEN, crate::messaging::AMQP_IMPL_SOURCE)
-        .replace(AMQP_REGISTRY_TOKEN, "[\"vael:amqp\", amqp],");
-    #[cfg(not(feature = "vael-amqp"))]
-    let shim = shim
-        .replace(AMQP_IMPL_TOKEN, "")
-        .replace(AMQP_REGISTRY_TOKEN, "");
-
-    #[cfg(feature = "vael-error")]
-    let shim = shim
-        .replace(
-            ERROR_IMPL_TOKEN,
-            &format!(
-                "const errorMod = (\n{}\n)();",
-                vaeljs_builtins::error::INSTALLER_SOURCE,
-            ),
-        )
-        .replace(ERROR_REGISTRY_TOKEN, "[\"vael:error\", errorMod],");
-    #[cfg(not(feature = "vael-error"))]
-    let shim = shim
-        .replace(ERROR_IMPL_TOKEN, "")
-        .replace(ERROR_REGISTRY_TOKEN, "");
-
-    #[cfg(feature = "vael-results")]
-    let shim = shim
-        .replace(
-            RESULTS_IMPL_TOKEN,
-            &format!(
-                "const resultsMod = (\n{}\n)({{\n        error: errorMod,\n        isNativePromise: coreIsPromise,\n    }});",
-                vaeljs_builtins::results::INSTALLER_SOURCE,
-            ),
-        )
-        .replace(RESULTS_REGISTRY_TOKEN, "[\"vael:results\", resultsMod],");
-    #[cfg(not(feature = "vael-results"))]
-    let shim = shim
-        .replace(RESULTS_IMPL_TOKEN, "")
-        .replace(RESULTS_REGISTRY_TOKEN, "");
-
-    #[cfg(feature = "vael-concurrency")]
-    let shim = shim
-        .replace(
-            CONCURRENCY_IMPL_TOKEN,
-            &format!(
-                "const concurrencyMod = (\n{}\n)({{\n        error: errorMod,\n        results: resultsMod,\n        isNativePromise: coreIsPromise,\n        createTimer: (ms, onFire, unref) => coreCreateTimer(onFire, ms, undefined, false, !unref, false),\n        cancelTimer: (timer) => coreCancelTimer(timer),\n    }});",
-                vaeljs_builtins::concurrency::INSTALLER_SOURCE,
-            ),
-        )
-        .replace(
-            CONCURRENCY_REGISTRY_TOKEN,
-            "[\"vael:concurrency\", concurrencyMod],",
-        );
-    #[cfg(not(feature = "vael-concurrency"))]
-    let shim = shim
-        .replace(CONCURRENCY_IMPL_TOKEN, "")
-        .replace(CONCURRENCY_REGISTRY_TOKEN, "");
-
-    #[cfg(feature = "vael-resilience")]
-    let shim = shim
-        .replace(
-            RESILIENCE_IMPL_TOKEN,
-            &format!(
-                "const resilienceBundle = (\n{}\n)({{\n        error: errorMod,\n        results: resultsMod,\n        concurrency: concurrencyMod,\n        nowMs: cryptoOps.op_vael_monotonic_now_ms,\n    }});",
-                vaeljs_builtins::resilience::INSTALLER_SOURCE,
-            ),
-        )
-        .replace(
-            RESILIENCE_REGISTRY_TOKEN,
-            "[\"vael:resilience\", resilienceBundle[\"vael:resilience\"]],\n        [\"vael:resilience/http\", resilienceBundle[\"vael:resilience/http\"]],",
-        );
-    #[cfg(not(feature = "vael-resilience"))]
-    let shim = shim
-        .replace(RESILIENCE_IMPL_TOKEN, "")
-        .replace(RESILIENCE_REGISTRY_TOKEN, "");
+fn build_vael_shim() -> String {
+    let src = VAEL_SHIM_SOURCE;
+    let mut shim = String::with_capacity(src.len() + 4096);
+    let mut cursor = 0;
+    let mut search_from = 0;
+    let bytes = src.as_bytes();
+    while let Some(rel) = src[search_from..].find("__VAEL_") {
+        let marker_pos = search_from + rel;
+        let Some(end_rel) = src[marker_pos + 7..].find("__") else {
+            break;
+        };
+        let token_end = marker_pos + 7 + end_rel + 2;
+        let token_start = if marker_pos >= 3 && &bytes[marker_pos - 3..marker_pos] == b"// " {
+            marker_pos - 3
+        } else {
+            marker_pos
+        };
+        if let Some(replacement) = substitute_vael_token(&src[token_start..token_end]) {
+            shim.push_str(&src[cursor..token_start]);
+            shim.push_str(&replacement);
+            cursor = token_end;
+            search_from = token_end;
+        } else {
+            search_from = token_end;
+        }
+    }
+    shim.push_str(&src[cursor..]);
 
     debug_assert!(!shim.contains(OS_PLATFORM_TOKEN));
     debug_assert!(!shim.contains(OS_ARCH_TOKEN));
@@ -883,43 +902,24 @@ pub(crate) fn vael_shim() -> String {
     debug_assert!(!shim.contains(OS_DIR_SEP_TOKEN));
     debug_assert!(!shim.contains(OS_DEV_NULL_TOKEN));
     debug_assert!(!shim.contains(OS_EXE_EXT_TOKEN));
-    debug_assert!(!shim.contains(ASSERT_IMPL_TOKEN));
-    debug_assert!(!shim.contains(ANSI_IMPL_TOKEN));
+    debug_assert!(!shim.contains(LAZY_FACTORIES_TOKEN));
     debug_assert!(!shim.contains(ANSI_REGISTRY_TOKEN));
-    debug_assert!(!shim.contains(ARCHIVE_IMPL_TOKEN));
     debug_assert!(!shim.contains(ARCHIVE_REGISTRY_TOKEN));
-    debug_assert!(!shim.contains(FS_ACL_IMPL_TOKEN));
-    debug_assert!(!shim.contains(FMT_IMPL_TOKEN));
     debug_assert!(!shim.contains(FMT_REGISTRY_TOKEN));
-    debug_assert!(!shim.contains(PATH_IMPL_TOKEN));
-    debug_assert!(!shim.contains(TEST_IMPL_TOKEN));
     debug_assert!(!shim.contains(NATIVE_ENTRIES_TOKEN));
     debug_assert!(!shim.contains(NATIVE_STRINGS_TOKEN));
-    debug_assert!(!shim.contains(SLICES_IMPL_TOKEN));
     debug_assert!(!shim.contains(SLICES_REGISTRY_TOKEN));
-    debug_assert!(!shim.contains(DB_IMPL_TOKEN));
     debug_assert!(!shim.contains(DB_REGISTRY_TOKEN));
-    debug_assert!(!shim.contains(EXEC_IMPL_TOKEN));
     debug_assert!(!shim.contains(EXEC_REGISTRY_TOKEN));
-    debug_assert!(!shim.contains(FETCH_IMPL_TOKEN));
     debug_assert!(!shim.contains(FETCH_REGISTRY_TOKEN));
-    debug_assert!(!shim.contains(HTTP_IMPL_TOKEN));
     debug_assert!(!shim.contains(HTTP_REGISTRY_TOKEN));
-    debug_assert!(!shim.contains(TEMPLATE_IMPL_TOKEN));
     debug_assert!(!shim.contains(TEMPLATE_REGISTRY_TOKEN));
-    debug_assert!(!shim.contains(REDIS_IMPL_TOKEN));
     debug_assert!(!shim.contains(REDIS_REGISTRY_TOKEN));
-    debug_assert!(!shim.contains(NATS_IMPL_TOKEN));
     debug_assert!(!shim.contains(NATS_REGISTRY_TOKEN));
-    debug_assert!(!shim.contains(AMQP_IMPL_TOKEN));
     debug_assert!(!shim.contains(AMQP_REGISTRY_TOKEN));
-    debug_assert!(!shim.contains(ERROR_IMPL_TOKEN));
     debug_assert!(!shim.contains(ERROR_REGISTRY_TOKEN));
-    debug_assert!(!shim.contains(RESULTS_IMPL_TOKEN));
     debug_assert!(!shim.contains(RESULTS_REGISTRY_TOKEN));
-    debug_assert!(!shim.contains(CONCURRENCY_IMPL_TOKEN));
     debug_assert!(!shim.contains(CONCURRENCY_REGISTRY_TOKEN));
-    debug_assert!(!shim.contains(RESILIENCE_IMPL_TOKEN));
     debug_assert!(!shim.contains(RESILIENCE_REGISTRY_TOKEN));
     shim
 }
@@ -1919,19 +1919,13 @@ mod tests {
     use super::resolve_name;
     use super::vael_shim;
     use super::{
-        ANSI_IMPL_TOKEN, ANSI_REGISTRY_TOKEN, ARCHIVE_IMPL_TOKEN, ARCHIVE_REGISTRY_TOKEN,
-        ASSERT_IMPL_TOKEN, CONCURRENCY_IMPL_TOKEN, CONCURRENCY_REGISTRY_TOKEN, DARWIN_IMPL_TOKEN,
-        DARWIN_REGISTRY_TOKEN, DB_IMPL_TOKEN, DB_REGISTRY_TOKEN, DOTENV_IMPL_TOKEN,
-        DOTENV_REGISTRY_TOKEN, ENV_IMPL_TOKEN, ENV_REGISTRY_TOKEN, ERROR_IMPL_TOKEN,
-        ERROR_REGISTRY_TOKEN, EXEC_IMPL_TOKEN, EXEC_REGISTRY_TOKEN, FETCH_IMPL_TOKEN,
-        FETCH_REGISTRY_TOKEN, FMT_IMPL_TOKEN, FMT_REGISTRY_TOKEN, FREEBSD_IMPL_TOKEN,
-        FREEBSD_REGISTRY_TOKEN, FS_ACL_IMPL_TOKEN, HTML_IMPL_TOKEN, HTML_REGISTRY_TOKEN,
-        LINUX_IMPL_TOKEN, LINUX_REGISTRY_TOKEN, NATIVE_ENTRIES_TOKEN, NATIVE_STRINGS_TOKEN,
-        OS_FACADES_IMPL_TOKEN, OS_FACADES_KEYRING_REGISTRY_TOKEN,
-        OS_FACADES_SERVICE_REGISTRY_TOKEN, PATH_IMPL_TOKEN, RESILIENCE_IMPL_TOKEN,
-        RESILIENCE_REGISTRY_TOKEN, RESULTS_IMPL_TOKEN, RESULTS_REGISTRY_TOKEN, SLICES_IMPL_TOKEN,
-        SLICES_REGISTRY_TOKEN, TEMPLATE_IMPL_TOKEN, TEMPLATE_REGISTRY_TOKEN, TEST_IMPL_TOKEN,
-        UNIX_IMPL_TOKEN, UNIX_REGISTRY_TOKEN, WIN32_IMPL_TOKEN, WIN32_REGISTRY_TOKEN,
+        ANSI_REGISTRY_TOKEN, ARCHIVE_REGISTRY_TOKEN, CONCURRENCY_REGISTRY_TOKEN,
+        DARWIN_REGISTRY_TOKEN, DB_REGISTRY_TOKEN, DOTENV_REGISTRY_TOKEN, ENV_REGISTRY_TOKEN,
+        ERROR_REGISTRY_TOKEN, EXEC_REGISTRY_TOKEN, FETCH_REGISTRY_TOKEN, FMT_REGISTRY_TOKEN,
+        FREEBSD_REGISTRY_TOKEN, HTML_REGISTRY_TOKEN, LAZY_FACTORIES_TOKEN, LINUX_REGISTRY_TOKEN,
+        NATIVE_ENTRIES_TOKEN, NATIVE_STRINGS_TOKEN, OS_FACADES_KEYRING_REGISTRY_TOKEN,
+        OS_FACADES_SERVICE_REGISTRY_TOKEN, RESILIENCE_REGISTRY_TOKEN, RESULTS_REGISTRY_TOKEN,
+        SLICES_REGISTRY_TOKEN, TEMPLATE_REGISTRY_TOKEN, UNIX_REGISTRY_TOKEN, WIN32_REGISTRY_TOKEN,
     };
     use deno_core::url::Url;
 
@@ -2008,54 +2002,30 @@ mod tests {
         assert!(!shim.contains(OS_DIR_SEP_TOKEN));
         assert!(!shim.contains(OS_DEV_NULL_TOKEN));
         assert!(!shim.contains(OS_EXE_EXT_TOKEN));
-        assert!(!shim.contains(ANSI_IMPL_TOKEN));
+        assert!(!shim.contains(LAZY_FACTORIES_TOKEN));
         assert!(!shim.contains(ANSI_REGISTRY_TOKEN));
-        assert!(!shim.contains(ARCHIVE_IMPL_TOKEN));
         assert!(!shim.contains(ARCHIVE_REGISTRY_TOKEN));
-        assert!(!shim.contains(FS_ACL_IMPL_TOKEN));
-        assert!(!shim.contains(ASSERT_IMPL_TOKEN));
-        assert!(!shim.contains(FMT_IMPL_TOKEN));
         assert!(!shim.contains(FMT_REGISTRY_TOKEN));
-        assert!(!shim.contains(PATH_IMPL_TOKEN));
-        assert!(!shim.contains(TEST_IMPL_TOKEN));
         assert!(!shim.contains(NATIVE_ENTRIES_TOKEN));
         assert!(!shim.contains(NATIVE_STRINGS_TOKEN));
-        assert!(!shim.contains(SLICES_IMPL_TOKEN));
         assert!(!shim.contains(SLICES_REGISTRY_TOKEN));
-        assert!(!shim.contains(DB_IMPL_TOKEN));
         assert!(!shim.contains(DB_REGISTRY_TOKEN));
-        assert!(!shim.contains(ENV_IMPL_TOKEN));
         assert!(!shim.contains(ENV_REGISTRY_TOKEN));
-        assert!(!shim.contains(DOTENV_IMPL_TOKEN));
         assert!(!shim.contains(DOTENV_REGISTRY_TOKEN));
-        assert!(!shim.contains(EXEC_IMPL_TOKEN));
         assert!(!shim.contains(EXEC_REGISTRY_TOKEN));
-        assert!(!shim.contains(FETCH_IMPL_TOKEN));
         assert!(!shim.contains(FETCH_REGISTRY_TOKEN));
-        assert!(!shim.contains(HTML_IMPL_TOKEN));
         assert!(!shim.contains(HTML_REGISTRY_TOKEN));
-        assert!(!shim.contains(TEMPLATE_IMPL_TOKEN));
         assert!(!shim.contains(TEMPLATE_REGISTRY_TOKEN));
-        assert!(!shim.contains(UNIX_IMPL_TOKEN));
         assert!(!shim.contains(UNIX_REGISTRY_TOKEN));
-        assert!(!shim.contains(LINUX_IMPL_TOKEN));
         assert!(!shim.contains(LINUX_REGISTRY_TOKEN));
-        assert!(!shim.contains(DARWIN_IMPL_TOKEN));
         assert!(!shim.contains(DARWIN_REGISTRY_TOKEN));
-        assert!(!shim.contains(FREEBSD_IMPL_TOKEN));
         assert!(!shim.contains(FREEBSD_REGISTRY_TOKEN));
-        assert!(!shim.contains(OS_FACADES_IMPL_TOKEN));
         assert!(!shim.contains(OS_FACADES_KEYRING_REGISTRY_TOKEN));
         assert!(!shim.contains(OS_FACADES_SERVICE_REGISTRY_TOKEN));
-        assert!(!shim.contains(WIN32_IMPL_TOKEN));
         assert!(!shim.contains(WIN32_REGISTRY_TOKEN));
-        assert!(!shim.contains(ERROR_IMPL_TOKEN));
         assert!(!shim.contains(ERROR_REGISTRY_TOKEN));
-        assert!(!shim.contains(RESULTS_IMPL_TOKEN));
         assert!(!shim.contains(RESULTS_REGISTRY_TOKEN));
-        assert!(!shim.contains(CONCURRENCY_IMPL_TOKEN));
         assert!(!shim.contains(CONCURRENCY_REGISTRY_TOKEN));
-        assert!(!shim.contains(RESILIENCE_IMPL_TOKEN));
         assert!(!shim.contains(RESILIENCE_REGISTRY_TOKEN));
         assert!(
             shim.contains(&format!(
@@ -2133,17 +2103,22 @@ mod tests {
 
         #[cfg(feature = "vael-slices")]
         {
+            let slices_src = super::lazy_vael_factory_source("slices").expect("slices factory");
             assert!(
-                shim.contains("function createVaelSlices(host)"),
+                slices_src.contains("function createVaelSlices(host)"),
                 "the slices implementation is missing"
             );
             assert!(
-                shim.contains("[\"vael:slices\", slices],"),
+                shim.contains("[\"vael:slices\", null],"),
                 "the slices registry entry is missing"
             );
         }
         #[cfg(not(feature = "vael-slices"))]
         {
+            assert!(
+                super::lazy_vael_factory_source("slices").is_none(),
+                "the disabled slices factory is present"
+            );
             assert!(
                 !shim.contains("function createVaelSlices(host)"),
                 "the disabled slices implementation is present"
@@ -2153,250 +2128,249 @@ mod tests {
                 "the disabled slices source is present"
             );
             assert!(
-                !shim.contains("[\"vael:slices\", slices],"),
+                !shim.contains("[\"vael:slices\","),
                 "the disabled slices registry entry is present"
             );
         }
 
         #[cfg(feature = "vael-db")]
         {
+            let db_src = super::lazy_vael_factory_source("db").expect("db factory");
             assert!(
-                shim.contains("op_vael_db_open"),
+                db_src.contains("op_vael_db_open"),
                 "the db implementation is missing"
             );
             assert!(
-                shim.contains("[\"vael:db\", db],"),
+                shim.contains("[\"vael:db\", null],"),
                 "the db registry entry is missing"
             );
             assert!(
-                shim.contains("op_vael_db_migrate_up"),
+                db_src.contains("op_vael_db_migrate_up"),
                 "the db/migrate implementation is missing"
             );
             assert!(
-                shim.contains("[\"vael:db/migrate\", dbMigrate],"),
+                shim.contains("[\"vael:db/migrate\", null],"),
                 "the db/migrate registry entry is missing"
             );
         }
         #[cfg(not(feature = "vael-db"))]
         {
             assert!(
-                !shim.contains("op_vael_db_open"),
-                "the disabled db implementation is present"
+                super::lazy_vael_factory_source("db").is_none(),
+                "the disabled db factory is present"
             );
             assert!(
-                !shim.contains("[\"vael:db\", db],"),
+                !shim.contains("[\"vael:db\","),
                 "the disabled db registry entry is present"
             );
             assert!(
-                !shim.contains("op_vael_db_migrate_up"),
-                "the disabled db/migrate implementation is present"
-            );
-            assert!(
-                !shim.contains("[\"vael:db/migrate\", dbMigrate],"),
+                !shim.contains("[\"vael:db/migrate\","),
                 "the disabled db/migrate registry entry is present"
             );
         }
 
         #[cfg(feature = "vael-exec")]
         {
+            let exec_src = super::lazy_vael_factory_source("exec").expect("exec factory");
             assert!(
-                shim.contains("op_vael_exec_output_sync"),
+                exec_src.contains("op_vael_exec_output_sync"),
                 "the exec implementation is missing"
             );
             assert!(
-                shim.contains("[\"vael:exec\", execMod],"),
+                shim.contains("[\"vael:exec\", null],"),
                 "the exec registry entry is missing"
             );
         }
         #[cfg(not(feature = "vael-exec"))]
         {
             assert!(
-                !shim.contains("op_vael_exec_output_sync"),
-                "the disabled exec implementation is present"
+                super::lazy_vael_factory_source("exec").is_none(),
+                "the disabled exec factory is present"
             );
             assert!(
-                !shim.contains("[\"vael:exec\", execMod],"),
+                !shim.contains("[\"vael:exec\","),
                 "the disabled exec registry entry is present"
             );
         }
 
         #[cfg(feature = "vael-fetch")]
         {
+            let fetch_src = super::lazy_vael_factory_source("fetch").expect("fetch factory");
             assert!(
-                shim.contains("op_vael_fetch_sync"),
+                fetch_src.contains("op_vael_fetch_sync"),
                 "the fetch implementation is missing"
             );
             assert!(
-                shim.contains("[\"vael:fetch\", fetchMod],"),
+                shim.contains("[\"vael:fetch\", null],"),
                 "the fetch registry entry is missing"
             );
         }
         #[cfg(not(feature = "vael-fetch"))]
         {
             assert!(
-                !shim.contains("op_vael_fetch_sync"),
-                "the disabled fetch implementation is present"
+                super::lazy_vael_factory_source("fetch").is_none(),
+                "the disabled fetch factory is present"
             );
             assert!(
-                !shim.contains("[\"vael:fetch\", fetchMod],"),
+                !shim.contains("[\"vael:fetch\","),
                 "the disabled fetch registry entry is present"
             );
         }
 
         #[cfg(feature = "vael-ansi")]
         {
+            let ansi_src = super::lazy_vael_factory_source("ansi").expect("ansi factory");
             assert!(
-                shim.contains("op_vael_ansi_is_stdout_tty"),
+                ansi_src.contains("op_vael_ansi_is_stdout_tty"),
                 "the ansi implementation is missing"
             );
             assert!(
-                shim.contains("[\"vael:ansi\", ansi],"),
+                shim.contains("[\"vael:ansi\", null],"),
                 "the ansi registry entry is missing"
             );
         }
         #[cfg(not(feature = "vael-ansi"))]
         {
             assert!(
-                !shim.contains("op_vael_ansi_is_stdout_tty"),
-                "the disabled ansi implementation is present"
+                super::lazy_vael_factory_source("ansi").is_none(),
+                "the disabled ansi factory is present"
             );
             assert!(
-                !shim.contains("[\"vael:ansi\", ansi],"),
+                !shim.contains("[\"vael:ansi\","),
                 "the disabled ansi registry entry is present"
             );
         }
 
         #[cfg(feature = "vael-fmt")]
         {
+            let fmt_src = super::lazy_vael_factory_source("fmt").expect("fmt factory");
             assert!(
-                shim.contains("op_vael_fmt_write_stdout"),
+                fmt_src.contains("op_vael_fmt_write_stdout"),
                 "the fmt implementation is missing"
             );
             assert!(
-                shim.contains("[\"vael:fmt\", fmtBundle[\"vael:fmt\"]],"),
+                shim.contains("[\"vael:fmt\", null],"),
                 "the fmt registry entry is missing"
             );
         }
         #[cfg(not(feature = "vael-fmt"))]
         {
             assert!(
-                !shim.contains("op_vael_fmt_write_stdout"),
-                "the disabled fmt implementation is present"
+                super::lazy_vael_factory_source("fmt").is_none(),
+                "the disabled fmt factory is present"
             );
             assert!(
-                !shim.contains("[\"vael:fmt\", fmtBundle[\"vael:fmt\"]],"),
+                !shim.contains("[\"vael:fmt\","),
                 "the disabled fmt registry entry is present"
             );
         }
 
         #[cfg(feature = "vael-error")]
         {
+            let error_src = super::lazy_vael_factory_source("error").expect("error factory");
             assert!(
-                shim.contains("installVaelError"),
+                error_src.contains("installVaelError"),
                 "the error implementation is missing"
             );
             assert!(
-                shim.contains("[\"vael:error\", errorMod],"),
+                shim.contains("[\"vael:error\", null],"),
                 "the error registry entry is missing"
             );
         }
         #[cfg(not(feature = "vael-error"))]
         {
             assert!(
-                !shim.contains("installVaelError"),
-                "the disabled error implementation is present"
+                super::lazy_vael_factory_source("error").is_none(),
+                "the disabled error factory is present"
             );
             assert!(
-                !shim.contains("[\"vael:error\", errorMod],"),
+                !shim.contains("[\"vael:error\","),
                 "the disabled error registry entry is present"
             );
         }
 
         #[cfg(feature = "vael-results")]
         {
+            let results_src = super::lazy_vael_factory_source("results").expect("results factory");
             assert!(
-                shim.contains("installVaelResults"),
+                results_src.contains("installVaelResults"),
                 "the results implementation is missing"
             );
             assert!(
-                shim.contains("[\"vael:results\", resultsMod],"),
+                shim.contains("[\"vael:results\", null],"),
                 "the results registry entry is missing"
             );
         }
         #[cfg(not(feature = "vael-results"))]
         {
             assert!(
-                !shim.contains("installVaelResults"),
-                "the disabled results implementation is present"
+                super::lazy_vael_factory_source("results").is_none(),
+                "the disabled results factory is present"
             );
             assert!(
-                !shim.contains("[\"vael:results\", resultsMod],"),
+                !shim.contains("[\"vael:results\","),
                 "the disabled results registry entry is present"
             );
         }
 
         #[cfg(feature = "vael-concurrency")]
         {
+            let conc_src =
+                super::lazy_vael_factory_source("concurrency").expect("concurrency factory");
             assert!(
-                shim.contains("installVaelConcurrency"),
+                conc_src.contains("installVaelConcurrency"),
                 "the concurrency implementation is missing"
             );
             assert!(
-                shim.contains("[\"vael:concurrency\", concurrencyMod],"),
+                shim.contains("[\"vael:concurrency\", null],"),
                 "the concurrency registry entry is missing"
             );
         }
         #[cfg(not(feature = "vael-concurrency"))]
         {
             assert!(
-                !shim.contains("installVaelConcurrency"),
-                "the disabled concurrency implementation is present"
+                super::lazy_vael_factory_source("concurrency").is_none(),
+                "the disabled concurrency factory is present"
             );
             assert!(
-                !shim.contains("[\"vael:concurrency\", concurrencyMod],"),
+                !shim.contains("[\"vael:concurrency\","),
                 "the disabled concurrency registry entry is present"
             );
         }
 
         #[cfg(feature = "vael-resilience")]
         {
+            let res_src =
+                super::lazy_vael_factory_source("resilience").expect("resilience factory");
             assert!(
-                shim.contains("installVaelResilience"),
+                res_src.contains("installVaelResilience"),
                 "the resilience implementation is missing"
             );
             assert!(
-                shim.contains("op_vael_monotonic_now_ms"),
+                res_src.contains("op_vael_monotonic_now_ms"),
                 "the resilience clock op is missing"
             );
             assert!(
-                shim.contains("[\"vael:resilience\", resilienceBundle[\"vael:resilience\"]],"),
+                shim.contains("[\"vael:resilience\", null],"),
                 "the resilience registry entry is missing"
             );
             assert!(
-                shim.contains(
-                    "[\"vael:resilience/http\", resilienceBundle[\"vael:resilience/http\"]],"
-                ),
+                shim.contains("[\"vael:resilience/http\", null],"),
                 "the resilience/http registry entry is missing"
             );
         }
         #[cfg(not(feature = "vael-resilience"))]
         {
             assert!(
-                !shim.contains("installVaelResilience"),
-                "the disabled resilience implementation is present"
+                super::lazy_vael_factory_source("resilience").is_none(),
+                "the disabled resilience factory is present"
             );
             assert!(
-                !shim.contains("op_vael_monotonic_now_ms"),
-                "the disabled resilience clock op is present"
-            );
-            assert!(
-                !shim.contains("[\"vael:resilience\", resilienceBundle[\"vael:resilience\"]],"),
+                !shim.contains("[\"vael:resilience\","),
                 "the disabled resilience registry entry is present"
             );
             assert!(
-                !shim.contains(
-                    "[\"vael:resilience/http\", resilienceBundle[\"vael:resilience/http\"]],"
-                ),
+                !shim.contains("[\"vael:resilience/http\","),
                 "the disabled resilience/http registry entry is present"
             );
         }

@@ -17,10 +17,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use deno_core::OpState;
-use deno_core::op2;
-use deno_core::v8;
-use deno_error::JsErrorBox;
+use deno_core::{ExternalOpsTracker, JsRuntime, OpState, V8CrossThreadTaskSpawner, op2, v8};
 use vaeljs_std::keepass::json;
 use vaeljs_std::keepass::{
     self, CredentialInput, DeleteMode, DeleteOptions, EntryInput, EntryPatch, FieldInput,
@@ -2203,264 +2200,383 @@ fn bytes_to_v8<'s>(
 }
 
 // ---------------------------------------------------------------------------
-// Async argument wrappers
+// Async helpers
 // ---------------------------------------------------------------------------
 
-struct BytesArg(Result<Vec<u8>, BindingError>);
-
-impl<'a> deno_core::FromV8<'a> for BytesArg {
-    type Error = JsErrorBox;
-
-    fn from_v8(
-        scope: &mut v8::PinScope<'a, '_>,
-        value: v8::Local<'a, v8::Value>,
-    ) -> Result<Self, Self::Error> {
-        Ok(Self(bytes_value(
-            scope,
-            value,
-            "bytes must be a Uint8Array",
-        )))
-    }
+#[derive(Default)]
+struct PendingKeepassPromises {
+    next_id: u64,
+    resolvers: BTreeMap<u64, v8::Global<v8::PromiseResolver>>,
 }
 
-struct CredentialsArg(Result<CredentialInput, BindingError>);
-
-impl<'a> deno_core::FromV8<'a> for CredentialsArg {
-    type Error = JsErrorBox;
-
-    fn from_v8(
-        scope: &mut v8::PinScope<'a, '_>,
-        value: v8::Local<'a, v8::Value>,
-    ) -> Result<Self, Self::Error> {
-        Ok(Self(parse_credentials(scope, value, false)))
-    }
+fn resolved_promise_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return undefined_value(scope);
+    };
+    let promise = resolver.get_promise(scope);
+    let _ = resolver.resolve(scope, value);
+    promise.into()
 }
 
-struct CredentialsFileArg(Result<CredentialInput, BindingError>);
-
-impl<'a> deno_core::FromV8<'a> for CredentialsFileArg {
-    type Error = JsErrorBox;
-
-    fn from_v8(
-        scope: &mut v8::PinScope<'a, '_>,
-        value: v8::Local<'a, v8::Value>,
-    ) -> Result<Self, Self::Error> {
-        Ok(Self(parse_credentials(scope, value, true)))
-    }
-}
-
-struct LimitsArg(Result<Limits, BindingError>);
-
-impl<'a> deno_core::FromV8<'a> for LimitsArg {
-    type Error = JsErrorBox;
-
-    fn from_v8(
-        scope: &mut v8::PinScope<'a, '_>,
-        value: v8::Local<'a, v8::Value>,
-    ) -> Result<Self, Self::Error> {
-        Ok(Self(parse_limits(scope, value)))
-    }
-}
-
-struct SaveOptionsArg(Result<SaveOptions, BindingError>);
-
-impl<'a> deno_core::FromV8<'a> for SaveOptionsArg {
-    type Error = JsErrorBox;
-
-    fn from_v8(
-        scope: &mut v8::PinScope<'a, '_>,
-        value: v8::Local<'a, v8::Value>,
-    ) -> Result<Self, Self::Error> {
-        Ok(Self(parse_save_options(scope, value)))
-    }
-}
-
-struct PathArg(Result<String, BindingError>);
-
-impl<'a> deno_core::FromV8<'a> for PathArg {
-    type Error = JsErrorBox;
-
-    fn from_v8(
-        scope: &mut v8::PinScope<'a, '_>,
-        value: v8::Local<'a, v8::Value>,
-    ) -> Result<Self, Self::Error> {
-        Ok(Self(string_value(scope, value, "path must be a string")))
-    }
-}
-
-struct HandleArg(Result<u64, BindingError>);
-
-impl<'a> deno_core::FromV8<'a> for HandleArg {
-    type Error = JsErrorBox;
-
-    fn from_v8(
-        scope: &mut v8::PinScope<'a, '_>,
-        value: v8::Local<'a, v8::Value>,
-    ) -> Result<Self, Self::Error> {
-        Ok(Self(handle_arg(scope, value)))
-    }
-}
-
-#[op2]
-async fn op_vael_keepass_open(
-    state: Rc<std::cell::RefCell<OpState>>,
-    #[scoped] bytes: BytesArg,
-    #[scoped] credentials: CredentialsArg,
-    #[scoped] limits: LimitsArg,
-) -> JsonOutcome {
-    let result = async {
-        let bytes = bytes.0?;
-        let input = credentials.0?;
-        let limits = limits.0?;
-        let handles = state_handle(&state)?;
-        let vault = tokio::task::spawn_blocking(move || {
-            let mut credentials = build_credentials(&input)?;
-            Vault::open(&bytes, &mut credentials, limits)
-        })
-        .await
-        .map_err(internal)??;
-        let id = {
-            let mut table = handles.lock().map_err(internal)?;
-            table.insert(vault)?
+fn complete_keepass_promise<T: Send + 'static>(
+    op_id: u64,
+    spawner: &V8CrossThreadTaskSpawner,
+    tracker: ExternalOpsTracker,
+    result: Result<T, BindingError>,
+    to_js: impl for<'a, 'b> FnOnce(
+        &mut v8::PinScope<'a, 'b>,
+        Result<T, BindingError>,
+    ) -> v8::Local<'a, v8::Value>
+    + Send
+    + 'static,
+) {
+    spawner.spawn(move |scope| {
+        let state = JsRuntime::op_state_from(scope);
+        let resolver_global = {
+            let mut st = state.borrow_mut();
+            st.try_borrow_mut::<PendingKeepassPromises>()
+                .and_then(|pending| pending.resolvers.remove(&op_id))
         };
-        Ok::<String, BindingError>(json::ok(&id.to_string()))
+        tracker.unref_op();
+        if let Some(resolver_global) = resolver_global
+            && !scope.is_execution_terminating()
+        {
+            let resolver = v8::Local::new(scope, resolver_global);
+            let value = to_js(scope, result);
+            let _ = resolver.resolve(scope, value);
+        }
+    });
+}
+
+struct PendingCompletion<F> {
+    op_id: u64,
+    spawner: V8CrossThreadTaskSpawner,
+    tracker: ExternalOpsTracker,
+    to_js: F,
+}
+
+/// One-shot RAII guard ensuring an unstarted `spawn_blocking` KeePass job
+/// settles its V8 promise, clears `PendingKeepassPromises`, and unrefs
+/// `ExternalOpsTracker` if dropped before execution.
+struct CompletionGuard<T, F>
+where
+    T: Send + 'static,
+    F: for<'a, 'b> FnOnce(
+            &mut v8::PinScope<'a, 'b>,
+            Result<T, BindingError>,
+        ) -> v8::Local<'a, v8::Value>
+        + Send
+        + 'static,
+{
+    pending: Option<PendingCompletion<F>>,
+    _marker: std::marker::PhantomData<fn(Result<T, BindingError>)>,
+}
+
+impl<T, F> CompletionGuard<T, F>
+where
+    T: Send + 'static,
+    F: for<'a, 'b> FnOnce(
+            &mut v8::PinScope<'a, 'b>,
+            Result<T, BindingError>,
+        ) -> v8::Local<'a, v8::Value>
+        + Send
+        + 'static,
+{
+    fn new(
+        op_id: u64,
+        spawner: V8CrossThreadTaskSpawner,
+        tracker: ExternalOpsTracker,
+        to_js: F,
+    ) -> Self {
+        Self {
+            pending: Some(PendingCompletion {
+                op_id,
+                spawner,
+                tracker,
+                to_js,
+            }),
+            _marker: std::marker::PhantomData,
+        }
     }
-    .await;
-    JsonOutcome(result.unwrap_or_else(|error| encode_error(&error)))
+
+    fn complete(mut self, result: Result<T, BindingError>) {
+        if let Some(pending) = self.pending.take() {
+            complete_keepass_promise(
+                pending.op_id,
+                &pending.spawner,
+                pending.tracker,
+                result,
+                pending.to_js,
+            );
+        }
+    }
+}
+
+impl<T, F> Drop for CompletionGuard<T, F>
+where
+    T: Send + 'static,
+    F: for<'a, 'b> FnOnce(
+            &mut v8::PinScope<'a, 'b>,
+            Result<T, BindingError>,
+        ) -> v8::Local<'a, v8::Value>
+        + Send
+        + 'static,
+{
+    fn drop(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            complete_keepass_promise(
+                pending.op_id,
+                &pending.spawner,
+                pending.tracker,
+                Err(BindingError::Keepass(KeePassError::new(
+                    KeePassErrorCode::Internal,
+                    "KeePass worker cancelled before execution",
+                ))),
+                pending.to_js,
+            );
+        }
+    }
+}
+
+fn spawn_keepass_op<'s, 'i, T: Send + 'static>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &Rc<std::cell::RefCell<OpState>>,
+    work: impl FnOnce() -> Result<T, BindingError> + Send + 'static,
+    to_js: impl for<'a, 'b> FnOnce(
+        &mut v8::PinScope<'a, 'b>,
+        Result<T, BindingError>,
+    ) -> v8::Local<'a, v8::Value>
+    + Send
+    + 'static,
+) -> v8::Local<'s, v8::Value> {
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return undefined_value(scope);
+    };
+    let promise = resolver.get_promise(scope);
+
+    let Ok(rt_handle) = tokio::runtime::Handle::try_current() else {
+        let value = to_js(scope, Err(BindingError::Internal));
+        let _ = resolver.resolve(scope, value);
+        return promise.into();
+    };
+
+    let resolver_global = v8::Global::new(scope, resolver);
+    let (op_id, spawner, tracker) = {
+        let mut st = state.borrow_mut();
+        let spawner = st.try_borrow::<V8CrossThreadTaskSpawner>().cloned();
+        let tracker = st.external_ops_tracker.clone();
+        let id = st
+            .try_borrow_mut::<PendingKeepassPromises>()
+            .and_then(|pending| pending.next_id.checked_add(1).map(|id| (pending, id)));
+        match (spawner, id) {
+            (Some(spawner), Some((pending, id))) => {
+                pending.next_id = id;
+                pending.resolvers.insert(id, resolver_global);
+                tracker.ref_op();
+                (id, spawner, tracker)
+            }
+            _ => {
+                drop(st);
+                let resolver = v8::Local::new(scope, resolver_global);
+                let value = to_js(scope, Err(BindingError::Internal));
+                let _ = resolver.resolve(scope, value);
+                return promise.into();
+            }
+        }
+    };
+
+    let guard = CompletionGuard::new(op_id, spawner, tracker, to_js);
+    rt_handle.spawn_blocking(move || {
+        let guard = guard;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+            .unwrap_or(Err(BindingError::Internal));
+        guard.complete(result);
+    });
+
+    promise.into()
 }
 
 #[op2]
-async fn op_vael_keepass_open_file(
+fn op_vael_keepass_open<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
     state: Rc<std::cell::RefCell<OpState>>,
-    #[scoped] path: PathArg,
-    #[scoped] credentials: CredentialsFileArg,
-    #[scoped] limits: LimitsArg,
-) -> JsonOutcome {
-    let result = async {
-        let path = path.0?;
-        let input = credentials.0?;
-        let limits = limits.0?;
-        let handles = state_handle(&state)?;
-        let vault = tokio::task::spawn_blocking(move || {
+    bytes: v8::Local<'s, v8::Value>,
+    credentials: v8::Local<'s, v8::Value>,
+    limits: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let handles = state_handle(&state);
+    let setup = (|| {
+        let handles = handles?;
+        let bytes = bytes_value(scope, bytes, "bytes must be a Uint8Array")?;
+        let input = parse_credentials(scope, credentials, false)?;
+        let limits = parse_limits(scope, limits)?;
+        Ok((handles, move || {
+            let mut credentials = build_credentials(&input)?;
+            Vault::open(&bytes, &mut credentials, limits).map_err(BindingError::from)
+        }))
+    })();
+    match setup {
+        Ok((handles, work)) => spawn_keepass_op(scope, &state, work, move |scope, result| {
+            let text = match result.and_then(|vault| {
+                let mut table = handles.lock().map_err(internal)?;
+                let id = table.insert(vault)?;
+                Ok(json::ok(&id.to_string()))
+            }) {
+                Ok(text) => text,
+                Err(error) => encode_error(&error),
+            };
+            json_outcome(scope, Ok(text))
+        }),
+        Err(error) => {
+            let value = json_outcome(scope, Ok(encode_error(&error)));
+            resolved_promise_value(scope, value)
+        }
+    }
+}
+
+#[op2]
+fn op_vael_keepass_open_file<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: Rc<std::cell::RefCell<OpState>>,
+    path: v8::Local<'s, v8::Value>,
+    credentials: v8::Local<'s, v8::Value>,
+    limits: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let handles = state_handle(&state);
+    let setup = (|| {
+        let handles = handles?;
+        let path = string_value(scope, path, "path must be a string")?;
+        let input = parse_credentials(scope, credentials, true)?;
+        let limits = parse_limits(scope, limits)?;
+        Ok((handles, move || {
             let bytes = keepass::file::read_vault(&path, limits.read.max_input_bytes)?;
             let mut credentials = build_credentials(&input)?;
-            Vault::open(&bytes, &mut credentials, limits)
-        })
-        .await
-        .map_err(internal)??;
-        let id = {
-            let mut table = handles.lock().map_err(internal)?;
-            table.insert(vault)?
-        };
-        Ok::<String, BindingError>(json::ok(&id.to_string()))
-    }
-    .await;
-    JsonOutcome(result.unwrap_or_else(|error| encode_error(&error)))
-}
-
-struct JsonOutcome(String);
-
-impl<'a> deno_core::ToV8<'a> for JsonOutcome {
-    type Error = JsErrorBox;
-
-    fn to_v8<'i>(
-        self,
-        scope: &mut v8::PinScope<'a, 'i>,
-    ) -> Result<v8::Local<'a, v8::Value>, Self::Error> {
-        Ok(v8::String::new(scope, &self.0)
-            .map_or_else(|| undefined_value(scope), |value| value.into()))
-    }
-}
-
-struct SaveOutcome(Result<Vec<u8>, BindingError>);
-
-impl<'a> deno_core::ToV8<'a> for SaveOutcome {
-    type Error = JsErrorBox;
-
-    fn to_v8<'i>(
-        self,
-        scope: &mut v8::PinScope<'a, 'i>,
-    ) -> Result<v8::Local<'a, v8::Value>, Self::Error> {
-        Ok(bytes_outcome(scope, self.0))
+            Vault::open(&bytes, &mut credentials, limits).map_err(BindingError::from)
+        }))
+    })();
+    match setup {
+        Ok((handles, work)) => spawn_keepass_op(scope, &state, work, move |scope, result| {
+            let text = match result.and_then(|vault| {
+                let mut table = handles.lock().map_err(internal)?;
+                let id = table.insert(vault)?;
+                Ok(json::ok(&id.to_string()))
+            }) {
+                Ok(text) => text,
+                Err(error) => encode_error(&error),
+            };
+            json_outcome(scope, Ok(text))
+        }),
+        Err(error) => {
+            let value = json_outcome(scope, Ok(encode_error(&error)));
+            resolved_promise_value(scope, value)
+        }
     }
 }
 
 #[op2]
-async fn op_vael_keepass_save(
+fn op_vael_keepass_save<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
     state: Rc<std::cell::RefCell<OpState>>,
-    #[scoped] handle: HandleArg,
-    #[scoped] credentials: CredentialsArg,
-    #[scoped] options: SaveOptionsArg,
-) -> SaveOutcome {
-    let result = async {
-        let handle = handle.0?;
-        let input = credentials.0?;
-        let options = options.0?;
-        let handles = state_handle(&state)?;
+    handle: v8::Local<'s, v8::Value>,
+    credentials: v8::Local<'s, v8::Value>,
+    options: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let handles = state_handle(&state);
+    let setup = (|| {
+        let handles = handles?;
+        let handle = handle_arg(scope, handle)?;
+        let input = parse_credentials(scope, credentials, false)?;
+        let options = parse_save_options(scope, options)?;
         // Compact the live pool under the lock, then clone. The worker must not
         // write the stale snapshot back over concurrent edits.
         let snapshot = with_vault(&handles, handle, |vault| {
             vault.prepare_snapshot()?;
             Ok(vault.snapshot())
         })?;
-        let outcome = tokio::task::spawn_blocking(move || {
+        Ok((handles, handle, move || {
             let mut snapshot = snapshot;
             let mut credentials = build_credentials(&input)?;
-            snapshot.save_with_result(&mut credentials, &options)
-        })
-        .await
-        .map_err(internal)??;
-        let (bytes, write_options) = outcome.into_parts();
-        if let Some(write_options) = write_options {
-            // Best effort: a concurrent close leaves the promise's bytes valid.
-            let _ = with_vault(&handles, handle, |vault| {
-                vault.store_write_options(write_options);
-                Ok(())
-            });
+            let outcome = snapshot.save_with_result(&mut credentials, &options)?;
+            Ok(outcome.into_parts())
+        }))
+    })();
+    match setup {
+        Ok((handles, handle, work)) => {
+            spawn_keepass_op(scope, &state, work, move |scope, result| {
+                let bytes_res = result.map(|(bytes, write_options)| {
+                    if let Some(write_options) = write_options {
+                        // Best effort: a concurrent close leaves the promise's bytes valid.
+                        let _ = with_vault(&handles, handle, |vault| {
+                            vault.store_write_options(write_options);
+                            Ok(())
+                        });
+                    }
+                    bytes
+                });
+                bytes_outcome(scope, bytes_res)
+            })
         }
-        Ok::<Vec<u8>, BindingError>(bytes)
+        Err(error) => {
+            let value = bytes_outcome(scope, Err(error));
+            resolved_promise_value(scope, value)
+        }
     }
-    .await;
-    SaveOutcome(result)
 }
 
 #[op2]
-async fn op_vael_keepass_save_file(
+fn op_vael_keepass_save_file<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
     state: Rc<std::cell::RefCell<OpState>>,
-    #[scoped] handle: HandleArg,
-    #[scoped] path: PathArg,
-    #[scoped] credentials: CredentialsFileArg,
-    #[scoped] options: SaveOptionsArg,
-) -> JsonOutcome {
-    let result = async {
-        let handle = handle.0?;
-        let path = path.0?;
-        let input = credentials.0?;
-        let options = options.0?;
-        let handles = state_handle(&state)?;
+    handle: v8::Local<'s, v8::Value>,
+    path: v8::Local<'s, v8::Value>,
+    credentials: v8::Local<'s, v8::Value>,
+    options: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let handles = state_handle(&state);
+    let setup = (|| {
+        let handles = handles?;
+        let handle = handle_arg(scope, handle)?;
+        let path = string_value(scope, path, "path must be a string")?;
+        let input = parse_credentials(scope, credentials, true)?;
+        let options = parse_save_options(scope, options)?;
         let snapshot = with_vault(&handles, handle, |vault| {
             vault.prepare_snapshot()?;
             Ok(vault.snapshot())
         })?;
-        let outcome = tokio::task::spawn_blocking(move || {
+        Ok((handles, handle, move || {
             let mut snapshot = snapshot;
             let mut credentials = build_credentials(&input)?;
             let outcome = snapshot.save_with_result(&mut credentials, &options)?;
             keepass::file::write_vault(&path, outcome.bytes())?;
-            Ok::<_, BindingError>(outcome)
-        })
-        .await
-        .map_err(internal)??;
-        if let Some(write_options) = outcome.into_parts().1 {
-            let _ = with_vault(&handles, handle, |vault| {
-                vault.store_write_options(write_options);
-                Ok(())
-            });
+            Ok(outcome.into_parts().1)
+        }))
+    })();
+    match setup {
+        Ok((handles, handle, work)) => {
+            spawn_keepass_op(scope, &state, work, move |scope, result| {
+                let text = match result.map(|write_options| {
+                    if let Some(write_options) = write_options {
+                        let _ = with_vault(&handles, handle, |vault| {
+                            vault.store_write_options(write_options);
+                            Ok(())
+                        });
+                    }
+                    json::ok_unit()
+                }) {
+                    Ok(text) => text,
+                    Err(error) => encode_error(&error),
+                };
+                json_outcome(scope, Ok(text))
+            })
         }
-        Ok::<String, BindingError>(json::ok_unit())
+        Err(error) => {
+            let value = json_outcome(scope, Ok(encode_error(&error)));
+            resolved_promise_value(scope, value)
+        }
     }
-    .await;
-    JsonOutcome(result.unwrap_or_else(|error| encode_error(&error)))
 }
 
 deno_core::extension!(
@@ -2477,6 +2593,264 @@ deno_core::extension!(
     ],
     state = |state| {
         state.put(KeepassStateHandle::default());
+        state.put(PendingKeepassPromises::default());
     },
     docs = "KeePass KDBX ops behind `Vael.getBuiltInModule(\"vael:keepass\")`."
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn jsruntime_unstarted_worker_cancellation_clears_pending_promises_and_drains() {
+        let _ensure_v8 = crate::Runtime::new().expect("initialize v8 platform");
+        let driver_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("driver runtime");
+        let _driver_guard = driver_rt.enter();
+
+        let mut js = JsRuntime::new(deno_core::RuntimeOptions {
+            extensions: vec![vaeljs_keepass::init()],
+            ..Default::default()
+        });
+
+        js.execute_script(
+            "setup.js",
+            r#"
+            const {
+                op_vael_keepass_call,
+                op_vael_keepass_save_sync,
+            } = Deno.core.ops;
+            const created = JSON.parse(op_vael_keepass_call(0, "create", [{ name: "unit-test" }]));
+            if (!created.ok) throw new Error(created.message);
+            globalThis.__handle = created.value;
+            const saved = op_vael_keepass_save_sync(
+                globalThis.__handle,
+                { password: "pw" },
+                undefined,
+            );
+            if (!saved.ok) throw new Error(saved.message);
+            globalThis.__bytes = saved.value;
+            "#,
+        )
+        .expect("setup vault");
+
+        // Case A: blocking pool already shut down when spawn_blocking is called (tests both open & save).
+        let dead_pool = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("dead pool");
+        let dead_handle = dead_pool.handle().clone();
+        dead_pool.shutdown_background();
+
+        {
+            let _pool_guard = dead_handle.enter();
+            js.execute_script(
+                "start_dead_pool.js",
+                r#"
+                globalThis.__deadOpen = null;
+                globalThis.__deadSave = null;
+                Deno.core.ops.op_vael_keepass_open(
+                    globalThis.__bytes,
+                    { password: "pw" },
+                    undefined,
+                ).then((res) => { globalThis.__deadOpen = JSON.parse(res); });
+                Deno.core.ops.op_vael_keepass_save(
+                    globalThis.__handle,
+                    { password: "pw" },
+                    undefined,
+                ).then((res) => { globalThis.__deadSave = res; });
+                "#,
+            )
+            .expect("start ops on shut-down pool");
+        }
+
+        {
+            let op_state = js.op_state();
+            let st = op_state.borrow();
+            let pending = st.borrow::<PendingKeepassPromises>();
+            assert_eq!(pending.resolvers.len(), 2);
+        }
+
+        driver_rt
+            .block_on(tokio::time::timeout(
+                Duration::from_secs(2),
+                js.run_event_loop(Default::default()),
+            ))
+            .expect("dead pool case must drain without hanging")
+            .expect("event loop ok");
+
+        {
+            let op_state = js.op_state();
+            let st = op_state.borrow();
+            let pending = st.borrow::<PendingKeepassPromises>();
+            assert!(
+                pending.resolvers.is_empty(),
+                "PendingKeepassPromises must be empty after drain"
+            );
+        }
+
+        js.execute_script(
+            "verify_dead_pool.js",
+            r#"
+            if (
+                !globalThis.__deadOpen ||
+                globalThis.__deadOpen.ok !== false ||
+                globalThis.__deadOpen.code !== "VAEL_KEEPASS_INTERNAL" ||
+                globalThis.__deadOpen.message !== "KeePass worker cancelled before execution"
+            ) {
+                throw new Error(`unexpected dead-pool open outcome: ${JSON.stringify(globalThis.__deadOpen)}`);
+            }
+            if (
+                !globalThis.__deadSave ||
+                globalThis.__deadSave.ok !== false ||
+                globalThis.__deadSave.code !== "VAEL_KEEPASS_INTERNAL" ||
+                globalThis.__deadSave.message !== "KeePass worker cancelled before execution"
+            ) {
+                throw new Error(`unexpected dead-pool save outcome: ${JSON.stringify(globalThis.__deadSave)}`);
+            }
+            "#,
+        )
+        .expect("verify dead pool outcomes");
+
+        // Case B: CompletionGuard dropped unstarted on a background thread wakes surviving JsRuntime.
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        {
+            deno_core::scope!(scope, &mut js);
+            let op_state = JsRuntime::op_state_from(scope);
+            let Some(resolver) = v8::PromiseResolver::new(scope) else {
+                panic!("create PromiseResolver");
+            };
+            let promise = resolver.get_promise(scope);
+            let resolver_global = v8::Global::new(scope, resolver);
+            let (op_id, spawner, tracker) = {
+                let mut st = op_state.borrow_mut();
+                let spawner = st
+                    .try_borrow::<V8CrossThreadTaskSpawner>()
+                    .cloned()
+                    .expect("spawner");
+                let tracker = st.external_ops_tracker.clone();
+                let pending = st
+                    .try_borrow_mut::<PendingKeepassPromises>()
+                    .expect("PendingKeepassPromises");
+                let op_id = pending.next_id + 1;
+                pending.next_id = op_id;
+                pending.resolvers.insert(op_id, resolver_global);
+                tracker.ref_op();
+                (op_id, spawner, tracker)
+            };
+            let guard = CompletionGuard::new(
+                op_id,
+                spawner,
+                tracker,
+                |scope, res: Result<(), BindingError>| match res {
+                    Ok(()) => json_outcome(scope, Ok(json::ok_unit())),
+                    Err(err) => json_outcome(scope, Ok(encode_error(&err))),
+                },
+            );
+            let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+                let _guard = guard;
+            });
+            tx.send(job).expect("send job");
+
+            let tc = v8::Local::<v8::Value>::from(promise);
+            let context = scope.get_current_context();
+            let global = context.global(scope);
+            let key = v8::String::new(scope, "__crossThreadDroppedPromise").unwrap();
+            global.set(scope, key.into(), tc);
+        }
+
+        js.execute_script(
+            "attach_cross_thread.js",
+            r#"
+            globalThis.__crossThreadOutcome = null;
+            globalThis.__crossThreadDroppedPromise.then((res) => {
+                globalThis.__crossThreadOutcome = JSON.parse(res);
+            });
+            "#,
+        )
+        .expect("attach cross thread promise");
+
+        // While the job is unexecuted and held on the receiver, event loop remains pending.
+        {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(matches!(
+                js.poll_event_loop(&mut cx, Default::default()),
+                std::task::Poll::Pending
+            ));
+        }
+
+        // Drop the unexecuted job on another thread (simulating worker queue shutdown drop).
+        std::thread::spawn(move || {
+            let unexecuted_job = rx.recv().expect("recv job");
+            drop(unexecuted_job);
+        })
+        .join()
+        .expect("drop thread join");
+
+        driver_rt
+            .block_on(tokio::time::timeout(
+                Duration::from_secs(2),
+                js.run_event_loop(Default::default()),
+            ))
+            .expect("cross-thread unstarted drop case must drain without hanging")
+            .expect("event loop ok");
+
+        {
+            let op_state = js.op_state();
+            let st = op_state.borrow();
+            let pending = st.borrow::<PendingKeepassPromises>();
+            assert!(
+                pending.resolvers.is_empty(),
+                "PendingKeepassPromises must be empty after cross-thread drop"
+            );
+        }
+
+        js.execute_script(
+            "verify_cross_thread.js",
+            r#"
+            if (
+                !globalThis.__crossThreadOutcome ||
+                globalThis.__crossThreadOutcome.ok !== false ||
+                globalThis.__crossThreadOutcome.code !== "VAEL_KEEPASS_INTERNAL" ||
+                globalThis.__crossThreadOutcome.message !== "KeePass worker cancelled before execution"
+            ) {
+                throw new Error(`unexpected cross-thread outcome: ${JSON.stringify(globalThis.__crossThreadOutcome)}`);
+            }
+            "#,
+        )
+        .expect("verify cross-thread outcome");
+
+        // Follow-up normal open on the surviving JsRuntime still completes.
+        js.execute_script(
+            "followup_live.js",
+            r#"
+            globalThis.__liveOpen = null;
+            Deno.core.ops.op_vael_keepass_open(
+                globalThis.__bytes,
+                { password: "pw" },
+                undefined,
+            ).then((res) => { globalThis.__liveOpen = JSON.parse(res); });
+            "#,
+        )
+        .expect("start live open");
+        driver_rt
+            .block_on(tokio::time::timeout(
+                Duration::from_secs(2),
+                js.run_event_loop(Default::default()),
+            ))
+            .expect("live open must complete")
+            .expect("event loop ok");
+        js.execute_script(
+            "verify_live.js",
+            r#"
+            if (!globalThis.__liveOpen || globalThis.__liveOpen.ok !== true) {
+                throw new Error(`unexpected live open outcome: ${JSON.stringify(globalThis.__liveOpen)}`);
+            }
+            "#,
+        )
+        .expect("verify live open");
+    }
+}

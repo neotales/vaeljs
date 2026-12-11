@@ -1680,32 +1680,51 @@ fn op_flatten<'js>(
 }
 
 pub(super) fn register_ops<'js>(ctx: &Ctx<'js>, ops: &Object<'js>) -> QjsResult<()> {
-    ops.set(
+    crate::native::define_own_prop(
+        ctx,
+        ops,
         "op_vael_db_migrate_load",
         Function::new(ctx.clone(), op_load)?,
     )?;
-    ops.set(
+    crate::native::define_own_prop(
+        ctx,
+        ops,
         "op_vael_db_migrate_status",
         Function::new(ctx.clone(), op_status)?,
     )?;
-    ops.set(
+    crate::native::define_own_prop(
+        ctx,
+        ops,
         "op_vael_db_migrate_plan",
         Function::new(ctx.clone(), op_plan)?,
     )?;
-    ops.set("op_vael_db_migrate_up", Function::new(ctx.clone(), op_up)?)?;
-    ops.set(
+    crate::native::define_own_prop(
+        ctx,
+        ops,
+        "op_vael_db_migrate_up",
+        Function::new(ctx.clone(), op_up)?,
+    )?;
+    crate::native::define_own_prop(
+        ctx,
+        ops,
         "op_vael_db_migrate_down",
         Function::new(ctx.clone(), op_down)?,
     )?;
-    ops.set(
+    crate::native::define_own_prop(
+        ctx,
+        ops,
         "op_vael_db_migrate_verify",
         Function::new(ctx.clone(), op_verify)?,
     )?;
-    ops.set(
+    crate::native::define_own_prop(
+        ctx,
+        ops,
         "op_vael_db_migrate_reconcile",
         Function::new(ctx.clone(), op_reconcile)?,
     )?;
-    ops.set(
+    crate::native::define_own_prop(
+        ctx,
+        ops,
         "op_vael_db_migrate_flatten",
         Function::new(ctx.clone(), op_flatten)?,
     )?;

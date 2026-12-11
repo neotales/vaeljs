@@ -44,7 +44,7 @@
             }
         }
 
-        const cols = ["(index)", ...Array.from(colSet)];
+        const cols = ["(index)", ...bootArrayFrom(colSet)];
         if (hasValuesCol) cols.push("Values");
 
         const rows = [];

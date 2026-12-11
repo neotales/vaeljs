@@ -242,6 +242,7 @@ fn build_hash_object<'js>(ctx: &Ctx<'js>, id: u32) -> Result<Object<'js>> {
             .ok_or(rquickjs::Error::Unknown)?;
         state
             .hash_proto
+            .borrow()
             .as_ref()
             .ok_or(rquickjs::Error::Unknown)?
             .clone()

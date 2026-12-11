@@ -460,10 +460,14 @@ export const tmpdir = {
         return ensureTmpDir();
     },
     refresh() {
-        if (activeTmpDir !== null && fs.existsSync(activeTmpDir)) {
-            fs.rmSync(activeTmpDir, { recursive: true, force: true });
+        if (activeTmpDir === null) {
+            activeTmpDir = fs.mkdtempSync(path.join(tempRoot(), "vael-node-compat-"));
+        } else {
+            if (fs.existsSync(activeTmpDir)) {
+                fs.rmSync(activeTmpDir, { recursive: true, force: true });
+            }
+            fs.mkdirSync(activeTmpDir, { recursive: true });
         }
-        activeTmpDir = fs.mkdtempSync(path.join(tempRoot(), "vael-node-compat-"));
         return activeTmpDir;
     },
     resolve(...paths) {

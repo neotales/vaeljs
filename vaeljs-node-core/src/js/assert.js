@@ -21,8 +21,8 @@
             this.expected = opts.expected;
             this.operator = op;
             this.generatedMessage = generated;
-            if (typeof Error.captureStackTrace === "function" && typeof opts.stackStartFn === "function") {
-                Error.captureStackTrace(this, opts.stackStartFn);
+            if (bootErrorCaptureStackTrace !== null && typeof opts.stackStartFn === "function") {
+                bootErrorCaptureStackTrace(this, opts.stackStartFn);
             }
         }
     }
@@ -59,13 +59,13 @@
     }
 
     function looseEqualAssert(actual, expected, message) {
-        if (actual != expected && !(Number.isNaN(actual) && Number.isNaN(expected))) {
+        if (actual != expected && !(bootNumberIsNaN(actual) && bootNumberIsNaN(expected))) {
             innerFail(actual, expected, message, "==", looseEqualAssert);
         }
     }
 
     function notLooseEqualAssert(actual, expected, message) {
-        if (actual == expected || (Number.isNaN(actual) && Number.isNaN(expected))) {
+        if (actual == expected || (bootNumberIsNaN(actual) && bootNumberIsNaN(expected))) {
             innerFail(actual, expected, message, "!=", notLooseEqualAssert);
         }
     }
@@ -186,9 +186,9 @@
         }
         let promise;
         if (typeof fnOrPromise === "function") {
-            promise = Promise.resolve().then(() => fnOrPromise());
+            promise = bootPromiseResolve().then(() => fnOrPromise());
         } else if (fnOrPromise !== null && (typeof fnOrPromise === "object" || typeof fnOrPromise === "function") && typeof fnOrPromise.then === "function") {
-            promise = Promise.resolve(fnOrPromise);
+            promise = bootPromiseResolve(fnOrPromise);
         } else {
             throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"fn\" argument must be of type function or Promise");
         }
@@ -217,9 +217,9 @@
         }
         let promise;
         if (typeof fnOrPromise === "function") {
-            promise = Promise.resolve().then(() => fnOrPromise());
+            promise = bootPromiseResolve().then(() => fnOrPromise());
         } else if (fnOrPromise !== null && (typeof fnOrPromise === "object" || typeof fnOrPromise === "function") && typeof fnOrPromise.then === "function") {
-            promise = Promise.resolve(fnOrPromise);
+            promise = bootPromiseResolve(fnOrPromise);
         } else {
             throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"fn\" argument must be of type function or Promise");
         }

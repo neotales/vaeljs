@@ -3046,91 +3046,131 @@ fn dispatch_ast_query<'js>(
     }
 }
 
+use crate::native::{define_own_prop, freeze_native, new_null_proto_object};
+
 /// Builds the frozen `vael:db` and `vael:db/migrate` module objects from
 /// [`vaeljs_builtins::db`] using QuickJS host ops.
 pub(crate) fn install_modules<'js>(ctx: &Ctx<'js>) -> QjsResult<(Object<'js>, Object<'js>)> {
-    let ops = Object::new(ctx.clone())?;
-    ops.set(
+    let ops = new_null_proto_object(ctx)?;
+    define_own_prop(
+        ctx,
+        &ops,
         "op_vael_db_open",
         Function::new(ctx.clone(), op_vael_db_open)?,
     )?;
-    ops.set(
+    define_own_prop(
+        ctx,
+        &ops,
         "op_vael_db_open_sqlite",
         Function::new(ctx.clone(), op_vael_db_open_sqlite)?,
     )?;
-    ops.set(
+    define_own_prop(
+        ctx,
+        &ops,
         "op_vael_db_execute",
         Function::new(ctx.clone(), op_vael_db_execute)?,
     )?;
-    ops.set(
+    define_own_prop(
+        ctx,
+        &ops,
         "op_vael_db_query",
         Function::new(ctx.clone(), op_vael_db_query)?,
     )?;
-    ops.set(
+    define_own_prop(
+        ctx,
+        &ops,
         "op_vael_db_query_one",
         Function::new(ctx.clone(), op_vael_db_query_one)?,
     )?;
-    ops.set(
+    define_own_prop(
+        ctx,
+        &ops,
         "op_vael_db_close",
         Function::new(ctx.clone(), op_vael_db_close)?,
     )?;
-    ops.set(
+    define_own_prop(
+        ctx,
+        &ops,
         "op_vael_db_tx_begin",
         Function::new(ctx.clone(), op_vael_db_tx_begin)?,
     )?;
-    ops.set(
+    define_own_prop(
+        ctx,
+        &ops,
         "op_vael_db_tx_execute",
         Function::new(ctx.clone(), op_vael_db_tx_execute)?,
     )?;
-    ops.set(
+    define_own_prop(
+        ctx,
+        &ops,
         "op_vael_db_tx_query",
         Function::new(ctx.clone(), op_vael_db_tx_query)?,
     )?;
-    ops.set(
+    define_own_prop(
+        ctx,
+        &ops,
         "op_vael_db_tx_query_one",
         Function::new(ctx.clone(), op_vael_db_tx_query_one)?,
     )?;
-    ops.set(
+    define_own_prop(
+        ctx,
+        &ops,
         "op_vael_db_tx_commit",
         Function::new(ctx.clone(), op_vael_db_tx_commit)?,
     )?;
-    ops.set(
+    define_own_prop(
+        ctx,
+        &ops,
         "op_vael_db_tx_rollback",
         Function::new(ctx.clone(), op_vael_db_tx_rollback)?,
     )?;
-    ops.set(
+    define_own_prop(
+        ctx,
+        &ops,
         "op_vael_db_tx_savepoint",
         Function::new(ctx.clone(), op_vael_db_tx_savepoint)?,
     )?;
-    ops.set(
+    define_own_prop(
+        ctx,
+        &ops,
         "op_vael_db_query_to_sql",
         Function::new(ctx.clone(), op_vael_db_query_to_sql)?,
     )?;
-    ops.set(
+    define_own_prop(
+        ctx,
+        &ops,
         "op_vael_db_query_execute",
         Function::new(ctx.clone(), |ctx, rid, is_tx, ast, params, opts| {
             dispatch_ast_query(ctx, AstOpKind::Execute, rid, is_tx, ast, params, opts)
         })?,
     )?;
-    ops.set(
+    define_own_prop(
+        ctx,
+        &ops,
         "op_vael_db_query_all",
         Function::new(ctx.clone(), |ctx, rid, is_tx, ast, params, opts| {
             dispatch_ast_query(ctx, AstOpKind::All, rid, is_tx, ast, params, opts)
         })?,
     )?;
-    ops.set(
+    define_own_prop(
+        ctx,
+        &ops,
         "op_vael_db_query_first",
         Function::new(ctx.clone(), |ctx, rid, is_tx, ast, params, opts| {
             dispatch_ast_query(ctx, AstOpKind::First, rid, is_tx, ast, params, opts)
         })?,
     )?;
-    ops.set(
+    define_own_prop(
+        ctx,
+        &ops,
         "op_vael_db_query_strict_one",
         Function::new(ctx.clone(), |ctx, rid, is_tx, ast, params, opts| {
             dispatch_ast_query(ctx, AstOpKind::StrictOne, rid, is_tx, ast, params, opts)
         })?,
     )?;
-    ops.set(
+    define_own_prop(
+        ctx,
+        &ops,
         "op_vael_db_query_one_cardinality",
         Function::new(ctx.clone(), |ctx, rid, is_tx, ast, params, opts| {
             dispatch_ast_query(
@@ -3144,7 +3184,9 @@ pub(crate) fn install_modules<'js>(ctx: &Ctx<'js>) -> QjsResult<(Object<'js>, Ob
             )
         })?,
     )?;
-    ops.set(
+    define_own_prop(
+        ctx,
+        &ops,
         "op_vael_db_query_exists",
         Function::new(ctx.clone(), |ctx, rid, is_tx, ast, params, opts| {
             dispatch_ast_query(ctx, AstOpKind::Exists, rid, is_tx, ast, params, opts)
@@ -3152,32 +3194,40 @@ pub(crate) fn install_modules<'js>(ctx: &Ctx<'js>) -> QjsResult<(Object<'js>, Ob
     )?;
 
     migrate::register_ops(ctx, &ops)?;
+    freeze_native(ctx, &ops)?;
 
+    let boot = super::vael::captured_boot_intrinsics(ctx)?;
     let setup: Function<'js> = ctx.eval(
         r#"
-        (function(ops, isProxy, installDb, installMigrate) {
-            const dbHandles = new WeakMap();
-            const weakSet = Function.prototype.call.bind(WeakMap.prototype.set);
-            const weakGet = Function.prototype.call.bind(WeakMap.prototype.get);
-            const db = installDb({
-                ops,
-                isProxy,
-                registerHandle: (handle, meta) => weakSet(dbHandles, handle, meta),
-            });
-            const migrate = installMigrate({
-                ops,
-                isProxy,
-                DbError: db.DbError,
-                getHandle: (handle) => weakGet(dbHandles, handle),
-            });
-            return { db, migrate };
+        (function(ops, isProxy, installDb, installMigrate, boot) {
+            "use strict";
+            const dbHandles = new boot.makeWeakMap();
+            const weakSet = boot.weakMapSet;
+            const weakGet = boot.weakMapGet;
+            const dbHost = boot.objectCreate(null);
+            dbHost.ops = ops;
+            dbHost.isProxy = isProxy;
+            dbHost.WeakMap = boot.makeWeakMap;
+            dbHost.weakMapGet = weakGet;
+            dbHost.weakMapSet = weakSet;
+            dbHost.objectFreeze = boot.objectFreeze;
+            dbHost.registerHandle = (handle, meta) => weakSet(dbHandles, handle, meta);
+            const db = installDb(boot.objectFreeze(dbHost));
+            const migrateHost = boot.objectCreate(null);
+            migrateHost.ops = ops;
+            migrateHost.isProxy = isProxy;
+            migrateHost.DbError = db.DbError;
+            migrateHost.objectFreeze = boot.objectFreeze;
+            migrateHost.getHandle = (handle) => weakGet(dbHandles, handle);
+            const migrate = installMigrate(boot.objectFreeze(migrateHost));
+            return { __proto__: null, db, migrate };
         })
         "#,
     )?;
     let install_db: Function<'js> = ctx.eval(vaeljs_builtins::db::INSTALLER_SOURCE)?;
     let install_migrate: Function<'js> = ctx.eval(vaeljs_builtins::db::MIGRATE_INSTALLER_SOURCE)?;
     let is_proxy_fn = Function::new(ctx.clone(), |v: Value<'_>| v.is_proxy())?;
-    let bundle: Object<'js> = setup.call((ops, is_proxy_fn, install_db, install_migrate))?;
+    let bundle: Object<'js> = setup.call((ops, is_proxy_fn, install_db, install_migrate, boot))?;
     let db_obj: Object<'js> = bundle.get("db")?;
     let migrate_obj: Object<'js> = bundle.get("migrate")?;
     Ok((db_obj, migrate_obj))

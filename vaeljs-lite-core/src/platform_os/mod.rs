@@ -41,6 +41,7 @@ use crate::native::freeze_native;
 use crate::native::make_coded_error;
 #[cfg(all(feature = "vael-darwin", not(target_arch = "wasm32")))]
 use crate::native::parse_options;
+use crate::native::throw_coded_error;
 #[cfg(all(
     not(target_arch = "wasm32"),
     any(
@@ -50,7 +51,6 @@ use crate::native::parse_options;
     )
 ))]
 use crate::native::with_uint8_array_bytes_non_shared;
-use crate::native::{set_null_proto, throw_coded_error};
 
 #[cfg(all(feature = "vael-darwin", not(target_arch = "wasm32")))]
 pub(super) mod darwin;
@@ -108,9 +108,7 @@ pub(super) fn define_method<'js>(
 }
 
 pub(super) fn new_null_obj<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
-    let obj = Object::new(ctx.clone())?;
-    set_null_proto(ctx, &obj)?;
-    Ok(obj)
+    crate::native::new_null_proto_object(ctx)
 }
 
 pub(super) fn freeze_obj<'js>(ctx: &Ctx<'js>, obj: Object<'js>) -> Result<Value<'js>> {
@@ -469,27 +467,10 @@ macro_rules! platform_module_def {
                 ctx: &rquickjs::Ctx<'js>,
                 exports: &rquickjs::module::Exports<'js>,
             ) -> rquickjs::Result<()> {
-                let state = ctx
-                    .userdata::<crate::vael::VaelState>()
-                    .ok_or(rquickjs::Error::Unknown)?;
-                let Some(obj) = state.$field.as_ref() else {
-                    return Err(crate::native::throw_coded_error(
-                        ctx,
-                        None,
-                        "VAEL_UNSUPPORTED_PLATFORM",
-                        concat!(
-                            "module ",
-                            stringify!($spec),
-                            " is unavailable in this sandbox"
-                        ),
-                    ));
+                let _ = |s: &crate::vael::VaelState| {
+                    let _ = &s.$field;
                 };
-                let object = obj.clone().restore(ctx)?;
-                for name in $exports {
-                    let val: rquickjs::Value<'js> = object.get(*name)?;
-                    exports.export(*name, val)?;
-                }
-                Ok(())
+                crate::vael::export_platform_builtin(ctx, exports, $spec, $exports)
             }
         }
     };

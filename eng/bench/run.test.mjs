@@ -437,6 +437,37 @@ test("HTTP request timeouts cancel stalled requests and settle workers", () =>
     }
   }));
 
+test("HTTP/2 child classifies unsupported server creation/listen cleanly without masking other errors", () =>
+  withScratch((root) => {
+    const syncThrow = HTTP2_SCRIPT.replace(
+      "    server = http2.createServer();",
+      '    throw Object.assign(new Error("http2 server unsupported"), { code: "ERR_HTTP2_SERVER_UNSUPPORTED" });\n    server = http2.createServer();',
+    );
+    const listenThrow = HTTP2_SCRIPT.replace(
+      "    server = http2.createServer();",
+      '    server = { on() {}, once() {}, listen() { throw Object.assign(new Error("node:http2 server listen() is not implemented"), { code: "ERR_NOT_IMPLEMENTED" }); }, close(cb) { if (cb) cb(); } };\n    if (false) server = http2.createServer();',
+    );
+    const unexpectedThrow = HTTP2_SCRIPT.replace(
+      "    server = http2.createServer();",
+      '    server = { on() {}, once() {}, listen() { throw Object.assign(new Error("permission denied"), { code: "EACCES" }); }, close(cb) { if (cb) cb(); } };\n    if (false) server = http2.createServer();',
+    );
+    for (const [label, source, expectedStatus, needle] of [
+      ["createServer-unsupported", syncThrow, "unsupported", /http2 server unsupported/],
+      ["listen-not-implemented", listenThrow, "unsupported", /not implemented/i],
+      ["listen-unexpected", unexpectedThrow, "error", /permission denied/],
+    ]) {
+      const outcome = runScript(root, label, source, {
+        BENCH_REQUESTS: "1",
+        BENCH_CONCURRENCY: "1",
+        BENCH_REQUEST_TIMEOUT_MS: "2000",
+      });
+      assert.notEqual(outcome.error?.code, "ETIMEDOUT", `${label} hung`);
+      assert.equal(outcome.result?.status, expectedStatus, outcome.stdout + outcome.stderr);
+      const text = expectedStatus === "unsupported" ? outcome.result.reason : outcome.result.error;
+      assert.match(text, needle);
+    }
+  }));
+
 test("all-unsupported public CLI exits exactly 2 and leaves no workspace", () =>
   withScratch((root) => {
     const cliTmp = join(root, "cli-tmp");

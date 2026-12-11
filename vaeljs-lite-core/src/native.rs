@@ -43,33 +43,10 @@ use rquickjs::Array;
         )
     )
 ))]
-use rquickjs::Function;
-#[cfg(any(
-    feature = "vael-archive",
-    feature = "vael-keepass",
-    feature = "vael-crypto",
-    feature = "vael-darwin",
-    feature = "vael-darwin-plist",
-    feature = "vael-exec",
-    feature = "vael-fetch",
-    feature = "vael-fs",
-    feature = "vael-ssh",
-    feature = "vael-win32",
-    feature = "vael-win32-pe",
-    feature = "node-compat",
-    feature = "virtual-fs",
-    all(
-        not(target_arch = "wasm32"),
-        any(
-            feature = "vael-linux",
-            feature = "vael-os",
-            feature = "vael-os-facades"
-        )
-    )
-))]
 use rquickjs::TypedArray;
 use rquickjs::{
-    Ctx, Exception, Object, Promise, Result, String as JsString, Value, object::Property, qjs,
+    Ctx, Exception, Function, Object, Promise, Result, String as JsString, Value, object::Property,
+    qjs,
 };
 
 #[cfg_attr(
@@ -152,6 +129,68 @@ pub(super) fn set_null_proto<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Resul
         });
     }
     Ok(())
+}
+
+/// Allocates a new ECMAScript object with `null` `[[Prototype]]` via
+/// `JS_NewObjectProto(ctx, JS_NULL)`, bypassing `Object.prototype`.
+#[allow(dead_code)]
+pub(super) fn new_null_proto_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    let raw = ctx.as_raw().as_ptr();
+    let val_raw = unsafe { qjs::JS_NewObjectProto(raw, qjs::JS_NULL) };
+    if unsafe { qjs::JS_IsException(val_raw) } {
+        return Err(if ctx.has_exception() {
+            rquickjs::Error::Exception
+        } else {
+            rquickjs::Error::Unknown
+        });
+    }
+    let val = unsafe { Value::from_raw(ctx.clone(), val_raw) };
+    val.into_object().ok_or(rquickjs::Error::Unknown)
+}
+
+/// Defines an own enumerable, writable, configurable data property on `object`
+/// via `JS_DefinePropertyValueStr`, never invoking prototype setters.
+#[allow(dead_code)]
+pub(super) fn define_own_prop<'js>(
+    ctx: &Ctx<'js>,
+    object: &Object<'js>,
+    name: &str,
+    value: impl rquickjs::IntoJs<'js>,
+) -> Result<()> {
+    let c_key = std::ffi::CString::new(name).map_err(|_| rquickjs::Error::Unknown)?;
+    let js_val = value.into_js(ctx)?;
+    let raw = ctx.as_raw().as_ptr();
+    let rc = unsafe {
+        qjs::JS_DefinePropertyValueStr(
+            raw,
+            object.as_raw(),
+            c_key.as_ptr(),
+            qjs::JS_DupValue(raw, js_val.as_raw()),
+            qjs::JS_PROP_C_W_E as i32,
+        )
+    };
+    if rc < 0 {
+        return Err(if ctx.has_exception() {
+            rquickjs::Error::Exception
+        } else {
+            rquickjs::Error::Unknown
+        });
+    }
+    Ok(())
+}
+
+/// Defines an own named, length-tagged native function property on `object` via
+/// `JS_DefinePropertyValueStr`, never invoking prototype setters.
+#[allow(dead_code)]
+pub(super) fn define_own_method<'js>(
+    ctx: &Ctx<'js>,
+    object: &Object<'js>,
+    name: &str,
+    func: Function<'js>,
+    length: usize,
+) -> Result<()> {
+    let func = func.with_name(name)?.with_length(length)?;
+    define_own_prop(ctx, object, name, func)
 }
 
 /// Freezes `object` using QuickJS's native `JS_FreezeObject` without

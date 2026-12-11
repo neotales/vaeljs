@@ -6,15 +6,16 @@ function createVaelEnv(host) {
     const makeRangeError = RangeError;
     const makeProxy = Proxy;
     const makeRegExp = RegExp;
-    const freeze = Object.freeze;
+    const freeze = typeof host.objectFreeze === "function" ? host.objectFreeze : Object.freeze;
     const defineProperty = Object.defineProperty;
     const objectCreate = Object.create;
     const objectKeys = Object.keys;
     const hasOwn = Object.hasOwn;
     const arrayIsArray = Array.isArray;
     const numberIsSafeInteger = Number.isSafeInteger;
-    const jsonParse = JSON.parse;
-    const jsonStringify = JSON.stringify;
+    const jsonParse = typeof host.jsonParse === "function" ? host.jsonParse : JSON.parse;
+    const jsonStringify =
+        typeof host.jsonStringify === "function" ? host.jsonStringify : JSON.stringify;
     const MAX_COMMAND_TIMEOUT_MS = 86400000;
     const MAX_COMMAND_MAX_SIZE = 67108864;
     const URL_LIKE_RE = makeRegExp("^[a-zA-Z][a-zA-Z0-9+.-]*://");

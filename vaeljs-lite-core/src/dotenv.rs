@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 
 use rquickjs::{
-    Array, Class, Constructor, Ctx, Exception, Function, JsLifetime, Object, Result, Value,
+    Array, Class, Constructor, Ctx, Function, JsLifetime, Object, Result, Value,
     class::{JsClass, Readable, Trace, Tracer},
     function::Rest,
     module::ModuleDef,
@@ -17,7 +17,7 @@ use vaeljs_std::dotenv::{
     DotenvDocument, DotenvInvalid, DotenvNode, DotenvSpan, parse, parse_document, stringify_pairs,
 };
 
-use crate::native::{freeze_native, set_null_proto};
+use crate::native::{define_own_prop, freeze_native, new_null_proto_object, set_null_proto};
 
 /// Canonical module specifier for `vael:dotenv`.
 pub(super) const SPECIFIER: &str = vaeljs_std::dotenv::SPECIFIER;
@@ -433,69 +433,169 @@ fn host_doc_to_exports<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
 /// Creates the frozen public registry object for `vael:dotenv`.
 pub(super) fn object<'js>(ctx: &Ctx<'js>, env_obj: Option<&Object<'js>>) -> Result<Object<'js>> {
     let factory: Function<'js> = ctx.eval(FACTORY_SOURCE)?;
-    let host = Object::new(ctx.clone())?;
-    set_null_proto(ctx, &host)?;
+    let host = new_null_proto_object(ctx)?;
     match env_obj {
-        Some(e) => host.set("env", e.clone())?,
-        None => host.set("env", Value::new_null(ctx.clone()))?,
+        Some(e) => define_own_prop(ctx, &host, "env", e.clone())?,
+        None => define_own_prop(ctx, &host, "env", Value::new_null(ctx.clone()))?,
     }
-    host.set("parse", Function::new(ctx.clone(), host_parse)?)?;
-    host.set(
+    define_own_prop(ctx, &host, "parse", Function::new(ctx.clone(), host_parse)?)?;
+    define_own_prop(
+        ctx,
+        &host,
         "parseDocument",
         Function::new(ctx.clone(), host_parse_document)?,
     )?;
-    host.set(
+    define_own_prop(
+        ctx,
+        &host,
         "stringifyPairs",
         Function::new(ctx.clone(), host_stringify_pairs)?,
     )?;
-    host.set("docCreate", Function::new(ctx.clone(), host_doc_create)?)?;
-    host.set("docLength", Function::new(ctx.clone(), host_doc_length)?)?;
-    host.set("docSource", Function::new(ctx.clone(), host_doc_source)?)?;
-    host.set("docAt", Function::new(ctx.clone(), host_doc_at)?)?;
-    host.set("docNodes", Function::new(ctx.clone(), host_doc_nodes)?)?;
-    host.set("docGet", Function::new(ctx.clone(), host_doc_get)?)?;
-    host.set("docHas", Function::new(ctx.clone(), host_doc_has)?)?;
-    host.set("docSet", Function::new(ctx.clone(), host_doc_set)?)?;
-    host.set("docRemove", Function::new(ctx.clone(), host_doc_remove)?)?;
-    host.set("docKeys", Function::new(ctx.clone(), host_doc_keys)?)?;
-    host.set(
+    define_own_prop(
+        ctx,
+        &host,
+        "docCreate",
+        Function::new(ctx.clone(), host_doc_create)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "docLength",
+        Function::new(ctx.clone(), host_doc_length)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "docSource",
+        Function::new(ctx.clone(), host_doc_source)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "docAt",
+        Function::new(ctx.clone(), host_doc_at)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "docNodes",
+        Function::new(ctx.clone(), host_doc_nodes)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "docGet",
+        Function::new(ctx.clone(), host_doc_get)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "docHas",
+        Function::new(ctx.clone(), host_doc_has)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "docSet",
+        Function::new(ctx.clone(), host_doc_set)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "docRemove",
+        Function::new(ctx.clone(), host_doc_remove)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "docKeys",
+        Function::new(ctx.clone(), host_doc_keys)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
         "docComments",
         Function::new(ctx.clone(), host_doc_comments)?,
     )?;
-    host.set(
+    define_own_prop(
+        ctx,
+        &host,
         "docAddBlank",
         Function::new(ctx.clone(), host_doc_add_blank)?,
     )?;
-    host.set(
+    define_own_prop(
+        ctx,
+        &host,
         "docAddComment",
         Function::new(ctx.clone(), host_doc_add_comment)?,
     )?;
-    host.set(
+    define_own_prop(
+        ctx,
+        &host,
         "docAddInlineComment",
         Function::new(ctx.clone(), host_doc_add_inline_comment)?,
     )?;
-    host.set(
+    define_own_prop(
+        ctx,
+        &host,
         "docAddVariable",
         Function::new(ctx.clone(), host_doc_add_variable)?,
     )?;
-    host.set(
+    define_own_prop(
+        ctx,
+        &host,
         "docAddExportedVariable",
         Function::new(ctx.clone(), host_doc_add_exported_variable)?,
     )?;
-    host.set("docMerge", Function::new(ctx.clone(), host_doc_merge)?)?;
-    host.set(
+    define_own_prop(
+        ctx,
+        &host,
+        "docMerge",
+        Function::new(ctx.clone(), host_doc_merge)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
         "docFirstInvalid",
         Function::new(ctx.clone(), host_doc_first_invalid)?,
     )?;
-    host.set("docToPairs", Function::new(ctx.clone(), host_doc_to_pairs)?)?;
-    host.set(
+    define_own_prop(
+        ctx,
+        &host,
+        "docToPairs",
+        Function::new(ctx.clone(), host_doc_to_pairs)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
         "docToString",
         Function::new(ctx.clone(), host_doc_to_string)?,
     )?;
-    host.set(
+    define_own_prop(
+        ctx,
+        &host,
         "docToExports",
         Function::new(ctx.clone(), host_doc_to_exports)?,
     )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "objectFreeze",
+        super::vael::captured_object_freeze(ctx)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "jsonParse",
+        super::vael::captured_json_parse(ctx)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "jsonStringify",
+        super::vael::captured_json_stringify(ctx)?,
+    )?;
+    freeze_native(ctx, &host)?;
     let module: Object<'js> = factory.call((host,))?;
     freeze_native(ctx, &module)?;
     Ok(module)
@@ -513,20 +613,6 @@ impl ModuleDef for DotenvModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let Some(dotenv) = state.dotenv.as_ref() else {
-            return Err(Exception::throw_reference(
-                ctx,
-                "`vael:dotenv` is not available in this runtime",
-            ));
-        };
-        let object = dotenv.clone().restore(ctx)?;
-        for name in EXPORTS {
-            let value: Value<'js> = object.get(*name)?;
-            exports.export(*name, value)?;
-        }
-        Ok(())
+        super::vael::export_builtin_ref(ctx, exports, SPECIFIER, EXPORTS)
     }
 }

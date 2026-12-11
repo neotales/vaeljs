@@ -126,76 +126,78 @@
     // Boot-captured intrinsics. Private Worker/MessagePort handles live in these
     // WeakMaps, and every lookup uses the captured prototype methods so a
     // replaced global or prototype cannot forge a host handle or spoof brands.
-    const weakMapGetIntrinsic = WeakMap.prototype.get;
-    const weakMapSetIntrinsic = WeakMap.prototype.set;
-    const weakMapHasIntrinsic = WeakMap.prototype.has;
-    const weakMapDeleteIntrinsic = WeakMap.prototype.delete;
-    const weakSetAddIntrinsic = WeakSet.prototype.add;
-    const weakSetHasIntrinsic = WeakSet.prototype.has;
+    const _wtBp = typeof bootProtos === "object" && bootProtos !== null ? bootProtos : null;
+    const _wtEeBp = typeof __vaelBootEeProtos === "object" && __vaelBootEeProtos !== null ? __vaelBootEeProtos : null;
     const reflectApplyIntrinsic = Reflect.apply;
-    const NativeArrayBuffer = ArrayBuffer;
-    const NativeDataView = DataView;
-    const NativeDate = Date;
-    const NativeRegExp = RegExp;
-    const NativeMap = Map;
-    const NativeSet = Set;
-    const NativePromise = Promise;
-    const NativeWeakMap = WeakMap;
-    const NativeWeakSet = WeakSet;
+    const weakMapGetIntrinsic = _wtBp ? _wtBp.weakMapGet : WeakMap.prototype.get;
+    const weakMapSetIntrinsic = _wtBp ? _wtBp.weakMapSet : WeakMap.prototype.set;
+    const weakMapHasIntrinsic = _wtBp ? _wtBp.weakMapHas : WeakMap.prototype.has;
+    const weakMapDeleteIntrinsic = _wtBp ? _wtBp.weakMapDelete : WeakMap.prototype.delete;
+    const weakSetAddIntrinsic = _wtBp ? _wtBp.weakSetAdd : WeakSet.prototype.add;
+    const weakSetHasIntrinsic = _wtBp ? _wtBp.weakSetHas : WeakSet.prototype.has;
+    const NativeArrayBuffer = _wtBp ? _wtBp.NativeArrayBuffer : ArrayBuffer;
+    const NativeDataView = _wtBp ? _wtBp.NativeDataView : DataView;
+    const NativeDate = _wtBp ? _wtBp.NativeDate : Date;
+    const NativeRegExp = _wtBp ? _wtBp.NativeRegExp : RegExp;
+    const NativeMap = _wtBp ? _wtBp.NativeMap : Map;
+    const NativeSet = _wtBp ? _wtBp.NativeSet : Set;
+    const NativePromise = _wtBp ? _wtBp.NativePromise : Promise;
+    const NativeWeakMap = _wtBp ? _wtBp.NativeWeakMap : WeakMap;
+    const NativeWeakSet = _wtBp ? _wtBp.NativeWeakSet : WeakSet;
     const NativeUint8Array = makeUint8Array;
     const uncloneableValues = new NativeWeakSet();
     const untransferableValues = new NativeWeakSet();
-    const arrayCtor = Array;
-    const numberCtor = Number;
-    const stringCtor = String;
+    const arrayCtor = _wtBp ? _wtBp.NativeArray : Array;
+    const numberCtor = _wtBp ? _wtBp.NativeNumber : Number;
+    const stringCtor = _wtBp ? _wtBp.NativeString : String;
     const mathCeil = Math.ceil;
     const mathFloor = Math.floor;
     const mathMin = Math.min;
-    const numberIsNaN = Number.isNaN;
-    const numberIsSafeInteger = Number.isSafeInteger;
+    const numberIsNaN = bootNumberIsNaN;
+    const numberIsSafeInteger = bootNumberIsSafeInteger;
     const objectIsIntrinsic = Object.is;
-    const bigIntCtor = BigInt;
+    const bigIntCtor = _wtBp ? _wtBp.NativeBigInt : BigInt;
     const jsonStringify = JSON.stringify;
     const jsonParse = JSON.parse;
-    const arrayFromIntrinsic = Array.from;
-    const arrayJoinIntrinsic = fnCallBind(Array.prototype.join);
-    const arraySliceIntrinsic = fnCallBind(Array.prototype.slice);
-    const arrayFilterIntrinsic = fnCallBind(Array.prototype.filter);
-    const arrayIndexOfIntrinsic = fnCallBind(Array.prototype.indexOf);
-    const arrayShiftIntrinsic = fnCallBind(Array.prototype.shift);
-    const mapIterProtoNext = fnCallBind(getPrototypeOf(new NativeMap().entries()).next);
-    const setIterProtoNext = fnCallBind(getPrototypeOf(new NativeSet().values()).next);
+    const arrayFromIntrinsic = bootArrayFrom;
+    const arrayJoinIntrinsic = _wtBp ? _wtBp.arrayJoinIntrinsic : fnCallBind(Array.prototype.join);
+    const arraySliceIntrinsic = _wtBp ? _wtBp.arraySliceIntrinsic : fnCallBind(Array.prototype.slice);
+    const arrayFilterIntrinsic = _wtBp ? _wtBp.arrayFilterIntrinsic : fnCallBind(Array.prototype.filter);
+    const arrayIndexOfIntrinsic = _wtBp ? _wtBp.arrayIndexOfIntrinsic : fnCallBind(Array.prototype.indexOf);
+    const arrayShiftIntrinsic = _wtBp ? _wtBp.arrayShiftIntrinsic : fnCallBind(Array.prototype.shift);
+    const mapIterProtoNext = _wtBp ? _wtBp.mapIterProtoNext : fnCallBind(getPrototypeOf(new NativeMap().entries()).next);
+    const setIterProtoNext = _wtBp ? _wtBp.setIterProtoNext : fnCallBind(getPrototypeOf(new NativeSet().values()).next);
     const objectFreezeIntrinsic = Object.freeze;
-    const promiseThenIntrinsic = fnCallBind(NativePromise.prototype.then);
-    const promiseResolveIntrinsic = NativePromise.resolve.bind(NativePromise);
-    const eeEmitIntrinsic = fnCallBind(EventEmitter.prototype.emit);
+    const promiseThenIntrinsic = fnCallBind(_wtBp ? _wtBp.promiseThen : NativePromise.prototype.then);
+    const promiseResolveIntrinsic = _wtBp ? _wtBp.promiseResolveIntrinsic : NativePromise.resolve.bind(NativePromise);
+    const eeEmitIntrinsic = _wtEeBp ? _wtEeBp.emit : fnCallBind(EventEmitter.prototype.emit);
     function arrayAppend(arr, value) {
         defineDataProp(arr, arr.length, value);
     }
-    const abDetachedGet = (() => {
+    const abDetachedGet = _wtBp ? _wtBp.abDetachedGet : (() => {
         const desc = getOwnPropertyDescriptor(arrayBufferProto, "detached");
         return desc && typeof desc.get === "function" ? fnCallBind(desc.get) : null;
     })();
-    const abTransferIntrinsic = typeof arrayBufferProto.transfer === "function"
+    const abTransferIntrinsic = _wtBp ? _wtBp.abTransferIntrinsic : (typeof arrayBufferProto.transfer === "function"
         ? fnCallBind(arrayBufferProto.transfer)
-        : null;
-    const abSliceIntrinsic = fnCallBind(arrayBufferProto.slice);
-    const taLengthOf = fnCallBind(getOwnPropertyDescriptor(typedArrayProto, "length").get);
-    const dateGetTimeIntrinsic = fnCallBind(NativeDate.prototype.getTime);
-    const regExpSourceGet = fnCallBind(getOwnPropertyDescriptor(NativeRegExp.prototype, "source").get);
-    const regExpFlagsGet = fnCallBind(getOwnPropertyDescriptor(NativeRegExp.prototype, "flags").get);
-    const mapSizeGet = fnCallBind(getOwnPropertyDescriptor(NativeMap.prototype, "size").get);
-    const mapGetIntrinsic = fnCallBind(NativeMap.prototype.get);
-    const mapSetIntrinsic = fnCallBind(NativeMap.prototype.set);
-    const mapHasIntrinsic = fnCallBind(NativeMap.prototype.has);
-    const mapDeleteIntrinsic = fnCallBind(NativeMap.prototype.delete);
-    const mapValuesIntrinsic = fnCallBind(NativeMap.prototype.values);
-    const mapEntriesIntrinsic = fnCallBind(NativeMap.prototype.entries);
-    const setSizeGet = fnCallBind(getOwnPropertyDescriptor(NativeSet.prototype, "size").get);
-    const setAddIntrinsic = fnCallBind(NativeSet.prototype.add);
-    const setHasIntrinsic = fnCallBind(NativeSet.prototype.has);
-    const setDeleteIntrinsic = fnCallBind(NativeSet.prototype.delete);
-    const setValuesIntrinsic = fnCallBind(NativeSet.prototype.values);
+        : null);
+    const abSliceIntrinsic = _wtBp ? _wtBp.abSliceIntrinsic : fnCallBind(arrayBufferProto.slice);
+    const taLengthOf = _wtBp ? _wtBp.taLengthOf : fnCallBind(getOwnPropertyDescriptor(typedArrayProto, "length").get);
+    const dateGetTimeIntrinsic = _wtBp ? _wtBp.dateGetTimeIntrinsic : fnCallBind(NativeDate.prototype.getTime);
+    const regExpSourceGet = _wtBp ? _wtBp.regExpSourceGet : fnCallBind(getOwnPropertyDescriptor(NativeRegExp.prototype, "source").get);
+    const regExpFlagsGet = _wtBp ? _wtBp.regExpFlagsGet : fnCallBind(getOwnPropertyDescriptor(NativeRegExp.prototype, "flags").get);
+    const mapSizeGet = _wtBp ? _wtBp.mapSizeGet : fnCallBind(getOwnPropertyDescriptor(NativeMap.prototype, "size").get);
+    const mapGetIntrinsic = _wtBp ? _wtBp.mapGetIntrinsic : fnCallBind(NativeMap.prototype.get);
+    const mapSetIntrinsic = _wtBp ? _wtBp.mapSetIntrinsic : fnCallBind(NativeMap.prototype.set);
+    const mapHasIntrinsic = _wtBp ? _wtBp.mapHasIntrinsic : fnCallBind(NativeMap.prototype.has);
+    const mapDeleteIntrinsic = _wtBp ? _wtBp.mapDeleteIntrinsic : fnCallBind(NativeMap.prototype.delete);
+    const mapValuesIntrinsic = _wtBp ? _wtBp.mapValuesIntrinsic : fnCallBind(NativeMap.prototype.values);
+    const mapEntriesIntrinsic = _wtBp ? _wtBp.mapEntriesIntrinsic : fnCallBind(NativeMap.prototype.entries);
+    const setSizeGet = _wtBp ? _wtBp.setSizeGet : fnCallBind(getOwnPropertyDescriptor(NativeSet.prototype, "size").get);
+    const setAddIntrinsic = _wtBp ? _wtBp.setAddIntrinsic : fnCallBind(NativeSet.prototype.add);
+    const setHasIntrinsic = _wtBp ? _wtBp.setHasIntrinsic : fnCallBind(NativeSet.prototype.has);
+    const setDeleteIntrinsic = _wtBp ? _wtBp.setDeleteIntrinsic : fnCallBind(NativeSet.prototype.delete);
+    const setValuesIntrinsic = _wtBp ? _wtBp.setValuesIntrinsic : fnCallBind(NativeSet.prototype.values);
     const stringCharCodeAt = fnCallBind(String.prototype.charCodeAt);
     const workerEnvironmentData = new NativeMap();
 
@@ -204,13 +206,14 @@
     // fail closed without trusting user-mutable Error accessors.
     const captureCallerStack = (() => {
         if (isV8) return () => null;
-        const NativeError = makeError;
-        const stackGetter = getOwnPropertyDescriptor(NativeError.prototype, "stack")?.get;
-        const bootPrepare = getOwnPropertyDescriptor(NativeError, "prepareStackTrace");
-        const bootLimit = getOwnPropertyDescriptor(NativeError, "stackTraceLimit");
-        const bootPrepareGet = bootPrepare && bootPrepare.get;
-        const bootLimitGet = bootLimit && bootLimit.get;
-        const bootLimitSet = bootLimit && bootLimit.set;
+        const NativeError = _wtBp ? _wtBp.NativeError : makeError;
+        const _esi = typeof bootErrorStackInfo === "object" && bootErrorStackInfo !== null ? bootErrorStackInfo : null;
+        const stackGetter = _esi ? _esi.stackGetter : getOwnPropertyDescriptor(NativeError.prototype, "stack")?.get;
+        const bootPrepare = _esi ? _esi.bootPrepare : getOwnPropertyDescriptor(NativeError, "prepareStackTrace");
+        const bootLimit = _esi ? _esi.bootLimit : getOwnPropertyDescriptor(NativeError, "stackTraceLimit");
+        const bootPrepareGet = _esi ? _esi.bootPrepareGet : (bootPrepare && bootPrepare.get);
+        const bootLimitGet = _esi ? _esi.bootLimitGet : (bootLimit && bootLimit.get);
+        const bootLimitSet = _esi ? _esi.bootLimitSet : (bootLimit && bootLimit.set);
         const POS_INF = 1 / 0;
         const NEG_INF = -1 / 0;
         const MIN_STACK_LIMIT = 16;
@@ -226,8 +229,8 @@
             if (typeof getter !== "function") return undefined;
             return reflectApplyIntrinsic(getter, target, []);
         }
-        let bootLimitRaised = false;
-        if (typeof bootLimitSet === "function") {
+        let bootLimitRaised = _esi ? _esi.bootLimitRaised : false;
+        if (!_esi && typeof bootLimitSet === "function") {
             try {
                 reflectApplyIntrinsic(bootLimitSet, NativeError, [TARGET_STACK_LIMIT]);
                 if (typeof bootLimitGet === "function") {
@@ -237,13 +240,13 @@
                     bootLimitRaised = true;
                 }
             } catch (_err) {}
-        } else if (bootLimit && bootLimit.writable === true) {
+        } else if (!_esi && bootLimit && bootLimit.writable === true) {
             try {
                 NativeError.stackTraceLimit = TARGET_STACK_LIMIT;
                 const current = NativeError.stackTraceLimit;
                 bootLimitRaised = isFinitePositive(current) && current >= TARGET_STACK_LIMIT;
             } catch (_err) {}
-        } else if (bootLimit && isFinitePositive(bootLimit.value) && bootLimit.value >= TARGET_STACK_LIMIT) {
+        } else if (!_esi && bootLimit && isFinitePositive(bootLimit.value) && bootLimit.value >= TARGET_STACK_LIMIT) {
             bootLimitRaised = true;
         }
         function dormantBootPrepare(target, descriptor) {

@@ -221,11 +221,14 @@ function formatSetterKey(attr, index, entry) {
     return `${attr}#${index}:${JSON.stringify(entry.href)}=>${JSON.stringify(entry.new_value)}`;
 }
 
-test("node:url leaks no ambient globals and enforces MAX_URL_BYTES + NUL policy", () => {
-    assert.strictEquals(globalThis.URL, undefined);
-    assert.strictEquals(globalThis.URLSearchParams, undefined);
+test("node:url matches default Web globals, leaks no Node/Deno globals, and enforces MAX_URL_BYTES + NUL policy", () => {
+    assert.strictEquals(globalThis.URL, URL);
+    assert.strictEquals(globalThis.URLSearchParams, URLSearchParams);
     assert.strictEquals(typeof URL, "function");
     assert.strictEquals(typeof URLSearchParams, "function");
+    for (const hidden of ["global", "process", "Buffer", "setImmediate", "clearImmediate", "Deno"]) {
+        assert.strictEquals(globalThis[hidden], undefined, `unexpected globalThis.${hidden}`);
+    }
 
     // VaelJS caps URL inputs at 64 KiB (MAX_URL_BYTES = 65_536) and rejects NUL bytes.
     const prefix = "https://example.com/";

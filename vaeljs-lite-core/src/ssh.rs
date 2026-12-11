@@ -36,8 +36,8 @@ use vaeljs_std::ssh::{
 };
 
 use crate::native::{
-    catch_to_rejected_promise, freeze_native, make_coded_error, parse_options, resolved_promise,
-    set_null_proto, throw_coded_error, with_uint8_array_bytes_ex,
+    catch_to_rejected_promise, define_own_method, define_own_prop, freeze_native, make_coded_error,
+    parse_options, resolved_promise, set_null_proto, throw_coded_error, with_uint8_array_bytes_ex,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::reactor::{CancelHandle, JsOutcome, WorkerPool};
@@ -45,25 +45,34 @@ use crate::reactor::{CancelHandle, JsOutcome, WorkerPool};
 /// Creates the frozen public registry object for `vael:ssh`.
 pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let object = Object::new(ctx.clone())?;
-    object.set(
+    define_own_method(
+        ctx,
+        &object,
         "connect",
-        Function::new(ctx.clone(), connect_async)?
-            .with_name("connect")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), connect_async)?,
+        1,
     )?;
-    object.set(
+    define_own_method(
+        ctx,
+        &object,
         "connectSync",
-        Function::new(ctx.clone(), connect_sync)?
-            .with_name("connectSync")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), connect_sync)?,
+        1,
     )?;
-    object.set("MAX_COMMAND_BYTES", MAX_COMMAND_BYTES as f64)?;
-    object.set("MAX_OUTPUT_BYTES", MAX_OUTPUT_BYTES as f64)?;
-    object.set(
+    define_own_prop(ctx, &object, "MAX_COMMAND_BYTES", MAX_COMMAND_BYTES as f64)?;
+    define_own_prop(ctx, &object, "MAX_OUTPUT_BYTES", MAX_OUTPUT_BYTES as f64)?;
+    define_own_prop(
+        ctx,
+        &object,
         "DEFAULT_CONNECT_TIMEOUT_MS",
         DEFAULT_CONNECT_TIMEOUT_MS as f64,
     )?;
-    object.set("DEFAULT_EXEC_TIMEOUT_MS", DEFAULT_EXEC_TIMEOUT_MS as f64)?;
+    define_own_prop(
+        ctx,
+        &object,
+        "DEFAULT_EXEC_TIMEOUT_MS",
+        DEFAULT_EXEC_TIMEOUT_MS as f64,
+    )?;
     freeze_native(ctx, &object)?;
     Ok(object)
 }
@@ -120,16 +129,12 @@ pub(super) struct SshGcRegistry {
 }
 
 pub(super) fn init_gc_registry<'js>(ctx: &Ctx<'js>) -> Result<Option<SshGcRegistry>> {
-    let fr_val: Value<'js> = ctx.globals().get("FinalizationRegistry")?;
-    let Ok(fr_ctor) = Function::from_value(fr_val) else {
+    let Some((fr_ctor, register_fn, unregister_fn)) = super::vael::ssh_fr_handles(ctx)? else {
         return Ok(None);
     };
-    let fr_proto: Object<'js> = fr_ctor.get("prototype")?;
-    let register_fn: Function<'js> = fr_proto.get("register")?;
-    let unregister_fn: Function<'js> = fr_proto.get("unregister")?;
     let cleanup_fn = Function::new(ctx.clone(), |ctx: Ctx<'js>, id: u32| -> Result<()> {
         if let Some(state) = ctx.userdata::<super::vael::VaelState>() {
-            if let Some(ref gc) = state.ssh_gc {
+            if let Some(ref gc) = *state.ssh_gc.borrow() {
                 gc.tokens.borrow_mut().remove(&id);
             }
             state.ssh_state.borrow_mut().close(id);
@@ -140,8 +145,8 @@ pub(super) fn init_gc_registry<'js>(ctx: &Ctx<'js>) -> Result<Option<SshGcRegist
     let registry_obj: Object<'js> = make_registry.call((fr_ctor, cleanup_fn))?;
     Ok(Some(SshGcRegistry {
         registry: Persistent::save(ctx, registry_obj),
-        register: Persistent::save(ctx, register_fn),
-        unregister: Persistent::save(ctx, unregister_fn),
+        register: register_fn,
+        unregister: unregister_fn,
         tokens: RefCell::new(BTreeMap::new()),
     }))
 }
@@ -150,7 +155,8 @@ fn register_gc<'js>(ctx: &Ctx<'js>, conn: &Object<'js>, id: u32) -> Result<()> {
     let Some(state) = ctx.userdata::<super::vael::VaelState>() else {
         return Ok(());
     };
-    let Some(ref gc) = state.ssh_gc else {
+    let gc_borrow = state.ssh_gc.borrow();
+    let Some(ref gc) = *gc_borrow else {
         return Ok(());
     };
     let token = Object::new(ctx.clone())?;
@@ -168,7 +174,8 @@ fn unregister_gc(ctx: &Ctx<'_>, id: u32) {
     let Some(state) = ctx.userdata::<super::vael::VaelState>() else {
         return;
     };
-    let Some(ref gc) = state.ssh_gc else {
+    let gc_borrow = state.ssh_gc.borrow();
+    let Some(ref gc) = *gc_borrow else {
         return;
     };
     let Some(token) = gc.tokens.borrow_mut().remove(&id) else {
@@ -485,22 +492,11 @@ impl Drop for LiteSshState {
 }
 
 fn symbol_dispose<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
-    let symbol_obj: Object<'js> = ctx.globals().get("Symbol")?;
-    let dispose: Value<'js> = symbol_obj.get("dispose")?;
-    if dispose.is_symbol() {
-        return Ok(dispose);
-    }
-    let for_fn: Function<'js> = symbol_obj.get("for")?;
-    for_fn.call(("Symbol.dispose",))
+    super::vael::symbol_dispose(ctx)
 }
 
 fn symbol_async_dispose<'js>(ctx: &Ctx<'js>) -> Result<Option<Value<'js>>> {
-    let symbol_obj: Object<'js> = ctx.globals().get("Symbol")?;
-    let dispose: Value<'js> = symbol_obj.get("asyncDispose")?;
-    if dispose.is_symbol() {
-        return Ok(Some(dispose));
-    }
-    Ok(None)
+    super::vael::symbol_async_dispose(ctx)
 }
 
 /// Creates the frozen `SshConnection` prototype carrying `[Symbol.dispose]`
@@ -1232,6 +1228,7 @@ fn build_connection_object<'js>(ctx: &Ctx<'js>, id: u32) -> Result<Object<'js>> 
             .ok_or(rquickjs::Error::Unknown)?;
         state
             .ssh_conn_proto
+            .borrow()
             .as_ref()
             .ok_or(rquickjs::Error::Unknown)?
             .clone()
@@ -1972,17 +1969,12 @@ impl ModuleDef for SshModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let Some(ssh) = state.ssh.as_ref() else {
-            return Err(rquickjs::Error::Unknown);
-        };
-        let object = ssh.clone().restore(ctx)?;
-        for name in vaeljs_std::ssh::EXPORTS {
-            let value: Value<'js> = object.get(*name)?;
-            exports.export(*name, value)?;
-        }
-        Ok(())
+        super::vael::export_builtin(
+            ctx,
+            exports,
+            vaeljs_std::ssh::SPECIFIER,
+            vaeljs_std::ssh::EXPORTS,
+            false,
+        )
     }
 }

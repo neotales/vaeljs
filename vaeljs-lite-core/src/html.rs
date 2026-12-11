@@ -182,27 +182,20 @@ pub(super) struct HtmlInit<'js> {
     pub(super) elem_proto: Persistent<Object<'static>>,
     pub(super) class_list_proto: Persistent<Object<'static>>,
     pub(super) error_factory: Persistent<Function<'static>>,
-    pub(super) array_values: Persistent<Function<'static>>,
 }
 
 fn symbol_dispose<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
-    let symbol_obj: Object<'js> = ctx.globals().get("Symbol")?;
-    let dispose: Value<'js> = symbol_obj.get("dispose")?;
-    if dispose.is_symbol() {
-        return Ok(dispose);
-    }
-    let for_fn: Function<'js> = symbol_obj.get("for")?;
-    for_fn.call(("Symbol.dispose",))
+    super::vael::symbol_dispose(ctx)
 }
 
 fn symbol_iterator<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
-    let symbol_obj: Object<'js> = ctx.globals().get("Symbol")?;
-    symbol_obj.get("iterator")
+    super::vael::symbol_iterator(ctx)
 }
 
 fn throw_html_coded(ctx: &Ctx<'_>, code: &str, message: &str) -> rquickjs::Error {
     let factory = ctx.userdata::<super::vael::VaelState>().and_then(|s| {
         s.html_error_factory
+            .borrow()
             .as_ref()
             .map(|f| f.clone().restore(ctx))
     });
@@ -296,6 +289,7 @@ fn wrap_doc<'js>(ctx: &Ctx<'js>, doc_id: DocId) -> Result<Value<'js>> {
             .ok_or(rquickjs::Error::Unknown)?;
         let proto = state
             .html_doc_proto
+            .borrow()
             .as_ref()
             .ok_or(rquickjs::Error::Unknown)?
             .clone()
@@ -314,6 +308,7 @@ fn wrap_elem<'js>(ctx: &Ctx<'js>, doc_id: DocId, node_id: NodeId) -> Result<Valu
             .ok_or(rquickjs::Error::Unknown)?;
         state
             .html_elem_proto
+            .borrow()
             .as_ref()
             .ok_or(rquickjs::Error::Unknown)?
             .clone()
@@ -342,6 +337,7 @@ fn wrap_elems<'js>(ctx: &Ctx<'js>, doc_id: DocId, node_ids: &[NodeId]) -> Result
             .ok_or(rquickjs::Error::Unknown)?;
         state
             .html_elem_proto
+            .borrow()
             .as_ref()
             .ok_or(rquickjs::Error::Unknown)?
             .clone()
@@ -363,6 +359,7 @@ fn wrap_class_list<'js>(ctx: &Ctx<'js>, doc_id: DocId, node_id: NodeId) -> Resul
             .ok_or(rquickjs::Error::Unknown)?;
         state
             .html_class_list_proto
+            .borrow()
             .as_ref()
             .ok_or(rquickjs::Error::Unknown)?
             .clone()
@@ -1345,10 +1342,6 @@ pub(super) fn init<'js>(ctx: &Ctx<'js>) -> Result<HtmlInit<'js>> {
     let class_list_ctor: Function<'js> =
         private_ctor_maker.call(("ClassList", class_list_proto.clone()))?;
 
-    let array_ctor: Object<'js> = ctx.globals().get("Array")?;
-    let array_proto: Object<'js> = array_ctor.get("prototype")?;
-    let array_values: Function<'js> = array_proto.get("values")?;
-
     let module = Object::new(ctx.clone())?;
     set_null_proto(ctx, &module)?;
     let parse_f = Function::new(ctx.clone(), parse_fn)?
@@ -1372,7 +1365,6 @@ pub(super) fn init<'js>(ctx: &Ctx<'js>) -> Result<HtmlInit<'js>> {
         elem_proto: Persistent::save(ctx, elem_proto),
         class_list_proto: Persistent::save(ctx, class_list_proto),
         error_factory: Persistent::save(ctx, error_factory),
-        array_values: Persistent::save(ctx, array_values),
     })
 }
 
@@ -1388,20 +1380,6 @@ impl ModuleDef for HtmlModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let Some(html) = state.html.as_ref() else {
-            return Err(Exception::throw_reference(
-                ctx,
-                "`vael:html` is not available in this runtime",
-            ));
-        };
-        let object = html.clone().restore(ctx)?;
-        for name in EXPORTS {
-            let value: Value<'js> = object.get(*name)?;
-            exports.export(*name, value)?;
-        }
-        Ok(())
+        super::vael::export_builtin_ref(ctx, exports, SPECIFIER, EXPORTS)
     }
 }

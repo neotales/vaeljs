@@ -5,7 +5,7 @@
 // only way to skip it is an explicit `RuntimeOptions::with_worker_host(false)`,
 // which restores the shared Phase 1A transport. The shared implementation stays
 // the engine-neutral fallback used by QuickJS.
-(function installWorkerThreadsHost(root, config) {
+(function installWorkerThreadsHost(root, config, hostEnv) {
     "use strict";
 
     const mod = root["node:worker_threads"];
@@ -13,42 +13,57 @@
     if (mod === null || mod === undefined || events === null || events === undefined) {
         return;
     }
-    const EventEmitter = events.EventEmitter;
-    const ops = Deno.core.ops;
-    const unrefOpPromise = Deno.core.unrefOpPromise;
+    const hasEnv = typeof hostEnv === "object" && hostEnv !== null;
+    const EventEmitter =
+        hasEnv && typeof hostEnv.EventEmitterCtor === "function"
+            ? hostEnv.EventEmitterCtor
+            : typeof root.EventEmitter === "function"
+              ? root.EventEmitter
+              : events.EventEmitter;
+    const ops = hasEnv ? hostEnv.ops : Deno.core.ops;
+    const unrefOpPromise = hasEnv ? hostEnv.unrefOpPromise : Deno.core.unrefOpPromise;
+    const setReportExceptionCallback = hasEnv
+        ? hostEnv.setReportExceptionCallback
+        : (typeof Deno.core.setReportExceptionCallback === "function"
+            ? Deno.core.setReportExceptionCallback.bind(Deno.core)
+            : null);
 
     // Boot-captured intrinsics. Every private handle lookup uses these, so
     // replacing a prototype method after bootstrap cannot forge a worker or a
     // parentPort handle.
-    const apply = Reflect.apply;
-    const weakMapGet = WeakMap.prototype.get;
-    const weakMapSet = WeakMap.prototype.set;
-    const weakMapHas = WeakMap.prototype.has;
-    const WeakMapCtor = WeakMap;
-    const MapCtor = Map;
-    const mapGet = Map.prototype.get;
-    const mapSet = Map.prototype.set;
-    const arrayIsArray = Array.isArray;
-    const objectKeys = Object.keys;
-    const objectCreate = Object.create;
-    const objectFreeze = Object.freeze;
-    const objectProto = Object.prototype;
-    const getPrototypeOf = Object.getPrototypeOf;
-    const setPrototypeOf = Object.setPrototypeOf;
-    const jsonStringify = JSON.stringify;
-    const stringOf = String;
-    const defineProperty = Object.defineProperty;
-    const hasOwnProperty = Object.prototype.hasOwnProperty;
-    const ErrorCtor = Error;
-    const TypeErrorCtor = TypeError;
-    const PromiseCtor = Promise;
-    const promiseResolve = Promise.resolve;
-    const promiseReject = Promise.reject;
-    const promiseThen = Promise.prototype.then;
-    const listenerCountIntrinsic = EventEmitter.prototype.listenerCount;
-    const onceIntrinsic = EventEmitter.prototype.once;
+    const bi = hasEnv && hostEnv.intrinsics ? hostEnv.intrinsics : null;
+    const apply = bi ? bi.apply : Reflect.apply;
+    const weakMapGet = bi ? bi.weakMapGet : WeakMap.prototype.get;
+    const weakMapSet = bi ? bi.weakMapSet : WeakMap.prototype.set;
+    const weakMapHas = bi ? bi.weakMapHas : WeakMap.prototype.has;
+    const WeakMapCtor = bi ? bi.WeakMapCtor : WeakMap;
+    const MapCtor = bi ? bi.MapCtor : Map;
+    const mapGet = bi ? bi.mapGet : Map.prototype.get;
+    const mapSet = bi ? bi.mapSet : Map.prototype.set;
+    const arrayIsArray = bi ? bi.arrayIsArray : Array.isArray;
+    const objectKeys = bi ? bi.objectKeys : Object.keys;
+    const objectCreate = bi ? bi.objectCreate : Object.create;
+    const objectFreeze = bi ? bi.objectFreeze : Object.freeze;
+    const objectProto = bi ? bi.objectProto : Object.prototype;
+    const getPrototypeOf = bi ? bi.getPrototypeOf : Object.getPrototypeOf;
+    const setPrototypeOf = bi ? bi.setPrototypeOf : Object.setPrototypeOf;
+    const jsonStringify = bi ? bi.jsonStringify : JSON.stringify;
+    const stringOf = bi ? bi.stringOf : String;
+    const defineProperty = bi ? bi.defineProperty : Object.defineProperty;
+    const hasOwnProperty = bi ? bi.hasOwnProperty : Object.prototype.hasOwnProperty;
+    const ErrorCtor = bi ? bi.ErrorCtor : Error;
+    const TypeErrorCtor = bi ? bi.TypeErrorCtor : TypeError;
+    const PromiseCtor = bi ? bi.PromiseCtor : Promise;
+    const promiseResolve = bi ? bi.promiseResolve : Promise.resolve;
+    const promiseReject = bi ? bi.promiseReject : Promise.reject;
+    const promiseThen = bi ? bi.promiseThen : Promise.prototype.then;
+    const mathFloor = bi ? bi.mathFloor : Math.floor;
+    const numberIsFinite = bi ? bi.numberIsFinite : Number.isFinite;
+    const numberIsSafeInteger = bi ? bi.numberIsSafeInteger : Number.isSafeInteger;
+    const listenerCountIntrinsic = hasEnv ? hostEnv.listenerCountIntrinsic : EventEmitter.prototype.listenerCount;
+    const onceIntrinsic = hasEnv ? hostEnv.onceIntrinsic : EventEmitter.prototype.once;
     const nodeProcess = root["node:process"];
-    const queueMicrotaskFn = typeof queueMicrotask === "function" ? queueMicrotask : null;
+    const queueMicrotaskFn = hasEnv ? hostEnv.queueMicrotaskFn : (typeof queueMicrotask === "function" ? queueMicrotask : null);
 
     const opSpawn = ops.op_vael_worker_spawn;
     const opPost = ops.op_vael_worker_post;
@@ -679,7 +694,7 @@
                         message: "The \"options.resourceLimits\" argument must be an object",
                     });
                 }
-                for (const key of Object.keys(limits)) {
+                for (const key of objectKeys(limits)) {
                     if (!["codeRangeSizeMb", "stackSizeMb", "maxYoungGenerationSizeMb", "maxOldGenerationSizeMb"].includes(key)) {
                         throw makeBridgeError({
                             class: "Error",
@@ -691,9 +706,9 @@
                 for (const key of ["codeRangeSizeMb", "stackSizeMb", "maxYoungGenerationSizeMb", "maxOldGenerationSizeMb"]) {
                     const mb = limits[key];
                     if (mb === undefined) continue;
-                    const bytes = typeof mb === "number" ? Math.floor(mb * 1024 * 1024) : NaN;
-                    if (typeof mb !== "number" || !Number.isFinite(mb) || mb <= 0
-                        || !Number.isSafeInteger(bytes) || bytes < 1) {
+                    const bytes = typeof mb === "number" ? mathFloor(mb * 1024 * 1024) : NaN;
+                    if (typeof mb !== "number" || !numberIsFinite(mb) || mb <= 0
+                        || !numberIsSafeInteger(bytes) || bytes < 1) {
                         throw makeBridgeError({
                             class: "Error",
                             code: "ERR_INVALID_ARG_VALUE",
@@ -918,12 +933,12 @@
             return sharedReceiveMessageOnPort(port);
         };
     }
-    if (config.isMainThread === false && typeof Deno.core.setReportExceptionCallback === "function") {
+    if (config.isMainThread === false && typeof setReportExceptionCallback === "function") {
         // `deno_core` routes errors thrown by timers, nextTick callbacks, and
         // other event-loop tasks here. Node turns those into a Worker `error`
         // event and a non-zero exit; record the first one so the host thread can
         // report it after the worker's event loop drains.
-        Deno.core.setReportExceptionCallback((error) => {
+        setReportExceptionCallback((error) => {
             let name = "Error";
             let message = "";
             let stack = "";

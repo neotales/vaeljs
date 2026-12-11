@@ -91,7 +91,7 @@
                     if (code >= 0xd800 && code <= 0xdbff) {
                         if (i + 3 < evenLen) {
                             const nextCode = data[i + 2] | (data[i + 3] << 8);
-                            out += String.fromCharCode(code, nextCode);
+                            out += stringFromCharCode(code, nextCode);
                             i += 4;
                         } else if (newHave === 0) {
                             // Hold unpaired high surrogate when write ends on code-unit boundary.
@@ -101,11 +101,11 @@
                             this.lastNeed = 2;
                             break;
                         } else {
-                            out += String.fromCharCode(code);
+                            out += stringFromCharCode(code);
                             i += 2;
                         }
                     } else {
-                        out += String.fromCharCode(code);
+                        out += stringFromCharCode(code);
                         i += 2;
                     }
                 }
@@ -183,7 +183,7 @@
                     out += host.bufferEncode(this.lastChar.subarray(0, have), this.encoding);
                 } else if (this.encoding === "utf16le") {
                     if (have >= 2) {
-                        out += String.fromCharCode(this.lastChar[0] | (this.lastChar[1] << 8));
+                        out += stringFromCharCode(this.lastChar[0] | (this.lastChar[1] << 8));
                     }
                 } else {
                     out += "\ufffd";

@@ -15,6 +15,10 @@ macro_rules! build_node_compat_factory {
             "(host) => {\n",
             include_str!("node_compat.js"),
             "\n",
+            include_str!("js/fs.js"),
+            "\n",
+            include_str!("js/child_process_sync.js"),
+            "\n",
             include_str!("js/events.js"),
             "\n",
             include_str!("js/worker_threads.js"),
@@ -260,6 +264,561 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = build_node_compat_factory!(concat!(
 pub const NODE_COMPAT_LITE_FACTORY_SOURCE: &str = build_node_compat_factory!(
     "const netMod = null, tlsMod = null, httpMod = null, httpsMod = null, http2Mod = null, dnsMod = null, dnsPromisesMod = null;"
 );
+
+macro_rules! lazy_group_factory {
+    ($bindings:expr, $body:expr, $return_expr:expr) => {
+        concat!(
+            "(deps) => {\n    \"use strict\";\n",
+            r#"    const {
+        host, isV8, hasTimers, hasFsPromises, hasAsyncZlib, hasAsyncCrypto, hasAsyncChildProcess,
+        MAX_CHILD_ARGS, MAX_CHILD_ENV, MAX_MAX_BUFFER, MAX_TO_BYTES, MAX_BLOB_BYTES, BUFFER_CONSTANTS,
+        Blob, Buffer, EventEmitter, File, ReadableStream, Request, URL, WritableStream,
+        abByteLengthOf, addAbortListener, arrayBufferProto, arrayIsArray, assertString,
+        bindAsyncContinuation, createBlobFromPrivateBytes, cryptoMod, defineDataProp,
+        dvBufferOf, dvByteLengthOf, dvByteOffsetOf, fileURLToPath, fnCallBind,
+        formatArgTypeReceived, formatWithOptions, getOwnPropertyDescriptor, getPrototypeOf,
+        hasOwn, inspectFn, installLegacyCallable, isDeepLooseEqual, isDeepStrictEqual,
+        isRealArrayBuffer, isSharedArrayBuffer, makeArrayBuffer,
+        makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap,
+        mathTrunc, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate,
+        objectDefineProperty, objectFreeze, objectKeys, osMeta, osMod, ownOpt, pathMod,
+        processMod, promiseThen, readViewSlice, sabByteLengthOf,
+        scheduleMicrotask, setAdd, setHas, snapshotProcessEnv,
+        stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
+        timersMod, toBuffer, toBytes, typedArrayProto, typedArraySet, typedArraySubarray,
+        validateNonNegInt, weakMapGet, weakMapSet,
+        bootPromiseResolve, bootPromiseReject, bootArrayFrom, bootArrayBufferIsView,
+        bootNumberIsNaN, bootNumberIsSafeInteger, bootNumberParseInt,
+        bootErrorCaptureStackTrace, bootProtos, bootErrorStackInfo, __vaelBootEeProtos,
+        Object, Math, JSON, Reflect, Symbol,
+        WeakMap, WeakSet, Map, Set, Promise, Array, Number, String, Boolean, Date, RegExp,
+        Error, TypeError, RangeError, ArrayBuffer, Uint8Array, DataView, SharedArrayBuffer,
+        BigInt, queueMicrotask
+    } = deps;
+"#,
+            $bindings,
+            "\n",
+            $body,
+            "\n    return ",
+            $return_expr,
+            ";\n}"
+        )
+    };
+}
+
+/// Core-only lazy-loading factory constructing bootstrap Web/Core `node:*`
+/// modules and capturing all JS intrinsics eagerly before any user code runs.
+///
+/// Non-core modules (`fs`, `child_process`, `stream`, `http`, `http2`, `net`,
+/// `tls`, `dns`, `zlib`, `readline`, `worker_threads`, etc.) are constructed on
+/// first access through the host-supplied `loadGroup(group)` callback.
+pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat!(
+    "(host, loadGroup) => {\n",
+    include_str!("node_compat.js"),
+    "\n",
+    r#"
+    let cachedQsParse = null;
+    let cachedQsStringify = null;
+    function qsParse(str, sep, eq, options) {
+        if (cachedQsParse === null) {
+            cachedQsParse = getBuiltinModuleFn("node:querystring").parse;
+        }
+        return cachedQsParse(str, sep, eq, options);
+    }
+    function qsStringify(obj, sep, eq, options) {
+        if (cachedQsStringify === null) {
+            cachedQsStringify = getBuiltinModuleFn("node:querystring").stringify;
+        }
+        return cachedQsStringify(obj, sep, eq, options);
+    }
+"#,
+    include_str!("js/events.js"),
+    "\n",
+    include_str!("js/url.js"),
+    "\n",
+    include_str!("js/util.js"),
+    "\n",
+    include_str!("js/timers.js"),
+    "\n",
+    include_str!("js/stream_web.js"),
+    "\n",
+    include_str!("js/perf_hooks.js"),
+    "\n",
+    include_str!("js/async_hooks.js"),
+    "\n",
+    include_str!("js/web_fetch.js"),
+    "\n",
+    r#"
+    const hasOwnIntrinsic = Object.hasOwn;
+    const startsWithIntrinsic = String.prototype.startsWith;
+    const reflectApplyIntrinsic = Reflect.apply;
+
+    const __vaelBootEeProtos = objectFreeze({
+        emit: fnCallBind(EventEmitter.prototype.emit),
+    });
+
+    const coreModules = objectCreate(null);
+    coreModules["node:path"] = pathMod;
+    coreModules["node:path/posix"] = pathPosix;
+    coreModules["node:path/win32"] = pathWin32;
+    coreModules["node:os"] = osMod;
+    coreModules["node:process"] = processMod;
+    coreModules["node:buffer"] = bufferMod;
+    coreModules["node:url"] = urlMod;
+    coreModules["node:crypto"] = cryptoMod;
+    coreModules["node:events"] = eventsMod;
+    coreModules["node:util"] = utilMod;
+    coreModules["node:util/types"] = utilTypesMod;
+    coreModules["node:stream/web"] = streamWebMod;
+    coreModules["node:perf_hooks"] = perfHooksMod;
+    coreModules["node:async_hooks"] = asyncHooksMod;
+    if (hasTimers) {
+        coreModules["node:timers"] = timersMod;
+        coreModules["node:timers/promises"] = timersPromisesMod;
+    }
+
+    const lazySpecToGroup = objectCreate(null);
+    lazySpecToGroup["node:fs"] = "fs";
+    if (hasFsPromises) {
+        lazySpecToGroup["node:fs/promises"] = "fs";
+    }
+    lazySpecToGroup["node:child_process"] = "child_process";
+    lazySpecToGroup["node:stream"] = "stream";
+    lazySpecToGroup["node:stream/promises"] = "stream";
+    lazySpecToGroup["node:stream/consumers"] = "stream";
+    lazySpecToGroup["node:string_decoder"] = "string_decoder";
+    lazySpecToGroup["node:assert"] = "assert";
+    lazySpecToGroup["node:assert/strict"] = "assert";
+    lazySpecToGroup["node:console"] = "console";
+    lazySpecToGroup["node:diagnostics_channel"] = "diagnostics_channel";
+    lazySpecToGroup["node:querystring"] = "querystring";
+    lazySpecToGroup["node:constants"] = "constants";
+    lazySpecToGroup["node:module"] = "module";
+    lazySpecToGroup["node:v8"] = "v8";
+    lazySpecToGroup["node:readline"] = "readline";
+    lazySpecToGroup["node:readline/promises"] = "readline";
+    lazySpecToGroup["node:zlib"] = "zlib";
+    lazySpecToGroup["node:tty"] = "tty";
+    lazySpecToGroup["node:worker_threads"] = "worker_threads";
+    if (isV8) {
+        lazySpecToGroup["node:net"] = "net";
+        lazySpecToGroup["node:tls"] = "tls";
+        lazySpecToGroup["node:http"] = "http";
+        lazySpecToGroup["node:https"] = "http";
+        lazySpecToGroup["node:dns"] = "dns";
+        lazySpecToGroup["node:dns/promises"] = "dns";
+        if (typeof host.http2Connect === "function") {
+            lazySpecToGroup["node:http2"] = "http2";
+        }
+    }
+
+    const loadedGroups = objectCreate(null);
+    const loadedInternals = objectCreate(null);
+    const loadedModules = objectCreate(null);
+    let createRequireHook = null;
+    let workerHostInitHook = null;
+
+    const NativeSymbolCtor = Symbol;
+    const bootObjectFacade = objectFreeze({
+        __proto__: null,
+        create: objectCreate,
+        defineProperty: objectDefineProperty,
+        freeze: objectFreeze,
+        getOwnPropertyDescriptor,
+        getOwnPropertySymbols: Object.getOwnPropertySymbols,
+        hasOwn: Object.hasOwn,
+        is: Object.is,
+        keys: objectKeys,
+        prototype: Object.prototype,
+        setPrototypeOf: Object.setPrototypeOf,
+    });
+    const bootMathFacade = objectFreeze({
+        __proto__: null,
+        ceil: Math.ceil,
+        floor: Math.floor,
+        max: Math.max,
+        min: Math.min,
+    });
+    const bootJsonFacade = objectFreeze({
+        __proto__: null,
+        parse: JSON.parse,
+        stringify: JSON.stringify,
+    });
+    const bootReflectFacade = objectFreeze({
+        __proto__: null,
+        apply: Reflect.apply,
+        construct: Reflect.construct,
+    });
+    const bootSymbolFacade = objectAssignSymbol();
+    function objectAssignSymbol() {
+        const sym = (...args) => reflectApplyIntrinsic(NativeSymbolCtor, undefined, args);
+        sym.asyncDispose = NativeSymbolCtor.asyncDispose;
+        sym.asyncIterator = NativeSymbolCtor.asyncIterator;
+        sym.dispose = NativeSymbolCtor.dispose;
+        sym.for = NativeSymbolCtor.for.bind(NativeSymbolCtor);
+        sym.iterator = NativeSymbolCtor.iterator;
+        return objectFreeze(sym);
+    }
+
+    const coreDeps = objectFreeze({
+        __proto__: null,
+        host, isV8, hasTimers, hasFsPromises, hasAsyncZlib, hasAsyncCrypto, hasAsyncChildProcess,
+        MAX_CHILD_ARGS, MAX_CHILD_ENV, MAX_MAX_BUFFER, MAX_TO_BYTES, MAX_BLOB_BYTES, BUFFER_CONSTANTS,
+        Blob, Buffer, EventEmitter,
+        File: webFetchExports.File,
+        ReadableStream,
+        Request: webFetchExports.Request,
+        URL, WritableStream,
+        abByteLengthOf, addAbortListener, arrayBufferProto, arrayIsArray, assertString,
+        bindAsyncContinuation, createBlobFromPrivateBytes, cryptoMod, defineDataProp,
+        dvBufferOf, dvByteLengthOf, dvByteOffsetOf, fileURLToPath, fnCallBind,
+        formatArgTypeReceived, formatWithOptions, getOwnPropertyDescriptor, getPrototypeOf,
+        hasOwn, inspectFn, installLegacyCallable, isDeepLooseEqual, isDeepStrictEqual,
+        isRealArrayBuffer, isSharedArrayBuffer, makeArrayBuffer,
+        makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap,
+        mathTrunc, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate,
+        objectDefineProperty, objectFreeze, objectKeys, osMeta, osMod, ownOpt, pathMod,
+        processMod, promiseThen, readViewSlice, sabByteLengthOf,
+        scheduleMicrotask, setAdd, setHas, snapshotProcessEnv,
+        stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
+        timersMod, toBuffer, toBytes, typedArrayProto, typedArraySet, typedArraySubarray,
+        validateNonNegInt, weakMapGet, weakMapSet,
+        bootPromiseResolve, bootPromiseReject, bootArrayFrom, bootArrayBufferIsView,
+        bootNumberIsNaN, bootNumberIsSafeInteger, bootNumberParseInt,
+        bootErrorCaptureStackTrace, bootProtos, bootErrorStackInfo, __vaelBootEeProtos,
+        Object: bootObjectFacade,
+        Math: bootMathFacade,
+        JSON: bootJsonFacade,
+        Reflect: bootReflectFacade,
+        Symbol: bootSymbolFacade,
+        WeakMap: bootProtos.NativeWeakMap,
+        WeakSet: bootProtos.NativeWeakSet,
+        Map: bootProtos.NativeMap,
+        Set: bootProtos.NativeSet,
+        Promise: bootProtos.NativePromise,
+        Array: bootProtos.NativeArray,
+        Number: bootProtos.NativeNumber,
+        String: bootProtos.NativeString,
+        Boolean,
+        Date: bootProtos.NativeDate,
+        RegExp: bootProtos.NativeRegExp,
+        Error: bootProtos.NativeError,
+        TypeError: makeTypeError,
+        RangeError: makeRangeError,
+        ArrayBuffer: bootProtos.NativeArrayBuffer,
+        Uint8Array: makeUint8Array,
+        DataView: bootProtos.NativeDataView,
+        SharedArrayBuffer: typeof SharedArrayBuffer === "function" ? SharedArrayBuffer : undefined,
+        BigInt: bootProtos.NativeBigInt,
+        queueMicrotask: bootQueueMicrotask,
+        _getBuiltin: (spec) => getBuiltinModuleFn(spec),
+        _getInternal: (groupName) => {
+            ensureGroup(groupName);
+            return loadedInternals[groupName];
+        },
+        _applyModuleHook: (mod) => {
+            if (typeof createRequireHook === "function") {
+                mod.createRequire = createRequireHook;
+            }
+            objectFreeze(mod);
+        },
+        _applyWorkerHostInit: (mod) => {
+            if (typeof workerHostInitHook === "function") {
+                workerHostInitHook(mod);
+            }
+        },
+    });
+
+    function ensureGroup(groupName) {
+        if (reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [loadedGroups, groupName])) {
+            return loadedGroups[groupName];
+        }
+        const factory = loadGroup(groupName);
+        if (typeof factory !== "function") {
+            throw new makeError(`missing node built-in group: ${groupName}`);
+        }
+        const out = factory(coreDeps);
+        if (out && out.modules) {
+            const modKeys = objectKeys(out.modules);
+            for (let i = 0; i < modKeys.length; i++) {
+                const modKey = modKeys[i];
+                loadedModules[modKey] = out.modules[modKey];
+            }
+        }
+        if (out && out.internal !== undefined) {
+            loadedInternals[groupName] = out.internal;
+        }
+        loadedGroups[groupName] = out;
+        return out;
+    }
+
+    function getBuiltinModuleFn(specifier) {
+        if (typeof specifier !== "string") return undefined;
+        const key = reflectApplyIntrinsic(startsWithIntrinsic, specifier, ["node:"])
+            ? specifier
+            : "node:" + specifier;
+        if (reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [coreModules, key])) {
+            return coreModules[key];
+        }
+        if (reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [loadedModules, key])) {
+            return loadedModules[key];
+        }
+        if (reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [lazySpecToGroup, key])) {
+            ensureGroup(lazySpecToGroup[key]);
+            return loadedModules[key];
+        }
+        return undefined;
+    }
+
+    processMod.getBuiltinModule = getBuiltinModuleFn;
+
+    const result = {
+        "node:path": pathMod,
+        "node:path/posix": pathPosix,
+        "node:path/win32": pathWin32,
+        "node:os": osMod,
+        "node:process": processMod,
+        "node:buffer": bufferMod,
+        "node:url": urlMod,
+        "node:crypto": cryptoMod,
+        "node:events": eventsMod,
+        "node:util": utilMod,
+        "node:util/types": utilTypesMod,
+        "node:stream/web": streamWebMod,
+        "node:perf_hooks": perfHooksMod,
+        "node:async_hooks": asyncHooksMod,
+    };
+    if (hasTimers) {
+        result["node:timers"] = timersMod;
+        result["node:timers/promises"] = timersPromisesMod;
+    }
+    const webGlobalsBag = Object.freeze({
+        Crypto,
+        SubtleCrypto,
+        CryptoKey,
+        File: webFetchExports.File,
+        FormData: webFetchExports.FormData,
+        Headers: webFetchExports.Headers,
+        Request: webFetchExports.Request,
+        Response: webFetchExports.Response,
+        fetch: webFetchExports.fetch,
+        bindAbort: webFetchExports.bindAbort,
+        getBlobState,
+        getFileState,
+        createBlobFromPrivateBytes,
+        createFileFromPrivateBytes,
+    });
+    objectDefineProperty(result, "__vaelWebGlobals", {
+        value: webGlobalsBag,
+        enumerable: false,
+        configurable: true,
+        writable: false,
+    });
+    objectDefineProperty(result, "__vaelGetBuiltin", {
+        value: getBuiltinModuleFn,
+        enumerable: false,
+        configurable: true,
+        writable: false,
+    });
+    objectDefineProperty(result, "__vaelSetCreateRequire", {
+        value: (fn) => { createRequireHook = fn; },
+        enumerable: false,
+        configurable: true,
+        writable: false,
+    });
+    objectDefineProperty(result, "__vaelSetWorkerHostInit", {
+        value: (fn) => { workerHostInitHook = fn; },
+        enumerable: false,
+        configurable: true,
+        writable: false,
+    });
+    return result;
+}
+"#,
+);
+
+const LAZY_GROUP_STREAM_SOURCE: &str = lazy_group_factory!(
+    "",
+    include_str!("js/stream.js"),
+    r#"{ modules: { "node:stream": streamMod, "node:stream/promises": streamPromisesMod, "node:stream/consumers": streamConsumersMod }, internal: { kReadableState } }"#
+);
+
+const LAZY_GROUP_FS_SOURCE: &str = lazy_group_factory!(
+    r#"    const __vaelGetStreamBindings = () => ({
+        Readable: deps._getBuiltin("node:stream").Readable,
+        Writable: deps._getBuiltin("node:stream").Writable,
+        kReadableState: deps._getInternal("stream").kReadableState,
+    });"#,
+    include_str!("js/fs.js"),
+    r#"(() => {
+        const modules = { "node:fs": fsMod };
+        if (hasFsPromises) modules["node:fs/promises"] = fsPromisesMod;
+        return { modules, internal: { toFsPath } };
+    })()"#
+);
+
+const LAZY_GROUP_CHILD_PROCESS_SOURCE: &str = lazy_group_factory!(
+    r#"    const { toFsPath } = deps._getInternal("fs");
+    const { Readable, Writable } = deps._getBuiltin("node:stream");"#,
+    concat!(
+        include_str!("js/child_process_sync.js"),
+        "\n",
+        include_str!("js/child_process.js"),
+    ),
+    r#"{ modules: { "node:child_process": childProcessMod } }"#
+);
+
+const LAZY_GROUP_STRING_DECODER_SOURCE: &str = lazy_group_factory!(
+    "",
+    include_str!("js/string_decoder.js"),
+    r#"{ modules: { "node:string_decoder": stringDecoderMod } }"#
+);
+
+const LAZY_GROUP_ASSERT_SOURCE: &str = lazy_group_factory!(
+    "",
+    include_str!("js/assert.js"),
+    r#"{ modules: { "node:assert": assertCallable, "node:assert/strict": assertStrictCallable } }"#
+);
+
+const LAZY_GROUP_CONSOLE_SOURCE: &str = lazy_group_factory!(
+    "",
+    include_str!("js/console.js"),
+    r#"{ modules: { "node:console": consoleMod } }"#
+);
+
+const LAZY_GROUP_DIAGNOSTICS_CHANNEL_SOURCE: &str = lazy_group_factory!(
+    "",
+    include_str!("js/diagnostics_channel.js"),
+    r#"{ modules: { "node:diagnostics_channel": diagnosticsChannelMod } }"#
+);
+
+const LAZY_GROUP_QUERYSTRING_SOURCE: &str = lazy_group_factory!(
+    "",
+    include_str!("js/querystring.js"),
+    r#"{ modules: { "node:querystring": querystringMod } }"#
+);
+
+const LAZY_GROUP_CONSTANTS_SOURCE: &str = lazy_group_factory!(
+    "    const fsMod = deps._getBuiltin(\"node:fs\");",
+    include_str!("js/constants.js"),
+    r#"{ modules: { "node:constants": constantsMod } }"#
+);
+
+const LAZY_GROUP_MODULE_SOURCE: &str = lazy_group_factory!(
+    r#"    const fsMod = {
+        existsSync: (...a) => deps._getBuiltin("node:fs").existsSync(...a),
+        statSync: (...a) => deps._getBuiltin("node:fs").statSync(...a),
+    };"#,
+    concat!(
+        include_str!("js/module.js"),
+        "\n    deps._applyModuleHook(moduleMod);"
+    ),
+    r#"{ modules: { "node:module": moduleMod } }"#
+);
+
+const LAZY_GROUP_V8_SOURCE: &str = lazy_group_factory!(
+    "",
+    include_str!("js/v8.js"),
+    r#"{ modules: { "node:v8": v8Mod } }"#
+);
+
+const LAZY_GROUP_READLINE_SOURCE: &str = lazy_group_factory!(
+    r#"    const { Stream } = deps._getBuiltin("node:stream");
+    const { StringDecoder } = deps._getBuiltin("node:string_decoder");"#,
+    include_str!("js/readline.js"),
+    r#"{ modules: { "node:readline": readlineMod, "node:readline/promises": readlinePromisesMod } }"#
+);
+
+const LAZY_GROUP_ZLIB_SOURCE: &str = lazy_group_factory!(
+    r#"    const { Transform } = deps._getBuiltin("node:stream");"#,
+    include_str!("js/zlib.js"),
+    r#"{ modules: { "node:zlib": zlibMod } }"#
+);
+
+const LAZY_GROUP_TTY_SOURCE: &str = lazy_group_factory!(
+    r#"    const netMod = isV8 ? deps._getBuiltin("node:net") : null;"#,
+    include_str!("js/tty.js"),
+    r#"{ modules: { "node:tty": ttyMod } }"#
+);
+
+const LAZY_GROUP_WORKER_THREADS_SOURCE: &str = lazy_group_factory!(
+    "",
+    concat!(
+        include_str!("js/worker_threads.js"),
+        "\n    deps._applyWorkerHostInit(workerThreadsMod);"
+    ),
+    r#"{ modules: { "node:worker_threads": workerThreadsMod } }"#
+);
+
+const LAZY_GROUP_NET_SOURCE: &str = lazy_group_factory!(
+    r#"    const { Duplex } = deps._getBuiltin("node:stream");"#,
+    include_str!("js/net.js"),
+    r#"{ modules: { "node:net": netMod } }"#
+);
+
+const LAZY_GROUP_TLS_SOURCE: &str = lazy_group_factory!(
+    r#"    const netMod = deps._getBuiltin("node:net");
+    const { Duplex } = deps._getBuiltin("node:stream");"#,
+    include_str!("js/tls.js"),
+    r#"{ modules: { "node:tls": tlsMod } }"#
+);
+
+const LAZY_GROUP_DNS_SOURCE: &str = lazy_group_factory!(
+    r#"    const netMod = deps._getBuiltin("node:net");"#,
+    include_str!("js/dns.js"),
+    r#"{ modules: { "node:dns": dnsMod, "node:dns/promises": dnsPromisesMod } }"#
+);
+
+const LAZY_GROUP_HTTP_SOURCE: &str = lazy_group_factory!(
+    r#"    const netMod = deps._getBuiltin("node:net");
+    const tlsMod = deps._getBuiltin("node:tls");
+    const { Readable, Writable } = deps._getBuiltin("node:stream");"#,
+    concat!(
+        include_str!("js/http.js"),
+        "\n",
+        include_str!("js/https.js"),
+    ),
+    r#"{ modules: { "node:http": httpMod, "node:https": httpsMod } }"#
+);
+
+const LAZY_GROUP_HTTP2_SOURCE: &str = lazy_group_factory!(
+    r#"    const netMod = deps._getBuiltin("node:net");
+    const tlsMod = deps._getBuiltin("node:tls");
+    const { Readable, Writable, Duplex } = deps._getBuiltin("node:stream");
+    const { kReadableState } = deps._getInternal("stream");
+    const refOpPromise = host.refOpPromise;
+    const unrefOpPromise = host.unrefOpPromise;"#,
+    include_str!("js/http2.js"),
+    r#"{ modules: (() => { const m = {}; if (http2Mod !== null) m["node:http2"] = http2Mod; return m; })() }"#
+);
+
+/// Returns the static factory source for a lazy `node:*` module group, or
+/// `None` if `group` is unknown or disabled for the requested engine.
+pub fn lazy_node_group_source(group: &str, is_v8: bool) -> Option<&'static str> {
+    match group {
+        "stream" => Some(LAZY_GROUP_STREAM_SOURCE),
+        "fs" => Some(LAZY_GROUP_FS_SOURCE),
+        "child_process" => Some(LAZY_GROUP_CHILD_PROCESS_SOURCE),
+        "string_decoder" => Some(LAZY_GROUP_STRING_DECODER_SOURCE),
+        "assert" => Some(LAZY_GROUP_ASSERT_SOURCE),
+        "console" => Some(LAZY_GROUP_CONSOLE_SOURCE),
+        "diagnostics_channel" => Some(LAZY_GROUP_DIAGNOSTICS_CHANNEL_SOURCE),
+        "querystring" => Some(LAZY_GROUP_QUERYSTRING_SOURCE),
+        "constants" => Some(LAZY_GROUP_CONSTANTS_SOURCE),
+        "module" => Some(LAZY_GROUP_MODULE_SOURCE),
+        "v8" => Some(LAZY_GROUP_V8_SOURCE),
+        "readline" => Some(LAZY_GROUP_READLINE_SOURCE),
+        "zlib" => Some(LAZY_GROUP_ZLIB_SOURCE),
+        "tty" => Some(LAZY_GROUP_TTY_SOURCE),
+        "worker_threads" => Some(LAZY_GROUP_WORKER_THREADS_SOURCE),
+        "net" if is_v8 => Some(LAZY_GROUP_NET_SOURCE),
+        "tls" if is_v8 => Some(LAZY_GROUP_TLS_SOURCE),
+        "dns" if is_v8 => Some(LAZY_GROUP_DNS_SOURCE),
+        "http" if is_v8 => Some(LAZY_GROUP_HTTP_SOURCE),
+        "http2" if is_v8 => Some(LAZY_GROUP_HTTP2_SOURCE),
+        _ => None,
+    }
+}
 
 /// Named installer that copies default Web / WinterCG globals onto `globalThis`.
 ///
@@ -900,6 +1459,76 @@ mod tests {
             assert!(
                 !src.contains(web_only),
                 "node globals must stay separated from {web_only}"
+            );
+        }
+    }
+
+    #[test]
+    fn lazy_core_and_group_sources_have_no_globals_and_cover_all_specifiers() {
+        let core = NODE_COMPAT_CORE_FACTORY_SOURCE.trim();
+        assert!(core.starts_with("(host, loadGroup) =>"));
+        assert!(core.ends_with('}'));
+        assert!(!core.contains("globalThis"));
+
+        let shared_groups = [
+            "stream",
+            "fs",
+            "child_process",
+            "string_decoder",
+            "assert",
+            "console",
+            "diagnostics_channel",
+            "querystring",
+            "constants",
+            "module",
+            "v8",
+            "readline",
+            "zlib",
+            "tty",
+            "worker_threads",
+        ];
+        let v8_only_groups = ["net", "tls", "dns", "http", "http2"];
+        let mut combined_lite = core.to_owned();
+        let mut combined_v8 = core.to_owned();
+        for group in shared_groups {
+            let v8_src = lazy_node_group_source(group, true).expect("v8 lazy group");
+            let lite_src = lazy_node_group_source(group, false).expect("lite lazy group");
+            assert_eq!(v8_src, lite_src);
+            assert!(v8_src.starts_with("(deps) =>"));
+            assert!(v8_src.ends_with('}'));
+            assert!(
+                !v8_src.contains("globalThis"),
+                "lazy group {group} must not touch globalThis"
+            );
+            combined_lite.push_str(lite_src);
+            combined_v8.push_str(v8_src);
+        }
+        for group in v8_only_groups {
+            assert!(
+                lazy_node_group_source(group, false).is_none(),
+                "lite must omit v8-only group {group}"
+            );
+            let v8_src = lazy_node_group_source(group, true).expect("v8-only group");
+            assert!(v8_src.starts_with("(deps) =>"));
+            assert!(v8_src.ends_with('}'));
+            assert!(
+                !v8_src.contains("globalThis"),
+                "lazy group {group} must not touch globalThis"
+            );
+            combined_v8.push_str(v8_src);
+        }
+        assert!(lazy_node_group_source("unknown", true).is_none());
+
+        for specifier in crate::canonical::SUPPORTED_NODE_MODULES {
+            assert!(
+                combined_v8.contains(&format!("\"{specifier}\"")),
+                "v8 lazy bundle missing {specifier}"
+            );
+        }
+        for specifier in crate::canonical::SUPPORTED_LITE_NODE_MODULES {
+            assert!(
+                combined_lite.contains(&format!("\"{specifier}\"")),
+                "lite lazy bundle missing {specifier}"
             );
         }
     }

@@ -14,7 +14,8 @@ function createVaelFetch(deps) {
 
     const makeError = Error;
     const makeTypeError = TypeError;
-    const makeUint8Array = Uint8Array;
+    const makeUint8Array =
+        typeof deps.makeUint8Array === "function" ? deps.makeUint8Array : Uint8Array;
     const freeze = Object.freeze;
     const defineProperty = Object.defineProperty;
     const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
@@ -22,14 +23,26 @@ function createVaelFetch(deps) {
     const objectCreate = Object.create;
     const hasOwn = Object.hasOwn;
     const jsonParse = JSON.parse;
-    const stringToLowerCase = Function.prototype.call.bind(String.prototype.toLowerCase);
+    const stringToLowerCase =
+        typeof deps.stringToLowerCase === "function"
+            ? deps.stringToLowerCase
+            : Function.prototype.call.bind(String.prototype.toLowerCase);
 
-    const typedArrayProto = getPrototypeOf(Uint8Array.prototype);
-    const typedArraySet = Function.prototype.call.bind(Uint8Array.prototype.set);
-    const typedArrayIndexOf = Function.prototype.call.bind(typedArrayProto.indexOf);
-    const typedArrayByteLength = Function.prototype.call.bind(
-        getOwnPropertyDescriptor(typedArrayProto, "byteLength").get,
-    );
+    const typedArrayProto = getPrototypeOf(makeUint8Array.prototype);
+    const typedArraySet =
+        typeof deps.uint8Set === "function"
+            ? deps.uint8Set
+            : Function.prototype.call.bind(makeUint8Array.prototype.set);
+    const typedArrayIndexOf =
+        typeof deps.typedArrayIndexOf === "function"
+            ? deps.typedArrayIndexOf
+            : Function.prototype.call.bind(typedArrayProto.indexOf);
+    const typedArrayByteLength =
+        typeof deps.taByteLength === "function"
+            ? deps.taByteLength
+            : Function.prototype.call.bind(
+                  getOwnPropertyDescriptor(typedArrayProto, "byteLength").get,
+              );
 
     const fetchResponseToken = Symbol("vaeljs.fetch.Response");
 

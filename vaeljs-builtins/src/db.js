@@ -36,7 +36,7 @@ function installVaelDb(host) {
 
     const dbError = Error;
     const dbTypeError = TypeError;
-    const dbFreeze = Object.freeze;
+    const dbFreeze = typeof host.objectFreeze === "function" ? host.objectFreeze : Object.freeze;
     const dbCreate = Object.create;
     const dbDefineProperty = Object.defineProperty;
     const dbHasOwn = Object.hasOwn;
@@ -48,9 +48,15 @@ function installVaelDb(host) {
     const dbJsonStringify = JSON.stringify;
     const dbMap = Map;
     const dbSet = Set;
-    const dbWeakMap = WeakMap;
-    const dbWeakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
-    const dbWeakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);
+    const dbWeakMap = typeof host.WeakMap === "function" ? host.WeakMap : WeakMap;
+    const dbWeakMapGet =
+        typeof host.weakMapGet === "function"
+            ? host.weakMapGet
+            : Function.prototype.call.bind(WeakMap.prototype.get);
+    const dbWeakMapSet =
+        typeof host.weakMapSet === "function"
+            ? host.weakMapSet
+            : Function.prototype.call.bind(WeakMap.prototype.set);
     const dbAsyncDispose =
         typeof Symbol.asyncDispose === "symbol" ? Symbol.asyncDispose : null;
 

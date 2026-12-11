@@ -34,7 +34,7 @@
     {
       "id": "zero-ambient-globals",
       "module": "globalThis",
-      "policy": "Never install process, Buffer, URL, setTimeout, or TextEncoder on globalThis",
+      "policy": "Install default Web/WinterCG globals on globalThis; keep Node globals (global, process, Buffer, setImmediate, clearImmediate) behind --node-globals and keep Deno always hidden",
       "verifiedBy": "wpt_url.test.js"
     }
   ],
@@ -82,11 +82,7 @@
       "mode": "adapted-esm",
       "flags": ["--node-globals"],
       "vjs": "pass",
-      "vjsLite": "skip",
-      "vjsLiteExpectedError": "Error resolving module 'node:async_hooks'",
-      "category": "unsupported-module",
-      "reason": "Release binary alpha.12 does not implement node:async_hooks in the VaelJS Lite runtime",
-      "todo": "TODO(post-wave2-build): promote vjsLite to pass once a fresh dev binary is built (async_hooks landed on dev 7bc932e)"
+      "vjsLite": "pass"
     },
     "parallel/test-buffer-compare.mjs": {
       "module": "node:buffer",
@@ -189,10 +185,10 @@
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
-      "vjsExpectedError": "cannot resolve `node:worker_threads`",
-      "vjsLiteExpectedError": "Error resolving module 'node:worker_threads'",
-      "category": "unsupported-module",
-      "reason": "Imports node:worker_threads (Not Planned) and unvendored fixtures"
+      "vjsExpectedError": "realpath is not a function",
+      "vjsLiteExpectedError": "not a function",
+      "category": "missing-api",
+      "reason": "Missing fs.realpath.native / fs.realpathSync.native (and depends on unvendored fixtures)"
     },
     "parallel/test-fs-rmdir-type-check.mjs": {
       "module": "node:fs",
@@ -289,10 +285,9 @@
       "flags": ["--node-globals"],
       "vjs": "skip",
       "vjsLite": "skip",
-      "expectedError": "Cannot convert undefined or null to object",
-      "category": "missing-api",
-      "reason": "Release binary alpha.12 does not expose process.features (landed with the W2-B Node quick wins on dev 7bc932e)",
-      "todo": "TODO(post-wave2-build): promote vjs and vjsLite to pass once a fresh dev binary is built"
+      "expectedError": "deepStrictEqual Set(11)",
+      "category": "policy-divergence",
+      "reason": "VaelJS exposes the 14 Node 26 process.features keys (including openssl_is_boringssl, dtls, quic); vendored Node v22.14.0 test strictly asserts the 11-key set"
     },
     "parallel/test-querystring.mjs": {
       "module": "node:querystring",
@@ -482,11 +477,7 @@
       "module": "Intl.Segmenter",
       "mode": "vael-test",
       "vjs": "pass",
-      "vjsLite": "skip",
-      "vjsLiteExpectedError": "ReferenceError: Intl is not defined",
-      "category": "engine-scope",
-      "reason": "Release binary alpha.12 Lite runtime does not provide Intl.Segmenter",
-      "todo": "TODO(post-wave2-build): promote vjsLite to pass once a fresh dev binary is built (Intl.Segmenter landed on dev 7bc932e)"
+      "vjsLite": "pass"
     }
   }
 }

@@ -22,7 +22,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use deno_core::JsRuntime;
 use deno_core::PollEventLoopOptions;
@@ -89,11 +89,17 @@ use vaeljs_remote::validate_url;
 /// shared installer gives all five methods one formatter: strings print
 /// unchanged, objects print as JSON, typed arrays print their type and first
 /// ten elements, and `warn` and `error` write to stderr.
-fn console_shim() -> String {
-    format!(
-        "(\n{}\n)({{ print: Deno.core.print, target: globalThis.console }});",
-        vaeljs_builtins::console::INSTALLER_SOURCE
-    )
+fn console_shim() -> &'static str {
+    static SHIM: OnceLock<&'static str> = OnceLock::new();
+    SHIM.get_or_init(|| {
+        Box::leak(
+            format!(
+                "(\n{}\n)({{ print: Deno.core.print, target: globalThis.console }});",
+                vaeljs_builtins::console::INSTALLER_SOURCE
+            )
+            .into_boxed_str(),
+        )
+    })
 }
 
 /// Tracks built-in ESM facade specifiers already evaluated in a [`JsRuntime`]
@@ -145,7 +151,7 @@ pub(crate) fn build_esm_facade(
 pub(crate) fn register_native_esm_module(
     js: &mut JsRuntime,
     specifier: &str,
-    code: String,
+    code: deno_core::ModuleCodeString,
 ) -> Result<(), String> {
     let canonical = deno_core::ModuleSpecifier::parse(specifier)
         .map_err(|error| format!("invalid native module specifier `{specifier}`: {error}"))?
@@ -162,6 +168,36 @@ pub(crate) fn register_native_esm_module(
     }
     js.lazy_load_es_module_with_code(canonical.clone(), code)
         .map_err(|error| error.to_string())?;
+    let state = js.op_state();
+    let mut state = state.borrow_mut();
+    if let Some(registry) = state.try_borrow_mut::<NativeModuleRegistry>() {
+        registry.0.insert(canonical);
+    } else {
+        let mut registry = NativeModuleRegistry::default();
+        registry.0.insert(canonical);
+        state.put(registry);
+    }
+    Ok(())
+}
+
+/// Records `specifier` in [`NativeModuleRegistry`] without eagerly parsing or
+/// evaluating a V8 module facade at startup. Used when `node:*` ESM facades are
+/// loaded on demand by `FileModuleLoader`.
+#[cfg(feature = "node-compat")]
+pub(crate) fn register_native_esm_alias(js: &mut JsRuntime, specifier: &str) -> Result<(), String> {
+    let canonical = deno_core::ModuleSpecifier::parse(specifier)
+        .map_err(|error| format!("invalid native module specifier `{specifier}`: {error}"))?
+        .to_string();
+    let already_registered = {
+        let state = js.op_state();
+        let state = state.borrow();
+        state
+            .try_borrow::<NativeModuleRegistry>()
+            .is_some_and(|registry| registry.0.contains(&canonical))
+    };
+    if already_registered {
+        return Err(format!("native module `{canonical}` is already registered"));
+    }
     let state = js.op_state();
     let mut state = state.borrow_mut();
     if let Some(registry) = state.try_borrow_mut::<NativeModuleRegistry>() {
@@ -1111,7 +1147,10 @@ impl Runtime {
     /// which indicates a broken embedded script. V8 creates its isolate on a
     /// single thread; create one `Runtime` per thread and per entry module.
     pub fn new() -> Result<Self, Error> {
-        Self::with_shims(console_shim(), vael_shim())
+        Self::with_shims(
+            deno_core::ModuleCodeString::from_static(console_shim()),
+            deno_core::ModuleCodeString::from_static(vael_shim()),
+        )
     }
 
     /// Creates a runtime that can also load modules from `https:` URLs.
@@ -1300,8 +1339,8 @@ impl Runtime {
             blocked_builtins: options.blocked_builtins,
         };
         Self::build(
-            console_shim(),
-            vael_shim(),
+            deno_core::ModuleCodeString::from_static(console_shim()),
+            deno_core::ModuleCodeString::from_static(vael_shim()),
             remote,
             remote_cache_dir,
             options.import_resolver,
@@ -1447,8 +1486,8 @@ impl Runtime {
             blocked_builtins: options.blocked_builtins,
         };
         Self::build(
-            console_shim(),
-            vael_shim(),
+            deno_core::ModuleCodeString::from_static(console_shim()),
+            deno_core::ModuleCodeString::from_static(vael_shim()),
             remote,
             remote_cache_dir,
             options.import_resolver,
@@ -1476,7 +1515,10 @@ impl Runtime {
     /// error path drops the isolate first and then stops the driver through
     /// [`Runtime`]'s `Drop`, which does not block. Building the runtimes is the
     /// only failure before a `Runtime` exists.
-    fn with_shims(console: impl Into<String>, builtins: String) -> Result<Self, Error> {
+    fn with_shims(
+        console: deno_core::ModuleCodeString,
+        builtins: deno_core::ModuleCodeString,
+    ) -> Result<Self, Error> {
         Self::with_module_loader(
             console,
             builtins,
@@ -1491,12 +1533,12 @@ impl Runtime {
     /// crate-private; [`Runtime::with_remote`] is the public constructor that
     /// enables remote and `jsr:` loading.
     fn with_module_loader(
-        console: impl Into<String>,
-        builtins: String,
+        console: deno_core::ModuleCodeString,
+        builtins: deno_core::ModuleCodeString,
         module_loader: Rc<dyn deno_core::ModuleLoader>,
     ) -> Result<Self, Error> {
         Self::assemble(
-            console.into(),
+            console,
             builtins,
             module_loader,
             None,
@@ -1525,8 +1567,8 @@ impl Runtime {
     /// through the same transport, cache, and limits.
     #[allow(clippy::too_many_arguments)]
     fn build(
-        console: impl Into<String>,
-        builtins: String,
+        console: deno_core::ModuleCodeString,
+        builtins: deno_core::ModuleCodeString,
         remote: Option<RemoteClient>,
         remote_cache_dir: Option<std::path::PathBuf>,
         import_resolver: Option<ImportResolver>,
@@ -1600,7 +1642,7 @@ impl Runtime {
             None => files.clone(),
         };
         Self::assemble(
-            console.into(),
+            console,
             builtins,
             module_loader,
             Some(files),
@@ -1616,8 +1658,8 @@ impl Runtime {
     /// Builds the runtimes, isolate, extensions, and shims.
     #[allow(clippy::too_many_arguments)]
     fn assemble(
-        console: String,
-        builtins: String,
+        console: deno_core::ModuleCodeString,
+        builtins: deno_core::ModuleCodeString,
         module_loader: Rc<dyn deno_core::ModuleLoader>,
         loader: Option<Rc<FileModuleLoader>>,
         remote: Option<RemoteClient>,
@@ -1675,6 +1717,7 @@ impl Runtime {
         };
         #[allow(unused_mut)]
         let mut extensions = vec![
+            crate::builtins::vaeljs_builtins_lazy::init(),
             vaeljs_age::init(),
             vaeljs_assert::init(),
             vaeljs_cron::init(),
@@ -1972,7 +2015,11 @@ impl Runtime {
         limits: crate::jsr_loader::Limits,
     ) -> Result<Self, Error> {
         let loader = crate::jsr_loader::JsrModuleLoader::with_limits(registry, limits);
-        Self::with_module_loader(console_shim(), vael_shim(), Rc::new(loader))
+        Self::with_module_loader(
+            deno_core::ModuleCodeString::from_static(console_shim()),
+            deno_core::ModuleCodeString::from_static(vael_shim()),
+            Rc::new(loader),
+        )
     }
 
     /// Runs one entry module to completion and blocks until it finishes.
@@ -2900,8 +2947,27 @@ fn hide_deno_namespace(js: &mut JsRuntime, scrub_web_globals: bool) -> Result<()
     #[cfg(not(feature = "test-support"))]
     const TEST_SUPPORT_STASH: &str = "";
 
-    let script = format!(
-        r#""use strict";
+    static HIDE_DEFAULT: OnceLock<&'static str> = OnceLock::new();
+    static HIDE_SCRUB_WEB: OnceLock<&'static str> = OnceLock::new();
+    let cache = if scrub_web_globals {
+        &HIDE_SCRUB_WEB
+    } else {
+        &HIDE_DEFAULT
+    };
+    let script: &'static str = cache.get_or_init(|| {
+        let scrub_queue_microtask = if scrub_web_globals {
+            r#"
+  if ("queueMicrotask" in globalThis) {
+    if (delete globalThis.queueMicrotask !== true || typeof globalThis.queueMicrotask !== "undefined") {
+      throw new Error("cannot scrub globalThis.queueMicrotask");
+    }
+  }"#
+        } else {
+            ""
+        };
+        Box::leak(
+            format!(
+                r#""use strict";
 (function hideDenoNamespace() {{
   const deno = globalThis.Deno;
   const core = deno && deno.core;
@@ -2938,17 +3004,10 @@ fn hide_deno_namespace(js: &mut JsRuntime, scrub_web_globals: bool) -> Result<()
   {scrub_queue_microtask}
   return true;
 }})()"#,
-        scrub_queue_microtask = if scrub_web_globals {
-            r#"
-  if ("queueMicrotask" in globalThis) {
-    if (delete globalThis.queueMicrotask !== true || typeof globalThis.queueMicrotask !== "undefined") {
-      throw new Error("cannot scrub globalThis.queueMicrotask");
-    }
-  }"#
-        } else {
-            ""
-        }
-    );
+            )
+            .into_boxed_str(),
+        )
+    });
 
     js.execute_script("<vaeljs:hide-deno>", script)
         .map(|_| ())
@@ -3396,13 +3455,17 @@ mod tests {
         caller.block_on(async {
             let cases = [
                 (
-                    "throw new Error(\"console shim failed\");".to_string(),
-                    vael_shim(),
+                    deno_core::ModuleCodeString::from_static(
+                        "throw new Error(\"console shim failed\");",
+                    ),
+                    deno_core::ModuleCodeString::from_static(vael_shim()),
                     "console shim failed",
                 ),
                 (
-                    console_shim(),
-                    "throw new Error(\"builtin shim failed\");".to_string(),
+                    deno_core::ModuleCodeString::from_static(console_shim()),
+                    deno_core::ModuleCodeString::from_static(
+                        "throw new Error(\"builtin shim failed\");",
+                    ),
                     "builtin shim failed",
                 ),
             ];
@@ -3429,11 +3492,11 @@ mod tests {
         let js = runtime.js.as_mut().expect("the isolate is present");
         let duplicate = super::build_esm_facade("({})", &["isLetter"], false);
         assert!(
-            super::register_native_esm_module(js, "vael:chars", duplicate.clone()).is_err(),
+            super::register_native_esm_module(js, "vael:chars", duplicate.clone().into()).is_err(),
             "a duplicate specifier must be rejected"
         );
         assert!(
-            super::register_native_esm_module(js, "VAEL:chars", duplicate).is_err(),
+            super::register_native_esm_module(js, "VAEL:chars", duplicate.into()).is_err(),
             "a case-variant duplicate specifier must be rejected"
         );
     }
@@ -3446,7 +3509,7 @@ mod tests {
         let js = runtime.js.as_mut().expect("the isolate is present");
         let duplicate = super::build_esm_facade("({})", &["equalFold"], false);
         assert!(
-            super::register_native_esm_module(js, "vael:strings", duplicate).is_err(),
+            super::register_native_esm_module(js, "vael:strings", duplicate.into()).is_err(),
             "a duplicate specifier must be rejected"
         );
     }
@@ -3459,7 +3522,7 @@ mod tests {
         let js = runtime.js.as_mut().expect("the isolate is present");
         let duplicate = super::build_esm_facade("({})", &["readFileSync"], true);
         assert!(
-            super::register_native_esm_module(js, "node:fs", duplicate).is_err(),
+            super::register_native_esm_module(js, "node:fs", duplicate.into()).is_err(),
             "a duplicate node:* specifier must be rejected"
         );
     }

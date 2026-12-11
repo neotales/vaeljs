@@ -906,15 +906,29 @@ async function main() {
   }
 
   try {
-    server = http2.createServer();
-    server.on("stream", (stream) => {
-      stream.respond({ ":status": 200, "content-type": "text/plain" });
-      stream.end(body);
-    });
-    await new Promise((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", resolve);
-    });
+    try {
+      server = http2.createServer();
+      server.on("stream", (stream) => {
+        stream.respond({ ":status": 200, "content-type": "text/plain" });
+        stream.end(body);
+      });
+      await new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", resolve);
+      });
+    } catch (error) {
+      const code = error && error.code;
+      const message = String((error && error.message) || error || "");
+      if (
+        code === "ERR_HTTP2_SERVER_UNSUPPORTED" ||
+        code === "ERR_NOT_IMPLEMENTED" ||
+        /not implemented/i.test(message)
+      ) {
+        emit({ status: "unsupported", reason: message });
+        return;
+      }
+      throw error;
+    }
     const port = server.address().port;
     client = http2.connect("http://127.0.0.1:" + port);
     await new Promise((resolve, reject) => {
@@ -984,7 +998,7 @@ async function main() {
       }
     }
     if (server) {
-      await boundedClose(() => server.close(), 1000);
+      await boundedClose(() => new Promise((resolve) => server.close(() => resolve())), 1000);
       if (typeof server.closeAllConnections === "function") {
         try {
           server.closeAllConnections();

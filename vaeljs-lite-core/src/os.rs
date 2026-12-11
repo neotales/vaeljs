@@ -603,13 +603,7 @@ fn throw_signal_error(ctx: &Ctx<'_>, err: &os_core::SignalError) -> rquickjs::Er
 
 #[cfg(not(target_arch = "wasm32"))]
 fn symbol_dispose<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
-    let symbol_obj: Object<'js> = ctx.globals().get("Symbol")?;
-    let dispose: Value<'js> = symbol_obj.get("dispose")?;
-    if dispose.is_symbol() {
-        return Ok(dispose);
-    }
-    let for_fn: Function<'js> = symbol_obj.get("for")?;
-    for_fn.call(("Symbol.dispose",))
+    super::vael::symbol_dispose(ctx)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1677,18 +1671,7 @@ impl ModuleDef for OsModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let Some(os) = state.os.as_ref() else {
-            return Err(rquickjs::Error::Unknown);
-        };
-        let object = os.clone().restore(ctx)?;
-        for name in EXPORTS {
-            let value: Value<'js> = object.get(*name)?;
-            exports.export(*name, value)?;
-        }
-        Ok(())
+        super::vael::export_builtin(ctx, exports, SPECIFIER, EXPORTS, false)
     }
 }
 
@@ -1704,18 +1687,7 @@ impl ModuleDef for OsDirsModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let Some(os_dirs) = state.os_dirs.as_ref() else {
-            return Err(rquickjs::Error::Unknown);
-        };
-        let object = os_dirs.clone().restore(ctx)?;
-        for name in DIRS_EXPORTS {
-            let value: Value<'js> = object.get(*name)?;
-            exports.export(*name, value)?;
-        }
-        Ok(())
+        super::vael::export_builtin(ctx, exports, DIRS_SPECIFIER, DIRS_EXPORTS, false)
     }
 }
 
@@ -1733,18 +1705,7 @@ impl ModuleDef for OsReleaseModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let Some(os_release) = state.os_release.as_ref() else {
-            return Err(rquickjs::Error::Unknown);
-        };
-        let object = os_release.clone().restore(ctx)?;
-        for name in RELEASE_EXPORTS {
-            let value: Value<'js> = object.get(*name)?;
-            exports.export(*name, value)?;
-        }
-        Ok(())
+        super::vael::export_builtin(ctx, exports, RELEASE_SPECIFIER, RELEASE_EXPORTS, false)
     }
 }
 
@@ -1762,18 +1723,7 @@ impl ModuleDef for OsUserModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let Some(os_user) = state.os_user.as_ref() else {
-            return Err(rquickjs::Error::Unknown);
-        };
-        let object = os_user.clone().restore(ctx)?;
-        for name in USER_EXPORTS {
-            let value: Value<'js> = object.get(*name)?;
-            exports.export(*name, value)?;
-        }
-        Ok(())
+        super::vael::export_builtin(ctx, exports, USER_SPECIFIER, USER_EXPORTS, false)
     }
 }
 
@@ -1791,18 +1741,7 @@ impl ModuleDef for OsSignalsModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let Some(os_signals) = state.os_signals.as_ref() else {
-            return Err(rquickjs::Error::Unknown);
-        };
-        let object = os_signals.clone().restore(ctx)?;
-        for name in SIGNALS_EXPORTS {
-            let value: Value<'js> = object.get(*name)?;
-            exports.export(*name, value)?;
-        }
-        Ok(())
+        super::vael::export_builtin(ctx, exports, SIGNALS_SPECIFIER, SIGNALS_EXPORTS, false)
     }
 }
 
@@ -1820,18 +1759,7 @@ impl ModuleDef for OsSysinfoModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let Some(os_sysinfo) = state.os_sysinfo.as_ref() else {
-            return Err(rquickjs::Error::Unknown);
-        };
-        let object = os_sysinfo.clone().restore(ctx)?;
-        for name in SYSINFO_EXPORTS {
-            let value: Value<'js> = object.get(*name)?;
-            exports.export(*name, value)?;
-        }
-        Ok(())
+        super::vael::export_builtin(ctx, exports, SYSINFO_SPECIFIER, SYSINFO_EXPORTS, false)
     }
 }
 
@@ -1849,17 +1777,6 @@ impl ModuleDef for OsProcModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let Some(os_proc) = state.os_proc.as_ref() else {
-            return Err(rquickjs::Error::Unknown);
-        };
-        let object = os_proc.clone().restore(ctx)?;
-        for name in PROC_EXPORTS {
-            let value: Value<'js> = object.get(*name)?;
-            exports.export(*name, value)?;
-        }
-        Ok(())
+        super::vael::export_builtin(ctx, exports, PROC_SPECIFIER, PROC_EXPORTS, false)
     }
 }

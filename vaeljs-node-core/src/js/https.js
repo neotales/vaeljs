@@ -23,7 +23,7 @@
                     if (!v) return "";
                     if (arrayIsArray(v)) return `a[${v.length}]:${v.map(pemMarker).join("|")}`;
                     if (typeof v === "string") return `s:${v.length}:${v}`;
-                    if (v instanceof makeUint8Array || ArrayBuffer.isView(v)) {
+                    if (v instanceof makeUint8Array || bootArrayBufferIsView(v)) {
                         return `b:${v.byteLength}:${host.bufferEncode(toBytes(v), "base64")}`;
                     }
                     return `u:${String(v)}`;
