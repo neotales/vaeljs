@@ -439,7 +439,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1055,24 +1055,24 @@ dependencies = [
 
 [[package]]
 name = "neotales-env"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b95e8aef48ce602ad0bedfbfff775233487e1a56367a00897bcca67f47d0c45b"
+checksum = "61b683cd53b2a75d875104de380d8eeed5b546af7f0ad96f9c9ffbbffac04f04"
 dependencies = [
  "indexmap",
 ]
 
 [[package]]
 name = "neotales-gotmpl"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a08406b6043f4ecea269cd4ef3e7e59a303cf7b0bb9a9d0d08ef9a5ae5187ee"
+checksum = "bb72c81f424a63234401f7b466c2f5c7bd0bbd515e0cc1c9f94fdc85d909df18"
 
 [[package]]
 name = "neotales-sprig"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c43d8b07359cab22318439af9da297a1a17b9b86dda33e4b23c4f91f840709cd"
+checksum = "b1578f1544288d9c44149c7080336d44a327cc687d8adb5be4eb6340a7949a2d"
 
 [[package]]
 name = "new_debug_unreachable"
