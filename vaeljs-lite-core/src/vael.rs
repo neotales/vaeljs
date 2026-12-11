@@ -518,8 +518,6 @@ pub(super) fn install<'js>(
     let _ = stderr;
     #[cfg(not(feature = "vael-ansi"))]
     let _ = force_tty;
-    #[cfg(not(feature = "vael-test"))]
-    let _ = rejections;
     #[cfg(not(all(feature = "timers", not(target_arch = "wasm32"))))]
     let _ = reactor;
     #[cfg(all(
@@ -1874,6 +1872,7 @@ pub(super) fn ssh_fr_handles<'js>(ctx: &Ctx<'js>) -> Result<Option<SshFrHandles<
     )))
 }
 
+#[allow(dead_code)]
 fn get_or_init_obj<'js, F>(
     ctx: &Ctx<'js>,
     slot: impl Fn(&VaelState) -> &RefCell<Option<Persistent<Object<'static>>>>,
@@ -2291,6 +2290,7 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         }
         state.in_virtual_fs
     };
+    let _ = in_virtual_fs;
 
     #[cfg(feature = "vael-ansi")]
     if name == vaeljs_builtins::ansi::SPECIFIER {
@@ -2789,6 +2789,7 @@ fn export_object_props<'js>(
 }
 
 /// Evaluates a native `vael:*` `ModuleDef` using lazy module initialization.
+#[allow(dead_code)]
 pub(super) fn export_builtin<'js>(
     ctx: &Ctx<'js>,
     exports: &rquickjs::module::Exports<'js>,
@@ -2804,6 +2805,7 @@ pub(super) fn export_builtin<'js>(
 }
 
 /// Evaluates a native `vael:*` `ModuleDef` throwing a ReferenceError when disabled.
+#[allow(dead_code)]
 pub(super) fn export_builtin_ref<'js>(
     ctx: &Ctx<'js>,
     exports: &rquickjs::module::Exports<'js>,

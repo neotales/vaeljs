@@ -1,5 +1,6 @@
 import test from "vael:test";
 import assert from "vael:assert";
+import { get as getEnv } from "vael:env";
 import { platform } from "vael:os";
 import { v4 } from "vael:uuid";
 import * as fsMod from "vael:fs";
@@ -43,7 +44,7 @@ function joinPath(a, b) {
 }
 
 function withTempDir(fn) {
-    const base = platform === "windows" ? "." : "/tmp";
+    const base = platform === "windows" ? "." : (getEnv("TMPDIR") || "/tmp").replace(/\/+$/, "") || "/";
     const root = joinPath(base, `.vaeljs-fs-test-${v4()}`);
     mkdir(root, { recursive: true });
     let threw = false;

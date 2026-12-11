@@ -6,7 +6,7 @@
 //! termination tokens. This module is the V8 half of that protocol. It owns the
 //! parts QuickJS cannot share:
 //!
-//! * a fresh [`Runtime`](crate::Runtime) constructed and driven on one
+//! * a fresh [`Runtime`] constructed and driven on one
 //!   dedicated OS thread, because V8 and `deno_core` are `!Send`;
 //! * graph-aware conversion between JavaScript values and the shared worker
 //!   wire format for messages that cross an isolate boundary, preserving cycles

@@ -1055,9 +1055,6 @@ for (const name of expected) {
 #[cfg(not(feature = "vael-fetch"))]
 fn fetch_is_absent_when_its_feature_is_disabled() {
     run(r#"
-if (typeof globalThis.fetch !== "function") {
-    throw new Error("globalThis.fetch must still exist when node-compat is enabled");
-}
 const list = Vael.getBuiltInModulesList();
 if (list.includes("vael:fetch") || list.includes("fetch")) {
     throw new Error(`fetch is still listed: ${JSON.stringify(list)}`);
@@ -1075,6 +1072,17 @@ try {
 if (imported) throw new Error("vael:fetch was importable while disabled");
 "#)
     .expect("fetch absent");
+}
+
+#[test]
+#[cfg(all(not(feature = "vael-fetch"), feature = "node-compat"))]
+fn global_fetch_exists_with_node_compat() {
+    run(r#"
+if (typeof globalThis.fetch !== "function") {
+    throw new Error("globalThis.fetch must still exist when node-compat is enabled");
+}
+"#)
+    .expect("global fetch");
 }
 
 #[test]

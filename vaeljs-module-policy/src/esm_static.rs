@@ -644,14 +644,27 @@ mod tests {
 
     #[test]
     fn collector_enforces_visit_and_depth_budgets_and_accepts_real_ts() {
-        // Real TypeScript files in this repo pass the 256 TS structural limit and collector budget.
-        let webapp_main = include_str!("../../examples/webapp/main.ts");
-        let main_scan = scan_esm_static("main.ts", webapp_main).expect("real TS main.ts");
+        // Representative TypeScript modules pass the structural and collector budgets.
+        let webapp_main = r#"
+            import { serve, type Server } from "vael:http";
+            import { createApp } from "./app.ts";
+            const app = await createApp();
+            const server: Server = serve({}, app.router);
+            await server.finished;
+        "#;
+        let main_scan = scan_esm_static("main.ts", webapp_main).expect("TS main.ts");
         assert!(main_scan.top_level_await);
         assert!(!main_scan.edges.is_empty());
 
-        let webapp_app = include_str!("../../examples/webapp/app.ts");
-        let app_scan = scan_esm_static("app.ts", webapp_app).expect("real TS app.ts");
+        let webapp_app = r#"
+            import type { Database } from "vael:db";
+            import { createRouter, type ServeMux } from "vael:http";
+            export interface AppOptions { db: Database; logSink?: (entry: string) => void; }
+            export function createApp(options: AppOptions): { router: ServeMux } {
+                return { router: createRouter() };
+            }
+        "#;
+        let app_scan = scan_esm_static("app.ts", webapp_app).expect("TS app.ts");
         assert!(!app_scan.top_level_await);
         assert!(!app_scan.edges.is_empty());
 

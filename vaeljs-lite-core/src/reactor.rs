@@ -326,7 +326,10 @@ impl CompletionQueue {
     /// Registers a cancellation callback fired immediately upon reactor teardown
     /// (`wake_cancel` / `close_and_clear` / `cancel_all`). If cancellation was
     /// already requested, runs `hook` immediately and returns `None`.
-    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    #[cfg_attr(
+        not(all(feature = "node-compat", feature = "vael-fetch")),
+        allow(dead_code)
+    )]
     pub(crate) fn register_cancel_hook(&self, hook: CancelHook) -> Option<u64> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.closed
@@ -346,7 +349,10 @@ impl CompletionQueue {
         Some(id)
     }
 
-    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    #[cfg_attr(
+        not(all(feature = "node-compat", feature = "vael-fetch")),
+        allow(dead_code)
+    )]
     pub(crate) fn unregister_cancel_hook(&self, id: u64) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.cancel_hooks.remove(&id);
@@ -1471,7 +1477,7 @@ impl HostReactor {
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(feature = "tokio-reactor"), allow(dead_code))]
     pub(crate) fn next_wait_duration(&mut self, max_slice: Duration) -> Duration {
-        let js_deadline = {
+        let js_deadline: Option<Instant> = {
             #[cfg(feature = "timers")]
             {
                 self.timers.next_deadline()
@@ -1603,6 +1609,7 @@ impl HostReactor {
 
     /// Returns the number of currently pending async JS promises.
     #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[allow(dead_code)]
     pub(crate) fn pending_promises_len(&self) -> usize {
         self.pending_promises.len()
     }

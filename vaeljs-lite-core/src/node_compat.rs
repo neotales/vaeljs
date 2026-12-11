@@ -24,8 +24,10 @@ use std::sync::Condvar;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+use std::time::Instant;
 #[cfg(not(target_arch = "wasm32"))]
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use rquickjs::{
     Array, Ctx, Exception, Function, JsLifetime, Object, Persistent, Promise, Result,

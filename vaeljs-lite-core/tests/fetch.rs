@@ -15,6 +15,7 @@ fn run_js(source: &str) {
 #[cfg(not(feature = "vael-fetch"))]
 #[test]
 fn feature_off_rejects_vael_fetch_import_and_registry() {
+    #[cfg(feature = "node-compat")]
     run_js(
         r#"
 if (typeof globalThis.fetch !== "function") {
@@ -29,6 +30,10 @@ try {
 if (!fetchRejected) {
     throw new Error("globalThis.fetch must reject with TypeError when vael-fetch is disabled");
 }
+"#,
+    );
+    run_js(
+        r#"
 const list = Vael.getBuiltInModulesList();
 if (list.includes("vael:fetch") || list.includes("fetch")) {
     throw new Error(`vael:fetch leaked into module list: ${JSON.stringify(list)}`);

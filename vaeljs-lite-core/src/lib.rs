@@ -149,35 +149,6 @@ mod html;
 mod intl_segmenter;
 #[cfg(all(feature = "vael-keepass", not(target_arch = "wasm32")))]
 mod keepass;
-#[cfg(any(
-    feature = "vael-archive",
-    feature = "vael-crypto",
-    feature = "vael-darwin",
-    feature = "vael-darwin-plist",
-    feature = "vael-dotenv",
-    feature = "vael-env",
-    feature = "vael-exec",
-    feature = "vael-fetch",
-    feature = "vael-fs",
-    feature = "vael-html",
-    feature = "vael-keepass",
-    feature = "vael-os",
-    feature = "vael-ssh",
-    feature = "vael-template",
-    feature = "vael-win32",
-    feature = "vael-win32-pe",
-    feature = "node-compat",
-    feature = "virtual-fs",
-    all(
-        not(target_arch = "wasm32"),
-        any(
-            feature = "vael-freebsd",
-            feature = "vael-linux",
-            feature = "vael-os-facades",
-            feature = "vael-unix"
-        )
-    )
-))]
 mod native;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
 mod node_child_spawn;
