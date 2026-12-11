@@ -575,13 +575,17 @@ mod node_compat {
 
     #[test]
     fn deep_confined_cjs_stack_cannot_bypass_worker_denial() {
-        use vaeljs_lite_core::RuntimeOptions;
+        // Debug macOS arm64 needs room for native QuickJS frames past the guard.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                use vaeljs_lite_core::RuntimeOptions;
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let deep_cjs = dir.path().join("deep.cjs");
-        std::fs::write(
-            &deep_cjs,
-            r#"
+                let dir = tempfile::tempdir().expect("tempdir");
+                let deep_cjs = dir.path().join("deep.cjs");
+                std::fs::write(
+                    &deep_cjs,
+                    r#"
             const { Worker } = require("node:worker_threads");
             function dive(n) {
                 if (n > 0) return dive(n - 1);
@@ -597,16 +601,21 @@ mod node_compat {
                 throw new Error("deep confined CJS stack bypassed worker denial: " + caught);
             }
             "#,
-        )
-        .expect("write deep cjs");
-        Runtime::with_options(
-            RuntimeOptions::new()
-                .with_local_cjs_root(dir.path())
-                .with_worker_host(true),
-        )
-        .expect("cjs runtime")
-        .run_cjs_file(&deep_cjs)
-        .expect("deep CJS stack must remain denied");
+                )
+                .expect("write deep cjs");
+                Runtime::with_options(
+                    RuntimeOptions::new()
+                        .with_max_stack_size(2 * 1024 * 1024)
+                        .with_local_cjs_root(dir.path())
+                        .with_worker_host(true),
+                )
+                .expect("cjs runtime")
+                .run_cjs_file(&deep_cjs)
+                .expect("deep CJS stack must remain denied");
+            })
+            .expect("spawn deep-stack test")
+            .join()
+            .expect("deep-stack test panicked");
     }
 
     #[cfg(unix)]
@@ -646,14 +655,17 @@ mod node_compat {
 
     #[test]
     fn confined_cjs_calling_deep_unconfined_helper_is_denied() {
-        use vaeljs_lite_core::RuntimeOptions;
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                use vaeljs_lite_core::RuntimeOptions;
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let entry_mjs = dir.path().join("entry.mjs");
-        let caller_cjs = dir.path().join("caller.cjs");
-        std::fs::write(
-            &caller_cjs,
-            r#"
+                let dir = tempfile::tempdir().expect("tempdir");
+                let entry_mjs = dir.path().join("entry.mjs");
+                let caller_cjs = dir.path().join("caller.cjs");
+                std::fs::write(
+                    &caller_cjs,
+                    r#"
             module.exports = function invoke(depth) {
                 let caught = null;
                 try {
@@ -668,11 +680,11 @@ mod node_compat {
                 }
             };
             "#,
-        )
-        .expect("write caller.cjs");
-        std::fs::write(
-            &entry_mjs,
-            r#"
+                )
+                .expect("write caller.cjs");
+                std::fs::write(
+                    &entry_mjs,
+                    r#"
             import { Worker } from "node:worker_threads";
             import { createRequire } from "node:module";
 
@@ -696,17 +708,22 @@ mod node_compat {
             invoke(80);
             invoke(150);
             "#,
-        )
-        .expect("write entry.mjs");
+                )
+                .expect("write entry.mjs");
 
-        Runtime::with_options(
-            RuntimeOptions::new()
-                .with_local_cjs_root(dir.path())
-                .with_worker_host(true),
-        )
-        .expect("runtime")
-        .run_file(&entry_mjs)
-        .expect("confined CJS calling deep unconfined helper must fail closed");
+                Runtime::with_options(
+                    RuntimeOptions::new()
+                        .with_max_stack_size(2 * 1024 * 1024)
+                        .with_local_cjs_root(dir.path())
+                        .with_worker_host(true),
+                )
+                .expect("runtime")
+                .run_file(&entry_mjs)
+                .expect("confined CJS calling deep unconfined helper must fail closed");
+            })
+            .expect("spawn deep-stack test")
+            .join()
+            .expect("deep-stack test panicked");
     }
 
     #[test]
@@ -831,7 +848,6 @@ mod node_compat {
         rt.run_source(
             "lazy-bootstrap-tamper.mjs",
             r#"
-            const NativeSetTimeout = globalThis.setTimeout;
             const NativePromise = Promise;
             const NativeThen = Promise.prototype.then;
             const origCharCodeAt = String.prototype.charCodeAt;
@@ -842,6 +858,9 @@ mod node_compat {
             const origAbSlice = ArrayBuffer.prototype.slice;
             const origSpecies = Object.getOwnPropertyDescriptor(origArrayBuffer, Symbol.species);
             const origQueueMicrotask = globalThis.queueMicrotask;
+            // Local ports and broadcasts drain on microtasks, not host timers.
+            const flushMicrotasks = () => new NativePromise((resolve) =>
+                origQueueMicrotask(() => origQueueMicrotask(resolve)));
             let tamperHits = 0;
 
             String.prototype.charCodeAt = function () { tamperHits += 1; throw new Error("poisoned charCodeAt"); };
@@ -877,7 +896,7 @@ mod node_compat {
                 bc2.onmessage = (e) => bcMsgs.push(e.data);
                 bc1.postMessage({ text: "broadcast-✨", buf: new origUint8Array([9, 10]) });
 
-                await NativeThen.call(new NativePromise((r) => NativeSetTimeout(r, 15)), () => {});
+                await NativeThen.call(flushMicrotasks(), () => {});
                 if (delivered.length !== 1 || delivered[0].s !== "hello-€-🚀") {
                     throw new Error("local MessagePort tamper delivery mismatch");
                 }
@@ -919,7 +938,7 @@ mod node_compat {
                     }
                     drainedSync.push(rec.message);
                 }
-                await NativeThen.call(new NativePromise((r) => NativeSetTimeout(r, 20)), () => {});
+                await NativeThen.call(flushMicrotasks(), () => {});
                 if (drainedSync.length !== 300 || receivedAsync.length !== 724 || receivedAsync[0] !== 300) {
                     throw new Error(
                         `duplicate or missing delivery: sync=${drainedSync.length} async=${receivedAsync.length} first=${receivedAsync[0]}`,
@@ -942,7 +961,7 @@ mod node_compat {
                     throw new Error("expected big buffer sync drain");
                 }
                 startedCh.port1.postMessage(eightMiB);
-                await NativeThen.call(new NativePromise((r) => NativeSetTimeout(r, 20)), () => {});
+                await NativeThen.call(flushMicrotasks(), () => {});
                 if (receivedAsync.length !== 726) {
                     throw new Error("expected exact delivery count after byte drain: " + receivedAsync.length);
                 }
@@ -975,8 +994,6 @@ mod node_compat {
             .run_source(
                 "host-wire-bootstrap-tamper.mjs",
                 r#"
-                const NativeSetTimeout = globalThis.setTimeout;
-                const NativePromise = Promise;
                 const NativeThen = Promise.prototype.then;
                 const origCharCodeAt = String.prototype.charCodeAt;
                 const origInt32Array = globalThis.Int32Array;
@@ -1009,11 +1026,8 @@ mod node_compat {
                         i32: new origInt32Array([7, -8, 9]),
                         dv: new origDataView(new origUint8Array([1, 2, 3, 4]).buffer, 1, 2),
                     });
-                    let got = null;
-                    for (let attempt = 0; attempt < 20 && !got; attempt += 1) {
-                        got = receiveMessageOnPort(ch.port2);
-                        if (!got) await NativeThen.call(new NativePromise((r) => NativeSetTimeout(r, 5)), () => {});
-                    }
+                    // Both endpoints are in this isolate: host enqueue is synchronous.
+                    const got = receiveMessageOnPort(ch.port2);
                     ch.port1.close();
                     ch.port2.close();
                     if (!got || !got.message || got.message.s !== "wire-€-✨-\ud800") {

@@ -69,7 +69,8 @@ use crate::error::Error as RuntimeError;
 use crate::runtime::{Runtime, RuntimeOptions};
 
 /// Marks a worker runtime as a broker for the shared JavaScript installer.
-pub(crate) const HOST_INSTALLER_SOURCE: &str = include_str!("js/worker_threads_host.js");
+pub(crate) const HOST_INSTALLER_SOURCE: &str =
+    concat!("(\n", include_str!("js/worker_threads_host.js"), "\n)");
 const MAX_TRANSFER_LIST: usize = 256;
 const MAX_DIAGNOSTIC_NAME_BYTES: usize = 256;
 const MAX_DIAGNOSTIC_MESSAGE_BYTES: usize = 16 * 1024;

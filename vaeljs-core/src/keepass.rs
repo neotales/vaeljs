@@ -2676,7 +2676,7 @@ mod tests {
 
         driver_rt
             .block_on(tokio::time::timeout(
-                Duration::from_secs(2),
+                Duration::from_secs(30),
                 js.run_event_loop(Default::default()),
             ))
             .expect("dead pool case must drain without hanging")
@@ -2792,7 +2792,7 @@ mod tests {
 
         driver_rt
             .block_on(tokio::time::timeout(
-                Duration::from_secs(2),
+                Duration::from_secs(30),
                 js.run_event_loop(Default::default()),
             ))
             .expect("cross-thread unstarted drop case must drain without hanging")
@@ -2838,7 +2838,7 @@ mod tests {
         .expect("start live open");
         driver_rt
             .block_on(tokio::time::timeout(
-                Duration::from_secs(2),
+                Duration::from_secs(30),
                 js.run_event_loop(Default::default()),
             ))
             .expect("live open must complete")

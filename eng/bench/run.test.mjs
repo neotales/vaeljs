@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -22,6 +21,7 @@ import {
   parseArgs,
   parseJsonl,
   selectBaseline,
+  selectWorkloads,
   sha256Hex,
   validateMetricVector,
 } from "./run.mjs";
@@ -29,6 +29,25 @@ import {
 const TMP_ROOT = resolve(process.env.TMPDIR || tmpdir());
 const RUNNER_PREFIX = typeof globalThis.Deno !== "undefined" ? ["run", "-A"] : [];
 const RUNNER = process.execPath;
+
+test("workload filters use literals, anchors, wildcards and alternatives, not regex", () => {
+  const ids = (pattern) => selectWorkloads(pattern).map(({ id }) => id);
+  assert.deepEqual(ids("startup-empty"), ["startup-empty"]);
+  assert.deepEqual(ids("^startup-empty$"), ["startup-empty"]);
+  assert.deepEqual(ids("^startup"), ["startup-empty"]);
+  assert.deepEqual(ids("empty$"), ["startup-empty"]);
+  assert.deepEqual(ids("^start*empty$"), ["startup-empty"]);
+  assert.deepEqual(ids("^*start*empty*$"), ["startup-empty"]);
+  assert.deepEqual(ids("startup-empty|npm-warm-cas"), ["startup-empty", "npm-warm-cas"]);
+  assert.deepEqual(ids("startup-empty,npm-warm-cas"), ["startup-empty", "npm-warm-cas"]);
+  assert.deepEqual(ids("^empty"), []);
+  assert.deepEqual(ids("startup$"), []);
+  assert.deepEqual(ids("^startup-empty*startup$"), []);
+  for (const literal of ["[", ".*", "(a+)+$", "startup.empty"]) {
+    assert.deepEqual(ids(literal), []);
+  }
+  assert.equal(ids("*").length, WORKLOADS.length);
+});
 
 function scratch() {
   mkdirSync(TMP_ROOT, { recursive: true });
@@ -520,6 +539,41 @@ test("public CLI excludes warmups from metric samples", () =>
     assert.equal(row.stats.ms.n, 2);
     assert.equal(row.samples.ms.length, 2);
     assert.equal(row.processWallMs.length, 3);
+    assert.deepEqual(readdirSync(cliTmp), []);
+  }));
+
+test("public CLI appends JSONL without rewriting history and reads compare files directly", () =>
+  withScratch((root) => {
+    const cliTmp = join(root, "cli-tmp");
+    mkdirSync(cliTmp);
+    const jsonl = join(root, "run.jsonl");
+    const args = [
+      ...RUNNER_PREFIX,
+      fileURLToPath(new URL("./run.mjs", import.meta.url)),
+      "--runtimes", "node", "--filter", "startup-empty",
+      "--quick", "--warmups", "0", "--samples", "1",
+      "--jsonl", jsonl,
+    ];
+    const run = (extra = []) => spawnSync(RUNNER, [...args, ...extra], {
+      encoding: "utf8", env: { ...process.env, TMPDIR: cliTmp }, timeout: 60000,
+    });
+    for (const seed of [null, "", '{"historical":true}\n', '{"historical":true}']) {
+      rmSync(jsonl, { force: true });
+      if (seed !== null) writeFileSync(jsonl, seed);
+      const outcome = run();
+      assert.equal(outcome.status, 0, outcome.stderr);
+      const text = readFileSync(jsonl, "utf8");
+      const prefix = seed ? seed + (seed.endsWith("\n") ? "" : "\n") : "";
+      assert.ok(text.startsWith(prefix));
+      assert.ok(text.endsWith("\n"));
+      assert.equal(JSON.parse(text.slice(prefix.length)).kind, "bench-run");
+    }
+    const compared = run(["--compare", jsonl]);
+    assert.equal(compared.status, 0, compared.stderr);
+    assert.equal(readFileSync(jsonl, "utf8").trim().split("\n").length, 3);
+    const missing = run(["--compare", join(root, "missing.jsonl")]);
+    assert.equal(missing.status, 2, missing.stderr);
+    assert.match(missing.stderr, /--compare file does not exist/);
     assert.deepEqual(readdirSync(cliTmp), []);
   }));
 

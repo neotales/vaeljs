@@ -1,20 +1,19 @@
 //! Private-branch accounting test: the fallback queue and scheduler are not
 //! observable through a public API, and native ports bypass this JS branch.
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 #[test]
 fn local_ports_schedule_one_drain_and_release_closed_payloads() {
-    let source = include_str!("../src/js/channels.js");
-    let worker_source = include_str!("../src/js/worker_threads.js");
-    let receive_start = worker_source
-        .find("    function receiveMessageOnPort(")
-        .unwrap();
-    let receive_end = worker_source
-        .find("    function markAsUncloneable(")
-        .unwrap();
-    let receive_source = &worker_source[receive_start..receive_end];
     let harness = r#"
 const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const source = readFileSync(process.argv[2], "utf8");
+const workerSource = readFileSync(process.argv[3], "utf8");
+const receiveSource = workerSource.slice(
+    workerSource.indexOf("    function receiveMessageOnPort("),
+    workerSource.indexOf("    function markAsUncloneable("),
+);
 const jobs = [];
 class PrivatePromise {
     constructor(resolve) { resolve(() => {}); }
@@ -42,7 +41,7 @@ const channels = new Function(
     "fnCallBind", "objectCreate", "objectFreeze", "objectDefineProperty", "getOwnPropertyDescriptor",
     "getPrototypeOf", "defineDataProp", "bootProtos", "host", "bindAsyncContinuation",
     "makeError", "makeTypeError", "makeNodeError", "ownOpt", "arrayIsArray", "numberIsInteger", "Promise",
-    process.argv[1] + "\nreturn _channels;"
+    source + "\nreturn _channels;"
 )(fnCallBind, objectCreate, objectFreeze, objectDefineProperty, getOwnPropertyDescriptor,
   getPrototypeOf, defineDataProp, bootProtos, host, bindAsyncContinuation,
   makeError, makeTypeError, makeNodeError, ownOpt, arrayIsArray, numberIsInteger, PrivatePromise);
@@ -54,7 +53,7 @@ const receiveMessageOnPort = new Function("channels", `
 const { isMessagePortBrand, lookupPortState, workerQueueShift } = channels;
 const makeTypeError = TypeError;
 const hostPortReceive = null;
-${process.argv[2]}
+${receiveSource}
 return receiveMessageOnPort;
 `)(channels);
 const { port1, port2 } = new channels.MessageChannel();
@@ -145,10 +144,26 @@ assert.equal(order.at(-1), "after throw");
 scoped.port1.close();
 scoped.port2.close();
 "#;
-    let output = Command::new("node")
-        .args(["-e", harness, source, receive_source])
-        .output()
+    // Keep JavaScript off argv: Windows limits the entire command line to 32 KiB.
+    let mut child = Command::new("node")
+        .arg("-")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/src/js/channels.js"))
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/js/worker_threads.js"
+        ))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .expect("node is required for the engine-free channel harness");
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(harness.as_bytes())
+        .expect("write harness");
+    let output = child.wait_with_output().expect("wait for channel harness");
     assert!(
         output.status.success(),
         "{}",

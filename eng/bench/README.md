@@ -48,7 +48,7 @@ are read. This is environment scrubbing, not an OS sandbox.
 | `--node <path>` | `node` on `PATH` | Optional Node baseline |
 | `--bun <path>` | `bun` on `PATH` | Optional Bun baseline |
 | `--runtimes <csv>` | all detected | Subset of `vjs,vjs-lite,node,bun` |
-| `--filter <regex>` | all | Workload ids matching the regex |
+| `--filter <pattern>` | all | Literal substring, with optional `^`/`$` anchors, `*` wildcards, and comma or `\|` alternatives (not regex) |
 | `--warmups <n>` | `3` (`1` with `--quick`) | Warmup rounds per workload, excluded from stats |
 | `--samples <n>` | `7` (`20` for startup, `3` with `--quick`) | Measured rounds per workload |
 | `--jsonl <path>` | none | Append one run record to this file |

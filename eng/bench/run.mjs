@@ -30,14 +30,18 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import {
-  appendFileSync,
   chmodSync,
+  closeSync,
   existsSync,
+  fstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
+  readSync,
   rmSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { arch, cpus, platform, release, tmpdir, totalmem } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
@@ -84,7 +88,7 @@ Options:
   --node <path>         Path to node (default: detected on PATH; optional)
   --bun <path>          Path to bun (default: detected on PATH; optional)
   --runtimes <csv>      Runtime subset: vjs,vjs-lite,node,bun (default: all detected)
-  --filter <regex>      Only run workloads whose id matches the regex
+  --filter <pattern>    Match workload ids (substring, ^/$ anchors, *, comma or | alternatives)
   --warmups <n>         Warmup rounds per workload (default: 3; 1 with --quick)
   --samples <n>         Measured rounds per workload (default: 7; 20 for startup; 3 with --quick)
   --jsonl <path>        Append one JSONL run record to this file
@@ -2465,15 +2469,28 @@ function installSignalHandlers() {
   }
 }
 
-function selectWorkloads(filter) {
+export function selectWorkloads(filter) {
   if (!filter) return WORKLOADS;
-  let regex;
-  try {
-    regex = new RegExp(filter);
-  } catch (error) {
-    throw usageError(`--filter is not a valid regex: ${error.message}`);
-  }
-  return WORKLOADS.filter((workload) => regex.test(workload.id));
+  // Literal chunks only: CLI input is never compiled or executed as a regex.
+  const alternatives = filter.split(",").flatMap((part) => part.split("|"));
+  return WORKLOADS.filter(({ id }) => alternatives.some((pattern) => {
+    const anchoredStart = pattern.startsWith("^");
+    const anchoredEnd = pattern.endsWith("$");
+    if (anchoredStart) pattern = pattern.slice(1);
+    if (anchoredEnd) pattern = pattern.slice(0, -1);
+    const chunks = pattern.split("*");
+    let position = 0;
+    for (let i = 0; i < chunks.length; i += 1) {
+      const chunk = chunks[i];
+      const index = anchoredEnd && i === chunks.length - 1
+        ? id.length - chunk.length
+        : id.indexOf(chunk, position);
+      if (index < position || !id.startsWith(chunk, index)) return false;
+      if (anchoredStart && i === 0 && index !== 0) return false;
+      position = index + chunk.length;
+    }
+    return true;
+  }));
 }
 
 async function main() {
@@ -2566,10 +2583,7 @@ async function main() {
     console.log(renderRun(record));
 
     if (options.compare) {
-      if (!existsSync(options.compare)) {
-        console.error(`bench: --compare file does not exist: ${options.compare}`);
-        process.exitCode = 2;
-      } else {
+      try {
         const { records, skipped } = parseJsonl(readFileSync(options.compare, "utf8"));
         if (skipped > 0) console.error(`bench: skipped ${skipped} malformed line(s) in ${options.compare}`);
         const baseline = selectBaseline(records, record);
@@ -2579,16 +2593,29 @@ async function main() {
         } else {
           console.log(renderComparison(compareRuns(baseline, record), baseline));
         }
+      } catch (error) {
+        if (!error || error.code !== "ENOENT") throw error;
+        console.error("bench: --compare file does not exist");
+        process.exitCode = 2;
       }
     }
 
     if (options.jsonl) {
       ensureDir(dirname(options.jsonl));
       const line = JSON.stringify(record);
-      const existing = existsSync(options.jsonl) ? readFileSync(options.jsonl, "utf8") : "";
-      const prefix = existing === "" || existing.endsWith("\n") ? "" : "\n";
-      // Append without rewriting history.
-      appendFileSync(options.jsonl, prefix + line + "\n");
+      // Inspect and append through the same descriptor, even if the path changes.
+      const fd = openSync(options.jsonl, "a+");
+      try {
+        const { size } = fstatSync(fd);
+        let prefix = "";
+        if (size > 0) {
+          const lastByte = Buffer.alloc(1);
+          if (readSync(fd, lastByte, 0, 1, size - 1) === 1 && lastByte[0] !== 10) prefix = "\n";
+        }
+        writeSync(fd, prefix + line + "\n");
+      } finally {
+        closeSync(fd);
+      }
       console.log(`JSONL record appended: ${options.jsonl}`);
     }
 

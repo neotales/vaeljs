@@ -5,7 +5,7 @@
 // only way to skip it is an explicit `RuntimeOptions::with_worker_host(false)`,
 // which restores the shared Phase 1A transport. The shared implementation stays
 // the engine-neutral fallback used by QuickJS.
-(function installWorkerThreadsHost(root, config, hostEnv) {
+function installWorkerThreadsHost(root, config, hostEnv) {
     "use strict";
 
     const mod = root["node:worker_threads"];
@@ -35,7 +35,6 @@
     const apply = bi ? bi.apply : Reflect.apply;
     const weakMapGet = bi ? bi.weakMapGet : WeakMap.prototype.get;
     const weakMapSet = bi ? bi.weakMapSet : WeakMap.prototype.set;
-    const weakMapHas = bi ? bi.weakMapHas : WeakMap.prototype.has;
     const WeakMapCtor = bi ? bi.WeakMapCtor : WeakMap;
     const MapCtor = bi ? bi.MapCtor : Map;
     const mapGet = bi ? bi.mapGet : Map.prototype.get;
@@ -988,4 +987,4 @@
     if (config.hostEnabled === true) {
         mod.Worker = HostWorker;
     }
-})
+}

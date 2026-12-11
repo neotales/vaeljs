@@ -54,7 +54,6 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
     const reflectDefineProperty = Reflect.defineProperty;
     const reflectOwnKeys = Reflect.ownKeys;
     const objectHasOwn = Object.hasOwn;
-    const objectKeys = Object.keys;
     const stringStartsWith = String.prototype.startsWith;
     const stringIndexOf = String.prototype.indexOf;
     const stringSlice = String.prototype.slice;
@@ -65,7 +64,6 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
     const NativeFunction = Function;
     const NativeSyntaxErrorProto = SyntaxError.prototype;
     const NativeError = Error;
-    const NativeTypeError = TypeError;
     const NativeProxy = Proxy;
     const NativeURL = typeof URL === "function" ? URL : undefined;
 

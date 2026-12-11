@@ -41,13 +41,11 @@
     const makeWeakMap = WeakMap;
     const makeInt32Array = Int32Array;
     const reflectApply = Reflect.apply;
-    const reflectOwnKeys = Reflect.ownKeys;
     const jsonParse = JSON.parse;
     const jsonStringify = JSON.stringify;
     const objectFreeze = Object.freeze;
     const dateNow = Date.now;
     const numberParseInt = Number.parseInt;
-    const numberIsFinite = Number.isFinite;
 
     const mapGet = fnCallBind(Map.prototype.get);
     const mapSet = fnCallBind(Map.prototype.set);

@@ -338,7 +338,7 @@
                     return makeCaptureResult(null, true);
                 }
             }
-            let activeLimit = TARGET_STACK_LIMIT;
+            let activeLimit;
             if (typeof bootLimitGet === "function") {
                 try {
                     const current = readBoot(bootLimitGet, NativeError);
