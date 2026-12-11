@@ -40,11 +40,17 @@ impl ProcessFsContext {
             use rustix::fs::Mode;
             let _gate = creation_gate();
             if let Some(mask) = mask {
-                return Ok(rustix::process::umask(Mode::from_bits_retain(mask)).bits());
+                // RawMode is u16 on macOS and u32 on Linux.
+                #[allow(clippy::unnecessary_cast)]
+                return Ok(rustix::process::umask(Mode::from_bits_retain(
+                    mask as rustix::fs::RawMode,
+                ))
+                .bits() as u32);
             }
             let old = rustix::process::umask(Mode::from_bits_retain(0o777));
             rustix::process::umask(old);
-            Ok(old.bits())
+            #[allow(clippy::unnecessary_cast)]
+            Ok(old.bits() as u32)
         }
         #[cfg(not(unix))]
         Err(FsError::unsupported("process mask"))
