@@ -2030,6 +2030,8 @@ impl Runtime {
             #[cfg(not(feature = "node-compat"))]
             let _ = node_globals;
             let scrub_web_globals = !cfg!(feature = "node-compat") || !node_compat;
+            js.execute_script("<vaeljs:fs-intrinsics>", crate::fs::CONFIGURE_JS)
+                .map_err(|error| Error::Core(error.into()))?;
             // `deno_core` and the builtin scripts close over `Deno.core` during
             // install. User and npm code must not see a truthy `globalThis.Deno`
             // without `args` — `supports-color` / `chalk` take that branch and
@@ -2843,6 +2845,7 @@ impl Drop for Runtime {
             let _guard = self.driver.as_ref().map(tokio::runtime::Runtime::enter);
             self.callbacks.callbacks.borrow_mut().clear();
             if let Some(js) = self.js.as_mut() {
+                crate::fs::shutdown(js);
                 #[cfg(feature = "node-compat")]
                 crate::node_compat::cancel_web_fetches(js);
                 js.v8_isolate().cancel_terminate_execution();
@@ -2857,6 +2860,70 @@ impl Drop for Runtime {
         if let Some(driver) = self.driver.take() {
             driver.shutdown_background();
         }
+    }
+}
+
+#[cfg(test)]
+mod fs_lifecycle_tests {
+    use super::*;
+
+    // Critical GC/teardown ownership cannot be forced by a portable JS module.
+    #[test]
+    fn fs_native_weak_finalizer_releases_unreachable_receiver() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = serde_json::to_string(directory.path().join("file").to_str().unwrap()).unwrap();
+        let mut runtime = Runtime::new().unwrap();
+        let js = runtime.js.as_mut().unwrap();
+        let table = crate::fs::resource_table(js);
+        js.execute_script(
+            "create-fs-resource",
+            format!("globalThis.kept = Vael.getBuiltInModule('vael:fs').createSync({path});"),
+        )
+        .unwrap();
+        assert_eq!(table.len(), 1);
+        js.v8_isolate().low_memory_notification();
+        assert_eq!(table.len(), 1, "live receiver must be retained");
+        js.execute_script("release-fs-resource", "globalThis.kept = null;")
+            .unwrap();
+        js.v8_isolate().low_memory_notification();
+        assert_eq!(table.len(), 0, "native weak callback must finalize");
+    }
+
+    // Critical shutdown-vs-lease race requires dropping the owning Rust runtime.
+    #[cfg(unix)]
+    #[test]
+    fn fs_teardown_cancels_active_lock_and_releases_lease() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("file");
+        let blocker = std::fs::File::create(&path).unwrap();
+        blocker.lock().unwrap();
+        let path = serde_json::to_string(path.to_str().unwrap()).unwrap();
+        let mut runtime = Runtime::new().unwrap();
+        let driver = runtime.ops.as_ref().unwrap().handle().clone();
+        let _entered = driver.enter();
+        let js = runtime.js.as_mut().unwrap();
+        let table = crate::fs::resource_table(js);
+        js.execute_script(
+            "pending-fs-lock",
+            format!(
+                r#"
+            globalThis.kept = Vael.getBuiltInModule("vael:fs").openSync({path});
+            globalThis.pending = kept.lock();
+        "#
+            ),
+        )
+        .unwrap();
+        assert_eq!(table.len(), 1);
+        drop(runtime);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !table.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            table.is_empty(),
+            "shutdown must cancel lock polling and collect ownership"
+        );
+        blocker.unlock().unwrap();
     }
 }
 

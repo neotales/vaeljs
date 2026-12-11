@@ -76,9 +76,9 @@
 //! byte streams and writes to the current process's standard output and standard
 //! error. It adds no filesystem, process, environment, or stdin capability. The
 //! `console` module is the realm's installed console object, not a separate
-//! console or an isolation boundary. `fs` calls fourteen private host ops
-//! registered by [`crate::fs`] and implemented in `vaeljs-std (fs)` for
-//! synchronous filesystem operations. When `vael-http` is enabled, `http`
+//! console or an isolation boundary. `fs` installs the shared facade with
+//! private V8 dispatch/resource hooks and engine-neutral native operations in
+//! `vaeljs-std (fs)`. When `vael-http` is enabled, `http`
 //! (`vael:http`) exposes a Go-style `ServeMux` router, traversal/symlink-safe
 //! static file serving, RFC 6265 cookies, composable middleware, and a live
 //! HTTP/1.1 server backed by `vaeljs-std (http)`, `hyper`, and `tokio`. `path` is lexical POSIX and Windows path
@@ -660,6 +660,8 @@ fn build_lazy_factories_init() -> String {
 
 fn substitute_vael_token(token: &str) -> Option<Cow<'static, str>> {
     match token {
+        "__VAEL_FS_FACADE__" => Some(Cow::Borrowed(vaeljs_builtins::fs::FACADE_JS)),
+        "__VAEL_FS_HOST__" => Some(Cow::Borrowed(crate::fs::HOST_JS)),
         OS_PLATFORM_TOKEN => Some(Cow::Owned(js_string(vaeljs_builtins::os::platform()))),
         OS_ARCH_TOKEN => Some(Cow::Owned(js_string(vaeljs_builtins::os::arch()))),
         OS_WINDOWS_TOKEN => Some(Cow::Borrowed(if vaeljs_builtins::os::WINDOWS {
@@ -1239,7 +1241,7 @@ pub(crate) const FS_SPECIFIER: &str = vaeljs_std::fs::SPECIFIER;
 /// It re-exports the function objects from the public `fs` module object, so
 /// the module and `Vael.getBuiltInModule("vael:fs")` share identity. The functions
 /// call host ops registered by [`crate::fs`].
-const FS_MODULE: &str = include_str!("builtins/fs.esm.js");
+const FS_MODULE: &str = vaeljs_builtins::fs::ESM_JS;
 
 /// The canonical module specifier for the `fs/acl` built-in.
 pub(crate) const FS_ACL_SPECIFIER: &str = vaeljs_std::fs::acl::SPECIFIER;

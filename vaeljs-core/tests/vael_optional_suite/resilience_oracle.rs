@@ -24,7 +24,7 @@ fn run_js_value(script_body: &str) -> Value {
 
     let js = format!(
         r#"
-import {{ writeTextFile }} from "vael:fs";
+import {{ writeTextFileSync as writeTextFile }} from "vael:fs";
 import {{ CancellationSource }} from "vael:concurrency";
 import {{ ok, fail }} from "vael:results";
 import {{

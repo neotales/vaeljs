@@ -115,7 +115,7 @@ fn v8_runtime_exports_match_vaeljs_dts_one_to_one() {
 
     let js = format!(
         r#"
-import {{ writeTextFile }} from "vael:fs";
+import {{ writeTextFileSync as writeTextFile }} from "vael:fs";
 
 const reportPath = {report_path};
 const list = Vael.getBuiltInModulesList();

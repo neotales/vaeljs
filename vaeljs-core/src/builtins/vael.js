@@ -36,8 +36,8 @@
 // `uuid` calls two private host ops that generate RFC 9562 version 4 and
 // version 7 UUIDs from the operating system CSPRNG and return canonical
 // lowercase text; it has no insecure fallback and promises no monotonic order.
-// `fs` calls fourteen private host ops in `vaeljs-core/src/fs.rs` backed by the
-// engine-neutral `vaeljs-std (fs)` crate for synchronous filesystem operations.
+// `fs` installs the shared facade with private V8 dispatch/resource hooks,
+// backed by the engine-neutral `vaeljs-std (fs)` crate.
 // The `console` module is the realm's installed console
 // object, not a separate console or an isolation boundary. The `test` module
 // runs in the realm without a private host op: it registers sync and async
@@ -258,24 +258,6 @@
     const opUuidV4 = uuidOps.op_vael_uuid_v4;
     const opUuidV7 = uuidOps.op_vael_uuid_v7;
 
-    // The fs host ops are captured here for the same reason: replacing
-    // `Deno.core.ops` later does not change what the module calls. They perform
-    // synchronous filesystem operations via `vaeljs-std (fs)`.
-    const fsOps = Deno.core.ops;
-    const opFsReadFile = fsOps.op_vael_fs_read_file;
-    const opFsReadTextFile = fsOps.op_vael_fs_read_text_file;
-    const opFsWriteFile = fsOps.op_vael_fs_write_file;
-    const opFsWriteTextFile = fsOps.op_vael_fs_write_text_file;
-    const opFsWriteFileAtomic = fsOps.op_vael_fs_write_file_atomic;
-    const opFsExists = fsOps.op_vael_fs_exists;
-    const opFsStat = fsOps.op_vael_fs_stat;
-    const opFsLstat = fsOps.op_vael_fs_lstat;
-    const opFsReadDir = fsOps.op_vael_fs_read_dir;
-    const opFsMkdir = fsOps.op_vael_fs_mkdir;
-    const opFsRemove = fsOps.op_vael_fs_remove;
-    const opFsRename = fsOps.op_vael_fs_rename;
-    const opFsCopyFile = fsOps.op_vael_fs_copy_file;
-    const opFsRealpath = fsOps.op_vael_fs_realpath;
 
     /**
      * Throw the exception described by a failed host result.
@@ -1943,165 +1925,9 @@
         v7: uuidV7,
     });
 
-    /**
-     * Turn an fs host result object into its value or the documented exception.
-     *
-     * The host result object has a null prototype so its properties cannot be
-     * intercepted. `code` is defined as an own property via `Object.defineProperty`
-     * so an inherited `Error.prototype.code` / `Object.prototype.code` setter
-     * cannot observe or swallow it.
-     */
-    function throwFs(response) {
-        if (response.name === "TypeError") {
-            throw new makeTypeError(response.message);
-        }
-        if (response.name === "RangeError") {
-            throw new makeRangeError(response.message);
-        }
-        const error = new makeError(response.message);
-        defineProperty(error, "code", {
-            __proto__: null,
-            value: response.code,
-            writable: true,
-            enumerable: true,
-            configurable: true,
-        });
-        throw error;
-    }
-
-    function unwrapFs(response) {
-        if (response.ok) return response.value;
-        throwFs(response);
-    }
-
-    function unwrapFsUnit(response) {
-        if (!response.ok) throwFs(response);
-    }
-
-    function fsReadFile(path, options) {
-        if (arguments.length < 1 || arguments.length > 2) {
-            throw new makeTypeError("readFile takes one or two arguments");
-        }
-        return unwrapFs(opFsReadFile(path, options));
-    }
-
-    function fsReadTextFile(path, options) {
-        if (arguments.length < 1 || arguments.length > 2) {
-            throw new makeTypeError("readTextFile takes one or two arguments");
-        }
-        return unwrapFs(opFsReadTextFile(path, options));
-    }
-
-    function fsWriteFile(path, data, options) {
-        if (arguments.length < 2 || arguments.length > 3) {
-            throw new makeTypeError("writeFile takes two or three arguments");
-        }
-        if (typeof path !== "string") {
-            throw new makeTypeError("path must be a string");
-        }
-        typedArrayIndexOf(data, 0, 1 / 0);
-        unwrapFsUnit(opFsWriteFile(path, data, options));
-    }
-
-    function fsWriteTextFile(path, text, options) {
-        if (arguments.length < 2 || arguments.length > 3) {
-            throw new makeTypeError("writeTextFile takes two or three arguments");
-        }
-        unwrapFsUnit(opFsWriteTextFile(path, text, options));
-    }
-
-    function fsWriteFileAtomic(path, data, options) {
-        if (arguments.length < 2 || arguments.length > 3) {
-            throw new makeTypeError("writeFileAtomic takes two or three arguments");
-        }
-        if (typeof path !== "string") {
-            throw new makeTypeError("path must be a string");
-        }
-        if (typeof data !== "string") {
-            typedArrayIndexOf(data, 0, 1 / 0);
-        }
-        unwrapFsUnit(opFsWriteFileAtomic(path, data, options));
-    }
-
-    function fsExists(path) {
-        if (arguments.length !== 1) {
-            throw new makeTypeError("exists takes exactly one argument");
-        }
-        return unwrapFs(opFsExists(path));
-    }
-
-    function fsStat(path) {
-        if (arguments.length !== 1) {
-            throw new makeTypeError("stat takes exactly one argument");
-        }
-        return unwrapFs(opFsStat(path));
-    }
-
-    function fsLstat(path) {
-        if (arguments.length !== 1) {
-            throw new makeTypeError("lstat takes exactly one argument");
-        }
-        return unwrapFs(opFsLstat(path));
-    }
-
-    function fsReadDir(path) {
-        if (arguments.length !== 1) {
-            throw new makeTypeError("readDir takes exactly one argument");
-        }
-        return unwrapFs(opFsReadDir(path));
-    }
-
-    function fsMkdir(path, options) {
-        if (arguments.length < 1 || arguments.length > 2) {
-            throw new makeTypeError("mkdir takes one or two arguments");
-        }
-        unwrapFsUnit(opFsMkdir(path, options));
-    }
-
-    function fsRemove(path, options) {
-        if (arguments.length < 1 || arguments.length > 2) {
-            throw new makeTypeError("remove takes one or two arguments");
-        }
-        unwrapFsUnit(opFsRemove(path, options));
-    }
-
-    function fsRename(from, to) {
-        if (arguments.length !== 2) {
-            throw new makeTypeError("rename takes exactly two arguments");
-        }
-        unwrapFsUnit(opFsRename(from, to));
-    }
-
-    function fsCopyFile(from, to, options) {
-        if (arguments.length < 2 || arguments.length > 3) {
-            throw new makeTypeError("copyFile takes two or three arguments");
-        }
-        unwrapFsUnit(opFsCopyFile(from, to, options));
-    }
-
-    function fsRealpath(path) {
-        if (arguments.length !== 1) {
-            throw new makeTypeError("realpath takes exactly one argument");
-        }
-        return unwrapFs(opFsRealpath(path));
-    }
-
-    const fs = freeze({
-        readFile: fsReadFile,
-        readTextFile: fsReadTextFile,
-        writeFile: fsWriteFile,
-        writeTextFile: fsWriteTextFile,
-        writeFileAtomic: fsWriteFileAtomic,
-        exists: fsExists,
-        stat: fsStat,
-        lstat: fsLstat,
-        readDir: fsReadDir,
-        mkdir: fsMkdir,
-        remove: fsRemove,
-        rename: fsRename,
-        copyFile: fsCopyFile,
-        realpath: fsRealpath,
-    });
+    const fsHost = __VAEL_FS_HOST__;
+    const fs = (__VAEL_FS_FACADE__)(fsHost);
+    fsHost.setApi(fs);
 
     // The ssh module provides async-first and synchronous command execution and SFTP. Host
     // trust is mandatory and fail-closed: exactly one of `hostKey` or

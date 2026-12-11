@@ -159,7 +159,7 @@ import {{
     readEntrySync,
     unpackBytesSync,
 }} from "vael:archive";
-import {{ mkdir, readTextFile, writeFile, writeTextFile }} from "vael:fs";
+import {{ mkdirSync as mkdir, readTextFileSync as readTextFile, writeFileSync as writeFile, writeTextFileSync as writeTextFile }} from "vael:fs";
 
 const root = {root_str};
 const srcDir = `${{root}}/src`;
