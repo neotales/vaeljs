@@ -143,6 +143,7 @@ const V8_SPECIFIERS: &[&str] = &[
     "node:util",
     "node:util/types",
     "node:v8",
+    "node:worker_threads",
     "node:zlib",
 ];
 
@@ -244,6 +245,7 @@ const LITE_SPECIFIERS: &[&str] = &[
     "node:util",
     "node:util/types",
     "node:v8",
+    "node:worker_threads",
     "node:zlib",
 ];
 
@@ -544,14 +546,14 @@ fn profile_specifiers_and_metadata_match_expectations() {
             .iter()
             .filter(|s| s.starts_with("node:"))
             .count(),
-        42
+        43
     );
     assert_eq!(
         lite_expected
             .iter()
             .filter(|s| s.starts_with("node:"))
             .count(),
-        35
+        36
     );
 }
 

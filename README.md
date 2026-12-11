@@ -9,7 +9,7 @@ By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0cr
 - **Erasable TypeScript out of the box:** Run `.ts`, `.mts`, `.vts`, `.js`, `.mjs`, and `.vjs` directly without a build step (`enum`, `namespace`, and transforms are rejected; no type-checking).
 - **Explicit `vael:*` standard library:** Canonical specifiers (`vael:http`, `vael:db`, `vael:template`, `vael:fs`, `vael:ssh`, `vael:crypto`, `vael:age`, `vael:cron`, `vael:env`, `vael:dotenv`, `vael:html`, `vael:test`, and platform `vael:os/*`, `vael:win32/*`, `vael:unix/*`, `vael:linux/*`, `vael:darwin/*`, `vael:freebsd/*`).
 - **Zero-`node_modules` `npm:`, remote & `vael.jsonc`:** Content-verified CAS cache, `vael.lock` v1, `.npmrc` scoped auth (`${ENV_VAR}`), `jsr:` / `gh:` / `https:` imports, `vael.jsonc` workspaces, and zero install scripts across both runtimes.
-- **Opt-outable `node:*` compatibility:** Core `node:*` modules (`42` in `vjs`, `35` in `vjs-lite`; `33` without the `timers` feature) enabled by default (`--no-node-compat` to disable). Node globals stay off unless `--node-globals` or `VAELJS_NODE_GLOBALS` is set; `--no-node-globals` overrides the env var, and `--no-node-compat` suppresses it.
+- **Opt-outable `node:*` compatibility:** Core `node:*` modules (`43` in `vjs`, `36` in `vjs-lite`; `34` without the `timers` feature) enabled by default (`--no-node-compat` to disable). Node globals stay off unless `--node-globals` or `VAELJS_NODE_GLOBALS` is set; `--no-node-globals` overrides the env var, and `--no-node-compat` suppresses it.
 - **Go-style frameworkless web apps:** Immutable `(req, ctx) => Response` handlers over `vael:http` `ServeMux`, SQLite via `vael:db`, and XSS-safe `vael:template`.
 
 ## Install
@@ -62,7 +62,7 @@ Remote loading (`https:`, `gh:`, `github:`, `jsr:`, and network `npm:` fetches) 
 | **Rust `Vael.engine`** | `"vael"` | `"vael-lite"` |
 | **Erasable `.ts` / `.mts` / `.vts`** | Yes (`deno_ast`) | Yes (`deno_ast`, opt-outable) |
 | **Async I/O, Timers & Server** | Yes (Tokio + Hyper + `vael:http` / `vael:db` / `vael:cron`) | Zero-Tokio `HostReactor` + `WorkerPool` + native timers (`vael:{fetch,ssh,archive,crypto,exec}`, `vael:test { timeout }`, `node:{timers*,fs/promises,zlib,crypto,child_process}`; no `vael:http`/`cron` or default `vael:db`) |
-| **Built-in Modules** | 111 default (`69 vael:*` + `42 node:*`; +3 opt-in `vael:{redis,nats,amqp}`; 114 total) | 98 default (`63 vael:*` + `35 node:*`, opt-outable; `96` without `timers`; +opt-in `vael:db` / `vael:db/migrate`) |
+| **Built-in Modules** | 112 default (`69 vael:*` + `43 node:*`; +3 opt-in `vael:{redis,nats,amqp}`; 115 total) | 99 default (`63 vael:*` + `36 node:*`, opt-outable; `97` without `timers`; +opt-in `vael:db` / `vael:db/migrate`) |
 | **`npm:`, Remote & `vael.jsonc`** | Yes (`npm:`, `jsr:`, `gh:`/`github:`, `https:`, `vael.jsonc`; remote opt-in) | Yes (`npm:`, `jsr:`, `gh:`/`github:`, `https:`, `vael.jsonc`; blocking `ureq` + `rustls`, opt-outable) |
 | **Embedding Footprint** | Full V8 + Tokio + Hyper (`vaeljs-core`, native-only) | Small, zero-V8 / zero-Tokio / zero-Hyper default (`vaeljs-lite-core`), opt-in `tokio-reactor` / `vael-db*`, and `wasm32` support (`32 vael:*` modules) |
 
@@ -95,7 +95,24 @@ Built-ins are imported strictly by canonical `vael:*` or `node:*` specifiers (ba
 | `vael:concurrency` | Structured scopes (`Scope`/`scoped`), `CancellationSource`, `all`/`map`/`race`, `Semaphore`/`Mutex`/`Queue`, `sleep`/`timeout` | Both | [all modules](https://vaeljs.com/modules/overview/) |
 | `vael:resilience`, `vael:resilience/http` | `Pipeline`, `Policy`, `CircuitBreaker`, `Bulkhead`, `RateLimiter`, `retry`, `ManualClock`, HTTP retry helpers | Both | [all modules](https://vaeljs.com/modules/overview/) |
 | `vael:cron`, `vael:console`, `vael:stdio`, `vael:uuid` | UTC cron (`vjs`), formatted console, stdio (`vjs`), UUID v4/v7 | Both / `vjs` | [vael:cron](https://vaeljs.com/modules/vael-cron/), [vael:console](https://vaeljs.com/modules/vael-console/), [vael:stdio](https://vaeljs.com/modules/vael-stdio/), [vael:uuid](https://vaeljs.com/modules/vael-uuid/) |
-| `node:*` | `assert` (`strict`), `async_hooks`, `buffer`, `child_process`, `console`, `crypto`, `diagnostics_channel`, `dns` (`promises`, `vjs`), `events`, `fs`, `fs/promises`, `http` (`vjs`), `http2` (`vjs`), `https` (`vjs`), `module`, `net` (`vjs`), `os`, `path` (`posix`, `win32`), `perf_hooks`, `process`, `querystring`, `readline` (`promises`), `stream` (`promises`, `web`, `consumers`), `string_decoder`, `timers` (`promises`), `tls` (`vjs`), `tty`, `url`, `util` (`types`), `zlib` | Both | [all modules](https://vaeljs.com/modules/overview/) |
+| `node:*` | `assert` (`strict`), `async_hooks`, `buffer`, `child_process`, `console`, `constants`, `crypto`, `diagnostics_channel`, `dns` (`promises`, `vjs`), `events`, `fs`, `fs/promises`, `http` (`vjs`), `http2` (`vjs`), `https` (`vjs`), `module`, `net` (`vjs`), `os`, `path` (`posix`, `win32`), `perf_hooks`, `process`, `querystring`, `readline` (`promises`), `stream` (`promises`, `web`, `consumers`), `string_decoder`, `timers` (`promises`), `tls` (`vjs`), `tty`, `url`, `util` (`types`), `v8`, `worker_threads`, `zlib` | Both | [all modules](https://vaeljs.com/modules/overview/) |
+
+### Workers (`node:worker_threads`)
+
+```js
+import { URL } from "node:url";
+import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
+
+if (isMainThread) {
+  const worker = new Worker(new URL(import.meta.url), { workerData: { n: 21 } });
+  worker.on("message", (value) => console.log(value));
+} else {
+  parentPort.postMessage(workerData.n * 2);
+  parentPort.close();
+}
+```
+
+Workers provide isolate-level JS execution threads (not an OS/filesystem sandbox), isolate `process.env` and `vael:env` snapshots (`SHARE_ENV` and `SharedArrayBuffer` are unsupported), enforce minimum heap floors of 8 MiB on `vjs` / 64 KiB on `vjs-lite`, and allow cross-thread `MessagePort` transfer on `vjs-lite` only; see [`vaeljs-dts/types/node/worker_threads.d.ts`](vaeljs-dts/types/node/worker_threads.d.ts) for full contracts and limits.
 
 ## Crates
 
@@ -130,7 +147,7 @@ fn main() -> Result<(), vaeljs_lite_core::Error> {
 }
 ```
 
-Default `vaeljs-lite-core` features include zero-Tokio `HostReactor` + `timers`, `remote` (`ureq` + `rustls`), `npm`, `node-compat`, `typescript`, and `63` `vael:*` modules (`98` total with `35` `node:*`; `33` without the `timers` feature); opt out with `--no-default-features` or opt in to `tokio-reactor` / `vael-db`..`vael-db-all`. `vaeljs-playground-wasm` exposes `32` `vael:*` modules on `wasm32-unknown-unknown`. Unshipped standalone embedding examples live in [`examples/embed-v8/`](examples/embed-v8/README.md) (`vaeljs-core`) and `examples/embed-lite-tokio/` (`vaeljs-lite-core` + `tokio-reactor`/`vael-db-all`). See also the [VaelJS Lite Embedding Guide](https://vaeljs.com/guides/embedding-vaeljs-lite/).
+Default `vaeljs-lite-core` features include zero-Tokio `HostReactor` + `timers`, `intl-segmenter` (`Intl.Segmenter`), `remote` (`ureq` + `rustls`), `npm`, `node-compat`, `typescript`, and `63` `vael:*` modules (`99` total with `36` `node:*`; `34` without the `timers` feature); opt out with `--no-default-features` or opt in to `tokio-reactor` / `vael-db`..`vael-db-all`. `vaeljs-playground-wasm` exposes `32` `vael:*` modules on `wasm32-unknown-unknown`. Unshipped standalone embedding examples live in [`examples/embed-v8/`](examples/embed-v8/README.md) (`vaeljs-core`) and `examples/embed-lite-tokio/` (`vaeljs-lite-core` + `tokio-reactor`/`vael-db-all`). See also the [VaelJS Lite Embedding Guide](https://vaeljs.com/guides/embedding-vaeljs-lite/).
 
 ## Building & Testing from Source
 

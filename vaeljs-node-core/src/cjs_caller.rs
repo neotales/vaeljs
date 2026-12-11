@@ -90,6 +90,22 @@ pub fn first_external_caller(stack: &str) -> Option<String> {
     None
 }
 
+/// Extracts the raw script names seen in a QuickJS stack trace string.
+#[must_use]
+pub fn script_names(stack: &str) -> Vec<String> {
+    stack
+        .lines()
+        .take(64)
+        .filter_map(script_name_from_stack_line)
+        .collect()
+}
+
+/// Extracts the script name from a single QuickJS stack trace line (`at ...`).
+#[must_use]
+pub fn script_name_from_line(line: &str) -> Option<String> {
+    script_name_from_stack_line(line)
+}
+
 fn is_quickjs_engine_placeholder(name: &str) -> bool {
     matches!(
         name,

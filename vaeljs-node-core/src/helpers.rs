@@ -90,6 +90,8 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
     "\n",
     include_str!("js/events.js"),
     "\n",
+    include_str!("js/worker_threads.js"),
+    "\n",
     include_str!("js/querystring.js"),
     "\n",
     include_str!("js/url.js"),
@@ -171,6 +173,7 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
         "node:console": consoleMod,
         "node:constants": constantsMod,
         "node:v8": v8Mod,
+        "node:worker_threads": workerThreadsMod,
     };
     if (hasFsPromises) {
         result["node:fs/promises"] = fsPromisesMod;
@@ -198,18 +201,19 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
     // `require`; a late `Object.prototype.hasOwnProperty.call` or a mutable
     // `String.prototype.startsWith` could otherwise let guest state widen or
     // substitute the lookup.
-    const hasOwnIntrinsic = Object.hasOwn;
-    const startsWithIntrinsic = String.prototype.startsWith;
-    const reflectApplyIntrinsic = Reflect.apply;
-    function getBuiltinModule(specifier) {
-        if (typeof specifier !== "string") return undefined;
-        const key = reflectApplyIntrinsic(startsWithIntrinsic, specifier, ["node:"])
-            ? specifier
-            : "node:" + specifier;
-        if (!reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [result, key])) return undefined;
-        return result[key];
+    {
+        const hasOwnIntrinsic = Object.hasOwn;
+        const startsWithIntrinsic = String.prototype.startsWith;
+        const reflectApplyIntrinsic = Reflect.apply;
+        processMod.getBuiltinModule = function getBuiltinModule(specifier) {
+            if (typeof specifier !== "string") return undefined;
+            const key = reflectApplyIntrinsic(startsWithIntrinsic, specifier, ["node:"])
+                ? specifier
+                : "node:" + specifier;
+            if (!reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [result, key])) return undefined;
+            return result[key];
+        };
     }
-    processMod.getBuiltinModule = getBuiltinModule;
     return result;
 }
 "#,

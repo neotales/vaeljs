@@ -483,6 +483,8 @@ mod typescript;
 mod uuid;
 #[cfg(feature = "vael-win32")]
 mod win32;
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+pub mod worker_threads;
 
 pub use error::Error;
 /// Shared engine-neutral embedder host plugin contract re-exported from `vaeljs-module-policy`.

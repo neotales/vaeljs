@@ -554,35 +554,56 @@
     const processStartNanos = BigInt(host.processHrtimeNanos());
     const envOverrides = new Map();
     const envDeleted = new Set();
+    const hostProcessEnvGet = host.processEnvGet;
+    const hostProcessEnvEntries = host.processEnvEntries;
+    const hostProcessEnvSet = typeof host.processEnvSet === "function" ? host.processEnvSet : null;
+    const hostProcessEnvDelete = typeof host.processEnvDelete === "function" ? host.processEnvDelete : null;
+    // V8's optional-string op represents an absent value as null; QuickJS
+    // returns undefined. Both mean the property is absent.
+    function processEnvGet(key) {
+        const value = hostProcessEnvGet(key);
+        return value === null ? undefined : value;
+    }
 
     const processEnv = new Proxy(objectCreate(null), {
         get(_target, prop) {
             if (typeof prop === "symbol") return undefined;
             if (envOverrides.has(prop)) return envOverrides.get(prop);
             if (envDeleted.has(prop)) return undefined;
-            return host.processEnvGet(prop);
+            return processEnvGet(prop);
         },
         set(_target, prop, value) {
             if (typeof prop === "symbol") return false;
+            const nextValue = String(value);
+            if (hostProcessEnvSet !== null && hostProcessEnvSet(prop, nextValue) === true) {
+                envDeleted.delete(prop);
+                envOverrides.delete(prop);
+                return true;
+            }
             envDeleted.delete(prop);
-            envOverrides.set(prop, String(value));
+            envOverrides.set(prop, nextValue);
             return true;
         },
         has(_target, prop) {
             if (typeof prop === "symbol") return false;
             if (envOverrides.has(prop)) return true;
             if (envDeleted.has(prop)) return false;
-            return host.processEnvGet(prop) !== undefined;
+            return processEnvGet(prop) !== undefined;
         },
         deleteProperty(_target, prop) {
             if (typeof prop === "symbol") return false;
+            if (hostProcessEnvDelete !== null && hostProcessEnvDelete(prop) === true) {
+                envOverrides.delete(prop);
+                envDeleted.delete(prop);
+                return true;
+            }
             envOverrides.delete(prop);
             envDeleted.add(prop);
             return true;
         },
         ownKeys() {
             const keys = new Set();
-            for (const [k] of host.processEnvEntries()) {
+            for (const [k] of hostProcessEnvEntries()) {
                 if (!envDeleted.has(k)) keys.add(k);
             }
             for (const k of envOverrides.keys()) {
@@ -598,7 +619,7 @@
             } else if (envDeleted.has(prop)) {
                 return undefined;
             } else {
-                value = host.processEnvGet(prop);
+                value = processEnvGet(prop);
                 if (value === undefined) return undefined;
             }
             return {
@@ -615,7 +636,7 @@
     function snapshotProcessEnv() {
         const entries = [];
         const seen = new Set();
-        const hostEntries = host.processEnvEntries();
+        const hostEntries = hostProcessEnvEntries();
         for (let i = 0; i < hostEntries.length; i++) {
             const pair = hostEntries[i];
             const key = pair[0];

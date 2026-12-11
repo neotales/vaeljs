@@ -18,7 +18,7 @@ fn escape_js_str(path: &Path) -> String {
 }
 
 #[test]
-fn all_35_lite_modules_import_and_rejects_v8_only_tier2_and_globals() {
+fn all_36_lite_modules_import_and_rejects_v8_only_tier2_and_globals() {
     let timers_supported = if cfg!(feature = "timers") {
         r#"    "node:timers",
     "node:timers/promises","#
@@ -127,7 +127,7 @@ for (const key of [
     strictEqual(globalThis[key], undefined, `globalThis.${key} must be undefined`);
 }
 
-// Dynamic import of all Lite-supported node:* modules (35 with `timers`, 33 without)
+// Dynamic import of all Lite-supported node:* modules (36 with `timers`, 34 without)
 const supported = [
     "node:assert",
     "node:assert/strict",
@@ -162,6 +162,7 @@ __TIMERS_SUPPORTED__
     "node:url",
     "node:util",
     "node:util/types",
+    "node:worker_threads",
     "node:zlib",
 ];
 for (const spec of supported) {
@@ -323,11 +324,11 @@ fn node_module_exports_and_find_package_json() {
     let expected_pkg = escape_js_str(&pkg_json);
     let entry_str = escape_js_str(&entry_file);
 
-    let expected_builtin_count = if cfg!(feature = "timers") { 35 } else { 33 };
+    let expected_builtin_count = if cfg!(feature = "timers") { 36 } else { 34 };
     let expected_builtins = if cfg!(feature = "timers") {
-        r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "async_hooks", "readline", "readline/promises", "timers", "timers/promises", "tty", "module", "v8"]"#
+        r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "async_hooks", "readline", "readline/promises", "timers", "timers/promises", "tty", "module", "v8", "worker_threads"]"#
     } else {
-        r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "async_hooks", "readline", "readline/promises", "tty", "module", "v8"]"#
+        r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "async_hooks", "readline", "readline/promises", "tty", "module", "v8", "worker_threads"]"#
     };
     let rejected_timers = if cfg!(feature = "timers") {
         ""

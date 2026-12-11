@@ -446,6 +446,12 @@ impl MemoryEnvStore {
             .collect()
     }
 
+    /// Returns all stored variables (including empty values) in insertion order.
+    #[must_use]
+    pub fn entries(&self) -> &IndexMap<String, String> {
+        &self.vars
+    }
+
     /// Merges `values` into this store (`None` removes the key).
     pub fn merge(&mut self, values: &[(String, Option<String>)]) -> Result<(), StdEnvError> {
         for (key, val) in values {
@@ -1388,6 +1394,28 @@ pub fn execute_command_substitution(
     options: &CommandSubstitutionOptions,
     extra_env: &BTreeMap<String, String>,
 ) -> Result<String, StdEnvError> {
+    execute_command_substitution_impl(argv, raw_expression, options, None, extra_env)
+}
+
+/// Executes a command substitution in an environment reset to `base_env` plus
+/// `extra_env`, preventing inheritance of the host process environment.
+pub fn execute_command_substitution_isolated(
+    argv: &[String],
+    raw_expression: &str,
+    options: &CommandSubstitutionOptions,
+    base_env: &BTreeMap<String, String>,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<String, StdEnvError> {
+    execute_command_substitution_impl(argv, raw_expression, options, Some(base_env), extra_env)
+}
+
+fn execute_command_substitution_impl(
+    argv: &[String],
+    raw_expression: &str,
+    options: &CommandSubstitutionOptions,
+    base_env: Option<&BTreeMap<String, String>>,
+    extra_env: &BTreeMap<String, String>,
+) -> Result<String, StdEnvError> {
     options.validate()?;
     if !options.enabled {
         return Err(StdEnvError::InvalidOption {
@@ -1397,7 +1425,7 @@ pub fn execute_command_substitution(
 
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (argv, raw_expression, extra_env);
+        let _ = (argv, raw_expression, base_env, extra_env);
         Err(StdEnvError::UnsupportedPlatform {
             message: "command substitution is not supported on wasm32".to_owned(),
         })
@@ -1438,6 +1466,12 @@ pub fn execute_command_substitution(
             cmd
         };
 
+        if let Some(base) = base_env {
+            command.env_clear();
+            for (k, v) in base {
+                command.env(k, v);
+            }
+        }
         for (k, v) in extra_env {
             command.env(k, v);
         }

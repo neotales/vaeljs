@@ -19,8 +19,8 @@ use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 use vaeljs_std::env::{
     AllowedCommand, CommandSegment, CommandSubstitutionOptions, EnvDiff, StdEnvError, TemplateNode,
-    execute_command_substitution, parse_shell, parse_template, process, validate_key,
-    validate_value,
+    execute_command_substitution, execute_command_substitution_isolated, parse_shell,
+    parse_template, process, validate_key, validate_value,
 };
 
 const MAX_DIFF_HANDLES: usize = 4_096;
@@ -334,11 +334,16 @@ impl WireCommandRequest {
 #[op2]
 fn op_vael_env_get<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     key: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let key = read_strict_string(scope, key, "key must be a string")?;
-        opt_string_to_v8(scope, process::get(&key))
+        let val = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+            Some(store) => store.vael_get(&key),
+            None => process::get(&key),
+        };
+        opt_string_to_v8(scope, val)
     })();
     outcome_value(scope, res)
 }
@@ -346,13 +351,17 @@ fn op_vael_env_get<'s, 'i>(
 #[op2]
 fn op_vael_env_set<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     key: v8::Local<'s, v8::Value>,
     value: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let key = read_strict_string(scope, key, "key must be a string")?;
         let value = read_strict_string(scope, value, "value must be a string")?;
-        process::set(&key, &value)?;
+        match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+            Some(store) => store.vael_set(&key, &value)?,
+            None => process::set(&key, &value)?,
+        }
         Ok(())
     })();
     outcome_unit(scope, res)
@@ -361,11 +370,16 @@ fn op_vael_env_set<'s, 'i>(
 #[op2]
 fn op_vael_env_has<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     key: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let key = read_strict_string(scope, key, "key must be a string")?;
-        Ok(v8::Boolean::new(scope, process::has(&key)).into())
+        let found = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+            Some(store) => store.vael_has(&key),
+            None => process::has(&key),
+        };
+        Ok(v8::Boolean::new(scope, found).into())
     })();
     outcome_value(scope, res)
 }
@@ -373,20 +387,31 @@ fn op_vael_env_has<'s, 'i>(
 #[op2]
 fn op_vael_env_remove<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     key: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let key = read_strict_string(scope, key, "key must be a string")?;
-        process::remove(&key)?;
+        match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+            Some(store) => store.vael_remove(&key)?,
+            None => process::remove(&key)?,
+        }
         Ok(())
     })();
     outcome_unit(scope, res)
 }
 
 #[op2]
-fn op_vael_env_to_object<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
+fn op_vael_env_to_object<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
     let res = (|| {
-        let vars = process::to_object();
+        let vars: Vec<(String, String)> = match state.try_borrow::<crate::runtime::WorkerEnvStore>()
+        {
+            Some(store) => store.vael_to_object(),
+            None => process::to_object().into_iter().collect(),
+        };
         let obj = v8::Object::new(scope);
         for (k, v) in &vars {
             let Some(k_v8) = v8::String::new(scope, k) else {
@@ -405,13 +430,17 @@ fn op_vael_env_to_object<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<
 #[op2]
 fn op_vael_env_merge<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     entries_json: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let json_str = read_strict_string(scope, entries_json, "entries must be valid")?;
         let entries: Vec<(String, Option<String>)> = serde_json::from_str(&json_str)
             .map_err(|_| EnvBindingError::Type("invalid merge entries"))?;
-        process::merge(&entries)?;
+        match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+            Some(store) => store.vael_merge(&entries)?,
+            None => process::merge(&entries)?,
+        }
         Ok(())
     })();
     outcome_unit(scope, res)
@@ -420,62 +449,112 @@ fn op_vael_env_merge<'s, 'i>(
 #[op2]
 fn op_vael_env_union<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     entries_json: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let json_str = read_strict_string(scope, entries_json, "entries must be valid")?;
         let entries: Vec<(String, Option<String>)> = serde_json::from_str(&json_str)
             .map_err(|_| EnvBindingError::Type("invalid union entries"))?;
-        process::union(&entries)?;
+        match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+            Some(store) => store.vael_union(&entries)?,
+            None => process::union(&entries)?,
+        }
         Ok(())
     })();
     outcome_unit(scope, res)
 }
 
 #[op2]
-fn op_vael_env_home<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    let res = opt_string_to_v8(scope, process::home());
+fn op_vael_env_home<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    let val = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+        Some(store) => store.vael_with_memory(vaeljs_std::env::MemoryEnvStore::home),
+        None => process::home(),
+    };
+    let res = opt_string_to_v8(scope, val);
     outcome_value(scope, res)
 }
 
 #[op2]
-fn op_vael_env_hostname<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    let res = opt_string_to_v8(scope, process::hostname());
+fn op_vael_env_hostname<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    let val = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+        Some(store) => store.vael_with_memory(vaeljs_std::env::MemoryEnvStore::hostname),
+        None => process::hostname(),
+    };
+    let res = opt_string_to_v8(scope, val);
     outcome_value(scope, res)
 }
 
 #[op2]
-fn op_vael_env_shell<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    let res = opt_string_to_v8(scope, process::shell());
+fn op_vael_env_shell<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    let val = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+        Some(store) => store.vael_with_memory(vaeljs_std::env::MemoryEnvStore::shell),
+        None => process::shell(),
+    };
+    let res = opt_string_to_v8(scope, val);
     outcome_value(scope, res)
 }
 
 #[op2]
-fn op_vael_env_os<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    let res = opt_string_to_v8(scope, process::os());
+fn op_vael_env_os<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    let val = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+        Some(store) => store.vael_with_memory(vaeljs_std::env::MemoryEnvStore::os),
+        None => process::os(),
+    };
+    let res = opt_string_to_v8(scope, val);
     outcome_value(scope, res)
 }
 
 #[op2]
-fn op_vael_env_user<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    let res = opt_string_to_v8(scope, process::user());
+fn op_vael_env_user<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    let val = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+        Some(store) => store.vael_with_memory(vaeljs_std::env::MemoryEnvStore::user),
+        None => process::user(),
+    };
+    let res = opt_string_to_v8(scope, val);
     outcome_value(scope, res)
 }
 
 #[op2]
-fn op_vael_env_path<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
-    let res = v8_string(scope, &process::path());
+fn op_vael_env_path<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
+    let val = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+        Some(store) => store.vael_with_memory(vaeljs_std::env::MemoryEnvStore::path),
+        None => process::path(),
+    };
+    let res = v8_string(scope, &val);
     outcome_value(scope, res)
 }
 
 #[op2]
 fn op_vael_env_set_path<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     value: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let value = read_strict_string(scope, value, "value must be a string")?;
-        process::set_path(&value)?;
+        match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+            Some(store) => store.vael_with_memory_mut(|m| m.set_path(&value))?,
+            None => process::set_path(&value)?,
+        }
         Ok(())
     })();
     outcome_unit(scope, res)
@@ -484,6 +563,7 @@ fn op_vael_env_set_path<'s, 'i>(
 #[op2]
 fn op_vael_env_split_path<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     value: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
@@ -492,7 +572,10 @@ fn op_vael_env_split_path<'s, 'i>(
         } else {
             Some(read_strict_string(scope, value, "value must be a string")?)
         };
-        let parts = process::split_path(opt.as_deref());
+        let parts = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+            Some(store) => store.vael_with_memory(|m| m.split_path(opt.as_deref())),
+            None => process::split_path(opt.as_deref()),
+        };
         let mut elems = Vec::with_capacity(parts.len());
         for part in &parts {
             elems.push(v8_string(scope, part)?);
@@ -505,6 +588,7 @@ fn op_vael_env_split_path<'s, 'i>(
 #[op2]
 fn op_vael_env_join_path<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     entries: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
@@ -522,7 +606,10 @@ fn op_vael_env_join_path<'s, 'i>(
                 "entries must be an array of strings",
             )?);
         }
-        let joined = process::join_path(&list)?;
+        let joined = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+            Some(store) => store.vael_with_memory(|m| m.join_path(&list))?,
+            None => process::join_path(&list)?,
+        };
         v8_string(scope, &joined)
     })();
     outcome_value(scope, res)
@@ -531,11 +618,15 @@ fn op_vael_env_join_path<'s, 'i>(
 #[op2]
 fn op_vael_env_prepend_path<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     entry: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let entry = read_strict_string(scope, entry, "entry must be a string")?;
-        process::prepend_path(&entry)?;
+        match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+            Some(store) => store.vael_with_memory_mut(|m| m.prepend_path(&entry))?,
+            None => process::prepend_path(&entry)?,
+        }
         Ok(())
     })();
     outcome_unit(scope, res)
@@ -544,11 +635,15 @@ fn op_vael_env_prepend_path<'s, 'i>(
 #[op2]
 fn op_vael_env_append_path<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     entry: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let entry = read_strict_string(scope, entry, "entry must be a string")?;
-        process::append_path(&entry)?;
+        match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+            Some(store) => store.vael_with_memory_mut(|m| m.append_path(&entry))?,
+            None => process::append_path(&entry)?,
+        }
         Ok(())
     })();
     outcome_unit(scope, res)
@@ -557,11 +652,16 @@ fn op_vael_env_append_path<'s, 'i>(
 #[op2]
 fn op_vael_env_has_path<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     entry: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let entry = read_strict_string(scope, entry, "entry must be a string")?;
-        Ok(v8::Boolean::new(scope, process::has_path(&entry)).into())
+        let found = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+            Some(store) => store.vael_with_memory(|m| m.has_path(&entry)),
+            None => process::has_path(&entry),
+        };
+        Ok(v8::Boolean::new(scope, found).into())
     })();
     outcome_value(scope, res)
 }
@@ -569,11 +669,15 @@ fn op_vael_env_has_path<'s, 'i>(
 #[op2]
 fn op_vael_env_remove_path<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     entry: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let entry = read_strict_string(scope, entry, "entry must be a string")?;
-        process::remove_path(&entry)?;
+        match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+            Some(store) => store.vael_with_memory_mut(|m| m.remove_path(&entry))?,
+            None => process::remove_path(&entry)?,
+        }
         Ok(())
     })();
     outcome_unit(scope, res)
@@ -582,13 +686,19 @@ fn op_vael_env_remove_path<'s, 'i>(
 #[op2]
 fn op_vael_env_replace_path<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     old_entry: v8::Local<'s, v8::Value>,
     new_entry: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let old_entry = read_strict_string(scope, old_entry, "oldEntry must be a string")?;
         let new_entry = read_strict_string(scope, new_entry, "newEntry must be a string")?;
-        process::replace_path(&old_entry, &new_entry)?;
+        match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+            Some(store) => {
+                store.vael_with_memory_mut(|m| m.replace_path(&old_entry, &new_entry))?
+            }
+            None => process::replace_path(&old_entry, &new_entry)?,
+        }
         Ok(())
     })();
     outcome_unit(scope, res)
@@ -613,6 +723,7 @@ fn op_vael_env_parse_template<'s, 'i>(
 #[op2]
 fn op_vael_env_exec_command_sync<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     payload_json: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
@@ -625,7 +736,13 @@ fn op_vael_env_exec_command_sync<'s, 'i>(
             opts,
             extra_env,
         } = req.into_parts()?;
-        let output = execute_command_substitution(&argv, &raw, &opts, &extra_env)?;
+        let output = match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+            Some(store) => {
+                let base_env = store.vael_command_base_env();
+                execute_command_substitution_isolated(&argv, &raw, &opts, &base_env, &extra_env)?
+            }
+            None => execute_command_substitution(&argv, &raw, &opts, &extra_env)?,
+        };
         v8_string(scope, &output)
     })();
     outcome_value(scope, res)
@@ -726,9 +843,20 @@ async fn op_vael_env_exec_command_async(
                 opts,
                 extra_env,
             }) => {
+                let worker_base_env = {
+                    let guard = state.borrow();
+                    guard
+                        .try_borrow::<crate::runtime::WorkerEnvStore>()
+                        .map(crate::runtime::WorkerEnvStore::vael_command_base_env)
+                };
                 match spawn_blocking_work(&state, move || {
-                    execute_command_substitution(&argv, &raw, &opts, &extra_env)
-                        .map_err(EnvBindingError::Env)
+                    match worker_base_env.as_ref() {
+                        Some(base_env) => execute_command_substitution_isolated(
+                            &argv, &raw, &opts, base_env, &extra_env,
+                        ),
+                        None => execute_command_substitution(&argv, &raw, &opts, &extra_env),
+                    }
+                    .map_err(EnvBindingError::Env)
                 }) {
                     Err(err) => AsyncCommandOutcome::from_result(Err(err)),
                     Ok(handle) => match handle.await {

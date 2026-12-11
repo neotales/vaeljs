@@ -227,6 +227,17 @@ mod vael;
 mod virtual_fs;
 #[cfg(any(feature = "vael-win32", feature = "vael-win32-pe"))]
 mod win32;
+/// QuickJS worker-thread bridge for the engine-neutral `node:worker_threads`
+/// protocol.
+///
+/// Available with the `node-compat` feature on native targets. Spawns one OS
+/// thread per worker, constructs the `!Send` QuickJS [`Runtime`] on that
+/// thread, installs the shared `host.*` callbacks consumed by the
+/// `node:worker_threads` JavaScript, and exposes the shared bounded
+/// command/event channels, message ports, worker budget, and termination
+/// token.
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+pub mod worker_threads;
 
 /// Engine-neutral host plugin contract (`HostModule`, `HostValue`, `HostError`,
 /// `JsFunctionHandle`, etc.) re-exported from [`vaeljs_module_policy::host`].

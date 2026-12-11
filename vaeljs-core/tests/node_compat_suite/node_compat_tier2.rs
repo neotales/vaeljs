@@ -1103,7 +1103,7 @@ await new Promise((resolve, reject) => {
 
 #[test]
 fn v8_node_tier2_remaining_modules_and_zero_global_leakage() {
-    let expected_builtin_modules = if cfg!(feature = "node-http2") { 42 } else { 41 };
+    let expected_builtin_modules = if cfg!(feature = "node-http2") { 43 } else { 42 };
     let script = r#"
 import assert from "node:assert/strict";
 import {

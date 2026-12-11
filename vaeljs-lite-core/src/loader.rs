@@ -3,7 +3,7 @@
 //! optional `https:`/`gh:`/`jsr:` remote modules, and optional `npm:` packages.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -518,6 +518,39 @@ impl HostModuleTable {
     pub(super) fn entries(&self) -> &[HostModuleEntry] {
         &self.entries
     }
+
+    /// Returns canonical specifiers of host modules that overrode shipped
+    /// built-ins (`allow_override_builtin == true`).
+    #[cfg_attr(
+        not(all(feature = "node-compat", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(super) fn overridden_builtins(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for entry in self.entries.iter() {
+            if !entry.allow_override_builtin {
+                continue;
+            }
+            let canonical = if let Some(vael) = resolve_vael_builtin(&entry.specifier) {
+                vael.to_owned()
+            } else {
+                #[cfg(feature = "node-compat")]
+                if let Some(node) = crate::node_compat::resolve_specifier(&entry.specifier) {
+                    node.to_owned()
+                } else {
+                    entry.specifier.clone()
+                }
+                #[cfg(not(feature = "node-compat"))]
+                {
+                    entry.specifier.clone()
+                }
+            };
+            if !out.contains(&canonical) {
+                out.push(canonical);
+            }
+        }
+        out
+    }
 }
 
 /// Resolves relative paths, absolute paths, `file:` URLs, optional `vael.jsonc`
@@ -536,6 +569,7 @@ pub(super) struct FileResolver {
     node_compat: bool,
     bare_node_specifiers: bool,
     host_modules: HostModuleTable,
+    blocked_builtins: HashSet<String>,
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     cjs_runtime_referrer: Rc<RefCell<Option<String>>>,
 }
@@ -563,6 +597,7 @@ impl FileResolver {
             node_compat,
             bare_node_specifiers: false,
             host_modules,
+            blocked_builtins: HashSet::new(),
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             cjs_runtime_referrer: Rc::new(RefCell::new(None)),
         }
@@ -576,6 +611,29 @@ impl FileResolver {
     pub(super) fn with_bare_node_specifiers(mut self, enabled: bool) -> Self {
         self.bare_node_specifiers = enabled;
         self
+    }
+
+    #[cfg_attr(
+        not(all(feature = "node-compat", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(super) fn with_blocked_builtins(mut self, blocked: Vec<String>) -> Self {
+        self.blocked_builtins = blocked.into_iter().collect();
+        self
+    }
+
+    fn check_blocked_builtin(&self, base: &str, name: &str, canonical: &str) -> Result<()> {
+        if self.blocked_builtins.contains(canonical) {
+            return Err(Error::new_resolving_message(
+                display_referrer(base),
+                display_specifier(name),
+                format!(
+                    "cannot resolve `{}`: built-in module is disabled",
+                    display_specifier(name)
+                ),
+            ));
+        }
+        Ok(())
     }
 
     #[cfg(feature = "manifest")]
@@ -644,6 +702,7 @@ impl FileResolver {
                     if self.node_compat
                         && let Some(canonical) = crate::node_compat::resolve_specifier(&node)
                     {
+                        self.check_blocked_builtin(base, name, canonical)?;
                         return Ok(Some(canonical.to_owned()));
                     }
                     let _ = &node;
@@ -855,6 +914,7 @@ impl FileResolver {
         {
             let node_spec = format!("node:{name}");
             if let Some(canonical) = crate::node_compat::resolve_specifier(&node_spec) {
+                self.check_blocked_builtin(base, name, canonical)?;
                 return Ok(canonical.to_owned());
             }
             return Err(Error::new_resolving_message(
@@ -877,6 +937,7 @@ impl FileResolver {
                     return Ok(entry.specifier.clone());
                 }
                 if let Some(canonical) = resolve_vael_builtin(&spec) {
+                    self.check_blocked_builtin(base, name, canonical)?;
                     return Ok(canonical.to_owned());
                 }
                 if let Some(entry) = self.host_modules.find_by_specifier(&spec, Some(false)) {
@@ -893,6 +954,7 @@ impl FileResolver {
                 if self.node_compat
                     && let Some(canonical) = crate::node_compat::resolve_specifier(&node_spec)
                 {
+                    self.check_blocked_builtin(base, name, canonical)?;
                     return Ok(canonical.to_owned());
                 }
                 #[cfg(not(feature = "node-compat"))]
@@ -960,6 +1022,7 @@ impl FileResolver {
                 if self.node_compat
                     && let Some(canonical) = crate::node_compat::resolve_specifier(&node_spec)
                 {
+                    self.check_blocked_builtin(base, name, canonical)?;
                     return Ok(canonical.to_owned());
                 }
                 Err(Error::new_resolving_message(
@@ -1156,6 +1219,7 @@ impl Resolver for FileResolver {
             && scheme.eq_ignore_ascii_case("vael")
         {
             if path == "fs" {
+                self.check_blocked_builtin(base, name, crate::virtual_fs::SPECIFIER)?;
                 return Ok(crate::virtual_fs::SPECIFIER.to_owned());
             }
             if matches!(
@@ -1203,6 +1267,7 @@ impl Resolver for FileResolver {
             }
         }
         if let Some(canonical) = resolve_vael_builtin(name) {
+            self.check_blocked_builtin(base, name, canonical)?;
             return Ok(canonical.to_owned());
         }
         if !self.host_modules.has_specifier(name) && is_scheme_ci(name, "vael") {
@@ -1216,6 +1281,7 @@ impl Resolver for FileResolver {
         if self.node_compat
             && let Some(canonical) = crate::node_compat::resolve_specifier(name)
         {
+            self.check_blocked_builtin(base, name, canonical)?;
             return Ok(canonical.to_owned());
         }
         if is_scheme_ci(name, "node") {
@@ -1317,6 +1383,7 @@ impl Resolver for FileResolver {
         {
             let node_spec = format!("node:{name}");
             if let Some(canonical) = crate::node_compat::resolve_specifier(&node_spec) {
+                self.check_blocked_builtin(base, name, canonical)?;
                 return Ok(canonical.to_owned());
             }
             return Err(Error::new_resolving_message(

@@ -109,6 +109,18 @@ const MAX_WATCH_DEPTH: usize = 64;
 const MAX_WATCH_ENTRIES: usize = 10_000;
 const MAX_SAFE_INT_F64: f64 = 9_007_199_254_740_991.0;
 
+/// Per-runtime ownership of `process.env` and worker-only process methods.
+///
+/// The main thread reads the live process environment (`env: None`). A worker
+/// runtime owns a private snapshot (`env: Some`) so writes in the worker and in
+/// its parent stay local, matching Node's "`process.env` is a copy" worker
+/// semantics.
+#[derive(Default)]
+struct NodeProcessState {
+    env: Option<HashMap<String, String>>,
+    is_worker: bool,
+}
+
 #[derive(Debug)]
 struct NodeOpError {
     class: &'static str,
@@ -1108,22 +1120,80 @@ fn op_node_process_cwd() -> Result<String, NodeOpError> {
 }
 
 #[op2(fast)]
-fn op_node_process_chdir(#[string] dir: String) -> Result<(), NodeOpError> {
+fn op_node_process_chdir(state: &mut OpState, #[string] dir: String) -> Result<(), NodeOpError> {
+    if state
+        .try_borrow::<NodeProcessState>()
+        .is_some_and(|process| process.is_worker)
+    {
+        // Workers share the process working directory with their parent, so
+        // Node makes `process.chdir()` unavailable instead of racing.
+        return Err(NodeOpError::new(
+            "TypeError",
+            Some("ERR_WORKER_UNSUPPORTED_OPERATION"),
+            "process.chdir() is not supported in workers",
+        ));
+    }
     chdir(dir).map_err(NodeOpError::from_core)
 }
 
 #[op2]
 #[string]
-fn op_node_process_env_get(#[string] key: String) -> Result<Option<String>, NodeOpError> {
+fn op_node_process_env_get(
+    state: &mut OpState,
+    #[string] key: String,
+) -> Result<Option<String>, NodeOpError> {
+    if let Some(store) = state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+        return Ok(store.process_get(&key));
+    }
+    if let Some(process) = state.try_borrow::<NodeProcessState>()
+        && let Some(env) = process.env.as_ref()
+    {
+        return Ok(env.get(&key).cloned());
+    }
     if key.is_empty() || key.contains('\0') || key.contains('=') {
         return Ok(None);
     }
     env_get(&key).map_err(NodeOpError::from_core)
 }
 
+#[op2(fast)]
+fn op_node_process_env_set(
+    state: &mut OpState,
+    #[string] key: &str,
+    #[string] value: &str,
+) -> bool {
+    if let Some(store) = state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+        store.process_set(key, value);
+        return true;
+    }
+    false
+}
+
+#[op2(fast)]
+fn op_node_process_env_delete(state: &mut OpState, #[string] key: &str) -> bool {
+    if let Some(store) = state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+        store.process_delete(key);
+        return true;
+    }
+    false
+}
+
 #[op2]
 #[serde]
-fn op_node_process_env_entries() -> Vec<(String, String)> {
+fn op_node_process_env_entries(state: &mut OpState) -> Vec<(String, String)> {
+    if let Some(store) = state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+        return store.process_entries();
+    }
+    if let Some(process) = state.try_borrow::<NodeProcessState>()
+        && let Some(env) = process.env.as_ref()
+    {
+        let mut entries: Vec<(String, String)> = env
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        return entries;
+    }
     env_entries()
 }
 
@@ -3532,6 +3602,8 @@ deno_core::extension!(
         op_node_process_cwd,
         op_node_process_chdir,
         op_node_process_env_get,
+        op_node_process_env_set,
+        op_node_process_env_delete,
         op_node_process_env_entries,
         op_node_process_hrtime_nanos,
         op_node_process_get_exit_code,
@@ -4479,6 +4551,30 @@ const V8_EXPORTS: &[FastStaticString] = &[
     ascii_str!("deserialize"),
 ];
 
+const WORKER_THREADS_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("BroadcastChannel"),
+    ascii_str!("MessageChannel"),
+    ascii_str!("MessagePort"),
+    ascii_str!("SHARE_ENV"),
+    ascii_str!("Worker"),
+    ascii_str!("getEnvironmentData"),
+    ascii_str!("isInternalThread"),
+    ascii_str!("isMainThread"),
+    ascii_str!("isMarkedAsUntransferable"),
+    ascii_str!("locks"),
+    ascii_str!("markAsUncloneable"),
+    ascii_str!("markAsUntransferable"),
+    ascii_str!("moveMessagePortToContext"),
+    ascii_str!("parentPort"),
+    ascii_str!("postMessageToThread"),
+    ascii_str!("receiveMessageOnPort"),
+    ascii_str!("resourceLimits"),
+    ascii_str!("setEnvironmentData"),
+    ascii_str!("threadId"),
+    ascii_str!("threadName"),
+    ascii_str!("workerData"),
+];
+
 const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     ("node:path", PATH_EXPORTS),
     ("node:path/posix", PATH_EXPORTS),
@@ -4523,6 +4619,7 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     ("node:console", CONSOLE_EXPORTS),
     ("node:constants", CONSTANTS_EXPORTS),
     ("node:v8", V8_EXPORTS),
+    ("node:worker_threads", WORKER_THREADS_EXPORTS),
 ];
 
 fn build_v8_node_bootstrap() -> String {
@@ -4802,6 +4899,8 @@ fn build_v8_node_bootstrap() -> String {
         processCwd: ops.op_node_process_cwd,
         processChdir: ops.op_node_process_chdir,
         processEnvGet: ops.op_node_process_env_get,
+        processEnvSet: ops.op_node_process_env_set,
+        processEnvDelete: ops.op_node_process_env_delete,
         processEnvEntries: ops.op_node_process_env_entries,
         processHrtimeNanos: ops.op_node_process_hrtime_nanos,
         processGetExitCode: ops.op_node_process_get_exit_code,
@@ -5136,6 +5235,11 @@ fn build_v8_node_bootstrap() -> String {
         }},
         {cjs_hook}
     }};
+    Object.setPrototypeOf(host, null);
+    // Keep optional extension points own and inert; consumers capture these
+    // values during factory initialization rather than probing the record later.
+    host.createRequire = undefined;
+    Object.freeze(host);
     return ({factory})(host);
 }})();
 "#,
@@ -5147,6 +5251,50 @@ fn build_v8_node_bootstrap() -> String {
 /// Temporary global carrying the constructed `node:*` module map during
 /// [`install`]. Always deleted before `install` returns.
 pub(crate) const NODE_BOOTSTRAP_GLOBAL: &str = "__vaelNativeNodeModules";
+
+/// Replaces this runtime's owned `process.env` snapshot.
+///
+/// The worker bridge calls this with `options.env` from
+/// `new Worker(..., { env })` so the worker observes its own copy instead of
+/// the shared process environment. The snapshot stays private: writes through
+/// `process.env` in either thread do not cross. Call before user code runs.
+///
+/// [`install`] supplies the snapshot captured by the parent worker bridge.
+pub(crate) fn install_process_env(js: &mut JsRuntime, entries: HashMap<String, String>) {
+    let op_state = js.op_state();
+    let mut op_state = op_state.borrow_mut();
+    if op_state.try_borrow::<NodeProcessState>().is_none() {
+        op_state.put(NodeProcessState::default());
+    }
+    op_state.borrow_mut::<NodeProcessState>().env = Some(entries);
+}
+
+/// Reports whether this runtime was created for a `node:worker_threads` worker.
+///
+/// Reads the `isMainThread` export that
+/// [`crate::worker_threads::install`] patched into the shared module. Runs
+/// while [`NODE_BOOTSTRAP_GLOBAL`] is still installed.
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+fn is_worker_runtime(js: &mut JsRuntime) -> Result<bool, String> {
+    let value = js
+        .execute_script(
+            "<vaeljs:node-worker-probe>",
+            format!(
+                r#"(function () {{
+  const root = globalThis.{NODE_BOOTSTRAP_GLOBAL};
+  const module = root && root["node:worker_threads"];
+  return module ? module.isMainThread === false : false;
+}})()"#
+            ),
+        )
+        .map_err(|err| err.to_string())?;
+    let context = js.main_context();
+    v8::scope!(let scope, js.v8_isolate());
+    let context_local = v8::Local::new(scope, context);
+    let scope = &mut v8::ContextScope::new(scope, context_local);
+    let value = v8::Local::new(scope, value);
+    Ok(value.is_true())
+}
 
 fn freeze_node_module(js: &mut JsRuntime) -> Result<(), String> {
     js.execute_script(
@@ -5193,6 +5341,7 @@ pub(crate) fn install(
     node_globals: bool,
 ) -> Result<(), String> {
     js.op_state().borrow_mut().put(exit_state);
+    js.op_state().borrow_mut().put(NodeProcessState::default());
     let modules_val = js
         .execute_script("<vaeljs:node>", build_v8_node_bootstrap())
         .map_err(|err| err.to_string())?;
@@ -5211,6 +5360,35 @@ pub(crate) fn install(
         global
             .set(scope, bootstrap_key.into(), root_val)
             .ok_or_else(|| "cannot install node compat bootstrap global".to_owned())?;
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    let is_worker = {
+        crate::worker_threads::install(js)?;
+        is_worker_runtime(js)?
+    };
+    #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
+    let is_worker = false;
+    {
+        let op_state = js.op_state();
+        let mut op_state = op_state.borrow_mut();
+        let process = op_state.borrow_mut::<NodeProcessState>();
+        process.is_worker = is_worker;
+        process.env = None;
+    }
+    if is_worker {
+        // WorkerEnvStore was already installed in `Runtime::assemble` BEFORE
+        // `<vaeljs:builtins>` evaluated; keep `install_process_env` fallback if
+        // invoked without `WorkerEnvStore`.
+        let has_worker_store = js
+            .op_state()
+            .borrow()
+            .try_borrow::<crate::runtime::WorkerEnvStore>()
+            .is_some();
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        if !has_worker_store {
+            install_process_env(js, crate::worker_threads::current_process_env());
+        }
     }
 
     if enable_cjs {

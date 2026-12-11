@@ -11,12 +11,12 @@
 //!
 //! * [`Profile::V8`] targets the full `vjs` (`vaeljs`) binary (`Vael.engine === "vael"`,
 //!   `console.{log,debug,info,warn,error}`, 72 `vael:*` built-in modules — 69 default
-//!   plus 3 opt-in messaging modules — and 42 `node:*` compatibility modules — 114
+//!   plus 3 opt-in messaging modules — and 43 `node:*` compatibility modules — 115
 //!   modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   63 `vael:*` built-in modules, and 35 `node:*` compatibility modules —
-//!   98 modules total).
+//!   63 `vael:*` built-in modules, and 36 `node:*` compatibility modules —
+//!   99 modules total).
 //!
 //! # Example
 //!
@@ -47,11 +47,11 @@ use std::path::{Component, Path, PathBuf};
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
     /// methods, 72 `vael:*` built-ins — 69 default + 3 opt-in messaging — and
-    /// 42 `node:*` compatibility modules — 114 modules total).
+    /// 43 `node:*` compatibility modules — 115 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 63 `vael:*` built-ins, and 35
-    /// `node:*` compatibility modules — 98 modules total).
+    /// `console.{log,debug,info,warn,error}`, 63 `vael:*` built-ins, and 36
+    /// `node:*` compatibility modules — 99 modules total).
     Lite,
 }
 
@@ -309,6 +309,7 @@ const NODE_URL_DTS: &str = include_str!("../types/node/url.d.ts");
 const NODE_UTIL_DTS: &str = include_str!("../types/node/util.d.ts");
 const NODE_UTIL_TYPES_DTS: &str = include_str!("../types/node/util/types.d.ts");
 const NODE_V8_DTS: &str = include_str!("../types/node/v8.d.ts");
+const NODE_WORKER_THREADS_DTS: &str = include_str!("../types/node/worker_threads.d.ts");
 const NODE_ZLIB_DTS: &str = include_str!("../types/node/zlib.d.ts");
 
 const V8_FILES: &[DtsFile] = &[
@@ -888,6 +889,11 @@ const V8_FILES: &[DtsFile] = &[
         content: NODE_V8_DTS,
     },
     DtsFile {
+        path: "node/worker_threads.d.ts",
+        specifier: Some("node:worker_threads"),
+        content: NODE_WORKER_THREADS_DTS,
+    },
+    DtsFile {
         path: "node/zlib.d.ts",
         specifier: Some("node:zlib"),
         content: NODE_ZLIB_DTS,
@@ -1389,6 +1395,11 @@ const LITE_FILES: &[DtsFile] = &[
         path: "node/v8.d.ts",
         specifier: Some("node:v8"),
         content: NODE_V8_DTS,
+    },
+    DtsFile {
+        path: "node/worker_threads.d.ts",
+        specifier: Some("node:worker_threads"),
+        content: NODE_WORKER_THREADS_DTS,
     },
     DtsFile {
         path: "node/zlib.d.ts",
@@ -3647,6 +3658,34 @@ const NODE_V8_EXPORTS: ModuleExports = ModuleExports {
     has_default: true,
 };
 
+const NODE_WORKER_THREADS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:worker_threads",
+    exports: &[
+        "BroadcastChannel",
+        "MessageChannel",
+        "MessagePort",
+        "SHARE_ENV",
+        "Worker",
+        "getEnvironmentData",
+        "isInternalThread",
+        "isMainThread",
+        "isMarkedAsUntransferable",
+        "locks",
+        "markAsUncloneable",
+        "markAsUntransferable",
+        "moveMessagePortToContext",
+        "parentPort",
+        "postMessageToThread",
+        "receiveMessageOnPort",
+        "resourceLimits",
+        "setEnvironmentData",
+        "threadId",
+        "threadName",
+        "workerData",
+    ],
+    has_default: true,
+};
+
 const NODE_ZLIB_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:zlib",
     exports: &[
@@ -3816,6 +3855,7 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_UTIL_EXPORTS,
     NODE_UTIL_TYPES_EXPORTS,
     NODE_V8_EXPORTS,
+    NODE_WORKER_THREADS_EXPORTS,
     NODE_ZLIB_EXPORTS,
 ];
 
@@ -3917,6 +3957,7 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_UTIL_EXPORTS,
     NODE_UTIL_TYPES_EXPORTS,
     NODE_V8_EXPORTS,
+    NODE_WORKER_THREADS_EXPORTS,
     NODE_ZLIB_EXPORTS,
 ];
 

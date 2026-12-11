@@ -185,7 +185,291 @@ pub(crate) struct ProcessExitState {
 
 /// Minimum V8 heap limit enforced when [`RuntimeOptions::with_memory_limit`] is
 /// configured, so startup snapshots and built-in extensions can initialize.
-const MIN_V8_HEAP_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+#[cfg_attr(
+    not(all(feature = "node-compat", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+pub(crate) const MIN_V8_HEAP_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Clamps a requested V8 heap limit up to [`MIN_V8_HEAP_LIMIT_BYTES`], matching
+/// the actual heap ceiling enforced when constructing a V8 isolate.
+pub(crate) fn effective_v8_memory_limit(limit: usize) -> usize {
+    limit.max(MIN_V8_HEAP_LIMIT_BYTES)
+}
+
+/// Shared per-worker environment backing both `vael:env`, `vael:ansi`/`vael:fmt`
+/// env lookups, and `node:process` (`process.env`).
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt"
+))]
+#[derive(Clone, Default)]
+pub(crate) struct WorkerEnvStore {
+    inner: Arc<Mutex<WorkerEnvData>>,
+}
+
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt"
+))]
+#[derive(Default)]
+struct WorkerEnvData {
+    #[cfg(feature = "vael-env")]
+    memory: vaeljs_std::env::MemoryEnvStore,
+    #[cfg(feature = "vael-env")]
+    extra: HashMap<String, String>,
+    #[cfg(not(feature = "vael-env"))]
+    vars: HashMap<String, String>,
+}
+
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt"
+))]
+impl WorkerEnvStore {
+    #[cfg_attr(
+        not(all(feature = "node-compat", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn from_snapshot(snapshot: &HashMap<String, String>) -> Self {
+        let mut data = WorkerEnvData::default();
+        for (k, v) in snapshot {
+            data.insert_raw(k, v);
+        }
+        Self {
+            inner: Arc::new(Mutex::new(data)),
+        }
+    }
+
+    #[cfg(any(feature = "vael-env", feature = "vael-ansi", feature = "vael-fmt"))]
+    #[cfg_attr(
+        not(any(feature = "vael-env", feature = "vael-ansi", feature = "vael-fmt")),
+        allow(dead_code)
+    )]
+    pub(crate) fn vael_get(&self, key: &str) -> Option<String> {
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            return None;
+        }
+        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        #[cfg(feature = "vael-env")]
+        {
+            guard
+                .memory
+                .get(key)
+                .or_else(|| guard.extra.get(key).cloned())
+        }
+        #[cfg(not(feature = "vael-env"))]
+        {
+            guard.vars.get(key).cloned()
+        }
+    }
+
+    #[cfg(feature = "vael-env")]
+    pub(crate) fn vael_set(
+        &self,
+        key: &str,
+        value: &str,
+    ) -> Result<(), vaeljs_std::env::StdEnvError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        guard.memory.set(key, value)?;
+        guard.extra.remove(key);
+        Ok(())
+    }
+
+    #[cfg(feature = "vael-env")]
+    pub(crate) fn vael_has(&self, key: &str) -> bool {
+        self.vael_get(key).is_some()
+    }
+
+    #[cfg(feature = "vael-env")]
+    pub(crate) fn vael_remove(&self, key: &str) -> Result<(), vaeljs_std::env::StdEnvError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        guard.memory.remove(key)?;
+        guard.extra.remove(key);
+        Ok(())
+    }
+
+    #[cfg(feature = "vael-env")]
+    pub(crate) fn vael_to_object(&self) -> Vec<(String, String)> {
+        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let mut out = guard.memory.to_object();
+        for (k, v) in &guard.extra {
+            if !k.is_empty() && !k.contains('=') && !k.contains('\0') && !v.is_empty() {
+                out.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    #[cfg(feature = "vael-env")]
+    pub(crate) fn vael_merge(
+        &self,
+        entries: &[(String, Option<String>)],
+    ) -> Result<(), vaeljs_std::env::StdEnvError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        for (key, val) in entries {
+            match val {
+                Some(v) => {
+                    guard.memory.set(key, v)?;
+                    guard.extra.remove(key);
+                }
+                None => {
+                    guard.memory.remove(key)?;
+                    guard.extra.remove(key);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "vael-env")]
+    pub(crate) fn vael_union(
+        &self,
+        entries: &[(String, Option<String>)],
+    ) -> Result<(), vaeljs_std::env::StdEnvError> {
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        for (key, val) in entries {
+            if let Some(v) = val {
+                vaeljs_std::env::validate_key(key)?;
+                vaeljs_std::env::validate_value(v)?;
+                if !guard.memory.has(key) && !guard.extra.contains_key(key) {
+                    guard.memory.set(key, v)?;
+                    guard.extra.remove(key);
+                }
+            } else {
+                vaeljs_std::env::validate_key(key)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "vael-env")]
+    pub(crate) fn vael_with_memory<R>(
+        &self,
+        f: impl FnOnce(&vaeljs_std::env::MemoryEnvStore) -> R,
+    ) -> R {
+        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        f(&guard.memory)
+    }
+
+    #[cfg(feature = "vael-env")]
+    pub(crate) fn vael_with_memory_mut<R>(
+        &self,
+        f: impl FnOnce(&mut vaeljs_std::env::MemoryEnvStore) -> R,
+    ) -> R {
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        f(&mut guard.memory)
+    }
+
+    #[cfg(feature = "vael-env")]
+    pub(crate) fn vael_command_base_env(&self) -> std::collections::BTreeMap<String, String> {
+        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        guard
+            .memory
+            .entries()
+            .iter()
+            .chain(guard.extra.iter())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    #[cfg(feature = "node-compat")]
+    pub(crate) fn process_get(&self, key: &str) -> Option<String> {
+        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        #[cfg(feature = "vael-env")]
+        {
+            guard
+                .memory
+                .get(key)
+                .or_else(|| guard.extra.get(key).cloned())
+        }
+        #[cfg(not(feature = "vael-env"))]
+        {
+            guard.vars.get(key).cloned()
+        }
+    }
+
+    #[cfg(feature = "node-compat")]
+    pub(crate) fn process_set(&self, key: &str, value: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        guard.insert_raw(key, value);
+    }
+
+    #[cfg(feature = "node-compat")]
+    pub(crate) fn process_delete(&self, key: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        #[cfg(feature = "vael-env")]
+        {
+            let _ = guard.memory.remove(key);
+            guard.extra.remove(key);
+        }
+        #[cfg(not(feature = "vael-env"))]
+        {
+            guard.vars.remove(key);
+        }
+    }
+
+    #[cfg(feature = "node-compat")]
+    pub(crate) fn process_entries(&self) -> Vec<(String, String)> {
+        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let mut entries: Vec<(String, String)> = {
+            #[cfg(feature = "vael-env")]
+            {
+                guard
+                    .memory
+                    .entries()
+                    .iter()
+                    .chain(guard.extra.iter())
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            }
+            #[cfg(not(feature = "vael-env"))]
+            {
+                guard
+                    .vars
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            }
+        };
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        entries
+    }
+}
+
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt"
+))]
+impl WorkerEnvData {
+    #[cfg_attr(
+        not(all(feature = "node-compat", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    fn insert_raw(&mut self, key: &str, value: &str) {
+        #[cfg(feature = "vael-env")]
+        {
+            if self.memory.set(key, value).is_ok() {
+                self.extra.remove(key);
+            } else {
+                let _ = self.memory.remove(key);
+                self.extra.insert(key.to_owned(), value.to_owned());
+            }
+        }
+        #[cfg(not(feature = "vael-env"))]
+        {
+            self.vars.insert(key.to_owned(), value.to_owned());
+        }
+    }
+}
 /// Unwind grace added once when V8's near-heap-limit callback fires.
 const V8_OOM_UNWIND_GRACE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -213,6 +497,61 @@ impl LoadedModule {
     pub fn specifier(&self) -> &str {
         &self.specifier
     }
+}
+
+/// Async cancellation signal for a V8 worker's event loop.
+///
+/// `worker.terminate()` and a parent `Runtime::drop` set the flag and notify a
+/// [`tokio::sync::Notify`], so a worker parked on a long ref'd timer can be
+/// woken and dropped without waiting for the timer to fire.
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WorkerTermination {
+    terminated: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+impl WorkerTermination {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn terminate(&self) {
+        self.terminated.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn is_terminated(&self) -> bool {
+        self.terminated.load(Ordering::Acquire)
+    }
+
+    /// Resolves once termination has been requested.
+    async fn wait(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.terminated.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+thread_local! {
+    /// Termination signal for the worker runtime running on this thread.
+    static WORKER_TERMINATION: RefCell<Option<WorkerTermination>> = const { RefCell::new(None) };
+}
+
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+fn install_worker_termination(termination: Option<WorkerTermination>) {
+    WORKER_TERMINATION.with(|slot| *slot.borrow_mut() = termination);
+}
+
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+fn current_worker_termination() -> Option<WorkerTermination> {
+    WORKER_TERMINATION.with(|slot| slot.borrow().clone())
 }
 
 /// An ECMAScript runtime with a local-file module loader, optional HTTPS
@@ -277,6 +616,9 @@ pub struct Runtime {
     /// thread. [`Runtime::run_file_async`] uses the caller's executor instead;
     /// see that method's documentation for the asynchronous-hashing condition.
     ops: Option<tokio::runtime::Runtime>,
+    /// Worker-only cancellation signal raced against the event loop.
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    worker_termination: Option<WorkerTermination>,
 }
 
 /// Cumulative counts from the `test` built-in in one runtime.
@@ -340,6 +682,13 @@ pub struct RuntimeOptions {
     stderr: Option<OutputSink>,
     force_tty: Option<bool>,
     memory_limit: Option<usize>,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    worker_host: bool,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    worker_entry_policy: vaeljs_node_core::worker_threads::WorkerEntryPolicy,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    worker_termination: Option<WorkerTermination>,
+    blocked_builtins: Vec<String>,
 }
 
 impl Default for RuntimeOptions {
@@ -362,6 +711,13 @@ impl Default for RuntimeOptions {
             stderr: None,
             force_tty: None,
             memory_limit: None,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            worker_host: true,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            worker_entry_policy: default_worker_entry_policy(),
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            worker_termination: None,
+            blocked_builtins: Vec::new(),
         }
     }
 }
@@ -556,14 +912,130 @@ impl RuntimeOptions {
         self.memory_limit = Some(bytes);
         self
     }
+
+    /// Enables the V8 `node:worker_threads` worker host bridge.
+    ///
+    /// When enabled, `node:worker_threads` exports a `Worker` that starts a
+    /// fresh [`Runtime`] on its own OS thread, and a runtime running inside such
+    /// a worker exposes `isMainThread === false`, its own `threadId`, the
+    /// spawn-time `workerData`, and a host-backed `parentPort`.
+    ///
+    /// The default is `true` for the `vjs` engine, matching Node: `Worker`
+    /// starts a real OS thread. Disable it with `with_worker_host(false)` to
+    /// keep the shared in-isolate Phase 1A transport and its
+    /// `ERR_NOT_IMPLEMENTED` `Worker`. Worker runtimes always inherit the
+    /// parent's value, so a disabled parent cannot widen a child.
+    ///
+    /// This is a runtime capability, not a sandbox: an enabled host starts
+    /// threads with the process's authority. Worker entrypoints are classified
+    /// with [`vaeljs_node_core::worker_threads::resolve_worker_entry`] under the
+    /// inherited [`RuntimeOptions::with_worker_entry_policy`], and `SHARE_ENV`
+    /// is rejected.
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn with_worker_host(mut self, enabled: bool) -> Self {
+        self.worker_host = enabled;
+        self
+    }
+
+    /// Returns whether the V8 worker host bridge is enabled.
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn worker_host_enabled(&self) -> bool {
+        self.worker_host
+    }
+
+    /// Restricts the transport a `Worker` entrypoint may use.
+    ///
+    /// The policy is inherited by every nested worker; a worker can never widen
+    /// it. The default permits inline `eval`, local paths, `file:` URLs, and
+    /// `data:` URLs, matching the unrestricted parent. This controls worker
+    /// *entrypoints*, not the `vael:fs` calls the worker's own code makes.
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn with_worker_entry_policy(
+        mut self,
+        policy: vaeljs_node_core::worker_threads::WorkerEntryPolicy,
+    ) -> Self {
+        self.worker_entry_policy = policy;
+        self
+    }
+
+    /// Returns the worker entrypoint policy this runtime delegates to workers.
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn worker_entry_policy(&self) -> vaeljs_node_core::worker_threads::WorkerEntryPolicy {
+        self.worker_entry_policy
+    }
+
+    /// Installs the worker cancellation signal raced against the event loop.
+    ///
+    /// Used by the V8 worker bridge; not part of the stable embedding API.
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    pub(crate) fn with_worker_termination(mut self, termination: WorkerTermination) -> Self {
+        self.worker_termination = Some(termination);
+        self
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    pub(crate) fn with_blocked_builtins(mut self, blocked: Vec<String>) -> Self {
+        self.blocked_builtins = blocked;
+        self
+    }
 }
 
-#[derive(Default)]
+/// Default worker entrypoint transport: inline source, local paths, `file:`,
+/// and `data:` URLs. Remote and `npm:` stay denied.
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+fn default_worker_entry_policy() -> vaeljs_node_core::worker_threads::WorkerEntryPolicy {
+    vaeljs_node_core::worker_threads::WorkerEntryPolicy {
+        allow_eval: true,
+        allow_file: true,
+        allow_file_url: true,
+        allow_data_url: true,
+        ..vaeljs_node_core::worker_threads::WorkerEntryPolicy::deny_all()
+    }
+}
+
+// Under `node-compat` the worker bridge defaults on, which a derive cannot
+// express. Every other feature combination has only plain-default fields, so
+// derive there and keep the manual impl behind the same cfg that adds the
+// worker fields.
+#[cfg_attr(
+    not(all(feature = "node-compat", not(target_arch = "wasm32"))),
+    derive(Default)
+)]
 struct HostRuntimeConfig {
     host_modules: Vec<HostModule>,
     marshal_limits: HostMarshalLimits,
     io_sinks: HostIoSinks,
     memory_limit: Option<usize>,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    worker_host: bool,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    worker_entry_policy: vaeljs_node_core::worker_threads::WorkerEntryPolicy,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    worker_termination: Option<WorkerTermination>,
+    blocked_builtins: Vec<String>,
+}
+
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+impl Default for HostRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            host_modules: Vec::new(),
+            marshal_limits: HostMarshalLimits::default(),
+            io_sinks: HostIoSinks::default(),
+            memory_limit: None,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            worker_host: true,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            worker_entry_policy: default_worker_entry_policy(),
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            worker_termination: None,
+            blocked_builtins: Vec::new(),
+        }
+    }
 }
 
 impl Runtime {
@@ -782,6 +1254,13 @@ impl Runtime {
                 force_tty: options.force_tty,
             },
             memory_limit: options.memory_limit,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            worker_host: options.worker_host,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            worker_entry_policy: options.worker_entry_policy,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            worker_termination: options.worker_termination,
+            blocked_builtins: options.blocked_builtins,
         };
         Self::build(
             console_shim(),
@@ -922,6 +1401,13 @@ impl Runtime {
                 force_tty: options.force_tty,
             },
             memory_limit: options.memory_limit,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            worker_host: options.worker_host,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            worker_entry_policy: options.worker_entry_policy,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            worker_termination: options.worker_termination,
+            blocked_builtins: options.blocked_builtins,
         };
         Self::build(
             console_shim(),
@@ -1016,6 +1502,7 @@ impl Runtime {
         host_config: HostRuntimeConfig,
     ) -> Result<Self, Error> {
         let host_table = HostModuleTable::from_modules(&host_config.host_modules);
+        let inherited_blocked_builtins = host_config.blocked_builtins.clone();
         #[cfg(feature = "npm")]
         let files = {
             let mut loader = FileModuleLoader::with_npm(
@@ -1026,6 +1513,7 @@ impl Runtime {
             )
             .with_node_compat(node_compat)
             .with_host_modules(host_table)
+            .with_blocked_builtins(inherited_blocked_builtins.clone())
             .with_bare_node_specifiers(bare_node_specifiers && node_compat);
             loader.set_npm_cjs(npm_cjs && node_compat);
             Rc::new(loader)
@@ -1037,6 +1525,7 @@ impl Runtime {
                 FileModuleLoader::new(remote.clone(), import_resolver)
                     .with_node_compat(node_compat)
                     .with_host_modules(host_table)
+                    .with_blocked_builtins(inherited_blocked_builtins.clone())
                     .with_bare_node_specifiers(bare_node_specifiers && node_compat),
             )
         };
@@ -1054,6 +1543,7 @@ impl Runtime {
                 )
                 .map_err(Error::NativeBuiltins)?,
             );
+            policy.set_blocked_builtins(inherited_blocked_builtins.clone());
             #[cfg(feature = "npm")]
             files.set_cjs_minted(policy.minted_handle());
             #[cfg(feature = "npm")]
@@ -1216,6 +1706,10 @@ impl Runtime {
         if node_compat {
             extensions.push(crate::node_compat::vaeljs_node_compat::init());
         }
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        if node_compat {
+            extensions.push(crate::worker_threads::vaeljs_worker_threads::init());
+        }
         #[cfg(all(feature = "node-http2", not(target_arch = "wasm32")))]
         if node_compat {
             extensions.push(crate::node_http2::vaeljs_node_http2::init());
@@ -1231,10 +1725,9 @@ impl Runtime {
         #[cfg(all(feature = "vael-http", feature = "test-support"))]
         extensions.push(crate::http::test_support_extension());
         let redactions = remote.as_ref().map(RemoteClient::redactions);
-        let create_params = host_config.memory_limit.map(|limit| {
-            let effective_limit = limit.max(MIN_V8_HEAP_LIMIT_BYTES);
-            v8::Isolate::create_params().heap_limits(0, effective_limit)
-        });
+        let effective_memory_limit = host_config.memory_limit.map(effective_v8_memory_limit);
+        let create_params = effective_memory_limit
+            .map(|effective_limit| v8::Isolate::create_params().heap_limits(0, effective_limit));
         let js = {
             let _guard = driver.enter();
             JsRuntime::new(DenoRuntimeOptions {
@@ -1263,7 +1756,11 @@ impl Runtime {
             loader,
             driver: Some(driver),
             ops: Some(ops),
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            worker_termination: host_config.worker_termination.clone(),
         };
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        install_worker_termination(runtime.worker_termination.clone());
         let js = runtime
             .js
             .as_mut()
@@ -1280,6 +1777,21 @@ impl Runtime {
             state.put(callbacks.clone());
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             state.put(Rc::clone(&cjs_policy));
+            #[cfg(all(
+                feature = "node-compat",
+                not(target_arch = "wasm32"),
+                any(
+                    feature = "vael-env",
+                    feature = "node-compat",
+                    feature = "vael-ansi",
+                    feature = "vael-fmt"
+                )
+            ))]
+            if crate::worker_threads::is_worker() {
+                state.put(WorkerEnvStore::from_snapshot(
+                    &crate::worker_threads::current_process_env(),
+                ));
+            }
         }
         js.v8_isolate().set_slot(callbacks);
         if host_config.memory_limit.is_some() {
@@ -1325,14 +1837,38 @@ impl Runtime {
             #[cfg(feature = "vael-strings")]
             strings_cleanup?;
             let host_reg_result = install_vael_host_modules(js, &host_config.host_modules);
+            let disable_result = if host_reg_result.is_ok() {
+                disable_vael_builtins(js, &host_config.blocked_builtins)
+            } else {
+                Ok(())
+            };
             remove_host_module_hook(js);
             host_reg_result?;
+            disable_result?;
             #[cfg(feature = "node-compat")]
             if node_compat {
                 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
                 let enable_cjs = cjs_should_install(&cjs_policy);
                 #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
                 let enable_cjs = false;
+                #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+                let _worker_install = crate::worker_threads::install_context(
+                    host_config.worker_host,
+                    node_globals && node_compat,
+                    effective_memory_limit,
+                    host_config.worker_entry_policy,
+                    {
+                        let mut child_blocked = host_config.blocked_builtins.clone();
+                        for overridden in HostModuleTable::from_modules(&host_config.host_modules)
+                            .overridden_builtins()
+                        {
+                            if !child_blocked.contains(&overridden) {
+                                child_blocked.push(overridden);
+                            }
+                        }
+                        child_blocked
+                    },
+                );
                 crate::node_compat::install(
                     js,
                     exit_state,
@@ -1356,6 +1892,20 @@ impl Runtime {
         }
         init_result?;
         Ok(runtime)
+    }
+
+    /// Returns a thread-safe V8 isolate handle for cooperative termination.
+    ///
+    /// Used by the `node:worker_threads` bridge: another OS thread may call
+    /// [`v8::IsolateHandle::terminate_execution`] to interrupt this isolate.
+    /// The handle is valid only while this runtime's isolate is alive.
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    pub(crate) fn isolate_handle(&mut self) -> v8::IsolateHandle {
+        self.js
+            .as_mut()
+            .expect("the isolate is present until Drop")
+            .v8_isolate()
+            .thread_safe_handle()
     }
 
     /// Returns the exit code set by `node:process` (`process.exitCode` or
@@ -2068,6 +2618,10 @@ fn handle_run_result<T>(
         js.v8_isolate().cancel_terminate_execution();
         return Err(Error::MemoryLimitExceeded);
     }
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    if current_worker_termination().is_some_and(|t| t.is_terminated()) {
+        js.v8_isolate().cancel_terminate_execution();
+    }
     if exit_state.borrow().exited {
         js.v8_isolate().cancel_terminate_execution();
         // `run_*` callers expect `Ok(())`; `load_*` callers cannot continue if `process.exit` ran.
@@ -2087,6 +2641,11 @@ fn handle_unit_run_result(
         js.v8_isolate().cancel_terminate_execution();
         return Err(Error::MemoryLimitExceeded);
     }
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    if current_worker_termination().is_some_and(|t| t.is_terminated()) {
+        js.v8_isolate().cancel_terminate_execution();
+        return Ok(());
+    }
     if exit_state.borrow().exited {
         js.v8_isolate().cancel_terminate_execution();
         return Ok(());
@@ -2103,6 +2662,11 @@ fn handle_value_result<T>(
     if oom_flag.load(Ordering::Acquire) {
         js.v8_isolate().cancel_terminate_execution();
         return Err(Error::MemoryLimitExceeded);
+    }
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    if current_worker_termination().is_some_and(|t| t.is_terminated()) {
+        js.v8_isolate().cancel_terminate_execution();
+        return Ok(None);
     }
     if exit_state.borrow().exited {
         js.v8_isolate().cancel_terminate_execution();
@@ -2123,6 +2687,7 @@ impl Drop for Runtime {
             let _guard = self.driver.as_ref().map(tokio::runtime::Runtime::enter);
             self.callbacks.callbacks.borrow_mut().clear();
             if let Some(js) = self.js.as_mut() {
+                js.v8_isolate().cancel_terminate_execution();
                 js.remove_near_heap_limit_callback(0);
                 js.v8_isolate().remove_slot::<SharedHostCallbackRegistry>();
             }
@@ -2191,12 +2756,57 @@ fn install_vael_host_modules(js: &mut JsRuntime, modules: &[HostModule]) -> Resu
     Ok(())
 }
 
-/// Removes the temporary `__vaelRegisterHostModule` hook from `globalThis`.
+/// Removes built-in specifiers from the `Vael` registry when the parent runtime
+/// overrode those built-ins, so children cannot restore overridden originals via
+/// `Vael.getBuiltInModule`.
+fn disable_vael_builtins(js: &mut JsRuntime, blocked: &[String]) -> Result<(), Error> {
+    let vael_specs: Vec<&str> = blocked
+        .iter()
+        .map(String::as_str)
+        .filter(|spec| spec.starts_with("vael:"))
+        .collect();
+    if vael_specs.is_empty() {
+        return Ok(());
+    }
+    deno_core::scope!(scope, js);
+    let global = scope.get_current_context().global(scope);
+    let Some(hook_key) = v8::String::new(scope, "__vaelDisableBuiltIn") else {
+        return Err(Error::NativeBuiltins(
+            "V8 string allocation failed".to_string(),
+        ));
+    };
+    let Some(hook_val) = global.get(scope, hook_key.into()) else {
+        return Ok(());
+    };
+    let Ok(hook_fn) = v8::Local::<v8::Function>::try_from(hook_val) else {
+        return Ok(());
+    };
+    let recv = v8::undefined(scope).into();
+    for specifier in vael_specs {
+        let Some(spec_v8) = v8::String::new(scope, specifier) else {
+            return Err(Error::NativeBuiltins(
+                "V8 string allocation failed".to_string(),
+            ));
+        };
+        if hook_fn.call(scope, recv, &[spec_v8.into()]).is_none() {
+            return Err(Error::NativeBuiltins(format!(
+                "failed to disable overridden built-in `{specifier}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Removes the temporary `__vaelRegisterHostModule` and `__vaelDisableBuiltIn`
+/// hooks from `globalThis`.
 fn remove_host_module_hook(js: &mut JsRuntime) {
     deno_core::scope!(scope, js);
     let global = scope.get_current_context().global(scope);
     if let Some(hook_key) = v8::String::new(scope, "__vaelRegisterHostModule") {
         let _ = global.delete(scope, hook_key.into());
+    }
+    if let Some(disable_key) = v8::String::new(scope, "__vaelDisableBuiltIn") {
+        let _ = global.delete(scope, disable_key.into());
     }
 }
 
@@ -2347,6 +2957,35 @@ async fn evaluate_entry(
 
 /// Evaluates a loaded main module and drains the event loop.
 async fn finish_entry(js: &mut JsRuntime, module: deno_core::ModuleId) -> Result<(), Error> {
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    {
+        if let Some(termination) = current_worker_termination() {
+            if termination.is_terminated() {
+                js.v8_isolate().cancel_terminate_execution();
+                return Ok(());
+            }
+            let evaluation = js.mod_evaluate(module);
+            // A worker parked on a ref'd timer must still exit promptly when
+            // its parent terminates it. Polling termination first keeps a
+            // newly requested termination from running another JS turn.
+            tokio::select! {
+                biased;
+                _ = termination.wait() => {
+                    js.v8_isolate().terminate_execution();
+                    js.v8_isolate().cancel_terminate_execution();
+                    return Ok(());
+                }
+                result = js.run_event_loop(PollEventLoopOptions::default()) => {
+                    if termination.is_terminated() {
+                        js.v8_isolate().cancel_terminate_execution();
+                        return Ok(());
+                    }
+                    result?;
+                    return Ok(evaluation.await?);
+                }
+            }
+        }
+    }
     let evaluation = js.mod_evaluate(module);
     js.run_event_loop(PollEventLoopOptions::default()).await?;
     Ok(evaluation.await?)

@@ -232,6 +232,7 @@ const nodeList = [
     "node:util",
     "node:util/types",
     "node:v8",
+    "node:worker_threads",
     "node:zlib",
 ];
 for (const specifier of nodeList) {{

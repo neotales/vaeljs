@@ -10,7 +10,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::{HashMap, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
@@ -26,6 +26,14 @@ pub(crate) const MAX_IN_FLIGHT_OPS: usize = 4096;
 /// Maximum pending jobs queued on the general [`WorkerPool`].
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const MAX_QUEUED_JOBS: usize = 1024;
+
+/// Maximum retained completion-queue payload bytes per runtime.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+pub(crate) const MAX_COMPLETION_QUEUE_BYTES: usize = 64 * 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+static NEXT_REACTOR_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Maximum op ID representable exactly as an IEEE-754 JS safe integer.
 #[cfg(not(target_arch = "wasm32"))]
@@ -77,13 +85,76 @@ pub(crate) enum CompletionKind {
 pub(crate) struct CompletionEvent {
     pub(crate) op_id: OpId,
     pub(crate) kind: CompletionKind,
+    bytes: usize,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct CompletionQueueInner {
     events: VecDeque<CompletionEvent>,
+    queued_bytes: usize,
+    reserved_bytes: usize,
     closed: bool,
+    cancelled: bool,
+    termination: Option<Arc<AtomicBool>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+pub(crate) enum ReserveFailure {
+    Closed,
+    QueueFull,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+pub(crate) struct CompletionReservation {
+    completions: Arc<CompletionQueue>,
+    bytes: usize,
+    committed: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CompletionReservation {
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    pub(crate) fn commit(mut self, op_id: OpId, converter: CompletionConverter) {
+        self.committed = true;
+        self.completions
+            .commit_reserved(op_id, self.bytes, converter);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for CompletionReservation {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.completions.release_reserved(self.bytes);
+        }
+    }
+}
+
+/// Persistent cancellation handle that wakes any blocked reactor wait
+/// (Condvar or Tokio Notify) even if invoked while timers are parked.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+#[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+pub(crate) struct ReactorWake {
+    completions: Arc<CompletionQueue>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ReactorWake {
+    /// Marks the owning reactor cancelled and wakes any parked wait immediately.
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    pub(crate) fn wake(&self) {
+        self.completions.wake_cancel();
+    }
+
+    /// Returns the number of times this reactor entered a parked condvar wait.
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    pub(crate) fn park_count(&self) -> u64 {
+        self.completions.park_count()
+    }
 }
 
 /// Thread-safe completion queue shared between background workers/actors and
@@ -92,6 +163,7 @@ struct CompletionQueueInner {
 pub(crate) struct CompletionQueue {
     inner: Mutex<CompletionQueueInner>,
     condvar: Condvar,
+    park_entries: AtomicU64,
     #[cfg(feature = "tokio-reactor")]
     tokio_notify: Arc<tokio::sync::Notify>,
 }
@@ -103,9 +175,15 @@ impl CompletionQueue {
         Self {
             inner: Mutex::new(CompletionQueueInner::default()),
             condvar: Condvar::new(),
+            park_entries: AtomicU64::new(0),
             #[cfg(feature = "tokio-reactor")]
             tokio_notify: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    pub(crate) fn park_count(&self) -> u64 {
+        self.park_entries.load(Ordering::Acquire)
     }
 
     #[cfg(feature = "tokio-reactor")]
@@ -113,27 +191,152 @@ impl CompletionQueue {
         Arc::clone(&self.tokio_notify)
     }
 
+    /// Binds an external worker termination flag checked under lock before parking.
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    pub(crate) fn set_termination_flag(&self, flag: Arc<AtomicBool>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let already_terminated = flag.load(Ordering::Acquire);
+        guard.termination = Some(flag);
+        if already_terminated {
+            guard.cancelled = true;
+            drop(guard);
+            self.condvar.notify_all();
+            #[cfg(feature = "tokio-reactor")]
+            self.tokio_notify.notify_waiters();
+        }
+    }
+
+    /// Permanently marks this queue cancelled and wakes all blocked waiters.
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    pub(crate) fn wake_cancel(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.cancelled = true;
+        drop(guard);
+        self.condvar.notify_all();
+        #[cfg(feature = "tokio-reactor")]
+        {
+            self.tokio_notify.notify_waiters();
+            self.tokio_notify.notify_one();
+        }
+    }
+
+    /// Returns `true` if cancellation or worker termination was requested.
+    #[cfg_attr(not(feature = "tokio-reactor"), allow(dead_code))]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.closed
+            || guard.cancelled
+            || guard
+                .termination
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    /// Atomically reserves space within [`MAX_COMPLETION_QUEUE_BYTES`] for an
+    /// upcoming completion delivery on `self`.
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    pub(crate) fn try_reserve(
+        self: &Arc<Self>,
+        bytes: usize,
+    ) -> std::result::Result<CompletionReservation, ReserveFailure> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed
+            || guard.cancelled
+            || guard
+                .termination
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(ReserveFailure::Closed);
+        }
+        let Some(total) = guard
+            .queued_bytes
+            .checked_add(guard.reserved_bytes)
+            .and_then(|used| used.checked_add(bytes))
+        else {
+            return Err(ReserveFailure::QueueFull);
+        };
+        if total > MAX_COMPLETION_QUEUE_BYTES {
+            return Err(ReserveFailure::QueueFull);
+        }
+        guard.reserved_bytes += bytes;
+        Ok(CompletionReservation {
+            completions: Arc::clone(self),
+            bytes,
+            committed: false,
+        })
+    }
+
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    fn release_reserved(&self, bytes: usize) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.reserved_bytes = guard.reserved_bytes.saturating_sub(bytes);
+    }
+
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    fn commit_reserved(&self, op_id: OpId, bytes: usize, converter: CompletionConverter) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.reserved_bytes = guard.reserved_bytes.saturating_sub(bytes);
+        if guard.closed {
+            // Release the completion lock before dropping `converter` so
+            // `GrantReclaimGuard::drop` never inverts lock order with `PortTable`.
+            drop(guard);
+            drop(converter);
+            return;
+        }
+        guard.queued_bytes = guard.queued_bytes.saturating_add(bytes);
+        guard.events.push_back(CompletionEvent {
+            op_id,
+            kind: CompletionKind::Resolve(converter),
+            bytes,
+        });
+        drop(guard);
+        self.condvar.notify_one();
+        #[cfg(feature = "tokio-reactor")]
+        self.tokio_notify.notify_one();
+    }
+
     /// Enqueues a terminal completion for `op_id` and wakes the JS thread.
     /// Drops the payload immediately if the reactor has already shut down.
     #[allow(dead_code)]
     pub(crate) fn push_resolve(&self, op_id: OpId, converter: CompletionConverter) {
-        self.push_event(CompletionEvent {
-            op_id,
-            kind: CompletionKind::Resolve(converter),
-        });
+        let _ = self.try_push_resolve(op_id, 0, converter);
     }
 
-    /// Enqueues a streaming event for `op_id` and wakes the JS thread.
-    /// Returns `false` if the reactor has already shut down.
-    #[allow(dead_code)]
-    pub(crate) fn push_stream(&self, op_id: OpId, handler: StreamEventHandler) -> bool {
+    /// Enqueues a terminal completion for `op_id` only if retained completion
+    /// bytes remain within [`MAX_COMPLETION_QUEUE_BYTES`].
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    pub(crate) fn try_push_resolve(
+        &self,
+        op_id: OpId,
+        bytes: usize,
+        converter: CompletionConverter,
+    ) -> bool {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.closed {
+            drop(guard);
+            drop(converter);
             return false;
         }
+        let Some(next_bytes) = guard
+            .queued_bytes
+            .checked_add(guard.reserved_bytes)
+            .and_then(|used| used.checked_add(bytes))
+        else {
+            drop(guard);
+            drop(converter);
+            return false;
+        };
+        if next_bytes > MAX_COMPLETION_QUEUE_BYTES {
+            drop(guard);
+            drop(converter);
+            return false;
+        }
+        guard.queued_bytes = guard.queued_bytes.saturating_add(bytes);
         guard.events.push_back(CompletionEvent {
             op_id,
-            kind: CompletionKind::Stream(handler),
+            kind: CompletionKind::Resolve(converter),
+            bytes,
         });
         drop(guard);
         self.condvar.notify_one();
@@ -142,22 +345,37 @@ impl CompletionQueue {
         true
     }
 
-    fn push_event(&self, event: CompletionEvent) {
+    /// Enqueues a streaming event for `op_id` and wakes the JS thread.
+    /// Returns `false` if the reactor has already shut down.
+    #[allow(dead_code)]
+    pub(crate) fn push_stream(&self, op_id: OpId, handler: StreamEventHandler) -> bool {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.closed {
-            return;
+            drop(guard);
+            drop(handler);
+            return false;
         }
-        guard.events.push_back(event);
+        guard.events.push_back(CompletionEvent {
+            op_id,
+            kind: CompletionKind::Stream(handler),
+            bytes: 0,
+        });
         drop(guard);
         self.condvar.notify_one();
         #[cfg(feature = "tokio-reactor")]
         self.tokio_notify.notify_one();
+        true
     }
 
     /// Drains all currently queued completion events in FIFO order.
     pub(crate) fn pop_all(&self) -> Vec<CompletionEvent> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.events.drain(..).collect()
+        guard.queued_bytes = 0;
+        let drained: Vec<_> = guard.events.drain(..).collect();
+        for ev in &drained {
+            let _ = ev.bytes;
+        }
+        drained
     }
 
     /// Returns `true` if no completion events are currently queued.
@@ -166,28 +384,45 @@ impl CompletionQueue {
         guard.events.is_empty()
     }
 
-    /// Parks the JS thread until at least one completion event arrives or
-    /// `timeout` elapses.
+    /// Parks the JS thread until at least one completion event arrives,
+    /// cancellation/termination fires, or `timeout` elapses.
     pub(crate) fn wait_timeout(&self, timeout: Duration) {
         if timeout.is_zero() {
             return;
         }
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.events.is_empty() || guard.closed {
+        if !guard.events.is_empty()
+            || guard.closed
+            || guard.cancelled
+            || guard
+                .termination
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
             return;
         }
+        self.park_entries.fetch_add(1, Ordering::Release);
         let _ = self.condvar.wait_timeout(guard, timeout);
     }
 
-    /// Marks the queue closed, drops all queued events, and wakes any waiter.
+    /// Marks the queue closed, drains all queued events under the lock, wakes
+    /// any waiter, and drops the drained events AFTER unlocking so converter
+    /// destructors never acquire other locks while `self.inner` is held.
     pub(crate) fn close_and_clear(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.closed = true;
-        guard.events.clear();
-        drop(guard);
+        let drained: Vec<CompletionEvent> = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            guard.cancelled = true;
+            guard.queued_bytes = 0;
+            guard.events.drain(..).collect()
+        };
         self.condvar.notify_all();
         #[cfg(feature = "tokio-reactor")]
-        self.tokio_notify.notify_waiters();
+        {
+            self.tokio_notify.notify_waiters();
+            self.tokio_notify.notify_one();
+        }
+        drop(drained);
     }
 }
 
@@ -366,6 +601,8 @@ impl Drop for WorkerPool {
 /// handles, active stream callbacks, and lazy bounded [`WorkerPool`].
 /// On `wasm32-unknown-unknown`, compiles as an empty zero-thread stub.
 pub(crate) struct HostReactor {
+    #[cfg(not(target_arch = "wasm32"))]
+    id: u64,
     #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
     timers: crate::timers::TimerQueue,
     #[cfg(not(target_arch = "wasm32"))]
@@ -398,6 +635,8 @@ impl HostReactor {
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     pub(crate) fn new(allow_host_workers: bool) -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            id: NEXT_REACTOR_ID.fetch_add(1, Ordering::Relaxed),
             #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
             timers: crate::timers::TimerQueue::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -486,6 +725,36 @@ impl HostReactor {
     #[allow(dead_code)]
     pub(crate) fn completions_handle(&self) -> Arc<CompletionQueue> {
         Arc::clone(&self.completions)
+    }
+
+    /// Returns this reactor instance's unique process-local ID.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Returns a persistent cancellation wake handle for this reactor.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    pub(crate) fn wake_handle(&self) -> ReactorWake {
+        ReactorWake {
+            completions: Arc::clone(&self.completions),
+        }
+    }
+
+    /// Binds an external worker termination flag checked under lock before parking.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(feature = "node-compat"), allow(dead_code))]
+    pub(crate) fn set_termination_flag(&self, flag: Arc<AtomicBool>) {
+        self.completions.set_termination_flag(flag);
+    }
+
+    /// Returns `true` if cancellation or worker termination was triggered on this reactor.
+    #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
+    #[allow(dead_code)]
+    pub(crate) fn completions_is_cancelled(&self) -> bool {
+        self.completions.is_cancelled()
     }
 
     /// Returns whether host worker threads may be used by this runtime.
@@ -870,6 +1139,13 @@ impl HostReactor {
         }
         #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
         self.timers.clear();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for HostReactor {
+    fn drop(&mut self) {
+        self.completions.close_and_clear();
     }
 }
 

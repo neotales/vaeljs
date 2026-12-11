@@ -316,3 +316,7 @@ required-features = ["vael-strings", "test-support"]
 [[test]]
 name = "uuid_rng"
 required-features = ["vael-uuid", "test-support"]
+
+[[test]]
+name = "worker_bridge"
+required-features = ["node-compat"]

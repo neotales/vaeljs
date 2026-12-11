@@ -109,6 +109,8 @@ pub(crate) struct NpmCjsPolicy {
     local_open: RefCell<Option<vaeljs_node_core::cjs_local::LocalCjsRoot>>,
     minted_facades: RefCell<HashSet<String>>,
     authorized: RefCell<HashSet<String>>,
+    local_cjs_loaded: std::cell::Cell<bool>,
+    blocked_builtins: RefCell<HashSet<String>>,
     pub(crate) require_esm: RequireEsmScope,
 }
 
@@ -124,8 +126,27 @@ impl NpmCjsPolicy {
             local_open: RefCell::new(None),
             minted_facades: RefCell::new(HashSet::new()),
             authorized: RefCell::new(HashSet::new()),
+            local_cjs_loaded: std::cell::Cell::new(false),
+            blocked_builtins: RefCell::new(HashSet::new()),
             require_esm: RequireEsmScope::new(),
         }
+    }
+
+    pub(crate) fn set_blocked_builtins(&self, blocked: Vec<String>) {
+        *self.blocked_builtins.borrow_mut() = blocked.into_iter().collect();
+    }
+
+    pub(crate) fn is_authorized(&self, id: &str) -> bool {
+        self.authorized.borrow().contains(id)
+    }
+
+    pub(crate) fn has_local_cjs_loaded(&self) -> bool {
+        self.local_cjs_loaded.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_local_cjs_loaded_for_test(&self) {
+        self.local_cjs_loaded.set(true);
     }
 
     #[cfg(feature = "npm")]
@@ -273,7 +294,7 @@ fn resolve_host(
                 Err(err) => return Err(map_resolver_error(err)),
             };
             return match target {
-                NpmCjsTarget::NodeBuiltin(id) => builtin_resolved(id),
+                NpmCjsTarget::NodeBuiltin(id) => builtin_resolved(policy, id),
                 NpmCjsTarget::File(file) => {
                     policy.authorize(file.url.as_str());
                     file_resolved(file)
@@ -297,7 +318,9 @@ fn resolve_host(
             message: err.message,
         })?;
     match target {
-        vaeljs_node_core::cjs_local::LocalCjsTarget::NodeBuiltin(id) => builtin_resolved(id),
+        vaeljs_node_core::cjs_local::LocalCjsTarget::NodeBuiltin(id) => {
+            builtin_resolved(policy, id)
+        }
         vaeljs_node_core::cjs_local::LocalCjsTarget::File { id, dirname, kind } => {
             policy.authorize(&id);
             Ok(Resolved {
@@ -312,8 +335,20 @@ fn resolve_host(
     }
 }
 
-fn builtin_resolved(id: String) -> Result<Resolved, HostError> {
-    if shipped(&id) {
+fn builtin_resolved(policy: &NpmCjsPolicy, id: String) -> Result<Resolved, HostError> {
+    if let Some(canonical) = crate::node_compat::resolve_specifier(&id) {
+        if policy.blocked_builtins.borrow().contains(canonical) {
+            return Err(HostError {
+                code: "ERR_ACCESS_DENIED",
+                message: format!("cannot require() `{id}`: built-in module is disabled"),
+            });
+        }
+        Ok(Resolved {
+            kind: "builtin".to_owned(),
+            id,
+            dirname: None,
+        })
+    } else if shipped(&id) {
         Ok(Resolved {
             kind: "builtin".to_owned(),
             id,
@@ -419,10 +454,12 @@ fn load_source(policy: &NpmCjsPolicy, id: &str) -> Result<String, HostError> {
             message: "local CommonJS is not enabled".to_owned(),
         });
     };
-    root.read_source(id).map_err(|err| HostError {
+    let source = root.read_source(id).map_err(|err| HostError {
         code: err.code,
         message: err.message,
-    })
+    })?;
+    policy.local_cjs_loaded.set(true);
+    Ok(source)
 }
 
 fn allow_facade_object<'js>(
