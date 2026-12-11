@@ -359,26 +359,16 @@ await child[Symbol.asyncDispose]();
 
     // Verify Runtime::drop kills and reaps any undisposed live ChildProcess.
     #[cfg(windows)]
-    let (drop_cmd_js, drop_args_js, wait_iters) = {
-        let escaped_pid_path = pid_file.to_str().unwrap().replace('\'', "''");
-        let ps_script =
-            format!("[IO.File]::WriteAllText('{escaped_pid_path}', $PID); Start-Sleep -Seconds 60");
-        (
-            serde_json::to_string("powershell").unwrap(),
-            serde_json::to_string(&["-NoProfile", "-Command", &ps_script]).unwrap(),
-            500,
-        )
-    };
+    let (drop_cmd_js, drop_args_js) = (
+        serde_json::to_string("ping").unwrap(),
+        serde_json::to_string(&["-n", "60", "127.0.0.1"]).unwrap(),
+    );
     #[cfg(not(windows))]
-    let (drop_cmd_js, drop_args_js, wait_iters) = {
-        let escaped_pid_path = pid_file.to_str().unwrap().replace('\'', "'\\''");
-        let sh_script = format!("echo $$ > '{escaped_pid_path}'; exec sleep 60");
-        (
-            serde_json::to_string("sh").unwrap(),
-            serde_json::to_string(&["-c", &sh_script]).unwrap(),
-            50,
-        )
-    };
+    let (drop_cmd_js, drop_args_js) = (
+        serde_json::to_string("sleep").unwrap(),
+        serde_json::to_string(&["60"]).unwrap(),
+    );
+    let pid_file_js = serde_json::to_string(pid_file.to_str().unwrap()).unwrap();
     {
         let mut drop_rt = Runtime::new().expect("drop runtime");
         drop_rt
@@ -387,19 +377,17 @@ await child[Symbol.asyncDispose]();
                 &format!(
                     r#"
 import {{ spawn }} from "vael:exec";
-const c = spawn({drop_cmd_js}, {drop_args_js});
+import {{ writeTextFile }} from "vael:fs";
+const c = spawn({drop_cmd_js}, {drop_args_js}, {{ stdout: "null", stderr: "null" }});
+if (!Number.isInteger(c.pid) || c.pid <= 0) {{
+    throw new Error(`invalid child pid: ${{c.pid}}`);
+}}
+writeTextFile({pid_file_js}, String(c.pid));
 globalThis.__keptChild = c;
 "#,
                 ),
             )
             .expect("spawn kept child");
-        // Wait briefly for the child to write its pid before Runtime::drop kills it.
-        for _ in 0..wait_iters {
-            if pid_file.exists() && !fs::read_to_string(&pid_file).unwrap().trim().is_empty() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
     }
     let pid_text = fs::read_to_string(&pid_file).expect("pid file");
     let pid_num: i32 = pid_text.trim().parse().expect("pid int");
