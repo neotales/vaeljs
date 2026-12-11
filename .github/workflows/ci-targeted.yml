@@ -1,0 +1,219 @@
+name: Targeted CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: Runner OS
+        type: choice
+        options: [windows-latest, macos-15, ubuntu-24.04]
+        default: windows-latest
+      suite:
+        description: Suite to run
+        type: choice
+        options: [lite, v8, shared, node-compat]
+        default: lite
+      package:
+        description: Comma-separated crates; empty selects suite defaults
+        type: string
+        default: vaeljs-lite-core
+      test_target:
+        description: Optional integration test target
+        type: string
+        default: ""
+      test_filter:
+        description: Optional test name substring
+        type: string
+        default: ""
+      features:
+        description: Cargo feature selection
+        type: choice
+        options: [default, no-default-features, node-compat-only, all-features, virtual-fs]
+        default: default
+      no_fail_fast:
+        description: Report all test failures
+        type: boolean
+        default: true
+      run_shared_js:
+        description: Run shared JavaScript tests
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.os }}-${{ inputs.suite }}
+  cancel-in-progress: false
+
+env:
+  RUST_TOOLCHAIN: "1.100.0"
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-amd64:
+    if: inputs.os == 'windows-latest'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup default "${RUST_TOOLCHAIN}"
+      - name: Install nextest
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ inputs.suite == 'v8' && 'cross-os-v8' || 'cross-os-lite' }}
+      - name: Resolve V8 version
+        if: inputs.suite == 'v8'
+        id: v8-version
+        run: |
+          set -euo pipefail
+          ver=$(python3 -c 'import tomllib; pkgs=tomllib.load(open("Cargo.lock","rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"]=="v8"))')
+          echo "version=${ver}" >> "${GITHUB_OUTPUT}"
+      - name: Cache V8 archive
+        if: inputs.suite == 'v8'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/build/gn_out
+          key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
+      - name: Prune stale V8 cache
+        if: inputs.suite == 'v8'
+        run: bash eng/prune-stale-v8-cache.sh
+      - name: Run targeted tests
+        env:
+          INPUT_SUITE: ${{ inputs.suite }}
+          INPUT_PACKAGE: ${{ inputs.package }}
+          INPUT_TEST_TARGET: ${{ inputs.test_target }}
+          INPUT_TEST_FILTER: ${{ inputs.test_filter }}
+          INPUT_FEATURES: ${{ inputs.features }}
+          INPUT_NO_FAIL_FAST: ${{ inputs.no_fail_fast }}
+          INPUT_RUN_SHARED_JS: ${{ inputs.run_shared_js }}
+        run: bash eng/ci-targeted-run.sh
+  macos-arm64:
+    if: inputs.os == 'macos-15'
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup default "${RUST_TOOLCHAIN}"
+      - name: Install nextest
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ inputs.suite == 'v8' && 'cross-os-v8' || 'cross-os-lite' }}
+      - name: Resolve V8 version
+        if: inputs.suite == 'v8'
+        id: v8-version
+        run: |
+          set -euo pipefail
+          ver=$(python3 -c 'import tomllib; pkgs=tomllib.load(open("Cargo.lock","rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"]=="v8"))')
+          echo "version=${ver}" >> "${GITHUB_OUTPUT}"
+      - name: Cache V8 archive
+        if: inputs.suite == 'v8'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/build/gn_out
+          key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
+      - name: Prune stale V8 cache
+        if: inputs.suite == 'v8'
+        run: bash eng/prune-stale-v8-cache.sh
+      - name: Run targeted tests
+        env:
+          INPUT_SUITE: ${{ inputs.suite }}
+          INPUT_PACKAGE: ${{ inputs.package }}
+          INPUT_TEST_TARGET: ${{ inputs.test_target }}
+          INPUT_TEST_FILTER: ${{ inputs.test_filter }}
+          INPUT_FEATURES: ${{ inputs.features }}
+          INPUT_NO_FAIL_FAST: ${{ inputs.no_fail_fast }}
+          INPUT_RUN_SHARED_JS: ${{ inputs.run_shared_js }}
+        run: bash eng/ci-targeted-run.sh
+  linux-amd64:
+    if: inputs.os == 'ubuntu-24.04'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup default "${RUST_TOOLCHAIN}"
+      - name: Install lld
+        run: |
+          set -euo pipefail
+          command -v ld.lld >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends lld)
+      - name: Install nextest
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ inputs.suite == 'v8' && 'linux-v8' || 'linux-lite' }}
+      - name: Resolve V8 version
+        if: inputs.suite == 'v8'
+        id: v8-version
+        run: |
+          set -euo pipefail
+          ver=$(python3 -c 'import tomllib; pkgs=tomllib.load(open("Cargo.lock","rb"))["package"]; print(next(p["version"] for p in pkgs if p["name"]=="v8"))')
+          echo "version=${ver}" >> "${GITHUB_OUTPUT}"
+      - name: Cache V8 archive
+        if: inputs.suite == 'v8'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/debug/build/gn_out
+          key: rusty-v8-${{ runner.os }}-${{ runner.arch }}-${{ steps.v8-version.outputs.version }}
+      - name: Prune stale V8 cache
+        if: inputs.suite == 'v8'
+        run: bash eng/prune-stale-v8-cache.sh
+      - name: Run targeted tests
+        env:
+          INPUT_SUITE: ${{ inputs.suite }}
+          INPUT_PACKAGE: ${{ inputs.package }}
+          INPUT_TEST_TARGET: ${{ inputs.test_target }}
+          INPUT_TEST_FILTER: ${{ inputs.test_filter }}
+          INPUT_FEATURES: ${{ inputs.features }}
+          INPUT_NO_FAIL_FAST: ${{ inputs.no_fail_fast }}
+          INPUT_RUN_SHARED_JS: ${{ inputs.run_shared_js }}
+        run: bash eng/ci-targeted-run.sh

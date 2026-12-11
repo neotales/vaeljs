@@ -437,3 +437,29 @@ and `gh workflow run` examples.
   all `exports` / `typesVersions` / `/// <reference>` targets and file
   allowlists, and performs SHA-256 registry idempotency verification. Also
   exercised via `--self-test` in `ci.yml` (`fmt-and-lint`).
+
+## `ci-targeted.yml`
+
+`Targeted CI` is manual-only (`workflow_dispatch`), read-only at workflow and
+job scope, with pinned actions and validated environment inputs. It does not
+replace full CI or Security. Select `os` (default `windows-latest`), `suite`
+(default `lite`), comma-separated `package` (default `vaeljs-lite-core`, empty
+for suite defaults), `test_target`, `test_filter`, `features` (default `default`),
+`no_fail_fast` (default true), and `run_shared_js` (default false). Feature
+choices map to Cargo flags; not all packages support every feature. `node-compat`
+builds both runtimes and runs the strict lock-verified harness, ignoring package;
+it rejects target, filter and feature selections. Shared JS uses V8 for `v8` and
+`node-compat`, Lite otherwise. A cold V8 build may exceed the 20-minute limit;
+node-compat builds V8 without the V8 archive cache. Cache keys isolate OS and
+suite, and cache availability or a particular runtime is not guaranteed.
+
+```sh
+gh workflow run ci-targeted.yml -f os=windows-latest -f suite=lite -f package=vaeljs-lite-core -f test_target=virtual_fs -f features=virtual-fs
+gh workflow run ci-targeted.yml -f os=ubuntu-24.04 -f suite=v8 -f package=vaeljs-core -f test_filter=worker
+```
+
+Invalid names fail before execution. Unknown workspace packages, incompatible
+features or test targets fail in Cargo; correct the inputs and re-run. The helper
+supports `bash eng/ci-targeted-run.sh --dry-run` with all `INPUT_*` variables set;
+this prints commands without executing them. Each dispatch reruns tests and may
+update GitHub's caches; it does not deploy or mutate repository content.
