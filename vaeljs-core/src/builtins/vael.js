@@ -80,6 +80,8 @@
     // The same reasoning applies to the one-time iteration that builds the
     // public module list.
     const mapGet = Function.prototype.call.bind(Map.prototype.get);
+    const mapSet = Function.prototype.call.bind(Map.prototype.set);
+    const mapDelete = Function.prototype.call.bind(Map.prototype.delete);
     const mapForEachEntry = Function.prototype.call.bind(Map.prototype.forEach);
     const makeError = Error;
     const makeTypeError = TypeError;
@@ -118,7 +120,6 @@
     // evaluation means a later replacement does not change those modules. This
     // is not isolation from code that replaced an intrinsic before this script
     // ran, and it is not a sandbox.
-    const mapSet = Function.prototype.call.bind(Map.prototype.set);
 
     // The host ops for `crypto` are captured now, before user code runs. Later
     // replacement of `Deno.core.ops` therefore does not change what the module
@@ -3870,6 +3871,16 @@
             }
             mapSet(modules, specifier, freeze({ ...namespace }));
             rebuildBuiltInList();
+        },
+        writable: false,
+        enumerable: false,
+        configurable: true,
+    });
+    defineProperty(globalThis, "__vaelDisableBuiltIn", {
+        value(specifier) {
+            if (mapDelete(modules, specifier)) {
+                rebuildBuiltInList();
+            }
         },
         writable: false,
         enumerable: false,

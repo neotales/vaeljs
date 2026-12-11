@@ -129,6 +129,7 @@ impl Drop for PropertyEnumGuard {
         feature = "vael-os",
         feature = "vael-win32",
         feature = "vael-win32-pe",
+        feature = "node-compat",
         all(
             not(target_arch = "wasm32"),
             any(
@@ -172,6 +173,7 @@ pub(super) fn set_null_proto<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Resul
         feature = "vael-ssh",
         feature = "vael-win32",
         feature = "vael-win32-pe",
+        feature = "node-compat",
         feature = "virtual-fs",
         all(
             not(target_arch = "wasm32"),
@@ -952,4 +954,167 @@ pub(super) fn is_plain_object_class<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Re
     let expected = unsafe { qjs::JS_GetClassID(plain.as_raw()) };
     let actual = unsafe { qjs::JS_GetClassID(val.as_raw()) };
     Ok(actual == expected)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) enum BoundedStringError {
+    NotString,
+    TooLarge,
+    Engine,
+}
+
+#[allow(dead_code)]
+fn raw_js_string_utf16_len(ctx: &Ctx<'_>, raw_val: qjs::JSValue) -> Option<usize> {
+    if unsafe { !qjs::JS_IsString(raw_val) } {
+        return None;
+    }
+    let raw = unsafe {
+        qjs::JS_GetProperty(
+            ctx.as_raw().as_ptr(),
+            raw_val,
+            qjs::JS_ATOM_length as qjs::JSAtom,
+        )
+    };
+    if unsafe { qjs::JS_IsException(raw) } {
+        let _ = ctx.catch();
+        return None;
+    }
+    let length = unsafe { Value::from_raw(ctx.clone(), raw) };
+    length
+        .as_int()
+        .and_then(|n| usize::try_from(n).ok())
+        .or_else(|| {
+            length
+                .as_number()
+                .filter(|n| n.is_finite() && *n >= 0.0 && *n <= usize::MAX as f64)
+                .map(|n| n as usize)
+        })
+}
+
+/// Returns the UTF-16 code-unit length of a primitive string without copying it
+/// into Rust. Since every UTF-8 encoding uses at least as many UTF-8 bytes as
+/// UTF-16 code units, callers can reject oversized inputs before allocating a
+/// Rust `String`.
+#[allow(dead_code)]
+pub(super) fn js_string_utf16_len<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Option<usize> {
+    raw_js_string_utf16_len(ctx, value.as_raw())
+}
+
+#[allow(dead_code)]
+struct Utf16CStringGuard {
+    raw_ctx: *mut qjs::JSContext,
+    ptr: *const u16,
+}
+
+impl Drop for Utf16CStringGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { qjs::JS_FreeCStringUTF16(self.raw_ctx, self.ptr) };
+        }
+    }
+}
+
+/// Converts a JS string primitive to a Rust UTF-8 `String` strictly bounded by
+/// `max_bytes`, rejecting oversized UTF-16/UTF-8 strings before allocating past
+/// the ceiling.
+#[allow(dead_code)]
+pub(super) fn js_string_to_bounded_utf8<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    max_bytes: usize,
+) -> std::result::Result<String, BoundedStringError> {
+    if !value.is_string() {
+        return Err(BoundedStringError::NotString);
+    }
+    let Some(utf16_len) = js_string_utf16_len(ctx, value) else {
+        return Err(BoundedStringError::Engine);
+    };
+    if utf16_len > max_bytes {
+        return Err(BoundedStringError::TooLarge);
+    }
+    let mut length: qjs::size_t = 0;
+    let raw_ctx = ctx.as_raw().as_ptr();
+    let ptr = unsafe { qjs::JS_ToCStringLenUTF16(raw_ctx, &mut length, value.as_raw()) };
+    if ptr.is_null() {
+        if ctx.has_exception() {
+            let _ = ctx.catch();
+        }
+        return Err(BoundedStringError::Engine);
+    }
+    let _guard = Utf16CStringGuard { raw_ctx, ptr };
+    let unit_len = usize::try_from(length).unwrap_or(usize::MAX);
+    if unit_len > max_bytes {
+        return Err(BoundedStringError::TooLarge);
+    }
+    // SAFETY: QuickJS returns `length` initialized UTF-16 code units valid
+    // until `_guard` drops (`JS_FreeCStringUTF16`).
+    let units = unsafe { std::slice::from_raw_parts(ptr, unit_len) };
+    let cap = unit_len.saturating_mul(3).min(max_bytes);
+    let mut out = String::with_capacity(cap);
+    for decoded in std::char::decode_utf16(units.iter().copied()) {
+        let ch = decoded.unwrap_or('\u{FFFD}');
+        if out.len().saturating_add(ch.len_utf8()) > max_bytes {
+            return Err(BoundedStringError::TooLarge);
+        }
+        out.push(ch);
+    }
+    Ok(out)
+}
+
+/// Extracts a JS string primitive into Rust, truncating past `max_bytes` UTF-8
+/// bytes (and summarizing multi-megabyte inputs in O(1) without copying).
+#[allow(dead_code)]
+pub(super) fn js_string_truncated_utf8(
+    ctx: &Ctx<'_>,
+    value: qjs::JSValue,
+    max_bytes: usize,
+    suffix: &str,
+) -> Option<String> {
+    const MAX_EXTRACT_UTF16_UNITS: usize = 256 * 1024;
+    let utf16_len = raw_js_string_utf16_len(ctx, value)?;
+    if utf16_len > MAX_EXTRACT_UTF16_UNITS {
+        let summary = format!("<truncated string ({utf16_len} UTF-16 units)>");
+        if summary.len() <= max_bytes {
+            return Some(summary);
+        }
+        return Some(String::new());
+    }
+    let mut length: qjs::size_t = 0;
+    let raw_ctx = ctx.as_raw().as_ptr();
+    let ptr = unsafe { qjs::JS_ToCStringLenUTF16(raw_ctx, &mut length, value) };
+    if ptr.is_null() {
+        if ctx.has_exception() {
+            let _ = ctx.catch();
+        }
+        return None;
+    }
+    let _guard = Utf16CStringGuard { raw_ctx, ptr };
+    let unit_len = usize::try_from(length).unwrap_or(0);
+    // SAFETY: QuickJS returns `length` initialized UTF-16 code units valid
+    // until `_guard` drops (`JS_FreeCStringUTF16`).
+    let units = unsafe { std::slice::from_raw_parts(ptr, unit_len) };
+    let cutoff = max_bytes.saturating_sub(suffix.len());
+    let mut out = String::with_capacity(unit_len.saturating_mul(3).min(max_bytes));
+    let mut trunc_len = 0usize;
+    let mut truncated = false;
+    for decoded in std::char::decode_utf16(units.iter().copied()) {
+        let ch = decoded.unwrap_or('\u{FFFD}');
+        let next_len = out.len().saturating_add(ch.len_utf8());
+        if next_len > max_bytes {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        if out.len() <= cutoff {
+            trunc_len = out.len();
+        }
+    }
+    if truncated {
+        out.truncate(trunc_len);
+        if out.len().saturating_add(suffix.len()) <= max_bytes {
+            out.push_str(suffix);
+        }
+    }
+    Some(out)
 }

@@ -23,6 +23,8 @@ use rquickjs::{
 };
 use serde_json::{Value as JsonValue, json};
 #[cfg(not(target_arch = "wasm32"))]
+use vaeljs_std::env::execute_command_substitution_isolated;
+#[cfg(not(target_arch = "wasm32"))]
 use vaeljs_std::env::process;
 use vaeljs_std::env::{
     AllowedCommand, CommandSegment, CommandSubstitutionOptions, EnvDiff, MemoryEnvStore,
@@ -156,15 +158,35 @@ fn use_memory_store(ctx: &Ctx<'_>) -> bool {
         return true;
     }
     ctx.userdata::<super::vael::VaelState>()
-        .is_some_and(|s| s.in_virtual_fs)
+        .is_some_and(|s| s.in_virtual_fs || s.is_worker)
 }
 
-fn with_memory_store<R>(ctx: &Ctx<'_>, f: impl FnOnce(&mut MemoryEnvStore) -> R) -> Result<R> {
+fn command_substitution_unsupported(ctx: &Ctx<'_>) -> bool {
+    cfg!(target_arch = "wasm32")
+        || ctx
+            .userdata::<super::vael::VaelState>()
+            .is_some_and(|s| s.in_virtual_fs)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_worker_store(ctx: &Ctx<'_>) -> bool {
+    ctx.userdata::<super::vael::VaelState>()
+        .is_some_and(|s| s.is_worker)
+}
+
+fn with_env_store<R>(
+    ctx: &Ctx<'_>,
+    f: impl FnOnce(&mut super::vael::SharedEnvStore) -> R,
+) -> Result<R> {
     let state = ctx
         .userdata::<super::vael::VaelState>()
         .ok_or(rquickjs::Error::Unknown)?;
-    let mut guard = state.env_memory.borrow_mut();
+    let mut guard = state.env_store.borrow_mut();
     Ok(f(&mut guard))
+}
+
+fn with_memory_store<R>(ctx: &Ctx<'_>, f: impl FnOnce(&mut MemoryEnvStore) -> R) -> Result<R> {
+    with_env_store(ctx, |s| f(&mut s.memory))
 }
 
 fn opt_str_to_js<'js>(ctx: &Ctx<'js>, val: Option<String>) -> Result<Value<'js>> {
@@ -179,7 +201,7 @@ fn host_get<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
         return err_type(&ctx, "key must be a string");
     };
     let val = if use_memory_store(&ctx) {
-        with_memory_store(&ctx, |m| m.get(&key))?
+        with_env_store(&ctx, |s| s.get_vael(&key))?
     } else {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -201,7 +223,7 @@ fn host_set<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
         return err_type(&ctx, "value must be a string");
     };
     let res = if use_memory_store(&ctx) {
-        with_memory_store(&ctx, |m| m.set(&key, &val))?
+        with_env_store(&ctx, |s| s.set_vael(&key, &val))?
     } else {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -223,7 +245,7 @@ fn host_has<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
         return err_type(&ctx, "key must be a string");
     };
     let found = if use_memory_store(&ctx) {
-        with_memory_store(&ctx, |m| m.has(&key))?
+        with_env_store(&ctx, |s| s.has_vael(&key))?
     } else {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -242,7 +264,7 @@ fn host_remove<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>
         return err_type(&ctx, "key must be a string");
     };
     let res = if use_memory_store(&ctx) {
-        with_memory_store(&ctx, |m| m.remove(&key))?
+        with_env_store(&ctx, |s| s.remove_vael(&key))?
     } else {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -260,12 +282,12 @@ fn host_remove<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>
 }
 
 fn host_to_object<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
-    let map = if use_memory_store(&ctx) {
-        with_memory_store(&ctx, |m| m.to_object())?
+    let map: Vec<(String, String)> = if use_memory_store(&ctx) {
+        with_env_store(&ctx, |s| s.to_object_vael())?
     } else {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            process::to_object()
+            process::to_object().into_iter().collect()
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -287,7 +309,7 @@ fn host_merge<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>>
         return err_type(&ctx, "invalid merge entries");
     };
     let res = if use_memory_store(&ctx) {
-        with_memory_store(&ctx, |m| m.merge(&entries))?
+        with_env_store(&ctx, |s| s.merge_vael(&entries))?
     } else {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -312,7 +334,7 @@ fn host_union<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>>
         return err_type(&ctx, "invalid union entries");
     };
     let res = if use_memory_store(&ctx) {
-        with_memory_store(&ctx, |m| m.union(&entries))?
+        with_env_store(&ctx, |s| s.union_vael(&entries))?
     } else {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -782,7 +804,7 @@ fn host_exec_command_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<
     let Some(raw) = args.0.first().and_then(read_strict_string) else {
         return err_type(&ctx, "invalid command payload");
     };
-    if use_memory_store(&ctx) {
+    if command_substitution_unsupported(&ctx) {
         return err_env(
             &ctx,
             &StdEnvError::UnsupportedPlatform {
@@ -794,7 +816,22 @@ fn host_exec_command_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<
         Ok(r) => r,
         Err(err) => return err_env(&ctx, &err),
     };
-    match execute_command_substitution(&req.argv, &req.raw, &req.opts, &req.extra_env) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let result = if is_worker_store(&ctx) {
+        let base_env = with_env_store(&ctx, |s| s.command_base_env())?;
+        execute_command_substitution_isolated(
+            &req.argv,
+            &req.raw,
+            &req.opts,
+            &base_env,
+            &req.extra_env,
+        )
+    } else {
+        execute_command_substitution(&req.argv, &req.raw, &req.opts, &req.extra_env)
+    };
+    #[cfg(target_arch = "wasm32")]
+    let result = execute_command_substitution(&req.argv, &req.raw, &req.opts, &req.extra_env);
+    match result {
         Ok(out) => ok_result(&ctx, out),
         Err(err) => err_env(&ctx, &err),
     }
@@ -813,7 +850,7 @@ fn host_exec_command_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result
         return Ok(promise.into_value());
     };
 
-    if use_memory_store(&ctx) {
+    if command_substitution_unsupported(&ctx) {
         let (promise, resolve, _reject) = Promise::new(&ctx)?;
         let json_str = serde_json::to_string(&json!({
             "ok": false,
@@ -853,6 +890,11 @@ fn host_exec_command_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result
             }
         };
 
+        let worker_base_env = if is_worker_store(&ctx) {
+            Some(with_env_store(&ctx, |s| s.command_base_env())?)
+        } else {
+            None
+        };
         let state = ctx
             .userdata::<super::vael::VaelState>()
             .ok_or(rquickjs::Error::Unknown)?;
@@ -869,7 +911,18 @@ fn host_exec_command_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result
             if cancel_worker.load(Ordering::Acquire) {
                 return;
             }
-            let res = execute_command_substitution(&req.argv, &req.raw, &req.opts, &req.extra_env);
+            let res = match worker_base_env.as_ref() {
+                Some(base_env) => execute_command_substitution_isolated(
+                    &req.argv,
+                    &req.raw,
+                    &req.opts,
+                    base_env,
+                    &req.extra_env,
+                ),
+                None => {
+                    execute_command_substitution(&req.argv, &req.raw, &req.opts, &req.extra_env)
+                }
+            };
             let serialized = serialize_env_outcome(res);
             completions.push_resolve(
                 op_id,

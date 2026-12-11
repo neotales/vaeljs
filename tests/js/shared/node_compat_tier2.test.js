@@ -201,6 +201,7 @@ test("node:module builtinModules, isBuiltin, findPackageJSON, and createRequire"
         "module",
         "timers",
         "timers/promises",
+        "worker_threads",
     ]) {
         vaelAssert.ok(builtinModules.includes(sharedMod), `builtinModules missing ${sharedMod}`);
         vaelAssert.strictEquals(isBuiltin(sharedMod), true);
@@ -208,11 +209,11 @@ test("node:module builtinModules, isBuiltin, findPackageJSON, and createRequire"
     }
 
     if (Vael.engine === "vael-lite") {
-        vaelAssert.strictEquals(builtinModules.length, 32);
+        vaelAssert.strictEquals(builtinModules.length, 33);
         vaelAssert.strictEquals(isBuiltin("node:http"), false);
         vaelAssert.strictEquals(isBuiltin("node:net"), false);
     } else {
-        vaelAssert.strictEquals(builtinModules.length, 41);
+        vaelAssert.strictEquals(builtinModules.length, 42);
         vaelAssert.strictEquals(isBuiltin("node:http"), true);
         vaelAssert.strictEquals(isBuiltin("node:net"), true);
     }

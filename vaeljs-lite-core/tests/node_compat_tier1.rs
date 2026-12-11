@@ -32,7 +32,7 @@ strictEqual(typeof timersPromisesMod.setTimeout, "function");
     let timers_dyn = if cfg!(feature = "timers") {
         r#"
 all.push("node:timers", "node:timers/promises");
-strictEqual(all.length, 32);
+strictEqual(all.length, 33);
 "#
     } else {
         r#"
@@ -44,7 +44,7 @@ for (const disabledTimer of ["node:timers", "node:timers/promises"]) {
     } catch {}
     strictEqual(loaded, false, `${disabledTimer} must be rejected without timers feature`);
 }
-strictEqual(all.length, 30);
+strictEqual(all.length, 31);
 "#
     };
     let script = format!(
@@ -72,6 +72,7 @@ import sdMod from "node:string_decoder";
 import urlMod from "node:url";
 import utilMod from "node:util";
 import utilTypesMod from "node:util/types";
+import workerThreadsMod, {{ MessageChannel as WorkerMessageChannel }} from "node:worker_threads";
 import zlibMod from "node:zlib";
 
 strictEqual(typeof assertDefault, "function");
@@ -99,6 +100,8 @@ strictEqual(typeof sdMod.StringDecoder, "function");
 strictEqual(typeof urlMod.URL, "function");
 strictEqual(typeof utilMod.inspect, "function");
 strictEqual(typeof utilTypesMod.isProxy, "function");
+strictEqual(typeof workerThreadsMod.MessageChannel, "function");
+strictEqual(typeof WorkerMessageChannel, "function");
 strictEqual(typeof zlibMod.gzipSync, "function");
 
 // Zero ambient global leakage
@@ -140,6 +143,7 @@ const all = [
 all.push("node:console");
 all.push("node:constants");
 all.push("node:v8");
+all.push("node:worker_threads");
 {timers_dyn}
 for (const spec of all) {{
     const ns = await import(spec);

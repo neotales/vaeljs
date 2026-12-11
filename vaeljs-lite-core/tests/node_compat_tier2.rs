@@ -127,7 +127,7 @@ for (const key of [
     strictEqual(globalThis[key], undefined, `globalThis.${key} must be undefined`);
 }
 
-// Dynamic import of all Lite-supported node:* modules (30 with `timers`, 28 without)
+// Dynamic import of all Lite-supported node:* modules (33 with `timers`, 31 without)
 const supported = [
     "node:assert",
     "node:assert/strict",
@@ -159,6 +159,7 @@ __TIMERS_SUPPORTED__
     "node:url",
     "node:util",
     "node:util/types",
+    "node:worker_threads",
     "node:zlib",
 ];
 for (const spec of supported) {
@@ -322,11 +323,11 @@ fn node_module_exports_and_find_package_json() {
     let expected_pkg = escape_js_str(&pkg_json);
     let entry_str = escape_js_str(&entry_file);
 
-    let expected_builtin_count = if cfg!(feature = "timers") { 32 } else { 30 };
+    let expected_builtin_count = if cfg!(feature = "timers") { 33 } else { 31 };
     let expected_builtins = if cfg!(feature = "timers") {
-        r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "timers", "timers/promises", "tty", "module", "v8"]"#
+        r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "timers", "timers/promises", "tty", "module", "v8", "worker_threads"]"#
     } else {
-        r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "tty", "module", "v8"]"#
+        r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "tty", "module", "v8", "worker_threads"]"#
     };
     let rejected_timers = if cfg!(feature = "timers") {
         ""

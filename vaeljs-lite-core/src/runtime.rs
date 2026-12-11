@@ -275,10 +275,14 @@ fn clear_pending_exception(ctx: &Ctx<'_>) {
 /// getter. Only an ordinary Error object is inspected, so no proxy trap runs.
 /// An accessor (including a user-defined `message` or `stack`) is ignored, and
 /// any descriptor value or exception is freed/cleared before returning.
+const MAX_DIAGNOSTIC_MESSAGE_BYTES: usize = 8 * 1024;
+const MAX_DIAGNOSTIC_STACK_BYTES: usize = 16 * 1024;
+
 fn own_string_property(
     ctx: &Ctx<'_>,
     object: qjs::JSValue,
     name: &std::ffi::CStr,
+    max_bytes: usize,
 ) -> Option<String> {
     let raw = ctx.as_raw().as_ptr();
     let atom = unsafe { qjs::JS_NewAtom(raw, name.as_ptr()) };
@@ -299,7 +303,7 @@ fn own_string_property(
     let descriptor = unsafe { descriptor.assume_init() };
     let is_data = (descriptor.flags as u32 & qjs::JS_PROP_GETSET) == 0;
     let text = if is_data && unsafe { qjs::JS_IsString(descriptor.value) } {
-        string_primitive(ctx, descriptor.value)
+        string_primitive_bounded(ctx, descriptor.value, max_bytes)
     } else {
         None
     };
@@ -328,10 +332,22 @@ fn string_primitive(ctx: &Ctx<'_>, value: qjs::JSValue) -> Option<String> {
     Some(text)
 }
 
+/// Converts a string primitive to Rust with an explicit UTF-8 byte cap before
+/// materializing multi-megabyte buffers.
+fn string_primitive_bounded(
+    ctx: &Ctx<'_>,
+    value: qjs::JSValue,
+    max_bytes: usize,
+) -> Option<String> {
+    crate::native::js_string_truncated_utf8(ctx, value, max_bytes, "...")
+}
+
 /// Formats a primitive rejection reason using only intrinsic value access.
 fn primitive_reason(ctx: &Ctx<'_>, reason: &Value<'_>) -> Option<String> {
     match reason.type_of() {
-        rquickjs::Type::String => string_primitive(ctx, reason.as_raw()),
+        rquickjs::Type::String => {
+            string_primitive_bounded(ctx, reason.as_raw(), MAX_DIAGNOSTIC_MESSAGE_BYTES)
+        }
         rquickjs::Type::Int => reason.as_int().map(|value| value.to_string()),
         rquickjs::Type::Float => reason.as_float().map(|value| value.to_string()),
         rquickjs::Type::Bool => reason.as_bool().map(|value| value.to_string()),
@@ -355,7 +371,12 @@ fn error_reason(
     if !reason.is_error() || reason.is_proxy() {
         return None;
     }
-    let message = own_string_property(ctx, reason.as_raw(), c"message")?;
+    let message = own_string_property(
+        ctx,
+        reason.as_raw(),
+        c"message",
+        MAX_DIAGNOSTIC_MESSAGE_BYTES,
+    )?;
     let head = if message.is_empty() {
         "Error".to_string()
     } else {
@@ -368,7 +389,7 @@ fn error_reason(
         }
         _ => head,
     };
-    match own_string_property(ctx, reason.as_raw(), c"stack") {
+    match own_string_property(ctx, reason.as_raw(), c"stack", MAX_DIAGNOSTIC_STACK_BYTES) {
         Some(stack) => {
             #[cfg(feature = "remote")]
             let stack = match redactions {
@@ -671,6 +692,16 @@ pub struct RuntimeOptions {
     stdout: Option<StdoutSink>,
     stderr: Option<StdoutSink>,
     memory_limit: Option<usize>,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    worker_host: bool,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    worker_role: Option<Arc<crate::worker_threads::WorkerRuntimeRole>>,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    worker_termination: Option<Arc<crate::worker_threads::WorkerWakeSignal>>,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    worker_entry_policy: vaeljs_node_core::worker_threads::WorkerEntryPolicy,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    blocked_builtins: Vec<String>,
     max_stack_size: Option<usize>,
     interrupt_budget: Option<u64>,
     force_tty: Option<bool>,
@@ -691,9 +722,33 @@ impl Default for RuntimeOptions {
 }
 
 const MIN_MEMORY_LIMIT_BYTES: usize = 64 * 1024;
+#[cfg_attr(
+    not(all(feature = "node-compat", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+pub(crate) const MIN_LITE_HEAP_LIMIT_BYTES: usize = MIN_MEMORY_LIMIT_BYTES;
+#[cfg_attr(
+    not(all(feature = "node-compat", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+pub(crate) fn effective_lite_memory_limit(limit: usize) -> usize {
+    limit.max(MIN_LITE_HEAP_LIMIT_BYTES)
+}
 const MIN_STACK_SIZE_BYTES: usize = 16 * 1024;
 #[cfg(target_arch = "wasm32")]
 const MAX_WASM_STACK_SIZE_BYTES: usize = 256 * 1024;
+
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+fn default_worker_entry_policy() -> vaeljs_node_core::worker_threads::WorkerEntryPolicy {
+    vaeljs_node_core::worker_threads::WorkerEntryPolicy {
+        allow_eval: true,
+        allow_file: true,
+        allow_file_url: true,
+        allow_data_url: true,
+        allow_remote: false,
+        allow_npm: false,
+    }
+}
 
 impl RuntimeOptions {
     /// Creates default runtime options with `node:*` compatibility enabled
@@ -716,6 +771,16 @@ impl RuntimeOptions {
             stdout: None,
             stderr: None,
             memory_limit: None,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            worker_host: false,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            worker_role: None,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            worker_termination: None,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            worker_entry_policy: default_worker_entry_policy(),
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            blocked_builtins: Vec::new(),
             max_stack_size: None,
             interrupt_budget: None,
             force_tty: None,
@@ -766,6 +831,92 @@ impl RuntimeOptions {
     /// never silently disables memory enforcement.
     pub fn with_memory_limit(mut self, bytes: usize) -> Self {
         self.memory_limit = Some(bytes.max(MIN_MEMORY_LIMIT_BYTES));
+        self
+    }
+
+    /// Enables the QuickJS `node:worker_threads` worker host bridge.
+    ///
+    /// When enabled, `node:worker_threads` exposes a `Worker` that starts a
+    /// fresh [`Runtime`] on its own OS thread, and a runtime running inside such
+    /// a worker exposes `isMainThread === false`, its own `threadId`, the
+    /// spawn-time `workerData`, and a host-backed `parentPort`. Message ports
+    /// created by `MessageChannel` are also host-backed while the bridge is
+    /// enabled so they can cross the worker boundary.
+    ///
+    /// The default is `false`, which keeps the shared Phase 1A in-isolate
+    /// transport and its `ERR_NOT_IMPLEMENTED` `Worker` unchanged. A runtime
+    /// created inside a worker always inherits the host.
+    ///
+    /// This is a runtime capability, not a sandbox: an enabled host starts
+    /// threads with the process's authority. Worker entrypoints are classified
+    /// with [`vaeljs_node_core::worker_threads::resolve_worker_entry`] under the
+    /// local-only policy, and `SHARE_ENV` is rejected.
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn with_worker_host(mut self, enabled: bool) -> Self {
+        self.worker_host = enabled;
+        self
+    }
+
+    /// Returns whether the QuickJS worker host bridge is enabled.
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn worker_host_enabled(&self) -> bool {
+        self.worker_host
+    }
+
+    /// Selects the worker-isolate role for a runtime built by the bridge.
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub(crate) fn with_worker_role(
+        mut self,
+        role: Arc<crate::worker_threads::WorkerRuntimeRole>,
+    ) -> Self {
+        self.worker_role = Some(role);
+        self
+    }
+
+    /// Configures the `node:worker_threads` entrypoint policy enforced for worker
+    /// spawns on this runtime (inherited and intersected down nested worker trees).
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn with_worker_entry_policy(
+        mut self,
+        policy: vaeljs_node_core::worker_threads::WorkerEntryPolicy,
+    ) -> Self {
+        self.worker_entry_policy = policy;
+        self
+    }
+
+    /// Returns the effective `node:worker_threads` entrypoint policy configured on
+    /// these options.
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn worker_entry_policy(&self) -> vaeljs_node_core::worker_threads::WorkerEntryPolicy {
+        self.worker_entry_policy
+    }
+
+    /// Blocks resolved built-in specifiers in this runtime (propagated from
+    /// parent `HostModule` overrides into child worker isolates).
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub(crate) fn with_blocked_builtins(mut self, blocked: Vec<String>) -> Self {
+        self.blocked_builtins = blocked;
+        self
+    }
+
+    /// Shares a cooperative termination signal (and reactor wake hook) with the worker bridge.
+    ///
+    /// The flag aborts running JavaScript and wakes the drive loop so
+    /// `Worker.terminate()` cannot be blocked by an isolate that is parked on a
+    /// timer or an outstanding host Promise.
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub(crate) fn with_worker_termination(
+        mut self,
+        signal: Arc<crate::worker_threads::WorkerWakeSignal>,
+    ) -> Self {
+        self.worker_termination = Some(signal);
         self
     }
 
@@ -1142,6 +1293,11 @@ pub struct Runtime {
     virtual_fs: Option<Rc<RefCell<crate::virtual_fs::VirtualFs>>>,
     #[cfg_attr(not(feature = "typescript"), allow(dead_code))]
     max_ts_file_bytes: Option<usize>,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    worker_host: Option<Arc<crate::worker_threads::WorkerHost>>,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    worker_termination:
+        Rc<std::cell::RefCell<Option<Arc<crate::worker_threads::WorkerWakeSignal>>>>,
     lifecycle: LifecycleState,
 }
 
@@ -1226,6 +1382,9 @@ impl Runtime {
 
     /// Creates a QuickJS runtime configured with explicit [`RuntimeOptions`].
     pub fn with_options(options: RuntimeOptions) -> Result<Self, Error> {
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let worker_termination =
+            Rc::new(std::cell::RefCell::new(options.worker_termination.clone()));
         #[cfg(feature = "remote")]
         let (remote_state, remote_cache_dir) = {
             let cache_dir = options
@@ -1273,6 +1432,16 @@ impl Runtime {
             marshal_limits,
             #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
             tokio_handle,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            options.worker_host,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            options.worker_role,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            options.worker_entry_policy,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            options.blocked_builtins,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            worker_termination,
         )
     }
 
@@ -1372,6 +1541,9 @@ impl Runtime {
         options: RuntimeOptions,
         transport: std::sync::Arc<dyn vaeljs_remote::RemoteTransport>,
     ) -> Result<Self, Error> {
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let worker_termination =
+            Rc::new(std::cell::RefCell::new(options.worker_termination.clone()));
         let remote_cache_dir = options
             .remote
             .as_ref()
@@ -1413,6 +1585,16 @@ impl Runtime {
             marshal_limits,
             #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
             tokio_handle,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            options.worker_host,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            options.worker_role,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            options.worker_entry_policy,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            options.blocked_builtins,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            worker_termination,
         )
     }
 
@@ -1455,6 +1637,18 @@ impl Runtime {
         #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))] tokio_handle: Option<
             tokio::runtime::Handle,
         >,
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))] worker_host_enabled: bool,
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))] worker_role: Option<
+            Arc<crate::worker_threads::WorkerRuntimeRole>,
+        >,
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        worker_entry_policy: vaeljs_node_core::worker_threads::WorkerEntryPolicy,
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))] blocked_builtins: Vec<
+            String,
+        >,
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))] worker_termination: Rc<
+            std::cell::RefCell<Option<Arc<crate::worker_threads::WorkerWakeSignal>>>,
+        >,
     ) -> Result<Self, Error> {
         #[cfg(feature = "virtual-fs")]
         let virtual_fs = match virtual_fs_files {
@@ -1473,6 +1667,40 @@ impl Runtime {
         validate_host_modules(&host_modules, crate::vael::active_specifiers(in_virtual_fs))?;
         let host_table = crate::loader::HostModuleTable::from_modules(&host_modules);
         let node_compat = node_compat && !in_virtual_fs;
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let worker_blocked_builtins = {
+            let mut blocked = blocked_builtins.clone();
+            for overridden in host_table.overridden_builtins() {
+                if !blocked.contains(&overridden) {
+                    blocked.push(overridden);
+                }
+            }
+            blocked
+        };
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let worker_install = if let Some(role) = worker_role {
+            Some(crate::worker_threads::WorkerInstall::Worker(role))
+        } else if worker_host_enabled && node_compat {
+            Some(crate::worker_threads::WorkerInstall::Main(Arc::new(
+                crate::worker_threads::WorkerHost::new(crate::worker_threads::WorkerPolicy::root(
+                    memory_limit,
+                    max_stack_size,
+                    interrupt_budget,
+                    max_ts_file_bytes,
+                    node_compat,
+                    node_globals,
+                    worker_entry_policy,
+                    worker_blocked_builtins,
+                )),
+            )))
+        } else {
+            None
+        };
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let worker_host = match &worker_install {
+            Some(crate::worker_threads::WorkerInstall::Main(host)) => Some(Arc::clone(host)),
+            _ => None,
+        };
         // `virtual-fs` and `wasm32` never install Node globals. The flag is also
         // ignored when `node-compat` is compiled out; reading it here keeps those
         // builds free of unused-variable warnings.
@@ -1504,11 +1732,7 @@ impl Runtime {
 
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         let cjs_runtime_referrer = Rc::new(RefCell::new(None));
-        #[cfg_attr(
-            not(all(feature = "node-compat", not(target_arch = "wasm32"))),
-            allow(unused_mut)
-        )]
-        let mut resolver = FileResolver::new(
+        let resolver = FileResolver::new(
             #[cfg(feature = "manifest")]
             import_resolver,
             #[cfg(feature = "remote")]
@@ -1521,6 +1745,8 @@ impl Runtime {
             host_table.clone(),
         )
         .with_bare_node_specifiers(bare_node_specifiers && node_compat);
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let mut resolver = resolver.with_blocked_builtins(blocked_builtins.clone());
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         resolver.set_cjs_runtime_referrer(Rc::clone(&cjs_runtime_referrer));
         #[cfg_attr(
@@ -1578,6 +1804,13 @@ impl Runtime {
         let reactor = Rc::new(RefCell::new(crate::reactor::HostReactor::new(
             allow_host_workers,
         )));
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        if let Some(signal) = worker_termination.borrow().as_ref() {
+            reactor
+                .borrow()
+                .set_termination_flag(Arc::clone(signal.flag()));
+            signal.attach_reactor_wake(reactor.borrow().wake_handle());
+        }
         #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
         if let Some(handle) = tokio_handle {
             reactor.borrow_mut().set_tokio_handle(handle);
@@ -1595,11 +1828,21 @@ impl Runtime {
         )));
         let exit_state = Rc::new(RefCell::new(ProcessExitState::default()));
         let interrupt_exit = Rc::clone(&exit_state);
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let interrupt_termination = Rc::clone(&worker_termination);
         let interrupt_armed = Rc::new(std::cell::Cell::new(false));
         let interrupt_armed_cb = Rc::clone(&interrupt_armed);
         let mut interrupt_ticks = 0u64;
         runtime.set_interrupt_handler(Some(Box::new(move || {
             if interrupt_exit.borrow().exited {
+                return true;
+            }
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            if interrupt_termination
+                .borrow()
+                .as_ref()
+                .is_some_and(|signal| signal.is_terminated())
+            {
                 return true;
             }
             if interrupt_armed_cb.get()
@@ -1655,6 +1898,15 @@ impl Runtime {
                     let installer: Function<'_> = ctx.eval(FALLBACK_CONSOLE_SHIM)?;
                     let _: Value<'_> = installer.call((print,))?;
                 }
+                #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+                let worker_env = match worker_install.as_ref() {
+                    Some(crate::worker_threads::WorkerInstall::Worker(role)) => {
+                        Some(&role.process_env)
+                    }
+                    _ => None,
+                };
+                #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
+                let worker_env: Option<&std::collections::HashMap<String, String>> = None;
                 crate::vael::install(
                     &ctx,
                     stdout.as_ref(),
@@ -1665,6 +1917,7 @@ impl Runtime {
                     #[cfg(feature = "vael-test")]
                     &rejections,
                     &reactor,
+                    worker_env,
                 )?;
                 #[cfg(feature = "node-compat")]
                 if node_compat {
@@ -1694,6 +1947,8 @@ impl Runtime {
                                 false
                             }
                         },
+                        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+                        worker_install.as_ref(),
                     )?;
                     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
                     if node_globals {
@@ -1711,6 +1966,8 @@ impl Runtime {
                             npm_handle.clone(),
                             local_cjs_root.clone(),
                         ));
+                        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+                        policy.set_blocked_builtins(blocked_builtins.clone());
                         #[cfg(feature = "npm")]
                         let enable_cjs = local_cjs_root.is_some() || npm_for_cjs.npm_cjs();
                         #[cfg(not(feature = "npm"))]
@@ -1779,9 +2036,22 @@ impl Runtime {
             #[cfg(feature = "virtual-fs")]
             virtual_fs,
             max_ts_file_bytes,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            worker_termination,
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            worker_host,
             lifecycle: LifecycleState::Fresh,
         };
         built.install_vael_host_modules(&host_table)?;
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        if !blocked_builtins.is_empty() {
+            built
+                .ctx()
+                .with(|ctx| crate::vael::disable_builtins(&ctx, &blocked_builtins))
+                .map_err(|err| Error::Init {
+                    message: err.to_string(),
+                })?;
+        }
         Ok(built)
     }
 
@@ -2168,6 +2438,101 @@ impl Runtime {
         self.check_ready_for_single_shot()?;
         self.check_not_in_tokio()?;
         let (module, source) = self.prepare_file_entry(path.as_ref())?;
+        self.lifecycle = LifecycleState::SingleShotConsumed;
+        let res = self.evaluate(module, source);
+        self.latch_oom(res)
+    }
+
+    /// Runs a regular local worker entrypoint file with a strict byte ceiling
+    /// (`vaeljs_node_core::fs::read_file`) before compilation/execution.
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    pub(crate) fn run_bounded_file(
+        &mut self,
+        path: impl AsRef<Path>,
+        max_bytes: usize,
+    ) -> Result<(), Error> {
+        self.check_ready_for_single_shot()?;
+        self.check_not_in_tokio()?;
+        let path = path.as_ref();
+        #[cfg(feature = "virtual-fs")]
+        if self.virtual_fs.is_some() {
+            return Err(Error::UnsupportedEntry {
+                path: path.to_path_buf(),
+                reason: "worker file entrypoints are unavailable in virtual-fs mode".to_owned(),
+            });
+        }
+        let format = module_format(path).map_err(|reason| Error::UnsupportedEntry {
+            path: path.to_path_buf(),
+            reason,
+        })?;
+        #[cfg(not(feature = "typescript"))]
+        if format == ModuleFormat::TypeScript {
+            return Err(Error::UnsupportedEntry {
+                path: path.to_path_buf(),
+                reason: "TypeScript is not enabled in this build; enable the `typescript` feature or use a .js, .mjs, or .vjs file"
+                    .to_string(),
+            });
+        }
+        let absolute = std::path::absolute(path).map_err(|source| Error::Entry {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let canonical = std::fs::canonicalize(&absolute).map_err(|source| Error::Entry {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let module = canonical
+            .to_str()
+            .ok_or_else(|| Error::UnsupportedEntry {
+                path: path.to_path_buf(),
+                reason: "the canonical path is not valid UTF-8".to_string(),
+            })?
+            .to_owned();
+        let bytes = vaeljs_node_core::fs::read_regular_file(&canonical, max_bytes).map_err(
+            |err| match err {
+                vaeljs_node_core::fs::FsError::NotFound { source }
+                | vaeljs_node_core::fs::FsError::PermissionDenied { source }
+                | vaeljs_node_core::fs::FsError::Io {
+                    source: Some(source),
+                    ..
+                } => Error::Entry {
+                    path: path.to_path_buf(),
+                    source,
+                },
+                vaeljs_node_core::fs::FsError::IsADirectory { .. }
+                | vaeljs_node_core::fs::FsError::InvalidArgument { .. } => {
+                    Error::UnsupportedEntry {
+                        path: path.to_path_buf(),
+                        reason: "worker entrypoint must be a regular file".to_string(),
+                    }
+                }
+                other => Error::UnsupportedEntry {
+                    path: path.to_path_buf(),
+                    reason: other.to_string(),
+                },
+            },
+        )?;
+        #[cfg(feature = "typescript")]
+        let specifier = if format == ModuleFormat::TypeScript {
+            Some(crate::loader::path_to_file_url(&canonical).map_err(|()| {
+                Error::UnsupportedEntry {
+                    path: path.to_path_buf(),
+                    reason: "the path cannot be represented as a file URL; use a UTF-8 path"
+                        .to_string(),
+                }
+            })?)
+        } else {
+            None
+        };
+        let source = prepare_entry_source(
+            path,
+            format,
+            bytes,
+            #[cfg(feature = "typescript")]
+            specifier.as_ref(),
+            #[cfg(feature = "typescript")]
+            self.max_ts_file_bytes,
+        )?;
         self.lifecycle = LifecycleState::SingleShotConsumed;
         let res = self.evaluate(module, source);
         self.latch_oom(res)
@@ -3092,6 +3457,24 @@ impl Runtime {
         })
     }
 
+    /// Binds the worker's cooperative interrupt token after construction.
+    ///
+    /// The lower-level [`crate::worker_threads::spawn_runtime`] builder lets an
+    /// embedder construct the runtime, so it cannot pass the token through
+    /// [`RuntimeOptions`]; this installs it into the same slot the interrupt
+    /// handler already reads.
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    pub(crate) fn bind_worker_termination(
+        &mut self,
+        signal: Arc<crate::worker_threads::WorkerWakeSignal>,
+    ) {
+        self.reactor
+            .borrow()
+            .set_termination_flag(Arc::clone(signal.flag()));
+        signal.attach_reactor_wake(self.reactor.borrow().wake_handle());
+        *self.worker_termination.borrow_mut() = Some(signal);
+    }
+
     fn drive_promise_root_sync(
         &self,
         module: &str,
@@ -3104,6 +3487,16 @@ impl Runtime {
         let memory_limited = self.memory_limit.is_some();
         let mut jobs = 0usize;
         let mut settled_output: Option<Persistent<Value<'static>>> = None;
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let termination_flag = self
+            .worker_termination
+            .borrow()
+            .as_ref()
+            .map(|signal| Arc::clone(signal.flag()));
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let termination = termination_flag.as_deref();
+        #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
+        let termination = None;
         self.ctx().with(|ctx| {
             match step_drive_promise(
                 &ctx,
@@ -3115,6 +3508,7 @@ impl Runtime {
                 &mut jobs,
                 &mut settled_output,
                 &self.exit_state,
+                termination,
                 &self.reactor,
                 memory_limited,
                 &self.oom_flag,
@@ -3143,6 +3537,16 @@ impl Runtime {
         let memory_limited = self.memory_limit.is_some();
         let mut jobs = 0usize;
         let mut settled_output: Option<Persistent<Value<'static>>> = None;
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let termination_flag = self
+            .worker_termination
+            .borrow()
+            .as_ref()
+            .map(|signal| Arc::clone(signal.flag()));
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let termination = termination_flag.as_deref();
+        #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
+        let termination = None;
         let wait_in_place = !cfg!(all(feature = "tokio-reactor", not(target_arch = "wasm32")));
         loop {
             let step = self.ctx().with(|ctx| {
@@ -3156,6 +3560,7 @@ impl Runtime {
                     &mut jobs,
                     &mut settled_output,
                     &self.exit_state,
+                    termination,
                     &self.reactor,
                     memory_limited,
                     &self.oom_flag,
@@ -3172,7 +3577,10 @@ impl Runtime {
                     {
                         let notify = self.reactor.borrow().tokio_notify();
                         let notified = notify.notified();
-                        if !self.reactor.borrow().completions_is_empty() {
+                        if !self.reactor.borrow().completions_is_empty()
+                            || termination.is_some_and(|flag| flag.load(Ordering::Acquire))
+                            || self.reactor.borrow().completions_is_cancelled()
+                        {
                             continue;
                         }
                         let wait_dur = self
@@ -3245,6 +3653,12 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        // Terminate and join every worker in this runtime's tree before the
+        // QuickJS context and host state go away.
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        if let Some(host) = &self.worker_host {
+            host.shutdown();
+        }
         // Clear all Persistent roots and cancel/abort background work while the
         // QuickJS Context and Runtime are still alive.
         self.reactor.borrow_mut().shutdown_and_clear();
@@ -3772,6 +4186,7 @@ fn step_drive_promise<'js>(
     jobs: &mut usize,
     settled_output: &mut Option<Persistent<Value<'static>>>,
     exit_state: &Rc<RefCell<ProcessExitState>>,
+    termination: Option<&AtomicBool>,
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
     memory_limited: bool,
     oom_flag: &AtomicBool,
@@ -3812,6 +4227,15 @@ fn step_drive_promise<'js>(
                 return Ok(DriveStep::Ready(saved));
             }
             *settled_output = Some(saved);
+        }
+
+        if termination.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            #[cfg(not(target_arch = "wasm32"))]
+            reactor.borrow_mut().cancel_all();
+            return Err(Error::Module {
+                module: module.to_owned(),
+                message: "worker terminated".to_string(),
+            });
         }
 
         if exit_state.borrow().exited {

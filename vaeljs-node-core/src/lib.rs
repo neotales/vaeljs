@@ -22,7 +22,9 @@
 //! * [`tty`]: Standard I/O terminal detection (`isatty`).
 //! * [`net`]: Strict IPv4/IPv6 parsing, CIDR/`BlockList` containment helpers, and
 //!   bounded RFC 1035 DNS wire-format query/response codecs.
-//! * [`canonical`]: Supported `node:*` module lists (41 V8 / 32 Lite) and bare-name guard.
+//! * [`canonical`]: Supported `node:*` module lists (42 V8 / 33 Lite) and bare-name guard.
+//! * [`worker_threads`]: Engine-neutral structured-clone values, bounded message
+//!   queues, worker entry policy, and the tree-wide worker budget/depth RAII slot.
 //! * [`fs`] and [`crypto`]: Direct re-exports of [`vaeljs_std::fs`] and
 //!   [`vaeljs_std::crypto`] for `node:fs`, `node:fs/promises`, and `node:crypto`.
 //!
@@ -60,6 +62,7 @@ pub mod path;
 pub mod process;
 pub mod tty;
 pub mod url;
+pub mod worker_threads;
 pub mod zlib;
 
 pub use error::{NodeCoreError, NodeCoreErrorCode};

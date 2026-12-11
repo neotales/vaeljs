@@ -64,6 +64,7 @@ use deno_core::ResolutionKind;
 use deno_core::url::Url;
 use deno_error::JsErrorBox;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
 use vaeljs_module_policy::is_path_specifier;
@@ -165,6 +166,41 @@ impl HostModuleTable {
         Self { entries }
     }
 
+    /// Returns canonical specifiers of parent host modules that overrode
+    /// shipped built-ins (`allow_override_builtin == true`).
+    #[cfg_attr(
+        not(all(feature = "node-compat", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn overridden_builtins(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for entry in &self.entries {
+            if !entry.allow_override_builtin {
+                continue;
+            }
+            let canonical = if let Some(vael) = builtins::resolve(&entry.specifier)
+                .or_else(|| case_insensitive_builtin(&entry.specifier))
+            {
+                vael.to_owned()
+            } else {
+                #[cfg(feature = "node-compat")]
+                if let Some(node) = crate::node_compat::resolve_specifier(&entry.specifier) {
+                    node.to_owned()
+                } else {
+                    entry.specifier.clone()
+                }
+                #[cfg(not(feature = "node-compat"))]
+                {
+                    entry.specifier.clone()
+                }
+            };
+            if !out.contains(&canonical) {
+                out.push(canonical);
+            }
+        }
+        out
+    }
+
     fn find_by_specifier(
         &self,
         specifier: &str,
@@ -222,6 +258,7 @@ pub(crate) struct FileModuleLoader {
     node_compat: bool,
     bare_node_specifiers: bool,
     host_modules: HostModuleTable,
+    blocked_builtins: HashSet<String>,
     /// A remote entry module prepared before loading starts.
     ///
     /// The runtime fetches and type-strips an entry before consuming itself, so
@@ -274,6 +311,7 @@ impl FileModuleLoader {
             node_compat: true,
             bare_node_specifiers: false,
             host_modules: HostModuleTable::default(),
+            blocked_builtins: HashSet::new(),
             entry: RefCell::new(None),
             final_url_observer: RefCell::new(None),
             #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
@@ -305,6 +343,7 @@ impl FileModuleLoader {
             node_compat: true,
             bare_node_specifiers: false,
             host_modules: HostModuleTable::default(),
+            blocked_builtins: HashSet::new(),
             entry: RefCell::new(None),
             final_url_observer: RefCell::new(None),
             #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
@@ -424,6 +463,13 @@ impl FileModuleLoader {
     /// Attaches validated embedder [`HostModule`]s to this loader.
     pub(crate) fn with_host_modules(mut self, host_modules: HostModuleTable) -> Self {
         self.host_modules = host_modules;
+        self
+    }
+
+    /// Blocks canonical built-in specifiers whose originals were overridden by
+    /// the parent runtime's host modules.
+    pub(crate) fn with_blocked_builtins(mut self, blocked: Vec<String>) -> Self {
+        self.blocked_builtins = blocked.into_iter().collect();
         self
     }
 
@@ -1157,14 +1203,18 @@ impl ModuleLoader for FileModuleLoader {
         }
 
         // 1. `vael:*` built-ins (always canonical, never hijacked).
-        if let Some(canonical) = builtins::resolve(specifier) {
-            return builtin_url(canonical);
-        }
-        // A URL scheme is case-insensitive, so `VAEL:chars` reaches the same
-        // canonical module as `vael:chars`. The path is read from the original
-        // string: `Url::parse` trims whitespace and removes embedded
-        // tab/newline characters, which would make `vael:ch\nars` resolve.
-        if let Some(canonical) = case_insensitive_builtin(specifier) {
+        if let Some(canonical) =
+            builtins::resolve(specifier).or_else(|| case_insensitive_builtin(specifier))
+        {
+            if self.blocked_builtins.contains(canonical) {
+                return Err(JsErrorBox::generic(with_referrer(
+                    format!(
+                        "cannot resolve `{}`: built-in module is disabled",
+                        display_specifier(specifier)
+                    ),
+                    referrer,
+                )));
+            }
             return builtin_url(canonical);
         }
         // 2. `node:*` built-ins (never hijacked by import maps or package.json).
@@ -1172,6 +1222,15 @@ impl ModuleLoader for FileModuleLoader {
         if self.node_compat
             && let Some(canonical) = crate::node_compat::resolve_specifier(specifier)
         {
+            if self.blocked_builtins.contains(canonical) {
+                return Err(JsErrorBox::generic(with_referrer(
+                    format!(
+                        "cannot resolve `{}`: built-in module is disabled",
+                        display_specifier(specifier)
+                    ),
+                    referrer,
+                )));
+            }
             return builtin_url(canonical);
         }
         if is_node_scheme_ci(specifier) {

@@ -20,10 +20,20 @@ use crate::host_bridge::HostIoSinks;
 #[op2]
 fn op_vael_ansi_fmt_get_env<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
     #[string] name: String,
 ) -> v8::Local<'s, v8::Value> {
     if name.is_empty() || name.contains('=') || name.contains('\0') {
         return v8::undefined(scope).into();
+    }
+    if let Some(store) = state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+        return match store.vael_get(&name) {
+            Some(value) => match v8::String::new(scope, &value) {
+                Some(v8_str) => v8_str.into(),
+                None => v8::undefined(scope).into(),
+            },
+            None => v8::undefined(scope).into(),
+        };
     }
     match std::env::var(&name) {
         Ok(value) => match v8::String::new(scope, &value) {

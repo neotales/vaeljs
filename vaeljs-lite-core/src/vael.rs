@@ -13,7 +13,7 @@
 //! hooks.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 use rquickjs::{
@@ -70,9 +70,30 @@ pub(super) struct VaelState {
     /// The frozen public `vael:env` object, when the feature is selected.
     #[cfg(feature = "vael-env")]
     pub(super) env: Option<Persistent<Object<'static>>>,
-    /// Per-runtime isolated environment store for `wasm32` / `virtual-fs`.
-    #[cfg(feature = "vael-env")]
-    pub(super) env_memory: RefCell<vaeljs_std::env::MemoryEnvStore>,
+    /// Per-runtime isolated environment store for `wasm32`, `virtual-fs`, or
+    /// `node:worker_threads` workers (shared with `node:process` env).
+    #[cfg(any(
+        feature = "vael-env",
+        feature = "node-compat",
+        feature = "vael-ansi",
+        feature = "vael-fmt"
+    ))]
+    #[cfg_attr(
+        not(any(
+            feature = "vael-env",
+            feature = "node-compat",
+            feature = "vael-ansi",
+            feature = "vael-fmt"
+        )),
+        allow(dead_code)
+    )]
+    pub(super) env_store: Rc<RefCell<SharedEnvStore>>,
+    /// Whether this runtime is a `node:worker_threads` worker.
+    #[cfg_attr(
+        not(any(feature = "vael-env", feature = "vael-ansi", feature = "vael-fmt")),
+        allow(dead_code)
+    )]
+    pub(super) is_worker: bool,
     /// The frozen public `vael:error` object, when selected.
     #[cfg(feature = "vael-error")]
     pub(super) error: Option<Persistent<Object<'static>>>,
@@ -402,6 +423,9 @@ pub(super) struct VaelState {
     pub(super) reactor: Rc<RefCell<crate::reactor::HostReactor>>,
     /// Frozen snapshots of embedder `vael:*` host modules (including opt-in overrides).
     pub(super) host_modules: RefCell<BTreeMap<String, Persistent<Object<'static>>>>,
+    /// Built-in specifiers explicitly disabled in this runtime (e.g. parent
+    /// overrides blocked inside child worker isolates).
+    pub(super) blocked_builtins: RefCell<HashSet<String>>,
     /// Specifiers currently included in `list`.
     pub(super) list_entries: RefCell<Vec<String>>,
     /// The frozen canonical module list returned for every call.
@@ -428,7 +452,26 @@ pub(super) fn install<'js>(
     #[cfg(feature = "virtual-fs")] virtual_fs: Option<&Rc<RefCell<crate::virtual_fs::VirtualFs>>>,
     #[cfg(feature = "vael-test")] rejections: &Rc<RefCell<crate::runtime::RejectionState>>,
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    worker_env: Option<&std::collections::HashMap<String, String>>,
 ) -> Result<()> {
+    let is_worker = worker_env.is_some();
+    #[cfg(any(
+        feature = "vael-env",
+        feature = "node-compat",
+        feature = "vael-ansi",
+        feature = "vael-fmt"
+    ))]
+    let env_store = Rc::new(RefCell::new(match worker_env {
+        Some(snapshot) => SharedEnvStore::from_snapshot(snapshot),
+        None => SharedEnvStore::default(),
+    }));
+    #[cfg(not(any(
+        feature = "vael-env",
+        feature = "node-compat",
+        feature = "vael-ansi",
+        feature = "vael-fmt"
+    )))]
+    let _ = worker_env;
     #[cfg(not(any(feature = "vael-ansi", feature = "vael-fmt", feature = "vael-test")))]
     let _ = stdout;
     #[cfg(not(feature = "vael-test"))]
@@ -1234,8 +1277,14 @@ pub(super) fn install<'js>(
         dotenv: dotenv.map(|dotenv| Persistent::save(ctx, dotenv)),
         #[cfg(feature = "vael-env")]
         env: env.map(|env| Persistent::save(ctx, env)),
-        #[cfg(feature = "vael-env")]
-        env_memory: RefCell::new(vaeljs_std::env::MemoryEnvStore::default()),
+        #[cfg(any(
+            feature = "vael-env",
+            feature = "node-compat",
+            feature = "vael-ansi",
+            feature = "vael-fmt"
+        ))]
+        env_store,
+        is_worker,
         #[cfg(feature = "vael-error")]
         error: error.map(|error| Persistent::save(ctx, error)),
         #[cfg(feature = "vael-crypto")]
@@ -1459,6 +1508,7 @@ pub(super) fn install<'js>(
         win32_reg_keys: RefCell::new(crate::win32::RegKeyTable::new(ctx, in_virtual_fs)?),
         reactor: Rc::clone(reactor),
         host_modules: RefCell::new(BTreeMap::new()),
+        blocked_builtins: RefCell::new(HashSet::new()),
         list_entries: RefCell::new(list_entries),
         list: RefCell::new(Persistent::save(ctx, list)),
     })
@@ -1488,6 +1538,210 @@ pub(super) fn install<'js>(
     Ok(())
 }
 
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt"
+))]
+#[derive(Default)]
+pub(super) struct SharedEnvStore {
+    #[cfg(feature = "vael-env")]
+    pub(super) memory: vaeljs_std::env::MemoryEnvStore,
+    #[cfg(feature = "vael-env")]
+    extra: std::collections::HashMap<String, String>,
+    #[cfg(not(feature = "vael-env"))]
+    vars: std::collections::HashMap<String, String>,
+}
+
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt"
+))]
+impl SharedEnvStore {
+    pub(super) fn from_snapshot(snapshot: &std::collections::HashMap<String, String>) -> Self {
+        let mut store = Self::default();
+        for (k, v) in snapshot {
+            store.insert_raw(k, v);
+        }
+        store
+    }
+
+    pub(super) fn insert_raw(&mut self, key: &str, value: &str) {
+        #[cfg(feature = "vael-env")]
+        {
+            if self.memory.set(key, value).is_ok() {
+                self.extra.remove(key);
+            } else {
+                let _ = self.memory.remove(key);
+                self.extra.insert(key.to_owned(), value.to_owned());
+            }
+        }
+        #[cfg(not(feature = "vael-env"))]
+        {
+            self.vars.insert(key.to_owned(), value.to_owned());
+        }
+    }
+
+    #[cfg_attr(
+        not(any(feature = "vael-env", feature = "vael-ansi", feature = "vael-fmt")),
+        allow(dead_code)
+    )]
+    pub(super) fn get_vael(&self, key: &str) -> Option<String> {
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            return None;
+        }
+        #[cfg(feature = "vael-env")]
+        {
+            self.memory
+                .get(key)
+                .or_else(|| self.extra.get(key).cloned())
+        }
+        #[cfg(not(feature = "vael-env"))]
+        {
+            self.vars.get(key).cloned()
+        }
+    }
+
+    #[cfg(feature = "vael-env")]
+    pub(super) fn has_vael(&self, key: &str) -> bool {
+        self.get_vael(key).is_some()
+    }
+
+    #[cfg(feature = "vael-env")]
+    pub(super) fn set_vael(
+        &mut self,
+        key: &str,
+        value: &str,
+    ) -> std::result::Result<(), vaeljs_std::env::StdEnvError> {
+        self.memory.set(key, value)?;
+        self.extra.remove(key);
+        Ok(())
+    }
+
+    #[cfg(feature = "vael-env")]
+    pub(super) fn remove_vael(
+        &mut self,
+        key: &str,
+    ) -> std::result::Result<(), vaeljs_std::env::StdEnvError> {
+        self.memory.remove(key)?;
+        self.extra.remove(key);
+        Ok(())
+    }
+
+    #[cfg(feature = "vael-env")]
+    pub(super) fn to_object_vael(&self) -> Vec<(String, String)> {
+        let mut out = self.memory.to_object();
+        for (k, v) in &self.extra {
+            if !k.is_empty() && !k.contains('=') && !k.contains('\0') && !v.is_empty() {
+                out.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    #[cfg(feature = "vael-env")]
+    pub(super) fn merge_vael(
+        &mut self,
+        entries: &[(String, Option<String>)],
+    ) -> std::result::Result<(), vaeljs_std::env::StdEnvError> {
+        for (key, val) in entries {
+            match val {
+                Some(v) => self.set_vael(key, v)?,
+                None => self.remove_vael(key)?,
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "vael-env")]
+    pub(super) fn union_vael(
+        &mut self,
+        entries: &[(String, Option<String>)],
+    ) -> std::result::Result<(), vaeljs_std::env::StdEnvError> {
+        for (key, val) in entries {
+            if let Some(v) = val {
+                vaeljs_std::env::validate_key(key)?;
+                vaeljs_std::env::validate_value(v)?;
+                if !self.memory.has(key) && !self.extra.contains_key(key) {
+                    self.set_vael(key, v)?;
+                }
+            } else {
+                vaeljs_std::env::validate_key(key)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "vael-env", not(target_arch = "wasm32")))]
+    pub(super) fn command_base_env(&self) -> BTreeMap<String, String> {
+        self.memory
+            .entries()
+            .iter()
+            .chain(self.extra.iter())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    #[cfg(feature = "node-compat")]
+    pub(super) fn process_get(&self, key: &str) -> Option<String> {
+        #[cfg(feature = "vael-env")]
+        {
+            self.memory
+                .get(key)
+                .or_else(|| self.extra.get(key).cloned())
+        }
+        #[cfg(not(feature = "vael-env"))]
+        {
+            self.vars.get(key).cloned()
+        }
+    }
+
+    #[cfg(feature = "node-compat")]
+    pub(super) fn process_set(&mut self, key: &str, value: &str) {
+        self.insert_raw(key, value);
+    }
+
+    #[cfg(feature = "node-compat")]
+    pub(super) fn process_delete(&mut self, key: &str) {
+        #[cfg(feature = "vael-env")]
+        {
+            let _ = self.memory.remove(key);
+            self.extra.remove(key);
+        }
+        #[cfg(not(feature = "vael-env"))]
+        {
+            self.vars.remove(key);
+        }
+    }
+
+    #[cfg(feature = "node-compat")]
+    pub(super) fn process_entries(&self) -> Vec<(String, String)> {
+        let mut entries: Vec<(String, String)> = {
+            #[cfg(feature = "vael-env")]
+            {
+                self.memory
+                    .entries()
+                    .iter()
+                    .chain(self.extra.iter())
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            }
+            #[cfg(not(feature = "vael-env"))]
+            {
+                self.vars
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            }
+        };
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        entries
+    }
+}
+
 #[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]
 fn host_get_env<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> {
     if ctx.userdata::<VaelState>().is_some_and(|s| s.in_virtual_fs) {
@@ -1504,6 +1758,16 @@ fn host_get_env<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>>
     };
     if name.is_empty() || name.contains('=') || name.contains('\0') {
         return Ok(Value::new_undefined(ctx));
+    }
+    let worker_val = ctx
+        .userdata::<VaelState>()
+        .filter(|s| s.is_worker)
+        .map(|s| s.env_store.borrow().get_vael(&name));
+    if let Some(found) = worker_val {
+        return match found {
+            Some(val) => Ok(JsString::from_str(ctx, &val)?.into_value()),
+            None => Ok(Value::new_undefined(ctx)),
+        };
     }
     match std::env::var(&name) {
         Ok(val) => Ok(JsString::from_str(ctx, &val)?.into_value()),
@@ -1862,6 +2126,14 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
     let state = ctx
         .userdata::<VaelState>()
         .ok_or(rquickjs::Error::Unknown)?;
+    {
+        let blocked = state.blocked_builtins.borrow();
+        if blocked.contains(&name)
+            || super::loader::resolve_vael_builtin(&name).is_some_and(|c| blocked.contains(c))
+        {
+            return Ok(Value::new_undefined(ctx.clone()));
+        }
+    }
     if let Some(host_obj) = state.host_modules.borrow().get(&name) {
         return Ok(host_obj.clone().restore(&ctx)?.into_value());
     }
@@ -2539,6 +2811,42 @@ pub(super) fn register_host_module<'js>(
     }
     if added {
         let entries = state.list_entries.borrow();
+        let next_list = Array::new(ctx.clone())?;
+        for (idx, item) in entries.iter().enumerate() {
+            next_list.set(idx, item.as_str())?;
+        }
+        freeze(ctx, next_list.as_object())?;
+        *state.list.borrow_mut() = Persistent::save(ctx, next_list);
+    }
+    Ok(())
+}
+
+/// Disables built-in specifiers explicitly excluded from this runtime (for
+/// example parent `HostModule` built-in overrides blocked in child workers).
+#[cfg_attr(
+    not(all(feature = "node-compat", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+pub(super) fn disable_builtins<'js>(ctx: &Ctx<'js>, blocked: &[String]) -> Result<()> {
+    if blocked.is_empty() {
+        return Ok(());
+    }
+    let state = ctx
+        .userdata::<VaelState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let mut blocked_set = state.blocked_builtins.borrow_mut();
+    let mut changed = false;
+    let mut entries = state.list_entries.borrow_mut();
+    for spec in blocked {
+        blocked_set.insert(spec.clone());
+        let before = entries.len();
+        entries.retain(|existing| existing != spec);
+        if entries.len() != before {
+            changed = true;
+        }
+    }
+    drop(blocked_set);
+    if changed {
         let next_list = Array::new(ctx.clone())?;
         for (idx, item) in entries.iter().enumerate() {
             next_list.set(idx, item.as_str())?;

@@ -91,9 +91,16 @@ impl RequireEsmScope {
     ///
     /// Only URLs noted by prepare (and children resolved from those referrers)
     /// are confined. The active flag does not confine every `npm://` string.
-    #[cfg(feature = "npm")]
     pub(crate) fn confines(&self, referrer: &str) -> bool {
-        referrer.starts_with("npm://") && self.confined_urls.borrow().contains(referrer)
+        #[cfg(feature = "npm")]
+        {
+            referrer.starts_with("npm://") && self.confined_urls.borrow().contains(referrer)
+        }
+        #[cfg(not(feature = "npm"))]
+        {
+            let _ = referrer;
+            false
+        }
     }
 
     #[cfg(feature = "npm")]
@@ -107,11 +114,12 @@ impl RequireEsmScope {
         self.npm_cjs_loaded.set(true);
     }
 
-    #[cfg(feature = "npm")]
     pub(crate) fn has_confined(&self) -> bool {
-        self.npm_cjs_loaded.get()
-            || self.active_root.borrow().is_some()
-            || !self.confined_urls.borrow().is_empty()
+        #[cfg(feature = "npm")]
+        let has_urls = !self.confined_urls.borrow().is_empty();
+        #[cfg(not(feature = "npm"))]
+        let has_urls = false;
+        self.npm_cjs_loaded.get() || self.active_root.borrow().is_some() || has_urls
     }
 
     /// Whether `referrer` is the `"."` root resolve while `active_root` is armed.
@@ -154,6 +162,8 @@ pub(crate) struct NpmCjsPolicy {
     require_esm: Rc<RequireEsmScope>,
     /// Holds the active root until `finish_require_esm`. Drop clears it.
     require_esm_guard: RefCell<Option<RequireEsmActiveGuard>>,
+    local_cjs_loaded: std::cell::Cell<bool>,
+    blocked_builtins: RefCell<HashSet<String>>,
 }
 
 impl NpmCjsPolicy {
@@ -171,7 +181,26 @@ impl NpmCjsPolicy {
             authorized: RefCell::new(HashSet::new()),
             require_esm: Rc::new(RequireEsmScope::new()),
             require_esm_guard: RefCell::new(None),
+            local_cjs_loaded: std::cell::Cell::new(false),
+            blocked_builtins: RefCell::new(HashSet::new()),
         })
+    }
+
+    pub(crate) fn has_local_cjs_loaded(&self) -> bool {
+        self.local_cjs_loaded.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_local_cjs_loaded_for_test(&self) {
+        self.local_cjs_loaded.set(true);
+    }
+
+    pub(crate) fn set_blocked_builtins(&self, blocked: Vec<String>) {
+        *self.blocked_builtins.borrow_mut() = blocked.into_iter().collect();
+    }
+
+    fn builtin_allowed(&self, canonical: &str) -> bool {
+        shipped_builtin(canonical) && !self.blocked_builtins.borrow().contains(canonical)
     }
 
     /// Marks `root` as the only `npm://` URL the following `op_import_sync` may load.
@@ -188,7 +217,6 @@ impl NpmCjsPolicy {
     }
 
     /// Shared confinement set for `require(esm)` referrers.
-    #[cfg(feature = "npm")]
     pub(crate) fn require_esm_scope(&self) -> Rc<RequireEsmScope> {
         Rc::clone(&self.require_esm)
     }
@@ -346,7 +374,7 @@ fn resolve_host(
             };
             return match target {
                 NpmCjsTarget::NodeBuiltin(id) => {
-                    if shipped_builtin(&id) {
+                    if policy.builtin_allowed(&id) {
                         Ok(CjsOpDto {
                             kind: Some("builtin".to_owned()),
                             id: Some(id),
@@ -383,7 +411,7 @@ fn resolve_host(
         })?;
     match target {
         vaeljs_node_core::cjs_local::LocalCjsTarget::NodeBuiltin(id) => {
-            if shipped_builtin(&id) {
+            if policy.builtin_allowed(&id) {
                 Ok(CjsOpDto {
                     kind: Some("builtin".to_owned()),
                     id: Some(id),
@@ -559,10 +587,12 @@ fn load_host(policy: &NpmCjsPolicy, id: &str) -> Result<String, CjsHostError> {
             message: "local CommonJS is not enabled".to_owned(),
         });
     };
-    root.read_source(id).map_err(|err| CjsHostError {
+    let source = root.read_source(id).map_err(|err| CjsHostError {
         code: err.code,
         message: err.message,
-    })
+    })?;
+    policy.local_cjs_loaded.set(true);
+    Ok(source)
 }
 
 fn can_create(policy: &NpmCjsPolicy, filename: &str, caller: Option<&str>) -> CjsOpDto {

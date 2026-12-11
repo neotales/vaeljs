@@ -62,8 +62,9 @@ pub use fd::{
 pub use ops::{
     F_OK, MAX_CP_DEPTH, MAX_CP_ENTRIES, MAX_READDIR_DEPTH, MAX_READDIR_ENTRIES, R_OK, W_OK, X_OK,
     access, chmod, copy_file, cp, exists, lstat, mkdir, read_dir, read_dir_recursive,
-    read_dir_recursive_with_limits, read_file, read_text_file, readlink, realpath, remove, rename,
-    stat, symlink, truncate, utimes, write_file, write_file_atomic, write_text_file,
+    read_dir_recursive_with_limits, read_file, read_regular_file, read_text_file, readlink,
+    realpath, remove, rename, stat, symlink, truncate, utimes, write_file, write_file_atomic,
+    write_text_file,
 };
 pub use types::{
     AtomicWriteOptions, CopyOptions, CpOptions, DirEntry, FileInfo, FsStat, MkdirOptions,

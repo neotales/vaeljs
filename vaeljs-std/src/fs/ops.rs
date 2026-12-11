@@ -513,6 +513,62 @@ pub fn read_file(path: impl AsRef<Path>, options: ReadOptions) -> Result<Vec<u8>
     }
 }
 
+/// Opens `path` non-blockingly where supported, verifies on the opened handle
+/// that the target is a regular file, and reads at most `max_bytes` bytes.
+///
+/// Avoids path-metadata-then-open TOCTOU races and refuses directories, FIFOs,
+/// sockets, and device nodes without blocking on `open`.
+pub fn read_regular_file(path: impl AsRef<Path>, max_bytes: usize) -> Result<Vec<u8>, FsError> {
+    let path = path.as_ref();
+    validate_path(path)?;
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = open_opts
+        .open(path)
+        .map_err(|err| map_open_file_error(path, err))?;
+    let meta = file.metadata().map_err(map_io_error)?;
+    if meta.is_dir() {
+        return Err(FsError::IsADirectory {
+            source: io::Error::from(io::ErrorKind::IsADirectory),
+        });
+    }
+    if !meta.is_file() {
+        return Err(FsError::InvalidArgument {
+            reason: "target path must be a regular file",
+        });
+    }
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if meta.len() > limit {
+        return Err(FsError::TooLarge {
+            limit,
+            actual: Some(meta.len()),
+        });
+    }
+    let initial_cap = usize::try_from(meta.len().min(limit))
+        .unwrap_or(0)
+        .min(MAX_PREALLOC_BYTES);
+    let mut buf = Vec::with_capacity(initial_cap);
+    let read_cap = limit.saturating_add(1);
+    (&file)
+        .take(read_cap)
+        .read_to_end(&mut buf)
+        .map_err(map_io_error)?;
+    let read_len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+    if read_len > limit {
+        return Err(FsError::TooLarge {
+            limit,
+            actual: None,
+        });
+    }
+    Ok(buf)
+}
+
 /// Reads the entire file at `path` and validates it as strict UTF-8.
 ///
 /// Behaves identically to [`read_file`] except that non-UTF-8 byte sequences

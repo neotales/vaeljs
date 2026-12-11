@@ -1,6 +1,6 @@
 //! Embedded TypeScript declaration index built from `vaeljs-dts`.
 //!
-//! Parses all V8 profile `.d.ts` files (`72` `vael:*` and `39` `node:*`
+//! Parses all V8 profile `.d.ts` files (`72` `vael:*` and `42` `node:*`
 //! modules) using `deno_ast` so hover, completions, diagnostics, and
 //! go-to-definition resolve 1:1 against the runtime declaration bundles.
 
@@ -645,8 +645,8 @@ mod tests {
         let vael_count = index.vael_specifiers().count();
         let node_count = index.node_specifiers().count();
         assert_eq!(vael_count, 72, "expected 72 V8 vael:* modules");
-        assert_eq!(node_count, 41, "expected 41 V8 node:* modules");
-        assert_eq!(index.modules().len(), 113);
+        assert_eq!(node_count, 42, "expected 42 V8 node:* modules");
+        assert_eq!(index.modules().len(), 114);
 
         for expected in expected_exports(Profile::V8) {
             let mod_doc = index
@@ -702,7 +702,7 @@ mod tests {
     fn indexes_lite_profile_modules() {
         let index = DtsIndex::build(Profile::Lite);
         assert_eq!(index.vael_specifiers().count(), 63);
-        assert_eq!(index.node_specifiers().count(), 32);
+        assert_eq!(index.node_specifiers().count(), 33);
         assert!(index.module("vael:fs").is_some());
         assert!(index.module("vael:keepass").is_some());
         assert!(index.module("vael:html").is_some());

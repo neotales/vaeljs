@@ -79,6 +79,8 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
     "\n",
     include_str!("js/events.js"),
     "\n",
+    include_str!("js/worker_threads.js"),
+    "\n",
     include_str!("js/querystring.js"),
     "\n",
     include_str!("js/url.js"),
@@ -158,6 +160,7 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
         "node:console": consoleMod,
         "node:constants": constantsMod,
         "node:v8": v8Mod,
+        "node:worker_threads": workerThreadsMod,
     };
     if (hasFsPromises) {
         result["node:fs/promises"] = fsPromisesMod;

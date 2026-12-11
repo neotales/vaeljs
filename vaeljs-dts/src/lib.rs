@@ -308,6 +308,7 @@ const NODE_URL_DTS: &str = include_str!("../types/node/url.d.ts");
 const NODE_UTIL_DTS: &str = include_str!("../types/node/util.d.ts");
 const NODE_UTIL_TYPES_DTS: &str = include_str!("../types/node/util/types.d.ts");
 const NODE_V8_DTS: &str = include_str!("../types/node/v8.d.ts");
+const NODE_WORKER_THREADS_DTS: &str = include_str!("../types/node/worker_threads.d.ts");
 const NODE_ZLIB_DTS: &str = include_str!("../types/node/zlib.d.ts");
 
 const V8_FILES: &[DtsFile] = &[
@@ -882,6 +883,11 @@ const V8_FILES: &[DtsFile] = &[
         content: NODE_V8_DTS,
     },
     DtsFile {
+        path: "node/worker_threads.d.ts",
+        specifier: Some("node:worker_threads"),
+        content: NODE_WORKER_THREADS_DTS,
+    },
+    DtsFile {
         path: "node/zlib.d.ts",
         specifier: Some("node:zlib"),
         content: NODE_ZLIB_DTS,
@@ -1368,6 +1374,11 @@ const LITE_FILES: &[DtsFile] = &[
         path: "node/v8.d.ts",
         specifier: Some("node:v8"),
         content: NODE_V8_DTS,
+    },
+    DtsFile {
+        path: "node/worker_threads.d.ts",
+        specifier: Some("node:worker_threads"),
+        content: NODE_WORKER_THREADS_DTS,
     },
     DtsFile {
         path: "node/zlib.d.ts",
@@ -3597,6 +3608,34 @@ const NODE_V8_EXPORTS: ModuleExports = ModuleExports {
     has_default: true,
 };
 
+const NODE_WORKER_THREADS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:worker_threads",
+    exports: &[
+        "BroadcastChannel",
+        "MessageChannel",
+        "MessagePort",
+        "SHARE_ENV",
+        "Worker",
+        "getEnvironmentData",
+        "isInternalThread",
+        "isMainThread",
+        "isMarkedAsUntransferable",
+        "locks",
+        "markAsUncloneable",
+        "markAsUntransferable",
+        "moveMessagePortToContext",
+        "parentPort",
+        "postMessageToThread",
+        "receiveMessageOnPort",
+        "resourceLimits",
+        "setEnvironmentData",
+        "threadId",
+        "threadName",
+        "workerData",
+    ],
+    has_default: true,
+};
+
 const NODE_ZLIB_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:zlib",
     exports: &[
@@ -3753,6 +3792,7 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_UTIL_EXPORTS,
     NODE_UTIL_TYPES_EXPORTS,
     NODE_V8_EXPORTS,
+    NODE_WORKER_THREADS_EXPORTS,
     NODE_ZLIB_EXPORTS,
 ];
 
@@ -3851,6 +3891,7 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_UTIL_EXPORTS,
     NODE_UTIL_TYPES_EXPORTS,
     NODE_V8_EXPORTS,
+    NODE_WORKER_THREADS_EXPORTS,
     NODE_ZLIB_EXPORTS,
 ];
 

@@ -93,4 +93,5 @@
 /// <reference path="./node/util.d.ts" />
 /// <reference path="./node/util/types.d.ts" />
 /// <reference path="./node/v8.d.ts" />
+/// <reference path="./node/worker_threads.d.ts" />
 /// <reference path="./node/zlib.d.ts" />

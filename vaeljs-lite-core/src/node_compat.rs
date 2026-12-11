@@ -11,7 +11,8 @@
 
 use std::cell::RefCell;
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::io::IsTerminal as _;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
@@ -88,7 +89,7 @@ use vaeljs_node_core::zlib::{
 use vaeljs_node_core::{NodeCoreError, NodeCoreErrorCode};
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::native::make_coded_error;
+use crate::native::{freeze_native, make_coded_error, set_null_proto};
 use crate::native::{
     own_array_element, throw_coded_error, with_uint8_array_bytes_mut,
     with_uint8_array_bytes_non_shared,
@@ -619,6 +620,29 @@ const V8_NODE_EXPORTS: &[&str] = &[
     "serialize",
     "deserialize",
 ];
+const WORKER_THREADS_EXPORTS: &[&str] = &[
+    "BroadcastChannel",
+    "MessageChannel",
+    "MessagePort",
+    "SHARE_ENV",
+    "Worker",
+    "getEnvironmentData",
+    "isInternalThread",
+    "isMainThread",
+    "isMarkedAsUntransferable",
+    "locks",
+    "markAsUncloneable",
+    "markAsUntransferable",
+    "moveMessagePortToContext",
+    "parentPort",
+    "postMessageToThread",
+    "receiveMessageOnPort",
+    "resourceLimits",
+    "setEnvironmentData",
+    "threadId",
+    "threadName",
+    "workerData",
+];
 #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
 const TIMERS_EXPORTS: &[&str] = &[
     "setTimeout",
@@ -718,6 +742,15 @@ pub(super) struct NodeCompatState {
     pub(super) console: Persistent<Object<'static>>,
     pub(super) constants: Persistent<Object<'static>>,
     pub(super) v8: Persistent<Object<'static>>,
+    pub(super) worker_threads: Persistent<Object<'static>>,
+    /// Worker-owned environment store shared with `vael:env`; `None` on the main
+    /// thread, where reads go to the live process environment.
+    pub(super) worker_env: Option<Rc<RefCell<crate::vael::SharedEnvStore>>>,
+    /// Worker-owned `process.env` fallback snapshot when `worker_env` is seeded
+    /// explicitly without `VaelState`; kept for `install_process_env`.
+    pub(super) process_env: RefCell<Option<HashMap<String, String>>>,
+    /// True when this runtime runs inside a `node:worker_threads` worker.
+    pub(super) is_worker: bool,
     pub(super) fd_table: Arc<Mutex<FdTable>>,
     pub(super) digest_table: RefCell<DigestTable>,
     pub(super) cipher_table: RefCell<CipherTable>,
@@ -757,7 +790,7 @@ pub(super) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
         .find(|&canonical| canonical == specifier)
 }
 
-fn throw_with_code<'js>(
+pub(super) fn throw_with_code<'js>(
     ctx: &Ctx<'js>,
     kind: Option<&str>,
     code: Option<&str>,
@@ -1269,10 +1302,38 @@ fn host_process_cwd(ctx: Ctx<'_>) -> Result<String> {
 }
 
 fn host_process_chdir(ctx: Ctx<'_>, dir: String) -> Result<()> {
+    if ctx
+        .userdata::<NodeCompatState>()
+        .is_some_and(|state| state.is_worker)
+    {
+        // Workers share the process working directory with their parent, so
+        // Node makes `process.chdir()` unavailable instead of racing.
+        return Err(throw_with_code(
+            &ctx,
+            Some("TypeError"),
+            Some("ERR_WORKER_UNSUPPORTED_OPERATION"),
+            "process.chdir() is not supported in workers",
+        ));
+    }
     chdir(dir).map_err(|e| throw_core_error(&ctx, e))
 }
 
 fn host_process_env_get<'js>(ctx: Ctx<'js>, key: String) -> Result<Value<'js>> {
+    if let Some(state) = ctx.userdata::<NodeCompatState>() {
+        if let Some(worker_env) = state.worker_env.as_ref() {
+            return match worker_env.borrow().process_get(&key) {
+                Some(value) => Ok(JsString::from_str(ctx.clone(), &value)?.into_value()),
+                None => Ok(Value::new_undefined(ctx.clone())),
+            };
+        }
+        let env = state.process_env.borrow();
+        if let Some(env) = env.as_ref() {
+            return match env.get(&key) {
+                Some(value) => Ok(JsString::from_str(ctx.clone(), value)?.into_value()),
+                None => Ok(Value::new_undefined(ctx.clone())),
+            };
+        }
+    }
     if key.is_empty() || key.contains('\0') || key.contains('=') {
         return Ok(Value::new_undefined(ctx));
     }
@@ -1282,9 +1343,42 @@ fn host_process_env_get<'js>(ctx: Ctx<'js>, key: String) -> Result<Value<'js>> {
     }
 }
 
+fn host_process_env_set<'js>(ctx: Ctx<'js>, key: String, value: String) -> Result<bool> {
+    if let Some(state) = ctx.userdata::<NodeCompatState>()
+        && let Some(worker_env) = state.worker_env.as_ref()
+    {
+        worker_env.borrow_mut().process_set(&key, &value);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn host_process_env_delete<'js>(ctx: Ctx<'js>, key: String) -> Result<bool> {
+    if let Some(state) = ctx.userdata::<NodeCompatState>()
+        && let Some(worker_env) = state.worker_env.as_ref()
+    {
+        worker_env.borrow_mut().process_delete(&key);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn host_process_env_entries<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
+    let snapshot = ctx.userdata::<NodeCompatState>().and_then(|state| {
+        if let Some(worker_env) = state.worker_env.as_ref() {
+            return Some(worker_env.borrow().process_entries());
+        }
+        state.process_env.borrow().as_ref().map(|env| {
+            let mut entries: Vec<(String, String)> = env
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            entries
+        })
+    });
     let arr = Array::new(ctx.clone())?;
-    for (idx, (k, v)) in env_entries().into_iter().enumerate() {
+    for (idx, (k, v)) in snapshot.unwrap_or_else(env_entries).into_iter().enumerate() {
         let pair = Array::new(ctx.clone())?;
         pair.set(0, k)?;
         pair.set(1, v)?;
@@ -4699,6 +4793,7 @@ fn host_timer_unref(reactor: &Rc<RefCell<crate::reactor::HostReactor>>, id: f64)
 /// Evaluates [`vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE`] with QuickJS host
 /// bindings and stores the resulting module objects in context userdata.
 #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn install<'js>(
     ctx: &Ctx<'js>,
     exit_state: Rc<RefCell<ProcessExitState>>,
@@ -4707,12 +4802,17 @@ pub(super) fn install<'js>(
     stderr: Option<crate::runtime::StdoutSink>,
     force_tty: Option<bool>,
     enable_cjs: bool,
+    #[cfg(not(target_arch = "wasm32"))] worker_install: Option<
+        &crate::worker_threads::WorkerInstall,
+    >,
 ) -> Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
     let child_table = Arc::new(Mutex::new(
         crate::node_child_spawn::LiteChildTable::default(),
     ));
     let host = Object::new(ctx.clone())?;
+    set_null_proto(ctx, &host)?;
+    host.set("createRequire", Value::new_undefined(ctx.clone()))?;
     host.set("isV8", false)?;
     host.set(
         "hasTimers",
@@ -4816,6 +4916,14 @@ pub(super) fn install<'js>(
     host.set(
         "processEnvGet",
         Function::new(ctx.clone(), host_process_env_get)?,
+    )?;
+    host.set(
+        "processEnvSet",
+        Function::new(ctx.clone(), host_process_env_set)?,
+    )?;
+    host.set(
+        "processEnvDelete",
+        Function::new(ctx.clone(), host_process_env_delete)?,
     )?;
     host.set(
         "processEnvEntries",
@@ -5571,6 +5679,12 @@ pub(super) fn install<'js>(
     #[cfg(target_arch = "wasm32")]
     let _ = enable_cjs;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(install) = worker_install {
+        crate::worker_threads::install_host(ctx, &host, install, reactor)?;
+    }
+
+    freeze_native(ctx, &host)?;
     let factory_src = format!("({})", vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE);
     let factory: Function<'js> = ctx.eval(factory_src)?;
     let root: Object<'js> = factory.call((host,))?;
@@ -5589,6 +5703,14 @@ pub(super) fn install<'js>(
         MAX_OPEN_LITE_CIPHERS,
         MAX_OPEN_CIPHER_BYTES,
     ));
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let is_worker = matches!(
+        worker_install,
+        Some(crate::worker_threads::WorkerInstall::Worker(_))
+    );
+    #[cfg(target_arch = "wasm32")]
+    let is_worker = false;
 
     let state = NodeCompatState {
         path: get_mod("node:path")?,
@@ -5626,6 +5748,15 @@ pub(super) fn install<'js>(
         console: get_mod("node:console")?,
         constants: get_mod("node:constants")?,
         v8: get_mod("node:v8")?,
+        worker_threads: get_mod("node:worker_threads")?,
+        worker_env: if is_worker {
+            ctx.userdata::<crate::vael::VaelState>()
+                .map(|s| Rc::clone(&s.env_store))
+        } else {
+            None
+        },
+        process_env: RefCell::new(None),
+        is_worker,
         fd_table: Arc::new(Mutex::new(FdTable::new())),
         digest_table: RefCell::new(DigestTable::default()),
         cipher_table: RefCell::new(CipherTable::new(CipherLimits::default(), cipher_budget)),
@@ -5640,6 +5771,42 @@ pub(super) fn install<'js>(
         child_table: Arc::clone(&child_table),
     };
     let _ = ctx.store_userdata(state);
+    if is_worker {
+        // Install the snapshot captured by the parent before the worker started.
+        #[cfg(not(target_arch = "wasm32"))]
+        let env = match worker_install {
+            Some(crate::worker_threads::WorkerInstall::Worker(role)) => role.process_env.clone(),
+            _ => HashMap::new(),
+        };
+        #[cfg(target_arch = "wasm32")]
+        let env = HashMap::new();
+        install_process_env(ctx, env)?;
+    }
+    Ok(())
+}
+
+/// Replaces this context's owned `process.env` snapshot.
+///
+/// The worker bridge calls this with `options.env` from
+/// `new Worker(..., { env })` so the worker observes its own copy instead of
+/// the shared process environment. Must run after [`install`] stored
+/// [`NodeCompatState`] and before user code executes. Writes through
+/// `process.env` in either thread do not cross.
+pub(super) fn install_process_env<'js>(
+    ctx: &Ctx<'js>,
+    entries: HashMap<String, String>,
+) -> Result<()> {
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let has_shared_worker_env = state.worker_env.is_some();
+    if let Some(worker_env) = state.worker_env.as_ref() {
+        let mut store = worker_env.borrow_mut();
+        *store = crate::vael::SharedEnvStore::from_snapshot(&entries);
+    }
+    if !has_shared_worker_env {
+        *state.process_env.borrow_mut() = Some(entries);
+    }
     Ok(())
 }
 
@@ -5796,6 +5963,11 @@ node_module_def!(NodeModuleModule, MODULE_EXPORTS, module);
 node_module_def!(NodeConsoleModule, CONSOLE_EXPORTS, console);
 node_module_def!(NodeConstantsModule, CONSTANTS_EXPORTS, constants);
 node_module_def!(NodeV8Module, V8_NODE_EXPORTS, v8);
+node_module_def!(
+    NodeWorkerThreadsModule,
+    WORKER_THREADS_EXPORTS,
+    worker_threads
+);
 
 pub(super) fn declare_module<'js>(
     ctx: &Ctx<'js>,
@@ -5856,6 +6028,9 @@ pub(super) fn declare_module<'js>(
         "node:console" => Module::declare_def::<NodeConsoleModule, _>(ctx.clone(), canonical),
         "node:constants" => Module::declare_def::<NodeConstantsModule, _>(ctx.clone(), canonical),
         "node:v8" => Module::declare_def::<NodeV8Module, _>(ctx.clone(), canonical),
+        "node:worker_threads" => {
+            Module::declare_def::<NodeWorkerThreadsModule, _>(ctx.clone(), canonical)
+        }
         _ => Err(rquickjs::Error::new_loading_message(
             canonical,
             "Node.js built-in module is not implemented",

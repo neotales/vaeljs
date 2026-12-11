@@ -1442,6 +1442,10 @@ fn create_runtime(
     let mut options = RuntimeOptions::new()
         .with_node_compat(node_compat)
         .with_node_globals(node_globals);
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    {
+        options = options.with_worker_host(node_compat);
+    }
     #[cfg(feature = "remote")]
     if allow_remote {
         options = options.with_remote(RemoteOptions::new());

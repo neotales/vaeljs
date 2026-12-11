@@ -47,6 +47,7 @@ pub const SUPPORTED_NODE_MODULES: &[&str] = &[
     "node:async_hooks",
     "node:constants",
     "node:v8",
+    "node:worker_threads",
 ];
 
 /// Canonical `node:*` module specifiers supported in the QuickJS (`vaeljs-lite`) runtime.
@@ -89,6 +90,7 @@ pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = &[
     "node:console",
     "node:constants",
     "node:v8",
+    "node:worker_threads",
 ];
 
 /// Bare Node.js built-in module names (sorted for binary search).
@@ -254,8 +256,8 @@ mod tests {
 
     #[test]
     fn lite_supported_list_matches_v8_minus_v8_only_modules() {
-        assert_eq!(SUPPORTED_NODE_MODULES.len(), 41);
-        assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 32);
+        assert_eq!(SUPPORTED_NODE_MODULES.len(), 42);
+        assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 33);
         let v8_only = [
             "node:net",
             "node:tls",

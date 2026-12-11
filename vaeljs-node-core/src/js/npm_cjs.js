@@ -71,11 +71,11 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
     // boot and keeps its data property so the raised limit stays visible.
     if (typeof bootLimitSet === "function") {
         try {
-            bootLimitSet.call(NativeError, 64);
+            bootLimitSet.call(NativeError, 128);
         } catch (_err) {}
     } else if (bootLimit && bootLimit.writable === true) {
         try {
-            NativeError.stackTraceLimit = 64;
+            NativeError.stackTraceLimit = 128;
         } catch (_err) {}
     }
     if (typeof stackGetter === "function") {
