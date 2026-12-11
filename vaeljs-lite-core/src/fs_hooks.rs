@@ -2,11 +2,12 @@
 #![cfg_attr(not(feature = "vael-fs"), allow(dead_code))]
 use rquickjs::{Ctx, Function, Object, Result, TypedArray, Value, qjs};
 
-/// Reuse the local Web implementations without enabling Node, networking, or
-/// a host reactor. The source fragments' small lexical environment is private.
-#[cfg(feature = "virtual-fs")]
-pub(super) fn install_virtual_web_globals<'js>(ctx: &Ctx<'js>) -> Result<()> {
-    let streams: Object = ctx.eval(concat!(
+use vaeljs_builtins::web_intrinsics::{STREAM_WEB_JS, WEB_GLOBALS_JS};
+
+/// Reuse Web implementations without installing their intrinsics as globals.
+fn private_web<'js>(ctx: &Ctx<'js>, virtual_fs: bool) -> Result<Object<'js>> {
+    let streams: Object = ctx.eval(format!(
+        "{}{}\nreturn streamWebMod; }})()",
         r#"(function() {
         const fnCallBind = fn => Function.prototype.call.bind(fn);
         const makeTypeError = TypeError, makeRangeError = RangeError, makeError = Error;
@@ -23,18 +24,30 @@ pub(super) fn install_virtual_web_globals<'js>(ctx: &Ctx<'js>) -> Result<()> {
             const error = new Ctor(message); defineDataProp(error, "code", code); return error;
         };
         "#,
-        include_str!("../../vaeljs-node-core/src/js/stream_web.js"),
-        "\nreturn streamWebMod; })()"
+        STREAM_WEB_JS,
     ))?;
-    let factory: Function = ctx.eval(concat!(
-        "(",
-        include_str!("../../vaeljs-node-core/src/js/web_globals.js"),
-        ")"
-    ))?;
+    // The shared installer writes to its lexical globalThis. It can still
+    // read the realm's built-in constructors without publishing Web globals.
+    let factory: Function = ctx.eval(format!("(globalThis => ({WEB_GLOBALS_JS}))"))?;
     let modules = crate::native::new_null_proto_object(ctx)?;
     modules.set("node:stream/web", streams)?;
     let bridge: Function = ctx.eval(
-        r#"(function(modules) {
+        r#"(function(modules, parseUrl) {
+        const parts = new WeakMap();
+        const NativeTypeError = TypeError;
+        const get = Function.prototype.call.bind(WeakMap.prototype.get);
+        const set = Function.prototype.call.bind(WeakMap.prototype.set);
+        class URL {
+            constructor(input) { set(parts, this, parseUrl(input)); }
+        }
+        for (const name of ["protocol", "username", "password", "hostname", "port", "pathname", "search", "hash"]) {
+            Object.defineProperty(URL.prototype, name, {get() {
+                const fields = get(parts, this);
+                if (!fields) throw new NativeTypeError("Expected URL");
+                return fields[name];
+            }});
+        }
+        modules["node:url"] = { URL };
         const hooks = Object.create(null), bag = Object.create(null);
         bag.bindAbort = (_Signal, _Controller, add, remove) => {
             const noop = () => {};
@@ -53,24 +66,81 @@ pub(super) fn install_virtual_web_globals<'js>(ctx: &Ctx<'js>) -> Result<()> {
         return hooks;
     })"#,
     )?;
-    let hooks: Object = bridge.call((modules.clone(),))?;
+    let hooks: Object = bridge.call((modules.clone(), Function::new(ctx.clone(), url_parts)?))?;
+    let private_globals: Object = ctx.eval("Object.create(globalThis)")?;
+    let factory: Function = factory.call((private_globals.clone(),))?;
     factory.call::<_, ()>((modules,))?;
-    let state = ctx
-        .userdata::<crate::vael::VaelState>()
-        .ok_or(rquickjs::Error::Unknown)?;
-    *state.fs_signal_hooks.borrow_mut() = Some(rquickjs::Persistent::save(ctx, hooks));
-    Ok(())
+    if virtual_fs {
+        // Preserve the VFS cancellation entry point without exposing its
+        // AbortSignal or the filesystem's other intrinsic constructors.
+        ctx.globals().prop(
+            "AbortController",
+            rquickjs::object::Property::from(private_globals.get::<_, Value>("AbortController")?)
+                .writable()
+                .configurable(),
+        )?;
+    }
+    hooks.set("constructors", private_globals)?;
+    Ok(hooks)
+}
+
+fn url_parts<'js>(ctx: Ctx<'js>, input: String) -> Result<Object<'js>> {
+    let url = url::Url::parse(&input)
+        .map_err(|_| rquickjs::Exception::throw_type(&ctx, "Invalid URL"))?;
+    let parts = crate::native::new_null_proto_object(&ctx)?;
+    parts.set("protocol", format!("{}:", url.scheme()))?;
+    parts.set("username", url.username())?;
+    parts.set("password", url.password().unwrap_or_default())?;
+    parts.set("hostname", url.host_str().unwrap_or_default())?;
+    parts.set(
+        "port",
+        url.port().map_or_else(String::new, |n| n.to_string()),
+    )?;
+    parts.set("pathname", url.path())?;
+    parts.set(
+        "search",
+        url.query()
+            .filter(|s| !s.is_empty())
+            .map_or_else(String::new, |s| format!("?{s}")),
+    )?;
+    parts.set(
+        "hash",
+        url.fragment()
+            .filter(|s| !s.is_empty())
+            .map_or_else(String::new, |s| format!("#{s}")),
+    )?;
+    Ok(parts)
 }
 
 /// Install while the realm is pristine, never on first user access.
-pub(super) fn install<'js>(ctx: &Ctx<'js>, host: Object<'js>) -> Result<Object<'js>> {
-    if let Some(state) = ctx.userdata::<crate::vael::VaelState>()
-        && let Some(hooks) = state.fs_signal_hooks.borrow().as_ref()
-    {
-        let hooks = hooks.clone().restore(ctx)?;
-        host.set("signalBrand", hooks.get::<_, Value>("signalBrand")?)?;
-        host.set("signalSubscribe", hooks.get::<_, Value>("signalSubscribe")?)?;
-    }
+pub(super) fn install<'js>(
+    ctx: &Ctx<'js>,
+    host: Object<'js>,
+    virtual_fs: bool,
+) -> Result<Object<'js>> {
+    let state = ctx
+        .userdata::<crate::vael::VaelState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let public_hooks = state.fs_signal_hooks.borrow().clone();
+    let (hooks, constructors) = if let Some(hooks) = public_hooks {
+        (hooks.restore(ctx)?, ctx.globals())
+    } else {
+        let hooks = private_web(ctx, virtual_fs)?;
+        let constructors = hooks.get("constructors")?;
+        (hooks, constructors)
+    };
+    host.set("signalBrand", hooks.get::<_, Value>("signalBrand")?)?;
+    host.set("signalSubscribe", hooks.get::<_, Value>("signalSubscribe")?)?;
+    let plain = Object::new(ctx.clone())?;
+    // SAFETY: querying QuickJS's class ID on a live value is trap-free.
+    let ordinary_class = unsafe { qjs::JS_GetClassID(plain.as_raw()) };
+    host.set(
+        "isOrdinaryObject",
+        Function::new(ctx.clone(), move |value: Value<'js>| {
+            // SAFETY: guarded by the object tag; no JS reflection or calls.
+            value.is_object() && unsafe { qjs::JS_GetClassID(value.as_raw()) } == ordinary_class
+        })?,
+    )?;
     host.set(
         "isProxy",
         Function::new(ctx.clone(), |value: Value<'js>| {
@@ -82,7 +152,7 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: Object<'js>) -> Result<Object<'
     host.set("encode", Function::new(ctx.clone(), encode)?)?;
     host.set("decode", Function::new(ctx.clone(), decode)?)?;
     let prepare: Function = ctx.eval(include_str!("fs_hooks.js"))?;
-    let host: Object = prepare.call((host,))?;
+    let host: Object = prepare.call((host, constructors, virtual_fs))?;
     let factory: Function = ctx.eval(vaeljs_builtins::fs::FACADE_JS)?;
     factory.call((host,))
 }

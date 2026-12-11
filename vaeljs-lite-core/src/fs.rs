@@ -24,10 +24,13 @@ type NativeResult<T> = std::result::Result<T, FsError>;
 pub(super) struct FsState {
     table: Arc<FileResourceTable>,
     process: ProcessFsContext,
-    cursors: Mutex<HashMap<usize, VecDeque<DirEntry>>>,
+    cursors: Mutex<HashMap<usize, DirectoryCursor>>,
     next_cursor: AtomicUsize,
-    dispatches: AtomicUsize,
-    staging: AtomicUsize,
+    admission: Mutex<Admission>,
+}
+struct DirectoryCursor {
+    entries: VecDeque<DirEntry>,
+    _slot: FileReservation,
 }
 impl FsState {
     pub(super) fn new(worker: bool) -> Self {
@@ -36,8 +39,7 @@ impl FsState {
             process: ProcessFsContext::new(worker),
             cursors: Mutex::new(HashMap::new()),
             next_cursor: AtomicUsize::new(1),
-            dispatches: AtomicUsize::new(0),
-            staging: AtomicUsize::new(0),
+            admission: Mutex::new(Admission::default()),
         }
     }
     pub(super) fn close_all(&self) {
@@ -82,33 +84,73 @@ impl<'js> JsClass<'js> for FileToken {
     }
 }
 
+#[derive(Default)]
+struct Admission {
+    dispatches: usize,
+    buffer_jobs: usize,
+    staged: usize,
+    exclusive: bool,
+}
 struct Budget {
     state: Arc<FsState>,
     bytes: usize,
+    buffered: bool,
+    exclusive: bool,
 }
 impl Budget {
-    fn reserve(state: Arc<FsState>, bytes: usize) -> NativeResult<Self> {
-        if state.dispatches.fetch_add(1, Ordering::AcqRel) >= DISPATCH_LIMIT {
-            state.dispatches.fetch_sub(1, Ordering::AcqRel);
-            return Err(too_large());
-        }
-        if state
-            .staging
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                n.checked_add(bytes).filter(|n| *n <= STAGING_LIMIT)
-            })
-            .is_err()
+    fn reserve(state: &Arc<FsState>, bytes: usize, whole_read: bool) -> NativeResult<Self> {
+        let buffered = whole_read || bytes != 0;
+        let mut admission = state.admission.lock().unwrap_or_else(|e| e.into_inner());
+        if admission.dispatches >= DISPATCH_LIMIT
+            || (buffered && (admission.exclusive || bytes > STAGING_LIMIT - admission.staged))
         {
-            state.dispatches.fetch_sub(1, Ordering::AcqRel);
             return Err(too_large());
         }
-        Ok(Self { state, bytes })
+        admission.dispatches += 1;
+        admission.buffer_jobs += usize::from(buffered);
+        admission.staged += bytes;
+        Ok(Self {
+            state: state.clone(),
+            bytes,
+            buffered,
+            exclusive: false,
+        })
+    }
+
+    // Only a whole-file read can grow beyond shared staging. The lane remains
+    // exclusive until delivery, including the time spent in the completion queue.
+    fn grow_read(&mut self, bytes: usize) -> NativeResult<()> {
+        let mut admission = self
+            .state
+            .admission
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let total = admission.staged.checked_add(bytes).ok_or_else(too_large)?;
+        if total > STAGING_LIMIT && !self.exclusive {
+            if admission.buffer_jobs != 1 {
+                return Err(too_large());
+            }
+            admission.exclusive = true;
+            self.exclusive = true;
+        }
+        admission.staged = total;
+        self.bytes += bytes;
+        Ok(())
     }
 }
 impl Drop for Budget {
     fn drop(&mut self) {
-        self.state.staging.fetch_sub(self.bytes, Ordering::AcqRel);
-        self.state.dispatches.fetch_sub(1, Ordering::AcqRel);
+        let mut admission = self
+            .state
+            .admission
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        admission.staged -= self.bytes;
+        admission.buffer_jobs -= usize::from(self.buffered);
+        admission.dispatches -= 1;
+        if self.exclusive {
+            admission.exclusive = false;
+        }
     }
 }
 fn too_large() -> FsError {
@@ -191,7 +233,12 @@ struct Options {
     prefix: String,
     suffix: String,
 }
-fn snapshot<'js>(ctx: &Ctx<'js>, obj: Object<'js>) -> Result<Request> {
+fn snapshot<'js>(
+    ctx: &Ctx<'js>,
+    state: &Arc<FsState>,
+    op: &str,
+    obj: Object<'js>,
+) -> Result<(Request, Budget)> {
     let opts: Option<Object> = obj.get("options")?;
     let mut o = Options::default();
     if let Some(opts) = opts {
@@ -221,22 +268,10 @@ fn snapshot<'js>(ctx: &Ctx<'js>, obj: Object<'js>) -> Result<Request> {
             suffix: opts.get::<_, Option<String>>("suffix")?.unwrap_or_default(),
         };
     }
-    let value: Value = obj.get("data")?;
-    let read_target: Value = obj.get("length")?;
-    let data = if value.is_undefined() || !read_target.is_undefined() {
-        Vec::new()
-    } else {
-        crate::native::with_uint8_array_bytes(ctx, &value, "Expected Uint8Array", |b| {
-            if b.len() > STAGING_LIMIT {
-                return Err(throw(ctx, too_large()));
-            }
-            Ok(b.to_vec())
-        })?
-    };
-    Ok(Request {
+    let mut request = Request {
         path: obj.get::<_, Option<String>>("path")?.unwrap_or_default(),
         to: obj.get::<_, Option<String>>("to")?.unwrap_or_default(),
-        data,
+        data: Vec::new(),
         options: o,
         len: obj
             .get::<_, Option<f64>>("length")?
@@ -252,7 +287,32 @@ fn snapshot<'js>(ctx: &Ctx<'js>, obj: Object<'js>) -> Result<Request> {
         limit: obj.get::<_, Option<usize>>("limit")?.unwrap_or(0),
         mask: obj.get("mask")?,
         stream_open: obj.get::<_, Option<bool>>("streamOpen")?.unwrap_or(false),
-    })
+    };
+    let reserve =
+        |bytes, whole_read| Budget::reserve(state, bytes, whole_read).map_err(|e| throw(ctx, e));
+    let value: Value = obj.get("data")?;
+    let budget = if op == "read" {
+        let len = usize::try_from(request.len).map_err(|_| throw(ctx, too_large()))?;
+        reserve(len, false)?
+    } else if !value.is_undefined() {
+        crate::native::with_uint8_array_bytes(ctx, &value, "Expected Uint8Array", |bytes| {
+            // Map errors after releasing the JS buffer borrow.
+            Ok(
+                Budget::reserve(state, bytes.len(), false).and_then(|budget| {
+                    request
+                        .data
+                        .try_reserve_exact(bytes.len())
+                        .map_err(|_| too_large())?;
+                    request.data.extend_from_slice(bytes);
+                    Ok(budget)
+                }),
+            )
+        })?
+        .map_err(|e| throw(ctx, e))?
+    } else {
+        reserve(0, matches!(op, "readFile" | "readTextFile"))?
+    };
+    Ok((request, budget))
 }
 
 enum Output {
@@ -265,30 +325,6 @@ enum Output {
     Info(FsFileInfo),
     Entries(Vec<DirEntry>),
     Token(FileHandleId),
-    StagedBytes(Vec<u8>, Staging),
-}
-/// A read grows its charge slice by slice, not by reserving the whole 32 MiB
-/// ceiling for every tiny read. The result retains the charge until JS conversion.
-struct Staging {
-    state: Arc<FsState>,
-    bytes: usize,
-}
-impl Staging {
-    fn grow(&mut self, bytes: usize) -> NativeResult<()> {
-        self.state
-            .staging
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                n.checked_add(bytes).filter(|n| *n <= STAGING_LIMIT)
-            })
-            .map_err(|_| too_large())?;
-        self.bytes += bytes;
-        Ok(())
-    }
-}
-impl Drop for Staging {
-    fn drop(&mut self) {
-        self.state.staging.fetch_sub(self.bytes, Ordering::AcqRel);
-    }
 }
 
 fn read_staged(
@@ -296,6 +332,7 @@ fn read_staged(
     path: &str,
     max: Option<u64>,
     cancel: &AtomicBool,
+    budget: &mut Budget,
 ) -> NativeResult<Output> {
     let id = state.table.open(path, OpenHandleOptions::default())?;
     let _guard = FileToken {
@@ -303,39 +340,40 @@ fn read_staged(
         id,
     };
     let mut lease = state.table.acquire(id)?;
-    let limit = max
-        .unwrap_or(STAGING_LIMIT as u64)
-        .min(STAGING_LIMIT as u64) as usize;
-    if lease.stat()?.size > limit as u64 {
-        return Err(too_large());
+    if let Some(limit) = max {
+        let size = lease.stat()?.size;
+        if size > limit {
+            return Err(FsError::TooLarge {
+                limit,
+                actual: Some(size),
+            });
+        }
     }
-    let mut staging = Staging {
-        state: state.clone(),
-        bytes: 0,
-    };
     let mut bytes = Vec::new();
     loop {
         check(cancel)?;
-        // Probe the extra byte without storing it in the result. A maximum-size
-        // result must still be able to prove EOF at the cap.
-        let amount = (limit - bytes.len()).min(65536);
-        if amount == 0 {
-            if lease.read(1)?.is_some() {
-                return Err(too_large());
-            }
-            break;
-        }
-        staging.grow(amount)?;
+        let remaining = max.map_or(u64::MAX, |limit| limit - bytes.len() as u64);
+        // A bounded scratch read probes EOF without reserving result space.
+        let amount = remaining.saturating_add(1).min(65536) as usize;
         let Some(chunk) = lease.read(amount)? else {
             break;
         };
+        if let Some(limit) = max
+            && chunk.len() as u64 > remaining
+        {
+            return Err(FsError::TooLarge {
+                limit,
+                actual: None,
+            });
+        }
+        budget.grow_read(chunk.len())?;
         bytes
             .try_reserve_exact(chunk.len())
             .map_err(|_| too_large())?;
         bytes.extend_from_slice(&chunk);
     }
     check(cancel)?;
-    Ok(Output::StagedBytes(bytes, staging))
+    Ok(Output::Bytes(bytes))
 }
 fn path_string(path: PathBuf) -> NativeResult<String> {
     path.into_os_string()
@@ -357,19 +395,27 @@ fn execute(
     op: &str,
     r: Request,
     cancel: &AtomicBool,
+    budget: &mut Budget,
 ) -> NativeResult<Output> {
     check(cancel)?;
     let o = r.options;
     let p = &r.path;
     let to = &r.to;
-    // Path helpers which open temporary files share FsFile's handle budget.
-    let _reservation = if matches!(op, "writeFile" | "writeTextFile" | "writeFileAtomic") {
-        Some(state.table.reserve()?)
-    } else {
-        None
+    // The std helpers do not accept per-open permits. Reserve their peak
+    // before any side effects: tree copy pins both directories per level
+    // and may also open an enumeration handle. Move can fall back to copy.
+    let slots = match op {
+        "writeFile" | "writeTextFile" | "writeFileAtomic" | "mktemp" | "ensureFile"
+        | "truncate" | "utime" => 1,
+        "copyFile" => 2,
+        "copy" | "move" => 2 * (MAX_CP_DEPTH + 1) + 1,
+        _ => 0,
     };
+    let _reservations = (0..slots)
+        .map(|_| state.table.reserve())
+        .collect::<NativeResult<Vec<_>>>()?;
     let result = match op {
-        "readFile" | "readTextFile" => read_staged(state, p, o.max_bytes, cancel)?,
+        "readFile" | "readTextFile" => read_staged(state, p, o.max_bytes, cancel, budget)?,
         "writeFile" | "writeTextFile" => {
             write_file_cancellable(
                 p,
@@ -429,10 +475,7 @@ fn execute(
         "directoryOpen" => {
             // Reserve the cursor slot before enumeration, and store at most the
             // caller's bound. The extra probe is never materialized.
-            let mut cursors = state.cursors.lock().unwrap_or_else(|e| e.into_inner());
-            if cursors.len() >= 256 {
-                return Err(too_large());
-            }
+            let slot = state.table.reserve()?;
             let id = state.next_cursor.fetch_add(1, Ordering::Relaxed);
             let mut entries = VecDeque::new();
             let iter = std::fs::read_dir(p).map_err(io_error)?;
@@ -456,12 +499,25 @@ fn execute(
                     is_symlink: ty.is_symlink(),
                 });
             }
-            cursors.insert(id, entries);
+            state
+                .cursors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    id,
+                    DirectoryCursor {
+                        entries,
+                        _slot: slot,
+                    },
+                );
             Output::Number(id as f64)
         }
         "directoryRead" => {
             let mut cursors = state.cursors.lock().unwrap_or_else(|e| e.into_inner());
-            let entries = cursors.get_mut(&r.cursor).ok_or(FsError::BadResource)?;
+            let entries = &mut cursors
+                .get_mut(&r.cursor)
+                .ok_or(FsError::BadResource)?
+                .entries;
             if r.limit == 0 && !entries.is_empty() {
                 return Err(too_large());
             }
@@ -631,9 +687,6 @@ fn output<'js>(ctx: &Ctx<'js>, state: &FsState, value: Output) -> Result<Value<'
         Output::Number(n) => n.into_js(ctx),
         Output::Text(s) => s.into_js(ctx),
         Output::Bytes(b) => Ok(rquickjs::TypedArray::new(ctx.clone(), b)?.into_value()),
-        Output::StagedBytes(b, _staging) => {
-            Ok(rquickjs::TypedArray::new(ctx.clone(), b)?.into_value())
-        }
         Output::Info(m) => Ok(info(ctx, m)?.into_value()),
         Output::Token(id) => Ok(Class::instance(
             ctx.clone(),
@@ -660,21 +713,10 @@ fn output<'js>(ctx: &Ctx<'js>, state: &FsState, value: Output) -> Result<Value<'
 
 fn sync<'js>(ctx: Ctx<'js>, op: String, request: Object<'js>) -> Result<Value<'js>> {
     let state = state(&ctx)?;
-    let request = snapshot(&ctx, request)?;
-    let _budget =
-        Budget::reserve(state.clone(), staging(&op, &request)).map_err(|e| throw(&ctx, e))?;
-    let value =
-        execute(&state, &op, request, &AtomicBool::new(false)).map_err(|e| throw(&ctx, e))?;
+    let (request, mut budget) = snapshot(&ctx, &state, &op, request)?;
+    let value = execute(&state, &op, request, &AtomicBool::new(false), &mut budget)
+        .map_err(|e| throw(&ctx, e))?;
     output(&ctx, &state, value)
-}
-fn staging(op: &str, r: &Request) -> usize {
-    if matches!(op, "readFile" | "readTextFile") {
-        0
-    } else if op == "read" {
-        r.len as usize
-    } else {
-        r.data.len()
-    }
 }
 
 fn cancellation<'js>(ctx: &Ctx<'js>, token: Option<Object<'js>>) -> Result<Arc<AtomicBool>> {
@@ -700,15 +742,13 @@ fn cancellation<'js>(ctx: &Ctx<'js>, token: Option<Object<'js>>) -> Result<Arc<A
 
 fn dispatch<'js>(
     ctx: &Ctx<'js>,
-    state: Arc<FsState>,
-    bytes: usize,
+    budget: Budget,
     cancel: Arc<AtomicBool>,
-    work: impl FnOnce(&AtomicBool) -> NativeResult<Output> + Send + 'static,
+    work: impl FnOnce(&AtomicBool, &mut Budget) -> NativeResult<Output> + Send + 'static,
 ) -> Result<Value<'js>> {
-    let budget = Budget::reserve(state.clone(), bytes).map_err(|e| throw(ctx, e))?;
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (state, cancel, work, budget);
+        let _ = (cancel, work, budget);
         Err(throw(
             ctx,
             FsError::unsupported("native asynchronous filesystem"),
@@ -727,19 +767,19 @@ fn dispatch<'js>(
             Some(crate::reactor::CancelHandle::Flag(cancel.clone())),
         )?;
         let job = Box::new(move || {
-            let result = work(&cancel);
+            let mut budget = budget;
+            let result = work(&cancel, &mut budget);
             completions.push_resolve(
                 id,
-                Box::new(move |ctx| {
-                    let _budget = budget;
-                    match result {
-                        Ok(value) => Ok(crate::reactor::JsOutcome::Resolve(output(
-                            ctx, &state, value,
-                        )?)),
-                        Err(error) => {
-                            let _ = throw(ctx, error);
-                            Ok(crate::reactor::JsOutcome::Reject(ctx.catch()))
-                        }
+                Box::new(move |ctx| match result {
+                    Ok(value) => Ok(crate::reactor::JsOutcome::Resolve(output(
+                        ctx,
+                        &budget.state,
+                        value,
+                    )?)),
+                    Err(error) => {
+                        let _ = throw(ctx, error);
+                        Ok(crate::reactor::JsOutcome::Reject(ctx.catch()))
                     }
                 }),
             );
@@ -758,12 +798,10 @@ fn asynchronous<'js>(
     token: Option<Object<'js>>,
 ) -> Result<Value<'js>> {
     let state = state(&ctx)?;
-    let request = snapshot(&ctx, request)?;
+    let (request, budget) = snapshot(&ctx, &state, &op, request)?;
     let cancel = cancellation(&ctx, token)?;
-    let bytes = staging(&op, &request);
-    let worker = state.clone();
-    dispatch(&ctx, state, bytes, cancel, move |cancel| {
-        execute(&worker, &op, request, cancel)
+    dispatch(&ctx, budget, cancel, move |cancel, budget| {
+        execute(&state, &op, request, cancel, budget)
     })
 }
 fn resource_sync<'js>(
@@ -779,9 +817,7 @@ fn resource_sync<'js>(
         return Ok(Value::new_undefined(ctx));
     }
     let lease = state.table.acquire(token.id).map_err(|e| throw(&ctx, e))?;
-    let request = snapshot(&ctx, request)?;
-    let _budget =
-        Budget::reserve(state.clone(), staging(&op, &request)).map_err(|e| throw(&ctx, e))?;
+    let (request, _budget) = snapshot(&ctx, &state, &op, request)?;
     let result = resource(lease, &op, request, &AtomicBool::new(false), false)
         .map_err(|e| throw(&ctx, e))?;
     output(&ctx, &state, result)
@@ -799,10 +835,9 @@ fn resource_async<'js>(
         .table
         .acquire(token.borrow().id)
         .map_err(|e| throw(&ctx, e))?;
-    let request = snapshot(&ctx, request)?;
+    let (request, budget) = snapshot(&ctx, &state, &op, request)?;
     let cancel = cancellation(&ctx, cancellation_token)?;
-    let bytes = staging(&op, &request);
-    dispatch(&ctx, state, bytes, cancel, move |cancel| {
+    dispatch(&ctx, budget, cancel, move |cancel, _| {
         resource(lease, &op, request, cancel, true)
     })
 }
@@ -823,11 +858,7 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         )?,
     )?;
     host.set("isWindows", cfg!(windows))?;
-    let path_factory: Function = ctx.eval(concat!(
-        "(",
-        include_str!("../../vaeljs-builtins/src/path.js"),
-        ")"
-    ))?;
+    let path_factory: Function = ctx.eval(vaeljs_builtins::fs::PATH_FACTORY_SOURCE)?;
     let path_host = crate::native::new_null_proto_object(ctx)?;
     path_host.set("isWindows", cfg!(windows))?;
     path_host.set(
@@ -851,7 +882,7 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         return Object.freeze(result);
     })"#)?;
     host.set("path", adapt.call::<_, Object>((path,))?)?;
-    crate::fs_hooks::install(ctx, host)
+    crate::fs_hooks::install(ctx, host, false)
 }
 
 #[cfg(test)]
@@ -888,47 +919,48 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = Arc::new(FsState::new(false));
         let cancel = AtomicBool::new(false);
+        let run = |op, request| {
+            let mut budget = Budget::reserve(&state, 0, false)?;
+            execute(&state, op, request, &cancel, &mut budget)
+        };
         let request = || Request {
             path: dir.path().to_str().unwrap().into(),
             limit: 0,
             ..Default::default()
         };
-        let Output::Number(cursor) = execute(&state, "directoryOpen", request(), &cancel).unwrap()
-        else {
+        let Output::Number(cursor) = run("directoryOpen", request()).unwrap() else {
             panic!("cursor")
         };
         assert!(
-            matches!(execute(&state, "directoryRead", Request {cursor:cursor as usize,..Default::default()}, &cancel),
+            matches!(run("directoryRead", Request {cursor:cursor as usize,..Default::default()}),
             Ok(Output::Entries(entries)) if entries.is_empty())
         );
-        execute(
-            &state,
+        run(
             "directoryClose",
             Request {
                 cursor: cursor as usize,
                 ..Default::default()
             },
-            &cancel,
         )
         .unwrap();
         std::fs::write(dir.path().join("entry"), []).unwrap();
         assert!(matches!(
-            execute(&state, "directoryOpen", request(), &cancel),
+            run("directoryOpen", request()),
             Err(FsError::TooLarge { .. })
         ));
         assert!(state.cursors.lock().unwrap().is_empty());
-        execute(
-            &state,
+        assert!(state.table.is_empty());
+        run(
             "directoryOpen",
             Request {
                 limit: 1,
                 ..request()
             },
-            &cancel,
         )
         .unwrap();
         state.close_all();
         assert!(state.cursors.lock().unwrap().is_empty());
+        assert!(state.table.is_empty());
     }
 
     #[test]
@@ -936,21 +968,24 @@ mod tests {
         let state = Arc::new(FsState::new(false));
         let mut guards = Vec::new();
         for _ in 0..DISPATCH_LIMIT {
-            guards.push(Budget::reserve(state.clone(), 0).unwrap());
+            guards.push(Budget::reserve(&state, 0, false).unwrap());
         }
         assert!(matches!(
-            Budget::reserve(state.clone(), 0),
+            Budget::reserve(&state, 0, false),
             Err(FsError::TooLarge { .. })
         ));
         drop(guards);
-        let guard = Budget::reserve(state.clone(), STAGING_LIMIT).unwrap();
+        let guard = Budget::reserve(&state, STAGING_LIMIT, false).unwrap();
         assert!(matches!(
-            Budget::reserve(state.clone(), 1),
+            Budget::reserve(&state, 1, false),
             Err(FsError::TooLarge { .. })
         ));
         drop(guard);
-        assert_eq!(state.dispatches.load(Ordering::Acquire), 0);
-        assert_eq!(state.staging.load(Ordering::Acquire), 0);
+        let admission = state.admission.lock().unwrap();
+        assert_eq!(admission.dispatches, 0);
+        assert_eq!(admission.buffer_jobs, 0);
+        assert_eq!(admission.staged, 0);
+        assert!(!admission.exclusive);
     }
 
     #[test]

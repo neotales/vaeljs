@@ -595,9 +595,19 @@ test("stalled fetch left running", () => {{
         let report = drop_rt.run_tests().expect("run_tests");
         assert_eq!(report.unsettled, 1, "{report:?}");
     }
-    assert!(started.elapsed() < Duration::from_secs(5));
+    // Debug MSVC runs include slower runtime startup and teardown on CI.
+    let ceiling = if cfg!(all(windows, debug_assertions)) {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(5)
+    };
+    let elapsed = started.elapsed();
     let _ = stop_tx.send(());
     let _ = srv_thread.join();
+    assert!(
+        elapsed < ceiling,
+        "runtime drop took {elapsed:?} (ceiling: {ceiling:?})"
+    );
 }
 
 #[cfg(all(feature = "virtual-fs", feature = "vael-crypto"))]

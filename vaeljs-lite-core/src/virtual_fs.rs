@@ -136,6 +136,7 @@ pub(crate) struct VirtualFs {
     inodes: InodeTable,
     next_inode: InodeId,
     resources: VirtualResourceTable,
+    used_slots: usize,
     pending_closes: Rc<RefCell<Vec<(usize, u64)>>>,
     cursors: BTreeMap<u64, VecDeque<(String, bool)>>,
     next_cursor: u64,
@@ -201,6 +202,7 @@ impl VirtualFs {
             inodes: BTreeMap::new(),
             next_inode: 1,
             resources: VirtualResourceTable::default(),
+            used_slots: 0,
             pending_closes: Rc::new(RefCell::new(Vec::new())),
             cursors: BTreeMap::new(),
             next_cursor: 1,
@@ -552,11 +554,19 @@ impl VirtualFs {
         bytes.resize(len, 0);
         self.replace_bytes(id, bytes, now)
     }
+    fn require_slots(&self, count: usize) -> VfsResult<()> {
+        if count > MAX_HANDLES - self.used_slots {
+            return Err(too_large());
+        }
+        Ok(())
+    }
+
     fn close(&mut self, slot: usize, generation: u64) {
         if let Some(entry) = self.resources.slots.get_mut(slot)
             && entry.generation == generation
             && let Some(resource) = entry.resource.take()
         {
+            self.used_slots -= 1;
             let id = resource.inode;
             self.inodes.get_mut(&id).unwrap().open -= 1;
             self.collect(id);
@@ -678,6 +688,10 @@ fn copy_tree(
     preserve: bool,
     now: f64,
 ) -> VfsResult<()> {
+    if !overwrite && fs.exists(to) {
+        return Err(error("VAEL_FS_ALREADY_EXISTS"));
+    }
+    fs.require_slots(2)?;
     if from == to || to.starts_with(&format!("{from}/")) {
         return Err(error("VAEL_FS_INVALID_ARGUMENT"));
     }
@@ -742,6 +756,21 @@ fn dispatch<'js>(ctx: Ctx<'js>, op: String, request: Object<'js>) -> JsResult<Va
         .map_err(|e| throw(&ctx, e))?
         .unwrap_or_default();
     let now = request.get::<_, Option<f64>>("now")?.unwrap_or(0.0);
+    // These local operations hold the VFS borrow throughout; checking
+    // capacity here reserves their transient slots until dispatch returns.
+    if matches!(
+        op.as_str(),
+        "readFile"
+            | "readTextFile"
+            | "writeFile"
+            | "writeTextFile"
+            | "writeFileAtomic"
+            | "mktemp"
+            | "ensureFile"
+            | "truncate"
+    ) {
+        fs.require_slots(1).map_err(|e| throw(&ctx, e))?;
+    }
     let result: VfsResult<()> = match op.as_str() {
         "chmod" | "chown" | "link" | "ensureLink" | "symlink" | "ensureSymlink" | "readlink"
         | "umask" => Err(error("VAEL_FS_UNSUPPORTED")),
@@ -865,6 +894,7 @@ fn dispatch<'js>(ctx: Ctx<'js>, op: String, request: Object<'js>) -> JsResult<Va
         }
         "open" | "create" => {
             VirtualFs::file_path(&raw).map_err(|e| throw(&ctx, e))?;
+            fs.require_slots(1).map_err(|e| throw(&ctx, e))?;
             let slot = fs.resources.reserve().map_err(|e| throw(&ctx, e))?;
             let create_new = flag(&options, "createNew", false)?;
             if create_new && fs.exists(&path) {
@@ -900,6 +930,7 @@ fn dispatch<'js>(ctx: Ctx<'js>, op: String, request: Object<'js>) -> JsResult<Va
             entry.generation += 1;
             let generation = entry.generation;
             entry.resource = Some(resource);
+            fs.used_slots += 1;
             fs.inodes.get_mut(&id).unwrap().open += 1;
             let pending_closes = Rc::clone(&fs.pending_closes);
             drop(fs);
@@ -915,9 +946,7 @@ fn dispatch<'js>(ctx: Ctx<'js>, op: String, request: Object<'js>) -> JsResult<Va
             return token.into_js(&ctx);
         }
         "directoryOpen" => {
-            if fs.cursors.len() >= MAX_HANDLES {
-                return Err(throw(&ctx, too_large()));
-            }
+            fs.require_slots(1).map_err(|e| throw(&ctx, e))?;
             let limit: usize = request.get("limit")?;
             let entries = fs
                 .entries_limited(&path, limit)
@@ -925,6 +954,7 @@ fn dispatch<'js>(ctx: Ctx<'js>, op: String, request: Object<'js>) -> JsResult<Va
             let id = fs.next_cursor;
             fs.next_cursor += 1;
             fs.cursors.insert(id, entries);
+            fs.used_slots += 1;
             return id.into_js(&ctx);
         }
         "directoryRead" => {
@@ -950,7 +980,13 @@ fn dispatch<'js>(ctx: Ctx<'js>, op: String, request: Object<'js>) -> JsResult<Va
             return array.into_js(&ctx);
         }
         "directoryClose" => {
-            fs.cursors.remove(&request.get::<_, u64>("cursor")?);
+            if fs
+                .cursors
+                .remove(&request.get::<_, u64>("cursor")?)
+                .is_some()
+            {
+                fs.used_slots -= 1;
+            }
             Ok(())
         }
         "mktemp" | "mkdtemp" => {
@@ -1086,7 +1122,6 @@ fn resource_dispatch<'js>(
 /// The shared facade owns all validation, cancellation, streams and traversal.
 /// These adapters only schedule local jobs; no HostReactor exists in this path.
 pub(super) fn object<'js>(ctx: &Ctx<'js>) -> JsResult<Object<'js>> {
-    crate::fs_hooks::install_virtual_web_globals(ctx)?;
     let host = crate::native::new_null_proto_object(ctx)?;
     host.set("sync", Function::new(ctx.clone(), dispatch)?)?;
     host.set(
@@ -1098,11 +1133,7 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> JsResult<Object<'js>> {
         Function::new(ctx.clone(), |_: Value, _: Value| {})?,
     )?;
     host.set("isWindows", false)?;
-    let path_factory: Function = ctx.eval(concat!(
-        "(function(host) { return (",
-        include_str!("../../vaeljs-builtins/src/path.js"),
-        ")(host); })"
-    ))?;
+    let path_factory: Function = ctx.eval(vaeljs_builtins::fs::PATH_FACTORY_SOURCE)?;
     let path_host = crate::native::new_null_proto_object(ctx)?;
     path_host.set("isWindows", false)?;
     path_host.set("readCwd", Function::new(ctx.clone(), || "/")?)?;
@@ -1168,5 +1199,5 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> JsResult<Object<'js>> {
         )?,
     )?;
     crate::native::freeze_native(ctx, &path)?;
-    crate::fs_hooks::install(ctx, host)
+    crate::fs_hooks::install(ctx, host, true)
 }
