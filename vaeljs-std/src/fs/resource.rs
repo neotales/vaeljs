@@ -555,7 +555,15 @@ impl FileLease {
     pub fn unlock(&mut self) -> Result<(), FsError> {
         let r = self.resource()?;
         // Call even when idle so unsupported filesystems still report capability.
-        r.file.unlock().map_err(map_io_error)?;
+        match r.file.unlock() {
+            Ok(()) => {}
+            #[cfg(windows)]
+            Err(err)
+                if !r.locked
+                    && err.raw_os_error()
+                        == Some(windows_sys::Win32::Foundation::ERROR_NOT_LOCKED as i32) => {}
+            Err(err) => return Err(map_io_error(err)),
+        }
         self.resource.as_mut().ok_or(FsError::BadResource)?.locked = false;
         Ok(())
     }

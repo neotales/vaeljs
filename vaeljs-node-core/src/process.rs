@@ -59,7 +59,9 @@ pub fn chdir(path: impl AsRef<Path>) -> Result<(), NodeCoreError> {
 /// Returns a deterministic snapshot of UTF-8 environment `(key, value)` pairs.
 ///
 /// Uses [`std::env::vars_os`] and skips entries whose key or value is not valid
-/// UTF-8 rather than panicking, then sorts entries by key.
+/// UTF-8 rather than panicking. Empty keys, keys containing `=` or NUL (including
+/// Windows drive pseudo-entries), and values containing NUL are skipped. Entries
+/// are then sorted by key and value.
 ///
 /// # Example
 ///
@@ -71,8 +73,18 @@ pub fn chdir(path: impl AsRef<Path>) -> Result<(), NodeCoreError> {
 /// ```
 #[must_use]
 pub fn env_entries() -> Vec<(String, String)> {
-    let mut entries: Vec<(String, String)> = std::env::vars_os()
+    normalize_env_entries(std::env::vars_os())
+}
+
+fn normalize_env_entries(
+    iter: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(String, String)> {
+    let mut entries: Vec<(String, String)> = iter
+        .into_iter()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(k, v)| {
+            !k.is_empty() && !k.contains('=') && !k.contains('\0') && !v.contains('\0')
+        })
         .collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     entries
@@ -185,6 +197,25 @@ pub fn write_stderr(bytes: &[u8]) -> Result<usize, NodeCoreError> {
 mod tests {
     use super::*;
     use crate::error::NodeCoreErrorCode;
+
+    #[test]
+    fn env_entries_filter_invalid_and_sort() {
+        let input = [
+            ("Z", "last"),
+            ("=C:", "drive"),
+            ("=D:", "drive"),
+            ("", "empty"),
+            ("A=B", "equals"),
+            ("A\0B", "nul key"),
+            ("BAD", "nul\0value"),
+            ("A", "first"),
+        ];
+        let entries = normalize_env_entries(input.map(|(k, v)| (k.into(), v.into())));
+        assert_eq!(
+            entries,
+            vec![("A".into(), "first".into()), ("Z".into(), "last".into())]
+        );
+    }
 
     #[test]
     fn env_get_validates_keys() {

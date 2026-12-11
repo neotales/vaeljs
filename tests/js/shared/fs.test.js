@@ -22,7 +22,7 @@ const EXPORTS = [
 ];
 
 const sep = platform === "windows" ? "\\" : "/";
-const join = (a, b) => `${a}${sep}${b}`;
+const join = (a, ...parts) => [a, ...parts.map((part) => (platform === "windows" ? part.replaceAll("/", "\\") : part))].join(sep);
 
 async function withTempDir(fn) {
     const dir = fs.mkdtempSync();
