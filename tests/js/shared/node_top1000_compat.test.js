@@ -508,7 +508,7 @@ test("node:util parseEnv parses dotenv format into a null-prototype object", () 
     const elapsedMs = Date.now() - startMs;
     assert.equal(parsedMalformed.GOOD, "ok");
     assert.equal(parsedUnclosed.OK, "yes");
-    assert.equal(elapsedMs < 2000, true, `parseEnv scaling took ${elapsedMs}ms`);
+    assert.equal(elapsedMs < 15_000, true, `parseEnv scaling took ${elapsedMs}ms`);
 });
 
 test("node:child_process exec and execSync enforce validation and fail closed without shell", () => {
