@@ -88,6 +88,8 @@ pub mod db;
 pub mod error;
 #[cfg(feature = "fmt")]
 pub mod fmt;
+#[cfg(feature = "fs")]
+pub mod fs;
 #[cfg(feature = "os")]
 pub mod os;
 #[cfg(feature = "path")]

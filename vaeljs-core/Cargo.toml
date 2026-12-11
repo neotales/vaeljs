@@ -144,7 +144,7 @@ http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
-vaeljs-builtins = { workspace = true, features = ["assert", "console", "os", "path", "test", "uuid"] }
+vaeljs-builtins = { workspace = true, features = ["assert", "console", "fs", "os", "path", "test", "uuid"] }
 vaeljs-dbapi = { workspace = true, optional = true }
 vaeljs-manifest.workspace = true
 vaeljs-messaging-core = { workspace = true, optional = true }

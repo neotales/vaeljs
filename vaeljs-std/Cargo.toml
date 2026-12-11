@@ -57,7 +57,7 @@ fetch = [
     "dep:zeroize",
 ]
 # Synchronous fail-closed filesystem and ACL/xattr core for `vael:fs` and `vael:fs/acl`.
-fs = ["dep:getrandom", "dep:libc", "dep:thiserror", "dep:windows-sys"]
+fs = ["dep:getrandom", "dep:libc", "dep:thiserror", "dep:windows-sys", "dep:vaeljs-builtins", "vaeljs-builtins/fs", "dep:rustix"]
 # Synchronous HTML5 parsing, CSS selector querying, and DOM manipulation core for `vael:html`.
 html = ["dep:dom_query", "dep:thiserror", "dep:url"]
 # Synchronous HTTP routing, static file resolution, cookie, and policy primitives for `vael:http`.
@@ -91,6 +91,7 @@ template = ["dep:neotales-gotmpl", "dep:neotales-sprig", "dep:serde_json", "dep:
 test-support = []
 
 [dependencies]
+vaeljs-builtins = { workspace = true, optional = true }
 aes = { workspace = true, optional = true }
 aes-gcm = { workspace = true, optional = true }
 bcrypt = { workspace = true, optional = true }
@@ -124,6 +125,7 @@ zeroize = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", optional = true, default-features = false, features = ["fs", "process"] }
 libc = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]

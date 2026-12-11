@@ -102,7 +102,7 @@ vael-freebsd = ["dep:vaeljs-std", "vaeljs-std/freebsd"]
 # native module declaration, and introspection list entry. This enables
 # `vaeljs-std/fs` (and its fallible `getrandom` dependency); `--no-default-features`
 # keeps all of them out.
-vael-fs = ["dep:vaeljs-std", "vaeljs-std/fs"]
+vael-fs = ["dep:vaeljs-std", "vaeljs-std/fs", "dep:vaeljs-builtins", "vaeljs-builtins/fs"]
 # The shared `html` (`vael:html`) synchronous HTML5 parser, CSS selector query,
 # and DOM manipulation module backed by `vaeljs-std/html` (zero Tokio/C deps;
 # works on wasm32 and virtual-fs). `--no-default-features` keeps it out.
@@ -190,7 +190,7 @@ typescript = ["vaeljs-module-policy/typescript"]
 cjs-exports = ["vaeljs-module-policy/cjs-exports"]
 # Bounded in-memory virtual filesystem for module loading and (when configured
 # on `RuntimeOptions`) a safe synchronous `vael:fs` virtual surface. Off by default.
-virtual-fs = []
+virtual-fs = ["dep:vaeljs-builtins", "vaeljs-builtins/fs", "dep:getrandom"]
 # Test-only streaming-read counters and remote transport hooks. Never enabled by
 # a normal build.
 test-support = ["vaeljs-remote?/test-support"]
@@ -212,6 +212,7 @@ vael-db-mssql = ["vael-db", "vaeljs-dbapi/mssql"]
 vael-db-all = ["vael-db-postgres", "vael-db-mysql", "vael-db-mariadb", "vael-db-mssql"]
 
 [dependencies]
+getrandom = { workspace = true, optional = true }
 # The shared `vael:chars` Rust logic is enabled by the `vael-chars` feature.
 vaeljs-builtins = { workspace = true, optional = true }
 vaeljs-manifest = { workspace = true, optional = true }

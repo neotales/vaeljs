@@ -47,6 +47,9 @@ error = []
 # installer, ESM wrappers, and descriptors. Zero engine dependencies and zero
 # I/O; each engine supplies `writeStdout` and `getEnv` hooks.
 fmt = []
+# The shared `vael:fs` export inventory and ECMAScript facade scaffold.
+# Zero engine dependencies and zero I/O.
+fs = []
 # The shared `vael:os` Rust implementation and descriptor. Zero dependencies and
 # zero I/O; exposes pure compile-time target constants (`platform`, `arch`,
 # `WINDOWS`, `LINUX`, `DARWIN`, `FREEBSD`, `UNIX`, `EOL`, `PATH_SEP`, `DIR_SEP`,

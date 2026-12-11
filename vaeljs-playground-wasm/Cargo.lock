@@ -2295,6 +2295,7 @@ dependencies = [
 name = "vaeljs-lite-core"
 version = "0.0.0-alpha.14"
 dependencies = [
+ "getrandom",
  "rquickjs",
  "serde_json",
  "thiserror",
