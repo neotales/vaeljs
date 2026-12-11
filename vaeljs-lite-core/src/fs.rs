@@ -882,7 +882,7 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         return Object.freeze(result);
     })"#)?;
     host.set("path", adapt.call::<_, Object>((path,))?)?;
-    crate::fs_hooks::install(ctx, host, false)
+    crate::fs_hooks::install(ctx, host)
 }
 
 #[cfg(test)]

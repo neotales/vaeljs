@@ -337,6 +337,50 @@ fn sync_and_async_paths_preserve_symlink_parent_lookup() {
     "#);
 }
 
+#[cfg(unix)]
+#[test]
+fn walk_preserves_symlink_parent_lookup() {
+    // Change cwd only for this test's subprocess, not for the other tests.
+    const CHILD: &str = "VAEL_FS_WALK_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let base = tempfile::tempdir().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "walk_preserves_symlink_parent_lookup"])
+            .env(CHILD, "1")
+            .current_dir(base.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        return;
+    }
+    run(r#"
+        const base = fs.cwd();
+        for (const dir of ["sub/target", "other/deep", "other/target"]) {
+            fs.mkdirSync(base + "/" + dir, {recursive: true});
+        }
+        fs.symlinkSync("../other/deep", base + "/sub/link", {type: "dir"});
+        fs.writeTextFileSync(base + "/sub/target/from_lexical.txt", "lexical");
+        fs.writeTextFileSync(base + "/other/target/from_real.txt", "real");
+        const relative = "sub/link/../target";
+        for (const walkRoot of [base + "/" + relative, relative]) {
+            function verify(entries) {
+                assert(entries.length === 2 && entries[0].path === walkRoot, "walk root spelling");
+                const file = entries[1];
+                assert(file.name === "from_real.txt" && file.path === walkRoot + "/from_real.txt", "walk child path");
+                assert(fs.readTextFileSync(file.path) === "real", "walk child content");
+            }
+            verify([...fs.walkSync(walkRoot)]);
+            const entries = [];
+            for await (const entry of fs.walk(walkRoot)) entries.push(entry);
+            verify(entries);
+        }
+    "#);
+}
+
 #[test]
 fn whole_file_reads_can_exceed_staging_limit() {
     run(r#"

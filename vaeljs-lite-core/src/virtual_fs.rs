@@ -1122,6 +1122,10 @@ fn resource_dispatch<'js>(
 /// The shared facade owns all validation, cancellation, streams and traversal.
 /// These adapters only schedule local jobs; no HostReactor exists in this path.
 pub(super) fn object<'js>(ctx: &Ctx<'js>) -> JsResult<Object<'js>> {
+    crate::fs_hooks::install(ctx, host(ctx)?)
+}
+
+pub(super) fn host<'js>(ctx: &Ctx<'js>) -> JsResult<Object<'js>> {
     let host = crate::native::new_null_proto_object(ctx)?;
     host.set("sync", Function::new(ctx.clone(), dispatch)?)?;
     host.set(
@@ -1199,5 +1203,5 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> JsResult<Object<'js>> {
         )?,
     )?;
     crate::native::freeze_native(ctx, &path)?;
-    crate::fs_hooks::install(ctx, host, true)
+    Ok(host)
 }

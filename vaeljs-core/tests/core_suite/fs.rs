@@ -611,6 +611,52 @@ check(fs.readTextFileSync(root + "/real/copy") === "lexical" && !fs.isfileSync(r
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn fs_walk_preserves_symlink_parent_lookup() {
+    // Change cwd only for this test's subprocess, not for the other tests.
+    const CHILD: &str = "VAEL_FS_WALK_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let base = tempfile::tempdir().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "fs::fs_walk_preserves_symlink_parent_lookup"])
+            .env(CHILD, "1")
+            .current_dir(base.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        return;
+    }
+    fixture(
+        r#"
+const base = fs.cwd();
+for (const dir of ["sub/target", "other/deep", "other/target"]) {
+    fs.mkdirSync(base + "/" + dir, {recursive: true});
+}
+fs.symlinkSync("../other/deep", base + "/sub/link", {type: "dir"});
+fs.writeTextFileSync(base + "/sub/target/from_lexical.txt", "lexical");
+fs.writeTextFileSync(base + "/other/target/from_real.txt", "real");
+const relative = "sub/link/../target";
+for (const walkRoot of [base + "/" + relative, relative]) {
+    function verify(entries) {
+        check(entries.length === 2 && entries[0].path === walkRoot, "walk root spelling");
+        const file = entries[1];
+        check(file.name === "from_real.txt" && file.path === walkRoot + "/from_real.txt", "walk child path");
+        check(fs.readTextFileSync(file.path) === "real", "walk child content");
+    }
+    verify([...fs.walkSync(walkRoot)]);
+    const entries = [];
+    for await (const entry of fs.walk(walkRoot)) entries.push(entry);
+    verify(entries);
+}
+"#,
+    );
+}
+
 #[test]
 fn fs_options_reject_reprototyped_exotics() {
     fixture(

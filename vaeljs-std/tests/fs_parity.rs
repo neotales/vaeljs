@@ -28,9 +28,17 @@ fn overwrite_move_refuses_ancestor_and_preserves_tree() {
 }
 
 #[test]
-fn temporary_names_reject_windows_prefixes_and_streams() {
+fn temporary_names_reject_separators_and_windows_colons() {
     let d = tempfile::tempdir().unwrap();
-    for prefix in ["C:pref", "foo:bar", "../x", "a/b", "a\\b"] {
+    for prefix in [
+        "../x",
+        "a/b",
+        "a\\b",
+        #[cfg(windows)]
+        "C:pref",
+        #[cfg(windows)]
+        "foo:bar",
+    ] {
         let options = MakeTempOptions {
             dir: Some(d.path().into()),
             prefix: prefix.into(),
@@ -40,6 +48,26 @@ fn temporary_names_reject_windows_prefixes_and_streams() {
         code(mkdtemp(options), FsErrorCode::InvalidArgument);
     }
     assert_eq!(fs::read_dir(d.path()).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn temporary_names_allow_unix_colons_in_prefix_and_suffix() {
+    let d = tempfile::tempdir().unwrap();
+    let options = MakeTempOptions {
+        dir: Some(d.path().into()),
+        prefix: "run:log-".into(),
+        suffix: ":tmp".into(),
+    };
+    let file = mktemp(options.clone()).unwrap();
+    let dir = mkdtemp(options).unwrap();
+    assert!(file.is_file());
+    assert!(dir.is_dir());
+    for path in [file, dir] {
+        assert_eq!(path.parent(), Some(d.path()));
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("run:log-") && name.ends_with(":tmp"));
+    }
 }
 
 #[test]

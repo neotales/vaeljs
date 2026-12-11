@@ -791,11 +791,20 @@ function installFs(host) {
     function matchesRegex(list, value) {
         return arraySome(list, r => { r.lastIndex = 0; return regexExec(r, value) !== null; });
     }
+    function hasParentSegment(pathname) {
+        return regexTest(host.isWindows ? /(?:^(?:[a-z]:)?|[/\\])\.\.(?:$|[/\\])/i : /(?:^|\/)\.\.(?:$|\/)/, pathname);
+    }
+    function appendLookupChild(parent, name) {
+        if (regexTest(host.isWindows ? /[/\\]$/ : /\/$/, parent)) return parent + name;
+        return parent + (host.isWindows ? "\\" : "/") + name;
+    }
     function* walkEffects(root, opts, prune, budget = { count: 0 }, missing = false, initialMeta) {
         const maxDepth = opts.maxDepth ?? 64;
         const visited = new NativeSet();
         const emitted = new NativeSet();
-        const stack = record([{ path: root, depth: 0, canonicalPath: undefined }]);
+        // Glob matching retains its lexical paths; walk preserves native traversal.
+        const preserveParents = root.nativeLookup && hasParentSegment(root.path);
+        const stack = record([{ path: root.path, lookup: root.lookup, depth: 0, canonicalPath: undefined }]);
         try {
             if (++budget.count > 65536) throw failure("TOO_LARGE");
             while (stack.length) {
@@ -803,14 +812,14 @@ function installFs(host) {
                 let meta;
                 try {
                     if (current.depth === 0 && initialMeta !== undefined) meta = initialMeta;
-                    else meta = yield ["lstat", { path: current.path, options: {} }];
+                    else meta = yield ["lstat", { path: current.lookup, options: {} }];
                 }
                 catch (error) { if (missing && isNotFoundError(error)) continue; throw error; }
                 let emittedPath = current.canonicalPath ?? current.path;
                 if (meta.isSymlink && opts.followSymlinks) {
-                    try { meta = yield ["stat", { path: current.path, options: {} }]; }
+                    try { meta = yield ["stat", { path: current.lookup, options: {} }]; }
                     catch (error) { if (missing && isNotFoundError(error)) continue; throw error; }
-                    if (opts.canonicalize !== false) emittedPath = yield ["realpath", { path: current.path, options: {} }];
+                    if (opts.canonicalize !== false) emittedPath = yield ["realpath", { path: current.lookup, options: {} }];
                 }
                 const entry = dirEntry({
                     name: pathOps.basename(emittedPath) || emittedPath,
@@ -830,7 +839,7 @@ function installFs(host) {
                 if (opts.followSymlinks) {
                     const d = descriptor(meta, "identity");
                     let identity = d && own(d, "value") ? d.value : undefined;
-                    if (typeof identity !== "string" || !identity) identity = yield ["realpath", { path: current.path, options: {} }];
+                    if (typeof identity !== "string" || !identity) identity = yield ["realpath", { path: current.lookup, options: {} }];
                     if (typeof identity !== "string" || !identity) throw failure("UNSUPPORTED");
                     if (setHas(visited, identity)) continue;
                     setAdd(visited, identity);
@@ -838,32 +847,42 @@ function installFs(host) {
                 if (hardDepth) {
                     // A zero-cap acquisition probes for a first child without
                     // materializing descendants beyond the safety depth.
-                    yield* directory(current.path, 0);
+                    yield* directory(current.lookup, 0);
                     continue;
                 }
                 let children;
-                try { children = yield* directory(current.path, 65536 - budget.count); }
+                try { children = yield* directory(current.lookup, 65536 - budget.count); }
                 catch (error) { if (missing && isNotFoundError(error)) continue; throw error; }
                 budget.count += children.length;
-                for (let i = children.length - 1; i >= 0; i--) push(stack, {
-                    path: pathOps.join(current.path, children[i].name), depth: current.depth + 1,
-                    canonicalPath: emittedPath === current.path ? undefined : pathOps.join(emittedPath, children[i].name),
-                });
+                for (let i = children.length - 1; i >= 0; i--) {
+                    const name = children[i].name;
+                    const display = preserveParents ? appendLookupChild(current.path, name) : pathOps.join(current.path, name);
+                    push(stack, {
+                        path: display,
+                        lookup: root.nativeLookup ? appendLookupChild(current.lookup, name) : display,
+                        depth: current.depth + 1,
+                        canonicalPath: emittedPath === current.path ? undefined : pathOps.join(emittedPath, name),
+                    });
+                }
             }
         } catch (error) {
             if (weakHas(walkErrors, error)) throw error;
-            throw new WalkError(hostError(error), root);
+            throw new WalkError(hostError(error), root.path);
         } finally { stack.length = 0; setClear(visited); setClear(emitted); }
     }
     function* walkStart(args) {
         arity(args, 1, 2);
         const raw = path(args[0]);
         const opts = options(args[1], walkKeys);
-        let meta;
-        try { meta = yield ["lstat", { path: raw, options: {} }]; }
+        let lookup, meta;
+        try {
+            // Anchor once, but let the backend interpret or reject parent segments.
+            lookup = anchorNativePath(raw);
+            meta = yield ["lstat", { path: lookup, options: {} }];
+        }
         catch (error) { throw new WalkError(hostError(error), raw); }
-        const root = pathOps.normalize(raw);
-        yield* walkEffects(root, opts, undefined, undefined, false, raw === root ? meta : undefined);
+        const display = hasParentSegment(raw) ? pathOps.stripTrailing(raw) : pathOps.normalize(raw);
+        yield* walkEffects({ path: display, lookup, nativeLookup: true }, opts, undefined, undefined, false, meta);
     }
     const compileGlob = createFsGlob(failure, host.encode, host.isWindows);
     function* globStart(args) {
@@ -902,7 +921,7 @@ function installFs(host) {
         if (!exists.isDirectory && !(exists.isSymlink && opts.followSymlinks) && search !== matcher.literal) {
             throw new WalkError(failure("NOT_A_DIRECTORY"), search);
         }
-        const walk = walkEffects(search, record({ ...opts, maxDepth: Infinity, includeSymlinks: true }), prune, { count: search === root ? 0 : 1 }, true, exists);
+        const walk = walkEffects({ path: search, lookup: search, nativeLookup: false }, record({ ...opts, maxDepth: Infinity, includeSymlinks: true }), prune, { count: search === root ? 0 : 1 }, true, exists);
         let step = generatorNext(walk);
         try {
             while (!step.done) {

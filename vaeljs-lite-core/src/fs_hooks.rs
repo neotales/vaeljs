@@ -5,7 +5,7 @@ use rquickjs::{Ctx, Function, Object, Result, TypedArray, Value, qjs};
 use vaeljs_builtins::web_intrinsics::{STREAM_WEB_JS, WEB_GLOBALS_JS};
 
 /// Reuse Web implementations without installing their intrinsics as globals.
-fn private_web<'js>(ctx: &Ctx<'js>, virtual_fs: bool) -> Result<Object<'js>> {
+fn private_web<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let streams: Object = ctx.eval(format!(
         "{}{}\nreturn streamWebMod; }})()",
         r#"(function() {
@@ -70,16 +70,6 @@ fn private_web<'js>(ctx: &Ctx<'js>, virtual_fs: bool) -> Result<Object<'js>> {
     let private_globals: Object = ctx.eval("Object.create(globalThis)")?;
     let factory: Function = factory.call((private_globals.clone(),))?;
     factory.call::<_, ()>((modules,))?;
-    if virtual_fs {
-        // Preserve the VFS cancellation entry point without exposing its
-        // AbortSignal or the filesystem's other intrinsic constructors.
-        ctx.globals().prop(
-            "AbortController",
-            rquickjs::object::Property::from(private_globals.get::<_, Value>("AbortController")?)
-                .writable()
-                .configurable(),
-        )?;
-    }
     hooks.set("constructors", private_globals)?;
     Ok(hooks)
 }
@@ -113,22 +103,30 @@ fn url_parts<'js>(ctx: Ctx<'js>, input: String) -> Result<Object<'js>> {
 }
 
 /// Install while the realm is pristine, never on first user access.
-pub(super) fn install<'js>(
-    ctx: &Ctx<'js>,
-    host: Object<'js>,
-    virtual_fs: bool,
-) -> Result<Object<'js>> {
+pub(super) fn install<'js>(ctx: &Ctx<'js>, host: Object<'js>) -> Result<Object<'js>> {
     let state = ctx
         .userdata::<crate::vael::VaelState>()
         .ok_or(rquickjs::Error::Unknown)?;
+    let virtual_fs = state.in_virtual_fs;
     let public_hooks = state.fs_signal_hooks.borrow().clone();
+    drop(state);
     let (hooks, constructors) = if let Some(hooks) = public_hooks {
         (hooks.restore(ctx)?, ctx.globals())
     } else {
-        let hooks = private_web(ctx, virtual_fs)?;
+        let hooks = private_web(ctx)?;
         let constructors = hooks.get("constructors")?;
         (hooks, constructors)
     };
+    install_with_web(ctx, host, hooks, constructors, virtual_fs)
+}
+
+fn install_with_web<'js>(
+    ctx: &Ctx<'js>,
+    host: Object<'js>,
+    hooks: Object<'js>,
+    constructors: Object<'js>,
+    virtual_fs: bool,
+) -> Result<Object<'js>> {
     host.set("signalBrand", hooks.get::<_, Value>("signalBrand")?)?;
     host.set("signalSubscribe", hooks.get::<_, Value>("signalSubscribe")?)?;
     let plain = Object::new(ctx.clone())?;
@@ -176,4 +174,16 @@ fn decode<'js>(ctx: Ctx<'js>, value: Value<'js>) -> Result<String> {
 
 fn bytes<'js>(ctx: Ctx<'js>, value: Value<'js>, copy: bool) -> Result<Value<'js>> {
     crate::native::fs_uint8_alias(&ctx, &value, copy)
+}
+
+#[cfg(all(test, feature = "virtual-fs"))]
+pub(super) fn virtual_fs_abort_fixture<'js>(
+    ctx: &Ctx<'js>,
+) -> Result<(Object<'js>, Function<'js>)> {
+    let hooks = private_web(ctx)?;
+    let constructors: Object = hooks.get("constructors")?;
+    let controller = constructors.get("AbortController")?;
+    let host = crate::virtual_fs::host(ctx)?;
+    let fs = install_with_web(ctx, host, hooks, constructors, true)?;
+    Ok((fs, controller))
 }

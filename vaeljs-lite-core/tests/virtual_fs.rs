@@ -212,12 +212,12 @@ if (!fs.isfileSync("/occupied/old") || fs.readTextFileSync("/occupied/new") !== 
 
 #[cfg(feature = "virtual-fs")]
 #[test]
-fn virtual_fs_local_streams_abort_and_handle_streams() {
+fn virtual_fs_local_streams_and_handle_streams_without_web_globals() {
     run_vfs(
         r#"
 import * as fs from "vael:fs";
 function check(ok, message) { if (!ok) throw new Error(message); }
-for (const name of ["URL", "ReadableStream", "WritableStream", "AbortSignal"]) {
+for (const name of ["URL", "ReadableStream", "WritableStream", "AbortSignal", "AbortController"]) {
     check(globalThis[name] === undefined, "unexpected global: " + name);
 }
 const seed = fs.createSync("/seed");
@@ -232,25 +232,6 @@ await promise;
 check(await fs.readTextFile("/stream") === "AB", "stream write");
 await fs.writeTextFile("/text", new ReadableStream({start(c) { c.enqueue("hello"); c.close(); }}));
 check(fs.readTextFileSync("/text") === "hello", "text stream");
-const pre = new AbortController();
-pre.abort("pre");
-let aborted = false;
-try { await fs.writeTextFile("/pre", "bad", {signal: pre.signal}); } catch(e) { aborted = e.code === "VAEL_FS_ABORTED" && e.cause === "pre"; }
-check(aborted && !fs.isfileSync("/pre"), "pre-abort mutated");
-const controller = new AbortController();
-let cancelled = false;
-const pending = new ReadableStream({
-    start(c) { c.enqueue(new Uint8Array([67])); },
-    pull() { return new Promise(() => {}); },
-    cancel() { cancelled = true; },
-});
-const writing = fs.writeFile("/partial", pending, {signal: controller.signal});
-for (let i = 0; i < 100 && (!fs.isfileSync("/partial") || fs.statSync("/partial").size === 0); i++) await Promise.resolve();
-check(fs.statSync("/partial").size === 1, "first chunk never committed");
-controller.abort("mid");
-aborted = false;
-try { await writing; } catch(e) { aborted = e.code === "VAEL_FS_ABORTED" && e.cause === "mid"; }
-check(aborted && cancelled && fs.readTextFileSync("/partial") === "C", "mid-stream abort");
 const output = fs.createSync("/output");
 const writer = output.writable.getWriter();
 await writer.write(new Uint8Array([88, 89]));
@@ -289,6 +270,15 @@ const sync = [...fs.walkSync("/tree")].map(e => e.path);
 const asyncEntries = [];
 for await (const entry of fs.walk("/tree")) asyncEntries.push(entry.path);
 check(JSON.stringify(sync) === JSON.stringify(asyncEntries) && sync.length === 3, "walk mismatch");
+for (const raw of ["/tree/../other", "tree/../other"]) {
+    const invalidRoot = e => e instanceof fs.WalkError && e.root === raw && e.code === "VAEL_FS_INVALID_PATH";
+    let rejected = false;
+    try { fs.walkSync(raw).next(); } catch (e) { rejected = invalidRoot(e); }
+    check(rejected, "sync walk accepted parent segment");
+    rejected = false;
+    try { await fs.walk(raw).next(); } catch (e) { rejected = invalidRoot(e); }
+    check(rejected, "async walk accepted parent segment");
+}
 const glob = [...fs.expandGlobSync("**/*.txt", {root: "/tree"})];
 check(glob.length === 1 && glob[0].path === "/tree/sub/a.txt", "sync glob");
 const asyncGlob = [];

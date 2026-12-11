@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { types } from "node:util";
 import { posix, win32 } from "node:path";
 
@@ -79,13 +80,71 @@ test("walk validates raw roots before lexical normalization", async () => {
         const f = fixture();
         const sync = f.host.sync;
         f.host.sync = (op, request) => {
-            if (op === "lstat" && request.path === raw) throw code("INVALID_PATH");
+            if (op === "lstat" && /(?:^|\/)\.\.(?:\/|$)/.test(request.path)) throw code("INVALID_PATH");
             return sync(op, request);
         };
         f.host.async = async (op, request) => f.host.sync(op, request);
         assert.throws(() => f.fs.walkSync(raw).next(), coded("INVALID_PATH"));
         await assert.rejects(f.fs.walk(raw).next(), coded("INVALID_PATH"));
     }
+});
+test("walk enumerates and emits native symlink-parent paths", { skip: process.platform === "win32" }, async () => {
+    const base = mkdtempSync(posix.join(tmpdir(), "vael-walk-"));
+    try {
+        for (const dir of ["sub/target", "other/deep", "other/target"]) {
+            mkdirSync(base + "/" + dir, { recursive: true });
+        }
+        symlinkSync("../other/deep", base + "/sub/link");
+        writeFileSync(base + "/sub/target/from_lexical.txt", "lexical");
+        writeFileSync(base + "/other/target/from_real.txt", "real");
+        const f = fixture();
+        const lookups = [];
+        let cwd = base;
+        function sync(op, request) {
+            switch (op) {
+                case "cwd": return cwd;
+                case "lstat": {
+                    lookups.push(request.path);
+                    let info;
+                    try { info = lstatSync(request.path); }
+                    catch (error) { if (error.code === "ENOENT") throw code("NOT_FOUND"); throw error; }
+                    return metadata(info.isDirectory() ? "dir" : "file");
+                }
+                case "directoryOpen": return readdirSync(request.path, { withFileTypes: true });
+                case "directoryRead": return request.cursor.splice(0, request.limit).map(entry => ({
+                    name: entry.name, ...metadata(entry.isDirectory() ? "dir" : "file"),
+                }));
+                case "directoryClose": return;
+                case "readTextFile": return readFileSync(request.path);
+                default: throw Error("Unexpected operation: " + op);
+            }
+        }
+        const fs = install({ ...f.host, sync, async: async (op, request) => sync(op, request) });
+        const root = base + "/sub/link/../target";
+        const child = root + "/from_real.txt";
+        for (const isSync of [true, false]) {
+            lookups.length = 0;
+            const absolute = isSync ? [...fs.walkSync(root + "//")] : await collect(fs.walk(root + "//"));
+            assert.deepEqual(paths(absolute), [root, child]);
+            assert.deepEqual(lookups, [root + "//", root + "//from_real.txt"]);
+            assert.equal(fs.readTextFileSync(absolute[1].path), "real");
+
+            // Construction is lazy; changes after the first advance must not retarget children.
+            cwd = base + "/sub";
+            const relative = isSync ? fs.walkSync("sub/link/../target") : fs.walk("sub/link/../target");
+            cwd = base;
+            assert.equal((await relative.next()).value.path, "sub/link/../target");
+            cwd = base + "/sub";
+            const tail = isSync ? [...relative] : await collect(relative);
+            assert.deepEqual(paths(tail), ["sub/link/../target/from_real.txt"]);
+
+            const missing = base + "/sub/link/../missing";
+            const walkError = error => error instanceof fs.WalkError &&
+                error.root === missing && error.cause instanceof fs.NotFoundError && coded("NOT_FOUND")(error);
+            if (isSync) assert.throws(() => fs.walkSync(missing).next(), walkError);
+            else await assert.rejects(fs.walk(missing).next(), walkError);
+        }
+    } finally { rmSync(base, { recursive: true, force: true }); }
 });
 test("options reject re-prototyped exotics without consulting toStringTag", () => {
     const f = fixture();

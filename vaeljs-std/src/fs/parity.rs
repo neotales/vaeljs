@@ -717,7 +717,7 @@ fn temp_path(options: &MakeTempOptions) -> Result<PathBuf, FsError> {
     }
     name.push_str(&options.suffix);
     let mut components = Path::new(&name).components();
-    if name.contains(':')
+    if (cfg!(windows) && name.contains(':'))
         || !matches!(components.next(), Some(std::path::Component::Normal(_)))
         || components.next().is_some()
     {

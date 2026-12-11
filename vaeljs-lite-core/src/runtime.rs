@@ -4747,6 +4747,59 @@ fn caught_message(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "virtual-fs")]
+    #[test]
+    fn virtual_fs_cancels_writes_with_host_supplied_signals() {
+        // VFS disables node-compat even when opted in. Supply the private
+        // constructor lexically, without publishing it to the test realm.
+        let runtime =
+            Runtime::with_options(RuntimeOptions::new().with_virtual_fs(Default::default()))
+                .expect("VFS runtime");
+        runtime.ctx().with(|ctx| {
+            let fixture = crate::fs_hooks::virtual_fs_abort_fixture(&ctx).unwrap();
+            let test: Function = ctx
+                .eval(
+                    r#"(async (fs, AbortController) => {
+function check(ok, message) { if (!ok) throw new Error(message); }
+check(globalThis.AbortController === undefined, "controller leaked");
+async function expectAbort(writing, reason) {
+    let error;
+    try { await writing; } catch (e) { error = e; }
+    check(error?.code === "VAEL_FS_ABORTED" && error.cause === reason, "wrong abort error");
+}
+const pre = new AbortController();
+pre.abort("pre");
+await expectAbort(fs.writeTextFile("/pre", "bad", {signal: pre.signal}), "pre");
+check(!fs.isfileSync("/pre"), "pre-abort mutated");
+fs.createSync("/seed").close();
+const seed = fs.openSync("/seed");
+const ReadableStream = seed.readable.constructor;
+seed.close();
+const controller = new AbortController();
+let cancelled = false;
+const pending = new ReadableStream({
+    start(c) { c.enqueue(new Uint8Array([67])); },
+    pull() { return new Promise(() => {}); },
+    cancel() { cancelled = true; },
+});
+const writing = fs.writeFile("/partial", pending, {signal: controller.signal});
+for (let i = 0; i < 100 && (!fs.isfileSync("/partial") || fs.statSync("/partial").size === 0); i++) await Promise.resolve();
+check(fs.statSync("/partial").size === 1, "first chunk never committed");
+controller.abort("mid");
+await expectAbort(writing, "mid");
+check(cancelled && fs.readTextFileSync("/partial") === "C", "mid-stream abort");
+})"#,
+                )
+                .catch(&ctx)
+                .unwrap();
+            test.call::<_, Promise>(fixture)
+                .unwrap()
+                .finish::<()>()
+                .catch(&ctx)
+                .unwrap();
+        });
+    }
+
     #[test]
     fn freed_promise_address_reuse_does_not_remove_a_retained_rejection() {
         let mut runtime = Runtime::new().expect("runtime");
