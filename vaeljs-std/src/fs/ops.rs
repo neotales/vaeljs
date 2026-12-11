@@ -85,6 +85,12 @@ pub(crate) fn validate_path(path: &Path) -> Result<(), FsError> {
             source: None,
         });
     }
+    if os.to_str().is_none() {
+        return Err(FsError::InvalidPath {
+            reason: "path encoding is invalid",
+            source: None,
+        });
+    }
     Ok(())
 }
 
@@ -98,7 +104,7 @@ fn has_trailing_dot_segment(path: &Path) -> bool {
 
 /// Normalizes a path for `lstat` and `remove` so trailing directory separators
 /// do not cause the OS to follow a symbolic link to a directory.
-fn normalize_no_follow_path(path: &Path) -> Result<Cow<'_, Path>, FsError> {
+pub(crate) fn normalize_no_follow_path(path: &Path) -> Result<Cow<'_, Path>, FsError> {
     if has_trailing_dot_segment(path) {
         return Err(FsError::InvalidPath {
             reason: "path must not end with a trailing '.' segment",
@@ -254,7 +260,7 @@ fn windows_same_file_handles(a: &File, b: &File) -> io::Result<bool> {
     Ok(vol_a == vol_b && high_a == high_b && low_a == low_b)
 }
 
-fn is_same_file(
+pub(crate) fn is_same_file(
     from: &Path,
     src_file: Option<&File>,
     src_meta: &Metadata,
@@ -424,7 +430,11 @@ fn create_unique_temp_file(parent: &Path) -> Result<(FileCleanupGuard, File), Fs
             use std::os::unix::fs::OpenOptionsExt;
             open_opts.mode(0o600);
         }
-        match open_opts.open(&candidate) {
+        let opened = {
+            let _gate = super::creation_gate();
+            open_opts.open(&candidate)
+        };
+        match opened {
             Ok(file) => return Ok((FileCleanupGuard::new(candidate), file)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(map_io_error(err)),
@@ -663,9 +673,12 @@ pub fn write_file(
         .append(options.append)
         .truncate(!options.append && !options.create_new);
 
-    let mut file = open_opts
-        .open(path)
-        .map_err(|err| map_open_file_error(path, err))?;
+    let mut file = {
+        let _gate = super::creation_gate();
+        open_opts
+            .open(path)
+            .map_err(|err| map_open_file_error(path, err))?
+    };
     file.write_all(bytes.as_ref()).map_err(map_io_error)?;
     Ok(())
 }
@@ -798,27 +811,7 @@ pub fn write_file_atomic(
         }
         guard.disarm();
     } else {
-        match fs::hard_link(guard.path(), path) {
-            Ok(()) => {
-                let _ = fs::remove_file(guard.path());
-                guard.disarm();
-            }
-            Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-                match fs::symlink_metadata(path) {
-                    Ok(_) => {
-                        return Err(FsError::AlreadyExists {
-                            source: io::Error::from(io::ErrorKind::AlreadyExists),
-                        });
-                    }
-                    Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => {
-                        fs::rename(guard.path(), path).map_err(map_io_error)?;
-                        guard.disarm();
-                    }
-                    Err(meta_err) => return Err(map_io_error(meta_err)),
-                }
-            }
-            Err(err) => return Err(map_io_error(err)),
-        }
+        super::parity::publish_exclusive(guard.path(), path)?;
     }
 
     #[cfg(unix)]
@@ -1059,7 +1052,7 @@ fn join_platform(parent: &str, name: &str) -> String {
     out
 }
 
-fn system_time_from_unix_secs(secs: f64) -> Result<SystemTime, FsError> {
+pub(crate) fn system_time_from_unix_secs(secs: f64) -> Result<SystemTime, FsError> {
     if !secs.is_finite() {
         return Err(FsError::InvalidArgument {
             reason: "timestamp must be a finite number of Unix seconds",
@@ -1091,17 +1084,25 @@ fn system_time_from_unix_secs(secs: f64) -> Result<SystemTime, FsError> {
     })
 }
 
-fn open_for_utimes(path: &Path) -> Result<File, FsError> {
+pub(crate) fn open_for_utimes(path: &Path) -> Result<File, FsError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+        };
+        return OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .map_err(map_io_error);
+    }
+    #[cfg(not(windows))]
     match OpenOptions::new().write(true).open(path) {
         Ok(file) => Ok(file),
         Err(err) => {
-            // Windows `File::set_times` needs `FILE_WRITE_ATTRIBUTES`, which
-            // `write(true)` grants for regular files. Directories and read-only
-            // files often refuse that open. A read-only open still lets Unix
-            // `futimens` succeed for entries the process owns. Windows
-            // directories still fail: opening them needs
-            // `FILE_FLAG_BACKUP_SEMANTICS`, which std does not expose without
-            // unsafe.
+            // A read-only Unix open still lets futimens succeed for entries
+            // owned by this process. Windows uses explicit attribute access above.
             let retry = err.kind() == io::ErrorKind::PermissionDenied
                 || err.kind() == io::ErrorKind::IsADirectory
                 || fs::symlink_metadata(path)
@@ -1120,11 +1121,8 @@ fn open_for_utimes(path: &Path) -> Result<File, FsError> {
 /// seconds and pre-epoch (negative) timestamps are accepted. Non-finite values
 /// fail with [`crate::fs::FsErrorCode::InvalidArgument`].
 ///
-/// Regular files are opened with [`OpenOptions::write`] so Windows receives
-/// `FILE_WRITE_ATTRIBUTES`. Directories fall back to a read-only open. That
-/// succeeds on Unix for directories the process owns. On Windows, directory
-/// timestamps may fail with [`crate::fs::FsErrorCode::PermissionDenied`]
-/// because `std` cannot set `FILE_FLAG_BACKUP_SEMANTICS` without `unsafe`.
+/// Windows uses write-attributes access and directory backup semantics. Unix
+/// retries read-only open for owned directories and readonly files.
 ///
 /// # Example
 ///
@@ -1335,6 +1333,7 @@ pub fn read_dir_recursive_with_limits(
 pub fn mkdir(path: impl AsRef<Path>, options: MkdirOptions) -> Result<(), FsError> {
     let path = path.as_ref();
     validate_path(path)?;
+    let _gate = super::creation_gate();
 
     if options.recursive {
         fs::create_dir_all(path).map_err(map_io_error)
@@ -1532,9 +1531,12 @@ pub fn copy_file(
             dst_opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
 
-        let mut dst = dst_opts
-            .open(to)
-            .map_err(|err| map_copy_dest_open_error(to, err))?;
+        let mut dst = {
+            let _gate = super::creation_gate();
+            dst_opts
+                .open(to)
+                .map_err(|err| map_copy_dest_open_error(to, err))?
+        };
         let dst_meta = dst.metadata().map_err(map_io_error)?;
         if is_symlink_or_reparse(&dst_meta) {
             return Err(FsError::InvalidPath {
@@ -1585,9 +1587,12 @@ pub fn copy_file(
         dst_opts.mode((src_meta.mode() & 0o777) | 0o200);
     }
 
-    let dst = dst_opts
-        .open(to)
-        .map_err(|err| map_open_file_error(to, err))?;
+    let dst = {
+        let _gate = super::creation_gate();
+        dst_opts
+            .open(to)
+            .map_err(|err| map_open_file_error(to, err))?
+    };
     let mut guard = FileCleanupGuard::new(to.to_path_buf());
     {
         let mut dst = dst;
@@ -1624,7 +1629,9 @@ pub fn realpath(path: impl AsRef<Path>) -> Result<PathBuf, FsError> {
     let path = path.as_ref();
     validate_path(path)?;
 
-    fs::canonicalize(path).map_err(map_io_error)
+    let resolved = fs::canonicalize(path).map_err(map_io_error)?;
+    super::parity::path_string(&resolved)?;
+    Ok(resolved)
 }
 
 /// Checks caller accessibility for `path` against a bitmask of [`F_OK`],
@@ -1703,6 +1710,7 @@ pub fn symlink(
     let link_path = link_path.as_ref();
     validate_path(target)?;
     validate_path(link_path)?;
+    let _gate = super::creation_gate();
 
     #[cfg(unix)]
     {
@@ -1784,60 +1792,31 @@ pub fn truncate(path: impl AsRef<Path>, len: u64) -> Result<(), FsError> {
     file.set_len(len).map_err(map_io_error)
 }
 
-fn lexical_normalize_abs(path: &Path) -> PathBuf {
+pub(crate) fn resolve_path_for_descendant_check(path: &Path) -> Result<PathBuf, FsError> {
     use std::path::Component;
+    let absolute = std::path::absolute(path).map_err(map_io_error)?;
     let mut out = PathBuf::new();
-    for comp in path.components() {
+    // Resolve each existing component BEFORE processing a following "..".
+    // Lexically collapsing "alias/.." first can miss a directory descendant.
+    for comp in absolute.components() {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
                 out.pop();
             }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-fn resolve_path_for_descendant_check(path: &Path) -> Result<PathBuf, FsError> {
-    let abs = lexical_normalize_abs(&std::path::absolute(path).map_err(map_io_error)?);
-    let mut probe = abs.as_path();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-
-    loop {
-        match fs::symlink_metadata(probe) {
-            Ok(_) => {
-                let mut resolved = fs::canonicalize(probe).map_err(map_io_error)?;
-                for component in tail.into_iter().rev() {
-                    if component == ".." {
-                        resolved.pop();
-                    } else if component != "." {
-                        resolved.push(component);
-                    }
+            other => {
+                out.push(other.as_os_str());
+                match fs::canonicalize(&out) {
+                    Ok(resolved) => out = resolved,
+                    // A missing tail (including a terminal dangling link) can
+                    // still be replaced no-follow; existing ancestors resolved.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(map_io_error(e)),
                 }
-                return Ok(resolved);
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                let Some(name) = probe.file_name() else {
-                    let mut resolved = abs.clone();
-                    for component in tail.into_iter().rev() {
-                        if component == ".." {
-                            resolved.pop();
-                        } else if component != "." {
-                            resolved.push(component);
-                        }
-                    }
-                    return Ok(resolved);
-                };
-                tail.push(name.to_os_string());
-                let Some(parent) = probe.parent() else {
-                    return Ok(abs);
-                };
-                probe = parent;
-            }
-            Err(err) => return Err(map_io_error(err)),
         }
     }
+    Ok(out)
 }
 
 /// Copies a file, symbolic link, or directory tree from `src` to `dest`
@@ -1958,11 +1937,11 @@ fn cp_recursive(
                         } else {
                             fs::remove_file(dest).map_err(map_io_error)?;
                         }
-                        fs::create_dir(dest).map_err(map_io_error)?;
+                        mkdir(dest, MkdirOptions::default())?;
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    fs::create_dir(dest).map_err(map_io_error)?;
+                    mkdir(dest, MkdirOptions::default())?;
                 }
                 Err(err) => return Err(map_io_error(err)),
             }
