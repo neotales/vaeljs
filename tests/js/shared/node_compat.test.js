@@ -109,7 +109,10 @@ test("node:* stays isolated from vael:* registry, globals, and bare names", asyn
 
     assert.strictEquals(globalThis.process, undefined);
     assert.strictEquals(globalThis.Buffer, undefined);
-    assert.strictEquals(globalThis.URL, undefined);
+    assert.strictEquals(globalThis.global, undefined);
+    assert.strictEquals(globalThis.setImmediate, undefined);
+    assert.strictEquals(typeof globalThis.URL, "function");
+    assert.strictEquals(typeof globalThis.fetch, "function");
 
     for (const bare of [
         "fs",

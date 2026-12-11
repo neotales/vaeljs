@@ -41,12 +41,19 @@ env = ["dep:indexmap", "dep:neotales-env", "dep:thiserror"]
 exec = ["dep:libc", "dep:thiserror"]
 # Synchronous SSRF-guarded HTTP fetch and streaming atomic download core for `vael:fetch`.
 fetch = [
+    "dep:brotli",
+    "dep:flate2",
+    "dep:libc",
+    "dep:rustls",
+    "dep:rustls-pki-types",
     "dep:serde",
     "dep:serde_json",
     "dep:sha2",
     "dep:thiserror",
     "dep:ureq",
     "dep:url",
+    "dep:webpki-roots",
+    "dep:windows-sys",
     "dep:zeroize",
 ]
 # Synchronous fail-closed filesystem and ACL/xattr core for `vael:fs` and `vael:fs/acl`.
@@ -89,6 +96,7 @@ aes-gcm = { workspace = true, optional = true }
 bcrypt = { workspace = true, optional = true }
 blake2 = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
+brotli = { workspace = true, optional = true }
 cbc = { workspace = true, optional = true }
 dom_query = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
@@ -102,6 +110,8 @@ neotales-sprig = { workspace = true, optional = true }
 neotales-keepass = { workspace = true, optional = true }
 neotales-ssh = { workspace = true, optional = true }
 pbkdf2 = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
 scrypt = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -109,6 +119,7 @@ sha2 = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 ureq = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 

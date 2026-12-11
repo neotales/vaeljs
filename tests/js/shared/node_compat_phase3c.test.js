@@ -68,7 +68,8 @@ test("node:url legacy parse, format, and resolve", () => {
     assert.strictEquals(parseErr.code, "ERR_INVALID_ARG_TYPE");
     const tooLong = assert.throws(() => parse("http://example.com/" + "a".repeat(70000)), RangeError);
     assert.strictEquals(tooLong.code, "ERR_OUT_OF_RANGE");
-    assert.strictEquals(globalThis.URL, undefined);
+    assert.strictEquals(typeof globalThis.URL, "function");
+    assert.strictEquals(globalThis.URL, URL);
 });
 
 test("node:util debuglog honors NODE_DEBUG sections", () => {

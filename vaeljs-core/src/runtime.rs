@@ -501,14 +501,28 @@ impl LoadedModule {
 
 /// Async cancellation signal for a V8 worker's event loop.
 ///
-/// `worker.terminate()` and a parent `Runtime::drop` set the flag and notify a
-/// [`tokio::sync::Notify`], so a worker parked on a long ref'd timer can be
-/// woken and dropped without waiting for the timer to fire.
+/// `worker.terminate()` and a parent `Runtime::drop` set the flag, run any
+/// registered native cancellation hooks (such as active `fetch()` socket
+/// shutdowns), and notify a [`tokio::sync::Notify`], so a worker parked on a
+/// long ref'd timer or stalled network read unwinds promptly.
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
-#[derive(Clone, Debug, Default)]
+type WorkerCancelHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+#[derive(Clone, Default)]
 pub(crate) struct WorkerTermination {
     terminated: Arc<AtomicBool>,
     notify: Arc<tokio::sync::Notify>,
+    cancel_hooks: Arc<Mutex<Vec<WorkerCancelHook>>>,
+}
+
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+impl std::fmt::Debug for WorkerTermination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerTermination")
+            .field("terminated", &self.terminated.load(Ordering::Acquire))
+            .finish()
+    }
 }
 
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -517,8 +531,31 @@ impl WorkerTermination {
         Self::default()
     }
 
+    pub(crate) fn add_cancel_hook(&self, hook: WorkerCancelHook) {
+        let mut hooks = self
+            .cancel_hooks
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if self.is_terminated() {
+            drop(hooks);
+            hook();
+            return;
+        }
+        hooks.push(hook);
+    }
+
     pub(crate) fn terminate(&self) {
         self.terminated.store(true, Ordering::Release);
+        let hooks: Vec<WorkerCancelHook> = {
+            let mut guard = self
+                .cancel_hooks
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for hook in hooks {
+            hook();
+        }
         self.notify.notify_waiters();
     }
 
@@ -1760,6 +1797,8 @@ impl Runtime {
             worker_termination: host_config.worker_termination.clone(),
         };
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let runtime_termination = runtime.worker_termination.clone();
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         install_worker_termination(runtime.worker_termination.clone());
         let js = runtime
             .js
@@ -1874,16 +1913,25 @@ impl Runtime {
                     exit_state,
                     enable_cjs,
                     node_globals && node_compat,
+                    host_config.memory_limit,
                 )
                 .map_err(Error::NativeBuiltins)?;
             }
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            if let Some(termination) = runtime_termination.as_ref()
+                && let Some(hook) = crate::node_compat::web_fetch_cancel_hook(js)
+            {
+                termination.add_cancel_hook(hook);
+            }
             #[cfg(not(feature = "node-compat"))]
             let _ = node_globals;
+            let scrub_web_globals = !cfg!(feature = "node-compat") || !node_compat;
             // `deno_core` and the builtin scripts close over `Deno.core` during
             // install. User and npm code must not see a truthy `globalThis.Deno`
             // without `args` — `supports-color` / `chalk` take that branch and
-            // crash on `argv.indexOf`.
-            hide_deno_namespace(js)?;
+            // crash on `argv.indexOf`. Under `--no-node-compat`, also remove
+            // Web globals like `queueMicrotask` that `deno_core` pre-installs.
+            hide_deno_namespace(js, scrub_web_globals)?;
             Ok(())
         })();
         if oom_flag.load(Ordering::Acquire) {
@@ -2687,6 +2735,8 @@ impl Drop for Runtime {
             let _guard = self.driver.as_ref().map(tokio::runtime::Runtime::enter);
             self.callbacks.callbacks.borrow_mut().clear();
             if let Some(js) = self.js.as_mut() {
+                #[cfg(feature = "node-compat")]
+                crate::node_compat::cancel_web_fetches(js);
                 js.v8_isolate().cancel_terminate_execution();
                 js.remove_near_heap_limit_callback(0);
                 js.v8_isolate().remove_slot::<SharedHostCallbackRegistry>();
@@ -2817,7 +2867,7 @@ fn remove_host_module_hook(js: &mut JsRuntime) {
 /// `Deno.core` before this runs, and vael builtins capture `Deno.core.ops` the
 /// same way. Event-loop polling and dynamic `import()` keep those closures, so
 /// removing the globals does not break `poll_event_loop`.
-fn hide_deno_namespace(js: &mut JsRuntime) -> Result<(), Error> {
+fn hide_deno_namespace(js: &mut JsRuntime, scrub_web_globals: bool) -> Result<(), Error> {
     #[cfg(feature = "test-support")]
     const TEST_SUPPORT_STASH: &str = r#"
   if (core && ops) {
@@ -2885,8 +2935,19 @@ fn hide_deno_namespace(js: &mut JsRuntime) -> Result<(), Error> {
       throw new Error("globalThis." + key + " is still visible");
     }}
   }}
+  {scrub_queue_microtask}
   return true;
-}})()"#
+}})()"#,
+        scrub_queue_microtask = if scrub_web_globals {
+            r#"
+  if ("queueMicrotask" in globalThis) {
+    if (delete globalThis.queueMicrotask !== true || typeof globalThis.queueMicrotask !== "undefined") {
+      throw new Error("cannot scrub globalThis.queueMicrotask");
+    }
+  }"#
+        } else {
+            ""
+        }
     );
 
     js.execute_script("<vaeljs:hide-deno>", script)
@@ -3401,5 +3462,936 @@ mod tests {
             super::register_native_esm_module(js, "node:fs", duplicate).is_err(),
             "a duplicate node:* specifier must be rejected"
         );
+    }
+
+    #[cfg(all(
+        feature = "node-compat",
+        feature = "vael-fetch",
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn web_fetch_abort_stream_cancel_and_worker_termination_reset_native_accounting() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let server_handle = thread::spawn(move || {
+            let _ = listener.set_nonblocking(false);
+            while !shutdown_bg.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if shutdown_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let stop = Arc::clone(&shutdown_bg);
+                thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                    let mut req_line = String::new();
+                    let _ = reader.read_line(&mut req_line);
+                    let target = req_line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        let n = reader.read_line(&mut line).unwrap_or(0);
+                        if n == 0 || line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.trim_end_matches(['\r', '\n']).split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    if content_len > 0 {
+                        let mut sink = vec![0u8; content_len.min(128 * 1024)];
+                        let mut remaining = content_len;
+                        while remaining > 0 && !stop.load(Ordering::Acquire) {
+                            let to_read = remaining.min(sink.len());
+                            match reader.read(&mut sink[..to_read]) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => remaining -= n,
+                            }
+                        }
+                    }
+                    match target.as_str() {
+                        "/stalled" => {
+                            while !stop.load(Ordering::Acquire) {
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                        }
+                        "/chunked-slow" => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nfirst\r\n",
+                            );
+                            let _ = stream.flush();
+                            while !stop.load(Ordering::Acquire) {
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                        }
+                        _ => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            );
+                        }
+                    }
+                    let _ = stream.shutdown(Shutdown::Both);
+                });
+            }
+        });
+
+        let wait_for_zero = |shared: &crate::node_compat::WebFetchShared| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let stats = shared.stats();
+                if stats.active_jobs == 0
+                    && stats.queued_jobs == 0
+                    && stats.open_streams == 0
+                    && stats.retained_bytes == 0
+                    && stats.tree_retained_bytes == 0
+                {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "fetch native stats did not drain to zero: {stats:?}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        let base = format!("http://{addr}");
+
+        // 1. memory_limit clamps local native fetch budget (both main runtime and worker_threads)
+        //    and enforces it cleanly before hitting V8 heap OOM.
+        let mut clamped_rt = Runtime::with_options(
+            super::RuntimeOptions::new()
+                .with_memory_limit(20 * 1024 * 1024)
+                .with_worker_host(true),
+        )
+        .expect("clamped runtime");
+        let clamped_shared = crate::node_compat::web_fetch_shared(clamped_rt.js.as_mut().unwrap())
+            .expect("web_fetch_shared");
+        assert_eq!(clamped_shared.stats().local_limit, 20 * 1024 * 1024);
+        clamped_rt
+            .run_source(
+                "v8-fetch-budget-clamp.mjs",
+                &format!(
+                    r#"
+import {{ Worker }} from "node:worker_threads";
+
+const base = {base_json};
+const payload = new Uint8Array(8 * 1024 * 1024);
+const ac = new AbortController();
+const p1 = fetch(`${{base}}/stalled`, {{ method: "POST", body: payload, signal: ac.signal }});
+const p2 = fetch(`${{base}}/stalled`, {{ method: "POST", body: payload, signal: ac.signal }});
+// 3 * 8 MiB = 24 MiB > clamped 20 MiB native fetch budget (only 8 MiB allocated in JS).
+let budgetErr = null;
+try {{
+    await fetch(`${{base}}/stalled`, {{ method: "POST", body: payload, signal: ac.signal }});
+}} catch (e) {{
+    budgetErr = e;
+}} finally {{
+    ac.abort("cleanup");
+    await Promise.allSettled([p1, p2]);
+}}
+if (!budgetErr || !String(budgetErr.message || budgetErr).includes("budget exceeded")) {{
+    throw new Error("expected clamped native budget error, got " + budgetErr);
+}}
+
+// Inside a worker thread, resourceLimits clamps worker's native fetch budget as well.
+const worker = new Worker(
+    `import {{ parentPort }} from "node:worker_threads";
+     const base = ${{JSON.stringify(base)}};
+     const buf = new Uint8Array(7 * 1024 * 1024);
+     const ac = new AbortController();
+     const a = fetch(base + "/stalled", {{ method: "POST", body: buf, signal: ac.signal }});
+     const b = fetch(base + "/stalled", {{ method: "POST", body: buf, signal: ac.signal }});
+     let errMsg = "";
+     try {{
+         await fetch(base + "/stalled", {{ method: "POST", body: buf, signal: ac.signal }});
+     }} catch (e) {{
+         errMsg = String(e && e.message || e);
+     }} finally {{
+         ac.abort("done");
+         await Promise.allSettled([a, b]);
+     }}
+     parentPort.postMessage(errMsg);
+     parentPort.close();`,
+    {{ eval: true, resourceLimits: {{ maxOldGenerationSizeMb: 18 }} }},
+);
+const workerMsg = await new Promise((resolve, reject) => {{
+    worker.once("message", resolve);
+    worker.once("error", reject);
+}});
+if (!workerMsg.includes("budget exceeded")) {{
+    throw new Error("expected worker clamped budget error, got: " + workerMsg);
+}}
+await new Promise((resolve) => worker.once("exit", resolve));
+"#,
+                    base_json = format_args!("{base:?}")
+                ),
+            )
+            .expect("budget clamp check");
+        wait_for_zero(&clamped_shared);
+
+        // 2. Stalled abort + live stream reader cancel + worker termination reset accounting.
+        let mut runtime =
+            Runtime::with_options(super::RuntimeOptions::new().with_worker_host(true))
+                .expect("worker host runtime");
+        let shared = crate::node_compat::web_fetch_shared(runtime.js.as_mut().unwrap())
+            .expect("web_fetch_shared");
+
+        let started = Instant::now();
+        runtime
+            .run_source(
+                "v8-fetch-accounting.mjs",
+                &format!(
+                    r#"
+import {{ Worker }} from "node:worker_threads";
+
+const base = {base_json};
+
+// Abort stalled request carrying a 64 KiB payload.
+const ac = new AbortController();
+setTimeout(() => ac.abort("stop-now"), 25);
+let stalledErr = null;
+try {{
+    await fetch(`${{base}}/stalled`, {{
+        method: "POST",
+        body: new Uint8Array(64 * 1024),
+        signal: ac.signal,
+    }});
+}} catch (e) {{
+    stalledErr = e;
+}}
+if (stalledErr !== "stop-now") throw new Error("unexpected stalled abort: " + stalledErr);
+
+// Receive headers + first chunk immediately, then cancel live body reader.
+const streamRes = await fetch(`${{base}}/chunked-slow`);
+const reader = streamRes.body.getReader();
+const first = await reader.read();
+if (first.done || new TextDecoder().decode(first.value) !== "first") {{
+    throw new Error("expected initial chunk before cancel");
+}}
+await reader.cancel("done-early");
+
+// Terminate a worker thread mid-stalled fetch and confirm fast shutdown.
+const worker = new Worker(
+    `import {{ parentPort }} from "node:worker_threads";
+     parentPort.postMessage("armed");
+     fetch(${{JSON.stringify(base)}} + "/stalled").catch(() => {{}});`,
+    {{ eval: true }},
+);
+await new Promise((resolve) => {{
+    worker.once("message", (msg) => {{
+        if (msg === "armed") resolve();
+    }});
+}});
+await new Promise((resolve) => setTimeout(resolve, 25));
+const exited = new Promise((resolve) => worker.once("exit", resolve));
+const code = await worker.terminate();
+if (code !== 1) throw new Error("unexpected worker exit code: " + code);
+await exited;
+"#,
+                    base_json = format_args!("{base:?}")
+                ),
+            )
+            .expect("v8 fetch native accounting and worker termination");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "abort and worker termination took too long: {:?}",
+            started.elapsed()
+        );
+        wait_for_zero(&shared);
+
+        // 3. Expired idle streams are reclaimed proactively while runtime stays alive,
+        //    poisoned Array.prototype[0] cannot observe headers, and live fetch() decodes
+        //    gzip/deflate/br + preserves Latin-1 ByteString headers.
+        let enc_listener = TcpListener::bind("127.0.0.1:0").expect("bind enc listener");
+        let addr_enc = enc_listener.local_addr().expect("local addr");
+        let enc_server = thread::spawn(move || {
+            let gz = vaeljs_node_core::zlib::gzip(b"v8-gz", None).unwrap();
+            let defl = vaeljs_node_core::zlib::deflate(b"v8-deflate", None).unwrap();
+            let br = vaeljs_node_core::zlib::brotli_compress(b"v8-br", None, None).unwrap();
+            for (kind, wire) in [("gzip", gz), ("deflate", defl), ("br", br)] {
+                if let Ok((mut s, _)) = enc_listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let mut head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: {kind}\r\nContent-Length: {}\r\n",
+                        wire.len()
+                    )
+                    .into_bytes();
+                    head.extend_from_slice(
+                        b"X-Name: caf\xc3\xa9\r\nX-Jp: \xe6\x97\xa5\xe6\x9c\xac\r\n\r\n",
+                    );
+                    let _ = s.write_all(&head);
+                    let _ = s.write_all(&wire);
+                    let _ = s.flush();
+                }
+            }
+        });
+        let mut reap_rt = Runtime::new().expect("reap runtime");
+        let reap_shared =
+            crate::node_compat::web_fetch_shared(reap_rt.js.as_mut().unwrap()).expect("shared");
+        reap_shared.insert_expired_dummy_stream_for_test(999_001);
+        assert_eq!(reap_shared.stats().open_streams, 1);
+        let m = reap_rt
+            .load_source(
+                "v8-fetch-reap-and-enc.mjs",
+                &format!(
+                    r#"
+export async function check() {{
+    let protoHits = 0;
+    let protoLast = null;
+    Object.defineProperty(Array.prototype, "0", {{
+        configurable: true,
+        get() {{ return ["X-Evil", "poison"]; }},
+        set(v) {{ protoHits += 1; protoLast = v; }},
+    }});
+    try {{
+        const decodeRaw = (s) => new TextDecoder().decode(Uint8Array.from(s, (c) => c.charCodeAt(0)));
+        for (const expected of ["v8-gz", "v8-deflate", "v8-br"]) {{
+            const res = await fetch("http://{addr_enc}/");
+            if (await res.text() !== expected) throw new Error("unexpected decoded body: " + expected);
+            if (decodeRaw(res.headers.get("x-name")) !== "café") throw new Error("x-name mismatch");
+            if (decodeRaw(res.headers.get("x-jp")) !== "日本") throw new Error("x-jp mismatch");
+        }}
+        if (protoHits !== 0) throw new Error("Array.prototype[0] setter invoked: " + protoHits + " " + JSON.stringify(protoLast));
+    }} finally {{
+        delete Array.prototype[0];
+    }}
+    return "ok";
+}}
+"#,
+                ),
+            )
+            .expect("v8 load reap module");
+        reap_rt
+            .call_export(&m, "check", vec![])
+            .expect("v8 idle stream reap + encoding + latin1 check");
+        assert_eq!(reap_shared.stats().open_streams, 0);
+        drop(reap_rt);
+        let _ = enc_server.join();
+
+        // 4. Response header Vec<(String, String)> + String capacity accounting enforces tight limit.
+        let listener_hdr = TcpListener::bind("127.0.0.1:0").expect("bind hdr cap listener");
+        let addr_hdr = listener_hdr.local_addr().expect("local addr");
+        let hdr_server = thread::spawn(move || {
+            if let Ok((mut s, _)) = listener_hdr.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let mut reply = String::from("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n");
+                for i in 0..64 {
+                    reply.push_str(&format!("X-H{i}: 1\r\n"));
+                }
+                reply.push_str("\r\nok");
+                let _ = s.write_all(reply.as_bytes());
+                let _ = s.flush();
+            }
+        });
+        let mut tight_rt = Runtime::with_options(
+            super::RuntimeOptions::new()
+                .with_memory_limit(20 * 1024 * 1024)
+                .with_worker_host(true),
+        )
+        .expect("tight runtime");
+        let tight_shared =
+            crate::node_compat::web_fetch_shared(tight_rt.js.as_mut().unwrap()).expect("shared");
+        let _held = tight_shared.reserve_bytes_for_test(20 * 1024 * 1024 - 1536);
+        let err = tight_rt
+            .run_source(
+                "v8-hdr-vec-cap.mjs",
+                &format!(r#"await fetch("http://{addr_hdr}/");"#),
+            )
+            .expect_err("64 short header tuples (Vec cap >= 3 KiB) must trip 1536B native budget");
+        drop(_held);
+        let err_text = err.to_string();
+        assert!(
+            err_text.contains("budget exceeded"),
+            "unexpected error for header Vec capacity cap: {err_text}"
+        );
+        let _ = hdr_server.join();
+
+        shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+        let _ = server_handle.join();
+    }
+
+    #[cfg(all(
+        feature = "node-compat",
+        feature = "vael-fetch",
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn web_fetch_idle_stream_expires_independently_and_closes_socket() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        // 1. Live abandoned open stream expires at its deadline and closes the socket
+        // even when JS issues ZERO further fetch() calls.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind idle reap listener");
+        let addr = listener.local_addr().expect("addr");
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let _ =
+                s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n");
+            let _ = s.flush();
+            // Wait for client socket close/RST without closing from server side.
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut drain = [0u8; 64];
+            loop {
+                match s.read(&mut drain) {
+                    Ok(0) | Err(_) => {
+                        let _ = closed_tx.send(());
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let mut rt = Runtime::new().expect("v8 runtime");
+        let shared = crate::node_compat::web_fetch_shared(rt.js.as_mut().unwrap()).expect("shared");
+        shared.set_stream_deadline_override_for_test(100);
+        let mod_h = rt
+            .load_source(
+                "v8-idle-independent.mjs",
+                &format!(
+                    r#"
+export async function run() {{
+    const res = await fetch("http://{addr}/");
+    // Deliberately abandon `res.body` with zero subsequent fetch() calls.
+    await new Promise((r) => setTimeout(r, 250));
+    return res.status;
+}}
+"#,
+                ),
+            )
+            .expect("load module");
+        let status = rt.call_export(&mod_h, "run", vec![]).expect("run");
+        assert_eq!(status.as_f64(), Some(200.0));
+        assert_eq!(shared.stats().open_streams, 0);
+        closed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("idle stream reaper must close abandoned TCP socket");
+        drop(rt);
+        let _ = server.join();
+    }
+
+    #[cfg(all(
+        feature = "node-compat",
+        feature = "vael-fetch",
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn web_fetch_empty_cl0_framing_eof_ratio_and_chunk_budget_denial() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let payload = b"v8-framing-eof-payload-".repeat(12);
+        let defl = vaeljs_node_core::zlib::deflate(&payload, None).unwrap();
+        let br = vaeljs_node_core::zlib::brotli_compress(&payload, None, None).unwrap();
+        let gz = vaeljs_node_core::zlib::gzip(&payload, None).unwrap();
+        let stacked = vaeljs_node_core::zlib::brotli_compress(&gz, None, None).unwrap();
+        let bomb_gz = vaeljs_node_core::zlib::gzip(&vec![0u8; 1024 * 1024 + 65_536], None).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind v8 pass4 listener");
+        let addr = listener.local_addr().expect("addr");
+        let server = thread::spawn(move || {
+            let responses: Vec<Vec<u8>> = vec![
+                // 0..2: plain CL: 0 (text, bytes, reader)
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                // 3..5: gzip CL: 0 (text, bytes, reader)
+                b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                // 6: complete deflate inside incomplete CL
+                {
+                    let mut h = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: {}\r\n\r\n",
+                        defl.len() + 3
+                    )
+                    .into_bytes();
+                    h.extend_from_slice(&defl);
+                    h
+                },
+                // 7: complete brotli inside incomplete CL
+                {
+                    let mut h = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: {}\r\n\r\n",
+                        br.len() + 3
+                    )
+                    .into_bytes();
+                    h.extend_from_slice(&br);
+                    h
+                },
+                // 8: complete deflate inside incomplete chunked
+                {
+                    let mut h = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                        defl.len()
+                    )
+                    .into_bytes();
+                    h.extend_from_slice(&defl);
+                    h.extend_from_slice(b"\r\n0\r\n");
+                    h
+                },
+                // 9: complete brotli inside incomplete chunked
+                {
+                    let mut h = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                        br.len()
+                    )
+                    .into_bytes();
+                    h.extend_from_slice(&br);
+                    h
+                },
+                // 10: stacked gzip, br inside truncated chunked framing
+                {
+                    let mut h = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip, br\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                        stacked.len()
+                    )
+                    .into_bytes();
+                    h.extend_from_slice(&stacked);
+                    h.extend_from_slice(b"\r\n");
+                    h
+                },
+                // 11: expansion ratio bomb
+                {
+                    let mut h = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                        bomb_gz.len()
+                    )
+                    .into_bytes();
+                    h.extend_from_slice(&bomb_gz);
+                    h
+                },
+                // 12: 205 Reset Content with valid empty chunked framing
+                b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".to_vec(),
+                // 13: 205 Reset Content with valid empty chunked framing + trailer
+                b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: ok\r\n\r\n"
+                    .to_vec(),
+                // 14: 205 Reset Content with non-empty chunked body (must reject)
+                b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\n\r\n"
+                    .to_vec(),
+                // 15: 205 Reset Content with truncated chunked body (must reject)
+                b"HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n".to_vec(),
+                // 16: 205 Reset Content with Content-Length: 5 (must reject)
+                b"HTTP/1.1 205 Reset Content\r\nContent-Length: 5\r\n\r\nhello".to_vec(),
+                // 17: 64 KiB body for chunk reservation denial cleanup test
+                {
+                    let mut h = b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n".to_vec();
+                    h.extend_from_slice(&vec![b'X'; 65536]);
+                    h
+                },
+            ];
+            for wire in responses {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut req = [0u8; 1024];
+                    let _ = s.read(&mut req);
+                    let _ = s.write_all(&wire);
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let mut rt = Runtime::new().expect("v8 runtime");
+        let mod_h = rt
+            .load_source(
+                "v8-empty-and-framing.mjs",
+                &format!(
+                    r#"
+export async function check() {{
+    const url = "http://{addr}/";
+    // 0..2: plain Content-Length: 0
+    const pText = await fetch(url);
+    if (pText.body === null) throw new Error("expected non-null empty body stream (plain)");
+    if (await pText.text() !== "") throw new Error("expected empty text (plain)");
+    const pBytes = await fetch(url);
+    if ((await pBytes.bytes()).byteLength !== 0) throw new Error("expected empty bytes (plain)");
+    const pReader = await fetch(url);
+    const pStep = await pReader.body.getReader().read();
+    if (!pStep.done || pStep.value !== undefined) throw new Error("expected immediate EOF reader (plain)");
+
+    // 3..5: Content-Encoding: gzip + Content-Length: 0
+    const gText = await fetch(url);
+    if (gText.body === null) throw new Error("expected non-null empty body stream (gzip)");
+    if (await gText.text() !== "") throw new Error("expected empty text (gzip)");
+    const gBytes = await fetch(url);
+    if ((await gBytes.bytes()).byteLength !== 0) throw new Error("expected empty bytes (gzip)");
+    const gReader = await fetch(url);
+    const gStep = await gReader.body.getReader().read();
+    if (!gStep.done || gStep.value !== undefined) throw new Error("expected immediate EOF reader (gzip)");
+
+    // 6..10: incomplete HTTP framing after complete deflate / br / stacked gzip, br
+    for (let i = 0; i < 5; i++) {{
+        let rejected = false;
+        try {{
+            const r = await fetch(url);
+            await r.text();
+        }} catch (_err) {{
+            rejected = true;
+        }}
+        if (!rejected) throw new Error("incomplete framing case " + i + " must reject");
+    }}
+
+    // 11: >1000:1 expansion ratio error message
+    let bombErr = null;
+    try {{
+        const r = await fetch(url);
+        await r.text();
+    }} catch (err) {{
+        bombErr = err;
+    }}
+    if (!bombErr || !String(bombErr.message).includes("1000:1")) {{
+        throw new Error("expected 1000:1 expansion guard error, got " + bombErr);
+    }}
+
+    // 12..=13: valid empty chunked 205 preserves status=205 and body=null
+    for (let i = 0; i < 2; i++) {{
+        const r205 = await fetch(url);
+        if (r205.status !== 205 || r205.body !== null) {{
+            throw new Error("expected 205 with null body, got status=" + r205.status + " body=" + r205.body);
+        }}
+        if (await r205.text() !== "" || r205.bodyUsed !== false) {{
+            throw new Error("expected empty reusable 205 response");
+        }}
+    }}
+
+    // 14..=16: non-empty/truncated chunked 205 and CL > 0 205 reject
+    for (let i = 0; i < 3; i++) {{
+        let rejected = false;
+        try {{
+            await fetch(url);
+        }} catch (err) {{
+            rejected = err instanceof TypeError;
+        }}
+        if (!rejected) throw new Error("invalid 205 case " + i + " must reject with TypeError");
+    }}
+    return "ok";
+}}
+"#,
+                ),
+            )
+            .expect("load v8 empty/framing module");
+        rt.call_export(&mod_h, "check", vec![])
+            .expect("v8 empty CL:0, framing EOF, and ratio checks");
+        drop(rt);
+
+        // 12: Chunk reservation denial inside V8 worker closes stream cleanly.
+        let mut tight_rt = Runtime::with_options(
+            super::RuntimeOptions::new()
+                .with_memory_limit(20 * 1024 * 1024)
+                .with_worker_host(true),
+        )
+        .expect("tight chunk runtime");
+        let tight_shared =
+            crate::node_compat::web_fetch_shared(tight_rt.js.as_mut().unwrap()).expect("shared");
+        let _held = tight_shared.reserve_bytes_for_test(20 * 1024 * 1024 - 16 * 1024);
+        let err = tight_rt
+            .run_source(
+                "v8-chunk-resv-denial.mjs",
+                &format!(
+                    r#"
+const res = await fetch("http://{addr}/");
+await res.text();
+"#,
+                ),
+            )
+            .expect_err("64 KiB chunk must trip 16 KiB headroom");
+        assert!(
+            err.to_string().contains("budget exceeded"),
+            "unexpected chunk denial err: {err}"
+        );
+        assert_eq!(tight_shared.stats().open_streams, 0);
+        drop(_held);
+        let _ = server.join();
+    }
+
+    #[cfg(all(
+        feature = "node-compat",
+        feature = "vael-fetch",
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn web_fetch_brotli_concurrent_and_worker_tree_budget_recovery() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let mut payload = Vec::with_capacity(5 * 1024 * 1024);
+        for i in 0..(5 * 1024 * 1024usize) {
+            payload.push(((i.wrapping_mul(2654435761)) ^ (i >> 7)) as u8);
+        }
+        let br_wire = vaeljs_node_core::zlib::brotli_compress(&payload, Some(1), Some(22)).unwrap();
+        let split_at = (br_wire.len() * 3) / 4;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind v8 brotli budget listener");
+        let addr = listener.local_addr().expect("addr");
+        let (release_first_tx, release_first_rx) = mpsc::channel::<()>();
+        let br_server = br_wire.clone();
+        let server = thread::spawn(move || {
+            // 0: chunked partial Brotli response held open while reader1 is active
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = s1.read(&mut req);
+            let head1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                split_at
+            );
+            let _ = s1.write_all(head1.as_bytes());
+            let _ = s1.write_all(&br_server[..split_at]);
+            let _ = s1.write_all(b"\r\n");
+            let _ = s1.flush();
+
+            // 1: second concurrent Brotli response (rejects on shared 8 MiB budget)
+            let (mut s2, _) = listener.accept().unwrap();
+            let _ = s2.read(&mut req);
+            let head2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: {}\r\n\r\n",
+                br_server.len()
+            );
+            let _ = s2.write_all(head2.as_bytes());
+            let _ = s2.write_all(&br_server);
+            let _ = s2.flush();
+            drop(s2);
+
+            let _ = release_first_rx.recv_timeout(Duration::from_secs(5));
+            drop(s1);
+
+            // 2..=4: third single-runtime recovery response + 2 worker-tree responses
+            for _ in 0..3 {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = s.read(&mut req);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: {}\r\n\r\n",
+                    br_server.len()
+                );
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(&br_server);
+                let _ = s.flush();
+            }
+        });
+
+        let wait_for_zero = |shared: &crate::node_compat::WebFetchShared| {
+            let dl = Instant::now() + Duration::from_secs(3);
+            loop {
+                let st = shared.stats();
+                if st.open_streams == 0 && st.retained_bytes == 0 && st.tree_retained_bytes == 0 {
+                    break;
+                }
+                assert!(
+                    Instant::now() < dl,
+                    "V8 Brotli budget stats did not drain to zero: {st:?}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // Leg 1: Two concurrent Brotli readers in one 20 MiB runtime (with 12 MiB reserved, leaving
+        // 8 MiB native fetch headroom) share WebFetchByteBudget cleanly.
+        {
+            let mut rt = Runtime::with_options(
+                super::RuntimeOptions::new()
+                    .with_memory_limit(20 * 1024 * 1024)
+                    .with_worker_host(true),
+            )
+            .expect("20 MiB V8 runtime");
+            let shared =
+                crate::node_compat::web_fetch_shared(rt.js.as_mut().unwrap()).expect("shared");
+            let held_headroom = shared.reserve_bytes_for_test(12 * 1024 * 1024);
+            let mod_h = rt
+                .load_source(
+                    "v8-brotli-budget.mjs",
+                    &format!(
+                        r#"
+const url = "http://{addr}/";
+let reader1 = null;
+
+export async function openFirst() {{
+    const res1 = await fetch(url);
+    reader1 = res1.body.getReader();
+    let total = 0;
+    while (total < 2_500_000) {{
+        const step = await reader1.read();
+        if (step.done) throw new Error("unexpected EOF in first stream");
+        total += step.value.byteLength;
+    }}
+    return total;
+}}
+
+export async function trySecond() {{
+    const res2 = await fetch(url);
+    const reader2 = res2.body.getReader();
+    try {{
+        while (true) {{
+            const step = await reader2.read();
+            if (step.done) throw new Error("second Brotli stream unexpectedly succeeded");
+        }}
+    }} catch (err) {{
+        const msg = String(err && err.message || err);
+        if (
+            !(err instanceof TypeError)
+            || !msg.includes("shared native decompression memory budget")
+            || msg.includes("byte decoder budget")
+            || msg.includes("20971520")
+        ) {{
+            throw new Error("unexpected second Brotli error: " + msg);
+        }}
+    }}
+    return "rejected";
+}}
+
+export async function closeFirst() {{
+    if (reader1) {{
+        await reader1.cancel("done");
+        reader1 = null;
+    }}
+    return "closed";
+}}
+
+export async function readThird() {{
+    const res3 = await fetch(url);
+    const reader3 = res3.body.getReader();
+    let total = 0;
+    while (true) {{
+        const step = await reader3.read();
+        if (step.done) break;
+        total += step.value.byteLength;
+    }}
+    if (total !== 5 * 1024 * 1024) {{
+        throw new Error("expected 5 MiB decoded, got " + total);
+    }}
+    return total;
+}}
+"#,
+                    ),
+                )
+                .expect("load v8 brotli budget module");
+
+            rt.call_export(&mod_h, "openFirst", vec![])
+                .expect("openFirst");
+            let st_open = shared.stats();
+            assert!(
+                st_open.retained_bytes > 15 * 1024 * 1024
+                    && st_open.retained_bytes <= 20 * 1024 * 1024,
+                "expected active Brotli cell bytes accounted above 12 MiB headroom, got {st_open:?}"
+            );
+            assert_eq!(st_open.tree_retained_bytes, st_open.retained_bytes);
+
+            rt.call_export(&mod_h, "trySecond", vec![])
+                .expect("trySecond must hit SharedDecompressionMemoryExceeded");
+            rt.call_export(&mod_h, "closeFirst", vec![])
+                .expect("closeFirst");
+            let _ = release_first_tx.send(());
+            {
+                let dl = Instant::now() + Duration::from_secs(3);
+                loop {
+                    let st = shared.stats();
+                    if st.open_streams == 0 && st.retained_bytes == 12 * 1024 * 1024 {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < dl,
+                        "V8 Brotli budget stats did not drain back to headroom: {st:?}"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+
+            rt.call_export(&mod_h, "readThird", vec![])
+                .expect("readThird must recover cleanly");
+            drop(held_headroom);
+            wait_for_zero(&shared);
+        }
+
+        // Leg 2: Worker shares parent's WebFetchTreeBudget for Brotli decompression.
+        {
+            let mut rt = Runtime::with_options(super::RuntimeOptions::new().with_worker_host(true))
+                .expect("worker host V8 runtime");
+            let shared =
+                crate::node_compat::web_fetch_shared(rt.js.as_mut().unwrap()).expect("shared");
+            let mod_h = rt
+                .load_source(
+                    "v8-worker-brotli-tree.mjs",
+                    &format!(
+                        r#"
+import {{ Worker }} from "node:worker_threads";
+
+export async function runWorkerFetch() {{
+    const w = new Worker(
+        `import {{ parentPort }} from "node:worker_threads";
+         try {{
+             const res = await fetch("http://{addr}/worker");
+             const r = res.body.getReader();
+             let total = 0;
+             while (true) {{
+                 const s = await r.read();
+                 if (s.done) break;
+                 total += s.value.byteLength;
+             }}
+             parentPort.postMessage("ok:" + total);
+         }} catch (err) {{
+             parentPort.postMessage("err:" + String(err && err.message || err));
+         }}`,
+        {{ eval: true }},
+    );
+    const msg = await new Promise((resolve, reject) => {{
+        w.once("message", resolve);
+        w.once("error", reject);
+    }});
+    await new Promise((resolve) => w.once("exit", resolve));
+    return msg;
+}}
+"#,
+                    ),
+                )
+                .expect("load worker brotli tree module");
+
+            let held = shared.reserve_bytes_for_test(60 * 1024 * 1024);
+            let out_denied = rt
+                .call_export(&mod_h, "runWorkerFetch", vec![])
+                .expect("worker fetch under tight tree budget");
+            let denied_str = out_denied.as_str().unwrap_or("");
+            assert!(
+                denied_str.starts_with("err:")
+                    && denied_str.contains("shared native decompression memory budget")
+                    && !denied_str.contains("byte decoder budget")
+                    && !denied_str.contains("20971520"),
+                "expected worker Brotli tree budget rejection without local cap, got {denied_str}"
+            );
+            drop(held);
+            wait_for_zero(&shared);
+
+            let out_ok = rt
+                .call_export(&mod_h, "runWorkerFetch", vec![])
+                .expect("worker fetch after releasing tree budget");
+            assert_eq!(out_ok.as_str(), Some("ok:5242880"));
+            wait_for_zero(&shared);
+        }
+
+        let _ = server.join();
     }
 }

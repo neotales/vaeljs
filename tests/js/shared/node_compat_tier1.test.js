@@ -74,27 +74,44 @@ import fs from "node:fs";
 import { Buffer, Blob, atob, btoa, isUtf8, isAscii } from "node:buffer";
 import crypto from "node:crypto";
 
-test("zero ambient globals on globalThis for all Tier 1 Node surfaces", () => {
-    const forbiddenGlobals = [
+test("Node-specific globals stay off globalThis by default while Web globals exist", () => {
+    const nodeOnlyGlobals = [
+        "global",
         "process",
         "Buffer",
-        "URL",
-        "setTimeout",
-        "setInterval",
         "setImmediate",
+        "clearImmediate",
+    ];
+    for (const key of nodeOnlyGlobals) {
+        vaelAssert.strictEquals(
+            globalThis[key],
+            undefined,
+            `globalThis.${key} must remain undefined without --node-globals`,
+        );
+    }
+    const webGlobals = [
+        "URL",
         "TextEncoder",
         "TextDecoder",
         "ReadableStream",
         "WritableStream",
         "TransformStream",
         "Blob",
+        "File",
+        "FormData",
         "crypto",
+        "Crypto",
+        "SubtleCrypto",
+        "CryptoKey",
+        "Headers",
+        "Request",
+        "Response",
+        "fetch",
     ];
-    for (const key of forbiddenGlobals) {
-        vaelAssert.strictEquals(
-            globalThis[key],
-            undefined,
-            `globalThis.${key} must remain undefined`,
+    for (const key of webGlobals) {
+        vaelAssert.ok(
+            globalThis[key] !== undefined,
+            `globalThis.${key} must exist by default`,
         );
     }
 });

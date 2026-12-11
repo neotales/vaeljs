@@ -9,6 +9,161 @@ use vaeljs_std::fs::{FsError, FsErrorCode};
 
 use crate::error::{NodeCoreError, NodeCoreErrorCode, map_io_error};
 
+macro_rules! build_node_compat_factory {
+    ($v8_net_section:expr) => {
+        concat!(
+            "(host) => {\n",
+            include_str!("node_compat.js"),
+            "\n",
+            include_str!("js/events.js"),
+            "\n",
+            include_str!("js/worker_threads.js"),
+            "\n",
+            include_str!("js/querystring.js"),
+            "\n",
+            include_str!("js/url.js"),
+            "\n",
+            include_str!("js/string_decoder.js"),
+            "\n",
+            include_str!("js/stream.js"),
+            "\n",
+            include_str!("js/child_process.js"),
+            "\n",
+            include_str!("js/stream_web.js"),
+            "\n",
+            include_str!("js/timers.js"),
+            "\n",
+            include_str!("js/util.js"),
+            "\n",
+            include_str!("js/assert.js"),
+            "\n",
+            include_str!("js/zlib.js"),
+            "\n",
+            include_str!("js/async_hooks.js"),
+            "\n",
+            include_str!("js/diagnostics_channel.js"),
+            "\n",
+            include_str!("js/perf_hooks.js"),
+            "\n",
+            include_str!("js/module.js"),
+            "\n",
+            include_str!("js/console.js"),
+            "\n",
+            $v8_net_section,
+            "\n",
+            include_str!("js/tty.js"),
+            "\n",
+            include_str!("js/readline.js"),
+            "\n",
+            include_str!("js/constants.js"),
+            "\n",
+            include_str!("js/v8.js"),
+            "\n",
+            include_str!("js/web_fetch.js"),
+            "\n",
+            r#"
+    const result = {
+        "node:path": pathMod,
+        "node:path/posix": pathPosix,
+        "node:path/win32": pathWin32,
+        "node:os": osMod,
+        "node:process": processMod,
+        "node:fs": fsMod,
+        "node:child_process": childProcessMod,
+        "node:buffer": bufferMod,
+        "node:url": urlMod,
+        "node:crypto": cryptoMod,
+        "node:events": eventsMod,
+        "node:util": utilMod,
+        "node:util/types": utilTypesMod,
+        "node:assert": assertCallable,
+        "node:assert/strict": assertStrictCallable,
+        "node:stream": streamMod,
+        "node:stream/promises": streamPromisesMod,
+        "node:stream/web": streamWebMod,
+        "node:stream/consumers": streamConsumersMod,
+        "node:string_decoder": stringDecoderMod,
+        "node:querystring": querystringMod,
+        "node:zlib": zlibMod,
+        "node:diagnostics_channel": diagnosticsChannelMod,
+        "node:perf_hooks": perfHooksMod,
+        "node:tty": ttyMod,
+        "node:module": moduleMod,
+        "node:console": consoleMod,
+        "node:constants": constantsMod,
+        "node:v8": v8Mod,
+        "node:worker_threads": workerThreadsMod,
+    };
+    if (hasFsPromises) {
+        result["node:fs/promises"] = fsPromisesMod;
+    }
+    if (hasTimers) {
+        result["node:timers"] = timersMod;
+        result["node:timers/promises"] = timersPromisesMod;
+    }
+    result["node:readline"] = readlineMod;
+    result["node:readline/promises"] = readlinePromisesMod;
+    result["node:async_hooks"] = asyncHooksMod;
+    if (isV8) {
+        result["node:net"] = netMod;
+        result["node:tls"] = tlsMod;
+        result["node:http"] = httpMod;
+        result["node:https"] = httpsMod;
+        if (http2Mod !== null) {
+            result["node:http2"] = http2Mod;
+        }
+        result["node:dns"] = dnsMod;
+        result["node:dns/promises"] = dnsPromisesMod;
+    }
+    // Captured before any guest code can replace them. The public
+    // `process.getBuiltinModule` is the authorization table for the root
+    // `require`; a late `Object.prototype.hasOwnProperty.call` or a mutable
+    // `String.prototype.startsWith` could otherwise let guest state widen or
+    // substitute the lookup.
+    {
+        const hasOwnIntrinsic = Object.hasOwn;
+        const startsWithIntrinsic = String.prototype.startsWith;
+        const reflectApplyIntrinsic = Reflect.apply;
+        processMod.getBuiltinModule = function getBuiltinModule(specifier) {
+            if (typeof specifier !== "string") return undefined;
+            const key = reflectApplyIntrinsic(startsWithIntrinsic, specifier, ["node:"])
+                ? specifier
+                : "node:" + specifier;
+            if (!reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [result, key])) return undefined;
+            return result[key];
+        };
+    }
+    {
+        const webGlobalsBag = Object.freeze({
+            Crypto,
+            SubtleCrypto,
+            CryptoKey,
+            File: webFetchExports.File,
+            FormData: webFetchExports.FormData,
+            Headers: webFetchExports.Headers,
+            Request: webFetchExports.Request,
+            Response: webFetchExports.Response,
+            fetch: webFetchExports.fetch,
+            bindAbort: webFetchExports.bindAbort,
+            getBlobState,
+            getFileState,
+            createBlobFromPrivateBytes,
+            createFileFromPrivateBytes,
+        });
+        Object.defineProperty(result, "__vaelWebGlobals", {
+            value: webGlobalsBag,
+            enumerable: false,
+            configurable: true,
+            writable: false,
+        });
+    }
+    return result;
+}
+"#,
+        )
+    };
+}
+
 /// Shared ECMAScript factory source constructing all `node:*` built-in module
 /// objects from engine-supplied host primitives (`host`).
 ///
@@ -84,47 +239,8 @@ use crate::error::{NodeCoreError, NodeCoreErrorCode, map_io_error};
 /// - `host.http2StreamWrite(sessionId: number, streamId: number, data: Uint8Array) -> Promise<number>` / `host.http2StreamEnd` / `host.http2StreamClose(sessionId, streamId, code)`: Bounded request-body and RST_STREAM controls. Write budget is reserved before the native copy.
 /// - `host.http2StreamConsume(sessionId: number, streamId: number, bytes: number) -> Promise<void>`: Releases HTTP/2 receive credit only after JS consumes data.
 /// - `host.http2StreamRelease(sessionId: number, streamId: number) -> Promise<void>`: Drops consume/finished bookkeeping for a terminal stream.
-pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
-    "(host) => {\n",
-    include_str!("node_compat.js"),
-    "\n",
-    include_str!("js/events.js"),
-    "\n",
-    include_str!("js/worker_threads.js"),
-    "\n",
-    include_str!("js/querystring.js"),
-    "\n",
-    include_str!("js/url.js"),
-    "\n",
-    include_str!("js/string_decoder.js"),
-    "\n",
-    include_str!("js/stream.js"),
-    "\n",
-    include_str!("js/child_process.js"),
-    "\n",
-    include_str!("js/stream_web.js"),
-    "\n",
-    include_str!("js/timers.js"),
-    "\n",
-    include_str!("js/util.js"),
-    "\n",
-    include_str!("js/assert.js"),
-    "\n",
-    include_str!("js/zlib.js"),
-    "\n",
-    include_str!("js/async_hooks.js"),
-    "\n",
-    include_str!("js/diagnostics_channel.js"),
-    "\n",
-    include_str!("js/perf_hooks.js"),
-    "\n",
-    include_str!("js/module.js"),
-    "\n",
-    include_str!("js/console.js"),
-    "\n",
+pub const NODE_COMPAT_FACTORY_SOURCE: &str = build_node_compat_factory!(concat!(
     include_str!("js/net.js"),
-    "\n",
-    include_str!("js/tty.js"),
     "\n",
     include_str!("js/tls.js"),
     "\n",
@@ -135,89 +251,27 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
     include_str!("js/http2.js"),
     "\n",
     include_str!("js/dns.js"),
-    "\n",
-    include_str!("js/readline.js"),
-    "\n",
-    include_str!("js/constants.js"),
-    "\n",
-    include_str!("js/v8.js"),
-    "\n",
-    r#"
-    const result = {
-        "node:path": pathMod,
-        "node:path/posix": pathPosix,
-        "node:path/win32": pathWin32,
-        "node:os": osMod,
-        "node:process": processMod,
-        "node:fs": fsMod,
-        "node:child_process": childProcessMod,
-        "node:buffer": bufferMod,
-        "node:url": urlMod,
-        "node:crypto": cryptoMod,
-        "node:events": eventsMod,
-        "node:util": utilMod,
-        "node:util/types": utilTypesMod,
-        "node:assert": assertCallable,
-        "node:assert/strict": assertStrictCallable,
-        "node:stream": streamMod,
-        "node:stream/promises": streamPromisesMod,
-        "node:stream/web": streamWebMod,
-        "node:stream/consumers": streamConsumersMod,
-        "node:string_decoder": stringDecoderMod,
-        "node:querystring": querystringMod,
-        "node:zlib": zlibMod,
-        "node:diagnostics_channel": diagnosticsChannelMod,
-        "node:perf_hooks": perfHooksMod,
-        "node:tty": ttyMod,
-        "node:module": moduleMod,
-        "node:console": consoleMod,
-        "node:constants": constantsMod,
-        "node:v8": v8Mod,
-        "node:worker_threads": workerThreadsMod,
-    };
-    if (hasFsPromises) {
-        result["node:fs/promises"] = fsPromisesMod;
-    }
-    if (hasTimers) {
-        result["node:timers"] = timersMod;
-        result["node:timers/promises"] = timersPromisesMod;
-    }
-    result["node:readline"] = readlineMod;
-    result["node:readline/promises"] = readlinePromisesMod;
-    result["node:async_hooks"] = asyncHooksMod;
-    if (isV8) {
-        result["node:net"] = netMod;
-        result["node:tls"] = tlsMod;
-        result["node:http"] = httpMod;
-        result["node:https"] = httpsMod;
-        if (http2Mod !== null) {
-            result["node:http2"] = http2Mod;
-        }
-        result["node:dns"] = dnsMod;
-        result["node:dns/promises"] = dnsPromisesMod;
-    }
-    // Captured before any guest code can replace them. The public
-    // `process.getBuiltinModule` is the authorization table for the root
-    // `require`; a late `Object.prototype.hasOwnProperty.call` or a mutable
-    // `String.prototype.startsWith` could otherwise let guest state widen or
-    // substitute the lookup.
-    {
-        const hasOwnIntrinsic = Object.hasOwn;
-        const startsWithIntrinsic = String.prototype.startsWith;
-        const reflectApplyIntrinsic = Reflect.apply;
-        processMod.getBuiltinModule = function getBuiltinModule(specifier) {
-            if (typeof specifier !== "string") return undefined;
-            const key = reflectApplyIntrinsic(startsWithIntrinsic, specifier, ["node:"])
-                ? specifier
-                : "node:" + specifier;
-            if (!reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [result, key])) return undefined;
-            return result[key];
-        };
-    }
-    return result;
-}
-"#,
+));
+
+/// QuickJS / Lite variant of [`NODE_COMPAT_FACTORY_SOURCE`] omitting V8-only
+/// networking modules (`node:net`, `node:tls`, `node:http`, `node:https`,
+/// `node:http2`, `node:dns`, `node:dns/promises`) so low-memory QuickJS
+/// runtimes do not parse or retain dead V8 networking code (~260 KiB).
+pub const NODE_COMPAT_LITE_FACTORY_SOURCE: &str = build_node_compat_factory!(
+    "const netMod = null, tlsMod = null, httpMod = null, httpsMod = null, http2Mod = null, dnsMod = null, dnsPromisesMod = null;"
 );
+
+/// Named installer that copies default Web / WinterCG globals onto `globalThis`.
+///
+/// The source is a function declaration, `function installWebGlobals(nodeModules)`,
+/// not a bare arrow expression. Call sites must invoke it as
+/// `({factory})(root)` so the declaration is a called function expression and
+/// CodeQL `js/useless-expression` stays quiet.
+///
+/// Installed by default whenever `node-compat` is enabled (including inside
+/// `node:worker_threads` workers). Does not install Node-only globals
+/// (`global`, `process`, `Buffer`, `setImmediate`, `clearImmediate`).
+pub const WEB_GLOBALS_INSTALL_SOURCE: &str = include_str!("js/web_globals.js");
 
 /// Named installer that copies opt-in Node.js globals onto `globalThis`.
 ///
@@ -227,9 +281,9 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = concat!(
 /// CodeQL `js/useless-expression` stays quiet. Evaluating this script without
 /// calling it installs nothing.
 ///
-/// The default runtime never evaluates it. When it does run, it installs
-/// `global`, selected `node:*` exports, and the WHATWG event/abort constructors.
-/// It does not leave helper bindings on `globalThis`.
+/// The default runtime never evaluates it. When it does run (`--node-globals`),
+/// it installs `global`, `process`, `Buffer`, `setImmediate`, and
+/// `clearImmediate` without leaving helper bindings on `globalThis`.
 pub const NODE_GLOBALS_INSTALL_SOURCE: &str = include_str!("js/node_globals.js");
 
 /// Shared CommonJS runtime evaluated by both engines for confined `npm:`
@@ -509,7 +563,15 @@ mod tests {
                 src.contains(&format!("\"{specifier}\"")),
                 "factory source missing Lite specifier {specifier}"
             );
+            assert!(
+                NODE_COMPAT_LITE_FACTORY_SOURCE.contains(&format!("\"{specifier}\"")),
+                "lite factory source missing Lite specifier {specifier}"
+            );
         }
+        let lite_src = NODE_COMPAT_LITE_FACTORY_SOURCE.trim();
+        assert!(lite_src.starts_with("(host) =>"));
+        assert!(lite_src.ends_with('}'));
+        assert!(!lite_src.contains("globalThis"));
     }
 
     #[test]
@@ -735,34 +797,34 @@ mod tests {
     }
 
     #[test]
-    fn node_globals_install_source_is_a_named_function() {
-        let src = NODE_GLOBALS_INSTALL_SOURCE;
+    fn web_globals_install_source_is_a_named_function() {
+        let src = WEB_GLOBALS_INSTALL_SOURCE;
         assert!(
-            src.starts_with("function installNodeGlobals("),
+            src.starts_with("function installWebGlobals("),
             "installer must be a named function declaration, not a bare expression"
         );
         assert!(src.contains("\"use strict\""));
         assert!(!src.trim_start().starts_with('('));
         assert!(!src.trim_start().starts_with("async "));
         for name in [
-            "global",
-            "process",
-            "Buffer",
             "Blob",
+            "File",
+            "FormData",
             "atob",
             "btoa",
             "setTimeout",
             "clearTimeout",
             "setInterval",
             "clearInterval",
-            "setImmediate",
-            "clearImmediate",
             "URL",
             "URLSearchParams",
             "TextEncoder",
             "TextDecoder",
             "crypto",
             "webcrypto",
+            "Crypto",
+            "SubtleCrypto",
+            "CryptoKey",
             "performance",
             "PerformanceEntry",
             "PerformanceMark",
@@ -784,10 +846,61 @@ mod tests {
             "EventTarget",
             "AbortSignal",
             "AbortController",
+            "Headers",
+            "Request",
+            "Response",
+            "fetch",
+            "queueMicrotask",
+            "structuredClone",
             "defineProperty",
             "MAX_LISTENERS = 1024",
         ] {
+            assert!(src.contains(name), "web globals installer missing {name}");
+        }
+        for node_only in [
+            "setImmediate",
+            "clearImmediate",
+            "defineGlobal(\"global\"",
+            "defineReplaceable(\"process\"",
+        ] {
+            assert!(
+                !src.contains(node_only),
+                "web globals must not install {node_only}"
+            );
+        }
+    }
+
+    #[test]
+    fn node_globals_install_source_is_a_named_function() {
+        let src = NODE_GLOBALS_INSTALL_SOURCE;
+        assert!(
+            src.starts_with("function installNodeGlobals("),
+            "installer must be a named function declaration, not a bare expression"
+        );
+        assert!(src.contains("\"use strict\""));
+        assert!(!src.trim_start().starts_with('('));
+        assert!(!src.trim_start().starts_with("async "));
+        for name in [
+            "global",
+            "process",
+            "Buffer",
+            "setImmediate",
+            "clearImmediate",
+            "defineProperty",
+        ] {
             assert!(src.contains(name), "node globals installer missing {name}");
+        }
+        for web_only in [
+            "TextEncoder",
+            "ReadableStream",
+            "DOMException",
+            "structuredClone",
+            "fetch",
+        ] {
+            assert!(
+                !src.contains(web_only),
+                "node globals must stay separated from {web_only}"
+            );
         }
     }
 }

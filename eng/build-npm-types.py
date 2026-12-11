@@ -45,12 +45,61 @@ REF_LIB_RE = re.compile(r'^///\s*<reference\s+lib="([^"]+)"\s*/>\s*$')
 DECLARE_MODULE_RE = re.compile(r'(?m)^\s*declare\s+module\s+"([^"]+)"\s*\{')
 EXPORT_DEFAULT_RE = re.compile(r"\bexport\s+default\b")
 EXPORT_AS_DEFAULT_RE = re.compile(r"\bexport\s*\{[^}]*\bas\s+default\b")
+AMBIENT_WEB_GLOBAL_NAMES = (
+    "console",
+    "Vael",
+    "ReadableStream",
+    "ReadableStreamDefaultController",
+    "ReadableStreamDefaultReader",
+    "WritableStream",
+    "WritableStreamDefaultController",
+    "WritableStreamDefaultWriter",
+    "TransformStream",
+    "TransformStreamDefaultController",
+    "ByteLengthQueuingStrategy",
+    "CountQueuingStrategy",
+    "crypto",
+    "Crypto",
+    "SubtleCrypto",
+    "CryptoKey",
+    "TextEncoder",
+    "TextDecoder",
+    "atob",
+    "btoa",
+    "URL",
+    "URLSearchParams",
+    "Blob",
+    "File",
+    "FormData",
+    "Event",
+    "CustomEvent",
+    "EventTarget",
+    "AbortController",
+    "AbortSignal",
+    "DOMException",
+    "structuredClone",
+    "queueMicrotask",
+    "setTimeout",
+    "clearTimeout",
+    "setInterval",
+    "clearInterval",
+    "performance",
+    "PerformanceEntry",
+    "PerformanceMark",
+    "PerformanceMeasure",
+    "PerformanceObserver",
+    "Headers",
+    "Request",
+    "Response",
+    "fetch",
+)
+_AMBIENT_NAMES_PATTERN = "|".join(re.escape(name) for name in AMBIENT_WEB_GLOBAL_NAMES)
 AMBIENT_CONST_BLOCK_RE = re.compile(
-    r'/\*\*(?:(?!\*/).)*?\*/\s*declare\s+const\s+(?:console|Vael)\s*:[^;]+;',
+    rf'/\*\*(?:(?!\*/).)*?\*/\s*declare\s+(?:const|function)\s+(?:{_AMBIENT_NAMES_PATTERN})\b[^;]*;',
     re.DOTALL,
 )
 AMBIENT_CONST_LINE_RE = re.compile(
-    r"(?m)^\s*declare\s+const\s+(?:console|Vael)\s*:[^;]+;\s*$"
+    rf'(?m)^\s*declare\s+(?:const|function)\s+(?:{_AMBIENT_NAMES_PATTERN})\b[^;]*;\s*$'
 )
 TOPLEVEL_TYPE_PREFIX_RE = re.compile(r"(?:interface|type)(?=\s+[A-Za-z_$][\w$]*\b)")
 TOPLEVEL_DECLARE_RE = re.compile(r"(?m)^\s*declare\b")

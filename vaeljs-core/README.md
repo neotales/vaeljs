@@ -35,7 +35,7 @@ fn main() -> Result<(), vaeljs_core::Error> {
 }
 ```
 
-**Configure remote loading (`https:`, `gh:`, `jsr:`), `npm:`, and `node:*` compatibility.** `Runtime::new` is offline by default; opt in via `RuntimeOptions::with_remote` and run HTTPS/GitHub/JSR entrypoints with `Runtime::run_url`. Node globals stay off unless `RuntimeOptions::with_node_globals(true)` (CLI: `--node-globals` or `VAELJS_NODE_GLOBALS`; `--no-node-globals` overrides the env var, and `--no-node-compat` suppresses it).
+**Configure remote loading (`https:`, `gh:`, `jsr:`), `npm:`, and `node:*` compatibility.** `Runtime::new` is offline by default; opt in via `RuntimeOptions::with_remote` and run HTTPS/GitHub/JSR entrypoints with `Runtime::run_url`. When `node-compat` is enabled (`RuntimeOptions::with_node_compat(true)`, default), standard Web/WinterCG globals (`fetch`, `Headers`, `Request`, `Response`, `crypto`/`Crypto`/`SubtleCrypto`/`CryptoKey`, Web Streams, `URL`, `File`, `FormData`, `TextEncoder`/`TextDecoder`, timers, `performance`, `structuredClone`, `queueMicrotask`) are installed automatically on `globalThis` (with global `fetch` allowing loopback/private endpoints while `vael:fetch` retains SSRF-hardened defaults). Opt-in Node-specific globals (`global`, `process`, `Buffer`, `setImmediate`, `clearImmediate`) stay off unless `RuntimeOptions::with_node_globals(true)` (CLI: `--node-globals` or `VAELJS_NODE_GLOBALS`; `--no-node-globals` overrides the env var, and `--no-node-compat` suppresses both layers).
 
 ```rust,no_run
 use vaeljs_core::{RemoteOptions, Runtime, RuntimeOptions};
@@ -171,7 +171,7 @@ fn main() -> Result<(), vaeljs_core::Error> {
 | `vael-env` | Yes | `vael:env` process/store env store, `PATH` helpers, expansion, and `EnvDiff`. |
 | `vael-error` | Yes | `vael:error` tagged errors, `Panic`, cause chains, and formatting. |
 | `vael-exec` | Yes | `vael:exec` argv-only process execution, `which`, and file locking. |
-| `vael-fetch` | Yes | `vael:fetch` SSRF-guarded HTTP fetch and atomic streaming download. |
+| `vael-fetch` | Yes | `vael:fetch` SSRF-guarded HTTP fetch and atomic streaming download (global WHATWG `fetch()` uses this backend with loopback/private IPs permitted; `vael:fetch` keeps `allow_private_ips: false`). |
 | `vael-fmt` | Yes | `vael:fmt` and subpaths `bytes`, `duration`, `inspect`, `printf`, `strip-ansi-code`. |
 | `vael-freebsd` | Yes | Both `vael:freebsd/*` jail and `rc.d`/`sysrc` modules. |
 | `vael-html` | Yes | `vael:html` synchronous HTML5 parser, CSS selector queries, and DOM manipulation. |
@@ -189,7 +189,7 @@ fn main() -> Result<(), vaeljs_core::Error> {
 | `vael-template` | Yes | `vael:template` Go `text/template` + Sprig helpers. |
 | `vael-unix` | Yes | All 3 `vael:unix/*` POSIX user, signal, and `rlimit` modules. |
 | `vael-win32` | Yes | All 8 `vael:win32/*` host integration and PE metadata modules. |
-| `node-compat` | Yes | `42` core `node:*` compatibility modules (including `node:worker_threads`, excluding `node:http2`; `vaeljs-node-core`, `rustls`); add `node-http2` for `43` total. |
+| `node-compat` | Yes | `42` core `node:*` compatibility modules (including `node:worker_threads`, excluding `node:http2`; `vaeljs-node-core`, `rustls`) plus default Web/WinterCG globals (`--node-globals` adds `global`, `process`, `Buffer`, `setImmediate`, `clearImmediate`); add `node-http2` for `43` total. |
 | `node-http2` | Yes | Pure-Rust HTTP/2 client for `node:http2` (`h2`, `bytes`, `url`). Implies `node-compat` and is enabled by default, but `node-compat` alone does not imply it; experimental server constructors fail closed. |
 | `npm` | Yes | `npm:`, `package.json`, and `vael.lock` v1 CAS resolution (`vaeljs-npm`). |
 | `test-support` | No | Test-only fault-injection and clock hooks (`vaeljs_core::test_support`). |

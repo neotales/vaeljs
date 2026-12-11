@@ -1,12 +1,28 @@
     // -------------------------------------------------------------------------
     // node:stream/web
     // -------------------------------------------------------------------------
+    const makeStreamPromise = Promise;
+    const streamPromiseResolve = Promise.resolve.bind(Promise);
+    const streamPromiseReject = Promise.reject.bind(Promise);
+    const streamPromiseThen = fnCallBind(Promise.prototype.then);
+    const streamPromiseCatch = (promise, onRejected) => streamPromiseThen(promise, undefined, onRejected);
+    const streamReflectApply = Reflect.apply;
+    const streamObjectPrototype = Object.prototype;
+    const streamNumberIsNaN = Number.isNaN;
+
+    function readStreamOptionProp(obj, key) {
+        return getPrototypeOf(obj) === streamObjectPrototype ? ownOpt(obj, key) : obj[key];
+    }
+
     class ByteLengthQueuingStrategy {
         constructor(init) {
-            if (!init || typeof init !== "object" || init.highWaterMark === undefined) {
+            const hwmRaw = init && typeof init === "object"
+                ? readStreamOptionProp(init, "highWaterMark")
+                : undefined;
+            if (hwmRaw === undefined) {
                 throw new makeTypeError("ByteLengthQueuingStrategy requires { highWaterMark }");
             }
-            this.highWaterMark = Number(init.highWaterMark);
+            this.highWaterMark = Number(hwmRaw);
         }
 
         size(chunk) {
@@ -16,10 +32,13 @@
 
     class CountQueuingStrategy {
         constructor(init) {
-            if (!init || typeof init !== "object" || init.highWaterMark === undefined) {
+            const hwmRaw = init && typeof init === "object"
+                ? readStreamOptionProp(init, "highWaterMark")
+                : undefined;
+            if (hwmRaw === undefined) {
                 throw new makeTypeError("CountQueuingStrategy requires { highWaterMark }");
             }
-            this.highWaterMark = Number(init.highWaterMark);
+            this.highWaterMark = Number(hwmRaw);
         }
 
         size() {
@@ -31,33 +50,125 @@
         if (strategy === undefined || strategy === null) {
             return { highWaterMark: defaultHwm, size: () => 1 };
         }
-        const hwm = strategy.highWaterMark === undefined ? defaultHwm : Number(strategy.highWaterMark);
-        if (Number.isNaN(hwm) || hwm < 0) {
+        if (typeof strategy !== "object" && typeof strategy !== "function") {
+            throw new makeTypeError("strategy must be an object");
+        }
+        const rawHwm = readStreamOptionProp(strategy, "highWaterMark");
+        const hwm = rawHwm === undefined ? defaultHwm : Number(rawHwm);
+        if (streamNumberIsNaN(hwm) || hwm < 0) {
             throw new makeRangeError("highWaterMark must be a non-negative number");
         }
-        const sizeFn = strategy.size === undefined ? () => 1 : strategy.size;
+        const rawSize = readStreamOptionProp(strategy, "size");
+        const sizeFn = rawSize === undefined ? () => 1 : rawSize;
         if (typeof sizeFn !== "function") {
             throw new makeTypeError("strategy.size must be a function");
         }
         return { highWaterMark: hwm, size: sizeFn };
     }
 
-    const kWebState = Symbol("kWebState");
+    const kStreamConstruct = Symbol("streamInternal");
+    const readableStreamStates = new makeWeakMap();
+    const readableControllerStates = new makeWeakMap();
+    const readableReaderStates = new makeWeakMap();
+    const writableStreamStates = new makeWeakMap();
+    const writableControllerStates = new makeWeakMap();
+    const writableWriterStates = new makeWeakMap();
+    const writableSignalStates = new makeWeakMap();
+    const transformControllerStates = new makeWeakMap();
+    const streamSetAdd = fnCallBind(makeSet.prototype.add);
+    const streamSetDelete = fnCallBind(makeSet.prototype.delete);
+    const streamSetForEach = fnCallBind(makeSet.prototype.forEach);
+
+    function getReadableState(stream) {
+        return stream && typeof stream === "object" ? weakMapGet(readableStreamStates, stream) : undefined;
+    }
+
+    function getReadableControllerState(ctrl) {
+        return ctrl && typeof ctrl === "object" ? weakMapGet(readableControllerStates, ctrl) : undefined;
+    }
+
+    function getReadableReaderState(reader) {
+        return reader && typeof reader === "object" ? weakMapGet(readableReaderStates, reader) : undefined;
+    }
+
+    function getWritableState(stream) {
+        return stream && typeof stream === "object" ? weakMapGet(writableStreamStates, stream) : undefined;
+    }
+
+    function getWritableControllerState(ctrl) {
+        return ctrl && typeof ctrl === "object" ? weakMapGet(writableControllerStates, ctrl) : undefined;
+    }
+
+    function getWritableWriterState(writer) {
+        return writer && typeof writer === "object" ? weakMapGet(writableWriterStates, writer) : undefined;
+    }
+
+    function getWritableSignalState(sig) {
+        return sig && typeof sig === "object" ? weakMapGet(writableSignalStates, sig) : undefined;
+    }
+
+    function getTransformControllerState(ctrl) {
+        return ctrl && typeof ctrl === "object" ? weakMapGet(transformControllerStates, ctrl) : undefined;
+    }
+
+    function createFifo() {
+        const q = objectCreate(null);
+        q.head = null;
+        q.tail = null;
+        q.length = 0;
+        return q;
+    }
+
+    function fifoPush(q, value) {
+        const node = objectCreate(null);
+        node.value = value;
+        node.next = null;
+        if (q.tail === null) {
+            q.head = node;
+            q.tail = node;
+        } else {
+            q.tail.next = node;
+            q.tail = node;
+        }
+        q.length += 1;
+    }
+
+    function fifoShift(q) {
+        const head = q.head;
+        if (head === null) return undefined;
+        q.head = head.next;
+        if (q.head === null) {
+            q.tail = null;
+        }
+        q.length -= 1;
+        return head.value;
+    }
+
+    function fifoClear(q) {
+        q.head = null;
+        q.tail = null;
+        q.length = 0;
+    }
 
     class ReadableStreamDefaultController {
-        constructor(streamState) {
-            this[kWebState] = streamState;
+        constructor(streamState, token) {
+            if (token !== kStreamConstruct) {
+                throw new makeTypeError("Illegal constructor");
+            }
+            weakMapSet(readableControllerStates, this, streamState);
         }
 
         get desiredSize() {
-            const s = this[kWebState];
+            const s = getReadableControllerState(this);
+            if (!s) throw new makeTypeError("Illegal invocation");
             if (s.state === "errored") return null;
             if (s.state === "closed") return 0;
             return s.highWaterMark - s.queueTotalSize;
         }
 
         close() {
-            const s = this[kWebState];
+            const s = getReadableControllerState(this);
+            if (!s) throw new makeTypeError("Illegal invocation");
             if (s.closeRequested || s.state !== "readable") {
                 throw new makeTypeError("Cannot close ReadableStream in current state");
             }
@@ -68,19 +179,21 @@
         }
 
         enqueue(chunk) {
-            const s = this[kWebState];
+            const s = getReadableControllerState(this);
+            if (!s) throw new makeTypeError("Illegal invocation");
             if (s.closeRequested || s.state !== "readable") {
                 throw new makeTypeError("Cannot enqueue into ReadableStream in current state");
             }
             if (s.readRequests.length > 0) {
-                const req = s.readRequests.shift();
+                const req = fifoShift(s.readRequests);
                 req.resolve({ value: chunk, done: false });
                 s.callPullIfNeeded();
                 return;
             }
             let chunkSize;
             try {
-                chunkSize = Number(s.sizeAlgorithm(chunk));
+                const sizeFn = s.sizeAlgorithm;
+                chunkSize = Number(streamReflectApply(sizeFn, undefined, [chunk]));
                 if (!numberIsFinite(chunkSize) || chunkSize < 0) {
                     throw new makeRangeError("Invalid chunk size");
                 }
@@ -88,130 +201,196 @@
                 this.error(err);
                 throw err;
             }
-            s.queue.push({ value: chunk, size: chunkSize });
+            fifoPush(s.queue, { value: chunk, size: chunkSize });
             s.queueTotalSize += chunkSize;
         }
 
         error(e) {
-            const s = this[kWebState];
+            const s = getReadableControllerState(this);
+            if (!s) throw new makeTypeError("Illegal invocation");
             if (s.state !== "readable") return;
-            s.queue = [];
+            fifoClear(s.queue);
             s.queueTotalSize = 0;
             s.state = "errored";
             s.storedError = e;
             while (s.readRequests.length > 0) {
-                s.readRequests.shift().reject(e);
+                fifoShift(s.readRequests).reject(e);
             }
-            if (s.reader) {
-                s.reader._rejectClosed(e);
+            if (s.readerState) {
+                s.readerState.rejectClosed(e);
             }
         }
     }
 
+    function cancelReadableState(s, reason) {
+        s.disturbed = true;
+        if (s.state === "closed") return streamPromiseResolve(undefined);
+        if (s.state === "errored") return streamPromiseReject(s.storedError);
+        fifoClear(s.queue);
+        s.queueTotalSize = 0;
+        s.finishClose();
+        if (s.cancelFn) {
+            const cancelFn = s.cancelFn;
+            const cancelSrc = s.underlyingSource;
+            return streamPromiseThen(
+                streamPromiseThen(streamPromiseResolve(), () => streamReflectApply(cancelFn, cancelSrc, [reason])),
+                () => undefined,
+            );
+        }
+        return streamPromiseResolve(undefined);
+    }
+
     class ReadableStreamDefaultReader {
         constructor(stream) {
-            if (!(stream instanceof ReadableStream)) {
+            const s = getReadableState(stream);
+            if (!s) {
                 throw new makeTypeError("ReadableStreamDefaultReader requires a ReadableStream");
             }
-            const s = stream[kWebState];
-            if (s.reader !== null) {
+            if (s.reader !== null || s.readerState !== null) {
                 throw new makeTypeError("ReadableStream is already locked");
             }
-            this._stream = stream;
+            // Publish owner identity before any Promise allocation/reaction so
+            // reentrant `getReader()` attempts always observe the stream locked.
             s.reader = this;
-            this._closedPromise = new Promise((resolve, reject) => {
-                this._resolveClosed = resolve;
-                this._rejectClosed = reject;
-            });
-            // Prevent unhandled rejection noise unless caller observes reader.closed.
-            this._closedPromise.catch(() => {});
-            if (s.state === "closed") {
-                this._resolveClosed(undefined);
-            } else if (s.state === "errored") {
-                this._rejectClosed(s.storedError);
+            let resolveClosed;
+            let rejectClosed;
+            try {
+                const closedPromise = new makeStreamPromise((resolve, reject) => {
+                    resolveClosed = resolve;
+                    rejectClosed = reject;
+                });
+                // Prevent unhandled rejection noise unless caller observes reader.closed.
+                streamPromiseCatch(closedPromise, () => {});
+                const readerState = {
+                    streamState: s,
+                    closedPromise,
+                    resolveClosed,
+                    rejectClosed,
+                };
+                s.readerState = readerState;
+                weakMapSet(readableReaderStates, this, readerState);
+                if (s.state === "closed") {
+                    resolveClosed(undefined);
+                } else if (s.state === "errored") {
+                    rejectClosed(s.storedError);
+                }
+            } catch (err) {
+                s.reader = null;
+                s.readerState = null;
+                throw err;
             }
         }
 
         get closed() {
-            return this._closedPromise;
+            const rs = getReadableReaderState(this);
+            if (!rs) {
+                return streamPromiseReject(new makeTypeError("Illegal invocation"));
+            }
+            return rs.closedPromise;
         }
 
         read() {
-            if (!this._stream) {
-                return Promise.reject(new makeTypeError("Reader lock has been released"));
+            const rs = getReadableReaderState(this);
+            if (!rs) {
+                return streamPromiseReject(new makeTypeError("Illegal invocation"));
             }
-            const s = this._stream[kWebState];
+            const s = rs.streamState;
+            if (!s || s.reader !== this) {
+                return streamPromiseReject(new makeTypeError("Reader lock has been released"));
+            }
+            s.disturbed = true;
             if (s.state === "errored") {
-                return Promise.reject(s.storedError);
+                return streamPromiseReject(s.storedError);
             }
             if (s.queue.length > 0) {
-                const entry = s.queue.shift();
+                const entry = fifoShift(s.queue);
                 s.queueTotalSize -= entry.size;
                 if (s.closeRequested && s.queue.length === 0) {
                     s.finishClose();
                 } else {
                     s.callPullIfNeeded();
                 }
-                return Promise.resolve({ value: entry.value, done: false });
+                return streamPromiseResolve({ value: entry.value, done: false });
             }
             if (s.state === "closed") {
-                return Promise.resolve({ value: undefined, done: true });
+                return streamPromiseResolve({ value: undefined, done: true });
             }
-            return new Promise((resolve, reject) => {
-                s.readRequests.push({ resolve, reject });
+            return new makeStreamPromise((resolve, reject) => {
+                fifoPush(s.readRequests, { resolve, reject });
                 s.callPullIfNeeded();
             });
         }
 
         cancel(reason) {
-            if (!this._stream) {
-                return Promise.reject(new makeTypeError("Reader lock has been released"));
+            const rs = getReadableReaderState(this);
+            if (!rs) {
+                return streamPromiseReject(new makeTypeError("Illegal invocation"));
             }
-            return this._stream._cancelInternal(reason);
+            const s = rs.streamState;
+            if (!s || s.reader !== this) {
+                return streamPromiseReject(new makeTypeError("Reader lock has been released"));
+            }
+            return cancelReadableState(s, reason);
         }
 
         releaseLock() {
-            if (!this._stream) return;
-            const s = this._stream[kWebState];
+            const rs = getReadableReaderState(this);
+            if (!rs) {
+                throw new makeTypeError("Illegal invocation");
+            }
+            const s = rs.streamState;
+            if (!s) return;
+            if (s.reader !== this) {
+                throw new makeTypeError("Reader lock is not owned by this reader");
+            }
             if (s.readRequests.length > 0) {
                 const err = new makeTypeError("Cannot release lock while read requests are pending");
                 while (s.readRequests.length > 0) {
-                    s.readRequests.shift().reject(err);
+                    fifoShift(s.readRequests).reject(err);
                 }
             }
             s.reader = null;
-            this._stream = null;
+            s.readerState = null;
+            rs.streamState = null;
         }
     }
 
     class ReadableStream {
-        constructor(underlyingSource = {}, strategy = {}) {
-            const src = underlyingSource && typeof underlyingSource === "object" ? underlyingSource : {};
+        constructor(underlyingSource = undefined, strategy = undefined) {
+            const src = underlyingSource && typeof underlyingSource === "object"
+                ? underlyingSource
+                : objectCreate(null);
             const strat = extractStrategy(strategy, 1);
+            const rawPull = readStreamOptionProp(src, "pull");
+            const rawCancel = readStreamOptionProp(src, "cancel");
+            const rawStart = readStreamOptionProp(src, "start");
             const stateObj = {
                 state: "readable",
+                disturbed: false,
                 closeRequested: false,
                 storedError: undefined,
-                queue: [],
+                queue: createFifo(),
                 queueTotalSize: 0,
-                readRequests: [],
+                readRequests: createFifo(),
                 reader: null,
+                readerState: null,
                 pulling: false,
                 pullAgain: false,
                 started: false,
                 highWaterMark: strat.highWaterMark,
                 sizeAlgorithm: strat.size,
-                pullFn: typeof src.pull === "function" ? src.pull.bind(src) : null,
-                cancelFn: typeof src.cancel === "function" ? src.cancel.bind(src) : null,
+                pullFn: typeof rawPull === "function" ? rawPull : null,
+                cancelFn: typeof rawCancel === "function" ? rawCancel : null,
+                underlyingSource: src,
                 controller: null,
                 finishClose() {
                     if (this.state !== "readable") return;
                     this.state = "closed";
                     while (this.readRequests.length > 0) {
-                        this.readRequests.shift().resolve({ value: undefined, done: true });
+                        fifoShift(this.readRequests).resolve({ value: undefined, done: true });
                     }
-                    if (this.reader) {
-                        this.reader._resolveClosed(undefined);
+                    if (this.readerState) {
+                        this.readerState.resolveClosed(undefined);
                     }
                 },
                 callPullIfNeeded() {
@@ -223,39 +402,40 @@
                         return;
                     }
                     this.pulling = true;
-                    Promise.resolve()
-                        .then(() => this.pullFn(this.controller))
-                        .then(
-                            () => {
-                                this.pulling = false;
-                                if (this.pullAgain) {
-                                    this.pullAgain = false;
-                                    this.callPullIfNeeded();
-                                }
-                            },
-                            (err) => {
-                                this.pulling = false;
-                                this.controller.error(err);
-                            },
-                        );
-                },
-            };
-            const controller = new ReadableStreamDefaultController(stateObj);
-            stateObj.controller = controller;
-            this[kWebState] = stateObj;
-
-            if (typeof src.start === "function") {
-                Promise.resolve()
-                    .then(() => src.start(controller))
-                    .then(
+                    const pullFn = this.pullFn;
+                    const pullSrc = this.underlyingSource;
+                    const ctrl = this.controller;
+                    streamPromiseThen(
+                        streamPromiseThen(streamPromiseResolve(), () => streamReflectApply(pullFn, pullSrc, [ctrl])),
                         () => {
-                            stateObj.started = true;
-                            stateObj.callPullIfNeeded();
+                            this.pulling = false;
+                            if (this.pullAgain) {
+                                this.pullAgain = false;
+                                this.callPullIfNeeded();
+                            }
                         },
                         (err) => {
-                            controller.error(err);
+                            this.pulling = false;
+                            ctrl.error(err);
                         },
                     );
+                },
+            };
+            const controller = new ReadableStreamDefaultController(stateObj, kStreamConstruct);
+            stateObj.controller = controller;
+            weakMapSet(readableStreamStates, this, stateObj);
+
+            if (typeof rawStart === "function") {
+                streamPromiseThen(
+                    streamPromiseThen(streamPromiseResolve(), () => streamReflectApply(rawStart, src, [controller])),
+                    () => {
+                        stateObj.started = true;
+                        stateObj.callPullIfNeeded();
+                    },
+                    (err) => {
+                        controller.error(err);
+                    },
+                );
             } else {
                 stateObj.started = true;
                 scheduleMicrotask(() => stateObj.callPullIfNeeded());
@@ -263,31 +443,24 @@
         }
 
         get locked() {
-            return this[kWebState].reader !== null;
+            const s = getReadableState(this);
+            if (!s) throw new makeTypeError("Illegal invocation");
+            return s.reader !== null || s.readerState !== null;
         }
 
         getReader() {
             return new ReadableStreamDefaultReader(this);
         }
 
-        _cancelInternal(reason) {
-            const s = this[kWebState];
-            if (s.state === "closed") return Promise.resolve(undefined);
-            if (s.state === "errored") return Promise.reject(s.storedError);
-            s.queue = [];
-            s.queueTotalSize = 0;
-            s.finishClose();
-            if (s.cancelFn) {
-                return Promise.resolve().then(() => s.cancelFn(reason)).then(() => undefined);
-            }
-            return Promise.resolve(undefined);
-        }
-
         cancel(reason) {
-            if (this.locked) {
-                return Promise.reject(new makeTypeError("Cannot cancel a locked ReadableStream"));
+            const s = getReadableState(this);
+            if (!s) {
+                return streamPromiseReject(new makeTypeError("Illegal invocation"));
             }
-            return this._cancelInternal(reason);
+            if (s.reader !== null || s.readerState !== null) {
+                return streamPromiseReject(new makeTypeError("Cannot cancel a locked ReadableStream"));
+            }
+            return cancelReadableState(s, reason);
         }
 
         tee() {
@@ -301,15 +474,16 @@
             let c1;
             let c2;
             let resolveCancel;
-            const cancelPromise = new Promise((r) => { resolveCancel = r; });
+            const cancelPromise = new makeStreamPromise((r) => { resolveCancel = r; });
 
             function pullAll() {
                 if (reading) {
                     readAgain = true;
-                    return Promise.resolve();
+                    return streamPromiseResolve();
                 }
                 reading = true;
-                return reader.read().then(
+                return streamPromiseThen(
+                    reader.read(),
                     (res) => {
                         reading = false;
                         if (res.done) {
@@ -374,8 +548,8 @@
             const signal = opts.signal;
             if (signal && signal.aborted) {
                 const reason = signal.reason !== undefined ? signal.reason : makeNodeError(makeError, "ABORT_ERR", "The operation was aborted");
-                if (!preventAbort) await destination.abort(reason).catch(() => {});
-                if (!preventCancel) await this.cancel(reason).catch(() => {});
+                if (!preventAbort) await streamPromiseCatch(destination.abort(reason), () => {});
+                if (!preventCancel) await streamPromiseCatch(this.cancel(reason), () => {});
                 throw reason;
             }
             const reader = this.getReader();
@@ -391,8 +565,8 @@
                     await writer.write(value);
                 }
             } catch (err) {
-                if (!preventAbort) await writer.abort(err).catch(() => {});
-                if (!preventCancel) await reader.cancel(err).catch(() => {});
+                if (!preventAbort) await streamPromiseCatch(writer.abort(err), () => {});
+                if (!preventCancel) await streamPromiseCatch(reader.cancel(err), () => {});
                 throw err;
             } finally {
                 reader.releaseLock();
@@ -404,7 +578,7 @@
             if (!transform || typeof transform !== "object" || !transform.writable || !transform.readable) {
                 throw new makeTypeError("pipeThrough requires { readable, writable }");
             }
-            this.pipeTo(transform.writable, options).catch(() => {});
+            streamPromiseCatch(this.pipeTo(transform.writable, options), () => {});
             return transform.readable;
         }
 
@@ -462,244 +636,355 @@
     }
 
     class WritableStreamDefaultController {
-        constructor(stateObj) {
-            this[kWebState] = stateObj;
-            this._signal = {
+        constructor(stateObj, token) {
+            if (token !== kStreamConstruct) {
+                throw new makeTypeError("Illegal constructor");
+            }
+            weakMapSet(writableControllerStates, this, stateObj);
+            const sigState = {
                 aborted: false,
                 reason: undefined,
-                _listeners: [],
+                listeners: new makeSet(),
+            };
+            const sig = {
+                get aborted() {
+                    return sigState.aborted;
+                },
+                get reason() {
+                    return sigState.reason;
+                },
                 addEventListener(type, fn) {
-                    if (type === "abort") this._listeners.push(fn);
+                    if (type === "abort") streamSetAdd(sigState.listeners, fn);
                 },
                 removeEventListener(type, fn) {
-                    if (type === "abort") {
-                        this._listeners = this._listeners.filter((l) => l !== fn);
-                    }
+                    if (type === "abort") streamSetDelete(sigState.listeners, fn);
                 },
             };
+            weakMapSet(writableSignalStates, this, { sig, sigState });
         }
 
         get signal() {
-            return this._signal;
+            const entry = weakMapGet(writableSignalStates, this);
+            if (!entry) throw new makeTypeError("Illegal invocation");
+            return entry.sig;
         }
 
         error(e) {
-            const s = this[kWebState];
+            const s = getWritableControllerState(this);
+            if (!s) throw new makeTypeError("Illegal invocation");
             if (s.state !== "writable") return;
             s.fail(e);
         }
     }
 
+    function writeWritableState(s, chunk) {
+        if (s.state !== "writable") {
+            return streamPromiseReject(s.state === "errored" ? s.storedError : new makeTypeError("Stream is closed"));
+        }
+        const next = streamPromiseThen(s.queuePromise, async () => {
+            if (s.state !== "writable") {
+                throw s.state === "errored" ? s.storedError : new makeTypeError("Stream is closed");
+            }
+            if (s.writeFn) {
+                const writeFn = s.writeFn;
+                const sink = s.underlyingSink;
+                await streamReflectApply(writeFn, sink, [chunk, s.controller]);
+            }
+        });
+        s.queuePromise = streamPromiseCatch(next, (err) => {
+            s.fail(err);
+        });
+        return next;
+    }
+
+    function closeWritableState(s) {
+        if (s.state !== "writable") {
+            return streamPromiseReject(s.state === "errored" ? s.storedError : new makeTypeError("Stream is already closed"));
+        }
+        const next = streamPromiseThen(s.queuePromise, async () => {
+            if (s.state !== "writable") {
+                throw s.state === "errored" ? s.storedError : new makeTypeError("Stream is closed");
+            }
+            if (s.closeFn) {
+                const closeFn = s.closeFn;
+                const sink = s.underlyingSink;
+                await streamReflectApply(closeFn, sink, []);
+            }
+            s.state = "closed";
+            if (s.writerState) s.writerState.resolveClosed(undefined);
+        });
+        s.queuePromise = streamPromiseCatch(next, (err) => {
+            s.fail(err);
+        });
+        return next;
+    }
+
+    function abortWritableState(s, reason) {
+        if (s.state === "closed") return streamPromiseResolve(undefined);
+        if (s.state === "errored") return streamPromiseReject(s.storedError);
+        s.fail(reason);
+        if (s.abortFn) {
+            const abortFn = s.abortFn;
+            const sink = s.underlyingSink;
+            return streamPromiseThen(
+                streamPromiseThen(streamPromiseResolve(), () => streamReflectApply(abortFn, sink, [reason])),
+                () => undefined,
+            );
+        }
+        return streamPromiseResolve(undefined);
+    }
+
     class WritableStreamDefaultWriter {
         constructor(stream) {
-            if (!(stream instanceof WritableStream)) {
+            const s = getWritableState(stream);
+            if (!s) {
                 throw new makeTypeError("WritableStreamDefaultWriter requires a WritableStream");
             }
-            const s = stream[kWebState];
-            if (s.writer !== null) {
+            if (s.writer !== null || s.writerState !== null) {
                 throw new makeTypeError("WritableStream is already locked");
             }
-            this._stream = stream;
+            // Publish owner identity before any Promise allocation/reaction so
+            // reentrant `getWriter()` attempts always observe the stream locked.
             s.writer = this;
-            this._closedPromise = new Promise((resolve, reject) => {
-                this._resolveClosed = resolve;
-                this._rejectClosed = reject;
-            });
-            this._closedPromise.catch(() => {});
-            this._readyPromise = Promise.resolve(undefined);
-            if (s.state === "closed") {
-                this._resolveClosed(undefined);
-            } else if (s.state === "errored") {
-                this._rejectClosed(s.storedError);
-                this._readyPromise = Promise.reject(s.storedError);
-                this._readyPromise.catch(() => {});
+            let resolveClosed;
+            let rejectClosed;
+            try {
+                const closedPromise = new makeStreamPromise((resolve, reject) => {
+                    resolveClosed = resolve;
+                    rejectClosed = reject;
+                });
+                streamPromiseCatch(closedPromise, () => {});
+                let readyPromise = streamPromiseResolve(undefined);
+                if (s.state === "closed") {
+                    resolveClosed(undefined);
+                } else if (s.state === "errored") {
+                    rejectClosed(s.storedError);
+                    readyPromise = streamPromiseReject(s.storedError);
+                    streamPromiseCatch(readyPromise, () => {});
+                }
+                const writerState = {
+                    streamState: s,
+                    closedPromise,
+                    readyPromise,
+                    resolveClosed,
+                    rejectClosed,
+                };
+                s.writerState = writerState;
+                weakMapSet(writableWriterStates, this, writerState);
+            } catch (err) {
+                s.writer = null;
+                s.writerState = null;
+                throw err;
             }
         }
 
-        get closed() { return this._closedPromise; }
-        get ready() { return this._readyPromise; }
+        get closed() {
+            const ws = getWritableWriterState(this);
+            if (!ws) return streamPromiseReject(new makeTypeError("Illegal invocation"));
+            return ws.closedPromise;
+        }
+
+        get ready() {
+            const ws = getWritableWriterState(this);
+            if (!ws) return streamPromiseReject(new makeTypeError("Illegal invocation"));
+            return ws.readyPromise;
+        }
+
         get desiredSize() {
-            if (!this._stream) return null;
-            const s = this._stream[kWebState];
+            const ws = getWritableWriterState(this);
+            if (!ws) throw new makeTypeError("Illegal invocation");
+            const s = ws.streamState;
+            if (!s || s.writer !== this) return null;
             if (s.state === "errored") return null;
             if (s.state === "closed") return 0;
             return s.highWaterMark - s.inFlightSize;
         }
 
         write(chunk) {
-            if (!this._stream) {
-                return Promise.reject(new makeTypeError("Writer lock has been released"));
+            const ws = getWritableWriterState(this);
+            if (!ws) return streamPromiseReject(new makeTypeError("Illegal invocation"));
+            const s = ws.streamState;
+            if (!s || s.writer !== this) {
+                return streamPromiseReject(new makeTypeError("Writer lock has been released"));
             }
-            return this._stream._writeInternal(chunk);
+            return writeWritableState(s, chunk);
         }
 
         close() {
-            if (!this._stream) {
-                return Promise.reject(new makeTypeError("Writer lock has been released"));
+            const ws = getWritableWriterState(this);
+            if (!ws) return streamPromiseReject(new makeTypeError("Illegal invocation"));
+            const s = ws.streamState;
+            if (!s || s.writer !== this) {
+                return streamPromiseReject(new makeTypeError("Writer lock has been released"));
             }
-            return this._stream._closeInternal();
+            return closeWritableState(s);
         }
 
         abort(reason) {
-            if (!this._stream) {
-                return Promise.reject(new makeTypeError("Writer lock has been released"));
+            const ws = getWritableWriterState(this);
+            if (!ws) return streamPromiseReject(new makeTypeError("Illegal invocation"));
+            const s = ws.streamState;
+            if (!s || s.writer !== this) {
+                return streamPromiseReject(new makeTypeError("Writer lock has been released"));
             }
-            return this._stream._abortInternal(reason);
+            return abortWritableState(s, reason);
         }
 
         releaseLock() {
-            if (!this._stream) return;
-            this._stream[kWebState].writer = null;
-            this._stream = null;
+            const ws = getWritableWriterState(this);
+            if (!ws) throw new makeTypeError("Illegal invocation");
+            const s = ws.streamState;
+            if (!s) return;
+            if (s.writer !== this) {
+                throw new makeTypeError("Writer lock is not owned by this writer");
+            }
+            s.writer = null;
+            s.writerState = null;
+            ws.streamState = null;
         }
     }
 
     class WritableStream {
-        constructor(underlyingSink = {}, strategy = {}) {
-            const sink = underlyingSink && typeof underlyingSink === "object" ? underlyingSink : {};
+        constructor(underlyingSink = undefined, strategy = undefined) {
+            const sink = underlyingSink && typeof underlyingSink === "object"
+                ? underlyingSink
+                : objectCreate(null);
             const strat = extractStrategy(strategy, 1);
+            const rawWrite = readStreamOptionProp(sink, "write");
+            const rawClose = readStreamOptionProp(sink, "close");
+            const rawAbort = readStreamOptionProp(sink, "abort");
+            const rawStart = readStreamOptionProp(sink, "start");
             const stateObj = {
                 state: "writable",
                 storedError: undefined,
                 writer: null,
+                writerState: null,
                 inFlightSize: 0,
                 highWaterMark: strat.highWaterMark,
                 sizeAlgorithm: strat.size,
-                writeFn: typeof sink.write === "function" ? sink.write.bind(sink) : null,
-                closeFn: typeof sink.close === "function" ? sink.close.bind(sink) : null,
-                abortFn: typeof sink.abort === "function" ? sink.abort.bind(sink) : null,
-                queuePromise: Promise.resolve(),
+                writeFn: typeof rawWrite === "function" ? rawWrite : null,
+                closeFn: typeof rawClose === "function" ? rawClose : null,
+                abortFn: typeof rawAbort === "function" ? rawAbort : null,
+                underlyingSink: sink,
+                queuePromise: streamPromiseResolve(),
                 controller: null,
                 fail(err) {
                     if (this.state === "errored" || this.state === "closed") return;
                     this.state = "errored";
                     this.storedError = err;
-                    const sig = this.controller._signal;
-                    sig.aborted = true;
-                    sig.reason = err;
-                    for (const fn of sig._listeners.slice()) fn({ type: "abort" });
-                    if (this.writer) {
-                        this.writer._rejectClosed(err);
+                    const sigEntry = weakMapGet(writableSignalStates, this.controller);
+                    const sigState = sigEntry ? sigEntry.sigState : null;
+                    if (sigState) {
+                        sigState.aborted = true;
+                        sigState.reason = err;
+                        const listenersCopy = [];
+                        streamSetForEach(sigState.listeners, (fn) => {
+                            defineDataProp(listenersCopy, listenersCopy.length, fn);
+                        });
+                        for (let i = 0; i < listenersCopy.length; i++) {
+                            const listener = listenersCopy[i];
+                            streamReflectApply(listener, undefined, [{ type: "abort" }]);
+                        }
+                    }
+                    if (this.writerState) {
+                        this.writerState.rejectClosed(err);
                     }
                 },
             };
-            const controller = new WritableStreamDefaultController(stateObj);
+            const controller = new WritableStreamDefaultController(stateObj, kStreamConstruct);
             stateObj.controller = controller;
-            this[kWebState] = stateObj;
+            weakMapSet(writableStreamStates, this, stateObj);
 
-            if (typeof sink.start === "function") {
-                stateObj.queuePromise = Promise.resolve()
-                    .then(() => sink.start(controller))
-                    .catch((err) => {
+            if (typeof rawStart === "function") {
+                stateObj.queuePromise = streamPromiseCatch(
+                    streamPromiseThen(streamPromiseResolve(), () => streamReflectApply(rawStart, sink, [controller])),
+                    (err) => {
                         stateObj.fail(err);
                         throw err;
-                    });
-                stateObj.queuePromise.catch(() => {});
+                    },
+                );
+                streamPromiseCatch(stateObj.queuePromise, () => {});
             }
         }
 
         get locked() {
-            return this[kWebState].writer !== null;
+            const s = getWritableState(this);
+            if (!s) throw new makeTypeError("Illegal invocation");
+            return s.writer !== null || s.writerState !== null;
         }
 
         getWriter() {
             return new WritableStreamDefaultWriter(this);
         }
 
-        _writeInternal(chunk) {
-            const s = this[kWebState];
-            if (s.state !== "writable") {
-                return Promise.reject(s.state === "errored" ? s.storedError : new makeTypeError("Stream is closed"));
-            }
-            const next = s.queuePromise.then(async () => {
-                if (s.state !== "writable") {
-                    throw s.state === "errored" ? s.storedError : new makeTypeError("Stream is closed");
-                }
-                if (s.writeFn) {
-                    await s.writeFn(chunk, s.controller);
-                }
-            });
-            s.queuePromise = next.catch((err) => {
-                s.fail(err);
-            });
-            return next;
-        }
-
-        _closeInternal() {
-            const s = this[kWebState];
-            if (s.state !== "writable") {
-                return Promise.reject(s.state === "errored" ? s.storedError : new makeTypeError("Stream is already closed"));
-            }
-            const next = s.queuePromise.then(async () => {
-                if (s.state !== "writable") {
-                    throw s.state === "errored" ? s.storedError : new makeTypeError("Stream is closed");
-                }
-                if (s.closeFn) {
-                    await s.closeFn();
-                }
-                s.state = "closed";
-                if (s.writer) s.writer._resolveClosed(undefined);
-            });
-            s.queuePromise = next.catch((err) => {
-                s.fail(err);
-            });
-            return next;
-        }
-
-        _abortInternal(reason) {
-            const s = this[kWebState];
-            if (s.state === "closed") return Promise.resolve(undefined);
-            if (s.state === "errored") return Promise.reject(s.storedError);
-            s.fail(reason);
-            if (s.abortFn) {
-                return Promise.resolve().then(() => s.abortFn(reason)).then(() => undefined);
-            }
-            return Promise.resolve(undefined);
-        }
-
         close() {
-            if (this.locked) {
-                return Promise.reject(new makeTypeError("Cannot close a locked WritableStream"));
+            const s = getWritableState(this);
+            if (!s) return streamPromiseReject(new makeTypeError("Illegal invocation"));
+            if (s.writer !== null || s.writerState !== null) {
+                return streamPromiseReject(new makeTypeError("Cannot close a locked WritableStream"));
             }
-            return this._closeInternal();
+            return closeWritableState(s);
         }
 
         abort(reason) {
-            if (this.locked) {
-                return Promise.reject(new makeTypeError("Cannot abort a locked WritableStream"));
+            const s = getWritableState(this);
+            if (!s) return streamPromiseReject(new makeTypeError("Illegal invocation"));
+            if (s.writer !== null || s.writerState !== null) {
+                return streamPromiseReject(new makeTypeError("Cannot abort a locked WritableStream"));
             }
-            return this._abortInternal(reason);
+            return abortWritableState(s, reason);
         }
     }
 
     class TransformStreamDefaultController {
-        constructor(readableController, writableState) {
-            this._rc = readableController;
-            this._ws = writableState;
+        constructor(readableController, writableState, token) {
+            if (token !== kStreamConstruct) {
+                throw new makeTypeError("Illegal constructor");
+            }
+            weakMapSet(transformControllerStates, this, {
+                rc: readableController,
+                ws: writableState,
+            });
         }
 
         get desiredSize() {
-            return this._rc.desiredSize;
+            const s = getTransformControllerState(this);
+            if (!s) throw new makeTypeError("Illegal invocation");
+            return s.rc.desiredSize;
         }
 
         enqueue(chunk) {
-            this._rc.enqueue(chunk);
+            const s = getTransformControllerState(this);
+            if (!s) throw new makeTypeError("Illegal invocation");
+            s.rc.enqueue(chunk);
         }
 
         error(reason) {
-            this._rc.error(reason);
-            this._ws.fail(reason);
+            const s = getTransformControllerState(this);
+            if (!s) throw new makeTypeError("Illegal invocation");
+            s.rc.error(reason);
+            s.ws.fail(reason);
         }
 
         terminate() {
-            this._rc.close();
-            this._ws.fail(new makeTypeError("TransformStream terminated"));
+            const s = getTransformControllerState(this);
+            if (!s) throw new makeTypeError("Illegal invocation");
+            s.rc.close();
+            s.ws.fail(new makeTypeError("TransformStream terminated"));
         }
     }
 
     class TransformStream {
-        constructor(transformer = {}, writableStrategy = {}, readableStrategy = {}) {
-            const tx = transformer && typeof transformer === "object" ? transformer : {};
+        constructor(transformer = undefined, writableStrategy = undefined, readableStrategy = undefined) {
+            const tx = transformer && typeof transformer === "object"
+                ? transformer
+                : objectCreate(null);
+            const rawStart = readStreamOptionProp(tx, "start");
+            const rawTransform = readStreamOptionProp(tx, "transform");
+            const rawFlush = readStreamOptionProp(tx, "flush");
+            const txStart = typeof rawStart === "function" ? rawStart : null;
+            const txTransform = typeof rawTransform === "function" ? rawTransform : null;
+            const txFlush = typeof rawFlush === "function" ? rawFlush : null;
             let rc;
             let tc;
             this.readable = new ReadableStream(
@@ -713,33 +998,66 @@
             this.writable = new WritableStream(
                 {
                     start() {
-                        tc = new TransformStreamDefaultController(rc, writableState);
-                        if (typeof tx.start === "function") {
-                            return tx.start(tc);
+                        tc = new TransformStreamDefaultController(rc, writableState, kStreamConstruct);
+                        if (txStart) {
+                            return streamReflectApply(txStart, tx, [tc]);
                         }
                         return undefined;
                     },
                     write(chunk) {
-                        if (typeof tx.transform === "function") {
-                            return tx.transform(chunk, tc);
+                        if (txTransform) {
+                            return streamReflectApply(txTransform, tx, [chunk, tc]);
                         }
                         tc.enqueue(chunk);
                         return undefined;
                     },
                     async close() {
-                        if (typeof tx.flush === "function") {
-                            await tx.flush(tc);
+                        if (txFlush) {
+                            await streamReflectApply(txFlush, tx, [tc]);
                         }
-                        if (rc[kWebState].state === "readable" && !rc[kWebState].closeRequested) {
+                        const rcState = getReadableControllerState(rc);
+                        if (rcState && rcState.state === "readable" && !rcState.closeRequested) {
                             rc.close();
                         }
                     },
                 },
                 writableStrategy,
             );
-            const writableState = this.writable[kWebState];
+            const writableState = getWritableState(this.writable);
         }
     }
+
+    function isReadableStreamDisturbed(stream) {
+        const s = getReadableState(stream);
+        return s !== undefined && s.disturbed === true;
+    }
+
+    function markReadableStreamDisturbed(stream) {
+        const s = getReadableState(stream);
+        if (s !== undefined) {
+            s.disturbed = true;
+        }
+    }
+
+    function isReadableStreamLocked(stream) {
+        const s = getReadableState(stream);
+        return s !== undefined && (s.reader !== null || s.readerState !== null);
+    }
+
+    function cancelReadableStreamInternal(stream, reason) {
+        const s = getReadableState(stream);
+        if (!s) {
+            return streamPromiseReject(new makeTypeError("Illegal invocation"));
+        }
+        return cancelReadableState(s, reason);
+    }
+
+    const streamWebInternals = objectFreeze({
+        markReadableStreamDisturbed,
+        isReadableStreamDisturbed,
+        isReadableStreamLocked,
+        cancelReadableStreamInternal,
+    });
 
     const streamWebMod = Object.freeze({
         ReadableStreamDefaultController,

@@ -12,8 +12,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+use std::time::Instant;
 use std::time::{Duration, SystemTime};
 
 use deno_core::FastStaticString;
@@ -30,6 +34,8 @@ use deno_error::JsErrorClass;
 use deno_error::PropertyValue;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use vaeljs_node_core::buffer::{
     Encoding, byte_length as buf_byte_length, decode as buf_decode, is_ascii as buf_is_ascii,
     is_utf8 as buf_is_utf8, try_encode as buf_try_encode,
@@ -81,6 +87,12 @@ use vaeljs_node_core::zlib::{
     zstd_compress as zlib_zstd_compress, zstd_decompress as zlib_zstd_decompress,
 };
 use vaeljs_node_core::{NodeCoreError, NodeCoreErrorCode};
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+use vaeljs_std::fetch::{
+    DEFAULT_TIMEOUT, FetchBody, FetchBodyReader, FetchCancelToken, FetchError, FetchMemoryBudget,
+    FetchOptions, MAX_REQUEST_BODY_BYTES, MAX_REQUEST_HEADER_BYTES, MAX_REQUEST_HEADERS,
+    RedirectPolicy, fetch_stream_open_with_budget,
+};
 use zeroize::Zeroizing;
 
 use crate::node_net_tls_dns::{
@@ -329,6 +341,506 @@ impl Drop for NodeTimerTable {
             entry.cancel.notify_waiters();
         }
     }
+}
+
+/// Per-isolate and shared worker-tree active WHATWG `fetch()` streaming state.
+pub(crate) const MAX_WEB_FETCH_NATIVE_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+const MAX_WEB_FETCH_ACTIVE_JOBS: usize = 32;
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+const MAX_WEB_FETCH_QUEUED_JOBS: usize = 64;
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+const MAX_OPEN_WEB_FETCH_STREAMS: usize = 64;
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+const WEB_FETCH_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Shared aggregate byte budget spanning a runtime and all workers in its tree.
+#[derive(Debug)]
+#[cfg_attr(
+    not(all(feature = "vael-fetch", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+pub(crate) struct WebFetchTreeBudget {
+    max_bytes: usize,
+    used_bytes: Mutex<usize>,
+}
+
+impl WebFetchTreeBudget {
+    pub(crate) fn new(max_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_bytes,
+            used_bytes: Mutex::new(0),
+        })
+    }
+
+    #[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+    fn try_reserve(&self, bytes: usize) -> bool {
+        let mut guard = self.used_bytes.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(next) = guard.checked_add(bytes) else {
+            return false;
+        };
+        if next > self.max_bytes {
+            return false;
+        }
+        *guard = next;
+        true
+    }
+
+    #[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+    fn release(&self, bytes: usize) {
+        let mut guard = self.used_bytes.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = guard.saturating_sub(bytes);
+    }
+
+    #[cfg(all(test, feature = "vael-fetch", not(target_arch = "wasm32")))]
+    pub(crate) fn used_bytes(&self) -> usize {
+        *self.used_bytes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+#[derive(Debug)]
+struct WebFetchByteBudget {
+    local_limit: usize,
+    local_used: Mutex<usize>,
+    tree: Option<Arc<WebFetchTreeBudget>>,
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+impl vaeljs_std::fetch::FetchMemoryBudget for WebFetchByteBudget {
+    fn try_reserve(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        if let Some(tree) = &self.tree
+            && !tree.try_reserve(bytes)
+        {
+            return false;
+        }
+        let mut local = self.local_used.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(next) = local.checked_add(bytes) else {
+            drop(local);
+            if let Some(tree) = &self.tree {
+                tree.release(bytes);
+            }
+            return false;
+        };
+        if next > self.local_limit {
+            drop(local);
+            if let Some(tree) = &self.tree {
+                tree.release(bytes);
+            }
+            return false;
+        }
+        *local = next;
+        true
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        {
+            let mut local = self.local_used.lock().unwrap_or_else(|e| e.into_inner());
+            *local = local.saturating_sub(bytes);
+        }
+        if let Some(tree) = &self.tree {
+            tree.release(bytes);
+        }
+    }
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+impl WebFetchByteBudget {
+    fn new(local_limit: usize, tree: Option<Arc<WebFetchTreeBudget>>) -> Arc<Self> {
+        Arc::new(Self {
+            local_limit: local_limit.min(MAX_WEB_FETCH_NATIVE_BYTES),
+            local_used: Mutex::new(0),
+            tree,
+        })
+    }
+
+    fn reserve(self: &Arc<Self>, bytes: usize) -> Result<WebFetchByteReservation, NodeOpError> {
+        if bytes > 0 && !self.try_reserve(bytes) {
+            return Err(NodeOpError::range_err(
+                Some("ERR_OUT_OF_RANGE"),
+                "fetch native memory budget exceeded",
+            ));
+        }
+        Ok(WebFetchByteReservation {
+            budget: Arc::clone(self),
+            bytes,
+        })
+    }
+
+    #[cfg(test)]
+    fn used_bytes(&self) -> usize {
+        *self.local_used.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+struct WebFetchByteReservation {
+    budget: Arc<WebFetchByteBudget>,
+    bytes: usize,
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+impl Drop for WebFetchByteReservation {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budget.release(self.bytes);
+            self.bytes = 0;
+        }
+    }
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+struct QueuedWebFetchPayload {
+    url: String,
+    method: String,
+    headers: Vec<(String, String)>,
+    body: Option<Vec<u8>>,
+    redirect: RedirectPolicy,
+    _reservation: WebFetchByteReservation,
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+struct PendingWebFetch {
+    cancel: FetchCancelToken,
+    payload: Mutex<Option<QueuedWebFetchPayload>>,
+    aborted: AtomicBool,
+    notify: Notify,
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+impl PendingWebFetch {
+    fn abort(&self) {
+        self.aborted.store(true, Ordering::Release);
+        self.cancel.cancel();
+        let _ = self
+            .payload
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        self.notify.notify_waiters();
+    }
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+struct OpenWebFetchStream {
+    cancel: FetchCancelToken,
+    deadline: Instant,
+    reader: Mutex<Option<FetchBodyReader>>,
+    aborted: AtomicBool,
+    reading: AtomicBool,
+    read_notify: Notify,
+    reaper_abort: Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+impl OpenWebFetchStream {
+    fn disarm_reaper(&self) {
+        if let Some(handle) = self
+            .reaper_abort
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+    }
+
+    fn abort(&self) {
+        self.aborted.store(true, Ordering::Release);
+        self.cancel.cancel();
+        self.disarm_reaper();
+        if let Ok(mut guard) = self.reader.try_lock() {
+            *guard = None;
+        }
+        self.read_notify.notify_waiters();
+    }
+
+    fn is_expired_at(&self, now: Instant) -> bool {
+        now >= self.deadline
+            || self
+                .reader
+                .try_lock()
+                .ok()
+                .is_some_and(|g| g.as_ref().is_some_and(FetchBodyReader::is_expired))
+    }
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+impl Drop for OpenWebFetchStream {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.disarm_reaper();
+    }
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+#[derive(Default)]
+struct WebFetchSharedInner {
+    closed: bool,
+    opens: HashMap<u32, Arc<PendingWebFetch>>,
+    streams: HashMap<u32, Arc<OpenWebFetchStream>>,
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+struct WebFetchActiveJobGuard {
+    shared: Arc<WebFetchShared>,
+    _permit: OwnedSemaphorePermit,
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+impl Drop for WebFetchActiveJobGuard {
+    fn drop(&mut self) {
+        self.shared.active_jobs.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+struct WebFetchQueuedJobGuard {
+    shared: Arc<WebFetchShared>,
+    _permit: OwnedSemaphorePermit,
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+impl Drop for WebFetchQueuedJobGuard {
+    fn drop(&mut self) {
+        self.shared.queued_jobs.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Snapshot of runtime WHATWG `fetch()` native resources for accounting checks.
+#[cfg(all(test, feature = "vael-fetch", not(target_arch = "wasm32")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WebFetchStats {
+    pub(crate) active_jobs: usize,
+    pub(crate) queued_jobs: usize,
+    pub(crate) open_streams: usize,
+    pub(crate) retained_bytes: usize,
+    pub(crate) tree_retained_bytes: usize,
+    pub(crate) local_limit: usize,
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+pub(crate) struct WebFetchShared {
+    active_sem: Arc<Semaphore>,
+    queued_sem: Arc<Semaphore>,
+    active_jobs: AtomicUsize,
+    queued_jobs: AtomicUsize,
+    byte_budget: Arc<WebFetchByteBudget>,
+    inner: Mutex<WebFetchSharedInner>,
+    #[cfg(test)]
+    stream_deadline_override_ms: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+impl WebFetchShared {
+    fn new(local_limit: usize, tree_budget: Option<Arc<WebFetchTreeBudget>>) -> Arc<Self> {
+        Arc::new(Self {
+            active_sem: Arc::new(Semaphore::new(MAX_WEB_FETCH_ACTIVE_JOBS)),
+            queued_sem: Arc::new(Semaphore::new(MAX_WEB_FETCH_QUEUED_JOBS)),
+            active_jobs: AtomicUsize::new(0),
+            queued_jobs: AtomicUsize::new(0),
+            byte_budget: WebFetchByteBudget::new(local_limit, tree_budget),
+            inner: Mutex::new(WebFetchSharedInner::default()),
+            #[cfg(test)]
+            stream_deadline_override_ms: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_stream_deadline_override_for_test(&self, ms: u64) {
+        self.stream_deadline_override_ms
+            .store(ms, Ordering::Release);
+    }
+
+    fn effective_timeout(&self) -> Duration {
+        #[cfg(test)]
+        {
+            let override_ms = self.stream_deadline_override_ms.load(Ordering::Acquire);
+            if override_ms > 0 {
+                return Duration::from_millis(override_ms);
+            }
+        }
+        DEFAULT_TIMEOUT
+    }
+
+    fn acquire_active_or_queued(
+        self: &Arc<Self>,
+    ) -> Result<Result<WebFetchActiveJobGuard, WebFetchQueuedJobGuard>, NodeOpError> {
+        if let Ok(permit) = self.active_sem.clone().try_acquire_owned() {
+            self.active_jobs.fetch_add(1, Ordering::AcqRel);
+            return Ok(Ok(WebFetchActiveJobGuard {
+                shared: Arc::clone(self),
+                _permit: permit,
+            }));
+        }
+        let Ok(queue_permit) = self.queued_sem.clone().try_acquire_owned() else {
+            return Err(NodeOpError::range_err(
+                Some("ERR_OUT_OF_RANGE"),
+                "too many queued fetch requests",
+            ));
+        };
+        self.queued_jobs.fetch_add(1, Ordering::AcqRel);
+        Ok(Err(WebFetchQueuedJobGuard {
+            shared: Arc::clone(self),
+            _permit: queue_permit,
+        }))
+    }
+
+    fn reap_expired_locked(
+        inner: &mut WebFetchSharedInner,
+        now: Instant,
+    ) -> Vec<Arc<OpenWebFetchStream>> {
+        let expired_ids: Vec<u32> = inner
+            .streams
+            .iter()
+            .filter_map(|(&id, stream)| stream.is_expired_at(now).then_some(id))
+            .collect();
+        expired_ids
+            .into_iter()
+            .filter_map(|id| inner.streams.remove(&id))
+            .collect()
+    }
+
+    pub(crate) fn reap_expired_streams(&self) {
+        let now = Instant::now();
+        let expired = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            Self::reap_expired_locked(&mut inner, now)
+        };
+        for stream in expired {
+            stream.abort();
+        }
+    }
+
+    pub(crate) fn cancel_id(&self, request_id: u32) {
+        let (pending, stream) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let pending = inner.opens.get(&request_id).cloned();
+            let stream = inner.streams.remove(&request_id);
+            (pending, stream)
+        };
+        if let Some(pending) = pending {
+            pending.abort();
+        }
+        if let Some(stream) = stream {
+            stream.abort();
+        }
+    }
+
+    pub(crate) fn cancel_all(&self) {
+        let (opens, streams): (Vec<Arc<PendingWebFetch>>, Vec<Arc<OpenWebFetchStream>>) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.closed = true;
+            let opens = inner.opens.values().cloned().collect();
+            let streams = inner.streams.drain().map(|(_, s)| s).collect();
+            (opens, streams)
+        };
+        for pending in opens {
+            pending.abort();
+        }
+        for stream in streams {
+            stream.abort();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_expired_dummy_stream_for_test(&self, request_id: u32) {
+        let entry = Arc::new(OpenWebFetchStream {
+            cancel: FetchCancelToken::new(),
+            deadline: Instant::now() - std::time::Duration::from_secs(1),
+            reader: Mutex::new(None),
+            aborted: AtomicBool::new(false),
+            reading: AtomicBool::new(false),
+            read_notify: Notify::new(),
+            reaper_abort: Mutex::new(None),
+        });
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .streams
+            .insert(request_id, entry);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserve_bytes_for_test(&self, bytes: usize) -> impl Drop + use<> {
+        self.byte_budget.reserve(bytes).expect("reserve test bytes")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> WebFetchStats {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let retained_bytes = self.byte_budget.used_bytes();
+        let tree_retained_bytes = self
+            .byte_budget
+            .tree
+            .as_ref()
+            .map_or(retained_bytes, |t| t.used_bytes());
+        WebFetchStats {
+            active_jobs: self.active_jobs.load(Ordering::Acquire),
+            queued_jobs: self.queued_jobs.load(Ordering::Acquire),
+            open_streams: inner.streams.len(),
+            retained_bytes,
+            tree_retained_bytes,
+            local_limit: self.byte_budget.local_limit,
+        }
+    }
+}
+
+#[cfg(not(all(feature = "vael-fetch", not(target_arch = "wasm32"))))]
+pub(crate) struct WebFetchShared;
+
+#[cfg(not(all(feature = "vael-fetch", not(target_arch = "wasm32"))))]
+impl WebFetchShared {
+    fn new(_local_limit: usize, _tree_budget: Option<Arc<WebFetchTreeBudget>>) -> Arc<Self> {
+        Arc::new(Self)
+    }
+
+    pub(crate) fn cancel_id(&self, _request_id: u32) {}
+
+    pub(crate) fn cancel_all(&self) {}
+}
+
+struct WebFetchTable {
+    shared: Arc<WebFetchShared>,
+}
+
+impl Default for WebFetchTable {
+    fn default() -> Self {
+        Self {
+            shared: WebFetchShared::new(MAX_WEB_FETCH_NATIVE_BYTES, None),
+        }
+    }
+}
+
+impl Drop for WebFetchTable {
+    fn drop(&mut self) {
+        self.shared.cancel_all();
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WebFetchStartDto {
+    status: u16,
+    status_text: String,
+    url: String,
+    redirected: bool,
+    headers: Vec<(String, String)>,
+    body_id: Option<u32>,
+    empty_body: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WebFetchReadDto {
+    chunk: Option<deno_core::ToJsBuffer>,
+    done: bool,
 }
 
 /// Per-isolate bounded polling filesystem watcher table (`MAX_OPEN_WATCHERS = 64`).
@@ -1334,9 +1846,54 @@ fn op_node_buffer_is_ascii<'s, 'i>(
 // url ops
 // ---------------------------------------------------------------------------
 
+fn v8_bounded_url_string<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    value: v8::Local<'s, v8::Value>,
+    field_name: &str,
+    max_bytes: usize,
+    use_input_too_large_error: bool,
+) -> Result<String, NodeOpError> {
+    let Ok(s) = v8::Local::<v8::String>::try_from(value) else {
+        return Err(if use_input_too_large_error {
+            NodeOpError::type_err(format!("{field_name} must be a string"))
+        } else {
+            NodeOpError::new(
+                "TypeError",
+                Some("ERR_INVALID_URL"),
+                format!("{field_name} must be a string"),
+            )
+        });
+    };
+    if s.length() > max_bytes || s.utf8_length(scope) > max_bytes {
+        return Err(if use_input_too_large_error {
+            NodeOpError::from_core(NodeCoreError::InputTooLarge {
+                limit: max_bytes,
+                actual: None,
+            })
+        } else {
+            NodeOpError::new(
+                "TypeError",
+                Some("ERR_INVALID_URL"),
+                format!("URL input exceeds maximum length of {max_bytes} bytes"),
+            )
+        });
+    }
+    Ok(s.to_rust_string_lossy(scope))
+}
+
 #[op2]
 #[string]
-fn op_node_url_file_to_path(#[string] url_str: String) -> Result<String, NodeOpError> {
+fn op_node_url_file_to_path<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    url_val: v8::Local<'s, v8::Value>,
+) -> Result<String, NodeOpError> {
+    let url_str = v8_bounded_url_string(
+        scope,
+        url_val,
+        "url",
+        vaeljs_node_core::url::MAX_URL_BYTES,
+        true,
+    )?;
     file_url_to_path(&url_str)
         .map_err(NodeOpError::from_core)
         .and_then(path_to_string)
@@ -1344,16 +1901,45 @@ fn op_node_url_file_to_path(#[string] url_str: String) -> Result<String, NodeOpE
 
 #[op2]
 #[string]
-fn op_node_url_path_to_file(#[string] path_str: String) -> Result<String, NodeOpError> {
+fn op_node_url_path_to_file<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    path_val: v8::Local<'s, v8::Value>,
+) -> Result<String, NodeOpError> {
+    let path_str = v8_bounded_url_string(
+        scope,
+        path_val,
+        "path",
+        vaeljs_node_core::url::MAX_URL_BYTES,
+        true,
+    )?;
     path_to_file_url(&path_str).map_err(NodeOpError::from_core)
 }
 
 #[op2]
 #[serde]
-fn op_node_url_parse(
-    #[string] input: String,
-    #[string] base: Option<String>,
+fn op_node_url_parse<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    input_val: v8::Local<'s, v8::Value>,
+    base_val: v8::Local<'s, v8::Value>,
 ) -> Result<ParsedUrlDto, NodeOpError> {
+    let input = v8_bounded_url_string(
+        scope,
+        input_val,
+        "input",
+        vaeljs_node_core::url::MAX_URL_BYTES,
+        false,
+    )?;
+    let base = if base_val.is_null_or_undefined() {
+        None
+    } else {
+        Some(v8_bounded_url_string(
+            scope,
+            base_val,
+            "base",
+            vaeljs_node_core::url::MAX_URL_BYTES,
+            false,
+        )?)
+    };
     parse_url(&input, base.as_deref())
         .map(ParsedUrlDto::from)
         .map_err(|err| NodeOpError::new("TypeError", Some("ERR_INVALID_URL"), err.to_string()))
@@ -1361,11 +1947,27 @@ fn op_node_url_parse(
 
 #[op2]
 #[serde]
-fn op_node_url_update(
-    #[string] href: String,
-    #[string] component: String,
-    #[string] value: String,
+fn op_node_url_update<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    href_val: v8::Local<'s, v8::Value>,
+    component_val: v8::Local<'s, v8::Value>,
+    value_val: v8::Local<'s, v8::Value>,
 ) -> Result<ParsedUrlDto, NodeOpError> {
+    let href = v8_bounded_url_string(
+        scope,
+        href_val,
+        "href",
+        vaeljs_node_core::url::MAX_URL_BYTES,
+        false,
+    )?;
+    let component = v8_bounded_url_string(scope, component_val, "component", 64, false)?;
+    let value = v8_bounded_url_string(
+        scope,
+        value_val,
+        "value",
+        vaeljs_node_core::url::MAX_URL_BYTES,
+        false,
+    )?;
     let comp = UrlComponent::parse(&component)
         .ok_or_else(|| NodeOpError::type_err("invalid URL component"))?;
     update_url(&href, comp, &value)
@@ -3570,6 +4172,631 @@ fn op_node_util_is_proxy(value: v8::Local<'_, v8::Value>) -> bool {
     value.is_proxy()
 }
 
+// ---------------------------------------------------------------------------
+// Standard WHATWG fetch transport ops (allows private/loopback IPs)
+// ---------------------------------------------------------------------------
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+struct WebFetchStartCleanup {
+    shared: Arc<WebFetchShared>,
+    request_id: u32,
+    pending: Arc<PendingWebFetch>,
+    completed: bool,
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+impl Drop for WebFetchStartCleanup {
+    fn drop(&mut self) {
+        {
+            let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.opens.remove(&self.request_id);
+        }
+        if !self.completed {
+            self.pending.abort();
+        }
+    }
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+struct StreamReadingGuard {
+    stream: Arc<OpenWebFetchStream>,
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+impl Drop for StreamReadingGuard {
+    fn drop(&mut self) {
+        self.stream.reading.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+async fn acquire_active_fetch_job(
+    shared: &Arc<WebFetchShared>,
+    slot: Result<WebFetchActiveJobGuard, WebFetchQueuedJobGuard>,
+    is_aborted: impl Fn() -> bool,
+    notify: &Notify,
+    deadline: Option<Instant>,
+) -> Result<WebFetchActiveJobGuard, NodeOpError> {
+    let queue_guard = match slot {
+        Ok(active) => return Ok(active),
+        Err(queue_guard) => queue_guard,
+    };
+    let permit_fut = shared.active_sem.clone().acquire_owned();
+    tokio::pin!(permit_fut);
+    let active_permit = loop {
+        let notified = notify.notified();
+        if is_aborted() {
+            return Err(NodeOpError::type_err("Fetch request was aborted"));
+        }
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                return Err(NodeOpError::type_err("Fetch request timed out"));
+            }
+            tokio::select! {
+                biased;
+                () = notified => {
+                    if is_aborted() {
+                        return Err(NodeOpError::type_err("Fetch request was aborted"));
+                    }
+                }
+                () = tokio::time::sleep_until(dl.into()) => {
+                    return Err(NodeOpError::type_err("Fetch request timed out"));
+                }
+                res = &mut permit_fut => {
+                    break res.map_err(|_| NodeOpError::type_err("Fetch runtime is shut down"))?;
+                }
+            }
+        } else {
+            tokio::select! {
+                biased;
+                () = notified => {
+                    if is_aborted() {
+                        return Err(NodeOpError::type_err("Fetch request was aborted"));
+                    }
+                }
+                res = &mut permit_fut => {
+                    break res.map_err(|_| NodeOpError::type_err("Fetch runtime is shut down"))?;
+                }
+            }
+        }
+    };
+    if is_aborted() {
+        return Err(NodeOpError::type_err("Fetch request was aborted"));
+    }
+    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        return Err(NodeOpError::type_err("Fetch request timed out"));
+    }
+    drop(queue_guard);
+    shared.active_jobs.fetch_add(1, Ordering::AcqRel);
+    Ok(WebFetchActiveJobGuard {
+        shared: Arc::clone(shared),
+        _permit: active_permit,
+    })
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+fn string_pair_retained_bytes(pairs: &[(String, String)], vec_cap: usize) -> Option<usize> {
+    let mut total = vec_cap.checked_mul(std::mem::size_of::<(String, String)>())?;
+    for (k, v) in pairs {
+        total = total.checked_add(k.capacity())?.checked_add(v.capacity())?;
+    }
+    Some(total)
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+fn shrink_chunk_to_fit(mut chunk: Vec<u8>) -> Vec<u8> {
+    if chunk.capacity() > chunk.len() {
+        chunk = chunk.into_boxed_slice().into_vec();
+    }
+    chunk
+}
+
+#[op2(fast)]
+fn op_node_web_fetch_cancel(state: &mut OpState, #[smi] request_id: u32) {
+    state.borrow::<WebFetchTable>().shared.cancel_id(request_id);
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+#[op2]
+#[serde]
+#[allow(clippy::too_many_arguments)]
+async fn op_node_web_fetch_start(
+    state: Rc<RefCell<OpState>>,
+    #[string] url: String,
+    #[string] method: String,
+    #[serde] headers: Vec<(String, String)>,
+    #[buffer] body: JsBuffer,
+    has_body: bool,
+    #[string] redirect: String,
+    #[smi] request_id: u32,
+) -> Result<WebFetchStartDto, NodeOpError> {
+    let shared = Arc::clone(&state.borrow().borrow::<WebFetchTable>().shared);
+    // Capture request deadline at JS op admission time rather than after worker
+    // queue delays.
+    let deadline = Instant::now() + shared.effective_timeout();
+    let redirect_policy = match redirect.as_str() {
+        "follow" => RedirectPolicy::Follow,
+        "manual" => RedirectPolicy::Manual,
+        "error" => RedirectPolicy::Error,
+        _ => return Err(NodeOpError::type_err("Invalid redirect mode")),
+    };
+    if url.len() > vaeljs_node_core::url::MAX_URL_BYTES {
+        return Err(NodeOpError::type_err("URL exceeds maximum length"));
+    }
+    if headers.len() > MAX_REQUEST_HEADERS {
+        return Err(NodeOpError::range_err(
+            Some("ERR_OUT_OF_RANGE"),
+            format!("too many request headers (limit {MAX_REQUEST_HEADERS})"),
+        ));
+    }
+    let header_bytes: usize = headers
+        .iter()
+        .try_fold(0usize, |acc, (k, v)| {
+            acc.checked_add(k.len())?.checked_add(v.len())
+        })
+        .ok_or_else(|| {
+            NodeOpError::range_err(Some("ERR_OUT_OF_RANGE"), "request headers too large")
+        })?;
+    if header_bytes > MAX_REQUEST_HEADER_BYTES {
+        return Err(NodeOpError::range_err(
+            Some("ERR_OUT_OF_RANGE"),
+            format!("request headers exceed maximum byte limit ({MAX_REQUEST_HEADER_BYTES})"),
+        ));
+    }
+    let body_len = if has_body { body.len() } else { 0 };
+    if body_len > MAX_REQUEST_BODY_BYTES {
+        return Err(NodeOpError::range_err(
+            Some("ERR_OUT_OF_RANGE"),
+            format!("request body exceeds maximum size of {MAX_REQUEST_BODY_BYTES} bytes"),
+        ));
+    }
+    let header_retained =
+        string_pair_retained_bytes(&headers, headers.capacity()).ok_or_else(|| {
+            NodeOpError::range_err(Some("ERR_OUT_OF_RANGE"), "request headers too large")
+        })?;
+    let req_bytes = url
+        .capacity()
+        .checked_add(method.capacity())
+        .and_then(|n| n.checked_add(header_retained))
+        .and_then(|n| n.checked_add(body_len))
+        .ok_or_else(|| NodeOpError::range_err(Some("ERR_OUT_OF_RANGE"), "request size overflow"))?;
+
+    shared.reap_expired_streams();
+    // Reserve request bytes BEFORE allocating/copying payload into Rust.
+    let req_reservation = shared.byte_budget.reserve(req_bytes)?;
+    let copied_body = if has_body {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(body_len).map_err(|_| {
+            NodeOpError::range_err(Some("ERR_OUT_OF_RANGE"), "request body allocation failed")
+        })?;
+        buf.extend_from_slice(body.as_ref());
+        Some(buf)
+    } else {
+        None
+    };
+
+    let slot = shared.acquire_active_or_queued()?;
+    let pending = Arc::new(PendingWebFetch {
+        cancel: FetchCancelToken::new(),
+        payload: Mutex::new(Some(QueuedWebFetchPayload {
+            url,
+            method,
+            headers,
+            body: copied_body,
+            redirect: redirect_policy,
+            _reservation: req_reservation,
+        })),
+        aborted: AtomicBool::new(false),
+        notify: Notify::new(),
+    });
+    {
+        let mut inner = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            return Err(NodeOpError::type_err("runtime is shutting down"));
+        }
+        if inner.streams.len() >= MAX_OPEN_WEB_FETCH_STREAMS {
+            return Err(NodeOpError::range_err(
+                Some("ERR_OUT_OF_RANGE"),
+                format!("too many open fetch streams (limit {MAX_OPEN_WEB_FETCH_STREAMS})"),
+            ));
+        }
+        if inner.opens.contains_key(&request_id) || inner.streams.contains_key(&request_id) {
+            return Err(NodeOpError::range_err(
+                Some("ERR_OUT_OF_RANGE"),
+                "duplicate fetch request id",
+            ));
+        }
+        inner.opens.insert(request_id, Arc::clone(&pending));
+    }
+
+    let mut cleanup = WebFetchStartCleanup {
+        shared: Arc::clone(&shared),
+        request_id,
+        pending: Arc::clone(&pending),
+        completed: false,
+    };
+
+    let active_guard = acquire_active_fetch_job(
+        &shared,
+        slot,
+        || pending.aborted.load(Ordering::Acquire) || pending.cancel.is_cancelled(),
+        &pending.notify,
+        Some(deadline),
+    )
+    .await?;
+
+    let Some(payload) = pending
+        .payload
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    else {
+        return Err(NodeOpError::type_err("Fetch request was aborted"));
+    };
+    let cancel_token = pending.cancel.clone();
+    let shared_worker = Arc::clone(&shared);
+    let mut join = tokio::task::spawn_blocking(move || {
+        // Hold active job permit until network open finishes and unwinds.
+        let _active_guard = active_guard;
+        let QueuedWebFetchPayload {
+            url,
+            method,
+            headers,
+            body,
+            redirect,
+            _reservation,
+        } = payload;
+        let fetch_body = match body {
+            Some(bytes) => FetchBody::Bytes(bytes),
+            None => FetchBody::None,
+        };
+        let opts = FetchOptions {
+            method,
+            headers,
+            body: fetch_body,
+            max_redirects: 20,
+            max_response_bytes: MAX_WEB_FETCH_NATIVE_BYTES,
+            allow_private_ips: true,
+            redirect,
+            ..Default::default()
+        };
+        let memory_budget = Arc::clone(&shared_worker.byte_budget) as Arc<dyn FetchMemoryBudget>;
+        let res = fetch_stream_open_with_budget(
+            &url,
+            &opts,
+            deadline,
+            &cancel_token,
+            Some(memory_budget),
+        );
+        drop(opts);
+        drop(_reservation);
+        let mut resp = match res {
+            Ok(resp) => resp,
+            Err(FetchError::Cancelled) => {
+                return Err(NodeOpError::type_err("Fetch request was aborted"));
+            }
+            Err(err) => return Err(NodeOpError::type_err(err.to_string())),
+        };
+        resp.status_text.shrink_to_fit();
+        resp.url.shrink_to_fit();
+        resp.headers.shrink_to_fit();
+        for (k, v) in &mut resp.headers {
+            k.shrink_to_fit();
+            v.shrink_to_fit();
+        }
+        let hdr_bytes = string_pair_retained_bytes(&resp.headers, resp.headers.capacity())
+            .and_then(|n| n.checked_add(resp.status_text.capacity()))
+            .and_then(|n| n.checked_add(resp.url.capacity()))
+            .unwrap_or(usize::MAX);
+        // Reserve response header bytes INSIDE the worker before returning Ok so
+        // oversized headers are dropped immediately on denial.
+        match shared_worker.byte_budget.reserve(hdr_bytes) {
+            Ok(hdr_res) => Ok((resp, hdr_res)),
+            Err(err) => {
+                drop(resp);
+                Err(err)
+            }
+        }
+    });
+
+    let (stream_resp, _hdr_res) = loop {
+        let notified = pending.notify.notified();
+        if pending.aborted.load(Ordering::Acquire) {
+            return Err(NodeOpError::type_err("Fetch request was aborted"));
+        }
+        tokio::select! {
+            biased;
+            () = notified => {
+                if pending.aborted.load(Ordering::Acquire) {
+                    return Err(NodeOpError::type_err("Fetch request was aborted"));
+                }
+            }
+            res = &mut join => break match res {
+                Ok(Ok(item)) => item,
+                Ok(Err(err)) => return Err(err),
+                Err(err) => return Err(NodeOpError::new("Error", Some("EIO"), format!("fetch task failed: {err}"))),
+            },
+        }
+    };
+
+    if pending.aborted.load(Ordering::Acquire) || pending.cancel.is_cancelled() {
+        drop(stream_resp);
+        return Err(NodeOpError::type_err("Fetch request was aborted"));
+    }
+
+    let (body_id, empty_body) = if let Some(reader) = stream_resp.body {
+        if reader.is_eof() {
+            // Immediate EOF (e.g. Content-Length: 0): drop reader now so zero
+            // open stream slots or reaper timers are held.
+            drop(reader);
+            (None, true)
+        } else {
+            let stream_entry = Arc::new(OpenWebFetchStream {
+                cancel: pending.cancel.clone(),
+                deadline,
+                reader: Mutex::new(Some(reader)),
+                aborted: AtomicBool::new(false),
+                reading: AtomicBool::new(false),
+                read_notify: Notify::new(),
+                reaper_abort: Mutex::new(None),
+            });
+            let (expired, insert_res) = {
+                let mut inner = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let expired = WebFetchShared::reap_expired_locked(&mut inner, Instant::now());
+                let insert_res = if inner.closed || pending.aborted.load(Ordering::Acquire) {
+                    Err(NodeOpError::type_err("Fetch request was aborted"))
+                } else if inner.streams.len() >= MAX_OPEN_WEB_FETCH_STREAMS {
+                    Err(NodeOpError::range_err(
+                        Some("ERR_OUT_OF_RANGE"),
+                        format!("too many open fetch streams (limit {MAX_OPEN_WEB_FETCH_STREAMS})"),
+                    ))
+                } else {
+                    inner.opens.remove(&request_id);
+                    inner.streams.insert(request_id, Arc::clone(&stream_entry));
+                    let shared_reaper = Arc::clone(&shared);
+                    let stream_reaper = Arc::clone(&stream_entry);
+                    let reaper_handle = tokio::spawn(async move {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                        let removed = {
+                            let mut inner = shared_reaper
+                                .inner
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let is_same = inner
+                                .streams
+                                .get(&request_id)
+                                .is_some_and(|entry| Arc::ptr_eq(entry, &stream_reaper));
+                            if is_same {
+                                inner.streams.remove(&request_id)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(expired) = removed {
+                            expired.abort();
+                        }
+                    })
+                    .abort_handle();
+                    *stream_entry
+                        .reaper_abort
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(reaper_handle);
+                    Ok(())
+                };
+                (expired, insert_res)
+            };
+            for s in expired {
+                s.abort();
+            }
+            insert_res?;
+            (Some(request_id), false)
+        }
+    } else {
+        (None, false)
+    };
+
+    cleanup.completed = true;
+    Ok(WebFetchStartDto {
+        status: stream_resp.status,
+        status_text: stream_resp.status_text,
+        url: stream_resp.url,
+        redirected: stream_resp.redirected,
+        headers: stream_resp.headers,
+        body_id,
+        empty_body,
+    })
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+enum WorkerWebFetchReadErr {
+    Fetch(FetchError),
+    Op(NodeOpError),
+}
+
+#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+#[op2]
+#[serde]
+async fn op_node_web_fetch_read(
+    state: Rc<RefCell<OpState>>,
+    #[smi] body_id: u32,
+) -> Result<WebFetchReadDto, NodeOpError> {
+    let shared = Arc::clone(&state.borrow().borrow::<WebFetchTable>().shared);
+    shared.reap_expired_streams();
+    let stream = {
+        let inner = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.streams.get(&body_id).cloned()
+    }
+    .ok_or_else(|| NodeOpError::type_err("Fetch request was aborted"))?;
+
+    if stream.aborted.load(Ordering::Acquire) || stream.cancel.is_cancelled() {
+        return Err(NodeOpError::type_err("Fetch request was aborted"));
+    }
+    if stream.reading.swap(true, Ordering::AcqRel) {
+        return Err(NodeOpError::type_err(
+            "fetch body stream read already in progress",
+        ));
+    }
+    let _reading_guard = StreamReadingGuard {
+        stream: Arc::clone(&stream),
+    };
+
+    let slot = shared.acquire_active_or_queued()?;
+    let active_guard = acquire_active_fetch_job(
+        &shared,
+        slot,
+        || stream.aborted.load(Ordering::Acquire) || stream.cancel.is_cancelled(),
+        &stream.read_notify,
+        None,
+    )
+    .await?;
+
+    let stream_worker = Arc::clone(&stream);
+    let shared_worker = Arc::clone(&shared);
+    let mut join = tokio::task::spawn_blocking(move || {
+        let _active_guard = active_guard;
+        let mut guard = stream_worker
+            .reader
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(reader) = guard.as_mut() else {
+            return Err(WorkerWebFetchReadErr::Fetch(FetchError::Cancelled));
+        };
+        let res = reader.read_chunk(WEB_FETCH_CHUNK_BYTES);
+        match &res {
+            Ok((_, true)) | Err(_) => {
+                *guard = None;
+            }
+            Ok((_, false)) => {}
+        }
+        drop(guard);
+        match res {
+            Ok((chunk, eof)) => {
+                let chunk = shrink_chunk_to_fit(chunk);
+                let cap = chunk.capacity();
+                let resv = if cap > 0 {
+                    match shared_worker.byte_budget.reserve(cap) {
+                        Ok(resv) => Some(resv),
+                        Err(err) => {
+                            drop(chunk);
+                            return Err(WorkerWebFetchReadErr::Op(err));
+                        }
+                    }
+                } else {
+                    None
+                };
+                Ok((chunk, eof, resv))
+            }
+            Err(err) => Err(WorkerWebFetchReadErr::Fetch(err)),
+        }
+    });
+
+    let (chunk, eof, _chunk_res) = loop {
+        let notified = stream.read_notify.notified();
+        if stream.aborted.load(Ordering::Acquire) {
+            return Err(NodeOpError::type_err("Fetch request was aborted"));
+        }
+        tokio::select! {
+            biased;
+            () = notified => {
+                if stream.aborted.load(Ordering::Acquire) {
+                    return Err(NodeOpError::type_err("Fetch request was aborted"));
+                }
+            }
+            res = &mut join => break match res {
+                Ok(Ok(item)) => item,
+                Ok(Err(WorkerWebFetchReadErr::Fetch(FetchError::Cancelled))) => {
+                    if let Some(removed) = shared.inner.lock().unwrap_or_else(|e| e.into_inner()).streams.remove(&body_id) {
+                        removed.abort();
+                    }
+                    return Err(NodeOpError::type_err("Fetch request was aborted"));
+                }
+                Ok(Err(WorkerWebFetchReadErr::Fetch(err))) => {
+                    if let Some(removed) = shared.inner.lock().unwrap_or_else(|e| e.into_inner()).streams.remove(&body_id) {
+                        removed.abort();
+                    }
+                    return Err(NodeOpError::type_err(err.to_string()));
+                }
+                Ok(Err(WorkerWebFetchReadErr::Op(err))) => {
+                    if let Some(removed) = shared.inner.lock().unwrap_or_else(|e| e.into_inner()).streams.remove(&body_id) {
+                        removed.abort();
+                    }
+                    return Err(err);
+                }
+                Err(err) => {
+                    if let Some(removed) = shared.inner.lock().unwrap_or_else(|e| e.into_inner()).streams.remove(&body_id) {
+                        removed.abort();
+                    }
+                    return Err(NodeOpError::new("Error", Some("EIO"), format!("fetch read task failed: {err}")));
+                }
+            },
+        }
+    };
+
+    if stream.aborted.load(Ordering::Acquire) || stream.cancel.is_cancelled() {
+        if let Some(removed) = shared
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .streams
+            .remove(&body_id)
+        {
+            removed.abort();
+        }
+        return Err(NodeOpError::type_err("Fetch request was aborted"));
+    }
+
+    if eof
+        && let Some(removed) = shared
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .streams
+            .remove(&body_id)
+    {
+        removed.disarm_reaper();
+    }
+
+    let chunk = if chunk.is_empty() {
+        None
+    } else {
+        Some(deno_core::ToJsBuffer::from(chunk))
+    };
+    Ok(WebFetchReadDto { chunk, done: eof })
+}
+
+#[cfg(not(all(feature = "vael-fetch", not(target_arch = "wasm32"))))]
+#[allow(clippy::unused_async)]
+#[op2]
+#[serde]
+#[allow(clippy::too_many_arguments)]
+async fn op_node_web_fetch_start(
+    _state: Rc<RefCell<OpState>>,
+    #[string] _url: String,
+    #[string] _method: String,
+    #[serde] _headers: Vec<(String, String)>,
+    #[buffer] _body: JsBuffer,
+    _has_body: bool,
+    #[string] _redirect: String,
+    #[smi] _request_id: u32,
+) -> Result<WebFetchStartDto, NodeOpError> {
+    Err(NodeOpError::type_err(
+        "fetch is not available in this build",
+    ))
+}
+
+#[cfg(not(all(feature = "vael-fetch", not(target_arch = "wasm32"))))]
+#[allow(clippy::unused_async)]
+#[op2]
+#[serde]
+async fn op_node_web_fetch_read(
+    _state: Rc<RefCell<OpState>>,
+    #[smi] _body_id: u32,
+) -> Result<WebFetchReadDto, NodeOpError> {
+    Err(NodeOpError::type_err(
+        "fetch is not available in this build",
+    ))
+}
+
 deno_core::extension!(
     vaeljs_node_compat,
     ops = [
@@ -3740,6 +4967,9 @@ deno_core::extension!(
         op_node_timer_wait,
         op_node_timer_cancel,
         op_node_util_is_proxy,
+        op_node_web_fetch_start,
+        op_node_web_fetch_read,
+        op_node_web_fetch_cancel,
         op_node_tty_isatty,
         op_node_net_is_ip,
         op_node_net_ip_in_subnet,
@@ -3788,6 +5018,7 @@ deno_core::extension!(
         state.put(NodeFdTable::default());
         state.put(NodeCipherTable::default());
         state.put(NodeTimerTable::default());
+        state.put(WebFetchTable::default());
         state.put(NodeWatcherTable::default());
         state.put(NodeNetState::default());
         state.put(crate::node_child_spawn::NodeChildTable::default());
@@ -4623,6 +5854,7 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
 ];
 
 fn build_v8_node_bootstrap() -> String {
+    let web_fetch_available = cfg!(all(feature = "vael-fetch", not(target_arch = "wasm32")));
     format!(
         r#"(() => {{
     const ops = Deno.core.ops;
@@ -5233,6 +6465,17 @@ fn build_v8_node_bootstrap() -> String {
                 null,
             );
         }},
+        webFetchAvailable: {web_fetch_available},
+        webFetchStart: (url, method, headers, body, redirect, requestId) => {{
+            if (typeof url === "string" && url.length > 65536) {{
+                return Promise.reject(new TypeError("URL exceeds maximum length"));
+            }}
+            const hasBody = body !== null && body !== undefined;
+            const rawBody = hasBody ? rejectSab(body) : new Uint8Array(0);
+            return ops.op_node_web_fetch_start(url, method, headers, rawBody, hasBody, redirect, requestId);
+        }},
+        webFetchRead: (bodyId) => ops.op_node_web_fetch_read(bodyId),
+        webFetchCancel: (requestId) => ops.op_node_web_fetch_cancel(requestId),
         {cjs_hook}
     }};
     Object.setPrototypeOf(host, null);
@@ -5339,6 +6582,7 @@ pub(crate) fn install(
     exit_state: Rc<RefCell<ProcessExitState>>,
     enable_cjs: bool,
     node_globals: bool,
+    memory_limit: Option<usize>,
 ) -> Result<(), String> {
     js.op_state().borrow_mut().put(exit_state);
     js.op_state().borrow_mut().put(NodeProcessState::default());
@@ -5365,10 +6609,28 @@ pub(crate) fn install(
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     let is_worker = {
         crate::worker_threads::install(js)?;
+        let (worker_mem_limit, tree_budget) =
+            crate::worker_threads::web_fetch_limits(&js.op_state().borrow());
+        let local_limit = worker_mem_limit
+            .or(memory_limit)
+            .map_or(MAX_WEB_FETCH_NATIVE_BYTES, |m| {
+                m.min(MAX_WEB_FETCH_NATIVE_BYTES)
+            });
+        js.op_state().borrow_mut().put(WebFetchTable {
+            shared: WebFetchShared::new(local_limit, Some(tree_budget)),
+        });
         is_worker_runtime(js)?
     };
     #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
-    let is_worker = false;
+    let is_worker = {
+        let local_limit = memory_limit.map_or(MAX_WEB_FETCH_NATIVE_BYTES, |m| {
+            m.min(MAX_WEB_FETCH_NATIVE_BYTES)
+        });
+        js.op_state().borrow_mut().put(WebFetchTable {
+            shared: WebFetchShared::new(local_limit, None),
+        });
+        false
+    };
     {
         let op_state = js.op_state();
         let mut op_state = op_state.borrow_mut();
@@ -5446,6 +6708,7 @@ pub(crate) fn install(
         }
         Ok(())
     })();
+    let web_globals_result = install_web_globals(js);
     #[cfg(not(target_arch = "wasm32"))]
     let globals_result = if node_globals {
         install_globals(js)
@@ -5459,9 +6722,21 @@ pub(crate) fn install(
     };
     let cleanup_result = remove_node_bootstrap_global(js);
     register_result?;
+    web_globals_result?;
     globals_result?;
     cleanup_result?;
     Ok(())
+}
+
+/// Copies default Web / WinterCG globals from [`NODE_BOOTSTRAP_GLOBAL`] onto `globalThis`.
+fn install_web_globals(js: &mut JsRuntime) -> Result<(), String> {
+    let source = format!(
+        "({factory})(globalThis.{NODE_BOOTSTRAP_GLOBAL})",
+        factory = vaeljs_node_core::WEB_GLOBALS_INSTALL_SOURCE,
+    );
+    js.execute_script("<vaeljs:web-globals>", source)
+        .map(|_| ())
+        .map_err(|err| err.to_string())
 }
 
 /// Copies opt-in Node.js globals from [`NODE_BOOTSTRAP_GLOBAL`] onto `globalThis`.
@@ -5478,6 +6753,33 @@ fn install_globals(js: &mut JsRuntime) -> Result<(), String> {
     js.execute_script("<vaeljs:node-globals>", source)
         .map(|_| ())
         .map_err(|err| err.to_string())
+}
+
+/// Cancels all active WHATWG `fetch()` requests and open body streams immediately.
+pub(crate) fn cancel_web_fetches(js: &mut JsRuntime) {
+    if let Some(table) = js.op_state().borrow().try_borrow::<WebFetchTable>() {
+        table.shared.cancel_all();
+    }
+}
+
+/// Returns a thread-safe cancellation hook closing all active WHATWG `fetch()`
+/// requests and body streams for this runtime (used on worker termination).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn web_fetch_cancel_hook(js: &mut JsRuntime) -> Option<Arc<dyn Fn() + Send + Sync>> {
+    let shared = js
+        .op_state()
+        .borrow()
+        .try_borrow::<WebFetchTable>()
+        .map(|table| Arc::clone(&table.shared))?;
+    Some(Arc::new(move || shared.cancel_all()))
+}
+
+#[cfg(all(test, feature = "vael-fetch", not(target_arch = "wasm32")))]
+pub(crate) fn web_fetch_shared(js: &mut JsRuntime) -> Option<Arc<WebFetchShared>> {
+    js.op_state()
+        .borrow()
+        .try_borrow::<WebFetchTable>()
+        .map(|table| Arc::clone(&table.shared))
 }
 
 /// Resolves an exact canonical `node:*` specifier (lowercase `node:` prefix only).

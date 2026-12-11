@@ -38,6 +38,8 @@ pub enum FetchErrorCode {
     Network,
     /// Local filesystem I/O failure during download.
     Io,
+    /// Request or response stream was cancelled before completion.
+    Cancelled,
     /// Response body is not valid UTF-8.
     InvalidUtf8,
     /// Response body is not valid JSON.
@@ -61,6 +63,7 @@ impl FetchErrorCode {
             Self::AlreadyExists => "VAEL_FETCH_ALREADY_EXISTS",
             Self::Network => "VAEL_FETCH_NETWORK",
             Self::Io => "VAEL_FETCH_IO",
+            Self::Cancelled => "VAEL_FETCH_CANCELLED",
             Self::InvalidUtf8 => "VAEL_FETCH_INVALID_UTF8",
             Self::InvalidJson => "VAEL_FETCH_INVALID_JSON",
         }
@@ -133,6 +136,40 @@ pub enum FetchError {
         limit: u64,
     },
 
+    /// Decompressed response exceeded the expansion-ratio guard above the floor.
+    #[error(
+        "decompressed response body from {url} exceeded the {max_ratio}:1 expansion ratio guard above {floor_bytes} bytes"
+    )]
+    DecompressionRatioExceeded {
+        /// Redacted target URL.
+        url: String,
+        /// Maximum allowed decoded-to-wire expansion ratio.
+        max_ratio: usize,
+        /// Byte floor below which the expansion ratio is not enforced.
+        floor_bytes: usize,
+    },
+
+    /// Decompression state allocation exceeded the per-pipeline decoder memory budget.
+    #[error(
+        "decompression memory allocation for {url} exceeded the {limit_bytes} byte decoder budget"
+    )]
+    DecompressionMemoryExceeded {
+        /// Redacted target URL.
+        url: String,
+        /// Configured per-pipeline decoder allocation budget in bytes.
+        limit_bytes: usize,
+    },
+
+    /// Decompression state allocation exceeded the caller-supplied shared
+    /// native-memory budget.
+    #[error(
+        "decompression memory allocation for {url} exceeded the shared native decompression memory budget"
+    )]
+    SharedDecompressionMemoryExceeded {
+        /// Redacted target URL.
+        url: String,
+    },
+
     /// Server returned a non-2xx status code during `download_sync`.
     #[error("HTTP {status} from {url}")]
     HttpStatus {
@@ -171,6 +208,10 @@ pub enum FetchError {
         reason: String,
     },
 
+    /// Request or response stream was cancelled before completion.
+    #[error("request cancelled")]
+    Cancelled,
+
     /// Response body was not valid UTF-8.
     #[error("response body is not valid UTF-8")]
     InvalidUtf8,
@@ -194,12 +235,16 @@ impl FetchError {
             Self::DnsTimeout { .. } => FetchErrorCode::DnsTimeout,
             Self::Timeout { .. } => FetchErrorCode::Timeout,
             Self::TooManyRedirects { .. } => FetchErrorCode::TooManyRedirects,
-            Self::BodyTooLarge { .. } => FetchErrorCode::BodyTooLarge,
+            Self::BodyTooLarge { .. }
+            | Self::DecompressionRatioExceeded { .. }
+            | Self::DecompressionMemoryExceeded { .. }
+            | Self::SharedDecompressionMemoryExceeded { .. } => FetchErrorCode::BodyTooLarge,
             Self::HttpStatus { .. } => FetchErrorCode::HttpStatus,
             Self::ChecksumMismatch { .. } => FetchErrorCode::ChecksumMismatch,
             Self::AlreadyExists => FetchErrorCode::AlreadyExists,
             Self::Network { .. } => FetchErrorCode::Network,
             Self::Io { .. } => FetchErrorCode::Io,
+            Self::Cancelled => FetchErrorCode::Cancelled,
             Self::InvalidUtf8 => FetchErrorCode::InvalidUtf8,
             Self::InvalidJson { .. } => FetchErrorCode::InvalidJson,
         }
@@ -214,6 +259,9 @@ impl FetchError {
             | Self::Timeout { url }
             | Self::TooManyRedirects { url, .. }
             | Self::BodyTooLarge { url, .. }
+            | Self::DecompressionRatioExceeded { url, .. }
+            | Self::DecompressionMemoryExceeded { url, .. }
+            | Self::SharedDecompressionMemoryExceeded { url }
             | Self::HttpStatus { url, .. }
             | Self::Network { url, .. } => Some(url.as_str()),
             Self::InvalidUrl { .. }
@@ -221,6 +269,7 @@ impl FetchError {
             | Self::ChecksumMismatch { .. }
             | Self::AlreadyExists
             | Self::Io { .. }
+            | Self::Cancelled
             | Self::InvalidUtf8
             | Self::InvalidJson { .. } => None,
         }

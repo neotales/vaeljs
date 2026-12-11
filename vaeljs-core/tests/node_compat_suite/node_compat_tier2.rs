@@ -1120,14 +1120,15 @@ import nodeModule from "node:module";
 import { Console } from "node:console";
 import { PassThrough, Writable } from "node:stream";
 
-// Zero ambient globalThis leakage
+// Node-only / internal exports remain off globalThis by default while Web globals are installed.
 for (const forbidden of [
-    "performance",
     "AsyncLocalStorage",
+    "global",
     "process",
     "Buffer",
-    "setTimeout",
     "setImmediate",
+    "clearImmediate",
+    "Deno",
 ]) {
     assert.equal(
         Object.prototype.hasOwnProperty.call(globalThis, forbidden),
@@ -1135,6 +1136,9 @@ for (const forbidden of [
         `globalThis.${forbidden} leaked`,
     );
 }
+assert.equal(globalThis.performance, performance);
+assert.equal(globalThis.PerformanceEntry, (await import("node:perf_hooks")).PerformanceEntry);
+assert.equal(typeof globalThis.fetch, "function");
 
 // node:perf_hooks
 assert.ok(typeof performance.now() === "number");

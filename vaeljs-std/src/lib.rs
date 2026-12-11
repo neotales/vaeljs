@@ -59,6 +59,12 @@ pub mod env;
 #[cfg(feature = "exec")]
 pub mod exec;
 
+#[cfg(all(feature = "fetch", unix))]
+mod fetch_socket_unix;
+
+#[cfg(all(feature = "fetch", windows))]
+mod fetch_socket_windows;
+
 #[cfg(feature = "fetch")]
 #[forbid(unsafe_code)]
 pub mod fetch;
