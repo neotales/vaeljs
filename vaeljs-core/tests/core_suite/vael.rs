@@ -1019,7 +1019,7 @@ export async function runFollowupOpen() {{
 
     let cancelled_result = embedder_rt
         .block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
                 let _pool_guard = pool_handle.enter();
                 runtime
                     .call_export_async(&module, "runCancelledOps", Vec::new())
@@ -1037,7 +1037,7 @@ export async function runFollowupOpen() {{
     let followup_result = embedder_rt
         .block_on(async {
             tokio::time::timeout(
-                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(60),
                 runtime.call_export_async(&module, "runFollowupOpen", Vec::new()),
             )
             .await

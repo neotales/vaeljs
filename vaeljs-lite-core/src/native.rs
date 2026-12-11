@@ -93,32 +93,7 @@ impl Drop for PropertyEnumGuard {
 }
 
 /// Sets `object`'s internal `[[Prototype]]` to `null`.
-#[cfg_attr(
-    not(any(
-        feature = "vael-archive",
-        feature = "vael-keepass",
-        feature = "vael-darwin",
-        feature = "vael-darwin-plist",
-        feature = "vael-dotenv",
-        feature = "vael-env",
-        feature = "vael-fs",
-        feature = "vael-html",
-        feature = "vael-os",
-        feature = "vael-win32",
-        feature = "vael-win32-pe",
-        feature = "node-compat",
-        all(
-            not(target_arch = "wasm32"),
-            any(
-                feature = "vael-freebsd",
-                feature = "vael-linux",
-                feature = "vael-os-facades",
-                feature = "vael-unix"
-            )
-        )
-    )),
-    allow(dead_code)
-)]
+#[allow(dead_code)]
 pub(super) fn set_null_proto<'js>(ctx: &Ctx<'js>, object: &Object<'js>) -> Result<()> {
     let rc = unsafe { qjs::JS_SetPrototype(ctx.as_raw().as_ptr(), object.as_raw(), qjs::JS_NULL) };
     if rc < 0 {

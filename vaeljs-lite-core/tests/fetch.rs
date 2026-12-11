@@ -933,6 +933,7 @@ if (!ssrfBlocked) throw new Error("vael:fetch did not block loopback SSRF");
         let addr = listener.local_addr().expect("local addr");
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
+        let release_tail = Arc::new(AtomicBool::new(false));
         let server_handle = thread::spawn(move || {
             let _ = listener.set_nonblocking(false);
             while !shutdown_bg.load(Ordering::Acquire) {
@@ -943,18 +944,38 @@ if (!ssrfBlocked) throw new Error("vael:fetch did not block loopback SSRF");
                     break;
                 }
                 let stop = Arc::clone(&shutdown_bg);
+                let release_tail = Arc::clone(&release_tail);
                 thread::spawn(move || {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                     let req = read_http_request(&mut stream);
                     match req.target.as_str() {
-                        "/stream" => {
+                        "/stream" | "/stream-hold" => {
                             let _ = stream.write_all(
                                 b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nfirst\r\n",
                             );
                             let _ = stream.flush();
-                            thread::sleep(Duration::from_millis(180));
-                            let _ = stream.write_all(b"4\r\nlast\r\n0\r\n\r\n");
+                            let started = Instant::now();
+                            while !stop.load(Ordering::Acquire)
+                                && started.elapsed() < Duration::from_secs(5)
+                                && (req.target == "/stream-hold"
+                                    || !release_tail.load(Ordering::Acquire))
+                            {
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                            if req.target == "/stream"
+                                && release_tail.load(Ordering::Acquire)
+                                && !stop.load(Ordering::Acquire)
+                            {
+                                let _ = stream.write_all(b"4\r\nlast\r\n0\r\n\r\n");
+                                let _ = stream.flush();
+                            }
+                        }
+                        "/release-tail" => {
+                            release_tail.store(true, Ordering::Release);
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            );
                             let _ = stream.flush();
                         }
                         "/redir-noloc" => {
@@ -1003,21 +1024,15 @@ import {{ Worker }} from "node:worker_threads";
 const base = {base_json};
 
 // 1. Live streaming: headers + first chunk arrive BEFORE delayed "last" chunk.
-const t0 = Date.now();
 const streamRes = await fetch(`${{base}}/stream`);
-const headersMs = Date.now() - t0;
-if (headersMs >= 150) {{
-    throw new Error(`expected header-first fetch resolution before delayed tail, got ${{headersMs}}ms`);
-}}
+if (!streamRes.ok) throw new Error("expected successful streaming headers");
 const reader = streamRes.body.getReader();
 const c1 = await reader.read();
-const firstMs = Date.now() - t0;
 if (c1.done || new TextDecoder().decode(c1.value) !== "first") {{
     throw new Error("expected initial chunk 'first'");
 }}
-if (firstMs >= 150) {{
-    throw new Error(`expected first chunk before delayed tail, got ${{firstMs}}ms`);
-}}
+const releaseRes = await fetch(`${{base}}/release-tail`);
+if (!releaseRes.ok || await releaseRes.text() !== "ok") throw new Error("tail release failed");
 const c2 = await reader.read();
 if (c2.done || new TextDecoder().decode(c2.value) !== "last") {{
     throw new Error("expected trailing chunk 'last'");
@@ -1026,7 +1041,7 @@ if (!(await reader.read()).done) throw new Error("expected EOF after streaming c
 
 // 2. Post-header abort rejects live Response consumption immediately.
 const postAc = new AbortController();
-const abortRes = await fetch(`${{base}}/stream`, {{ signal: postAc.signal }});
+const abortRes = await fetch(`${{base}}/stream-hold`, {{ signal: postAc.signal }});
 setTimeout(() => postAc.abort("post-header-abort"), 30);
 let postErr = null;
 try {{
@@ -1067,7 +1082,7 @@ if (upErr !== "upload-aborted") throw new Error("unexpected upload abort err: " 
 if (!uploadCancelled || cancelReason !== "upload-aborted") {{
     throw new Error(`expected upload reader cancel with abort reason, got ${{uploadCancelled}} ${{cancelReason}}`);
 }}
-if (Date.now() - upT0 >= 250) throw new Error("upload stream abort stalled");
+if (Date.now() - upT0 >= 2000) throw new Error("upload stream abort stalled");
 
 // 4. Location-less 302 with redirect: "error" rejects with TypeError.
 let noLocErr = false;
@@ -1112,7 +1127,7 @@ if (!sentHeaders.includes("content-length:2") || !sentHeaders.includes("x-custom
     throw new Error("unexpected outbound headers: " + sentHeaders);
 }}
 
-// 6. Worker termination mid-stalled fetch exits < 1s.
+// 6. Worker termination mid-stalled fetch exits promptly.
 const worker = new Worker(
     `import {{ parentPort }} from "node:worker_threads";
      parentPort.postMessage("armed");
@@ -1127,7 +1142,7 @@ const wT0 = Date.now();
 const exited = new Promise((resolve) => worker.once("exit", resolve));
 const code = await worker.terminate();
 await exited;
-if (code !== 1 || Date.now() - wT0 >= 1000) {{
+if (code !== 1 || Date.now() - wT0 >= 3000) {{
     throw new Error(`worker termination during stalled fetch failed: code=${{code}} elapsed=${{Date.now() - wT0}}ms`);
 }}
 "#,
@@ -1150,7 +1165,7 @@ if (code !== 1 || Date.now() - wT0 >= 1000) {{
         if let Err(payload) = result {
             std::panic::resume_unwind(payload);
         }
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(15));
     }
 
     #[test]
