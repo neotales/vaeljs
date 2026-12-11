@@ -363,3 +363,177 @@ if (Vael.getBuiltInModule("node:path") !== undefined) {
     )
     .expect("runtime boots without node-compat");
 }
+
+#[test]
+#[cfg(feature = "node-compat")]
+fn v8_worker_threads_captures_event_emitter_at_bootstrap() {
+    run_with_options(
+        r#"
+import eventsDefault, { EventEmitter } from "node:events";
+import processMod from "node:process";
+
+const eventsViaProcess = processMod.getBuiltinModule("node:events");
+const realEventsEE = eventsDefault.EventEmitter;
+const realProcessEE = eventsViaProcess ? eventsViaProcess.EventEmitter : undefined;
+let fakeCalls = 0;
+function FakeEventEmitter() {
+    fakeCalls += 1;
+    throw new Error("poisoned EventEmitter invoked");
+}
+
+const origProtoDesc = Object.getOwnPropertyDescriptor(Object.prototype, "EventEmitterCtor");
+Object.defineProperty(Object.prototype, "EventEmitterCtor", {
+    configurable: true,
+    get() {
+        fakeCalls += 1;
+        return FakeEventEmitter;
+    },
+    set() {
+        fakeCalls += 1;
+    },
+});
+const descDefault = Object.getOwnPropertyDescriptor(eventsDefault, "EventEmitter");
+if (descDefault && descDefault.writable) {
+    eventsDefault.EventEmitter = FakeEventEmitter;
+}
+const descProcess = eventsViaProcess
+    ? Object.getOwnPropertyDescriptor(eventsViaProcess, "EventEmitter")
+    : undefined;
+if (descProcess && descProcess.writable) {
+    eventsViaProcess.EventEmitter = FakeEventEmitter;
+}
+
+let wt;
+try {
+    wt = await import("node:worker_threads");
+} finally {
+    if (origProtoDesc) {
+        Object.defineProperty(Object.prototype, "EventEmitterCtor", origProtoDesc);
+    } else {
+        delete Object.prototype.EventEmitterCtor;
+    }
+    if (descDefault && descDefault.writable) {
+        eventsDefault.EventEmitter = realEventsEE;
+    }
+    if (descProcess && descProcess.writable) {
+        eventsViaProcess.EventEmitter = realProcessEE;
+    }
+}
+
+if (fakeCalls !== 0) {
+    throw new Error(`node:worker_threads import read poisoned EventEmitter: ${fakeCalls}`);
+}
+
+const worker = new wt.Worker(
+    `
+    import { parentPort } from "node:worker_threads";
+    parentPort.postMessage("ok");
+    parentPort.close();
+    `,
+    { eval: true },
+);
+if (!(worker instanceof EventEmitter)) {
+    throw new Error("Worker did not inherit bootstrap EventEmitter");
+}
+const msg = await new Promise((resolve, reject) => {
+    worker.once("message", resolve);
+    worker.once("error", reject);
+});
+if (msg !== "ok") {
+    throw new Error(`unexpected worker message: ${String(msg)}`);
+}
+await new Promise((resolve) => worker.once("exit", resolve));
+if (fakeCalls !== 0) {
+    throw new Error(`poisoned EventEmitter called: ${fakeCalls}`);
+}
+"#,
+        RuntimeOptions::new(),
+    )
+    .expect("node:worker_threads must capture EventEmitter at bootstrap");
+}
+
+#[test]
+#[cfg(feature = "node-compat")]
+fn v8_event_emitter_symbol_setters_on_object_prototype_do_not_leak_worker() {
+    run_with_options(
+        r#"
+import { EventEmitter } from "node:events";
+import { Worker } from "node:worker_threads";
+
+const probe = new EventEmitter();
+const onceListener = () => {};
+probe.once("probe", onceListener);
+const probeWrapper = probe.rawListeners("probe")[0];
+const symbols = [
+    ...new Set([
+        ...Object.getOwnPropertySymbols(probe),
+        ...Object.getOwnPropertySymbols(probeWrapper),
+    ]),
+];
+if (symbols.length < 3) {
+    throw new Error(`expected EventEmitter internal symbols, got ${symbols.length}`);
+}
+
+const leaked = [];
+const prevDescriptors = new Map();
+for (const sym of symbols) {
+    prevDescriptors.set(sym, Object.getOwnPropertyDescriptor(Object.prototype, sym));
+    Object.defineProperty(Object.prototype, sym, {
+        configurable: true,
+        get() {
+            leaked.push({ op: "get", sym: String(sym), receiver: this });
+            return undefined;
+        },
+        set(value) {
+            leaked.push({ op: "set", sym: String(sym), receiver: this, value });
+        },
+    });
+}
+
+let worker;
+let msg;
+try {
+    worker = new Worker(
+        `
+        import { parentPort } from "node:worker_threads";
+        parentPort.postMessage("ok");
+        parentPort.close();
+        `,
+        { eval: true },
+    );
+    if (!(worker instanceof EventEmitter)) {
+        throw new Error("Worker is not an EventEmitter instance");
+    }
+    worker.setMaxListeners(20);
+    if (worker.getMaxListeners() !== 20) {
+        throw new Error("worker.getMaxListeners() failed");
+    }
+    msg = await new Promise((resolve, reject) => {
+        worker.once("message", resolve);
+        worker.once("error", reject);
+    });
+    await new Promise((resolve) => worker.once("exit", resolve));
+} finally {
+    for (const sym of symbols) {
+        const prev = prevDescriptors.get(sym);
+        if (prev) {
+            Object.defineProperty(Object.prototype, sym, prev);
+        } else {
+            delete Object.prototype[sym];
+        }
+    }
+}
+
+if (leaked.length > 0) {
+    throw new Error(
+        `Object.prototype symbol traps received Worker/emitter state: ${JSON.stringify(leaked.map((x) => ({ op: x.op, sym: x.sym, isWorker: x.receiver === worker })))}`,
+    );
+}
+if (msg !== "ok") {
+    throw new Error(`unexpected worker message: ${String(msg)}`);
+}
+"#,
+        RuntimeOptions::new(),
+    )
+    .expect("EventEmitter own-property initialization must bypass Object.prototype symbol setters");
+}

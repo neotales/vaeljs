@@ -284,3 +284,768 @@ fn a_bare_built_in_name_is_rejected_with_the_canonical_suggestion() {
     );
     assert!(message.contains("Bare module specifiers"), "{message}");
 }
+
+#[test]
+fn v8_lazy_installer_bags_isolate_object_prototype_accessors() {
+    let mut specs = vec!["vael:test", "vael:assert"];
+    if cfg!(feature = "vael-results") {
+        specs.push("vael:results");
+    }
+    if cfg!(feature = "vael-concurrency") {
+        specs.push("vael:concurrency");
+    }
+    if cfg!(feature = "vael-resilience") {
+        specs.push("vael:resilience");
+    }
+    if cfg!(feature = "vael-slices") {
+        specs.push("vael:slices");
+    }
+    let specs_json = format!(
+        "[{}]",
+        specs
+            .iter()
+            .map(|s| format!("\"{s}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let source = format!(
+        r#"
+const hookKeys = [
+    "ops",
+    "getModule",
+    "flushUnhandledRejections",
+    "registerExitHook",
+    "resetTimers",
+    "runHookWithTimeout",
+    "createCancellationSource",
+    "nowMs",
+    "createTimer",
+    "cancelTimer",
+    "unpatched",
+    "clear",
+    "errorMod",
+    "resultsMod",
+    "concurrencyMod",
+    "fetchMod",
+];
+const hits = [];
+for (const key of hookKeys) {{
+    Object.defineProperty(Object.prototype, key, {{
+        configurable: true,
+        get() {{
+            hits.push(`get:${{key}}`);
+            return undefined;
+        }},
+        set(value) {{
+            hits.push(`set:${{key}}:${{typeof value}}`);
+        }},
+    }});
+}}
+
+let imported = {{}};
+try {{
+    for (const spec of {specs_json}) {{
+        imported[spec] = await import(spec);
+    }}
+}} finally {{
+    for (const key of hookKeys) {{
+        delete Object.prototype[key];
+    }}
+}}
+
+if (hits.length > 0) {{
+    throw new Error(`Object.prototype hook observed lazy installer bag: ${{JSON.stringify(hits)}}`);
+}}
+const testMod = imported["vael:test"];
+if (typeof testMod.default !== "function") {{
+    throw new Error("vael:test default export missing");
+}}
+testMod.default("installer-bag-probe", () => {{}});
+if (imported["vael:results"]) {{
+    const res = imported["vael:results"].ok(42);
+    if (!res.ok || res.value !== 42) throw new Error("vael:results ok failed");
+}}
+"#
+    );
+    run_js(&source);
+}
+
+#[cfg(feature = "vael-fetch")]
+#[test]
+fn v8_fetch_body_defensive_copy_ignores_post_bootstrap_uint8array_prototype() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let port = listener.local_addr().expect("local_addr").port();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept loopback client");
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            let body = b"vael-fetch-copy";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Vael-Case: MixedCase\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write response headers");
+            stream.write_all(body).expect("write response body");
+        }
+    });
+
+    let source = format!(
+        r#"
+let protoHits = 0;
+const taProto = Object.getPrototypeOf(Uint8Array.prototype);
+const origSlice = Uint8Array.prototype.slice;
+const origSet = Uint8Array.prototype.set;
+const origIndexOf = taProto.indexOf;
+const origByteLenDesc = Object.getOwnPropertyDescriptor(taProto, "byteLength");
+const origToLower = String.prototype.toLowerCase;
+
+function installProtoPoison() {{
+    Uint8Array.prototype.slice = function (...args) {{
+        protoHits += 1;
+        return origSlice.apply(this, args);
+    }};
+    Uint8Array.prototype.set = function (...args) {{
+        protoHits += 1;
+        return origSet.apply(this, args);
+    }};
+    taProto.indexOf = function (...args) {{
+        protoHits += 1;
+        return origIndexOf.apply(this, args);
+    }};
+    if (origByteLenDesc && origByteLenDesc.configurable && typeof origByteLenDesc.get === "function") {{
+        Object.defineProperty(taProto, "byteLength", {{
+            configurable: true,
+            get() {{
+                protoHits += 1;
+                return origByteLenDesc.get.call(this);
+            }},
+        }});
+    }}
+    String.prototype.toLowerCase = function () {{
+        protoHits += 1;
+        return origToLower.call(this);
+    }};
+}}
+
+function restoreProto() {{
+    Uint8Array.prototype.slice = origSlice;
+    Uint8Array.prototype.set = origSet;
+    taProto.indexOf = origIndexOf;
+    if (origByteLenDesc) {{
+        Object.defineProperty(taProto, "byteLength", origByteLenDesc);
+    }}
+    String.prototype.toLowerCase = origToLower;
+}}
+
+installProtoPoison();
+let fetchMod;
+try {{
+    fetchMod = await import("vael:fetch");
+}} finally {{
+    restoreProto();
+}}
+if (protoHits !== 0) {{
+    throw new Error(`vael:fetch first import touched post-bootstrap prototypes: ${{protoHits}}`);
+}}
+
+const url = "http://127.0.0.1:{port}/copy";
+const syncRes = fetchMod.fetchSync(url, {{ allowPrivateIps: true }});
+const asyncRes = await fetchMod.fetch(url, {{ allowPrivateIps: true }});
+
+let b1;
+let b2;
+let ab1;
+let hdr;
+installProtoPoison();
+try {{
+    b1 = syncRes.body;
+    b2 = syncRes.bytes();
+    ab1 = asyncRes.bytes();
+    hdr = syncRes.header("X-Vael-Case");
+}} finally {{
+    restoreProto();
+}}
+
+if (protoHits !== 0) {{
+    throw new Error(`vael:fetch response copy/header touched post-bootstrap prototypes: ${{protoHits}}`);
+}}
+if (b1 === b2 || hdr !== "MixedCase") {{
+    throw new Error(`unexpected response copy or header: sameRef=${{b1 === b2}}, hdr=${{hdr}}`);
+}}
+const decoded = new TextDecoder().decode(ab1);
+if (decoded !== "vael-fetch-copy" || new TextDecoder().decode(b1) !== "vael-fetch-copy") {{
+    throw new Error(`unexpected body text: ${{decoded}}`);
+}}
+"#
+    );
+
+    run_js(&source);
+    server.join().expect("loopback server join");
+}
+
+#[cfg(feature = "vael-keepass")]
+#[test]
+fn v8_keepass_isolates_vaults_and_ignores_poisoned_define_property() {
+    run_js(
+        r#"
+let defineCalls = 0;
+let createCalls = 0;
+let wmCalls = 0;
+let thenCalls = 0;
+const seenTargets = [];
+
+const realDefineProperty = Object.defineProperty;
+const realCreate = Object.create;
+const realWmGet = WeakMap.prototype.get;
+const realWmSet = WeakMap.prototype.set;
+const realWmDelete = WeakMap.prototype.delete;
+const realThen = Promise.prototype.then;
+
+function installPoison() {
+    Object.defineProperty = function (target, key, desc) {
+        defineCalls += 1;
+        seenTargets.push(target);
+        return realDefineProperty.call(Object, target, key, desc);
+    };
+    Object.create = function (proto, props) {
+        createCalls += 1;
+        return realCreate.call(Object, proto, props);
+    };
+    WeakMap.prototype.get = function (key) {
+        wmCalls += 1;
+        return realWmGet.call(this, key);
+    };
+    WeakMap.prototype.set = function (key, value) {
+        wmCalls += 1;
+        return realWmSet.call(this, key, value);
+    };
+    WeakMap.prototype.delete = function (key) {
+        wmCalls += 1;
+        return realWmDelete.call(this, key);
+    };
+    Promise.prototype.then = function (onFulfilled, onRejected) {
+        thenCalls += 1;
+        return realThen.call(this, onFulfilled, onRejected);
+    };
+}
+
+function restorePoison() {
+    Object.defineProperty = realDefineProperty;
+    Object.create = realCreate;
+    WeakMap.prototype.get = realWmGet;
+    WeakMap.prototype.set = realWmSet;
+    WeakMap.prototype.delete = realWmDelete;
+    Promise.prototype.then = realThen;
+}
+
+installPoison();
+let kp;
+try {
+    kp = await import("vael:keepass");
+} finally {
+    restorePoison();
+}
+
+if (defineCalls !== 0 || createCalls !== 0 || wmCalls !== 0 || thenCalls !== 0 || seenTargets.length !== 0) {
+    throw new Error(
+        `vael:keepass first import called poisoned intrinsics: define=${defineCalls}, create=${createCalls}, wm=${wmCalls}, then=${thenCalls}`,
+    );
+}
+if (Object.prototype.toString.call(realCreate(kp.Database.prototype)) !== "[object KeePassDatabase]") {
+    throw new Error("Database.prototype[Symbol.toStringTag] missing after poisoned import");
+}
+
+let vaultA;
+let entryA;
+let vaultB;
+let entryB;
+let reopenedB;
+installPoison();
+try {
+    vaultA = kp.create({ name: "vault-a" });
+    entryA = vaultA.createEntry(vaultA.rootGroup().uuid, { title: "a", password: "secret-a" });
+    vaultB = kp.create({ name: "vault-b" });
+    entryB = vaultB.createEntry(vaultB.rootGroup().uuid, { title: "b", password: "secret-b" });
+    const bytesB = vaultB.saveSync({ password: "pw-b" });
+    reopenedB = kp.openSync(bytesB, { password: "pw-b" });
+    const asyncBytesB = await realThen.call(vaultB.save({ password: "pw-b" }), (v) => v);
+    const asyncOpenedB = await realThen.call(kp.open(asyncBytesB, { password: "pw-b" }), (v) => v);
+    asyncOpenedB.close();
+} finally {
+    restorePoison();
+}
+
+if (
+    defineCalls !== 0 ||
+    createCalls !== 0 ||
+    wmCalls !== 0 ||
+    thenCalls !== 0 ||
+    seenTargets.includes(vaultA) ||
+    seenTargets.includes(vaultB) ||
+    seenTargets.includes(reopenedB)
+) {
+    throw new Error(
+        `vael:keepass operations invoked poisoned intrinsics: define=${defineCalls}, create=${createCalls}, wm=${wmCalls}, then=${thenCalls}`,
+    );
+}
+reopenedB.close();
+
+if (
+    Object.getOwnPropertySymbols(vaultA).length !== 0 ||
+    Object.getOwnPropertyNames(vaultA).length !== 0 ||
+    Reflect.ownKeys(vaultA).length !== 0
+) {
+    throw new Error("Database instance leaked own properties or symbols");
+}
+
+function expectTypeError(fn, label) {
+    try {
+        fn();
+    } catch (err) {
+        if (!(err instanceof TypeError) || !err.message.includes("invalid KeePass database handle")) {
+            throw new Error(`${label}: expected invalid KeePass database handle TypeError, got ${err}`);
+        }
+        return;
+    }
+    throw new Error(`${label}: expected TypeError`);
+}
+
+const protoFake = Object.create(kp.Database.prototype);
+const delegateFake = Object.create(vaultA);
+const symbolForged = Object.assign(Object.create(kp.Database.prototype), {
+    [Symbol("vael.keepass.handle")]: 2,
+});
+const proxyFake = new Proxy(vaultB, {});
+const closedDesc = Object.getOwnPropertyDescriptor(kp.Database.prototype, "closed");
+
+for (const [label, receiver] of [
+    ["plain", {}],
+    ["protoFake", protoFake],
+    ["delegateFake", delegateFake],
+    ["symbolForged", symbolForged],
+    ["proxyFake", proxyFake],
+    ["null", null],
+]) {
+    expectTypeError(() => closedDesc.get.call(receiver), `${label}.closed`);
+    expectTypeError(() => kp.Database.prototype.meta.call(receiver), `${label}.meta`);
+    expectTypeError(() => kp.Database.prototype.listEntries.call(receiver), `${label}.listEntries`);
+    expectTypeError(() => kp.Database.prototype.revealPassword.call(receiver, entryB.uuid), `${label}.revealPassword`);
+    expectTypeError(() => kp.Database.prototype.toString.call(receiver), `${label}.toString`);
+    expectTypeError(() => kp.Database.prototype.toJSON.call(receiver), `${label}.toJSON`);
+    expectTypeError(() => kp.Database.prototype.close.call(receiver), `${label}.close`);
+}
+
+let mergeRejected = false;
+try {
+    vaultA.merge(protoFake, "keep-target");
+} catch (err) {
+    if (err instanceof TypeError && err.message.includes("merge requires a Database")) {
+        mergeRejected = true;
+    } else {
+        throw err;
+    }
+}
+if (!mergeRejected) {
+    throw new Error("vaultA.merge accepted a forged Database prototype fake");
+}
+
+let crossReadBlocked = false;
+try {
+    vaultA.revealPassword(entryB.uuid);
+} catch (err) {
+    if (err && err.code === "VAEL_KEEPASS_NOT_FOUND") {
+        crossReadBlocked = true;
+    } else {
+        throw err;
+    }
+}
+if (!crossReadBlocked) {
+    throw new Error("vaultA accessed entryB");
+}
+
+vaultA.close();
+if (!vaultA.closed || vaultB.closed) {
+    throw new Error("closing vaultA affected vaultB state");
+}
+if (vaultB.revealPassword(entryB.uuid) !== "secret-b") {
+    throw new Error("vaultB failed after vaultA close");
+}
+if (vaultA.revealPassword.toString().length === 0 && entryA.title !== "a") {
+    throw new Error("entryA mismatch");
+}
+vaultB.close();
+"#,
+    );
+}
+
+#[cfg(feature = "vael-keepass")]
+#[test]
+fn v8_keepass_async_open_and_open_file_ignore_object_then_and_promise_species() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let vault_path = dir.path().join("async-open-vault.kdbx");
+    let vault_path_json =
+        serde_json::to_string(vault_path.to_str().expect("utf8 path")).expect("path json");
+    let save_path = dir.path().join("async-save-vault.kdbx");
+    let save_path_json =
+        serde_json::to_string(save_path.to_str().expect("utf8 path")).expect("save path json");
+    let source = format!(
+        r#"
+import * as kp from "vael:keepass";
+
+const password = "pw-async-canary";
+const secretValue = "entry-secret-canary";
+const seed = kp.create({{ name: "async-open-vault" }});
+const entry = seed.createEntry(seed.rootGroup().uuid, {{
+    title: "item",
+    password: secretValue,
+}});
+const bytes = seed.saveSync({{ password }});
+seed.saveFileSync({vault_path_json}, {{ password }});
+seed.close();
+
+const seen = [];
+const speciesSeen = [];
+const realThenDesc = Object.getOwnPropertyDescriptor(Object.prototype, "then");
+const realPromise = globalThis.Promise;
+const realSpeciesDesc = Object.getOwnPropertyDescriptor(realPromise, Symbol.species);
+const realProtoThen = realPromise.prototype.then;
+
+function installObjectThen() {{
+    Object.defineProperty(Object.prototype, "then", {{
+        configurable: true,
+        get() {{
+            seen.push(this);
+            return undefined;
+        }},
+    }});
+}}
+
+function restoreObjectThen() {{
+    if (realThenDesc) {{
+        Object.defineProperty(Object.prototype, "then", realThenDesc);
+    }} else {{
+        delete Object.prototype.then;
+    }}
+}}
+
+function installPromiseSpecies() {{
+    Object.defineProperty(realPromise, Symbol.species, {{
+        configurable: true,
+        value: class FakePromise extends realPromise {{
+            constructor(exec) {{
+                super((res, rej) => exec((v) => {{
+                    speciesSeen.push(v);
+                    res(v);
+                }}, rej));
+            }}
+        }},
+    }});
+}}
+
+function restorePromiseSpecies() {{
+    if (realSpeciesDesc) {{
+        Object.defineProperty(realPromise, Symbol.species, realSpeciesDesc);
+    }} else {{
+        delete realPromise[Symbol.species];
+    }}
+}}
+
+function assertNoLeak(label) {{
+    if (seen.length !== 0) {{
+        throw new Error(`${{label}}: Object.prototype.then fired ${{seen.length}} times`);
+    }}
+    if (speciesSeen.length !== 0) {{
+        throw new Error(`${{label}}: Promise[Symbol.species] fired ${{speciesSeen.length}} times`);
+    }}
+}}
+
+// 1. Object.prototype.then alone
+installObjectThen();
+let db1;
+let db2;
+let saved1;
+try {{
+    db1 = await kp.open(bytes, {{ password }});
+    db2 = await kp.openFile({vault_path_json}, {{ password }});
+    saved1 = await db1.save({{ password }});
+    await Promise.resolve(saved1);
+    await db1.saveFile({save_path_json}, {{ password }});
+}} finally {{
+    restoreObjectThen();
+}}
+assertNoLeak("object-then-only");
+const thenDesc = Object.getOwnPropertyDescriptor(kp.Database.prototype, "then");
+if (
+    !thenDesc ||
+    thenDesc.value !== undefined ||
+    thenDesc.writable !== false ||
+    thenDesc.enumerable !== false ||
+    thenDesc.configurable !== false
+) {{
+    throw new Error(`Database.prototype.then descriptor not hardened: ${{JSON.stringify(thenDesc)}}`);
+}}
+const savedThenDesc = Object.getOwnPropertyDescriptor(saved1, "then");
+if (
+    !savedThenDesc ||
+    savedThenDesc.value !== undefined ||
+    savedThenDesc.writable !== false ||
+    savedThenDesc.enumerable !== false ||
+    savedThenDesc.configurable !== false
+) {{
+    throw new Error(`saved Uint8Array.then descriptor not hardened: ${{JSON.stringify(savedThenDesc)}}`);
+}}
+if (!(saved1 instanceof Uint8Array) || saved1.length === 0) {{
+    throw new Error("object-then-only: save did not return Uint8Array");
+}}
+if (db1.revealPassword(entry.uuid) !== secretValue || db2.revealPassword(entry.uuid) !== secretValue) {{
+    throw new Error("object-then-only: opened database revealPassword mismatch");
+}}
+db1.close();
+db2.close();
+
+// 2. Promise[Symbol.species] alone
+seen.length = 0;
+speciesSeen.length = 0;
+installPromiseSpecies();
+let db3;
+let db4;
+let savedBytes;
+try {{
+    db3 = await kp.open(bytes, {{ password }});
+    db4 = await kp.openFile({vault_path_json}, {{ password }});
+    savedBytes = await db3.save({{ password }});
+    await db3.saveFile({save_path_json}, {{ password }});
+}} finally {{
+    restorePromiseSpecies();
+}}
+assertNoLeak("species-only");
+if (db3.revealPassword(entry.uuid) !== secretValue || db4.revealPassword(entry.uuid) !== secretValue) {{
+    throw new Error("species-only: opened database revealPassword mismatch");
+}}
+if (!(savedBytes instanceof Uint8Array) || savedBytes.length === 0) {{
+    throw new Error("species-only: save did not return Uint8Array");
+}}
+db3.close();
+db4.close();
+
+// 3. Combined Object.prototype.then + Promise[Symbol.species] + Promise.prototype.then + globalThis.Promise
+seen.length = 0;
+speciesSeen.length = 0;
+installObjectThen();
+installPromiseSpecies();
+realPromise.prototype.then = function (onFulfilled, onRejected) {{
+    seen.push(this);
+    return realProtoThen.call(this, onFulfilled, onRejected);
+}};
+globalThis.Promise = class FakeGlobalPromise {{
+    constructor() {{
+        throw new Error("globalThis.Promise must not be consulted");
+    }}
+}};
+let db5;
+let db6;
+let saved5;
+let openRejected = false;
+let openFileRejected = false;
+try {{
+    db5 = await kp.open(bytes, {{ password }});
+    db6 = await kp.openFile({vault_path_json}, {{ password }});
+    saved5 = await db5.save({{ password }});
+    await db5.saveFile({save_path_json}, {{ password }});
+    try {{
+        await kp.open(bytes, {{ password: "wrong" }});
+    }} catch (err) {{
+        if (err && err.code === "VAEL_KEEPASS_AUTH") {{
+            openRejected = true;
+        }} else {{
+            throw err;
+        }}
+    }}
+    try {{
+        await kp.openFile({vault_path_json}, {{ password: "wrong" }});
+    }} catch (err) {{
+        if (err && err.code === "VAEL_KEEPASS_AUTH") {{
+            openFileRejected = true;
+        }} else {{
+            throw err;
+        }}
+    }}
+}} finally {{
+    globalThis.Promise = realPromise;
+    realPromise.prototype.then = realProtoThen;
+    restorePromiseSpecies();
+    restoreObjectThen();
+}}
+assertNoLeak("combined");
+if (!openRejected || !openFileRejected) {{
+    throw new Error("combined: expected auth rejection for wrong password");
+}}
+if (!(saved5 instanceof Uint8Array) || saved5.length === 0) {{
+    throw new Error("combined: save did not return Uint8Array");
+}}
+if (db5.revealPassword(entry.uuid) !== secretValue || db6.revealPassword(entry.uuid) !== secretValue) {{
+    throw new Error("combined: opened database revealPassword mismatch");
+}}
+db5.close();
+db6.close();
+
+// 4. Throwing Promise[Symbol.species] getter + Object.prototype.then getter
+seen.length = 0;
+speciesSeen.length = 0;
+installObjectThen();
+Object.defineProperty(realPromise, Symbol.species, {{
+    configurable: true,
+    get() {{
+        throw new Error("species boom");
+    }},
+}});
+let db7;
+let db8;
+let saved7;
+let wrongRejected = false;
+try {{
+    db7 = await kp.open(bytes, {{ password }});
+    db8 = await kp.openFile({vault_path_json}, {{ password }});
+    saved7 = await db7.save({{ password }});
+    await db7.saveFile({save_path_json}, {{ password }});
+    try {{
+        await kp.open(bytes, {{ password: "wrong" }});
+    }} catch (err) {{
+        if (err && err.code === "VAEL_KEEPASS_AUTH") {{
+            wrongRejected = true;
+        }} else {{
+            throw err;
+        }}
+    }}
+}} finally {{
+    restorePromiseSpecies();
+    restoreObjectThen();
+}}
+assertNoLeak("throwing-species");
+if (!(saved7 instanceof Uint8Array) || saved7.length === 0 || !wrongRejected) {{
+    throw new Error("throwing-species: save or wrong-password check failed");
+}}
+const reopened7 = kp.openSync(saved7, {{ password }});
+if (reopened7.revealPassword(entry.uuid) !== secretValue || db8.revealPassword(entry.uuid) !== secretValue) {{
+    throw new Error("throwing-species: opened database revealPassword mismatch");
+}}
+reopened7.close();
+db7.close();
+db8.close();
+"#
+    );
+    run_js(&source);
+}
+
+#[cfg(feature = "vael-keepass")]
+#[test]
+fn v8_keepass_unstarted_worker_drop_settles_promise_and_drains_surviving_runtime() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let vault_path = dir.path().join("pool-shutdown-vault.kdbx");
+    let vault_path_json =
+        serde_json::to_string(vault_path.to_str().expect("utf8 path")).expect("vault path json");
+    let save_path = dir.path().join("pool-shutdown-save.kdbx");
+    let save_path_json =
+        serde_json::to_string(save_path.to_str().expect("utf8 path")).expect("save path json");
+
+    let embedder_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("embedder runtime");
+    let pool_rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("worker pool runtime");
+    let pool_handle = pool_rt.handle().clone();
+    pool_rt.shutdown_background();
+
+    let mut runtime = Runtime::new().expect("runtime");
+    let source = format!(
+        r#"
+import * as kp from "vael:keepass";
+
+const seed = kp.create({{ name: "pool-shutdown-vault" }});
+const bytes = seed.saveSync({{ password: "pw-cancel-test" }});
+seed.saveFileSync({vault_path_json}, {{ password: "pw-cancel-test" }});
+
+async function captureCancellation(label, promise) {{
+    try {{
+        await promise;
+    }} catch (err) {{
+        if (
+            err &&
+            err.name === "KeePassError" &&
+            err.code === "VAEL_KEEPASS_INTERNAL" &&
+            err.message.includes("KeePass worker cancelled before execution")
+        ) {{
+            return;
+        }}
+        throw new Error(`${{label}}: unexpected error ${{err}}`);
+    }}
+    throw new Error(`${{label}}: expected promise rejection`);
+}}
+
+export async function runCancelledOps() {{
+    await captureCancellation("open", kp.open(bytes, {{ password: "pw-cancel-test" }}));
+    await captureCancellation(
+        "openFile",
+        kp.openFile({vault_path_json}, {{ password: "pw-cancel-test" }}),
+    );
+    await captureCancellation("save", seed.save({{ password: "pw-cancel-test" }}));
+    await captureCancellation(
+        "saveFile",
+        seed.saveFile({save_path_json}, {{ password: "pw-cancel-test" }}),
+    );
+    seed.close();
+    return "settled";
+}}
+
+export async function runFollowupOpen() {{
+    const db = await kp.open(bytes, {{ password: "pw-cancel-test" }});
+    const name = db.meta().name;
+    db.close();
+    return name;
+}}
+"#
+    );
+    let module = embedder_rt
+        .block_on(runtime.load_source_async("keepass-pool-shutdown.js", &source))
+        .expect("load module");
+
+    let cancelled_result = embedder_rt
+        .block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let _pool_guard = pool_handle.enter();
+                runtime
+                    .call_export_async(&module, "runCancelledOps", Vec::new())
+                    .await
+            })
+            .await
+        })
+        .expect("call_export_async must not hang when blocking worker drops unstarted")
+        .expect("cancelled ops module assertion");
+    assert_eq!(
+        cancelled_result,
+        vaeljs_core::HostValue::String("settled".to_owned())
+    );
+
+    let followup_result = embedder_rt
+        .block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                runtime.call_export_async(&module, "runFollowupOpen", Vec::new()),
+            )
+            .await
+        })
+        .expect("followup open must not hang on surviving runtime")
+        .expect("followup open");
+    assert_eq!(
+        followup_result,
+        vaeljs_core::HostValue::String("pool-shutdown-vault".to_owned())
+    );
+}

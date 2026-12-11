@@ -450,7 +450,7 @@
                     throw makeNodeError(makeError, "HPE_INVALID_CONTENT_LENGTH", "Invalid Content-Length");
                 }
                 const len = Number(clStr);
-                if (!Number.isSafeInteger(len) || len < 0) {
+                if (!bootNumberIsSafeInteger(len) || len < 0) {
                     throw makeNodeError(makeError, "HPE_INVALID_CONTENT_LENGTH", "Invalid Content-Length");
                 }
                 return { mode: "length", length: len };
@@ -487,7 +487,7 @@
                                 }
                                 let sizeLine = "";
                                 for (let i = 0; i < sizeLineBytes.length; i++) {
-                                    sizeLine += String.fromCharCode(sizeLineBytes[i]);
+                                    sizeLine += stringFromCharCode(sizeLineBytes[i]);
                                 }
                                 sizeLineBytes.length = 0;
                                 const semi = sizeLine.indexOf(";");
@@ -495,8 +495,8 @@
                                 if (hexPart.length === 0 || hexPart.length > 12 || !/^[0-9a-fA-F]+$/.test(hexPart)) {
                                     return fail("HPE_INVALID_CHUNK_SIZE", "Invalid HTTP chunk size");
                                 }
-                                const chunkSize = parseInt(hexPart, 16);
-                                if (!Number.isSafeInteger(chunkSize) || chunkSize < 0 || chunkSize > HTTP_MAX_CHUNK_BYTES) {
+                                const chunkSize = bootNumberParseInt(hexPart, 16);
+                                if (!bootNumberIsSafeInteger(chunkSize) || chunkSize < 0 || chunkSize > HTTP_MAX_CHUNK_BYTES) {
                                     return fail("HPE_INVALID_CHUNK_SIZE", "Invalid HTTP chunk size");
                                 }
                                 if (chunkSize === 0) {
@@ -691,7 +691,7 @@
             }
 
             getHeaderNames() {
-                return Array.from(this._headers.keys());
+                return bootArrayFrom(this._headers.keys());
             }
 
             hasHeader(name) {

@@ -1,34 +1,37 @@
 function createVaelFetch(host) {
     "use strict";
 
+    const boot = host.boot;
     const makeError = Error;
     const makeTypeError = TypeError;
     const makeString = String;
-    const makeUint8Array = Uint8Array;
-    const freeze = Object.freeze;
-    const defineProperty = Object.defineProperty;
+    const makeUint8Array = boot ? boot.makeUint8Array : Uint8Array;
+    const freeze = boot ? boot.objectFreeze : Object.freeze;
+    const defineProperty = boot ? boot.objectDefineProperty : Object.defineProperty;
     const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
     const getPrototypeOf = Object.getPrototypeOf;
-    const objectCreate = Object.create;
-    const callBind = Function.prototype.call.bind(Function.prototype.bind);
-    const fnCallBind = (fn) => callBind(Function.prototype.call, fn);
-    const hasOwn = fnCallBind(Object.prototype.hasOwnProperty);
-    const jsonParse = JSON.parse;
-    const stringToLowerCase = fnCallBind(String.prototype.toLowerCase);
+    const objectCreate = boot ? boot.objectCreate : Object.create;
+    const callBind = boot ? null : Function.prototype.call.bind(Function.prototype.bind);
+    const fnCallBind = boot ? null : (fn) => callBind(Function.prototype.call, fn);
+    const hasOwn = boot ? boot.hasOwn : fnCallBind(Object.prototype.hasOwnProperty);
+    const jsonParse = boot ? boot.jsonParse : JSON.parse;
+    const stringToLowerCase = boot ? boot.strLower : fnCallBind(String.prototype.toLowerCase);
 
-    const typedArrayProto = getPrototypeOf(makeUint8Array.prototype);
-    const typedArraySet = fnCallBind(typedArrayProto.set);
-    const typedArrayByteLength = fnCallBind(
-        getOwnPropertyDescriptor(typedArrayProto, "byteLength").get,
-    );
-    const typedArrayToStringTag = fnCallBind(
-        getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag).get,
-    );
-    const typedArrayIndexOf = fnCallBind(typedArrayProto.indexOf);
+    const typedArrayProto = boot ? null : getPrototypeOf(makeUint8Array.prototype);
+    const typedArraySet = boot ? boot.uint8Set : fnCallBind(typedArrayProto.set);
+    const typedArrayByteLength = boot
+        ? boot.taByteLength
+        : fnCallBind(getOwnPropertyDescriptor(typedArrayProto, "byteLength").get);
+    const typedArrayToStringTag = boot
+        ? boot.taTag
+        : fnCallBind(getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag).get);
+    const typedArrayIndexOf = boot ? boot.taIndexOf : fnCallBind(typedArrayProto.indexOf);
 
-    const makeWeakMap = WeakMap;
-    const weakMapGet = fnCallBind(makeWeakMap.prototype.get);
-    const weakMapSet = fnCallBind(makeWeakMap.prototype.set);
+    const makeWeakMap = boot ? boot.makeWeakMap : WeakMap;
+    const weakMapGet = boot ? boot.weakMapGet : fnCallBind(makeWeakMap.prototype.get);
+    const weakMapSet = boot ? boot.weakMapSet : fnCallBind(makeWeakMap.prototype.set);
+    const PromiseCtor = boot ? boot.Promise : Promise;
+    const promiseThen = boot ? boot.promiseThen : fnCallBind(PromiseCtor.prototype.then);
 
     const hostFetchSync = host.fetchSync;
     const hostFetchStart = host.fetchStart;
@@ -41,12 +44,12 @@ function createVaelFetch(host) {
     const responseHeaders = new makeWeakMap();
     const responseRawHeaders = new makeWeakMap();
 
-    function defineOwn(target, key, value, enumerable = true, writable = true) {
+    function defineOwn(target, key, value, enumerable = true, writable = true, configurable = true) {
         const desc = objectCreate(null);
         desc.value = value;
         desc.writable = writable;
         desc.enumerable = enumerable;
-        desc.configurable = true;
+        desc.configurable = configurable;
         defineProperty(target, key, desc);
     }
 
@@ -265,8 +268,108 @@ function createVaelFetch(host) {
             }
         }
     }
+    // Prevent Promise resolution (Get(response, "then")) from walking up to Object.prototype.then.
+    defineOwn(FetchResponse.prototype, "then", undefined, false, false, false);
     freeze(FetchResponse.prototype);
     freeze(FetchResponse);
+
+    function cleanupAbortListener(signal, onAbort) {
+        if (
+            signal !== undefined &&
+            signal !== null &&
+            onAbort !== undefined &&
+            typeof signal.removeEventListener === "function"
+        ) {
+            signal.removeEventListener("abort", onAbort);
+        }
+    }
+
+    // Deliver the resolved host outcome into a pristine bootstrap Promise without
+    // returning the response or intermediate payload to any species-selected promise.
+    function resolveHostPromise(started, options, buildResult, resolve, reject) {
+        let signal = undefined;
+        let onAbort = undefined;
+        let listenerAttempted = false;
+        let settled = false;
+        try {
+            // Short-circuit SpeciesConstructor(started.promise, %Promise%) at Step 2 so
+            // promiseThen never reads mutable Promise[Symbol.species].
+            defineOwn(started.promise, "constructor", undefined, false, false, false);
+            promiseThen(
+                started.promise,
+                (res) => {
+                    if (settled) {
+                        return;
+                    }
+                    settled = true;
+                    let value;
+                    try {
+                        try {
+                            if (!res.ok) {
+                                throw makeFetchError(res);
+                            }
+                            value = buildResult(res);
+                        } finally {
+                            if (listenerAttempted) {
+                                cleanupAbortListener(signal, onAbort);
+                            }
+                        }
+                    } catch (err) {
+                        reject(err);
+                        return;
+                    }
+                    resolve(value);
+                },
+                (err) => {
+                    if (settled) {
+                        return;
+                    }
+                    settled = true;
+                    try {
+                        if (listenerAttempted) {
+                            cleanupAbortListener(signal, onAbort);
+                        }
+                    } catch (cleanupErr) {
+                        reject(cleanupErr);
+                        return;
+                    }
+                    reject(err);
+                },
+            );
+        } catch (err) {
+            hostCancelOp(started.opId, err, true);
+            if (!settled) {
+                settled = true;
+                reject(err);
+            }
+            return;
+        }
+
+        if (!started.hasSignal) {
+            return;
+        }
+        try {
+            signal = options.signal;
+            onAbort = function () {
+                hostCancelOp(started.opId, abortReasonFrom(signal));
+            };
+            listenerAttempted = true;
+            signal.addEventListener("abort", onAbort, { once: true });
+        } catch (regErr) {
+            try {
+                if (listenerAttempted) {
+                    cleanupAbortListener(signal, onAbort);
+                }
+            } catch {
+                // Ignore cleanup errors during failed abort-listener registration.
+            }
+            hostCancelOp(started.opId, regErr, true);
+            if (!settled) {
+                settled = true;
+                reject(regErr);
+            }
+        }
+    }
 
     function fetchSync(url, options) {
         if (arguments.length < 1 || arguments.length > 2) {
@@ -282,37 +385,21 @@ function createVaelFetch(host) {
         return buildFetchResponse(res);
     }
 
-    async function fetch(url, options) {
-        if (arguments.length < 1 || arguments.length > 2) {
-            throw new makeTypeError("fetch takes one or two arguments");
-        }
-        if (typeof url !== "string") {
-            throw new makeTypeError("url must be a string");
-        }
-        const started = hostFetchStart(url, options);
-        if (!started.ok) {
-            throw makeFetchError(started);
-        }
-        let signal = undefined;
-        let onAbort = undefined;
-        if (started.hasSignal) {
-            signal = options.signal;
-            onAbort = function () {
-                hostCancelOp(started.opId, abortReasonFrom(signal));
-            };
-            signal.addEventListener("abort", onAbort, { once: true });
-        }
-        try {
-            const res = await started.promise;
-            if (!res.ok) {
-                throw makeFetchError(res);
+    function fetch(url, options) {
+        const argc = arguments.length;
+        return new PromiseCtor((resolve, reject) => {
+            if (argc < 1 || argc > 2) {
+                throw new makeTypeError("fetch takes one or two arguments");
             }
-            return buildFetchResponse(res);
-        } finally {
-            if (onAbort !== undefined && typeof signal.removeEventListener === "function") {
-                signal.removeEventListener("abort", onAbort);
+            if (typeof url !== "string") {
+                throw new makeTypeError("url must be a string");
             }
-        }
+            const started = hostFetchStart(url, options);
+            if (!started.ok) {
+                throw makeFetchError(started);
+            }
+            resolveHostPromise(started, options, buildFetchResponse, resolve, reject);
+        });
     }
 
     function downloadSync(url, destPath, options) {
@@ -332,40 +419,24 @@ function createVaelFetch(host) {
         return buildDownloadResult(res);
     }
 
-    async function download(url, destPath, options) {
-        if (arguments.length < 2 || arguments.length > 3) {
-            throw new makeTypeError("download takes two or three arguments");
-        }
-        if (typeof url !== "string") {
-            throw new makeTypeError("url must be a string");
-        }
-        if (typeof destPath !== "string") {
-            throw new makeTypeError("destPath must be a string");
-        }
-        const started = hostDownloadStart(url, destPath, options);
-        if (!started.ok) {
-            throw makeFetchError(started);
-        }
-        let signal = undefined;
-        let onAbort = undefined;
-        if (started.hasSignal) {
-            signal = options.signal;
-            onAbort = function () {
-                hostCancelOp(started.opId, abortReasonFrom(signal));
-            };
-            signal.addEventListener("abort", onAbort, { once: true });
-        }
-        try {
-            const res = await started.promise;
-            if (!res.ok) {
-                throw makeFetchError(res);
+    function download(url, destPath, options) {
+        const argc = arguments.length;
+        return new PromiseCtor((resolve, reject) => {
+            if (argc < 2 || argc > 3) {
+                throw new makeTypeError("download takes two or three arguments");
             }
-            return buildDownloadResult(res);
-        } finally {
-            if (onAbort !== undefined && typeof signal.removeEventListener === "function") {
-                signal.removeEventListener("abort", onAbort);
+            if (typeof url !== "string") {
+                throw new makeTypeError("url must be a string");
             }
-        }
+            if (typeof destPath !== "string") {
+                throw new makeTypeError("destPath must be a string");
+            }
+            const started = hostDownloadStart(url, destPath, options);
+            if (!started.ok) {
+                throw makeFetchError(started);
+            }
+            resolveHostPromise(started, options, buildDownloadResult, resolve, reject);
+        });
     }
 
     const mod = objectCreate(null);

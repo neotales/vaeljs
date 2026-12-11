@@ -191,8 +191,8 @@
             if (
                 typeof params !== "object"
                 || arrayIsArray(params)
-                || ArrayBuffer.isView(params)
-                || params instanceof ArrayBuffer
+                || bootArrayBufferIsView(params)
+                || params instanceof makeArrayBuffer
                 || (typeof SharedArrayBuffer === "function" && params instanceof SharedArrayBuffer)
             ) {
                 throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "params must be an object");
@@ -244,8 +244,8 @@
             if (
                 typeof params !== "object"
                 || arrayIsArray(params)
-                || ArrayBuffer.isView(params)
-                || params instanceof ArrayBuffer
+                || bootArrayBufferIsView(params)
+                || params instanceof makeArrayBuffer
                 || (typeof SharedArrayBuffer === "function" && params instanceof SharedArrayBuffer)
             ) {
                 throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "params must be an object");
@@ -619,7 +619,7 @@
                 const asyncFn = getAsyncFn();
                 const promise = typeof asyncFn === "function"
                     ? asyncFn(bytes, parsed.arg)
-                    : Promise.resolve().then(() => getSyncFn()(bytes, parsed.arg));
+                    : bootPromiseResolve().then(() => getSyncFn()(bytes, parsed.arg));
                 let delivered = false;
                 const deliver = (err, value) => {
                     if (delivered) return;
@@ -820,7 +820,7 @@
         } else if (typeof host[def.hostAsync] === "function") {
             promise = host[def.hostAsync](bytes, def.isCompress ? parsed.level : parsed.maxOutput);
         } else {
-            promise = Promise.resolve().then(() => legacyZlibSync(def, bytes, options));
+            promise = bootPromiseResolve().then(() => legacyZlibSync(def, bytes, options));
         }
         promise.then(
             (out) => {

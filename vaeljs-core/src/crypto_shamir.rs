@@ -485,6 +485,7 @@ unsafe extern "C" fn wipe_vec_backing_store(
     // SAFETY: `deleter_data` is the `Box<VecOwner>` handed to V8, and V8 calls
     // this deleter exactly once.
     let mut owner = unsafe { Box::from_raw(deleter_data.cast::<VecOwner>()) };
+    #[cfg(any(test, debug_assertions, feature = "test-support"))]
     let initialized = owner.bytes.len();
     owner.bytes.zeroize();
     #[cfg(any(test, debug_assertions, feature = "test-support"))]
@@ -909,6 +910,7 @@ impl SensitiveVec {
 impl Drop for SensitiveVec {
     fn drop(&mut self) {
         if let Some(mut bytes) = self.bytes.take() {
+            #[cfg(any(test, debug_assertions, feature = "test-support"))]
             let initialized = bytes.len();
             bytes.zeroize();
             #[cfg(any(test, debug_assertions, feature = "test-support"))]

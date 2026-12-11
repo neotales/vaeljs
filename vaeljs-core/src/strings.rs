@@ -73,7 +73,9 @@ pub(crate) fn install(js: &mut JsRuntime) -> Result<(), String> {
         logic::EXPORTS,
         false,
     );
-    if let Err(error) = crate::runtime::register_native_esm_module(js, logic::SPECIFIER, facade) {
+    if let Err(error) =
+        crate::runtime::register_native_esm_module(js, logic::SPECIFIER, facade.into())
+    {
         let _ = remove_entries_global(js);
         return Err(error);
     }

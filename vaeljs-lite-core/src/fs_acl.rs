@@ -13,7 +13,8 @@ use rquickjs::{
 use vaeljs_std::fs::acl::{self, AclEntry, AclError, AclInfo, AclScheme, ModeInfo, SetAclOptions};
 
 use crate::native::{
-    freeze_native, own_array_element, parse_options, set_null_proto, with_uint8_array_bytes,
+    define_own_method, freeze_native, new_null_proto_object, own_array_element, parse_options,
+    set_null_proto, with_uint8_array_bytes,
 };
 
 /// Canonical module specifier for `vael:fs/acl`.
@@ -71,62 +72,71 @@ fn err_result<'js>(ctx: &Ctx<'js>, err: &AclError) -> Result<Object<'js>> {
 /// Creates the frozen public registry object for `vael:fs/acl`.
 pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let factory: Function<'js> = ctx.eval(FACTORY_SOURCE)?;
-    let host = Object::new(ctx.clone())?;
-    set_null_proto(ctx, &host)?;
-    host.set(
+    let host = new_null_proto_object(ctx)?;
+    define_own_method(
+        ctx,
+        &host,
         "capabilities",
-        Function::new(ctx.clone(), host_capabilities)?
-            .with_name("capabilities")?
-            .with_length(0)?,
+        Function::new(ctx.clone(), host_capabilities)?,
+        0,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "getModeSync",
-        Function::new(ctx.clone(), host_get_mode_sync)?
-            .with_name("getModeSync")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), host_get_mode_sync)?,
+        2,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "setModeSync",
-        Function::new(ctx.clone(), host_set_mode_sync)?
-            .with_name("setModeSync")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), host_set_mode_sync)?,
+        3,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "getAclSync",
-        Function::new(ctx.clone(), host_get_acl_sync)?
-            .with_name("getAclSync")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), host_get_acl_sync)?,
+        2,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "setAclSync",
-        Function::new(ctx.clone(), host_set_acl_sync)?
-            .with_name("setAclSync")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), host_set_acl_sync)?,
+        3,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "listXattrsSync",
-        Function::new(ctx.clone(), host_list_xattrs_sync)?
-            .with_name("listXattrsSync")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), host_list_xattrs_sync)?,
+        2,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "getXattrSync",
-        Function::new(ctx.clone(), host_get_xattr_sync)?
-            .with_name("getXattrSync")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), host_get_xattr_sync)?,
+        3,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "setXattrSync",
-        Function::new(ctx.clone(), host_set_xattr_sync)?
-            .with_name("setXattrSync")?
-            .with_length(4)?,
+        Function::new(ctx.clone(), host_set_xattr_sync)?,
+        4,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "removeXattrSync",
-        Function::new(ctx.clone(), host_remove_xattr_sync)?
-            .with_name("removeXattrSync")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), host_remove_xattr_sync)?,
+        3,
     )?;
+    freeze_native(ctx, &host)?;
     let module: Object<'js> = factory.call((host,))?;
     freeze_native(ctx, &module)?;
     Ok(module)
@@ -715,17 +725,6 @@ impl ModuleDef for FsAclModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let Some(fs_acl) = state.fs_acl.as_ref() else {
-            return Err(rquickjs::Error::Unknown);
-        };
-        let object = fs_acl.clone().restore(ctx)?;
-        for name in EXPORTS {
-            let value: Value<'js> = object.get(*name)?;
-            exports.export(*name, value)?;
-        }
-        Ok(())
+        super::vael::export_builtin(ctx, exports, SPECIFIER, EXPORTS, false)
     }
 }

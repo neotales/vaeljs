@@ -93,53 +93,55 @@ fn should_fail_load() -> bool {
 /// as the matching registry property.
 pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let object = Object::new(ctx.clone())?;
-    object.set(
+    crate::native::define_own_method(
+        ctx,
+        &object,
         "equalFold",
-        Function::new(ctx.clone(), equal_fold)?
-            .with_name("equalFold")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), equal_fold)?,
+        2,
     )?;
-    object.set(
+    crate::native::define_own_method(
+        ctx,
+        &object,
         "startsWithFold",
-        Function::new(ctx.clone(), starts_with_fold)?
-            .with_name("startsWithFold")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), starts_with_fold)?,
+        2,
     )?;
-    object.set(
+    crate::native::define_own_method(
+        ctx,
+        &object,
         "endsWithFold",
-        Function::new(ctx.clone(), ends_with_fold)?
-            .with_name("endsWithFold")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), ends_with_fold)?,
+        2,
     )?;
-    object.set(
+    crate::native::define_own_method(
+        ctx,
+        &object,
         "indexOfFold",
-        Function::new(ctx.clone(), index_of_fold)?
-            .with_name("indexOfFold")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), index_of_fold)?,
+        3,
     )?;
-    object.set(
+    crate::native::define_own_method(
+        ctx,
+        &object,
         "lastIndexOfFold",
-        Function::new(ctx.clone(), last_index_of_fold)?
-            .with_name("lastIndexOfFold")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), last_index_of_fold)?,
+        3,
     )?;
-    object.set(
-        "trim",
-        Function::new(ctx.clone(), trim)?
-            .with_name("trim")?
-            .with_length(2)?,
-    )?;
-    object.set(
+    crate::native::define_own_method(ctx, &object, "trim", Function::new(ctx.clone(), trim)?, 2)?;
+    crate::native::define_own_method(
+        ctx,
+        &object,
         "trimStart",
-        Function::new(ctx.clone(), trim_start)?
-            .with_name("trimStart")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), trim_start)?,
+        2,
     )?;
-    object.set(
+    crate::native::define_own_method(
+        ctx,
+        &object,
         "trimEnd",
-        Function::new(ctx.clone(), trim_end)?
-            .with_name("trimEnd")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), trim_end)?,
+        2,
     )?;
     super::vael::freeze(ctx, &object)?;
     Ok(object)
@@ -468,17 +470,6 @@ impl ModuleDef for StringsModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let Some(strings) = state.strings.as_ref() else {
-            return Err(rquickjs::Error::Unknown);
-        };
-        let object = strings.clone().restore(ctx)?;
-        for name in logic::EXPORTS {
-            let value: Value<'js> = object.get(*name)?;
-            exports.export(*name, value)?;
-        }
-        Ok(())
+        super::vael::export_builtin(ctx, exports, logic::SPECIFIER, logic::EXPORTS, false)
     }
 }

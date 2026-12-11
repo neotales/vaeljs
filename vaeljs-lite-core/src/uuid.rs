@@ -54,18 +54,18 @@ pub(super) fn objects<'js>(ctx: &Ctx<'js>) -> Result<UuidObjects<'js>> {
         .with_length(0)?;
 
     let uuid = Object::new(ctx.clone())?;
-    uuid.set("v4", v4_fn.clone())?;
-    uuid.set("v7", v7_fn.clone())?;
+    crate::native::define_own_prop(ctx, &uuid, "v4", v4_fn.clone())?;
+    crate::native::define_own_prop(ctx, &uuid, "v7", v7_fn.clone())?;
     super::vael::freeze(ctx, &uuid)?;
 
     let v4 = Object::new(ctx.clone())?;
-    v4.set("default", v4_fn.clone())?;
-    v4.set("v4", v4_fn)?;
+    crate::native::define_own_prop(ctx, &v4, "default", v4_fn.clone())?;
+    crate::native::define_own_prop(ctx, &v4, "v4", v4_fn)?;
     super::vael::freeze(ctx, &v4)?;
 
     let v7 = Object::new(ctx.clone())?;
-    v7.set("default", v7_fn.clone())?;
-    v7.set("v7", v7_fn)?;
+    crate::native::define_own_prop(ctx, &v7, "default", v7_fn.clone())?;
+    crate::native::define_own_prop(ctx, &v7, "v7", v7_fn)?;
     super::vael::freeze(ctx, &v7)?;
 
     Ok(UuidObjects { uuid, v4, v7 })
@@ -170,26 +170,6 @@ fn throw_uuid_error<'js>(ctx: &Ctx<'js>, error: logic::UuidError) -> rquickjs::E
     ctx.throw(object.into_value())
 }
 
-fn export_from_state<'js>(
-    ctx: &Ctx<'js>,
-    exports: &rquickjs::module::Exports<'js>,
-    names: &[&str],
-    select: fn(&super::vael::VaelState) -> Option<&rquickjs::Persistent<Object<'static>>>,
-) -> Result<()> {
-    let state = ctx
-        .userdata::<super::vael::VaelState>()
-        .ok_or(rquickjs::Error::Unknown)?;
-    let Some(persistent) = select(&state) else {
-        return Err(rquickjs::Error::Unknown);
-    };
-    let object = persistent.clone().restore(ctx)?;
-    for name in names {
-        let value: Value<'js> = object.get(*name)?;
-        exports.export(*name, value)?;
-    }
-    Ok(())
-}
-
 /// The native QuickJS module served for `vael:uuid`.
 pub(super) struct UuidModule;
 
@@ -202,7 +182,7 @@ impl ModuleDef for UuidModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        export_from_state(ctx, exports, logic::EXPORTS, |state| state.uuid.as_ref())
+        super::vael::export_builtin(ctx, exports, logic::SPECIFIER, logic::EXPORTS, false)
     }
 }
 
@@ -218,9 +198,7 @@ impl ModuleDef for UuidV4Module {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        export_from_state(ctx, exports, logic::V4_EXPORTS, |state| {
-            state.uuid_v4.as_ref()
-        })
+        super::vael::export_builtin(ctx, exports, logic::V4_SPECIFIER, logic::V4_EXPORTS, false)
     }
 }
 
@@ -236,8 +214,6 @@ impl ModuleDef for UuidV7Module {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        export_from_state(ctx, exports, logic::V7_EXPORTS, |state| {
-            state.uuid_v7.as_ref()
-        })
+        super::vael::export_builtin(ctx, exports, logic::V7_SPECIFIER, logic::V7_EXPORTS, false)
     }
 }

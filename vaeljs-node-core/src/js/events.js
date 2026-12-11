@@ -21,9 +21,28 @@
         }
     }
 
+    function defineInternalProp(target, key, value) {
+        const desc = objectCreate(null);
+        desc.value = value;
+        desc.writable = true;
+        desc.enumerable = false;
+        desc.configurable = true;
+        objectDefineProperty(target, key, desc);
+    }
+
+    function getEventsMap(emitter) {
+        return emitter && (typeof emitter === "object" || typeof emitter === "function") && hasOwn(emitter, kEvents)
+            ? emitter[kEvents]
+            : undefined;
+    }
+
+    function unwrapOnceListener(fn) {
+        return hasOwn(fn, kOnceOriginal) ? fn[kOnceOriginal] : fn;
+    }
+
     function ensureEventsMap(emitter) {
-        if (!emitter[kEvents]) {
-            emitter[kEvents] = new Map();
+        if (!hasOwn(emitter, kEvents) || !emitter[kEvents]) {
+            defineInternalProp(emitter, kEvents, new makeMap());
         }
         return emitter[kEvents];
     }
@@ -32,7 +51,7 @@
         checkListener(listener);
         const events = ensureEventsMap(emitter);
         if (events.has("newListener")) {
-            emitter.emit("newListener", eventName, listener[kOnceOriginal] || listener);
+            emitter.emit("newListener", eventName, unwrapOnceListener(listener));
         }
         let list = events.get(eventName);
         if (!list) {
@@ -54,7 +73,7 @@
             emitter.removeListener(eventName, wrapper);
             return listener.apply(this, args);
         };
-        wrapper[kOnceOriginal] = listener;
+        defineInternalProp(wrapper, kOnceOriginal, listener);
         return wrapper;
     }
 
@@ -64,12 +83,12 @@
                 if (typeof emitter[captureRejectionSymbol] === "function") {
                     emitter[captureRejectionSymbol](err, eventName, ...args);
                 } else {
-                    const prev = emitter[kCaptureRejections];
-                    emitter[kCaptureRejections] = false;
+                    const prev = hasOwn(emitter, kCaptureRejections) ? emitter[kCaptureRejections] : undefined;
+                    defineInternalProp(emitter, kCaptureRejections, false);
                     try {
                         emitter.emit("error", err);
                     } finally {
-                        emitter[kCaptureRejections] = prev;
+                        defineInternalProp(emitter, kCaptureRejections, prev);
                     }
                 }
             });
@@ -77,11 +96,15 @@
     }
 
     function initEventEmitter(self, options) {
-        self[kEvents] = new Map();
-        self[kMaxListeners] = undefined;
-        self[kCaptureRejections] = options && typeof options === "object" && options.captureRejections !== undefined
-            ? Boolean(options.captureRejections)
-            : captureRejectionsValue;
+        defineInternalProp(self, kEvents, new makeMap());
+        defineInternalProp(self, kMaxListeners, undefined);
+        defineInternalProp(
+            self,
+            kCaptureRejections,
+            options && typeof options === "object" && options.captureRejections !== undefined
+                ? Boolean(options.captureRejections)
+                : captureRejectionsValue,
+        );
         return self;
     }
 
@@ -94,16 +117,17 @@
             if (typeof n !== "number" || Number.isNaN(n) || n < 0) {
                 throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "n must be a non-negative number");
             }
-            this[kMaxListeners] = n;
+            defineInternalProp(this, kMaxListeners, n);
             return this;
         }
 
         getMaxListeners() {
-            return this[kMaxListeners] === undefined ? defaultMaxListenersValue : this[kMaxListeners];
+            const max = hasOwn(this, kMaxListeners) ? this[kMaxListeners] : undefined;
+            return max === undefined ? defaultMaxListenersValue : max;
         }
 
         emit(eventName, ...args) {
-            const events = this[kEvents];
+            const events = getEventsMap(this);
             if (eventName === "error") {
                 const monitors = events ? events.get(errorMonitor) : undefined;
                 if (monitors && monitors.length > 0) {
@@ -124,10 +148,11 @@
                 }
                 return false;
             }
+            const captureRejections = hasOwn(this, kCaptureRejections) && this[kCaptureRejections];
             const copy = listeners.slice();
             for (let i = 0; i < copy.length; i++) {
                 const ret = copy[i].apply(this, args);
-                if (this[kCaptureRejections]) {
+                if (captureRejections) {
                     handleRejectedListenerPromise(this, eventName, args, ret);
                 }
             }
@@ -158,14 +183,14 @@
 
         removeListener(eventName, listener) {
             checkListener(listener);
-            const events = this[kEvents];
+            const events = getEventsMap(this);
             if (!events) return this;
             const list = events.get(eventName);
             if (!list) return this;
             let removed = null;
             for (let i = list.length - 1; i >= 0; i--) {
                 const entry = list[i];
-                if (entry === listener || entry[kOnceOriginal] === listener) {
+                if (entry === listener || unwrapOnceListener(entry) === listener) {
                     removed = entry;
                     list.splice(i, 1);
                     break;
@@ -175,7 +200,7 @@
                 events.delete(eventName);
             }
             if (removed !== null && events.has("removeListener")) {
-                this.emit("removeListener", eventName, removed[kOnceOriginal] || removed);
+                this.emit("removeListener", eventName, unwrapOnceListener(removed));
             }
             return this;
         }
@@ -185,7 +210,7 @@
         }
 
         removeAllListeners(eventName) {
-            const events = this[kEvents];
+            const events = getEventsMap(this);
             if (!events) return this;
             if (eventName === undefined) {
                 const keys = Array.from(events.keys());
@@ -203,36 +228,36 @@
             if (events.has("removeListener")) {
                 for (let i = list.length - 1; i >= 0; i--) {
                     const entry = list[i];
-                    this.emit("removeListener", eventName, entry[kOnceOriginal] || entry);
+                    this.emit("removeListener", eventName, unwrapOnceListener(entry));
                 }
             }
             return this;
         }
 
         listeners(eventName) {
-            const events = this[kEvents];
+            const events = getEventsMap(this);
             if (!events) return [];
             const list = events.get(eventName);
             if (!list) return [];
-            return list.map((fn) => fn[kOnceOriginal] || fn);
+            return list.map((fn) => unwrapOnceListener(fn));
         }
 
         rawListeners(eventName) {
-            const events = this[kEvents];
+            const events = getEventsMap(this);
             if (!events) return [];
             const list = events.get(eventName);
             return list ? list.slice() : [];
         }
 
         listenerCount(eventName, listener) {
-            const events = this[kEvents];
+            const events = getEventsMap(this);
             if (!events) return 0;
             const list = events.get(eventName);
             if (!list) return 0;
             if (listener === undefined) return list.length;
             let count = 0;
             for (let i = 0; i < list.length; i++) {
-                if (list[i] === listener || list[i][kOnceOriginal] === listener) {
+                if (list[i] === listener || unwrapOnceListener(list[i]) === listener) {
                     count++;
                 }
             }
@@ -240,7 +265,7 @@
         }
 
         eventNames() {
-            const events = this[kEvents];
+            const events = getEventsMap(this);
             return events ? Array.from(events.keys()) : [];
         }
     }
@@ -462,9 +487,10 @@
                 return emitter.listeners(name);
             }
         }
-        if (emitter && emitter[kEvents]) {
-            const list = emitter[kEvents].get(name);
-            return list ? list.map((fn) => fn[kOnceOriginal] || fn) : [];
+        const events = getEventsMap(emitter);
+        if (events) {
+            const list = events.get(name);
+            return list ? list.map((fn) => unwrapOnceListener(fn)) : [];
         }
         return [];
     }
@@ -482,7 +508,7 @@
             if (target && typeof target.setMaxListeners === "function") {
                 target.setMaxListeners(n);
             } else if (target && typeof target === "object") {
-                target[kMaxListeners] = n;
+                defineInternalProp(target, kMaxListeners, n);
             } else {
                 throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "eventTarget must be an EventEmitter");
             }
@@ -496,7 +522,7 @@
         return emitter.listenerCount(eventName);
     }
 
-    Object.defineProperty(EventEmitter, "defaultMaxListeners", {
+    objectDefineProperty(EventEmitter, "defaultMaxListeners", {
         enumerable: true,
         configurable: true,
         get() { return defaultMaxListenersValue; },
@@ -507,7 +533,7 @@
             defaultMaxListenersValue = val;
         },
     });
-    Object.defineProperty(EventEmitter, "captureRejections", {
+    objectDefineProperty(EventEmitter, "captureRejections", {
         enumerable: true,
         configurable: true,
         get() { return captureRejectionsValue; },
@@ -534,13 +560,13 @@
         addAbortListener,
         listenerCount: listenerCountFn,
     };
-    Object.defineProperty(eventsMod, "defaultMaxListeners", {
+    objectDefineProperty(eventsMod, "defaultMaxListeners", {
         enumerable: true,
         configurable: true,
         get() { return defaultMaxListenersValue; },
         set(val) { EventEmitter.defaultMaxListeners = val; },
     });
-    Object.defineProperty(eventsMod, "captureRejections", {
+    objectDefineProperty(eventsMod, "captureRejections", {
         enumerable: true,
         configurable: true,
         get() { return captureRejectionsValue; },

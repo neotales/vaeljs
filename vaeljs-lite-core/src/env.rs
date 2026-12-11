@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rquickjs::{
-    Array, Class, Constructor, Ctx, Exception, Function, JsLifetime, Object, Promise, Result,
+    Array, Class, Constructor, Ctx, Function, JsLifetime, Object, Promise, Result,
     String as JsString, Value,
     class::{JsClass, Readable, Trace, Tracer},
     function::Rest,
@@ -32,7 +32,7 @@ use vaeljs_std::env::{
     validate_key, validate_value,
 };
 
-use crate::native::{freeze_native, set_null_proto};
+use crate::native::{define_own_prop, freeze_native, new_null_proto_object, set_null_proto};
 
 /// Canonical module specifier for `vael:env`.
 pub(super) const SPECIFIER: &str = vaeljs_std::env::SPECIFIER;
@@ -1096,63 +1096,162 @@ fn host_diff_render<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object
 /// Creates the frozen public registry object for `vael:env`.
 pub(super) fn object<'js>(ctx: &Ctx<'js>, in_virtual_fs: bool) -> Result<Object<'js>> {
     let factory: Function<'js> = ctx.eval(FACTORY_SOURCE)?;
-    let host = Object::new(ctx.clone())?;
-    set_null_proto(ctx, &host)?;
-    host.set("get", Function::new(ctx.clone(), host_get)?)?;
-    host.set("set", Function::new(ctx.clone(), host_set)?)?;
-    host.set("has", Function::new(ctx.clone(), host_has)?)?;
-    host.set("remove", Function::new(ctx.clone(), host_remove)?)?;
-    host.set("toObject", Function::new(ctx.clone(), host_to_object)?)?;
-    host.set("merge", Function::new(ctx.clone(), host_merge)?)?;
-    host.set("union", Function::new(ctx.clone(), host_union)?)?;
-    host.set("home", Function::new(ctx.clone(), host_home)?)?;
-    host.set("hostname", Function::new(ctx.clone(), host_hostname)?)?;
-    host.set("shell", Function::new(ctx.clone(), host_shell)?)?;
-    host.set("os", Function::new(ctx.clone(), host_os)?)?;
-    host.set("user", Function::new(ctx.clone(), host_user)?)?;
-    host.set("path", Function::new(ctx.clone(), host_path)?)?;
-    host.set("setPath", Function::new(ctx.clone(), host_set_path)?)?;
-    host.set("splitPath", Function::new(ctx.clone(), host_split_path)?)?;
-    host.set("joinPath", Function::new(ctx.clone(), host_join_path)?)?;
-    host.set(
+    let host = new_null_proto_object(ctx)?;
+    define_own_prop(ctx, &host, "get", Function::new(ctx.clone(), host_get)?)?;
+    define_own_prop(ctx, &host, "set", Function::new(ctx.clone(), host_set)?)?;
+    define_own_prop(ctx, &host, "has", Function::new(ctx.clone(), host_has)?)?;
+    define_own_prop(
+        ctx,
+        &host,
+        "remove",
+        Function::new(ctx.clone(), host_remove)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "toObject",
+        Function::new(ctx.clone(), host_to_object)?,
+    )?;
+    define_own_prop(ctx, &host, "merge", Function::new(ctx.clone(), host_merge)?)?;
+    define_own_prop(ctx, &host, "union", Function::new(ctx.clone(), host_union)?)?;
+    define_own_prop(ctx, &host, "home", Function::new(ctx.clone(), host_home)?)?;
+    define_own_prop(
+        ctx,
+        &host,
+        "hostname",
+        Function::new(ctx.clone(), host_hostname)?,
+    )?;
+    define_own_prop(ctx, &host, "shell", Function::new(ctx.clone(), host_shell)?)?;
+    define_own_prop(ctx, &host, "os", Function::new(ctx.clone(), host_os)?)?;
+    define_own_prop(ctx, &host, "user", Function::new(ctx.clone(), host_user)?)?;
+    define_own_prop(ctx, &host, "path", Function::new(ctx.clone(), host_path)?)?;
+    define_own_prop(
+        ctx,
+        &host,
+        "setPath",
+        Function::new(ctx.clone(), host_set_path)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "splitPath",
+        Function::new(ctx.clone(), host_split_path)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "joinPath",
+        Function::new(ctx.clone(), host_join_path)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
         "prependPath",
         Function::new(ctx.clone(), host_prepend_path)?,
     )?;
-    host.set("appendPath", Function::new(ctx.clone(), host_append_path)?)?;
-    host.set("hasPath", Function::new(ctx.clone(), host_has_path)?)?;
-    host.set("removePath", Function::new(ctx.clone(), host_remove_path)?)?;
-    host.set(
+    define_own_prop(
+        ctx,
+        &host,
+        "appendPath",
+        Function::new(ctx.clone(), host_append_path)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "hasPath",
+        Function::new(ctx.clone(), host_has_path)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "removePath",
+        Function::new(ctx.clone(), host_remove_path)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
         "replacePath",
         Function::new(ctx.clone(), host_replace_path)?,
     )?;
-    host.set(
+    define_own_prop(
+        ctx,
+        &host,
         "parseTemplate",
         Function::new(ctx.clone(), host_parse_template)?,
     )?;
-    host.set(
+    define_own_prop(
+        ctx,
+        &host,
         "execCommandSync",
         Function::new(ctx.clone(), host_exec_command_sync)?,
     )?;
-    host.set(
+    define_own_prop(
+        ctx,
+        &host,
         "execCommandAsync",
         Function::new(ctx.clone(), host_exec_command_async)?,
     )?;
-    host.set(
+    define_own_prop(
+        ctx,
+        &host,
         "commandsUnsupported",
         cfg!(target_arch = "wasm32") || in_virtual_fs,
     )?;
-    host.set("diffCreate", Function::new(ctx.clone(), host_diff_create)?)?;
-    host.set("diffSet", Function::new(ctx.clone(), host_diff_set)?)?;
-    host.set("diffUnset", Function::new(ctx.clone(), host_diff_unset)?)?;
-    host.set(
+    define_own_prop(
+        ctx,
+        &host,
+        "diffCreate",
+        Function::new(ctx.clone(), host_diff_create)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "diffSet",
+        Function::new(ctx.clone(), host_diff_set)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "diffUnset",
+        Function::new(ctx.clone(), host_diff_unset)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
         "diffPathPrepend",
         Function::new(ctx.clone(), host_diff_path_prepend)?,
     )?;
-    host.set(
+    define_own_prop(
+        ctx,
+        &host,
         "diffPathAppend",
         Function::new(ctx.clone(), host_diff_path_append)?,
     )?;
-    host.set("diffRender", Function::new(ctx.clone(), host_diff_render)?)?;
+    define_own_prop(
+        ctx,
+        &host,
+        "diffRender",
+        Function::new(ctx.clone(), host_diff_render)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "objectFreeze",
+        super::vael::captured_object_freeze(ctx)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "jsonParse",
+        super::vael::captured_json_parse(ctx)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "jsonStringify",
+        super::vael::captured_json_stringify(ctx)?,
+    )?;
+    freeze_native(ctx, &host)?;
     let module: Object<'js> = factory.call((host,))?;
     freeze_native(ctx, &module)?;
     Ok(module)
@@ -1170,20 +1269,6 @@ impl ModuleDef for EnvModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let Some(env) = state.env.as_ref() else {
-            return Err(Exception::throw_reference(
-                ctx,
-                "`vael:env` is not available in this runtime",
-            ));
-        };
-        let object = env.clone().restore(ctx)?;
-        for name in EXPORTS {
-            let value: Value<'js> = object.get(*name)?;
-            exports.export(*name, value)?;
-        }
-        Ok(())
+        super::vael::export_builtin_ref(ctx, exports, SPECIFIER, EXPORTS)
     }
 }

@@ -1,38 +1,39 @@
 function createVaelExec(host) {
     "use strict";
 
+    const boot = host.boot;
     const makeError = Error;
     const makeTypeError = TypeError;
     const makeString = String;
     const makeRegExp = RegExp;
-    const makeUint8Array = Uint8Array;
+    const makeUint8Array = boot ? boot.makeUint8Array : Uint8Array;
     const makeMap = Map;
-    const makeWeakMap = WeakMap;
-    const freeze = Object.freeze;
-    const defineProperty = Object.defineProperty;
+    const makeWeakMap = boot ? boot.makeWeakMap : WeakMap;
+    const freeze = boot ? boot.objectFreeze : Object.freeze;
+    const defineProperty = boot ? boot.objectDefineProperty : Object.defineProperty;
     const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
     const getPrototypeOf = Object.getPrototypeOf;
-    const objectCreate = Object.create;
+    const objectCreate = boot ? boot.objectCreate : Object.create;
     const arrayIsArray = Array.isArray;
     const numberIsInteger = Number.isInteger;
     const numberIsFinite = Number.isFinite;
-    const jsonParse = JSON.parse;
+    const jsonParse = boot ? boot.jsonParse : JSON.parse;
     const callBind = Function.prototype.call.bind(Function.prototype.bind);
     const fnCallBind = (fn) => callBind(Function.prototype.call, fn);
-    const hasOwn = fnCallBind(Object.prototype.hasOwnProperty);
+    const hasOwn = boot ? boot.hasOwn : fnCallBind(Object.prototype.hasOwnProperty);
     const arraySlice = fnCallBind(Array.prototype.slice);
     const stringIncludes = fnCallBind(String.prototype.includes);
     const stringReplace = fnCallBind(String.prototype.replace);
-    const stringToLowerCase = fnCallBind(String.prototype.toLowerCase);
-    const stringToUpperCase = fnCallBind(String.prototype.toUpperCase);
+    const stringToLowerCase = boot ? boot.strLower : fnCallBind(String.prototype.toLowerCase);
+    const stringToUpperCase = boot ? boot.strUpper : fnCallBind(String.prototype.toUpperCase);
     const mapGet = fnCallBind(makeMap.prototype.get);
     const mapSet = fnCallBind(makeMap.prototype.set);
     const mapHas = fnCallBind(makeMap.prototype.has);
     const mapDelete = fnCallBind(makeMap.prototype.delete);
     const mapClear = fnCallBind(makeMap.prototype.clear);
     const mapForEach = fnCallBind(makeMap.prototype.forEach);
-    const weakMapGet = fnCallBind(makeWeakMap.prototype.get);
-    const weakMapSet = fnCallBind(makeWeakMap.prototype.set);
+    const weakMapGet = boot ? boot.weakMapGet : fnCallBind(makeWeakMap.prototype.get);
+    const weakMapSet = boot ? boot.weakMapSet : fnCallBind(makeWeakMap.prototype.set);
     const symbolDispose = typeof Symbol.dispose === "symbol"
         ? Symbol.dispose
         : Symbol.for("Symbol.dispose");
@@ -45,14 +46,14 @@ function createVaelExec(host) {
     const EDGE_UNDERSCORE_RE = makeRegExp("^_+|_+$", "g");
 
     const typedArrayProto = getPrototypeOf(makeUint8Array.prototype);
-    const typedArraySet = fnCallBind(typedArrayProto.set);
-    const typedArrayByteLength = fnCallBind(
-        getOwnPropertyDescriptor(typedArrayProto, "byteLength").get,
-    );
-    const typedArrayToStringTag = fnCallBind(
-        getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag).get,
-    );
-    const typedArrayIndexOf = fnCallBind(typedArrayProto.indexOf);
+    const typedArraySet = boot ? boot.uint8Set : fnCallBind(typedArrayProto.set);
+    const typedArrayByteLength = boot
+        ? boot.taByteLength
+        : fnCallBind(getOwnPropertyDescriptor(typedArrayProto, "byteLength").get);
+    const typedArrayToStringTag = boot
+        ? boot.taTag
+        : fnCallBind(getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag).get);
+    const typedArrayIndexOf = boot ? boot.taIndexOf : fnCallBind(typedArrayProto.indexOf);
 
     const MAX_OUTPUT_BYTES = host.maxOutputBytes;
     const hostValidateSignal = host.validateSignal;

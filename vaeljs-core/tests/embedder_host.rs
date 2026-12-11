@@ -1430,3 +1430,120 @@ async fn async_session_process_exit_mid_export_returns_undefined_and_cancels_ter
     ));
     assert_eq!(rt_fn.exit_code(), Some(55));
 }
+
+#[cfg(feature = "vael-fmt")]
+#[test]
+fn lazy_group_preserves_host_override_across_access_orders() {
+    fn make_fmt_bytes_override() -> HostModule {
+        HostModule::new("vael:fmt/bytes")
+            .allow_override_builtin(true)
+            .with_sync_fn("formatBytes", |_ctx, args| {
+                let n = args.first().and_then(HostValue::as_i64).unwrap_or(-1);
+                Ok(HostValue::String(format!("override-bytes:{n}")))
+            })
+            .with_sync_fn("marker", |_ctx, _args| {
+                Ok(HostValue::String("host-fmt-bytes".to_owned()))
+            })
+    }
+
+    // 1. Override-first: inspect overridden member, then load sibling, then verify registry + ESM.
+    {
+        let mut rt = Runtime::with_options(
+            RuntimeOptions::new().with_host_module(make_fmt_bytes_override()),
+        )
+        .expect("override-first runtime");
+        rt.run_source(
+            "override_first.mjs",
+            r#"
+            const before = Vael.getBuiltInModule("vael:fmt/bytes");
+            if (!before || before.marker() !== "host-fmt-bytes" || before.formatBytes(12) !== "override-bytes:12") {
+                throw new Error("initial host override missing");
+            }
+            const siblingViaRegistry = Vael.getBuiltInModule("vael:fmt");
+            if (!siblingViaRegistry || typeof siblingViaRegistry.sprintf !== "function") {
+                throw new Error("sibling vael:fmt failed to initialize");
+            }
+            const after = Vael.getBuiltInModule("vael:fmt/bytes");
+            if (after !== before) {
+                throw new Error("ensureLazyGroup overwrote Vael.getBuiltInModule('vael:fmt/bytes')");
+            }
+            const esmBytes = await import("vael:fmt/bytes");
+            if (esmBytes.marker !== before.marker || esmBytes.formatBytes !== before.formatBytes) {
+                throw new Error("ESM exports diverged from Vael.getBuiltInModule('vael:fmt/bytes')");
+            }
+            if ("parseBytes" in esmBytes || "parseBytes" in after) {
+                throw new Error("shipping vael:fmt/bytes leaked into host override");
+            }
+            const esmFmt = await import("vael:fmt");
+            if (typeof esmFmt.sprintf !== "function") {
+                throw new Error("ESM vael:fmt missing sprintf");
+            }
+            "#,
+        )
+        .expect("override-first script");
+    }
+
+    // 2. Sibling-first: load sibling via both ESM and registry BEFORE touching overridden member.
+    {
+        let mut rt = Runtime::with_options(
+            RuntimeOptions::new().with_host_module(make_fmt_bytes_override()),
+        )
+        .expect("sibling-first runtime");
+        rt.run_source(
+            "sibling_first.mjs",
+            r#"
+            import * as fmt from "vael:fmt";
+            if (typeof fmt.sprintf !== "function") {
+                throw new Error("sibling vael:fmt ESM import failed");
+            }
+            const fmtReg = Vael.getBuiltInModule("vael:fmt");
+            if (!fmtReg || fmtReg.sprintf !== fmt.sprintf) {
+                throw new Error("sibling vael:fmt registry mismatch");
+            }
+            const bytesReg = Vael.getBuiltInModule("vael:fmt/bytes");
+            if (!bytesReg || bytesReg.marker() !== "host-fmt-bytes" || bytesReg.formatBytes(7) !== "override-bytes:7") {
+                throw new Error("sibling-first lazy init overwrote overridden vael:fmt/bytes");
+            }
+            if ("parseBytes" in bytesReg) {
+                throw new Error("shipping parseBytes leaked onto overridden vael:fmt/bytes");
+            }
+            const bytesEsm = await import("vael:fmt/bytes");
+            if (bytesEsm.marker !== bytesReg.marker || bytesEsm.formatBytes !== bytesReg.formatBytes) {
+                throw new Error("sibling-first ESM exports diverged from host override");
+            }
+            "#,
+        )
+        .expect("sibling-first script");
+    }
+
+    // 3. Also verify a multi-module platform group (vael:linux/keyring + vael:linux/mounts).
+    #[cfg(feature = "vael-linux")]
+    {
+        let keyring_override = HostModule::new("vael:linux/keyring")
+            .allow_override_builtin(true)
+            .with_sync_fn("overrideTag", |_ctx, _args| {
+                Ok(HostValue::String("host-linux-keyring".to_owned()))
+            });
+        let mut rt =
+            Runtime::with_options(RuntimeOptions::new().with_host_module(keyring_override))
+                .expect("linux sibling-first runtime");
+        rt.run_source(
+            "linux_sibling_first.mjs",
+            r#"
+            import * as mounts from "vael:linux/mounts";
+            if (typeof mounts.listSync !== "function" || typeof mounts.parseMountinfo !== "function") {
+                throw new Error("sibling vael:linux/mounts failed");
+            }
+            const krReg = Vael.getBuiltInModule("vael:linux/keyring");
+            if (!krReg || krReg.overrideTag() !== "host-linux-keyring" || "getSecret" in krReg || "isAvailable" in krReg) {
+                throw new Error("vael:linux/keyring override was clobbered by sibling load");
+            }
+            const krEsm = await import("vael:linux/keyring");
+            if (krEsm.overrideTag !== krReg.overrideTag) {
+                throw new Error("vael:linux/keyring ESM import diverged from override");
+            }
+            "#,
+        )
+        .expect("linux sibling-first script");
+    }
+}

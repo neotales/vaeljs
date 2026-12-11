@@ -266,7 +266,7 @@
                     case "SRV": return this.resolveSrv(hostname);
                     case "TXT": return this.resolveTxt(hostname);
                     default:
-                        return Promise.reject(
+                        return bootPromiseReject(
                             makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", `Unknown DNS rrtype: ${rrtype}`),
                         );
                 }

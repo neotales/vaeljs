@@ -23,7 +23,7 @@ use rquickjs::{
 };
 use vaeljs_std::template::{CompiledTemplate, TemplateError, TemplateOptions, TemplateSet};
 
-use crate::native::{freeze_native, parse_options, throw_coded_error};
+use crate::native::{define_own_method, freeze_native, parse_options, throw_coded_error};
 
 /// Canonical built-in specifier for the template module.
 pub(super) const SPECIFIER: &str = "vael:template";
@@ -138,29 +138,33 @@ pub(super) fn build_template_set_proto<'js>(ctx: &Ctx<'js>) -> Result<Object<'js
 /// Creates the frozen public registry object for `vael:template`.
 pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let object = Object::new(ctx.clone())?;
-    object.set(
+    define_own_method(
+        ctx,
+        &object,
         "render",
-        Function::new(ctx.clone(), render)?
-            .with_name("render")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), render)?,
+        3,
     )?;
-    object.set(
+    define_own_method(
+        ctx,
+        &object,
         "compile",
-        Function::new(ctx.clone(), compile)?
-            .with_name("compile")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), compile)?,
+        2,
     )?;
-    object.set(
+    define_own_method(
+        ctx,
+        &object,
         "createTemplateSet",
-        Function::new(ctx.clone(), create_template_set)?
-            .with_name("createTemplateSet")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), create_template_set)?,
+        1,
     )?;
-    object.set(
+    define_own_method(
+        ctx,
+        &object,
         "escapeHtml",
-        Function::new(ctx.clone(), escape_html)?
-            .with_name("escapeHtml")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), escape_html)?,
+        1,
     )?;
     freeze_native(ctx, &object)?;
     Ok(object)
@@ -863,6 +867,7 @@ fn compile<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
             .ok_or(rquickjs::Error::Unknown)?;
         state
             .template_proto
+            .borrow()
             .as_ref()
             .ok_or(rquickjs::Error::Unknown)?
             .clone()
@@ -904,6 +909,7 @@ fn create_template_set<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
             .ok_or(rquickjs::Error::Unknown)?;
         state
             .template_set_proto
+            .borrow()
             .as_ref()
             .ok_or(rquickjs::Error::Unknown)?
             .clone()
@@ -1086,18 +1092,6 @@ impl ModuleDef for TemplateModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let Some(template) = state.template.as_ref() else {
-            return Err(rquickjs::Error::Unknown);
-        };
-        let object = template.clone().restore(ctx)?;
-        for name in EXPORTS {
-            let value: Value<'js> = object.get(*name)?;
-            exports.export(*name, value)?;
-        }
-        exports.export("default", object)?;
-        Ok(())
+        super::vael::export_builtin(ctx, exports, SPECIFIER, EXPORTS, true)
     }
 }

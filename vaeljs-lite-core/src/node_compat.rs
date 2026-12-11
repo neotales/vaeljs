@@ -23,7 +23,7 @@ use std::rc::Rc;
 use std::sync::Condvar;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant, SystemTime};
 
@@ -752,41 +752,42 @@ pub(super) struct NodeCompatState {
     pub(super) path_win32: Persistent<Object<'static>>,
     pub(super) os: Persistent<Object<'static>>,
     pub(super) process: Persistent<Object<'static>>,
-    pub(super) fs: Persistent<Object<'static>>,
+    pub(super) fs: RefCell<Option<Persistent<Object<'static>>>>,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fs_promises: Persistent<Object<'static>>,
-    pub(super) child_process: Persistent<Object<'static>>,
+    pub(super) fs_promises: RefCell<Option<Persistent<Object<'static>>>>,
+    pub(super) child_process: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) buffer: Persistent<Object<'static>>,
     pub(super) url: Persistent<Object<'static>>,
     pub(super) crypto: Persistent<Object<'static>>,
     pub(super) events: Persistent<Object<'static>>,
     pub(super) util: Persistent<Object<'static>>,
     pub(super) util_types: Persistent<Object<'static>>,
-    pub(super) assert: Persistent<Object<'static>>,
-    pub(super) assert_strict: Persistent<Object<'static>>,
+    pub(super) assert: RefCell<Option<Persistent<Object<'static>>>>,
+    pub(super) assert_strict: RefCell<Option<Persistent<Object<'static>>>>,
     #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
     pub(super) timers: Persistent<Object<'static>>,
     #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
     pub(super) timers_promises: Persistent<Object<'static>>,
-    pub(super) stream: Persistent<Object<'static>>,
-    pub(super) stream_promises: Persistent<Object<'static>>,
+    pub(super) stream: RefCell<Option<Persistent<Object<'static>>>>,
+    pub(super) stream_promises: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) stream_web: Persistent<Object<'static>>,
-    pub(super) stream_consumers: Persistent<Object<'static>>,
-    pub(super) string_decoder: Persistent<Object<'static>>,
-    pub(super) querystring: Persistent<Object<'static>>,
-    pub(super) zlib: Persistent<Object<'static>>,
-    pub(super) diagnostics_channel: Persistent<Object<'static>>,
+    pub(super) stream_consumers: RefCell<Option<Persistent<Object<'static>>>>,
+    pub(super) string_decoder: RefCell<Option<Persistent<Object<'static>>>>,
+    pub(super) querystring: RefCell<Option<Persistent<Object<'static>>>>,
+    pub(super) zlib: RefCell<Option<Persistent<Object<'static>>>>,
+    pub(super) diagnostics_channel: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) perf_hooks: Persistent<Object<'static>>,
-    pub(super) tty: Persistent<Object<'static>>,
-    pub(super) module: Persistent<Object<'static>>,
-    pub(super) console: Persistent<Object<'static>>,
-    pub(super) readline: Persistent<Object<'static>>,
-    pub(super) readline_promises: Persistent<Object<'static>>,
+    pub(super) tty: RefCell<Option<Persistent<Object<'static>>>>,
+    pub(super) module: RefCell<Option<Persistent<Object<'static>>>>,
+    pub(super) console: RefCell<Option<Persistent<Object<'static>>>>,
+    pub(super) readline: RefCell<Option<Persistent<Object<'static>>>>,
+    pub(super) readline_promises: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) async_hooks: Persistent<Object<'static>>,
-    pub(super) constants: Persistent<Object<'static>>,
-    pub(super) v8: Persistent<Object<'static>>,
-    pub(super) worker_threads: Persistent<Object<'static>>,
+    pub(super) constants: RefCell<Option<Persistent<Object<'static>>>>,
+    pub(super) v8: RefCell<Option<Persistent<Object<'static>>>>,
+    pub(super) worker_threads: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) web_globals: Persistent<Value<'static>>,
+    pub(super) get_builtin: Persistent<Function<'static>>,
     /// Worker-owned environment store shared with `vael:env`; `None` on the main
     /// thread, where reads go to the live process environment.
     pub(super) worker_env: Option<Rc<RefCell<crate::vael::SharedEnvStore>>>,
@@ -7672,21 +7673,29 @@ pub(super) fn install<'js>(
     }
 
     freeze_native(ctx, &host)?;
-    let root: Object<'js> = {
-        let factory_src = format!("({})", vaeljs_node_core::NODE_COMPAT_LITE_FACTORY_SOURCE);
-        let factory: Function<'js> = ctx.eval(factory_src)?;
-        factory.call((host,))?
-    };
-    let freeze: Function = ctx.eval(
-        "(obj) => { if (obj && typeof Object.freeze === \"function\" && !Object.isFrozen(obj)) Object.freeze(obj); }",
+    let load_group = Function::new(
+        ctx.clone(),
+        |ctx: Ctx<'js>, group: String| -> Result<Value<'js>> {
+            let Some(src) = vaeljs_node_core::lazy_node_group_source(&group, false) else {
+                return Err(Exception::throw_type(
+                    &ctx,
+                    &format!("unknown or unsupported node module group: {group}"),
+                ));
+            };
+            ctx.eval(src)
+        },
     )?;
-    let module_obj: Object = root.get("node:module")?;
-    let _: Value = freeze.call((module_obj,))?;
+    let root: Object<'js> = {
+        let factory: Function<'js> = ctx.eval(vaeljs_node_core::NODE_COMPAT_CORE_FACTORY_SOURCE)?;
+        factory.call((host, load_group))?
+    };
 
     let get_mod = |key: &str| -> Result<Persistent<Object<'static>>> {
         let obj: Object<'js> = root.get(key)?;
         Ok(Persistent::save(ctx, obj))
     };
+    let get_builtin_fn: Function<'js> = root.get("__vaelGetBuiltin")?;
+    let get_builtin = Persistent::save(ctx, get_builtin_fn);
 
     let cipher_budget = Arc::new(CipherBudget::with_limits(
         MAX_OPEN_LITE_CIPHERS,
@@ -7707,41 +7716,42 @@ pub(super) fn install<'js>(
         path_win32: get_mod("node:path/win32")?,
         os: get_mod("node:os")?,
         process: get_mod("node:process")?,
-        fs: get_mod("node:fs")?,
+        fs: RefCell::new(None),
         #[cfg(not(target_arch = "wasm32"))]
-        fs_promises: get_mod("node:fs/promises")?,
-        child_process: get_mod("node:child_process")?,
+        fs_promises: RefCell::new(None),
+        child_process: RefCell::new(None),
         buffer: get_mod("node:buffer")?,
         url: get_mod("node:url")?,
         crypto: get_mod("node:crypto")?,
         events: get_mod("node:events")?,
         util: get_mod("node:util")?,
         util_types: get_mod("node:util/types")?,
-        assert: get_mod("node:assert")?,
-        assert_strict: get_mod("node:assert/strict")?,
+        assert: RefCell::new(None),
+        assert_strict: RefCell::new(None),
         #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
         timers: get_mod("node:timers")?,
         #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
         timers_promises: get_mod("node:timers/promises")?,
-        stream: get_mod("node:stream")?,
-        stream_promises: get_mod("node:stream/promises")?,
+        stream: RefCell::new(None),
+        stream_promises: RefCell::new(None),
         stream_web: get_mod("node:stream/web")?,
-        stream_consumers: get_mod("node:stream/consumers")?,
-        string_decoder: get_mod("node:string_decoder")?,
-        querystring: get_mod("node:querystring")?,
-        zlib: get_mod("node:zlib")?,
-        diagnostics_channel: get_mod("node:diagnostics_channel")?,
+        stream_consumers: RefCell::new(None),
+        string_decoder: RefCell::new(None),
+        querystring: RefCell::new(None),
+        zlib: RefCell::new(None),
+        diagnostics_channel: RefCell::new(None),
         perf_hooks: get_mod("node:perf_hooks")?,
-        tty: get_mod("node:tty")?,
-        module: get_mod("node:module")?,
-        console: get_mod("node:console")?,
-        readline: get_mod("node:readline")?,
-        readline_promises: get_mod("node:readline/promises")?,
+        tty: RefCell::new(None),
+        module: RefCell::new(None),
+        console: RefCell::new(None),
+        readline: RefCell::new(None),
+        readline_promises: RefCell::new(None),
         async_hooks: get_mod("node:async_hooks")?,
-        constants: get_mod("node:constants")?,
-        v8: get_mod("node:v8")?,
-        worker_threads: get_mod("node:worker_threads")?,
+        constants: RefCell::new(None),
+        v8: RefCell::new(None),
+        worker_threads: RefCell::new(None),
         web_globals: Persistent::save(ctx, root.get::<_, Value<'js>>("__vaelWebGlobals")?),
+        get_builtin,
         worker_env: if is_worker {
             ctx.userdata::<crate::vael::VaelState>()
                 .map(|s| Rc::clone(&s.env_store))
@@ -7822,8 +7832,11 @@ pub(super) fn install_web_globals<'js>(ctx: &Ctx<'js>) -> Result<()> {
     root.set("node:stream/web", state.stream_web.clone().restore(ctx)?)?;
     #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
     root.set("node:timers", state.timers.clone().restore(ctx)?)?;
-    let factory_src = format!("({})", vaeljs_node_core::WEB_GLOBALS_INSTALL_SOURCE);
-    let factory: Function = ctx.eval(factory_src)?;
+    static WEB_GLOBALS_SCRIPT: OnceLock<&'static str> = OnceLock::new();
+    let factory_src = WEB_GLOBALS_SCRIPT.get_or_init(|| {
+        Box::leak(format!("({})", vaeljs_node_core::WEB_GLOBALS_INSTALL_SOURCE).into_boxed_str())
+    });
+    let factory: Function = ctx.eval(*factory_src)?;
     let _: Value = factory.call((root,))?;
     Ok(())
 }
@@ -7843,8 +7856,11 @@ pub(super) fn install_globals<'js>(ctx: &Ctx<'js>) -> Result<()> {
     root.set("node:buffer", state.buffer.clone().restore(ctx)?)?;
     #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
     root.set("node:timers", state.timers.clone().restore(ctx)?)?;
-    let factory_src = format!("({})", vaeljs_node_core::NODE_GLOBALS_INSTALL_SOURCE);
-    let factory: Function = ctx.eval(factory_src)?;
+    static NODE_GLOBALS_SCRIPT: OnceLock<&'static str> = OnceLock::new();
+    let factory_src = NODE_GLOBALS_SCRIPT.get_or_init(|| {
+        Box::leak(format!("({})", vaeljs_node_core::NODE_GLOBALS_INSTALL_SOURCE).into_boxed_str())
+    });
+    let factory: Function = ctx.eval(*factory_src)?;
     let _: Value = factory.call((root,))?;
     Ok(())
 }
@@ -7859,27 +7875,59 @@ fn cjs_create_require<'js>(ctx: Ctx<'js>, filename: Value<'js>) -> Result<Value<
     func.call((filename,))
 }
 
-/// Returns `process.getBuiltinModule` after [`install`].
+/// Returns the boot-captured `process.getBuiltinModule` function after [`install`].
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn process_get_builtin<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
     let state = ctx
         .userdata::<NodeCompatState>()
         .ok_or(rquickjs::Error::Unknown)?;
-    let process = state.process.clone().restore(ctx)?;
-    process.get("getBuiltinModule")
+    state.get_builtin.clone().restore(ctx)
 }
 
-fn export_module<'js>(
+fn resolve_module<'js>(
     ctx: &Ctx<'js>,
-    exports: &Exports<'js>,
-    names: &[&str],
-    default_prop: Option<&str>,
-    select: impl FnOnce(&NodeCompatState) -> &Persistent<Object<'static>>,
-) -> Result<()> {
+    canonical: &str,
+    select: impl Fn(&NodeCompatState) -> &Persistent<Object<'static>>,
+) -> Result<Object<'js>> {
+    let _ = canonical;
     let state = ctx
         .userdata::<NodeCompatState>()
         .ok_or(rquickjs::Error::Unknown)?;
-    let obj = select(&state).clone().restore(ctx)?;
+    select(&state).clone().restore(ctx)
+}
+
+fn resolve_lazy_module<'js>(
+    ctx: &Ctx<'js>,
+    canonical: &str,
+    select: impl Fn(&NodeCompatState) -> &RefCell<Option<Persistent<Object<'static>>>>,
+) -> Result<Object<'js>> {
+    let get_builtin = {
+        let state = ctx
+            .userdata::<NodeCompatState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        if let Some(cached) = select(&state).borrow().as_ref() {
+            return cached.clone().restore(ctx);
+        }
+        state.get_builtin.clone().restore(ctx)?
+    };
+    let obj: Object<'js> = get_builtin.call((canonical,))?;
+    let state = ctx
+        .userdata::<NodeCompatState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let mut slot = select(&state).borrow_mut();
+    if let Some(cached) = slot.as_ref() {
+        return cached.clone().restore(ctx);
+    }
+    *slot = Some(Persistent::save(ctx, obj.clone()));
+    Ok(obj)
+}
+
+fn export_module_obj<'js>(
+    exports: &Exports<'js>,
+    names: &[&str],
+    default_prop: Option<&str>,
+    obj: Object<'js>,
+) -> Result<()> {
     for name in names {
         let value: Value<'js> = obj.get(*name)?;
         exports.export(*name, value)?;
@@ -7910,7 +7958,32 @@ macro_rules! node_module_def {
             }
 
             fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
-                export_module(ctx, exports, $exports, $default_prop, |s| &s.$field)
+                let obj = resolve_module(ctx, "", |s| &s.$field)?;
+                export_module_obj(exports, $exports, $default_prop, obj)
+            }
+        }
+    };
+}
+
+macro_rules! lazy_node_module_def {
+    ($struct_name:ident, $specifier:expr, $exports:expr, $field:ident) => {
+        lazy_node_module_def!($struct_name, $specifier, $exports, $field, None);
+    };
+    ($struct_name:ident, $specifier:expr, $exports:expr, $field:ident, $default_prop:expr) => {
+        pub(super) struct $struct_name;
+
+        impl ModuleDef for $struct_name {
+            fn declare(declarations: &Declarations<'_>) -> Result<()> {
+                for name in $exports {
+                    declarations.declare(*name)?;
+                }
+                declarations.declare("default")?;
+                Ok(())
+            }
+
+            fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
+                let obj = resolve_lazy_module(ctx, $specifier, |s| &s.$field)?;
+                export_module_obj(exports, $exports, $default_prop, obj)
             }
         }
     };
@@ -7921,10 +7994,20 @@ node_module_def!(NodePathPosixModule, PATH_EXPORTS, path_posix);
 node_module_def!(NodePathWin32Module, PATH_EXPORTS, path_win32);
 node_module_def!(NodeOsModule, OS_EXPORTS, os);
 node_module_def!(NodeProcessModule, PROCESS_EXPORTS, process);
-node_module_def!(NodeFsModule, FS_EXPORTS, fs);
+lazy_node_module_def!(NodeFsModule, "node:fs", FS_EXPORTS, fs);
 #[cfg(not(target_arch = "wasm32"))]
-node_module_def!(NodeFsPromisesModule, FS_PROMISES_EXPORTS, fs_promises);
-node_module_def!(NodeChildProcessModule, CHILD_PROCESS_EXPORTS, child_process);
+lazy_node_module_def!(
+    NodeFsPromisesModule,
+    "node:fs/promises",
+    FS_PROMISES_EXPORTS,
+    fs_promises
+);
+lazy_node_module_def!(
+    NodeChildProcessModule,
+    "node:child_process",
+    CHILD_PROCESS_EXPORTS,
+    child_process
+);
 node_module_def!(NodeBufferModule, BUFFER_EXPORTS, buffer);
 node_module_def!(NodeUrlModule, URL_EXPORTS, url);
 node_module_def!(NodeCryptoModule, CRYPTO_EXPORTS, crypto);
@@ -7936,8 +8019,13 @@ node_module_def!(
 );
 node_module_def!(NodeUtilModule, UTIL_EXPORTS, util);
 node_module_def!(NodeUtilTypesModule, UTIL_TYPES_EXPORTS, util_types);
-node_module_def!(NodeAssertModule, ASSERT_EXPORTS, assert);
-node_module_def!(NodeAssertStrictModule, ASSERT_EXPORTS, assert_strict);
+lazy_node_module_def!(NodeAssertModule, "node:assert", ASSERT_EXPORTS, assert);
+lazy_node_module_def!(
+    NodeAssertStrictModule,
+    "node:assert/strict",
+    ASSERT_EXPORTS,
+    assert_strict
+);
 #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
 node_module_def!(NodeTimersModule, TIMERS_EXPORTS, timers);
 #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
@@ -7946,45 +8034,72 @@ node_module_def!(
     TIMERS_PROMISES_EXPORTS,
     timers_promises
 );
-node_module_def!(NodeStreamModule, STREAM_EXPORTS, stream, Some("Stream"));
-node_module_def!(
+lazy_node_module_def!(
+    NodeStreamModule,
+    "node:stream",
+    STREAM_EXPORTS,
+    stream,
+    Some("Stream")
+);
+lazy_node_module_def!(
     NodeStreamPromisesModule,
+    "node:stream/promises",
     STREAM_PROMISES_EXPORTS,
     stream_promises
 );
 node_module_def!(NodeStreamWebModule, STREAM_WEB_EXPORTS, stream_web);
-node_module_def!(
+lazy_node_module_def!(
     NodeStreamConsumersModule,
+    "node:stream/consumers",
     STREAM_CONSUMERS_EXPORTS,
     stream_consumers
 );
-node_module_def!(
+lazy_node_module_def!(
     NodeStringDecoderModule,
+    "node:string_decoder",
     STRING_DECODER_EXPORTS,
     string_decoder
 );
-node_module_def!(NodeQuerystringModule, QUERYSTRING_EXPORTS, querystring);
-node_module_def!(NodeZlibModule, ZLIB_EXPORTS, zlib);
-node_module_def!(
+lazy_node_module_def!(
+    NodeQuerystringModule,
+    "node:querystring",
+    QUERYSTRING_EXPORTS,
+    querystring
+);
+lazy_node_module_def!(NodeZlibModule, "node:zlib", ZLIB_EXPORTS, zlib);
+lazy_node_module_def!(
     NodeDiagnosticsChannelModule,
+    "node:diagnostics_channel",
     DIAGNOSTICS_CHANNEL_EXPORTS,
     diagnostics_channel
 );
 node_module_def!(NodePerfHooksModule, PERF_HOOKS_EXPORTS, perf_hooks);
-node_module_def!(NodeTtyModule, TTY_EXPORTS, tty);
-node_module_def!(NodeModuleModule, MODULE_EXPORTS, module);
-node_module_def!(NodeConsoleModule, CONSOLE_EXPORTS, console);
-node_module_def!(NodeReadlineModule, READLINE_EXPORTS, readline);
-node_module_def!(
+lazy_node_module_def!(NodeTtyModule, "node:tty", TTY_EXPORTS, tty);
+lazy_node_module_def!(NodeModuleModule, "node:module", MODULE_EXPORTS, module);
+lazy_node_module_def!(NodeConsoleModule, "node:console", CONSOLE_EXPORTS, console);
+lazy_node_module_def!(
+    NodeReadlineModule,
+    "node:readline",
+    READLINE_EXPORTS,
+    readline
+);
+lazy_node_module_def!(
     NodeReadlinePromisesModule,
+    "node:readline/promises",
     READLINE_PROMISES_EXPORTS,
     readline_promises
 );
 node_module_def!(NodeAsyncHooksModule, ASYNC_HOOKS_EXPORTS, async_hooks);
-node_module_def!(NodeConstantsModule, CONSTANTS_EXPORTS, constants);
-node_module_def!(NodeV8Module, V8_NODE_EXPORTS, v8);
-node_module_def!(
+lazy_node_module_def!(
+    NodeConstantsModule,
+    "node:constants",
+    CONSTANTS_EXPORTS,
+    constants
+);
+lazy_node_module_def!(NodeV8Module, "node:v8", V8_NODE_EXPORTS, v8);
+lazy_node_module_def!(
     NodeWorkerThreadsModule,
+    "node:worker_threads",
     WORKER_THREADS_EXPORTS,
     worker_threads
 );

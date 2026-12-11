@@ -67,7 +67,7 @@ use vaeljs_std::win32::{Win32Error, accounts, cred, env, registry, scheduler, se
 use zeroize::Zeroizing;
 
 use crate::native::{
-    catch_to_rejected_promise, freeze_native, parse_options, set_null_proto, throw_coded_error,
+    catch_to_rejected_promise, freeze_native, parse_options, throw_coded_error,
     with_uint8_array_bytes_non_shared,
 };
 #[cfg(all(feature = "vael-win32", not(target_arch = "wasm32")))]
@@ -426,9 +426,7 @@ fn define_method<'js>(
 }
 
 fn new_null_obj<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
-    let obj = Object::new(ctx.clone())?;
-    set_null_proto(ctx, &obj)?;
-    Ok(obj)
+    crate::native::new_null_proto_object(ctx)
 }
 
 fn freeze_obj<'js>(ctx: &Ctx<'js>, obj: Object<'js>) -> Result<Value<'js>> {
@@ -5938,27 +5936,10 @@ macro_rules! win32_module_def {
                 ctx: &Ctx<'js>,
                 exports: &rquickjs::module::Exports<'js>,
             ) -> Result<()> {
-                let state = ctx
-                    .userdata::<super::vael::VaelState>()
-                    .ok_or(rquickjs::Error::Unknown)?;
-                let Some(obj) = state.$field.as_ref() else {
-                    return Err(throw_coded_error(
-                        ctx,
-                        None,
-                        "VAEL_UNSUPPORTED_PLATFORM",
-                        concat!(
-                            "module ",
-                            stringify!($spec),
-                            " is unavailable in this sandbox"
-                        ),
-                    ));
+                let _ = |s: &super::vael::VaelState| {
+                    let _ = &s.$field;
                 };
-                let object = obj.clone().restore(ctx)?;
-                for name in $exports {
-                    let val: Value<'js> = object.get(*name)?;
-                    exports.export(*name, val)?;
-                }
-                Ok(())
+                super::vael::export_platform_builtin(ctx, exports, $spec, $exports)
             }
         }
     };

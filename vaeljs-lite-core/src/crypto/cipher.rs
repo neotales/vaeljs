@@ -244,6 +244,7 @@ fn build_cipher_object<'js>(
             .ok_or(rquickjs::Error::Unknown)?;
         state
             .cipher_proto
+            .borrow()
             .as_ref()
             .ok_or(rquickjs::Error::Unknown)?
             .clone()

@@ -34,14 +34,15 @@ function createVaelDotenv(host) {
     const mapGet = Function.prototype.call.bind(Map.prototype.get);
     const mapSet = Function.prototype.call.bind(Map.prototype.set);
     const mapHas = Function.prototype.call.bind(Map.prototype.has);
-    const freeze = Object.freeze;
+    const freeze = typeof host.objectFreeze === "function" ? host.objectFreeze : Object.freeze;
     const defineProperty = Object.defineProperty;
     const objectCreate = Object.create;
     const objectKeys = Object.keys;
     const hasOwn = Object.hasOwn;
     const arrayIsArray = Array.isArray;
-    const jsonParse = JSON.parse;
-    const jsonStringify = JSON.stringify;
+    const jsonParse = typeof host.jsonParse === "function" ? host.jsonParse : JSON.parse;
+    const jsonStringify =
+        typeof host.jsonStringify === "function" ? host.jsonStringify : JSON.stringify;
     const docToken = Symbol("vaeljs.dotenv.DotenvDocument");
 
     function defineOwn(target, key, value, enumerable, writable) {
@@ -243,7 +244,7 @@ function createVaelDotenv(host) {
     }
 
     function expand(data, options) {
-        if (envMod === null) {
+        if (envMod == null) {
             throw new makeError("vael:dotenv expand requires vael:env to be enabled");
         }
         const entries = collectStringRecord(data, false, "expand");
@@ -306,7 +307,7 @@ function createVaelDotenv(host) {
     }
 
     function load(source, options) {
-        if (envMod === null) {
+        if (envMod == null) {
             throw new makeError("vael:dotenv load requires vael:env to be enabled");
         }
         let parsed;

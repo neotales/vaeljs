@@ -468,7 +468,7 @@
                         callback();
                         return;
                     }
-                    Promise.resolve(host.netSocketEnd(this._socketId)).then(
+                    bootPromiseResolve(host.netSocketEnd(this._socketId)).then(
                         () => callback(),
                         (err) => callback(err),
                     );

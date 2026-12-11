@@ -1992,10 +1992,12 @@ impl Runtime {
                     }
                 }
             })?;
-        // Collect temporary AST/bytecode allocations from `NODE_COMPAT_FACTORY_SOURCE`
-        // before running web globals and `npm:cjs` initialization so memory-limited
-        // runtimes (such as 8 MiB embedder caps) keep headroom for user scripts.
-        runtime.run_gc();
+        // Collect temporary AST/bytecode allocations from `NODE_COMPAT_CORE_FACTORY_SOURCE`
+        // only when an explicit memory cap is configured so unbounded runtimes
+        // skip an eager GC sweep during startup.
+        if memory_limit.is_some() {
+            runtime.run_gc();
+        }
         context
             .with(|ctx| -> rquickjs::Result<()> {
                 #[cfg(feature = "node-compat")]

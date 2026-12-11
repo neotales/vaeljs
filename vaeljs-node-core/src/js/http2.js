@@ -32,19 +32,20 @@
         // `Reflect.apply`, so a guest mutating `WeakMap.prototype` or
         // `Set.prototype` cannot hijack our routing bookkeeping.
         const reflectApply = Reflect.apply;
-        const wmGetFn = WeakMap.prototype.get;
-        const wmSetFn = WeakMap.prototype.set;
-        const wmHasFn = WeakMap.prototype.has;
-        const wmDeleteFn = WeakMap.prototype.delete;
-        const setAddFn = Set.prototype.add;
-        const setDeleteFn = Set.prototype.delete;
-        const setHasFn = Set.prototype.has;
-        const setValuesFn = Set.prototype.values;
+        const _bp = typeof bootProtos === "object" ? bootProtos : null;
+        const wmGetFn = _bp ? _bp.weakMapGet : WeakMap.prototype.get;
+        const wmSetFn = _bp ? _bp.weakMapSet : WeakMap.prototype.set;
+        const wmHasFn = _bp ? _bp.weakMapHas : WeakMap.prototype.has;
+        const wmDeleteFn = _bp ? _bp.weakMapDelete : WeakMap.prototype.delete;
+        const setAddFn = _bp ? _bp.setAdd : Set.prototype.add;
+        const setDeleteFn = _bp ? _bp.setDelete : Set.prototype.delete;
+        const setHasFn = _bp ? _bp.setHas : Set.prototype.has;
+        const setValuesFn = _bp ? _bp.setValues : Set.prototype.values;
         // Native promise continuations must not go through writable
         // `Promise.prototype` methods: a guest that replaces `.then` could
         // otherwise run its own handler instead of the one that installs a
         // native session/stream handle id.
-        const promiseThen = Promise.prototype.then;
+        const promiseThen = _bp ? _bp.promiseThen : Promise.prototype.then;
 
         function wmGet(map, key) {
             return reflectApply(wmGetFn, map, [key]);
@@ -105,9 +106,9 @@
         // payload) must never be trusted for routing. Keep a genuine `Promise`
         // for wrapping when a real promise is needed internally, and an
         // untampered integer check for native id validation.
-        const NativePromise = Promise;
+        const NativePromise = _bp ? _bp.NativePromise : Promise;
         const numberIsInteger = Number.isInteger;
-        const numberIsSafeInteger = Number.isSafeInteger;
+        const numberIsSafeInteger = bootNumberIsSafeInteger;
 
         // A native reservation id is a positive safe integer. Validate it from
         // the raw completion payload before it is ever used to commit or cancel,
@@ -1076,7 +1077,7 @@
                 }
                 const state = h2SessionStateOf(this);
                 if (destroyStreams && state.streams.size > 0) {
-                    const active = Array.from(state.streams);
+                    const active = bootArrayFrom(state.streams);
                     state.streams.clear();
                     const error = h2Error("ERR_HTTP2_STREAM_ERROR", "HTTP/2 session closed");
                     for (let i = 0; i < active.length; i++) {
@@ -1728,7 +1729,7 @@
                 const state = h2StreamStateOf(this);
                 const session = state.session;
                 this._clearTimeout();
-                const pending = Array.from(state.writes);
+                const pending = bootArrayFrom(state.writes);
                 state.writes.clear();
                 for (let i = 0; i < pending.length; i++) pending[i](h2DestroyedError());
                 if (state.pendingWrites.length > 0) {

@@ -433,18 +433,7 @@ impl ModuleDef for CryptoModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let Some(crypto) = state.crypto.as_ref() else {
-            return Err(rquickjs::Error::Unknown);
-        };
-        let object = crypto.clone().restore(ctx)?;
-        for name in EXPORTS {
-            let value: Value<'js> = object.get(*name)?;
-            exports.export(*name, value)?;
-        }
-        Ok(())
+        super::vael::export_builtin(ctx, exports, SPECIFIER, EXPORTS, false)
     }
 }
 

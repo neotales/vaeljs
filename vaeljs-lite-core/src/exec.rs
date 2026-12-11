@@ -41,8 +41,9 @@ use vaeljs_std::exec::{
 };
 
 use crate::native::{
-    catch_to_rejected_promise, freeze_native, own_array_element, own_data_property, parse_options,
-    resolved_promise, with_uint8_array_bytes,
+    catch_to_rejected_promise, define_own_method, define_own_prop, freeze_native,
+    new_null_proto_object, own_array_element, own_data_property, parse_options, resolved_promise,
+    with_uint8_array_bytes,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::reactor::{CancelHandle, JsOutcome, WorkerDispatchError};
@@ -284,212 +285,253 @@ pub(super) fn object<'js>(
     _locks: &Rc<RefCell<ExecLockTable>>,
 ) -> Result<Object<'js>> {
     let factory: Function<'js> = ctx.eval(FACTORY_SOURCE)?;
-    let host = Object::new(ctx.clone())?;
-    host.set("maxOutputBytes", MAX_OUTPUT_BYTES as f64)?;
-    host.set(
+    let host = new_null_proto_object(ctx)?;
+    define_own_prop(ctx, &host, "maxOutputBytes", MAX_OUTPUT_BYTES as f64)?;
+    define_own_method(
+        ctx,
+        &host,
         "validateSignal",
-        Function::new(ctx.clone(), host_validate_signal)?
-            .with_name("validateSignal")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), host_validate_signal)?,
+        1,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "validateTimeoutMs",
-        Function::new(ctx.clone(), host_validate_timeout_ms)?
-            .with_name("validateTimeoutMs")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), host_validate_timeout_ms)?,
+        1,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "parseStringArray",
-        Function::new(ctx.clone(), host_parse_string_array)?
-            .with_name("parseStringArray")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), host_parse_string_array)?,
+        2,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "parseEnvObject",
-        Function::new(ctx.clone(), host_parse_env_object)?
-            .with_name("parseEnvObject")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), host_parse_env_object)?,
+        1,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "parseCommandOptions",
-        Function::new(ctx.clone(), host_parse_command_options)?
-            .with_name("parseCommandOptions")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), host_parse_command_options)?,
+        1,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "execSync",
-        Function::new(ctx.clone(), host_exec_sync)?
-            .with_name("execSync")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), host_exec_sync)?,
+        1,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "execAsync",
-        Function::new(ctx.clone(), host_exec_async)?
-            .with_name("execAsync")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), host_exec_async)?,
+        1,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "runSync",
-        Function::new(ctx.clone(), host_run_sync)?
-            .with_name("runSync")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), host_run_sync)?,
+        1,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "runAsync",
-        Function::new(ctx.clone(), host_run_async)?
-            .with_name("runAsync")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), host_run_async)?,
+        1,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "spawn",
-        Function::new(ctx.clone(), host_spawn)?
-            .with_name("spawn")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), host_spawn)?,
+        1,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "childWriteStdin",
-        Function::new(ctx.clone(), host_child_write_stdin)?
-            .with_name("childWriteStdin")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), host_child_write_stdin)?,
+        2,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "childCloseStdin",
-        Function::new(ctx.clone(), host_child_close_stdin)?
-            .with_name("childCloseStdin")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), host_child_close_stdin)?,
+        1,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "childReadStdout",
-        Function::new(ctx.clone(), host_child_read_stdout)?
-            .with_name("childReadStdout")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), host_child_read_stdout)?,
+        2,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "childReadStderr",
-        Function::new(ctx.clone(), host_child_read_stderr)?
-            .with_name("childReadStderr")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), host_child_read_stderr)?,
+        2,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "childKill",
-        Function::new(ctx.clone(), host_child_kill)?
-            .with_name("childKill")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), host_child_kill)?,
+        2,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "childTryWait",
-        Function::new(ctx.clone(), host_child_try_wait)?
-            .with_name("childTryWait")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), host_child_try_wait)?,
+        1,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "childWait",
-        Function::new(ctx.clone(), host_child_wait)?
-            .with_name("childWait")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), host_child_wait)?,
+        1,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "childOutput",
-        Function::new(ctx.clone(), host_child_output)?
-            .with_name("childOutput")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), host_child_output)?,
+        2,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "childDispose",
-        Function::new(ctx.clone(), host_child_dispose)?
-            .with_name("childDispose")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), host_child_dispose)?,
+        1,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "whichSync",
-        Function::new(ctx.clone(), host_which_sync)?
-            .with_name("whichSync")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), host_which_sync)?,
+        2,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "whichAsync",
-        Function::new(ctx.clone(), host_which_async)?
-            .with_name("whichAsync")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), host_which_async)?,
+        2,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "whichAllSync",
-        Function::new(ctx.clone(), host_which_all_sync)?
-            .with_name("whichAllSync")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), host_which_all_sync)?,
+        2,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "whichAllAsync",
-        Function::new(ctx.clone(), host_which_all_async)?
-            .with_name("whichAllAsync")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), host_which_all_async)?,
+        2,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "lockFileSync",
-        Function::new(ctx.clone(), host_lock_file_sync)?
-            .with_name("lockFileSync")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), host_lock_file_sync)?,
+        2,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "lockFileAsync",
-        Function::new(ctx.clone(), host_lock_file_async)?
-            .with_name("lockFileAsync")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), host_lock_file_async)?,
+        2,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "lockUnlock",
-        Function::new(ctx.clone(), host_lock_unlock)?
-            .with_name("lockUnlock")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), host_lock_unlock)?,
+        1,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "lockIsLocked",
-        Function::new(ctx.clone(), host_lock_is_locked)?
-            .with_name("lockIsLocked")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), host_lock_is_locked)?,
+        1,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "decodeUtf8Lossy",
-        Function::new(ctx.clone(), host_decode_utf8_lossy)?
-            .with_name("decodeUtf8Lossy")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), host_decode_utf8_lossy)?,
+        1,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "linesLossy",
-        Function::new(ctx.clone(), host_lines_lossy)?
-            .with_name("linesLossy")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), host_lines_lossy)?,
+        1,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "parsePathFinderOptions",
-        Function::new(ctx.clone(), host_parse_path_finder_options)?
-            .with_name("parsePathFinderOptions")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), host_parse_path_finder_options)?,
+        1,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "isExecutableFile",
-        Function::new(ctx.clone(), host_is_executable_file)?
-            .with_name("isExecutableFile")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), host_is_executable_file)?,
+        1,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "envVar",
-        Function::new(ctx.clone(), host_env_var)?
-            .with_name("envVar")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), host_env_var)?,
+        1,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "expandEnvPath",
-        Function::new(ctx.clone(), host_expand_env_path)?
-            .with_name("expandEnvPath")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), host_expand_env_path)?,
+        1,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "platform",
-        Function::new(ctx.clone(), host_platform)?
-            .with_name("platform")?
-            .with_length(0)?,
+        Function::new(ctx.clone(), host_platform)?,
+        0,
     )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "boot",
+        super::vael::captured_boot_intrinsics(ctx)?,
+    )?;
+    freeze_native(ctx, &host)?;
     let module: Object<'js> = factory.call((host,))?;
     freeze_native(ctx, &module)?;
     Ok(module)
@@ -3447,18 +3489,7 @@ impl ModuleDef for ExecModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let Some(exec) = state.exec.as_ref() else {
-            return Err(rquickjs::Error::Unknown);
-        };
-        let object = exec.clone().restore(ctx)?;
-        for name in EXPORTS {
-            let value: Value<'js> = object.get(*name)?;
-            exports.export(*name, value)?;
-        }
-        Ok(())
+        super::vael::export_builtin(ctx, exports, SPECIFIER, EXPORTS, false)
     }
 }
 

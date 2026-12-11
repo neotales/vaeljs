@@ -332,7 +332,7 @@
                         callback();
                         return;
                     }
-                    Promise.resolve(host.tlsEnd(this._tlsId)).then(
+                    bootPromiseResolve(host.tlsEnd(this._tlsId)).then(
                         () => callback(),
                         (err) => callback(err),
                     );

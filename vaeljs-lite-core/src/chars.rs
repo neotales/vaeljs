@@ -16,23 +16,80 @@ use vaeljs_builtins::chars as logic;
 /// as the matching registry property.
 pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let object = Object::new(ctx.clone())?;
-    object.set("isChar", Function::new(ctx.clone(), is_char))?;
-    object.set("isAscii", Function::new(ctx.clone(), is_ascii))?;
-    object.set("isLatin1", Function::new(ctx.clone(), is_latin1))?;
-    object.set("isControl", Function::new(ctx.clone(), is_control))?;
-    object.set("isDigit", Function::new(ctx.clone(), is_digit))?;
-    object.set("isLetter", Function::new(ctx.clone(), is_letter))?;
-    object.set(
+    crate::native::define_own_prop(ctx, &object, "isChar", Function::new(ctx.clone(), is_char))?;
+    crate::native::define_own_prop(
+        ctx,
+        &object,
+        "isAscii",
+        Function::new(ctx.clone(), is_ascii),
+    )?;
+    crate::native::define_own_prop(
+        ctx,
+        &object,
+        "isLatin1",
+        Function::new(ctx.clone(), is_latin1),
+    )?;
+    crate::native::define_own_prop(
+        ctx,
+        &object,
+        "isControl",
+        Function::new(ctx.clone(), is_control),
+    )?;
+    crate::native::define_own_prop(
+        ctx,
+        &object,
+        "isDigit",
+        Function::new(ctx.clone(), is_digit),
+    )?;
+    crate::native::define_own_prop(
+        ctx,
+        &object,
+        "isLetter",
+        Function::new(ctx.clone(), is_letter),
+    )?;
+    crate::native::define_own_prop(
+        ctx,
+        &object,
         "isLetterOrDigit",
         Function::new(ctx.clone(), is_letter_or_digit),
     )?;
-    object.set("isLower", Function::new(ctx.clone(), is_lower))?;
-    object.set("isUpper", Function::new(ctx.clone(), is_upper))?;
-    object.set("isPunc", Function::new(ctx.clone(), is_punc))?;
-    object.set("isSpace", Function::new(ctx.clone(), is_space))?;
-    object.set("isSymbol", Function::new(ctx.clone(), is_symbol))?;
-    object.set("toLower", Function::new(ctx.clone(), to_lower)?)?;
-    object.set("toUpper", Function::new(ctx.clone(), to_upper)?)?;
+    crate::native::define_own_prop(
+        ctx,
+        &object,
+        "isLower",
+        Function::new(ctx.clone(), is_lower),
+    )?;
+    crate::native::define_own_prop(
+        ctx,
+        &object,
+        "isUpper",
+        Function::new(ctx.clone(), is_upper),
+    )?;
+    crate::native::define_own_prop(ctx, &object, "isPunc", Function::new(ctx.clone(), is_punc))?;
+    crate::native::define_own_prop(
+        ctx,
+        &object,
+        "isSpace",
+        Function::new(ctx.clone(), is_space),
+    )?;
+    crate::native::define_own_prop(
+        ctx,
+        &object,
+        "isSymbol",
+        Function::new(ctx.clone(), is_symbol),
+    )?;
+    crate::native::define_own_prop(
+        ctx,
+        &object,
+        "toLower",
+        Function::new(ctx.clone(), to_lower)?,
+    )?;
+    crate::native::define_own_prop(
+        ctx,
+        &object,
+        "toUpper",
+        Function::new(ctx.clone(), to_upper)?,
+    )?;
     super::vael::freeze(ctx, &object)?;
     Ok(object)
 }
@@ -124,17 +181,6 @@ impl ModuleDef for CharsModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let Some(chars) = state.chars.as_ref() else {
-            return Err(rquickjs::Error::Unknown);
-        };
-        let object = chars.clone().restore(ctx)?;
-        for name in logic::EXPORTS {
-            let value: Value<'js> = object.get(*name)?;
-            exports.export(*name, value)?;
-        }
-        Ok(())
+        super::vael::export_builtin(ctx, exports, logic::SPECIFIER, logic::EXPORTS, false)
     }
 }

@@ -1470,3 +1470,80 @@ if (durableCount !== workers * iters) {{
 "#,
     ));
 }
+
+#[test]
+fn v8_db_weakmap_branding_ignores_post_bootstrap_weakmap_prototype() {
+    run_js(
+        r#"
+let wmHits = 0;
+const realGet = WeakMap.prototype.get;
+const realSet = WeakMap.prototype.set;
+const realHas = WeakMap.prototype.has;
+const realDelete = WeakMap.prototype.delete;
+
+function installWeakMapPoison() {
+    WeakMap.prototype.get = function (...args) {
+        wmHits += 1;
+        return realGet.apply(this, args);
+    };
+    WeakMap.prototype.set = function (...args) {
+        wmHits += 1;
+        return realSet.apply(this, args);
+    };
+    WeakMap.prototype.has = function (...args) {
+        wmHits += 1;
+        return realHas.apply(this, args);
+    };
+    WeakMap.prototype.delete = function (...args) {
+        wmHits += 1;
+        return realDelete.apply(this, args);
+    };
+}
+
+function restoreWeakMap() {
+    WeakMap.prototype.get = realGet;
+    WeakMap.prototype.set = realSet;
+    WeakMap.prototype.has = realHas;
+    WeakMap.prototype.delete = realDelete;
+}
+
+installWeakMapPoison();
+let dbMod;
+let migrateMod;
+try {
+    dbMod = await import("vael:db");
+    migrateMod = await import("vael:db/migrate");
+} finally {
+    restoreWeakMap();
+}
+if (wmHits !== 0) {
+    throw new Error(`first import invoked WeakMap.prototype: ${wmHits}`);
+}
+
+installWeakMapPoison();
+try {
+    const db = await dbMod.openSqlite(":memory:");
+    try {
+        await db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)");
+        await db.execute("INSERT INTO items (name) VALUES (?)", ["vael"]);
+        const rows = await db.query("SELECT name FROM items");
+        if (rows.length !== 1 || rows[0].name !== "vael") {
+            throw new Error(`unexpected db rows: ${JSON.stringify(rows)}`);
+        }
+        const migStatus = await migrateMod.status(db, []);
+        if (!migStatus || !Array.isArray(migStatus.applied)) {
+            throw new Error(`unexpected migrate.status result: ${JSON.stringify(migStatus)}`);
+        }
+    } finally {
+        await db.close();
+    }
+} finally {
+    restoreWeakMap();
+}
+
+if (wmHits !== 0) {
+    throw new Error(`vael:db / vael:db/migrate operations invoked post-bootstrap WeakMap.prototype: ${wmHits}`);
+}
+"#,
+    );
+}

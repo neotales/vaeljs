@@ -22,6 +22,10 @@ const EXPECTED_VECTOR_COUNTS = new Map([
 
 const REASON_WORD_COLON =
     "V8 ICU word tailoring treats U+003A COLON as a boundary instead of applying UAX #29 WB6/WB7 MidLetter rules";
+const REASON_LITE_UNICODE18 =
+    "QuickJS Intl.Segmenter uses unicode-segmentation 1.14.0 (UNICODE_VERSION = (18, 0, 0); observed U+2701 and Indic virama divergences vs pinned Unicode 16.0.0 vectors)";
+
+const IS_LITE = typeof Vael === "object" && Vael !== null && Vael.engine === "vael-lite";
 
 /**
  * Exact V8 ICU word-tailoring divergences, keyed by the vector index in the
@@ -29,25 +33,48 @@ const REASON_WORD_COLON =
  * boundaries and the observed ICU boundaries so a different failure for the
  * same case is not silently accepted.
  */
-const KNOWN_WORD_TAILORING = new Map([
-    [1228, { text: "a:A", expected: [0, 3], actual: [0, 1, 2, 3] }],
-    [1229, { text: "a:\u0308A", expected: [0, 4], actual: [0, 1, 3, 4] }],
-    [1242, { text: "a:\u05D0", expected: [0, 3], actual: [0, 1, 2, 3] }],
-    [1243, { text: "a:\u0308\u05D0", expected: [0, 4], actual: [0, 1, 3, 4] }],
-    [1258, { text: "a:a\u2060", expected: [0, 4], actual: [0, 1, 2, 4] }],
-    [1259, { text: "a:\u0308a\u2060", expected: [0, 5], actual: [0, 1, 3, 5] }],
-    [1260, { text: "a:a:", expected: [0, 3, 4], actual: [0, 1, 2, 3, 4] }],
-    [1261, { text: "a:\u0308a:", expected: [0, 4, 5], actual: [0, 1, 3, 4, 5] }],
-    [1262, { text: "a:a'", expected: [0, 3, 4], actual: [0, 1, 2, 3, 4] }],
-    [1263, { text: "a:\u0308a'", expected: [0, 4, 5], actual: [0, 1, 3, 4, 5] }],
-    [1264, { text: "a:a'\u2060", expected: [0, 3, 5], actual: [0, 1, 2, 3, 5] }],
-    [1265, { text: "a:\u0308a'\u2060", expected: [0, 4, 6], actual: [0, 1, 3, 4, 6] }],
-    [1266, { text: "a:a,", expected: [0, 3, 4], actual: [0, 1, 2, 3, 4] }],
-    [1267, { text: "a:\u0308a,", expected: [0, 4, 5], actual: [0, 1, 3, 4, 5] }],
-    [1690, { text: "A:A", expected: [0, 3], actual: [0, 1, 2, 3] }],
+const KNOWN_V8_WORD_TAILORING = new Map([
+    [1228, { text: "a:A", expected: [0, 3], actual: [0, 1, 2, 3], reason: REASON_WORD_COLON }],
+    [1229, { text: "a:\u0308A", expected: [0, 4], actual: [0, 1, 3, 4], reason: REASON_WORD_COLON }],
+    [1242, { text: "a:\u05D0", expected: [0, 3], actual: [0, 1, 2, 3], reason: REASON_WORD_COLON }],
+    [1243, { text: "a:\u0308\u05D0", expected: [0, 4], actual: [0, 1, 3, 4], reason: REASON_WORD_COLON }],
+    [1258, { text: "a:a\u2060", expected: [0, 4], actual: [0, 1, 2, 4], reason: REASON_WORD_COLON }],
+    [1259, { text: "a:\u0308a\u2060", expected: [0, 5], actual: [0, 1, 3, 5], reason: REASON_WORD_COLON }],
+    [1260, { text: "a:a:", expected: [0, 3, 4], actual: [0, 1, 2, 3, 4], reason: REASON_WORD_COLON }],
+    [1261, { text: "a:\u0308a:", expected: [0, 4, 5], actual: [0, 1, 3, 4, 5], reason: REASON_WORD_COLON }],
+    [1262, { text: "a:a'", expected: [0, 3, 4], actual: [0, 1, 2, 3, 4], reason: REASON_WORD_COLON }],
+    [1263, { text: "a:\u0308a'", expected: [0, 4, 5], actual: [0, 1, 3, 4, 5], reason: REASON_WORD_COLON }],
+    [1264, { text: "a:a'\u2060", expected: [0, 3, 5], actual: [0, 1, 2, 3, 5], reason: REASON_WORD_COLON }],
+    [1265, { text: "a:\u0308a'\u2060", expected: [0, 4, 6], actual: [0, 1, 3, 4, 6], reason: REASON_WORD_COLON }],
+    [1266, { text: "a:a,", expected: [0, 3, 4], actual: [0, 1, 2, 3, 4], reason: REASON_WORD_COLON }],
+    [1267, { text: "a:\u0308a,", expected: [0, 4, 5], actual: [0, 1, 3, 4, 5], reason: REASON_WORD_COLON }],
+    [1690, { text: "A:A", expected: [0, 3], actual: [0, 1, 2, 3], reason: REASON_WORD_COLON }],
 ]);
 
-/** No sentence-tailoring divergences are observed on the pinned V8 ICU. */
+/**
+ * Exact `unicode-segmentation 1.14.0` (`UNICODE_VERSION = (18, 0, 0)`) grapheme divergences
+ * on `vjs-lite` against the pinned Unicode 16.0.0 `GraphemeBreakTest.txt` vectors.
+ */
+const KNOWN_LITE_GRAPHEME_DIVERGENCES = new Map([
+    [952, { text: "\u094D\u0915", expected: [0, 1, 2], actual: [0, 2], reason: REASON_LITE_UNICODE18 }],
+    [953, { text: "\u094D\u0308\u0915", expected: [0, 2, 3], actual: [0, 3], reason: REASON_LITE_UNICODE18 }],
+    [1080, { text: "\u2701\u200D\u2701", expected: [0, 3], actual: [0, 2, 3], reason: REASON_LITE_UNICODE18 }],
+    [1090, { text: "a\u094D\u0924", expected: [0, 2, 3], actual: [0, 3], reason: REASON_LITE_UNICODE18 }],
+    [1091, { text: "?\u094D\u0924", expected: [0, 2, 3], actual: [0, 3], reason: REASON_LITE_UNICODE18 }],
+]);
+
+/**
+ * Exact `unicode-segmentation 1.14.0` (`UNICODE_VERSION = (18, 0, 0)`) word divergences
+ * on `vjs-lite` against the pinned Unicode 16.0.0 `WordBreakTest.txt` vectors.
+ */
+const KNOWN_LITE_WORD_DIVERGENCES = new Map([
+    [1708, { text: "\u2701\u200D\u2701", expected: [0, 3], actual: [0, 2, 3], reason: REASON_LITE_UNICODE18 }],
+    [1709, { text: "a\u200D\u2701", expected: [0, 3], actual: [0, 2, 3], reason: REASON_LITE_UNICODE18 }],
+]);
+
+const KNOWN_GRAPHEME_TAILORING = IS_LITE ? KNOWN_LITE_GRAPHEME_DIVERGENCES : new Map();
+const KNOWN_WORD_TAILORING = IS_LITE ? KNOWN_LITE_WORD_DIVERGENCES : KNOWN_V8_WORD_TAILORING;
+/** No sentence-tailoring divergences are observed on either V8 ICU or QuickJS. */
 const KNOWN_SENTENCE_TAILORING = new Map();
 
 /**
@@ -91,7 +118,11 @@ test("Unicode 16.0.0 UAX #29 segmentation vectors", () => {
             `${file}: parsed ${vectors.length} vectors, expected ${EXPECTED_VECTOR_COUNTS.get(file)}`,
         );
 
-        const knownTailoring = granularity === "word" ? KNOWN_WORD_TAILORING : KNOWN_SENTENCE_TAILORING;
+        const knownTailoring = granularity === "grapheme"
+            ? KNOWN_GRAPHEME_TAILORING
+            : granularity === "word"
+            ? KNOWN_WORD_TAILORING
+            : KNOWN_SENTENCE_TAILORING;
         const segmenter = new Intl.Segmenter("und", { granularity });
 
         let passed = 0;
@@ -118,7 +149,7 @@ test("Unicode 16.0.0 UAX #29 segmentation vectors", () => {
 
             if (JSON.stringify(actual) === JSON.stringify(expected)) {
                 if (knownCase !== undefined) {
-                    stale.push(`#${index} ${JSON.stringify(vector.text)} (${REASON_WORD_COLON})`);
+                    stale.push(`#${index} ${JSON.stringify(vector.text)} (${knownCase.reason})`);
                 } else {
                     passed++;
                 }

@@ -23,7 +23,10 @@ use vaeljs_std::keepass::{
     SaveOptions, SavePreset, SecretInput, TotpParams, Vault,
 };
 
-use crate::native::{freeze_native, parse_options, set_null_proto, with_uint8_array_bytes_ex};
+use crate::native::{
+    define_own_method, define_own_prop, freeze_native, new_null_proto_object, parse_options,
+    with_uint8_array_bytes_ex,
+};
 
 /// Canonical module specifier.
 pub(super) const SPECIFIER: &str = keepass::SPECIFIER;
@@ -1681,10 +1684,14 @@ fn host_reveal_attachment<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<
 }
 
 fn ok_bytes<'js>(ctx: &Ctx<'js>, bytes: Vec<u8>) -> Result<Value<'js>> {
-    let object = Object::new(ctx.clone())?;
-    set_null_proto(ctx, &object)?;
-    object.prop("ok", true)?;
-    object.prop("value", TypedArray::<u8>::new(ctx.clone(), bytes)?)?;
+    let object = new_null_proto_object(ctx)?;
+    define_own_prop(ctx, &object, "ok", true)?;
+    define_own_prop(
+        ctx,
+        &object,
+        "value",
+        TypedArray::<u8>::new(ctx.clone(), bytes)?,
+    )?;
     Ok(object.into_value())
 }
 
@@ -1854,11 +1861,11 @@ fn spawn_keepass_op<'js, T: Send + 'static>(
                 crate::reactor::WorkerDispatchError::QueueFull => "worker pool queue is full",
                 crate::reactor::WorkerDispatchError::Closed => "runtime is shutting down",
             };
-            let object = Object::new(ctx.clone())?;
-            object.prop("ok", false)?;
-            object.prop("name", "KeePassError")?;
-            object.prop("code", "VAEL_KEEPASS_INTERNAL")?;
-            object.prop("message", message)?;
+            let object = new_null_proto_object(ctx)?;
+            define_own_prop(ctx, &object, "ok", false)?;
+            define_own_prop(ctx, &object, "name", "KeePassError")?;
+            define_own_prop(ctx, &object, "code", "VAEL_KEEPASS_INTERNAL")?;
+            define_own_prop(ctx, &object, "message", message)?;
             let (promise, resolve, _) = rquickjs::Promise::new(ctx)?;
             let _ = resolve.call::<_, Value<'js>>((object.into_value(),))?;
             return Ok(promise.into_value());
@@ -2083,56 +2090,132 @@ fn host_save_file<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'j
 /// Creates the frozen public registry object for `vael:keepass`.
 pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let factory: Function<'js> = ctx.eval(factory_source())?;
-    let host = Object::new(ctx.clone())?;
-    set_null_proto(ctx, &host)?;
-    host.set(
+    let host = new_null_proto_object(ctx)?;
+    define_own_method(
+        ctx,
+        &host,
         "call",
-        Function::new(ctx.clone(), host_call)?
-            .with_name("call")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), host_call)?,
+        3,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "saveSync",
-        Function::new(ctx.clone(), host_save_sync)?
-            .with_name("saveSync")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), host_save_sync)?,
+        3,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "saveFileSync",
-        Function::new(ctx.clone(), host_save_file_sync)?
-            .with_name("saveFileSync")?
-            .with_length(4)?,
+        Function::new(ctx.clone(), host_save_file_sync)?,
+        4,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "revealAttachment",
-        Function::new(ctx.clone(), host_reveal_attachment)?
-            .with_name("revealAttachment")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), host_reveal_attachment)?,
+        3,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "open",
-        Function::new(ctx.clone(), host_open)?
-            .with_name("open")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), host_open)?,
+        3,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "openFile",
-        Function::new(ctx.clone(), host_open_file)?
-            .with_name("openFile")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), host_open_file)?,
+        3,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "save",
-        Function::new(ctx.clone(), host_save)?
-            .with_name("save")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), host_save)?,
+        3,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "saveFile",
-        Function::new(ctx.clone(), host_save_file)?
-            .with_name("saveFile")?
-            .with_length(4)?,
+        Function::new(ctx.clone(), host_save_file)?,
+        4,
     )?;
+    let boot = super::vael::captured_boot_intrinsics(ctx)?;
+    define_own_prop(
+        ctx,
+        &host,
+        "jsonParse",
+        boot.get::<_, Value<'js>>("jsonParse")?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "jsonStringify",
+        boot.get::<_, Value<'js>>("jsonStringify")?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "objectFreeze",
+        boot.get::<_, Value<'js>>("objectFreeze")?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "objectDefineProperty",
+        boot.get::<_, Value<'js>>("objectDefineProperty")?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "objectCreate",
+        boot.get::<_, Value<'js>>("objectCreate")?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "WeakMap",
+        boot.get::<_, Value<'js>>("makeWeakMap")?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "weakMapGet",
+        boot.get::<_, Value<'js>>("weakMapGet")?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "weakMapSet",
+        boot.get::<_, Value<'js>>("weakMapSet")?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "weakMapDelete",
+        boot.get::<_, Value<'js>>("weakMapDelete")?,
+    )?;
+    define_own_prop(ctx, &host, "Promise", boot.get::<_, Value<'js>>("Promise")?)?;
+    define_own_prop(
+        ctx,
+        &host,
+        "promiseThen",
+        boot.get::<_, Value<'js>>("promiseThen")?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "symbolToStringTag",
+        boot.get::<_, Value<'js>>("symbolToStringTag")?,
+    )?;
+    freeze_native(ctx, &host)?;
     let object: Object<'js> = factory.call((host,))?;
     freeze_native(ctx, &object)?;
     Ok(object)
@@ -2150,17 +2233,6 @@ impl ModuleDef for KeepassModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let Some(keepass) = state.keepass.as_ref() else {
-            return Err(rquickjs::Error::Unknown);
-        };
-        let object = keepass.clone().restore(ctx)?;
-        for name in EXPORTS {
-            let value: Value<'js> = object.get(*name)?;
-            exports.export(*name, value)?;
-        }
-        Ok(())
+        super::vael::export_builtin(ctx, exports, SPECIFIER, EXPORTS, false)
     }
 }

@@ -612,7 +612,7 @@
                 read() {
                     if (reading) return;
                     reading = true;
-                    Promise.resolve()
+                    bootPromiseResolve()
                         .then(() => iter.next())
                         .then(
                             (res) => {

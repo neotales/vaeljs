@@ -1246,14 +1246,12 @@ fn wire_create_require(js: &mut JsRuntime) -> Result<(), String> {
   const runtime = globalThis.{RUNTIME_OBJECT_GLOBAL};
   delete globalThis.{RUNTIME_OBJECT_GLOBAL};
   const root = globalThis.{bootstrap};
-  const moduleObj = root && root["node:module"];
-  if (!moduleObj) {{
-    throw new Error("missing node:module on bootstrap global");
+  if (!root || typeof root.__vaelSetCreateRequire !== "function") {{
+    throw new Error("missing node:module hook on bootstrap global");
   }}
-  moduleObj.createRequire = function createRequire(filename) {{
+  root.__vaelSetCreateRequire(function createRequire(filename) {{
     return runtime.createRequireForParent(filename);
-  }};
-  Object.freeze(moduleObj);
+  }});
   return true;
 }})()"#,
             bootstrap = crate::node_compat::NODE_BOOTSTRAP_GLOBAL,
@@ -1281,8 +1279,11 @@ fn register_require_npm_module(js: &mut JsRuntime) -> Result<(), String> {
     };
     set_named_global(js, RUNTIME_EXPORT_GLOBAL, &require_npm)?;
     let _ = remove_named_global(js, RUNTIME_OBJECT_GLOBAL);
-    let registered =
-        crate::runtime::register_native_esm_module(js, RUNTIME_SPECIFIER, runtime_module_source());
+    let registered = crate::runtime::register_native_esm_module(
+        js,
+        RUNTIME_SPECIFIER,
+        runtime_module_source().into(),
+    );
     let _ = remove_named_global(js, RUNTIME_EXPORT_GLOBAL);
     registered
 }

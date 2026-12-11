@@ -15,18 +15,44 @@ function createVaelKeepass(deps) {
     const revealAttachment = deps.revealAttachment;
     const makeError = Error;
     const makeTypeError = TypeError;
-    const freeze = Object.freeze;
-    const defineProperty = Object.defineProperty;
-    const parseJson = JSON.parse;
+    const freeze = typeof deps.objectFreeze === "function" ? deps.objectFreeze : Object.freeze;
+    const defineProperty =
+        typeof deps.objectDefineProperty === "function"
+            ? deps.objectDefineProperty
+            : Object.defineProperty;
+    const objectCreate =
+        typeof deps.objectCreate === "function" ? deps.objectCreate : Object.create;
+    const makeWeakMap = typeof deps.WeakMap === "function" ? deps.WeakMap : WeakMap;
+    const weakMapGet =
+        typeof deps.weakMapGet === "function"
+            ? deps.weakMapGet
+            : Function.prototype.call.bind(makeWeakMap.prototype.get);
+    const weakMapSet =
+        typeof deps.weakMapSet === "function"
+            ? deps.weakMapSet
+            : Function.prototype.call.bind(makeWeakMap.prototype.set);
+    const weakMapDelete =
+        typeof deps.weakMapDelete === "function"
+            ? deps.weakMapDelete
+            : Function.prototype.call.bind(makeWeakMap.prototype.delete);
+    const PromiseCtor = typeof deps.Promise === "function" ? deps.Promise : Promise;
+    const promiseThen =
+        typeof deps.promiseThen === "function"
+            ? deps.promiseThen
+            : Function.prototype.call.bind(PromiseCtor.prototype.then);
+    const toStringTag =
+        typeof deps.symbolToStringTag === "symbol" ? deps.symbolToStringTag : Symbol.toStringTag;
+    const parseJson = typeof deps.jsonParse === "function" ? deps.jsonParse : JSON.parse;
+    const stringifyJson =
+        typeof deps.jsonStringify === "function" ? deps.jsonStringify : JSON.stringify;
 
-    function defineOwn(target, key, value, enumerable, writable) {
-        defineProperty(target, key, {
-            __proto__: null,
-            value,
-            writable,
-            enumerable,
-            configurable: true,
-        });
+    function defineOwn(target, key, value, enumerable, writable, configurable = true) {
+        const desc = objectCreate(null);
+        desc.value = value;
+        desc.writable = writable;
+        desc.enumerable = enumerable;
+        desc.configurable = configurable;
+        defineProperty(target, key, desc);
     }
 
     /**
@@ -81,53 +107,71 @@ function createVaelKeepass(deps) {
         }
     }
 
-    const HANDLE = Symbol("vael.keepass.handle");
+    const kConstruct = objectCreate(null);
+    const knownDatabases = new makeWeakMap();
+    const vaultIds = new makeWeakMap();
+
+    function requireHandle(receiver) {
+        if (
+            receiver === null ||
+            typeof receiver !== "object" ||
+            weakMapGet(knownDatabases, receiver) !== true
+        ) {
+            throw new makeTypeError("invalid KeePass database handle");
+        }
+        const handle = weakMapGet(vaultIds, receiver);
+        return handle === undefined ? 0 : handle;
+    }
 
     /**
      * A KeePass database handle. Not constructable from JavaScript.
      */
     class Database {
         constructor(token, handle) {
-            if (token !== HANDLE) {
+            if (token !== kConstruct) {
                 throw new makeTypeError("Database is not constructable");
             }
-            defineOwn(this, HANDLE, handle, false, true);
+            weakMapSet(knownDatabases, this, true);
+            weakMapSet(vaultIds, this, handle);
         }
 
         get closed() {
-            return this[HANDLE] === 0;
+            return requireHandle(this) === 0;
         }
 
         close() {
-            if (this[HANDLE] === 0) return;
+            const id = requireHandle(this);
+            if (id === 0) return;
             try {
-                invokeHandle(this[HANDLE], "close", []);
+                invokeHandle(id, "close", []);
             } finally {
-                this[HANDLE] = 0;
+                weakMapDelete(vaultIds, this);
             }
         }
 
         toString() {
-            return `KeePassDatabase { closed: ${this.closed}, name: ${JSON.stringify(this.#name())}, entries: ${this.#entryCount()} }`;
+            const id = requireHandle(this);
+            return `KeePassDatabase { closed: ${id === 0}, name: ${stringifyJson(this.#name(id))}, entries: ${this.#entryCount(id)} }`;
         }
 
         toJSON() {
-            return { closed: this.closed, name: this.#name(), entries: this.#entryCount() };
+            const id = requireHandle(this);
+            return { closed: id === 0, name: this.#name(id), entries: this.#entryCount(id) };
         }
 
-        #name() {
-            if (this.closed) return "";
+        #name(id) {
+            if (id === 0) return "";
             try {
-                return invoke(this[HANDLE], "meta", []).name;
+                return invoke(id, "meta", []).name;
             } catch {
                 return "";
             }
         }
 
-        #entryCount() {
-            if (this.closed) return 0;
+        #entryCount(id) {
+            if (id === 0) return 0;
             try {
-                return invoke(this[HANDLE], "entryCount", []);
+                return invoke(id, "entryCount", []);
             } catch {
                 return 0;
             }
@@ -135,209 +179,262 @@ function createVaelKeepass(deps) {
 
         meta() {
             arity(arguments.length, 0, 0, "meta");
-            return invokeHandle(this[HANDLE], "meta", []);
+            return invokeHandle(requireHandle(this), "meta", []);
         }
 
         save(credentials, options) {
             arity(arguments.length, 1, 2, "save");
-            return save(this[HANDLE], credentials, options).then(decode);
+            return wrapPromise(save(requireHandle(this), credentials, options), (outcome) => {
+                const bytes = decode(outcome);
+                // Prevent Promise resolution (Get(bytes, "then")) from walking up to Object.prototype.then.
+                defineOwn(bytes, "then", undefined, false, false, false);
+                return bytes;
+            });
         }
 
         saveSync(credentials, options) {
             arity(arguments.length, 1, 2, "saveSync");
-            return decode(saveSync(this[HANDLE], credentials, options));
+            return decode(saveSync(requireHandle(this), credentials, options));
         }
 
         saveFile(path, credentials, options) {
             arity(arguments.length, 2, 3, "saveFile");
-            return saveFile(this[HANDLE], path, credentials, options).then(decode);
+            return wrapPromise(saveFile(requireHandle(this), path, credentials, options), decode);
         }
 
         saveFileSync(path, credentials, options) {
             arity(arguments.length, 2, 3, "saveFileSync");
-            return decode(saveFileSync(this[HANDLE], path, credentials, options));
+            return decode(saveFileSync(requireHandle(this), path, credentials, options));
         }
 
         rootGroup() {
             arity(arguments.length, 0, 0, "rootGroup");
-            return invokeHandle(this[HANDLE], "rootGroup", []);
+            return invokeHandle(requireHandle(this), "rootGroup", []);
         }
 
         findEntryByPath(path, query) {
             arity(arguments.length, 1, 2, "findEntryByPath");
-            return invokeHandle(this[HANDLE], "findEntryByPath", [path, query]);
+            return invokeHandle(requireHandle(this), "findEntryByPath", [path, query]);
         }
 
         findGroupByPath(path, query) {
             arity(arguments.length, 1, 2, "findGroupByPath");
-            return invokeHandle(this[HANDLE], "findGroupByPath", [path, query]);
+            return invokeHandle(requireHandle(this), "findGroupByPath", [path, query]);
         }
 
         findByUuid(uuid) {
             arity(arguments.length, 1, 1, "findByUuid");
-            return invokeHandle(this[HANDLE], "findByUuid", [uuid]);
+            return invokeHandle(requireHandle(this), "findByUuid", [uuid]);
         }
 
         listEntries(options) {
             arity(arguments.length, 0, 1, "listEntries");
-            return invokeHandle(this[HANDLE], "listEntries", [options]);
+            return invokeHandle(requireHandle(this), "listEntries", [options]);
         }
 
         listGroups(options) {
             arity(arguments.length, 0, 1, "listGroups");
-            return invokeHandle(this[HANDLE], "listGroups", [options]);
+            return invokeHandle(requireHandle(this), "listGroups", [options]);
         }
 
         search(query, options) {
             arity(arguments.length, 1, 2, "search");
-            return invokeHandle(this[HANDLE], "search", [query, options]);
+            return invokeHandle(requireHandle(this), "search", [query, options]);
         }
 
         createGroup(parentUuid, input) {
             arity(arguments.length, 2, 2, "createGroup");
-            return invokeHandle(this[HANDLE], "createGroup", [parentUuid, input]);
+            return invokeHandle(requireHandle(this), "createGroup", [parentUuid, input]);
         }
 
         renameGroup(uuid, name) {
             arity(arguments.length, 2, 2, "renameGroup");
-            return invokeHandle(this[HANDLE], "renameGroup", [uuid, name]);
+            return invokeHandle(requireHandle(this), "renameGroup", [uuid, name]);
         }
 
         createEntry(groupUuid, input) {
             arity(arguments.length, 2, 2, "createEntry");
-            return invokeHandle(this[HANDLE], "createEntry", [groupUuid, input]);
+            return invokeHandle(requireHandle(this), "createEntry", [groupUuid, input]);
         }
 
         updateEntry(uuid, patch) {
             arity(arguments.length, 2, 2, "updateEntry");
-            return invokeHandle(this[HANDLE], "updateEntry", [uuid, patch]);
+            return invokeHandle(requireHandle(this), "updateEntry", [uuid, patch]);
         }
 
         setField(uuid, field) {
             arity(arguments.length, 2, 2, "setField");
-            return invokeHandle(this[HANDLE], "setField", [uuid, field]);
+            return invokeHandle(requireHandle(this), "setField", [uuid, field]);
         }
 
         removeField(uuid, key) {
             arity(arguments.length, 2, 2, "removeField");
-            return invokeHandle(this[HANDLE], "removeField", [uuid, key]);
+            return invokeHandle(requireHandle(this), "removeField", [uuid, key]);
         }
 
         setAttachment(uuid, name, data, options) {
             arity(arguments.length, 3, 4, "setAttachment");
-            return invokeHandle(this[HANDLE], "setAttachment", [uuid, name, data, options]);
+            return invokeHandle(requireHandle(this), "setAttachment", [uuid, name, data, options]);
         }
 
         removeAttachment(uuid, name) {
             arity(arguments.length, 2, 2, "removeAttachment");
-            return invokeHandle(this[HANDLE], "removeAttachment", [uuid, name]);
+            return invokeHandle(requireHandle(this), "removeAttachment", [uuid, name]);
         }
 
         revealPassword(uuid) {
             arity(arguments.length, 1, 1, "revealPassword");
-            return invokeHandle(this[HANDLE], "revealPassword", [uuid]);
+            return invokeHandle(requireHandle(this), "revealPassword", [uuid]);
         }
 
         revealField(uuid, key) {
             arity(arguments.length, 2, 2, "revealField");
-            return invokeHandle(this[HANDLE], "revealField", [uuid, key]);
+            return invokeHandle(requireHandle(this), "revealField", [uuid, key]);
         }
 
         revealAttachment(uuid, name) {
             arity(arguments.length, 2, 2, "revealAttachment");
-            return decode(revealAttachment(this[HANDLE], uuid, name));
+            return decode(revealAttachment(requireHandle(this), uuid, name));
         }
 
         history(uuid) {
             arity(arguments.length, 1, 1, "history");
-            return invokeHandle(this[HANDLE], "history", [uuid]);
+            return invokeHandle(requireHandle(this), "history", [uuid]);
         }
 
         restoreHistory(uuid, index) {
             arity(arguments.length, 2, 2, "restoreHistory");
-            return invokeHandle(this[HANDLE], "restoreHistory", [uuid, index]);
+            return invokeHandle(requireHandle(this), "restoreHistory", [uuid, index]);
         }
 
         totp(uuid, timestamp) {
             arity(arguments.length, 1, 2, "totp");
-            return invokeHandle(this[HANDLE], "totp", [uuid, timestamp]);
+            return invokeHandle(requireHandle(this), "totp", [uuid, timestamp]);
         }
 
         setOtp(uuid, uri) {
             arity(arguments.length, 2, 2, "setOtp");
-            return invokeHandle(this[HANDLE], "setOtp", [uuid, uri]);
+            return invokeHandle(requireHandle(this), "setOtp", [uuid, uri]);
         }
 
         setOtpParams(uuid, params) {
             arity(arguments.length, 2, 2, "setOtpParams");
-            return invokeHandle(this[HANDLE], "setOtpParams", [uuid, params]);
+            return invokeHandle(requireHandle(this), "setOtpParams", [uuid, params]);
         }
 
         clearOtp(uuid) {
             arity(arguments.length, 1, 1, "clearOtp");
-            return invokeHandle(this[HANDLE], "clearOtp", [uuid]);
+            return invokeHandle(requireHandle(this), "clearOtp", [uuid]);
         }
 
         move(uuid, newParentUuid) {
             arity(arguments.length, 2, 2, "move");
-            return invokeHandle(this[HANDLE], "move", [uuid, newParentUuid]);
+            return invokeHandle(requireHandle(this), "move", [uuid, newParentUuid]);
         }
 
         deleteEntry(uuid, options) {
             arity(arguments.length, 1, 2, "deleteEntry");
-            return invokeHandle(this[HANDLE], "deleteEntry", [uuid, options]);
+            return invokeHandle(requireHandle(this), "deleteEntry", [uuid, options]);
         }
 
         deleteGroup(uuid, options) {
             arity(arguments.length, 1, 2, "deleteGroup");
-            return invokeHandle(this[HANDLE], "deleteGroup", [uuid, options]);
+            return invokeHandle(requireHandle(this), "deleteGroup", [uuid, options]);
         }
 
         emptyRecycleBin() {
             arity(arguments.length, 0, 0, "emptyRecycleBin");
-            return invokeHandle(this[HANDLE], "emptyRecycleBin", []);
+            return invokeHandle(requireHandle(this), "emptyRecycleBin", []);
         }
 
         merge(other, strategy) {
             arity(arguments.length, 2, 2, "merge");
-            if (!(other instanceof Database)) {
+            const id = requireHandle(this);
+            if (
+                other === null ||
+                typeof other !== "object" ||
+                weakMapGet(knownDatabases, other) !== true
+            ) {
                 throw new makeTypeError("merge requires a Database");
             }
-            return invokeHandle(this[HANDLE], "merge", [other[HANDLE], strategy]);
+            const otherHandle = weakMapGet(vaultIds, other);
+            return invokeHandle(id, "merge", [
+                otherHandle === undefined ? 0 : otherHandle,
+                strategy,
+            ]);
         }
     }
-    defineOwn(Database.prototype, Symbol.toStringTag, "KeePassDatabase", false, false);
+    defineOwn(Database.prototype, toStringTag, "KeePassDatabase", false, false);
+    // Prevent Promise resolution (Get(db, "then")) from walking up to Object.prototype.then.
+    defineOwn(Database.prototype, "then", undefined, false, false, false);
     freeze(Database.prototype);
     freeze(Database);
+
+    // Bridge host promises into a pristine bootstrap Promise without consulting
+    // mutable Promise[Symbol.species] or returning payloads through derived promises.
+    function wrapPromise(hostPromise, transform) {
+        return new PromiseCtor((resolve, reject) => {
+            if (typeof hostPromise === "string") {
+                try {
+                    resolve(transform(hostPromise));
+                } catch (err) {
+                    reject(err);
+                }
+                return;
+            }
+            // Short-circuit SpeciesConstructor(hostPromise, %Promise%) at Step 2 so
+            // promiseThen never reads mutable Promise[Symbol.species].
+            defineOwn(hostPromise, "constructor", undefined, false, false, false);
+            promiseThen(
+                hostPromise,
+                (outcome) => {
+                    let value;
+                    try {
+                        value = transform(outcome);
+                    } catch (err) {
+                        reject(err);
+                        return;
+                    }
+                    resolve(value);
+                },
+                (err) => {
+                    reject(err);
+                },
+            );
+        });
+    }
+
+    function wrapDatabasePromise(hostPromise) {
+        return wrapPromise(hostPromise, (outcome) => new Database(kConstruct, decode(outcome)));
+    }
 
     function create(options) {
         arity(arguments.length, 0, 1, "create");
         const handle = invoke(0, "create", [options]);
-        return new Database(HANDLE, handle);
+        return new Database(kConstruct, handle);
     }
 
     function openBytes(bytes, credentials, options) {
         arity(arguments.length, 2, 3, "open");
-        return open(bytes, credentials, options).then(
-            (outcome) => new Database(HANDLE, decode(outcome)),
-        );
+        return wrapDatabasePromise(open(bytes, credentials, options));
     }
 
     function openBytesSync(bytes, credentials, options) {
         arity(arguments.length, 2, 3, "openSync");
-        return new Database(HANDLE, decode(call(0, "open", [bytes, credentials, options])));
+        return new Database(kConstruct, decode(call(0, "open", [bytes, credentials, options])));
     }
 
     function openFilePath(path, credentials, options) {
         arity(arguments.length, 2, 3, "openFile");
-        return openFile(path, credentials, options).then(
-            (outcome) => new Database(HANDLE, decode(outcome)),
-        );
+        return wrapDatabasePromise(openFile(path, credentials, options));
     }
 
     function openFilePathSync(path, credentials, options) {
         arity(arguments.length, 2, 3, "openFileSync");
-        return new Database(HANDLE, decode(call(0, "openFile", [path, credentials, options])));
+        return new Database(
+            kConstruct,
+            decode(call(0, "openFile", [path, credentials, options])),
+        );
     }
 
     function parseOtpUri(uri) {

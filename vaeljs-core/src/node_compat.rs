@@ -15,7 +15,7 @@ use std::rc::Rc;
 #[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
 use std::time::Instant;
 use std::time::{Duration, SystemTime};
@@ -4797,9 +4797,39 @@ async fn op_node_web_fetch_read(
     ))
 }
 
+#[op2(reentrant)]
+fn op_node_load_lazy_group<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    #[string] group: &str,
+) -> Result<v8::Local<'s, v8::Value>, NodeOpError> {
+    let Some(src) = vaeljs_node_core::lazy_node_group_source(group, true) else {
+        return Err(NodeOpError::type_err(format!(
+            "unknown or unsupported node module group: {group}"
+        )));
+    };
+    crate::builtins::eval_static_v8(scope, src, group)
+        .map_err(|msg| NodeOpError::new("Error", None, msg))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[op2(reentrant)]
+fn op_node_load_worker_host<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+) -> Result<v8::Local<'s, v8::Value>, NodeOpError> {
+    crate::builtins::eval_static_v8(
+        scope,
+        crate::worker_threads::HOST_INSTALLER_SOURCE,
+        "worker_threads host",
+    )
+    .map_err(|msg| NodeOpError::new("Error", None, msg))
+}
+
 deno_core::extension!(
     vaeljs_node_compat,
     ops = [
+        op_node_load_lazy_group,
+        #[cfg(not(target_arch = "wasm32"))]
+        op_node_load_worker_host,
         op_node_path_info,
         op_node_path_join,
         op_node_path_resolve,
@@ -5853,10 +5883,13 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     ("node:worker_threads", WORKER_THREADS_EXPORTS),
 ];
 
-fn build_v8_node_bootstrap() -> String {
-    let web_fetch_available = cfg!(all(feature = "vael-fetch", not(target_arch = "wasm32")));
-    format!(
-        r#"(() => {{
+fn build_v8_node_bootstrap() -> &'static str {
+    static BOOTSTRAP: OnceLock<&'static str> = OnceLock::new();
+    BOOTSTRAP.get_or_init(|| {
+        let web_fetch_available = cfg!(all(feature = "vael-fetch", not(target_arch = "wasm32")));
+        Box::leak(
+            format!(
+                r#"(() => {{
     const ops = Deno.core.ops;
     const refOpPromise = Deno.core.refOpPromise;
     const unrefOpPromise = Deno.core.unrefOpPromise;
@@ -6102,6 +6135,8 @@ fn build_v8_node_bootstrap() -> String {
         hasFsPromises: true,
         hasAsyncZlib: true,
         hasAsyncCrypto: true,
+        refOpPromise,
+        unrefOpPromise,
         pathInfo: ops.op_node_path_info,
         pathJoin: ops.op_node_path_join,
         pathResolve: ops.op_node_path_resolve,
@@ -6483,17 +6518,101 @@ fn build_v8_node_bootstrap() -> String {
     // values during factory initialization rather than probing the record later.
     host.createRequire = undefined;
     Object.freeze(host);
-    return ({factory})(host);
+    const setReportExceptionCallback = typeof Deno.core.setReportExceptionCallback === "function"
+        ? Deno.core.setReportExceptionCallback.bind(Deno.core)
+        : null;
+    const wtIntrinsics = Object.freeze({{
+        apply: Reflect.apply,
+        weakMapGet: WeakMap.prototype.get,
+        weakMapSet: WeakMap.prototype.set,
+        weakMapHas: WeakMap.prototype.has,
+        WeakMapCtor: WeakMap,
+        MapCtor: Map,
+        mapGet: Map.prototype.get,
+        mapSet: Map.prototype.set,
+        arrayIsArray: Array.isArray,
+        objectKeys: Object.keys,
+        objectCreate: Object.create,
+        objectFreeze: Object.freeze,
+        objectProto: Object.prototype,
+        getPrototypeOf: Object.getPrototypeOf,
+        setPrototypeOf: Object.setPrototypeOf,
+        jsonStringify: JSON.stringify,
+        stringOf: String,
+        defineProperty: Object.defineProperty,
+        hasOwnProperty: Object.prototype.hasOwnProperty,
+        ErrorCtor: Error,
+        TypeErrorCtor: TypeError,
+        PromiseCtor: Promise,
+        promiseResolve: Promise.resolve,
+        promiseReject: Promise.reject,
+        promiseThen: Promise.prototype.then,
+        mathFloor: Math.floor,
+        numberIsFinite: Number.isFinite,
+        numberIsSafeInteger: Number.isSafeInteger,
+    }});
+    const root = ({factory})(host, ops.op_node_load_lazy_group);
+    const eventsMod = root["node:events"];
+    const eventEmitterCtor = eventsMod.EventEmitter;
+    const wtEnv = Object.freeze({{
+        __proto__: null,
+        ops,
+        unrefOpPromise,
+        setReportExceptionCallback,
+        EventEmitterCtor: eventEmitterCtor,
+        listenerCountIntrinsic: eventEmitterCtor.prototype.listenerCount,
+        onceIntrinsic: eventEmitterCtor.prototype.once,
+        queueMicrotaskFn: typeof queueMicrotask === "function" ? queueMicrotask : null,
+        intrinsics: wtIntrinsics,
+    }});
+    Object.defineProperty(root, "__vaelWorkerEnv", {{
+        value: wtEnv,
+        enumerable: false,
+        configurable: true,
+        writable: false,
+    }});
+    Object.defineProperty(root, "__vaelLoadWorkerHost", {{
+        value: ops.op_node_load_worker_host,
+        enumerable: false,
+        configurable: true,
+        writable: false,
+    }});
+    return root;
 }})();
 "#,
-        factory = vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE,
-        cjs_hook = ""
-    )
+                factory = vaeljs_node_core::NODE_COMPAT_CORE_FACTORY_SOURCE,
+                cjs_hook = ""
+            )
+            .into_boxed_str(),
+        )
+    })
 }
+
+/// Internal ESM module providing bootstrap-captured `node:*` lookup only to
+/// lazy `node:*` built-in facades.
+pub(crate) const NODE_INTERNAL_REGISTRY_SPECIFIER: &str = "vael-node-internal:registry";
 
 /// Temporary global carrying the constructed `node:*` module map during
 /// [`install`]. Always deleted before `install` returns.
 pub(crate) const NODE_BOOTSTRAP_GLOBAL: &str = "__vaelNativeNodeModules";
+
+/// Returns the cached lazy ESM facade source for `specifier`, or `None`.
+pub(crate) fn facade_source(specifier: &str) -> Option<&'static str> {
+    static FACADE_MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    let map = FACADE_MAP.get_or_init(|| {
+        let mut out = HashMap::with_capacity(MODULE_SPECS.len());
+        for &(spec, export_names) in MODULE_SPECS {
+            let names: Vec<&str> = export_names.iter().map(|s| s.as_str()).collect();
+            let get_expr = format!("_get({})", crate::builtins::js_string(spec));
+            let body = crate::runtime::build_esm_facade(&get_expr, &names, true);
+            let full =
+                format!("import {{ _get }} from \"{NODE_INTERNAL_REGISTRY_SPECIFIER}\";\n{body}");
+            out.insert(spec, Box::leak(full.into_boxed_str()) as &'static str);
+        }
+        out
+    });
+    map.get(specifier).copied()
+}
 
 /// Replaces this runtime's owned `process.env` snapshot.
 ///
@@ -6512,49 +6631,6 @@ pub(crate) fn install_process_env(js: &mut JsRuntime, entries: HashMap<String, S
     op_state.borrow_mut::<NodeProcessState>().env = Some(entries);
 }
 
-/// Reports whether this runtime was created for a `node:worker_threads` worker.
-///
-/// Reads the `isMainThread` export that
-/// [`crate::worker_threads::install`] patched into the shared module. Runs
-/// while [`NODE_BOOTSTRAP_GLOBAL`] is still installed.
-#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
-fn is_worker_runtime(js: &mut JsRuntime) -> Result<bool, String> {
-    let value = js
-        .execute_script(
-            "<vaeljs:node-worker-probe>",
-            format!(
-                r#"(function () {{
-  const root = globalThis.{NODE_BOOTSTRAP_GLOBAL};
-  const module = root && root["node:worker_threads"];
-  return module ? module.isMainThread === false : false;
-}})()"#
-            ),
-        )
-        .map_err(|err| err.to_string())?;
-    let context = js.main_context();
-    v8::scope!(let scope, js.v8_isolate());
-    let context_local = v8::Local::new(scope, context);
-    let scope = &mut v8::ContextScope::new(scope, context_local);
-    let value = v8::Local::new(scope, value);
-    Ok(value.is_true())
-}
-
-fn freeze_node_module(js: &mut JsRuntime) -> Result<(), String> {
-    js.execute_script(
-        "<vaeljs:freeze-node-module>",
-        format!(
-            r#"(function () {{
-  const root = globalThis.{NODE_BOOTSTRAP_GLOBAL};
-  const moduleObj = root && root["node:module"];
-  if (moduleObj && !Object.isFrozen(moduleObj)) Object.freeze(moduleObj);
-  return true;
-}})()"#
-        ),
-    )
-    .map(|_| ())
-    .map_err(|err| err.to_string())
-}
-
 /// Removes [`NODE_BOOTSTRAP_GLOBAL`] from `globalThis`.
 fn remove_node_bootstrap_global(js: &mut JsRuntime) -> Result<(), String> {
     let context = js.main_context();
@@ -6570,13 +6646,13 @@ fn remove_node_bootstrap_global(js: &mut JsRuntime) -> Result<(), String> {
     Ok(())
 }
 
-/// Installs [`ProcessExitState`] in `OpState`, constructs every supported `node:*` module
-/// objects inside an isolated closure, and eagerly registers and evaluates an
-/// ESM facade with named + default exports for each.
+/// Installs [`ProcessExitState`] in `OpState`, constructs core `node:*` module
+/// objects inside an isolated closure, registers the internal lazy registry,
+/// and marks all supported `node:*` specifiers for on-demand ESM loading.
 ///
-/// When `node_globals` is true, [`install_globals`] runs after the facades are
-/// registered and before [`NODE_BOOTSTRAP_GLOBAL`] is deleted, so user code and
-/// later `npm:` evaluation see the globals and the bootstrap key does not leak.
+/// When `node_globals` is true, [`install_globals`] runs after registration
+/// and before [`NODE_BOOTSTRAP_GLOBAL`] is deleted, so user code and later
+/// `npm:` evaluation see the globals and the bootstrap key does not leak.
 pub(crate) fn install(
     js: &mut JsRuntime,
     exit_state: Rc<RefCell<ProcessExitState>>,
@@ -6589,8 +6665,6 @@ pub(crate) fn install(
     let modules_val = js
         .execute_script("<vaeljs:node>", build_v8_node_bootstrap())
         .map_err(|err| err.to_string())?;
-
-    let mut facades: Vec<(&'static str, String)> = Vec::with_capacity(MODULE_SPECS.len());
 
     {
         let context = js.main_context();
@@ -6619,7 +6693,7 @@ pub(crate) fn install(
         js.op_state().borrow_mut().put(WebFetchTable {
             shared: WebFetchShared::new(local_limit, Some(tree_budget)),
         });
-        is_worker_runtime(js)?
+        crate::worker_threads::is_worker()
     };
     #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
     let is_worker = {
@@ -6655,59 +6729,23 @@ pub(crate) fn install(
 
     if enable_cjs {
         crate::npm_cjs::install_runtime(js)?;
-    } else {
-        freeze_node_module(js)?;
     }
 
-    {
-        let context = js.main_context();
-        v8::scope!(let scope, js.v8_isolate());
-        let context_local = v8::Local::new(scope, context);
-        let scope = &mut v8::ContextScope::new(scope, context_local);
-        let global = scope.get_current_context().global(scope);
-        let bootstrap_key = v8::String::new(scope, NODE_BOOTSTRAP_GLOBAL)
-            .ok_or_else(|| "cannot allocate node compat bootstrap key".to_owned())?;
-        let root_val = global
-            .get(scope, bootstrap_key.into())
-            .ok_or_else(|| "missing node compat bootstrap global".to_owned())?;
-        let root_obj = v8::Local::<v8::Object>::try_from(root_val)
-            .map_err(|_| "node compat bootstrap did not return an object".to_owned())?;
-
-        for &(specifier, export_names) in MODULE_SPECS {
-            let key = v8::String::new(scope, specifier)
-                .ok_or_else(|| format!("cannot allocate key for {specifier}"))?;
-            let mod_val = root_obj
-                .get(scope, key.into())
-                .ok_or_else(|| format!("missing module object for {specifier}"))?;
-            let mod_obj = v8::Local::<v8::Object>::try_from(mod_val)
-                .map_err(|_| format!("module {specifier} is not an object"))?;
-
-            let mut names = Vec::with_capacity(export_names.len());
-            for &name in export_names {
-                let prop_key = v8::String::new(scope, name.as_str())
-                    .ok_or_else(|| format!("cannot allocate export key {}", name.as_str()))?;
-                if mod_obj.has_own_property(scope, prop_key.into()) != Some(true) {
-                    return Err(format!("missing export {} on {specifier}", name.as_str()));
-                }
-                names.push(name.as_str());
+    static REGISTRY_CODE: &str =
+        "const _get = globalThis.__vaelNativeNodeModules.__vaelGetBuiltin;\nexport { _get };\n";
+    let mut register_result = crate::runtime::register_native_esm_module(
+        js,
+        NODE_INTERNAL_REGISTRY_SPECIFIER,
+        deno_core::ModuleCodeString::from_static(REGISTRY_CODE),
+    );
+    if register_result.is_ok() {
+        for &(specifier, _) in MODULE_SPECS {
+            if let Err(err) = crate::runtime::register_native_esm_alias(js, specifier) {
+                register_result = Err(err);
+                break;
             }
-            let global_expr = format!(
-                "globalThis.{NODE_BOOTSTRAP_GLOBAL}[{}]",
-                crate::builtins::js_string(specifier)
-            );
-            facades.push((
-                specifier,
-                crate::runtime::build_esm_facade(&global_expr, &names, true),
-            ));
         }
     }
-
-    let register_result = (|| -> Result<(), String> {
-        for (specifier, facade) in facades {
-            crate::runtime::register_native_esm_module(js, specifier, facade)?;
-        }
-        Ok(())
-    })();
     let web_globals_result = install_web_globals(js);
     #[cfg(not(target_arch = "wasm32"))]
     let globals_result = if node_globals {
@@ -6730,10 +6768,16 @@ pub(crate) fn install(
 
 /// Copies default Web / WinterCG globals from [`NODE_BOOTSTRAP_GLOBAL`] onto `globalThis`.
 fn install_web_globals(js: &mut JsRuntime) -> Result<(), String> {
-    let source = format!(
-        "({factory})(globalThis.{NODE_BOOTSTRAP_GLOBAL})",
-        factory = vaeljs_node_core::WEB_GLOBALS_INSTALL_SOURCE,
-    );
+    static SCRIPT: OnceLock<&'static str> = OnceLock::new();
+    let source: &'static str = SCRIPT.get_or_init(|| {
+        Box::leak(
+            format!(
+                "({factory})(globalThis.{NODE_BOOTSTRAP_GLOBAL})",
+                factory = vaeljs_node_core::WEB_GLOBALS_INSTALL_SOURCE,
+            )
+            .into_boxed_str(),
+        )
+    });
     js.execute_script("<vaeljs:web-globals>", source)
         .map(|_| ())
         .map_err(|err| err.to_string())
@@ -6746,10 +6790,16 @@ fn install_web_globals(js: &mut JsRuntime) -> Result<(), String> {
 /// is used.
 #[cfg(not(target_arch = "wasm32"))]
 fn install_globals(js: &mut JsRuntime) -> Result<(), String> {
-    let source = format!(
-        "({factory})(globalThis.{NODE_BOOTSTRAP_GLOBAL})",
-        factory = vaeljs_node_core::NODE_GLOBALS_INSTALL_SOURCE,
-    );
+    static SCRIPT: OnceLock<&'static str> = OnceLock::new();
+    let source: &'static str = SCRIPT.get_or_init(|| {
+        Box::leak(
+            format!(
+                "({factory})(globalThis.{NODE_BOOTSTRAP_GLOBAL})",
+                factory = vaeljs_node_core::NODE_GLOBALS_INSTALL_SOURCE,
+            )
+            .into_boxed_str(),
+        )
+    });
     js.execute_script("<vaeljs:node-globals>", source)
         .map(|_| ())
         .map_err(|err| err.to_string())

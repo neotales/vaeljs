@@ -227,7 +227,7 @@
                     throw err;
                 }
                 this.end.publish(context);
-                return Promise.resolve(promise).then(
+                return bootPromiseResolve(promise).then(
                     (result) => {
                         context.result = result;
                         this.asyncStart.runStores(context, () => {

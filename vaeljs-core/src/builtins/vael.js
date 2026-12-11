@@ -83,6 +83,16 @@
     const mapSet = Function.prototype.call.bind(Map.prototype.set);
     const mapDelete = Function.prototype.call.bind(Map.prototype.delete);
     const mapForEachEntry = Function.prototype.call.bind(Map.prototype.forEach);
+    const makeWeakMap = WeakMap;
+    const weakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
+    const weakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);
+    const weakMapHas = Function.prototype.call.bind(WeakMap.prototype.has);
+    const weakMapDelete = Function.prototype.call.bind(WeakMap.prototype.delete);
+    const makePromise = Promise;
+    const promiseThen = Function.prototype.call.bind(Promise.prototype.then);
+    const weakSetAdd = Function.prototype.call.bind(WeakSet.prototype.add);
+    const weakSetHas = Function.prototype.call.bind(WeakSet.prototype.has);
+    const weakSetDelete = Function.prototype.call.bind(WeakSet.prototype.delete);
     const makeError = Error;
     const makeTypeError = TypeError;
     const makeRangeError = RangeError;
@@ -96,12 +106,18 @@
     // captured or used: it calls `Symbol.species`, which could pass the private
     // snapshot buffer to user JavaScript and re-enter the module. Range copies
     // go through the native slice op instead.
+    const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
     const typedArraySet = Function.prototype.call.bind(Uint8Array.prototype.set);
+    const uint8Slice = Function.prototype.call.bind(Uint8Array.prototype.slice);
     // `%TypedArray%.prototype.indexOf` validates attached and in-bounds state
     // (including for resizable-ArrayBuffer views) in O(1) when passed `Infinity`
     // as `fromIndex`, without consulting prototype mutations or reading elements.
-    const typedArrayIndexOf = Function.prototype.call.bind(
-        Object.getPrototypeOf(Uint8Array.prototype).indexOf,
+    const typedArrayIndexOf = Function.prototype.call.bind(typedArrayProto.indexOf);
+    const typedArrayByteLength = Function.prototype.call.bind(
+        Object.getOwnPropertyDescriptor(typedArrayProto, "byteLength").get,
+    );
+    const typedArrayToStringTag = Function.prototype.call.bind(
+        Object.getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag).get,
     );
 
     // The shared `chars` module is a native V8 object installed by Rust before
@@ -3724,42 +3740,96 @@
     // This block is evaluated inside the `vael.js` IIFE before user code. It is
     // wrapped in its own scope so its captured intrinsics do not collide with the
     // other built-in modules.
-    // __VAEL_PATH_IMPL__
+    // Lazy factory loader & bootstrap-captured environment.
+    // All built-in factories capture their ops and intrinsics through `vaelEnv`
+    // at bootstrap time, before user code or host overrides run.
+    const engine = "vael";
+    let testEnsureHandler = null;
+    const vaelCore = Deno.core;
+    const vaelOps = vaelCore.ops;
+    const coreIsPromise = vaelCore.isPromise;
+    const coreCreateTimer = vaelCore.createTimer;
+    const coreCancelTimer = vaelCore.cancelTimer;
+    const corePrint = vaelCore.print;
+    const coreSetUnhandledRejectionHandler = vaelCore.setUnhandledPromiseRejectionHandler;
+    const coreEventLoopHasMoreWork = vaelCore.eventLoopHasMoreWork;
+    const opVaelLoadFactory = vaelOps.op_vael_load_factory;
 
-    // __VAEL_ASSERT_IMPL__
-    // __VAEL_ANSI_IMPL__
-    // __VAEL_ARCHIVE_IMPL__
-    // __VAEL_KEEPASS_IMPL__
-    // __VAEL_SLICES_IMPL__
-    // __VAEL_DB_IMPL__
-    // __VAEL_ENV_IMPL__
-    // __VAEL_DOTENV_IMPL__
-    // __VAEL_EXEC_IMPL__
-    // __VAEL_FETCH_IMPL__
-    // __VAEL_FMT_IMPL__
-    // __VAEL_FS_ACL_IMPL__
-    // __VAEL_HTML_IMPL__
-    // __VAEL_TEMPLATE_IMPL__
-    // __VAEL_UNIX_IMPL__
-    // __VAEL_LINUX_IMPL__
-    // __VAEL_DARWIN_IMPL__
-    // __VAEL_FREEBSD_IMPL__
-    // __VAEL_OS_FACADES_IMPL__
-    // __VAEL_WIN32_IMPL__
+    const vaelObjectFacade = freeze({
+        __proto__: null,
+        create: Object.create,
+        defineProperty,
+        entries: Object.entries,
+        freeze,
+        getOwnPropertyDescriptor: Object.getOwnPropertyDescriptor,
+        getOwnPropertyNames: Object.getOwnPropertyNames,
+        getOwnPropertySymbols: Object.getOwnPropertySymbols,
+        getPrototypeOf: Object.getPrototypeOf,
+        hasOwn: Object.hasOwn,
+        is: Object.is,
+        keys: Object.keys,
+        prototype: Object.prototype,
+        setPrototypeOf: Object.setPrototypeOf,
+    });
+    const vaelMathFacade = freeze({
+        __proto__: null,
+        abs: Math.abs,
+        ceil: Math.ceil,
+        floor: Math.floor,
+        log: Math.log,
+        log10: Math.log10,
+        max: Math.max,
+        min: Math.min,
+        pow: Math.pow,
+        random: Math.random,
+        round: Math.round,
+        sqrt: Math.sqrt,
+        trunc: Math.trunc,
+    });
+    const vaelJsonFacade = freeze({
+        __proto__: null,
+        parse: JSON.parse,
+        stringify: JSON.stringify,
+    });
+    const vaelReflectFacade = freeze({
+        __proto__: null,
+        apply: Reflect.apply,
+        construct: Reflect.construct,
+        ownKeys: Reflect.ownKeys,
+    });
+    const NativeSymbolCtor = Symbol;
+    const vaelSymbolFacade = (() => {
+        const sym = (...args) => Reflect.apply(NativeSymbolCtor, undefined, args);
+        sym.asyncDispose = NativeSymbolCtor.asyncDispose;
+        sym.asyncIterator = NativeSymbolCtor.asyncIterator;
+        sym.dispose = NativeSymbolCtor.dispose;
+        sym.for = NativeSymbolCtor.for.bind(NativeSymbolCtor);
+        sym.hasInstance = NativeSymbolCtor.hasInstance;
+        sym.iterator = NativeSymbolCtor.iterator;
+        sym.species = NativeSymbolCtor.species;
+        sym.toStringTag = NativeSymbolCtor.toStringTag;
+        sym.prototype = NativeSymbolCtor.prototype;
+        return freeze(sym);
+    })();
+    const vaelObjectKeys = vaelObjectFacade.keys;
+    const vaelHasOwn = vaelObjectFacade.hasOwn;
+    const bootDeno = freeze({
+        core: freeze({
+            ops: vaelOps,
+            isPromise: coreIsPromise,
+            createTimer: coreCreateTimer,
+            cancelTimer: coreCancelTimer,
+            print: corePrint,
+            setUnhandledPromiseRejectionHandler: coreSetUnhandledRejectionHandler,
+            eventLoopHasMoreWork: coreEventLoopHasMoreWork,
+        }),
+    });
 
-    // __VAEL_TEST_IMPL__
-    const testModule = testHarness.module;
-    const testEnsureHandler = testHarness.ensureHandler;
+    const lazyBuilders = new Map();
+    const lazyMemberGroups = new Map();
+    const builtLazyGroups = new Map();
 
-    // __VAEL_ERROR_IMPL__
-    // __VAEL_RESULTS_IMPL__
-    // __VAEL_CONCURRENCY_IMPL__
-    // __VAEL_RESILIENCE_IMPL__
-
-    // __VAEL_HTTP_IMPL__
-    // __VAEL_REDIS_IMPL__
-    // __VAEL_NATS_IMPL__
-    // __VAEL_AMQP_IMPL__
+    // __VAEL_LAZY_FACTORIES__
 
     // The key is the canonical `vael:` specifier the loader serves. A bare
     // registry name is never a key: bare imports are not built-in modules.
@@ -3768,7 +3838,7 @@
         // __VAEL_AMQP_REGISTRY_ENTRY__
         // __VAEL_ANSI_REGISTRY_ENTRY__
         // __VAEL_ARCHIVE_REGISTRY_ENTRY__
-        ["vael:assert", assert],
+        ["vael:assert", null],
         // __VAEL_NATIVE_ENTRIES__
         // __VAEL_CONCURRENCY_REGISTRY_ENTRY__
         ["vael:console", consoleModule],
@@ -3784,7 +3854,7 @@
         // __VAEL_FMT_REGISTRY_ENTRIES__
         // __VAEL_FREEBSD_REGISTRY_ENTRIES__
         ["vael:fs", fs],
-        ["vael:fs/acl", fsAcl],
+        ["vael:fs/acl", null],
         // __VAEL_HTML_REGISTRY_ENTRY__
         // __VAEL_HTTP_REGISTRY_ENTRY__
         // __VAEL_KEEPASS_REGISTRY_ENTRY__
@@ -3799,7 +3869,7 @@
         ["vael:os/signals", osSignals],
         ["vael:os/sysinfo", osSysinfo],
         ["vael:os/user", osUser],
-        ["vael:path", path],
+        ["vael:path", null],
         // __VAEL_REDIS_REGISTRY_ENTRY__
         // __VAEL_RESILIENCE_REGISTRY_ENTRIES__
         // __VAEL_RESULTS_REGISTRY_ENTRY__
@@ -3808,13 +3878,133 @@
         ["vael:stdio", stdio],
         // __VAEL_NATIVE_STRINGS_ENTRY__
         // __VAEL_TEMPLATE_REGISTRY_ENTRY__
-        ["vael:test", testModule],
+        ["vael:test", null],
         // __VAEL_UNIX_REGISTRY_ENTRIES__
         ["vael:uuid", uuid],
         ["vael:uuid/v4", uuidV4Module],
         ["vael:uuid/v7", uuidV7Module],
         // __VAEL_WIN32_REGISTRY_ENTRIES__
     ]);
+
+    const vaelCharsMod = mapGet(modules, "vael:chars");
+    const vaelCharsHost = vaelCharsMod
+        ? (() => {
+            const h = vaelObjectFacade.create(null);
+            h.toUpper = vaelCharsMod.toUpper;
+            h.toLower = vaelCharsMod.toLower;
+            return freeze(h);
+        })()
+        : undefined;
+    const vaelEnv = freeze({
+        __proto__: null,
+        Deno: bootDeno,
+        ops: vaelOps,
+        coreIsPromise,
+        coreCreateTimer,
+        coreCancelTimer,
+        observePromise: cryptoOps.op_vael_assert_observe_promise,
+        print: corePrint,
+        setUnhandledRejectionHandler: coreSetUnhandledRejectionHandler,
+        eventLoopHasMoreWork: coreEventLoopHasMoreWork,
+        defineProperty,
+        freeze,
+        makeError,
+        makeRangeError,
+        makeTypeError,
+        makeUint8Array,
+        typedArrayIndexOf,
+        typedArraySet,
+        typedArrayByteLength,
+        typedArrayToStringTag,
+        uint8Slice,
+        stringToLowerCase: lowerCase,
+        os,
+        mapGet,
+        mapSet,
+        mapDelete,
+        weakMapGet,
+        weakMapSet,
+        weakMapHas,
+        weakMapDelete,
+        weakSetAdd,
+        weakSetHas,
+        weakSetDelete,
+        promiseThen,
+        unwrapUnit,
+        engine,
+        getBuiltIn: getBuiltInModule,
+        getVaelChars: () => vaelCharsHost,
+        WeakMap: makeWeakMap,
+        Map,
+        Set,
+        Promise: makePromise,
+        Error: makeError,
+        TypeError: makeTypeError,
+        RangeError: makeRangeError,
+        Uint8Array: makeUint8Array,
+        Array,
+        Object: vaelObjectFacade,
+        Math: vaelMathFacade,
+        JSON: vaelJsonFacade,
+        Symbol: vaelSymbolFacade,
+        Reflect: vaelReflectFacade,
+        FinalizationRegistry: typeof FinalizationRegistry === "function" ? FinalizationRegistry : undefined,
+        Number,
+        String,
+    });
+
+    function ensureLazyGroup(group) {
+        if (mapGet(builtLazyGroups, group)) {
+            return;
+        }
+        const factory = opVaelLoadFactory(group);
+        const built = factory(vaelEnv);
+        if (built && typeof built === "object") {
+            let modBag = built;
+            if (vaelHasOwn(built, "modules") && built.modules && typeof built.modules === "object") {
+                modBag = built.modules;
+                if (
+                    typeof built.ensureHandler === "function" &&
+                    !testOverridden &&
+                    mapGet(lazyBuilders, "vael:test") !== undefined &&
+                    mapGet(modules, "vael:test") === null
+                ) {
+                    testEnsureHandler = built.ensureHandler;
+                }
+            }
+            const keys = vaelObjectKeys(modBag);
+            for (let i = 0; i < keys.length; i++) {
+                const k = keys[i];
+                if (
+                    mapGet(lazyMemberGroups, k) === group &&
+                    mapGet(lazyBuilders, k) !== undefined &&
+                    mapGet(modules, k) === null
+                ) {
+                    mapSet(modules, k, modBag[k]);
+                    mapDelete(lazyBuilders, k);
+                    mapDelete(lazyMemberGroups, k);
+                }
+            }
+        }
+        mapSet(builtLazyGroups, group, true);
+    }
+
+    function registerLazy(group, specifiers) {
+        const run = () => ensureLazyGroup(group);
+        for (let i = 0; i < specifiers.length; i++) {
+            const spec = specifiers[i];
+            mapSet(lazyBuilders, spec, run);
+            mapSet(lazyMemberGroups, spec, group);
+        }
+    }
+
+    registerLazy("assert", ["vael:assert"]);
+    registerLazy("path", ["vael:path"]);
+    registerLazy("test", ["vael:test"]);
+    registerLazy("fs_acl", ["vael:fs/acl"]);
+    if (typeof registerEnabledLazyGroups === "function") {
+        registerEnabledLazyGroups(registerLazy);
+    }
 
     // One canonical `vael:` specifier per built-in, in the registry's insertion
     // order. Building this from `modules` keeps the public list aligned with
@@ -3844,7 +4034,20 @@
         if (typeof name !== "string") {
             throw new makeTypeError("module name must be a string");
         }
-        if (name === "vael:test" && !testOverridden) testEnsureHandler();
+        const existing = mapGet(modules, name);
+        if (existing === undefined) {
+            return undefined;
+        }
+        if (existing === null) {
+            const builder = mapGet(lazyBuilders, name);
+            if (builder === undefined) {
+                return undefined;
+            }
+            builder();
+        }
+        if (name === "vael:test" && !testOverridden && testEnsureHandler !== null) {
+            testEnsureHandler();
+        }
         return mapGet(modules, name);
     }
 
@@ -3868,7 +4071,10 @@
         value(specifier, namespace) {
             if (specifier === "vael:test") {
                 testOverridden = true;
+                testEnsureHandler = null;
             }
+            mapDelete(lazyBuilders, specifier);
+            mapDelete(lazyMemberGroups, specifier);
             mapSet(modules, specifier, freeze({ ...namespace }));
             rebuildBuiltInList();
         },
@@ -3878,6 +4084,8 @@
     });
     defineProperty(globalThis, "__vaelDisableBuiltIn", {
         value(specifier) {
+            mapDelete(lazyBuilders, specifier);
+            mapDelete(lazyMemberGroups, specifier);
             if (mapDelete(modules, specifier)) {
                 rebuildBuiltInList();
             }
@@ -3889,7 +4097,6 @@
 
     // The engine name is `vael` for this V8 runtime. The QuickJS runtime reports
     // `vael-lite` with an empty built-in module list.
-    const engine = "vael";
 
     Object.defineProperty(globalThis, "Vael", {
         value: Object.freeze({ engine, getBuiltInModule, getBuiltInModulesList }),

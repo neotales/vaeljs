@@ -27,7 +27,8 @@ use vaeljs_std::archive::{
 };
 
 use crate::native::{
-    freeze_native, own_array_element, parse_options, set_null_proto, with_uint8_array_bytes,
+    define_own_method, freeze_native, new_null_proto_object, own_array_element, parse_options,
+    set_null_proto, with_uint8_array_bytes,
 };
 
 /// Canonical module specifier for `vael:archive`.
@@ -90,74 +91,85 @@ fn err_result<'js>(ctx: &Ctx<'js>, err: &ArchiveError) -> Result<Object<'js>> {
 /// Creates the frozen public registry object for `vael:archive`.
 pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let factory: Function<'js> = ctx.eval(FACTORY_SOURCE)?;
-    let host = Object::new(ctx.clone())?;
-    set_null_proto(ctx, &host)?;
-    host.set(
+    let host = new_null_proto_object(ctx)?;
+    define_own_method(
+        ctx,
+        &host,
         "detectFormat",
-        Function::new(ctx.clone(), host_detect_format)?
-            .with_name("detectFormat")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), host_detect_format)?,
+        1,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "packBytesSync",
-        Function::new(ctx.clone(), host_pack_bytes_sync)?
-            .with_name("packBytesSync")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), host_pack_bytes_sync)?,
+        2,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "unpackBytesSync",
-        Function::new(ctx.clone(), host_unpack_bytes_sync)?
-            .with_name("unpackBytesSync")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), host_unpack_bytes_sync)?,
+        2,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "listSync",
-        Function::new(ctx.clone(), host_list_sync)?
-            .with_name("listSync")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), host_list_sync)?,
+        2,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "list",
-        Function::new(ctx.clone(), host_list)?
-            .with_name("list")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), host_list)?,
+        2,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "readEntrySync",
-        Function::new(ctx.clone(), host_read_entry_sync)?
-            .with_name("readEntrySync")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), host_read_entry_sync)?,
+        3,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "readEntry",
-        Function::new(ctx.clone(), host_read_entry)?
-            .with_name("readEntry")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), host_read_entry)?,
+        3,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "extractSync",
-        Function::new(ctx.clone(), host_extract_sync)?
-            .with_name("extractSync")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), host_extract_sync)?,
+        3,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "extract",
-        Function::new(ctx.clone(), host_extract)?
-            .with_name("extract")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), host_extract)?,
+        3,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "createSync",
-        Function::new(ctx.clone(), host_create_sync)?
-            .with_name("createSync")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), host_create_sync)?,
+        3,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "create",
-        Function::new(ctx.clone(), host_create)?
-            .with_name("create")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), host_create)?,
+        3,
     )?;
+    freeze_native(ctx, &host)?;
     let module: Object<'js> = factory.call((host,))?;
     freeze_native(ctx, &module)?;
     Ok(module)
@@ -1265,17 +1277,6 @@ impl ModuleDef for ArchiveModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let Some(archive) = state.archive.as_ref() else {
-            return Err(rquickjs::Error::Unknown);
-        };
-        let object = archive.clone().restore(ctx)?;
-        for name in EXPORTS {
-            let value: Value<'js> = object.get(*name)?;
-            exports.export(*name, value)?;
-        }
-        Ok(())
+        super::vael::export_builtin(ctx, exports, SPECIFIER, EXPORTS, false)
     }
 }

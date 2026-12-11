@@ -16,7 +16,10 @@ use std::time::Duration;
 
 use rquickjs::{
     Array, Ctx, Exception, Function, Object, Result, String as JsString, TypedArray, Value,
-    function::Rest, module::ModuleDef, object::Property, qjs,
+    function::{Opt, Rest},
+    module::ModuleDef,
+    object::Property,
+    qjs,
 };
 use vaeljs_std::fetch::{
     DownloadOptions, DownloadProgress, DownloadResult, FetchBody, FetchError, FetchErrorCode,
@@ -25,7 +28,8 @@ use vaeljs_std::fetch::{
 };
 
 use crate::native::{
-    freeze_native, get_prototype, own_array_element, parse_options, with_uint8_array_bytes,
+    define_own_method, define_own_prop, freeze_native, get_prototype, new_null_proto_object,
+    own_array_element, parse_options, with_uint8_array_bytes,
 };
 
 /// Canonical module specifier for `vael:fetch`.
@@ -80,43 +84,56 @@ impl Drop for PropertyEnumGuard {
 /// Creates the frozen public registry object for `vael:fetch`.
 pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let factory: Function<'js> = ctx.eval(FACTORY_SOURCE)?;
-    let host = Object::new(ctx.clone())?;
-    host.set(
+    let host = new_null_proto_object(ctx)?;
+    define_own_method(
+        ctx,
+        &host,
         "fetchSync",
-        Function::new(ctx.clone(), host_fetch_sync)?
-            .with_name("fetchSync")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), host_fetch_sync)?,
+        2,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "fetchStart",
-        Function::new(ctx.clone(), host_fetch_start)?
-            .with_name("fetchStart")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), host_fetch_start)?,
+        2,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "downloadSync",
-        Function::new(ctx.clone(), host_download_sync)?
-            .with_name("downloadSync")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), host_download_sync)?,
+        3,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "downloadStart",
-        Function::new(ctx.clone(), host_download_start)?
-            .with_name("downloadStart")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), host_download_start)?,
+        3,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "cancelOp",
-        Function::new(ctx.clone(), host_cancel_op)?
-            .with_name("cancelOp")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), host_cancel_op)?,
+        2,
     )?;
-    host.set(
+    define_own_method(
+        ctx,
+        &host,
         "decodeUtf8Strict",
-        Function::new(ctx.clone(), host_decode_utf8_strict)?
-            .with_name("decodeUtf8Strict")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), host_decode_utf8_strict)?,
+        1,
     )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "boot",
+        super::vael::captured_boot_intrinsics(ctx)?,
+    )?;
+    freeze_native(ctx, &host)?;
     let module: Object<'js> = factory.call((host,))?;
     freeze_native(ctx, &module)?;
     Ok(module)
@@ -1563,10 +1580,15 @@ fn host_download_start<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Obj
     }
 }
 
-fn host_cancel_op<'js>(ctx: Ctx<'js>, op_id: f64, reason: Value<'js>) -> Result<()> {
+fn host_cancel_op<'js>(
+    ctx: Ctx<'js>,
+    op_id: f64,
+    reason: Value<'js>,
+    silent: Opt<Option<bool>>,
+) -> Result<()> {
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (ctx, op_id, reason);
+        let _ = (ctx, op_id, reason, silent);
         Ok(())
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -1578,7 +1600,9 @@ fn host_cancel_op<'js>(ctx: Ctx<'js>, op_id: f64, reason: Value<'js>) -> Result<
             return Ok(());
         };
         let pending = state.reactor.borrow_mut().cancel_op(op_id as u64);
-        if let Some(pending) = pending {
+        if !silent.0.flatten().unwrap_or(false)
+            && let Some(pending) = pending
+        {
             let reject = pending.reject.restore(&ctx)?;
             let _ = reject.call::<_, Value<'js>>((reason,));
         }
@@ -1626,18 +1650,7 @@ impl ModuleDef for FetchModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let Some(fetch) = state.fetch.as_ref() else {
-            return Err(rquickjs::Error::Unknown);
-        };
-        let object = fetch.clone().restore(ctx)?;
-        for name in EXPORTS {
-            let value: Value<'js> = object.get(*name)?;
-            exports.export(*name, value)?;
-        }
-        Ok(())
+        super::vael::export_builtin(ctx, exports, SPECIFIER, EXPORTS, false)
     }
 }
 

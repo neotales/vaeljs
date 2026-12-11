@@ -16,96 +16,94 @@ use vaeljs_std::fs::{
     RemoveOptions, WriteOptions,
 };
 
-use crate::native::{freeze_native, parse_options, throw_coded_error, with_uint8_array_bytes};
+use crate::native::{
+    define_own_method, freeze_native, parse_options, throw_coded_error, with_uint8_array_bytes,
+};
 
 const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
 
 /// Creates the frozen public registry object for `vael:fs`.
 pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let object = Object::new(ctx.clone())?;
-    object.set(
+    define_own_method(
+        ctx,
+        &object,
         "readFile",
-        Function::new(ctx.clone(), read_file)?
-            .with_name("readFile")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), read_file)?,
+        2,
     )?;
-    object.set(
+    define_own_method(
+        ctx,
+        &object,
         "readTextFile",
-        Function::new(ctx.clone(), read_text_file)?
-            .with_name("readTextFile")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), read_text_file)?,
+        2,
     )?;
-    object.set(
+    define_own_method(
+        ctx,
+        &object,
         "writeFile",
-        Function::new(ctx.clone(), write_file)?
-            .with_name("writeFile")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), write_file)?,
+        3,
     )?;
-    object.set(
+    define_own_method(
+        ctx,
+        &object,
         "writeTextFile",
-        Function::new(ctx.clone(), write_text_file)?
-            .with_name("writeTextFile")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), write_text_file)?,
+        3,
     )?;
-    object.set(
+    define_own_method(
+        ctx,
+        &object,
         "writeFileAtomic",
-        Function::new(ctx.clone(), write_file_atomic)?
-            .with_name("writeFileAtomic")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), write_file_atomic)?,
+        3,
     )?;
-    object.set(
+    define_own_method(
+        ctx,
+        &object,
         "exists",
-        Function::new(ctx.clone(), exists)?
-            .with_name("exists")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), exists)?,
+        1,
     )?;
-    object.set(
-        "stat",
-        Function::new(ctx.clone(), stat)?
-            .with_name("stat")?
-            .with_length(1)?,
-    )?;
-    object.set(
-        "lstat",
-        Function::new(ctx.clone(), lstat)?
-            .with_name("lstat")?
-            .with_length(1)?,
-    )?;
-    object.set(
+    define_own_method(ctx, &object, "stat", Function::new(ctx.clone(), stat)?, 1)?;
+    define_own_method(ctx, &object, "lstat", Function::new(ctx.clone(), lstat)?, 1)?;
+    define_own_method(
+        ctx,
+        &object,
         "readDir",
-        Function::new(ctx.clone(), read_dir)?
-            .with_name("readDir")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), read_dir)?,
+        1,
     )?;
-    object.set(
-        "mkdir",
-        Function::new(ctx.clone(), mkdir)?
-            .with_name("mkdir")?
-            .with_length(2)?,
-    )?;
-    object.set(
+    define_own_method(ctx, &object, "mkdir", Function::new(ctx.clone(), mkdir)?, 2)?;
+    define_own_method(
+        ctx,
+        &object,
         "remove",
-        Function::new(ctx.clone(), remove)?
-            .with_name("remove")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), remove)?,
+        2,
     )?;
-    object.set(
+    define_own_method(
+        ctx,
+        &object,
         "rename",
-        Function::new(ctx.clone(), rename)?
-            .with_name("rename")?
-            .with_length(2)?,
+        Function::new(ctx.clone(), rename)?,
+        2,
     )?;
-    object.set(
+    define_own_method(
+        ctx,
+        &object,
         "copyFile",
-        Function::new(ctx.clone(), copy_file)?
-            .with_name("copyFile")?
-            .with_length(3)?,
+        Function::new(ctx.clone(), copy_file)?,
+        3,
     )?;
-    object.set(
+    define_own_method(
+        ctx,
+        &object,
         "realpath",
-        Function::new(ctx.clone(), realpath)?
-            .with_name("realpath")?
-            .with_length(1)?,
+        Function::new(ctx.clone(), realpath)?,
+        1,
     )?;
     freeze_native(ctx, &object)?;
     Ok(object)
@@ -581,17 +579,12 @@ impl ModuleDef for FsModule {
     }
 
     fn evaluate<'js>(ctx: &Ctx<'js>, exports: &rquickjs::module::Exports<'js>) -> Result<()> {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let Some(fs) = state.fs.as_ref() else {
-            return Err(rquickjs::Error::Unknown);
-        };
-        let object = fs.clone().restore(ctx)?;
-        for name in vaeljs_std::fs::EXPORTS {
-            let value: Value<'js> = object.get(*name)?;
-            exports.export(*name, value)?;
-        }
-        Ok(())
+        super::vael::export_builtin(
+            ctx,
+            exports,
+            vaeljs_std::fs::SPECIFIER,
+            vaeljs_std::fs::EXPORTS,
+            false,
+        )
     }
 }
