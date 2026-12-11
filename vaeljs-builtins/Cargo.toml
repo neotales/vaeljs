@@ -49,7 +49,7 @@ error = []
 fmt = []
 # The shared `vael:fs` export inventory and ECMAScript facade scaffold.
 # Zero engine dependencies and zero I/O.
-fs = []
+fs = ["web-intrinsics"]
 # The shared `vael:os` Rust implementation and descriptor. Zero dependencies and
 # zero I/O; exposes pure compile-time target constants (`platform`, `arch`,
 # `WINDOWS`, `LINUX`, `DARWIN`, `FREEBSD`, `UNIX`, `EOL`, `PATH_SEP`, `DIR_SEP`,
@@ -83,6 +83,8 @@ test = []
 # implementation and descriptors. Uses fallible `getrandom` + `uuid::Builder`
 # so CSPRNG failures return typed errors and never panic.
 uuid = ["dep:getrandom", "dep:uuid"]
+# Shared ECMAScript Web stream and globals bootstrap sources.
+web-intrinsics = []
 
 [dependencies]
 # Operating-system CSPRNG for `uuid`; failures return a typed `Err`.

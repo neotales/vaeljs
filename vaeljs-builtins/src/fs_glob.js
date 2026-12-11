@@ -32,6 +32,7 @@ function createFsGlob(failure, encode, windows) {
     const indexOf = bind(String.prototype.indexOf);
     const startsWith = bind(String.prototype.startsWith);
     const charCodeAt = bind(String.prototype.charCodeAt);
+    const typedByteLength = bind(Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "byteLength").get);
     const uppercase = bind(String.prototype.toUpperCase);
     const fromCharCode = String.fromCharCode;
     const regexExec = bind(RegExp.prototype.exec);
@@ -86,7 +87,7 @@ function createFsGlob(failure, encode, windows) {
         return nodes;
     }
     return function compile(pattern, options, budget, expansion = false) {
-        if (encode(pattern).length > 16384) throw failure("TOO_LARGE");
+        if (pattern.length > 16384 || typedByteLength(encode(pattern)) > 16384) throw failure("TOO_LARGE");
         const trailing = regexExec(windows ? /[/\\]$/ : /\/$/, pattern) !== null;
         const raw = parts(pattern);
         if (raw.length > 256) throw failure("TOO_LARGE");
