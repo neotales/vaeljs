@@ -203,25 +203,26 @@
         const bootPrepareGet = bootPrepare && bootPrepare.get;
         const bootLimitGet = bootLimit && bootLimit.get;
         const bootLimitSet = bootLimit && bootLimit.set;
-        const TARGET_STACK_LIMIT = 128;
+        // quickjs.c caps backtraces at countof(csd), with CallSiteData csd[64].
+        const QUICKJS_MAX_BACKTRACE_FRAMES = 64;
         let bootLimitRaised = false;
         if (typeof bootLimitSet === "function") {
             try {
-                Reflect.apply(bootLimitSet, NativeError, [TARGET_STACK_LIMIT]);
+                Reflect.apply(bootLimitSet, NativeError, [QUICKJS_MAX_BACKTRACE_FRAMES]);
                 if (typeof bootLimitGet === "function") {
                     const current = Reflect.apply(bootLimitGet, NativeError, []);
-                    bootLimitRaised = typeof current === "number" && Number.isFinite(current) && current >= TARGET_STACK_LIMIT;
+                    bootLimitRaised = typeof current === "number" && Number.isFinite(current) && current >= QUICKJS_MAX_BACKTRACE_FRAMES;
                 } else {
                     bootLimitRaised = true;
                 }
             } catch (_err) {}
         } else if (bootLimit && bootLimit.writable === true) {
             try {
-                NativeError.stackTraceLimit = TARGET_STACK_LIMIT;
+                NativeError.stackTraceLimit = QUICKJS_MAX_BACKTRACE_FRAMES;
                 const current = NativeError.stackTraceLimit;
-                bootLimitRaised = typeof current === "number" && Number.isFinite(current) && current >= TARGET_STACK_LIMIT;
+                bootLimitRaised = typeof current === "number" && Number.isFinite(current) && current >= QUICKJS_MAX_BACKTRACE_FRAMES;
             } catch (_err) {}
-        } else if (bootLimit && typeof bootLimit.value === "number" && Number.isFinite(bootLimit.value) && bootLimit.value >= TARGET_STACK_LIMIT) {
+        } else if (bootLimit && typeof bootLimit.value === "number" && Number.isFinite(bootLimit.value) && bootLimit.value >= QUICKJS_MAX_BACKTRACE_FRAMES) {
             bootLimitRaised = true;
         }
         return objectFreeze({ stackGetter, bootPrepare, bootLimit, bootPrepareGet, bootLimitGet, bootLimitSet, bootLimitRaised });

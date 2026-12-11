@@ -577,9 +577,9 @@ mod node_compat {
 
     #[test]
     fn deep_confined_cjs_stack_cannot_bypass_worker_denial() {
-        // Debug macOS arm64 needs room for native QuickJS frames past the guard.
+        // Debug builds (especially MSVC) need room for native QuickJS frames.
         std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(16 * 1024 * 1024)
             .spawn(|| {
                 use vaeljs_lite_core::RuntimeOptions;
 
@@ -607,7 +607,7 @@ mod node_compat {
                 .expect("write deep cjs");
                 Runtime::with_options(
                     RuntimeOptions::new()
-                        .with_max_stack_size(2 * 1024 * 1024)
+                        .with_max_stack_size(12 * 1024 * 1024)
                         .with_local_cjs_root(dir.path())
                         .with_worker_host(true),
                 )
@@ -658,7 +658,7 @@ mod node_compat {
     #[test]
     fn confined_cjs_calling_deep_unconfined_helper_is_denied() {
         std::thread::Builder::new()
-            .stack_size(8 * 1024 * 1024)
+            .stack_size(16 * 1024 * 1024)
             .spawn(|| {
                 use vaeljs_lite_core::RuntimeOptions;
 
@@ -696,14 +696,14 @@ mod node_compat {
             }
             globalThis.unconfinedDive = dive;
 
-            // Unconfined ESM at 80 frames (< 128 limit) still succeeds.
+            // Before any CJS is loaded, even a truncated unconfined stack succeeds.
             const okWorker = dive(80);
             const okCode = await new Promise((resolve) => okWorker.once("exit", resolve));
             if (okCode !== 0) {
                 throw new Error("unexpected unconfined worker exit: " + okCode);
             }
 
-            // Confined CJS invoking an >64-frame (80) or >=128-frame (150) unconfined
+            // Confined CJS invoking an >64-frame (80 or 150) unconfined
             // recursive helper must fail closed with ERR_ACCESS_DENIED.
             const req = createRequire(import.meta.url);
             const invoke = req("./caller.cjs");
@@ -715,13 +715,80 @@ mod node_compat {
 
                 Runtime::with_options(
                     RuntimeOptions::new()
-                        .with_max_stack_size(2 * 1024 * 1024)
+                        .with_max_stack_size(12 * 1024 * 1024)
                         .with_local_cjs_root(dir.path())
                         .with_worker_host(true),
                 )
                 .expect("runtime")
                 .run_file(&entry_mjs)
                 .expect("confined CJS calling deep unconfined helper must fail closed");
+            })
+            .expect("spawn deep-stack test")
+            .join()
+            .expect("deep-stack test panicked");
+    }
+
+    #[test]
+    fn confined_cjs_calling_separate_deep_unconfined_esm_module_is_denied() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                use vaeljs_lite_core::RuntimeOptions;
+
+                let dir = tempfile::tempdir().expect("tempdir");
+                let entry_mjs = dir.path().join("entry.mjs");
+                std::fs::write(
+                    dir.path().join("helper.mjs"),
+                    r#"
+            import { Worker } from "node:worker_threads";
+            export function deepSpawn(n) {
+                if (n > 0) return deepSpawn(n - 1);
+                return new Worker("1 + 1", { eval: true });
+            }
+            "#,
+                )
+                .expect("write helper.mjs");
+                std::fs::write(
+                    dir.path().join("caller.cjs"),
+                    r#"
+            module.exports = function invoke(depth) {
+                let caught = null;
+                try {
+                    globalThis.deepSpawn(depth);
+                } catch (err) {
+                    caught = err && err.code ? err.code : String(err);
+                }
+                if (caught !== "ERR_ACCESS_DENIED") {
+                    throw new Error("separate ESM helper bypassed denial at depth " + depth + ": " + caught);
+                }
+            };
+            "#,
+                )
+                .expect("write caller.cjs");
+                std::fs::write(
+                    &entry_mjs,
+                    r#"
+            import { deepSpawn } from "./helper.mjs";
+            import { createRequire } from "node:module";
+            globalThis.deepSpawn = deepSpawn;
+            // Only entry.mjs is authorized by createRequire, never helper.mjs.
+            const req = createRequire(import.meta.url);
+            const invoke = req("./caller.cjs");
+            invoke(64);
+            invoke(80);
+            "#,
+                )
+                .expect("write entry.mjs");
+
+                Runtime::with_options(
+                    RuntimeOptions::new()
+                        .with_max_stack_size(12 * 1024 * 1024)
+                        .with_local_cjs_root(dir.path())
+                        .with_worker_host(true),
+                )
+                .expect("runtime")
+                .run_file(&entry_mjs)
+                .expect("confined CJS calling separate deep ESM helper must fail closed");
             })
             .expect("spawn deep-stack test")
             .join()

@@ -116,6 +116,17 @@ pub(crate) struct NpmCjsPolicy {
     pub(crate) require_esm: RequireEsmScope,
 }
 
+/// Match cjs_local::path_id without depending on the host OS. Leave UNC paths intact.
+fn strip_verbatim_disk_prefix(id: &str) -> &str {
+    if let Some(rest) = id.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return rest;
+        }
+    }
+    id
+}
+
 impl NpmCjsPolicy {
     pub(crate) fn new(
         #[cfg(feature = "npm")] npm: Option<Rc<NpmLoader>>,
@@ -139,7 +150,9 @@ impl NpmCjsPolicy {
     }
 
     pub(crate) fn is_authorized(&self, id: &str) -> bool {
-        self.authorized.borrow().contains(id)
+        self.authorized
+            .borrow()
+            .contains(strip_verbatim_disk_prefix(id))
     }
 
     pub(crate) fn has_local_cjs_loaded(&self) -> bool {
@@ -151,6 +164,11 @@ impl NpmCjsPolicy {
         self.local_cjs_loaded.set(true);
     }
 
+    #[cfg(test)]
+    pub(crate) fn authorize_for_test(&self, id: &str) {
+        self.authorize(id);
+    }
+
     #[cfg(feature = "npm")]
     pub(crate) fn mint_facade(&self, url: &str) {
         if url.starts_with("npm://") {
@@ -159,11 +177,13 @@ impl NpmCjsPolicy {
     }
 
     fn authorize(&self, id: &str) {
-        self.authorized.borrow_mut().insert(id.to_owned());
+        self.authorized
+            .borrow_mut()
+            .insert(strip_verbatim_disk_prefix(id).to_owned());
     }
 
     fn load_allowed(&self, id: &str) -> bool {
-        self.minted_facades.borrow().contains(id) || self.authorized.borrow().contains(id)
+        self.minted_facades.borrow().contains(id) || self.is_authorized(id)
     }
 
     fn npm_cjs_enabled(&self) -> bool {

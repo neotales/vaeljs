@@ -2907,7 +2907,8 @@ fn caller_is_confined_with_policy(
     caller_stack: Option<&str>,
     truncated: bool,
 ) -> bool {
-    const MAX_STACK_FRAMES_CHECKED: usize = 128;
+    // QuickJS quickjs.c caps backtraces at countof(csd), with CallSiteData csd[64].
+    const MAX_STACK_FRAMES_CHECKED: usize = 64;
     let has_require_esm = policy.is_some_and(|p| p.require_esm.has_confined());
     let has_local_cjs = policy.is_some_and(crate::npm_cjs::NpmCjsPolicy::has_local_cjs_loaded);
     let has_confined = has_require_esm || has_local_cjs;
@@ -4525,10 +4526,16 @@ mod tests {
             Some(benign),
             true
         ));
-        let deep_128 = "    at main (file:///app/index.mjs:1:1)\n".repeat(128);
+        let shallow = benign.repeat(50);
+        assert!(!super::caller_is_confined_with_policy(
+            Some(&policy),
+            Some(&shallow),
+            false
+        ));
+        let deep_64 = benign.repeat(64);
         assert!(super::caller_is_confined_with_policy(
             Some(&policy),
-            Some(&deep_128),
+            Some(&deep_64),
             false
         ));
         let deep_internal = "    at bootstrap (<vaeljs:node>:1:1)\n".repeat(129);
@@ -4542,6 +4549,26 @@ mod tests {
             Some(benign),
             true
         ));
+        assert!(!super::caller_is_confined_with_policy(
+            None,
+            Some(&deep_64),
+            true
+        ));
+
+        policy.authorize_for_test(r"C:\app\entry.mjs");
+        assert!(policy.is_authorized(r"\\?\C:\app\entry.mjs"));
+        assert!(super::caller_is_confined_with_policy(
+            Some(&policy),
+            Some(r"    at main (\\?\C:\app\entry.mjs:1:1)"),
+            false
+        ));
+        policy.authorize_for_test(r"\\?\D:\app\other.mjs");
+        assert!(policy.is_authorized(r"D:\app\other.mjs"));
+        assert!(policy.is_authorized(r"\\?\D:\app\other.mjs"));
+        assert!(!policy.is_authorized(r"C:\app\other.mjs"));
+        policy.authorize_for_test(r"\\?\UNC\server\share\entry.mjs");
+        assert!(!policy.is_authorized(r"\\server\share\entry.mjs"));
+        assert!(policy.is_authorized(r"\\?\UNC\server\share\entry.mjs"));
     }
 
     #[test]

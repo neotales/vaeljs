@@ -239,7 +239,8 @@
         const POS_INF = 1 / 0;
         const NEG_INF = -1 / 0;
         const MIN_STACK_LIMIT = 16;
-        const TARGET_STACK_LIMIT = 128;
+        // quickjs.c caps backtraces at countof(csd), with CallSiteData csd[64].
+        const QUICKJS_MAX_BACKTRACE_FRAMES = 64;
         const MAX_PROTO_WALK = 16;
         function isFinitePositive(v) {
             return typeof v === "number" && v === v && v !== POS_INF && v !== NEG_INF && v > 0;
@@ -254,21 +255,21 @@
         let bootLimitRaised = _esi ? _esi.bootLimitRaised : false;
         if (!_esi && typeof bootLimitSet === "function") {
             try {
-                reflectApplyIntrinsic(bootLimitSet, NativeError, [TARGET_STACK_LIMIT]);
+                reflectApplyIntrinsic(bootLimitSet, NativeError, [QUICKJS_MAX_BACKTRACE_FRAMES]);
                 if (typeof bootLimitGet === "function") {
                     const current = readBoot(bootLimitGet, NativeError);
-                    bootLimitRaised = isFinitePositive(current) && current >= TARGET_STACK_LIMIT;
+                    bootLimitRaised = isFinitePositive(current) && current >= QUICKJS_MAX_BACKTRACE_FRAMES;
                 } else {
                     bootLimitRaised = true;
                 }
             } catch (_err) {}
         } else if (!_esi && bootLimit && bootLimit.writable === true) {
             try {
-                NativeError.stackTraceLimit = TARGET_STACK_LIMIT;
+                NativeError.stackTraceLimit = QUICKJS_MAX_BACKTRACE_FRAMES;
                 const current = NativeError.stackTraceLimit;
-                bootLimitRaised = isFinitePositive(current) && current >= TARGET_STACK_LIMIT;
+                bootLimitRaised = isFinitePositive(current) && current >= QUICKJS_MAX_BACKTRACE_FRAMES;
             } catch (_err) {}
-        } else if (!_esi && bootLimit && isFinitePositive(bootLimit.value) && bootLimit.value >= TARGET_STACK_LIMIT) {
+        } else if (!_esi && bootLimit && isFinitePositive(bootLimit.value) && bootLimit.value >= QUICKJS_MAX_BACKTRACE_FRAMES) {
             bootLimitRaised = true;
         }
         function dormantBootPrepare(target, descriptor) {
@@ -363,14 +364,14 @@
             if (typeof stack !== "string" || stack.length === 0) {
                 return makeCaptureResult(null, true);
             }
-            const effectiveLimit = activeLimit < TARGET_STACK_LIMIT
+            const effectiveLimit = activeLimit < QUICKJS_MAX_BACKTRACE_FRAMES
                 ? mathFloor(activeLimit)
-                : TARGET_STACK_LIMIT;
+                : QUICKJS_MAX_BACKTRACE_FRAMES;
             const frameCount = countNonEmptyLines(stack);
             const truncated = !bootLimitRaised
-                || activeLimit < TARGET_STACK_LIMIT
+                || activeLimit < QUICKJS_MAX_BACKTRACE_FRAMES
                 || frameCount >= effectiveLimit
-                || frameCount >= TARGET_STACK_LIMIT;
+                || frameCount >= QUICKJS_MAX_BACKTRACE_FRAMES;
             return makeCaptureResult(stack, truncated);
         };
     })();
