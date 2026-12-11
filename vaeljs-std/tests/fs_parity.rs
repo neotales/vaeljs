@@ -1306,8 +1306,11 @@ mod unix {
         .find_map(Result::err)
         .unwrap();
         assert_eq!(error.code(), FsErrorCode::NotFound);
-        fs::write(d.path().join(std::ffi::OsString::from_vec(vec![0xff])), b"").unwrap();
-        code(readdir_sorted(d.path()), FsErrorCode::InvalidUtf8);
+        match fs::write(d.path().join(std::ffi::OsString::from_vec(vec![0xff])), b"") {
+            Ok(()) => code(readdir_sorted(d.path()), FsErrorCode::InvalidUtf8),
+            Err(err) if err.raw_os_error() == Some(libc::EILSEQ) => {}
+            Err(err) => panic!("unexpected error creating non-UTF-8 fixture: {err}"),
+        }
     }
     #[test]
     fn atomic_never_follows_destination_link() {
