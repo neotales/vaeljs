@@ -488,6 +488,13 @@ unsafe impl<'js> JsLifetime<'js> for VaelState {
 /// non-configurable. The registry returns the same object for every lookup and
 /// `undefined` for every other string; a non-string name throws the intrinsic
 /// `TypeError`.
+#[cfg_attr(
+    all(feature = "virtual-fs", feature = "vael-test"),
+    expect(
+        clippy::too_many_arguments,
+        reason = "independent optional VFS and test bootstrap inputs coexist in this feature union"
+    )
+)]
 pub(super) fn install<'js>(
     ctx: &Ctx<'js>,
     stdout: Option<&crate::runtime::StdoutSink>,
@@ -1071,6 +1078,14 @@ pub(super) fn install<'js>(
     )?;
     freeze(ctx, &vael)?;
     ctx.globals().prop("Vael", vael)?;
+    #[cfg(feature = "virtual-fs")]
+    if in_virtual_fs {
+        let module = crate::virtual_fs::object(ctx)?;
+        let state = ctx
+            .userdata::<VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        *state.virtual_fs_obj.borrow_mut() = Some(Persistent::save(ctx, module));
+    }
     Ok(())
 }
 

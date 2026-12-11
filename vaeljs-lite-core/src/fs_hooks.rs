@@ -2,6 +2,66 @@
 #![cfg_attr(not(feature = "vael-fs"), allow(dead_code))]
 use rquickjs::{Ctx, Function, Object, Result, TypedArray, Value, qjs};
 
+/// Reuse the local Web implementations without enabling Node, networking, or
+/// a host reactor. The source fragments' small lexical environment is private.
+#[cfg(feature = "virtual-fs")]
+pub(super) fn install_virtual_web_globals<'js>(ctx: &Ctx<'js>) -> Result<()> {
+    let streams: Object = ctx.eval(concat!(
+        r#"(function() {
+        const fnCallBind = fn => Function.prototype.call.bind(fn);
+        const makeTypeError = TypeError, makeRangeError = RangeError, makeError = Error;
+        const makeWeakMap = WeakMap, makeSet = Set;
+        const numberIsFinite = Number.isFinite;
+        const weakMapGet = fnCallBind(WeakMap.prototype.get);
+        const weakMapSet = fnCallBind(WeakMap.prototype.set);
+        const objectCreate = Object.create, objectFreeze = Object.freeze;
+        const getPrototypeOf = Object.getPrototypeOf;
+        const ownOpt = (obj, key) => Object.hasOwn(obj, key) ? obj[key] : undefined;
+        const defineDataProp = (obj, key, value) => Object.defineProperty(obj, key,
+            {value, writable: true, configurable: true, enumerable: true});
+        const makeNodeError = (Ctor, code, message) => {
+            const error = new Ctor(message); defineDataProp(error, "code", code); return error;
+        };
+        "#,
+        include_str!("../../vaeljs-node-core/src/js/stream_web.js"),
+        "\nreturn streamWebMod; })()"
+    ))?;
+    let factory: Function = ctx.eval(concat!(
+        "(",
+        include_str!("../../vaeljs-node-core/src/js/web_globals.js"),
+        ")"
+    ))?;
+    let modules = crate::native::new_null_proto_object(ctx)?;
+    modules.set("node:stream/web", streams)?;
+    let bridge: Function = ctx.eval(
+        r#"(function(modules) {
+        const hooks = Object.create(null), bag = Object.create(null);
+        bag.bindAbort = (_Signal, _Controller, add, remove) => {
+            const noop = () => {};
+            hooks.signalBrand = value => {
+                const valid = add(value, noop);
+                if (valid) remove(value, noop);
+                return valid;
+            };
+            hooks.signalSubscribe = (value, callback) => {
+                add(value, callback);
+                let active = true;
+                return () => { if (active) { active = false; remove(value, callback); } };
+            };
+        };
+        modules.__vaelWebGlobals = bag;
+        return hooks;
+    })"#,
+    )?;
+    let hooks: Object = bridge.call((modules.clone(),))?;
+    factory.call::<_, ()>((modules,))?;
+    let state = ctx
+        .userdata::<crate::vael::VaelState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    *state.fs_signal_hooks.borrow_mut() = Some(rquickjs::Persistent::save(ctx, hooks));
+    Ok(())
+}
+
 /// Install while the realm is pristine, never on first user access.
 pub(super) fn install<'js>(ctx: &Ctx<'js>, host: Object<'js>) -> Result<Object<'js>> {
     if let Some(state) = ctx.userdata::<crate::vael::VaelState>()
