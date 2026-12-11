@@ -504,6 +504,14 @@ declare module "node:process" {
     listeners: typeof listeners;
     /** Return listener count for an event. @since 0.0.0-alpha.2 */
     listenerCount: typeof listenerCount;
+    /** Resolve a built-in module object without throwing on unknown specifiers. @since 0.0.0-alpha.14 */
+    getBuiltinModule: typeof getBuiltinModule;
+    /** Compatibility boolean flag indicating `setSourceMapsEnabled` state (no runtime source-map rewriting is performed). @since 0.0.0-alpha.14 */
+    readonly sourceMapsEnabled: boolean;
+    /** Set the compatibility boolean flag returned by `process.sourceMapsEnabled` (no runtime source-map rewriting is performed). @since 0.0.0-alpha.14 */
+    setSourceMapsEnabled: typeof setSourceMapsEnabled;
+    /** Emit a process warning event and write formatted warning output to `stderr`. @since 0.0.0-alpha.14 */
+    emitWarning: typeof emitWarning;
   }
 
   /**
@@ -746,6 +754,79 @@ declare module "node:process" {
     eventName: string | symbol,
     listener?: (...args: any[]) => void,
   ): number;
+
+  /**
+   * Compatibility boolean flag set by {@link setSourceMapsEnabled}.
+   *
+   * Tracks boolean state only; VaelJS performs no runtime source-map stack
+   * trace rewriting when toggled.
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export const sourceMapsEnabled: boolean;
+
+  /**
+   * Set the compatibility boolean flag returned by `process.sourceMapsEnabled`.
+   *
+   * Updates the boolean state only; no runtime source-map stack trace rewriting
+   * is performed.
+   *
+   * @param enabled Boolean flag controlling `process.sourceMapsEnabled`.
+   * @throws {TypeError} `ERR_INVALID_ARG_TYPE` when `enabled` is not a boolean.
+   * @example
+   * ```ts
+   * import process from "node:process";
+   *
+   * process.setSourceMapsEnabled(true);
+   * console.log(process.sourceMapsEnabled);
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  export function setSourceMapsEnabled(enabled: boolean): void;
+
+  /**
+   * Options accepted by {@link emitWarning}.
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export interface ProcessWarningOptions {
+    /** Warning constructor/name string (defaults to `"Warning"`). @since 0.0.0-alpha.14 */
+    type?: string;
+    /** Optional warning identifier code. @since 0.0.0-alpha.14 */
+    code?: string;
+    /** Optional multi-line explanation appended to stderr output. @since 0.0.0-alpha.14 */
+    detail?: string;
+    /** Function frame omitted from stack trace capture. @since 0.0.0-alpha.14 */
+    ctor?: (...args: any[]) => any;
+  }
+
+  /**
+   * Emit a custom or deprecation warning asynchronously via `'warning'` listeners
+   * on `process` and write formatted warning output to `stderr`.
+   *
+   * Deprecation warnings (`name === "DeprecationWarning"`) are suppressed when
+   * `process.noDeprecation` is truthy. Otherwise, installing `'warning'`
+   * listeners does not suppress the default `stderr` output.
+   *
+   * @param warning Warning message or `Error` instance.
+   * @param typeOrOptions Warning type string or options object.
+   * @param code Optional warning code or stack-cutoff constructor when `typeOrOptions` is a string.
+   * @param ctor Optional function frame omitted from the captured warning stack trace.
+   * @throws {TypeError} `ERR_INVALID_ARG_TYPE` when `warning` or option fields have invalid types.
+   * @example
+   * ```ts
+   * import process from "node:process";
+   *
+   * process.emitWarning("Legacy API used", { type: "DeprecationWarning", code: "DEP0001" });
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  export function emitWarning(
+    warning: string | Error,
+    typeOrOptions?: string | ProcessWarningOptions,
+    code?: string | ((...args: any[]) => any),
+    ctor?: (...args: any[]) => any,
+  ): void;
 
   /**
    * Default export mirroring `node:process` named exports.

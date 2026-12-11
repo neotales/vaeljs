@@ -420,6 +420,7 @@ fn assert_no_forbidden_globals(label: &str, source: &str, is_node_module: bool) 
         )
         .replace(".fetch(", ".(")
         .replace(".setTimeout(", ".(")
+        .replace("require(id: string): unknown;", "")
         .replace("vael:fetch", "vael:")
         .replace("./vael/fetch.d.ts", "./vael/.d.ts")
         // `verifyTotp`'s fourth parameter is named `window` (step skew), not

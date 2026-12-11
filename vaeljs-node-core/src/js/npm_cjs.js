@@ -5,9 +5,9 @@
 // Rust resolves and confines. This script evaluates. It does not assign
 // Buffer, process, or timers onto globalThis. Those bindings, plus `global`
 // (globalThis, because published CJS stashes state there), are formal
-// parameters of an outer factory. The compiled module function has only
-// Node's five parameters — exports, require, module, __filename, __dirname —
-// so `const { Buffer } = require("node:buffer")` is a legal shadow.
+// parameters of an outer factory. The body uses initialized, function-local
+// CJS bindings (strict parameters or sloppy defaults behind a zero-argument caller
+// boundary), so `const { Buffer } = require("node:buffer")` is a legal shadow.
 //
 // cjsHost.resolveCjs(parentId, specifier) ->
 //   { kind: "builtin" | "cjs" | "json" | "esm", id: string, dirname?: string }
@@ -39,15 +39,18 @@
 // Phase 2B registers this source as vael-npm-cjs:runtime and wires cjsHost.
 // Phase 2b's local entrypoint calls runLocalCjsFile. Do not copy this file.
 function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
+    "use strict";
     // Captured before user code runs. Everything below that touches a string,
     // an object, or a cache key uses these boot-captured operations instead of
     // a guest-mutable prototype lookup. `Reflect.apply` is captured so every
     // boot-captured getter and method is invoked with it; `stackGetter.call(err)`
     // would look up `call` on the guest realm after guest code runs.
     const applyIntrinsic = Reflect.apply;
+    const fnCall = Function.prototype.call;
     const objectCreate = Object.create;
     const objectDefineProperty = Object.defineProperty;
     const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+    const objectGetPrototypeOf = Object.getPrototypeOf;
     const reflectDefineProperty = Reflect.defineProperty;
     const reflectOwnKeys = Reflect.ownKeys;
     const objectHasOwn = Object.hasOwn;
@@ -60,11 +63,21 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
     const mathMax = Math.max;
     const NativeString = String;
     const NativeFunction = Function;
+    const NativeSyntaxErrorProto = SyntaxError.prototype;
     const NativeError = Error;
     const NativeTypeError = TypeError;
     const NativeProxy = Proxy;
     const NativeURL = typeof URL === "function" ? URL : undefined;
 
+    function isNativeSyntaxError(err) {
+        if (err === null || (typeof err !== "object" && typeof err !== "function")) return false;
+        let proto = objectGetPrototypeOf(err);
+        while (proto !== null) {
+            if (proto === NativeSyntaxErrorProto) return true;
+            proto = objectGetPrototypeOf(proto);
+        }
+        return false;
+    }
     function hasOwn(object, key) {
         return applyIntrinsic(objectHasOwn, undefined, [object, key]);
     }
@@ -363,6 +376,9 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         } else if (id === "node:stream") {
             const ctor = ns.Stream;
             if (typeof ctor === "function") return ctor;
+        } else if (id === "node:module") {
+            const ctor = ns.Module;
+            if (typeof ctor === "function") return ctor;
         } else if (id === "node:assert" || id === "node:assert/strict") {
             if (typeof ns === "function") return ns;
             if (typeof ns.default === "function") return ns.default;
@@ -409,23 +425,44 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
                 sourceUrl += slice(rawId, i, i + 1);
             }
         }
-        return new NativeFunction(
-            "Buffer",
-            "process",
-            "global",
-            "setTimeout",
-            "clearTimeout",
-            "setInterval",
-            "clearInterval",
-            "setImmediate",
-            "clearImmediate",
-            "return function (exports, require, module, __filename, __dirname) {\n" +
-                '"use strict";\n' +
-                body +
-                "\n//# sourceURL=" +
-                sourceUrl +
-                "\n};",
-        );
+        function factoryFor(wrapper, closing) {
+            return new NativeFunction(
+                "Buffer",
+                "process",
+                "global",
+                "setTimeout",
+                "clearTimeout",
+                "setInterval",
+                "clearInterval",
+                "setImmediate",
+                "clearImmediate",
+                wrapper + body + "\n//# sourceURL=" + sourceUrl + closing,
+            );
+        }
+        try {
+            // Non-simple parameters let the engine reject any real strict
+            // directive. Defaults initialize before body vars exist, retaining
+            // bare var bindings and guest function-declaration precedence.
+            return {
+                factory: factoryFor(
+                    "return function (__vael_e, __vael_r, __vael_m, __vael_f, __vael_d) {\n" +
+                    "return function (exports = __vael_e, require = __vael_r, module = __vael_m, __filename = __vael_f, __dirname = __vael_d) {\n",
+                    "\n};\n};",
+                ),
+                strict: false,
+            };
+        } catch (err) {
+            if (!isNativeSyntaxError(err)) throw err;
+            // Statically strict: capability-bearing arguments cannot be
+            // reflected. Real syntax errors are rethrown by the native parser.
+            return {
+                factory: factoryFor(
+                    'return function (exports, require, module, __filename, __dirname) { "use strict";\n',
+                    "\n};",
+                ),
+                strict: true,
+            };
+        }
     }
 
     function instantiate(factory) {
@@ -626,6 +663,12 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         } else {
             defineDataProp(require, "cache", parentScope === null ? objectCreate(null) : cacheViewFor(parentScope));
         }
+        defineDataProp(require, "extensions", (() => {
+            const mod = builtinModule("node:module");
+            return mod && typeof mod._extensions === "object" && mod._extensions !== null
+                ? mod._extensions
+                : objectCreate(null);
+        })());
         defineDataProp(require, "main", undefined);
         return require;
     }
@@ -712,7 +755,11 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
             );
         }
         const dir = dirname || dirnameOf(id);
-        const entry = objectCreate(null);
+        const targetScope = instanceScope(id);
+        const sameParent = parentModule && parentScope !== null && parentScope === targetScope ? parentModule : null;
+        const nodeModule = builtinModule("node:module");
+        const entryProto = typeof nodeModule === "function" && nodeModule.prototype ? nodeModule.prototype : null;
+        const entry = objectCreate(entryProto);
         defineDataProp(entry, "exports", objectCreate(null));
         defineDataProp(entry, "id", id);
         defineDataProp(entry, "filename", id);
@@ -720,29 +767,28 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         defineDataProp(entry, "loaded", false);
         defineDataProp(entry, "children", []);
         defineDataProp(entry, "paths", []);
+        defineDataProp(entry, "parent", sameParent);
         defineDataProp(entry, "require", null);
         const childRequire = makeRequire(id, entry);
         defineDataProp(entry, "require", childRequire);
         defineDataProp(store, id, entry);
-        if (parentModule && parentModule.children) {
+        const parentChildren = sameParent && hasOwn(sameParent, "children") ? sameParent.children : undefined;
+        if (parentChildren) {
             // Do not hand a package a foreign instance's module record: it
             // carries that instance's bound `require`. `parentScope` is the
             // immutable scope captured by makeRequire, so a package that
             // rewrites `module.id` cannot make a foreign child look local.
             // Same-scope entries (including every local-root module) are kept.
-            if (parentScope !== null && parentScope === instanceScope(id)) {
-                // Define an own element instead of assigning at the index: an
-                // inherited numeric setter on a guest-modified `Array.prototype`
-                // would receive the child record, and with it the child's bound
-                // `require`. The null-prototype descriptor keeps inherited
-                // `value`/`writable`/... accessors out of the definition too.
-                const children = parentModule.children;
-                objectDefineProperty(
-                    children,
-                    children.length,
-                    dataDescriptor(entry, true, true, true),
-                );
-            }
+            // Define an own element instead of assigning at the index: an
+            // inherited numeric setter on a guest-modified `Array.prototype`
+            // would receive the child record, and with it the child's bound
+            // `require`. The null-prototype descriptor keeps inherited
+            // `value`/`writable`/... accessors out of the definition too.
+            objectDefineProperty(
+                parentChildren,
+                parentChildren.length,
+                dataDescriptor(entry, true, true, true),
+            );
         }
         depth += 1;
         try {
@@ -750,18 +796,30 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
             if (typeof source !== "string") {
                 throw makeError("ERR_INVALID_ARG_TYPE", "cjsHost.loadCjsSource must return a string");
             }
-            const factory = compile(id, stripBomAndShebang(source));
-            const fn = instantiate(factory);
-            if (typeof fn !== "function") {
+            const body = stripBomAndShebang(source);
+            const compiled = compile(id, body);
+            const binder = instantiate(compiled.factory);
+            if (typeof binder !== "function") {
                 throw makeError("ERR_INVALID_ARG_TYPE", "CJS wrapper did not compile");
             }
-            applyIntrinsic(fn, entry.exports, [
+            const args = [
                 entry.exports,
                 childRequire,
                 entry,
                 id,
                 dir,
-            ]);
+            ];
+            if (compiled.strict) {
+                // Strict activations forbid caller/arguments reflection, so
+                // initialized parameters are safe and preserve var semantics.
+                applyIntrinsic(binder, entry.exports, args);
+            } else {
+                const bodyFn = applyIntrinsic(binder, undefined, args);
+                if (typeof bodyFn !== "function") {
+                    throw makeError("ERR_INVALID_ARG_TYPE", "CJS wrapper did not bind capabilities");
+                }
+                applyIntrinsic(fnCall, bodyFn, [entry.exports]);
+            }
             entry.loaded = true;
             return entry.exports;
         } catch (err) {

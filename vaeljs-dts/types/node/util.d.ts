@@ -951,6 +951,23 @@ declare module "node:util" {
   export function parseArgs(config?: ParseArgsConfig): ParsedArgs;
 
   /**
+   * Parse `.env`-formatted key/value configuration text into a null-prototype object.
+   *
+   * @param content Raw `.env` file contents.
+   * @returns Null-prototype dictionary mapping parsed environment variable names to strings.
+   * @throws {TypeError} `ERR_INVALID_ARG_TYPE` when `content` is not a string.
+   * @example
+   * ```ts
+   * import { parseEnv } from "node:util";
+   *
+   * const parsed = parseEnv("PORT=3000\nHOST=localhost\n");
+   * console.log(parsed.PORT);
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  export function parseEnv(content: string): Record<string, string | undefined>;
+
+  /**
    * Apply ANSI/VT formatting `format` to `text`.
    *
    * @param format Style name or array of style names.
@@ -1116,6 +1133,68 @@ declare module "node:util" {
   export function isDeepStrictEqual(val1: unknown, val2: unknown): boolean;
 
   /**
+   * Minimal abort-signal contract accepted by {@link aborted}.
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export interface UtilAbortSignalLike {
+    readonly aborted: boolean;
+    /**
+     * Subscribe an abort listener to this signal.
+     *
+     * @example
+     * ```ts
+     * import type { UtilAbortSignalLike } from "node:util";
+     *
+     * function watch(sig: UtilAbortSignalLike) {
+     *   sig.addEventListener("abort", () => {}, { once: true });
+     * }
+     * ```
+     * @since 0.0.0-alpha.14
+     */
+    addEventListener(type: string, listener: (...args: any[]) => void, options?: { once?: boolean }): void;
+    /**
+     * Remove a previously subscribed abort listener.
+     *
+     * @example
+     * ```ts
+     * import type { UtilAbortSignalLike } from "node:util";
+     *
+     * function unwatch(sig: UtilAbortSignalLike, fn: () => void) {
+     *   sig.removeEventListener?.("abort", fn);
+     * }
+     * ```
+     * @since 0.0.0-alpha.14
+     */
+    removeEventListener?(type: string, listener: (...args: any[]) => void): void;
+  }
+
+  /**
+   * Return a promise that resolves when `signal` becomes aborted while
+   * tracking `resource` weakly.
+   *
+   * Validates `signal` and `resource` before checking `signal.aborted`. When
+   * `resource` is garbage-collected before `signal` aborts, the internal abort
+   * listener is removed and the returned promise remains pending.
+   *
+   * @param signal Abort signal to observe.
+   * @param resource Required object or function associated weakly with this subscription.
+   * @returns Promise resolving once `signal` aborts while `resource` is still alive, or rejecting with `TypeError` (`ERR_INVALID_ARG_TYPE`).
+   * @example
+   * ```ts
+   * import { aborted } from "node:util";
+   *
+   * const ac = new AbortController();
+   * const resource = {};
+   * const done = aborted(ac.signal, resource);
+   * ac.abort();
+   * await done;
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  export function aborted(signal: UtilAbortSignalLike, resource: object): Promise<void>;
+
+  /**
    * Debug logger created by {@link debuglog}.
    *
    * @since 0.0.0-alpha.12
@@ -1217,6 +1296,8 @@ declare module "node:util" {
     inherits: typeof inherits;
     /** Parse command-line arguments. @since 0.0.0-alpha.2 */
     parseArgs: typeof parseArgs;
+    /** Parse `.env` text into key/value pairs. @since 0.0.0-alpha.14 */
+    parseEnv: typeof parseEnv;
     /** Apply ANSI/VT formatting to text. @since 0.0.0-alpha.2 */
     styleText: typeof styleText;
     /** Strip VT/ANSI escape sequences from a string. @since 0.0.0-alpha.2 */
@@ -1227,6 +1308,8 @@ declare module "node:util" {
     TextDecoder: typeof TextDecoder;
     /** Deep strict equality check. @since 0.0.0-alpha.2 */
     isDeepStrictEqual: typeof isDeepStrictEqual;
+    /** Resolve when an `AbortSignal` aborts. @since 0.0.0-alpha.14 */
+    aborted: typeof aborted;
     /** Create a `NODE_DEBUG` logger. @since 0.0.0-alpha.12 */
     debuglog: typeof debuglog;
     /** Alias of `debuglog`. @since 0.0.0-alpha.12 */

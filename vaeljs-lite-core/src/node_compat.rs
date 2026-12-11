@@ -78,7 +78,8 @@ use vaeljs_node_core::process::{
 };
 use vaeljs_node_core::tty::isatty as tty_isatty;
 use vaeljs_node_core::url::{
-    ParsedUrl, UrlComponent, file_url_to_path, parse_url, path_to_file_url, update_url,
+    ParsedUrl, UrlComponent, domain_to_ascii, domain_to_unicode, file_url_to_path, parse_url,
+    path_to_file_url, update_url,
 };
 use vaeljs_node_core::zlib::{
     ZlibStreamKind, ZlibStreamOptions, ZlibStreamTable, brotli_compress as zlib_brotli_compress,
@@ -178,6 +179,9 @@ const PROCESS_EXPORTS: &[&str] = &[
     "listeners",
     "listenerCount",
     "getBuiltinModule",
+    "sourceMapsEnabled",
+    "setSourceMapsEnabled",
+    "emitWarning",
 ];
 
 const FS_EXPORTS: &[&str] = &[
@@ -269,6 +273,9 @@ const FS_PROMISES_EXPORTS: &[&str] = &[
 const CHILD_PROCESS_EXPORTS: &[&str] = &[
     "spawnSync",
     "execFileSync",
+    "execSync",
+    #[cfg(not(target_arch = "wasm32"))]
+    "exec",
     #[cfg(not(target_arch = "wasm32"))]
     "execFile",
     #[cfg(not(target_arch = "wasm32"))]
@@ -278,6 +285,7 @@ const CHILD_PROCESS_EXPORTS: &[&str] = &[
 ];
 const BUFFER_EXPORTS: &[&str] = &[
     "Buffer",
+    "SlowBuffer",
     "Blob",
     "atob",
     "btoa",
@@ -294,6 +302,9 @@ const URL_EXPORTS: &[&str] = &[
     "format",
     "resolve",
     "Url",
+    "domainToASCII",
+    "domainToUnicode",
+    "urlToHttpOptions",
 ];
 const CRYPTO_EXPORTS: &[&str] = &[
     "randomBytes",
@@ -353,11 +364,13 @@ const UTIL_EXPORTS: &[&str] = &[
     "deprecate",
     "inherits",
     "parseArgs",
+    "parseEnv",
     "styleText",
     "stripVTControlCharacters",
     "TextEncoder",
     "TextDecoder",
     "isDeepStrictEqual",
+    "aborted",
     "debuglog",
     "debug",
     "types",
@@ -715,11 +728,20 @@ const READLINE_EXPORTS: &[&str] = &[
 const READLINE_PROMISES_EXPORTS: &[&str] = &["Interface", "Readline", "createInterface"];
 const TTY_EXPORTS: &[&str] = &["isatty"];
 const MODULE_EXPORTS: &[&str] = &[
+    "Module",
+    "_cache",
+    "_extensions",
+    "_findPath",
+    "_nodeModulePaths",
+    "_resolveFilename",
     "builtinModules",
     "createRequire",
     "findPackageJSON",
+    "globalPaths",
     "isBuiltin",
     "syncBuiltinESMExports",
+    "wrap",
+    "wrapper",
 ];
 const CONSOLE_EXPORTS: &[&str] = &[
     "Console",
@@ -1609,6 +1631,28 @@ fn host_url_update<'js>(
         )
     })?;
     parsed_url_to_js(&ctx, parsed)
+}
+
+fn host_url_domain_to_ascii<'js>(ctx: Ctx<'js>, domain_val: Value<'js>) -> Result<String> {
+    let domain = lite_bounded_url_string(
+        &ctx,
+        &domain_val,
+        "domain",
+        vaeljs_node_core::url::MAX_URL_BYTES,
+        true,
+    )?;
+    domain_to_ascii(&domain).map_err(|e| throw_core_error(&ctx, e))
+}
+
+fn host_url_domain_to_unicode<'js>(ctx: Ctx<'js>, domain_val: Value<'js>) -> Result<String> {
+    let domain = lite_bounded_url_string(
+        &ctx,
+        &domain_val,
+        "domain",
+        vaeljs_node_core::url::MAX_URL_BYTES,
+        true,
+    )?;
+    domain_to_unicode(&domain).map_err(|e| throw_core_error(&ctx, e))
 }
 
 fn host_fs_read_file_sync<'js>(ctx: Ctx<'js>, path: String) -> Result<TypedArray<'js, u8>> {
@@ -6912,6 +6956,14 @@ pub(super) fn install<'js>(
     )?;
     host.set("urlParse", Function::new(ctx.clone(), host_url_parse)?)?;
     host.set("urlUpdate", Function::new(ctx.clone(), host_url_update)?)?;
+    host.set(
+        "urlDomainToAscii",
+        Function::new(ctx.clone(), host_url_domain_to_ascii)?,
+    )?;
+    host.set(
+        "urlDomainToUnicode",
+        Function::new(ctx.clone(), host_url_domain_to_unicode)?,
+    )?;
 
     host.set(
         "fsReadFileSync",
@@ -8075,7 +8127,13 @@ lazy_node_module_def!(
 );
 node_module_def!(NodePerfHooksModule, PERF_HOOKS_EXPORTS, perf_hooks);
 lazy_node_module_def!(NodeTtyModule, "node:tty", TTY_EXPORTS, tty);
-lazy_node_module_def!(NodeModuleModule, "node:module", MODULE_EXPORTS, module);
+lazy_node_module_def!(
+    NodeModuleModule,
+    "node:module",
+    MODULE_EXPORTS,
+    module,
+    Some("Module")
+);
 lazy_node_module_def!(NodeConsoleModule, "node:console", CONSOLE_EXPORTS, console);
 lazy_node_module_def!(
     NodeReadlineModule,

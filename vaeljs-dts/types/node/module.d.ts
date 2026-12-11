@@ -100,11 +100,243 @@ declare module "node:module" {
      * @since 0.0.0-alpha.2
      */
     cache: Record<string, unknown>;
-    /** Empty read-only extension handler map. @since 0.0.0-alpha.2 */
-    readonly extensions: Record<string, unknown>;
+    /**
+     * Inert compatibility extension table shared with `Module._extensions`.
+     *
+     * Contains built-in `.js`, `.json`, and `.node` stubs that throw `ERR_UNSUPPORTED`;
+     * writes to this table do not affect confined CommonJS loading.
+     *
+     * @since 0.0.0-alpha.2
+     */
+    extensions: ModuleExtensions;
     /** Always `undefined` (ESM runtime). @since 0.0.0-alpha.2 */
     readonly main: unknown;
   }
+
+  /**
+   * Stub extension handler signature in `Module._extensions` and `NodeRequire.extensions`.
+   *
+   * Confined CommonJS loading never consults `Module._extensions`, and calling the
+   * built-in `.js`, `.json`, or `.node` handlers throws `ERR_UNSUPPORTED`.
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export type ModuleExtensionHandler = (module: Module, filename: string) => unknown;
+
+  /**
+   * Inert compatibility extension table (`Module._extensions` and CommonJS `.extensions`).
+   *
+   * Mutations to this object are retained as plain properties but do not affect
+   * CommonJS module loading; built-in `.js`, `.json`, and `.node` handlers throw
+   * `ERR_UNSUPPORTED`.
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export interface ModuleExtensions {
+    ".js": ModuleExtensionHandler;
+    ".json": ModuleExtensionHandler;
+    ".node": ModuleExtensionHandler;
+    [ext: string]: ModuleExtensionHandler | undefined;
+  }
+
+  /**
+   * Node-compatible `Module` constructor and metadata class.
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export class Module {
+    /**
+     * Construct a confined `Module` metadata record.
+     *
+     * @example
+     * ```ts
+     * import { Module } from "node:module";
+     *
+     * const record = new Module("./entry.js");
+     * console.log(record.id, record.loaded);
+     * ```
+     * @since 0.0.0-alpha.14
+     */
+    constructor(id?: string, parent?: Module | null);
+    id: string;
+    path: string;
+    exports: unknown;
+    parent: Module | null;
+    filename: string | null;
+    loaded: boolean;
+    children: Module[];
+    paths: string[];
+    /**
+     * Confined placeholder for `Module.prototype.load`.
+     *
+     * @example
+     * ```ts
+     * import { Module } from "node:module";
+     *
+     * console.log(typeof Module.prototype.load);
+     * ```
+     * @since 0.0.0-alpha.14
+     */
+    load(filename: string): void;
+    /**
+     * Confined placeholder for the CommonJS module loader method on `Module.prototype`.
+     *
+     * @example
+     * ```ts
+     * import { Module } from "node:module";
+     *
+     * const mod = new Module("./entry.js");
+     * console.log(mod.id);
+     * ```
+     * @since 0.0.0-alpha.14
+     */
+    require(id: string): unknown;
+    /**
+     * Confined placeholder for `Module.prototype._compile` (arity 3).
+     *
+     * @example
+     * ```ts
+     * import { Module } from "node:module";
+     *
+     * console.log(Module.prototype._compile.length);
+     * ```
+     * @since 0.0.0-alpha.14
+     */
+    _compile(content: string, filename: string, format?: string): unknown;
+
+    static Module: typeof Module;
+    static _cache: Record<string, Module>;
+    /**
+     * Inert compatibility extension table (`NodeRequire.extensions`); writes do
+     * not affect loading and built-in handlers throw `ERR_UNSUPPORTED`.
+     * @since 0.0.0-alpha.14
+     */
+    static _extensions: ModuleExtensions;
+    /**
+     * Confined `_findPath` compatibility stub.
+     *
+     * Never scans host or confined directories and always returns `false` for
+     * valid string `request` values.
+     *
+     * @throws {TypeError} `ERR_INVALID_ARG_TYPE` when `request` is not a string.
+     * @example
+     * ```ts
+     * import { Module } from "node:module";
+     *
+     * console.log(Module._findPath("./missing.js", [])); // false
+     * ```
+     * @since 0.0.0-alpha.14
+     */
+    static _findPath(request: string, paths: readonly string[], isMain?: boolean): string | false;
+    /**
+     * Compute candidate `node_modules` directory paths above `from`.
+     *
+     * @example
+     * ```ts
+     * import { Module } from "node:module";
+     *
+     * console.log(Module._nodeModulePaths("/app/src"));
+     * ```
+     * @since 0.0.0-alpha.14
+     */
+    static _nodeModulePaths(from: string): string[];
+    /**
+     * Confined static alias of `_resolveFilename`.
+     *
+     * @example
+     * ```ts
+     * import { Module } from "node:module";
+     *
+     * console.log(Module._resolveFilename("node:path"));
+     * ```
+     * @since 0.0.0-alpha.14
+     */
+    static _resolveFilename(request: string, parent?: Module | null, isMain?: boolean, options?: { paths?: string[] }): string;
+    static readonly builtinModules: readonly string[];
+    static createRequire: typeof createRequire;
+    static findPackageJSON: typeof findPackageJSON;
+    static readonly globalPaths: readonly string[];
+    static isBuiltin: typeof isBuiltin;
+    static syncBuiltinESMExports: typeof syncBuiltinESMExports;
+    /**
+     * Wrap CommonJS module body source with `Module.wrapper`.
+     *
+     * @example
+     * ```ts
+     * import { Module } from "node:module";
+     *
+     * console.log(Module.wrap("module.exports = 1;"));
+     * ```
+     * @since 0.0.0-alpha.14
+     */
+    static wrap(script: string): string;
+    static readonly wrapper: readonly [string, string];
+  }
+
+  /** Confined legacy cache object on `Module._cache`. @since 0.0.0-alpha.14 */
+  export const _cache: Record<string, Module>;
+  /**
+   * Inert compatibility extension handler map (`Module._extensions`); writes do
+   * not affect loading and built-in handlers throw `ERR_UNSUPPORTED`.
+   * @since 0.0.0-alpha.14
+   */
+  export const _extensions: ModuleExtensions;
+  /**
+   * Confined legacy module path finder (`Module._findPath`).
+   *
+   * Never scans host or confined directories and always returns `false` for
+   * valid string `request` values.
+   *
+   * @throws {TypeError} `ERR_INVALID_ARG_TYPE` when `request` is not a string.
+   * @example
+   * ```ts
+   * import { _findPath } from "node:module";
+   *
+   * console.log(_findPath("./missing.js", [])); // false
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  export function _findPath(request: string, paths: readonly string[], isMain?: boolean): string | false;
+  /**
+   * Compute `node_modules` lookup paths from a directory (`Module._nodeModulePaths`).
+   *
+   * @example
+   * ```ts
+   * import { _nodeModulePaths } from "node:module";
+   *
+   * console.log(_nodeModulePaths("/app/src"));
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  export function _nodeModulePaths(from: string): string[];
+  /**
+   * Confined legacy filename resolver (`Module._resolveFilename`).
+   *
+   * @example
+   * ```ts
+   * import { _resolveFilename } from "node:module";
+   *
+   * console.log(_resolveFilename("node:path"));
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  export function _resolveFilename(request: string, parent?: Module | null, isMain?: boolean, options?: { paths?: string[] }): string;
+  /** Read-only global module lookup paths. @since 0.0.0-alpha.14 */
+  export const globalPaths: readonly string[];
+  /**
+   * Wrap CommonJS body text with `Module.wrapper`.
+   *
+   * @example
+   * ```ts
+   * import { wrap } from "node:module";
+   *
+   * console.log(wrap("exports.ok = true;"));
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  export function wrap(script: string): string;
+  /** Two-element `[prefix, suffix]` wrapper array (`Module.wrapper`). @since 0.0.0-alpha.14 */
+  export const wrapper: readonly [string, string];
 
   /**
    * List of bare Node built-in module names supported by this runtime.
@@ -207,26 +439,9 @@ declare module "node:module" {
   export function syncBuiltinESMExports(): void;
 
   /**
-   * Default export mirroring `node:module` named exports.
+   * Default export: the `Module` constructor with all `node:module` helpers attached.
    *
    * @since 0.0.0-alpha.2
    */
-  const _default: {
-    /** Built-in module name list. @since 0.0.0-alpha.2 */
-    readonly builtinModules: readonly string[];
-    /** Create a CommonJS loader anchored at `filename`. @since 0.0.0-alpha.2 */
-    createRequire: typeof createRequire;
-    /** Locate the nearest `package.json`. @since 0.0.0-alpha.2 */
-    findPackageJSON: typeof findPackageJSON;
-    /** Test whether a specifier refers to a built-in module. @since 0.0.0-alpha.2 */
-    isBuiltin: typeof isBuiltin;
-    /** Sync ESM/CJS built-in exports. @since 0.0.0-alpha.2 */
-    syncBuiltinESMExports: typeof syncBuiltinESMExports;
-  };
-  /**
-   * Default export object providing the `node:module` API.
-   *
-   * @since 0.0.0-alpha.2
-   */
-  export default _default;
+  export default Module;
 }

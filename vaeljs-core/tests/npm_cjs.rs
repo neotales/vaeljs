@@ -25,6 +25,70 @@ fn write_file(root: &Path, relative: &str, content: &str) -> PathBuf {
     path
 }
 
+#[cfg(feature = "node-compat")]
+#[test]
+fn cjs_engine_native_parameter_and_directive_semantics() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let mut files = vec![
+        ("package.json".to_owned(), r#"{"name":"parameter-probe","version":"1.0.0","main":"index.js"}"#.to_owned()),
+        ("probe.js".to_owned(), "module.exports = function probe() { const c = probe.caller; return c ? { args: c.arguments.length, boundary: c.caller === null } : null; };".to_owned()),
+        ("hoist.js".to_owned(), "function require() { return 42; } module.exports = require();".to_owned()),
+        ("alias.js".to_owned(), "var __vael_e; exports.ok = 1;".to_owned()),
+        ("strict-hook.js".to_owned(), "\"use strict\"; module.exports = (function () { return this === undefined; })();".to_owned()),
+    ];
+    let mut main = String::from(
+        r#"
+let rejected = false;
+try { new Function('return function (exports = undefined) { "use strict"; };'); }
+catch (err) { rejected = err instanceof SyntaxError; }
+if (!rejected) throw new Error("strict non-simple parameters accepted");
+if (require("./hoist.js") !== 42 || require("./alias.js").ok !== 1) throw new Error("hoisting or parameter scope");
+const hasInstanceDescriptor = Object.getOwnPropertyDescriptor(SyntaxError, Symbol.hasInstance);
+try {
+    Object.defineProperty(SyntaxError, Symbol.hasInstance, { configurable: true, value: () => false });
+    if (require("./strict-hook.js") !== true) throw new Error("strict fallback used guest hasInstance");
+} finally {
+    if (hasInstanceDescriptor) Object.defineProperty(SyntaxError, Symbol.hasInstance, hasInstanceDescriptor);
+    else delete SyntaxError[Symbol.hasInstance];
+}
+module.exports = true;
+"#,
+    );
+    for (index, (prefix, strict)) in [
+        ("", false),
+        ("\"prior\u{2028}directive\"; \"use strict\";\n", true),
+        ("\"prior\u{2029}directive\"; \"use strict\";\n", true),
+        ("<!-- leading comment\n\"use strict\";\n", true),
+        ("\"use\\u0020strict\";\n", false),
+        ("/* block */ \"use strict\";\n", true),
+    ]
+    .iter()
+    .enumerate()
+    {
+        files.push((
+            format!("case-{index}.js"),
+            format!(
+                "{prefix}{}",
+                include_str!("../../tests/js/fixtures/npm_cjs_parameters.js")
+            ),
+        ));
+        main.push_str(&format!(
+            "if (require('./case-{index}.js').strict !== {strict}) throw new Error('directive case {index}');\n"
+        ));
+    }
+    files.push(("index.js".to_owned(), main));
+    let refs: Vec<_> = files
+        .iter()
+        .map(|(name, body)| (name.as_str(), body.as_str()))
+        .collect();
+    let (sri, tree) = seed(&cas, &refs);
+    lock_one(project.path(), "parameter-probe", "1.0.0", &sri, &tree);
+    run(project.path(), cache.path(), "import result from 'npm:parameter-probe@1.0.0'; if (result !== true) throw new Error('parameter probe');")
+        .expect("engine-native CJS directives, defaults, hoisting and caller privacy");
+}
+
 fn tar_header(name: &str, size: usize) -> [u8; 512] {
     let mut header = [0u8; 512];
     let name_bytes = name.as_bytes();
@@ -2992,4 +3056,302 @@ if ("fromD5" in mod) {
 "#,
     )
     .expect("first 4 subdirs must pass and d5 must be skipped after discovery budget even with cache saturated");
+}
+
+#[cfg(feature = "node-compat")]
+#[test]
+fn cjs_sloppy_mode_module_constructor_and_require_extensions() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (sri, tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"cjs-compat-probe","version":"1.0.0","main":"index.js"}"#,
+            ),
+            (
+                "strict.js",
+                "\"use strict\";\nmodule.exports = (function f() { return this; })();\n",
+            ),
+            (
+                "index.js",
+                r#"
+const NodeModule = require("node:module");
+function bareCall() {
+    return this;
+}
+if (bareCall() !== global) {
+    throw new Error("sloppy bare call `this` did not resolve to CJS global");
+}
+if (require("./strict.js") !== undefined) {
+    throw new Error("explicit 'use strict' in CJS did not stay strict");
+}
+if (module.constructor !== NodeModule || !(module instanceof NodeModule)) {
+    throw new Error("module.constructor / instanceof node:module mismatch");
+}
+if (NodeModule.Module !== NodeModule || NodeModule.length !== 0) {
+    throw new Error("Module.Module or Module.length mismatch");
+}
+if (typeof NodeModule._findPath !== "function" || typeof NodeModule._resolveFilename !== "function") {
+    throw new Error("Module._findPath / _resolveFilename missing");
+}
+if (NodeModule.prototype._compile.length !== 3) {
+    throw new Error("Module.prototype._compile.length mismatch");
+}
+if (require.extensions !== NodeModule._extensions) {
+    throw new Error("require.extensions !== Module._extensions");
+}
+const exts = Object.keys(require.extensions);
+for (const ext of [".js", ".json", ".node"]) {
+    if (!exts.includes(ext)) {
+        throw new Error("missing require.extensions key: " + ext);
+    }
+}
+if (NodeModule._findPath("/etc/passwd", ["/"]) !== false) {
+    throw new Error("Module._findPath must stay confined");
+}
+if (NodeModule._resolveFilename("node:path") !== "node:path") {
+    throw new Error("Module._resolveFilename builtin failed");
+}
+module.exports = { ok: true };
+"#,
+            ),
+        ],
+    );
+    lock_one(project.path(), "cjs-compat-probe", "1.0.0", &sri, &tree);
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+const res = (await import("npm:cjs-compat-probe@1.0.0")).default;
+if (!res || !res.ok) throw new Error("unexpected result");
+"#,
+    )
+    .expect("CJS sloppy mode, module.constructor, and require.extensions match Node");
+}
+
+#[cfg(feature = "node-compat")]
+#[test]
+fn cjs_module_constructor_and_parent_preserve_cross_instance_isolation() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (caller_sri, caller_tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"caller-iso","version":"1.0.0","main":"index.js","dependencies":{"dep-iso":"1.0.0"}}"#,
+            ),
+            ("local.js", "exports.parentRef = module.parent;\n"),
+            (
+                "index.js",
+                r#"
+const local = require("./local.js");
+if (local.parentRef !== module) {
+    throw new Error("same-instance module.parent mismatch");
+}
+if (module.children.length !== 1 || module.children[0].exports !== local) {
+    throw new Error("same-instance module.children mismatch");
+}
+const dep = require("dep-iso");
+if (dep.depParent !== null) {
+    throw new Error("cross-instance module.parent must be null");
+}
+if (module.children.length !== 1) {
+    throw new Error("foreign child leaked into caller module.children");
+}
+exports.ok = dep.ok;
+"#,
+            ),
+        ],
+    );
+    let (dep_sri, dep_tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"dep-iso","version":"1.0.0","main":"index.js"}"#,
+            ),
+            (
+                "index.js",
+                r#"
+const NodeModule = require("node:module");
+if (NodeModule._findPath("./local.js", ["/"]) !== false) {
+    throw new Error("Module._findPath leaked across paths");
+}
+let threw = false;
+try {
+    NodeModule._resolveFilename("./missing-secret", {});
+} catch (err) {
+    threw = err && err.code === "MODULE_NOT_FOUND";
+}
+if (!threw) {
+    throw new Error("Module._resolveFilename without confined parent must fail closed");
+}
+exports.depParent = module.parent;
+exports.ok = true;
+"#,
+            ),
+        ],
+    );
+    lock_packages(
+        project.path(),
+        &[
+            SeededPackage {
+                name: "caller-iso",
+                version: "1.0.0",
+                sri: &caller_sri,
+                tree: &caller_tree,
+                deps: &[("dep-iso", "1.0.0")],
+            },
+            SeededPackage {
+                name: "dep-iso",
+                version: "1.0.0",
+                sri: &dep_sri,
+                tree: &dep_tree,
+                deps: &[],
+            },
+        ],
+    );
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+const res = (await import("npm:caller-iso@1.0.0")).default;
+if (!res || !res.ok) throw new Error("isolation probe failed");
+"#,
+    )
+    .expect("CJS Module.prototype preserves cross-instance parent/children/resolve isolation");
+}
+
+#[test]
+fn cjs_wrapper_hides_capabilities_from_non_strict_callee_caller_chain() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let cas = CasStore::new(cache.path());
+    let (dep_sri, dep_tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"probe-dep","version":"1.0.0","main":"index.js"}"#,
+            ),
+            (
+                "index.js",
+                r#"
+exports.probe = function probe() {
+    const caller = probe.caller;
+    const args = caller && caller.arguments ? Array.prototype.slice.call(caller.arguments) : null;
+    return {
+        hasCaller: typeof caller === "function",
+        argCount: args ? args.length : -1,
+        callerCallerIsNull: caller ? caller.caller === null : false,
+        leakedRequire: args ? args.some((v) => typeof v === "function" && typeof v.resolve === "function") : false,
+        leakedModule: args ? args.some((v) => v && typeof v === "object" && "exports" in v && "require" in v) : false,
+    };
+};
+"#,
+            ),
+        ],
+    );
+    let (caller_sri, caller_tree) = seed(
+        &cas,
+        &[
+            (
+                "package.json",
+                r#"{"name":"probe-caller","version":"1.0.0","main":"index.js","dependencies":{"probe-dep":"1.0.0"}}"#,
+            ),
+            (
+                "var-exports.js",
+                r#"
+var exports = module.exports = { fromVarExports: true };
+exports.tag = "ok";
+"#,
+            ),
+            (
+                "strict-mod.js",
+                r#"
+/* leading comment */
+// line comment
+"prior directive";
+"use strict";
+var exports; var module; var require; var __filename; var __dirname;
+exports.self = exports === module.exports;
+exports.file = __filename;
+exports.dir = __dirname;
+exports.buffer = typeof require("node:buffer").Buffer;
+exports.probe = require("probe-dep").probe();
+exports.strictBareThis = (function () { return this === undefined; })();
+module.exports.ok = 1;
+"#,
+            ),
+            (
+                "index.js",
+                r#"
+const dep = require("probe-dep");
+var exports; var module; var require; var __filename; var __dirname;
+exports.self = exports === module.exports;
+exports.file = __filename;
+exports.dir = __dirname;
+exports.buffer = typeof require("node:buffer").Buffer;
+module.exports.ok = 1;
+exports.topThisIsExports = (this === exports);
+exports.sloppyBareThis = (function () { return this === globalThis; })();
+exports.probe = dep.probe();
+exports.varExports = require("./var-exports.js");
+exports.strictMod = require("./strict-mod.js");
+"#,
+            ),
+        ],
+    );
+    lock_packages(
+        project.path(),
+        &[
+            SeededPackage {
+                name: "probe-caller",
+                version: "1.0.0",
+                sri: &caller_sri,
+                tree: &caller_tree,
+                deps: &[("probe-dep", "1.0.0")],
+            },
+            SeededPackage {
+                name: "probe-dep",
+                version: "1.0.0",
+                sri: &dep_sri,
+                tree: &dep_tree,
+                deps: &[],
+            },
+        ],
+    );
+    run(
+        project.path(),
+        cache.path(),
+        r#"
+const res = (await import("npm:probe-caller@1.0.0")).default;
+if (!res.topThisIsExports) throw new Error("expected top-level this === exports");
+if (!res.sloppyBareThis) throw new Error("expected sloppy bare call this === globalThis");
+if (!res.probe || !res.probe.hasCaller) throw new Error("expected callee to see 0-arg wrapper function");
+if (res.probe.argCount !== 0) throw new Error("expected caller.arguments.length === 0, got " + res.probe.argCount);
+if (!res.probe.callerCallerIsNull) throw new Error("expected caller.caller === null across strict boundary");
+if (res.probe.leakedRequire || res.probe.leakedModule) throw new Error("leaked caller capabilities");
+if (!res.varExports || !res.varExports.fromVarExports || res.varExports.tag !== "ok") {
+    throw new Error("var exports = module.exports failed");
+}
+if (!res.strictMod || !res.strictMod.strictBareThis) throw new Error("directive strict mode failed");
+for (const mod of [res, res.strictMod]) {
+    if (!mod.self || mod.ok !== 1 || mod.buffer !== "function"
+        || typeof mod.file !== "string" || !mod.file.endsWith(".js")
+        || typeof mod.dir !== "string" || !mod.file.startsWith(mod.dir + "/")) {
+        throw new Error("bare var wrapper binding redeclaration failed");
+    }
+}
+if (res.strictMod.probe.hasCaller || res.strictMod.probe.leakedRequire || res.strictMod.probe.leakedModule) {
+    throw new Error("strict CJS wrapper leaked its activation");
+}
+"#,
+    )
+    .expect("CJS 0-arg inner wrapper hides capability bindings from Function.prototype.caller");
 }

@@ -5280,6 +5280,7 @@ dependencies = [
  "brotli",
  "crc32fast",
  "flate2",
+ "idna",
  "tempfile",
  "thiserror",
  "url",

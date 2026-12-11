@@ -1,5 +1,7 @@
 import test from "vael:test";
 import assert from "vael:assert";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createLocalMessageChannel } from "../fixtures/local_message_channel.js";
 import { execFile } from "node:child_process";
 import process from "node:process";
 import { setTimeout as delay } from "node:timers";
@@ -27,6 +29,70 @@ import workerThreads, {
     threadName,
     workerData,
 } from "node:worker_threads";
+
+test("local MessagePort delivers independent sender async contexts", async () => {
+    const storage = new AsyncLocalStorage();
+    const { port1, port2 } = createLocalMessageChannel();
+    const seen = [];
+    try {
+        await new Promise((resolve) => {
+            port2.onmessage = (event) => {
+                seen.push([event.data, storage.getStore()]);
+                if (seen.length === 2) resolve();
+            };
+            storage.run("first", () => port1.postMessage(1));
+            storage.run("second", () => port1.postMessage(2));
+        });
+        assert.equals(seen, [[1, "first"], [2, "second"]]);
+    } finally {
+        port1.close();
+        port2.close();
+    }
+});
+
+test("local MessagePort reentrant delivery yields to listener microtasks", async () => {
+    const { port1, port2 } = createLocalMessageChannel();
+    const order = [];
+    try {
+        await new Promise((resolve) => {
+            port2.onmessage = (event) => {
+                order.push(event.data);
+                if (event.data === "initial") {
+                    queueMicrotask(() => order.push("microtask"));
+                    port1.postMessage("reentrant");
+                } else resolve();
+            };
+            port1.postMessage("initial");
+        });
+        assert.equals(order, ["initial", "microtask", "reentrant"]);
+    } finally {
+        port1.close();
+        port2.close();
+    }
+});
+
+test("local MessagePort synchronous receive preserves reentrant microtask ordering", async () => {
+    const { port1, port2, receiveMessageOnPort } = createLocalMessageChannel();
+    const order = [];
+    try {
+        await new Promise((resolve) => {
+            port2.onmessage = (event) => {
+                order.push(event.data);
+                if (event.data === 1) {
+                    assert.equals(receiveMessageOnPort(port2), { message: 2 });
+                    queueMicrotask(() => order.push("microtask"));
+                    port1.postMessage(3);
+                } else resolve();
+            };
+            port1.postMessage(1);
+            port1.postMessage(2);
+        });
+        assert.equals(order, [1, "microtask", 3]);
+    } finally {
+        port1.close();
+        port2.close();
+    }
+});
 
 const EXPECTED_KEYS = [
     "BroadcastChannel",
@@ -2096,5 +2162,259 @@ workerTest("BroadcastChannel blocks prototype-setter reentrancy, caps pending ta
         s3.close();
         b1.close();
         b2.close();
+    }
+});
+
+test("MessageChannel and BroadcastChannel bypass hostile ArrayBuffer[Symbol.species] and isolate recipient copies", async () => {
+    let speciesCalls = 0;
+    const origSpecies = Object.getOwnPropertyDescriptor(ArrayBuffer, Symbol.species);
+    Object.defineProperty(ArrayBuffer, Symbol.species, {
+        configurable: true,
+        get() {
+            speciesCalls += 1;
+            return function HostileSpecies() {
+                throw new Error("ArrayBuffer[Symbol.species] must not be invoked");
+            };
+        },
+    });
+    const sender = new BroadcastChannel("bc-species-free");
+    const r1 = new BroadcastChannel("bc-species-free");
+    const r2 = new BroadcastChannel("bc-species-free");
+    const ch = new MessageChannel();
+    try {
+        const r1Msgs = [];
+        const r2Msgs = [];
+        r1.onmessage = (event) => r1Msgs.push(event.data);
+        r2.onmessage = (event) => r2Msgs.push(event.data);
+
+        const rawAb = new Uint8Array([10, 20, 30, 40]).buffer;
+        const backing = new Uint8Array([1, 2, 3, 4, 5]);
+        const subView = backing.subarray(1, 4);
+        const dvSrc = new Uint8Array([9, 8, 7, 6, 5]).buffer;
+        const dvView = new DataView(dvSrc, 1, 3);
+
+        sender.postMessage({ ab: rawAb, ta: subView, dv: dvView });
+        new Uint8Array(rawAb).fill(0xff);
+        backing.fill(0xff);
+        new Uint8Array(dvSrc).fill(0xff);
+
+        ch.port1.postMessage({
+            ab: new Uint8Array([11, 22, 33]).buffer,
+            ta: new Uint8Array([44, 55, 66, 77]).subarray(1, 3),
+            dv: new DataView(new Uint8Array([1, 2, 3, 4]).buffer, 1, 2),
+        });
+        const localRec = receiveMessageOnPort(ch.port2);
+        assert.ok(localRec && localRec.message);
+        assert.strictEquals(JSON.stringify(Array.from(new Uint8Array(localRec.message.ab))), "[11,22,33]");
+        assert.strictEquals(JSON.stringify(Array.from(localRec.message.ta)), "[55,66]");
+        assert.strictEquals(localRec.message.dv.byteLength, 2);
+        assert.strictEquals(localRec.message.dv.getUint8(0), 2);
+        assert.strictEquals(localRec.message.dv.getUint8(1), 3);
+
+        await new Promise((r) => delay(r, 20));
+        assert.strictEquals(r1Msgs.length, 1);
+        assert.strictEquals(r2Msgs.length, 1);
+
+        new Uint8Array(r1Msgs[0].ab)[0] = 0x7f;
+        r1Msgs[0].ta[0] = 0x7e;
+        r1Msgs[0].dv.setUint8(0, 0x7d);
+
+        assert.strictEquals(JSON.stringify(Array.from(new Uint8Array(r2Msgs[0].ab))), "[10,20,30,40]");
+        assert.strictEquals(JSON.stringify(Array.from(r2Msgs[0].ta)), "[2,3,4]");
+        assert.strictEquals(r2Msgs[0].dv.byteLength, 3);
+        assert.strictEquals(r2Msgs[0].dv.getUint8(0), 8);
+        assert.strictEquals(r2Msgs[0].dv.getUint8(1), 7);
+        assert.strictEquals(r2Msgs[0].dv.getUint8(2), 6);
+        assert.strictEquals(speciesCalls, 0);
+    } finally {
+        if (origSpecies) Object.defineProperty(ArrayBuffer, Symbol.species, origSpecies);
+        else delete ArrayBuffer[Symbol.species];
+        sender.close();
+        r1.close();
+        r2.close();
+        ch.port1.close();
+        ch.port2.close();
+    }
+});
+
+test("BroadcastChannel enforces isolate-wide distinct name, total open, and 16 MiB stored name bounds", () => {
+    // 1. Distinct active channel names cap (1,024)
+    const distinct = [];
+    try {
+        for (let i = 0; i < 1024; i += 1) {
+            distinct.push(new BroadcastChannel(`distinct-${i}`));
+        }
+        expectCode(() => new BroadcastChannel("distinct-1024"), "ERR_WORKER_MESSAGE_QUEUE_FULL");
+        // Joining an already active name does not allocate a new name slot.
+        const extraSame = new BroadcastChannel("distinct-0");
+        extraSame.close();
+        // Closing all subscribers of one distinct name frees its slot.
+        distinct[0].close();
+        const replacement = new BroadcastChannel("distinct-1024");
+        distinct[0] = replacement;
+    } finally {
+        for (const ch of distinct) ch.close();
+    }
+
+    // 2. Total open channels cap (4,096 across existing distinct names <= 256 per name)
+    const open = [];
+    try {
+        for (let g = 0; g < 16; g += 1) {
+            const name = `pool-${g}`;
+            for (let s = 0; s < 256; s += 1) {
+                open.push(new BroadcastChannel(name));
+            }
+        }
+        expectCode(() => new BroadcastChannel("pool-extra"), "ERR_WORKER_MESSAGE_QUEUE_FULL");
+        open[0].close();
+        open[0] = new BroadcastChannel("pool-0");
+        expectCode(() => new BroadcastChannel("pool-extra"), "ERR_WORKER_MESSAGE_QUEUE_FULL");
+    } finally {
+        for (const ch of open) ch.close();
+    }
+
+    // 3. Aggregate stored channel name byte cap (16 MiB UTF-16 bytes)
+    const largeHolders = [];
+    try {
+        const twoMillionChars = "x".repeat(2 * 1024 * 1024); // 4 MiB stored UTF-16 bytes each
+        for (let i = 0; i < 4; i += 1) {
+            largeHolders.push(new BroadcastChannel(`${String.fromCharCode(65 + i)}${twoMillionChars.slice(1)}`));
+        }
+        expectCode(() => new BroadcastChannel("z"), "ERR_WORKER_MESSAGE_QUEUE_FULL");
+        // Additional subscriber to an already active large name does not add stored name bytes.
+        const sameLarge = new BroadcastChannel(largeHolders[0].name);
+        sameLarge.close();
+        // Still capped until all subscribers on a large name close.
+        expectCode(() => new BroadcastChannel("z"), "ERR_WORKER_MESSAGE_QUEUE_FULL");
+        largeHolders[0].close();
+        const small = new BroadcastChannel("z");
+        largeHolders[0] = small;
+    } finally {
+        for (const ch of largeHolders) ch.close();
+    }
+});
+
+test("MessagePort and BroadcastChannel dispatch through private bootstrap scheduler even when globals are poisoned", async () => {
+    const NativeThen = Promise.prototype.then;
+    const nativeApply = Function.prototype.apply;
+    const origQueueMicrotask = globalThis.queueMicrotask;
+    const origPromiseSpecies = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
+    let poisonedHits = 0;
+    const bcA = new BroadcastChannel("bc-private-sched");
+    const bcB = new BroadcastChannel("bc-private-sched");
+    const ch = new MessageChannel();
+    try {
+        const received = [];
+        bcB.onmessage = (e) => received.push(`bc:${e.data}`);
+        ch.port2.onmessage = (e) => received.push(`mp:${e.data}`);
+
+        let triggerDone;
+        const done = new Promise((resolve) => {
+            triggerDone = resolve;
+        });
+        function restoreGlobals() {
+            globalThis.queueMicrotask = origQueueMicrotask;
+            Promise.prototype.then = NativeThen;
+            Function.prototype.apply = nativeApply;
+            if (origPromiseSpecies) Object.defineProperty(Promise, Symbol.species, origPromiseSpecies);
+            else delete Promise[Symbol.species];
+        }
+        // Schedule the wakeup timer before poisoning Promise globals because
+        // node:timers' internal host op checks Promise[Symbol.species].
+        delay(() => {
+            restoreGlobals();
+            triggerDone();
+        }, 30);
+
+        globalThis.queueMicrotask = () => {
+            poisonedHits += 1;
+            throw new Error("poisoned queueMicrotask");
+        };
+        Promise.prototype.then = () => {
+            poisonedHits += 1;
+            throw new Error("poisoned Promise.prototype.then");
+        };
+        Function.prototype.apply = () => {
+            poisonedHits += 1;
+            throw new Error("poisoned Function.prototype.apply");
+        };
+        Object.defineProperty(Promise, Symbol.species, {
+            configurable: true,
+            get() {
+                poisonedHits += 1;
+                throw new Error("poisoned Promise[Symbol.species]");
+            },
+        });
+
+        bcA.postMessage("hello");
+        ch.port1.postMessage("world");
+        await done;
+        assert.strictEquals(poisonedHits, 0);
+        assert.ok(received.includes("bc:hello"));
+        assert.ok(received.includes("mp:world"));
+    } finally {
+        globalThis.queueMicrotask = origQueueMicrotask;
+        Promise.prototype.then = NativeThen;
+        Function.prototype.apply = nativeApply;
+        if (origPromiseSpecies) Object.defineProperty(Promise, Symbol.species, origPromiseSpecies);
+        else delete Promise[Symbol.species];
+        bcA.close();
+        bcB.close();
+        ch.port1.close();
+        ch.port2.close();
+    }
+});
+
+test("BroadcastChannel RegExp snapshots ignore own flag getters", async () => {
+    const a = new BroadcastChannel("intrinsic-regexp-flags");
+    const b = new BroadcastChannel("intrinsic-regexp-flags");
+    let hits = 0;
+    try {
+        const re = /snapshot/gimy;
+        for (const key of ["hasIndices", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky"]) {
+            Object.defineProperty(re, key, {
+                get() { hits += 1; throw new Error("guest RegExp flag getter"); },
+            });
+        }
+        const received = new Promise((resolve) => { b.onmessage = (event) => resolve(event.data); });
+        a.postMessage(re);
+        const cloned = await received;
+        assert.strictEquals(hits, 0);
+        assert.strictEquals(cloned.source, "snapshot");
+        assert.strictEquals(cloned.flags, "gimy");
+    } finally {
+        a.close();
+        b.close();
+    }
+});
+
+workerTest("host parentPort startup ignores Promise species poisoned before listener attachment", async () => {
+    const worker = new Worker(`
+import { parentPort } from "node:worker_threads";
+const descriptor = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
+let hits = 0;
+Object.defineProperty(Promise, Symbol.species, {
+    configurable: true,
+    get() { hits += 1; throw new Error("guest host pump species"); },
+});
+try {
+    parentPort.onmessage = (event) => {
+        parentPort.postMessage({ value: event.data, hits });
+        parentPort.close();
+    };
+} finally {
+    if (descriptor) Object.defineProperty(Promise, Symbol.species, descriptor);
+    else delete Promise[Symbol.species];
+}
+`, { eval: true });
+    try {
+        const reply = new Promise((resolve, reject) => {
+            worker.once("message", resolve);
+            worker.once("error", reject);
+        });
+        worker.postMessage("startup");
+        assert.equals(await reply, { value: "startup", hits: 0 });
+    } finally {
+        await worker.terminate();
     }
 });

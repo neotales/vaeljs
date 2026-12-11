@@ -824,4 +824,224 @@ mod node_compat {
         )
         .expect("Array.prototype[0] pollution must not affect decode reachability or grant discard");
     }
+
+    #[test]
+    fn lazy_worker_threads_import_uses_bootstrap_intrinsics_and_local_port_start_accounting() {
+        let mut rt = Runtime::new().expect("default runtime");
+        rt.run_source(
+            "lazy-bootstrap-tamper.mjs",
+            r#"
+            const NativeSetTimeout = globalThis.setTimeout;
+            const NativePromise = Promise;
+            const NativeThen = Promise.prototype.then;
+            const origCharCodeAt = String.prototype.charCodeAt;
+            const origInt32Array = globalThis.Int32Array;
+            const origUint8Array = globalThis.Uint8Array;
+            const origArrayBuffer = globalThis.ArrayBuffer;
+            const origDataView = globalThis.DataView;
+            const origAbSlice = ArrayBuffer.prototype.slice;
+            const origSpecies = Object.getOwnPropertyDescriptor(origArrayBuffer, Symbol.species);
+            const origQueueMicrotask = globalThis.queueMicrotask;
+            let tamperHits = 0;
+
+            String.prototype.charCodeAt = function () { tamperHits += 1; throw new Error("poisoned charCodeAt"); };
+            globalThis.Int32Array = function () { tamperHits += 1; throw new Error("poisoned Int32Array"); };
+            globalThis.Uint8Array = function () { tamperHits += 1; throw new Error("poisoned Uint8Array"); };
+            globalThis.ArrayBuffer = function () { tamperHits += 1; throw new Error("poisoned ArrayBuffer"); };
+            globalThis.DataView = function () { tamperHits += 1; throw new Error("poisoned DataView"); };
+            origAbSlice && (origArrayBuffer.prototype.slice = function () { tamperHits += 1; throw new Error("poisoned slice"); });
+            Object.defineProperty(origArrayBuffer, Symbol.species, {
+                configurable: true,
+                get() { tamperHits += 1; throw new Error("poisoned species"); },
+            });
+            globalThis.queueMicrotask = function () { tamperHits += 1; throw new Error("poisoned queueMicrotask"); };
+            Promise.prototype.then = function () { tamperHits += 1; throw new Error("poisoned Promise.then"); };
+
+            try {
+                const {
+                    MessageChannel,
+                    BroadcastChannel,
+                    receiveMessageOnPort,
+                } = await import("node:worker_threads");
+
+                const ch = new MessageChannel();
+                const i32 = new origInt32Array([11, -22, 33]);
+                const dv = new origDataView(new origUint8Array([5, 6, 7, 8]).buffer, 1, 2);
+                const delivered = [];
+                ch.port2.onmessage = (e) => delivered.push(e.data);
+                ch.port1.postMessage({ s: "hello-€-🚀", i32, dv });
+
+                const bc1 = new BroadcastChannel("tamper-bc");
+                const bc2 = new BroadcastChannel("tamper-bc");
+                const bcMsgs = [];
+                bc2.onmessage = (e) => bcMsgs.push(e.data);
+                bc1.postMessage({ text: "broadcast-✨", buf: new origUint8Array([9, 10]) });
+
+                await NativeThen.call(new NativePromise((r) => NativeSetTimeout(r, 15)), () => {});
+                if (delivered.length !== 1 || delivered[0].s !== "hello-€-🚀") {
+                    throw new Error("local MessagePort tamper delivery mismatch");
+                }
+                if (!(delivered[0].i32 instanceof origInt32Array) || delivered[0].i32[1] !== -22) {
+                    throw new Error("Int32Array clone under tamper mismatch");
+                }
+                if (!(delivered[0].dv instanceof origDataView) || delivered[0].dv.getUint8(1) !== 7) {
+                    throw new Error("DataView clone under tamper mismatch");
+                }
+                if (bcMsgs.length !== 1 || bcMsgs[0].text !== "broadcast-✨" || bcMsgs[0].buf[1] !== 10) {
+                    throw new Error("BroadcastChannel tamper delivery mismatch");
+                }
+                ch.port1.close();
+                ch.port2.close();
+                bc1.close();
+                bc2.close();
+
+                const startedCh = new MessageChannel();
+                const receivedAsync = [];
+                startedCh.port2.addEventListener("message", (e) => receivedAsync.push(e.data));
+                startedCh.port2.start();
+                for (let i = 0; i < 1024; i += 1) {
+                    startedCh.port1.postMessage(i);
+                }
+                let queueFullErr = null;
+                try {
+                    startedCh.port1.postMessage(1024);
+                } catch (err) {
+                    queueFullErr = err;
+                }
+                if (!queueFullErr || queueFullErr.code !== "ERR_WORKER_MESSAGE_QUEUE_FULL") {
+                    throw new Error("expected 1024-queue limit to hold synchronously after start()");
+                }
+                const drainedSync = [];
+                for (let i = 0; i < 300; i += 1) {
+                    const rec = receiveMessageOnPort(startedCh.port2);
+                    if (!rec || rec.message !== i) {
+                        throw new Error("expected receiveMessageOnPort sync drain order");
+                    }
+                    drainedSync.push(rec.message);
+                }
+                await NativeThen.call(new NativePromise((r) => NativeSetTimeout(r, 20)), () => {});
+                if (drainedSync.length !== 300 || receivedAsync.length !== 724 || receivedAsync[0] !== 300) {
+                    throw new Error(
+                        `duplicate or missing delivery: sync=${drainedSync.length} async=${receivedAsync.length} first=${receivedAsync[0]}`,
+                    );
+                }
+                const eightMiB = new origUint8Array(8 * 1024 * 1024 - 1024);
+                startedCh.port1.postMessage(eightMiB);
+                startedCh.port1.postMessage(eightMiB);
+                let byteFullErr = null;
+                try {
+                    startedCh.port1.postMessage(new origUint8Array(4096));
+                } catch (err) {
+                    byteFullErr = err;
+                }
+                if (!byteFullErr || byteFullErr.code !== "ERR_WORKER_MESSAGE_QUEUE_FULL") {
+                    throw new Error("expected 16 MiB byte limit to hold synchronously after start()");
+                }
+                const recBig = receiveMessageOnPort(startedCh.port2);
+                if (!recBig || recBig.message.byteLength !== 8 * 1024 * 1024 - 1024) {
+                    throw new Error("expected big buffer sync drain");
+                }
+                startedCh.port1.postMessage(eightMiB);
+                await NativeThen.call(new NativePromise((r) => NativeSetTimeout(r, 20)), () => {});
+                if (receivedAsync.length !== 726) {
+                    throw new Error("expected exact delivery count after byte drain: " + receivedAsync.length);
+                }
+                startedCh.port1.close();
+                startedCh.port2.close();
+
+                if (tamperHits !== 0) {
+                    throw new Error("poisoned global/intrinsic invoked " + tamperHits + " times");
+                }
+            } finally {
+                String.prototype.charCodeAt = origCharCodeAt;
+                globalThis.Int32Array = origInt32Array;
+                globalThis.Uint8Array = origUint8Array;
+                globalThis.ArrayBuffer = origArrayBuffer;
+                globalThis.DataView = origDataView;
+                origArrayBuffer.prototype.slice = origAbSlice;
+                if (origSpecies) Object.defineProperty(origArrayBuffer, Symbol.species, origSpecies);
+                else delete origArrayBuffer[Symbol.species];
+                globalThis.queueMicrotask = origQueueMicrotask;
+                Promise.prototype.then = NativeThen;
+            }
+            "#,
+        )
+        .expect("lazy worker_threads import and local start() accounting must resist intrinsic tampering");
+
+        use vaeljs_lite_core::RuntimeOptions;
+        let mut host_rt = Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+            .expect("host runtime");
+        host_rt
+            .run_source(
+                "host-wire-bootstrap-tamper.mjs",
+                r#"
+                const NativeSetTimeout = globalThis.setTimeout;
+                const NativePromise = Promise;
+                const NativeThen = Promise.prototype.then;
+                const origCharCodeAt = String.prototype.charCodeAt;
+                const origInt32Array = globalThis.Int32Array;
+                const origUint8Array = globalThis.Uint8Array;
+                const origArrayBuffer = globalThis.ArrayBuffer;
+                const origDataView = globalThis.DataView;
+                const origAbSlice = origArrayBuffer.prototype.slice;
+                const origSpecies = Object.getOwnPropertyDescriptor(origArrayBuffer, Symbol.species);
+                const origQueueMicrotask = globalThis.queueMicrotask;
+                let tamperHits = 0;
+
+                String.prototype.charCodeAt = function () { tamperHits += 1; throw new Error("poisoned charCodeAt"); };
+                globalThis.Int32Array = function () { tamperHits += 1; throw new Error("poisoned Int32Array"); };
+                globalThis.Uint8Array = function () { tamperHits += 1; throw new Error("poisoned Uint8Array"); };
+                globalThis.ArrayBuffer = function () { tamperHits += 1; throw new Error("poisoned ArrayBuffer"); };
+                globalThis.DataView = function () { tamperHits += 1; throw new Error("poisoned DataView"); };
+                origAbSlice && (origArrayBuffer.prototype.slice = function () { tamperHits += 1; throw new Error("poisoned slice"); });
+                Object.defineProperty(origArrayBuffer, Symbol.species, {
+                    configurable: true,
+                    get() { tamperHits += 1; throw new Error("poisoned species"); },
+                });
+                globalThis.queueMicrotask = function () { tamperHits += 1; throw new Error("poisoned queueMicrotask"); };
+                Promise.prototype.then = function () { tamperHits += 1; throw new Error("poisoned Promise.then"); };
+
+                try {
+                    const { MessageChannel, receiveMessageOnPort } = await import("node:worker_threads");
+                    const ch = new MessageChannel();
+                    ch.port1.postMessage({
+                        s: "wire-€-✨-\ud800",
+                        i32: new origInt32Array([7, -8, 9]),
+                        dv: new origDataView(new origUint8Array([1, 2, 3, 4]).buffer, 1, 2),
+                    });
+                    let got = null;
+                    for (let attempt = 0; attempt < 20 && !got; attempt += 1) {
+                        got = receiveMessageOnPort(ch.port2);
+                        if (!got) await NativeThen.call(new NativePromise((r) => NativeSetTimeout(r, 5)), () => {});
+                    }
+                    ch.port1.close();
+                    ch.port2.close();
+                    if (!got || !got.message || got.message.s !== "wire-€-✨-\ud800") {
+                        throw new Error("host wire string mismatch");
+                    }
+                    if (!(got.message.i32 instanceof origInt32Array) || got.message.i32[1] !== -8) {
+                        throw new Error("host wire Int32Array mismatch");
+                    }
+                    if (!(got.message.dv instanceof origDataView) || got.message.dv.getUint8(0) !== 2) {
+                        throw new Error("host wire DataView mismatch");
+                    }
+                    if (tamperHits !== 0) {
+                        throw new Error("poisoned global/intrinsic invoked " + tamperHits + " times");
+                    }
+                } finally {
+                    String.prototype.charCodeAt = origCharCodeAt;
+                    globalThis.Int32Array = origInt32Array;
+                    globalThis.Uint8Array = origUint8Array;
+                    globalThis.ArrayBuffer = origArrayBuffer;
+                    globalThis.DataView = origDataView;
+                    origArrayBuffer.prototype.slice = origAbSlice;
+                    if (origSpecies) Object.defineProperty(origArrayBuffer, Symbol.species, origSpecies);
+                    else delete origArrayBuffer[Symbol.species];
+                    globalThis.queueMicrotask = origQueueMicrotask;
+                    Promise.prototype.then = NativeThen;
+                }
+                "#,
+            )
+            .expect("host wire encode/decode before worker_threads import must use bootstrap intrinsics");
+    }
 }

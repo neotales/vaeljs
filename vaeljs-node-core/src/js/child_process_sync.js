@@ -185,6 +185,17 @@
         return err;
     }
 
+    function validateExecOptions(command, options) {
+        if (options !== undefined && options !== null && (typeof options !== "object" || arrayIsArray(options))) {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "options" argument must be of type object.${formatArgTypeReceived(options)}`,
+            );
+        }
+        return parseChildArgs(command, options);
+    }
+
     const childSyncFields = {
         spawnSync(command, argsOrOpts, maybeOpts) {
             const parsed = parseChildArgs(command, argsOrOpts, maybeOpts);
@@ -213,6 +224,10 @@
                 throw formatChildError(res, stdout, stderr);
             }
             return stdout;
+        },
+        execSync(command, options) {
+            validateExecOptions(command, options);
+            unsupportedChild("shell execution is disabled in vaeljs");
         },
     };
 

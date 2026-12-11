@@ -77,7 +77,8 @@ use vaeljs_node_core::process::{
     chdir, cwd, env_entries, env_get, exec_path, hrtime_nanos, pid, write_stderr, write_stdout,
 };
 use vaeljs_node_core::url::{
-    UrlComponent, file_url_to_path, parse_url, path_to_file_url, update_url,
+    UrlComponent, domain_to_ascii, domain_to_unicode, file_url_to_path, parse_url,
+    path_to_file_url, update_url,
 };
 use vaeljs_node_core::zlib::{
     ZlibStreamKind, ZlibStreamOptions, ZlibStreamTable, brotli_compress as zlib_brotli_compress,
@@ -1973,6 +1974,38 @@ fn op_node_url_update<'s, 'i>(
     update_url(&href, comp, &value)
         .map(ParsedUrlDto::from)
         .map_err(|err| NodeOpError::new("TypeError", Some("ERR_INVALID_URL"), err.to_string()))
+}
+
+#[op2]
+#[string]
+fn op_node_url_domain_to_ascii<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    domain_val: v8::Local<'s, v8::Value>,
+) -> Result<String, NodeOpError> {
+    let domain = v8_bounded_url_string(
+        scope,
+        domain_val,
+        "domain",
+        vaeljs_node_core::url::MAX_URL_BYTES,
+        true,
+    )?;
+    domain_to_ascii(&domain).map_err(NodeOpError::from_core)
+}
+
+#[op2]
+#[string]
+fn op_node_url_domain_to_unicode<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    domain_val: v8::Local<'s, v8::Value>,
+) -> Result<String, NodeOpError> {
+    let domain = v8_bounded_url_string(
+        scope,
+        domain_val,
+        "domain",
+        vaeljs_node_core::url::MAX_URL_BYTES,
+        true,
+    )?;
+    domain_to_unicode(&domain).map_err(NodeOpError::from_core)
 }
 
 // ---------------------------------------------------------------------------
@@ -4876,6 +4909,8 @@ deno_core::extension!(
         op_node_url_path_to_file,
         op_node_url_parse,
         op_node_url_update,
+        op_node_url_domain_to_ascii,
+        op_node_url_domain_to_unicode,
         op_node_fs_read_file_sync,
         op_node_fs_write_file_sync,
         op_node_fs_exists_sync,
@@ -5127,6 +5162,9 @@ const PROCESS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("listeners"),
     ascii_str!("listenerCount"),
     ascii_str!("getBuiltinModule"),
+    ascii_str!("sourceMapsEnabled"),
+    ascii_str!("setSourceMapsEnabled"),
+    ascii_str!("emitWarning"),
 ];
 
 const FS_EXPORTS: &[FastStaticString] = &[
@@ -5213,6 +5251,8 @@ const FS_PROMISES_EXPORTS: &[FastStaticString] = &[
 const CHILD_PROCESS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("spawnSync"),
     ascii_str!("execFileSync"),
+    ascii_str!("execSync"),
+    ascii_str!("exec"),
     ascii_str!("execFile"),
     ascii_str!("spawn"),
     ascii_str!("ChildProcess"),
@@ -5220,6 +5260,7 @@ const CHILD_PROCESS_EXPORTS: &[FastStaticString] = &[
 
 const BUFFER_EXPORTS: &[FastStaticString] = &[
     ascii_str!("Buffer"),
+    ascii_str!("SlowBuffer"),
     ascii_str!("Blob"),
     ascii_str!("atob"),
     ascii_str!("btoa"),
@@ -5237,6 +5278,9 @@ const URL_EXPORTS: &[FastStaticString] = &[
     ascii_str!("format"),
     ascii_str!("resolve"),
     ascii_str!("Url"),
+    ascii_str!("domainToASCII"),
+    ascii_str!("domainToUnicode"),
+    ascii_str!("urlToHttpOptions"),
 ];
 
 const CRYPTO_EXPORTS: &[FastStaticString] = &[
@@ -5295,11 +5339,13 @@ const UTIL_EXPORTS: &[FastStaticString] = &[
     ascii_str!("deprecate"),
     ascii_str!("inherits"),
     ascii_str!("parseArgs"),
+    ascii_str!("parseEnv"),
     ascii_str!("styleText"),
     ascii_str!("stripVTControlCharacters"),
     ascii_str!("TextEncoder"),
     ascii_str!("TextDecoder"),
     ascii_str!("isDeepStrictEqual"),
+    ascii_str!("aborted"),
     ascii_str!("debuglog"),
     ascii_str!("debug"),
     ascii_str!("types"),
@@ -5634,11 +5680,20 @@ const HTTP2_EXPORTS: &[FastStaticString] = &[
 ];
 
 const MODULE_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("Module"),
+    ascii_str!("_cache"),
+    ascii_str!("_extensions"),
+    ascii_str!("_findPath"),
+    ascii_str!("_nodeModulePaths"),
+    ascii_str!("_resolveFilename"),
     ascii_str!("builtinModules"),
     ascii_str!("createRequire"),
     ascii_str!("findPackageJSON"),
+    ascii_str!("globalPaths"),
     ascii_str!("isBuiltin"),
     ascii_str!("syncBuiltinESMExports"),
+    ascii_str!("wrap"),
+    ascii_str!("wrapper"),
 ];
 
 const NET_EXPORTS: &[FastStaticString] = &[
@@ -6182,6 +6237,8 @@ fn build_v8_node_bootstrap() -> &'static str {
         urlPathToFile: ops.op_node_url_path_to_file,
         urlParse: ops.op_node_url_parse,
         urlUpdate: ops.op_node_url_update,
+        urlDomainToAscii: ops.op_node_url_domain_to_ascii,
+        urlDomainToUnicode: ops.op_node_url_domain_to_unicode,
         fsReadFileSync: ops.op_node_fs_read_file_sync,
         fsWriteFileSync: ops.op_node_fs_write_file_sync,
         fsExistsSync: ops.op_node_fs_exists_sync,
@@ -6604,9 +6661,19 @@ pub(crate) fn facade_source(specifier: &str) -> Option<&'static str> {
         for &(spec, export_names) in MODULE_SPECS {
             let names: Vec<&str> = export_names.iter().map(|s| s.as_str()).collect();
             let get_expr = format!("_get({})", crate::builtins::js_string(spec));
-            let body = crate::runtime::build_esm_facade(&get_expr, &names, true);
+            let default_prop = match spec {
+                "node:events" => Some("EventEmitter"),
+                "node:stream" => Some("Stream"),
+                "node:module" => Some("Module"),
+                _ => None,
+            };
+            let body = if default_prop.is_some() {
+                crate::runtime::build_esm_facade_with_default(&get_expr, &names, default_prop)
+            } else {
+                crate::runtime::build_esm_facade(&get_expr, &names, true)
+            };
             let full =
-                format!("import {{ _get }} from \"{NODE_INTERNAL_REGISTRY_SPECIFIER}\";\n{body}");
+                format!("import {{ _get, _getOwn as __vael_get_own }} from \"{NODE_INTERNAL_REGISTRY_SPECIFIER}\";\n{body}");
             out.insert(spec, Box::leak(full.into_boxed_str()) as &'static str);
         }
         out
@@ -6731,8 +6798,7 @@ pub(crate) fn install(
         crate::npm_cjs::install_runtime(js)?;
     }
 
-    static REGISTRY_CODE: &str =
-        "const _get = globalThis.__vaelNativeNodeModules.__vaelGetBuiltin;\nexport { _get };\n";
+    static REGISTRY_CODE: &str = "const _get = globalThis.__vaelNativeNodeModules.__vaelGetBuiltin;\nconst _getOwn = __vael_get_own;\nexport { _get, _getOwn };\n";
     let mut register_result = crate::runtime::register_native_esm_module(
         js,
         NODE_INTERNAL_REGISTRY_SPECIFIER,
@@ -6746,9 +6812,13 @@ pub(crate) fn install(
             }
         }
     }
-    let web_globals_result = install_web_globals(js);
+    let web_globals_result = if register_result.is_ok() {
+        install_web_globals(js)
+    } else {
+        Ok(())
+    };
     #[cfg(not(target_arch = "wasm32"))]
-    let globals_result = if node_globals {
+    let globals_result = if node_globals && register_result.is_ok() && web_globals_result.is_ok() {
         install_globals(js)
     } else {
         Ok(())
@@ -6758,7 +6828,11 @@ pub(crate) fn install(
         let _ = node_globals;
         Ok(())
     };
-    let cleanup_result = remove_node_bootstrap_global(js);
+    let cleanup_result = if js.v8_isolate().is_execution_terminating() {
+        Ok(())
+    } else {
+        remove_node_bootstrap_global(js)
+    };
     register_result?;
     web_globals_result?;
     globals_result?;

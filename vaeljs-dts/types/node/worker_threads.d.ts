@@ -12,13 +12,19 @@
  * parent and worker exchange structured-cloned values, and `workerData` is
  * cloned when the worker is created. A worker tree is bounded to 16 active
  * workers and a nesting depth of 4; each message-port queue holds at most 1024
- * messages or 16 MiB.
+ * messages or 16 MiB (structured clone limits: 64 MiB, 65,536 nodes, 128 depth).
  *
  * `MessageChannel`, `MessagePort`, and `BroadcastChannel` also work inside one
- * isolate without a worker host. `BroadcastChannel` is isolate-local and
- * never crosses a worker thread (`ref()`/`unref()` are no-ops). Cross-thread
- * `MessagePort` transfer works on `vjs-lite` and is rejected on `vjs`.
- * `SharedArrayBuffer` cannot be sent or transferred. `env` is explicitly
+ * isolate without a worker host. Call `close()` on both `MessageChannel`
+ * endpoints (`port1` and `port2`) and on `BroadcastChannel` instances when
+ * finished to release queue/channel slots. `BroadcastChannel` is isolate-local
+ * and never crosses a worker thread (`ref()`/`unref()` are no-ops; isolate-wide
+ * caps: 256 subscribers per name, 1,024 distinct active names, 4,096 total open
+ * channels, 16 MiB aggregate stored channel name bytes, 1,024 pending tasks,
+ * and 16 MiB pending delivery bytes). Cross-thread `MessagePort` transfer works
+ * on `vjs-lite` and is rejected on `vjs`, while in-isolate `MessagePort`
+ * transfer works on both engines. `SharedArrayBuffer` cannot be sent or
+ * transferred. `env` is explicitly
  * isolated via cloned snapshots (including per-worker `vael:env` stores);
  * `SHARE_ENV`, `locks.request()`, `moveMessagePortToContext()`, and
  * `postMessageToThread()` fail closed with `ERR_NOT_IMPLEMENTED`; worker stdio
@@ -129,6 +135,11 @@ declare module "node:worker_threads" {
   /**
    * One endpoint of a message channel.
    *
+   * Direct construction via `new MessagePort()` throws `TypeError: Illegal constructor`;
+   * obtain connected endpoints from `new MessageChannel()` or worker transport
+   * (`parentPort`), and close both endpoints (`port1.close()` and `port2.close()`)
+   * when done.
+   *
    * `onmessage` and `addEventListener` receive a `MessageEvent`, while `on`,
    * `once`, `addListener`, and the other event-emitter methods receive the
    * decoded value directly (Node `EventEmitter` semantics). Ports obtained from
@@ -139,28 +150,36 @@ declare module "node:worker_threads" {
    * ```ts
    * import { MessageChannel } from "node:worker_threads";
    *
-   * const { port1 } = new MessageChannel();
+   * const { port1, port2 } = new MessageChannel();
+   * const received = new Promise<void>((resolve) => { port2.onmessage = () => resolve(); });
+   * port1.postMessage("hello");
+   * await received;
    * port1.close();
+   * port2.close();
    * ```
    *
    * @since 0.0.0-alpha.14
    */
   export class MessagePort {
     /**
-     * Create a detached port. User code normally obtains connected ports from
-     * `MessageChannel` or `parentPort`.
+     * Non-constructible directly (`new MessagePort()` throws `TypeError: Illegal constructor`).
+     * Obtain connected ports from `new MessageChannel()` or `parentPort` and close both endpoints.
      *
      * @example
      * ```ts
-     * import { MessagePort } from "node:worker_threads";
+     * import { MessageChannel } from "node:worker_threads";
      *
-     * const port = new MessagePort();
-     * port.close();
+     * const { port1, port2 } = new MessageChannel();
+     * const received = new Promise<void>((resolve) => { port2.onmessage = () => resolve(); });
+     * port1.postMessage("hello");
+     * await received;
+     * port1.close();
+     * port2.close();
      * ```
      *
      * @since 0.0.0-alpha.14
      */
-    constructor();
+    private constructor();
     /** Handles an incoming `"message"` event when assigned. */
     onmessage: ((event: MessageEvent) => void) | null;
     /** Handles a `"messageerror"` event when assigned. */
@@ -190,8 +209,11 @@ declare module "node:worker_threads" {
      * import { MessageChannel } from "node:worker_threads";
      *
      * const { port1, port2 } = new MessageChannel();
-     * port2.onmessage = (event) => console.log(event.data);
+     * const received = new Promise<void>((resolve) => {
+     *   port2.onmessage = (event) => { console.log(event.data); resolve(); };
+     * });
      * port1.postMessage({ n: 1 });
+     * await received;
      * port1.close();
      * port2.close();
      * ```
@@ -207,8 +229,12 @@ declare module "node:worker_threads" {
      * import { MessageChannel } from "node:worker_threads";
      *
      * const { port1, port2 } = new MessageChannel();
+     * const received = new Promise<void>((resolve) => {
+     *   port2.addEventListener("message", (event) => { console.log(event.data); resolve(); });
+     * });
      * port2.start();
      * port1.postMessage("ready");
+     * await received;
      * port1.close();
      * port2.close();
      * ```
@@ -223,8 +249,12 @@ declare module "node:worker_threads" {
      * ```ts
      * import { MessageChannel } from "node:worker_threads";
      *
-     * const { port1 } = new MessageChannel();
+     * const { port1, port2 } = new MessageChannel();
+     * const received = new Promise<void>((resolve) => { port2.onmessage = () => resolve(); });
+     * port1.postMessage("hello");
+     * await received;
      * port1.close();
+     * port2.close();
      * ```
      *
      * @since 0.0.0-alpha.14
@@ -245,8 +275,13 @@ declare module "node:worker_threads" {
      * ```ts
      * import { MessageChannel } from "node:worker_threads";
      *
-     * const { port1 } = new MessageChannel();
+     * const { port1, port2 } = new MessageChannel();
      * port1.ref();
+     * const received = new Promise<void>((resolve) => { port2.onmessage = () => resolve(); });
+     * port1.postMessage("hello");
+     * await received;
+     * port1.close();
+     * port2.close();
      * ```
      *
      * @since 0.0.0-alpha.14
@@ -267,8 +302,13 @@ declare module "node:worker_threads" {
      * ```ts
      * import { MessageChannel } from "node:worker_threads";
      *
-     * const { port1 } = new MessageChannel();
+     * const { port1, port2 } = new MessageChannel();
      * port1.unref();
+     * const received = new Promise<void>((resolve) => { port2.onmessage = () => resolve(); });
+     * port1.postMessage("hello");
+     * await received;
+     * port1.close();
+     * port2.close();
      * ```
      *
      * @since 0.0.0-alpha.14
@@ -289,7 +329,13 @@ declare module "node:worker_threads" {
      * ```ts
      * import { MessageChannel } from "node:worker_threads";
      *
-     * console.log(new MessageChannel().port1.hasRef());
+     * const { port1, port2 } = new MessageChannel();
+     * console.log(port1.hasRef());
+     * const received = new Promise<void>((resolve) => { port2.onmessage = () => resolve(); });
+     * port1.postMessage("hello");
+     * await received;
+     * port1.close();
+     * port2.close();
      * ```
      *
      * @since 0.0.0-alpha.14
@@ -305,8 +351,12 @@ declare module "node:worker_threads" {
      * import { MessageChannel } from "node:worker_threads";
      *
      * const { port1, port2 } = new MessageChannel();
-     * port2.addEventListener("message", (event) => console.log(event.data));
+     * const received = new Promise<void>((resolve) => {
+     *   port2.addEventListener("message", (event) => { console.log(event.data); resolve(); });
+     * });
+     * port2.start();
      * port1.postMessage("hello");
+     * await received;
      * port1.close();
      * port2.close();
      * ```
@@ -326,8 +376,11 @@ declare module "node:worker_threads" {
      * const { port1, port2 } = new MessageChannel();
      * const onMessage = (event: any) => console.log(event.data);
      * port2.addEventListener("message", onMessage);
+     * port2.start();
      * port2.removeEventListener("message", onMessage);
-     * port1.postMessage(1);
+     * const received = new Promise<void>((resolve) => { port2.onmessage = () => resolve(); });
+     * port1.postMessage("hello");
+     * await received;
      * port1.close();
      * port2.close();
      * ```
@@ -348,8 +401,11 @@ declare module "node:worker_threads" {
      * import { MessageChannel } from "node:worker_threads";
      *
      * const { port1, port2 } = new MessageChannel();
-     * port2.on("message", (value) => console.log(value));
+     * const received = new Promise<void>((resolve) => {
+     *   port2.on("message", (value) => { console.log(value); resolve(); });
+     * });
      * port1.postMessage("hello");
+     * await received;
      * port1.close();
      * port2.close();
      * ```
@@ -368,8 +424,12 @@ declare module "node:worker_threads" {
      * ```ts
      * import { MessageChannel } from "node:worker_threads";
      *
-     * const { port2 } = new MessageChannel();
+     * const { port1, port2 } = new MessageChannel();
      * port2.addListener("close", () => console.log("closed"));
+     * const received = new Promise<void>((resolve) => { port2.onmessage = () => resolve(); });
+     * port1.postMessage("hello");
+     * await received;
+     * port1.close();
      * port2.close();
      * ```
      *
@@ -388,8 +448,11 @@ declare module "node:worker_threads" {
      * import { MessageChannel } from "node:worker_threads";
      *
      * const { port1, port2 } = new MessageChannel();
-     * port2.once("message", (value) => console.log(value));
+     * const received = new Promise<void>((resolve) => {
+     *   port2.once("message", (value) => { console.log(value); resolve(); });
+     * });
      * port1.postMessage("first");
+     * await received;
      * port1.close();
      * port2.close();
      * ```
@@ -411,7 +474,9 @@ declare module "node:worker_threads" {
      * const onMessage = (value: unknown) => console.log(value);
      * port2.on("message", onMessage);
      * port2.removeListener("message", onMessage);
-     * port1.postMessage(1);
+     * const received = new Promise<void>((resolve) => { port2.onmessage = () => resolve(); });
+     * port1.postMessage("hello");
+     * await received;
      * port1.close();
      * port2.close();
      * ```
@@ -433,7 +498,9 @@ declare module "node:worker_threads" {
      * const onMessage = (value: unknown) => console.log(value);
      * port2.on("message", onMessage);
      * port2.off("message", onMessage);
-     * port1.postMessage(1);
+     * const received = new Promise<void>((resolve) => { port2.onmessage = () => resolve(); });
+     * port1.postMessage("hello");
+     * await received;
      * port1.close();
      * port2.close();
      * ```
@@ -451,9 +518,10 @@ declare module "node:worker_threads" {
      * ```ts
      * import { MessageChannel } from "node:worker_threads";
      *
-     * const { port2 } = new MessageChannel();
+     * const { port1, port2 } = new MessageChannel();
      * port2.on("message", (value) => console.log(value));
      * console.log(port2.emit("message", "local"));
+     * port1.close();
      * port2.close();
      * ```
      *
@@ -473,8 +541,11 @@ declare module "node:worker_threads" {
    * import { MessageChannel } from "node:worker_threads";
    *
    * const { port1, port2 } = new MessageChannel();
-   * port2.onmessage = (event) => console.log(event.data);
+   * const received = new Promise<void>((resolve) => {
+   *   port2.onmessage = (event) => { console.log(event.data); resolve(); };
+   * });
    * port1.postMessage("hi");
+   * await received;
    * port1.close();
    * port2.close();
    * ```
@@ -491,6 +562,11 @@ declare module "node:worker_threads" {
      *
      * const channel = new MessageChannel();
      * console.log(channel.port1.hasRef());
+     * const received = new Promise<void>((resolve) => { channel.port2.onmessage = () => resolve(); });
+     * channel.port1.postMessage("hello");
+     * await received;
+     * channel.port1.close();
+     * channel.port2.close();
      * ```
      *
      * @since 0.0.0-alpha.14
@@ -513,6 +589,11 @@ declare module "node:worker_threads" {
    * import { BroadcastChannel } from "node:worker_threads";
    *
    * const channel = new BroadcastChannel("room");
+   * const peer = new BroadcastChannel("room");
+   * const received = new Promise<void>((resolve) => { channel.onmessage = () => resolve(); });
+   * peer.postMessage("hello");
+   * await received;
+   * peer.close();
    * channel.close();
    * ```
    *
@@ -522,19 +603,29 @@ declare module "node:worker_threads" {
     /**
      * Create or join the named channel in the current isolate.
      *
-     * At most 256 active subscribers are permitted per channel `name` in the
-     * current isolate; calling `close()` leaves the channel and frees its slot.
+     * Enforces isolate-wide capacity bounds: at most 256 active subscribers per
+     * channel `name`, 1,024 distinct active channel names, 4,096 total open
+     * `BroadcastChannel` instances, and 16 MiB aggregate stored channel name
+     * bytes across active names. Calling `close()` leaves the channel and frees
+     * its registration and name capacity once the name has no remaining open
+     * subscribers.
      *
      * @param name Channel name.
      * @throws {TypeError} When `name` is not a string.
-     * @throws {Error} `ERR_WORKER_MESSAGE_QUEUE_FULL` when `name` already has
-     *   256 active subscribers.
+     * @throws {Error} `ERR_WORKER_MESSAGE_QUEUE_FULL` when any subscriber,
+     *   open-channel, distinct-name, or name-byte bound is exceeded.
      * @example
      * ```ts
      * import { BroadcastChannel } from "node:worker_threads";
      *
      * const channel = new BroadcastChannel("updates");
      * console.log(channel.name);
+     * const peer = new BroadcastChannel("updates");
+     * const received = new Promise<void>((resolve) => { channel.onmessage = () => resolve(); });
+     * peer.postMessage("hello");
+     * await received;
+     * peer.close();
+     * channel.close();
      * ```
      *
      * @since 0.0.0-alpha.14
@@ -567,8 +658,11 @@ declare module "node:worker_threads" {
      *
      * const a = new BroadcastChannel("room");
      * const b = new BroadcastChannel("room");
-     * b.onmessage = (event) => console.log(event.data);
+     * const received = new Promise<void>((resolve) => {
+     *   b.onmessage = (event) => { console.log(event.data); resolve(); };
+     * });
      * a.postMessage({ hello: "room" });
+     * await received;
      * a.close();
      * b.close();
      * ```
@@ -586,7 +680,14 @@ declare module "node:worker_threads" {
      * import { BroadcastChannel } from "node:worker_threads";
      *
      * const channel = new BroadcastChannel("room");
-     * channel.addEventListener("message", (event) => console.log(event.data));
+     * const peer = new BroadcastChannel("room");
+     * const received = new Promise<void>((resolve) => {
+     *   channel.addEventListener("message", (event) => { console.log(event.data); resolve(); });
+     * });
+     * peer.postMessage("hello");
+     * await received;
+     * peer.close();
+     * channel.close();
      * ```
      *
      * @since 0.0.0-alpha.14
@@ -605,6 +706,12 @@ declare module "node:worker_threads" {
      * const onMessage = (event: MessageEvent) => console.log(event.data);
      * channel.addEventListener("message", onMessage);
      * channel.removeEventListener("message", onMessage);
+     * const peer = new BroadcastChannel("room");
+     * const received = new Promise<void>((resolve) => { channel.onmessage = () => resolve(); });
+     * peer.postMessage("hello");
+     * await received;
+     * peer.close();
+     * channel.close();
      * ```
      *
      * @since 0.0.0-alpha.14
@@ -618,6 +725,11 @@ declare module "node:worker_threads" {
      * import { BroadcastChannel } from "node:worker_threads";
      *
      * const channel = new BroadcastChannel("room");
+     * const peer = new BroadcastChannel("room");
+     * const received = new Promise<void>((resolve) => { channel.onmessage = () => resolve(); });
+     * peer.postMessage("hello");
+     * await received;
+     * peer.close();
      * channel.close();
      * ```
      *
@@ -635,6 +747,12 @@ declare module "node:worker_threads" {
      *
      * const channel = new BroadcastChannel("room");
      * channel.ref();
+     * const peer = new BroadcastChannel("room");
+     * const received = new Promise<void>((resolve) => { channel.onmessage = () => resolve(); });
+     * peer.postMessage("hello");
+     * await received;
+     * peer.close();
+     * channel.close();
      * ```
      *
      * @since 0.0.0-alpha.14
@@ -651,6 +769,12 @@ declare module "node:worker_threads" {
      *
      * const channel = new BroadcastChannel("room");
      * channel.unref();
+     * const peer = new BroadcastChannel("room");
+     * const received = new Promise<void>((resolve) => { channel.onmessage = () => resolve(); });
+     * peer.postMessage("hello");
+     * await received;
+     * peer.close();
+     * channel.close();
      * ```
      *
      * @since 0.0.0-alpha.14

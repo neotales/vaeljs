@@ -769,6 +769,63 @@ declare module "node:child_process" {
   export function spawn(command: string, options?: ChildProcessOptions): ChildProcess;
 
   /**
+   * Synchronously execute a shell command string (disabled by VaelJS security policy).
+   *
+   * Validates `command` and `options` using the shared `node:child_process`
+   * policy checks (`cwd`, `env`, `timeout`, `maxBuffer <= 64 MiB`, `encoding`,
+   * `stdio`, and `shell`), then rejects shell execution with `ERR_UNSUPPORTED`.
+   *
+   * @param command Command string.
+   * @param options Execution options.
+   * @throws {TypeError} when arguments or options have invalid types.
+   * @throws {RangeError} when limits (`maxBuffer`, `timeout`, `env`) are exceeded.
+   * @throws {Error} with `code = "ERR_UNSUPPORTED"` because shell execution is disabled in VaelJS.
+   * @example
+   * ```ts
+   * import { execSync } from "node:child_process";
+   *
+   * try {
+   *   execSync("echo hi");
+   * } catch (err) {
+   *   console.log((err as { code?: string }).code); // "ERR_UNSUPPORTED"
+   * }
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  export function execSync(command: string, options?: ChildProcessOptions): Uint8Array | string | null;
+
+  /**
+   * Execute a shell command string (disabled by VaelJS security policy).
+   *
+   * Validates `command`, `options`, and `callback` using the shared
+   * `node:child_process` policy checks, then rejects shell execution with
+   * `ERR_UNSUPPORTED`. Not available on `wasm32`.
+   *
+   * @param command Command string.
+   * @param optionsOrCallback Execution options object or completion callback.
+   * @param callback Completion callback when `optionsOrCallback` is options.
+   * @throws {TypeError} when arguments or options have invalid types.
+   * @throws {RangeError} when limits (`maxBuffer`, `timeout`, `env`) are exceeded.
+   * @throws {Error} with `code = "ERR_UNSUPPORTED"` because shell execution is disabled in VaelJS.
+   * @example
+   * ```ts
+   * import { exec } from "node:child_process";
+   *
+   * try {
+   *   exec("echo hi");
+   * } catch (err) {
+   *   console.log((err as { code?: string }).code); // "ERR_UNSUPPORTED"
+   * }
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  export function exec(
+    command: string,
+    optionsOrCallback?: ChildProcessOptions | ((error: Error | null, stdout: Uint8Array | string | null, stderr: Uint8Array | string | null) => void),
+    callback?: (error: Error | null, stdout: Uint8Array | string | null, stderr: Uint8Array | string | null) => void,
+  ): ChildProcess | Promise<{ stdout: Uint8Array | string | null; stderr: Uint8Array | string | null }> | undefined;
+
+  /**
    * Default export mirroring `node:child_process` named exports.
    *
    * @since 0.0.0-alpha.0
@@ -778,6 +835,10 @@ declare module "node:child_process" {
     spawnSync: typeof spawnSync;
     /** Synchronously execute a file and return stdout. @since 0.0.0-alpha.0 */
     execFileSync: typeof execFileSync;
+    /** Synchronously execute a shell command (disabled with `ERR_UNSUPPORTED`). @since 0.0.0-alpha.14 */
+    execSync: typeof execSync;
+    /** Execute a shell command (disabled with `ERR_UNSUPPORTED`). @since 0.0.0-alpha.14 */
+    exec: typeof exec;
     /** Asynchronously execute a file and return stdout/stderr. @since 0.0.0-alpha.0 */
     execFile: typeof execFile;
     /** Streaming spawn. @since 0.0.0-alpha.12 */

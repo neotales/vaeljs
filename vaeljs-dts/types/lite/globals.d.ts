@@ -1972,6 +1972,480 @@ interface AbortControllerConstructor {
   readonly prototype: AbortController;
 }
 
+/** Event delivered to `MessagePort` and `BroadcastChannel` message handlers. @since 0.0.0-alpha.14 */
+interface VaelChannelMessageEvent {
+  readonly data: unknown;
+  readonly ports: readonly MessagePort[];
+}
+
+/**
+ * One endpoint of an in-isolate or host-backed `MessageChannel`.
+ *
+ * Direct construction via `new MessagePort()` throws `TypeError: Illegal constructor`;
+ * obtain connected endpoints from `new MessageChannel()` or worker transport,
+ * and close both endpoints (`port1.close()` and `port2.close()`) when finished.
+ *
+ * Per-port outbound queues hold at most 1,024 messages or 16 MiB (plus a
+ * 64 MiB tree-wide pool on the Lite host bridge), and structured clones are
+ * bounded to 64 MiB, 65,536 nodes, and depth 128 (`SharedArrayBuffer` is
+ * unsupported). In-isolate `MessagePort` transfer works on both engines;
+ * cross-thread `MessagePort` transfer across `Worker` threads works on
+ * `vjs-lite` and is rejected on `vjs`.
+ *
+ * @since 0.0.0-alpha.14
+ */
+interface MessagePort {
+  onmessage: ((event: VaelChannelMessageEvent) => void) | null;
+  onmessageerror: ((event: unknown) => void) | null;
+  onclose: ((event: unknown) => void) | null;
+  /**
+   * Post a structured-cloned value to the paired endpoint.
+   *
+   * Enforces the 1,024-message / 16 MiB per-port queue limit (and 64 MiB
+   * tree-wide pool on the Lite host bridge) plus 64 MiB / 65,536-node /
+   * 128-depth clone bounds (`ERR_WORKER_MESSAGE_QUEUE_FULL` or `DataCloneError`).
+   *
+   * @example
+   * ```ts
+   * const { port1, port2 } = new MessageChannel();
+   * const received = new Promise<void>((resolve) => {
+   *   port2.onmessage = (event) => { console.log(event.data); resolve(); };
+   * });
+   * port1.postMessage("ping");
+   * await received;
+   * port1.close();
+   * port2.close();
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  postMessage(value: unknown, transferList?: unknown[]): void;
+  /**
+   * Begin dispatching queued messages asynchronously.
+   *
+   * @example
+   * ```ts
+   * const { port1, port2 } = new MessageChannel();
+   * const received = new Promise<void>((resolve) => {
+   *   port2.addEventListener("message", (event) => { console.log(event.data); resolve(); });
+   * });
+   * port2.start();
+   * port1.postMessage("ready");
+   * await received;
+   * port1.close();
+   * port2.close();
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  start(): void;
+  /**
+   * Close this endpoint and mark it inactive. Always close both `port1` and
+   * `port2` when done.
+   *
+   * @example
+   * ```ts
+   * const { port1, port2 } = new MessageChannel();
+   * const received = new Promise<void>((resolve) => { port2.onmessage = () => resolve(); });
+   * port1.postMessage("hello");
+   * await received;
+   * port1.close();
+   * port2.close();
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  close(): void;
+  /**
+   * Mark this endpoint as keeping the event loop active.
+   *
+   * @example
+   * ```ts
+   * const { port1, port2 } = new MessageChannel();
+   * port1.ref();
+   * const received = new Promise<void>((resolve) => { port2.onmessage = () => resolve(); });
+   * port1.postMessage("hello");
+   * await received;
+   * port1.close();
+   * port2.close();
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  ref(): this;
+  /**
+   * Mark this endpoint as not keeping the event loop active independently.
+   *
+   * @example
+   * ```ts
+   * const { port1, port2 } = new MessageChannel();
+   * port1.unref();
+   * const received = new Promise<void>((resolve) => { port2.onmessage = () => resolve(); });
+   * port1.postMessage("hello");
+   * await received;
+   * port1.close();
+   * port2.close();
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  unref(): this;
+  /**
+   * Report whether this endpoint is currently ref'd.
+   *
+   * @example
+   * ```ts
+   * const { port1, port2 } = new MessageChannel();
+   * console.log(port1.hasRef());
+   * const received = new Promise<void>((resolve) => { port2.onmessage = () => resolve(); });
+   * port1.postMessage("hello");
+   * await received;
+   * port1.close();
+   * port2.close();
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  hasRef(): boolean;
+  /**
+   * Register a Web-style event listener on this port.
+   *
+   * @example
+   * ```ts
+   * const { port1, port2 } = new MessageChannel();
+   * const received = new Promise<void>((resolve) => {
+   *   port2.addEventListener("message", (event) => { console.log(event.data); resolve(); });
+   * });
+   * port2.start();
+   * port1.postMessage("hi");
+   * await received;
+   * port1.close();
+   * port2.close();
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  addEventListener(type: string, listener: (event: any) => void): void;
+  /**
+   * Remove a previously registered Web-style event listener.
+   *
+   * @example
+   * ```ts
+   * const { port1, port2 } = new MessageChannel();
+   * const onMsg = (_event: any) => {};
+   * port1.addEventListener("message", onMsg);
+   * port1.start();
+   * port1.removeEventListener("message", onMsg);
+   * const received = new Promise<void>((resolve) => { port2.onmessage = () => resolve(); });
+   * port1.postMessage("hello");
+   * await received;
+   * port1.close();
+   * port2.close();
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  removeEventListener(type: string, listener: (event: any) => void): void;
+  /**
+   * Register a Node `EventEmitter` listener on this port.
+   *
+   * @example
+   * ```ts
+   * const { port1, port2 } = new MessageChannel();
+   * const received = new Promise<void>((resolve) => {
+   *   port2.on("message", (value) => { console.log(value); resolve(); });
+   * });
+   * port1.postMessage("hello");
+   * await received;
+   * port1.close();
+   * port2.close();
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  on(type: string, listener: (...args: any[]) => void): this;
+  /**
+   * Alias for `on()`.
+   *
+   * @example
+   * ```ts
+   * const { port1, port2 } = new MessageChannel();
+   * port1.addListener("close", () => console.log("closed"));
+   * const received = new Promise<void>((resolve) => { port2.onmessage = () => resolve(); });
+   * port1.postMessage("hello");
+   * await received;
+   * port1.close();
+   * port2.close();
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  addListener(type: string, listener: (...args: any[]) => void): this;
+  /**
+   * Register a one-shot `EventEmitter` listener on this port.
+   *
+   * @example
+   * ```ts
+   * const { port1, port2 } = new MessageChannel();
+   * const received = new Promise<void>((resolve) => {
+   *   port2.once("message", (value) => { console.log(value); resolve(); });
+   * });
+   * port1.postMessage("hello");
+   * await received;
+   * port1.close();
+   * port2.close();
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  once(type: string, listener: (...args: any[]) => void): this;
+  /**
+   * Remove an `EventEmitter` listener registered with `on()` or `once()`.
+   *
+   * @example
+   * ```ts
+   * const { port1, port2 } = new MessageChannel();
+   * const fn = () => {};
+   * port1.on("close", fn).removeListener("close", fn);
+   * const received = new Promise<void>((resolve) => { port2.onmessage = () => resolve(); });
+   * port1.postMessage("hello");
+   * await received;
+   * port1.close();
+   * port2.close();
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  removeListener(type: string, listener: (...args: any[]) => void): this;
+  /**
+   * Alias for `removeListener()`.
+   *
+   * @example
+   * ```ts
+   * const { port1, port2 } = new MessageChannel();
+   * const fn = () => {};
+   * port1.on("close", fn).off("close", fn);
+   * const received = new Promise<void>((resolve) => { port2.onmessage = () => resolve(); });
+   * port1.postMessage("hello");
+   * await received;
+   * port1.close();
+   * port2.close();
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  off(type: string, listener: (...args: any[]) => void): this;
+  /**
+   * Synchronously emit an event to registered `EventEmitter` listeners.
+   *
+   * @example
+   * ```ts
+   * const { port1, port2 } = new MessageChannel();
+   * port1.on("message", (value) => console.log(value));
+   * port1.emit("message", "local");
+   * port1.close();
+   * port2.close();
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  emit(type: string, ...args: any[]): boolean;
+}
+
+/**
+ * Constructor interface for `MessagePort`.
+ *
+ * Non-constructible directly (`new MessagePort()` throws `TypeError: Illegal constructor`);
+ * obtain connected ports from `new MessageChannel()` or worker transport and
+ * close both endpoints when finished.
+ *
+ * @since 0.0.0-alpha.14
+ */
+interface MessagePortConstructor {
+  /**
+   * Prototype object for `MessagePort`. Obtain connected endpoints from
+   * `new MessageChannel()` or worker transport and close both endpoints when done.
+   *
+   * @example
+   * ```ts
+   * const { port1, port2 } = new MessageChannel();
+   * const received = new Promise<void>((resolve) => { port2.onmessage = () => resolve(); });
+   * port1.postMessage("hello");
+   * await received;
+   * port1.close();
+   * port2.close();
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  readonly prototype: MessagePort;
+}
+
+/**
+ * Paired `port1` / `port2` asynchronous messaging channel.
+ *
+ * Callers own both endpoints and must call `port1.close()` and `port2.close()`
+ * when finished. Queue bounds: 1,024 messages / 16 MiB per port (64 MiB tree
+ * pool on Lite host bridge); clone bounds: 64 MiB / 65,536 nodes / 128 depth.
+ * In-isolate `MessagePort` transfer works on both engines; cross-thread
+ * `MessagePort` transfer works on `vjs-lite` and is rejected on `vjs`.
+ *
+ * @since 0.0.0-alpha.14
+ */
+interface MessageChannel {
+  readonly port1: MessagePort;
+  readonly port2: MessagePort;
+}
+
+/** Constructor interface for `MessageChannel`. @since 0.0.0-alpha.14 */
+interface MessageChannelConstructor {
+  /**
+   * Create a new `MessageChannel` with paired `port1` and `port2`.
+   *
+   * Callers own both endpoints and should close both `port1` and `port2` when done.
+   *
+   * @example
+   * ```ts
+   * const { port1, port2 } = new MessageChannel();
+   * const received = new Promise<void>((resolve) => { port2.onmessage = () => resolve(); });
+   * port1.postMessage("hello");
+   * await received;
+   * port1.close();
+   * port2.close();
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  new (): MessageChannel;
+  readonly prototype: MessageChannel;
+}
+
+/**
+ * Isolate-local named broadcast messaging channel.
+ *
+ * Never crosses worker threads. Isolate-wide caps: 256 subscribers per name,
+ * 1,024 distinct active names, 4,096 total open channels, 16 MiB aggregate
+ * stored channel name bytes, 1,024 pending tasks, and 16 MiB pending bytes
+ * (`ERR_WORKER_MESSAGE_QUEUE_FULL` when exceeded); structured clone bounds are
+ * 64 MiB / 65,536 nodes / 128 depth. Call `close()` when finished to release
+ * channel and name capacity.
+ *
+ * @since 0.0.0-alpha.14
+ */
+interface BroadcastChannel {
+  readonly name: string;
+  onmessage: ((event: VaelChannelMessageEvent) => void) | null;
+  onmessageerror: ((event: unknown) => void) | null;
+  /**
+   * Broadcast a structured-cloned payload to open peer channels with the same name.
+   *
+   * @example
+   * ```ts
+   * const bc = new BroadcastChannel("updates");
+   * const peer = new BroadcastChannel("updates");
+   * const received = new Promise<void>((resolve) => {
+   *   peer.onmessage = (event) => { console.log(event.data); resolve(); };
+   * });
+   * bc.postMessage({ ok: true });
+   * await received;
+   * peer.close();
+   * bc.close();
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  postMessage(value: unknown): void;
+  /**
+   * Register a Web-style listener on this broadcast channel.
+   *
+   * @example
+   * ```ts
+   * const bc = new BroadcastChannel("updates");
+   * const peer = new BroadcastChannel("updates");
+   * const received = new Promise<void>((resolve) => {
+   *   bc.addEventListener("message", (event) => { console.log(event.data); resolve(); });
+   * });
+   * peer.postMessage("hello");
+   * await received;
+   * peer.close();
+   * bc.close();
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  addEventListener(type: string, listener: (event: any) => void): void;
+  /**
+   * Remove a previously registered listener from this broadcast channel.
+   *
+   * @example
+   * ```ts
+   * const bc = new BroadcastChannel("updates");
+   * const onMsg = (_event: any) => {};
+   * bc.addEventListener("message", onMsg);
+   * bc.removeEventListener("message", onMsg);
+   * const peer = new BroadcastChannel("updates");
+   * const received = new Promise<void>((resolve) => { bc.onmessage = () => resolve(); });
+   * peer.postMessage("hello");
+   * await received;
+   * peer.close();
+   * bc.close();
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  removeEventListener(type: string, listener: (event: any) => void): void;
+  /**
+   * Detach this subscriber from the named broadcast channel.
+   *
+   * @example
+   * ```ts
+   * const bc = new BroadcastChannel("updates");
+   * const peer = new BroadcastChannel("updates");
+   * const received = new Promise<void>((resolve) => { bc.onmessage = () => resolve(); });
+   * peer.postMessage("hello");
+   * await received;
+   * peer.close();
+   * bc.close();
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  close(): void;
+  /**
+   * Keep the event loop active while open (returns `this`).
+   *
+   * @example
+   * ```ts
+   * const bc = new BroadcastChannel("updates").ref();
+   * const peer = new BroadcastChannel("updates");
+   * const received = new Promise<void>((resolve) => { bc.onmessage = () => resolve(); });
+   * peer.postMessage("hello");
+   * await received;
+   * peer.close();
+   * bc.close();
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  ref(): this;
+  /**
+   * Allow the event loop to exit independently of this channel (returns `this`).
+   *
+   * @example
+   * ```ts
+   * const bc = new BroadcastChannel("updates").unref();
+   * const peer = new BroadcastChannel("updates");
+   * const received = new Promise<void>((resolve) => { bc.onmessage = () => resolve(); });
+   * peer.postMessage("hello");
+   * await received;
+   * peer.close();
+   * bc.close();
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  unref(): this;
+}
+
+/** Constructor interface for `BroadcastChannel`. @since 0.0.0-alpha.14 */
+interface BroadcastChannelConstructor {
+  /**
+   * Subscribe to an isolate-local broadcast channel identified by `name`.
+   *
+   * @example
+   * ```ts
+   * const bc = new BroadcastChannel("updates");
+   * const peer = new BroadcastChannel("updates");
+   * const received = new Promise<void>((resolve) => { bc.onmessage = () => resolve(); });
+   * peer.postMessage("hello");
+   * await received;
+   * peer.close();
+   * bc.close();
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  new (name: string): BroadcastChannel;
+  readonly prototype: BroadcastChannel;
+}
+
 /** Transfer options accepted by `structuredClone(value, options)`. @since 0.0.0-alpha.14 */
 interface StructuredSerializeOptions {
   /** Iterable of `ArrayBuffer` objects whose ownership should transfer into the clone. @since 0.0.0-alpha.14 */
@@ -2810,6 +3284,12 @@ declare const AbortController: AbortControllerConstructor;
 declare const AbortSignal: AbortSignalConstructor;
 /** Standard `DOMException` constructor. @since 0.0.0-alpha.14 */
 declare const DOMException: DOMExceptionConstructor;
+/** Standard `MessageChannel` constructor. @since 0.0.0-alpha.14 */
+declare const MessageChannel: MessageChannelConstructor;
+/** Standard `MessagePort` constructor. @since 0.0.0-alpha.14 */
+declare const MessagePort: MessagePortConstructor;
+/** Standard `BroadcastChannel` constructor. @since 0.0.0-alpha.14 */
+declare const BroadcastChannel: BroadcastChannelConstructor;
 
 /**
  * Deep-clone a JavaScript value using the structured clone algorithm.

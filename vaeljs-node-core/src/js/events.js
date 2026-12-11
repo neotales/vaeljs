@@ -749,6 +749,122 @@
     const processStderr = makeProcessWritableStream(2, (b) => host.processWriteStderr(b), procMeta.stderrIsTTY);
 
     const processEmitter = new EventEmitter();
+    let sourceMapsEnabledState = false;
+
+    function setSourceMapsEnabledFn(val) {
+        if (typeof val !== "boolean") {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "enabled" argument must be of type boolean.${formatArgTypeReceived(val)}`,
+            );
+        }
+        sourceMapsEnabledState = val;
+    }
+
+    function emitWarningFn(warning, typeOrOptions, code, ctor) {
+        const isError = typeof warning === "object" && warning !== null && warning instanceof makeError;
+        if (typeof warning !== "string" && !isError) {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "warning" argument must be of type string or an instance of Error.${formatArgTypeReceived(warning)}`,
+            );
+        }
+        let warnErr;
+        if (isError) {
+            warnErr = warning;
+        } else {
+            let type = "Warning";
+            let warnCode;
+            let detail;
+            let warnCtor = ctor;
+            if (typeof typeOrOptions === "object" && typeOrOptions !== null) {
+                const optType = ownOpt(typeOrOptions, "type");
+                if (optType !== undefined) {
+                    if (typeof optType !== "string") {
+                        throw makeNodeError(
+                            makeTypeError,
+                            "ERR_INVALID_ARG_TYPE",
+                            `The "type" argument must be of type string.${formatArgTypeReceived(optType)}`,
+                        );
+                    }
+                    type = optType;
+                }
+                const optCode = ownOpt(typeOrOptions, "code");
+                if (optCode !== undefined) {
+                    if (typeof optCode !== "string") {
+                        throw makeNodeError(
+                            makeTypeError,
+                            "ERR_INVALID_ARG_TYPE",
+                            `The "code" argument must be of type string.${formatArgTypeReceived(optCode)}`,
+                        );
+                    }
+                    warnCode = optCode;
+                }
+                const optDetail = ownOpt(typeOrOptions, "detail");
+                if (typeof optDetail === "string") {
+                    detail = optDetail;
+                }
+                const optCtor = ownOpt(typeOrOptions, "ctor");
+                if (typeof optCtor === "function") {
+                    warnCtor = optCtor;
+                }
+            } else {
+                if (typeOrOptions !== undefined) {
+                    if (typeof typeOrOptions !== "string") {
+                        throw makeNodeError(
+                            makeTypeError,
+                            "ERR_INVALID_ARG_TYPE",
+                            `The "type" argument must be of type string.${formatArgTypeReceived(typeOrOptions)}`,
+                        );
+                    }
+                    type = typeOrOptions;
+                }
+                if (typeof code === "function") {
+                    warnCtor = code;
+                } else if (code !== undefined) {
+                    if (typeof code !== "string") {
+                        throw makeNodeError(
+                            makeTypeError,
+                            "ERR_INVALID_ARG_TYPE",
+                            `The "code" argument must be of type string.${formatArgTypeReceived(code)}`,
+                        );
+                    }
+                    warnCode = code;
+                }
+            }
+            warnErr = new makeError(warning);
+            defineDataProp(warnErr, "name", type);
+            if (warnCode !== undefined) {
+                defineDataProp(warnErr, "code", warnCode);
+            }
+            if (detail !== undefined) {
+                defineDataProp(warnErr, "detail", detail);
+            }
+            if (bootErrorCaptureStackTrace) {
+                bootErrorCaptureStackTrace(warnErr, typeof warnCtor === "function" ? warnCtor : emitWarningFn);
+            }
+        }
+        const wName = warnErr.name || "Warning";
+        if (processMod.noDeprecation && wName === "DeprecationWarning") {
+            return;
+        }
+        scheduleMicrotask(() => {
+            if (processEmitter.listenerCount("warning") > 0) {
+                processEmitter.emit("warning", warnErr);
+            }
+            const wMsg = warnErr.message !== undefined ? String(warnErr.message) : "";
+            const codeTag = typeof warnErr.code === "string" && warnErr.code.length > 0
+                ? `[${warnErr.code}] `
+                : "";
+            let text = `(node:${procMeta.pid}) ${codeTag}${wName}: ${wMsg}\n`;
+            if (typeof warnErr.detail === "string" && warnErr.detail.length > 0) {
+                text += `${warnErr.detail}\n`;
+            }
+            processMod.stderr.write(text);
+        });
+    }
 
     const processMod = {
         argv: Object.freeze(procMeta.argv.slice()),
@@ -803,6 +919,8 @@
             const elapsed = BigInt(host.processHrtimeNanos()) - processStartNanos;
             return Number(elapsed) / 1e9;
         },
+        setSourceMapsEnabled: setSourceMapsEnabledFn,
+        emitWarning: emitWarningFn,
         on(eventName, listener) {
             processEmitter.on(eventName, listener);
             return processMod;
@@ -845,5 +963,12 @@
         },
         set(val) {
             host.processSetExitCode(normalizeExitCode(val));
+        },
+    });
+    Object.defineProperty(processMod, "sourceMapsEnabled", {
+        enumerable: true,
+        configurable: true,
+        get() {
+            return sourceMapsEnabledState;
         },
     });

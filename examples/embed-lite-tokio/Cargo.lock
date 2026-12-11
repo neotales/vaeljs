@@ -3620,6 +3620,7 @@ dependencies = [
  "brotli",
  "crc32fast",
  "flate2",
+ "idna",
  "thiserror",
  "url",
  "vaeljs-std",
