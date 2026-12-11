@@ -1,582 +1,660 @@
 import test from "vael:test";
 import assert from "vael:assert";
-import { get as getEnv } from "vael:env";
 import { platform } from "vael:os";
-import { v4 } from "vael:uuid";
-import * as fsMod from "vael:fs";
-import {
-    copyFile,
-    exists,
-    lstat,
-    mkdir,
-    readDir,
-    readFile,
-    readTextFile,
-    realpath,
-    remove,
-    rename,
-    stat,
-    writeFile,
-    writeFileAtomic,
-    writeTextFile,
-} from "vael:fs";
+import * as fs from "vael:fs";
+import { pathToFileURL } from "node:url";
 
-const EXPECTED_EXPORTS = [
-    "copyFile",
-    "exists",
-    "lstat",
-    "mkdir",
-    "readDir",
-    "readFile",
-    "readTextFile",
-    "realpath",
-    "remove",
-    "rename",
-    "stat",
-    "writeFile",
-    "writeFileAtomic",
-    "writeTextFile",
+const EXPORTS = [
+    "AlreadyExistsError", "NotFoundError", "SubdirectoryMoveError", "WalkError",
+    "chmod", "chmodSync", "chown", "chownSync", "copy", "copyFile", "copyFileSync",
+    "copySync", "create", "createSync", "cwd", "emptyDir", "emptyDirSync", "ensureDir",
+    "ensureDirSync", "ensureFile", "ensureFileSync", "ensureLink", "ensureLinkSync",
+    "ensureSymlink", "ensureSymlinkSync", "expandGlob", "expandGlobSync", "gid",
+    "isAlreadyExistsError", "isNotFoundError", "isPermissionDeniedError", "isdir",
+    "isdirSync", "isfile", "isfileSync", "link", "linkSync", "lstat", "lstatSync",
+    "mkdir", "mkdirSync", "mkdtemp", "mkdtempSync", "mktemp", "mktempSync", "move",
+    "moveSync", "open", "openSync", "readFile", "readFileSync", "readTextFile",
+    "readTextFileSync", "readdir", "readdirSync", "readlink", "readlinkSync", "realpath",
+    "realpathSync", "rename", "renameSync", "rm", "rmSync", "stat", "statSync", "symlink",
+    "symlinkSync", "truncate", "truncateSync", "uid", "umask", "utime", "utimeSync", "walk",
+    "walkSync", "writeFile", "writeFileAtomic", "writeFileAtomicSync", "writeFileSync",
+    "writeTextFile", "writeTextFileSync",
 ];
 
-function joinPath(a, b) {
-    const sep = platform === "windows" ? "\\" : "/";
-    return `${a}${sep}${b}`;
-}
+const sep = platform === "windows" ? "\\" : "/";
+const join = (a, b) => `${a}${sep}${b}`;
 
-function withTempDir(fn) {
-    const base = platform === "windows" ? "." : (getEnv("TMPDIR") || "/tmp").replace(/\/+$/, "") || "/";
-    const root = joinPath(base, `.vaeljs-fs-test-${v4()}`);
-    mkdir(root, { recursive: true });
-    let threw = false;
+async function withTempDir(fn) {
+    const dir = fs.mkdtempSync();
     try {
-        return fn(root);
-    } catch (err) {
-        threw = true;
-        throw err;
+        await fn(dir);
     } finally {
-        if (exists(root)) {
-            if (threw) {
-                try {
-                    remove(root, { recursive: true });
-                } catch {
-                    // Never mask the original failure thrown by `fn`.
-                }
-            } else {
-                remove(root, { recursive: true });
-            }
-        }
+        fs.rmSync(dir, { recursive: true });
     }
 }
 
-function assertFsError(fn, expectedCode) {
-    let caught;
-    try {
-        fn();
-    } catch (err) {
-        caught = err;
+test("vael:fs registry and module inventory", async () => {
+    const registry = Vael.getBuiltInModule("vael:fs");
+    const dynamic = await import("vael:fs");
+    assert.strictEquals(EXPORTS.length, 81);
+    assert.equals(Object.keys(fs).sort(), EXPORTS);
+    assert.equals(Object.keys(registry).sort(), EXPORTS);
+    assert.strictEquals(Object.isFrozen(registry), true);
+    assert.strictEquals(dynamic, fs);
+    for (const name of EXPORTS) {
+        assert.strictEquals(typeof fs[name], "function");
+        assert.strictEquals(fs[name], registry[name]);
+        assert.strictEquals(dynamic[name], registry[name]);
     }
-    assert.ok(caught instanceof Error, `expected Error, got ${caught}`);
-    assert.strictEquals(caught.code, expectedCode, `expected ${expectedCode}, got ${caught.code} (${caught.message})`);
-    assert.strictEquals(typeof caught.message, "string");
-    assert.ok(caught.message.length > 0, "error message must not be empty");
+    for (const name of ["default", "exists", "existsSync", "remove", "readDir"]) {
+        assert.strictEquals(name in fs, false);
+    }
+});
+
+test("sync and async file operations", async () => {
+    await withTempDir(async (dir) => {
+        const file = join(dir, "file");
+        fs.writeFileSync(file, new Uint8Array([0, 1, 255]));
+        assert.equals(Array.from(await fs.readFile(file)), [0, 1, 255]);
+        await fs.writeTextFile(file, "\ufeffhello");
+        assert.strictEquals(fs.readTextFileSync(file), "\ufeffhello");
+        assert.strictEquals(await fs.readTextFile(file, { maxBytes: 8 }), "\ufeffhello");
+        assert.throws(() => fs.readTextFileSync(file, { maxBytes: 7 }));
+        await assert.rejects(() => fs.readTextFile(file, { maxBytes: 7 }));
+        fs.writeFileAtomicSync(file, "atomic");
+        await assert.rejects(() => fs.writeFileAtomic(file, "no", { overwrite: false }));
+        assert.strictEquals(await fs.readTextFile(file), "atomic");
+        await fs.writeFileAtomic(file, new Uint8Array([65, 66]));
+        assert.equals(Array.from(fs.readFileSync(file)), [65, 66]);
+        fs.writeFileSync(file, new Uint8Array([255]));
+        assert.throws(() => fs.readTextFileSync(file));
+        await assert.rejects(() => fs.readTextFile(file));
+    });
+});
+
+test("directories, metadata, copies and moves", async () => {
+    await withTempDir(async (dir) => {
+        const sub = join(dir, "sub");
+        await fs.mkdir(sub, { recursive: true });
+        const a = join(sub, "a");
+        const b = join(sub, "b");
+        fs.writeTextFileSync(a, "hello");
+        await fs.copyFile(a, b);
+        assert.throws(() => fs.copyFileSync(a, b));
+        fs.copyFileSync(a, b, { overwrite: true });
+        const info = await fs.stat(a);
+        assert.strictEquals(info.isFile, true);
+        assert.strictEquals(Object.isFrozen(info), true);
+        for (const key of ["mtime", "atime", "birthtime"]) {
+            assert.ok(info[key] === null || info[key] instanceof Date);
+        }
+        assert.strictEquals(fs.lstatSync(a).size, 5);
+        assert.equals([...fs.readdirSync(sub)].map((entry) => entry.name), ["a", "b"]);
+        const entries = [];
+        for await (const entry of fs.readdir(sub)) entries.push(entry.name);
+        assert.equals(entries, ["a", "b"]);
+        assert.strictEquals(await fs.isfile(a), true);
+        assert.strictEquals(fs.isdirSync(sub), true);
+        assert.strictEquals(fs.isfileSync(join(sub, "missing")), false);
+        await fs.rename(b, join(sub, "c"));
+        fs.rmSync(join(sub, "c"));
+        await fs.rm(sub, { recursive: true });
+    });
+});
+
+test("ensureFile does not truncate and error predicates classify real errors", async () => {
+    await withTempDir(async (dir) => {
+        const nested = join(dir, "nested");
+        await fs.ensureDir(nested);
+        const file = join(nested, "file");
+        fs.ensureFileSync(file);
+        await fs.writeTextFile(file, "keep");
+        await fs.ensureFile(file);
+        assert.strictEquals(fs.readTextFileSync(file), "keep");
+        let error;
+        try {
+            fs.readFileSync(join(dir, "missing"));
+        } catch (caught) {
+            error = caught;
+        }
+        assert.ok(error instanceof fs.NotFoundError);
+        assert.strictEquals(fs.isNotFoundError(error), true);
+        assert.strictEquals(fs.isNotFoundError(null), false);
+        await fs.emptyDir(nested);
+        assert.equals([...fs.readdirSync(nested)], []);
+    });
+});
+
+test("FsFile operations, busy refusal and disposal", async () => {
+    await withTempDir(async (dir) => {
+        const path = join(dir, "resource");
+        const file = fs.createSync(path);
+        assert.strictEquals(file.writeSync(new Uint8Array([65, 66])), 2);
+        await file.sync();
+        file.syncDataSync();
+        assert.strictEquals((await file.stat()).size, 2);
+        assert.strictEquals(file.isTerminal(), false);
+        let unsupported;
+        try { file.setRaw(true); } catch (error) { unsupported = error; }
+        assert.strictEquals(unsupported.code, "VAEL_FS_UNSUPPORTED");
+        const pending = file.stat();
+        assert.throws(() => file.statSync());
+        await pending;
+        file.close();
+        file.close();
+        const reader = await fs.open(path);
+        const buffer = new Uint8Array(4);
+        assert.strictEquals(await reader.read(buffer), 2);
+        assert.equals(Array.from(buffer.subarray(0, 2)), [65, 66]);
+        assert.strictEquals(reader.readSync(buffer), null);
+        reader[Symbol.dispose]();
+    });
+});
+
+test("temporary names and aborted writes", async () => {
+    await withTempDir(async (dir) => {
+        const temp = fs.mktempSync({ dir, prefix: "prefix-", suffix: ".txt" });
+        assert.ok(temp.includes("prefix-") && temp.endsWith(".txt"));
+        const child = await fs.mkdtemp({ dir, prefix: "dir-" });
+        assert.strictEquals(fs.isdirSync(child), true);
+        assert.throws(() => fs.mktempSync({ dir, prefix: "bad/name" }));
+        const target = join(dir, "aborted");
+        const controller = new AbortController();
+        controller.abort();
+        await assert.rejects(() => fs.writeTextFile(target, "no", { signal: controller.signal }));
+        assert.strictEquals(fs.isfileSync(target), false);
+        assert.throws(() => fs.writeTextFileSync(target, "no", { signal: controller.signal }));
+    });
+});
+
+// Capture errors explicitly so every negative case also checks its stable code.
+async function expectError(fn, code, ErrorClass) {
+    let caught;
+    try { await fn(); } catch (error) { caught = error; }
+    assert.ok(caught instanceof Error, "operation must fail");
+    if (code !== undefined) assert.strictEquals(caught.code, code);
+    if (ErrorClass !== undefined) assert.ok(caught instanceof ErrorClass);
     return caught;
 }
 
-test("vael:fs exposes frozen module object and identical function references", async () => {
-    const list = Vael.getBuiltInModulesList();
-    assert.ok(list.includes("vael:fs"), "vael:fs missing from Vael.getBuiltInModulesList()");
-    assert.ok(!list.includes("fs"), "bare fs must not be listed");
+async function collect(iterable) {
+    const entries = [];
+    for await (const entry of iterable) entries.push(entry);
+    return entries;
+}
 
-    const reg = Vael.getBuiltInModule("vael:fs");
-    assert.ok(reg !== undefined && typeof reg === "object");
-    assert.strictEquals(Vael.getBuiltInModule("vael:fs"), reg);
-    assert.strictEquals(Vael.getBuiltInModule("fs"), undefined);
-    assert.strictEquals(Object.isFrozen(reg), true);
-    assert.strictEquals(Object.isExtensible(fsMod), false);
-    assert.ok(!("default" in fsMod), "vael:fs must not have a default export");
+function chunks(values) {
+    return new ReadableStream({
+        start(controller) {
+            for (const value of values) controller.enqueue(value);
+            controller.close();
+        },
+    });
+}
 
-    const dyn = await import("vael:fs");
-    assert.strictEquals(dyn, fsMod);
-    assert.ok(fsMod !== reg, "namespace must be distinct from registry");
+// Windows symlinks require Developer Mode or a privilege not guaranteed on CI.
+// Only that specific platform permission failure may omit symlink assertions.
+async function canSymlink(dir) {
+    const probe = join(dir, "symlink-probe");
+    try {
+        await fs.symlink(dir, probe, { type: "dir" });
+        fs.rmSync(probe);
+        return true;
+    } catch (error) {
+        if (platform === "windows" && fs.isPermissionDeniedError(error)) return false;
+        throw error;
+    }
+}
 
-    assert.equals(Object.keys(fsMod).sort(), EXPECTED_EXPORTS);
-    assert.equals(Object.keys(reg).sort(), EXPECTED_EXPORTS);
+for (const suffix of ["Sync", ""]) {
+    const label = suffix || "async";
+    const op = (name, ...args) => fs[name + suffix](...args);
 
-    for (const name of EXPECTED_EXPORTS) {
-        assert.strictEquals(typeof reg[name], "function", `${name} must be a function`);
-        assert.strictEquals(fsMod[name], reg[name], `${name} namespace identity mismatch`);
-        assert.strictEquals(dyn[name], reg[name], `${name} dynamic import identity mismatch`);
+    test(`${label}: defensive paths, options, limits and atomic cleanup`, async () => {
+        await withTempDir(async (dir) => {
+            const file = join(dir, "sentinel");
+            fs.writeTextFileSync(file, "keep");
+            for (const bad of ["", "bad\0path", "lone\ud800"]) {
+                for (const name of ["readFile", "stat", "isfile", "isdir"]) {
+                    await expectError(() => op(name, bad), "VAEL_FS_INVALID_PATH");
+                }
+            }
+            assert.strictEquals(fs.readTextFileSync(file), "keep");
+            let getters = 0;
+            const accessor = { get maxBytes() { getters++; return 4; } };
+            for (const opts of [
+                null, [], new Map(), Object.create({ maxBytes: 4 }), new Proxy({}, {}),
+                { unknown: true }, accessor, { [Symbol("option")]: true },
+                Object.defineProperty({}, "maxBytes", { value: 4 }),
+            ]) {
+                await expectError(() => op("readFile", file, opts), undefined, TypeError);
+            }
+            assert.strictEquals(getters, 0);
+            const nullOptions = Object.create(null);
+            nullOptions.maxBytes = undefined;
+            assert.strictEquals(await op("readTextFile", file, nullOptions), "keep");
+            for (const maxBytes of [-1, 1.5, NaN, Infinity]) {
+                await expectError(() => op("readFile", file, { maxBytes }), undefined, RangeError);
+            }
+            for (const name of ["readFile", "readTextFile"]) {
+                await expectError(() => op(name, file, { maxBytes: 3 }), "VAEL_FS_TOO_LARGE");
+            }
+            for (const [name, data] of [["writeFile", new Uint8Array([1, 2])], ["writeTextFile", "é"]]) {
+                await expectError(() => op(name, file, data, { maxBytes: 1 }), "VAEL_FS_TOO_LARGE");
+                await expectError(() => op(name, file, data, { createNew: true, append: true }), "VAEL_FS_INVALID_ARGUMENT");
+                await expectError(() => op(name, file, data, { createNew: true }), "VAEL_FS_ALREADY_EXISTS", fs.AlreadyExistsError);
+                assert.strictEquals(fs.readTextFileSync(file), "keep");
+            }
+            await expectError(() => op("writeTextFile", join(dir, "missing"), "x", { create: false }), "VAEL_FS_NOT_FOUND");
+            await op("writeFileAtomic", file, "atomic", { sync: false });
+            await expectError(() => op("writeFileAtomic", file, "lost", { overwrite: false }), "VAEL_FS_ALREADY_EXISTS");
+            assert.strictEquals(fs.readTextFileSync(file), "atomic");
+            await op("writeFileAtomic", join(dir, "fresh"), "new", { overwrite: false });
+            assert.equals([...fs.readdirSync(dir)].map(e => e.name), ["fresh", "sentinel"]);
+            for (const entry of await collect(op("readdir", dir))) assert.ok(Object.isFrozen(entry));
+            for (const name of ["stat", "lstat"]) assert.ok(Object.isFrozen(await op(name, file)));
+            fs.writeFileSync(file, new Uint8Array([255]));
+            await expectError(() => op("readTextFile", file), "VAEL_FS_INVALID_UTF8");
+            const view = new Uint8Array([0, 20, 30, 0]).subarray(1, 3);
+            await op("writeFile", file, view);
+            assert.equals(Array.from(await op("readFile", file, { maxBytes: 2 })), [20, 30]);
+        });
+    });
+
+    for (const name of ["rm", "lstat"]) {
+        test(`${label}: ${name} refuses a trailing-dot path`, async () => {
+            await withTempDir(async (dir) => {
+                const file = join(dir, "sentinel");
+                fs.writeTextFileSync(file, "keep");
+                await expectError(() => op(name, join(dir, ".")), "VAEL_FS_INVALID_PATH");
+                assert.strictEquals(fs.readTextFileSync(file), "keep");
+            });
+        });
     }
 
-    assert.strictEquals(copyFile, reg.copyFile);
-    assert.strictEquals(exists, reg.exists);
-    assert.strictEquals(lstat, reg.lstat);
-    assert.strictEquals(mkdir, reg.mkdir);
-    assert.strictEquals(readDir, reg.readDir);
-    assert.strictEquals(readFile, reg.readFile);
-    assert.strictEquals(readTextFile, reg.readTextFile);
-    assert.strictEquals(realpath, reg.realpath);
-    assert.strictEquals(remove, reg.remove);
-    assert.strictEquals(rename, reg.rename);
-    assert.strictEquals(stat, reg.stat);
-    assert.strictEquals(writeFile, reg.writeFile);
-    assert.strictEquals(writeFileAtomic, reg.writeFileAtomic);
-    assert.strictEquals(writeTextFile, reg.writeTextFile);
+    test(`${label}: file URLs and path predicates`, async () => {
+        await withTempDir(async (dir) => {
+            const file = join(dir, "space #é.txt");
+            const url = pathToFileURL(file);
+            await op("writeTextFile", url, "URL");
+            assert.strictEquals(await op("readTextFile", url), "URL");
+            assert.strictEquals((await op("stat", url)).size, 3);
+            assert.strictEquals(await op("isfile", url), true);
+            assert.strictEquals(await op("isdir", pathToFileURL(dir)), true);
+            assert.strictEquals(await op("realpath", url), fs.realpathSync(file));
+            for (const name of ["isfile", "isdir"]) {
+                assert.strictEquals(await op(name, join(dir, "missing")), false);
+                assert.strictEquals(await op(name, join(file, "child")), false);
+                await expectError(() => op(name, ""), "VAEL_FS_INVALID_PATH");
+            }
+            await expectError(() => op("readFile", new URL("https://example.invalid/file")), "VAEL_FS_INVALID_PATH");
+            await op("rm", url);
+            assert.strictEquals(fs.isfileSync(file), false);
+        });
+    });
 
-    assert.throws(() => {
-        reg.readFile = () => {};
-    }, TypeError);
-    assert.throws(() => {
-        fsMod.readFile = () => {};
-    }, TypeError);
-    await assert.rejects(() => import("fs"));
-});
+    test(`${label}: walk filters, depth, errors and ancestor cycles`, async () => {
+        await withTempDir(async (dir) => {
+            const sub = join(dir, "sub");
+            fs.mkdirSync(sub);
+            fs.writeTextFileSync(join(dir, "a.txt"), "a");
+            fs.writeTextFileSync(join(sub, "b.txt"), "b");
+            fs.writeTextFileSync(join(sub, "c.js"), "c");
+            const paths = async (opts) => (await collect(op("walk", dir, opts))).map(e => e.path);
+            assert.equals(await paths({ maxDepth: 0 }), [dir]);
+            assert.equals(await paths({ maxDepth: 1 }), [dir, join(dir, "a.txt"), sub]);
+            assert.equals(await paths({ exts: ["txt"] }), [join(dir, "a.txt"), join(sub, "b.txt")]);
+            assert.equals(await paths({ match: [/b\.txt$/g] }), [join(sub, "b.txt")]);
+            assert.equals(await paths({ skip: [/[/\\]sub$/] }), [dir, join(dir, "a.txt")]);
+            assert.equals(await paths({ includeFiles: false }), [dir, sub]);
+            assert.equals(await paths({ includeDirs: false }), [join(dir, "a.txt"), join(sub, "b.txt"), join(sub, "c.js")]);
+            const missing = join(dir, "missing");
+            const error = await expectError(() => collect(op("walk", missing)), "VAEL_FS_NOT_FOUND", fs.WalkError);
+            assert.strictEquals(error.root, missing);
+            assert.ok(error.cause instanceof fs.NotFoundError);
+            // Root can bypass mode bits; do not claim unreadability in that case.
+            if (platform !== "windows" && fs.uid() !== 0) {
+                fs.chmodSync(sub, 0);
+                try {
+                    const denied = await expectError(() => collect(op("walk", sub)), "VAEL_FS_PERMISSION_DENIED", fs.WalkError);
+                    assert.strictEquals(denied.root, sub);
+                    assert.ok(fs.isPermissionDeniedError(denied.cause));
+                } finally { fs.chmodSync(sub, 0o700); }
+            }
+            if (await canSymlink(dir)) {
+                const cycle = join(sub, "ancestor");
+                await op("symlink", dir, cycle, { type: "dir" });
+                const links = await collect(op("walk", dir, { includeFiles: false, includeDirs: false }));
+                assert.equals(links.map(e => e.path), [cycle]);
+                assert.equals(await paths({ includeFiles: false, includeDirs: false, includeSymlinks: false }), []);
+                // With canonicalization disabled a cycle would reach the depth
+                // ceiling (or fail) without identity-based ancestor protection.
+                const followed = await paths({ followSymlinks: true, canonicalize: false, maxDepth: Infinity });
+                assert.equals(followed, [dir, join(dir, "a.txt"), sub, cycle, join(sub, "b.txt"), join(sub, "c.js")]);
+                assert.equals(await paths({ followSymlinks: true }), [dir, join(dir, "a.txt"), sub, join(sub, "b.txt"), join(sub, "c.js")]);
+            }
+        });
+    });
 
-test("readFile, readTextFile, writeFile, writeTextFile, and maxBytes", () => {
-    withTempDir((dir) => {
-        const binPath = joinPath(dir, "data.bin");
-        const bytes = new Uint8Array([0, 1, 2, 127, 255]);
-        assert.strictEquals(writeFile(binPath, bytes), undefined);
-        assert.strictEquals(exists(binPath), true);
+    test(`${label}: glob roots, exclusions, sorting and directory patterns`, async () => {
+        await withTempDir(async (dir) => {
+            fs.mkdirSync(join(dir, "sub"));
+            fs.mkdirSync(join(dir, "sub/deep"));
+            for (const name of ["z.txt", "A.TXT", "sub/b.txt", "sub/deep/c.txt"]) fs.writeTextFileSync(join(dir, name), name);
+            const paths = async (pattern, opts = {}) =>
+                (await collect(op("expandGlob", pattern, { root: dir, ...opts }))).map(e => e.path);
+            assert.equals(await paths("**/*.txt"), [join(dir, "sub/b.txt"), join(dir, "sub/deep/c.txt"), join(dir, "z.txt")]);
+            assert.equals(await paths("**/*.txt", { exclude: ["sub/**"] }), [join(dir, "z.txt")]);
+            assert.equals(await paths("**/*.txt", { globstar: false }), [join(dir, "sub/b.txt")]);
+            assert.equals(await paths("*.txt", { caseInsensitive: true }), [join(dir, "A.TXT"), join(dir, "z.txt")]);
+            assert.equals(await paths("*/"), [join(dir, "sub")]);
+            assert.equals(await paths("*/", { includeDirs: false }), []);
+            const all = await paths("**/*", { includeDirs: false });
+            assert.equals(all, [...new Set(all)].sort());
+            assert.strictEquals(all.length, 4);
+            assert.equals(await paths("{z,z}.txt", { extended: true }), [join(dir, "z.txt")]);
+            assert.equals(await paths("missing*"), []);
+        });
+    });
 
-        const readBack = readFile(binPath);
-        assert.ok(readBack instanceof Uint8Array);
-        assert.equals(Array.from(readBack), [0, 1, 2, 127, 255]);
+    test(`${label}: metadata, hard links, timestamps and truncation`, async () => {
+        await withTempDir(async (dir) => {
+            const file = join(dir, "file");
+            fs.writeTextFileSync(file, "abcdef");
+            if (platform !== "windows") {
+                await op("chmod", file, 0o640);
+                assert.strictEquals((await op("stat", file)).mode & 0o777, 0o640);
+                await op("chown", file, null, null);
+                assert.strictEquals((await op("stat", file)).uid, fs.uid());
+            }
+            await op("link", file, join(dir, "hard"));
+            fs.writeTextFileSync(file, "linked");
+            assert.strictEquals(fs.readTextFileSync(join(dir, "hard")), "linked");
+            await op("truncate", file, 2);
+            assert.strictEquals(fs.readTextFileSync(file), "li");
+            await op("truncate", file, 4);
+            assert.equals(Array.from(fs.readFileSync(file)), [108, 105, 0, 0]);
+            for (const value of [1_600_000_000, new Date(1_610_000_000_000)]) {
+                await op("utime", file, value, value);
+                const ms = typeof value === "number" ? value * 1000 : value.getTime();
+                const info = await op("stat", file);
+                assert.ok(Math.abs(info.mtime.getTime() - ms) < 2000);
+                assert.ok(Math.abs(info.atime.getTime() - ms) < 2000);
+            }
+            await op("truncate", file);
+            assert.strictEquals(fs.statSync(file).size, 0);
+            if (await canSymlink(dir)) {
+                const link = join(dir, "symbolic");
+                await op("symlink", file, link, { type: "file" });
+                assert.strictEquals(await op("readlink", link), file);
+                assert.strictEquals((await op("lstat", link)).isSymlink, true);
+                assert.strictEquals((await op("stat", link)).isFile, true);
+            }
+        });
+    });
 
-        // Offset view writes only its own slice.
-        const view = new Uint8Array([10, 20, 30, 40]).subarray(1, 3);
-        const slicePath = joinPath(dir, "slice.bin");
-        writeFile(slicePath, view);
-        assert.equals(Array.from(readFile(slicePath)), [20, 30]);
+    test(`${label}: ensure helpers and emptyDir are idempotent, not destructive`, async () => {
+        await withTempDir(async (dir) => {
+            const nested = join(dir, "nested/deep");
+            await op("ensureDir", nested);
+            await op("ensureDir", nested);
+            const file = join(nested, "file");
+            await op("ensureFile", file);
+            fs.writeTextFileSync(file, "keep");
+            await op("ensureFile", file);
+            assert.strictEquals(fs.readTextFileSync(file), "keep");
+            await expectError(() => op("ensureFile", nested));
+            const hard = join(dir, "links/hard");
+            await op("ensureLink", file, hard);
+            await op("ensureLink", file, hard);
+            fs.writeTextFileSync(file, "shared");
+            assert.strictEquals(fs.readTextFileSync(hard), "shared");
+            const other = join(dir, "other");
+            fs.writeTextFileSync(other, "other");
+            await expectError(() => op("ensureLink", other, hard), "VAEL_FS_ALREADY_EXISTS");
+            if (await canSymlink(dir)) {
+                const link = join(dir, "symbols/link");
+                await op("ensureSymlink", file, link);
+                await op("ensureSymlink", file, link);
+                assert.strictEquals(fs.readlinkSync(link), file);
+                await expectError(() => op("ensureSymlink", other, link), "VAEL_FS_ALREADY_EXISTS");
+                await expectError(() => op("ensureFile", link));
+            }
+            const empty = join(dir, "empty");
+            await op("emptyDir", empty);
+            fs.mkdirSync(join(empty, "child"));
+            fs.writeTextFileSync(join(empty, "child/file"), "x");
+            await op("emptyDir", empty);
+            assert.ok(fs.isdirSync(empty));
+            assert.equals([...fs.readdirSync(empty)], []);
+        });
+    });
 
-        // maxBytes boundary
-        assert.equals(Array.from(readFile(binPath, { maxBytes: 5 })), [0, 1, 2, 127, 255]);
-        assertFsError(() => readFile(binPath, { maxBytes: 4 }), "VAEL_FS_TOO_LARGE");
+    test(`${label}: recursive copy and move enforce overwrite and descendant guards`, async () => {
+        await withTempDir(async (dir) => {
+            const source = join(dir, "source");
+            fs.mkdirSync(source);
+            const file = join(source, "file");
+            fs.writeTextFileSync(file, "source");
+            fs.utimeSync(file, 1_600_000_000, 1_600_000_000);
+            const copy = join(dir, "copy");
+            await op("copy", source, copy, { preserveTimestamps: true });
+            assert.strictEquals(fs.readTextFileSync(join(copy, "file")), "source");
+            assert.ok(Math.abs(fs.statSync(join(copy, "file")).mtime.getTime() - 1_600_000_000_000) < 2000);
+            await expectError(() => op("copy", source, copy, { overwrite: false }), "VAEL_FS_ALREADY_EXISTS");
+            fs.writeTextFileSync(join(copy, "file"), "old");
+            await op("copy", source, copy, { overwrite: true });
+            assert.strictEquals(fs.readTextFileSync(join(copy, "file")), "source");
+            await expectError(() => op("copy", source, join(source, "child")));
+            await expectError(() => op("move", source, join(source, "child")), "VAEL_FS_INVALID_ARGUMENT", fs.SubdirectoryMoveError);
+            const destination = join(dir, "destination");
+            fs.writeTextFileSync(destination, "old");
+            await expectError(() => op("move", join(copy, "file"), destination, { overwrite: false }), "VAEL_FS_ALREADY_EXISTS");
+            assert.strictEquals(fs.readTextFileSync(destination), "old");
+            await op("move", join(copy, "file"), destination, { overwrite: true });
+            assert.strictEquals(fs.readTextFileSync(destination), "source");
+            assert.strictEquals(fs.isfileSync(join(copy, "file")), false);
+            // Windows deliberately refuses no-clobber moves when no safe native
+            // exclusive-rename primitive is available.
+            if (platform !== "windows") {
+                await op("move", source, join(dir, "moved"));
+                assert.strictEquals(fs.isdirSync(source), false);
+                assert.strictEquals(fs.readTextFileSync(join(dir, "moved/file")), "source");
+            }
+        });
+    });
 
-        const emptyPath = joinPath(dir, "empty.bin");
-        writeFile(emptyPath, new Uint8Array(0));
-        assert.equals(Array.from(readFile(emptyPath, { maxBytes: 0 })), []);
-        assertFsError(() => readFile(binPath, { maxBytes: 0 }), "VAEL_FS_TOO_LARGE");
+    test(`${label}: FsFile full resource surface and stream ownership`, async () => {
+        await withTempDir(async (dir) => {
+            const path = join(dir, "resource-full");
+            const file = await op("create", path);
+            const call = (name, ...args) => file[name + suffix](...args);
+            try {
+                assert.strictEquals(await call("write", new Uint8Array([65, 66, 67])), 3);
+                await call("sync");
+                await call("syncData");
+                assert.strictEquals((await call("stat")).size, 3);
+                await call("truncate", 2);
+                assert.strictEquals((await call("stat")).size, 2);
+                await call("utime", new Date(1_600_000_000_000), 1_600_000_000);
+                assert.ok(Math.abs((await call("stat")).mtime.getTime() - 1_600_000_000_000) < 2000);
+                await call("lock");
+                await call("unlock");
+                assert.strictEquals(file.isTerminal(), false);
+                await expectError(() => file.setRaw(true), "VAEL_FS_UNSUPPORTED");
+                const pending = file.stat();
+                await expectError(() => file.statSync(), "VAEL_FS_BAD_RESOURCE");
+                await pending;
+            } finally { file.close(); }
+            file.close();
+            await expectError(() => call("stat"), "VAEL_FS_BAD_RESOURCE");
+            const reader = await op("open", path);
+            try {
+                const buffer = new Uint8Array(4);
+                assert.strictEquals(await reader["read" + suffix](new Uint8Array(0)), 0);
+                assert.strictEquals(await reader["read" + suffix](buffer), 2);
+                assert.equals(Array.from(buffer.subarray(0, 2)), [65, 66]);
+                assert.strictEquals(await reader["read" + suffix](buffer), null);
+            } finally { reader[Symbol.dispose](); }
+            reader.close();
+            const writer = await op("open", path, { read: false, write: true, truncate: true });
+            try {
+                const stream = writer.writable;
+                assert.strictEquals(stream, writer.writable);
+                await expectError(() => writer.writeSync(new Uint8Array([0])), "VAEL_FS_BAD_RESOURCE");
+                const sink = stream.getWriter();
+                try {
+                    await sink.write(new Uint8Array([88, 89]));
+                    await sink.close();
+                } finally { sink.releaseLock(); }
+                // Streams have autoClose:false semantics: stream completion
+                // releases its direction, but the caller still owns the file.
+                assert.strictEquals(writer.statSync().size, 2);
+            } finally { writer.close(); }
+            const streamReader = await op("open", path);
+            try {
+                const stream = streamReader.readable;
+                await expectError(() => streamReader.readSync(new Uint8Array(1)), "VAEL_FS_BAD_RESOURCE");
+                const values = [];
+                for await (const chunk of stream) values.push(...chunk);
+                assert.equals(values, [88, 89]);
+                assert.strictEquals(streamReader.statSync().size, 2);
+            } finally { streamReader.close(); }
+        });
+    });
+}
 
-        // writeTextFile / readTextFile
-        const txtPath = joinPath(dir, "note.txt");
-        assert.strictEquals(writeTextFile(txtPath, "hello "), undefined);
-        writeTextFile(txtPath, "vael:fs", { append: true });
-        assert.strictEquals(readTextFile(txtPath), "hello vael:fs");
-        assert.strictEquals(readTextFile(txtPath, { maxBytes: 13 }), "hello vael:fs");
-        assertFsError(() => readTextFile(txtPath, { maxBytes: 12 }), "VAEL_FS_TOO_LARGE");
-
-        // create: false on missing vs existing
-        const missingPath = joinPath(dir, "missing.txt");
-        assertFsError(() => writeTextFile(missingPath, "x", { create: false }), "VAEL_FS_NOT_FOUND");
-        writeTextFile(txtPath, "replaced", { create: false });
-        assert.strictEquals(readTextFile(txtPath), "replaced");
-
-        // createNew: true fails if exists
-        assertFsError(() => writeFile(txtPath, bytes, { createNew: true }), "VAEL_FS_ALREADY_EXISTS");
-        assertFsError(() => writeTextFile(txtPath, "x", { createNew: true }), "VAEL_FS_ALREADY_EXISTS");
-
-        // createNew + append is invalid argument
-        assertFsError(
-            () => writeFile(missingPath, bytes, { createNew: true, append: true }),
-            "VAEL_FS_INVALID_ARGUMENT",
-        );
-        assertFsError(
-            () => writeTextFile(missingPath, "x", { createNew: true, append: true }),
-            "VAEL_FS_INVALID_ARGUMENT",
-        );
-
-        // Invalid UTF-8 on readTextFile
-        const badUtf8 = joinPath(dir, "bad.bin");
-        writeFile(badUtf8, new Uint8Array([0xff, 0xfe, 0xfd]));
-        assertFsError(() => readTextFile(badUtf8), "VAEL_FS_INVALID_UTF8");
+test("stream writes preserve bytes and split Unicode, enforce limits and abort mid-stream", async () => {
+    await withTempDir(async (dir) => {
+        for (const [name, values, expected] of [
+            ["writeFile", [new Uint8Array([65]), new Uint8Array([66, 67])], "ABC"],
+            ["writeTextFile", ["A", "\ud83d", "\ude00", "é"], "A😀é"],
+        ]) {
+            const file = join(dir, name);
+            await fs[name](file, chunks(values));
+            assert.strictEquals(fs.readTextFileSync(file), expected);
+            await expectError(() => fs[name](file, chunks(values), { maxBytes: 1 }), "VAEL_FS_TOO_LARGE");
+            assert.ok(fs.statSync(file).size <= 1);
+            const controller = new AbortController();
+            const reason = { marker: "custom abort" };
+            let pulls = 0;
+            let cancelled = false;
+            const stream = new ReadableStream({
+                pull(sink) {
+                    pulls++;
+                    if (pulls === 1) sink.enqueue(values[0]);
+                    else {
+                        // A pending second read must be interruptible. The
+                        // timer only aborts after the first chunk hit disk.
+                        assert.strictEquals(fs.statSync(file).size, 1);
+                        setTimeout(() => controller.abort(reason), 0);
+                        return new Promise(() => {});
+                    }
+                },
+                cancel() { cancelled = true; },
+            }, { highWaterMark: 0 });
+            const error = await expectError(() => fs[name](file, stream, { signal: controller.signal }), "VAEL_FS_ABORTED");
+            assert.strictEquals(error.cause, reason);
+            assert.strictEquals(pulls, 2);
+            assert.strictEquals(cancelled, true);
+            assert.strictEquals(fs.readTextFileSync(file), "A");
+            assert.strictEquals(stream.locked, false);
+        }
     });
 });
 
-test("writeFileAtomic handles Uint8Array, string, sync, and overwrite", () => {
-    withTempDir((dir) => {
-        const cfg = joinPath(dir, "config.json");
-        assert.strictEquals(writeFileAtomic(cfg, '{"v":1}'), undefined);
-        assert.strictEquals(readTextFile(cfg), '{"v":1}');
-
-        // overwrite: false fails without clobbering
-        assertFsError(
-            () => writeFileAtomic(cfg, '{"v":2}', { overwrite: false, sync: false }),
-            "VAEL_FS_ALREADY_EXISTS",
-        );
-        assert.strictEquals(readTextFile(cfg), '{"v":1}');
-
-        // overwrite: true (default) replaces with Uint8Array
-        writeFileAtomic(cfg, new Uint8Array([65, 66, 67]), { sync: false });
-        assert.strictEquals(readTextFile(cfg), "ABC");
-
-        // new file with overwrite: false succeeds
-        const fresh = joinPath(dir, "fresh.bin");
-        writeFileAtomic(fresh, new Uint8Array([9, 8]), { overwrite: false });
-        assert.equals(Array.from(readFile(fresh)), [9, 8]);
-
-        // Trailing separator or dot rejected with VAEL_FS_INVALID_PATH
-        assertFsError(() => writeFileAtomic(`${dir}/`, "x"), "VAEL_FS_INVALID_PATH");
-        assertFsError(() => writeFileAtomic(".", "x"), "VAEL_FS_INVALID_PATH");
+test("pre-aborted operations preserve custom reasons and leave disk untouched", async () => {
+    await withTempDir(async (dir) => {
+        const file = join(dir, "existing");
+        fs.writeTextFileSync(file, "keep");
+        const controller = new AbortController();
+        const reason = new Error("test cancellation");
+        controller.abort(reason);
+        for (const [name, args] of [
+            ["readFile", []], ["readTextFile", []],
+            ["writeFile", [new Uint8Array([1])]], ["writeTextFile", ["lost"]],
+            ["writeFileAtomic", ["lost"]],
+        ]) {
+            const error = await expectError(() => fs[name](file, ...args, { signal: controller.signal }), "VAEL_FS_ABORTED");
+            assert.strictEquals(error.cause, reason);
+            await expectError(() => fs[name + "Sync"](file, ...args, { signal: controller.signal }), "VAEL_FS_INVALID_ARGUMENT");
+            assert.strictEquals(fs.readTextFileSync(file), "keep");
+        }
+        const absent = join(dir, "absent");
+        await expectError(() => fs.writeFile(absent, chunks([new Uint8Array([1])]), { signal: controller.signal }), "VAEL_FS_ABORTED");
+        assert.equals([...fs.readdirSync(dir)].map(e => e.name), ["existing"]);
     });
 });
 
-test("exists, stat, lstat, readDir, mkdir, remove, rename, copyFile, realpath", () => {
-    withTempDir((dir) => {
-        const sub = joinPath(dir, "nested/a/b");
-        assert.strictEquals(exists(sub), false);
-        assertFsError(() => mkdir(sub), "VAEL_FS_NOT_FOUND");
-        assert.strictEquals(mkdir(sub, { recursive: true }), undefined);
-        assert.strictEquals(exists(sub), true);
-        // mkdir recursive succeeds if already exists; non-recursive fails
-        mkdir(sub, { recursive: true });
-        assertFsError(() => mkdir(sub, { recursive: false }), "VAEL_FS_ALREADY_EXISTS");
-
-        // stat / lstat on dir and file
-        const dStat = stat(sub);
-        assert.strictEquals(Object.isFrozen(dStat), true);
-        assert.strictEquals(dStat.isFile, false);
-        assert.strictEquals(dStat.isDirectory, true);
-        assert.strictEquals(dStat.isSymlink, false);
-        assert.strictEquals(typeof dStat.size, "number");
-        assert.ok(dStat.modifiedMs === null || typeof dStat.modifiedMs === "number");
-        assert.strictEquals(typeof dStat.readonly, "boolean");
-
-        const fileA = joinPath(sub, "z.txt");
-        const fileB = joinPath(sub, "a.txt");
-        const childDir = joinPath(sub, "m_dir");
-        writeTextFile(fileA, "12345");
-        writeTextFile(fileB, "12");
-        mkdir(childDir);
-
-        const fStat = stat(fileA);
-        assert.strictEquals(Object.isFrozen(fStat), true);
-        assert.strictEquals(fStat.isFile, true);
-        assert.strictEquals(fStat.isDirectory, false);
-        assert.strictEquals(fStat.isSymlink, false);
-        assert.strictEquals(fStat.size, 5);
-
-        const fLstat = lstat(fileA);
-        assert.strictEquals(Object.isFrozen(fLstat), true);
-        assert.strictEquals(fLstat.isFile, true);
-        assert.strictEquals(fLstat.size, 5);
-
-        // readDir sorted lexicographically with frozen entries
-        const entries = readDir(sub);
-        assert.ok(Array.isArray(entries));
-        assert.equals(
-            entries.map((e) => e.name),
-            ["a.txt", "m_dir", "z.txt"],
-        );
-        for (const entry of entries) {
-            assert.strictEquals(Object.isFrozen(entry), true);
-            assert.equals(Object.keys(entry).sort(), ["isDirectory", "isFile", "isSymlink", "name"]);
-        }
-        assert.strictEquals(entries[0].isFile, true);
-        assert.strictEquals(entries[1].isDirectory, true);
-        assert.strictEquals(entries[2].isFile, true);
-
-        // readDir on non-directory
-        assertFsError(() => readDir(fileA), "VAEL_FS_NOT_ADirectory".replace("ADirectory", "A_DIRECTORY"));
-
-        // copyFile default overwrite: false vs overwrite: true vs self-copy
-        const copied = joinPath(sub, "copy.txt");
-        assert.strictEquals(copyFile(fileA, copied), undefined);
-        assert.strictEquals(readTextFile(copied), "12345");
-        assertFsError(() => copyFile(fileB, copied), "VAEL_FS_ALREADY_EXISTS");
-        assertFsError(() => copyFile(fileB, copied, { overwrite: false }), "VAEL_FS_ALREADY_EXISTS");
-        assert.strictEquals(readTextFile(copied), "12345");
-
-        copyFile(fileB, copied, { overwrite: true });
-        assert.strictEquals(readTextFile(copied), "12");
-
-        // Self-copy with overwrite: true is a safe no-op
-        copyFile(copied, copied, { overwrite: true });
-        assert.strictEquals(readTextFile(copied), "12");
-        assertFsError(() => copyFile(childDir, joinPath(sub, "bad")), "VAEL_FS_IS_A_DIRECTORY");
-
-        // rename
-        const renamed = joinPath(sub, "renamed.txt");
-        assert.strictEquals(rename(copied, renamed), undefined);
-        assert.strictEquals(exists(copied), false);
-        assert.strictEquals(readTextFile(renamed), "12");
-
-        // realpath
-        const viaDot = joinPath(sub, "./renamed.txt");
-        assert.strictEquals(realpath(viaDot), realpath(renamed));
-        assertFsError(() => realpath(joinPath(sub, "nope")), "VAEL_FS_NOT_FOUND");
-
-        // remove non-empty fails without recursive, succeeds with recursive
-        const nestedRoot = joinPath(dir, "nested");
-        assertFsError(() => remove(nestedRoot), "VAEL_FS_DIRECTORY_NOT_EMPTY");
-        assertFsError(() => remove(nestedRoot, { recursive: false }), "VAEL_FS_DIRECTORY_NOT_EMPTY");
-        assert.strictEquals(remove(nestedRoot, { recursive: true }), undefined);
-        assert.strictEquals(exists(nestedRoot), false);
-        assertFsError(() => remove(nestedRoot), "VAEL_FS_NOT_FOUND");
+test("error classes preserve causes and predicates never invoke getters or proxy traps", async () => {
+    const cause = new Error("cause");
+    for (const [ErrorClass, code] of [[fs.NotFoundError, "VAEL_FS_NOT_FOUND"], [fs.AlreadyExistsError, "VAEL_FS_ALREADY_EXISTS"]]) {
+        const error = new ErrorClass("test", cause);
+        assert.ok(error instanceof Error);
+        assert.strictEquals(error.cause, cause);
+        assert.strictEquals(error.code, code);
+    }
+    const wrapped = new fs.WalkError(cause, "root");
+    assert.strictEquals(wrapped.cause, cause);
+    assert.strictEquals(wrapped.root, "root");
+    assert.strictEquals(wrapped.code, "VAEL_FS_IO");
+    let traps = 0;
+    const getter = { get code() { traps++; throw new Error("getter invoked"); } };
+    const proxy = new Proxy({}, {
+        get() { traps++; throw new Error("get trap"); },
+        getOwnPropertyDescriptor() { traps++; throw new Error("descriptor trap"); },
+        getPrototypeOf() { traps++; throw new Error("prototype trap"); },
+        ownKeys() { traps++; throw new Error("keys trap"); },
     });
+    const revoked = Proxy.revocable({}, {});
+    revoked.revoke();
+    for (const predicate of [fs.isNotFoundError, fs.isAlreadyExistsError, fs.isPermissionDeniedError]) {
+        for (const value of [null, undefined, 0, "", true, 1n, Symbol("error"), getter, Object.create(getter), proxy, revoked.proxy]) {
+            assert.strictEquals(predicate(value), false);
+        }
+    }
+    for (const [predicate, codes] of [
+        [fs.isNotFoundError, ["ENOENT", "VAEL_FS_NOT_FOUND"]],
+        [fs.isAlreadyExistsError, ["EEXIST", "VAEL_FS_ALREADY_EXISTS"]],
+        [fs.isPermissionDeniedError, ["EACCES", "EPERM", "VAEL_FS_PERMISSION_DENIED"]],
+    ]) {
+        for (const code of codes) {
+            assert.strictEquals(predicate({ code }), true);
+            assert.strictEquals(predicate(Object.create({ code })), false);
+        }
+        assert.strictEquals(predicate({ code: "OTHER" }), false);
+    }
+    assert.strictEquals(traps, 0);
 });
 
-test("argument count, type validation, options validation, and detached Uint8Array", () => {
-    withTempDir((dir) => {
-        const file = joinPath(dir, "v.txt");
-        writeTextFile(file, "ok");
-
-        // Arity checks
-        assert.throws(() => readFile(), TypeError);
-        assert.throws(() => readFile(file, {}, "extra"), TypeError);
-        assert.throws(() => readTextFile(), TypeError);
-        assert.throws(() => readTextFile(file, {}, "extra"), TypeError);
-        assert.throws(() => writeFile(file), TypeError);
-        assert.throws(() => writeFile(file, new Uint8Array(0), {}, "extra"), TypeError);
-        assert.throws(() => writeTextFile(file), TypeError);
-        assert.throws(() => writeTextFile(file, "a", {}, "extra"), TypeError);
-        assert.throws(() => writeFileAtomic(file), TypeError);
-        assert.throws(() => writeFileAtomic(file, "a", {}, "extra"), TypeError);
-        assert.throws(() => exists(), TypeError);
-        assert.throws(() => exists(file, undefined), TypeError);
-        assert.throws(() => stat(), TypeError);
-        assert.throws(() => stat(file, undefined), TypeError);
-        assert.throws(() => lstat(), TypeError);
-        assert.throws(() => lstat(file, undefined), TypeError);
-        assert.throws(() => readDir(), TypeError);
-        assert.throws(() => readDir(dir, undefined), TypeError);
-        assert.throws(() => mkdir(), TypeError);
-        assert.throws(() => mkdir(dir, {}, "extra"), TypeError);
-        assert.throws(() => remove(), TypeError);
-        assert.throws(() => remove(dir, {}, "extra"), TypeError);
-        assert.throws(() => rename(file), TypeError);
-        assert.throws(() => rename(file, file, "extra"), TypeError);
-        assert.throws(() => copyFile(file), TypeError);
-        assert.throws(() => copyFile(file, file, {}, "extra"), TypeError);
-        assert.throws(() => realpath(), TypeError);
-        assert.throws(() => realpath(file, undefined), TypeError);
-
-        // Wrong-type required arguments
-        for (const bad of [undefined, null, 123, true, {}, [], new String(file)]) {
-            assert.throws(() => readFile(bad), TypeError);
-            assert.throws(() => readTextFile(bad), TypeError);
-            assert.throws(() => exists(bad), TypeError);
-            assert.throws(() => stat(bad), TypeError);
-            assert.throws(() => lstat(bad), TypeError);
-            assert.throws(() => readDir(bad), TypeError);
-            assert.throws(() => mkdir(bad), TypeError);
-            assert.throws(() => remove(bad), TypeError);
-            assert.throws(() => realpath(bad), TypeError);
-            assert.throws(() => rename(bad, file), TypeError);
-            assert.throws(() => rename(file, bad), TypeError);
-            assert.throws(() => copyFile(bad, file), TypeError);
-            assert.throws(() => copyFile(file, bad), TypeError);
-            assert.throws(() => writeFile(bad, new Uint8Array(0)), TypeError);
-            assert.throws(() => writeTextFile(bad, "x"), TypeError);
-            assert.throws(() => writeFileAtomic(bad, "x"), TypeError);
-        }
-
-        // Wrong data types
-        for (const badData of ["str", 123, null, undefined, [], new Int8Array(2), new Uint8ClampedArray(2)]) {
-            assert.throws(() => writeFile(file, badData), TypeError);
-        }
-        for (const badText of [new Uint8Array(2), 123, null, undefined, {}, new String("hi")]) {
-            assert.throws(() => writeTextFile(file, badText), TypeError);
-        }
-        for (const badAtomic of [123, null, undefined, [], {}, new Int8Array(2), new String("hi")]) {
-            assert.throws(() => writeFileAtomic(file, badAtomic), TypeError);
-        }
-
-        // Non-object / non-plain options rejected
-        for (const badOpts of [null, 1, "x", true, [], () => {}, new Map(), new Proxy({}, {}), Object.create({ recursive: true })]) {
-            assert.throws(() => readFile(file, badOpts), TypeError);
-            assert.throws(() => readTextFile(file, badOpts), TypeError);
-            assert.throws(() => writeFile(file, new Uint8Array(0), badOpts), TypeError);
-            assert.throws(() => writeTextFile(file, "x", badOpts), TypeError);
-            assert.throws(() => writeFileAtomic(file, "x", badOpts), TypeError);
-            assert.throws(() => mkdir(dir, badOpts), TypeError);
-            assert.throws(() => remove(dir, badOpts), TypeError);
-            assert.throws(() => copyFile(file, joinPath(dir, "c"), badOpts), TypeError);
-        }
-
-        // Unknown keys, getters, non-enumerable, symbol keys rejected
-        assert.throws(() => readFile(file, { unknown: 1 }), TypeError);
-        assert.throws(() => writeFile(file, new Uint8Array(0), { overwrite: true }), TypeError);
-        assert.throws(() => writeFileAtomic(file, "x", { append: true }), TypeError);
-        assert.throws(() => mkdir(dir, { parents: true }), TypeError);
-        assert.throws(() => remove(dir, { force: true }), TypeError);
-        assert.throws(() => copyFile(file, joinPath(dir, "c"), { recursive: true }), TypeError);
-
-        let getterRan = false;
-        const getterOpts = {
-            get recursive() {
-                getterRan = true;
-                return true;
-            },
-        };
-        assert.throws(() => mkdir(joinPath(dir, "g"), getterOpts), TypeError);
-        assert.strictEquals(getterRan, false);
-
-        const symOpts = { [Symbol("k")]: true };
-        assert.throws(() => mkdir(joinPath(dir, "s"), symOpts), TypeError);
-
-        const nonEnumOpts = {};
-        Object.defineProperty(nonEnumOpts, "recursive", { value: true, enumerable: false });
-        assert.throws(() => mkdir(joinPath(dir, "ne"), nonEnumOpts), TypeError);
-
-        // Invalid maxBytes values
-        for (const badType of ["5", null, true, {}, 5n]) {
-            assert.throws(() => readFile(file, { maxBytes: badType }), TypeError);
-            assert.throws(() => readTextFile(file, { maxBytes: badType }), TypeError);
-        }
-        for (const badRange of [-1, -0.5, 1.5, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1]) {
-            assert.throws(() => readFile(file, { maxBytes: badRange }), RangeError);
-            assert.throws(() => readTextFile(file, { maxBytes: badRange }), RangeError);
-        }
-
-        // Invalid path strings
-        assertFsError(() => exists(""), "VAEL_FS_INVALID_PATH");
-        assertFsError(() => exists("bad\0path"), "VAEL_FS_INVALID_PATH");
-        assertFsError(() => exists("lone\ud800surrogate"), "VAEL_FS_INVALID_PATH");
-
-        // Detached Uint8Array buffer
-        const ab = new ArrayBuffer(4);
-        const u8 = new Uint8Array(ab);
-        ab.transfer();
-        assert.throws(() => writeFile(file, u8), TypeError);
-        assert.throws(() => writeFileAtomic(file, u8), TypeError);
-
-        // Explicit `undefined` option fields and `Object.create(null)` options
-        const nullProtoOpts = Object.create(null);
-        nullProtoOpts.maxBytes = undefined;
-        assert.strictEquals(readTextFile(file, nullProtoOpts), "ok");
-        assert.strictEquals(readTextFile(file, { maxBytes: undefined }), "ok");
-        writeTextFile(file, "ok2", { create: undefined, createNew: undefined, append: undefined });
-        assert.strictEquals(readTextFile(file), "ok2");
-        mkdir(dir, { recursive: true });
-        mkdir(joinPath(dir, "undef-rec"), { recursive: undefined });
-        remove(joinPath(dir, "undef-rec"), { recursive: undefined });
-    });
+test("process filesystem context queries do not change umask", () => {
+    assert.strictEquals(fs.isdirSync(fs.cwd()), true);
+    if (platform !== "windows") {
+        assert.ok(Number.isInteger(fs.uid()) && fs.uid() >= 0);
+        assert.ok(Number.isInteger(fs.gid()) && fs.gid() >= 0);
+        const mask = fs.umask();
+        assert.ok(Number.isInteger(mask) && mask >= 0 && mask <= 0o777);
+        assert.strictEquals(fs.umask(), mask);
+    }
 });
 
-test("resizable ArrayBuffer Uint8Array views handle grow, shrink, valid empty, and OOB", () => {
-    withTempDir((dir) => {
-        const rab = new ArrayBuffer(4, { maxByteLength: 16 });
-        const tracked = new Uint8Array(rab);
-        tracked.set([10, 20, 30, 40]);
-
-        // Grow: length-tracking view must write all 8 bytes.
-        rab.resize(8);
-        tracked.set([50, 60, 70, 80], 4);
-        const growFile = joinPath(dir, "rab-grow.bin");
-        writeFile(growFile, tracked);
-        assert.equals(Array.from(readFile(growFile)), [10, 20, 30, 40, 50, 60, 70, 80]);
-
-        const growAtomic = joinPath(dir, "rab-grow-atomic.bin");
-        writeFileAtomic(growAtomic, tracked);
-        assert.equals(Array.from(readFile(growAtomic)), [10, 20, 30, 40, 50, 60, 70, 80]);
-
-        // Shrink: valid shrunk view must write the remaining 2 bytes.
-        rab.resize(2);
-        const shrinkFile = joinPath(dir, "rab-shrink.bin");
-        writeFile(shrinkFile, tracked);
-        assert.equals(Array.from(readFile(shrinkFile)), [10, 20]);
-
-        const shrinkAtomic = joinPath(dir, "rab-shrink-atomic.bin");
-        writeFileAtomic(shrinkAtomic, tracked);
-        assert.equals(Array.from(readFile(shrinkAtomic)), [10, 20]);
-
-        // Zero-length valid view at the exact end offset (`byteOffset === byteLength`) writes 0 bytes.
-        const validEmpty = new Uint8Array(rab, 2);
-        const emptyFile = joinPath(dir, "rab-empty.bin");
-        writeFile(emptyFile, validEmpty);
-        assert.equals(Array.from(readFile(emptyFile)), []);
-
-        // Out-of-bounds RAB views (tracked and fixed-length) must throw TypeError without writing.
-        rab.resize(8);
-        const oobTracked = new Uint8Array(rab, 4);
-        const oobFixed = new Uint8Array(rab, 4, 4);
-        rab.resize(2);
-
-        const sentinel = joinPath(dir, "rab-sentinel.bin");
-        writeFile(sentinel, new Uint8Array([99]));
-        assert.throws(() => writeFile(sentinel, oobTracked), TypeError);
-        assert.throws(() => writeFile(sentinel, oobFixed), TypeError);
-        assert.throws(() => writeFileAtomic(sentinel, oobTracked), TypeError);
-        assert.throws(() => writeFileAtomic(sentinel, oobFixed), TypeError);
-        assert.equals(Array.from(readFile(sentinel)), [99]);
-    });
-});
-
-test("hostile prototypes cannot hijack errors, options, or frozen return values", () => {
-    withTempDir((dir) => {
-        const file = joinPath(dir, "hostile.txt");
-        writeTextFile(file, "safe");
-
-        const origCodeDesc = Object.getOwnPropertyDescriptor(Error.prototype, "code");
-        const origObjCodeDesc = Object.getOwnPropertyDescriptor(Object.prototype, "code");
-        const origArr0Desc = Object.getOwnPropertyDescriptor(Array.prototype, "0");
-        const origRecursiveDesc = Object.getOwnPropertyDescriptor(Object.prototype, "recursive");
-        const origFreeze = Object.freeze;
-
-        let traps = 0;
+test("async filesystem work allows timer progress before completion", async () => {
+    await withTempDir(async (dir) => {
+        const file = join(dir, "progress");
+        fs.writeFileSync(file, new Uint8Array(1024 * 1024));
+        let completed = false;
+        let progressed = false;
+        const timer = new Promise(resolve => setTimeout(() => {
+            progressed = !completed;
+            resolve();
+        }, 0));
         try {
-            Object.defineProperty(Error.prototype, "code", {
-                configurable: true,
-                set() {
-                    traps += 1;
-                },
-                get() {
-                    return "HIJACKED";
-                },
-            });
-            Object.defineProperty(Object.prototype, "code", {
-                configurable: true,
-                set() {
-                    traps += 1;
-                },
-            });
-            Object.defineProperty(Array.prototype, "0", {
-                configurable: true,
-                set() {
-                    traps += 1;
-                },
-            });
-            Object.defineProperty(Object.prototype, "recursive", {
-                configurable: true,
-                get() {
-                    traps += 1;
-                    return false;
-                },
-            });
-            Object.freeze = () => {
-                traps += 1;
-                throw new Error("hijacked freeze");
-            };
-
-            const err = assertFsError(() => stat(joinPath(dir, "missing")), "VAEL_FS_NOT_FOUND");
-            assert.strictEquals(Object.getOwnPropertyDescriptor(err, "code").value, "VAEL_FS_NOT_FOUND");
-
-            const info = stat(file);
-            assert.strictEquals(info.isFile, true);
-            assert.strictEquals(Object.isFrozen(info), true);
-
-            const entries = readDir(dir);
-            assert.strictEquals(entries.length, 1);
-            assert.strictEquals(entries[0].name, "hostile.txt");
-            assert.strictEquals(Object.isFrozen(entries[0]), true);
-
-            // Inherited Object.prototype.recursive must be ignored
-            const sub = joinPath(dir, "sub");
-            mkdir(sub);
-            assertFsError(() => remove(dir), "VAEL_FS_DIRECTORY_NOT_EMPTY");
-
-            assert.strictEquals(traps, 0, "hostile prototype traps must not fire");
-        } finally {
-            Object.freeze = origFreeze;
-            if (origCodeDesc) Object.defineProperty(Error.prototype, "code", origCodeDesc);
-            else delete Error.prototype.code;
-            if (origObjCodeDesc) Object.defineProperty(Object.prototype, "code", origObjCodeDesc);
-            else delete Object.prototype.code;
-            if (origArr0Desc) Object.defineProperty(Array.prototype, "0", origArr0Desc);
-            else delete Array.prototype["0"];
-            if (origRecursiveDesc) Object.defineProperty(Object.prototype, "recursive", origRecursiveDesc);
-            else delete Object.prototype.recursive;
-        }
+            // A bounded chain keeps disk work outstanding long enough for a
+            // timer turn, without relying on one read being slow on this host.
+            for (let i = 0; i < 64; i++) await fs.readFile(file);
+            completed = true;
+            await timer;
+            assert.strictEquals(progressed, true);
+        } finally { await timer; }
     });
 });

@@ -103,19 +103,4 @@ pub use types::{
 pub const SPECIFIER: &str = "vael:fs";
 
 /// The named exports of the `vael:fs` JavaScript module, in property order.
-pub const EXPORTS: &[&str] = &[
-    "readFile",
-    "readTextFile",
-    "writeFile",
-    "writeTextFile",
-    "writeFileAtomic",
-    "exists",
-    "stat",
-    "lstat",
-    "readDir",
-    "mkdir",
-    "remove",
-    "rename",
-    "copyFile",
-    "realpath",
-];
+pub const EXPORTS: &[&str] = JS_EXPORTS;

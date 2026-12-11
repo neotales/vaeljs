@@ -404,9 +404,13 @@ function installFs(host) {
         arity(args, required, required + (hasOptional ? 1 : 0));
         if (required > 0) {
             request.path = path(args[0]);
+            // Resolve only after checking syntax that normalization would erase.
+            const terminalDot = regexTest(host.isWindows ? /[/\\]\.$/ : /\/\.$/, request.path);
+            if ((op === "lstat" || op === "rm" || op === "writeFileAtomic") && terminalDot) throw failure("INVALID_PATH");
+            if (op === "writeFileAtomic" &&
+                (request.path === "." || regexTest(host.isWindows ? /[/\\]$/ : /\/$/, request.path))) throw failure("INVALID_PATH");
             if (sync === false && op !== "symlink" && op !== "ensureSymlink") request.path = pathOps.resolve(request.path);
             if (op === "lstat" || op === "rm") {
-                if (regexTest(host.isWindows ? /[/\\]\.$/ : /\/\.$/, request.path)) throw failure("INVALID_PATH");
                 request.path = pathOps.stripTrailing(request.path);
             }
         }

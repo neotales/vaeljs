@@ -896,3 +896,21 @@ test("Windows facade: intrinsic local file URLs and no-follow terminal-dot polic
     assert.throws(() => fs.statSync(new URL("file://remote/a")), coded("INVALID_PATH"));
     assert.deepEqual(paths([...fs.expandGlobSync("C:child.js")]), ["C:\\root\\child.js"]);
 });
+test("async path validation precedes resolution on POSIX and Windows", async () => {
+    for (const windows of [false, true]) {
+        const f = fixture();
+        const fs = windows ? install({
+            ...f.host, isWindows: true,
+            path: { ...win32, resolve: (...values) => win32.resolve("C:\\root", ...values),
+                stripTrailing: value => value.replace(/[/\\]+$/, "") },
+        }) : f.fs;
+        for (const value of windows ? ["dir\\.", "dir/."] : ["dir/."]) {
+            await assert.rejects(() => fs.rm(value), coded("INVALID_PATH"));
+            await assert.rejects(() => fs.lstat(value), coded("INVALID_PATH"));
+            await assert.rejects(() => fs.writeFileAtomic(value, "data"), coded("INVALID_PATH"));
+        }
+        for (const value of windows ? [".", "dir\\", "dir/"] : [".", "dir/"]) {
+            await assert.rejects(() => fs.writeFileAtomic(value, "data"), coded("INVALID_PATH"));
+        }
+    }
+});

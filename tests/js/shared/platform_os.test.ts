@@ -1,7 +1,7 @@
 import test from "vael:test";
 import assert from "vael:assert";
 import { sleep } from "vael:concurrency";
-import { get as envGet, rmSync as envRemove, set as envSet } from "vael:env";
+import { get as envGet, remove as envRemove, set as envSet } from "vael:env";
 import { spawn, whichSync } from "vael:exec";
 import { isNotFoundError, statSync, mkdirSync, readTextFileSync, rmSync } from "vael:fs";
 /** Return whether a path exists; propagate other filesystem errors. */

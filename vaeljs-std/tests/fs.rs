@@ -32,25 +32,7 @@ fn assert_code<T: std::fmt::Debug>(res: Result<T, FsError>, expected: FsErrorCod
 #[test]
 fn module_metadata_matches_surface() {
     assert_eq!(SPECIFIER, "vael:fs");
-    assert_eq!(
-        EXPORTS,
-        &[
-            "readFile",
-            "readTextFile",
-            "writeFile",
-            "writeTextFile",
-            "writeFileAtomic",
-            "exists",
-            "stat",
-            "lstat",
-            "readDir",
-            "mkdir",
-            "remove",
-            "rename",
-            "copyFile",
-            "realpath",
-        ]
-    );
+    assert_eq!(EXPORTS, vaeljs_builtins::fs::JS_EXPORTS);
     let unique: HashSet<&str> = EXPORTS.iter().copied().collect();
     assert_eq!(unique.len(), EXPORTS.len());
 }
