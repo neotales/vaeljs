@@ -5230,13 +5230,13 @@ const worker = new Worker(
      fetch(${{JSON.stringify(base)}} + "/stalled").catch(() => {{}});`,
     {{ eval: true }},
 );
+const exited = new Promise((resolve) => worker.once("exit", resolve));
 await new Promise((resolve) => {{
     worker.once("message", (msg) => {{
         if (msg === "armed") resolve();
     }});
 }});
 await new Promise((resolve) => setTimeout(resolve, 25));
-const exited = new Promise((resolve) => worker.once("exit", resolve));
 const code = await worker.terminate();
 if (code !== 1) throw new Error("unexpected worker exit code: " + code);
 await exited;
@@ -6163,11 +6163,12 @@ export async function runWorkerFetch() {{
          }}`,
         {{ eval: true }},
     );
+    const wExited = new Promise((resolve) => w.once("exit", resolve));
     const msg = await new Promise((resolve, reject) => {{
         w.once("message", resolve);
         w.once("error", reject);
     }});
-    await new Promise((resolve) => w.once("exit", resolve));
+    await wExited;
     return msg;
 }}
 "#,

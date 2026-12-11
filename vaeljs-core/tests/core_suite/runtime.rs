@@ -3937,11 +3937,12 @@ const w = new Worker(
     `,
     { eval: true },
 );
+const wExited = new Promise((resolve) => w.once("exit", resolve));
 const finalReport = await new Promise((resolve, reject) => {
     w.once("message", resolve);
     w.once("error", reject);
 });
-await new Promise((resolve) => w.once("exit", resolve));
+await wExited;
 if (!finalReport || !finalReport.mc || !finalReport.mp || !finalReport.bc || !finalReport.noWorker || !finalReport.noProcess || finalReport.viaLocalPort !== "in-worker-port" || finalReport.viaLocalBc !== "in-worker-bc") {
     throw new Error(`worker web channels mismatch: ${JSON.stringify(finalReport)}`);
 }

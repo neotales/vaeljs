@@ -2662,6 +2662,7 @@ const child = new Worker(
     `,
     { eval: true },
 );
+const childExited = new Promise((resolve) => child.once("exit", resolve));
 const report = await new Promise((resolve, reject) => {
     child.once("message", resolve);
     child.once("error", reject);
@@ -2678,7 +2679,7 @@ if (!report.loadErr || !report.loadErr.includes("vael:env to be enabled")) {
 if (report.registryEnv !== "undefined") {
     throw new Error(`vael:env appeared in worker registry: ${JSON.stringify(report)}`);
 }
-await new Promise((resolve) => child.once("exit", resolve));
+await childExited;
 "#,
     )
     .expect("vael:dotenv must respect blocked vael:env inside child worker");
@@ -2794,6 +2795,7 @@ const w = new Worker(
     `,
     { eval: true },
 );
+const wExited = new Promise((resolve) => w.once("exit", resolve));
 const finalReport = await new Promise((resolve, reject) => {
     w.on("message", (msg) => {
         if (msg && msg.port instanceof globalThis.MessagePort) {
@@ -2805,7 +2807,7 @@ const finalReport = await new Promise((resolve, reject) => {
     });
     w.once("error", reject);
 });
-await new Promise((resolve) => w.once("exit", resolve));
+await wExited;
 if (!finalReport || !finalReport.mc || !finalReport.mp || !finalReport.bc || !finalReport.noWorker || !finalReport.noProcess || finalReport.viaTransferredPort !== "from-parent") {
     throw new Error(`lite worker web channels mismatch: ${JSON.stringify(finalReport)}`);
 }

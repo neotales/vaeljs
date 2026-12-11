@@ -437,12 +437,13 @@ mod v8_worker_bridge {
                     { eval: true },
                 );
                 if (!(worker.threadId > 0)) throw new Error("invalid thread id");
+                const workerExited = new Promise((resolve) => worker.once("exit", resolve));
                 const received = await new Promise((resolve, reject) => {
                     worker.once("message", resolve);
                     worker.once("error", reject);
                 });
                 if (received !== worker.threadId) throw new Error("message corrupted");
-                const code = await new Promise((resolve) => worker.once("exit", resolve));
+                const code = await workerExited;
                 if (code !== 0) throw new Error("exit corrupted");
                 if (reads !== 0) throw new Error("poisoned prototype getter invoked");
                 "#,
@@ -1112,11 +1113,12 @@ mod v8_worker_bridge {
                         "import { parentPort, resourceLimits } from 'node:worker_threads'; parentPort.postMessage(resourceLimits.maxOldGenerationSizeMb); parentPort.close();",
                         { eval: true, resourceLimits: { maxOldGenerationSizeMb: 64 } },
                     );
+                    const nestedHighExited = new Promise((resolve) => nestedHigh.once("exit", resolve));
                     const highMb = await new Promise((r, j) => {
                         nestedHigh.once("message", r);
                         nestedHigh.once("error", j);
                     });
-                    await new Promise((r) => nestedHigh.once("exit", r));
+                    await nestedHighExited;
                     parentPort.postMessage({
                         own: resourceLimits.maxOldGenerationSizeMb,
                         lowMb: nestedLowLimit,
@@ -1129,6 +1131,7 @@ mod v8_worker_bridge {
                 if (capped.resourceLimits.maxOldGenerationSizeMb !== 16) {
                     throw new Error(`expected parent 16 MiB limit, got ${capped.resourceLimits.maxOldGenerationSizeMb}`);
                 }
+                const cappedExited = new Promise((resolve) => capped.once("exit", resolve));
                 const clamped = await new Promise((resolve, reject) => {
                     capped.once("message", resolve);
                     capped.once("error", reject);
@@ -1136,7 +1139,7 @@ mod v8_worker_bridge {
                 if (clamped.own !== 16 || clamped.lowMb !== 8 || clamped.highMb !== 16) {
                     throw new Error(`unexpected clamped limits: ${JSON.stringify(clamped)}`);
                 }
-                await new Promise((resolve) => capped.once("exit", resolve));
+                await cappedExited;
                 "#,
             )
             .expect("effective V8 8 MiB floor test");
@@ -1200,6 +1203,7 @@ mod v8_worker_bridge {
                     `,
                     { eval: true },
                 );
+                const childExited = new Promise((resolve) => child.once("exit", resolve));
                 const report = await new Promise((resolve, reject) => {
                     child.once("message", resolve);
                     child.once("error", reject);
@@ -1213,7 +1217,7 @@ mod v8_worker_bridge {
                 if (report.envListed || report.cronListed) {
                     throw new Error(`overridden builtin stayed in Vael.builtInModuleList: ${JSON.stringify(report)}`);
                 }
-                await new Promise((resolve) => child.once("exit", resolve));
+                await childExited;
                 "#,
             )
             .expect("parent builtin overrides must stay blocked in child workers");
@@ -1418,9 +1422,10 @@ mod v8_worker_bridge {
                     `,
                     { eval: true },
                 );
+                const workerExited = new Promise((resolve) => worker.once("exit", resolve));
                 const msg = await new Promise((resolve) => worker.once("message", resolve));
                 if (!msg) throw new Error("expected CJS failure in child worker");
-                const code = await new Promise((resolve) => worker.once("exit", resolve));
+                const code = await workerExited;
                 if (code !== 0) throw new Error(`unexpected child exit ${code}`);
                 "#,
             )

@@ -29,6 +29,7 @@ parentPort.postMessage(workerData);
 parentPort.close();
 `;
 const worker = new Worker(source, { eval: true, workerData: root });
+const workerExited = new Promise((resolve) => worker.once("exit", resolve));
 const echoed = await new Promise((resolve, reject) => {
     worker.once("message", resolve);
     worker.once("error", reject);
@@ -37,7 +38,7 @@ if (echoed.a !== echoed.b) throw new Error("parent lost shared identity");
 if (echoed.self !== echoed) throw new Error("parent lost the object cycle");
 if (echoed.list[0] !== echoed) throw new Error("parent lost the list cycle");
 if (echoed.list[1] !== echoed.a) throw new Error("parent lost list identity");
-await new Promise((resolve) => worker.once("exit", resolve));
+await workerExited;
 "#;
 
 const MESSAGE_GRAPH_MAIN: &str = r#"
@@ -58,13 +59,14 @@ parentPort.onmessage = (event) => {
 };
 `;
 const worker = new Worker(source, { eval: true });
+const workerExited = new Promise((resolve) => worker.once("exit", resolve));
 const verified = new Promise((resolve, reject) => {
     worker.once("message", resolve);
     worker.once("error", reject);
 });
 worker.postMessage(root);
 if ((await verified) !== true) throw new Error("worker did not verify the message graph");
-await new Promise((resolve) => worker.once("exit", resolve));
+await workerExited;
 "#;
 
 const RESTRICTED_POLICY_MAIN: &str = r#"
@@ -99,6 +101,7 @@ parentPort.postMessage(code);
 parentPort.close();
 `;
 const worker = new Worker(nested, { eval: true });
+const workerExited = new Promise((resolve) => worker.once("exit", resolve));
 const nestedCode = await new Promise((resolve, reject) => {
     worker.once("message", resolve);
     worker.once("error", reject);
@@ -106,18 +109,19 @@ const nestedCode = await new Promise((resolve, reject) => {
 if (nestedCode !== "ERR_ACCESS_DENIED") {
     throw new Error(`a nested worker widened the parent policy: ${nestedCode}`);
 }
-await new Promise((resolve) => worker.once("exit", resolve));
+await workerExited;
 
 const evalWorker = new Worker(
     "import { parentPort } from 'node:worker_threads'; parentPort.postMessage('ok'); parentPort.close();",
     { eval: true },
 );
+const evalWorkerExited = new Promise((resolve) => evalWorker.once("exit", resolve));
 const value = await new Promise((resolve, reject) => {
     evalWorker.once("message", resolve);
     evalWorker.once("error", reject);
 });
 if (value !== "ok") throw new Error("inline eval must stay allowed");
-await new Promise((resolve) => evalWorker.once("exit", resolve));
+await evalWorkerExited;
 "#;
 
 fn restricted_policy() -> WorkerEntryPolicy {
@@ -139,12 +143,13 @@ fn runtime_new_enables_the_worker_host_without_opt_in() {
                 "import { parentPort } from 'node:worker_threads'; parentPort.postMessage(1); parentPort.close();",
                 { eval: true },
             );
+            const workerExited = new Promise((resolve) => worker.once("exit", resolve));
             const value = await new Promise((resolve, reject) => {
                 worker.once("message", resolve);
                 worker.once("error", reject);
             });
             if (value !== 1) throw new Error("default Worker did not run");
-            await new Promise((resolve) => worker.once("exit", resolve));
+            await workerExited;
             "#,
         )
         .expect("Runtime::new must start a Worker without an opt-in");

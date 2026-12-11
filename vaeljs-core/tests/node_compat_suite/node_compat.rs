@@ -435,6 +435,7 @@ const worker = new wt.Worker(
 if (!(worker instanceof EventEmitter)) {
     throw new Error("Worker did not inherit bootstrap EventEmitter");
 }
+const workerExited = new Promise((resolve) => worker.once("exit", resolve));
 const msg = await new Promise((resolve, reject) => {
     worker.once("message", resolve);
     worker.once("error", reject);
@@ -442,7 +443,7 @@ const msg = await new Promise((resolve, reject) => {
 if (msg !== "ok") {
     throw new Error(`unexpected worker message: ${String(msg)}`);
 }
-await new Promise((resolve) => worker.once("exit", resolve));
+await workerExited;
 if (fakeCalls !== 0) {
     throw new Error(`poisoned EventEmitter called: ${fakeCalls}`);
 }
@@ -508,11 +509,12 @@ try {
     if (worker.getMaxListeners() !== 20) {
         throw new Error("worker.getMaxListeners() failed");
     }
+    const workerExited = new Promise((resolve) => worker.once("exit", resolve));
     msg = await new Promise((resolve, reject) => {
         worker.once("message", resolve);
         worker.once("error", reject);
     });
-    await new Promise((resolve) => worker.once("exit", resolve));
+    await workerExited;
 } finally {
     for (const sym of symbols) {
         const prev = prevDescriptors.get(sym);

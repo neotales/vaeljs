@@ -433,6 +433,7 @@ mod node_compat {
                     `,
                     { eval: true },
                 );
+                const childExited = new Promise((resolve) => child.once("exit", resolve));
                 const report = await new Promise((resolve, reject) => {
                     child.once("message", resolve);
                     child.once("error", reject);
@@ -446,7 +447,7 @@ mod node_compat {
                 if (report.envListed || report.assertListed) {
                     throw new Error("overridden builtin stayed in Vael.getBuiltInModulesList: " + JSON.stringify(report));
                 }
-                await new Promise((resolve) => child.once("exit", resolve));
+                await childExited;
                 "#,
             )
             .expect("parent builtin overrides must stay blocked in child workers");
@@ -504,6 +505,7 @@ mod node_compat {
                 throw new Error("parent eval worker was not denied: " + parentEvalDenied);
             }}
             const worker = new Worker({child_path:?});
+            const workerExited = new Promise((resolve) => worker.once("exit", resolve));
             const report = await new Promise((resolve, reject) => {{
                 worker.once("message", resolve);
                 worker.once("error", reject);
@@ -511,7 +513,7 @@ mod node_compat {
             if (report.evalDenied !== "ERR_ACCESS_DENIED" || report.dataDenied !== "ERR_ACCESS_DENIED") {{
                 throw new Error("child worker escaped entry policy: " + JSON.stringify(report));
             }}
-            const code = await new Promise((resolve) => worker.once("exit", resolve));
+            const code = await workerExited;
             if (code !== 0) throw new Error("unexpected child exit " + code);
             "#,
             child_path = child_file.to_string_lossy().as_ref(),

@@ -16,6 +16,7 @@ const worker = new Worker(import.meta.url.replace(/\/main\.mjs$/, "/echo.mjs"), 
     name: "vael-echo",
 });
 
+const workerExited = new Promise((resolve) => worker.once("exit", resolve));
 const ready = await nextMessage(worker);
 if (ready.kind !== "ready" || ready.n !== 7 || ready.threadId === 0) {
     throw new Error(`unexpected ready payload: ${JSON.stringify(ready)}`);
@@ -39,7 +40,7 @@ if (bye.kind !== "bye") {
     throw new Error(`unexpected bye payload: ${JSON.stringify(bye)}`);
 }
 
-const exitCode = await new Promise((resolve) => worker.once("exit", resolve));
+const exitCode = await workerExited;
 if (exitCode !== 0) {
     throw new Error(`worker exited with ${exitCode}`);
 }
