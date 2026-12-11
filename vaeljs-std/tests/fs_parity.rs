@@ -11,6 +11,38 @@ fn code<T: std::fmt::Debug>(result: Result<T, FsError>, expected: FsErrorCode) {
 }
 
 #[test]
+fn overwrite_move_refuses_ancestor_and_preserves_tree() {
+    for child in ["file", "nested"] {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("root");
+        fs::create_dir_all(root.join("nested")).unwrap();
+        fs::write(root.join("file"), b"source").unwrap();
+        fs::write(root.join("nested/keep"), b"sibling").unwrap();
+        assert!(matches!(
+            move_entry(root.join(child), &root, MoveOptions { overwrite: true }),
+            Err(FsError::SubdirectoryMove)
+        ));
+        assert_eq!(fs::read(root.join("file")).unwrap(), b"source");
+        assert_eq!(fs::read(root.join("nested/keep")).unwrap(), b"sibling");
+    }
+}
+
+#[test]
+fn temporary_names_reject_windows_prefixes_and_streams() {
+    let d = tempfile::tempdir().unwrap();
+    for prefix in ["C:pref", "foo:bar", "../x", "a/b", "a\\b"] {
+        let options = MakeTempOptions {
+            dir: Some(d.path().into()),
+            prefix: prefix.into(),
+            ..Default::default()
+        };
+        code(mktemp(options.clone()), FsErrorCode::InvalidArgument);
+        code(mkdtemp(options), FsErrorCode::InvalidArgument);
+    }
+    assert_eq!(fs::read_dir(d.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn rich_metadata_and_legacy_struct_literals() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("f");
@@ -71,7 +103,7 @@ fn rich_metadata_and_legacy_struct_literals() {
         dereference: false,
         verbatim_symlinks: false,
     };
-    assert_eq!(EXPORTS.len(), 14);
+    assert_eq!(EXPORTS, JS_EXPORTS);
     assert_eq!(JS_EXPORTS.len(), 81);
     assert_eq!(TYPE_EXPORTS.len(), 22);
 }
@@ -415,6 +447,14 @@ fn move_no_clobber_same_identity_and_subdirectory_indicator() {
     move_entry(&a, &b, MoveOptions { overwrite: true }).unwrap();
     assert!(!a.exists());
     assert_eq!(fs::read(&b).unwrap(), b"a");
+    move_entry(&b, &a, MoveOptions::default()).unwrap();
+    assert_eq!(fs::read(&a).unwrap(), b"a");
+    assert!(!b.exists());
+    fs::create_dir(&b).unwrap();
+    let c = d.path().join("c");
+    move_entry(&b, &c, MoveOptions::default()).unwrap();
+    assert!(c.is_dir());
+    assert!(!b.exists());
     assert!(matches!(
         move_entry(d.path(), d.path().join("nested"), MoveOptions::default()),
         Err(FsError::SubdirectoryMove)
@@ -901,6 +941,121 @@ mod unix {
         ffi::OsStringExt,
         fs::{PermissionsExt, symlink as native_symlink},
     };
+
+    #[test]
+    fn fifo_wait_does_not_hold_the_creation_gate() {
+        use rustix::fs::{CWD, Mode, OFlags, mkfifoat, openat};
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let d = tempfile::tempdir().unwrap();
+        let fifo = d.path().join("fifo");
+        mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR).unwrap();
+        let (starting, started) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let writer = thread::spawn({
+            let fifo = fifo.clone();
+            move || {
+                starting.send(()).unwrap();
+                done.send(write_file_cancellable(
+                    &fifo,
+                    b"x",
+                    WriteFileOptions::default(),
+                    None,
+                ))
+                .unwrap();
+            }
+        });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let blocked = finished.recv_timeout(Duration::from_millis(100));
+        let (progress, progressed) = mpsc::channel();
+        let creator = thread::spawn(move || {
+            let result = ProcessFsContext::default()
+                .umask(None)
+                .and_then(|_| ensure_file(d.path().join("second")));
+            // Keep the FIFO's parent alive until the writer is released.
+            progress.send((result, d)).unwrap();
+        });
+        let before_peer = progressed.recv_timeout(Duration::from_secs(2));
+        let peer = openat(CWD, &fifo, OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty()).unwrap();
+        assert!(matches!(blocked, Err(mpsc::RecvTimeoutError::Timeout)));
+        finished
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        writer.join().unwrap();
+        drop(peer);
+        creator.join().unwrap();
+        before_peer
+            .expect("mask query and file creation must finish before the FIFO has a peer")
+            .0
+            .unwrap();
+    }
+
+    #[cfg(feature = "unix")]
+    #[test]
+    fn unix_worker_may_query_but_not_set_umask() {
+        use vaeljs_std::unix::{UnixError, user::umask_for_role};
+
+        let current = umask_for_role(true, None).unwrap();
+        assert!(matches!(
+            umask_for_role(true, Some(current)),
+            Err(UnixError::PermissionDenied(_))
+        ));
+    }
+
+    #[test]
+    fn write_can_create_the_referent_of_a_dangling_link() {
+        let d = tempfile::tempdir().unwrap();
+        let link = d.path().join("link");
+        native_symlink("file", &link).unwrap();
+        write_file_cancellable(&link, b"x", WriteFileOptions::default(), None).unwrap();
+        assert!(fs::symlink_metadata(link).unwrap().is_symlink());
+        assert_eq!(fs::read(d.path().join("file")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn recursive_copy_and_empty_dir_do_not_follow_child_symlinks() {
+        let d = tempfile::tempdir().unwrap();
+        let outside = d.path().join("outside");
+        let source = d.path().join("source");
+        let destination = d.path().join("destination");
+        ensure_file(outside.join("keep")).unwrap();
+        fs::write(outside.join("keep"), b"protected").unwrap();
+        fs::create_dir_all(source.join("nested")).unwrap();
+        fs::write(source.join("nested/file"), b"copied").unwrap();
+        native_symlink(&outside, source.join("nested/link")).unwrap();
+        native_symlink(&outside, &destination).unwrap();
+
+        code(
+            copy_entry(&source, &destination, CopyTreeOptions::default()),
+            FsErrorCode::AlreadyExists,
+        );
+        copy_entry(
+            &source,
+            &destination,
+            CopyTreeOptions {
+                overwrite: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(destination.join("nested/file")).unwrap(),
+            b"copied"
+        );
+        assert_eq!(
+            fs::read_link(destination.join("nested/link")).unwrap(),
+            outside
+        );
+        code(
+            empty_dir(destination.join("nested/link")),
+            FsErrorCode::NotADirectory,
+        );
+        empty_dir(&destination).unwrap();
+        assert!(fs::read_dir(destination).unwrap().next().is_none());
+        assert_eq!(fs::read(outside.join("keep")).unwrap(), b"protected");
+    }
+
     #[test]
     fn resources_keep_open_inode_through_rename_unlink_and_recreation() {
         let d = tempfile::tempdir().unwrap();

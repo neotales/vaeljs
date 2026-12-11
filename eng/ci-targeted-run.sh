@@ -39,10 +39,10 @@ else
   # Separate harness=false crates from nextest, even in mixed selections.
   for pkg in "${packages[@]}"; do
     if [[ $pkg == vaeljs-std || $pkg == vaeljs-node-core ]]; then
-      cmd=(cargo test --locked -p "$pkg" "${feature_args[@]}")
+      cmd=(cargo test --locked -p "$pkg" ${feature_args[@]+"${feature_args[@]}"})
       [[ $no_fail_fast == false ]] || cmd+=(--no-fail-fast)
     else
-      cmd=(cargo nextest run --locked -p "$pkg" "${feature_args[@]}")
+      cmd=(cargo nextest run --locked -p "$pkg" ${feature_args[@]+"${feature_args[@]}"})
       if [[ $no_fail_fast == true ]]; then cmd+=(--no-fail-fast --retries 0); else cmd+=(--retries 1); fi
     fi
     [[ -z $target ]] || cmd+=(--test "$target")
@@ -58,7 +58,7 @@ if [[ $shared_js == true ]]; then
   if [[ $suite == v8 || $suite == node-compat ]]; then pkg=vaeljs; bin=vjs; else pkg=vaeljs-lite; bin=vjs-lite; fi
   run cargo build --locked -p "$pkg" --bin "$bin"
   shopt -s nullglob
-  tests=(tests/js/shared/*.test.js tests/js/shared/*.test.ts)
-  ((${#tests[@]})) || { echo 'No shared JS tests found' >&2; exit 1; }
-  run "./target/debug/$bin" test "${tests[@]}" tests/node_compat/wpt_url.test.js
+  set -- tests/js/shared/*.test.js tests/js/shared/*.test.ts
+  (($#)) || { echo 'No shared JS tests found' >&2; exit 1; }
+  run "./target/debug/$bin" test "$@" tests/node_compat/wpt_url.test.js
 fi

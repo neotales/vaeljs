@@ -252,11 +252,8 @@ pub fn write_file_cancellable(
         use std::os::unix::fs::OpenOptionsExt;
         open.mode(options.mode.unwrap_or(0o666));
     }
-    let mut file = {
-        let _gate = creation_gate();
-        open.open(path)
-            .map_err(|e| ops::map_open_file_error(path, e))?
-    };
+    let mut file = ops::open_with_creation_gate(&open, path, options.create, options.create_new)
+        .map_err(|e| ops::map_open_file_error(path, e))?;
     if let Some(mode) = options.mode {
         set_mode(&file, mode)?;
     }
@@ -324,7 +321,16 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
         )
         .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    #[cfg(windows)]
+    {
+        ops::rename_noreplace_windows(from, to)
+    }
+    #[cfg(not(any(
+        windows,
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple"
+    )))]
     {
         let _ = (from, to);
         Err(io::ErrorKind::Unsupported.into())
@@ -592,16 +598,60 @@ pub fn empty_dir(path: impl AsRef<Path>) -> Result<(), FsError> {
     let normalized = ops::normalize_no_follow_path(path.as_ref())?;
     let path = normalized.as_ref();
     validate_path(path)?;
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
-        Ok(_) => return Err(map_io_error(io::ErrorKind::NotADirectory.into())),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return ensure_dir(path),
-        Err(e) => return Err(map_io_error(e)),
+    #[cfg(unix)]
+    {
+        use ops::pinned;
+        use rustix::{fd::AsFd, fs::CWD, io::Errno};
+
+        let dir = match pinned::open_dir(CWD, path) {
+            Ok(dir) => dir,
+            Err(Errno::NOENT) => {
+                ensure_dir(path)?;
+                pinned::open_dir(CWD, path).map_err(pinned::fs_error)?
+            }
+            Err(Errno::LOOP) => return Err(map_io_error(io::ErrorKind::NotADirectory.into())),
+            Err(err) => return Err(pinned::fs_error(err)),
+        };
+        for name in pinned::sorted_names(&dir, 65_536)? {
+            pinned::remove(dir.as_fd(), Path::new(&name), 0)?;
+        }
     }
-    for entry in readdir_sorted(path)? {
-        rm(path.join(entry.name), RemoveOptions { recursive: true })?;
+    #[cfg(not(unix))]
+    {
+        match fs::symlink_metadata(path) {
+            Ok(m) if m.is_dir() && !ops::is_symlink_or_reparse(&m) => {}
+            Ok(_) => return Err(map_io_error(io::ErrorKind::NotADirectory.into())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => ensure_dir(path)?,
+            Err(e) => return Err(map_io_error(e)),
+        }
+        #[cfg(windows)]
+        let _directory = pin_real_windows_dir(path)?;
+        for entry in readdir_sorted(path)? {
+            let child = path.join(entry.name);
+            let meta = fs::symlink_metadata(&child).map_err(map_io_error)?;
+            reject_unknown_reparse(&meta)?;
+            rm(child, RemoveOptions { recursive: true })?;
+        }
     }
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn reject_unknown_reparse(meta: &fs::Metadata) -> Result<(), FsError> {
+    if ops::is_symlink_or_reparse(meta) && !meta.file_type().is_symlink() {
+        return Err(FsError::unsupported("filesystem reparse point"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn pin_real_windows_dir(path: &Path) -> Result<File, FsError> {
+    let dir = ops::pin_windows_entry(path).map_err(map_io_error)?;
+    let meta = dir.metadata().map_err(map_io_error)?;
+    if !meta.is_dir() || ops::is_symlink_or_reparse(&meta) {
+        return Err(map_io_error(io::ErrorKind::NotADirectory.into()));
+    }
+    Ok(dir)
 }
 /// Ownership IDs are optional; neither is changed for None.
 pub fn chown(path: impl AsRef<Path>, uid: Option<u32>, gid: Option<u32>) -> Result<(), FsError> {
@@ -666,6 +716,13 @@ fn temp_path(options: &MakeTempOptions) -> Result<PathBuf, FsError> {
         let _ = write!(name, "{byte:02x}");
     }
     name.push_str(&options.suffix);
+    let mut components = Path::new(&name).components();
+    if name.contains(':')
+        || !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return Err(invalid("temporary name must be one normal component"));
+    }
     let path = dir.join(name);
     path_string(&path)?;
     Ok(path)
@@ -753,17 +810,18 @@ fn validate_copy(source: &Path, destination: &Path, moving: bool) -> Result<fs::
     validate_path(source)?;
     validate_path(destination)?;
     let meta = fs::symlink_metadata(source).map_err(map_io_error)?;
-    let src = if meta.is_dir() {
+    let source_dir = meta.is_dir() && !ops::is_symlink_or_reparse(&meta);
+    let src = if source_dir {
         ops::resolve_path_for_descendant_check(source)?
     } else {
         entry_location(source)?
     };
-    let dst = if meta.is_dir() {
+    let dst = if source_dir {
         ops::resolve_path_for_descendant_check(destination)?
     } else {
         entry_location(destination)?
     };
-    if meta.is_dir() && dst.starts_with(&src) {
+    if source_dir && dst.starts_with(&src) {
         return Err(if moving {
             FsError::SubdirectoryMove
         } else {
@@ -772,7 +830,7 @@ fn validate_copy(source: &Path, destination: &Path, moving: bool) -> Result<fs::
     }
     if !moving
         && (src == dst
-            || (fs::symlink_metadata(destination).is_ok_and(|m| !m.file_type().is_symlink())
+            || (fs::symlink_metadata(destination).is_ok_and(|m| !ops::is_symlink_or_reparse(&m))
                 && ops::is_same_file(source, None, &meta, destination)?))
     {
         return Err(invalid("copy onto same file"));
@@ -824,56 +882,250 @@ fn copy_tree(
     remaining: &mut usize,
     moving: bool,
 ) -> Result<(), FsError> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::CWD;
+        copy_tree_at(
+            (CWD, source),
+            (CWD, destination),
+            options,
+            depth,
+            remaining,
+            moving,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        copy_tree_by_path(source, destination, options, depth, remaining, moving)
+    }
+}
+
+fn count_copy_entry(depth: usize, remaining: &mut usize) -> Result<(), FsError> {
     if depth > 64 || *remaining == 0 {
         return Err(limit(100_000));
     }
     *remaining -= 1;
-    let meta = fs::symlink_metadata(source).map_err(map_io_error)?;
-    if !meta.is_file() && !meta.is_dir() && !meta.file_type().is_symlink() {
-        return Err(FsError::unsupported("special file copy"));
+    Ok(())
+}
+
+fn copy_times(meta: &fs::Metadata, preserve: bool) -> Result<Option<fs::FileTimes>, FsError> {
+    if !preserve {
+        return Ok(None);
     }
-    let times = if options.preserve_timestamps && !(moving && meta.file_type().is_symlink()) {
-        if meta.file_type().is_symlink() {
+    Ok(Some(
+        fs::FileTimes::new()
+            .set_accessed(
+                meta.accessed()
+                    .map_err(|_| FsError::unsupported("access time"))?,
+            )
+            .set_modified(
+                meta.modified()
+                    .map_err(|_| FsError::unsupported("modification time"))?,
+            ),
+    ))
+}
+
+#[cfg(unix)]
+fn copy_tree_at(
+    (src_parent, source): (rustix::fd::BorrowedFd<'_>, &Path),
+    (dst_parent, destination): (rustix::fd::BorrowedFd<'_>, &Path),
+    options: CopyTreeOptions,
+    depth: usize,
+    remaining: &mut usize,
+    moving: bool,
+) -> Result<(), FsError> {
+    use ops::pinned::{self, fs_error};
+    use rustix::{
+        fd::AsFd,
+        fs::{FileType, Mode, OFlags, fstat, mkdirat, openat, readlinkat, symlinkat},
+        io::Errno,
+    };
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+
+    count_copy_entry(depth, remaining)?;
+    let expected = pinned::lstat(src_parent, source).map_err(fs_error)?;
+    let kind = FileType::from_raw_mode(expected.st_mode);
+    let src = match kind {
+        FileType::Directory => Some(pinned::open_dir(src_parent, source).map_err(fs_error)?),
+        FileType::RegularFile => Some(File::from(
+            openat(
+                src_parent,
+                source,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(fs_error)?,
+        )),
+        FileType::Symlink => None,
+        _ => return Err(FsError::unsupported("special file copy")),
+    };
+    let metadata = src
+        .as_ref()
+        .map(|file| {
+            pinned::verify(&fstat(file).map_err(fs_error)?, &expected)?;
+            file.metadata().map_err(map_io_error)
+        })
+        .transpose()?;
+    let target = if kind == FileType::Symlink {
+        if options.preserve_timestamps && !moving {
             return Err(FsError::unsupported("symlink timestamps"));
         }
-        Some(
-            fs::FileTimes::new()
-                .set_accessed(
-                    meta.accessed()
-                        .map_err(|_| FsError::unsupported("access time"))?,
-                )
-                .set_modified(
-                    meta.modified()
-                        .map_err(|_| FsError::unsupported("modification time"))?,
-                ),
-        )
+        let target = readlinkat(src_parent, source, Vec::new()).map_err(fs_error)?;
+        pinned::verify(
+            &pinned::lstat(src_parent, source).map_err(fs_error)?,
+            &expected,
+        )?;
+        validate_path(Path::new(std::ffi::OsStr::from_bytes(target.to_bytes())))?;
+        Some(target)
     } else {
         None
     };
+    let times = metadata
+        .as_ref()
+        .map(|meta| copy_times(meta, options.preserve_timestamps))
+        .transpose()?
+        .flatten();
+
+    let merge_dir = match pinned::lstat(dst_parent, destination) {
+        Ok(existing) => {
+            if !options.overwrite {
+                return Err(map_io_error(io::ErrorKind::AlreadyExists.into()));
+            }
+            if pinned::same_entry(&expected, &existing) {
+                return Err(invalid("copy onto same file"));
+            }
+            if kind == FileType::Directory
+                && FileType::from_raw_mode(existing.st_mode) == FileType::Directory
+            {
+                Some(existing)
+            } else {
+                pinned::remove(dst_parent, destination, 0)?;
+                None
+            }
+        }
+        Err(Errno::NOENT) => None,
+        Err(err) => return Err(fs_error(err)),
+    };
+
+    if let Some(target) = target {
+        let _gate = creation_gate();
+        return symlinkat(target.as_c_str(), dst_parent, destination).map_err(fs_error);
+    }
+    let mut src = src.expect("regular file or directory");
+    let permissions = metadata.expect("metadata from open file").permissions();
+    let dst = if kind == FileType::Directory {
+        if merge_dir.is_none() {
+            let mkdir = || {
+                let _gate = creation_gate();
+                mkdirat(dst_parent, destination, Mode::from_raw_mode(0o777))
+            };
+            match mkdir() {
+                Err(Errno::NOENT) if depth == 0 => {
+                    mkdir_with_mode(parent(destination), true, None)?;
+                    mkdir().map_err(fs_error)?;
+                }
+                result => result.map_err(fs_error)?,
+            }
+        }
+        let dst = pinned::open_dir(dst_parent, destination).map_err(fs_error)?;
+        if let Some(expected) = merge_dir {
+            pinned::verify(&fstat(&dst).map_err(fs_error)?, &expected)?;
+        }
+        for name in pinned::sorted_names(&src, if depth >= 64 { 0 } else { *remaining })? {
+            let name = Path::new(&name);
+            copy_tree_at(
+                (src.as_fd(), name),
+                (dst.as_fd(), name),
+                options,
+                depth + 1,
+                remaining,
+                moving,
+            )?;
+        }
+        dst
+    } else {
+        let mut dst = {
+            let _gate = creation_gate();
+            File::from(
+                openat(
+                    dst_parent,
+                    destination,
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::from_raw_mode((permissions.mode() & 0o777) | 0o200),
+                )
+                .map_err(fs_error)?,
+            )
+        };
+        io::copy(&mut src, &mut dst).map_err(map_io_error)?;
+        dst
+    };
+    if let Some(times) = times {
+        dst.set_times(times).map_err(map_io_error)?;
+    }
+    dst.set_permissions(permissions).map_err(map_io_error)
+}
+
+#[cfg(not(unix))]
+fn copy_tree_by_path(
+    source: &Path,
+    destination: &Path,
+    options: CopyTreeOptions,
+    depth: usize,
+    remaining: &mut usize,
+    moving: bool,
+) -> Result<(), FsError> {
+    count_copy_entry(depth, remaining)?;
+    #[cfg(windows)]
+    let pinned_source = ops::pin_windows_entry(source).map_err(map_io_error)?;
+    #[cfg(windows)]
+    let meta = pinned_source.metadata().map_err(map_io_error)?;
+    #[cfg(not(windows))]
+    let meta = fs::symlink_metadata(source).map_err(map_io_error)?;
+    reject_unknown_reparse(&meta)?;
+    let is_link = meta.file_type().is_symlink();
+    if !meta.is_file() && !meta.is_dir() && !is_link {
+        return Err(FsError::unsupported("special file copy"));
+    }
+    if options.preserve_timestamps && is_link && !moving {
+        return Err(FsError::unsupported("symlink timestamps"));
+    }
+    let times = copy_times(&meta, options.preserve_timestamps && !is_link)?;
     match fs::symlink_metadata(destination) {
         Ok(m) => {
             if !options.overwrite {
                 return Err(map_io_error(io::ErrorKind::AlreadyExists.into()));
             }
-            if !(meta.is_dir() && m.is_dir() && !m.file_type().is_symlink()) {
+            reject_unknown_reparse(&m)?;
+            if !(meta.is_dir() && m.is_dir() && !ops::is_symlink_or_reparse(&m)) {
                 rm(destination, RemoveOptions { recursive: true })?;
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(map_io_error(e)),
     }
-    if meta.file_type().is_symlink() {
+    if is_link {
         let target = fs::read_link(source).map_err(map_io_error)?;
-        let kind = if fs::metadata(source).is_ok_and(|m| m.is_dir()) {
+        #[cfg(windows)]
+        use std::os::windows::fs::FileTypeExt;
+        #[cfg(windows)]
+        let kind = if meta.file_type().is_symlink_dir() {
             SymlinkKind::Dir
         } else {
             SymlinkKind::File
         };
+        #[cfg(not(windows))]
+        let kind = SymlinkKind::File;
         symlink(target, destination, kind)?;
     } else if meta.is_dir() {
         mkdir_with_mode(destination, true, None)?;
+        #[cfg(windows)]
+        let _directory = pin_real_windows_dir(destination)?;
         for entry in readdir_bounded(source, if depth >= 64 { 0 } else { *remaining })? {
-            copy_tree(
+            copy_tree_by_path(
                 &source.join(&entry.name),
                 &destination.join(&entry.name),
                 options,
@@ -897,6 +1149,15 @@ fn copy_tree(
             },
         )?;
         if let Some(times) = times {
+            #[cfg(windows)]
+            let _destination = {
+                let file = ops::pin_windows_entry(destination).map_err(map_io_error)?;
+                let meta = file.metadata().map_err(map_io_error)?;
+                if !meta.is_file() || ops::is_symlink_or_reparse(&meta) {
+                    return Err(invalid("copy destination is not a regular file"));
+                }
+                file
+            };
             ops::open_for_utimes(destination)?
                 .set_times(times)
                 .map_err(map_io_error)?;
@@ -934,14 +1195,28 @@ fn move_with(
     let meta = validate_copy(source, destination, true)?;
     if !meta.is_dir()
         && (entry_location(source)? == entry_location(destination)?
-            || (!meta.file_type().is_symlink()
-                && fs::symlink_metadata(destination).is_ok_and(|m| !m.file_type().is_symlink())
+            || (!ops::is_symlink_or_reparse(&meta)
+                && fs::symlink_metadata(destination)
+                    .is_ok_and(|m| !ops::is_symlink_or_reparse(&m))
                 && ops::is_same_file(source, None, &meta, destination)?))
     {
         return Ok(());
     }
-    if options.overwrite && fs::symlink_metadata(destination).is_ok() {
-        rm(destination, RemoveOptions { recursive: true })?;
+    if options.overwrite {
+        match fs::symlink_metadata(destination) {
+            Ok(dest_meta) => {
+                if dest_meta.is_dir()
+                    && !ops::is_symlink_or_reparse(&dest_meta)
+                    && entry_location(source)?
+                        .starts_with(ops::resolve_path_for_descendant_check(destination)?)
+                {
+                    return Err(FsError::SubdirectoryMove);
+                }
+                rm(destination, RemoveOptions { recursive: true })?;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(map_io_error(err)),
+        }
     }
     match rename(source, destination) {
         Ok(()) => Ok(()),
@@ -966,6 +1241,37 @@ fn move_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_operations_use_the_open_handle_after_rename() {
+        use ops::pinned;
+        use rustix::{fd::AsFd, fs::CWD};
+
+        let d = tempfile::tempdir().unwrap();
+        let input = d.path().join("input");
+        mkdir_with_mode(&input, false, None).unwrap();
+        fs::write(input.join("file"), b"content").unwrap();
+        let handle = pinned::open_dir(CWD, &input).unwrap();
+        let renamed = d.path().join("renamed");
+        fs::rename(&input, &renamed).unwrap();
+
+        assert_eq!(pinned::sorted_names(&handle, 1).unwrap(), ["file"]);
+        let output = d.path().join("output");
+        copy_tree_at(
+            (handle.as_fd(), Path::new("file")),
+            (CWD, &output),
+            CopyTreeOptions::default(),
+            0,
+            &mut 1,
+            false,
+        )
+        .unwrap();
+        assert_eq!(fs::read(output).unwrap(), b"content");
+        pinned::remove(handle.as_fd(), Path::new("file"), 0).unwrap();
+        assert!(fs::read_dir(renamed).unwrap().next().is_none());
+    }
+
     #[cfg(unix)]
     #[test]
     fn exdev_tree_preserves_links_and_special_file_failure_keeps_source() {

@@ -182,6 +182,22 @@ pub fn get_group(gid_or_name: LookupKey<'_>) -> Result<Option<GroupEntry>, UnixE
 /// Returns [`UnixError::InvalidInput`] if `mask` sets bits outside `0o777`, or
 /// [`UnixError::UnsupportedPlatform`] on non-Unix targets.
 pub fn umask(mask: Option<u32>) -> Result<u32, UnixError> {
+    umask_for_role(false, mask)
+}
+
+/// Reads or updates the process file mode creation mask for a trusted host role.
+/// This entry point is also available without the optional filesystem feature.
+///
+/// # Errors
+///
+/// Returns [`UnixError::PermissionDenied`] for a worker requesting a mutation.
+/// For other errors, see [`umask`].
+pub fn umask_for_role(is_worker: bool, mask: Option<u32>) -> Result<u32, UnixError> {
+    if is_worker && mask.is_some() {
+        return Err(UnixError::PermissionDenied(
+            std::io::ErrorKind::PermissionDenied.into(),
+        ));
+    }
     if let Some(m) = mask
         && (m & !0o777) != 0
     {
