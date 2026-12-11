@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.0.0-alpha.14] - 2026-12-11
 
-> **Alpha Pre-Release Notice:** `v0.0.0-alpha.14` adds HTTP/2 clients, worker threads, default Web/WinterCG globals, and expanded npm compatibility across V8 and QuickJS. **Behavior change:** Web globals are now enabled without `--node-globals`; use `--no-node-compat` to suppress both Web globals and Node compatibility. Node-specific globals remain opt-in. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`. `latest.txt` still names `v0.0.0-alpha.13` until the new release assets are live.
+> **Alpha Pre-Release Notice:** `v0.0.0-alpha.14` adds HTTP/2 clients, worker threads, default Web/WinterCG globals, and expanded npm compatibility across V8 and QuickJS. **Behavior change:** Web globals are now enabled without `--node-globals`; use `--no-node-compat` to suppress both Web globals and Node compatibility. Node-specific globals remain opt-in. Public Rust and JavaScript APIs remain unstable until `0.1.0` / `1.0.0`. `latest.txt` names `v0.0.0-alpha.14`.
 
 ### Added
 
