@@ -1055,7 +1055,11 @@ fn copy_tree_at(
                         | OFlags::EXCL
                         | OFlags::NOFOLLOW
                         | OFlags::CLOEXEC,
-                    Mode::from_raw_mode((permissions.mode() & 0o777) | 0o200),
+                    // RawMode is u16 on macOS and u32 on Linux; the mask fits both.
+                    #[allow(clippy::unnecessary_cast)]
+                    Mode::from_raw_mode(
+                        ((permissions.mode() & 0o777) | 0o200) as rustix::fs::RawMode,
+                    ),
                 )
                 .map_err(fs_error)?,
             )
