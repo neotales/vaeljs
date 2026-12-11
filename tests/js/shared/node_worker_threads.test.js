@@ -3,6 +3,9 @@ import assert from "vael:assert";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createLocalMessageChannel } from "../fixtures/local_message_channel.js";
 import { execFile } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import process from "node:process";
 import { setTimeout as delay } from "node:timers";
 import { fileURLToPath, URL } from "node:url";
@@ -1206,7 +1209,11 @@ workerTest("BroadcastChannel gives every receiver its own clone", async () => {
 });
 
 workerTest("a paced producer cannot grow an unbounded parent message backlog", async () => {
-    const source = `import { parentPort } from "node:worker_threads";
+    const dir = mkdtempSync(join(tmpdir(), "vael-wt-backlog-"));
+    const donePath = join(dir, "done.json");
+    const tmpPath = join(dir, "done.tmp");
+    const source = `import { parentPort, workerData } from "node:worker_threads";
+import { writeFileSync, renameSync } from "node:fs";
 import { setInterval, clearInterval, setTimeout, clearTimeout } from "node:timers";
 let ticks = 0;
 let attempted = 0;
@@ -1227,44 +1234,50 @@ parentPort.on("message", (cmd) => {
                     rejected += 1;
                 }
             }
-            if (ticks >= 10) clearInterval(tick);
+            if (ticks === 10) {
+                clearInterval(tick);
+                writeFileSync(workerData.tmpPath, JSON.stringify({ type: "summary", ticks, attempted, sent, rejected }));
+                renameSync(workerData.tmpPath, workerData.donePath);
+            }
         }, 10);
-    } else if (cmd === "summary") {
-        parentPort.postMessage({ type: "summary", ticks, attempted, sent, rejected });
     } else if (cmd === "stop") {
         if (keepAlive !== null) clearTimeout(keepAlive);
         parentPort.close();
     }
 });`;
-    const worker = new Worker(source, { eval: true });
+    let worker;
     let numbers = 0;
-    let resolveSummary;
-    const summaryPromise = new Promise((resolve) => {
-        resolveSummary = resolve;
-    });
+    let unexpected = 0;
     try {
+        worker = new Worker(source, { eval: true, workerData: { donePath, tmpPath } });
         await eventOnce(worker, "online");
         worker.postMessage("start");
-        // Intentionally attach NO listener across multiple producer timer ticks.
-        await new Promise((resolve) => delay(resolve, 350));
-        worker.on("message", (value) => {
-            if (typeof value === "number") numbers += 1;
-            else if (value && value.type === "summary") resolveSummary(value);
-        });
-        await new Promise((resolve) => delay(resolve, 200));
-        worker.postMessage("summary");
-        const summary = await summaryPromise;
-        worker.postMessage("stop");
-        const [exitCode] = await eventOnce(worker, "exit");
-        assert.strictEquals(exitCode, 0);
+        // Atomic publication proves all producer turns finished before any message listener drains the queue.
+        while (!existsSync(donePath)) await new Promise((resolve) => delay(resolve, 5));
+        const summary = JSON.parse(readFileSync(donePath, "utf8"));
         assert.strictEquals(summary.ticks, 10, `expected 10 timer ticks, got ${summary.ticks}`);
         assert.strictEquals(summary.attempted, 1280, `expected 1280 paced attempts, got ${summary.attempted}`);
-        assert.ok(summary.rejected > 0, `expected bounded queue rejection, got ${JSON.stringify(summary)}`);
-        assert.ok(numbers > 0, "the parent must have received at least one message");
-        assert.ok(numbers <= 1024, `the parent retained ${numbers} messages, above the 1024 bound`);
+        assert.strictEquals(summary.sent, 1024);
+        assert.strictEquals(summary.rejected, 256);
+        await new Promise((resolve) => {
+            worker.on("message", (value) => {
+                if (typeof value === "number") numbers += 1;
+                else unexpected += 1;
+                if (numbers >= summary.sent) resolve();
+            });
+        });
+        const exited = eventOnce(worker, "exit");
+        worker.postMessage("stop");
+        const [exitCode] = await exited;
+        assert.strictEquals(exitCode, 0);
         assert.strictEquals(numbers, summary.sent);
+        assert.strictEquals(unexpected, 0);
     } finally {
-        await worker.terminate();
+        try {
+            if (worker) await worker.terminate();
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
     }
 }, { timeout: 20000 });
 
