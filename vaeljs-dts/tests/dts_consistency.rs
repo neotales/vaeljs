@@ -9,6 +9,189 @@ use vaeljs_dts::{
 
 const ALWAYS_FORBIDDEN_GLOBALS: &[&str] = &["Deno", "Bun", "window", "document", "require"];
 
+#[test]
+fn fs_parity_inventory_and_types() {
+    let runtime = [
+        "AlreadyExistsError",
+        "NotFoundError",
+        "SubdirectoryMoveError",
+        "WalkError",
+        "chmod",
+        "chmodSync",
+        "chown",
+        "chownSync",
+        "copy",
+        "copyFile",
+        "copyFileSync",
+        "copySync",
+        "create",
+        "createSync",
+        "cwd",
+        "emptyDir",
+        "emptyDirSync",
+        "ensureDir",
+        "ensureDirSync",
+        "ensureFile",
+        "ensureFileSync",
+        "ensureLink",
+        "ensureLinkSync",
+        "ensureSymlink",
+        "ensureSymlinkSync",
+        "expandGlob",
+        "expandGlobSync",
+        "gid",
+        "isAlreadyExistsError",
+        "isNotFoundError",
+        "isPermissionDeniedError",
+        "isdir",
+        "isdirSync",
+        "isfile",
+        "isfileSync",
+        "link",
+        "linkSync",
+        "lstat",
+        "lstatSync",
+        "mkdir",
+        "mkdirSync",
+        "mkdtemp",
+        "mkdtempSync",
+        "mktemp",
+        "mktempSync",
+        "move",
+        "moveSync",
+        "open",
+        "openSync",
+        "readFile",
+        "readFileSync",
+        "readTextFile",
+        "readTextFileSync",
+        "readdir",
+        "readdirSync",
+        "readlink",
+        "readlinkSync",
+        "realpath",
+        "realpathSync",
+        "rename",
+        "renameSync",
+        "rm",
+        "rmSync",
+        "stat",
+        "statSync",
+        "symlink",
+        "symlinkSync",
+        "truncate",
+        "truncateSync",
+        "uid",
+        "umask",
+        "utime",
+        "utimeSync",
+        "walk",
+        "walkSync",
+        "writeFile",
+        "writeFileAtomic",
+        "writeFileAtomicSync",
+        "writeFileSync",
+        "writeTextFile",
+        "writeTextFileSync",
+    ];
+    let types = [
+        "AtomicWriteOptions",
+        "CopyFileOptions",
+        "CopyOptions",
+        "DirEntry",
+        "ExpandGlobOptions",
+        "FileInfo",
+        "FsErrorCode",
+        "FsFile",
+        "GlobOptions",
+        "MakeTempOptions",
+        "MkdirOptions",
+        "MoveOptions",
+        "OpenOptions",
+        "ReadFileOptions",
+        "ReadOptions",
+        "RemoveOptions",
+        "SetRawOptions",
+        "SymlinkOptions",
+        "WalkEntry",
+        "WalkOptions",
+        "WriteFileOptions",
+        "WriteOptions",
+    ];
+    assert_eq!(runtime.len(), 81);
+    assert!(runtime.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(types.len(), 22);
+    for profile in [Profile::V8, Profile::Lite] {
+        let metadata = expected_exports(profile)
+            .iter()
+            .find(|m| m.specifier == "vael:fs")
+            .unwrap();
+        assert_eq!(metadata.exports, runtime);
+        assert!(!metadata.has_default);
+        let source = module_dts(profile, "vael:fs").unwrap();
+        let declared = parse_declared_exports(source);
+        assert_eq!(declared[0].runtime_keys(), runtime);
+        for name in types {
+            assert!(
+                source.contains(&format!("export interface {name} "))
+                    || source.contains(&format!("export type {name} ")),
+                "missing type {name}"
+            );
+        }
+        assert!(!source.contains("export class FsFile"));
+        for removed in ["exists", "existsSync", "remove", "readDir"] {
+            assert!(!metadata.exports.contains(&removed));
+        }
+        for (name, signature) in [
+            (
+                "AlreadyExistsError",
+                "constructor(message: string, innerError?: Error);",
+            ),
+            (
+                "NotFoundError",
+                "constructor(message: string, innerError?: Error);",
+            ),
+            (
+                "SubdirectoryMoveError",
+                "constructor(src: string | URL, dest: string | URL);",
+            ),
+            ("WalkError", "constructor(cause: unknown, root: string);"),
+        ] {
+            let class = source
+                .split(&format!("export class {name} "))
+                .nth(1)
+                .unwrap();
+            assert!(class.split("\n  }").next().unwrap().contains(signature));
+        }
+        let codes = source
+            .split("export type FsErrorCode =")
+            .nth(1)
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        for code in [
+            "ABORTED",
+            "ALREADY_EXISTS",
+            "BAD_RESOURCE",
+            "DIRECTORY_NOT_EMPTY",
+            "INVALID_ARGUMENT",
+            "INVALID_PATH",
+            "INVALID_UTF8",
+            "IO",
+            "IS_A_DIRECTORY",
+            "NOT_A_DIRECTORY",
+            "NOT_FOUND",
+            "PERMISSION_DENIED",
+            "TOO_LARGE",
+            "UNSUPPORTED",
+        ] {
+            assert!(codes.contains(&format!("\"VAEL_FS_{code}\"")));
+        }
+        assert_eq!(codes.matches("\"VAEL_FS_").count(), 14);
+    }
+}
+
 const VAEL_AND_GLOBAL_FORBIDDEN: &[&str] = &[
     "Deno",
     "Bun",
