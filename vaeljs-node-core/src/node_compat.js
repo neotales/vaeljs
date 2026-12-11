@@ -37,8 +37,11 @@
     const typedArrayProto = getPrototypeOf(makeUint8Array.prototype);
     const dataViewProto = DataView.prototype;
     const arrayBufferProto = ArrayBuffer.prototype;
-    const callBind = Function.prototype.call.bind(Function.prototype.bind);
-    const fnCallBind = (fn) => callBind(Function.prototype.call, fn);
+    const reflectApplyIntrinsic = Reflect.apply;
+    const fnCall = Function.prototype.call;
+    const fnBind = Function.prototype.bind;
+    const fnCallBind = (fn) => reflectApplyIntrinsic(fnBind, fnCall, [fn]);
+    const bootPromiseThen = fnCallBind(Promise.prototype.then);
     const hasOwn = fnCallBind(Object.prototype.hasOwnProperty);
     const weakMapGet = fnCallBind(WeakMap.prototype.get);
     const weakMapSet = fnCallBind(WeakMap.prototype.set);
@@ -59,13 +62,18 @@
     const dvByteLengthOf = fnCallBind(getOwnPropertyDescriptor(dataViewProto, "byteLength").get);
 
     const abByteLengthOf = fnCallBind(getOwnPropertyDescriptor(arrayBufferProto, "byteLength").get);
-    const arrayBufferSlice = fnCallBind(arrayBufferProto.slice);
     const sabByteLengthOf = typeof SharedArrayBuffer === "function"
         ? fnCallBind(getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength").get)
         : null;
     const stringIndexOf = fnCallBind(String.prototype.indexOf);
     const stringSlice = fnCallBind(String.prototype.slice);
     const stringStartsWith = fnCallBind(String.prototype.startsWith);
+    const stringEndsWith = fnCallBind(String.prototype.endsWith);
+    const stringTrim = fnCallBind(String.prototype.trim);
+    const bootStringCharCodeAt = fnCallBind(String.prototype.charCodeAt);
+    const stringReplaceAll = typeof String.prototype.replaceAll === "function"
+        ? fnCallBind(String.prototype.replaceAll)
+        : null;
     const stringToUpperCase = fnCallBind(String.prototype.toUpperCase);
     const stringToLowerCase = fnCallBind(String.prototype.toLowerCase);
     const stringReplace = fnCallBind(String.prototype.replace);
@@ -73,6 +81,18 @@
     const stringCoerce = String;
     const regExpTest = fnCallBind(RegExp.prototype.test);
     const BLOB_TYPE_RE = /^[\x20-\x7e]*$/;
+    const reflectOwnKeys = Reflect.ownKeys;
+    const reflectConstruct = Reflect.construct;
+    const bootDecodeURIComponent = decodeURIComponent;
+    const NativeWeakRef = typeof WeakRef === "function" ? WeakRef : undefined;
+    const weakRefDeref = NativeWeakRef ? fnCallBind(NativeWeakRef.prototype.deref) : null;
+    const NativeFinalizationRegistry = typeof FinalizationRegistry === "function" ? FinalizationRegistry : undefined;
+    const finalizationRegister = NativeFinalizationRegistry
+        ? fnCallBind(NativeFinalizationRegistry.prototype.register)
+        : null;
+    const finalizationUnregister = NativeFinalizationRegistry
+        ? fnCallBind(NativeFinalizationRegistry.prototype.unregister)
+        : null;
     const bootPromiseResolve = Promise.resolve.bind(Promise);
     const bootPromiseReject = Promise.reject.bind(Promise);
     const bootArrayFrom = Array.from;
@@ -94,6 +114,28 @@
         const NativeRegExpCtor = RegExp;
         const NativeBigIntCtor = typeof BigInt === "function" ? BigInt : undefined;
         const abDetachedDesc = getOwnPropertyDescriptor(arrayBufferProto, "detached");
+        const typedArrayCtors = objectFreeze({
+            __proto__: null,
+            Int8Array: typeof Int8Array === "function" ? Int8Array : null,
+            Uint8Array: makeUint8Array,
+            Uint8ClampedArray: typeof Uint8ClampedArray === "function" ? Uint8ClampedArray : null,
+            Int16Array: typeof Int16Array === "function" ? Int16Array : null,
+            Uint16Array: typeof Uint16Array === "function" ? Uint16Array : null,
+            Int32Array: typeof Int32Array === "function" ? Int32Array : null,
+            Uint32Array: typeof Uint32Array === "function" ? Uint32Array : null,
+            Float16Array: typeof Float16Array === "function" ? Float16Array : null,
+            Float32Array: typeof Float32Array === "function" ? Float32Array : null,
+            Float64Array: typeof Float64Array === "function" ? Float64Array : null,
+            BigInt64Array: typeof BigInt64Array === "function" ? BigInt64Array : null,
+            BigUint64Array: typeof BigUint64Array === "function" ? BigUint64Array : null,
+        });
+        const regExpFlagGetters = [];
+        const flagNames = ["hasIndices", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky"];
+        for (let i = 0; i < flagNames.length; i += 1) {
+            const desc = getOwnPropertyDescriptor(NativeRegExpCtor.prototype, flagNames[i]);
+            regExpFlagGetters[i] = desc && typeof desc.get === "function" ? fnCallBind(desc.get) : null;
+        }
+        objectFreeze(regExpFlagGetters);
         return objectFreeze({
             weakMapGet: WeakMap.prototype.get,
             weakMapSet: WeakMap.prototype.set,
@@ -102,21 +144,22 @@
             weakSetAdd: WeakSet.prototype.add,
             weakSetHas: WeakSet.prototype.has,
             promiseThen: NativePromiseCtor.prototype.then,
+            boundPromiseThen: bootPromiseThen,
             promiseResolveIntrinsic: bootPromiseResolve,
             arrayJoinIntrinsic: fnCallBind(arrayPrototype.join),
             arraySliceIntrinsic: fnCallBind(arrayPrototype.slice),
             arrayFilterIntrinsic: fnCallBind(arrayPrototype.filter),
             arrayIndexOfIntrinsic: fnCallBind(arrayPrototype.indexOf),
             arrayShiftIntrinsic: fnCallBind(arrayPrototype.shift),
+            arraySpliceIntrinsic: fnCallBind(arrayPrototype.splice),
             mapIterProtoNext: fnCallBind(getPrototypeOf(new NativeMapCtor().entries()).next),
             setIterProtoNext: fnCallBind(getPrototypeOf(new NativeSetCtor().values()).next),
             abDetachedGet: abDetachedDesc && typeof abDetachedDesc.get === "function" ? fnCallBind(abDetachedDesc.get) : null,
             abTransferIntrinsic: typeof arrayBufferProto.transfer === "function" ? fnCallBind(arrayBufferProto.transfer) : null,
-            abSliceIntrinsic: fnCallBind(arrayBufferProto.slice),
             taLengthOf: fnCallBind(getOwnPropertyDescriptor(typedArrayProto, "length").get),
             dateGetTimeIntrinsic: fnCallBind(NativeDateCtor.prototype.getTime),
             regExpSourceGet: fnCallBind(getOwnPropertyDescriptor(NativeRegExpCtor.prototype, "source").get),
-            regExpFlagsGet: fnCallBind(getOwnPropertyDescriptor(NativeRegExpCtor.prototype, "flags").get),
+            regExpFlagGetters,
             mapSizeGet: fnCallBind(getOwnPropertyDescriptor(NativeMapCtor.prototype, "size").get),
             mapGetIntrinsic: fnCallBind(NativeMapCtor.prototype.get),
             mapSetIntrinsic: fnCallBind(NativeMapCtor.prototype.set),
@@ -133,6 +176,8 @@
             setHasIntrinsic: fnCallBind(NativeSetCtor.prototype.has),
             setDeleteIntrinsic: fnCallBind(NativeSetCtor.prototype.delete),
             setValuesIntrinsic: fnCallBind(NativeSetCtor.prototype.values),
+            stringCharCodeAt: bootStringCharCodeAt,
+            typedArrayCtors,
             NativeArrayBuffer: makeArrayBuffer,
             NativeDataView: DataView,
             NativeDate: NativeDateCtor,
@@ -560,6 +605,16 @@
         return new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
     }
 
+    function allocCheckedBuffer(size) {
+        if (!numberIsInteger(size) || size < 0) {
+            throw new makeRangeError("Buffer size must be a non-negative integer");
+        }
+        if (size > BUFFER_CONSTANTS.MAX_LENGTH) {
+            throw bufferSizeOutOfRange(size);
+        }
+        return new BufferImpl(size);
+    }
+
     class BufferImpl extends Uint8Array {
         constructor(arg, encodingOrOffset, length) {
             if (typeof arg === "number") {
@@ -638,14 +693,8 @@
         }
 
         static alloc(size, fill, encoding) {
-            // Throw before `new Buffer(size)`: construction is the allocator.
-            if (!numberIsInteger(size) || size < 0) {
-                throw new makeRangeError("Buffer size must be a non-negative integer");
-            }
-            if (size > BUFFER_CONSTANTS.MAX_LENGTH) {
-                throw bufferSizeOutOfRange(size);
-            }
-            const buf = new Buffer(size);
+            // Throw before construction: `allocCheckedBuffer` is the allocator.
+            const buf = allocCheckedBuffer(size);
             if (fill !== undefined && size > 0) {
                 buf.fill(fill, 0, size, encoding);
             }
@@ -653,19 +702,12 @@
         }
 
         static allocUnsafe(size) {
-            // Throw before `new Buffer(size)`: construction is the allocator.
-            // `allocUnsafeSlow` calls this, so it inherits the same cap.
-            if (!numberIsInteger(size) || size < 0) {
-                throw new makeRangeError("Buffer size must be a non-negative integer");
-            }
-            if (size > BUFFER_CONSTANTS.MAX_LENGTH) {
-                throw bufferSizeOutOfRange(size);
-            }
-            return new Buffer(size);
+            // Throw before construction: `allocCheckedBuffer` is the allocator.
+            return allocCheckedBuffer(size);
         }
 
         static allocUnsafeSlow(size) {
-            return BufferImpl.allocUnsafe(size);
+            return allocCheckedBuffer(size);
         }
 
         static concat(list, totalLength) {
@@ -1238,9 +1280,9 @@
         if (length !== undefined) args.push(length);
         if (new.target) {
             const target = new.target === Buffer ? BufferImpl : new.target;
-            return Reflect.construct(BufferImpl, args, target);
+            return reflectConstruct(BufferImpl, args, target);
         }
-        return Reflect.construct(BufferImpl, args, BufferImpl);
+        return reflectConstruct(BufferImpl, args, BufferImpl);
     }
     Object.setPrototypeOf(Buffer, BufferImpl);
     Buffer.prototype = BufferImpl.prototype;
@@ -1273,6 +1315,14 @@
     defineEnumerableData(Buffer, "byteLength", BufferImpl.byteLength);
     defineEnumerableData(Buffer, "compare", BufferImpl.compare);
     defineEnumerableData(Buffer, "copyBytesFrom", BufferImpl.copyBytesFrom);
+
+    function SlowBuffer(length) {
+        const coerced = +length;
+        const size = coerced !== coerced ? 0 : coerced;
+        return allocCheckedBuffer(size);
+    }
+    Object.setPrototypeOf(SlowBuffer, BufferImpl);
+    SlowBuffer.prototype = Buffer.prototype;
 
     function toBuffer(u8) {
         if (u8 instanceof Buffer) return u8;
@@ -1535,6 +1585,7 @@
 
     const bufferMod = Object.freeze({
         Buffer,
+        SlowBuffer,
         Blob,
         atob: atobFn,
         btoa: btoaFn,
@@ -1546,7 +1597,30 @@
     // -------------------------------------------------------------------------
     // node:url
     // -------------------------------------------------------------------------
-    const URL_INTERNAL = Symbol("urlInternal");
+    const urlState = new makeWeakMap();
+
+    function getUrlState(url) {
+        const st = url && typeof url === "object" ? weakMapGet(urlState, url) : undefined;
+        if (!st) throw new makeTypeError("Illegal invocation");
+        return st;
+    }
+
+    function updateUrlState(url, component, value) {
+        const st = getUrlState(url);
+        const next = host.urlUpdate(st.parsed.href, component, String(value));
+        st.parsed = next;
+        if (component === "search" || component === "href") {
+            const pState = getSearchParamsState(st.searchParams);
+            if (pState) pState.entries = parseQueryPairs(next.search);
+        }
+    }
+
+    function syncUrlFromParams(url) {
+        const st = getUrlState(url);
+        const serialized = st.searchParams.toString();
+        const next = host.urlUpdate(st.parsed.href, "search", serialized ? `?${serialized}` : "");
+        st.parsed = next;
+    }
 
     function encodeFormComponent(str) {
         return encodeURIComponent(str)
@@ -1555,7 +1629,7 @@
     }
 
     function decodeFormComponent(str) {
-        return decodeURIComponent(str.replace(/\+/g, " "));
+        return bootDecodeURIComponent(str.replace(/\+/g, " "));
     }
 
     function parseQueryPairs(query) {
@@ -1643,7 +1717,7 @@
         _notify() {
             const state = getSearchParamsState(this);
             if (state && state.owner) {
-                state.owner._syncFromParams();
+                syncUrlFromParams(state.owner);
             }
         }
 
@@ -1784,64 +1858,48 @@
             const rawInput = String(input);
             const rawBase = base === undefined ? undefined : String(base);
             const parsed = host.urlParse(rawInput, rawBase);
-            this[URL_INTERNAL] = parsed;
             const params = new URLSearchParams(parsed.search);
             const pState = getSearchParamsState(params);
             if (pState) pState.owner = this;
-            this._searchParams = params;
+            weakMapSet(urlState, this, { parsed, searchParams: params });
         }
 
-        _update(component, value) {
-            const next = host.urlUpdate(this[URL_INTERNAL].href, component, String(value));
-            this[URL_INTERNAL] = next;
-            if (component === "search" || component === "href") {
-                const pState = getSearchParamsState(this._searchParams);
-                if (pState) pState.entries = parseQueryPairs(next.search);
-            }
-        }
+        get href() { return getUrlState(this).parsed.href; }
+        set href(val) { updateUrlState(this, "href", val); }
 
-        _syncFromParams() {
-            const serialized = this._searchParams.toString();
-            const next = host.urlUpdate(this[URL_INTERNAL].href, "search", serialized ? `?${serialized}` : "");
-            this[URL_INTERNAL] = next;
-        }
+        get origin() { return getUrlState(this).parsed.origin; }
 
-        get href() { return this[URL_INTERNAL].href; }
-        set href(val) { this._update("href", val); }
+        get protocol() { return getUrlState(this).parsed.protocol; }
+        set protocol(val) { updateUrlState(this, "protocol", val); }
 
-        get origin() { return this[URL_INTERNAL].origin; }
+        get username() { return getUrlState(this).parsed.username; }
+        set username(val) { updateUrlState(this, "username", val); }
 
-        get protocol() { return this[URL_INTERNAL].protocol; }
-        set protocol(val) { this._update("protocol", val); }
+        get password() { return getUrlState(this).parsed.password; }
+        set password(val) { updateUrlState(this, "password", val); }
 
-        get username() { return this[URL_INTERNAL].username; }
-        set username(val) { this._update("username", val); }
+        get host() { return getUrlState(this).parsed.host; }
+        set host(val) { updateUrlState(this, "host", val); }
 
-        get password() { return this[URL_INTERNAL].password; }
-        set password(val) { this._update("password", val); }
+        get hostname() { return getUrlState(this).parsed.hostname; }
+        set hostname(val) { updateUrlState(this, "hostname", val); }
 
-        get host() { return this[URL_INTERNAL].host; }
-        set host(val) { this._update("host", val); }
+        get port() { return getUrlState(this).parsed.port; }
+        set port(val) { updateUrlState(this, "port", val); }
 
-        get hostname() { return this[URL_INTERNAL].hostname; }
-        set hostname(val) { this._update("hostname", val); }
+        get pathname() { return getUrlState(this).parsed.pathname; }
+        set pathname(val) { updateUrlState(this, "pathname", val); }
 
-        get port() { return this[URL_INTERNAL].port; }
-        set port(val) { this._update("port", val); }
+        get search() { return getUrlState(this).parsed.search; }
+        set search(val) { updateUrlState(this, "search", val); }
 
-        get pathname() { return this[URL_INTERNAL].pathname; }
-        set pathname(val) { this._update("pathname", val); }
+        get searchParams() { return getUrlState(this).searchParams; }
 
-        get search() { return this[URL_INTERNAL].search; }
-        set search(val) { this._update("search", val); }
+        get hash() { return getUrlState(this).parsed.hash; }
+        set hash(val) { updateUrlState(this, "hash", val); }
 
-        get searchParams() { return this._searchParams; }
-
-        get hash() { return this[URL_INTERNAL].hash; }
-        set hash(val) { this._update("hash", val); }
-
-        toString() { return this[URL_INTERNAL].href; }
-        toJSON() { return this[URL_INTERNAL].href; }
+        toString() { return getUrlState(this).parsed.href; }
+        toJSON() { return getUrlState(this).parsed.href; }
 
         static canParse(input, base) {
             try {
@@ -2698,7 +2756,7 @@
             toBytes(info, "utf8"),
             keylen,
         );
-        return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+        return toArrayBufferCopy(out);
     }
 
     function hashOneShotFn(algorithm, data, outputEncoding = "hex") {
@@ -3371,7 +3429,7 @@
                 ? host.cryptoHkdfAsync(alg, ikmBytes, saltBytes, infoBytes, keylen)
                 : Promise.resolve().then(() => host.cryptoHkdfSync(alg, ikmBytes, saltBytes, infoBytes, keylen));
             promise.then(
-                (bytes) => callback(null, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)),
+                (bytes) => callback(null, toArrayBufferCopy(bytes)),
                 (err) => callback(err),
             );
         };

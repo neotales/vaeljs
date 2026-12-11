@@ -2683,3 +2683,133 @@ await new Promise((resolve) => child.once("exit", resolve));
     )
     .expect("vael:dotenv must respect blocked vael:env inside child worker");
 }
+
+#[cfg(feature = "node-compat")]
+#[test]
+fn default_web_channel_globals_match_worker_threads_and_hide_without_node_compat() {
+    use vaeljs_lite_core::RuntimeOptions;
+
+    let mut rt_default = Runtime::new().expect("default runtime");
+    rt_default
+        .run_source(
+            "web_channels_default.mjs",
+            r#"
+import * as wt from "node:worker_threads";
+
+for (const name of ["MessageChannel", "MessagePort", "BroadcastChannel"]) {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, name);
+    if (!desc || typeof desc.value !== "function") {
+        throw new Error(`missing default globalThis.${name}`);
+    }
+    if (!desc.writable || desc.enumerable || !desc.configurable) {
+        throw new Error(`unexpected descriptor on globalThis.${name}: ${JSON.stringify(desc)}`);
+    }
+    if (globalThis[name] !== wt[name]) {
+        throw new Error(`globalThis.${name} !== node:worker_threads.${name}`);
+    }
+}
+for (const forbidden of ["Worker", "process", "Buffer"]) {
+    if (forbidden in globalThis) {
+        throw new Error(`${forbidden} must not be exposed by default without --node-globals`);
+    }
+}
+
+const ch = new globalThis.MessageChannel();
+if (!(ch.port1 instanceof globalThis.MessagePort) || !(ch.port2 instanceof wt.MessagePort)) {
+    throw new Error("MessageChannel ports disagree across globalThis and worker_threads");
+}
+const received = await new Promise((resolve) => {
+    ch.port1.onmessage = (ev) => resolve(ev.data);
+    ch.port2.postMessage({ ping: 42 });
+});
+if (!received || received.ping !== 42) {
+    throw new Error(`MessageChannel roundtrip failed: ${JSON.stringify(received)}`);
+}
+ch.port1.close();
+ch.port2.close();
+
+const bcA = new globalThis.BroadcastChannel("lite-default-global-bc");
+const bcB = new wt.BroadcastChannel("lite-default-global-bc");
+const bcMsg = await new Promise((resolve) => {
+    bcB.onmessage = (ev) => resolve(ev.data);
+    bcA.postMessage("hello-bc");
+});
+bcA.close();
+bcB.close();
+if (bcMsg !== "hello-bc") {
+    throw new Error(`BroadcastChannel roundtrip failed: ${String(bcMsg)}`);
+}
+"#,
+        )
+        .expect("MessageChannel/MessagePort/BroadcastChannel work by default on Lite without --node-globals");
+
+    let mut rt_disabled = Runtime::with_options(RuntimeOptions::new().with_node_compat(false))
+        .expect("runtime with node_compat disabled");
+    rt_disabled
+        .run_source(
+            "web_channels_disabled.mjs",
+            r#"
+for (const name of ["MessageChannel", "MessagePort", "BroadcastChannel"]) {
+    if (name in globalThis || globalThis[name] !== undefined) {
+        throw new Error(`${name} leaked when node_compat is disabled`);
+    }
+}
+"#,
+        )
+        .expect("channel globals must stay absent under --no-node-compat on Lite");
+}
+
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+#[test]
+fn default_web_channel_globals_work_inside_worker_thread() {
+    use vaeljs_lite_core::RuntimeOptions;
+
+    let mut rt_worker = Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+        .expect("runtime with worker host");
+    rt_worker
+        .run_source(
+            "web_channels_worker.mjs",
+            r#"
+import { Worker } from "node:worker_threads";
+
+const w = new Worker(
+    `
+    import * as wt from "node:worker_threads";
+    const { parentPort } = wt;
+    const report = {
+        mc: typeof globalThis.MessageChannel === "function" && globalThis.MessageChannel === wt.MessageChannel,
+        mp: typeof globalThis.MessagePort === "function" && globalThis.MessagePort === wt.MessagePort,
+        bc: typeof globalThis.BroadcastChannel === "function" && globalThis.BroadcastChannel === wt.BroadcastChannel,
+        noWorker: !("Worker" in globalThis),
+        noProcess: !("process" in globalThis),
+    };
+    const ch = new globalThis.MessageChannel();
+    ch.port1.onmessage = (ev) => {
+        report.viaTransferredPort = ev.data;
+        parentPort.postMessage(report);
+        ch.port1.close();
+        parentPort.close();
+    };
+    parentPort.postMessage({ port: ch.port2 }, [ch.port2]);
+    `,
+    { eval: true },
+);
+const finalReport = await new Promise((resolve, reject) => {
+    w.on("message", (msg) => {
+        if (msg && msg.port instanceof globalThis.MessagePort) {
+            msg.port.postMessage("from-parent");
+            msg.port.close();
+        } else {
+            resolve(msg);
+        }
+    });
+    w.once("error", reject);
+});
+await new Promise((resolve) => w.once("exit", resolve));
+if (!finalReport || !finalReport.mc || !finalReport.mp || !finalReport.bc || !finalReport.noWorker || !finalReport.noProcess || finalReport.viaTransferredPort !== "from-parent") {
+    throw new Error(`lite worker web channels mismatch: ${JSON.stringify(finalReport)}`);
+}
+"#,
+        )
+        .expect("Lite worker thread exposes MessageChannel/MessagePort/BroadcastChannel by default");
+}

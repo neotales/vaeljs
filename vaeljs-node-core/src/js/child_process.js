@@ -230,6 +230,25 @@
         return child;
     }
 
+    function exec(command, optsOrCb, maybeCb) {
+        let options = optsOrCb;
+        let callback = maybeCb;
+        if (typeof optsOrCb === "function") {
+            callback = optsOrCb;
+            options = undefined;
+        }
+        if (callback !== undefined && typeof callback !== "function") {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "callback" argument must be of type function.${formatArgTypeReceived(callback)}`,
+            );
+        }
+        validateExecOptions(command, options);
+        unsupportedChild("shell execution is disabled in vaeljs");
+    }
+
+    childProcessMod.exec = exec;
     childProcessMod.spawn = spawn;
     childProcessMod.ChildProcess = ChildProcess;
     Object.freeze(childProcessMod);

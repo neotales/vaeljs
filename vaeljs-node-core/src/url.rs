@@ -269,6 +269,73 @@ pub fn update_url(
     Ok(to_parsed_url(&parsed))
 }
 
+fn normalize_domain_authority(domain: &str) -> Result<Option<String>, NodeCoreError> {
+    if domain.len() > MAX_URL_BYTES {
+        return Err(NodeCoreError::InputTooLarge {
+            limit: MAX_URL_BYTES,
+            actual: Some(domain.len()),
+        });
+    }
+    let mut cleaned = String::with_capacity(domain.len());
+    for ch in domain.chars() {
+        if matches!(ch, '\t' | '\n' | '\r') {
+            continue;
+        }
+        if matches!(ch, '/' | '?' | '#' | '\\') {
+            break;
+        }
+        if ch == '\0' {
+            return Ok(None);
+        }
+        cleaned.push(ch);
+    }
+    if cleaned.is_empty() || cleaned.contains('@') {
+        return Ok(None);
+    }
+    if cleaned.starts_with('[') {
+        if !cleaned.ends_with(']') {
+            return Ok(None);
+        }
+    } else if cleaned.contains(':') {
+        return Ok(None);
+    }
+    Ok(Some(cleaned))
+}
+
+/// Converts an internationalized domain name to its ASCII (Punycode / UTS #46)
+/// representation matching Node.js `url.domainToASCII`.
+///
+/// Returns an empty string when `domain` is empty or cannot be parsed as a valid
+/// WHATWG URL host (never fails on malformed domain syntax). Rejects inputs larger
+/// than [`MAX_URL_BYTES`].
+pub fn domain_to_ascii(domain: &str) -> Result<String, NodeCoreError> {
+    let Some(authority) = normalize_domain_authority(domain)? else {
+        return Ok(String::new());
+    };
+    let candidate = format!("http://{authority}");
+    let Ok(parsed) = Url::parse(&candidate) else {
+        return Ok(String::new());
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+        return Ok(String::new());
+    }
+    Ok(parsed.host_str().unwrap_or_default().to_owned())
+}
+
+/// Converts an ASCII or Punycode domain name to its Unicode (UTS #46)
+/// representation matching Node.js `url.domainToUnicode`.
+///
+/// Returns an empty string when `domain` is empty or cannot be parsed as a valid
+/// WHATWG URL host. Rejects inputs larger than [`MAX_URL_BYTES`].
+pub fn domain_to_unicode(domain: &str) -> Result<String, NodeCoreError> {
+    let ascii = domain_to_ascii(domain)?;
+    if ascii.is_empty() || ascii.starts_with('[') {
+        return Ok(ascii);
+    }
+    let (unicode, res) = idna::domain_to_unicode(&ascii);
+    if res.is_ok() { Ok(unicode) } else { Ok(ascii) }
+}
+
 /// POSIX prefix of the virtual path [`file_url_to_path`] returns for a confined
 /// `npm://` package URL. Not a real filesystem root. `createRequire` maps it
 /// back to the canonical `npm://` URL.
@@ -879,5 +946,59 @@ mod tests {
 
         let res_file = update_url("file://hi/x", UrlComponent::Host, "").unwrap();
         assert_eq!(res_file.href, "file:///x");
+    }
+
+    #[test]
+    fn domain_to_ascii_and_unicode_match_node_idna_behavior() {
+        assert_eq!(domain_to_ascii("").unwrap(), "");
+        assert_eq!(domain_to_unicode("").unwrap(), "");
+        assert_eq!(
+            domain_to_ascii("español.com").unwrap(),
+            "xn--espaol-zwa.com"
+        );
+        assert_eq!(domain_to_unicode("español.com").unwrap(), "español.com");
+        assert_eq!(
+            domain_to_ascii("Bücher.example").unwrap(),
+            "xn--bcher-kva.example"
+        );
+        assert_eq!(
+            domain_to_unicode("Bücher.example").unwrap(),
+            "bücher.example"
+        );
+        assert_eq!(
+            domain_to_unicode("xn--bcher-kva.example").unwrap(),
+            "bücher.example"
+        );
+        assert_eq!(domain_to_ascii("faß.de").unwrap(), "xn--fa-hia.de");
+        assert_eq!(domain_to_unicode("faß.de").unwrap(), "faß.de");
+        assert_eq!(domain_to_unicode("xn--zca.de").unwrap(), "ß.de");
+        assert_eq!(domain_to_ascii("127.0.0.1").unwrap(), "127.0.0.1");
+        assert_eq!(domain_to_ascii("123").unwrap(), "0.0.0.123");
+        assert_eq!(domain_to_ascii("[2001:db8::1]").unwrap(), "[2001:db8::1]");
+        assert_eq!(domain_to_unicode("[2001:db8::1]").unwrap(), "[2001:db8::1]");
+        assert_eq!(domain_to_ascii("::1").unwrap(), "");
+        assert_eq!(domain_to_ascii("[2001:db8::1]:80").unwrap(), "");
+        assert_eq!(domain_to_ascii("bad domain!").unwrap(), "");
+        assert_eq!(domain_to_unicode("bad domain!").unwrap(), "");
+        assert_eq!(domain_to_ascii("a/b").unwrap(), "a");
+        assert_eq!(domain_to_ascii("a/b\0").unwrap(), "a");
+        assert_eq!(domain_to_unicode("a/b\0").unwrap(), "a");
+        assert_eq!(domain_to_ascii("a?b\0").unwrap(), "a");
+        assert_eq!(domain_to_unicode("a#b\0").unwrap(), "a");
+        assert_eq!(domain_to_ascii("a\\b\0").unwrap(), "a");
+        assert_eq!(
+            domain_to_ascii("español.com/x\0").unwrap(),
+            "xn--espaol-zwa.com"
+        );
+        assert_eq!(domain_to_unicode("español.com/x\0").unwrap(), "español.com");
+        assert_eq!(domain_to_ascii("a\0b").unwrap(), "");
+        assert_eq!(domain_to_unicode("a\0b").unwrap(), "");
+        assert_eq!(domain_to_ascii("a\0/b").unwrap(), "");
+        assert_eq!(domain_to_unicode("a\0/b").unwrap(), "");
+        assert_eq!(domain_to_ascii("a:80").unwrap(), "");
+        assert_eq!(domain_to_ascii("u@a.com").unwrap(), "");
+        assert_eq!(domain_to_ascii("xn--").unwrap(), "");
+        assert_eq!(domain_to_unicode("xn--").unwrap(), "");
+        assert_eq!(domain_to_ascii("example.com.").unwrap(), "example.com.");
     }
 }

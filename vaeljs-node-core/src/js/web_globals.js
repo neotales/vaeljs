@@ -158,6 +158,9 @@ function installWebGlobals(nodeModules) {
     defineGlobal("Request", readExport(webBag, "Request"), false);
     defineGlobal("Response", readExport(webBag, "Response"), false);
     defineGlobal("fetch", readExport(webBag, "fetch"), true);
+    defineGlobal("MessageChannel", readExport(webBag, "MessageChannel"), false);
+    defineGlobal("MessagePort", readExport(webBag, "MessagePort"), false);
+    defineGlobal("BroadcastChannel", readExport(webBag, "BroadcastChannel"), false);
 
     const timersMod = readModule("node:timers");
     const timerSetTimeout = readExport(timersMod, "setTimeout");

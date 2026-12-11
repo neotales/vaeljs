@@ -108,17 +108,11 @@
     const MAX_QUEUED_MESSAGES = 1024;
     const MAX_QUEUED_BYTES = 16 * 1024 * 1024;
     const MAX_TRANSFER_LIST = 256;
+    const MAX_WIRE_JSON_BYTES = MAX_QUEUED_BYTES;
+    const MAX_WIRE_COMMAS = MAX_CLONE_EDGES * 2;
     // Every hand-off between isolates must fit the destination port's byte
     // budget before the envelope is serialized or retained, so the JSON ceiling
     // is the same as the queued-byte ceiling.
-    const MAX_WIRE_JSON_BYTES = MAX_QUEUED_BYTES;
-    const MAX_WIRE_COMMAS = MAX_CLONE_EDGES * 2;
-    const MAX_BROADCAST_SUBSCRIBERS = 256;
-    const MAX_BROADCAST_PENDING_BYTES = 16 * 1024 * 1024;
-    const MAX_BROADCAST_PENDING_TASKS = 1024;
-    const MIN_BROADCAST_TASK_BYTES = 16;
-    // Per-node and per-edge accounting makes the pre-serialization budget cover
-    // the container indices that wire serialization emits, not only payloads.
     const WIRE_NODE_BYTES = 32;
     const WIRE_EDGE_BYTES = 8;
     const WIRE_VERSION = 1;
@@ -128,7 +122,6 @@
     // replaced global or prototype cannot forge a host handle or spoof brands.
     const _wtBp = typeof bootProtos === "object" && bootProtos !== null ? bootProtos : null;
     const _wtEeBp = typeof __vaelBootEeProtos === "object" && __vaelBootEeProtos !== null ? __vaelBootEeProtos : null;
-    const reflectApplyIntrinsic = Reflect.apply;
     const weakMapGetIntrinsic = _wtBp ? _wtBp.weakMapGet : WeakMap.prototype.get;
     const weakMapSetIntrinsic = _wtBp ? _wtBp.weakMapSet : WeakMap.prototype.set;
     const weakMapHasIntrinsic = _wtBp ? _wtBp.weakMapHas : WeakMap.prototype.has;
@@ -145,8 +138,29 @@
     const NativeWeakMap = _wtBp ? _wtBp.NativeWeakMap : WeakMap;
     const NativeWeakSet = _wtBp ? _wtBp.NativeWeakSet : WeakSet;
     const NativeUint8Array = makeUint8Array;
-    const uncloneableValues = new NativeWeakSet();
-    const untransferableValues = new NativeWeakSet();
+    const {
+        MessagePort,
+        MessageChannel,
+        BroadcastChannel,
+        portConstructionToken,
+        workerPortBridge,
+        hostPortClose,
+        hostPortReceive,
+        uncloneableValues,
+        untransferableValues,
+        portHandleStates,
+        weakMapLookup,
+        weakMapStore,
+        weakMapRemove,
+        markPortDetached,
+        makeDataCloneError,
+        lookupPortState,
+        isMessagePortBrand,
+        makeHostPortState,
+        workerQueueShift,
+        schedulePrivateMicrotask,
+        setWtTransportHooks,
+    } = _channels;
     const arrayCtor = _wtBp ? _wtBp.NativeArray : Array;
     const numberCtor = _wtBp ? _wtBp.NativeNumber : Number;
     const stringCtor = _wtBp ? _wtBp.NativeString : String;
@@ -168,7 +182,7 @@
     const mapIterProtoNext = _wtBp ? _wtBp.mapIterProtoNext : fnCallBind(getPrototypeOf(new NativeMap().entries()).next);
     const setIterProtoNext = _wtBp ? _wtBp.setIterProtoNext : fnCallBind(getPrototypeOf(new NativeSet().values()).next);
     const objectFreezeIntrinsic = Object.freeze;
-    const promiseThenIntrinsic = fnCallBind(_wtBp ? _wtBp.promiseThen : NativePromise.prototype.then);
+    const promiseThenIntrinsic = _wtBp ? _wtBp.boundPromiseThen : bootPromiseThen;
     const promiseResolveIntrinsic = _wtBp ? _wtBp.promiseResolveIntrinsic : NativePromise.resolve.bind(NativePromise);
     const eeEmitIntrinsic = _wtEeBp ? _wtEeBp.emit : fnCallBind(EventEmitter.prototype.emit);
     function arrayAppend(arr, value) {
@@ -181,11 +195,19 @@
     const abTransferIntrinsic = _wtBp ? _wtBp.abTransferIntrinsic : (typeof arrayBufferProto.transfer === "function"
         ? fnCallBind(arrayBufferProto.transfer)
         : null);
-    const abSliceIntrinsic = _wtBp ? _wtBp.abSliceIntrinsic : fnCallBind(arrayBufferProto.slice);
     const taLengthOf = _wtBp ? _wtBp.taLengthOf : fnCallBind(getOwnPropertyDescriptor(typedArrayProto, "length").get);
     const dateGetTimeIntrinsic = _wtBp ? _wtBp.dateGetTimeIntrinsic : fnCallBind(NativeDate.prototype.getTime);
     const regExpSourceGet = _wtBp ? _wtBp.regExpSourceGet : fnCallBind(getOwnPropertyDescriptor(NativeRegExp.prototype, "source").get);
-    const regExpFlagsGet = _wtBp ? _wtBp.regExpFlagsGet : fnCallBind(getOwnPropertyDescriptor(NativeRegExp.prototype, "flags").get);
+    const regExpFlagGetters = _wtBp.regExpFlagGetters;
+    function regExpFlagsGet(value) {
+        const flags = "dgimsuvy";
+        let result = "";
+        for (let i = 0; i < regExpFlagGetters.length; i += 1) {
+            const getter = regExpFlagGetters[i];
+            if (getter && getter(value)) result += flags[i];
+        }
+        return result;
+    }
     const mapSizeGet = _wtBp ? _wtBp.mapSizeGet : fnCallBind(getOwnPropertyDescriptor(NativeMap.prototype, "size").get);
     const mapGetIntrinsic = _wtBp ? _wtBp.mapGetIntrinsic : fnCallBind(NativeMap.prototype.get);
     const mapSetIntrinsic = _wtBp ? _wtBp.mapSetIntrinsic : fnCallBind(NativeMap.prototype.set);
@@ -198,7 +220,7 @@
     const setHasIntrinsic = _wtBp ? _wtBp.setHasIntrinsic : fnCallBind(NativeSet.prototype.has);
     const setDeleteIntrinsic = _wtBp ? _wtBp.setDeleteIntrinsic : fnCallBind(NativeSet.prototype.delete);
     const setValuesIntrinsic = _wtBp ? _wtBp.setValuesIntrinsic : fnCallBind(NativeSet.prototype.values);
-    const stringCharCodeAt = fnCallBind(String.prototype.charCodeAt);
+    const stringCharCodeAt = _wtBp && _wtBp.stringCharCodeAt ? _wtBp.stringCharCodeAt : bootStringCharCodeAt;
     const workerEnvironmentData = new NativeMap();
 
     // Capture QuickJS's native Error stack getter BEFORE user code or
@@ -453,14 +475,8 @@
         return false;
     }
 
-    const hostPortPost = typeof host.workerPortPost === "function" ? host.workerPortPost : null;
-    const hostPortNext = typeof host.workerPortNext === "function" ? host.workerPortNext : null;
-    const hostPortReceive = typeof host.workerPortReceive === "function" ? host.workerPortReceive : null;
-    const hostPortClose = typeof host.workerPortClose === "function" ? host.workerPortClose : null;
-    const hostPortRef = typeof host.workerPortRef === "function" ? host.workerPortRef : null;
     const hostPortClaim = typeof host.workerPortClaim === "function" ? host.workerPortClaim : null;
     const hostPortDiscardGrants = typeof host.workerPortDiscardGrants === "function" ? host.workerPortDiscardGrants : null;
-    const hostChannelCreate = typeof host.workerChannelCreate === "function" ? host.workerChannelCreate : null;
     const hostWorkerSpawn = typeof host.workerSpawn === "function" ? host.workerSpawn : null;
     const hostWorkerNextEvent = typeof host.workerNextEvent === "function" ? host.workerNextEvent : null;
     const hostWorkerTerminate = typeof host.workerTerminate === "function" ? host.workerTerminate : null;
@@ -472,27 +488,6 @@
     const hostBufferDecode = typeof host.bufferDecode === "function" ? host.bufferDecode : null;
 
     const workerHandleStates = new NativeWeakMap();
-    const portHandleStates = new NativeWeakMap();
-    const detachedPortHandles = new NativeWeakSet();
-
-    function weakMapLookup(map, key) {
-        return reflectApplyIntrinsic(weakMapGetIntrinsic, map, [key]);
-    }
-    function weakMapStore(map, key, value) {
-        reflectApplyIntrinsic(weakMapSetIntrinsic, map, [key, value]);
-    }
-    function weakMapCheck(map, key) {
-        return reflectApplyIntrinsic(weakMapHasIntrinsic, map, [key]);
-    }
-    function weakMapRemove(map, key) {
-        reflectApplyIntrinsic(weakMapDeleteIntrinsic, map, [key]);
-    }
-    function markPortDetached(port) {
-        reflectApplyIntrinsic(weakSetAddIntrinsic, detachedPortHandles, [port]);
-    }
-    function portHandleDetached(port) {
-        return reflectApplyIntrinsic(weakSetHasIntrinsic, detachedPortHandles, [port]);
-    }
     const WIRE_TYPED_ARRAY_NAMES = [
         "Int8Array",
         "Uint8Array",
@@ -507,28 +502,25 @@
         "BigInt64Array",
         "BigUint64Array",
     ];
-    // Resolve constructors statically instead of indexing the realm's global
-    // object: the shared factory must not touch the global object.
-    const WIRE_TYPED_ARRAY_CTORS = Object.freeze({
-        Int8Array: typeof Int8Array === "function" ? Int8Array : null,
-        Uint8Array: typeof Uint8Array === "function" ? Uint8Array : null,
-        Uint8ClampedArray: typeof Uint8ClampedArray === "function" ? Uint8ClampedArray : null,
-        Int16Array: typeof Int16Array === "function" ? Int16Array : null,
-        Uint16Array: typeof Uint16Array === "function" ? Uint16Array : null,
-        Int32Array: typeof Int32Array === "function" ? Int32Array : null,
-        Uint32Array: typeof Uint32Array === "function" ? Uint32Array : null,
-        Float16Array: typeof Float16Array === "function" ? Float16Array : null,
-        Float32Array: typeof Float32Array === "function" ? Float32Array : null,
-        Float64Array: typeof Float64Array === "function" ? Float64Array : null,
-        BigInt64Array: typeof BigInt64Array === "function" ? BigInt64Array : null,
-        BigUint64Array: typeof BigUint64Array === "function" ? BigUint64Array : null,
-    });
-
-    function makeDataCloneError(message) {
-        const err = makeNodeError(makeError, "DataCloneError", message);
-        defineDataProp(err, "name", "DataCloneError");
-        return err;
-    }
+    // Resolve constructors from bootstrap capture instead of indexing the realm's
+    // global object lazily after user code may have mutated globals.
+    const WIRE_TYPED_ARRAY_CTORS = _wtBp && _wtBp.typedArrayCtors
+        ? _wtBp.typedArrayCtors
+        : objectFreezeIntrinsic({
+            __proto__: null,
+            Int8Array: typeof Int8Array === "function" ? Int8Array : null,
+            Uint8Array: NativeUint8Array,
+            Uint8ClampedArray: typeof Uint8ClampedArray === "function" ? Uint8ClampedArray : null,
+            Int16Array: typeof Int16Array === "function" ? Int16Array : null,
+            Uint16Array: typeof Uint16Array === "function" ? Uint16Array : null,
+            Int32Array: typeof Int32Array === "function" ? Int32Array : null,
+            Uint32Array: typeof Uint32Array === "function" ? Uint32Array : null,
+            Float16Array: typeof Float16Array === "function" ? Float16Array : null,
+            Float32Array: typeof Float32Array === "function" ? Float32Array : null,
+            Float64Array: typeof Float64Array === "function" ? Float64Array : null,
+            BigInt64Array: typeof BigInt64Array === "function" ? BigInt64Array : null,
+            BigUint64Array: typeof BigUint64Array === "function" ? BigUint64Array : null,
+        });
 
     function accountCloneBytes(ctx, amount) {
         ctx.bytes += amount;
@@ -563,15 +555,6 @@
             } else bytes += 3;
         }
         return bytes;
-    }
-
-    function lookupPortState(port) {
-        if (port === null || typeof port !== "object") return undefined;
-        return weakMapLookup(portHandleStates, port);
-    }
-    function isMessagePortBrand(value) {
-        if (value === null || typeof value !== "object") return false;
-        return weakMapCheck(portHandleStates, value) || portHandleDetached(value);
     }
 
     // Account exact UTF-8 + JSON escape overhead and outer quotes without allocating.
@@ -632,6 +615,17 @@
         return mathCeil(rawBytes / 3) * 4;
     }
 
+    // Species-free backing-store copy using boot-captured constructors and byte views
+    // so a guest-overridden `ArrayBuffer[Symbol.species]` is never invoked.
+    function copyArrayBufferSpeciesFree(buffer) {
+        const len = abByteLengthOf(buffer);
+        const dst = new NativeArrayBuffer(len);
+        if (len > 0) {
+            typedArraySet(new NativeUint8Array(dst), new NativeUint8Array(buffer, 0, len));
+        }
+        return dst;
+    }
+
     // Engine-neutral structured clone. QuickJS has no global `structuredClone`,
     // so both runtimes share this bounded implementation. Transferable
     // ArrayBuffers are copied first and only detached after a fully successful
@@ -645,7 +639,7 @@
             return copy;
         }
         accountCloneBytes(ctx, abByteLengthOf(buffer));
-        const copy = abSliceIntrinsic(buffer, 0);
+        const copy = copyArrayBufferSpeciesFree(buffer);
         mapSetIntrinsic(ctx.buffers, buffer, copy);
         return copy;
     }
@@ -860,7 +854,7 @@
                     throw makeDataCloneError("ArrayBuffer transfer is unsupported");
                 }
                 accountCloneBytes(ctx, abByteLengthOf(item));
-                mapSetIntrinsic(ctx.transferBuffers, item, abSliceIntrinsic(item, 0));
+                mapSetIntrinsic(ctx.transferBuffers, item, copyArrayBufferSpeciesFree(item));
                 arrayAppend(ctx.detachBuffers, item);
             } else {
                 throw makeDataCloneError("Transfer list contains a value that is not transferable");
@@ -1803,13 +1797,6 @@
     // Host bridge detection and worker context
     // -------------------------------------------------------------------------
 
-    const workerPortBridge = (
-        hostPortPost !== null
-        && hostPortNext !== null
-        && hostPortReceive !== null
-        && hostPortClose !== null
-    );
-
     const workerBridge = (
         workerPortBridge
         && hostWorkerSpawn !== null
@@ -1829,66 +1816,6 @@
     let workerParentPort = null;
     let workerDataValue = null;
     let workerResourceLimits = objectFreezeIntrinsic({});
-
-    function makePortState(host, hostId, peer) {
-        const state = objectCreate(null);
-        state.host = host;
-        state.hostId = hostId;
-        state.peer = peer;
-        state.queue = [];
-        state.queueBytes = 0;
-        state.closed = false;
-        state.started = false;
-        state.pumping = false;
-        state.owner = null;
-        state.hasRef = true;
-        state.listeners = new NativeMap();
-        state.emitterListeners = new NativeMap();
-        state.onmessageFn = null;
-        state.messageerrorFn = null;
-        state.closeFn = null;
-        return state;
-    }
-
-    function makeHostPortState(hostId) {
-        return makePortState(true, hostId, null);
-    }
-
-    function makeLocalPortState(peer) {
-        return makePortState(false, 0, peer || null);
-    }
-
-    function portStateOf(port) {
-        const state = lookupPortState(port);
-        if (state === undefined) {
-            if (portHandleDetached(port)) {
-                throw makeDataCloneError("MessagePort is detached");
-            }
-            throw makeNodeError(
-                makeTypeError,
-                "ERR_INVALID_ARG_TYPE",
-                "Illegal invocation: object is not a MessagePort",
-            );
-        }
-        return state;
-    }
-
-    function portHasMessageListener(state) {
-        if (typeof state.onmessageFn === "function") return true;
-        const eventListeners = mapGetIntrinsic(state.listeners, "message");
-        if (eventListeners && eventListeners.length > 0) return true;
-        const emitterListeners = mapGetIntrinsic(state.emitterListeners, "message");
-        return !!(emitterListeners && emitterListeners.length > 0);
-    }
-
-    // Mirrors the JS `hasRef` flag into the native port so a listening,
-    // ref'd port keeps the owning HostReactor alive even when the worker that
-    // spawned it was unref'd. An explicit `port.unref()`, the last listener
-    // removal, or `close()` releases it again.
-    function syncHostPortRef(state) {
-        if (state.host !== true || !hostPortRef) return;
-        hostPortRef(state.hostId, state.hasRef !== false && portHasMessageListener(state));
-    }
 
     function copyNumberMap(input) {
         const out = {};
@@ -2007,446 +1934,6 @@
 
     function measureWorkerValue(value, seen) {
         return measureWorkerValueRec(value, seen, 0);
-    }
-
-    function workerQueuePush(state, data) {
-        const bytes = measureWorkerValue(data, new NativeWeakSet());
-        if (state.queue.length >= MAX_QUEUED_MESSAGES) {
-            throw makeNodeError(makeError, "ERR_WORKER_MESSAGE_QUEUE_FULL", "MessagePort queue is full");
-        }
-        if (state.queueBytes + bytes > MAX_QUEUED_BYTES) {
-            throw makeNodeError(makeError, "ERR_WORKER_MESSAGE_QUEUE_FULL", "MessagePort queue byte limit exceeded");
-        }
-        state.queueBytes += bytes;
-        arrayAppend(state.queue, { data, bytes });
-    }
-
-    function workerQueueShift(state) {
-        const entry = arrayShiftIntrinsic(state.queue);
-        if (entry === undefined) return undefined;
-        state.queueBytes -= entry.bytes;
-        return entry.data;
-    }
-
-    function workerMessageEvent(data) {
-        return { data, ports: [] };
-    }
-
-    function dispatchPortEvent(port, type, event) {
-        const state = portStateOf(port);
-        if (type === "message" && typeof state.onmessageFn === "function") {
-            reflectApplyIntrinsic(state.onmessageFn, port, [event]);
-        } else if (type !== "message") {
-            const prop = type === "messageerror" ? state.messageerrorFn : state.closeFn;
-            if (typeof prop === "function") reflectApplyIntrinsic(prop, port, [event]);
-        }
-        const rawListeners = mapGetIntrinsic(state.listeners, type);
-        if (rawListeners && rawListeners.length > 0) {
-            const listenersCopy = arraySliceIntrinsic(rawListeners, 0);
-            for (let i = 0; i < listenersCopy.length; i += 1) {
-                reflectApplyIntrinsic(listenersCopy[i], port, [event]);
-            }
-        }
-        const emitterListeners = mapGetIntrinsic(state.emitterListeners, type);
-        if (emitterListeners && emitterListeners.length > 0) {
-            let args;
-            if (type === "message") args = [ownOpt(event, "data")];
-            else if (type === "messageerror") {
-                const errVal = ownOpt(event, "error");
-                args = [errVal !== undefined ? errVal : event];
-            }
-            else args = [];
-            const copy = arraySliceIntrinsic(emitterListeners, 0);
-            for (let i = 0; i < copy.length; i += 1) {
-                reflectApplyIntrinsic(copy[i], port, args);
-            }
-        }
-    }
-
-    function startHostPortPump(port, state) {
-        if (state.host !== true || state.pumping || state.closed) return;
-        state.pumping = true;
-        syncHostPortRef(state);
-        const pump = async () => {
-            for (;;) {
-                let delivery;
-                try {
-                    delivery = await hostPortNext(state.hostId);
-                } catch (err) {
-                    state.pumping = false;
-                    state.started = false;
-                    if (!state.closed) {
-                        state.closed = true;
-                        dispatchPortEvent(port, "messageerror", { data: err, error: err });
-                    }
-                    return;
-                }
-                if (delivery === null || delivery === undefined) {
-                    state.pumping = false;
-                    state.started = false;
-                    if (!state.closed) {
-                        state.closed = true;
-                        dispatchPortEvent(port, "close", {});
-                    }
-                    return;
-                }
-                let data;
-                try {
-                    data = decodeWorkerMessage(delivery);
-                } catch (err) {
-                    dispatchPortEvent(port, "messageerror", { data: err, error: err });
-                    continue;
-                }
-                dispatchPortEvent(port, "message", workerMessageEvent(data));
-            }
-        };
-        promiseThenIntrinsic(pump(), undefined, (error) => {
-            state.pumping = false;
-            state.started = false;
-            scheduleMicrotask(() => { throw error; });
-        });
-    }
-
-    const portConstructionToken = Symbol("MessagePort construction");
-    class MessagePort {
-        constructor(token, state) {
-            if (token !== portConstructionToken) throw new makeTypeError("Illegal constructor");
-            weakMapStore(portHandleStates, this, state);
-        }
-        get onmessage() {
-            return portStateOf(this).onmessageFn;
-        }
-        set onmessage(listener) {
-            const state = portStateOf(this);
-            state.onmessageFn = typeof listener === "function" ? listener : null;
-            if (typeof listener === "function") this.start();
-            else syncHostPortRef(state);
-        }
-        get onmessageerror() {
-            return portStateOf(this).messageerrorFn;
-        }
-        set onmessageerror(listener) {
-            portStateOf(this).messageerrorFn = typeof listener === "function" ? listener : null;
-        }
-        get onclose() {
-            return portStateOf(this).closeFn;
-        }
-        set onclose(listener) {
-            portStateOf(this).closeFn = typeof listener === "function" ? listener : null;
-        }
-        addEventListener(type, listener) {
-            const state = portStateOf(this);
-            const list = mapGetIntrinsic(state.listeners, type) || [];
-            arrayAppend(list, listener);
-            mapSetIntrinsic(state.listeners, type, list);
-            if (type === "message") this.start();
-            else syncHostPortRef(state);
-        }
-        removeEventListener(type, listener) {
-            const state = portStateOf(this);
-            const list = mapGetIntrinsic(state.listeners, type) || [];
-            mapSetIntrinsic(state.listeners, type, arrayFilterIntrinsic(list, (item) => item !== listener));
-            if (type === "message") syncHostPortRef(state);
-        }
-        on(type, listener) {
-            if (typeof listener !== "function") {
-                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"listener\" argument must be of type function");
-            }
-            const state = portStateOf(this);
-            const list = mapGetIntrinsic(state.emitterListeners, type) || [];
-            arrayAppend(list, listener);
-            mapSetIntrinsic(state.emitterListeners, type, list);
-            if (type === "message") this.start();
-            else syncHostPortRef(state);
-            return this;
-        }
-        addListener(type, listener) {
-            return this.on(type, listener);
-        }
-        once(type, listener) {
-            if (typeof listener !== "function") {
-                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "The \"listener\" argument must be of type function");
-            }
-            let fired = false;
-            const wrapper = (...args) => {
-                if (fired) return undefined;
-                fired = true;
-                this.removeListener(type, wrapper);
-                return reflectApplyIntrinsic(listener, this, args);
-            };
-            return this.on(type, wrapper);
-        }
-        removeListener(type, listener) {
-            const state = portStateOf(this);
-            const list = mapGetIntrinsic(state.emitterListeners, type) || [];
-            mapSetIntrinsic(state.emitterListeners, type, arrayFilterIntrinsic(list, (item) => item !== listener));
-            if (type === "message") syncHostPortRef(state);
-            return this;
-        }
-        off(type, listener) {
-            return this.removeListener(type, listener);
-        }
-        emit(type, ...args) {
-            const state = portStateOf(this);
-            const list = mapGetIntrinsic(state.emitterListeners, type);
-            if (!list || list.length === 0) return false;
-            const copy = arraySliceIntrinsic(list, 0);
-            for (let i = 0; i < copy.length; i += 1) {
-                reflectApplyIntrinsic(copy[i], this, args);
-            }
-            return true;
-        }
-        postMessage(value, transferList) {
-            const state = portStateOf(this);
-            if (state.closed) {
-                throw makeNodeError(makeError, "ERR_CLOSED_MESSAGE_PORT", "MessagePort is closed");
-            }
-            if (state.host === true) {
-                const prepared = encodeWorkerMessage(value, transferList);
-                hostPortPost(state.hostId, prepared.json, prepared.transferIds);
-                prepared.detach();
-                return;
-            }
-            if (!state.peer || state.peer.closed) {
-                throw makeNodeError(makeError, "ERR_CLOSED_MESSAGE_PORT", "MessagePort is closed");
-            }
-            const prepared = prepareWorkerValue(value, transferList);
-            const target = state.peer;
-            workerQueuePush(target, prepared.cloned);
-            prepared.detach();
-            if (target.started) scheduleMicrotask(() => {
-                if (!target.queue.length) return;
-                const next = workerQueueShift(target);
-                if (target.owner) dispatchPortEvent(target.owner, "message", workerMessageEvent(next));
-            });
-        }
-        start() {
-            const state = portStateOf(this);
-            if (state.started) {
-                syncHostPortRef(state);
-                return;
-            }
-            state.started = true;
-            state.owner = this;
-            if (state.host === true) {
-                startHostPortPump(this, state);
-                return;
-            }
-            while (state.queue.length) {
-                const data = workerQueueShift(state);
-                scheduleMicrotask(() => dispatchPortEvent(this, "message", workerMessageEvent(data)));
-            }
-        }
-        close() {
-            const state = portStateOf(this);
-            if (state.closed) return;
-            state.closed = true;
-            if (state.host === true && hostPortClose) {
-                try {
-                    hostPortClose(state.hostId);
-                } catch (_err) {
-                    // Closing is idempotent; a host-side close must not throw.
-                }
-            }
-            dispatchPortEvent(this, "close", {});
-        }
-        ref() {
-            const state = portStateOf(this);
-            state.hasRef = true;
-            syncHostPortRef(state);
-            return this;
-        }
-        unref() {
-            const state = portStateOf(this);
-            state.hasRef = false;
-            syncHostPortRef(state);
-            return this;
-        }
-        hasRef() {
-            return portStateOf(this).hasRef !== false;
-        }
-        [Symbol.for("nodejs.util.inspect.custom")]() { return this; }
-    }
-
-    class MessageChannel {
-        constructor() {
-            if (workerPortBridge && hostChannelCreate) {
-                const pair = hostChannelCreate();
-                const first = arrayIsArray(pair) ? ownOpt(pair, 0) : (pair && ownOpt(pair, "port1"));
-                const second = arrayIsArray(pair) ? ownOpt(pair, 1) : (pair && ownOpt(pair, "port2"));
-                if (numberIsInteger(first) && numberIsInteger(second)) {
-                    this.port1 = new MessagePort(portConstructionToken, makeHostPortState(first));
-                    this.port2 = new MessagePort(portConstructionToken, makeHostPortState(second));
-                    return;
-                }
-            }
-            const first = makeLocalPortState(null);
-            const second = makeLocalPortState(first);
-            first.peer = second;
-            this.port1 = new MessagePort(portConstructionToken, first);
-            this.port2 = new MessagePort(portConstructionToken, second);
-            first.owner = this.port1;
-            second.owner = this.port2;
-        }
-    }
-
-    const broadcastChannels = new NativeMap();
-    const broadcastStates = new NativeWeakMap();
-    let broadcastPendingBytes = 0;
-    let broadcastPendingTasks = 0;
-
-    function broadcastStateOf(channel) {
-        const state = weakMapLookup(broadcastStates, channel);
-        if (state === undefined) {
-            throw makeNodeError(
-                makeTypeError,
-                "ERR_INVALID_ARG_TYPE",
-                "Illegal invocation: object is not a BroadcastChannel",
-            );
-        }
-        return state;
-    }
-
-    class BroadcastChannel {
-        constructor(name) {
-            if (typeof name !== "string") throw new makeTypeError("BroadcastChannel name must be a string");
-            defineDataProp(this, "name", name);
-            defineDataProp(this, "onmessage", null);
-            defineDataProp(this, "onmessageerror", null);
-            const state = objectCreate(null);
-            state.name = name;
-            state.closed = false;
-            state.listeners = [];
-            state.pendingTasks = new NativeSet();
-            let listeners = mapGetIntrinsic(broadcastChannels, name);
-            if (listeners && setSizeGet(listeners) >= MAX_BROADCAST_SUBSCRIBERS) {
-                throw makeNodeError(
-                    makeError,
-                    "ERR_WORKER_MESSAGE_QUEUE_FULL",
-                    "BroadcastChannel subscriber limit exceeded",
-                );
-            }
-            weakMapStore(broadcastStates, this, state);
-            if (!listeners) {
-                listeners = new NativeSet();
-                mapSetIntrinsic(broadcastChannels, name, listeners);
-            }
-            setAddIntrinsic(listeners, this);
-        }
-        postMessage(value) {
-            const state = broadcastStateOf(this);
-            if (state.closed) throw makeNodeError(makeError, "ERR_CLOSED_MESSAGE_PORT", "BroadcastChannel is closed");
-            const data = cloneWorkerValue(value);
-            const rawBytes = measureWorkerValue(data, new NativeWeakSet());
-            const taskBytes = rawBytes > MIN_BROADCAST_TASK_BYTES ? rawBytes : MIN_BROADCAST_TASK_BYTES;
-            const group = mapGetIntrinsic(broadcastChannels, state.name);
-            if (!group) return;
-            const targets = [];
-            const iter = setValuesIntrinsic(group);
-            for (;;) {
-                const step = setIterProtoNext(iter);
-                if (step.done) break;
-                const target = step.value;
-                if (target !== this) {
-                    const targetState = weakMapLookup(broadcastStates, target);
-                    if (targetState && !targetState.closed) {
-                        arrayAppend(targets, { target, targetState });
-                    }
-                }
-            }
-            if (targets.length === 0) return;
-            const neededTasks = targets.length;
-            const neededBytes = neededTasks * taskBytes;
-            if (
-                broadcastPendingTasks + neededTasks > MAX_BROADCAST_PENDING_TASKS
-                || broadcastPendingBytes + neededBytes > MAX_BROADCAST_PENDING_BYTES
-            ) {
-                throw makeNodeError(
-                    makeError,
-                    "ERR_WORKER_MESSAGE_QUEUE_FULL",
-                    "BroadcastChannel pending message limit exceeded",
-                );
-            }
-            const clonedPayloads = new arrayCtor(targets.length);
-            for (let i = 0; i < targets.length; i += 1) {
-                // Snapshot the sender once, then give each channel its own
-                // graph so one recipient cannot mutate another's message.
-                defineDataProp(clonedPayloads, i, cloneWorkerValue(data));
-            }
-            for (let i = 0; i < targets.length; i += 1) {
-                const { target, targetState } = targets[i];
-                const task = objectCreate(null);
-                task.data = clonedPayloads[i];
-                task.bytes = taskBytes;
-                task.cancelled = false;
-                defineDataProp(clonedPayloads, i, null);
-                setAddIntrinsic(targetState.pendingTasks, task);
-                broadcastPendingBytes += taskBytes;
-                broadcastPendingTasks += 1;
-                scheduleMicrotask(() => {
-                    broadcastPendingTasks -= 1;
-                    if (task.cancelled) return;
-                    const payload = task.data;
-                    task.data = null;
-                    task.cancelled = true;
-                    setDeleteIntrinsic(targetState.pendingTasks, task);
-                    broadcastPendingBytes -= task.bytes;
-                    if (targetState.closed) return;
-                    const event = workerMessageEvent(payload);
-                    try {
-                        if (typeof target.onmessage === "function") target.onmessage(event);
-                    } finally {
-                        const copy = arraySliceIntrinsic(targetState.listeners, 0);
-                        for (let j = 0; j < copy.length; j += 1) {
-                            reflectApplyIntrinsic(copy[j], target, [event]);
-                        }
-                    }
-                });
-            }
-        }
-        addEventListener(type, listener) {
-            const state = broadcastStateOf(this);
-            if (type === "message") arrayAppend(state.listeners, listener);
-        }
-        removeEventListener(type, listener) {
-            const state = broadcastStateOf(this);
-            if (type === "message") {
-                state.listeners = arrayFilterIntrinsic(state.listeners, (item) => item !== listener);
-            }
-        }
-        close() {
-            const state = broadcastStateOf(this);
-            if (state.closed) return;
-            state.closed = true;
-            const iter = setValuesIntrinsic(state.pendingTasks);
-            for (;;) {
-                const step = setIterProtoNext(iter);
-                if (step.done) break;
-                const task = step.value;
-                if (!task.cancelled) {
-                    task.data = null;
-                    task.cancelled = true;
-                    broadcastPendingBytes -= task.bytes;
-                }
-            }
-            state.pendingTasks = new NativeSet();
-            state.listeners = [];
-            const group = mapGetIntrinsic(broadcastChannels, state.name);
-            if (group) {
-                setDeleteIntrinsic(group, this);
-                if (setSizeGet(group) === 0) {
-                    mapDeleteIntrinsic(broadcastChannels, state.name);
-                }
-            }
-        }
-        ref() {
-            broadcastStateOf(this);
-            return this;
-        }
-        unref() {
-            broadcastStateOf(this);
-            return this;
-        }
     }
 
     function workerErrorFromEvent(event) {
@@ -2756,7 +2243,7 @@
                 throw err;
             }
             promiseThenIntrinsic(pumpWorkerLifecycle(this, state), undefined, (err) => {
-                scheduleMicrotask(() => { throw err; });
+                schedulePrivateMicrotask(() => { throw err; });
             });
         }
 
@@ -2931,6 +2418,13 @@
         },
     });
 
+    setWtTransportHooks({
+        prepareWorkerValue,
+        cloneWorkerValue,
+        measureWorkerValue,
+        encodeWorkerMessage,
+        decodeWorkerMessage,
+    });
     initWorkerContext();
 
     const workerThreadsMod = {
@@ -2947,8 +2441,9 @@
     // The native V8 host owns a separate clone/transfer implementation, so it
     // needs the shared marking sets. Expose them through a non-enumerable
     // symbol rather than adding public exports.
-    Object.defineProperty(workerThreadsMod, Symbol.for("vaeljs.worker_threads.internal"), {
-        value: Object.freeze({
+    {
+        const internalDesc = objectCreate(null);
+        internalDesc.value = Object.freeze({
             isUncloneable(value) {
                 return value !== null && typeof value === "object"
                     && reflectApplyIntrinsic(weakSetHasIntrinsic, uncloneableValues, [value]);
@@ -2957,8 +2452,9 @@
                 return value !== null && typeof value === "object"
                     && reflectApplyIntrinsic(weakSetHasIntrinsic, untransferableValues, [value]);
             },
-        }),
-        enumerable: false,
-        configurable: false,
-        writable: false,
-    });
+        });
+        internalDesc.enumerable = false;
+        internalDesc.configurable = false;
+        internalDesc.writable = false;
+        Object.defineProperty(workerThreadsMod, Symbol.for("vaeljs.worker_threads.internal"), internalDesc);
+    }

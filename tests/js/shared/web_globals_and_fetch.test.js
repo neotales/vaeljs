@@ -2,7 +2,7 @@ import test from "vael:test";
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { fetch as vaelFetch, FetchError } from "vael:fetch";
-import { Worker } from "node:worker_threads";
+import { Worker, MessageChannel as WtMessageChannel, MessagePort as WtMessagePort, BroadcastChannel as WtBroadcastChannel } from "node:worker_threads";
 
 test("Layer 1 Web globals present, Layer 2 Node globals and Deno absent by default", () => {
     const present = [
@@ -50,6 +50,9 @@ test("Layer 1 Web globals present, Layer 2 Node globals and Deno absent by defau
         "Headers",
         "Request",
         "Response",
+        "MessageChannel",
+        "MessagePort",
+        "BroadcastChannel",
     ];
     for (const name of present) {
         assert.notEqual(globalThis[name], undefined, `missing globalThis.${name}`);
@@ -61,6 +64,7 @@ test("Layer 1 Web globals present, Layer 2 Node globals and Deno absent by defau
         "Buffer",
         "setImmediate",
         "clearImmediate",
+        "Worker",
         "Deno",
         "__bootstrap",
     ];
@@ -2437,4 +2441,74 @@ test("Pass-8 opaque WeakMap tokens, branded multipart byteLength, toggling-Proxy
             (err) => err instanceof RangeError && err.code === "ERR_OUT_OF_RANGE" && /exceeds maximum/i.test(err.message),
         );
     }
+});
+
+test("MessageChannel, MessagePort, and BroadcastChannel default globals match node:worker_threads", async () => {
+    for (const name of ["MessageChannel", "MessagePort", "BroadcastChannel"]) {
+        const desc = Object.getOwnPropertyDescriptor(globalThis, name);
+        assert.ok(desc !== undefined, `missing own descriptor for globalThis.${name}`);
+        assert.equal(desc.writable, true, `${name} must be writable`);
+        assert.equal(desc.configurable, true, `${name} must be configurable`);
+        assert.equal(desc.enumerable, false, `${name} must be non-enumerable`);
+    }
+
+    assert.equal(globalThis.MessageChannel, WtMessageChannel);
+    assert.equal(globalThis.MessagePort, WtMessagePort);
+    assert.equal(globalThis.BroadcastChannel, WtBroadcastChannel);
+    assert.throws(() => new globalThis.MessagePort(), TypeError);
+
+    const mc = new globalThis.MessageChannel();
+    assert.equal(mc.port1 instanceof globalThis.MessagePort, true);
+    assert.equal(mc.port2 instanceof WtMessagePort, true);
+
+    const received = await new Promise((resolve) => {
+        mc.port2.onmessage = (ev) => resolve(ev.data);
+        mc.port1.postMessage({ ok: true, count: 7 });
+    });
+    assert.deepEqual(received, { ok: true, count: 7 });
+    mc.port1.close();
+    mc.port2.close();
+
+    const bcA = new globalThis.BroadcastChannel("web-global-bc");
+    const bcB = new globalThis.BroadcastChannel("web-global-bc");
+    const bcMsg = await new Promise((resolve) => {
+        bcB.onmessage = (ev) => resolve(ev.data);
+        bcA.postMessage("ping");
+    });
+    assert.equal(bcMsg, "ping");
+    bcA.close();
+    bcB.close();
+
+    const workerResult = await new Promise((resolve, reject) => {
+        const worker = new Worker(
+            `
+import { parentPort, MessageChannel as NodeMc, MessagePort as NodeMp, BroadcastChannel as NodeBc } from "node:worker_threads";
+const d = Object.getOwnPropertyDescriptor(globalThis, "MessageChannel");
+const mc = new MessageChannel();
+parentPort.postMessage({
+  sameMc: globalThis.MessageChannel === NodeMc,
+  sameMp: globalThis.MessagePort === NodeMp,
+  sameBc: globalThis.BroadcastChannel === NodeBc,
+  noWorker: globalThis.Worker === undefined,
+  noProcess: globalThis.process === undefined,
+  descOk: !!d && d.writable === true && d.configurable === true && d.enumerable === false,
+  portOk: mc.port1 instanceof MessagePort,
+});
+mc.port1.close();
+mc.port2.close();
+            `,
+            { eval: true },
+        );
+        worker.on("message", resolve);
+        worker.on("error", reject);
+    });
+    assert.deepEqual(workerResult, {
+        sameMc: true,
+        sameMp: true,
+        sameBc: true,
+        noWorker: true,
+        noProcess: true,
+        descOk: true,
+        portOk: true,
+    });
 });

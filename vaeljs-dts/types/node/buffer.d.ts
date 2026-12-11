@@ -1232,6 +1232,48 @@ declare module "node:buffer" {
    * @since 0.0.0-alpha.0
    */
   export const Buffer: BufferConstructor;
+
+  /**
+   * Legacy constructor signature for deprecated `SlowBuffer`.
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export interface SlowBufferConstructor {
+    /**
+     * Construct a legacy `SlowBuffer` instance sharing `Buffer.prototype`.
+     *
+     * @example
+     * ```ts
+     * import { SlowBuffer } from "node:buffer";
+     *
+     * const buf = new SlowBuffer(16);
+     * console.log(buf.length);
+     * ```
+     * @since 0.0.0-alpha.14
+     */
+    new (size: number): Buffer;
+    /**
+     * Allocate a `Buffer` via `SlowBuffer(size)` without `new`.
+     *
+     * @example
+     * ```ts
+     * import { SlowBuffer } from "node:buffer";
+     *
+     * const buf = SlowBuffer(8);
+     * console.log(buf instanceof Buffer);
+     * ```
+     * @since 0.0.0-alpha.14
+     */
+    (size: number): Buffer;
+    readonly prototype: Buffer;
+  }
+
+  /**
+   * Deprecated unpooled buffer constructor sharing `Buffer.prototype`.
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export const SlowBuffer: SlowBufferConstructor;
   /**
    * Decode a base64-encoded ASCII string into a binary string.
    *
@@ -1305,6 +1347,8 @@ declare module "node:buffer" {
   const _default: {
     /** The `Buffer` class constructor. @since 0.0.0-alpha.0 */
     Buffer: typeof Buffer;
+    /** Legacy `SlowBuffer` constructor sharing `Buffer.prototype`. @since 0.0.0-alpha.14 */
+    SlowBuffer: typeof SlowBuffer;
     /** Immutable `Blob` class. @since 0.0.0-alpha.2 */
     Blob: typeof Blob;
     /** Decode a base64-encoded string. @since 0.0.0-alpha.2 */

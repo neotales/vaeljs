@@ -1283,6 +1283,224 @@
         return debug;
     }
 
+    const abortedRegistry = NativeFinalizationRegistry
+        ? new NativeFinalizationRegistry((held) => {
+            const sig = weakRefDeref(held.signalRef);
+            const fn = weakRefDeref(held.listenerRef);
+            if (sig && fn && typeof sig.removeEventListener === "function") {
+                try {
+                    sig.removeEventListener("abort", fn);
+                } catch {
+                    // Ignore non-standard signal removeEventListener failures.
+                }
+            }
+        })
+        : null;
+
+    function attachWeakAbortPromise(signal, resourceRef, held, token) {
+        const signalRef = held.signalRef;
+        const NativePromise = bootProtos.NativePromise;
+        return new NativePromise((resolve, reject) => {
+            function onAbort() {
+                const sig = weakRefDeref(signalRef);
+                if (sig && typeof sig.removeEventListener === "function") {
+                    try {
+                        sig.removeEventListener("abort", onAbort);
+                    } catch {
+                        // Ignore non-standard signal removeEventListener failures.
+                    }
+                }
+                try {
+                    finalizationUnregister(abortedRegistry, token);
+                } catch {
+                    // Ignore unregister errors.
+                }
+                if (weakRefDeref(resourceRef) !== undefined) {
+                    resolve();
+                }
+            }
+            held.listenerRef = new NativeWeakRef(onAbort);
+            const onceOpts = objectCreate(null);
+            onceOpts.once = true;
+            try {
+                signal.addEventListener("abort", onAbort, onceOpts);
+            } catch (err) {
+                if (typeof signal.removeEventListener === "function") {
+                    try {
+                        signal.removeEventListener("abort", onAbort);
+                    } catch {
+                        // Ignore cleanup error.
+                    }
+                }
+                try {
+                    finalizationUnregister(abortedRegistry, token);
+                } catch {
+                    // Ignore cleanup error.
+                }
+                reject(err);
+            }
+        });
+    }
+
+    function abortedFn(signal, resource) {
+        if (
+            signal === null
+            || typeof signal !== "object"
+            || typeof signal.aborted !== "boolean"
+            || typeof signal.addEventListener !== "function"
+        ) {
+            return bootPromiseReject(
+                makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    `The "signal" argument must be an instance of AbortSignal.${formatArgTypeReceived(signal)}`,
+                ),
+            );
+        }
+        if (
+            resource === null
+            || (typeof resource !== "object" && typeof resource !== "function")
+        ) {
+            return bootPromiseReject(
+                makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    `The "resource" argument must be of type object.${formatArgTypeReceived(resource)}`,
+                ),
+            );
+        }
+        if (signal.aborted) {
+            return bootPromiseResolve();
+        }
+        if (!NativeWeakRef || !abortedRegistry) {
+            return bootPromiseReject(
+                makeNodeError(
+                    makeError,
+                    "ERR_UNSUPPORTED",
+                    "util.aborted requires WeakRef and FinalizationRegistry support",
+                ),
+            );
+        }
+        const resourceRef = new NativeWeakRef(resource);
+        const token = objectCreate(null);
+        const held = objectCreate(null);
+        held.signalRef = new NativeWeakRef(signal);
+        held.listenerRef = null;
+        try {
+            finalizationRegister(abortedRegistry, resource, held, token);
+        } finally {
+            // Clear `resource` and keep all closures in `attachWeakAbortPromise`
+            // so no shared closure context retains the target strongly.
+            resource = null;
+        }
+        return attachWeakAbortPromise(signal, resourceRef, held, token);
+    }
+
+    function parseEnvFn(content) {
+        if (typeof content !== "string") {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "content" argument must be of type string.${formatArgTypeReceived(content)}`,
+            );
+        }
+        const out = objectCreate(null);
+        let text = "";
+        let segment = 0;
+        for (let k = 0; k < content.length; k += 1) {
+            if (bootStringCharCodeAt(content, k) === 13) {
+                text += stringSlice(content, segment, k);
+                segment = k + 1;
+            }
+        }
+        text += stringSlice(content, segment);
+        const len = text.length;
+        let i = 0;
+        let noMoreDq = false;
+        let noMoreSq = false;
+        let noMoreBt = false;
+        while (i < len) {
+            while (
+                i < len
+                && (bootStringCharCodeAt(text, i) === 32 || bootStringCharCodeAt(text, i) === 9 || bootStringCharCodeAt(text, i) === 10)
+            ) {
+                i++;
+            }
+            if (i >= len) break;
+            if (bootStringCharCodeAt(text, i) === 35) {
+                while (i < len && bootStringCharCodeAt(text, i) !== 10) i++;
+                continue;
+            }
+            let lineEnd = stringIndexOf(text, "\n", i);
+            if (lineEnd === -1) lineEnd = len;
+            if (stringStartsWith(text, "export", i) && i + 6 < lineEnd
+                && (bootStringCharCodeAt(text, i + 6) === 32 || bootStringCharCodeAt(text, i + 6) === 9)) {
+                i += 6;
+                while (i < lineEnd && (bootStringCharCodeAt(text, i) === 32 || bootStringCharCodeAt(text, i) === 9)) i++;
+            }
+            let eqIdx = -1;
+            for (let k = i; k < lineEnd; k++) {
+                if (bootStringCharCodeAt(text, k) === 61) {
+                    eqIdx = k;
+                    break;
+                }
+            }
+            if (eqIdx === -1) {
+                i = lineEnd + 1;
+                continue;
+            }
+            const key = stringTrim(stringSlice(text, i, eqIdx));
+            if (key.length === 0) {
+                i = lineEnd + 1;
+                continue;
+            }
+            let valStart = eqIdx + 1;
+            while (valStart < lineEnd && (bootStringCharCodeAt(text, valStart) === 32 || bootStringCharCodeAt(text, valStart) === 9)) {
+                valStart++;
+            }
+            if (valStart >= lineEnd) {
+                defineDataProp(out, key, "");
+                i = lineEnd + 1;
+                continue;
+            }
+            const quoteCode = bootStringCharCodeAt(text, valStart);
+            const quote = quoteCode === 34 ? "\"" : quoteCode === 39 ? "'" : quoteCode === 96 ? "`" : "";
+            const canCheckQuote = (quote === "\"" && !noMoreDq)
+                || (quote === "'" && !noMoreSq)
+                || (quote === "`" && !noMoreBt);
+            if (canCheckQuote) {
+                const closeIdx = stringIndexOf(text, quote, valStart + 1);
+                if (closeIdx !== -1) {
+                    let raw = stringSlice(text, valStart + 1, closeIdx);
+                    if (quote === "\"") {
+                        let converted = "";
+                        let from = 0;
+                        let at = stringIndexOf(raw, "\\n", from);
+                        while (at !== -1) {
+                            converted += stringSlice(raw, from, at) + "\n";
+                            from = at + 2;
+                            at = stringIndexOf(raw, "\\n", from);
+                        }
+                        raw = converted + stringSlice(raw, from);
+                    }
+                    defineDataProp(out, key, raw);
+                    const nextNl = stringIndexOf(text, "\n", closeIdx + 1);
+                    i = nextNl === -1 ? len : nextNl + 1;
+                    continue;
+                }
+                if (quote === "\"") noMoreDq = true;
+                else if (quote === "'") noMoreSq = true;
+                else noMoreBt = true;
+            }
+            let rawLine = stringSlice(text, valStart, lineEnd);
+            const hashIdx = stringIndexOf(rawLine, "#");
+            if (hashIdx !== -1) rawLine = stringSlice(rawLine, 0, hashIdx);
+            defineDataProp(out, key, stringTrim(rawLine));
+            i = lineEnd + 1;
+        }
+        return out;
+    }
+
     const utilMod = Object.freeze({
         format: formatFn,
         formatWithOptions,
@@ -1292,11 +1510,13 @@
         deprecate: deprecateFn,
         inherits: inheritsFn,
         parseArgs: parseArgsFn,
+        parseEnv: parseEnvFn,
         styleText: styleTextFn,
         stripVTControlCharacters: stripVTControlCharactersFn,
         TextEncoder,
         TextDecoder,
         isDeepStrictEqual,
+        aborted: abortedFn,
         debuglog: debuglogFn,
         debug: debuglogFn,
         types: utilTypesMod,

@@ -21,6 +21,8 @@ macro_rules! build_node_compat_factory {
             "\n",
             include_str!("js/events.js"),
             "\n",
+            include_str!("js/channels.js"),
+            "\n",
             include_str!("js/worker_threads.js"),
             "\n",
             include_str!("js/querystring.js"),
@@ -153,6 +155,9 @@ macro_rules! build_node_compat_factory {
             getFileState,
             createBlobFromPrivateBytes,
             createFileFromPrivateBytes,
+            MessageChannel: _channels.MessageChannel,
+            MessagePort: _channels.MessagePort,
+            BroadcastChannel: _channels.BroadcastChannel,
         });
         Object.defineProperty(result, "__vaelWebGlobals", {
             value: webGlobalsBag,
@@ -282,9 +287,13 @@ macro_rules! lazy_group_factory {
         makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap,
         mathTrunc, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate,
         objectDefineProperty, objectFreeze, objectKeys, osMeta, osMod, ownOpt, pathMod,
-        processMod, promiseThen, readViewSlice, sabByteLengthOf,
+        processMod, promiseThen, bootPromiseThen, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
         scheduleMicrotask, setAdd, setHas, snapshotProcessEnv,
         stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
+        stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim,
+        stringReplace, stringReplaceAll, bootStringCharCodeAt, bootDecodeURIComponent, reflectOwnKeys,
+        NativeWeakRef, weakRefDeref, NativeFinalizationRegistry,
+        finalizationRegister, finalizationUnregister,
         timersMod, toBuffer, toBytes, typedArrayProto, typedArraySet, typedArraySubarray,
         validateNonNegInt, weakMapGet, weakMapSet,
         bootPromiseResolve, bootPromiseReject, bootArrayFrom, bootArrayBufferIsView,
@@ -348,10 +357,11 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat!(
     "\n",
     include_str!("js/web_fetch.js"),
     "\n",
+    include_str!("js/channels.js"),
+    "\n",
     r#"
     const hasOwnIntrinsic = Object.hasOwn;
     const startsWithIntrinsic = String.prototype.startsWith;
-    const reflectApplyIntrinsic = Reflect.apply;
 
     const __vaelBootEeProtos = objectFreeze({
         emit: fnCallBind(EventEmitter.prototype.emit),
@@ -478,9 +488,13 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat!(
         makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap,
         mathTrunc, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate,
         objectDefineProperty, objectFreeze, objectKeys, osMeta, osMod, ownOpt, pathMod,
-        processMod, promiseThen, readViewSlice, sabByteLengthOf,
+        processMod, promiseThen, bootPromiseThen, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
         scheduleMicrotask, setAdd, setHas, snapshotProcessEnv,
         stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
+        stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim,
+        stringReplace, stringReplaceAll, bootStringCharCodeAt, bootDecodeURIComponent, reflectOwnKeys,
+        NativeWeakRef, weakRefDeref, NativeFinalizationRegistry,
+        finalizationRegister, finalizationUnregister,
         timersMod, toBuffer, toBytes, typedArrayProto, typedArraySet, typedArraySubarray,
         validateNonNegInt, weakMapGet, weakMapSet,
         bootPromiseResolve, bootPromiseReject, bootArrayFrom, bootArrayBufferIsView,
@@ -511,6 +525,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat!(
         SharedArrayBuffer: typeof SharedArrayBuffer === "function" ? SharedArrayBuffer : undefined,
         BigInt: bootProtos.NativeBigInt,
         queueMicrotask: bootQueueMicrotask,
+        _channels,
         _getBuiltin: (spec) => getBuiltinModuleFn(spec),
         _getInternal: (groupName) => {
             ensureGroup(groupName);
@@ -518,9 +533,8 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat!(
         },
         _applyModuleHook: (mod) => {
             if (typeof createRequireHook === "function") {
-                mod.createRequire = createRequireHook;
+                defineDataProp(mod, "createRequire", createRequireHook);
             }
-            objectFreeze(mod);
         },
         _applyWorkerHostInit: (mod) => {
             if (typeof workerHostInitHook === "function") {
@@ -607,6 +621,9 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat!(
         getFileState,
         createBlobFromPrivateBytes,
         createFileFromPrivateBytes,
+        MessageChannel: _channels.MessageChannel,
+        MessagePort: _channels.MessagePort,
+        BroadcastChannel: _channels.BroadcastChannel,
     });
     objectDefineProperty(result, "__vaelWebGlobals", {
         value: webGlobalsBag,
@@ -742,7 +759,7 @@ const LAZY_GROUP_TTY_SOURCE: &str = lazy_group_factory!(
 );
 
 const LAZY_GROUP_WORKER_THREADS_SOURCE: &str = lazy_group_factory!(
-    "",
+    "    const _channels = deps._channels;",
     concat!(
         include_str!("js/worker_threads.js"),
         "\n    deps._applyWorkerHostInit(workerThreadsMod);"
@@ -1083,8 +1100,11 @@ mod tests {
         assert!(!NPM_CJS_RUNTIME_SOURCE.contains("globalThis.setTimeout"));
         assert!(
             NPM_CJS_RUNTIME_SOURCE
-                .contains("return function (exports, require, module, __filename, __dirname)")
+                .contains("return function (__vael_e, __vael_r, __vael_m, __vael_f, __vael_d)")
         );
+        assert!(NPM_CJS_RUNTIME_SOURCE.contains(
+            "return function (exports = __vael_e, require = __vael_r, module = __vael_m, __filename = __vael_f, __dirname = __vael_d)"
+        ));
         assert!(NPM_CJS_RUNTIME_SOURCE.contains("//# sourceURL="));
         assert!(
             !NPM_CJS_RUNTIME_SOURCE.contains("\"__dirname\",\n            \"Buffer\""),
@@ -1167,11 +1187,20 @@ mod tests {
             (
                 include_str!("js/module.js"),
                 &[
+                    "Module",
+                    "_cache",
+                    "_extensions",
+                    "_findPath",
+                    "_nodeModulePaths",
+                    "_resolveFilename",
                     "builtinModules",
                     "createRequire",
                     "findPackageJSON",
+                    "globalPaths",
                     "isBuiltin",
                     "syncBuiltinESMExports",
+                    "wrap",
+                    "wrapper",
                 ],
             ),
             (
@@ -1409,6 +1438,9 @@ mod tests {
             "Request",
             "Response",
             "fetch",
+            "MessageChannel",
+            "MessagePort",
+            "BroadcastChannel",
             "queueMicrotask",
             "structuredClone",
             "defineProperty",

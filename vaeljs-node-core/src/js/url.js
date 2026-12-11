@@ -384,8 +384,77 @@
         return resolveObject(this, rel);
     };
 
+    function domainToASCII(domain) {
+        if (arguments.length === 0) {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_MISSING_ARGS",
+                "The \"domain\" argument must be specified",
+            );
+        }
+        return host.urlDomainToAscii(String(domain));
+    }
+
+    function domainToUnicode(domain) {
+        if (arguments.length === 0) {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_MISSING_ARGS",
+                "The \"domain\" argument must be specified",
+            );
+        }
+        return host.urlDomainToUnicode(String(domain));
+    }
+
+    function urlToHttpOptions(url) {
+        if (url === null || typeof url !== "object") {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "url" argument must be of type object.${formatArgTypeReceived(url)}`,
+            );
+        }
+        const options = {};
+        const keys = reflectOwnKeys(url);
+        for (let i = 0; i < keys.length; i += 1) {
+            const key = keys[i];
+            const desc = getOwnPropertyDescriptor(url, key);
+            if (desc !== undefined && desc.enumerable === true) {
+                defineDataProp(options, key, url[key]);
+            }
+        }
+        const hostname = url.hostname;
+        const pathname = url.pathname;
+        const search = url.search;
+        defineDataProp(options, "protocol", url.protocol);
+        defineDataProp(
+            options,
+            "hostname",
+            typeof hostname === "string" && stringStartsWith(hostname, "[") && stringEndsWith(hostname, "]")
+                ? stringSlice(hostname, 1, -1)
+                : hostname,
+        );
+        defineDataProp(options, "hash", url.hash);
+        defineDataProp(options, "search", search);
+        defineDataProp(options, "pathname", pathname);
+        defineDataProp(options, "path", `${pathname || ""}${search || ""}`);
+        defineDataProp(options, "href", url.href);
+        if (url.port !== "") {
+            defineDataProp(options, "port", numberCoerce(url.port));
+        }
+        if (url.username || url.password) {
+            const user = url.username ? bootDecodeURIComponent(url.username) : "";
+            const pass = url.password ? bootDecodeURIComponent(url.password) : "";
+            defineDataProp(options, "auth", `${user}:${pass}`);
+        }
+        return options;
+    }
+
     urlMod.parse = parseUrl;
     urlMod.format = formatUrl;
     urlMod.resolve = resolveUrl;
     urlMod.Url = Url;
+    urlMod.domainToASCII = domainToASCII;
+    urlMod.domainToUnicode = domainToUnicode;
+    urlMod.urlToHttpOptions = urlToHttpOptions;
     Object.freeze(urlMod);

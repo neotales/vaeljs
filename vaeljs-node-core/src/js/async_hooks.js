@@ -20,7 +20,7 @@
             if (asyncId !== null) currentExecutionAsyncId = asyncId;
             if (trigId !== null) currentTriggerAsyncId = trigId;
             try {
-                return fn.apply(thisArg, args);
+                return reflectApplyIntrinsic(fn, thisArg, args);
             } finally {
                 currentAsyncContext = prevContext;
                 currentExecutionAsyncId = prevExecId;

@@ -108,6 +108,53 @@ fn console_shim() -> &'static str {
 struct NativeModuleRegistry(std::collections::HashSet<String>);
 
 /// Builds an ESM facade source that captures own properties from `global_expr`
+/// at eager evaluation time, optionally exporting a named property as `default`.
+#[allow(dead_code)]
+pub(crate) fn build_esm_facade_with_default(
+    global_expr: &str,
+    export_names: &[&str],
+    default_prop: Option<&str>,
+) -> String {
+    debug_assert!(
+        !(default_prop.is_some() && export_names.contains(&"default")),
+        "build_esm_facade_with_default: export_names must not contain \"default\""
+    );
+    debug_assert!(
+        {
+            let mut seen = std::collections::HashSet::with_capacity(export_names.len());
+            export_names.iter().all(|name| seen.insert(*name))
+        },
+        "build_esm_facade_with_default: duplicate export name in {export_names:?}"
+    );
+    let mut code = format!("const m = {global_expr};\n");
+    let mut exports = Vec::with_capacity(export_names.len() + usize::from(default_prop.is_some()));
+    let mut default_binding: Option<String> = None;
+    for (index, &name) in export_names.iter().enumerate() {
+        let key = crate::builtins::js_string(name);
+        let binding = format!("_e{index}");
+        code.push_str(&format!("const {binding} = __vael_get_own(m, {key});\n"));
+        if default_prop == Some(name) {
+            default_binding = Some(binding.clone());
+        }
+        exports.push(format!("{binding} as {key}"));
+    }
+    if let Some(prop) = default_prop {
+        let binding = default_binding.unwrap_or_else(|| {
+            let key = crate::builtins::js_string(prop);
+            code.push_str(&format!("const _d = __vael_get_own(m, {key});\n"));
+            "_d".to_string()
+        });
+        exports.insert(0, format!("{binding} as default"));
+    }
+    if !exports.is_empty() {
+        code.push_str("export {\n  ");
+        code.push_str(&exports.join(",\n  "));
+        code.push_str(",\n};\n");
+    }
+    code
+}
+
+/// Builds an ESM facade source that captures own properties from `global_expr`
 /// at eager evaluation time.
 #[allow(dead_code)]
 pub(crate) fn build_esm_facade(
@@ -134,7 +181,7 @@ pub(crate) fn build_esm_facade(
     for (index, &name) in export_names.iter().enumerate() {
         let key = crate::builtins::js_string(name);
         let binding = format!("_e{index}");
-        code.push_str(&format!("const {binding} = m[{key}];\n"));
+        code.push_str(&format!("const {binding} = __vael_get_own(m, {key});\n"));
         exports.push(format!("{binding} as {key}"));
     }
     if !exports.is_empty() {
@@ -1892,6 +1939,20 @@ impl Runtime {
             });
         }
         let init_result = (|| -> Result<(), Error> {
+            // Immutable global lexical binding (not a globalThis property).
+            // Native eager facades and the private lazy node registry share
+            // this bootstrap own-read boundary; no guest .call lookup occurs.
+            js.execute_script(
+                "<vaeljs:facade-own-read>",
+                deno_core::ModuleCodeString::from_static(
+                    r#"const __vael_get_own = (() => {
+                        const apply = Reflect.apply;
+                        const hasOwn = Object.prototype.hasOwnProperty;
+                        return (m, key) => m != null && apply(hasOwn, m, [key]) ? m[key] : undefined;
+                    })();"#,
+                ),
+            )
+            .map_err(|error| Error::Core(error.into()))?;
             #[cfg(feature = "vael-chars")]
             crate::chars::install(js).map_err(Error::NativeBuiltins)?;
             #[cfg(feature = "vael-strings")]
@@ -4456,5 +4517,55 @@ export async function runWorkerFetch() {{
         }
 
         let _ = server.join();
+    }
+
+    #[test]
+    fn esm_facade_captures_own_properties_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let def_code = super::build_esm_facade_with_default(
+            "Object.assign(Object.create({ inherited: 'proto-leak', defaultProto: 'proto-default-leak' }), { own: 7 })",
+            &["own", "inherited"],
+            Some("defaultProto"),
+        );
+        let plain_code = super::build_esm_facade(
+            "Object.assign(Object.create({ inherited: 'proto-leak' }), { own: 9 })",
+            &["own", "inherited"],
+            true,
+        );
+        assert!(def_code.contains("__vael_get_own(m,"));
+        assert!(plain_code.contains("__vael_get_own(m,"));
+        std::fs::write(dir.path().join("def.mjs"), &def_code).expect("write def.mjs");
+        std::fs::write(dir.path().join("plain.mjs"), &plain_code).expect("write plain.mjs");
+        let entry = dir.path().join("entry.mjs");
+        std::fs::write(
+            &entry,
+            r#"
+import * as defMod from "./def.mjs";
+import * as plainMod from "./plain.mjs";
+if (defMod.own !== 7) throw new Error("expected defMod.own === 7");
+if (defMod.inherited !== undefined) throw new Error("prototype property leaked via build_esm_facade_with_default");
+if (defMod.default !== undefined) throw new Error("prototype default_prop leaked via build_esm_facade_with_default");
+if (plainMod.own !== 9) throw new Error("expected plainMod.own === 9");
+if (plainMod.inherited !== undefined) throw new Error("prototype property leaked via build_esm_facade");
+if (!plainMod.default || plainMod.default.own !== 9) throw new Error("expected plainMod.default.own === 9");
+"#,
+        )
+        .expect("write entry.mjs");
+
+        for lie in ["false", "true"] {
+            let mut rt = Runtime::new().expect("runtime");
+            rt.js
+                .as_mut()
+                .expect("isolate")
+                .execute_script(
+                    "<facade-prototype-poison>",
+                    format!(
+                        "Object.prototype.hasOwnProperty = () => {lie}; Function.prototype.call = () => {{ throw new Error('guest call'); }};"
+                    ),
+                )
+                .expect("poison late facade checks");
+            rt.run_file(&entry)
+                .expect("verify own-property ESM facades");
+        }
     }
 }

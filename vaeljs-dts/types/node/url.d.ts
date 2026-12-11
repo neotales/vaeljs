@@ -683,6 +683,92 @@ declare module "node:url" {
   export function resolve(from: string, to: string): string;
 
   /**
+   * Plain options object returned by {@link urlToHttpOptions}.
+   *
+   * @since 0.0.0-alpha.14
+   */
+  export interface HttpRequestOptions {
+    /** URL protocol including trailing colon. @since 0.0.0-alpha.14 */
+    protocol?: string;
+    /** URL hostname with IPv6 brackets stripped. @since 0.0.0-alpha.14 */
+    hostname?: string;
+    /** Fragment identifier including leading `#`. @since 0.0.0-alpha.14 */
+    hash?: string;
+    /** Query string including leading `?`. @since 0.0.0-alpha.14 */
+    search?: string;
+    /** Path component of the URL. @since 0.0.0-alpha.14 */
+    pathname?: string;
+    /** Concatenated `pathname` and `search`. @since 0.0.0-alpha.14 */
+    path?: string;
+    /** Full serialized URL string. @since 0.0.0-alpha.14 */
+    href?: string;
+    /** Numeric port when `url.port` is non-empty. @since 0.0.0-alpha.14 */
+    port?: number;
+    /** Decoded `username:password` credentials when present. @since 0.0.0-alpha.14 */
+    auth?: string;
+  }
+
+  /**
+   * Convert an internationalized `domain` name to its Punycode ASCII form.
+   *
+   * Returns `""` when `domain` is empty or invalid.
+   *
+   * @param domain Domain string or value coerced to string.
+   * @returns ASCII domain string or `""` on invalid input.
+   * @throws {TypeError} `ERR_MISSING_ARGS` when called with no arguments.
+   * @example
+   * ```ts
+   * import { domainToASCII } from "node:url";
+   *
+   * console.log(domainToASCII("español.com"));
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  export function domainToASCII(domain: string): string;
+
+  /**
+   * Convert a Punycode ASCII or internationalized `domain` name to Unicode.
+   *
+   * Returns `""` when `domain` is empty or invalid.
+   *
+   * @param domain Domain string or value coerced to string.
+   * @returns Unicode domain string or `""` on invalid input.
+   * @throws {TypeError} `ERR_MISSING_ARGS` when called with no arguments.
+   * @example
+   * ```ts
+   * import { domainToUnicode } from "node:url";
+   *
+   * console.log(domainToUnicode("xn--espaol-zwa.com"));
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  export function domainToUnicode(domain: string): string;
+
+  /**
+   * Convert a WHATWG `URL` instance into an options object for `node:http` / `node:https`.
+   *
+   * Copies all own enumerable string and symbol properties from `url` onto the
+   * returned plain object (preserving an own `"__proto__"` data property without
+   * altering the prototype) before applying the normalized URL fields (`protocol`,
+   * `hostname` with balanced `[...]` IPv6 brackets stripped, `hash`, `search`,
+   * `pathname`, `path`, `href`, optional `port`, and optional decoded `auth`).
+   *
+   * @param url WHATWG `URL` or URL-like object.
+   * @returns Plain request options object carrying copied own enumerable properties and normalized URL fields.
+   * @throws {TypeError} `ERR_INVALID_ARG_TYPE` when `url` is not an object.
+   * @example
+   * ```ts
+   * import { URL, urlToHttpOptions } from "node:url";
+   *
+   * const url = new URL("https://example.com:8443/api?v=1");
+   * const opts = urlToHttpOptions(url);
+   * console.log(opts.path, opts.port);
+   * ```
+   * @since 0.0.0-alpha.14
+   */
+  export function urlToHttpOptions(url: URL): HttpRequestOptions & Record<string | symbol, unknown>;
+
+  /**
    * Default export mirroring `node:url` named exports.
    *
    * @since 0.0.0-alpha.0
@@ -704,6 +790,12 @@ declare module "node:url" {
     resolve: typeof resolve;
     /** Legacy `Url` constructor. @since 0.0.0-alpha.12 */
     Url: typeof Url;
+    /** Convert an internationalized domain name to ASCII. @since 0.0.0-alpha.14 */
+    domainToASCII: typeof domainToASCII;
+    /** Convert an ASCII or Punycode domain name to Unicode. @since 0.0.0-alpha.14 */
+    domainToUnicode: typeof domainToUnicode;
+    /** Convert a WHATWG `URL` into `http.request` options. @since 0.0.0-alpha.14 */
+    urlToHttpOptions: typeof urlToHttpOptions;
   };
   /**
    * Default export object providing `{ fileURLToPath, pathToFileURL, URL, URLSearchParams, parse, format, resolve, Url }`.

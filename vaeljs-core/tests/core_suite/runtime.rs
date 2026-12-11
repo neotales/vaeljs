@@ -12,6 +12,82 @@ use std::task::Waker;
 use vaeljs_core::Error;
 use vaeljs_core::Runtime;
 
+#[cfg(feature = "node-compat")]
+#[test]
+fn lazy_node_facades_use_bootstrap_own_reads_after_prototype_poisoning() {
+    for lie in ["false", "true"] {
+        let mut runtime = Runtime::new().expect("runtime");
+        runtime
+            .run_source(
+                "facade-own-read.mjs",
+                &format!(
+                    r#"
+import process from "node:process";
+const moduleObject = process.getBuiltinModule("node:module");
+delete moduleObject.wrap;
+delete moduleObject.Module;
+const originalHasOwn = Object.prototype.hasOwnProperty;
+const originalCall = Function.prototype.call;
+let hits = 0;
+Object.defineProperty(Object.prototype, "wrap", {{
+    configurable: true, get() {{ hits += 1; return "inherited"; }},
+}});
+Object.defineProperty(Object.prototype, "Module", {{
+    configurable: true, get() {{ hits += 1; return "inherited-default"; }},
+}});
+Object.prototype.hasOwnProperty = () => {lie};
+Function.prototype.call = () => {{ throw new Error("guest call"); }};
+try {{
+    const util = await import("node:util");
+    const constants = await import("node:constants");
+    const events = await import("node:events");
+    const module = await import("node:module");
+    if (typeof util.parseEnv !== "function" || typeof constants.F_OK !== "number"
+        || typeof events.default !== "function") throw new Error("legitimate exports suppressed");
+    if (module.wrap !== undefined || module.default !== undefined || hits !== 0) throw new Error("inherited export leaked");
+}} finally {{
+    Object.prototype.hasOwnProperty = originalHasOwn;
+    Function.prototype.call = originalCall;
+    delete Object.prototype.wrap;
+    delete Object.prototype.Module;
+}}
+"#
+                ),
+            )
+            .expect("lazy facade own-property boundary");
+    }
+}
+
+#[cfg(feature = "node-compat")]
+#[test]
+fn lazy_worker_threads_does_not_rebind_through_guest_function_call() {
+    let mut runtime = Runtime::new().expect("runtime");
+    runtime
+        .run_source(
+            "lazy-worker-call.mjs",
+            r#"
+const original = Function.prototype.call;
+let hits = 0;
+Function.prototype.call = () => { hits += 1; throw new Error("guest call"); };
+try {
+    const { MessageChannel, receiveMessageOnPort } = await import("node:worker_threads");
+    const { port1, port2 } = new MessageChannel();
+    try {
+        port1.postMessage("safe");
+        if (receiveMessageOnPort(port2).message !== "safe") throw new Error("message mismatch");
+    } finally {
+        port1.close();
+        port2.close();
+    }
+} finally {
+    Function.prototype.call = original;
+}
+if (hits !== 0) throw new Error("lazy bind dispatched guest call");
+"#,
+        )
+        .expect("bootstrap bound worker helper");
+}
+
 #[test]
 fn embedded_runtime_runs_a_module_file() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -3738,4 +3814,138 @@ fn run_source_and_load_source_reject_declaration_files() {
             "{name}: {load_err:?}"
         );
     }
+}
+
+#[cfg(feature = "node-compat")]
+#[test]
+fn default_web_channel_globals_match_worker_threads_and_hide_without_node_compat() {
+    let mut rt_default = Runtime::new().expect("default runtime");
+    rt_default
+        .run_source(
+            "web_channels_default.mjs",
+            r#"
+import * as wt from "node:worker_threads";
+
+for (const name of ["MessageChannel", "MessagePort", "BroadcastChannel"]) {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, name);
+    if (!desc || typeof desc.value !== "function") {
+        throw new Error(`missing default globalThis.${name}`);
+    }
+    if (!desc.writable || desc.enumerable || !desc.configurable) {
+        throw new Error(`unexpected descriptor on globalThis.${name}: ${JSON.stringify(desc)}`);
+    }
+    if (globalThis[name] !== wt[name]) {
+        throw new Error(`globalThis.${name} !== node:worker_threads.${name}`);
+    }
+}
+for (const forbidden of ["Worker", "process", "Buffer"]) {
+    if (forbidden in globalThis) {
+        throw new Error(`${forbidden} must not be exposed by default without --node-globals`);
+    }
+}
+
+const ch = new globalThis.MessageChannel();
+if (!(ch.port1 instanceof globalThis.MessagePort) || !(ch.port2 instanceof wt.MessagePort)) {
+    throw new Error("MessageChannel ports disagree across globalThis and worker_threads");
+}
+const received = await new Promise((resolve) => {
+    ch.port1.onmessage = (ev) => resolve(ev.data);
+    ch.port2.postMessage({ ping: 42 });
+});
+if (!received || received.ping !== 42) {
+    throw new Error(`MessageChannel roundtrip failed: ${JSON.stringify(received)}`);
+}
+ch.port1.close();
+ch.port2.close();
+
+const bcA = new globalThis.BroadcastChannel("default-global-bc");
+const bcB = new wt.BroadcastChannel("default-global-bc");
+const bcMsg = await new Promise((resolve) => {
+    bcB.onmessage = (ev) => resolve(ev.data);
+    bcA.postMessage("hello-bc");
+});
+bcA.close();
+bcB.close();
+if (bcMsg !== "hello-bc") {
+    throw new Error(`BroadcastChannel roundtrip failed: ${String(bcMsg)}`);
+}
+"#,
+        )
+        .expect(
+            "MessageChannel/MessagePort/BroadcastChannel work by default without --node-globals",
+        );
+
+    let mut rt_disabled =
+        Runtime::with_options(vaeljs_core::RuntimeOptions::new().with_node_compat(false))
+            .expect("runtime with node_compat disabled");
+    rt_disabled
+        .run_source(
+            "web_channels_disabled.mjs",
+            r#"
+for (const name of ["MessageChannel", "MessagePort", "BroadcastChannel"]) {
+    if (name in globalThis || globalThis[name] !== undefined) {
+        throw new Error(`${name} leaked when node_compat is disabled`);
+    }
+}
+"#,
+        )
+        .expect("channel globals must stay absent under --no-node-compat");
+
+    let mut rt_worker =
+        Runtime::with_options(vaeljs_core::RuntimeOptions::new().with_worker_host(true))
+            .expect("runtime with worker host");
+    rt_worker
+        .run_source(
+            "web_channels_worker.mjs",
+            r#"
+import { Worker } from "node:worker_threads";
+
+const w = new Worker(
+    `
+    import * as wt from "node:worker_threads";
+    const { parentPort } = wt;
+    const report = {
+        mc: typeof globalThis.MessageChannel === "function" && globalThis.MessageChannel === wt.MessageChannel,
+        mp: typeof globalThis.MessagePort === "function" && globalThis.MessagePort === wt.MessagePort,
+        bc: typeof globalThis.BroadcastChannel === "function" && globalThis.BroadcastChannel === wt.BroadcastChannel,
+        noWorker: !("Worker" in globalThis),
+        noProcess: !("process" in globalThis),
+    };
+    const ch = new globalThis.MessageChannel();
+    const bc1 = new globalThis.BroadcastChannel("worker-default-bc");
+    const bc2 = new wt.BroadcastChannel("worker-default-bc");
+    ch.port1.onmessage = (ev) => {
+        report.viaLocalPort = ev.data;
+        ch.port1.close();
+        ch.port2.close();
+        if ("viaLocalBc" in report) {
+            parentPort.postMessage(report);
+            parentPort.close();
+        }
+    };
+    bc2.onmessage = (ev) => {
+        report.viaLocalBc = ev.data;
+        bc1.close();
+        bc2.close();
+        if ("viaLocalPort" in report) {
+            parentPort.postMessage(report);
+            parentPort.close();
+        }
+    };
+    ch.port2.postMessage("in-worker-port");
+    bc1.postMessage("in-worker-bc");
+    `,
+    { eval: true },
+);
+const finalReport = await new Promise((resolve, reject) => {
+    w.once("message", resolve);
+    w.once("error", reject);
+});
+await new Promise((resolve) => w.once("exit", resolve));
+if (!finalReport || !finalReport.mc || !finalReport.mp || !finalReport.bc || !finalReport.noWorker || !finalReport.noProcess || finalReport.viaLocalPort !== "in-worker-port" || finalReport.viaLocalBc !== "in-worker-bc") {
+    throw new Error(`worker web channels mismatch: ${JSON.stringify(finalReport)}`);
+}
+"#,
+        )
+        .expect("worker thread exposes MessageChannel/MessagePort/BroadcastChannel by default");
 }

@@ -184,12 +184,184 @@
         return undefined;
     }
 
-    // Not frozen here. The engine patches `createRequire` when confined
-    // CommonJS is installed, then freezes the object before user code runs.
-    const moduleMod = {
-        builtinModules: builtinModulesFrozen,
-        createRequire: createRequireFn,
-        findPackageJSON: findPackageJSONFn,
-        isBuiltin: isBuiltinFn,
-        syncBuiltinESMExports: syncBuiltinESMExportsFn,
+    function Module(id = "", parent) {
+        const strId = typeof id === "string" ? id : String(id);
+        defineDataProp(this, "id", strId);
+        defineDataProp(this, "path", strId ? pathMod.dirname(strId) : "");
+        defineDataProp(this, "exports", {});
+        defineDataProp(this, "parent", parent === undefined ? null : parent);
+        defineDataProp(this, "filename", null);
+        defineDataProp(this, "loaded", false);
+        defineDataProp(this, "children", []);
+        defineDataProp(this, "paths", []);
+    }
+
+    // Inert compatibility extension table exposed as `Module._extensions` and
+    // `require.extensions`. Confined CJS loading never dispatches through this
+    // map, so writes do not affect loading and the built-in handlers throw
+    // `ERR_UNSUPPORTED`.
+    const moduleExtensions = {
+        ".js": function jsLoader(_mod, _filename) {
+            throw makeNodeError(
+                makeError,
+                "ERR_UNSUPPORTED",
+                "Module._extensions[\".js\"] is confined to CommonJS package loading",
+            );
+        },
+        ".json": function jsonLoader(_mod, _filename) {
+            throw makeNodeError(
+                makeError,
+                "ERR_UNSUPPORTED",
+                "Module._extensions[\".json\"] is confined to CommonJS package loading",
+            );
+        },
+        ".node": function nodeLoader(_mod, _filename) {
+            throw makeNodeError(
+                makeError,
+                "ERR_UNSUPPORTED",
+                "Native .node addons are not supported in VaelJS",
+            );
+        },
     };
+
+    const moduleGlobalPaths = Object.freeze([]);
+    const moduleWrapper = Object.freeze([
+        "(function (exports, require, module, __filename, __dirname) { ",
+        "\n});",
+    ]);
+
+    function wrapModuleFn(script) {
+        return moduleWrapper[0] + script + moduleWrapper[1];
+    }
+
+    function nodeModulePathsFn(from) {
+        if (typeof from !== "string") {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "from" argument must be of type string.${formatArgTypeReceived(from)}`,
+            );
+        }
+        const resolved = pathMod.resolve(from);
+        if (resolved === "/") {
+            return ["/node_modules"];
+        }
+        const paths = [];
+        let cur = resolved;
+        for (;;) {
+            if (pathMod.basename(cur) !== "node_modules") {
+                paths.push(pathMod.join(cur, "node_modules"));
+            }
+            const parent = pathMod.dirname(cur);
+            if (parent === cur) break;
+            cur = parent;
+        }
+        return paths;
+    }
+
+    function findPathFn(request, paths, _isMain) {
+        if (typeof request !== "string") {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "request" argument must be of type string.${formatArgTypeReceived(request)}`,
+            );
+        }
+        if (request.length === 0 || isBuiltinFn(request)) {
+            return false;
+        }
+        // Confined runtime: never scans host or confined directories; always
+        // returns `false` for valid string requests.
+        void paths;
+        return false;
+    }
+
+    function resolveFilenameFn(request, parent, isMain, options) {
+        if (typeof request !== "string") {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "request" argument must be of type string.${formatArgTypeReceived(request)}`,
+            );
+        }
+        if (isBuiltinFn(request)) {
+            return request;
+        }
+        if (
+            parent !== null
+            && parent !== undefined
+            && typeof parent === "object"
+            && typeof parent.require === "function"
+            && typeof parent.require.resolve === "function"
+        ) {
+            return parent.require.resolve(request, options);
+        }
+        const filename = findPathFn(request, [], isMain);
+        if (!filename) {
+            throw makeNodeError(
+                makeError,
+                "MODULE_NOT_FOUND",
+                `Cannot find module '${request}'`,
+            );
+        }
+        return filename;
+    }
+
+    defineDataProp(Module.prototype, "load", function load(filename) {
+        if (typeof filename !== "string") {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "filename" argument must be of type string.${formatArgTypeReceived(filename)}`,
+            );
+        }
+        throw makeNodeError(
+            makeError,
+            "ERR_UNSUPPORTED",
+            "Module.prototype.load is confined to CommonJS package loading",
+        );
+    });
+
+    defineDataProp(Module.prototype, "require", function require(id) {
+        if (typeof id !== "string") {
+            throw makeNodeError(
+                makeTypeError,
+                "ERR_INVALID_ARG_TYPE",
+                `The "id" argument must be of type string.${formatArgTypeReceived(id)}`,
+            );
+        }
+        throw makeNodeError(
+            makeError,
+            "ERR_UNSUPPORTED",
+            "Module.prototype.require is not supported outside confined CommonJS loading",
+        );
+    });
+
+    defineDataProp(Module.prototype, "_compile", function _compile(_content, _filename, _format) {
+        throw makeNodeError(
+            makeError,
+            "ERR_UNSUPPORTED",
+            "Module.prototype._compile is not supported outside confined CommonJS loading",
+        );
+    });
+
+    defineDataProp(Module, "Module", Module);
+    defineDataProp(Module, "_cache", objectCreate(null));
+    defineDataProp(Module, "_extensions", moduleExtensions);
+    defineDataProp(Module, "_findPath", findPathFn);
+    defineDataProp(Module, "_nodeModulePaths", nodeModulePathsFn);
+    defineDataProp(Module, "_resolveFilename", resolveFilenameFn);
+    defineDataProp(Module, "builtinModules", builtinModulesFrozen);
+    defineDataProp(Module, "createRequire", createRequireFn);
+    defineDataProp(Module, "findPackageJSON", findPackageJSONFn);
+    defineDataProp(Module, "globalPaths", moduleGlobalPaths);
+    defineDataProp(Module, "isBuiltin", isBuiltinFn);
+    defineDataProp(Module, "syncBuiltinESMExports", syncBuiltinESMExportsFn);
+    defineDataProp(Module, "wrap", wrapModuleFn);
+    defineDataProp(Module, "wrapper", moduleWrapper);
+
+    // Not frozen here: Node exposes `Module`, `Module._extensions`, and
+    // `Module._resolveFilename` as mutable properties inside the isolate, and
+    // `_applyModuleHook` patches `Module.createRequire` when confined CommonJS
+    // is enabled.
+    const moduleMod = Module;
