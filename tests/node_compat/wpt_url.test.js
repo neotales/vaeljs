@@ -3,7 +3,7 @@
 
 import test from "vael:test";
 import assert from "vael:assert";
-import { readTextFile } from "vael:fs";
+import { readTextFileSync } from "vael:fs";
 import { dirname, join } from "vael:path";
 import { URL, URLSearchParams, fileURLToPath } from "node:url";
 
@@ -210,7 +210,7 @@ const KNOWN_SETTER_DIVERGENCES = new Map([
 ]);
 
 function loadJson(filename) {
-    return JSON.parse(readTextFile(join(WPT_URL_DIR, filename)));
+    return JSON.parse(readTextFileSync(join(WPT_URL_DIR, filename)));
 }
 
 function formatCaseKey(index, entry) {

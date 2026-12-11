@@ -1,6 +1,6 @@
 import test from "vael:test";
 import vaelAssert from "vael:assert";
-import { writeTextFile, mkdir, remove } from "vael:fs";
+import { writeTextFile, mkdir, rm } from "vael:fs";
 import { join } from "vael:path";
 import { tempDir } from "vael:os/dirs";
 import { v4 } from "vael:uuid";
@@ -251,7 +251,7 @@ test("node:module builtinModules, isBuiltin, findPackageJSON, and createRequire"
     try {
         vaelAssert.strictEquals(findPackageJSON(".", entryPath), pkgPath);
     } finally {
-        await remove(root, { recursive: true });
+        await rm(root, { recursive: true });
     }
 });
 

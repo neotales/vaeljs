@@ -2,7 +2,17 @@ import test from "vael:test";
 import assert from "vael:assert";
 import { tmpdir } from "node:os";
 import { join } from "vael:path";
-import { exists, mkdir, readFile, readTextFile, remove, writeFile, writeTextFile } from "vael:fs";
+import { isNotFoundError, statSync, mkdirSync, readFileSync, readTextFileSync, rmSync, writeFileSync, writeTextFileSync } from "vael:fs";
+/** Return whether a path exists; propagate other filesystem errors. */
+function pathExists(path) {
+    try {
+        statSync(path);
+        return true;
+    } catch (error) {
+        if (isNotFoundError(error)) return false;
+        throw error;
+    }
+}
 import { v4 } from "vael:uuid";
 import * as archiveMod from "vael:archive";
 import {
@@ -39,7 +49,7 @@ const ALL_FORMATS = ["tar", "tar.gz", "tar.zst", "zip"];
 
 function withTempDir(fn) {
     const root = join(tmpdir(), `vaeljs-archive-test-${v4()}`);
-    mkdir(root, { recursive: true });
+    mkdirSync(root, { recursive: true });
     let threw = false;
     try {
         return fn(root);
@@ -47,15 +57,15 @@ function withTempDir(fn) {
         threw = true;
         throw err;
     } finally {
-        if (exists(root)) {
+        if (pathExists(root)) {
             if (threw) {
                 try {
-                    remove(root, { recursive: true });
+                    rmSync(root, { recursive: true });
                 } catch {
                     // Never mask the original failure thrown by `fn`.
                 }
             } else {
-                remove(root, { recursive: true });
+                rmSync(root, { recursive: true });
             }
         }
     }
@@ -63,7 +73,7 @@ function withTempDir(fn) {
 
 async function withTempDirAsync(fn) {
     const root = join(tmpdir(), `vaeljs-archive-async-test-${v4()}`);
-    mkdir(root, { recursive: true });
+    mkdirSync(root, { recursive: true });
     let threw = false;
     try {
         return await fn(root);
@@ -71,15 +81,15 @@ async function withTempDirAsync(fn) {
         threw = true;
         throw err;
     } finally {
-        if (exists(root)) {
+        if (pathExists(root)) {
             if (threw) {
                 try {
-                    remove(root, { recursive: true });
+                    rmSync(root, { recursive: true });
                 } catch {
                     // Never mask the original failure thrown by `fn`.
                 }
             } else {
-                remove(root, { recursive: true });
+                rmSync(root, { recursive: true });
             }
         }
     }
@@ -317,15 +327,15 @@ test("vael:archive createSync, listSync, readEntrySync, and extractSync round-tr
     withTempDir((root) => {
         const srcDir = join(root, "src");
         const subDir = join(srcDir, "nested");
-        mkdir(subDir, { recursive: true });
-        writeTextFile(join(srcDir, "readme.txt"), "archive disk round-trip");
-        writeFile(join(subDir, "bytes.bin"), Uint8Array.from([10, 20, 30, 40]));
+        mkdirSync(subDir, { recursive: true });
+        writeTextFileSync(join(srcDir, "readme.txt"), "archive disk round-trip");
+        writeFileSync(join(subDir, "bytes.bin"), Uint8Array.from([10, 20, 30, 40]));
 
         for (const format of ALL_FORMATS) {
             const ext = format;
             const archivePath = join(root, `bundle.${ext}`);
             const outDir = join(root, `out-${ext.replace(".", "_")}`);
-            mkdir(outDir, { recursive: true });
+            mkdirSync(outDir, { recursive: true });
 
             const created = createSync(
                 archivePath,
@@ -335,7 +345,7 @@ test("vael:archive createSync, listSync, readEntrySync, and extractSync round-tr
             assert.strictEquals(created.path, archivePath);
             assert.ok(created.entriesWritten >= 3);
             assert.ok(created.archiveBytes > 0);
-            assert.ok(exists(archivePath));
+            assert.ok(pathExists(archivePath));
 
             const listing = listSync(archivePath);
             const paths = listing.map((e) => e.path);
@@ -348,9 +358,9 @@ test("vael:archive createSync, listSync, readEntrySync, and extractSync round-tr
             const extracted = extractSync(archivePath, outDir);
             assert.strictEquals(extracted.filesExtracted, 2);
             assert.ok(extracted.totalBytes >= 27);
-            assert.strictEquals(readTextFile(join(outDir, "pkg", "readme.txt")), "archive disk round-trip");
+            assert.strictEquals(readTextFileSync(join(outDir, "pkg", "readme.txt")), "archive disk round-trip");
             assert.equals(
-                Array.from(readFile(join(outDir, "pkg", "nested", "bytes.bin"))),
+                Array.from(readFileSync(join(outDir, "pkg", "nested", "bytes.bin"))),
                 [10, 20, 30, 40],
             );
         }
@@ -360,12 +370,12 @@ test("vael:archive createSync, listSync, readEntrySync, and extractSync round-tr
 test("vael:archive async create, list, readEntry, and extract round-trip", async () => {
     await withTempDirAsync(async (root) => {
         const srcDir = join(root, "src");
-        mkdir(srcDir, { recursive: true });
-        writeTextFile(join(srcDir, "async.txt"), "async archive payload");
+        mkdirSync(srcDir, { recursive: true });
+        writeTextFileSync(join(srcDir, "async.txt"), "async archive payload");
 
         const archivePath = join(root, "async.tar.zst");
         const outDir = join(root, "out");
-        mkdir(outDir, { recursive: true });
+        mkdirSync(outDir, { recursive: true });
 
         const created = await archiveMod.create(
             archivePath,
@@ -382,7 +392,7 @@ test("vael:archive async create, list, readEntry, and extract round-trip", async
 
         const extracted = await archiveMod.extract(archivePath, outDir);
         assert.strictEquals(extracted.filesExtracted, 1);
-        assert.strictEquals(readTextFile(join(outDir, "app", "async.txt")), "async archive payload");
+        assert.strictEquals(readTextFileSync(join(outDir, "app", "async.txt")), "async archive payload");
     });
 });
 
@@ -402,17 +412,17 @@ test("vael:archive blocks zip-slip ../escape traversal and enforces overwrite: f
         const evilTarPath = join(root, "evil.tar");
         const evilZipPath = join(root, "evil.zip");
         const extractDir = join(root, "nested", "extract");
-        mkdir(extractDir, { recursive: true });
-        writeFile(evilTarPath, maliciousTar);
-        writeFile(evilZipPath, maliciousZip);
+        mkdirSync(extractDir, { recursive: true });
+        writeFileSync(evilTarPath, maliciousTar);
+        writeFileSync(evilZipPath, maliciousZip);
 
         assertArchiveError(() => extractSync(evilTarPath, extractDir), "VAEL_ARCHIVE_UNSAFE_PATH");
         assertArchiveError(() => extractSync(evilZipPath, extractDir), "VAEL_ARCHIVE_UNSAFE_PATH");
-        assert.strictEquals(exists(join(root, "nested", "escape.txt")), false);
+        assert.strictEquals(pathExists(join(root, "nested", "escape.txt")), false);
 
         // overwrite: false -> VAEL_ARCHIVE_ALREADY_EXISTS on createSync and extractSync
         const srcFile = join(root, "hello.txt");
-        writeTextFile(srcFile, "hello");
+        writeTextFileSync(srcFile, "hello");
         const archivePath = join(root, "exists.tar.gz");
         createSync(archivePath, [{ path: srcFile, archivePath: "hello.txt" }], { format: "tar.gz" });
 
@@ -426,7 +436,7 @@ test("vael:archive blocks zip-slip ../escape traversal and enforces overwrite: f
         );
 
         const destDir = join(root, "dest");
-        mkdir(destDir, { recursive: true });
+        mkdirSync(destDir, { recursive: true });
         extractSync(archivePath, destDir);
         assertArchiveError(
             () => extractSync(archivePath, destDir, { overwrite: false }),
@@ -467,8 +477,8 @@ test("vael:archive rejects maxTotalBytes and maxCompressionRatio bombs", () => {
 test("vael:archive cross-engine parity, createSync options, sparse arrays, getters, and bounds", () => {
     withTempDir((root) => {
         const pkgDir = join(root, "pkg");
-        mkdir(pkgDir, { recursive: true });
-        writeTextFile(join(pkgDir, "hello.txt"), "hello parity");
+        mkdirSync(pkgDir, { recursive: true });
+        writeTextFileSync(join(pkgDir, "hello.txt"), "hello parity");
 
         // 1. Two-arg createSync infers format from destination extension
         const twoArgPath = join(root, "inferred.tar");

@@ -1,9 +1,19 @@
 import test from "vael:test";
 import assert from "vael:assert";
 import { sleep } from "vael:concurrency";
-import { get as envGet, remove as envRemove, set as envSet } from "vael:env";
+import { get as envGet, rmSync as envRemove, set as envSet } from "vael:env";
 import { spawn, whichSync } from "vael:exec";
-import { exists, mkdir, readTextFile, remove } from "vael:fs";
+import { isNotFoundError, statSync, mkdirSync, readTextFileSync, rmSync } from "vael:fs";
+/** Return whether a path exists; propagate other filesystem errors. */
+function pathExists(path: string): boolean {
+    try {
+        statSync(path);
+        return true;
+    } catch (error) {
+        if (isNotFoundError(error)) return false;
+        throw error;
+    }
+}
 import { DARWIN, FREEBSD, LINUX, UNIX } from "vael:os";
 import { tempDir } from "vael:os/dirs";
 import { join } from "vael:path";
@@ -319,7 +329,7 @@ if (LINUX) {
     const py = whichSync("python3");
     if (py !== null) {
       const dir = join(tempDir(), `vael-sd-${v4()}`);
-      mkdir(dir, { recursive: true });
+      mkdirSync(dir, { recursive: true });
       const sockPath = join(dir, "notify.sock");
       const outPath = join(dir, "msgs.txt");
       const script = [
@@ -343,10 +353,10 @@ if (LINUX) {
         stderr: "piped",
       });
       try {
-        for (let i = 0; i < 100 && !exists(sockPath); i++) {
+        for (let i = 0; i < 100 && !pathExists(sockPath); i++) {
           await sleep(20);
         }
-        assert.strictEquals(exists(sockPath), true, "python notify socket did not appear");
+        assert.strictEquals(pathExists(sockPath), true, "python notify socket did not appear");
         envSet("NOTIFY_SOCKET", sockPath);
         assert.strictEquals(await linuxSystemd.ready(), true);
         assert.strictEquals(linuxSystemd.notifyStatusSync("serving"), true);
@@ -354,7 +364,7 @@ if (LINUX) {
 
         const res = await child.wait();
         assert.strictEquals(res.success, true, `python listener failed code=${res.code}`);
-        const received = readTextFile(outPath);
+        const received = readTextFileSync(outPath);
         assert.ok(received.includes("READY=1"));
         assert.ok(received.includes("STATUS=serving"));
         assert.ok(received.includes("STOPPING=1"));
@@ -369,8 +379,8 @@ if (LINUX) {
         } catch {
           // already exited
         }
-        if (exists(dir)) {
-          remove(dir, { recursive: true });
+        if (pathExists(dir)) {
+          rmSync(dir, { recursive: true });
         }
       }
     } else if (prevNotify !== undefined) {

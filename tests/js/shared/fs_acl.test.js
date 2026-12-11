@@ -3,7 +3,17 @@ import assert from "vael:assert";
 import { tmpdir } from "node:os";
 import { platform } from "vael:os";
 import { join } from "vael:path";
-import { exists, mkdir, remove, writeTextFile } from "vael:fs";
+import { isNotFoundError, statSync, mkdirSync, rmSync, writeTextFileSync } from "vael:fs";
+/** Return whether a path exists; propagate other filesystem errors. */
+function pathExists(path) {
+    try {
+        statSync(path);
+        return true;
+    } catch (error) {
+        if (isNotFoundError(error)) return false;
+        throw error;
+    }
+}
 import { execSync, whichSync } from "vael:exec";
 import { v4 } from "vael:uuid";
 import * as aclMod from "vael:fs/acl";
@@ -35,7 +45,7 @@ const EXPECTED_EXPORTS = [
 
 function withTempDir(fn) {
     const root = join(tmpdir(), `vaeljs-acl-test-${v4()}`);
-    mkdir(root, { recursive: true });
+    mkdirSync(root, { recursive: true });
     let threw = false;
     try {
         return fn(root);
@@ -43,15 +53,15 @@ function withTempDir(fn) {
         threw = true;
         throw err;
     } finally {
-        if (exists(root)) {
+        if (pathExists(root)) {
             if (threw) {
                 try {
-                    remove(root, { recursive: true });
+                    rmSync(root, { recursive: true });
                 } catch {
                     // Never mask the original failure thrown by `fn`.
                 }
             } else {
-                remove(root, { recursive: true });
+                rmSync(root, { recursive: true });
             }
         }
     }
@@ -166,7 +176,7 @@ test("vael:fs/acl.capabilities reports frozen platform capability flags", () => 
 test("vael:fs/acl getModeSync, setModeSync, getAclSync, and setAclSync round-trip on temp file", () => {
     withTempDir((root) => {
         const file = join(root, "acl-target.txt");
-        writeTextFile(file, "acl test payload");
+        writeTextFileSync(file, "acl test payload");
         const caps = capabilities();
 
         if (caps.posixMode) {
@@ -248,7 +258,7 @@ test("vael:fs/acl getModeSync, setModeSync, getAclSync, and setAclSync round-tri
 test("vael:fs/acl xattr operations round-trip or report VAEL_FS_ACL_UNSUPPORTED gracefully", () => {
     withTempDir((root) => {
         const file = join(root, "xattr-target.txt");
-        writeTextFile(file, "xattr test");
+        writeTextFileSync(file, "xattr test");
 
         const attrName = "user.vael_test_attr";
         const attrValue = Uint8Array.from([1, 2, 3, 4, 5]);
@@ -305,7 +315,7 @@ test("vael:fs/acl xattr operations round-trip or report VAEL_FS_ACL_UNSUPPORTED 
 test("vael:fs/acl frozen entries, required booleans, sparse OOM guard, and getter rejection", () => {
     withTempDir((root) => {
         const file = join(root, "acl-parity.txt");
-        writeTextFile(file, "parity");
+        writeTextFileSync(file, "parity");
 
         const caps = capabilities();
         const modeInfo = getModeSync(file);

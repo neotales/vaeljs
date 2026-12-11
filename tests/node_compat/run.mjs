@@ -12,7 +12,17 @@
 
 import { createHash } from "vael:crypto";
 import { execSync } from "vael:exec";
-import { exists, mkdir, readDir, readFile, readTextFile, remove, writeTextFile } from "vael:fs";
+import { isNotFoundError, statSync, mkdirSync, readdirSync, readFileSync, readTextFileSync, rmSync, writeTextFileSync } from "vael:fs";
+/** Return whether a path exists; propagate other filesystem errors. */
+function pathExists(path) {
+    try {
+        statSync(path);
+        return true;
+    } catch (error) {
+        if (isNotFoundError(error)) return false;
+        throw error;
+    }
+}
 import { basename, dirname, join, resolve } from "vael:path";
 import { v4 } from "vael:uuid";
 import { platform as osPlatform, tmpdir as osTmpdir } from "node:os";
@@ -130,13 +140,13 @@ function parseCliArgs(argv, env) {
             if (name.startsWith("vjs-lite")) {
                 opts.liteBin = selfBin;
                 const vjsCandidate = join(siblingDir, name.endsWith(".exe") ? "vjs.exe" : "vjs");
-                if (exists(vjsCandidate)) {
+                if (pathExists(vjsCandidate)) {
                     opts.vjsBin = vjsCandidate;
                 }
             } else {
                 opts.vjsBin = selfBin;
                 const liteCandidate = join(siblingDir, name.endsWith(".exe") ? "vjs-lite.exe" : "vjs-lite");
-                if (exists(liteCandidate)) {
+                if (pathExists(liteCandidate)) {
                     opts.liteBin = liteCandidate;
                 }
             }
@@ -148,7 +158,7 @@ function parseCliArgs(argv, env) {
 
 function collectVendorFiles(dir, relBase = "") {
     const out = [];
-    for (const entry of readDir(dir)) {
+    for (const entry of readdirSync(dir)) {
         const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
         const full = join(dir, entry.name);
         if (entry.isDirectory) {
@@ -162,7 +172,7 @@ function collectVendorFiles(dir, relBase = "") {
 }
 
 function verifyUpstreamLock(manifest) {
-    const lock = JSON.parse(readTextFile(LOCK_PATH));
+    const lock = JSON.parse(readTextFileSync(LOCK_PATH));
     const problems = [];
 
     if (manifest.upstream?.nodeVersion !== lock.node?.tag?.replace(/^v/, "")) {
@@ -184,11 +194,11 @@ function verifyUpstreamLock(manifest) {
     const lockFiles = lock.files ?? {};
     for (const [rel, expectedSha] of Object.entries(lockFiles)) {
         const abs = join(VENDOR_DIR, rel);
-        if (!exists(abs)) {
+        if (!pathExists(abs)) {
             problems.push(`missing vendored file listed in UPSTREAM.lock: ${rel}`);
             continue;
         }
-        const actualSha = createHash("sha256").update(readFile(abs)).digest("hex");
+        const actualSha = createHash("sha256").update(readFileSync(abs)).digest("hex");
         if (actualSha !== expectedSha) {
             problems.push(`SHA-256 mismatch for ${rel}: expected ${expectedSha}, got ${actualSha}`);
         }
@@ -270,7 +280,7 @@ function validateSkipExpectations(manifest) {
 
 function runSingleTest(binPath, testKey, entry) {
     const absTestPath = resolveTestPath(testKey);
-    if (!exists(absTestPath)) {
+    if (!pathExists(absTestPath)) {
         return { status: "failed", infrastructure: true, reason: `test file not found: ${absTestPath}` };
     }
 
@@ -279,7 +289,7 @@ function runSingleTest(binPath, testKey, entry) {
 
     let result;
     try {
-        mkdir(cwd, { recursive: true });
+        mkdirSync(cwd, { recursive: true });
         const args = [...(entry.flags ?? []), ...(entry.mode === "vael-test" ? ["test", absTestPath] : [absTestPath])];
         let out;
         try {
@@ -317,9 +327,9 @@ function runSingleTest(binPath, testKey, entry) {
         }
     } finally {
         try {
-            remove(root, { recursive: true });
+            rmSync(root, { recursive: true });
         } catch (error) {
-            console.error(`[WARN] failed to remove per-test temp root ${root}: ${error?.message ?? error}`);
+            console.error(`[WARN] failed to rmSync per-test temp root ${root}: ${error?.message ?? error}`);
         }
     }
     return result;
@@ -473,7 +483,7 @@ function sortObjectKeys(obj) {
 
 function main() {
     const opts = parseCliArgs(process.argv, process.env);
-    const manifest = JSON.parse(stripJsoncComments(readTextFile(MANIFEST_PATH)));
+    const manifest = JSON.parse(stripJsoncComments(readTextFileSync(MANIFEST_PATH)));
     validateSkipExpectations(manifest);
     const osKey = hostOsKey();
 
@@ -538,10 +548,10 @@ function main() {
 
     if (opts.jsonOut) {
         const outDir = dirname(resolve(opts.jsonOut));
-        if (!exists(outDir)) {
-            mkdir(outDir, { recursive: true });
+        if (!pathExists(outDir)) {
+            mkdirSync(outDir, { recursive: true });
         }
-        writeTextFile(opts.jsonOut, JSON.stringify(scorecard, null, 2) + "\n");
+        writeTextFileSync(opts.jsonOut, JSON.stringify(scorecard, null, 2) + "\n");
     }
 
     if (anyFailure) {

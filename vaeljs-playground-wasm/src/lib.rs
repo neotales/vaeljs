@@ -677,26 +677,27 @@ console.log(b3.byteLength, sha.length, opened.join(","), v4().length, v7().lengt
             "files": {
                 "/main.ts": r#"
 import * as fs from "vael:fs";
+for (const name of ["exists", "remove", "readDir"]) if (name in fs) throw new Error("obsolete export");
 import assert from "vael:assert";
-fs.mkdir("/data");
-fs.writeTextFile("/data/note.txt", "hello");
-fs.writeTextFile("/data/note.txt", " world", { append: true });
-fs.writeFile("/data/raw.bin", new Uint8Array([0xff, 0x00, 0xfe]));
-assert(fs.exists("/data/note.txt") === true);
-assert(fs.readTextFile("/data/note.txt") === "hello world");
-assert(fs.lstat("/data/note.txt").size === 11);
-assert(fs.realpath("./data/note.txt") === "/data/note.txt");
-const entries = fs.readDir("/data");
+fs.mkdirSync("/data");
+fs.writeTextFileSync("/data/note.txt", "hello");
+fs.writeTextFileSync("/data/note.txt", " world", { append: true });
+fs.writeFileSync("/data/raw.bin", new Uint8Array([0xff, 0x00, 0xfe]));
+assert(fs.statSync("/data/note.txt").isFile);
+assert(fs.readTextFileSync("/data/note.txt") === "hello world");
+assert(fs.lstatSync("/data/note.txt").size === 11);
+assert(fs.realpathSync("./data/note.txt") === "/data/note.txt");
+const entries = [...fs.readdirSync("/data")];
 assert(entries.length === 2 && entries[0].name === "note.txt" && entries[1].name === "raw.bin");
 let caughtCode = "";
 try {
-    fs.readTextFile("../etc/passwd");
+    fs.readTextFileSync("../etc/passwd");
 } catch (err) {
     caughtCode = err.code;
 }
 assert(caughtCode === "VAEL_FS_INVALID_PATH");
 try {
-    fs.readTextFile("/data/note.txt", Object.assign(Object.create({ maxBytes: 1 }), {}));
+    fs.readTextFileSync("/data/note.txt", Object.assign(Object.create({ maxBytes: 1 }), {}));
     throw new Error("expected polluted options rejection");
 } catch (err) {
     assert(err instanceof TypeError);
@@ -819,8 +820,8 @@ test("fails", () => { assert(false, "boom"); });
             "entry": "/main.js",
             "files": {
                 "/main.js": r#"
-import { writeTextFile } from "vael:fs";
-writeTextFile("/gen.ts", "(".repeat(70000));
+import { writeTextFileSync } from "vael:fs";
+writeTextFileSync("/gen.ts", "(".repeat(70000));
 await import("/gen.ts");
 "#
             }

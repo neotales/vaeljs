@@ -1358,3 +1358,73 @@ fn failed_parse_worker_command_returns_parser_resource_limit_cleanly() {
     assert_eq!(diags.len(), 1);
     assert_eq!(diags[0]["code"], "parser-resource-limit");
 }
+
+#[test]
+fn fs_parity_exports_and_removed_names() {
+    let dir = TempDir::new().expect("tempdir");
+    vaeljs_dts::write_types_dir(Profile::V8, &dir.path().join(".vael/types")).expect("types");
+    let uri = file_uri(&dir.path().join("main.ts"));
+    let names = ["rm", "rmSync", "isNotFoundError", "open", "FsFile", "walk"];
+    let mut source = String::new();
+    for name in names {
+        source.push_str(&format!("import {{ {name} }} from \"vael:fs\";\n"));
+    }
+    source.push_str("import { remove, exists, readDir } from \"vael:fs\";\n");
+    let mut client = ClientHarness::new();
+    client.send_request("initialize", json!({ "rootUri": file_uri(dir.path()) }));
+    client.send_notification("initialized", json!({}));
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({ "textDocument": {
+            "uri": uri, "languageId": "typescript", "version": 1, "text": source
+        }}),
+    );
+    let mut requests = Vec::new();
+    for (line, name) in names.iter().enumerate() {
+        let position = json!({ "line": line, "character": 10 });
+        let params = json!({ "textDocument": { "uri": uri }, "position": position });
+        let completion = client.send_request("textDocument/completion", params.clone());
+        let hover = client.send_request("textDocument/hover", params.clone());
+        let definition = client.send_request("textDocument/definition", params);
+        requests.push((*name, completion, hover, definition));
+    }
+    client.send_request("shutdown", Value::Null);
+    client.send_notification("exit", Value::Null);
+    let (outcome, messages) = client.run();
+    assert!(outcome.clean_exit);
+    for (name, completion, hover, definition) in requests {
+        let comp = response_by_id(&messages, completion);
+        assert!(
+            comp["result"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["label"] == name),
+            "{name}: {comp}"
+        );
+        let hover = response_by_id(&messages, hover);
+        assert!(
+            hover["result"]["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .contains(name),
+            "{name}: {hover}"
+        );
+        let definition = response_by_id(&messages, definition);
+        assert!(
+            definition["result"]["uri"]
+                .as_str()
+                .unwrap()
+                .ends_with("/vael/fs.d.ts"),
+            "{name}: {definition}"
+        );
+    }
+    let diagnostics = diagnostics_for(&messages, &uri);
+    let text = diagnostics[0]["params"]["diagnostics"].to_string();
+    for name in ["remove", "exists", "readDir"] {
+        assert!(
+            text.contains(&format!("no exported member \\\"{name}\\\"")),
+            "{text}"
+        );
+    }
+}

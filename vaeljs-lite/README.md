@@ -52,10 +52,10 @@ const entries = conn.sftp.readDirSync("/tmp");
 console.log(entries.length);
 ```
 
-**Render Go templates and manage local files (`vael:template` & `vael:fs`).** Compose `text/template` + Sprig helpers with bounded synchronous filesystem operations:
+**Render Go templates and manage local files (`vael:template` & `vael:fs`).** Compose `text/template` + Sprig helpers with async-first filesystem operations and synchronous counterparts:
 
 ```ts
-import { mkdir, readTextFile, remove, writeTextFile } from "vael:fs";
+import { mkdirSync, readTextFileSync, rmSync, writeTextFileSync } from "vael:fs";
 import { createTemplateSet, render } from "vael:template";
 
 console.log(render("Hello, {{ upper .name }}!", { name: "vjs-lite" }));
@@ -64,10 +64,10 @@ const set = createTemplateSet({ htmlEscape: true })
   .add("layout", "<html><body>{{ block \"content\" . }}{{ end }}</body></html>")
   .add("page", "{{ template \"layout\" . }}{{ define \"content\" }}<p>{{ .msg }}</p>{{ end }}");
 
-mkdir("/tmp/vael-lite-demo", { recursive: true });
-writeTextFile("/tmp/vael-lite-demo/index.html", set.render("page", { msg: "<safe>" }));
-console.log(readTextFile("/tmp/vael-lite-demo/index.html"));
-remove("/tmp/vael-lite-demo", { recursive: true });
+mkdirSync("/tmp/vael-lite-demo", { recursive: true });
+writeTextFileSync("/tmp/vael-lite-demo/index.html", set.render("page", { msg: "<safe>" }));
+console.log(readTextFileSync("/tmp/vael-lite-demo/index.html"));
+rmSync("/tmp/vael-lite-demo", { recursive: true });
 ```
 
 **Run isolated `vael:test` suites and emit `.d.ts` declarations.**
@@ -163,3 +163,5 @@ cargo doc -p vaeljs-lite --no-deps
 
 ## Licence 📜
 MIT. See [LICENSE.md](LICENSE.md) and [`vaeljs-lite-core` third-party notices](https://github.com/neotales/vaeljs/blob/dev/vaeljs-lite-core/THIRD_PARTY_NOTICES.md).
+
+`vael:fs` provides async-first I/O and `*Sync` counterparts, including `rm`/`rmSync`, `readdir`/`readdirSync`, `FsFile`, `walk`, `expandGlob`, `writeFileAtomic`/`writeFileAtomicSync`, and the `isNotFoundError`, `isAlreadyExistsError`, and `isPermissionDeniedError` predicates. The wasm32 virtual filesystem exposes the same API, with unsupported native capabilities reported as errors.
