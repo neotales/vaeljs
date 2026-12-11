@@ -207,6 +207,7 @@ mod unix_impl {
     use std::io;
     use std::mem::MaybeUninit;
     use std::ptr;
+    #[cfg(not(feature = "fs"))]
     use std::sync::Mutex;
 
     use super::{GroupEntry, LookupKey, PasswdEntry, UnixError};
@@ -215,6 +216,7 @@ mod unix_impl {
     const MAX_GROUP_COUNT: usize = 65_536;
     const MAX_GROUP_MEMBERS: usize = 65_536;
 
+    #[cfg(not(feature = "fs"))]
     static UMASK_LOCK: Mutex<()> = Mutex::new(());
 
     pub(super) fn uid() -> u32 {
@@ -444,6 +446,9 @@ mod unix_impl {
 
     #[allow(clippy::useless_conversion)]
     pub(super) fn umask(mask: Option<u32>) -> Result<u32, UnixError> {
+        #[cfg(feature = "fs")]
+        let _guard = crate::fs::creation_gate();
+        #[cfg(not(feature = "fs"))]
         let _guard = UMASK_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -451,15 +456,15 @@ mod unix_impl {
             Some(m) => {
                 let raw = libc::mode_t::try_from(m)
                     .map_err(|_| UnixError::InvalidInput("umask out of range"))?;
-                // SAFETY: `umask` is always safe and serialized by `UMASK_LOCK`.
+                // SAFETY: `umask` is always safe and serialized by the mask gate.
                 let prev = unsafe { libc::umask(raw) };
                 Ok(u32::from(prev))
             }
             None => {
-                // Temporarily narrow to 0o077 (never widen!) while reading the current mask.
-                // SAFETY: `umask` is always safe and serialized by `UMASK_LOCK`.
+                // Mask all permission bits while reading the current mask.
+                // SAFETY: `umask` is always safe and serialized by the mask gate.
                 let prev = unsafe {
-                    let cur = libc::umask(0o077);
+                    let cur = libc::umask(0o777);
                     libc::umask(cur);
                     cur
                 };

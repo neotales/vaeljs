@@ -222,9 +222,13 @@ impl FdTable {
         #[cfg(not(unix))]
         let _ = mode;
 
-        let file = opts
-            .open(path)
-            .map_err(|err| map_open_file_error(path, err))?;
+        let result = if create {
+            let _gate = super::creation_gate();
+            opts.open(path)
+        } else {
+            opts.open(path)
+        };
+        let file = result.map_err(|err| map_open_file_error(path, err))?;
 
         let fd = self.allocate_fd().ok_or(FsError::TooLarge {
             limit: self.max_open as u64,
