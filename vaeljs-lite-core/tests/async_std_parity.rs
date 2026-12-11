@@ -377,7 +377,7 @@ await child[Symbol.asyncDispose]();
                 &format!(
                     r#"
 import {{ spawn }} from "vael:exec";
-import {{ writeTextFile }} from "vael:fs";
+import {{ writeTextFileSync as writeTextFile }} from "vael:fs";
 const c = spawn({drop_cmd_js}, {drop_args_js}, {{ stdout: "null", stderr: "null" }});
 if (!Number.isInteger(c.pid) || c.pid <= 0) {{
     throw new Error(`invalid child pid: ${{c.pid}}`);
@@ -689,7 +689,7 @@ if (!execOut.success || execOut.text() !== "parallel-exec") {{
 if (!archiveEntries.some((e) => e.path.endsWith("note.txt"))) {{
     throw new Error("cross-module archive list failed");
 }}
-if (readTextFile({fs_js}) !== "fs-parallel-ok") {{
+if (await readTextFile({fs_js}) !== "fs-parallel-ok") {{
     throw new Error("cross-module fs write/read failed");
 }}
 "#

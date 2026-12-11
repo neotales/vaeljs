@@ -215,6 +215,10 @@ pub(super) struct VaelState {
     /// The frozen public `vael:fs` object, when the feature is selected.
     #[cfg(feature = "vael-fs")]
     pub(super) fs: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(feature = "vael-fs")]
+    pub(super) fs_state: std::sync::Arc<crate::fs::FsState>,
+    #[cfg(any(feature = "vael-fs", feature = "virtual-fs"))]
+    pub(super) fs_signal_hooks: RefCell<Option<Persistent<Object<'static>>>>,
     /// Frozen `vael:fs/acl` object, when `vael-fs` is enabled outside VFS mode.
     #[cfg(feature = "vael-fs")]
     pub(super) fs_acl: RefCell<Option<Persistent<Object<'static>>>>,
@@ -484,6 +488,13 @@ unsafe impl<'js> JsLifetime<'js> for VaelState {
 /// non-configurable. The registry returns the same object for every lookup and
 /// `undefined` for every other string; a non-string name throws the intrinsic
 /// `TypeError`.
+#[cfg_attr(
+    all(feature = "virtual-fs", feature = "vael-test"),
+    expect(
+        clippy::too_many_arguments,
+        reason = "independent optional VFS and test bootstrap inputs coexist in this feature union"
+    )
+)]
 pub(super) fn install<'js>(
     ctx: &Ctx<'js>,
     stdout: Option<&crate::runtime::StdoutSink>,
@@ -888,6 +899,10 @@ pub(super) fn install<'js>(
         #[cfg(feature = "vael-fs")]
         fs: RefCell::new(None),
         #[cfg(feature = "vael-fs")]
+        fs_state: std::sync::Arc::new(crate::fs::FsState::new(worker_env.is_some())),
+        #[cfg(any(feature = "vael-fs", feature = "virtual-fs"))]
+        fs_signal_hooks: RefCell::new(None),
+        #[cfg(feature = "vael-fs")]
         fs_acl: RefCell::new(None),
         #[cfg(feature = "vael-html")]
         html: RefCell::new(None),
@@ -1063,6 +1078,14 @@ pub(super) fn install<'js>(
     )?;
     freeze(ctx, &vael)?;
     ctx.globals().prop("Vael", vael)?;
+    #[cfg(feature = "virtual-fs")]
+    if in_virtual_fs {
+        let module = crate::virtual_fs::object(ctx)?;
+        let state = ctx
+            .userdata::<VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        *state.virtual_fs_obj.borrow_mut() = Some(Persistent::save(ctx, module));
+    }
     Ok(())
 }
 

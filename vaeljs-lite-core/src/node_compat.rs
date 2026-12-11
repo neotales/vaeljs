@@ -7878,6 +7878,41 @@ pub(super) fn install_web_globals<'js>(ctx: &Ctx<'js>) -> Result<()> {
         .ok_or(rquickjs::Error::Unknown)?;
     let root = Object::new(ctx.clone())?;
     root.set("__vaelWebGlobals", state.web_globals.clone().restore(ctx)?)?;
+    #[cfg(any(feature = "vael-fs", feature = "virtual-fs"))]
+    {
+        // Existing bindAbort seam gives the adapter intrinsic slot access
+        // without duck typing, public getters, or AbortSignal source duplication.
+        let bridge: Function = ctx.eval(
+            r#"(bag => {
+            const apply = Reflect.apply, create = Object.create;
+            const hooks = create(null), wrapped = create(null);
+            for (const key of Object.keys(bag)) wrapped[key] = bag[key];
+            const bind = bag.bindAbort;
+            wrapped.bindAbort = (Signal, Controller, add, remove) => {
+                const noop = () => {};
+                hooks.signalBrand = value => {
+                    const valid = add(value, noop);
+                    if (valid) remove(value, noop);
+                    return valid;
+                };
+                hooks.signalSubscribe = (value, callback) => {
+                    add(value, callback);
+                    let active = true;
+                    return () => { if (active) { active = false; remove(value, callback); } };
+                };
+                return apply(bind, undefined, [Signal, Controller, add, remove]);
+            };
+            return { wrapped, hooks };
+        })"#,
+        )?;
+        let pair: Object = bridge.call((state.web_globals.clone().restore(ctx)?,))?;
+        root.set("__vaelWebGlobals", pair.get::<_, Object>("wrapped")?)?;
+        let hooks: Object = pair.get("hooks")?;
+        let fs_state = ctx
+            .userdata::<crate::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        *fs_state.fs_signal_hooks.borrow_mut() = Some(Persistent::save(ctx, hooks));
+    }
     root.set("node:buffer", state.buffer.clone().restore(ctx)?)?;
     root.set("node:url", state.url.clone().restore(ctx)?)?;
     root.set("node:util", state.util.clone().restore(ctx)?)?;

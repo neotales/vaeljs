@@ -145,7 +145,7 @@ fn lite_runtime_exports_match_vaeljs_dts_one_to_one() {
 
     let js = format!(
         r#"
-const {{ writeTextFile }} = Vael.getBuiltInModule("vael:fs");
+const {{ writeTextFileSync: writeTextFile }} = Vael.getBuiltInModule("vael:fs");
 const list = Vael.getBuiltInModulesList();
 const lines = [
     `ENGINE\t${{Vael.engine}}`,

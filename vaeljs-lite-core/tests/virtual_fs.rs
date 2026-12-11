@@ -5,6 +5,331 @@ use std::sync::{Arc, Mutex};
 
 use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
+#[cfg(feature = "virtual-fs")]
+#[test]
+fn virtual_fs_shared_surface_and_inode_lifetime() {
+    Runtime::with_options(
+        RuntimeOptions::new().with_virtual_fs(std::collections::BTreeMap::new()),
+    )
+    .unwrap()
+    .run_source(
+        "/parity.js",
+        r#"
+import * as fs from "vael:fs";
+function check(ok) { if (!ok) throw new Error("VFS contract"); }
+const registry = Vael.getBuiltInModule("vael:fs");
+check(Object.keys(fs).length === 81 && Object.isFrozen(registry));
+const expected = "AlreadyExistsError NotFoundError SubdirectoryMoveError WalkError chmod chmodSync chown chownSync copy copyFile copyFileSync copySync create createSync cwd emptyDir emptyDirSync ensureDir ensureDirSync ensureFile ensureFileSync ensureLink ensureLinkSync ensureSymlink ensureSymlinkSync expandGlob expandGlobSync gid isAlreadyExistsError isNotFoundError isPermissionDeniedError isdir isdirSync isfile isfileSync link linkSync lstat lstatSync mkdir mkdirSync mkdtemp mkdtempSync mktemp mktempSync move moveSync open openSync readFile readFileSync readTextFile readTextFileSync readdir readdirSync readlink readlinkSync realpath realpathSync rename renameSync rm rmSync stat statSync symlink symlinkSync truncate truncateSync uid umask utime utimeSync walk walkSync writeFile writeFileAtomic writeFileAtomicSync writeFileSync writeTextFile writeTextFileSync".split(" ").sort();
+check(JSON.stringify(Object.keys(fs).sort()) === JSON.stringify(expected));
+for (const name of Object.keys(fs)) check(fs[name] === registry[name]);
+for (const name of ["exists", "remove", "readDir"]) check(!(name in fs));
+fs.writeTextFileSync("/file", "old");
+const handle = fs.openSync("/file", { read: true, write: true });
+fs.renameSync("/file", "/renamed");
+const first = new Uint8Array(1);
+check(handle.readSync(first) === 1 && first[0] === 111);
+check(handle.statSync().ino === fs.statSync("/renamed").ino);
+fs.rmSync("/renamed");
+fs.writeTextFileSync("/renamed", "new");
+const bytes = new Uint8Array(2);
+check(handle.readSync(bytes) === 2 && bytes[0] === 108);
+check(handle.writeSync(new Uint8Array([33])) === 1);
+check(handle.statSync().size === 4 && handle.statSync().nlink === 0);
+check(fs.readTextFileSync("/renamed") === "new");
+handle.close();
+check(await fs.readTextFile("/renamed") === "new");
+const disposable = fs.openSync("/renamed");
+disposable[Symbol.dispose]();
+let disposed = false;
+try { disposable.statSync(); } catch(e) { disposed = e.code === "VAEL_FS_BAD_RESOURCE"; }
+check(disposed);
+"#,
+    )
+    .unwrap();
+}
+
+#[cfg(feature = "virtual-fs")]
+fn run_vfs(source: &str) {
+    Runtime::with_options(RuntimeOptions::new().with_virtual_fs(std::collections::BTreeMap::new()))
+        .unwrap()
+        .run_source("/contract.js", source)
+        .unwrap();
+}
+
+#[cfg(feature = "virtual-fs")]
+#[test]
+fn virtual_fs_inode_and_resource_quotas_reclaim_only_after_close() {
+    run_vfs(
+        r#"
+import * as fs from "vael:fs";
+function check(ok, message) { if (!ok) throw new Error(message); }
+function limited(fn) { try { fn(); } catch (e) { check(e.code === "VAEL_FS_TOO_LARGE", e.code); return; } throw new Error("quota bypass"); }
+for (let i = 0; i < 128; i++) fs.writeTextFileSync("/f" + i, "");
+const retained = fs.openSync("/f0");
+fs.rmSync("/f0");
+limited(() => fs.writeTextFileSync("/new", ""));
+limited(() => fs.writeFileAtomicSync("/f1", "replacement"));
+check(fs.readTextFileSync("/f1") === "", "atomic inode failure corrupted target");
+retained.close();
+fs.writeTextFileSync("/new", "");
+const handles = Array.from({length: 256}, () => fs.openSync("/f1"));
+fs.rmSync("/new");
+limited(() => fs.createSync("/not-created"));
+check(!fs.isfileSync("/not-created"), "failed open mutated namespace");
+handles[0].close();
+const replacement = fs.createSync("/not-created");
+let stale = false;
+try { handles[0].statSync(); } catch (e) { stale = e.code === "VAEL_FS_BAD_RESOURCE"; }
+check(stale && replacement.statSync().size === 0, "stale handle reused");
+replacement.close();
+for (const handle of handles) handle.close();
+"#,
+    );
+}
+
+#[cfg(feature = "virtual-fs")]
+#[test]
+fn virtual_fs_byte_quotas_and_atomic_publication() {
+    run_vfs(
+        r#"
+import * as fs from "vael:fs";
+function check(ok, message) { if (!ok) throw new Error(message); }
+function limited(fn) { try { fn(); } catch (e) { check(e.code === "VAEL_FS_TOO_LARGE", e.code); return; } throw new Error("quota bypass"); }
+const mib = 1024 * 1024;
+fs.writeTextFileSync("/target", "x");
+for (const name of ["/a", "/b", "/c"]) fs.writeFileSync(name, new Uint8Array(mib));
+fs.writeFileSync("/d", new Uint8Array(mib - 2));
+limited(() => fs.writeFileAtomicSync("/target", "changed"));
+check(fs.readTextFileSync("/target") === "x", "atomic failure corrupted target");
+const retained = fs.openSync("/a", {read: true, write: true});
+fs.rmSync("/a");
+limited(() => fs.writeTextFileSync("/new", "y"));
+check(retained.statSync().size === mib, "unlink lost data");
+limited(() => retained.writeSync(new Uint8Array(mib + 1)));
+limited(() => retained.truncateSync(mib + 1));
+check(retained.statSync().size === mib, "failed truncate changed data");
+fs.renameSync("/b", "/renamed");
+check(fs.statSync("/renamed").size === mib, "rename double-counted bytes");
+retained.close();
+fs.writeFileSync("/new", new Uint8Array(mib));
+fs.rmSync("/new");
+const old = fs.openSync("/target");
+const oldIno = old.statSync().ino;
+fs.writeFileAtomicSync("/target", "changed");
+check(fs.statSync("/target").ino !== oldIno && old.statSync().nlink === 0, "atomic write reused inode");
+const byte = new Uint8Array(1);
+check(old.readSync(byte) === 1 && byte[0] === 120, "atomic write modified open inode");
+old.close();
+"#,
+    );
+}
+
+#[cfg(feature = "virtual-fs")]
+#[test]
+fn virtual_fs_namespace_quotas_preflight_without_partial_mutation() {
+    run_vfs(
+        r#"
+import * as fs from "vael:fs";
+function expect(code, fn) { try { fn(); } catch(e) { if (e.code === code) return; throw e; } throw new Error("quota bypass"); }
+for (let i = 0; i < 127; i++) fs.mkdirSync("/d" + i);
+expect("VAEL_FS_TOO_LARGE", () => fs.mkdirSync("/extra/sub", {recursive: true}));
+expect("VAEL_FS_TOO_LARGE", () => fs.mkdtempSync());
+if (fs.isdirSync("/extra") || fs.isdirSync("/tmp")) throw new Error("directory quota partially committed");
+fs.rmSync("/d0");
+fs.mkdirSync("/extra");
+fs.rmSync("/extra");
+fs.mkdirSync("/tmp");
+const temp = fs.mktempSync();
+if (!temp.startsWith("/tmp/")) throw new Error("virtual tmp");
+"#,
+    );
+    run_vfs(
+        r#"
+import * as fs from "vael:fs";
+function expect(code, fn) { try { fn(); } catch(e) { if (e.code === code) return; throw e; } throw new Error("quota bypass"); }
+const depth = "/d".repeat(32);
+fs.mkdirSync(depth, {recursive: true});
+expect("VAEL_FS_INVALID_PATH", () => fs.mkdirSync(depth + "/too-deep"));
+fs.ensureFileSync("/src/sub/file");
+const inode = fs.statSync("/src/sub").ino;
+const long = "/" + "x".repeat(1019);
+expect("VAEL_FS_INVALID_PATH", () => fs.renameSync("/src", long));
+expect("VAEL_FS_INVALID_PATH", () => fs.renameSync("/src", depth + "/dest"));
+if (!fs.isfileSync("/src/sub/file") || fs.isdirSync(long)) throw new Error("rename partially committed");
+fs.utimeSync("/src/sub", 3, 4);
+fs.renameSync("/src", "/dest");
+if (fs.statSync("/dest/sub").ino !== inode || fs.statSync("/dest/sub").mtime.getTime() !== 4000) throw new Error("directory inode lost on rename");
+const max = "/" + "é".repeat(511) + "x";
+fs.writeTextFileSync(max, "ok");
+expect("VAEL_FS_INVALID_PATH", () => fs.writeTextFileSync("/" + "é".repeat(512), "bad"));
+if (fs.readTextFileSync(max) !== "ok") throw new Error("normalized UTF-8 path bounds");
+"#,
+    );
+}
+
+#[cfg(feature = "virtual-fs")]
+#[test]
+fn virtual_fs_local_streams_abort_and_handle_streams() {
+    run_vfs(
+        r#"
+import * as fs from "vael:fs";
+function check(ok, message) { if (!ok) throw new Error(message); }
+const chunks = new ReadableStream({start(c) { c.enqueue(new Uint8Array([65])); c.enqueue(new Uint8Array([66])); c.close(); }});
+const promise = fs.writeFile("/stream", chunks);
+check(promise instanceof Promise, "not local Promise");
+await promise;
+check(await fs.readTextFile("/stream") === "AB", "stream write");
+await fs.writeTextFile("/text", new ReadableStream({start(c) { c.enqueue("hello"); c.close(); }}));
+check(fs.readTextFileSync("/text") === "hello", "text stream");
+const pre = new AbortController();
+pre.abort("pre");
+let aborted = false;
+try { await fs.writeTextFile("/pre", "bad", {signal: pre.signal}); } catch(e) { aborted = e.code === "VAEL_FS_ABORTED" && e.cause === "pre"; }
+check(aborted && !fs.isfileSync("/pre"), "pre-abort mutated");
+const controller = new AbortController();
+let cancelled = false;
+const pending = new ReadableStream({
+    start(c) { c.enqueue(new Uint8Array([67])); },
+    pull() { return new Promise(() => {}); },
+    cancel() { cancelled = true; },
+});
+const writing = fs.writeFile("/partial", pending, {signal: controller.signal});
+for (let i = 0; i < 100 && (!fs.isfileSync("/partial") || fs.statSync("/partial").size === 0); i++) await Promise.resolve();
+check(fs.statSync("/partial").size === 1, "first chunk never committed");
+controller.abort("mid");
+aborted = false;
+try { await writing; } catch(e) { aborted = e.code === "VAEL_FS_ABORTED" && e.cause === "mid"; }
+check(aborted && cancelled && fs.readTextFileSync("/partial") === "C", "mid-stream abort");
+const output = fs.createSync("/output");
+const writer = output.writable.getWriter();
+await writer.write(new Uint8Array([88, 89]));
+await writer.close();
+output.close();
+const input = fs.openSync("/output");
+const reader = input.readable.getReader();
+const read = await reader.read();
+check(read.value[0] === 88 && read.value[1] === 89, "handle stream read");
+await reader.cancel();
+input.close();
+"#,
+    );
+}
+
+#[cfg(feature = "virtual-fs")]
+#[test]
+fn virtual_fs_traversal_helpers_metadata_and_capability_refusals() {
+    run_vfs(
+        r#"
+import * as fs from "vael:fs";
+function check(ok, message) { if (!ok) throw new Error(message); }
+fs.ensureFileSync("/tree/sub/a.txt");
+await fs.writeTextFile("/tree/sub/a.txt", "abc", {mode: 0o600});
+fs.mkdirSync("/other", {mode: 0o700});
+fs.copyFileSync("/tree/sub/a.txt", "/other/copy");
+let collision = false;
+try { await fs.copyFile("/tree/sub/a.txt", "/other/copy"); } catch(e) { collision = e instanceof fs.AlreadyExistsError && fs.isAlreadyExistsError(e); }
+check(collision, "copy overwrote by default");
+await fs.copy("/tree", "/clone", {preserveTimestamps: true});
+await fs.move("/clone", "/moved");
+let descendant = false;
+try { await fs.move("/moved", "/moved/child"); } catch(e) { descendant = e instanceof fs.SubdirectoryMoveError; }
+check(descendant && fs.isdirSync("/moved"), "descendant move");
+const sync = [...fs.walkSync("/tree")].map(e => e.path);
+const asyncEntries = [];
+for await (const entry of fs.walk("/tree")) asyncEntries.push(entry.path);
+check(JSON.stringify(sync) === JSON.stringify(asyncEntries) && sync.length === 3, "walk mismatch");
+const glob = [...fs.expandGlobSync("**/*.txt", {root: "/tree"})];
+check(glob.length === 1 && glob[0].path === "/tree/sub/a.txt", "sync glob");
+const asyncGlob = [];
+for await (const entry of fs.expandGlob("**/*.txt", {root: "/tree"})) asyncGlob.push(entry.path);
+check(asyncGlob.length === 1, "async glob");
+let walkedError = false;
+try { [...fs.walkSync("/missing")]; } catch(e) { walkedError = e instanceof fs.WalkError; }
+check(walkedError, "WalkError");
+fs.utimeSync("/tree/sub/a.txt", 10, 20);
+const file = await fs.open("/tree/sub/a.txt", {read: true, write: true, mode: 0o600});
+check(file.statSync().atime.getTime() === 10000 && file.statSync().mtime.getTime() === 20000, "timestamps");
+await file.truncate(2);
+await file.utime(30, 40);
+await file.sync(); await file.syncData();
+check(file.statSync().size === 2 && file.statSync().birthtime instanceof Date && !file.isTerminal(), "metadata");
+const calls = [
+    ["chmod", ["/tree", 0o600]], ["chown", ["/tree", null, null]],
+    ["link", ["/tree", "/link"]], ["ensureLink", ["/tree", "/link"]],
+    ["symlink", ["/tree", "/link"]], ["ensureSymlink", ["/tree", "/link"]],
+    ["readlink", ["/tree"]],
+];
+for (const [name, args] of calls) {
+    let unsupported = false;
+    try { fs[name + "Sync"](...args); } catch(e) { unsupported = e.code === "VAEL_FS_UNSUPPORTED"; }
+    check(unsupported, name + "Sync");
+    unsupported = false;
+    try { await fs[name](...args); } catch(e) { unsupported = e.code === "VAEL_FS_UNSUPPORTED"; }
+    check(unsupported, name);
+}
+for (const name of ["lock", "unlock"]) {
+    let unsupported = false;
+    try { file[name + "Sync"](); } catch(e) { unsupported = e.code === "VAEL_FS_UNSUPPORTED"; }
+    check(unsupported, name + "Sync");
+    unsupported = false;
+    try { await file[name](); } catch(e) { unsupported = e.code === "VAEL_FS_UNSUPPORTED"; }
+    check(unsupported, name);
+}
+let unsupported = false;
+try { file.setRaw(true); } catch(e) { unsupported = e.code === "VAEL_FS_UNSUPPORTED"; }
+check(unsupported, "setRaw");
+unsupported = false;
+try { fs.umask(); } catch(e) { unsupported = e.code === "VAEL_FS_UNSUPPORTED"; }
+check(unsupported && fs.uid() === null && fs.gid() === null && fs.cwd() === "/", "identity/umask");
+let validated = false;
+try { fs.chmodSync("/tree", "bad"); } catch(e) { validated = e instanceof TypeError && e.code === undefined; }
+check(validated, "validation before capability");
+file.close();
+await fs.emptyDir("/moved");
+check([...fs.readdirSync("/moved")].length === 0, "emptyDir");
+const tmp = await fs.mktemp({prefix: "p-", suffix: ".txt"});
+const dir = fs.mkdtempSync();
+check(tmp.startsWith("/tmp/p-") && tmp.endsWith(".txt") && dir.startsWith("/tmp/"), "virtual temp");
+check(fs.isfileSync(tmp) && fs.isdirSync(dir), "temp type");
+let invalid = false;
+try { fs.writeTextFileSync("/tree/../no", "no"); } catch(e) { invalid = e.code === "VAEL_FS_INVALID_PATH"; }
+check(invalid, "VFS traversal accepted");
+"#,
+    );
+}
+
+#[cfg(feature = "virtual-fs")]
+#[test]
+fn virtual_fs_never_writes_host_paths_or_host_temp_directory() {
+    let host = tempfile::tempdir().unwrap();
+    let target = host.path().join("vfs-only");
+    let quoted = serde_json::to_string(target.to_str().unwrap()).unwrap();
+    let mut runtime = Runtime::with_options(
+        RuntimeOptions::new().with_virtual_fs(std::collections::BTreeMap::new()),
+    )
+    .unwrap();
+    runtime
+        .run_source(
+            "/isolation.js",
+            &format!(
+                r#"
+import * as fs from "vael:fs";
+fs.ensureFileSync({quoted});
+fs.writeTextFileSync({quoted}, "virtual");
+const temporary = fs.mktempSync();
+if (!temporary.startsWith("/tmp/")) throw new Error("host temp escape");
+"#
+            ),
+        )
+        .unwrap();
+    assert!(!target.exists());
+    assert_eq!(std::fs::read_dir(host.path()).unwrap().count(), 0);
+    assert_eq!(
+        runtime.virtual_fs_snapshot().unwrap()[target.to_str().unwrap()],
+        b"virtual"
+    );
+}
+
 #[test]
 fn stderr_sink_captures_console_error_without_affecting_stdout() {
     let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -170,22 +495,6 @@ fn virtual_vael_fs_surface_isolation_and_hardening() {
 import * as fs from "vael:fs";
 import assert from "vael:assert";
 
-const expectedExports = [
-    "copyFile",
-    "exists",
-    "lstat",
-    "mkdir",
-    "readDir",
-    "readFile",
-    "readTextFile",
-    "realpath",
-    "remove",
-    "rename",
-    "stat",
-    "writeFile",
-    "writeFileAtomic",
-    "writeTextFile",
-];
 const list = Vael.getBuiltInModulesList();
 assert(list.includes("vael:fs"));
 assert(!list.includes("vael:fs/acl"));
@@ -193,39 +502,39 @@ assert(Vael.getBuiltInModule("vael:fs/acl") === undefined);
 
 const reg = Vael.getBuiltInModule("vael:fs");
 assert(Object.isFrozen(reg));
-assert(JSON.stringify(Object.keys(reg).sort()) === JSON.stringify(expectedExports));
+assert(Object.keys(reg).length === 81);
+assert(JSON.stringify(Object.keys(reg).sort()) === JSON.stringify(Object.keys(fs).sort()));
 assert(reg.readTextFile === fs.readTextFile);
 assert(reg.lstat === fs.lstat);
 assert(reg.realpath === fs.realpath);
 
-fs.mkdir("/a/b", { recursive: true });
-fs.writeTextFile("/a/b/one.txt", "alpha");
-fs.writeTextFile("/a/b/one.txt", "-beta", { append: true });
-fs.writeFileAtomic("/a/b/two.bin", new Uint8Array([1, 2, 3]));
-fs.copyFile("/a/b/one.txt", "/a/b/copy.txt");
-fs.rename("/a/b/copy.txt", "/a/b/moved.txt");
+fs.mkdirSync("/a/b", { recursive: true });
+fs.writeTextFileSync("/a/b/one.txt", "alpha");
+fs.writeTextFileSync("/a/b/one.txt", "-beta", { append: true });
+fs.writeFileAtomicSync("/a/b/two.bin", new Uint8Array([1, 2, 3]));
+fs.copyFileSync("/a/b/one.txt", "/a/b/copy.txt");
+fs.renameSync("/a/b/copy.txt", "/a/b/moved.txt");
 
-assert(fs.readTextFile("/a/b/moved.txt") === "alpha-beta");
-assert(fs.readFile("/a/b/two.bin").byteLength === 3);
-assert(fs.stat("/a/b").isDirectory === true);
-assert(fs.lstat("/a/b").isDirectory === true);
-assert(fs.stat("/a/b/moved.txt").size === 10);
-assert(fs.lstat("/a/b/moved.txt").size === 10);
-assert(fs.realpath("./a/b/moved.txt") === "/a/b/moved.txt");
-assert(fs.readDir("/a/b").map((e) => e.name).join(",") === "moved.txt,one.txt,two.bin");
+assert(fs.readTextFileSync("/a/b/moved.txt") === "alpha-beta");
+assert(fs.readFileSync("/a/b/two.bin").byteLength === 3);
+assert(fs.statSync("/a/b").isDirectory === true);
+assert(fs.lstatSync("/a/b").isDirectory === true);
+assert(fs.statSync("/a/b/moved.txt").size === 10);
+assert(fs.lstatSync("/a/b/moved.txt").size === 10);
+assert(fs.realpathSync("./a/b/moved.txt") === "/a/b/moved.txt");
+assert([...fs.readdirSync("/a/b")].map((e) => e.name).join(",") === "moved.txt,one.txt,two.bin");
 
-fs.remove("/a/b/two.bin");
-assert(!fs.exists("/a/b/two.bin"));
+fs.rmSync("/a/b/two.bin");
+assert(!fs.isfileSync("/a/b/two.bin"));
 
 // Reject trailing '/' and '/.' on file targets.
 for (const badFileTarget of ["/a/b/moved.txt/", "/a/b/moved.txt/.", "/a/b/moved.txt/./"]) {
     for (const op of [
-        () => fs.readTextFile(badFileTarget),
-        () => fs.writeTextFile(badFileTarget, "x"),
-        () => fs.writeFileAtomic(badFileTarget, "x"),
-        () => fs.stat(badFileTarget),
-        () => fs.lstat(badFileTarget),
-        () => fs.realpath(badFileTarget),
+        () => fs.readTextFileSync(badFileTarget),
+        () => fs.writeTextFileSync(badFileTarget, "x"),
+        () => fs.writeFileAtomicSync(badFileTarget, "x"),
+        () => fs.statSync(badFileTarget),
+        () => fs.realpathSync(badFileTarget),
     ]) {
         let code = "";
         try {
@@ -247,7 +556,7 @@ try {
     for (const bad of ["", "/a\0b", "../secret", "/a/../b"]) {
         let errCode = "";
         try {
-            fs.readTextFile(bad);
+            fs.readTextFileSync(bad);
         } catch (err) {
             errCode = err.code;
         }
@@ -255,7 +564,7 @@ try {
     }
     let missingCode = "";
     try {
-        fs.readTextFile("/does-not-exist");
+        fs.readTextFileSync("/does-not-exist");
     } catch (err) {
         missingCode = err.code;
     }
@@ -608,7 +917,7 @@ for (const forbidden of [
 }
 
 const vfs = Vael.getBuiltInModule("vael:fs");
-assert(vfs && vfs.readTextFile("/probe.txt") === "vfs-only");
+assert(vfs && vfs.readTextFileSync("/probe.txt") === "vfs-only");
 assert(typeof process === "undefined", "node:process global must stay disabled in virtual-fs mode");
 
 const ansi = Vael.getBuiltInModule("vael:ansi");

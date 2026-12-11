@@ -602,6 +602,49 @@ struct ResolvedUint8Buffer<'js> {
     is_shared: bool,
 }
 
+/// Construct a pristine intrinsic view without consulting caller properties or
+/// species. The backing-store root remains live through the native constructor.
+#[cfg(any(feature = "vael-fs", feature = "virtual-fs"))]
+pub(super) fn fs_uint8_alias<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    copy: bool,
+) -> Result<Value<'js>> {
+    if unsafe { qjs::JS_IsProxy(value.as_raw()) } {
+        return Err(Exception::throw_type(ctx, "Expected Uint8Array"));
+    }
+    let view = resolve_uint8_array_buffer(ctx, value, "Expected Uint8Array", |ctx| {
+        Exception::throw_type(ctx, "Detached or out of bounds buffer")
+    })?;
+    if view.is_shared {
+        return Err(Exception::throw_type(ctx, "Shared buffer unsupported"));
+    }
+    if copy {
+        // SAFETY: validated range, no JS runs while borrowed.
+        let data =
+            unsafe { &std::slice::from_raw_parts(view.ptr, view.buf_size)[view.offset..view.end] };
+        return Ok(TypedArray::new_copy(ctx.clone(), data)?.into_value());
+    }
+    let mut args = [
+        view._buf.as_raw(),
+        Value::new_float(ctx.clone(), view.offset as f64).as_raw(),
+        Value::new_float(ctx.clone(), (view.end - view.offset) as f64).as_raw(),
+    ];
+    // SAFETY: borrowed arguments are rooted above; constructor consumes none.
+    let raw = unsafe {
+        qjs::JS_NewTypedArray(
+            ctx.as_raw().as_ptr(),
+            3,
+            args.as_mut_ptr(),
+            qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8,
+        )
+    };
+    if unsafe { qjs::JS_IsException(raw) } {
+        return Err(rquickjs::Error::Exception);
+    }
+    Ok(unsafe { Value::from_raw(ctx.clone(), raw) })
+}
+
 #[cfg(any(
     feature = "vael-archive",
     feature = "vael-keepass",

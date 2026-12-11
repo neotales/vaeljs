@@ -2047,6 +2047,16 @@ impl Runtime {
                 crate::intl_segmenter::install(&ctx)?;
                 install_prepare_stack_trace(&ctx)?;
                 callbacks.init_intrinsics(&ctx)?;
+                #[cfg(feature = "vael-fs")]
+                {
+                    let state = ctx
+                        .userdata::<crate::vael::VaelState>()
+                        .ok_or(rquickjs::Error::Unknown)?;
+                    if !state.in_virtual_fs {
+                        let module = crate::fs::object(&ctx)?;
+                        *state.fs.borrow_mut() = Some(Persistent::save(&ctx, module));
+                    }
+                }
                 ctx.store_userdata(crate::host_bridge::HostBridgeUserdata {
                     plugins: host_plugins,
                     shared: callbacks.clone(),
@@ -3726,6 +3736,14 @@ impl Drop for Runtime {
         // Clear all Persistent roots and cancel/abort background work while the
         // QuickJS Context and Runtime are still alive.
         self.reactor.borrow_mut().shutdown_and_clear();
+        #[cfg(feature = "vael-fs")]
+        if let Some(context) = &self.context {
+            context.with(|ctx| {
+                if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
+                    state.fs_state.close_all();
+                }
+            });
+        }
         self.callbacks.clear();
         self.loaded_namespaces.clear();
         self.rejections.borrow_mut().clear();

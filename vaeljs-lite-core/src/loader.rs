@@ -2399,11 +2399,11 @@ impl Loader for FileLoader {
         }
         #[cfg(feature = "virtual-fs")]
         if self.virtual_fs.is_some() && name == crate::virtual_fs::SPECIFIER {
-            return Module::declare_def::<crate::virtual_fs::VirtualFsModule, _>(ctx.clone(), name);
+            return Module::declare(ctx.clone(), name, vaeljs_builtins::fs::ESM_JS);
         }
         #[cfg(feature = "vael-fs")]
         if name == vaeljs_std::fs::SPECIFIER {
-            return Module::declare_def::<crate::fs::FsModule, _>(ctx.clone(), name);
+            return Module::declare(ctx.clone(), name, vaeljs_builtins::fs::ESM_JS);
         }
         #[cfg(feature = "vael-fs")]
         if name == crate::fs_acl::SPECIFIER {
