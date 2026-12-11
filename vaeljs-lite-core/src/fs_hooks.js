@@ -1,4 +1,4 @@
-(function prepareFsHost(host) {
+(function prepareFsHost(host, web, virtualFs) {
     "use strict";
     const apply = Reflect.apply;
     const descriptor = Object.getOwnPropertyDescriptor;
@@ -20,10 +20,10 @@
         }
         return copy ? nativeBytes(alias, true) : alias;
     };
-    const URLCtor = globalThis.URL;
-    const Signal = globalThis.AbortSignal;
-    const Readable = globalThis.ReadableStream;
-    const Writable = globalThis.WritableStream;
+    const URLCtor = web.URL;
+    const Signal = web.AbortSignal;
+    const Readable = web.ReadableStream;
+    const Writable = web.WritableStream;
     const fields = ["protocol", "username", "password", "hostname", "port", "pathname", "search", "hash"];
     const urlGetters = URLCtor && fields.map(name => descriptor(URLCtor.prototype, name).get);
     host.urlParts = value => {
@@ -52,7 +52,7 @@
     const locked = Readable && descriptor(Readable.prototype, "locked").get;
     const getReader = Readable && Readable.prototype.getReader;
     // Capture reader methods from the intrinsic prototype, not a caller's reader.
-    const readerProto = Readable && globalThis.ReadableStreamDefaultReader.prototype;
+    const readerProto = Readable && web.ReadableStreamDefaultReader.prototype;
     const read = readerProto && readerProto.read;
     const cancel = readerProto && readerProto.cancel;
     const release = readerProto && readerProto.releaseLock;
@@ -80,19 +80,37 @@
     host.WritableStream = Writable || unavailable;
     host.disposeSymbol = Symbol.dispose || Symbol("dispose");
     const asynchronous = host.async;
-    const resolve = host.path.resolve;
+    const cwd = host.sync;
+    const parse = host.path.parse;
+    const exec = Function.prototype.call.bind(RegExp.prototype.exec);
+    const slice = Function.prototype.call.bind(String.prototype.slice);
+    const lower = Function.prototype.call.bind(String.prototype.toLowerCase);
+    function anchorIteratorPath(path) {
+        if (!host.isWindows) {
+            if (path[0] === "/") return path;
+            const base = cwd("cwd", create(null));
+            return base + (base[base.length - 1] === "/" ? "" : "/") + path;
+        }
+        if (exec(/^(?:[/\\]{2}|[a-z]:[/\\])/i, path)) return path;
+        const base = cwd("cwd", create(null));
+        if (exec(/^[a-z]:/i, path)) {
+            const drive = slice(path, 0, 2);
+            const directory = lower(slice(base, 0, 2)) === lower(drive) ? base : drive;
+            return directory + (exec(/[/\\]$/, directory) ? "" : "\\") + slice(path, 2);
+        }
+        if (exec(/^[/\\]/, path)) return parse(base).root + slice(path, 1);
+        return base + (exec(/[/\\]$/, base) ? "" : "\\") + path;
+    }
     host.async = (op, request, cancellation) => {
         if (streamOpening) {
             streamOpening = false;
             if (op === "open") request.streamOpen = true;
         }
-        // Traversal effects and temp-dir options also enter here. Snapshot cwd
-        // on the engine thread, not later on a worker; symlink text is literal.
-        if (request.path !== undefined && op !== "symlink" && op !== "ensureSymlink") {
-            request.path = resolve(request.path);
+        // The facade already anchors ordinary requests, including both
+        // operands and temp dirs. Iterator effects can still be relative.
+        if (!virtualFs && (op === "directoryOpen" || op === "lstat" || op === "stat" || op === "realpath")) {
+            request.path = anchorIteratorPath(request.path);
         }
-        if (request.to !== undefined) request.to = resolve(request.to);
-        if (request.options?.dir !== undefined) request.options.dir = resolve(request.options.dir);
         return asynchronous(op, request, cancellation);
     };
     const resourceAsync = host.resourceAsync;

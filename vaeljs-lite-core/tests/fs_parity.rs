@@ -280,18 +280,129 @@ fn no_node_compat_keeps_native_fs_and_refuses_fake_intrinsics() {
     use vaeljs_lite_core::RuntimeOptions;
     let dir = tempfile::tempdir().unwrap();
     let path = serde_json::to_string(dir.path().join("data").to_str().unwrap()).unwrap();
-    Runtime::with_options(RuntimeOptions::new().with_node_compat(false)).unwrap()
-        .run_source("fs-no-node.js", &format!(r#"
+    Runtime::with_options(RuntimeOptions::new().with_node_compat(false))
+        .unwrap()
+        .run_source(
+            "fs-no-node.js",
+            &format!(
+                r#"
             import * as fs from "vael:fs";
             const p = {path};
-            if (typeof URL !== "undefined" || typeof ReadableStream !== "undefined") throw Error("globals");
+            for (const name of ["URL", "ReadableStream", "WritableStream", "AbortSignal"]) {{
+                if (globalThis[name] !== undefined) throw Error("unexpected global: " + name);
+            }}
             await fs.writeTextFile(p, "no-node");
-            if (await fs.readTextFile(p) !== "no-node") throw Error("read");
-            const f = fs.openSync(p);
-            try {{ f.readable; throw Error("accepted"); }}
-            catch(e) {{ if(e.code !== "VAEL_FS_UNSUPPORTED") throw e; }}
-            f.close();
-        "#)).unwrap();
+            const input = fs.openSync(p);
+            const reader = input.readable.getReader();
+            const {{value}} = await reader.read();
+            if (String.fromCharCode(...value) !== "no-node") throw Error("stream read");
+            await reader.cancel();
+            input.close();
+            const output = fs.createSync(p + "-out");
+            const writer = output.writable.getWriter();
+            await writer.write(value);
+            await writer.close();
+            output.close();
+            if (await fs.readTextFile(p + "-out") !== "no-node") throw Error("stream write");
+            for (const impostor of [{{protocol: "file:", pathname: p}}, Object.create(null)]) {{
+                try {{ fs.readFileSync(impostor); }} catch (e) {{
+                    if (e instanceof TypeError) continue;
+                    throw e;
+                }}
+                throw Error("accepted fake URL");
+            }}
+        "#
+            ),
+        )
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_and_async_paths_preserve_symlink_parent_lookup() {
+    run(r#"
+        fs.mkdirSync(root + "/real/nested", {recursive: true});
+        fs.symlinkSync(root + "/real/nested", root + "/alias");
+        const through = root + "/alias/../marker";
+        fs.writeTextFileSync(root + "/real/marker", "physical");
+        fs.writeTextFileSync(root + "/marker", "lexical");
+        assert(fs.readTextFileSync(through) === "physical", "sync target");
+        assert(await fs.readTextFile(through) === "physical", "async target");
+        const names = [];
+        for await (const entry of fs.readdir(root + "/alias/..")) names.push(entry.name);
+        assert(names.includes("nested") && !names.includes("alias"), "async directory target");
+        await fs.rename(through, root + "/alias/../renamed");
+        assert(fs.readTextFileSync(root + "/real/renamed") === "physical", "async destination");
+        assert(fs.readTextFileSync(root + "/marker") === "lexical", "untouched sibling");
+    "#);
+}
+
+#[test]
+fn whole_file_reads_can_exceed_staging_limit() {
+    run(r#"
+        const size = 33 * 1024 * 1024;
+        fs.createSync(p).close();
+        fs.truncateSync(p, size);
+        for (const options of [undefined, {maxBytes: size}]) {
+            assert(fs.readFileSync(p, options).byteLength === size, "sync size");
+            assert((await fs.readFile(p, options)).byteLength === size, "async size");
+        }
+        code(() => fs.readFileSync(p, {maxBytes: size - 1}), "VAEL_FS_TOO_LARGE");
+        await rejects(() => fs.readFile(p, {maxBytes: size - 1}), "VAEL_FS_TOO_LARGE");
+        // The async write still owns its staged bytes until JS delivery,
+        // regardless of whether its worker has already finished.
+        fs.writeTextFileSync(p + "-short", "x");
+        const writing = fs.writeFile(p + "-busy", new Uint8Array(32 * 1024 * 1024 - 1));
+        assert(fs.readTextFileSync(p + "-short") === "x", "charge only bytes returned by a short read");
+        code(() => fs.readFileSync(p), "VAEL_FS_TOO_LARGE");
+        code(() => fs.writeTextFileSync(p + "-second", "xx"), "VAEL_FS_TOO_LARGE");
+        await writing;
+        assert((await fs.readFile(p)).byteLength === size, "exclusive lane recovers");
+    "#);
+}
+
+#[test]
+fn native_handles_cursors_and_temporary_files_share_slots() {
+    run(r#"
+        fs.writeTextFileSync(p, "source");
+        const files = Array.from({length: 256}, () => fs.openSync(p));
+        try {
+            code(() => fs.readdirSync(root).next(), "VAEL_FS_TOO_LARGE");
+            await rejects(() => fs.readdir(root).next(), "VAEL_FS_TOO_LARGE");
+            code(() => fs.mktempSync({dir: root}), "VAEL_FS_TOO_LARGE");
+            files.pop().close();
+            code(() => fs.copyFileSync(p, p + "-copy"), "VAEL_FS_TOO_LARGE");
+            assert(!fs.isfileSync(p + "-copy"), "copy must not start without both slots");
+            assert([...fs.readdirSync(root)].length === 1, "cursor can reuse a slot");
+            files.pop().close();
+            fs.copyFileSync(p, p + "-copy");
+            assert(fs.readTextFileSync(p + "-copy") === "source", "copy releases both slots");
+        } finally {
+            for (const file of files) file.close();
+        }
+    "#);
+}
+
+#[test]
+fn options_reject_reprototyped_exotics_without_invoking_getters() {
+    run(r#"
+        fs.writeTextFileSync(p, "ok");
+        let invoked = false;
+        function typeError(fn) {
+            try { fn(); } catch (e) { if (e instanceof TypeError) return; throw e; }
+            throw Error("Expected TypeError");
+        }
+        for (const options of [new Map(), new Date(), /x/, Promise.resolve()]) {
+            Object.setPrototypeOf(options, null);
+            typeError(() => fs.readFileSync(p, options));
+        }
+        const options = Object.create(null, {
+            [Symbol.toStringTag]: {get() { invoked = true; return "Object"; }}
+        });
+        typeError(() => fs.readFileSync(p, options));
+        assert(!invoked, "must not consult toStringTag");
+        assert(fs.readTextFileSync(p, Object.create(null)) === "ok");
+    "#);
 }
 
 #[cfg(all(unix, feature = "node-compat", feature = "timers"))]
@@ -455,4 +566,35 @@ fn worker_process_context_may_query_but_not_mutate_umask() {
             if (!result) throw Error("worker authority");
             await worker.terminate();
         "#).unwrap();
+}
+
+#[cfg(all(unix, feature = "node-compat", feature = "vael-unix"))]
+#[test]
+fn worker_unix_user_may_query_but_not_mutate_umask() {
+    use vaeljs_lite_core::RuntimeOptions;
+    Runtime::with_options(RuntimeOptions::new().with_worker_host(true))
+        .unwrap()
+        .run_source(
+            "unix-user-worker.js",
+            r#"
+            import {Worker} from "node:worker_threads";
+            const worker = new Worker(`
+                import {parentPort} from "node:worker_threads";
+                import {umask} from "vael:unix/user";
+                const current = umask();
+                let refused = false;
+                try {
+                    const previous = umask(0o027);
+                    umask(previous);
+                } catch (e) { refused = e.code === "VAEL_UNIX_PERMISSION_DENIED"; }
+                parentPort.postMessage(Number.isInteger(current) && refused && umask() === current);
+            `, {eval: true});
+            const result = await new Promise((resolve, reject) => {
+                worker.once("message", resolve); worker.once("error", reject);
+            });
+            await worker.terminate();
+            if (!result) throw Error("worker Unix user umask authority");
+        "#,
+        )
+        .unwrap();
 }

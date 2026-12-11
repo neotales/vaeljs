@@ -76,7 +76,14 @@ const handles = Array.from({length: 256}, () => fs.openSync("/f1"));
 fs.rmSync("/new");
 limited(() => fs.createSync("/not-created"));
 check(!fs.isfileSync("/not-created"), "failed open mutated namespace");
+limited(() => fs.readdirSync("/").next());
+try { await fs.readdir("/").next(); throw new Error("async cursor quota bypass"); }
+catch (e) { check(e.code === "VAEL_FS_TOO_LARGE", e.code); }
+limited(() => fs.mktempSync());
+check(!fs.isdirSync("/tmp"), "failed mktemp mutated namespace");
 handles[0].close();
+limited(() => fs.copyFileSync("/f1", "/copy"));
+check([...fs.readdirSync("/")].length > 0, "cursor quota did not recover");
 const replacement = fs.createSync("/not-created");
 let stale = false;
 try { handles[0].statSync(); } catch (e) { stale = e.code === "VAEL_FS_BAD_RESOURCE"; }
@@ -169,11 +176,55 @@ if (fs.readTextFileSync(max) !== "ok") throw new Error("normalized UTF-8 path bo
 
 #[cfg(feature = "virtual-fs")]
 #[test]
+fn virtual_fs_copy_refuses_an_existing_root_without_mutation() {
+    run_vfs(
+        r#"
+import * as fs from "vael:fs";
+fs.mkdirSync("/src");
+fs.mkdirSync("/empty");
+fs.ensureFileSync("/occupied/old");
+fs.writeTextFileSync("/file", "old");
+function noOverwrite(destination) {
+    const before = fs.statSync(destination);
+    try { fs.copySync("/src", destination); }
+    catch (e) {
+        if (!(e instanceof fs.AlreadyExistsError)) throw e;
+        const after = fs.statSync(destination);
+        if (after.ino !== before.ino || after.mtime.getTime() !== before.mtime.getTime()) {
+            throw new Error("copy changed destination metadata");
+        }
+        return;
+    }
+    throw new Error("copy accepted an existing root");
+}
+for (const destination of ["/empty", "/occupied", "/file"]) noOverwrite(destination);
+fs.writeTextFileSync("/src/new", "new");
+for (const destination of ["/empty", "/occupied", "/file"]) noOverwrite(destination);
+if ([...fs.readdirSync("/empty")].length || [...fs.readdirSync("/occupied")].length !== 1 ||
+    fs.readTextFileSync("/file") !== "old") throw new Error("copy changed destination contents");
+fs.copySync("/src", "/occupied", {overwrite: true});
+if (!fs.isfileSync("/occupied/old") || fs.readTextFileSync("/occupied/new") !== "new") {
+    throw new Error("explicit overwrite did not merge directories");
+}
+"#,
+    );
+}
+
+#[cfg(feature = "virtual-fs")]
+#[test]
 fn virtual_fs_local_streams_abort_and_handle_streams() {
     run_vfs(
         r#"
 import * as fs from "vael:fs";
 function check(ok, message) { if (!ok) throw new Error(message); }
+for (const name of ["URL", "ReadableStream", "WritableStream", "AbortSignal"]) {
+    check(globalThis[name] === undefined, "unexpected global: " + name);
+}
+const seed = fs.createSync("/seed");
+seed.close();
+const inputStream = fs.openSync("/seed");
+const ReadableStream = inputStream.readable.constructor;
+inputStream.close();
 const chunks = new ReadableStream({start(c) { c.enqueue(new Uint8Array([65])); c.enqueue(new Uint8Array([66])); c.close(); }});
 const promise = fs.writeFile("/stream", chunks);
 check(promise instanceof Promise, "not local Promise");

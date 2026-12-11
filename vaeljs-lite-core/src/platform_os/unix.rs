@@ -350,7 +350,12 @@ pub(crate) fn user_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
                     "mask is out of range",
                 )? as u32),
             };
-            let prev = user::umask(mask).map_err(|e| throw_unix_err(&ctx, &e))?;
+            let is_worker = ctx
+                .userdata::<crate::vael::VaelState>()
+                .ok_or(rquickjs::Error::Unknown)?
+                .is_worker;
+            let prev =
+                user::umask_for_role(is_worker, mask).map_err(|e| throw_unix_err(&ctx, &e))?;
             Ok(f64::from(prev))
         },
     )?;
