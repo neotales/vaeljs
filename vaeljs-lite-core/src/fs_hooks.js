@@ -1,4 +1,4 @@
-(function prepareFsHost(host, web, virtualFs) {
+function prepareFsHost(host, web, virtualFs) {
     "use strict";
     const apply = Reflect.apply;
     const descriptor = Object.getOwnPropertyDescriptor;
@@ -128,4 +128,4 @@
         return result;
     };
     return freeze(host);
-})
+}

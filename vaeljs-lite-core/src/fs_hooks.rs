@@ -149,7 +149,7 @@ fn install_with_web<'js>(
     host.set("bytes", Function::new(ctx.clone(), bytes)?)?;
     host.set("encode", Function::new(ctx.clone(), encode)?)?;
     host.set("decode", Function::new(ctx.clone(), decode)?)?;
-    let prepare: Function = ctx.eval(include_str!("fs_hooks.js"))?;
+    let prepare: Function = ctx.eval(concat!("(", include_str!("fs_hooks.js"), "\n)"))?;
     let host: Object = prepare.call((host, constructors, virtual_fs))?;
     let factory: Function = ctx.eval(vaeljs_builtins::fs::FACADE_JS)?;
     factory.call((host,))

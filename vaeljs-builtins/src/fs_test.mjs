@@ -701,7 +701,7 @@ test("FsFile: shared, detached, resizable, forged and oversized byte inputs", as
         assert.throws(() => file.readSync(value), TypeError);
         await assert.rejects(file.write(value), TypeError);
     }
-    if (typeof ArrayBuffer.prototype.resize === "function") assert.throws(() => file.readSync(new Uint8Array(new ArrayBuffer(1, { maxByteLength: 2 }))), TypeError);
+    if (typeof ArrayBuffer.prototype.resize === "function") assert.throws(() => file.readSync(new Uint8Array(Reflect.construct(ArrayBuffer, [1, { maxByteLength: 2 }]))), TypeError);
     assert.throws(() => file.readSync(new Uint8Array(1048577)), coded("TOO_LARGE"));
     file.close();
 });
