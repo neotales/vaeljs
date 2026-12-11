@@ -785,6 +785,23 @@ test("walk: followed cycles, logical aliases, canonical dedup", async () => {
     assert.equal(new Set(canonical).size, canonical.length);
     assert.ok(canonical.length < 12);
 });
+test("walk: canonical directory dedup through a symlinked root ancestor", async () => {
+    const f = fixture();
+    f.link("/var", "/private/var");
+    f.dir("/private/var/root");
+    f.dir("/private/var/root/sub");
+    f.link("/private/var/root/sub/loop", "/private/var/root");
+
+    const root = "/var/root";
+    const opts = { followSymlinks: true, maxDepth: 2 };
+    const expected = [root, root + "/sub"];
+    assert.deepEqual(paths([...f.fs.walkSync(root, opts)]), expected);
+    assert.deepEqual(paths(await collect(f.fs.walk(root, opts))), expected);
+    assert.deepEqual(paths([...f.fs.walkSync(root, { ...opts, match: [/^\/private\//] })]),
+        ["/private/var/root"]);
+    assert.deepEqual(paths([...f.fs.walkSync(root, { followSymlinks: true, canonicalize: false })]),
+        [...expected, root + "/sub/loop"]);
+});
 test("walk: WalkError once with root/cause, dangling link and validation unwrapped", async () => {
     const f = fixture(); f.link("bad", "missing");
     assert.throws(() => [...f.fs.walkSync("/root", { followSymlinks: true })], error =>

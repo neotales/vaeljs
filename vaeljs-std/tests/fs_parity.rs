@@ -972,12 +972,13 @@ mod unix {
 
     #[test]
     fn fifo_wait_does_not_hold_the_creation_gate() {
-        use rustix::fs::{CWD, Mode, OFlags, mkfifoat, openat};
-        use std::{sync::mpsc, thread, time::Duration};
+        use rustix::fs::{CWD, Mode, OFlags, openat};
+        use std::{process::Command, sync::mpsc, thread, time::Duration};
 
         let d = tempfile::tempdir().unwrap();
         let fifo = d.path().join("fifo");
-        mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR).unwrap();
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success());
         let (starting, started) = mpsc::channel();
         let (done, finished) = mpsc::channel();
         let writer = thread::spawn({

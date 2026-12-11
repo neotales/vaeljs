@@ -405,8 +405,27 @@ fn whole_file_reads_can_exceed_staging_limit() {
     "#);
 }
 
+#[cfg(all(unix, feature = "vael-unix"))]
+fn ensure_nofile_capacity() {
+    use vaeljs_std::unix::rlimit::{self, Resource};
+
+    // Leave room for runtime descriptors above the 256 filesystem slots.
+    const TARGET_NOFILE: u64 = 1024;
+    let current = rlimit::get(Resource::NoFile).expect("read RLIMIT_NOFILE");
+    if current.soft.is_some_and(|soft| soft < TARGET_NOFILE) {
+        let target = current
+            .hard
+            .map_or(TARGET_NOFILE, |hard| hard.min(TARGET_NOFILE));
+        rlimit::set(Resource::NoFile, Some(target), current.hard)
+            .expect("raise soft RLIMIT_NOFILE");
+    }
+}
+
 #[test]
 fn native_handles_cursors_and_temporary_files_share_slots() {
+    #[cfg(all(unix, feature = "vael-unix"))]
+    ensure_nofile_capacity();
+
     run(r#"
         fs.writeTextFileSync(p, "source");
         const files = Array.from({length: 256}, () => fs.openSync(p));

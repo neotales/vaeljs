@@ -800,8 +800,10 @@ function installFs(host) {
     }
     function* walkEffects(root, opts, prune, budget = { count: 0 }, missing = false, initialMeta) {
         const maxDepth = opts.maxDepth ?? 64;
+        const canonicalize = opts.followSymlinks && opts.canonicalize !== false;
         const visited = new NativeSet();
         const emitted = new NativeSet();
+        const emittedDirs = new NativeSet();
         // Glob matching retains its lexical paths; walk preserves native traversal.
         const preserveParents = root.nativeLookup && hasParentSegment(root.path);
         const stack = record([{ path: root.path, lookup: root.lookup, depth: 0, canonicalPath: undefined }]);
@@ -815,34 +817,44 @@ function installFs(host) {
                     else meta = yield ["lstat", { path: current.lookup, options: {} }];
                 }
                 catch (error) { if (missing && isNotFoundError(error)) continue; throw error; }
+                const canonicalLink = meta.isSymlink && canonicalize;
                 let emittedPath = current.canonicalPath ?? current.path;
                 if (meta.isSymlink && opts.followSymlinks) {
                     try { meta = yield ["stat", { path: current.lookup, options: {} }]; }
                     catch (error) { if (missing && isNotFoundError(error)) continue; throw error; }
-                    if (opts.canonicalize !== false) emittedPath = yield ["realpath", { path: current.lookup, options: {} }];
+                    if (canonicalLink) emittedPath = yield ["realpath", { path: current.lookup, options: {} }];
                 }
                 const entry = dirEntry({
                     name: pathOps.basename(emittedPath) || emittedPath,
                     isFile: meta.isFile, isDirectory: meta.isDirectory, isSymlink: meta.isSymlink,
                 }, emittedPath);
                 if ((opts.skip && matchesRegex(opts.skip, emittedPath)) || (prune && prune(entry, current.path))) continue;
+                const hardDepth = current.depth === 64 && maxDepth > 64;
+                const descend = entry.isDirectory && (current.depth < minimum(maxDepth, 64) || hardDepth);
+                let dirIdentity;
+                if (entry.isDirectory && opts.followSymlinks && (canonicalize || descend)) {
+                    const d = descriptor(meta, "identity");
+                    dirIdentity = d && own(d, "value") ? d.value : undefined;
+                    if (typeof dirIdentity !== "string" || !dirIdentity) {
+                        dirIdentity = canonicalLink ? emittedPath : yield ["realpath", { path: current.lookup, options: {} }];
+                    }
+                    if (typeof dirIdentity !== "string" || !dirIdentity) throw failure("UNSUPPORTED");
+                }
                 const include = entry.isDirectory ? opts.includeDirs !== false : entry.isSymlink ? opts.includeSymlinks !== false : opts.includeFiles !== false;
                 const extension = !opts.exts || arraySome(opts.exts, ext => endsWith(emittedPath, startsWith(ext, ".") ? ext : "." + ext));
                 const match = !opts.match || matchesRegex(opts.match, emittedPath);
-                if (include && extension && match && !(opts.followSymlinks && opts.canonicalize !== false && setHas(emitted, emittedPath))) {
+                // A symlink in an ancestor can give the same directory two display paths.
+                const duplicateCanonical = canonicalize &&
+                    (setHas(emitted, emittedPath) || (entry.isDirectory && setHas(emittedDirs, dirIdentity)));
+                if (include && extension && match && !duplicateCanonical) {
                     setAdd(emitted, emittedPath);
+                    if (canonicalize && entry.isDirectory) setAdd(emittedDirs, dirIdentity);
                     yield { entry, logicalPath: current.path };
                 }
-                if (!entry.isDirectory) continue;
-                const hardDepth = current.depth === 64 && maxDepth > 64;
-                if (current.depth >= minimum(maxDepth, 64) && !hardDepth) continue;
+                if (!descend) continue;
                 if (opts.followSymlinks) {
-                    const d = descriptor(meta, "identity");
-                    let identity = d && own(d, "value") ? d.value : undefined;
-                    if (typeof identity !== "string" || !identity) identity = yield ["realpath", { path: current.lookup, options: {} }];
-                    if (typeof identity !== "string" || !identity) throw failure("UNSUPPORTED");
-                    if (setHas(visited, identity)) continue;
-                    setAdd(visited, identity);
+                    if (setHas(visited, dirIdentity)) continue;
+                    setAdd(visited, dirIdentity);
                 }
                 if (hardDepth) {
                     // A zero-cap acquisition probes for a first child without
@@ -868,7 +880,7 @@ function installFs(host) {
         } catch (error) {
             if (weakHas(walkErrors, error)) throw error;
             throw new WalkError(hostError(error), root.path);
-        } finally { stack.length = 0; setClear(visited); setClear(emitted); }
+        } finally { stack.length = 0; setClear(visited); setClear(emitted); setClear(emittedDirs); }
     }
     function* walkStart(args) {
         arity(args, 1, 2);
