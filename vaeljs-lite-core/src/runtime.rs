@@ -617,7 +617,7 @@ pub enum Error {
 /// Cumulative counts from the `vael:test` built-in in one runtime.
 ///
 /// `total` counts executed tests, including pending ones. `passed`, `failed`,
-/// and `pending` partition it. `unhandled` is separate: it counts unhandled
+/// `pending`, and `skipped` partition it. `unhandled` is separate: it counts unhandled
 /// Promise rejections observed while the test module was active. A run is
 /// successful only when [`TestReport::all_passed`] is true, which requires no
 /// failure, no pending test, no unhandled rejection, and no unsettled work.
@@ -634,6 +634,8 @@ pub struct TestReport {
     pub failed: u32,
     /// Tests registered without a callback.
     pub pending: u32,
+    /// Managed Node tests that were skipped, filtered, or marked todo.
+    pub skipped: u32,
     /// Unhandled Promise rejections observed while the test module was active.
     pub unhandled: u32,
     /// 1 when the job queue still reported pending work after the bounded
@@ -675,6 +677,10 @@ pub(crate) struct ProcessExitState {
     pub(crate) exited: bool,
     pub(crate) exit_code: Option<i32>,
     pub(crate) node_test_managed: bool,
+    #[cfg(feature = "node-compat")]
+    pub(crate) node_test_entry_active: bool,
+    #[cfg(feature = "node-compat")]
+    pub(crate) node_test_entry_done: Option<Persistent<Function<'static>>>,
 }
 
 /// Configuration options for constructing a [`Runtime`].
@@ -2996,6 +3002,12 @@ impl Runtime {
         display_name: String,
         result: Result<(), Error>,
     ) -> Result<(), Error> {
+        #[cfg(feature = "node-compat")]
+        {
+            let mut state = self.exit_state.borrow_mut();
+            state.node_test_entry_active = false;
+            state.node_test_entry_done = None;
+        }
         #[cfg(feature = "remote")]
         let redactions = self.redactions.as_ref();
         #[cfg(feature = "vael-test")]
@@ -3054,6 +3066,10 @@ impl Runtime {
     /// Declares and evaluates one module, drives its top-level `await`, drains
     /// the remaining job queue, and reports unhandled rejections.
     fn evaluate(&self, name: String, source: Vec<u8>) -> Result<(), Error> {
+        #[cfg(feature = "node-compat")]
+        {
+            self.exit_state.borrow_mut().node_test_entry_active = true;
+        }
         let display_name = entry_display_name(&name);
         let drive_res = self
             .declare_and_eval(
@@ -3077,6 +3093,10 @@ impl Runtime {
     }
 
     async fn evaluate_async(&self, name: String, source: Vec<u8>) -> Result<(), Error> {
+        #[cfg(feature = "node-compat")]
+        {
+            self.exit_state.borrow_mut().node_test_entry_active = true;
+        }
         let display_name = entry_display_name(&name);
         let drive_res = match self.declare_and_eval(
             &name,
@@ -3803,6 +3823,10 @@ impl Drop for Runtime {
         self.callbacks.clear();
         self.loaded_namespaces.clear();
         self.rejections.borrow_mut().clear();
+        #[cfg(feature = "node-compat")]
+        {
+            self.exit_state.borrow_mut().node_test_entry_done = None;
+        }
 
         #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
         let _tokio_handle = self.reactor.borrow().existing_tokio_handle();
@@ -3922,11 +3946,13 @@ fn read_test_report(ctx: &Ctx<'_>, value: Value<'_>) -> Result<TestReport, Error
     let passed = read_u32("passed")?;
     let failed = read_u32("failed")?;
     let pending = read_u32("pending")?;
+    let skipped = read_u32("skipped")?;
     let unhandled = read_u32("unhandled")?;
     let unsettled = read_u32("unsettled")?;
     if passed
         .checked_add(failed)
         .and_then(|count| count.checked_add(pending))
+        .and_then(|count| count.checked_add(skipped))
         != Some(total)
     {
         return Err(Error::TestRunner(
@@ -3981,6 +4007,7 @@ fn read_test_report(ctx: &Ctx<'_>, value: Value<'_>) -> Result<TestReport, Error
         passed,
         failed,
         pending,
+        skipped,
         unhandled,
         unsettled,
         failures: lines,
@@ -4478,6 +4505,29 @@ fn step_drive_promise<'js>(
             let saved = Persistent::save(ctx, output);
             if !drain_trailing {
                 return Ok(DriveStep::Ready(saved));
+            }
+            #[cfg(feature = "node-compat")]
+            {
+                let done = {
+                    let mut state = exit_state.borrow_mut();
+                    state.node_test_entry_active = false;
+                    state.node_test_entry_done.take().filter(|_| !state.exited)
+                };
+                if let Some(done) = done {
+                    done.restore(ctx)
+                        .and_then(|done| done.call::<_, ()>(()))
+                        .map_err(|error| {
+                            map_module_error(
+                                ctx,
+                                module,
+                                error,
+                                memory_limited,
+                                oom_flag,
+                                #[cfg(feature = "remote")]
+                                redactions,
+                            )
+                        })?;
+                }
             }
             *settled_output = Some(saved);
         }

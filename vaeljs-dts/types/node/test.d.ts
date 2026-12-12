@@ -10,6 +10,7 @@ declare module "node:test" {
     /** Deadline in milliseconds; zero disables it. */
     timeout?: number;
     concurrency?: boolean | number;
+    signal?: AbortSignal;
   }
   export type HookOptions = Pick<TestOptions, "timeout">;
   export type TestFn = (context: TestContext, done: (error?: unknown) => void) => unknown;
@@ -40,7 +41,7 @@ declare module "node:test" {
      * ```
      */
     diagnostic(message: string): void;
-    /** Checks the number of calls through `t.assert` when this test finishes.
+    /** Checks the number of calls through `t.assert` plus completed subtests when this test finishes.
      * @example
      * ```ts
      * import test from "node:test";
@@ -87,6 +88,45 @@ declare module "node:test" {
     skip: RegisterTest<Result>;
     todo: RegisterTest<Result>;
     only: RegisterTest<Result>;
+  }
+  export interface SuiteContext {
+    readonly name: string;
+  }
+  export type SuiteFn = (context: SuiteContext) => undefined;
+  export interface RegisterSuite {
+    /** @example
+     * ```ts
+     * import { describe } from "node:test";
+     * describe("optional", { skip: true }, () => {});
+     * ```
+     */
+    (name: string, options?: TestOptions, fn?: SuiteFn): void;
+    /** @example
+     * ```ts
+     * import test, { describe } from "node:test";
+     * describe("parser", () => { test("accepts text", (t) => t.assert.ok(true)); });
+     * ```
+     */
+    (name: string, fn: SuiteFn): void;
+    /** @example
+     * ```ts
+     * import { suite } from "node:test";
+     * suite(function parser() {});
+     * ```
+     */
+    (fn: SuiteFn): void;
+    /** @example
+     * ```ts
+     * import { suite } from "node:test";
+     * suite({ timeout: 100 }, function parser() {});
+     * ```
+     */
+    (options: TestOptions, fn: SuiteFn): void;
+  }
+  export interface SuiteRegistration extends RegisterSuite {
+    skip: RegisterSuite;
+    todo: RegisterSuite;
+    only: RegisterSuite;
   }
   export type Hook = (fn: TestFn, options?: HookOptions) => void;
   export type Mocked<F extends (...args: any[]) => any> = F & { mock: MockContext<F> };
@@ -220,7 +260,7 @@ declare module "node:test" {
   };
   export const it: typeof test;
   /** Register a suite and collect its children synchronously. */
-  export const describe: TestRegistration<void>;
+  export const describe: SuiteRegistration;
   export const suite: typeof describe;
   export const before: Hook;
   export const after: Hook;

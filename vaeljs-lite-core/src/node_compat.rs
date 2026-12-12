@@ -6897,13 +6897,27 @@ pub(super) fn install<'js>(
     host.set(
         "nodeTestRegister",
         ctx.eval::<Function<'_>, _>(
-            r#"((vael) => (name, fn) => vael.getBuiltInModule("vael:test").test(name, fn))(Vael)"#,
+            r#"((vael, options) => (name, fn) =>
+                vael.getBuiltInModule("vael:test").test(name, fn, options))(
+                    Vael, { __proto__: null, [Symbol.for("vael.internal.nodeTestResult")]: true })"#,
         )?,
     )?;
     let test_state = Rc::clone(&exit_state);
     host.set(
         "nodeTestManaged",
         Function::new(ctx.clone(), move || test_state.borrow().node_test_managed)?,
+    )?;
+    let test_state = Rc::clone(&exit_state);
+    host.set(
+        "nodeTestOnEntryDone",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, done: Function<'js>| {
+            let mut state = test_state.borrow_mut();
+            if !state.node_test_entry_active {
+                return false;
+            }
+            state.node_test_entry_done = Some(Persistent::save(&ctx, done));
+            true
+        })?,
     )?;
     host.set(
         "v8Heap",

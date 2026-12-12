@@ -111,13 +111,13 @@
         const mock = new MockTracker();
 
         const hooks = () => ({ before: [], after: [], beforeEach: [], afterEach: [] });
-        const root = { hooks: hooks(), children: [], options: {} };
+        const root = { hooks: hooks(), children: [] };
         let currentSuite = root;
         let rootStarted = false;
         let scheduled = false;
         let rootNumber = 0;
         let rootBefore;
-        let rootAfter = 0;
+        let lastContext;
         let total = 0;
         let failed = 0;
         let skipped = 0;
@@ -126,9 +126,19 @@
         const stopTimer = timersMod?.clearTimeout;
         const queueTurn = (fn) => startTimer ? startTimer(fn, 0) : scheduleMicrotask(fn);
 
+        function ownOptions(options, keys) {
+            const result = objectCreate(null);
+            if (options != null) {
+                for (const key of keys) {
+                    if (hasOwn(options, key)) result[key] = options[key];
+                }
+            }
+            return result;
+        }
+
         function addHook(node, kind, fn, options = {}) {
             if (typeof fn !== "function") throw new TypeError("Hook must be a function");
-            node.hooks[kind].push({ fn, options });
+            node.hooks[kind].push({ fn, options: ownOptions(options, ["timeout"]) });
         }
         const before = (fn, opts) => addHook(currentSuite, "before", fn, opts);
         const after = (fn, opts) => addHook(currentSuite, "after", fn, opts);
@@ -141,14 +151,20 @@
             if (typeof options === "function") { fn = options; options = undefined; }
             if (fn !== undefined && typeof fn !== "function") throw new TypeError("Test must be a function");
             if (name !== undefined && typeof name !== "string") throw new TypeError("Test name must be a string");
-            options = { ...options, ...(flag === undefined ? {} : { [flag]: true }) };
+            options = ownOptions(options, ["skip", "todo", "only", "timeout", "concurrency", "signal"]);
+            if (flag !== undefined) options[flag] = true;
             if (fn === undefined && !options.skip) options.todo ??= true;
+            if (options.signal !== undefined && (typeof options.signal?.addEventListener !== "function"
+                || typeof options.signal?.removeEventListener !== "function")) {
+                throw new TypeError("Test signal must be an AbortSignal");
+            }
             validateTimeout(options.timeout);
             width(options.concurrency);
             let resolve;
             const completion = new Promise((done) => { resolve = done; });
-            return { name: name || fn?.name || "<anonymous>", options, fn, hooks: hooks(),
-                children: [], completion, resolve, diagnostics: [] };
+            return { __proto__: null, name: name || fn?.name || "<anonymous>", options, fn, hooks: hooks(),
+                children: [], completion, resolve, diagnostics: [], setupFailed: false, setupError: undefined,
+                result: undefined, reported: false, late: undefined };
         }
 
         function validateTimeout(value) {
@@ -164,14 +180,14 @@
             return value;
         }
 
-        async function deadline(fn, context, timeout, controller, cancelable = false) {
+        async function deadline(fn, context, timeout, controller, onDuplicate, cancelable = false) {
             validateTimeout(timeout);
             if (timeout && !startTimer) throw error("ERR_NOT_IMPLEMENTED", "Test timeouts require timers");
             let timer;
             let onAbort;
             try {
                 if (cancelable && context.signal.aborted) throw context.signal.reason;
-                const wait = [bootPromiseResolve().then(() => invoke(fn, context))];
+                const wait = [bootPromiseResolve().then(() => invoke(fn, context, onDuplicate))];
                 if (cancelable) wait.push(new Promise((_, reject) => {
                     onAbort = () => reject(context.signal.reason);
                     context.signal.addEventListener("abort", onAbort, { once: true });
@@ -190,19 +206,21 @@
             }
         }
 
-        function invoke(fn, context) {
+        function invoke(fn, context, onDuplicate) {
             if (fn.length < 2) return fn(context);
             return new Promise((resolve, reject) => {
-                let called = false;
+                let calls = 0;
                 let sync = true;
                 let failure;
                 const done = (reason) => {
-                    if (called) {
+                    if (++calls > 1) {
+                        if (calls > 2) return;
                         failure = error("ERR_TEST_FAILURE", "Test callback was called more than once");
+                        defineDataProp(failure, "failureType", "multipleCallbackInvocations");
+                        onDuplicate(failure);
                         if (!sync) reject(failure);
                         return;
                     }
-                    called = true;
                     failure = reason;
                     if (!sync) (reason == null ? resolve : reject)(reason);
                 };
@@ -211,7 +229,7 @@
                 if (returned && typeof returned.then === "function") {
                     bootPromiseResolve(returned).catch(() => {});
                     reject(error("ERR_TEST_FAILURE", "Test returned a promise and also accepts a callback"));
-                } else if (called) (failure == null ? resolve : reject)(failure);
+                } else if (calls) (failure == null ? resolve : reject)(failure);
             });
         }
 
@@ -224,40 +242,49 @@
             node.resolve();
         }
 
-        async function runHooks(list, context, controller, timeout) {
-            for (const { fn, options } of list) await deadline(fn, context, options.timeout ?? timeout, controller);
+        async function runHooks(list, context, controller, timeout, onDuplicate) {
+            for (const { fn, options } of list) {
+                await deadline(fn, context, options.timeout ?? timeout, controller, onDuplicate);
+            }
         }
 
-        function failedResult(node, nesting, number, failure) {
+        function failedResult(node, nesting, number, path, reason) {
             for (const child of node.children) settleSkipped(child);
             return {
-                failed: true, failure,
+                failure: { path, reason }, status: "fail", context: undefined,
                 events: [{ type: "test:fail", data: { name: node.name, nesting, testNumber: number,
-                    details: { error: failure } } }],
+                    skip: undefined, todo: undefined, details: { error: reason } } }],
             };
         }
 
-        async function execute(node, parents, nesting, number, filtered = false, parentSignal) {
+        async function execute(node, parents, nesting, number, path, rootNode, filtered = false, parentSignal) {
             const { name, options } = node;
             const events = [];
             const started = Date.now();
             const controller = nodeTestNewController();
-            const abort = () => controller.abort(parentSignal.reason);
             let skip = filtered ? "only filter" : options.skip || undefined;
             const shouldRun = skip === undefined;
             let todo = options.todo || undefined;
             let failure;
-            let hasFailure = false;
+            let completed = false;
             let plan;
             let assertions = 0;
             let open = true;
             let active = 0;
             let cursor = 0;
-            let childFailed = false;
+            let childFailure;
             let childrenBefore;
             const results = [];
             const tracker = new MockTracker();
             const timeout = options.timeout ?? (startTimer ? 30000 : 0);
+            const reject = (reason) => { failure ??= { path, reason }; };
+            const onDuplicate = (reason) => {
+                if (!completed) reject(reason);
+                else if (skip === undefined && todo === undefined) {
+                    if (managed() && !rootNode.reported) rootNode.late ??= { path, reason };
+                    else lateFailure(path, reason);
+                }
+            };
 
             function pump() {
                 const hasOnly = node.children.some(wantsOnly);
@@ -265,15 +292,17 @@
                     const index = cursor++;
                     const child = node.children[index];
                     active++;
-                    childrenBefore ??= runHooks(node.hooks.before, context, controller, timeout);
+                    childrenBefore ??= runHooks(node.hooks.before, context, controller, timeout, onDuplicate);
+                    const childPath = `${path} > ${child.name}`;
                     const task = childrenBefore.then(() =>
                         execute(child, [...parents, node], nesting + 1, index + 1,
-                            hasOnly && !wantsOnly(child), controller.signal))
-                        .catch((reason) => failedResult(child, nesting + 1, index + 1, reason));
+                            childPath, rootNode, hasOnly && !wantsOnly(child), controller.signal))
+                        .catch((reason) => failedResult(child, nesting + 1, index + 1, childPath, reason));
                     results.push(task);
                     task.then((result) => {
                         active--;
-                        childFailed ||= result.failed;
+                        assertions++;
+                        if (result.status === "fail") childFailure ??= result.failure;
                         child.resolve();
                         pump();
                     });
@@ -313,43 +342,47 @@
                 afterEach: (fn, opts) => addHook(node, "afterEach", fn, opts),
                 test: testChild,
             };
-            if (parentSignal?.aborted) abort();
-            else if (parentSignal) parentSignal.addEventListener("abort", abort, { once: true });
-            const reject = (reason) => {
-                if (!hasFailure) failure = reason;
-                hasFailure = true;
-            };
+            const listeners = [];
+            for (const signal of [parentSignal, options.signal]) {
+                if (signal === undefined) continue;
+                const abort = () => controller.abort(signal.reason);
+                if (signal.aborted) abort();
+                else {
+                    signal.addEventListener("abort", abort, { once: true });
+                    listeners.push([signal, abort]);
+                }
+            }
             if (shouldRun && !node.setupFailed) {
                 try {
                     for (const parent of parents) {
                         if (parent === root) {
-                            rootBefore ??= runHooks(root.hooks.before, context, controller, timeout);
+                            rootBefore ??= runHooks(root.hooks.before, context, controller, timeout, onDuplicate);
                             await rootBefore;
                         }
-                        await runHooks(parent.hooks.beforeEach, context, controller, timeout);
+                        await runHooks(parent.hooks.beforeEach, context, controller, timeout, onDuplicate);
                     }
-                    if (node.fn) await deadline(node.fn, context, timeout, controller, true);
-                    childrenBefore ??= runHooks(node.hooks.before, context, controller, timeout);
+                    if (node.fn) await deadline(node.fn, context, timeout, controller, onDuplicate, true);
+                    childrenBefore ??= runHooks(node.hooks.before, context, controller, timeout, onDuplicate);
                     await childrenBefore;
                 } catch (reason) {
                     reject(reason);
                 }
             } else if (shouldRun) reject(node.setupError);
             open = false;
-            if (skip !== undefined || hasFailure) {
+            if (skip !== undefined || failure !== undefined) {
                 for (; cursor < node.children.length; cursor++) settleSkipped(node.children[cursor]);
             } else pump();
             for (let i = 0; i < results.length; i++) await results[i];
             if (shouldRun) {
                 for (const list of [node.hooks.after, ...parents.slice().reverse().map((parent) => parent.hooks.afterEach)]) {
-                    try { await runHooks(list, context, controller, timeout); } catch (reason) { reject(reason); }
+                    try { await runHooks(list, context, controller, timeout, onDuplicate); } catch (reason) { reject(reason); }
                 }
+                failure ??= childFailure;
                 if (plan !== undefined && plan !== assertions) {
                     reject(error("ERR_TEST_FAILURE", `Planned ${plan} assertions but ran ${assertions}`));
                 }
-                if (childFailed) reject(error("ERR_TEST_FAILURE", "Subtests failed"));
             }
-            if (parentSignal) parentSignal.removeEventListener("abort", abort);
+            for (const [signal, abort] of listeners) signal.removeEventListener("abort", abort);
             tracker.reset();
             controller.abort();
             const hasChildren = results.length !== 0;
@@ -361,10 +394,13 @@
                 events.push({ type: "test:plan", data: { count: results.length, nesting: nesting + 1 } });
             }
             for (const message of node.diagnostics) events.push({ type: "test:diagnostic", data: { message, nesting } });
-            events.push({ type: hasFailure ? "test:fail" : "test:pass",
+            events.push({ type: failure ? "test:fail" : "test:pass",
                 data: { name, nesting, testNumber: number, skip, todo,
-                    details: { error: failure, duration_ms: Date.now() - started } } });
-            return { events, failed: hasFailure && skip === undefined && todo === undefined, failure, context, controller };
+                    details: { error: failure?.reason, duration_ms: Date.now() - started } } });
+            completed = true;
+            const status = filtered ? "filtered" : skip !== undefined ? "skip" : todo !== undefined ? "todo"
+                : failure ? "fail" : "pass";
+            return { events, status, failure, context };
         }
 
         const reporting = [];
@@ -377,27 +413,129 @@
             }
         }
         let reporter;
+        let reporterFailed = false;
         const stdout = processMod.stdout.write.bind(processMod.stdout);
+        const stderr = processMod.stderr.write.bind(processMod.stderr);
+        function runnerFailure(reason) {
+            processMod.exitCode = 1;
+            let message = "unprintable failure";
+            try { message = String(reason).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, " "); } catch {}
+            try { stderr(`node:test runner failed: ${message}\n`); } catch { /* Exit status still records failure. */ }
+        }
         function emit(events, end = false) {
             finished = end;
+            if (reporterFailed) return reporter;
             for (const event of events) reporting.push(event);
             reportingSignal?.();
             reporter ??= (async () => {
                 for await (const chunk of testReportersMod.tap(reportEvents())) stdout(chunk);
-            })();
+            })().catch((reason) => {
+                reporterFailed = true;
+                reporting.length = 0;
+                runnerFailure(reason);
+            });
             return reporter;
         }
 
         const managed = () => typeof host.nodeTestManaged === "function" && host.nodeTestManaged();
+        let entryPending = host.nodeTestOnEntryDone?.(() => {
+            entryPending = false;
+            scheduleFinish();
+        }) ?? false;
+        let finishScheduled = false;
+        let drained = true;
+        const lateFailures = [];
+
+        function recordRoot(result) {
+            total++;
+            if (result.status === "fail") failed++;
+            else if (result.status === "skip" || result.status === "filtered") skipped++;
+            else if (result.status === "todo") todos++;
+            if (!managed()) emit(result.events);
+        }
+
+        function lateFailure(path, reason) {
+            if (managed()) {
+                const result = { status: "fail", failure: { path, reason } };
+                try {
+                    host.nodeTestRegister(path, () => result);
+                } catch {
+                    // If the native harness is already settling, it cannot
+                    // accept another entry. Its rejection handler still
+                    // observes detached failures during that drain.
+                    const late = error("ERR_TEST_FAILURE", `${path}: ${reason}`);
+                    defineDataProp(late, "cause", reason);
+                    bootPromiseReject(late);
+                }
+            } else if (!drained) {
+                lateFailures.push({ path, reason });
+            } else {
+                runnerFailure(`${path}: ${reason}`);
+            }
+        }
+
+        function scheduleFinish() {
+            if (entryPending || finishScheduled || drained) return;
+            finishScheduled = true;
+            queueTurn(() => {
+                finishScheduled = false;
+                if (scheduled || rootStarted || root.children.length || drained) return;
+                finishRoot().catch(runnerFailure);
+            });
+        }
+
+        async function finishRoot() {
+            rootStarted = true;
+            const afterHooks = root.hooks.after.splice(0);
+            const context = lastContext;
+            lastContext = undefined;
+            if (context && afterHooks.length) {
+                const controller = nodeTestNewController();
+                const path = "root after hook";
+                let hookFailure;
+                let completed = false;
+                try {
+                    await runHooks(afterHooks, { ...context, signal: controller.signal }, controller,
+                        startTimer ? 30000 : 0, (reason) => {
+                            if (completed) lateFailure(path, reason);
+                            else hookFailure ??= { reason };
+                        });
+                } catch (reason) {
+                    hookFailure ??= { reason };
+                } finally {
+                    completed = true;
+                    controller.abort();
+                }
+                if (hookFailure) lateFailure(path, hookFailure.reason);
+            }
+            for (const { path, reason } of lateFailures.splice(0)) {
+                recordRoot(failedResult({ name: path, children: [] }, 0, ++rootNumber, path, reason));
+            }
+            drained = true;
+            rootStarted = false;
+            if (!managed()) {
+                if (failed) processMod.exitCode = 1;
+                await emit([
+                    { type: "test:plan", data: { count: total } },
+                    ...[`tests ${total}`, `pass ${total - failed - skipped - todos}`, `fail ${failed}`,
+                        `skipped ${skipped}`, `todo ${todos}`].map(
+                        (message) => ({ type: "test:diagnostic", data: { message } }),
+                    ),
+                ], true);
+            }
+            if (root.children.length) scheduleRoot();
+        }
+
         async function runRoot() {
             scheduled = false;
             rootStarted = true;
             const batch = root.children.splice(0);
             const hasOnly = batch.some(wantsOnly);
-            const standalone = !managed();
-            if (standalone && finished) {
+            if (drained) {
                 // A later entry evaluation may register a new batch in this runtime.
+                drained = false;
                 reporter = undefined;
+                reporterFailed = false;
                 finished = false;
                 total = 0;
                 failed = 0;
@@ -405,52 +543,19 @@
                 todos = 0;
                 rootNumber = 0;
                 rootBefore = undefined;
-                rootAfter = 0;
             }
             for (const node of batch) {
                 const number = ++rootNumber;
-                const result = await execute(node, [root], 0, number, hasOnly && !wantsOnly(node))
-                    .catch((reason) => failedResult(node, 0, number, reason));
-                total++;
-                // Promise-returning tests can register another root before the queue drains.
-                if (result.context && root.children.length === 0 && node === batch[batch.length - 1]) {
-                    try {
-                        await runHooks(root.hooks.after.slice(rootAfter), result.context, result.controller, startTimer ? 30000 : 0);
-                    } catch (reason) {
-                        result.failed = true;
-                        result.failure = reason;
-                        const last = result.events[result.events.length - 1];
-                        last.type = "test:fail";
-                        last.data.skip = last.data.todo = undefined;
-                        last.data.details.error = reason;
-                    }
-                    rootAfter = root.hooks.after.length;
-                }
-                const verdict = result.events[result.events.length - 1].data;
-                if (result.failed) failed++;
-                else if (verdict.skip !== undefined) skipped++;
-                else if (verdict.todo !== undefined) todos++;
-                node.result = result;
+                const result = await execute(node, [root], 0, number, node.name, node, hasOnly && !wantsOnly(node))
+                    .catch((reason) => failedResult(node, 0, number, node.name, reason));
+                lastContext = result.context ?? lastContext;
+                node.result = { status: result.status, failure: result.failure };
                 node.resolve();
-                if (standalone) emit(result.events);
+                recordRoot(result);
             }
             rootStarted = false;
             if (root.children.length) scheduleRoot();
-            else if (standalone) {
-                // Let `await test(...); test(...)` register its next batch
-                // before committing the final TAP plan.
-                queueTurn(() => {
-                    if (scheduled || rootStarted || finished || root.children.length) return;
-                    if (failed) processMod.exitCode = 1;
-                    emit([
-                        { type: "test:plan", data: { count: total } },
-                        ...[`tests ${total}`, `pass ${total - failed - skipped - todos}`, `fail ${failed}`,
-                            `skipped ${skipped}`, `todo ${todos}`].map(
-                            (message) => ({ type: "test:diagnostic", data: { message } }),
-                        ),
-                    ], true);
-                });
-            }
+            else scheduleFinish();
         }
 
         function scheduleRoot() {
@@ -459,11 +564,10 @@
             queueTurn(() => {
                 runRoot().catch((reason) => {
                     for (const node of root.children.splice(0)) {
-                        node.result = { failed: true, failure: reason };
+                        node.result = { status: "fail", failure: { path: node.name, reason } };
                         node.resolve();
                     }
-                    processMod.exitCode = 1;
-                    stdout(`node:test runner failed: ${String(reason).replace(/[\r\n]/g, " ")}\n`);
+                    runnerFailure(reason);
                 });
             });
         }
@@ -492,7 +596,11 @@
                 if (managed()) {
                     host.nodeTestRegister(node.name, async () => {
                         await node.completion;
-                        if (node.result.failed) throw node.result.failure;
+                        node.reported = true;
+                        if (node.late && node.result.status === "pass") {
+                            return { status: "fail", failure: node.late };
+                        }
+                        return node.result;
                     });
                 }
                 scheduleRoot();

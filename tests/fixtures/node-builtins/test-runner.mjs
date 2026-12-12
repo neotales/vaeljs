@@ -7,7 +7,11 @@ assert.equal(test, it);
 assert.equal(suite, describe);
 const order = [];
 before(() => order.push("before"));
-after(() => order.push("after"));
+after((context) => {
+    assert.equal(context.signal.aborted, false);
+    assert.ok(order.includes("late registration"));
+    order.push("after");
+});
 beforeEach(() => order.push("beforeEach"));
 afterEach(() => order.push("afterEach"));
 describe("suite", () => {
@@ -25,7 +29,7 @@ describe("suite", () => {
     it.todo("todo", () => assert.fail());
 });
 await test("nested", { concurrency: 2 }, async (context) => {
-    context.plan(2);
+    context.plan(4);
     context.assert.equal(typeof context.signal.aborted, "boolean");
     const sequence = [];
     await Promise.all([
@@ -40,10 +44,15 @@ await test("nested", { concurrency: 2 }, async (context) => {
 });
 assert.equal(order[0], "before");
 assert.ok(order.indexOf("suite before") < order.indexOf("suite after"));
-assert.equal(order.at(-1), "after");
+assert.ok(!order.includes("after"));
 await test("next registration after await", (context) => {
     context.before(() => context.diagnostic("parent before subtest"));
     return context.test("child", (child) => child.assert.ok(true));
+});
+await new Promise((resolve) => setTimeout(resolve, 10));
+await test("later registration after a timer", () => {
+    assert.ok(!order.includes("after"));
+    order.push("late registration");
 });
 
 const original = { value: 2, get doubled() { return this.value * 2; }, method(x) { return x + 1; } };
@@ -79,3 +88,21 @@ assert.match(await collect(junit, events), /name="pass &amp;"/);
 assert.match(await collect(lcov, [{ type: "test:coverage", data: {
     summary: { files: [{ path: "file.js", lines: [{ line: 1, count: 2 }] }] },
 } }]), /SF:file.js\nDA:1,2\nend_of_record/);
+assert.equal(await collect(tap, [{ type: "test:diagnostic", data: { message: "a\0b\r\nc\u2028d\x1be" } }]),
+    "TAP version 13\n# a b  c d e\n");
+assert.match(await collect(junit, [{ type: "test:fail", data: {
+    name: "💩bad\0\x0b\x0c\x1f\ud800", details: { error: "a\x01<&" },
+} }]), /name="💩bad" time="0"><failure message="a&lt;&amp;"\/>/);
+for (const count of ["1\nnot ok", -1, 1.5, Infinity, NaN]) {
+    await assert.rejects(collect(tap, [{ type: "test:plan", data: { count } }]), RangeError);
+    await assert.rejects(collect(tap, [{ type: "test:pass", data: { testNumber: count } }]), RangeError);
+    for (const fields of [
+        { functions: [{ line: count, count: 1, name: "fn" }] },
+        { lines: [{ line: 1, count }] },
+        { branches: [{ line: 1, branch: count, count: 0 }] },
+    ]) {
+        await assert.rejects(collect(lcov, [{ type: "test:coverage", data: {
+            summary: { files: [{ path: "file.js", ...fields }] },
+        } }]), RangeError);
+    }
+}

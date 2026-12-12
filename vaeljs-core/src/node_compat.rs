@@ -5141,11 +5141,26 @@ fn op_node_test_managed(state: &OpState) -> bool {
         .node_test_managed
 }
 
+#[op2(fast)]
+fn op_node_test_on_entry_done(
+    scope: &mut v8::PinScope<'_, '_>,
+    state: &OpState,
+    done: v8::Local<v8::Function>,
+) -> bool {
+    let mut exit = state.borrow::<Rc<RefCell<ProcessExitState>>>().borrow_mut();
+    if !exit.node_test_entry_active {
+        return false;
+    }
+    exit.node_test_entry_done = Some(v8::Global::new(scope, done));
+    true
+}
+
 deno_core::extension!(
     vaeljs_node_compat,
     ops = [
         op_node_load_lazy_group,
         op_node_test_managed,
+        op_node_test_on_entry_done,
         op_node_v8_heap,
         op_node_v8_spaces,
         op_node_v8_code,
@@ -6535,7 +6550,10 @@ fn build_v8_node_bootstrap() -> &'static str {
     const host = {{
         isV8: true,
         nodeTestManaged: ops.op_node_test_managed,
-        nodeTestRegister: ((vael) => (name, fn) => vael.getBuiltInModule("vael:test").test(name, fn))(globalThis.Vael),
+        nodeTestOnEntryDone: ops.op_node_test_on_entry_done,
+        nodeTestRegister: ((vael, options) => (name, fn) =>
+            vael.getBuiltInModule("vael:test").test(name, fn, options))(
+                globalThis.Vael, {{ __proto__: null, [Symbol.for("vael.internal.nodeTestResult")]: true }}),
         v8Heap: ops.op_node_v8_heap,
         v8Spaces: ops.op_node_v8_spaces,
         v8Code: ops.op_node_v8_code,

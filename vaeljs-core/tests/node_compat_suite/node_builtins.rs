@@ -36,36 +36,113 @@ assert.equal(require("node:process").getBuiltinModule("node:sys"), util);
 
 const RUNNER: &str = include_str!("../../../tests/fixtures/node-builtins/test-runner.mjs");
 const FAILURE: &str = include_str!("../../../tests/fixtures/node-builtins/test-failure.mjs");
+const NESTED: &str = include_str!("../../../tests/fixtures/node-builtins/test-nested-failure.mjs");
+const ALL_SKIPPED: &str =
+    include_str!("../../../tests/fixtures/node-builtins/test-all-skipped.mjs");
+const DOUBLE_DONE: &str =
+    include_str!("../../../tests/fixtures/node-builtins/test-double-done.mjs");
 
 #[test]
 fn node_test_runner_standalone_and_managed() {
     let output = Arc::new(Mutex::new(Vec::new()));
     let options = RuntimeOptions::new().with_stdout(Arc::clone(&output));
-    for (name, source, expected) in [("pass.mjs", RUNNER, 0), ("fail.mjs", FAILURE, 1)] {
+    let cases = [
+        ("pass.mjs", RUNNER, 4, 4, 0, 0, None),
+        ("fail.mjs", FAILURE, 4, 1, 1, 2, Some("timed out")),
+        (
+            "nested.mjs",
+            NESTED,
+            1,
+            0,
+            1,
+            0,
+            Some("original nested failure"),
+        ),
+        ("skip.mjs", ALL_SKIPPED, 2, 0, 0, 2, None),
+        (
+            "done.mjs",
+            DOUBLE_DONE,
+            1,
+            0,
+            1,
+            0,
+            Some("called more than once"),
+        ),
+    ];
+    for (name, source, _, _, failed, _, message) in cases {
         let mut standalone = Runtime::with_options(options.clone()).unwrap();
         standalone.run_source(name, source).unwrap();
-        assert_eq!(standalone.exit_code().unwrap_or(0), expected);
+        assert_eq!(standalone.exit_code().unwrap_or(0), failed, "{name}");
+        let tap = String::from_utf8(std::mem::take(&mut *output.lock().unwrap())).unwrap();
+        assert_eq!(tap.matches("TAP version 13\n").count(), 1, "{tap}");
+        if let Some(message) = message {
+            assert!(tap.contains(message), "{tap}");
+        }
+        if name == "nested.mjs" {
+            assert!(
+                tap.contains("# Subtest: outer\n    not ok 1 - inner"),
+                "{tap}"
+            );
+        } else if name == "fail.mjs" {
+            assert!(tap.contains("# SKIP only filter"), "{tap}");
+        } else if name == "skip.mjs" {
+            assert!(
+                tap.contains("# pass 0\n# fail 0\n# skipped 1\n# todo 1"),
+                "{tap}"
+            );
+        }
     }
-    let tap = String::from_utf8(output.lock().unwrap().split_off(0)).unwrap();
-    assert_eq!(tap.matches("TAP version 13\n").count(), 2, "{tap}");
-    assert!(tap.contains("not ok 2 - times out"), "{tap}");
-    assert!(tap.contains("# SKIP only filter"), "{tap}");
-    assert!(tap.contains("# TODO"), "{tap}");
 
-    for (name, source, total, failed) in [("pass.mjs", RUNNER, 3, 0), ("fail.mjs", FAILURE, 4, 1)] {
+    for (name, source, total, passed, failed, skipped, message) in cases {
         let mut managed = Runtime::with_options(options.clone()).unwrap();
         managed.use_node_test_harness();
         managed.run_source(name, source).unwrap();
         assert_eq!(managed.exit_code().unwrap_or(0), 0);
         let report = managed.run_tests().unwrap();
         assert_eq!(
-            (report.total, report.failed, report.unhandled),
-            (total, failed, 0),
+            (
+                report.total,
+                report.passed,
+                report.failed,
+                report.skipped,
+                report.unhandled
+            ),
+            (total, passed, failed as u32, skipped, 0),
             "{report:?}"
         );
+        if let Some(message) = message {
+            assert!(report.failures[0].contains(message), "{report:?}");
+        }
+        if name == "nested.mjs" {
+            assert!(
+                report.failures[0].starts_with("outer > inner:"),
+                "{report:?}"
+            );
+        }
     }
     let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
     assert!(!output.contains("TAP version"), "{output}");
+}
+
+#[test]
+fn node_test_standalone_observes_reporter_failure() {
+    let error = Arc::new(Mutex::new(Vec::new()));
+    let options = RuntimeOptions::new()
+        .with_stdout(Arc::new(Mutex::new(Vec::new())))
+        .with_stderr(Arc::clone(&error));
+    let mut runtime = Runtime::with_options(options).unwrap();
+    runtime
+        .run_source(
+            "reporter.mjs",
+            include_str!("../../../tests/fixtures/node-builtins/test-reporter-failure.mjs"),
+        )
+        .unwrap();
+    assert_eq!(runtime.exit_code(), Some(1));
+    let error = String::from_utf8(error.lock().unwrap().clone()).unwrap();
+    assert!(
+        error.contains("node:test runner failed: Error: reporter conversion failure"),
+        "{error}"
+    );
 }
 
 #[cfg(feature = "vael-db")]

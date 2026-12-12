@@ -1511,6 +1511,7 @@ struct TestTotals {
     passed: u32,
     failed: u32,
     pending: u32,
+    skipped: u32,
     unhandled: u32,
     unsettled: u32,
 }
@@ -1522,6 +1523,7 @@ impl TestTotals {
         self.passed += report.passed;
         self.failed += report.failed;
         self.pending += report.pending;
+        self.skipped += report.skipped;
         self.unhandled += report.unhandled;
         self.unsettled += report.unsettled;
     }
@@ -1613,8 +1615,13 @@ fn run_tests(
         }
     }
 
+    let skipped = if totals.skipped == 0 {
+        String::new()
+    } else {
+        format!(", {} skipped", totals.skipped)
+    };
     println!(
-        "# {} selected file(s): {} test(s): {} passed, {} failed, {} pending, {} unhandled, {} unsettled; {} file(s) failed",
+        "# {} selected file(s): {} test(s): {} passed, {} failed, {} pending{skipped}, {} unhandled, {} unsettled; {} file(s) failed",
         files.len(),
         totals.total,
         totals.passed,
