@@ -18,7 +18,7 @@ fn escape_js_str(path: &Path) -> String {
 }
 
 #[test]
-fn all_36_lite_modules_import_and_rejects_v8_only_and_globals() {
+fn all_lite_modules_import_and_rejects_v8_only_and_globals() {
     let timers_imports = if cfg!(feature = "timers") {
         r#"
 import timersMod from "node:timers";
@@ -32,7 +32,7 @@ strictEqual(typeof timersPromisesMod.setTimeout, "function");
     let timers_dyn = if cfg!(feature = "timers") {
         r#"
 all.push("node:timers", "node:timers/promises");
-strictEqual(all.length, 36);
+strictEqual(all.length, 40);
 "#
     } else {
         r#"
@@ -44,7 +44,7 @@ for (const disabledTimer of ["node:timers", "node:timers/promises"]) {
     } catch {}
     strictEqual(loaded, false, `${disabledTimer} must be rejected without timers feature`);
 }
-strictEqual(all.length, 34);
+strictEqual(all.length, 38);
 "#
     };
     let script = format!(
@@ -154,7 +154,7 @@ const all = [
 // Note: node:console also imports cleanly via dynamic import
 all.push("node:console");
 all.push("node:constants");
-all.push("node:v8");
+all.push("node:v8", "node:sys", "node:punycode", "node:test", "node:test/reporters");
 all.push("node:worker_threads");
 {timers_dyn}
 for (const spec of all) {{
@@ -165,7 +165,7 @@ for (const spec of all) {{
 }}
 
 // V8-only modules must be rejected on Lite
-for (const v8Only of ["node:net", "node:http", "node:http2", "node:https"]) {{
+for (const v8Only of ["node:net", "node:http", "node:http2", "node:https", "node:sqlite"]) {{
     let loaded = false;
     try {{
         await import(v8Only);

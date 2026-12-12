@@ -232,6 +232,10 @@ const nodeList = [
     "node:util",
     "node:util/types",
     "node:v8",
+    "node:sys",
+    "node:punycode",
+    "node:test",
+    "node:test/reporters",
     "node:worker_threads",
     "node:zlib",
 ];

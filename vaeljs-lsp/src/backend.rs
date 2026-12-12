@@ -697,18 +697,13 @@ impl VaelBuiltinBackend {
         }
 
         if is_known_bare_node_module(spec) {
-            let vael_alt = match spec {
-                "sqlite" => "db",
-                "test" | "test/reporters" => "test",
-                _ => spec,
-            };
             diagnostics.push(Diagnostic {
                 range: site.specifier_range,
                 severity: Some(DiagnosticSeverity::Error),
                 code: Some("bare-node-specifier".to_owned()),
                 source: Some(DIAGNOSTIC_SOURCE.to_owned()),
                 message: format!(
-                    "Bare Node.js built-in module \"{spec_preview}\" is not resolved automatically; use \"node:{spec_preview}\" or \"vael:{vael_alt}\""
+                    "Bare Node.js built-in module \"{spec_preview}\" is not resolved automatically; use \"node:{spec_preview}\" or \"vael:{spec_preview}\""
                 ),
             });
         }
@@ -1034,13 +1029,7 @@ fn validate_module_members(
 fn unsupported_node_message(specifier: &str, spec_preview: &str, dts_index: &DtsIndex) -> String {
     match specifier {
         "node:sqlite" => {
-            "Unsupported Node.js module \"node:sqlite\"; use \"vael:db\" for SQLite and SQL databases"
-                .to_owned()
-        }
-        "node:test" | "node:test/reporters" => {
-            format!(
-                "Unsupported Node.js module \"{spec_preview}\"; use \"vael:test\" for the VaelJS test runner"
-            )
+            "\"node:sqlite\" requires the V8 runtime with the vael-db feature".to_owned()
         }
         "node:vm" => {
             "Unsupported Node.js module \"node:vm\"; dynamic VM contexts are excluded by VaelJS"

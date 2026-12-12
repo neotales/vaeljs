@@ -264,6 +264,7 @@ pub(crate) struct ProcessExitState {
     pub(crate) exited: bool,
     #[allow(dead_code)]
     pub(crate) exit_code: Option<i32>,
+    pub(crate) node_test_managed: bool,
 }
 
 /// Minimum V8 heap limit enforced when [`RuntimeOptions::with_memory_limit`] is
@@ -1858,6 +1859,8 @@ impl Runtime {
         #[cfg(feature = "node-compat")]
         if node_compat {
             extensions.push(crate::node_compat::vaeljs_node_compat::init());
+            #[cfg(feature = "vael-db")]
+            extensions.push(crate::node_compat::sqlite::vaeljs_node_sqlite::init());
             #[cfg(feature = "npm")]
             extensions.push(crate::node_compat::vaeljs_node_npm_fs::init());
         }
@@ -2055,6 +2058,13 @@ impl Runtime {
                     host_config.memory_limit,
                 )
                 .map_err(Error::NativeBuiltins)?;
+                #[cfg(feature = "vael-db")]
+                crate::node_compat::configure_sqlite(
+                    js,
+                    host_config.blocked_builtins.iter().any(|name| {
+                        matches!(name.as_str(), "node:fs" | "node:fs/promises" | "vael:fs")
+                    }),
+                );
             }
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             if let Some(termination) = runtime_termination.as_ref()
@@ -2101,6 +2111,12 @@ impl Runtime {
     /// `process.exit(code)`), if any.
     pub fn exit_code(&self) -> Option<i32> {
         self.exit_state.borrow().exit_code
+    }
+
+    /// Report `node:test` through `run_tests()` instead of standalone TAP.
+    /// Call before evaluating the test entry module.
+    pub fn use_node_test_harness(&mut self) {
+        self.exit_state.borrow_mut().node_test_managed = true;
     }
 
     /// Creates a JSR test runtime with explicit resource limits.

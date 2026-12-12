@@ -1932,6 +1932,7 @@ fn run_tests(
                 return ExitCode::from(EXIT_STARTUP_FAILURE);
             }
         };
+        runtime.use_node_test_harness();
         if let Err(error) = runtime.run_file(file) {
             eprintln!("{prog_name}: {}: {error}", file.display());
             failed_files += 1;

@@ -5,6 +5,9 @@ use std::path::Path;
 
 use vaeljs_lite_core::Runtime;
 
+#[path = "node_compat_tier2/node_builtins.rs"]
+mod node_builtins;
+
 fn run(source: &str) -> Result<(), vaeljs_lite_core::Error> {
     let mut rt = Runtime::new()?;
     rt.run_source("node_compat_tier2_test.js", source)
@@ -18,7 +21,7 @@ fn escape_js_str(path: &Path) -> String {
 }
 
 #[test]
-fn all_36_lite_modules_import_and_rejects_v8_only_tier2_and_globals() {
+fn all_lite_modules_import_and_rejects_v8_only_tier2_and_globals() {
     let timers_supported = if cfg!(feature = "timers") {
         r#"    "node:timers",
     "node:timers/promises","#
@@ -127,7 +130,7 @@ strictEqual(typeof globalThis.ReadableStream, "function");
 strictEqual(typeof globalThis.TextEncoder, "function");
 strictEqual(typeof globalThis.crypto, "object");
 
-// Dynamic import of all Lite-supported node:* modules (36 with `timers`, 34 without)
+// Dynamic import of all Lite-supported node:* modules.
 const supported = [
     "node:assert",
     "node:assert/strict",
@@ -137,6 +140,10 @@ const supported = [
     "node:console",
     "node:constants",
     "node:v8",
+    "node:sys",
+    "node:punycode",
+    "node:test",
+    "node:test/reporters",
     "node:crypto",
     "node:diagnostics_channel",
     "node:events",
@@ -324,7 +331,7 @@ fn node_module_exports_and_find_package_json() {
     let expected_pkg = escape_js_str(&pkg_json);
     let entry_str = escape_js_str(&entry_file);
 
-    let expected_builtin_count = if cfg!(feature = "timers") { 36 } else { 34 };
+    let expected_builtin_count = if cfg!(feature = "timers") { 38 } else { 36 };
     let expected_builtins = if cfg!(feature = "timers") {
         r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "async_hooks", "readline", "readline/promises", "timers", "timers/promises", "tty", "module", "v8", "worker_threads"]"#
     } else {

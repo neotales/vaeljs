@@ -2696,5 +2696,6 @@
         Response,
         fetch,
         bindAbort: bindWebAbort,
+        newAbortController: () => new webAbortControllerCtor(),
     });
     })();

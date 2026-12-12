@@ -1,5 +1,8 @@
 //! Consolidated `node:*` compatibility integration tests for `vaeljs-core`.
 
+#[cfg(feature = "node-compat")]
+#[path = "node_compat_suite/node_builtins.rs"]
+mod node_builtins;
 #[path = "node_compat_suite/node_compat.rs"]
 mod node_compat;
 #[cfg(feature = "node-compat")]

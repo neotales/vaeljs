@@ -674,6 +674,7 @@ fn install_test_gc(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
 pub(crate) struct ProcessExitState {
     pub(crate) exited: bool,
     pub(crate) exit_code: Option<i32>,
+    pub(crate) node_test_managed: bool,
 }
 
 /// Configuration options for constructing a [`Runtime`].
@@ -1667,6 +1668,12 @@ impl Runtime {
     /// (`process.exit(code)` or `process.exitCode`), if any.
     pub fn exit_code(&self) -> Option<i32> {
         self.exit_state.borrow().exit_code
+    }
+
+    /// Report `node:test` through `run_tests()` instead of standalone TAP.
+    /// Call before evaluating the test entry module.
+    pub fn use_node_test_harness(&mut self) {
+        self.exit_state.borrow_mut().node_test_managed = true;
     }
 
     /// Returns a cloned snapshot of all files in the configured virtual filesystem,
