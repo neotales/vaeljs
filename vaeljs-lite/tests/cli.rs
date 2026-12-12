@@ -3556,13 +3556,13 @@ fn node_globals_flag_env_eval_test_and_conflicts() {
     write(
         &dir,
         "main.js",
-        "console.log([typeof Buffer, typeof process, typeof TextEncoder].join(\":\"));\n",
+        "console.log([typeof Buffer, typeof process, typeof TextEncoder, typeof URL].join(\":\"));\n",
     );
     let path = dir.path().join("main.js");
     let path_str = path.to_str().expect("utf-8 path");
-    let default_layer = "undefined:undefined:function\n";
-    let no_compat = "undefined:undefined:undefined\n";
-    let present = "function:object:function\n";
+    let default_layer = "undefined:undefined:function:function\n";
+    let no_compat = "undefined:undefined:function:undefined\n";
+    let present = "function:object:function:function\n";
 
     let off = run(&[std::ffi::OsStr::new(path_str)]);
     assert_eq!(off.status.code(), Some(0), "{}", stderr(&off));

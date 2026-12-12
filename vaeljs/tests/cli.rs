@@ -8118,12 +8118,12 @@ fn node_globals_flag_env_eval_test_and_conflicts() {
     let project = Project::new();
     let file = project.write(
         "main.js",
-        "console.log([typeof Buffer, typeof process, typeof TextEncoder].join(\":\"));\n",
+        "console.log([typeof Buffer, typeof process, typeof TextEncoder, typeof URL].join(\":\"));\n",
     );
     let path = file.to_str().expect("utf-8 path");
-    let default_layer = "undefined:undefined:function\n";
-    let no_compat = "undefined:undefined:undefined\n";
-    let present = "function:object:function\n";
+    let default_layer = "undefined:undefined:function:function\n";
+    let no_compat = "undefined:undefined:function:undefined\n";
+    let present = "function:object:function:function\n";
 
     let off = run_args(&[path]);
     assert_eq!(off.status.code(), Some(0), "{}", stderr(&off));
