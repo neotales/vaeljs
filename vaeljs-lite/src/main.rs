@@ -13,8 +13,8 @@ use vaeljs_lite_core::NpmOptions;
 use vaeljs_lite_core::RemoteOptions;
 use vaeljs_lite_core::{Error, ImportResolver, Runtime, RuntimeOptions, TestReport};
 use vaeljs_manifest::{
-    DiscoveredManifest, MANIFEST_FILE_NAMES, MAX_DISCOVERY_DEPTH, Manifest, Workspace,
-    discover_manifest,
+    Compat, CompatCapabilities, EffectiveCompat, EntryConfig, EntryDiscovery, LoadedConfig,
+    MANIFEST_FILE_NAMES,
 };
 
 mod add_install_cli;
@@ -88,16 +88,8 @@ fn main() -> ExitCode {
                 Ok(allow_remote) => allow_remote,
                 Err(message) => return startup_failure(&prog_name, &message),
             };
-            match resolve_node_globals(node_globals, node_compat) {
-                Ok(node_globals) => run(
-                    &prog_name,
-                    input,
-                    allow_remote,
-                    &config,
-                    npm,
-                    node_compat,
-                    node_globals,
-                ),
+            match CompatInputs::snapshot(node_globals, node_compat, npm) {
+                Ok(compat) => run(&prog_name, input, allow_remote, &config, npm, compat),
                 Err(message) => startup_failure(&prog_name, &message),
             }
         }
@@ -117,16 +109,8 @@ fn main() -> ExitCode {
                 Ok(allow_remote) => allow_remote,
                 Err(message) => return startup_failure(&prog_name, &message),
             };
-            match resolve_node_globals(node_globals, node_compat) {
-                Ok(node_globals) => run_tests(
-                    &prog_name,
-                    &patterns,
-                    allow_remote,
-                    &config,
-                    npm,
-                    node_compat,
-                    node_globals,
-                ),
+            match CompatInputs::snapshot(node_globals, node_compat, npm) {
+                Ok(compat) => run_tests(&prog_name, &patterns, allow_remote, &config, npm, compat),
                 Err(message) => startup_failure(&prog_name, &message),
             }
         }
@@ -341,29 +325,41 @@ impl NodeGlobals {
     }
 }
 
-fn resolve_node_globals(choice: NodeGlobals, node_compat: bool) -> Result<bool, String> {
-    let configured = match std::env::var_os(NODE_GLOBALS_ENV) {
-        Some(value) => parse_boolean_env(NODE_GLOBALS_ENV, &value)?,
-        None => false,
-    };
-    if choice == NodeGlobals::Enabled && !node_compat {
-        return Err("`--node-globals` cannot be used with `--no-node-compat`".to_string());
+#[derive(Clone, Copy)]
+struct CompatInputs {
+    cli: Compat,
+    env: Option<bool>,
+    capabilities: CompatCapabilities,
+}
+
+impl CompatInputs {
+    fn snapshot(choice: NodeGlobals, node_compat: bool, npm: NpmFlags) -> Result<Self, String> {
+        let env = std::env::var_os(NODE_GLOBALS_ENV)
+            .map(|value| parse_boolean_env(NODE_GLOBALS_ENV, &value))
+            .transpose()?;
+        Ok(Self {
+            cli: Compat {
+                node_globals: match choice {
+                    NodeGlobals::Unspecified => None,
+                    NodeGlobals::Enabled => Some(true),
+                    NodeGlobals::Disabled => Some(false),
+                },
+                node_compat: (!node_compat).then_some(false),
+                npm_cjs: (!npm.npm_cjs).then_some(false),
+            },
+            env,
+            capabilities: CompatCapabilities {
+                node_compat: cfg!(feature = "node-compat"),
+                npm_enabled: cfg!(feature = "npm") && npm.enabled,
+            },
+        })
     }
-    if !node_compat || choice == NodeGlobals::Disabled {
-        return Ok(false);
+
+    fn resolve(self, config: Compat) -> Result<EffectiveCompat, String> {
+        config
+            .resolve(self.cli, self.env, self.capabilities)
+            .map_err(|err| err.to_string())
     }
-    let enabled = match choice {
-        NodeGlobals::Unspecified => configured,
-        NodeGlobals::Enabled => true,
-        NodeGlobals::Disabled => false,
-    };
-    if enabled && !cfg!(feature = "node-compat") {
-        return Err(
-            "`--node-globals` requires `vaeljs-lite` built with the `node-compat` feature"
-                .to_string(),
-        );
-    }
-    Ok(enabled)
 }
 
 fn reject_node_globals_conflict(
@@ -541,6 +537,9 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
     let mut add_prefix = add_install_cli::AddPrefix::default();
     let mut index = 0;
     while let Some(argument) = args.get(index) {
+        if add_install_cli::is_lifecycle_switch(argument) {
+            return Err(add_install_cli::LIFECYCLE_POSITION.to_owned());
+        }
         match argument.to_str() {
             Some("--allow-remote") => {
                 #[cfg(not(feature = "remote"))]
@@ -1031,6 +1030,9 @@ fn parse_test_args(
     let mut after_double_dash = false;
     let mut index = 0;
     while let Some(arg) = args.get(index) {
+        if !after_double_dash && add_install_cli::is_lifecycle_switch(arg) {
+            return Err(add_install_cli::LIFECYCLE_POSITION.to_owned());
+        }
         let Some(value) = arg.to_str() else {
             return Err("test file or glob names must be valid UTF-8".to_string());
         };
@@ -1168,6 +1170,13 @@ fn parse_test_args(
 
 /// Parses `vjs-lite types [--profile <lite|v8>] [--out-dir <dir>]`.
 fn parse_types_args(args: &[OsString]) -> Result<Command, String> {
+    if args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| add_install_cli::is_lifecycle_switch(arg))
+    {
+        return Err(add_install_cli::LIFECYCLE_POSITION.to_owned());
+    }
     if args.len() == 1 && matches!(args[0].to_str(), Some("-h" | "--help")) {
         return Ok(Command::TypesHelp);
     }
@@ -1275,45 +1284,6 @@ fn classify_input(input: &OsString) -> Input {
     Input::Path(PathBuf::from(input))
 }
 
-enum LoadedConfig {
-    None,
-    Standalone(ImportResolver),
-    Workspace(Box<Workspace>),
-}
-
-impl LoadedConfig {
-    fn from_choice(choice: &ConfigChoice) -> Result<Option<Self>, String> {
-        match choice {
-            ConfigChoice::Disabled => Ok(Some(Self::None)),
-            ConfigChoice::Explicit(path) => load_explicit_config(path).map(Some),
-            ConfigChoice::Auto => Ok(None),
-        }
-    }
-
-    fn resolver_for_entry(
-        &self,
-        entry_path: Option<&Path>,
-    ) -> Result<Option<ImportResolver>, String> {
-        match self {
-            Self::None => Ok(None),
-            Self::Standalone(resolver) => Ok(Some(resolver.clone())),
-            Self::Workspace(workspace) => {
-                let active = match entry_path {
-                    Some(path) if std::fs::symlink_metadata(path).is_ok() => {
-                        workspace.member_for_path(path).map_err(|err| {
-                            format!("cannot resolve `{}` in workspace: {err}", path.display())
-                        })?
-                    }
-                    _ => None,
-                };
-                let resolver = ImportResolver::from_workspace(workspace, active.map(|m| m.name()))
-                    .map_err(|err| format!("cannot build workspace import resolver: {err}"))?;
-                Ok(Some(resolver))
-            }
-        }
-    }
-}
-
 /// Rejects `--config` names other than `vael.jsonc` and `vael.json`.
 ///
 /// The path is not included in the error. `package.json` stays legal only for
@@ -1327,124 +1297,58 @@ pub(crate) fn require_manifest_file_name(path: &Path) -> Result<(), String> {
     }
 }
 
-fn load_explicit_config(path: &Path) -> Result<LoadedConfig, String> {
-    require_manifest_file_name(path)?;
-    let manifest = Manifest::from_path(path)
-        .map_err(|err| format!("cannot load manifest `{}`: {err}", path.display()))?;
-    let canonical = std::fs::canonicalize(path)
-        .map_err(|err| format!("cannot resolve manifest `{}`: {err}", path.display()))?;
-    if !manifest.workspaces.is_empty() {
-        let workspace = Workspace::load(&canonical)
-            .map_err(|err| format!("cannot load workspace `{}`: {err}", path.display()))?;
-        return Ok(LoadedConfig::Workspace(Box::new(workspace)));
+fn load_config(choice: &ConfigChoice) -> Result<Option<LoadedConfig>, String> {
+    match choice {
+        ConfigChoice::Disabled => Ok(Some(LoadedConfig::disabled())),
+        ConfigChoice::Explicit(path) => {
+            require_manifest_file_name(path)?;
+            LoadedConfig::load(path)
+                .map(Some)
+                .map_err(|err| format!("cannot load manifest: {err}"))
+        }
+        ConfigChoice::Auto => Ok(None),
     }
-    let dir = canonical
-        .parent()
-        .ok_or_else(|| format!("manifest `{}` has no parent directory", path.display()))?
-        .to_path_buf();
-    let discovered = DiscoveredManifest {
-        path: canonical,
-        dir,
-        manifest,
-    };
-    Ok(LoadedConfig::Standalone(ImportResolver::from_manifest(
-        &discovered,
-    )))
 }
 
-fn discover_resolver_for_entry(entry_path: &Path) -> Result<Option<ImportResolver>, String> {
-    let abs_entry = std::path::absolute(entry_path)
-        .map_err(|err| format!("cannot resolve `{}`: {err}", entry_path.display()))?;
-    let Some(entry_dir) = abs_entry.parent() else {
-        return Ok(None);
-    };
-    if !entry_dir.is_dir() {
-        return Ok(None);
-    }
-    let Some(discovered) = discover_manifest(entry_dir, None)
-        .map_err(|err| format!("cannot load manifest for `{}`: {err}", entry_path.display()))?
-    else {
-        return Ok(None);
-    };
-    if !discovered.manifest.workspaces.is_empty() {
-        let workspace = Workspace::load(&discovered.path).map_err(|err| {
-            format!(
-                "cannot load workspace `{}`: {err}",
-                discovered.path.display()
-            )
-        })?;
-        let active = if std::fs::symlink_metadata(&abs_entry).is_ok() {
-            workspace.member_for_path(&abs_entry).map_err(|err| {
-                format!(
-                    "cannot resolve `{}` in workspace: {err}",
-                    entry_path.display()
-                )
-            })?
-        } else {
-            None
+fn config_for_entry(
+    loaded: Option<&LoadedConfig>,
+    discovery: &mut EntryDiscovery,
+    entry: Option<&Path>,
+    eval: bool,
+) -> Result<EntryConfig, String> {
+    let result = if let Some(path) = entry {
+        let path =
+            std::path::absolute(path).map_err(|err| format!("cannot resolve entry: {err}"))?;
+        let Some(directory) = path.parent() else {
+            return Ok(EntryConfig::default());
         };
-        let resolver = ImportResolver::from_workspace(&workspace, active.map(|m| m.name()))
-            .map_err(|err| {
-                format!(
-                    "cannot build workspace import resolver for `{}`: {err}",
-                    entry_path.display()
-                )
-            })?;
-        return Ok(Some(resolver));
-    }
-
-    let mut probe = discovered.dir.parent().map(Path::to_path_buf);
-    for _ in 0..MAX_DISCOVERY_DEPTH {
-        let Some(parent_dir) = probe else {
-            break;
-        };
-        let Some(parent_discovered) = discover_manifest(&parent_dir, None)
-            .map_err(|err| format!("cannot load manifest for `{}`: {err}", entry_path.display()))?
-        else {
-            break;
-        };
-        if !parent_discovered.manifest.workspaces.is_empty() {
-            let workspace = Workspace::load(&parent_discovered.path).map_err(|err| {
-                format!(
-                    "cannot load workspace `{}`: {err}",
-                    parent_discovered.path.display()
-                )
-            })?;
-            if let Some(member) = workspace
-                .members()
-                .find(|member| member.manifest_path == discovered.path)
-            {
-                let resolver = ImportResolver::from_workspace(&workspace, Some(member.name()))
-                    .map_err(|err| {
-                        format!(
-                            "cannot build workspace import resolver for `{}`: {err}",
-                            entry_path.display()
-                        )
-                    })?;
-                return Ok(Some(resolver));
-            }
-            break;
+        let location = if eval { directory } else { &path };
+        match loaded {
+            Some(config) => config.for_entry(Some(location)),
+            None => discovery.for_entry(directory, location),
         }
-        probe = parent_discovered.dir.parent().map(Path::to_path_buf);
-    }
-
-    Ok(Some(ImportResolver::from_manifest(&discovered)))
+    } else {
+        loaded.map_or_else(
+            || Ok(EntryConfig::default()),
+            |config| config.for_entry(None),
+        )
+    };
+    result.map_err(|err| format!("cannot load manifest configuration: {err}"))
 }
 
 fn create_runtime(
     allow_remote: bool,
     resolver: Option<ImportResolver>,
     npm: NpmFlags,
-    node_compat: bool,
-    node_globals: bool,
-    discover_project_npmrc: bool,
+    compat: EffectiveCompat,
+    discover_project_config: bool,
 ) -> Result<Runtime, Error> {
     let mut options = RuntimeOptions::new()
-        .with_node_compat(node_compat)
-        .with_node_globals(node_globals);
+        .with_node_compat(compat.node_compat)
+        .with_node_globals(compat.node_globals);
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     {
-        options = options.with_worker_host(node_compat);
+        options = options.with_worker_host(compat.node_compat);
     }
     #[cfg(feature = "remote")]
     if allow_remote {
@@ -1461,11 +1365,12 @@ fn create_runtime(
             .with_enabled(npm.enabled)
             .with_frozen_lockfile(npm.frozen_lockfile)
             .with_offline(npm.offline)
-            .with_discover_project_npmrc(discover_project_npmrc);
-        options = options.with_npm(npm_options).with_npm_cjs(npm.npm_cjs);
+            .with_discover_project_npmrc(discover_project_config)
+            .with_discover_workspace_lock(discover_project_config);
+        options = options.with_npm(npm_options).with_npm_cjs(compat.npm_cjs);
     }
     #[cfg(not(feature = "npm"))]
-    let _ = (npm, discover_project_npmrc);
+    let _ = (npm, discover_project_config);
     Runtime::with_options(options)
 }
 
@@ -1475,10 +1380,9 @@ fn run(
     allow_remote: bool,
     config: &ConfigChoice,
     npm: NpmFlags,
-    node_compat: bool,
-    node_globals: bool,
+    compat: CompatInputs,
 ) -> ExitCode {
-    let loaded = match LoadedConfig::from_choice(config) {
+    let loaded = match load_config(config) {
         Ok(loaded) => loaded,
         Err(message) => {
             eprintln!("{prog_name}: {message}");
@@ -1486,32 +1390,28 @@ fn run(
         }
     };
     let eval_path = matches!(input, Input::Eval(_)).then(eval_source_path);
-    let resolver = match (&loaded, &input) {
-        (Some(loaded), Input::Path(path)) => loaded.resolver_for_entry(Some(path)),
-        (Some(loaded), Input::Url(_)) => loaded.resolver_for_entry(None),
-        (Some(loaded), Input::Eval(_)) => loaded.resolver_for_entry(eval_path.as_deref()),
-        (None, Input::Path(path)) => discover_resolver_for_entry(path),
-        (None, Input::Url(_)) => Ok(None),
-        (None, Input::Eval(_)) => discover_resolver_for_entry(
-            eval_path
-                .as_deref()
-                .expect("eval input always has a source path"),
-        ),
+    let entry = match &input {
+        Input::Path(path) => Some(path.as_path()),
+        Input::Url(_) => None,
+        Input::Eval(_) => eval_path.as_deref(),
     };
-    let resolver = match resolver {
-        Ok(resolver) => resolver,
-        Err(message) => {
-            eprintln!("{prog_name}: {message}");
-            return ExitCode::from(EXIT_STARTUP_FAILURE);
-        }
+    let (entry, effective) = match config_for_entry(
+        loaded.as_ref(),
+        &mut EntryDiscovery::default(),
+        entry,
+        eval_path.is_some(),
+    )
+    .and_then(|entry| Ok((entry.resolver, compat.resolve(entry.compat)?)))
+    {
+        Ok(settings) => settings,
+        Err(message) => return startup_failure(prog_name, &message),
     };
 
     let mut runtime = match create_runtime(
         allow_remote,
-        resolver,
+        entry,
         npm,
-        node_compat,
-        node_globals,
+        effective,
         !matches!(config, ConfigChoice::Disabled),
     ) {
         Ok(runtime) => runtime,
@@ -1596,10 +1496,9 @@ fn run_tests(
     allow_remote: bool,
     config: &ConfigChoice,
     npm: NpmFlags,
-    node_compat: bool,
-    node_globals: bool,
+    compat: CompatInputs,
 ) -> ExitCode {
-    let loaded = match LoadedConfig::from_choice(config) {
+    let loaded = match load_config(config) {
         Ok(loaded) => loaded,
         Err(message) => {
             eprintln!("{prog_name}: {message}");
@@ -1612,31 +1511,26 @@ fn run_tests(
         Err(message) => return startup_failure(prog_name, &message),
     };
 
-    let mut resolvers = Vec::with_capacity(files.len());
+    let mut settings = Vec::with_capacity(files.len());
+    let mut discovery = EntryDiscovery::default();
     for file in &files {
-        let resolver = match &loaded {
-            Some(loaded) => loaded.resolver_for_entry(Some(file)),
-            None => discover_resolver_for_entry(file),
-        };
-        match resolver {
-            Ok(resolver) => resolvers.push(resolver),
-            Err(message) => {
-                eprintln!("{prog_name}: {message}");
-                return ExitCode::from(EXIT_STARTUP_FAILURE);
-            }
+        let resolved = config_for_entry(loaded.as_ref(), &mut discovery, Some(file), false)
+            .and_then(|entry| Ok((entry.resolver, compat.resolve(entry.compat)?)));
+        match resolved {
+            Ok(resolved) => settings.push(resolved),
+            Err(message) => return startup_failure(prog_name, &message),
         }
     }
 
     let mut totals = TestTotals::default();
     let mut failed_files = 0usize;
-    for (file, resolver) in files.iter().zip(resolvers) {
+    for (file, (resolver, effective)) in files.iter().zip(settings) {
         println!("test {}:", file.display());
         let mut runtime = match create_runtime(
             allow_remote,
             resolver,
             npm,
-            node_compat,
-            node_globals,
+            effective,
             !matches!(config, ConfigChoice::Disabled),
         ) {
             Ok(runtime) => runtime,
@@ -1838,6 +1732,7 @@ Options:
   --no-node-globals    force Node.js globals off, overriding VAELJS_NODE_GLOBALS
   --config <path>      use an explicit vael.jsonc or vael.json
   --no-config          disable vael.jsonc and vael.json discovery
+                       manifest compat sets per-entry nodeGlobals, nodeCompat, npmCjs
   -h, --help           show this help
   -V, --version        show the version
   --                   end option parsing

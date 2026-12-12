@@ -2900,6 +2900,7 @@ fn add_and_install_offline_edit_manifests_and_run_from_cas_without_allow_remote(
     fs::create_dir_all(&work).expect("work");
     lock.write_atomic(&work.join("vael.lock"))
         .expect("seed lock");
+    let original_lock = fs::read(work.join("vael.lock")).unwrap();
 
     let spawn = |dir: &std::path::Path, args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
@@ -2930,8 +2931,7 @@ fn add_and_install_offline_edit_manifests_and_run_from_cas_without_allow_remote(
     assert!(!stderr(&added).contains("touch proof"));
     let manifest = fs::read_to_string(work.join("vael.jsonc")).unwrap();
     assert!(manifest.contains("\"hello-vael\": \"npm:hello-vael@1.0.0\""));
-    let written = fs::read_to_string(work.join("vael.lock")).unwrap();
-    assert!(written.contains("\"version\": 2"), "{written}");
+    assert_eq!(fs::read(work.join("vael.lock")).unwrap(), original_lock);
     assert!(!work.join("node_modules").exists());
 
     let lock_after_add = fs::read(work.join("vael.lock")).unwrap();
@@ -2969,6 +2969,7 @@ fn add_and_install_offline_edit_manifests_and_run_from_cas_without_allow_remote(
     assert!(package_json.contains("\"hello-vael\": \"1.0.0\""));
     assert!(package_json.contains("\"license\": \"MIT\""));
     assert!(!pkg_dir.join("vael.jsonc").exists());
+    assert_eq!(fs::read(pkg_dir.join("vael.lock")).unwrap(), original_lock);
 
     let both = root.path().join("both");
     fs::create_dir_all(&both).unwrap();
@@ -3145,6 +3146,7 @@ fn workspace_member_install_add_and_run_use_the_root_lockfile_offline() {
     };
 
     let member_a = work.join("packages/a");
+    let original_lock = fs::read(work.join("vael.lock")).unwrap();
     let installed = spawn(&member_a, &["install", "--offline"]);
     assert_eq!(installed.status.code(), Some(0), "{}", stderr(&installed));
     assert!(work.join("vael.lock").is_file());
@@ -3175,8 +3177,7 @@ fn workspace_member_install_add_and_run_use_the_root_lockfile_offline() {
         "{member_manifest}"
     );
     assert!(!member_b.join("vael.lock").exists());
-    let after_add = fs::read_to_string(work.join("vael.lock")).unwrap();
-    assert!(after_add.contains("\"version\": 2"), "{after_add}");
+    assert_eq!(fs::read(work.join("vael.lock")).unwrap(), original_lock);
     fs::write(
         member_b.join("package.json"),
         "{\"name\":\"b\",\"private\":true}\n",
@@ -3627,3 +3628,6 @@ fn node_globals_flag_env_eval_test_and_conflicts() {
         stderr(&types)
     );
 }
+const B2_BIN: &str = env!("CARGO_BIN_EXE_vjs-lite");
+#[path = "../../tests/compat_and_scripts.rs"]
+mod compat_and_scripts;

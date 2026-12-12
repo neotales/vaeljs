@@ -1828,6 +1828,7 @@ Options:
   --no-node-globals    force Node.js globals off, overriding VAELJS_NODE_GLOBALS
   --config <path>      use an explicit vael.jsonc or vael.json
   --no-config          disable vael.jsonc and vael.json discovery
+                       manifest compat sets per-entry nodeGlobals, nodeCompat, npmCjs
   -h, --help           show this help
   -V, --version        show the version
   --                   end option parsing
@@ -5621,6 +5622,7 @@ test("ancestor vael.jsonc all four external schemes", () => {
         let work = project.path("demo");
         fs::create_dir_all(&work).unwrap();
         lock.write_atomic(&work.join("vael.lock")).unwrap();
+        let original_lock = fs::read(work.join("vael.lock")).unwrap();
 
         let added = npm_cmd(&work, cache_str, home_str)
             .args([
@@ -5641,8 +5643,7 @@ test("ancestor vael.jsonc all four external schemes", () => {
         let manifest = fs::read_to_string(work.join("vael.jsonc")).unwrap();
         assert!(manifest.contains("\"name\": \"@app/demo\""));
         assert!(manifest.contains("\"hello-vael\": \"npm:hello-vael@1.0.0\""));
-        let written = Lockfile::read_from_path(&work.join("vael.lock")).unwrap();
-        assert_eq!(written.version, vaeljs_npm::LOCKFILE_VERSION_V2);
+        assert_eq!(fs::read(work.join("vael.lock")).unwrap(), original_lock);
         assert!(!work.join("node_modules").exists());
         assert!(!work.join("proof").exists());
 
@@ -5701,12 +5702,7 @@ test("ancestor vael.jsonc all four external schemes", () => {
         assert!(package_json.contains("\"devDependencies\""));
         assert!(package_json.contains("\"hello-vael\": \"1.0.0\""));
         assert!(!pkg_dir.join("vael.jsonc").exists());
-        assert_eq!(
-            Lockfile::read_from_path(&pkg_dir.join("vael.lock"))
-                .unwrap()
-                .version,
-            vaeljs_npm::LOCKFILE_VERSION_V2
-        );
+        assert_eq!(fs::read(pkg_dir.join("vael.lock")).unwrap(), original_lock);
 
         let both = project.path("both");
         fs::create_dir_all(&both).unwrap();
@@ -5856,6 +5852,7 @@ test("ancestor vael.jsonc all four external schemes", () => {
         lock.write_atomic(&root.join("vael.lock")).unwrap();
 
         let member_a = root.join("packages/a");
+        let original_lock = fs::read(root.join("vael.lock")).unwrap();
         let installed = npm_cmd(&member_a, cache_str, home_str)
             .args(["install", "--offline"])
             .output()
@@ -5903,12 +5900,7 @@ test("ancestor vael.jsonc all four external schemes", () => {
         );
         assert!(!member_b.join("vael.lock").exists());
         assert!(root.join("vael.lock").is_file());
-        assert_eq!(
-            Lockfile::read_from_path(&root.join("vael.lock"))
-                .unwrap()
-                .version,
-            vaeljs_npm::LOCKFILE_VERSION_V2
-        );
+        assert_eq!(fs::read(root.join("vael.lock")).unwrap(), original_lock);
         fs::write(
             member_b.join("package.json"),
             "{\"name\":\"b\",\"private\":true}\n",
@@ -8216,3 +8208,6 @@ fn node_globals_flag_env_eval_test_and_conflicts() {
         stderr(&types)
     );
 }
+const B2_BIN: &str = env!("CARGO_BIN_EXE_vjs");
+#[path = "../../tests/compat_and_scripts.rs"]
+mod compat_and_scripts;

@@ -91,6 +91,13 @@ impl Workspace {
         let root_manifest = Manifest::from_path(root_manifest_path.as_ref())?;
         let canonical_root_manifest = std::fs::canonicalize(root_manifest_path.as_ref())
             .map_err(|source| Error::Io { source })?;
+        Self::from_canonical_manifest(canonical_root_manifest, root_manifest)
+    }
+
+    pub(crate) fn from_canonical_manifest(
+        canonical_root_manifest: PathBuf,
+        root_manifest: Manifest,
+    ) -> Result<Self, Error> {
         let root_dir = canonical_root_manifest
             .parent()
             .ok_or_else(|| Error::Io {

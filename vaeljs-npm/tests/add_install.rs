@@ -1,5 +1,8 @@
 //! `add` / `install` against an in-memory registry. No network.
 
+#[path = "support/lifecycle.rs"]
+mod lifecycle;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
