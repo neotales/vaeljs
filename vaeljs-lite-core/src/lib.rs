@@ -162,6 +162,8 @@ mod node_dgram;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
 mod node_net_tls_dns;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+mod node_vm;
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
 mod npm_cjs;
 #[cfg(feature = "npm")]
 mod npm_loader;

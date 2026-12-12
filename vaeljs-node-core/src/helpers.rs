@@ -95,6 +95,8 @@ macro_rules! build_node_compat_factory {
             "\n",
             include_str!("js/v8.js"),
             "\n",
+            include_str!("js/vm.js"),
+            "\n",
             include_str!("js/punycode.js"),
             "\n",
             include_str!("js/test_reporters.js"),
@@ -151,6 +153,7 @@ macro_rules! build_node_compat_factory {
         "node:worker_threads": workerThreadsMod,
     };
     if (sqliteMod !== undefined) result["node:sqlite"] = sqliteMod;
+    if (vmMod !== undefined) result["node:vm"] = vmMod;
     if (dgramMod !== undefined) result["node:dgram"] = dgramMod;
     if (hasFsPromises) {
         result["node:fs/promises"] = fsPromisesMod;
@@ -347,7 +350,7 @@ macro_rules! lazy_group_factory {
         validateNonNegInt, weakMapGet, weakMapSet,
         bootPromiseResolve, bootPromiseReject, bootArrayFrom, bootArrayBufferIsView,
         bootNumberIsNaN, bootNumberIsSafeInteger, bootNumberParseInt,
-        bootErrorCaptureStackTrace, bootProtos, bootErrorStackInfo, __vaelBootEeProtos,
+        bootErrorCaptureStackTrace, bootProtos, bootErrorStackInfo, __vaelBootEeProtos, vmSimpleIdentifier,
         Object, Math, JSON, Reflect, Symbol,
         WeakMap, WeakSet, Map, Set, Promise, Array, Number, String, Boolean, Date, RegExp,
         Error, TypeError, RangeError, ArrayBuffer, Uint8Array, DataView, SharedArrayBuffer,
@@ -458,6 +461,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     lazySpecToGroup["node:constants"] = "constants";
     lazySpecToGroup["node:module"] = "module";
     lazySpecToGroup["node:v8"] = "v8";
+    if (typeof host.vmCheck === "function") lazySpecToGroup["node:vm"] = "vm";
     lazySpecToGroup["node:punycode"] = "punycode";
     lazySpecToGroup["node:test"] = "test";
     lazySpecToGroup["node:test/reporters"] = "test_reporters";
@@ -557,7 +561,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         validateNonNegInt, weakMapGet, weakMapSet,
         bootPromiseResolve, bootPromiseReject, bootArrayFrom, bootArrayBufferIsView,
         bootNumberIsNaN, bootNumberIsSafeInteger, bootNumberParseInt,
-        bootErrorCaptureStackTrace, bootProtos, bootErrorStackInfo, __vaelBootEeProtos,
+        bootErrorCaptureStackTrace, bootProtos, bootErrorStackInfo, __vaelBootEeProtos, vmSimpleIdentifier,
         Object: bootObjectFacade,
         Math: bootMathFacade,
         JSON: bootJsonFacade,
@@ -805,6 +809,12 @@ const LAZY_GROUP_V8_SOURCE: &str = lazy_group_factory!(
     r#"{ modules: { "node:v8": v8Mod } }"#
 );
 
+const LAZY_GROUP_VM_SOURCE: &str = lazy_group_factory!(
+    "",
+    include_str!("js/vm.js"),
+    r#"{ modules: { "node:vm": vmMod } }"#
+);
+
 const LAZY_GROUP_PUNYCODE_SOURCE: &str = lazy_group_factory!(
     "",
     include_str!("js/punycode.js"),
@@ -928,6 +938,7 @@ pub fn lazy_node_group_source(group: &str, is_v8: bool) -> Option<&'static str> 
         "constants" => Some(LAZY_GROUP_CONSTANTS_SOURCE),
         "module" => Some(LAZY_GROUP_MODULE_SOURCE),
         "v8" => Some(LAZY_GROUP_V8_SOURCE),
+        "vm" => Some(LAZY_GROUP_VM_SOURCE),
         "punycode" => Some(LAZY_GROUP_PUNYCODE_SOURCE),
         "test" => Some(LAZY_GROUP_TEST_SOURCE),
         "test_reporters" => Some(LAZY_GROUP_TEST_REPORTERS_SOURCE),
@@ -1637,6 +1648,7 @@ mod tests {
             "constants",
             "module",
             "v8",
+            "vm",
             "readline",
             "zlib",
             "tty",

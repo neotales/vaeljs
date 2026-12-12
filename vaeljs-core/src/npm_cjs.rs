@@ -229,7 +229,7 @@ impl NpmCjsPolicy {
         Rc::clone(&self.minted_facades)
     }
 
-    fn authorize(&self, id: &str) {
+    pub(crate) fn authorize(&self, id: &str) {
         self.authorized.borrow_mut().insert(id.to_owned());
     }
 
@@ -720,43 +720,31 @@ pub(crate) fn op_npm_cjs_can_create_require(
     // Native frames. A script-supplied caller cannot satisfy this; V8 reads
     // the script name from C++ frame metadata, not Error.prepareStackTrace
     // and not `//# sourceURL=`.
-    let caller = caller_url_from_stack(scope);
-    can_create(&policy, &filename, caller.as_deref())
+    let caller = vaeljs_node_core::cjs_caller::public_caller(caller_url_from_stack(scope));
+    can_create(&policy, &filename, Some(&caller))
 }
 
 fn caller_url_from_stack(scope: &mut v8::PinScope<'_, '_>) -> Option<String> {
     let trace = v8::StackTrace::current_stack_trace(scope, 16)?;
     let count = trace.get_frame_count().min(16);
     for index in 0..count {
-        let Some(frame) = trace.get_frame(scope, index) else {
-            return untrusted_caller();
-        };
+        let frame = trace.get_frame(scope, index)?;
         // `eval`, `new Function`, and CJS module bodies are `is_eval`. Do not
         // walk past them to the caller of that function. A missing script name
         // is the same class of frame: it is not a bootstrap script.
         // `get_script_name` does not honor `//# sourceURL=`.
         if frame.is_wasm() {
-            return untrusted_caller();
+            return None;
         }
-        // Module evaluation can be marked eval while still naming the npm://
-        // script. CJS `new Function` bodies do not: get_script_name ignores
-        // `//# sourceURL=`, so an eval frame without an npm:// name stays untrusted.
-        if frame.is_eval() {
-            let Some(script) = frame.get_script_name(scope) else {
-                return untrusted_caller();
-            };
-            let name = script.to_rust_string_lossy(scope);
-            if name.starts_with("npm://") {
-                return Some(name);
-            }
-            return untrusted_caller();
-        }
-        let Some(script) = frame.get_script_name(scope) else {
-            return untrusted_caller();
-        };
+        let script = frame.get_script_name(scope)?;
         let name = script.to_rust_string_lossy(scope);
-        if name.trim().is_empty() || vaeljs_node_core::cjs_caller::is_untrusted_frame(&name) {
-            return untrusted_caller();
+        if vaeljs_node_core::cjs_caller::is_untrusted_frame(&name) {
+            return None;
+        }
+        // Module evaluation can be marked eval while still natively naming
+        // the npm:// script. A VM resource or sourceURL is not that identity.
+        if frame.is_eval() && !name.starts_with("npm://") {
+            return None;
         }
         // Skip only known bootstrap names, and only when the frame is not eval.
         if vaeljs_node_core::cjs_caller::is_internal_frame(&name) && !frame.is_eval() {
@@ -765,12 +753,6 @@ fn caller_url_from_stack(scope: &mut v8::PinScope<'_, '_>) -> Option<String> {
         return Some(name);
     }
     None
-}
-
-fn untrusted_caller() -> Option<String> {
-    // `None` is the engine-entry allow for local createRequire. An eval frame
-    // must not inherit that privilege, and must not be skipped.
-    Some(vaeljs_node_core::cjs_caller::UNTRUSTED_CALLER.to_owned())
 }
 
 fn denied_create() -> CjsOpDto {
@@ -1331,14 +1313,19 @@ fn register_require_npm_module(js: &mut JsRuntime) -> Result<(), String> {
 }
 
 /// Calls `runLocalCjsFile` on the stored runtime object. Does not publish an op.
-pub(crate) fn call_run_local_cjs_file(js: &mut JsRuntime, path: &str) -> Result<(), String> {
+pub(crate) fn call_run_local_cjs_file(
+    js: &mut JsRuntime,
+    id: &str,
+    dirname: &str,
+) -> Result<(), String> {
     let runtime = runtime_global(js)?;
     set_named_global(js, RUNTIME_OBJECT_GLOBAL, &runtime)?;
-    let literal = vaeljs_module_policy::js_string_literal(path);
+    let id = vaeljs_module_policy::js_string_literal(id);
+    let dirname = vaeljs_module_policy::js_string_literal(dirname);
     let called = js.execute_script(
         "<vaeljs:run-cjs>",
         format!(
-            "(function () {{ const runtime = globalThis.{RUNTIME_OBJECT_GLOBAL}; delete globalThis.{RUNTIME_OBJECT_GLOBAL}; return runtime.runLocalCjsFile({literal}); }})()"
+            "(function () {{ const runtime = globalThis.{RUNTIME_OBJECT_GLOBAL}; delete globalThis.{RUNTIME_OBJECT_GLOBAL}; return runtime.runLocalCjsFile({id}, {dirname}); }})()"
         ),
     );
     let _ = remove_named_global(js, RUNTIME_OBJECT_GLOBAL);

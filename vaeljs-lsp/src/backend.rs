@@ -1031,10 +1031,6 @@ fn unsupported_node_message(specifier: &str, spec_preview: &str, dts_index: &Dts
         "node:sqlite" => {
             "\"node:sqlite\" requires the V8 runtime with the vael-db feature".to_owned()
         }
-        "node:vm" => {
-            "Unsupported Node.js module \"node:vm\"; dynamic VM contexts are excluded by VaelJS"
-                .to_owned()
-        }
         _ => {
             if specifier
                 .strip_prefix("node:")

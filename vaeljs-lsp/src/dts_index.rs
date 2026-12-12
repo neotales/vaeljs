@@ -686,6 +686,7 @@ mod tests {
         }
         assert!(index.module("node:constants").is_some());
         assert!(index.module("node:v8").is_some());
+        assert!(index.module("node:vm").is_some());
     }
 
     #[test]
@@ -730,6 +731,7 @@ mod tests {
         assert!(index.module("node:timers/promises").is_some());
         assert!(index.module("node:constants").is_some());
         assert!(index.module("node:v8").is_some());
+        assert!(index.module("node:vm").is_some());
     }
 
     #[test]

@@ -69,6 +69,8 @@ Remote loading (`https:`, `gh:`, `github:`, `jsr:`, and network `npm:` fetches) 
 
 On V8, `node:http2` requires the default `node-http2` feature, which implies `node-compat`. On native Lite, `node-compat` makes `node:http2` importable, but transport entry points fail with `ERR_NOT_IMPLEMENTED`. Lite Node networking is unavailable on Wasm and denied in virtual-filesystem mode.
 
+[`node:vm`](docs/node-vm.md) supports main-realm compilation on both native engines and guest realms on QuickJS. V8 rejects guest creation; neither engine offers `node:vm` as a hostile-code security boundary.
+
 See [vjs vs vjs-lite](https://vaeljs.com/getting-started/vjs-vs-vjs-lite/) for the complete module and flag matrix, and [`EMBEDDING.md`](EMBEDDING.md#5-explicit-wasm-wasm32-unknown-unknown-compatibility-matrix) for the Rust embedding and Wasm (`wasm32`) compatibility matrix.
 
 ### Project compatibility and npm lifecycle policy

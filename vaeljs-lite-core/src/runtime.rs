@@ -1327,6 +1327,8 @@ unsafe impl Allocator for MemoryLimitedAllocator {
 pub struct Runtime {
     context: Option<Context>,
     _runtime: Option<rquickjs::Runtime>,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    vm: Option<Rc<crate::node_vm::VmState>>,
     runtime_id: usize,
     next_module_id: usize,
     loaded_namespaces: HashMap<usize, Persistent<Object<'static>>>,
@@ -1931,6 +1933,10 @@ impl Runtime {
         let interrupted = Rc::new(Cell::new(false));
         let interrupted_cb = Rc::clone(&interrupted);
         let mut interrupt_ticks = 0u64;
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let vm_deadlines = Rc::new(RefCell::new(vaeljs_node_core::vm::Deadlines::default()));
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let interrupt_vm = Rc::clone(&vm_deadlines);
         runtime.set_interrupt_handler(Some(Box::new(move || {
             if interrupt_exit.borrow().exited {
                 return true;
@@ -1952,6 +1958,11 @@ impl Runtime {
                     return true;
                 }
             }
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            {
+                interrupt_vm.borrow_mut().interrupt()
+            }
+            #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
             false
         })));
         runtime.set_loader(resolver, loader);
@@ -1964,6 +1975,27 @@ impl Runtime {
                 }
             }
         })?;
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let vm = node_compat.then(|| {
+            let oom = Arc::clone(&oom_flag);
+            let exit = Rc::clone(&exit_state);
+            let budget = Rc::clone(&interrupted);
+            let worker = Rc::clone(&worker_termination);
+            Rc::new(crate::node_vm::VmState::new(
+                &runtime,
+                &context,
+                vm_deadlines,
+                Box::new(move || {
+                    oom.load(Ordering::Acquire)
+                        || exit.borrow().exited
+                        || budget.get()
+                        || worker
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|signal| signal.is_terminated())
+                }),
+            ))
+        });
         context
             .with(|ctx| -> rquickjs::Result<()> {
                 // QuickJS-NG's `Context::full` installs `globalThis.performance`
@@ -2076,6 +2108,8 @@ impl Runtime {
                         },
                         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
                         worker_install.as_ref(),
+                        #[cfg(not(target_arch = "wasm32"))]
+                        vm.as_ref().expect("node compatibility is enabled"),
                     )?;
                     crate::vael::register_node_builtins(&ctx)?;
                 }
@@ -2182,6 +2216,8 @@ impl Runtime {
         let built = Self {
             context: Some(context),
             _runtime: Some(runtime),
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            vm,
             runtime_id,
             next_module_id: 1,
             loaded_namespaces: HashMap::new(),
@@ -2506,7 +2542,7 @@ impl Runtime {
         self.check_ready_for_single_shot()?;
         self.check_not_in_tokio()?;
         let path = path.to_path_buf();
-        self.validate_local_cjs_entry(&path)?;
+        let (id, dirname) = self.authorize_local_cjs_entry(&path)?;
         self.lifecycle = LifecycleState::SingleShotConsumed;
         let context = self.context.as_ref().expect("the context is present");
         let result = context.with(|ctx| -> rquickjs::Result<()> {
@@ -2515,7 +2551,7 @@ impl Runtime {
                 .ok_or(rquickjs::Error::Unknown)?;
             let runtime = state.object.clone().restore(&ctx)?;
             let func: Function = runtime.get("runLocalCjsFile")?;
-            let _: Value = func.call((path.to_string_lossy().into_owned(),))?;
+            let _: Value = func.call((id, dirname))?;
             Ok(())
         });
         result.map_err(|error| Error::UnsupportedEntry {
@@ -2525,9 +2561,9 @@ impl Runtime {
     }
 
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
-    fn validate_local_cjs_entry(&self, path: &Path) -> Result<(), Error> {
+    fn authorize_local_cjs_entry(&self, path: &Path) -> Result<(String, String), Error> {
         let context = self.context.as_ref().expect("the context is present");
-        let gate = context.with(|ctx| -> Result<bool, String> {
+        let gate = context.with(|ctx| -> Result<(String, String), String> {
             let state = ctx
                 .userdata::<crate::npm_cjs::NpmCjsRuntime>()
                 .ok_or_else(|| "local CommonJS is not enabled".to_owned())?;
@@ -2537,24 +2573,20 @@ impl Runtime {
             let open =
                 vaeljs_node_core::cjs_local::LocalCjsRoot::open(root).map_err(|err| err.message)?;
             match open.gate(&path.to_string_lossy()) {
-                Ok(Some(_)) => Ok(true),
+                Ok(Some((id, dirname))) => {
+                    state.policy.authorize(&id);
+                    Ok((id, dirname))
+                }
                 Ok(None) => {
                     Err("require() path escaped the confined local CommonJS root".to_owned())
                 }
                 Err(err) => Err(err.message),
             }
         });
-        match gate {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(Error::UnsupportedEntry {
-                path: path.to_path_buf(),
-                reason: "require() path escaped the confined local CommonJS root".to_owned(),
-            }),
-            Err(reason) => Err(Error::UnsupportedEntry {
-                path: path.to_path_buf(),
-                reason,
-            }),
-        }
+        gate.map_err(|reason| Error::UnsupportedEntry {
+            path: path.to_path_buf(),
+            reason,
+        })
     }
 
     /// Runs one file, awaiting module evaluation and draining ref'd host work
@@ -3848,6 +3880,10 @@ impl Drop for Runtime {
 
         if let Some(ctx) = &self.context {
             ctx.with(|ctx| {
+                #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+                if let Some(vm) = self.vm.as_ref() {
+                    vm.clear();
+                }
                 #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
                 if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
                     state.os_signal_listeners.borrow_mut().clear();
@@ -3869,6 +3905,8 @@ impl Drop for Runtime {
             });
         }
 
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        drop(self.vm.take());
         drop(self.context.take());
         drop(self._runtime.take());
 

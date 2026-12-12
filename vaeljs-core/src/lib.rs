@@ -457,6 +457,8 @@ mod node_dgram;
 mod node_http2;
 #[cfg(feature = "node-compat")]
 mod node_net_tls_dns;
+#[cfg(feature = "node-compat")]
+mod node_vm;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
 mod npm_cjs;
 #[cfg(feature = "npm")]

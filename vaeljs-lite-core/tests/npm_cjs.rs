@@ -1886,16 +1886,12 @@ for (const key of [
   "fnFile",
   "fnHttps",
   "fnNpm",
+  "evalNode",
+  "fnNode",
 ]) {
   const res = await driver.results[key];
   if (!res.startsWith("rejected:")) {
     throw new Error(key + " was not rejected: " + res);
-  }
-}
-for (const key of ["evalNode", "fnNode"]) {
-  const res = await driver.results[key];
-  if (res !== "ok:function") {
-    throw new Error(key + " node builtin failed: " + res);
   }
 }
 "#,
@@ -1920,7 +1916,7 @@ fn require_esm_refuses_host_module_overrides() {
                 r#"
 const mod = require("./mod.mjs");
 function settle(p) {
-  return p.then(() => "accepted", (e) => "rejected:" + String((e && e.message) || e));
+  return p.then(() => "accepted", (e) => "rejected:" + String((e && (e.code || e.message)) || e));
 }
 exports.results = {
   esmVael: mod.results.esmVael,
@@ -1934,7 +1930,7 @@ exports.results = {
                 "mod.mjs",
                 r#"
 function settle(p) {
-  return p.then(() => "accepted", (e) => "rejected:" + String((e && e.message) || e));
+  return p.then(() => "accepted", (e) => "rejected:" + String((e && (e.code || e.message)) || e));
 }
 export const results = {
   esmVael: settle(import("vael:cron")),
@@ -1953,7 +1949,9 @@ export const results = {
 import driver from "npm:host-override-escape@1.0.0";
 for (const key of ["esmVael", "esmCustom", "evalCustom", "cjsCustom"]) {
   const res = await driver.results[key];
-  if (!res.startsWith("rejected:") || !res.includes("require(esm) cannot load")) {
+  const expected = key === "evalCustom" || key === "cjsCustom" ?
+    "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING" : "require(esm) cannot load";
+  if (!res.startsWith("rejected:") || !res.includes(expected)) {
     throw new Error(key + " was not rejected by require(esm) confinement: " + res);
   }
 }

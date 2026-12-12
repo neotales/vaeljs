@@ -624,6 +624,7 @@ type WorkerCancelHook = Arc<dyn Fn() + Send + Sync>;
 #[derive(Clone, Default)]
 pub(crate) struct WorkerTermination {
     terminated: Arc<AtomicBool>,
+    interrupt: Arc<Mutex<()>>,
     notify: Arc<tokio::sync::Notify>,
     cancel_hooks: Arc<Mutex<Vec<WorkerCancelHook>>>,
 }
@@ -656,8 +657,18 @@ impl WorkerTermination {
         hooks.push(hook);
     }
 
-    pub(crate) fn terminate(&self) {
-        self.terminated.store(true, Ordering::Release);
+    /// Serialize V8 interruption with VM deadline cleanup. Do not run JS or
+    /// native cancellation hooks while holding this lock.
+    pub(crate) fn serialize_interrupt<T>(&self, action: impl FnOnce() -> T) -> T {
+        let _guard = self.interrupt.lock().unwrap_or_else(|err| err.into_inner());
+        action()
+    }
+
+    pub(crate) fn terminate(&self, interrupt: impl FnOnce()) {
+        self.serialize_interrupt(|| {
+            self.terminated.store(true, Ordering::Release);
+            interrupt();
+        });
         let hooks: Vec<WorkerCancelHook> = {
             let mut guard = self
                 .cancel_hooks
@@ -2006,6 +2017,13 @@ impl Runtime {
                 host_config.marshal_limits,
             ));
             state.put(callbacks.clone());
+            #[cfg(feature = "node-compat")]
+            state.put(Rc::new(crate::node_vm::VmState::new(
+                Arc::clone(&oom_flag),
+                Rc::clone(&exit_state),
+                #[cfg(not(target_arch = "wasm32"))]
+                runtime_termination.clone(),
+            )));
             #[cfg(all(feature = "npm", feature = "node-compat"))]
             if let Some(loader) = &runtime.loader {
                 state.put(loader.npm_handle());
@@ -2045,6 +2063,26 @@ impl Runtime {
             });
         }
         let init_result = (|| -> Result<(), Error> {
+            // deno_core installs its native Wasm streaming hook even without
+            // deno_web, but that hook panics if the runtime did not register
+            // a JS handler. Reject both streaming APIs through its supported
+            // abort path; ordinary byte-buffer Wasm compilation is unchanged.
+            js.execute_script(
+                "<vaeljs:wasm-streaming>",
+                deno_core::ModuleCodeString::from_static(
+                    r#"(() => {
+                        const { setWasmStreamingCallback, abortWasmStreaming } = Deno.core;
+                        const TypeErrorCtor = TypeError;
+                        const define = Object.defineProperty;
+                        setWasmStreamingCallback((_source, rid) => {
+                            const error = new TypeErrorCtor("WebAssembly streaming is not supported");
+                            define(error, "code", { __proto__: null, value: "ERR_NOT_IMPLEMENTED" });
+                            abortWasmStreaming(rid, error);
+                        });
+                    })();"#,
+                ),
+            )
+            .map_err(|error| Error::Core(error.into()))?;
             // Immutable global lexical binding (not a globalThis property).
             // Native eager facades and the private lazy node registry share
             // this bootstrap own-read boundary; no guest .call lookup occurs.
@@ -2275,10 +2313,10 @@ impl Runtime {
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     fn run_cjs_file_inner(&mut self, path: &Path) -> Result<(), Error> {
         let path_buf = path.to_path_buf();
-        self.validate_local_cjs_entry(&path_buf)?;
+        let (id, dirname) = self.authorize_local_cjs_entry(&path_buf)?;
         self.lifecycle = LifecycleState::SingleShotConsumed;
         let js = self.js.as_mut().expect("the isolate is present until Drop");
-        crate::npm_cjs::call_run_local_cjs_file(js, &path_buf.to_string_lossy()).map_err(|reason| {
+        crate::npm_cjs::call_run_local_cjs_file(js, &id, &dirname).map_err(|reason| {
             Error::UnsupportedEntry {
                 path: path_buf,
                 reason,
@@ -2287,7 +2325,7 @@ impl Runtime {
     }
 
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
-    fn validate_local_cjs_entry(&self, path: &Path) -> Result<(), Error> {
+    fn authorize_local_cjs_entry(&self, path: &Path) -> Result<(String, String), Error> {
         let js = self.js.as_ref().expect("the isolate is present until Drop");
         let state = js.op_state();
         let state = state.borrow();
@@ -2310,7 +2348,10 @@ impl Runtime {
             }
         })?;
         match open.gate(&path.to_string_lossy()) {
-            Ok(Some(_)) => Ok(()),
+            Ok(Some((id, dirname))) => {
+                policy.authorize(&id);
+                Ok((id, dirname))
+            }
             Ok(None) => Err(Error::UnsupportedEntry {
                 path: path.to_path_buf(),
                 reason: "require() path escaped the confined local CommonJS root".to_owned(),

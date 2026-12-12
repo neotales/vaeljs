@@ -898,9 +898,10 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         return makeRequire(gate.parentId, null);
     }
 
-    function runLocalCjsFile(absPath) {
-        const gate = gateOrThrow(absPath);
-        return loadCjs(gate.parentId, gate.dirname, null, null);
+    // Called only through the private runtime handle, with a canonical
+    // entry already authorized by the host's confined-root check.
+    function runLocalCjsFile(id, dirname) {
+        return loadCjs(id, dirname, null, null);
     }
 
     return {

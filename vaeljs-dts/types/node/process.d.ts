@@ -112,7 +112,7 @@ declare module "node:process" {
    *
    * `specifier` is normalized with a `node:` prefix when missing. Non-string
    * arguments, prototype keys (`"toString"`, `"__proto__"`, `"constructor"`),
-   * and unshipped names (`"vm"`, `"node:vm"`) return `undefined` and never throw.
+   * and unshipped names (`"inspector"`, `"node:inspector"`) return `undefined` and never throw.
    * `node:async_hooks` is the module on `vjs` and `undefined` on `vjs-lite`.
    * `wasm32` does not install `node:process`.
    *
@@ -123,7 +123,7 @@ declare module "node:process" {
    * import { getBuiltinModule } from "node:process";
    *
    * const fs = getBuiltinModule("fs");
-   * const missing = getBuiltinModule("vm");
+   * const missing = getBuiltinModule("inspector");
    * console.log(typeof fs, missing);
    * ```
    * @since 0.0.0-alpha.12

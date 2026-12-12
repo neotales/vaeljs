@@ -665,6 +665,18 @@ const V8_NODE_EXPORTS: &[&str] = &[
     "serialize",
     "deserialize",
 ];
+#[cfg(not(target_arch = "wasm32"))]
+const VM_EXPORTS: &[&str] = &[
+    "Script",
+    "createScript",
+    "createContext",
+    "isContext",
+    "runInContext",
+    "runInNewContext",
+    "runInThisContext",
+    "compileFunction",
+    "constants",
+];
 const PUNYCODE_EXPORTS: &[&str] = &[
     "version",
     "ucs2",
@@ -991,6 +1003,8 @@ pub(super) struct NodeCompatState {
     pub(super) async_hooks: Persistent<Object<'static>>,
     pub(super) constants: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) v8: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) vm: RefCell<Option<Persistent<Object<'static>>>>,
     punycode: RefCell<Option<Persistent<Object<'static>>>>,
     node_test: RefCell<Option<Persistent<Object<'static>>>>,
     test_reporters: RefCell<Option<Persistent<Object<'static>>>>,
@@ -1042,6 +1056,7 @@ pub(super) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
         specifier,
         "node:fs/promises"
             | "node:dgram"
+            | "node:vm"
             | "node:net"
             | "node:tls"
             | "node:dns"
@@ -7176,6 +7191,7 @@ pub(super) fn install<'js>(
     #[cfg(not(target_arch = "wasm32"))] worker_install: Option<
         &crate::worker_threads::WorkerInstall,
     >,
+    #[cfg(not(target_arch = "wasm32"))] vm: &Rc<crate::node_vm::VmState>,
 ) -> Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
     let child_table = Arc::new(Mutex::new(
@@ -7187,6 +7203,7 @@ pub(super) fn install<'js>(
     host.set("isV8", false)?;
     #[cfg(not(target_arch = "wasm32"))]
     {
+        crate::node_vm::install(ctx, &host, vm)?;
         crate::node_dgram::install(ctx, &host, reactor)?;
         crate::node_net_tls_dns::install(ctx, &host, reactor, memory_limit)?;
     }
@@ -8352,6 +8369,8 @@ pub(super) fn install<'js>(
         async_hooks: get_mod("node:async_hooks")?,
         constants: RefCell::new(None),
         v8: RefCell::new(None),
+        #[cfg(not(target_arch = "wasm32"))]
+        vm: RefCell::new(None),
         punycode: RefCell::new(None),
         node_test: RefCell::new(None),
         test_reporters: RefCell::new(None),
@@ -8736,6 +8755,8 @@ lazy_node_module_def!(
     constants
 );
 lazy_node_module_def!(NodeV8Module, "node:v8", V8_NODE_EXPORTS, v8);
+#[cfg(not(target_arch = "wasm32"))]
+lazy_node_module_def!(NodeVmModule, "node:vm", VM_EXPORTS, vm);
 lazy_node_module_def!(
     NodePunycodeModule,
     "node:punycode",
@@ -8840,6 +8861,8 @@ pub(super) fn declare_module<'js>(
         }
         "node:constants" => Module::declare_def::<NodeConstantsModule, _>(ctx.clone(), canonical),
         "node:v8" => Module::declare_def::<NodeV8Module, _>(ctx.clone(), canonical),
+        #[cfg(not(target_arch = "wasm32"))]
+        "node:vm" => Module::declare_def::<NodeVmModule, _>(ctx.clone(), canonical),
         "node:punycode" => Module::declare_def::<NodePunycodeModule, _>(ctx.clone(), canonical),
         "node:test" => Module::declare_def::<NodeTestModule, _>(ctx.clone(), canonical),
         "node:test/reporters" => {

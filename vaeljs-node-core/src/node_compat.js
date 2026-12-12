@@ -45,6 +45,12 @@
     const hasOwn = fnCallBind(Object.prototype.hasOwnProperty);
     const weakMapGet = fnCallBind(WeakMap.prototype.get);
     const weakMapSet = fnCallBind(WeakMap.prototype.set);
+    const vmIdentifier = /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u;
+    const vmRegexExec = fnCallBind(RegExp.prototype.exec);
+    const vmSimpleIdentifier = (name) => {
+        const match = vmRegexExec(vmIdentifier, name);
+        return match !== null && match[0].length === name.length;
+    };
 
     function ownOpt(obj, key) {
         return hasOwn(obj, key) ? obj[key] : undefined;

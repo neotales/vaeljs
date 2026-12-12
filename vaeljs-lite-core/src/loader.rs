@@ -1114,6 +1114,13 @@ impl Resolver for FileResolver {
         attributes: Option<ImportAttributes<'js>>,
     ) -> Result<String> {
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        if crate::node_vm::foreign_context(ctx)
+            || base.starts_with(vaeljs_node_core::vm::ORIGIN_PREFIX)
+            || base == "<input>"
+        {
+            return Err(crate::node_vm::import_denied(ctx));
+        }
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         if let Some(state) = ctx.userdata::<crate::npm_cjs::NpmCjsRuntime>() {
             let scope = &state.policy.require_esm;
             // Only the root `Module::import` of the URL prepare armed. A child
@@ -2309,6 +2316,12 @@ impl Loader for FileLoader {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> Result<Module<'js, Declared>> {
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        if crate::node_vm::foreign_context(ctx)
+            || name.starts_with(vaeljs_node_core::vm::ORIGIN_PREFIX)
+        {
+            return Err(crate::node_vm::import_denied(ctx));
+        }
         if let Some((kind, canonical)) =
             vaeljs_module_policy::import_attr::split_typed_module_name(name)
         {

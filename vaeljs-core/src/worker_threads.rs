@@ -145,6 +145,12 @@ pub(crate) fn is_worker() -> bool {
     current_role().is_some()
 }
 
+/// An uncaught-error shutdown can interrupt V8 without setting the explicit
+/// terminate() signal. VM deadline handlers must not cancel that interruption.
+pub(crate) fn is_current_worker_closing() -> bool {
+    current_role().is_some_and(|role| role.shared.closed.load(Ordering::Acquire))
+}
+
 pub(crate) fn current_process_env() -> HashMap<String, String> {
     current_role()
         .map(|role| role.process_env.clone())
@@ -172,6 +178,19 @@ impl Default for WorkerShared {
             released: AtomicBool::new(false),
             is_ref: AtomicBool::new(true),
             termination: crate::runtime::WorkerTermination::new(),
+        }
+    }
+}
+
+impl WorkerShared {
+    fn interrupt_isolate(&self) {
+        if let Some(handle) = self
+            .isolate
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+        {
+            handle.terminate_execution();
         }
     }
 }
@@ -563,16 +582,9 @@ impl V8Worker {
     /// Requests termination and interrupts running JavaScript.
     pub fn terminate(&self) {
         self.slot.terminate();
-        self.shared.termination.terminate();
-        if let Some(handle) = self
-            .shared
-            .isolate
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .as_ref()
-        {
-            handle.terminate_execution();
-        }
+        self.shared
+            .termination
+            .terminate(|| self.shared.interrupt_isolate());
         self.shared.wake.notify_one();
         self.shared.unref.notify_one();
     }
@@ -885,16 +897,11 @@ fn run_worker_inner(role: &WorkerRuntimeRole, options: &V8WorkerSpawn) -> Result
         .isolate
         .lock()
         .unwrap_or_else(|err| err.into_inner()) = Some(runtime.isolate_handle());
-    if role.termination.is_terminated()
-        && let Some(handle) = role
-            .shared
-            .isolate
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .as_ref()
-    {
-        handle.terminate_execution();
-    }
+    role.shared.termination.serialize_interrupt(|| {
+        if role.shared.termination.is_terminated() {
+            role.shared.interrupt_isolate();
+        }
+    });
 
     let _ = role.delivery.push(WorkerEvent::Online {
         thread_id: role.thread_id,
@@ -2543,15 +2550,7 @@ fn op_vael_worker_uncaught<'s, 'i>(
     role.shared.closed.store(true, Ordering::Release);
     role.group.close_port(role.endpoint);
     role.shared.wake.notify_one();
-    if let Some(handle) = role
-        .shared
-        .isolate
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .as_ref()
-    {
-        handle.terminate_execution();
-    }
+    role.shared.interrupt_isolate();
 }
 
 deno_core::extension!(

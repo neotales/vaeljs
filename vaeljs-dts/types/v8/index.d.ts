@@ -113,6 +113,7 @@
 /// <reference path="./node/util.d.ts" />
 /// <reference path="./node/util/types.d.ts" />
 /// <reference path="./node/v8.d.ts" />
+/// <reference path="./node/vm.d.ts" />
 /// <reference path="./node/sys.d.ts" />
 /// <reference path="./node/punycode.d.ts" />
 /// <reference path="./node/test.d.ts" />

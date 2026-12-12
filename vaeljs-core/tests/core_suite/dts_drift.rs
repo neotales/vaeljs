@@ -183,6 +183,7 @@ const nodeList = [
     "node:util",
     "node:util/types",
     "node:v8",
+    "node:vm",
     "node:sys",
     "node:punycode",
     "node:test",

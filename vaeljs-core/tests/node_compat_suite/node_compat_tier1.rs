@@ -1207,7 +1207,7 @@ import { join } from "node:path";
 
 if (getBuiltinModule("fs") === undefined) throw new Error("fs missing");
 if (getBuiltinModule("node:fs") !== getBuiltinModule("fs")) throw new Error("prefix mismatch");
-if (getBuiltinModule("vm") !== undefined) throw new Error("vm should miss");
+if (getBuiltinModule("vm") !== (await import("node:vm")).default) throw new Error("vm should be a singleton");
 if (getBuiltinModule("toString") !== undefined) throw new Error("toString leaked");
 if (getBuiltinModule("node:async_hooks") === undefined) throw new Error("async_hooks missing on v8");
 

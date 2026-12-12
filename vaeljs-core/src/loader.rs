@@ -1095,6 +1095,14 @@ impl ModuleLoader for FileModuleLoader {
         referrer: &str,
         kind: ResolutionKind,
     ) -> ModuleResolveResponse {
+        #[cfg(feature = "node-compat")]
+        if referrer.starts_with(vaeljs_node_core::vm::ORIGIN_PREFIX) {
+            return Err(JsErrorBox::from_err(crate::node_compat::NodeOpError::new(
+                "TypeError",
+                Some("ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING"),
+                "Dynamic import is not available to VM code",
+            )));
+        }
         // 0. Internal `vael-host-native:*` modules: strictly locked to their
         // owning `HostModule` wrapper referrer.
         #[cfg(feature = "node-compat")]

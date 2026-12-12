@@ -66,6 +66,7 @@ pub mod path;
 pub mod process;
 pub mod tty;
 pub mod url;
+pub mod vm;
 pub mod worker_threads;
 pub mod zlib;
 
