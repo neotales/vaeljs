@@ -1,6 +1,6 @@
 //! The embeddable runtime, its single-entry rule, and its error type.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::mem::MaybeUninit;
@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rquickjs::allocator::{Allocator, RustAllocator};
 use rquickjs::function::{Args, Opt};
+use rquickjs::promise::PromiseState;
 use rquickjs::{
     CatchResultExt, CaughtError, Context, Ctx, Function, Module, Object, Persistent, Promise,
     Value, qjs,
@@ -529,16 +530,18 @@ pub enum Error {
         jobs: usize,
     },
 
-    /// The runtime was already consumed by a single-shot run or `process.exit()`,
-    /// or a single-shot run was attempted after starting a multi-turn session.
+    /// The runtime was consumed by a single-shot run, `process.exit()`, or
+    /// an aborted session module evaluation; or a single-shot run was
+    /// attempted after starting a multi-turn session.
     ///
     /// Single-shot execution ([`Runtime::run_file`], [`Runtime::run_url`],
     /// [`Runtime::run_source`], and their `*_async` counterparts) runs at most
     /// one entry module. Multi-turn sessions ([`Runtime::load_file`],
     /// [`Runtime::load_source`], [`Runtime::call_function`],
     /// [`Runtime::call_export`], and their `*_async` counterparts) remain
-    /// reusable until `process.exit()` runs, but cannot transition back to
-    /// single-shot `run_*`. Create a new runtime instead.
+    /// reusable until `process.exit()` or a terminal evaluation failure, but
+    /// cannot transition back to single-shot `run_*`. Create a new runtime
+    /// instead.
     #[error("this Runtime has already been consumed or exited; create a new Runtime")]
     RuntimeConsumed,
 
@@ -1152,6 +1155,28 @@ enum LifecycleState {
     Fresh,
     SingleShotConsumed,
     SessionActive,
+    // Remains set if evaluation is aborted while the engine may still have a
+    // pending module, including when an async load future is dropped.
+    SessionLoadIncomplete,
+}
+
+struct ModuleEvaluation<Namespace> {
+    promise: Persistent<Promise<'static>>,
+    namespace: Namespace,
+}
+
+type DeferredNamespace = Persistent<Function<'static>>;
+
+fn defer_namespace<'js>(
+    ctx: &Ctx<'js>,
+    module: &Module<'js>,
+) -> rquickjs::Result<DeferredNamespace> {
+    // rquickjs supports persistent functions, but its module markers do not
+    // implement JsLifetime. Keep the module in a private native callable,
+    // never exposed to guest code and invoked only after evaluation settles.
+    let module = module.clone();
+    let get = Function::new(ctx.clone(), move || module.namespace())?;
+    Ok(Persistent::save(ctx, get))
 }
 
 static NEXT_RUNTIME_ID: AtomicUsize = AtomicUsize::new(1);
@@ -1281,9 +1306,9 @@ unsafe impl Allocator for MemoryLimitedAllocator {
 /// resolve from the importing module, not from the process working directory.
 /// Single-shot runs (`run_*`) evaluate one entry and consume the runtime;
 /// multi-turn sessions (`load_*`, `call_export`, `call_function`) keep the
-/// context alive across turns until dropped or `process.exit()` runs. The
-/// loader is installed on a private QuickJS runtime, so multiple [`Runtime`]
-/// values do not share modules or globals.
+/// context alive across turns until dropped, exited, or quarantined after an
+/// aborted module evaluation. Each runtime has a private loader, modules, and
+/// globals.
 pub struct Runtime {
     context: Option<Context>,
     _runtime: Option<rquickjs::Runtime>,
@@ -1296,6 +1321,7 @@ pub struct Runtime {
     marshal_limits: HostMarshalLimits,
     memory_limit: Option<usize>,
     oom_flag: Arc<AtomicBool>,
+    interrupted: Rc<Cell<bool>>,
     rejections: Rc<RefCell<RejectionState>>,
     reactor: Rc<RefCell<crate::reactor::HostReactor>>,
     exit_state: Rc<RefCell<ProcessExitState>>,
@@ -1861,8 +1887,10 @@ impl Runtime {
         let interrupt_exit = Rc::clone(&exit_state);
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         let interrupt_termination = Rc::clone(&worker_termination);
-        let interrupt_armed = Rc::new(std::cell::Cell::new(false));
+        let interrupt_armed = Rc::new(Cell::new(false));
         let interrupt_armed_cb = Rc::clone(&interrupt_armed);
+        let interrupted = Rc::new(Cell::new(false));
+        let interrupted_cb = Rc::clone(&interrupted);
         let mut interrupt_ticks = 0u64;
         runtime.set_interrupt_handler(Some(Box::new(move || {
             if interrupt_exit.borrow().exited {
@@ -1881,6 +1909,7 @@ impl Runtime {
             {
                 interrupt_ticks = interrupt_ticks.saturating_add(1);
                 if interrupt_ticks > budget {
+                    interrupted_cb.set(true);
                     return true;
                 }
             }
@@ -2013,6 +2042,7 @@ impl Runtime {
         }
         context
             .with(|ctx| -> rquickjs::Result<()> {
+                let prepare_stack_trace = prepare_stack_trace_descriptor(&ctx)?;
                 #[cfg(feature = "node-compat")]
                 if node_compat {
                     #[cfg(feature = "node-compat")]
@@ -2057,7 +2087,7 @@ impl Runtime {
                 let _ = node_compat;
                 #[cfg(feature = "intl-segmenter")]
                 crate::intl_segmenter::install(&ctx)?;
-                install_prepare_stack_trace(&ctx)?;
+                install_prepare_stack_trace(&ctx, prepare_stack_trace)?;
                 callbacks.init_intrinsics(&ctx)?;
                 #[cfg(feature = "vael-fs")]
                 {
@@ -2105,6 +2135,7 @@ impl Runtime {
             marshal_limits,
             memory_limit,
             oom_flag,
+            interrupted,
             rejections,
             reactor,
             exit_state,
@@ -2159,89 +2190,33 @@ impl Runtime {
         &self,
         host_table: &crate::loader::HostModuleTable,
     ) -> Result<(), Error> {
-        #[cfg(feature = "remote")]
-        let redactions = self.redactions.as_ref();
-        let memory_limited = self.memory_limit.is_some();
-        let oom_flag = &self.oom_flag;
         for entry in host_table.entries() {
             if !entry.specifier.starts_with("vael:") {
                 continue;
             }
             let spec = entry.specifier.as_str();
-            let (promise_root, ns_root) =
-                self.ctx().with(
-                    |ctx| -> Result<
-                        (Persistent<Promise<'static>>, Persistent<Object<'static>>),
-                        Error,
-                    > {
-                        let module =
-                            Module::declare(ctx.clone(), spec, entry.wrapper_source.as_str())
-                                .map_err(|error| {
-                                    map_module_error(
-                                        &ctx,
-                                        spec,
-                                        error,
-                                        memory_limited,
-                                        oom_flag,
-                                        #[cfg(feature = "remote")]
-                                        redactions,
-                                    )
-                                })?;
-                        let (evaluated, promise) = module.eval().map_err(|error| {
-                            map_module_error(
-                                &ctx,
-                                spec,
-                                error,
-                                memory_limited,
-                                oom_flag,
-                                #[cfg(feature = "remote")]
-                                redactions,
-                            )
-                        })?;
-                        let ns = evaluated.namespace().map_err(|error| {
-                            map_module_error(
-                                &ctx,
-                                spec,
-                                error,
-                                memory_limited,
-                                oom_flag,
-                                #[cfg(feature = "remote")]
-                                redactions,
-                            )
-                        })?;
-                        Ok((Persistent::save(&ctx, promise), Persistent::save(&ctx, ns)))
-                    },
-                )?;
+            let evaluated = self.declare_and_eval(
+                spec,
+                spec,
+                entry.wrapper_source.as_str(),
+                None,
+                defer_namespace,
+            )?;
             let _ = self.drive_promise_root_sync(
                 spec,
-                promise_root,
+                evaluated.promise,
                 "host module top-level await did not settle",
                 true,
+                &mut 0,
             )?;
-            self.ctx().with(|ctx| -> Result<(), Error> {
-                let ns = ns_root.restore(&ctx).map_err(|error| {
-                    map_module_error(
-                        &ctx,
-                        spec,
-                        error,
-                        memory_limited,
-                        oom_flag,
-                        #[cfg(feature = "remote")]
-                        redactions,
-                    )
-                })?;
-                crate::vael::register_host_module(&ctx, spec, &ns).map_err(|error| {
-                    map_module_error(
-                        &ctx,
-                        spec,
-                        error,
-                        memory_limited,
-                        oom_flag,
-                        #[cfg(feature = "remote")]
-                        redactions,
-                    )
-                })?;
-                Ok(())
+            self.ctx().with(|ctx| {
+                let map_error = |error| self.map_entry_error(&ctx, spec, error);
+                let ns = evaluated
+                    .namespace
+                    .restore(&ctx)
+                    .and_then(|get| get.call(()))
+                    .map_err(map_error)?;
+                crate::vael::register_host_module(&ctx, spec, &ns).map_err(map_error)
             })?;
         }
         Ok(())
@@ -2261,7 +2236,11 @@ impl Runtime {
         if self.oom_flag.load(Ordering::Acquire) {
             return Err(Error::MemoryLimitExceeded);
         }
-        if self.lifecycle == LifecycleState::SingleShotConsumed || self.exit_state.borrow().exited {
+        if !matches!(
+            self.lifecycle,
+            LifecycleState::Fresh | LifecycleState::SessionActive
+        ) || self.exit_state.borrow().exited
+        {
             return Err(Error::RuntimeConsumed);
         }
         Ok(())
@@ -2271,7 +2250,9 @@ impl Runtime {
         if self.oom_flag.load(Ordering::Acquire) {
             return Err(Error::MemoryLimitExceeded);
         }
-        if self.exit_state.borrow().exited {
+        if self.lifecycle == LifecycleState::SessionLoadIncomplete
+            || self.exit_state.borrow().exited
+        {
             return Err(Error::RuntimeConsumed);
         }
         Ok(())
@@ -2520,6 +2501,8 @@ impl Runtime {
         }
     }
 
+    /// Runs one file, awaiting module evaluation and draining ref'd host work
+    /// before returning. Use [`Runtime::load_file`] for a multi-turn session.
     pub fn run_file(&mut self, path: impl AsRef<Path>) -> Result<(), Error> {
         self.check_ready_for_single_shot()?;
         self.check_not_in_tokio()?;
@@ -2673,7 +2656,8 @@ impl Runtime {
         self.latch_oom(res)
     }
 
-    /// Runs one ECMAScript or erasable TypeScript module from memory.
+    /// Runs one ECMAScript or erasable TypeScript module from memory, awaiting
+    /// module evaluation and draining ref'd host work before returning.
     ///
     /// Calling inside an active Tokio runtime (when `tokio-reactor` is enabled)
     /// returns [`Error::BlockingInAsyncContext`]; use
@@ -2701,6 +2685,11 @@ impl Runtime {
     /// [`Runtime::load_file`], [`Runtime::load_source`],
     /// [`Runtime::call_function`], and [`Runtime::call_export`] calls.
     ///
+    /// Awaits module evaluation and drains queued microtasks, but leaves
+    /// background timers and other host work alive for later turns. Evaluation
+    /// and the trailing drain share one job budget. If evaluation is abandoned
+    /// while pending or the job budget is exhausted, the session cannot be reused.
+    ///
     /// Calling inside an active Tokio runtime (when `tokio-reactor` is enabled)
     /// returns [`Error::BlockingInAsyncContext`]; use
     /// [`Runtime::load_file_async`] there.
@@ -2713,6 +2702,7 @@ impl Runtime {
     }
 
     /// Asynchronous counterpart of [`Runtime::load_file`].
+    /// Dropping the future while it is evaluating the module consumes the session.
     pub async fn load_file_async(&mut self, path: impl AsRef<Path>) -> Result<LoadedModule, Error> {
         self.check_ready_for_session()?;
         let (module, source) = self.prepare_file_entry(path.as_ref())?;
@@ -2722,6 +2712,9 @@ impl Runtime {
 
     /// Loads and evaluates an in-memory ECMAScript or erasable TypeScript
     /// module in multi-turn session mode, keeping the runtime reusable.
+    ///
+    /// Like [`Runtime::load_file`], awaits module evaluation and drains queued
+    /// microtasks without waiting for unrelated background host work.
     ///
     /// Calling inside an active Tokio runtime (when `tokio-reactor` is enabled)
     /// returns [`Error::BlockingInAsyncContext`]; use
@@ -2735,6 +2728,7 @@ impl Runtime {
     }
 
     /// Asynchronous counterpart of [`Runtime::load_source`].
+    /// Dropping the future while it is evaluating the module consumes the session.
     pub async fn load_source_async(
         &mut self,
         name: &str,
@@ -2912,78 +2906,40 @@ impl Runtime {
         })
     }
 
-    fn declare_and_eval(
+    fn map_entry_error(&self, ctx: &Ctx<'_>, label: &str, error: rquickjs::Error) -> Error {
+        map_module_error(
+            ctx,
+            label,
+            error,
+            self.memory_limit.is_some(),
+            &self.oom_flag,
+            #[cfg(feature = "remote")]
+            self.redactions.as_ref(),
+        )
+    }
+
+    fn declare_and_eval<Namespace>(
         &self,
         name: &str,
-        source: Vec<u8>,
-    ) -> Result<
-        (
-            String,
-            Persistent<Promise<'static>>,
-            Persistent<Object<'static>>,
-        ),
-        Error,
-    > {
-        #[cfg(feature = "remote")]
-        let display_name = display_module_identity(name);
-        #[cfg(not(feature = "remote"))]
-        let display_name = name.to_owned();
-        #[cfg(feature = "remote")]
-        let redactions = self.redactions.as_ref();
-        let memory_limited = self.memory_limit.is_some();
-        let oom_flag = &self.oom_flag;
-
-        let (promise_root, ns_root) = self.ctx().with(
-            |ctx| -> Result<(Persistent<Promise<'static>>, Persistent<Object<'static>>), Error> {
-                let module = Module::declare(ctx.clone(), name, source).map_err(|error| {
-                    map_module_error(
-                        &ctx,
-                        &display_name,
-                        error,
-                        memory_limited,
-                        oom_flag,
-                        #[cfg(feature = "remote")]
-                        redactions,
-                    )
-                })?;
-                let meta_url = entry_meta_url(name);
-                set_import_meta_url(&module, &meta_url).map_err(|error| {
-                    map_module_error(
-                        &ctx,
-                        &display_name,
-                        error,
-                        memory_limited,
-                        oom_flag,
-                        #[cfg(feature = "remote")]
-                        redactions,
-                    )
-                })?;
-                let (evaluated, promise) = module.eval().map_err(|error| {
-                    map_module_error(
-                        &ctx,
-                        &display_name,
-                        error,
-                        memory_limited,
-                        oom_flag,
-                        #[cfg(feature = "remote")]
-                        redactions,
-                    )
-                })?;
-                let ns = evaluated.namespace().map_err(|error| {
-                    map_module_error(
-                        &ctx,
-                        &display_name,
-                        error,
-                        memory_limited,
-                        oom_flag,
-                        #[cfg(feature = "remote")]
-                        redactions,
-                    )
-                })?;
-                Ok((Persistent::save(&ctx, promise), Persistent::save(&ctx, ns)))
-            },
-        )?;
-        Ok((display_name, promise_root, ns_root))
+        label: &str,
+        source: impl Into<Vec<u8>>,
+        meta_url: Option<&str>,
+        retain_module: impl for<'js> FnOnce(&Ctx<'js>, &Module<'js>) -> rquickjs::Result<Namespace>,
+    ) -> Result<ModuleEvaluation<Namespace>, Error> {
+        self.ctx().with(|ctx| {
+            let map_error = |error| self.map_entry_error(&ctx, label, error);
+            let module = Module::declare(ctx.clone(), name, source).map_err(map_error)?;
+            if let Some(meta_url) = meta_url {
+                set_import_meta_url(&module, meta_url).map_err(map_error)?;
+            }
+            // Do all fallible setup before starting evaluation.
+            let namespace = retain_module(&ctx, &module).map_err(map_error)?;
+            let (_, promise) = module.eval().map_err(map_error)?;
+            Ok(ModuleEvaluation {
+                promise: Persistent::save(&ctx, promise),
+                namespace,
+            })
+        })
     }
 
     fn finish_evaluation(
@@ -3037,8 +2993,8 @@ impl Runtime {
     /// Cleans up retained roots after an evaluation or call failure.
     ///
     /// Live session timers, streams, and reactor ops are preserved across turns
-    /// on routine errors when `SessionActive`; timer roots are only wiped for
-    /// single-shot runs, `process.exit()`, and `Runtime::drop`.
+    /// on routine errors when `SessionActive`; other failures clear those
+    /// roots as well as rejection roots.
     fn cleanup_after_error(&self) {
         if self.exit_state.borrow().exited || self.lifecycle != LifecycleState::SessionActive {
             self.clear_timer_roots();
@@ -3049,41 +3005,49 @@ impl Runtime {
     /// Declares and evaluates one module, drives its top-level `await`, drains
     /// the remaining job queue, and reports unhandled rejections.
     fn evaluate(&self, name: String, source: Vec<u8>) -> Result<(), Error> {
-        let (display_name, promise_root, _ns_root) = match self.declare_and_eval(&name, source) {
-            Ok(parts) => parts,
-            Err(err) => {
-                self.cleanup_after_error();
-                return Err(err);
-            }
-        };
+        let display_name = entry_display_name(&name);
         let drive_res = self
-            .drive_promise_root_sync(
+            .declare_and_eval(
+                &name,
                 &display_name,
-                promise_root,
-                "top-level await could not settle; pending work remains without an active async driver",
-                true,
+                source,
+                Some(&entry_meta_url(&name)),
+                |_, _| Ok(()),
             )
+            .and_then(|evaluated| {
+                self.drive_promise_root_sync(
+                    &display_name,
+                    evaluated.promise,
+                    UNSETTLED_MODULE,
+                    true,
+                    &mut 0,
+                )
+            })
             .map(|_| ());
         self.finish_evaluation(display_name, drive_res)
     }
 
     async fn evaluate_async(&self, name: String, source: Vec<u8>) -> Result<(), Error> {
-        let (display_name, promise_root, _ns_root) = match self.declare_and_eval(&name, source) {
-            Ok(parts) => parts,
-            Err(err) => {
-                self.cleanup_after_error();
-                return Err(err);
-            }
+        let display_name = entry_display_name(&name);
+        let drive_res = match self.declare_and_eval(
+            &name,
+            &display_name,
+            source,
+            Some(&entry_meta_url(&name)),
+            |_, _| Ok(()),
+        ) {
+            Ok(evaluated) => self
+                .drive_promise_root_async(
+                    &display_name,
+                    evaluated.promise,
+                    UNSETTLED_MODULE,
+                    true,
+                    &mut 0,
+                )
+                .await
+                .map(|_| ()),
+            Err(error) => Err(error),
         };
-        let drive_res = self
-            .drive_promise_root_async(
-                &display_name,
-                promise_root,
-                "top-level await could not settle; pending work remains without an active async driver",
-                true,
-            )
-            .await
-            .map(|_| ());
         self.finish_evaluation(display_name, drive_res)
     }
 
@@ -3092,45 +3056,19 @@ impl Runtime {
         name: String,
         source: Vec<u8>,
     ) -> Result<LoadedModule, Error> {
-        if self.loaded_specifiers.contains(&name) {
-            return Err(Error::HostMarshal(format!(
-                "module `{name}` is already loaded in this session"
-            )));
-        }
-        self.lifecycle = LifecycleState::SessionActive;
-        let (display_name, promise_root, ns_root) = match self.declare_and_eval(&name, source) {
-            Ok(parts) => parts,
-            Err(err) => {
-                self.cleanup_after_error();
-                return Err(err);
-            }
-        };
+        let display_name = entry_display_name(&name);
+        let evaluated = self.begin_session_load(&name, &display_name, source)?;
+        let mut jobs = 0;
         let drive_res = self
             .drive_promise_root_sync(
                 &display_name,
-                promise_root,
-                "top-level await could not settle; pending work remains without an active async driver",
-                true,
+                evaluated.promise.clone(),
+                UNSETTLED_MODULE,
+                false,
+                &mut jobs,
             )
             .map(|_| ());
-        self.finish_evaluation(display_name.clone(), drive_res)?;
-        if self.exit_state.borrow().exited {
-            self.clear_timer_roots();
-            self.clear_rejection_roots();
-            return Err(Error::Module {
-                module: display_name,
-                message: "process exited".to_string(),
-            });
-        }
-        let module_id = self.next_module_id;
-        self.next_module_id += 1;
-        self.loaded_namespaces.insert(module_id, ns_root);
-        self.loaded_specifiers.insert(name.clone());
-        Ok(LoadedModule {
-            runtime_id: self.runtime_id,
-            module_id,
-            specifier: name,
-        })
+        self.finalize_session_load(name, display_name, evaluated, drive_res, &mut jobs)
     }
 
     async fn load_prepared_module_async(
@@ -3138,37 +3076,115 @@ impl Runtime {
         name: String,
         source: Vec<u8>,
     ) -> Result<LoadedModule, Error> {
-        if self.loaded_specifiers.contains(&name) {
+        let display_name = entry_display_name(&name);
+        let evaluated = self.begin_session_load(&name, &display_name, source)?;
+        let mut jobs = 0;
+        let drive_res = self
+            .drive_promise_root_async(
+                &display_name,
+                evaluated.promise.clone(),
+                UNSETTLED_MODULE,
+                false,
+                &mut jobs,
+            )
+            .await
+            .map(|_| ());
+        self.finalize_session_load(name, display_name, evaluated, drive_res, &mut jobs)
+    }
+
+    fn begin_session_load(
+        &mut self,
+        name: &str,
+        label: &str,
+        source: Vec<u8>,
+    ) -> Result<ModuleEvaluation<DeferredNamespace>, Error> {
+        if self.loaded_specifiers.contains(name) {
             return Err(Error::HostMarshal(format!(
                 "module `{name}` is already loaded in this session"
             )));
         }
-        self.lifecycle = LifecycleState::SessionActive;
-        let (display_name, promise_root, ns_root) = match self.declare_and_eval(&name, source) {
-            Ok(parts) => parts,
-            Err(err) => {
+        self.lifecycle = LifecycleState::SessionLoadIncomplete;
+        match self.declare_and_eval(
+            name,
+            label,
+            source,
+            Some(&entry_meta_url(name)),
+            defer_namespace,
+        ) {
+            Ok(evaluated) => Ok(evaluated),
+            Err(error) => {
+                self.complete_session_turn(&error, false);
                 self.cleanup_after_error();
-                return Err(err);
+                Err(error)
             }
-        };
-        let drive_res = self
-            .drive_promise_root_async(
-                &display_name,
-                promise_root,
-                "top-level await could not settle; pending work remains without an active async driver",
-                true,
+        }
+    }
+
+    fn complete_session_turn(&mut self, error: &Error, evaluation_pending: bool) {
+        // QuickJS can keep a permanently pending evaluation promise in its
+        // module cache. Don't let a subsequent turn observe that graph.
+        // QuickJS exposes stack exhaustion as a RangeError, not a distinct
+        // host status. Treat its diagnostic conservatively even if the root
+        // promise rejected: another module in the graph may still be pending.
+        let stack_exhausted = matches!(error, Error::Module { message, .. }
+        if matches!(message.lines().next(), Some(
+            "Error: Maximum call stack size exceeded"
+            | "uncaught exception in queued job: Error: Maximum call stack size exceeded"
+        )));
+        if !evaluation_pending
+            && !self.interrupted.get()
+            && !self.oom_flag.load(Ordering::Acquire)
+            && !stack_exhausted
+            && !matches!(
+                error,
+                Error::NonConvergingJobs { .. } | Error::MemoryLimitExceeded
             )
-            .await
-            .map(|_| ());
-        self.finish_evaluation(display_name.clone(), drive_res)?;
+        {
+            self.lifecycle = LifecycleState::SessionActive;
+        }
+    }
+
+    fn finalize_session_load(
+        &mut self,
+        name: String,
+        display_name: String,
+        evaluated: ModuleEvaluation<DeferredNamespace>,
+        drive_result: Result<(), Error>,
+        jobs: &mut usize,
+    ) -> Result<LoadedModule, Error> {
+        // Drain only queued jobs, not unrelated host work, using the load's
+        // existing budget: settlement does not start a new turn.
+        let result = drive_result.and_then(|()| {
+            self.ctx()
+                .with(|ctx| self.drain_jobs(&ctx, &display_name, jobs))
+        });
+        if let Err(error) = &result {
+            let evaluation_pending = !self.oom_flag.load(Ordering::Acquire)
+                && self.ctx().with(|ctx| {
+                    evaluated
+                        .promise
+                        .restore(&ctx)
+                        .is_ok_and(|promise| promise.state() == PromiseState::Pending)
+                });
+            self.complete_session_turn(error, evaluation_pending);
+        } else {
+            self.lifecycle = LifecycleState::SessionActive;
+        }
+        self.finish_evaluation(display_name.clone(), result)?;
         if self.exit_state.borrow().exited {
-            self.clear_timer_roots();
-            self.clear_rejection_roots();
             return Err(Error::Module {
                 module: display_name,
                 message: "process exited".to_string(),
             });
         }
+        let ns_root = self.ctx().with(|ctx| {
+            let namespace: Object = evaluated
+                .namespace
+                .restore(&ctx)
+                .and_then(|get| get.call(()))
+                .map_err(|error| self.map_entry_error(&ctx, &display_name, error))?;
+            Ok::<_, Error>(Persistent::save(&ctx, namespace))
+        })?;
         let module_id = self.next_module_id;
         self.next_module_id += 1;
         self.loaded_namespaces.insert(module_id, ns_root);
@@ -3237,69 +3253,40 @@ impl Runtime {
             if let Some(promise) = result_val.clone().into_promise() {
                 return Ok(Err(Persistent::save(&ctx, promise)));
             }
-            let mut jobs = 0usize;
-            while is_job_pending(&ctx) {
-                step_job(
-                    &ctx,
-                    label,
-                    &mut jobs,
-                    memory_limited,
-                    oom_flag,
-                    #[cfg(feature = "remote")]
-                    redactions,
-                )?;
-            }
+            self.drain_jobs(&ctx, label, &mut 0)?;
             let host_val = crate::host_bridge::js_to_host_value(&ctx, &result_val, &self.callbacks)
                 .map_err(|err| err.into_crate_error())?;
             Ok(Ok(host_val))
         })
     }
 
+    fn drain_jobs(&self, ctx: &Ctx<'_>, label: &str, jobs: &mut usize) -> Result<(), Error> {
+        while is_job_pending(ctx) {
+            step_job(
+                ctx,
+                label,
+                jobs,
+                self.memory_limit.is_some(),
+                &self.oom_flag,
+                #[cfg(feature = "remote")]
+                self.redactions.as_ref(),
+            )?;
+        }
+        Ok(())
+    }
+
     fn finalize_call_value(
         &self,
         label: &str,
         val_root: Persistent<Value<'static>>,
+        jobs: &mut usize,
     ) -> Result<HostValue, Error> {
-        #[cfg(feature = "remote")]
-        let redactions = self.redactions.as_ref();
-        let memory_limited = self.memory_limit.is_some();
-        let oom_flag = &self.oom_flag;
         let val_res = self.ctx().with(|ctx| {
-            let mut jobs = 0usize;
-            while is_job_pending(&ctx) {
-                step_job(
-                    &ctx,
-                    label,
-                    &mut jobs,
-                    memory_limited,
-                    oom_flag,
-                    #[cfg(feature = "remote")]
-                    redactions,
-                )?;
-            }
+            let map_error = |error| self.map_entry_error(&ctx, label, error);
+            self.drain_jobs(&ctx, label, jobs)?;
             #[cfg(feature = "vael-test")]
-            flush_unhandled_rejections(&ctx, &self.rejections).map_err(|error| {
-                map_module_error(
-                    &ctx,
-                    label,
-                    error,
-                    memory_limited,
-                    oom_flag,
-                    #[cfg(feature = "remote")]
-                    redactions,
-                )
-            })?;
-            let val = val_root.restore(&ctx).map_err(|error| {
-                map_module_error(
-                    &ctx,
-                    label,
-                    error,
-                    memory_limited,
-                    oom_flag,
-                    #[cfg(feature = "remote")]
-                    redactions,
-                )
-            })?;
+            flush_unhandled_rejections(&ctx, &self.rejections).map_err(map_error)?;
+            let val = val_root.restore(&ctx).map_err(map_error)?;
             crate::host_bridge::js_to_host_value(&ctx, &val, &self.callbacks)
                 .map_err(|err| err.into_crate_error())
         });
@@ -3349,11 +3336,13 @@ impl Runtime {
                 Ok(host_val)
             }
             Err(promise_root) => {
+                let mut jobs = 0;
                 let val_root = match self.drive_promise_root_sync(
                     label,
                     promise_root,
                     "exported or callback Promise could not settle",
                     false,
+                    &mut jobs,
                 ) {
                     Ok(root) => root,
                     Err(err) => {
@@ -3366,7 +3355,7 @@ impl Runtime {
                         return Err(err);
                     }
                 };
-                self.finalize_call_value(label, val_root)
+                self.finalize_call_value(label, val_root, &mut jobs)
             }
         }
     }
@@ -3400,12 +3389,14 @@ impl Runtime {
                 Ok(host_val)
             }
             Err(promise_root) => {
+                let mut jobs = 0;
                 let val_root = match self
                     .drive_promise_root_async(
                         label,
                         promise_root,
                         "exported or callback Promise could not settle",
                         false,
+                        &mut jobs,
                     )
                     .await
                 {
@@ -3420,7 +3411,7 @@ impl Runtime {
                         return Err(err);
                     }
                 };
-                self.finalize_call_value(label, val_root)
+                self.finalize_call_value(label, val_root, &mut jobs)
             }
         }
     }
@@ -3447,6 +3438,7 @@ impl Runtime {
                 promise_root,
                 "test runner did not settle; a test returned a Promise that never resolved",
                 false,
+                &mut 0,
             ) {
                 Ok(val_root) => self.finish_test_runner(val_root),
                 Err(error) => Err(match error {
@@ -3478,6 +3470,7 @@ impl Runtime {
                     promise_root,
                     "test runner did not settle; a test returned a Promise that never resolved",
                     false,
+                    &mut 0,
                 )
                 .await
             {
@@ -3567,11 +3560,11 @@ impl Runtime {
         promise_root: Persistent<Promise<'static>>,
         unsettled_message: &str,
         drain_trailing: bool,
+        jobs: &mut usize,
     ) -> Result<Persistent<Value<'static>>, Error> {
         #[cfg(feature = "remote")]
         let redactions = self.redactions.as_ref();
         let memory_limited = self.memory_limit.is_some();
-        let mut jobs = 0usize;
         let mut settled_output: Option<Persistent<Value<'static>>> = None;
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         let termination_flag = self
@@ -3591,13 +3584,14 @@ impl Runtime {
                 unsettled_message,
                 drain_trailing,
                 true,
-                &mut jobs,
+                jobs,
                 &mut settled_output,
                 &self.exit_state,
                 termination,
                 &self.reactor,
                 memory_limited,
                 &self.oom_flag,
+                &self.interrupted,
                 #[cfg(feature = "vael-test")]
                 &self.rejections,
                 #[cfg(feature = "remote")]
@@ -3617,11 +3611,11 @@ impl Runtime {
         promise_root: Persistent<Promise<'static>>,
         unsettled_message: &str,
         drain_trailing: bool,
+        jobs: &mut usize,
     ) -> Result<Persistent<Value<'static>>, Error> {
         #[cfg(feature = "remote")]
         let redactions = self.redactions.as_ref();
         let memory_limited = self.memory_limit.is_some();
-        let mut jobs = 0usize;
         let mut settled_output: Option<Persistent<Value<'static>>> = None;
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         let termination_flag = self
@@ -3643,13 +3637,14 @@ impl Runtime {
                     unsettled_message,
                     drain_trailing,
                     wait_in_place,
-                    &mut jobs,
+                    jobs,
                     &mut settled_output,
                     &self.exit_state,
                     termination,
                     &self.reactor,
                     memory_limited,
                     &self.oom_flag,
+                    &self.interrupted,
                     #[cfg(feature = "vael-test")]
                     &self.rejections,
                     #[cfg(feature = "remote")]
@@ -3945,25 +3940,38 @@ fn read_test_report(ctx: &Ctx<'_>, value: Value<'_>) -> Result<TestReport, Error
 
 /// Installs a V8-compatible `Error.prepareStackTrace` / `CallSite` shim.
 ///
-/// QuickJS ignores `Error.prepareStackTrace`, so packages such as `depd` see a
-/// string stack and crash on `stack[1].isEval()`. The getter returns the
-/// original string unless that property is a function. No extra globals are
-/// installed. The confined `createRequire` caller walk captures the intrinsic
-/// getter before this replacement, so a later hook still fails closed there.
-fn install_prepare_stack_trace(ctx: &rquickjs::Ctx<'_>) -> rquickjs::Result<()> {
-    ctx.eval::<(), _>(PREPARE_STACK_TRACE_SHIM)?;
-    Ok(())
+/// QuickJS formats stacks eagerly, but packages such as `depd` install a hook
+/// only for the duration of a stack read. Keep the hook lazy and leave the
+/// intrinsic getter available to the confined `createRequire` caller walk,
+/// which takes its own reference before this replacement.
+fn install_prepare_stack_trace<'js>(
+    ctx: &Ctx<'js>,
+    native_prepare: Value<'js>,
+) -> rquickjs::Result<()> {
+    let install: Function = ctx.eval(PREPARE_STACK_TRACE_SHIM)?;
+    install.call((native_prepare,))
 }
 
-const PREPARE_STACK_TRACE_SHIM: &str = r#"(function () {
-  var prepDesc = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
-  if (prepDesc && prepDesc.configurable) {
-    try {
-      delete Error.prepareStackTrace;
-    } catch (_err) {}
-  }
+fn prepare_stack_trace_descriptor<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    // Confined CommonJS removes the native accessors so guest assignment
+    // cannot write the engine's hidden formatting slot after bootstrap.
+    ctx.eval(r#"Object.getOwnPropertyDescriptor(Error, "prepareStackTrace")"#)
+}
+
+const PREPARE_STACK_TRACE_SHIM: &str = r#"(function (prepDesc) {
+  var currentPrep = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
   var desc = Object.getOwnPropertyDescriptor(Error.prototype, "stack");
-  if (!desc || typeof desc.get !== "function") return;
+  var capture = Object.getOwnPropertyDescriptor(Error, "captureStackTrace");
+  // Only adapt the pinned QuickJS intrinsics, not custom descriptors.
+  if (!desc || typeof desc.get !== "function" || !prepDesc || !prepDesc.configurable ||
+      typeof prepDesc.get !== "function" || typeof prepDesc.set !== "function" ||
+      (currentPrep && (!currentPrep.configurable || currentPrep.get !== prepDesc.get ||
+        currentPrep.set !== prepDesc.set)) ||
+      !capture || !capture.configurable || typeof capture.value !== "function" ||
+      !/^function captureStackTrace\(\)\s*\{\s*\[native code\]\s*\}$/.test(
+        Function.prototype.toString.call(capture.value)) ||
+      Reflect.apply(prepDesc.get, Error, []) !== undefined) return;
+  delete Error.prepareStackTrace;
   var original = desc.get;
   var preparing = false;
   function isDigits(text) {
@@ -4050,38 +4058,59 @@ const PREPARE_STACK_TRACE_SHIM: &str = r#"(function () {
       preparing = false;
     }
   }
-  Object.defineProperty(Error.prototype, "stack", {
-    configurable: true,
-    enumerable: false,
-    get: stackGet
-  });
-  // QuickJS-NG already provides a native `Error.captureStackTrace(target,
-  // constructorOpt)`, but it writes the raw string stack directly and ignores
-  // `Error.prepareStackTrace`. `depd` (via `express`, `http-errors`, `send`,
-  // `serve-static`, and `body-parser`) reads `obj.stack[1].getFileName()`.
-  // Wrap the native implementation unconditionally: capture with the native
-  // constructorOpt trimming, then expose a lazy, overwritable getter that runs
-  // the current `Error.prepareStackTrace` hook on first access.
-  var nativeCapture = typeof Error.captureStackTrace === "function" ? Error.captureStackTrace : null;
+  Object.defineProperty(Error.prototype, "stack", { get: stackGet });
+
+  var nativeCapture = capture.value;
+  var getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  var hasOwn = Object.hasOwn;
+  var defineProperty = Object.defineProperty;
+  var create = Object.create;
+  var apply = Reflect.apply;
+  var floor = Math.floor;
+  var min = Math.min;
+  var errorToString = Error.prototype.toString;
+  var errorConstructor = Error;
+
+  // Native capture resolves constructorOpt by identity and gives us structured
+  // frames. Collect only their formatted locations: the guest hook runs later
+  // and gets the target and the same CallSite interface as ordinary errors.
+  function captureFrames(frames, limit) {
+    // QuickJS falls back to the untrimmed stack when the filter isn't found.
+    // In that case our wrapper is still the first frame; V8 returns no frames.
+    if (frames.length && frames[0].getFunction() === captureStackTrace) return "";
+    var count = typeof limit === "number" ? min(frames.length, floor(limit)) : frames.length;
+    var raw = "";
+    for (var i = 0; i < count; i++) {
+      var frame = frames[i];
+      var name = frame.getFunctionName() || "<anonymous>";
+      var file = frame.getFileName() || "native";
+      var line = frame.getLineNumber();
+      var column = frame.getColumnNumber();
+      raw += "\n    at " + name + " (" + file +
+        (line === null ? "" : ":" + line + ":" + column) + ")";
+    }
+    return raw;
+  }
   function captureStackTrace(target, constructorOpt) {
     if (target === null || (typeof target !== "object" && typeof target !== "function")) {
       throw new TypeError("The target object must be an object or function");
     }
-    var raw;
-    if (nativeCapture) {
-      var helper = {};
-      try {
-        nativeCapture.call(Error, helper, constructorOpt || captureStackTrace);
-      } catch (_err) {
-        helper = null;
-      }
-      if (helper && typeof helper.stack === "string") raw = helper.stack;
+    // QuickJS already consumes its native accessor's limit. Confined CommonJS
+    // removes that accessor to protect the private caller walk; honor a public
+    // numeric data property here, without writing the private slot.
+    var limitDesc = getOwnPropertyDescriptor(errorConstructor, "stackTraceLimit");
+    var limit = limitDesc && hasOwn(limitDesc, "value") ? limitDesc.value : undefined;
+    var helper = create(null);
+    var previous = apply(prepDesc.get, errorConstructor, []);
+    apply(prepDesc.set, errorConstructor, [function (_helper, frames) {
+      return captureFrames(frames, limit);
+    }]);
+    try {
+      nativeCapture(helper, typeof constructorOpt === "function" ? constructorOpt : captureStackTrace);
+    } finally {
+      apply(prepDesc.set, errorConstructor, [previous]);
     }
-    if (raw === undefined) {
-      var err = new Error();
-      raw = original.call(err);
-    }
-    if (typeof raw !== "string") raw = "";
+    var raw = typeof helper.stack === "string" ? helper.stack : "";
     var computed;
     var hasComputed = false;
     function compute() {
@@ -4089,40 +4118,28 @@ const PREPARE_STACK_TRACE_SHIM: &str = r#"(function () {
       if (preparing) return raw;
       preparing = true;
       try {
-        var hook = Error.prepareStackTrace;
-        computed = typeof hook === "function" ? hook.call(Error, target, parseSites(raw)) : raw;
-      } catch (_err) {
-        computed = raw;
+        var hook = errorConstructor.prepareStackTrace;
+        computed = typeof hook === "function"
+          ? apply(hook, errorConstructor, [target, parseSites(raw)])
+          : apply(errorToString, target, []) + raw;
+        hasComputed = true;
       } finally {
         preparing = false;
-        hasComputed = true;
       }
       return computed;
     }
-    Object.defineProperty(target, "stack", {
+    defineProperty(target, "stack", {
       configurable: true,
       enumerable: false,
       get: compute,
       set: function (value) {
-        Object.defineProperty(target, "stack", {
-          configurable: true,
-          enumerable: false,
-          writable: true,
-          value: value
-        });
+        computed = value;
+        hasComputed = true;
       }
     });
   }
-  try {
-    Object.defineProperty(Error, "captureStackTrace", {
-      configurable: true,
-      writable: true,
-      value: captureStackTrace
-    });
-  } catch (_err) {
-    Error.captureStackTrace = captureStackTrace;
-  }
-})();"#;
+  defineProperty(errorConstructor, "captureStackTrace", { value: captureStackTrace });
+})"#;
 
 /// Returns whether QuickJS has at least one queued job.
 ///
@@ -4193,6 +4210,20 @@ fn prepare_entry_source(
                 unreachable!("rejected before reading when typescript is disabled")
             }
         }
+    }
+}
+
+const UNSETTLED_MODULE: &str =
+    "top-level await could not settle; pending work remains without an active async driver";
+
+fn entry_display_name(name: &str) -> String {
+    #[cfg(feature = "remote")]
+    {
+        display_module_identity(name)
+    }
+    #[cfg(not(feature = "remote"))]
+    {
+        name.to_owned()
     }
 }
 
@@ -4338,6 +4369,7 @@ fn step_drive_promise<'js>(
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
     memory_limited: bool,
     oom_flag: &AtomicBool,
+    interrupted: &Cell<bool>,
     #[cfg(feature = "vael-test")] rejections: &Rc<RefCell<RejectionState>>,
     #[cfg(feature = "remote")] redactions: Option<&Redactions>,
 ) -> Result<DriveStep, Error> {
@@ -4356,6 +4388,30 @@ fn step_drive_promise<'js>(
     })?;
 
     loop {
+        if oom_flag.load(Ordering::Acquire) {
+            clear_pending_exception(ctx);
+            return Err(Error::MemoryLimitExceeded);
+        }
+        if interrupted.get() {
+            clear_pending_exception(ctx);
+            return Err(Error::Module {
+                module: module.to_owned(),
+                message: "InternalError: interrupted".to_owned(),
+            });
+        }
+        // QuickJS can leave an exception on the context instead of rejecting
+        // the module's promise when starting an async module fails.
+        if ctx.has_exception() {
+            return Err(map_module_error(
+                ctx,
+                module,
+                rquickjs::Error::Exception,
+                memory_limited,
+                oom_flag,
+                #[cfg(feature = "remote")]
+                redactions,
+            ));
+        }
         if settled_output.is_none()
             && let Some(result) = promise.result::<Value<'js>>()
         {
@@ -4759,6 +4815,38 @@ fn caught_message(
 mod tests {
     use super::*;
 
+    #[test]
+    fn stack_shim_does_not_replace_a_custom_capture_descriptor() {
+        // Only the private initializer can see a context before installation.
+        let runtime = rquickjs::Runtime::new().unwrap();
+        let context = Context::full(&runtime).unwrap();
+        context.with(|ctx| {
+            ctx.eval::<(), _>(
+                r#"
+globalThis.customCapture = function captureStackTrace(target) { target.stack = "custom"; };
+Object.defineProperty(Error, "captureStackTrace", {
+  configurable: true, enumerable: true, writable: false, value: customCapture
+});
+"#,
+            )
+            .unwrap();
+            let prepare = prepare_stack_trace_descriptor(&ctx).unwrap();
+            install_prepare_stack_trace(&ctx, prepare).unwrap();
+            assert!(
+                ctx.eval::<bool, _>(
+                    r#"
+const desc = Object.getOwnPropertyDescriptor(Error, "captureStackTrace");
+const captured = {};
+Error.captureStackTrace(captured);
+desc.value === customCapture && desc.configurable && desc.enumerable &&
+  !desc.writable && captured.stack === "custom";
+"#
+                )
+                .unwrap()
+            );
+        });
+    }
+
     #[cfg(feature = "virtual-fs")]
     #[test]
     fn virtual_fs_cancels_writes_with_host_supplied_signals() {
@@ -4984,6 +5072,50 @@ Promise.resolve().then(() => {{ globalThis.__extra = 1; }});
             .with(|ctx| ctx.eval::<bool, _>("globalThis.__extra !== undefined"))
             .expect("inspect marker");
         assert!(!extra_ran, "the over-budget job ran before failing");
+    }
+
+    #[test]
+    fn session_load_shares_job_budget_across_settlement() {
+        use std::task::{Context, Poll, Waker};
+
+        let source = r#"
+for (let i = 0; i < 60000; i++) await 0;
+let n = 0;
+function step() {
+    if (++n < 60000) Promise.resolve().then(step);
+    else globalThis.extra = true;
+}
+step();
+"#;
+        for asynchronous in [false, true] {
+            let mut runtime = Runtime::new().expect("runtime");
+            let result = if asynchronous {
+                let mut cx = Context::from_waker(Waker::noop());
+                let Poll::Ready(result) =
+                    std::pin::pin!(runtime.load_source_async("split-budget.js", source))
+                        .poll(&mut cx)
+                else {
+                    panic!("a microtask-only load should not park");
+                };
+                result
+            } else {
+                runtime.load_source("split-budget.js", source)
+            };
+            assert!(
+                matches!(result, Err(Error::NonConvergingJobs { jobs, .. }) if jobs == JOB_BUDGET),
+                "async={asynchronous}: {result:?}"
+            );
+            // Inspect directly because the public API must reject the next turn.
+            let extra_ran = runtime
+                .ctx()
+                .with(|ctx| ctx.eval::<bool, _>("globalThis.extra === true"))
+                .expect("inspect marker");
+            assert!(!extra_ran, "the over-budget job ran before failing");
+            assert!(matches!(
+                runtime.load_source("next.js", ""),
+                Err(Error::RuntimeConsumed)
+            ));
+        }
     }
 
     #[test]

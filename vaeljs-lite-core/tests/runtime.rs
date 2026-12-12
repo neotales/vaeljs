@@ -2124,9 +2124,47 @@ function inner() {
 function outer() { inner(); }
 outer();
 
-// The property is a configurable accessor: assigning replaces it.
-target.stack = "replaced";
-if (target.stack !== "replaced") throw new Error("stack setter missing");
+// Missing function identities trim the whole stack; a non-function is ignored.
+const missing = {};
+Error.captureStackTrace(missing, function notOnStack() {});
+if (missing.stack.length !== 0) throw new Error("missing constructorOpt was ignored");
+function nonFunctionOpt() {
+    const captured = {};
+    Error.captureStackTrace(captured, 42);
+    if (captured.stack[0].getFunctionName() !== "nonFunctionOpt") throw new Error("shim frame leaked");
+}
+nonFunctionOpt();
+
+const lazy = Object.defineProperty({}, "other", { value: 17 });
+let calls = 0;
+Error.prepareStackTrace = () => { throw new Error("old hook ran"); };
+Error.captureStackTrace(lazy);
+const marker = {};
+Error.prepareStackTrace = (error, sites) => {
+    if (error !== lazy || !Array.isArray(sites)) throw new Error("wrong hook arguments");
+    calls++;
+    return marker;
+};
+if (calls !== 0 || lazy.stack !== marker || lazy.stack !== marker || calls !== 1) {
+    throw new Error("capture did not use the current hook exactly once");
+}
+const other = Object.getOwnPropertyDescriptor(lazy, "other");
+if (other.configurable || other.writable || other.enumerable || other.value !== 17) {
+    throw new Error("unrelated descriptor changed");
+}
+const locked = Object.defineProperty({}, "stack", { value: "locked" });
+let refused = false;
+try { Error.captureStackTrace(locked); } catch (error) { refused = error instanceof TypeError; }
+if (!refused || locked.stack !== "locked") throw new Error("nonconfigurable stack was changed");
+
+const retry = {};
+Error.captureStackTrace(retry);
+Error.prepareStackTrace = () => { throw marker; };
+let thrown;
+try { void retry.stack; } catch (error) { thrown = error; }
+if (thrown !== marker) throw new Error("hook exception was swallowed");
+Error.prepareStackTrace = () => undefined;
+if (retry.stack !== undefined) throw new Error("hook could not be retried");
 
 Error.prepareStackTrace = undefined;
 const plain = {};
@@ -2137,6 +2175,73 @@ if (typeof plain.stack !== "string" || plain.stack.indexOf("capture-stack") === 
 "#,
         )
         .expect("Error.captureStackTrace honors prepareStackTrace");
+}
+
+#[test]
+fn error_capture_stack_trace_assignment_preserves_accessor() {
+    Runtime::new()
+        .expect("runtime")
+        .run_source(
+            "capture-stack-assignment.js",
+            r#"
+let calls = 0;
+Error.prepareStackTrace = () => { calls++; };
+for (const frozen of [false, true]) {
+    const target = {};
+    Error.captureStackTrace(target);
+    if (frozen) Object.freeze(target);
+    const before = Object.getOwnPropertyDescriptor(target, "stack");
+    target.stack = 42;
+    const after = Object.getOwnPropertyDescriptor(target, "stack");
+    if (target.stack !== 42 || calls !== 0) {
+        throw new Error("assignment before first read invoked prepareStackTrace or lost the value");
+    }
+    if (typeof before.get !== "function" || typeof before.set !== "function" ||
+        after.get !== before.get || after.set !== before.set ||
+        after.configurable !== !frozen || after.enumerable) {
+        throw new Error("assignment changed the stack accessor");
+    }
+    target.stack = undefined;
+    if (target.stack !== undefined || calls !== 0) throw new Error("assignment was not cached");
+}
+"#,
+        )
+        .expect("captured stack setter works without replacing the accessor");
+}
+
+#[test]
+fn error_capture_stack_trace_applies_limit_after_trimming_at_capture_time() {
+    Runtime::new()
+        .expect("runtime")
+        .run_source(
+            "capture-stack-limit.js",
+            r#"
+Error.prepareStackTrace = (_, frames) => frames.map(frame => frame.getFunctionName());
+function capture() {
+    const target = {};
+    Error.captureStackTrace(target, capture);
+    return target;
+}
+function caller() { return capture(); }
+
+Error.stackTraceLimit = 0;
+const empty = caller();
+Error.stackTraceLimit = 1;
+const one = caller();
+Error.stackTraceLimit = 10;
+if (empty.stack.length !== 0) throw new Error("expected zero captured frames");
+if (one.stack.length !== 1 || one.stack[0] !== "caller") {
+    throw new Error("expected one frame after trimming: " + one.stack.join(","));
+}
+
+const many = caller();
+Error.stackTraceLimit = 0;
+if (many.stack.length <= 1 || many.stack[0] !== "caller") {
+    throw new Error("reading the stack used the new limit: " + many.stack.join(","));
+}
+"#,
+        )
+        .expect("captureStackTrace snapshots the numeric limit after trimming");
 }
 
 #[cfg(feature = "intl-segmenter")]
