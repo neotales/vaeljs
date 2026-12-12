@@ -81,6 +81,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: fmt-and-lint
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
 
       - name: Resolve pinned v8 version from Cargo.lock
         id: v8-version
@@ -214,6 +215,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: test-v8
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
 
       - name: Resolve pinned v8 version from Cargo.lock
         id: v8-version
@@ -312,6 +314,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: test-shared-crates
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
 
       - name: Test vaeljs-builtins (all features, no default features, and doctests)
         run: |
@@ -409,6 +412,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: test-lite
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
 
       - name: Test vaeljs-lite-core and vaeljs-lite (default features + doctests)
         run: |
@@ -489,6 +493,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: test-lite-tokio-db
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
 
       - name: Test vaeljs-lite-core (tokio-reactor)
         run: cargo nextest run --locked -p vaeljs-lite-core --features tokio-reactor --test embedder_host --test async_std_parity
@@ -529,6 +534,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "vaeljs-playground-wasm"
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
 
       - name: Test and wasm32 clippy vaeljs-playground-wasm
         run: |
@@ -750,6 +756,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: cross-os-v8
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
 
       - name: Resolve pinned v8 version from Cargo.lock
         id: v8-version
@@ -818,6 +825,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: cross-os-lite
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
 
       - name: Test feature-gated shared crates (--all-features)
         run: |
