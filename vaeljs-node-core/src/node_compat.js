@@ -55,6 +55,7 @@
     const taByteLengthOf = fnCallBind(getOwnPropertyDescriptor(typedArrayProto, "byteLength").get);
     const taTagOf = fnCallBind(getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag).get);
     const typedArraySet = fnCallBind(typedArrayProto.set);
+    const typedArrayFill = fnCallBind(typedArrayProto.fill);
     const typedArraySubarray = fnCallBind(typedArrayProto.subarray);
 
     const dvBufferOf = fnCallBind(getOwnPropertyDescriptor(dataViewProto, "buffer").get);
@@ -2497,8 +2498,12 @@
         return host.cryptoAsymmetric(operation, asymmetricOptions(options), key, data, extra);
     }
 
-    async function asymmetricOpAsync(operation, options, key = emptyCryptoBytes, data = emptyCryptoBytes, extra = emptyCryptoBytes) {
-        if (typeof host.cryptoAsymmetricAsync !== "function") return asymmetricOp(operation, options, key, data, extra);
+    function asymmetricOpAsync(operation, options, key = emptyCryptoBytes, data = emptyCryptoBytes, extra = emptyCryptoBytes) {
+        // Native adapters resolve the same null-prototype envelope as the
+        // synchronous fallback, so Promise resolution never sees the byte view.
+        if (typeof host.cryptoAsymmetricAsync !== "function") {
+            return { __proto__: null, bytes: asymmetricOp(operation, options, key, data, extra) };
+        }
         return host.cryptoAsymmetricAsync(operation, asymmetricOptions(options), key, data, extra);
     }
 
@@ -2631,11 +2636,12 @@
             const meta = weakMapGet(keyObjectMeta, this);
             if (!meta || !bytes) throw invalidKeyObject();
             const name = normalizeWebAlgName(algorithm);
+            const target = normalizeWebKeyTarget(name, algorithm);
             if (meta.type === "secret") {
                 const usages = normalizeKeyUsages(name, keyUsages, !!extractable, false);
-                return importKeyInternal(name, copyKeyBytes(bytes), algorithm, !!extractable, usages);
+                return importKeyInternal(name, copyKeyBytes(bytes), target, !!extractable, usages);
             }
-            return makeAsymmetricCryptoKey(bytes, meta.info, name, algorithm, !!extractable, keyUsages);
+            return makeAsymmetricCryptoKey(bytes, meta.info, name, !!extractable, keyUsages, target);
         }
 
         equals(other) {
@@ -2685,11 +2691,14 @@
         return new KeyObject(KEY_OBJECT_BRAND, "secret", bytes);
     }
 
-    function createAsymmetricKey(key, expectedType) {
+    function createAsymmetricKey(key, expectedType, rejectPublicHandle = false) {
         const options = keyOptions(key);
         let material = ownOpt(options, "key");
         if (getCryptoKeySlot(material)) material = KeyObject.from(material);
         let meta = weakMapGet(keyObjectMeta, material);
+        if (rejectPublicHandle && meta?.type === "public") {
+            throw makeNodeError(makeTypeError, "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE", "Expected a private KeyObject");
+        }
         if (!meta) {
             const format = ownOpt(options, "format") ?? "pem";
             const type = ownOpt(options, "type");
@@ -2716,7 +2725,7 @@
     }
 
     function createPublicKeyFn(key) {
-        return createAsymmetricKey(key, "public");
+        return createAsymmetricKey(key, "public", true);
     }
 
     function invalidKeyObject() {
@@ -2746,8 +2755,12 @@
         const bytes = weakMapGet(keyObjectMaterial, key);
         const op = verify ? "verify" : "sign";
         const convert = (result) => verify ? result[0] === 1 : toBuffer(result);
-        if (asynchronous) return bootPromiseThen(asymmetricOpAsync(op, params, bytes, data, signature), convert);
+        if (asynchronous) return nodeSignatureAsync(op, params, bytes, data, signature, convert);
         return convert(asymmetricOp(op, params, bytes, data, signature));
+    }
+
+    async function nodeSignatureAsync(op, params, key, data, signature, convert) {
+        return convert((await asymmetricOpAsync(op, params, key, data, signature)).bytes);
     }
 
     function cryptoCallback(callback, compute, deliver) {
@@ -2858,18 +2871,24 @@
     }
 
     function finishNodeKeyPair(privateBytes, options) {
-        const privateKey = asymmetricKeyObject(privateBytes);
-        const publicKey = asymmetricKeyObject(asymmetricOp("public", null, privateBytes));
-        const privateEncoding = ownOpt(options, "privateKeyEncoding");
-        const publicEncoding = ownOpt(options, "publicKeyEncoding");
-        return {
-            publicKey: publicEncoding === undefined ? publicKey : publicKey.export(publicEncoding),
-            privateKey: privateEncoding === undefined ? privateKey : privateKey.export(privateEncoding),
-        };
+        try {
+            const privateKey = asymmetricKeyObject(privateBytes);
+            const publicKey = asymmetricKeyObject(asymmetricOp("public", null, privateBytes));
+            const privateEncoding = ownOpt(options, "privateKeyEncoding");
+            const publicEncoding = ownOpt(options, "publicKeyEncoding");
+            return {
+                __proto__: null,
+                publicKey: publicEncoding === undefined ? publicKey : publicKey.export(publicEncoding),
+                privateKey: privateEncoding === undefined ? privateKey : privateKey.export(privateEncoding),
+            };
+        } finally {
+            typedArrayFill(privateBytes, 0);
+        }
     }
 
     function generateKeyPairSyncFn(type, options = {}) {
-        return finishNodeKeyPair(asymmetricOp("generate", generateKeyPairOptions(type, options)), options);
+        const pair = finishNodeKeyPair(asymmetricOp("generate", generateKeyPairOptions(type, options)), options);
+        return { publicKey: pair.publicKey, privateKey: pair.privateKey };
     }
 
     function generateKeyPairFn(type, options, callback) {
@@ -2877,13 +2896,13 @@
         assertCryptoCallback(callback);
         options ??= {};
         const params = generateKeyPairOptions(type, options);
-        return cryptoCallback(callback, async () => finishNodeKeyPair(await asymmetricOpAsync("generate", params), options),
+        return cryptoCallback(callback, async () => finishNodeKeyPair((await asymmetricOpAsync("generate", params)).bytes, options),
             (cb, pair) => cb(null, pair.publicKey, pair.privateKey));
     }
 
     function diffieHellmanFn(options) {
         const privateKey = weakMapGet(keyObjectMaterial, createPrivateKeyFn(ownOpt(options, "privateKey")));
-        const publicKey = weakMapGet(keyObjectMaterial, createPublicKeyFn(ownOpt(options, "publicKey")));
+        const publicKey = weakMapGet(keyObjectMaterial, createAsymmetricKey(ownOpt(options, "publicKey"), "public"));
         return toBuffer(asymmetricOp("derive", null, privateKey, emptyCryptoBytes, publicKey));
     }
 
@@ -2963,24 +2982,29 @@
     const cryptoKeyRawBytes = new makeWeakMap();
     const setHas = fnCallBind(makeSet.prototype.has);
     const setAdd = fnCallBind(makeSet.prototype.add);
+    let webDomException;
+
+    function bindWebDomException(ctor) {
+        // V8 installs the fallback DOMException after this factory runs.
+        webDomException = ctor;
+    }
 
     function normalizeWebAlgName(alg) {
         if (typeof alg === "string") return stringToUpperCase(alg);
-        if (alg && typeof alg === "object" && typeof alg.name === "string") {
-            return stringToUpperCase(alg.name);
-        }
-        throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "algorithm must be a string or object with name");
+        const name = alg && typeof alg === "object" ? ownOpt(alg, "name") : undefined;
+        if (typeof name === "string") return stringToUpperCase(name);
+        throw new makeTypeError("algorithm must be a string or object with name");
     }
 
     function normalizeWebHashName(hashAlg) {
-        return stringToLowerCase(stringReplace(normalizeWebAlgName(hashAlg), "-", ""));
+        return ownOpt(WEB_CRYPTO_HASH_NAMES, normalizeWebHashAlgDict(hashAlg).name);
     }
 
     const WEB_CRYPTO_HASH_NAMES = objectFreeze({
-        SHA1: "SHA-1",
-        SHA256: "SHA-256",
-        SHA384: "SHA-384",
-        SHA512: "SHA-512",
+        "SHA-1": "sha1",
+        "SHA-256": "sha256",
+        "SHA-384": "sha384",
+        "SHA-512": "sha512",
     });
 
     const WEB_CRYPTO_ALG_POLICY = objectFreeze({
@@ -3017,21 +3041,15 @@
     });
 
     function normalizeWebHashAlgDict(hashAlg) {
-        const raw = stringReplace(normalizeWebAlgName(hashAlg), /-/g, "");
-        const name = ownOpt(WEB_CRYPTO_HASH_NAMES, raw);
-        if (name === undefined) {
-            throw makeNodeError(
-                makeError,
-                "NotSupportedError",
-                `Unsupported digest algorithm: ${normalizeWebAlgName(hashAlg)}`,
-            );
+        const name = normalizeWebAlgName(hashAlg);
+        if (!hasOwn(WEB_CRYPTO_HASH_NAMES, name)) {
+            throw webCryptoError("NotSupportedError", `Unsupported digest algorithm: ${name}`);
         }
         return objectFreeze({ name });
     }
 
     function isHostSupportedWebHash(hashAlg) {
-        const raw = stringReplace(normalizeWebAlgName(hashAlg), /-/g, "");
-        return raw === "SHA256" || raw === "SHA384" || raw === "SHA512";
+        return hashAlg.name !== "SHA-1";
     }
 
     function toArrayBufferCopy(u8) {
@@ -3042,6 +3060,11 @@
             typedArraySet(new makeUint8Array(dst), new makeUint8Array(taBufferOf(u8), off, len));
         }
         return dst;
+    }
+
+    function exportOwnedCryptoBytes(bytes) {
+        try { return toArrayBufferCopy(bytes); }
+        finally { typedArrayFill(bytes, 0); }
     }
 
     const kWebCryptoConstruct = Symbol("webCryptoConstruct");
@@ -3093,7 +3116,7 @@
             throw webCryptoError("SyntaxError", `${algName} keys must not be extractable`);
         }
         if (keyUsages === null || keyUsages === undefined) {
-            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "keyUsages must be iterable");
+            throw new makeTypeError("keyUsages must be iterable");
         }
         const seen = new makeSet();
         const out = [];
@@ -3112,21 +3135,17 @@
                 });
             }
         };
-        // Plain ordinary arrays use indexed iteration so ambient
-        // `Array.prototype[Symbol.iterator]` poisoning cannot widen permissions,
-        // while explicit own iterators and non-Array iterables honor `for..of`.
-        if (
-            arrayIsArray(keyUsages)
-            && getPrototypeOf(keyUsages) === arrayPrototype
-            && !hasOwn(keyUsages, symbolIterator)
-        ) {
+        // Default array iteration must not read inherited index values.
+        // Explicit own iterators and non-Array iterables still use for..of.
+        if (arrayIsArray(keyUsages) && !hasOwn(keyUsages, symbolIterator)) {
             const len = keyUsages.length;
             for (let i = 0; i < len; i++) {
+                if (!hasOwn(keyUsages, i)) throw webCryptoError("SyntaxError", "Missing key usage");
                 addUsage(keyUsages[i]);
             }
         } else {
             if (typeof keyUsages[symbolIterator] !== "function") {
-                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "keyUsages must be iterable");
+                throw new makeTypeError("keyUsages must be iterable");
             }
             for (const item of keyUsages) {
                 addUsage(item);
@@ -3228,24 +3247,23 @@
     function aesCipherName(mode, rawKey) {
         const bits = taByteLengthOf(rawKey) * 8;
         if (bits !== 128 && bits !== 192 && bits !== 256) {
-            throw makeNodeError(makeError, "DataError", `Invalid AES key length: ${bits} bits`);
+            throw webCryptoError("DataError", `Invalid AES key length: ${bits} bits`);
         }
         return `aes-${bits}-${mode}`;
     }
 
-    function webCryptoKeyAlgorithm(algName, algorithm, raw, generation) {
+    function webCryptoKeyAlgorithm(algName, algorithm, raw) {
         const rawLen = taByteLengthOf(raw);
         if (algName === "HMAC") {
-            if (!generation && rawLen === 0) {
-                throw makeNodeError(makeError, "DataError", "Zero-length key is not supported");
+            const hash = algorithm.hash;
+            const length = ownOpt(algorithm, "length") ?? rawLen * 8;
+            if (length <= (rawLen - 1) * 8 || length > rawLen * 8 || length === 0) {
+                throw webCryptoError("DataError", "HMAC length does not match the key material");
             }
-            const hashSource = typeof algorithm === "object" && algorithm !== null
-                ? ownOpt(algorithm, "hash")
-                : undefined;
             return objectFreeze({
                 name: algName,
-                hash: normalizeWebHashAlgDict(hashSource),
-                length: rawLen * 8,
+                hash,
+                length,
             });
         }
         if (isWebAes(algName)) {
@@ -3256,8 +3274,9 @@
 
     function validateAesLengthBits(algorithm) {
         const len = typeof algorithm === "object" && algorithm !== null ? ownOpt(algorithm, "length") : undefined;
+        if (len === undefined) throw new makeTypeError("AES length is required");
         if (len !== 128 && len !== 192 && len !== 256) {
-            throw makeNodeError(makeError, "OperationError", "AES key length must be 128, 192, or 256 bits");
+            throw webCryptoError("OperationError", "AES key length must be 128, 192, or 256 bits");
         }
         return len;
     }
@@ -3266,33 +3285,38 @@
         return name === "AES-GCM" || name === "AES-CBC" || name === "AES-KW";
     }
 
-    function deriveRawKdfBytes(algName, algorithm, rawKey, keylen) {
+    function normalizeWebKdf(algName, algorithm) {
+        const hash = normalizeWebHashName(ownOpt(algorithm, "hash"));
+        if (hash === "sha1") throw webCryptoError("NotSupportedError", `SHA-1 ${algName} is not supported`);
+        const salt = webBufferSource(ownOpt(algorithm, "salt"));
+        if (algName === "HKDF") return { hash, salt, info: webBufferSource(ownOpt(algorithm, "info")) };
+        const iterations = ownOpt(algorithm, "iterations");
+        if (iterations === undefined) throw new makeTypeError("PBKDF2 iterations is required");
+        if (!numberIsInteger(iterations) || iterations <= 0 || iterations > 0xffffffff) {
+            throw webCryptoError("OperationError", "iterations must be a positive 32-bit integer");
+        }
+        return { hash, salt, iterations };
+    }
+
+    function deriveRawKdfBytes(algName, params, rawKey, length) {
+        if (!numberIsInteger(length) || length < 0 || length % 8 !== 0) {
+            throw webCryptoError("OperationError", "Derived bit length must be a non-negative multiple of 8");
+        }
+        const keylen = length / 8;
         if (algName === "HKDF") {
-            const digest = normalizeWebHashName(ownOpt(algorithm, "hash"));
-            const salt = toBytes(ownOpt(algorithm, "salt"), "utf8");
-            const info = toBytes(ownOpt(algorithm, "info"), "utf8");
-            return host.cryptoHkdfSync(digest, rawKey, salt, info, keylen);
+            return webCryptoOperation(() => host.cryptoHkdfSync(params.hash, rawKey, params.salt, params.info, keylen));
         }
-        if (algName === "PBKDF2") {
-            const iterations = ownOpt(algorithm, "iterations");
-            if (!numberIsInteger(iterations) || iterations <= 0 || iterations > 0xffffffff) {
-                throw makeNodeError(makeRangeError, "OperationError", "iterations must be a positive 32-bit integer");
-            }
-            const salt = toBytes(ownOpt(algorithm, "salt"), "utf8");
-            const digest = normalizeWebHashName(ownOpt(algorithm, "hash"));
-            return host.cryptoPbkdf2Sync(rawKey, salt, iterations, keylen, digest);
-        }
-        throw makeNodeError(makeError, "NotSupportedError", `Unsupported derive algorithm: ${algName}`);
+        return webCryptoOperation(() => host.cryptoPbkdf2Sync(rawKey, params.salt, params.iterations, keylen, params.hash));
     }
 
     function importKeyInternal(algName, raw, algorithm, extractableBool, normalizedUsages) {
         if (isWebAes(algName)) {
             const bits = taByteLengthOf(raw) * 8;
             if (bits !== 128 && bits !== 192 && bits !== 256) {
-                throw makeNodeError(makeError, "DataError", `Invalid AES key length: ${bits} bits`);
+                throw webCryptoError("DataError", `Invalid AES key length: ${bits} bits`);
             }
         }
-        const meta = webCryptoKeyAlgorithm(algName, algorithm, raw, false);
+        const meta = webCryptoKeyAlgorithm(algName, algorithm, raw);
         return new CryptoKey(
             "secret",
             !!extractableBool,
@@ -3304,9 +3328,12 @@
     }
 
     function webCryptoError(name, message) {
-        const error = makeNodeError(makeError, name, message);
-        defineDataProp(error, "name", name);
-        return error;
+        return new webDomException(message, name);
+    }
+
+    function webCryptoOperation(fn) {
+        try { return fn(); }
+        catch (error) { throw webCryptoError("OperationError", error.message); }
     }
 
     function wrapWebAsymmetricError(operation, error) {
@@ -3339,6 +3366,7 @@
         }
         if (name === "ECDSA" || name === "ECDH") {
             const kind = ownOpt(algorithm, "namedCurve");
+            if (typeof kind !== "string") throw new makeTypeError("namedCurve is required");
             if (!isEcCurve(kind)) throw webCryptoError("NotSupportedError", "Unsupported named curve");
             return { kind };
         }
@@ -3351,9 +3379,41 @@
         return type === "private" ? ["sign"] : ["verify"];
     }
 
-    function makeAsymmetricCryptoKey(bytes, info, name, algorithm, extractable, keyUsages, spec) {
+    function webKeyPairUsages(name) {
+        const allowed = [];
+        const priv = webAsymmetricUsages(name, "private");
+        const pub = webAsymmetricUsages(name, "public");
+        for (let i = 0; i < priv.length; i++) defineDataProp(allowed, allowed.length, priv[i]);
+        for (let i = 0; i < pub.length; i++) defineDataProp(allowed, allowed.length, pub[i]);
+        return allowed;
+    }
+
+    function normalizeWebKeyTarget(name, algorithm) {
+        if (isWebAsymmetric(name)) return webAsymmetricSpec(name, algorithm);
+        if (name === "HMAC") {
+            const hash = normalizeWebHashAlgDict(ownOpt(algorithm, "hash"));
+            const length = ownOpt(algorithm, "length");
+            if (length !== undefined && (!numberIsInteger(length) || length < 0 || length > 0xffffffff)) {
+                throw new makeTypeError("Invalid HMAC length");
+            }
+            return { __proto__: null, hash, length };
+        }
+        return { __proto__: null };
+    }
+
+    function webKeyLength(name, algorithm, target) {
+        if (isWebAes(name)) return validateAesLengthBits(algorithm);
+        if (name === "HMAC") {
+            const bits = target.length ?? (target.hash.name === "SHA-384" || target.hash.name === "SHA-512" ? 1024 : 512);
+            if (bits === 0) throw webCryptoError("OperationError", "HMAC length must be positive");
+            return bits;
+        }
+        if (name === "HKDF" || name === "PBKDF2") return null;
+        throw webCryptoError("NotSupportedError", `Unsupported derived key algorithm: ${name}`);
+    }
+
+    function makeAsymmetricCryptoKey(bytes, info, name, extractable, keyUsages, spec) {
         if (!isWebAsymmetric(name)) throw webCryptoError("NotSupportedError", "Expected an asymmetric algorithm");
-        spec ??= webAsymmetricSpec(name, algorithm);
         if (info.kind !== spec.kind) throw webCryptoError("DataError", "Key does not match the algorithm");
         let meta = { name: name === "RSASSA-PKCS1-V1_5" ? "RSASSA-PKCS1-v1_5" : name === "ED25519" ? "Ed25519" : name };
         if (spec.kind === "rsa") {
@@ -3372,21 +3432,11 @@
     async function generateAsymmetricCryptoKeyPair(name, algorithm, extractable, keyUsages) {
         const spec = webAsymmetricSpec(name, algorithm);
         const privAllowed = webAsymmetricUsages(name, "private");
-        const pubAllowed = webAsymmetricUsages(name, "public");
-        const allowed = [];
-        for (let i = 0; i < privAllowed.length; i++) defineDataProp(allowed, allowed.length, privAllowed[i]);
-        for (let i = 0; i < pubAllowed.length; i++) defineDataProp(allowed, allowed.length, pubAllowed[i]);
-        const usages = normalizeKeyUsages(name, keyUsages, extractable, true, allowed);
-        const priv = [];
-        const pub = [];
-        for (let i = 0; i < usages.length; i++) {
-            const target = listHas(privAllowed, usages[i]) ? priv : pub;
-            defineDataProp(target, target.length, usages[i]);
-        }
-        if (priv.length === 0) throw webCryptoError("SyntaxError", "Private key usages cannot be empty");
         const params = { kind: spec.kind };
         if (spec.kind === "rsa") {
             const e = webBufferSource(ownOpt(algorithm, "publicExponent"));
+            const bits = ownOpt(algorithm, "modulusLength");
+            if (bits === undefined) throw new makeTypeError("RSA modulusLength is required");
             const extent = taByteLengthOf(e);
             if (extent > maxEncodedCryptoKey) throw webCryptoError("OperationError", "RSA publicExponent is too large");
             let start = 0;
@@ -3394,19 +3444,33 @@
             const len = extent - start;
             params.exponent = len === 1 && e[start] === 3 ? 3
                 : len === 3 && e[start] === 1 && e[start + 1] === 0 && e[start + 2] === 1 ? 65537 : 0;
-            params.bits = ownOpt(algorithm, "modulusLength");
+            params.bits = bits;
         }
-        const privateBytes = await webAsymmetricOpAsync("generate", params);
-        const publicBytes = webAsymmetricOp("public", null, privateBytes);
-        return {
-            privateKey: makeAsymmetricCryptoKey(privateBytes, inspectAsymmetric(privateBytes), name, algorithm, extractable, priv, spec),
-            publicKey: makeAsymmetricCryptoKey(publicBytes, inspectAsymmetric(publicBytes), name, algorithm, true, pub, spec),
-        };
+        const usages = normalizeKeyUsages(name, keyUsages, extractable, true, webKeyPairUsages(name));
+        const priv = [];
+        const pub = [];
+        for (let i = 0; i < usages.length; i++) {
+            const target = listHas(privAllowed, usages[i]) ? priv : pub;
+            defineDataProp(target, target.length, usages[i]);
+        }
+        if (priv.length === 0) throw webCryptoError("SyntaxError", "Private key usages cannot be empty");
+        const { bytes: privateBytes } = await webAsymmetricOpAsync("generate", params);
+        try {
+            const publicBytes = webAsymmetricOp("public", null, privateBytes);
+            const publicKey = makeAsymmetricCryptoKey(publicBytes, inspectAsymmetric(publicBytes), name, true, pub, spec);
+            const privateKey = makeAsymmetricCryptoKey(privateBytes, inspectAsymmetric(privateBytes), name, extractable, priv, spec);
+            return { __proto__: null, pair: { privateKey, publicKey } };
+        } catch (error) {
+            typedArrayFill(privateBytes, 0);
+            throw error;
+        }
     }
 
     function webBufferSource(input) {
-        if (typeof input === "string") throw new makeTypeError("Expected a BufferSource");
-        return toBytes(input, "utf8");
+        const view = readViewSlice(input) ?? (isRealArrayBuffer(input) ? new makeUint8Array(input) : null);
+        if (view === null) throw new makeTypeError("Expected a BufferSource");
+        if (taByteLengthOf(view) > MAX_TO_BYTES) throw webCryptoError("OperationError", "BufferSource is too large");
+        return view;
     }
 
     function webJwkAlgorithm(slot, importing = false) {
@@ -3450,6 +3514,7 @@
             if (!arrayIsArray(keyOps) || keyOps.length > 8) throw webCryptoError("DataError", "Invalid JWK key_ops");
             const ops = new makeSet();
             for (let i = 0; i < keyOps.length; i++) {
+                if (!hasOwn(keyOps, i)) throw webCryptoError("DataError", "Missing JWK key_ops entry");
                 const op = keyOps[i];
                 const supported = isWebAsymmetric(name) ? listHas(allowed, op) : setHas(allowed, op);
                 if (!supported || setHas(ops, op)) throw webCryptoError("DataError", "Invalid JWK key_ops");
@@ -3461,20 +3526,27 @@
         }
     }
 
-    function importAsymmetricCryptoKey(format, keyData, name, algorithm, extractable, usages) {
+    function importAsymmetricCryptoKey(format, keyData, name, spec, extractable, usages) {
         if (format !== "jwk" && format !== "raw" && format !== "spki" && format !== "pkcs8") {
             throw webCryptoError("NotSupportedError", "Unsupported asymmetric key format");
         }
-        const spec = webAsymmetricSpec(name, algorithm);
         if (format === "raw" && spec.kind === "rsa") throw webCryptoError("NotSupportedError", "RSA raw format is not supported");
         let input;
         if (format === "jwk") {
             try { input = encodedJwk(keyData); } catch (_) { throw webCryptoError("DataError", "Invalid JWK"); }
         } else input = webBufferSource(keyData);
-        const bytes = webAsymmetricOp("import", { format, kind: spec.kind }, input);
-        const key = makeAsymmetricCryptoKey(bytes, inspectAsymmetric(bytes), name, algorithm, extractable, usages, spec);
-        if (format === "jwk") validateWebJwk(keyData, key);
-        return key;
+        let bytes;
+        try {
+            bytes = webAsymmetricOp("import", { format, kind: spec.kind }, input);
+            const key = makeAsymmetricCryptoKey(bytes, inspectAsymmetric(bytes), name, extractable, usages, spec);
+            if (format === "jwk") validateWebJwk(keyData, key);
+            return key;
+        } catch (error) {
+            if (bytes !== undefined) typedArrayFill(bytes, 0);
+            throw error;
+        } finally {
+            if (format === "jwk") typedArrayFill(input, 0);
+        }
     }
 
     function importSymmetricJwk(jwk, name) {
@@ -3483,14 +3555,32 @@
         const k = ownOpt(jwk, "k");
         if (typeof k !== "string" || k.length > maxEncodedCryptoKey) throw webCryptoError("DataError", "Invalid JWK key bytes");
         const raw = host.bufferDecode(k, "base64url");
-        if (host.bufferEncode(raw, "base64url") !== k) throw webCryptoError("DataError", "Invalid JWK key encoding");
+        if (host.bufferEncode(raw, "base64url") !== k) {
+            typedArrayFill(raw, 0);
+            throw webCryptoError("DataError", "Invalid JWK key encoding");
+        }
         return raw;
     }
 
-    function webSignatureOptions(name, algorithm, slot) {
-        if (name === "ED25519") return {};
-        if (name === "ECDSA") return { hash: normalizeWebHashName(normalizeWebHashAlgDict(ownOpt(algorithm, "hash"))) };
-        const result = { hash: normalizeWebHashName(slot.algorithm.hash), padding: name === "RSA-PSS" ? "pss" : "pkcs1" };
+    function importWebCryptoKey(format, keyData, name, target, extractable, usages) {
+        if (isWebAsymmetric(name)) return importAsymmetricCryptoKey(format, keyData, name, target, extractable, usages);
+        if (format !== "raw" && format !== "jwk") {
+            throw webCryptoError("NotSupportedError", `Key format ${format} is not supported`);
+        }
+        const raw = format === "jwk" ? importSymmetricJwk(keyData, name) : copyKeyBytes(webBufferSource(keyData));
+        try {
+            const key = importKeyInternal(name, raw, target, extractable, usages);
+            if (format === "jwk") validateWebJwk(keyData, key);
+            return key;
+        } catch (error) {
+            typedArrayFill(raw, 0);
+            throw error;
+        }
+    }
+
+    function webSignatureOptions(name, algorithm) {
+        if (name === "ECDSA") return { hash: normalizeWebHashName(ownOpt(algorithm, "hash")) };
+        const result = { __proto__: null };
         if (name === "RSA-PSS") {
             const salt = ownOpt(algorithm, "saltLength");
             if (!numberIsInteger(salt) || salt < 0 || salt > 0xffffffff) throw new makeTypeError("Invalid RSA-PSS saltLength");
@@ -3503,36 +3593,107 @@
         if (name !== "ECDSA" && name !== "ED25519" && name !== "RSA-PSS" && name !== "RSASSA-PKCS1-V1_5") {
             throw webCryptoError("NotSupportedError", "Unsupported signature algorithm");
         }
+        const params = webSignatureOptions(name, algorithm);
         const { slot, rawKey } = assertKeyBinding(key, verify ? "verify" : "sign", name);
-        const params = webSignatureOptions(name, algorithm, slot);
-        const result = await webAsymmetricOpAsync(verify ? "verify" : "sign", params, rawKey, webBufferSource(data),
+        if (isWebRsa(name)) {
+            params.hash = normalizeWebHashName(slot.algorithm.hash);
+            params.padding = name === "RSA-PSS" ? "pss" : "pkcs1";
+        }
+        const { bytes: result } = await webAsymmetricOpAsync(verify ? "verify" : "sign", params, rawKey, webBufferSource(data),
             verify ? webBufferSource(signature) : emptyCryptoBytes);
         return verify ? result[0] === 1 : toArrayBufferCopy(result);
     }
 
-    async function webRsaOaep(algorithm, key, data, usage, encrypt) {
+    function webRsaOaep(algorithm, key, data, usage, encrypt) {
+        const labelOption = ownOpt(algorithm, "label");
+        const label = labelOption === undefined ? emptyCryptoBytes : webBufferSource(labelOption);
         const { slot, rawKey } = assertKeyBinding(key, usage, "RSA-OAEP");
-        const label = ownOpt(algorithm, "label");
         const params = { padding: "oaep", hash: normalizeWebHashName(slot.algorithm.hash) };
-        return toArrayBufferCopy(await webAsymmetricOpAsync(encrypt ? "encrypt" : "decrypt", params, rawKey, webBufferSource(data),
-            label === undefined ? emptyCryptoBytes : webBufferSource(label)));
+        return webAsymmetricOpAsync(encrypt ? "encrypt" : "decrypt", params, rawKey, webBufferSource(data), label);
     }
 
     async function deriveAsymmetricBytes(name, algorithm, key, usage, length) {
-        const { rawKey, slot } = assertKeyBinding(key, usage, name);
         const peer = ownOpt(algorithm, "public");
+        if (peer === undefined) throw new makeTypeError("public key is required");
+        const { rawKey, slot } = assertKeyBinding(key, usage, name);
         const info = getCryptoKeySlot(peer);
         if (!info || info.type !== "public" || normalizeWebAlgName(info.algorithm) !== name
             || info.algorithm.namedCurve !== slot.algorithm.namedCurve) {
             throw webCryptoError("InvalidAccessError", "Peer public key does not match the private key");
         }
-        if (length != null && (!numberIsInteger(length) || length < 0 || length % 8 !== 0)) {
+        if (length != null && (!numberIsInteger(length) || length < 0)) {
             throw webCryptoError("OperationError", "Invalid derived bit length");
         }
-        const secret = await webAsymmetricOpAsync("derive", null, rawKey, emptyCryptoBytes, getCryptoKeyRawBytes(peer));
-        if (length == null) return secret;
-        if (length / 8 > taByteLengthOf(secret)) throw webCryptoError("OperationError", "Invalid derived bit length");
-        return typedArraySubarray(secret, 0, length / 8);
+        const result = await webAsymmetricOpAsync("derive", null, rawKey, emptyCryptoBytes, getCryptoKeyRawBytes(peer));
+        if (length == null) return result;
+        const secret = result.bytes;
+        const available = taByteLengthOf(secret);
+        if (length > available * 8) {
+            typedArrayFill(secret, 0);
+            throw webCryptoError("OperationError", "Invalid derived bit length");
+        }
+        const size = (length + 7) >>> 3;
+        const remainder = length % 8;
+        if (remainder !== 0) secret[size - 1] &= 0xff << (8 - remainder);
+        // Wipe the discarded suffix too, not just the view returned to the caller.
+        typedArrayFill(secret, 0, size);
+        return { __proto__: null, bytes: new makeUint8Array(taBufferOf(secret), taByteOffsetOf(secret), size) };
+    }
+
+    function normalizeWebCipher(algorithm, usage) {
+        const name = normalizeWebAlgName(algorithm);
+        if (name === "RSA-OAEP") return { name, label: ownOpt(algorithm, "label") };
+        if (name === "AES-KW" && (usage === "wrapKey" || usage === "unwrapKey")) return { name };
+        if (name !== "AES-GCM" && name !== "AES-CBC") {
+            throw webCryptoError("NotSupportedError", `Unsupported ${usage} algorithm: ${name}`);
+        }
+        const result = { __proto__: null, name, iv: webBufferSource(ownOpt(algorithm, "iv")) };
+        if (name === "AES-GCM") {
+            const aad = ownOpt(algorithm, "additionalData");
+            result.aad = aad === undefined ? undefined : webBufferSource(aad);
+            result.tagLength = ownOpt(algorithm, "tagLength") ?? 128;
+        }
+        return result;
+    }
+
+    function webCipherBytes(params, key, input, usage) {
+        // Keep plaintext in an internal envelope until it is imported or
+        // deliberately copied into the caller-visible decrypt() result.
+        const encrypt = usage === "encrypt" || usage === "wrapKey";
+        const { name } = params;
+        if (name === "RSA-OAEP") return webRsaOaep(params, key, input, usage, encrypt);
+        const { rawKey } = assertKeyBinding(key, usage, name);
+        const bytes = webBufferSource(input);
+        if (name === "AES-KW") {
+            return { __proto__: null, bytes: webAsymmetricOp(encrypt ? "aesKwWrap" : "aesKwUnwrap", null, rawKey, bytes) };
+        }
+        const gcm = name === "AES-GCM";
+        let data = bytes;
+        let tag;
+        if (gcm && !encrypt) {
+            const tagBytes = params.tagLength / 8;
+            const size = taByteLengthOf(bytes);
+            if (size < tagBytes) throw webCryptoError("OperationError", "Ciphertext too short");
+            const buffer = taBufferOf(bytes);
+            const offset = taByteOffsetOf(bytes);
+            data = new makeUint8Array(buffer, offset, size - tagBytes);
+            tag = new makeUint8Array(buffer, offset + size - tagBytes, tagBytes);
+        }
+        const result = webCryptoOperation(() => {
+            const handle = host.cryptoCipherCreate(encrypt, aesCipherName(gcm ? "gcm" : "cbc", rawKey), rawKey, params.iv, true);
+            if (gcm && params.aad !== undefined) host.cryptoCipherSetAad(handle, params.aad);
+            if (tag !== undefined) host.cryptoCipherSetTag(handle, tag);
+            host.cryptoCipherUpdate(handle, data);
+            return host.cryptoCipherFinal(handle);
+        });
+        const output = ownOpt(result, "data") ?? result;
+        const authTag = gcm && encrypt ? ownOpt(result, "authTag") : undefined;
+        if (!authTag) return { __proto__: null, bytes: output };
+        const outputLen = taByteLengthOf(output);
+        const combined = new makeUint8Array(outputLen + taByteLengthOf(authTag));
+        typedArraySet(combined, output);
+        typedArraySet(combined, authTag, outputLen);
+        return { __proto__: null, bytes: combined };
     }
 
     class SubtleCrypto {
@@ -3544,25 +3705,23 @@
 
         async digest(algorithm, data) {
             const alg = normalizeWebHashName(algorithm);
-            const bytes = toBytes(data, "utf8");
-            const handle = host.cryptoHashCreate(alg);
-            host.cryptoHashUpdate(handle, bytes);
-            return toArrayBufferCopy(host.cryptoHashDigest(handle));
+            if (alg === "sha1") throw webCryptoError("NotSupportedError", "SHA-1 digest is not supported");
+            const bytes = webBufferSource(data);
+            return webCryptoOperation(() => {
+                const handle = host.cryptoHashCreate(alg);
+                host.cryptoHashUpdate(handle, bytes);
+                return toArrayBufferCopy(host.cryptoHashDigest(handle));
+            });
         }
 
         async importKey(format, keyData, algorithm, extractable, keyUsages) {
             const algName = normalizeWebAlgName(algorithm);
-            if (isWebAsymmetric(algName)) return importAsymmetricCryptoKey(format, keyData, algName, algorithm, !!extractable, keyUsages);
-            if (format !== "raw" && format !== "jwk") {
-                throw makeNodeError(makeError, "NotSupportedError", `Key format ${format} is not supported`);
-            }
             const extractableBool = !!extractable;
-            const usages = normalizeKeyUsages(algName, keyUsages, extractableBool, false);
-            const view = format === "jwk" ? importSymmetricJwk(keyData, algName) : toBytes(keyData, "utf8");
-            const raw = copyUint8ArrayExact(view);
-            const key = importKeyInternal(algName, raw, algorithm, extractableBool, usages);
-            if (format === "jwk") validateWebJwk(keyData, key);
-            return key;
+            const target = normalizeWebKeyTarget(algName, algorithm);
+            const isAsymmetric = isWebAsymmetric(algName);
+            const usages = normalizeKeyUsages(algName, keyUsages, extractableBool, false,
+                isAsymmetric ? webKeyPairUsages(algName) : undefined, isAsymmetric);
+            return importWebCryptoKey(format, keyData, algName, target, extractableBool, usages);
         }
 
         async exportKey(format, key) {
@@ -3576,8 +3735,13 @@
                 throw webCryptoError("InvalidAccessError", "Key is not extractable");
             }
             if (format === "jwk") {
-                const jwk = slot.type === "secret" ? { kty: "oct", k: host.bufferEncode(rawKey, "base64url") }
-                    : asymmetricJson(webAsymmetricOp("export", { format }, rawKey));
+                let jwk;
+                if (slot.type === "secret") jwk = { kty: "oct", k: host.bufferEncode(rawKey, "base64url") };
+                else {
+                    const exported = webAsymmetricOp("export", { format }, rawKey);
+                    try { jwk = asymmetricJson(exported); }
+                    finally { typedArrayFill(exported, 0); }
+                }
                 const alg = webJwkAlgorithm(slot);
                 if (alg !== undefined) defineDataProp(jwk, "alg", alg);
                 defineDataProp(jwk, "ext", true);
@@ -3587,7 +3751,7 @@
             if (format === "raw" && slot.type === "secret") return toArrayBufferCopy(rawKey);
             if ((format === "pkcs8" && slot.type === "private")
                 || ((format === "spki" || format === "raw") && slot.type === "public")) {
-                return toArrayBufferCopy(webAsymmetricOp("export", { format }, rawKey));
+                return exportOwnedCryptoBytes(webAsymmetricOp("export", { format }, rawKey));
             }
             throw webCryptoError("InvalidAccessError", "Export format does not match the key");
         }
@@ -3595,197 +3759,144 @@
         async generateKey(algorithm, extractable, keyUsages) {
             const algName = normalizeWebAlgName(algorithm);
             const extractableBool = !!extractable;
-            if (isWebAsymmetric(algName)) return generateAsymmetricCryptoKeyPair(algName, algorithm, extractableBool, keyUsages);
-            const usages = normalizeKeyUsages(algName, keyUsages, extractableBool, true);
-            let byteLen = 32;
-            const lenOpt = typeof algorithm === "object" && algorithm !== null ? ownOpt(algorithm, "length") : undefined;
-            if (isWebAes(algName)) {
-                byteLen = validateAesLengthBits(algorithm) / 8;
-            } else if (typeof lenOpt === "number") {
-                if (!numberIsInteger(lenOpt) || lenOpt <= 0 || (lenOpt % 8) !== 0) {
-                    throw makeNodeError(makeError, "OperationError", "Invalid key length");
-                }
-                byteLen = lenOpt / 8;
+            if (isWebAsymmetric(algName)) {
+                return (await generateAsymmetricCryptoKeyPair(algName, algorithm, extractableBool, keyUsages)).pair;
             }
-            const raw = copyUint8ArrayExact(host.cryptoRandomBytes(byteLen));
-            const meta = webCryptoKeyAlgorithm(algName, algorithm, raw, true);
-            return new CryptoKey(
-                "secret",
-                extractableBool,
-                meta,
-                usages,
-                raw,
-                kWebCryptoConstruct,
-            );
+            const target = normalizeWebKeyTarget(algName, algorithm);
+            const bits = algName === "HMAC" || isWebAes(algName) ? webKeyLength(algName, algorithm, target) : 0;
+            const usages = normalizeKeyUsages(algName, keyUsages, extractableBool, true);
+            const raw = webCryptoOperation(() => host.cryptoRandomBytes(mathTrunc((bits + 7) / 8)));
+            if (bits % 8 !== 0) raw[taByteLengthOf(raw) - 1] &= 0xff << (8 - bits % 8);
+            return importKeyInternal(algName, raw, target, extractableBool, usages);
         }
 
         async sign(algorithm, key, data) {
             const algName = normalizeWebAlgName(algorithm);
             if (isWebAsymmetric(algName)) return webAsymmetricSignature(algName, algorithm, key, data, undefined, false);
             if (algName !== "HMAC") {
-                throw makeNodeError(makeError, "NotSupportedError", `Unsupported sign algorithm: ${algName}`);
+                throw webCryptoError("NotSupportedError", `Unsupported sign algorithm: ${algName}`);
             }
             const { slot, rawKey } = assertKeyBinding(key, "sign", "HMAC");
             if (!isHostSupportedWebHash(slot.algorithm.hash)) {
-                throw makeNodeError(makeError, "NotSupportedError", "SHA-1 HMAC is not supported");
+                throw webCryptoError("NotSupportedError", "SHA-1 HMAC is not supported");
             }
             const hashAlg = normalizeWebHashName(slot.algorithm.hash);
-            const handle = host.cryptoHmacCreate(hashAlg, rawKey);
-            host.cryptoHashUpdate(handle, toBytes(data, "utf8"));
-            return toArrayBufferCopy(host.cryptoHashDigest(handle));
+            const bytes = webBufferSource(data);
+            return webCryptoOperation(() => {
+                const handle = host.cryptoHmacCreate(hashAlg, rawKey);
+                host.cryptoHashUpdate(handle, bytes);
+                return toArrayBufferCopy(host.cryptoHashDigest(handle));
+            });
         }
 
         async verify(algorithm, key, signature, data) {
             const algName = normalizeWebAlgName(algorithm);
             if (isWebAsymmetric(algName)) return webAsymmetricSignature(algName, algorithm, key, data, signature, true);
             if (algName !== "HMAC") {
-                throw makeNodeError(makeError, "NotSupportedError", `Unsupported verify algorithm: ${algName}`);
+                throw webCryptoError("NotSupportedError", `Unsupported verify algorithm: ${algName}`);
             }
             const { slot, rawKey } = assertKeyBinding(key, "verify", "HMAC");
             if (!isHostSupportedWebHash(slot.algorithm.hash)) {
-                throw makeNodeError(makeError, "NotSupportedError", "SHA-1 HMAC is not supported");
+                throw webCryptoError("NotSupportedError", "SHA-1 HMAC is not supported");
             }
             const hashAlg = normalizeWebHashName(slot.algorithm.hash);
-            const handle = host.cryptoHmacCreate(hashAlg, rawKey);
-            host.cryptoHashUpdate(handle, toBytes(data, "utf8"));
-            const expected = host.cryptoHashDigest(handle);
-            const actual = toBytes(signature, "utf8");
-            if (taByteLengthOf(expected) !== taByteLengthOf(actual)) return false;
-            return host.cryptoTimingSafeEqual(expected, actual);
+            const bytes = webBufferSource(data);
+            const actual = webBufferSource(signature);
+            return webCryptoOperation(() => {
+                const handle = host.cryptoHmacCreate(hashAlg, rawKey);
+                host.cryptoHashUpdate(handle, bytes);
+                const expected = host.cryptoHashDigest(handle);
+                return taByteLengthOf(expected) === taByteLengthOf(actual) && host.cryptoTimingSafeEqual(expected, actual);
+            });
         }
 
         async encrypt(algorithm, key, data) {
-            return this.#encrypt(algorithm, key, data, "encrypt");
-        }
-
-        #encrypt(algorithm, key, data, usage) {
-            const algName = normalizeWebAlgName(algorithm);
-            if (algName === "RSA-OAEP") return webRsaOaep(algorithm, key, data, usage, true);
-            if (algName === "AES-KW" && usage === "wrapKey") {
-                const { rawKey } = assertKeyBinding(key, usage, algName);
-                return toArrayBufferCopy(webAsymmetricOp("aesKwWrap", null, rawKey, webBufferSource(data)));
-            }
-            if (algName !== "AES-GCM" && algName !== "AES-CBC") {
-                throw makeNodeError(makeError, "NotSupportedError", `Unsupported encrypt algorithm: ${algName}`);
-            }
-            const { rawKey } = assertKeyBinding(key, usage, algName);
-            const iv = toBytes(ownOpt(algorithm, "iv"), "utf8");
-            const pt = toBytes(data, "utf8");
-            if (algName === "AES-GCM") {
-                const handle = host.cryptoCipherCreate(true, aesCipherName("gcm", rawKey), rawKey, iv, true);
-                const aad = ownOpt(algorithm, "additionalData");
-                if (aad !== undefined) host.cryptoCipherSetAad(handle, toBytes(aad, "utf8"));
-                host.cryptoCipherUpdate(handle, pt);
-                const res = host.cryptoCipherFinal(handle);
-                const ct = ownOpt(res, "data") ?? res;
-                const tag = ownOpt(res, "authTag");
-                const ctLen = taByteLengthOf(ct);
-                const tagLen = tag ? taByteLengthOf(tag) : 0;
-                const combined = new makeUint8Array(ctLen + tagLen);
-                typedArraySet(combined, ct, 0);
-                if (tag) typedArraySet(combined, tag, ctLen);
-                return toArrayBufferCopy(combined);
-            }
-            const handle = host.cryptoCipherCreate(true, aesCipherName("cbc", rawKey), rawKey, iv, true);
-            host.cryptoCipherUpdate(handle, pt);
-            const res = host.cryptoCipherFinal(handle);
-            return toArrayBufferCopy(ownOpt(res, "data") ?? res);
+            const params = normalizeWebCipher(algorithm, "encrypt");
+            return exportOwnedCryptoBytes((await webCipherBytes(params, key, data, "encrypt")).bytes);
         }
 
         async decrypt(algorithm, key, data) {
-            return this.#decrypt(algorithm, key, data, "decrypt");
-        }
-
-        #decrypt(algorithm, key, data, usage) {
-            const algName = normalizeWebAlgName(algorithm);
-            if (algName === "RSA-OAEP") return webRsaOaep(algorithm, key, data, usage, false);
-            if (algName === "AES-KW" && usage === "unwrapKey") {
-                const { rawKey } = assertKeyBinding(key, usage, algName);
-                return toArrayBufferCopy(webAsymmetricOp("aesKwUnwrap", null, rawKey, webBufferSource(data)));
-            }
-            if (algName !== "AES-GCM" && algName !== "AES-CBC") {
-                throw makeNodeError(makeError, "NotSupportedError", `Unsupported decrypt algorithm: ${algName}`);
-            }
-            const { rawKey } = assertKeyBinding(key, usage, algName);
-            const iv = toBytes(ownOpt(algorithm, "iv"), "utf8");
-            const ctAll = toBytes(data, "utf8");
-            if (algName === "AES-GCM") {
-                const tagLengthOpt = ownOpt(algorithm, "tagLength");
-                const tagBytes = (tagLengthOpt ?? 128) / 8;
-                const ctAllLen = taByteLengthOf(ctAll);
-                if (ctAllLen < tagBytes) throw makeNodeError(makeError, "OperationError", "Ciphertext too short");
-                const ct = typedArraySubarray(ctAll, 0, ctAllLen - tagBytes);
-                const tag = typedArraySubarray(ctAll, ctAllLen - tagBytes);
-                const handle = host.cryptoCipherCreate(false, aesCipherName("gcm", rawKey), rawKey, iv, true);
-                const aad = ownOpt(algorithm, "additionalData");
-                if (aad !== undefined) host.cryptoCipherSetAad(handle, toBytes(aad, "utf8"));
-                host.cryptoCipherSetTag(handle, tag);
-                host.cryptoCipherUpdate(handle, ct);
-                const res = host.cryptoCipherFinal(handle);
-                return toArrayBufferCopy(ownOpt(res, "data") ?? res);
-            }
-            const handle = host.cryptoCipherCreate(false, aesCipherName("cbc", rawKey), rawKey, iv, true);
-            host.cryptoCipherUpdate(handle, ctAll);
-            const res = host.cryptoCipherFinal(handle);
-            return toArrayBufferCopy(ownOpt(res, "data") ?? res);
+            const params = normalizeWebCipher(algorithm, "decrypt");
+            return exportOwnedCryptoBytes((await webCipherBytes(params, key, data, "decrypt")).bytes);
         }
 
         async deriveBits(algorithm, baseKey, length) {
             const algName = normalizeWebAlgName(algorithm);
             if (algName === "ECDH" || algName === "X25519") {
-                return toArrayBufferCopy(await deriveAsymmetricBytes(algName, algorithm, baseKey, "deriveBits", length));
+                const { bytes } = await deriveAsymmetricBytes(algName, algorithm, baseKey, "deriveBits", length);
+                return exportOwnedCryptoBytes(bytes);
             }
             if (algName !== "HKDF" && algName !== "PBKDF2") {
-                throw makeNodeError(makeError, "NotSupportedError", `Unsupported deriveBits algorithm: ${algName}`);
+                throw webCryptoError("NotSupportedError", `Unsupported deriveBits algorithm: ${algName}`);
             }
+            const params = normalizeWebKdf(algName, algorithm);
             const { rawKey } = assertKeyBinding(baseKey, "deriveBits", algName);
-            if (!numberIsInteger(length) || length < 0 || (length % 8) !== 0) {
-                throw makeNodeError(makeError, "OperationError", "Derived bit length must be a non-negative multiple of 8");
-            }
-            const keylen = length / 8;
-            return toArrayBufferCopy(deriveRawKdfBytes(algName, algorithm, rawKey, keylen));
+            return exportOwnedCryptoBytes(deriveRawKdfBytes(algName, params, rawKey, length));
         }
 
         async deriveKey(algorithm, baseKey, derivedKeyType, extractable, keyUsages) {
             const algName = normalizeWebAlgName(algorithm);
             const asymmetric = algName === "ECDH" || algName === "X25519";
             if (!asymmetric && algName !== "HKDF" && algName !== "PBKDF2") {
-                throw makeNodeError(makeError, "NotSupportedError", `Unsupported deriveKey algorithm: ${algName}`);
+                throw webCryptoError("NotSupportedError", `Unsupported deriveKey algorithm: ${algName}`);
             }
-            const { rawKey } = assertKeyBinding(baseKey, "deriveKey", algName);
+            const params = asymmetric ? algorithm : normalizeWebKdf(algName, algorithm);
             const derivedAlg = normalizeWebAlgName(derivedKeyType);
+            const target = normalizeWebKeyTarget(derivedAlg, derivedKeyType);
+            const length = webKeyLength(derivedAlg, derivedKeyType, target);
             const extractableBool = !!extractable;
             const normalizedUsages = normalizeKeyUsages(derivedAlg, keyUsages, extractableBool, false);
-            const derivedLen = typeof derivedKeyType === "object" && derivedKeyType !== null
-                ? ownOpt(derivedKeyType, "length")
-                : undefined;
-            const bitsLen = isWebAes(derivedAlg)
-                ? validateAesLengthBits(derivedKeyType)
-                : (typeof derivedLen === "number" ? derivedLen : 256);
-            if (!numberIsInteger(bitsLen) || bitsLen <= 0 || (bitsLen % 8) !== 0) {
-                throw makeNodeError(makeError, "OperationError", "Derived key length must be a positive multiple of 8");
+            let derived;
+            if (asymmetric) {
+                derived = (await deriveAsymmetricBytes(algName, params, baseKey, "deriveKey", length)).bytes;
+            } else {
+                const { rawKey } = assertKeyBinding(baseKey, "deriveKey", algName);
+                derived = deriveRawKdfBytes(algName, params, rawKey, length);
             }
-            const keylen = bitsLen / 8;
-            const derived = copyUint8ArrayExact(asymmetric
-                ? await deriveAsymmetricBytes(algName, algorithm, baseKey, "deriveKey", bitsLen)
-                : deriveRawKdfBytes(algName, algorithm, rawKey, keylen));
-            return importKeyInternal(derivedAlg, derived, derivedKeyType, extractableBool, normalizedUsages);
+            try { return importWebCryptoKey("raw", derived, derivedAlg, target, extractableBool, normalizedUsages); }
+            finally { typedArrayFill(derived, 0); }
         }
 
         async wrapKey(format, key, wrappingKey, wrapAlgorithm) {
+            const params = normalizeWebCipher(wrapAlgorithm, "wrapKey");
             const exported = this.#exportKey(format, key);
-            const data = format === "jwk" ? host.bufferDecode(serializeWrappedJwk(exported), "utf8") : exported;
-            return this.#encrypt(wrapAlgorithm, wrappingKey, data, "wrapKey");
+            const data = format === "jwk" ? host.bufferDecode(serializeWrappedJwk(exported), "utf8") : new makeUint8Array(exported);
+            let padded = data;
+            try {
+                if (format === "jwk" && params.name === "AES-KW") {
+                    const length = taByteLengthOf(data);
+                    if (length % 8 !== 0) {
+                        padded = new makeUint8Array(length + (8 - length % 8));
+                        typedArraySet(padded, data);
+                        typedArrayFill(padded, 0x20, length);
+                    }
+                }
+                return exportOwnedCryptoBytes((await webCipherBytes(params, wrappingKey, padded, "wrapKey")).bytes);
+            } finally {
+                typedArrayFill(data, 0);
+                if (padded !== data) typedArrayFill(padded, 0);
+            }
         }
 
         async unwrapKey(format, wrappedKey, unwrappingKey, unwrapAlgorithm, unwrappedKeyAlgorithm, extractable, keyUsages) {
-            const bytes = await this.#decrypt(unwrapAlgorithm, unwrappingKey, wrappedKey, "unwrapKey");
-            let data = bytes;
-            if (format === "jwk") {
-                try { data = asymmetricJson(new makeUint8Array(bytes)); }
-                catch (_) { throw webCryptoError("DataError", "Invalid wrapped JWK"); }
+            const params = normalizeWebCipher(unwrapAlgorithm, "unwrapKey");
+            const name = normalizeWebAlgName(unwrappedKeyAlgorithm);
+            const target = normalizeWebKeyTarget(name, unwrappedKeyAlgorithm);
+            const isAsymmetric = isWebAsymmetric(name);
+            const extractableBool = !!extractable;
+            const usages = normalizeKeyUsages(name, keyUsages, extractableBool, false,
+                isAsymmetric ? webKeyPairUsages(name) : undefined, isAsymmetric);
+            const { bytes } = await webCipherBytes(params, unwrappingKey, wrappedKey, "unwrapKey");
+            try {
+                let data = bytes;
+                if (format === "jwk") {
+                    try { data = asymmetricJson(bytes); }
+                    catch (_) { throw webCryptoError("DataError", "Invalid wrapped JWK"); }
+                }
+                return importWebCryptoKey(format, data, name, target, extractableBool, usages);
+            } finally {
+                typedArrayFill(bytes, 0);
             }
-            return subtleImportKey(this, format, data, unwrappedKeyAlgorithm, extractable, keyUsages);
         }
     }
 
@@ -3803,7 +3914,6 @@
         return stringifyCryptoJson(plain);
     }
 
-    const subtleImportKey = fnCallBind(SubtleCrypto.prototype.importKey);
     const subtleCryptoInstance = objectFreeze(new SubtleCrypto(kWebCryptoConstruct));
 
     class Crypto {
@@ -3819,17 +3929,15 @@
         }
 
         getRandomValues(typedArray) {
-            const view = readViewSlice(typedArray);
-            if (view === null || typeof typedArray.BYTES_PER_ELEMENT !== "number") {
-                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "Expected an integer TypedArray");
-            }
             const tag = taTagOf(typedArray);
-            if (tag === "Float32Array" || tag === "Float64Array") {
-                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "Floating point TypedArrays are not supported");
+            const view = readViewSlice(typedArray);
+            if (view === null) throw new makeTypeError("Expected an ArrayBufferView");
+            if (tag === undefined || tag === "Float16Array" || tag === "Float32Array" || tag === "Float64Array") {
+                throw webCryptoError("TypeMismatchError", "Expected an integer TypedArray");
             }
             const byteLen = taByteLengthOf(view);
             if (byteLen > 65536) {
-                throw makeNodeError(makeRangeError, "QuotaExceededError", "Byte length exceeds 65536");
+                throw webCryptoError("QuotaExceededError", "Byte length exceeds 65536");
             }
             if (byteLen > 0) {
                 typedArraySet(view, host.cryptoRandomBytes(byteLen));

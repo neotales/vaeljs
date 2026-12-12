@@ -6,8 +6,16 @@ const subtle = webcrypto.subtle;
 const msg = Buffer.from("eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ2YWVsIn0");
 const wrong = Buffer.from("tampered");
 const bytes = value => Buffer.from(value);
-const rejects = (promise, name) => assert.rejects(promise, err => err.name === name || err.code === name);
+const rejects = (promise, name) => assert.rejects(promise, err => err instanceof DOMException && err.name === name);
 assert.equal(globalThis.crypto.subtle, subtle);
+await assert.rejects(subtle.generateKey("ECDSA", true, ["sign"]), TypeError);
+await assert.rejects(subtle.sign("ECDSA", null, msg), TypeError);
+await rejects(subtle.digest("sha256", msg), "NotSupportedError");
+await rejects(subtle.digest("SHA--256", msg), "NotSupportedError");
+assert.equal((await subtle.digest("sha-256", msg)).byteLength, 32);
+assert.throws(() => webcrypto.getRandomValues(new Uint8Array(65537)),
+    err => err instanceof DOMException && err.name === "QuotaExceededError");
+await assert.rejects(subtle.digest(Object.create({ name: "SHA-256" }), msg), TypeError);
 
 for (const [curve, width, hash] of [["P-256", 32, "SHA-256"], ["P-384", 48, "SHA-384"], ["P-521", 66, "SHA-512"]]) {
     const alg = { name: "ECDSA", namedCurve: curve };
@@ -23,6 +31,8 @@ for (const [curve, width, hash] of [["P-256", 32, "SHA-256"], ["P-384", 48, "SHA
     }
     const nodeKey = crypto.createPrivateKey({ format: "der", type: "pkcs8", key: bytes(await subtle.exportKey("pkcs8", pair.privateKey)) });
     const nodePublic = crypto.createPublicKey(nodeKey);
+    assert.throws(() => crypto.createPublicKey(nodePublic),
+        err => err instanceof TypeError && err.code === "ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE");
     const der = crypto.createSign(hash).update(msg.subarray(0, 10)).update(msg.subarray(10)).sign(nodeKey, "base64");
     assert.equal(crypto.createVerify(hash).update(msg).verify(nodePublic, der, "base64"), true);
     const raw = crypto.sign(hash, msg, { key: nodeKey, dsaEncoding: "ieee-p1363" });
@@ -42,8 +52,34 @@ for (const [curve, width, hash] of [["P-256", 32, "SHA-256"], ["P-384", 48, "SHA
     const ba = await subtle.deriveBits({ name: "ECDH", public: a.publicKey }, b.privateKey, width * 8);
     assert.equal(ab.byteLength, width);
     assert.deepEqual(bytes(ab), bytes(ba));
+    const prefix = bytes(ab).subarray(0, 2);
+    const thirteenBits = bytes(await subtle.deriveBits({ name: "ECDH", public: b.publicKey }, a.privateKey, 13));
+    assert.deepEqual(thirteenBits, Buffer.from([prefix[0], prefix[1] & 0xf8]));
     const derived = await subtle.deriveKey({ name: "ECDH", public: b.publicKey }, a.privateKey, { name: "AES-GCM", length: 128 }, true, ["encrypt"]);
     assert.deepEqual(bytes(await subtle.exportKey("raw", derived)), bytes(ab).subarray(0, 16));
+    if (curve === "P-256") {
+        const agreement = { name: "ECDH", public: b.publicKey };
+        await rejects(subtle.deriveKey(agreement, a.privateKey, { name: "HMAC", hash: "SHA-256" }, true, ["sign"]),
+            "OperationError");
+        const target = { name: "HMAC", hash: { name: "SHA-256" }, length: 128 };
+        const usages = ["sign"];
+        const pending = subtle.deriveKey(agreement, a.privateKey, target, true, usages);
+        target.hash.name = "SHA-384";
+        target.hash = { name: "SHA-512" };
+        usages[0] = "verify";
+        const key = await pending;
+        assert.equal(key.algorithm.hash.name, "SHA-256");
+        assert.deepEqual(key.usages, ["sign"]);
+        for (const name of ["HKDF", "PBKDF2"]) {
+            const operation = name === "HKDF"
+                ? { name, hash: "SHA-256", salt: msg, info: wrong }
+                : { name, hash: "SHA-256", salt: msg, iterations: 2 };
+            const expected = await subtle.importKey("raw", ab, name, false, ["deriveBits"]);
+            const actual = await subtle.deriveKey(agreement, a.privateKey, name, false, ["deriveBits"]);
+            assert.deepEqual(bytes(await subtle.deriveBits(operation, actual, 128)),
+                bytes(await subtle.deriveBits(operation, expected, 128)));
+        }
+    }
     await rejects(subtle.exportKey("pkcs8", a.privateKey), "InvalidAccessError");
     await rejects(subtle.deriveBits({ name: "ECDH", public: pair.publicKey }, a.privateKey, 128), "InvalidAccessError");
 }
@@ -99,6 +135,7 @@ assert.equal(rsaPublic.asymmetricKeyDetails.publicExponent, 65537n);
 assert.equal(rsaPublic.asymmetricKeyDetails.modulusLength, 2048);
 const rs256 = crypto.sign("RSA-SHA256", msg, rsaPrivate);
 assert.equal(await subtle.verify(rsaAlg.name, rsa.publicKey, rs256, msg), true);
+assert.equal(crypto.verify("sha256", msg, rsaPublic, rs256), true);
 assert.equal(crypto.verify("sha256", wrong, rsaPublic, rs256), false);
 const rsaJwk = await subtle.exportKey("jwk", rsa.privateKey);
 assert.equal(rsaJwk.alg, "RS256");
@@ -164,3 +201,78 @@ const recovered = await subtle.unwrapKey("raw", kw, kek, "AES-KW", "AES-GCM", tr
 assert.deepEqual(bytes(await subtle.exportKey("raw", recovered)), bytes(await subtle.exportKey("raw", plainKey)));
 kw[0] ^= 1;
 await rejects(subtle.unwrapKey("raw", kw, kek, "AES-KW", "AES-GCM", true, ["encrypt"]), "OperationError");
+
+const kwJwk = await subtle.wrapKey("jwk", plainKey, kek, "AES-KW");
+const jwkSize = new TextEncoder().encode(JSON.stringify(await subtle.exportKey("jwk", plainKey))).length;
+assert.equal(kwJwk.byteLength, Math.ceil(jwkSize / 8) * 8 + 8);
+const recoveredJwk = await subtle.unwrapKey("jwk", kwJwk, kek, "AES-KW", "AES-GCM", true, ["encrypt"]);
+assert.deepEqual(bytes(await subtle.exportKey("raw", recoveredJwk)), bytes(await subtle.exportKey("raw", plainKey)));
+// Node produces a different JWK property order; its ASCII-space-padded result must also unwrap.
+const nodeJwk = Buffer.from("527f96cd3647b30b1eacfcc18269d5f98172d6d61eb7b455177144dac0cbbdea4c" +
+    "d1afb78a50921ae7a3a15e936938ed042dadb5157c8ea16fdff78f1c290dce9ea" +
+    "4111724ae891ece6005e34443d11c09a7dbb706d71fb2c952c41b4c5690cbe0ae870ce5a349a8", "hex");
+const fromNode = await subtle.unwrapKey("jwk", nodeJwk, kek, "AES-KW", "AES-GCM", true, ["encrypt"]);
+assert.deepEqual(bytes(await subtle.exportKey("raw", fromNode)), bytes(await subtle.exportKey("raw", plainKey)));
+const shortHmac = await subtle.importKey("raw", Buffer.alloc(17), { name: "HMAC", hash: "SHA-256" }, true, ["sign"]);
+await rejects(subtle.wrapKey("raw", shortHmac, kek, "AES-KW"), "OperationError");
+
+const oaepWrapKey = rsaPublic.toCryptoKey(wrapOptions, true, ["wrapKey"]);
+const oaepUnwrapKey = rsaPrivate.toCryptoKey(wrapOptions, false, ["unwrapKey"]);
+const wrappedHmac = await subtle.wrapKey("raw", shortHmac, oaepWrapKey, "RSA-OAEP");
+const target = { name: "HMAC", hash: { name: "SHA-256" } };
+const usages = ["sign"];
+const pendingUnwrap = subtle.unwrapKey("raw", wrappedHmac, oaepUnwrapKey, "RSA-OAEP", target, true, usages);
+target.hash.name = "SHA-512";
+target.hash = "SHA-384";
+usages[0] = "verify";
+const unwrappedHmac = await pendingUnwrap;
+assert.equal(unwrappedHmac.algorithm.hash.name, "SHA-256");
+assert.deepEqual(unwrappedHmac.usages, ["sign"]);
+
+const sparse = new Array(1);
+const sparseJwk = { ...await subtle.exportKey("jwk", plainKey), key_ops: sparse };
+let sparseUsage, sparseKeyOps;
+try {
+    Object.defineProperty(Array.prototype, "0", { value: "encrypt", writable: true, configurable: true });
+    sparseUsage = subtle.importKey("raw", Buffer.alloc(16), "AES-GCM", true, sparse);
+    sparseKeyOps = subtle.importKey("jwk", sparseJwk, "AES-GCM", true, ["encrypt"]);
+} finally {
+    delete Array.prototype[0];
+}
+await rejects(sparseUsage, "SyntaxError");
+await rejects(sparseKeyOps, "DataError");
+
+// Internal byte views must not participate in Promise thenable resolution.
+let intermediateLookups = 0;
+let publicBufferLookups = 0;
+const agreement = { name: "X25519", public: xPublic };
+try {
+    Object.defineProperty(Object.prototype, "then", {
+        configurable: true,
+        get() {
+            if (ArrayBuffer.isView(this)) intermediateLookups++;
+            if (this instanceof ArrayBuffer) publicBufferLookups++;
+            return undefined;
+        },
+    });
+    await subtle.generateKey("Ed25519", false, ["sign"]);
+    await subtle.deriveBits(agreement, xPrivate, 13);
+    await subtle.unwrapKey("raw", wrappedHmac, oaepUnwrapKey, "RSA-OAEP", target, true, ["verify"]);
+    await subtle.unwrapKey("jwk", kwJwk, kek, "AES-KW", "AES-GCM", true, ["encrypt"]);
+} finally {
+    delete Object.prototype.then;
+}
+assert.equal(intermediateLookups, 0);
+assert.equal(publicBufferLookups, 1); // Only the caller-visible deriveBits result.
+
+const species = Object.getOwnPropertyDescriptor(Uint8Array, Symbol.species);
+try {
+    Object.defineProperty(Uint8Array, Symbol.species, {
+        configurable: true,
+        get() { throw new Error("deriveBits must not consult Symbol.species"); },
+    });
+    await subtle.deriveBits(agreement, xPrivate, 13);
+} finally {
+    if (species) Object.defineProperty(Uint8Array, Symbol.species, species);
+    else delete Uint8Array[Symbol.species];
+}

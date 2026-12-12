@@ -32,6 +32,7 @@ use zeroize::{Zeroize, Zeroizing};
 pub const MAX_KEY: usize = 16 * 1024;
 /// Maximum operation input size, in bytes.
 pub const MAX_DATA: usize = 64 * 1024 * 1024;
+const MAX_RSA_BYTES: usize = 512;
 const X25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.110");
 const ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
 const RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
@@ -130,10 +131,12 @@ macro_rules! key_types {
             fn generate(options: &Value) -> Result<Self> {
                 Ok(match text(options, "kind")? {
                     "rsa" | "rsa-pss" => {
-                        let bits = options["bits"].as_u64().filter(|n| (2048..=4096).contains(n)).ok_or(Limit)?;
+                        let bits = options["bits"].as_u64().filter(|n| (2048..=(MAX_RSA_BYTES * 8) as u64).contains(n)).ok_or(Limit)? as usize;
                         let e = options["exponent"].as_u64().filter(|n| matches!(n, 3 | 65537)).ok_or(Unsupported)?;
                         let policy = if options["kind"] == "rsa-pss" { PssPolicy::generate(options)? } else { PssPolicy::Rsa };
-                        let k = op_ok(RsaPrivateKey::new_with_exp(&mut SysRng, bits as usize, BoxedUint::from(e)))?;
+                        if !policy.fits_modulus(bits) { return Err(Operation); }
+                        let k = op_ok(RsaPrivateKey::new_with_exp(&mut SysRng, bits, BoxedUint::from(e)))?;
+                        if !policy.fits_modulus(modulus_bits(&k)) { return Err(Operation); }
                         Self::Rsa(Part::Private(k), policy)
                     }
                     $($name => {
@@ -175,7 +178,11 @@ macro_rules! key_types {
                             }
                         } else {
                             match info.algorithm.oid {
-                                RSA | RSA_PSS => Self::Rsa(Part::Private(rsa_private(info.private_key.as_bytes())?), PssPolicy::decode(info.algorithm)?),
+                                RSA | RSA_PSS => {
+                                    let key = rsa_private(info.private_key.as_bytes())?;
+                                    let policy = PssPolicy::decode(info.algorithm, modulus_bits(&key))?;
+                                    Self::Rsa(Part::Private(key), policy)
+                                }
                                 ED25519 | X25519 => {
                                     if info.algorithm.parameters.is_some() { return Err(InvalidKey); }
                                     let seed: &OctetStringRef = key_ok(Decode::from_der(info.private_key.as_bytes()))?;
@@ -196,7 +203,11 @@ macro_rules! key_types {
                         let info = key_ok(SubjectPublicKeyInfoRef::from_der(data))?;
                         let raw = info.subject_public_key.as_bytes().ok_or(InvalidKey)?;
                         match info.algorithm.oid {
-                            RSA | RSA_PSS => Self::Rsa(Part::Public(rsa_public(raw)?), PssPolicy::decode(info.algorithm)?),
+                            RSA | RSA_PSS => {
+                                let key = rsa_public(raw)?;
+                                let policy = PssPolicy::decode(info.algorithm, modulus_bits(&key))?;
+                                Self::Rsa(Part::Public(key), policy)
+                            }
                             EC => match curve_oid(info.algorithm)? {
                                 $($oid => Self::$variant(Part::Public(key_ok($curve::PublicKey::from_public_key_der(data))?)),)*
                                 _ => return Err(Unsupported),
@@ -229,7 +240,7 @@ macro_rules! key_types {
                             Part::Public(k) => k,
                         };
                         let mut details = json!({
-                            "modulusLength": public.n().bit_width(),
+                            "modulusLength": modulus_bits(public),
                             "publicExponent": exponent(public.e()),
                         });
                         if let PssPolicy::Restricted { hash, salt } = policy {
@@ -487,7 +498,7 @@ impl Jwk {
         Ok(decoded)
     }
     fn set(&mut self, name: &str, value: &[u8]) {
-        self.0[name] = json!(URL_SAFE_NO_PAD.encode(value));
+        self.0[name] = Value::String(URL_SAFE_NO_PAD.encode(value));
     }
     fn encode(&self) -> Result<Bytes> {
         Ok(Zeroizing::new(key_ok(serde_json::to_vec(&self.0))?))
@@ -606,7 +617,14 @@ impl PssPolicy {
         Ok(Self::Restricted { hash, salt })
     }
 
-    fn decode(alg: AlgorithmIdentifierRef<'_>) -> Result<Self> {
+    fn fits_modulus(self, bits: usize) -> bool {
+        match self {
+            Self::Restricted { hash, salt } => usize::from(salt) <= max_pss_salt(bits, hash),
+            _ => true,
+        }
+    }
+
+    fn decode(alg: AlgorithmIdentifierRef<'_>, bits: usize) -> Result<Self> {
         if alg.oid == RSA {
             if alg
                 .parameters
@@ -637,10 +655,15 @@ impl PssPolicy {
                 })
                 && params.trailer_field == expected.trailer_field
             {
-                return Ok(Self::Restricted {
+                let policy = Self::Restricted {
                     hash,
                     salt: params.salt_len,
-                });
+                };
+                return if policy.fits_modulus(bits) {
+                    Ok(policy)
+                } else {
+                    Err(InvalidKey)
+                };
             }
         }
         Err(Unsupported)
@@ -682,7 +705,9 @@ fn exponent(e: &BoxedUint) -> u64 {
 }
 
 fn rsa_fields(n: UintRef<'_>, e: UintRef<'_>) -> Result<()> {
-    if !(128..=512).contains(&n.as_bytes().len()) || !matches!(e.as_bytes(), [3] | [1, 0, 1]) {
+    if !(128..=MAX_RSA_BYTES).contains(&n.as_bytes().len())
+        || !matches!(e.as_bytes(), [3] | [1, 0, 1])
+    {
         return Err(InvalidKey);
     }
     if n.as_bytes().len() == 128 && n.as_bytes()[0] < 128 {
@@ -829,13 +854,21 @@ fn rsa_export_jwk(part: &Part<RsaPrivateKey, RsaPublicKey>) -> Result<Bytes> {
     jwk.encode()
 }
 
+fn modulus_bits(key: &(impl PublicKeyParts + ?Sized)) -> usize {
+    key.n().bit_width() as usize
+}
+
+fn max_pss_salt(bits: usize, hash: Hash) -> usize {
+    (bits - 1).div_ceil(8) - hash.len() - 2
+}
+
 fn pss_salt(
     policy: PssPolicy,
     key: &impl PublicKeyParts,
     hash: Hash,
     options: &Value,
 ) -> Result<usize> {
-    let max = (key.n().bit_width() as usize - 1).div_ceil(8) - hash.len() - 2;
+    let max = max_pss_salt(modulus_bits(key), hash);
     let salt = match options["saltLength"].as_i64().ok_or(Unsupported)? {
         -1 => hash.len(),
         -2 if matches!(policy, PssPolicy::Restricted { .. }) => return Err(Unsupported),
@@ -939,9 +972,6 @@ fn rsa_crypt(
     label: &[u8],
     encrypt: bool,
 ) -> Result<Bytes> {
-    if input.len() > 512 || label.len() > MAX_DATA {
-        return Err(Limit);
-    }
     let padding = text(options, "padding")?;
     let hash = if padding == "oaep" {
         Some(Hash::from_options(options)?)
@@ -976,6 +1006,9 @@ fn rsa_crypt(
         (Key::Rsa(Part::Private(k), PssPolicy::Rsa), false, None)
             if padding == "pkcs1" && label.is_empty() =>
         {
+            if input.len() != k.size() {
+                return Err(Operation);
+            }
             k.pkcs1v15_decrypt(input)
         }
         _ => return Err(Unsupported),
@@ -1003,11 +1036,6 @@ fn decode_canonical(data: &[u8]) -> Result<Key> {
 }
 
 fn aes_kw(key: &[u8], data: &[u8], wrap: bool) -> Result<Bytes> {
-    let max = if wrap { MAX_KEY - 8 } else { MAX_KEY };
-    if data.len() > max || !data.len().is_multiple_of(8) || data.len() < if wrap { 16 } else { 24 }
-    {
-        return Err(Operation);
-    }
     fn transform<C>(cipher: &C, data: &[u8], wrap: bool) -> Result<Bytes>
     where
         C: BlockCipherEncrypt + BlockCipherDecrypt + BlockSizeUser<BlockSize = U16>,
@@ -1063,17 +1091,47 @@ fn aes_kw(key: &[u8], data: &[u8], wrap: bool) -> Result<Bytes> {
     }
 }
 
+/// Checks operand lengths before either engine makes owned copies.
+pub fn validate_input_sizes(
+    operation: &str,
+    options_len: usize,
+    key: usize,
+    data: usize,
+    extra: usize,
+) -> Result<()> {
+    let (data_max, extra_max) = match operation {
+        "verify" => (MAX_DATA, MAX_RSA_BYTES),
+        "derive" => (0, MAX_KEY),
+        "encrypt" | "decrypt" => (MAX_RSA_BYTES, MAX_DATA),
+        "aesKwWrap" | "aesKwUnwrap" => {
+            let wrap = operation == "aesKwWrap";
+            if data > if wrap { MAX_KEY - 8 } else { MAX_KEY } {
+                return Err(Limit);
+            }
+            if !data.is_multiple_of(8) || data < if wrap { 16 } else { 24 } {
+                return Err(Operation);
+            }
+            (MAX_KEY, 0)
+        }
+        "sign" => (MAX_DATA, 0),
+        _ => (0, 0),
+    };
+    if options_len > 2048
+        || key > MAX_KEY
+        || data > data_max
+        || extra > extra_max
+        || key + data + extra > MAX_DATA
+    {
+        return Err(Limit);
+    }
+    Ok(())
+}
+
 /// Dispatches a compatibility operation. Options are a bounded JSON object;
 /// key, data and peer/signature/label are separately borrowed byte slices.
 /// Output is zeroized on drop (the adapter copies it into engine-owned bytes).
 pub fn run(operation: &str, options: &str, key: &[u8], data: &[u8], extra: &[u8]) -> Result<Bytes> {
-    if key.len() > MAX_KEY
-        || options.len() > 2048
-        || data.len() > MAX_DATA
-        || extra.len() > MAX_DATA
-    {
-        return Err(Limit);
-    }
+    validate_input_sizes(operation, options.len(), key.len(), data.len(), extra.len())?;
     let options: Value = key_ok(serde_json::from_str(options))?;
     if operation == "aesKwWrap" || operation == "aesKwUnwrap" {
         return aes_kw(key, data, operation == "aesKwWrap");
@@ -1124,8 +1182,7 @@ pub fn run(operation: &str, options: &str, key: &[u8], data: &[u8], extra: &[u8]
         "sign" => key.sign(&options, data),
         "verify" => Ok(bytes(&[u8::from(key.verify(&options, data, extra)?)])),
         "encrypt" | "decrypt" => rsa_crypt(&key, &options, data, extra, operation == "encrypt"),
-        "derive" if extra.len() <= MAX_KEY => key.derive(&Key::from_der("spki", extra, "")?),
-        "derive" => Err(Limit),
+        "derive" => key.derive(&Key::from_der("spki", extra, "")?),
         _ => Err(Unsupported),
     }
 }
@@ -1218,5 +1275,77 @@ mod tests {
             ),
             Err(Limit)
         ));
+    }
+
+    #[test]
+    fn rsa_pss_rejects_unusable_salt_policy_on_generate_and_import() {
+        let opts = |salt| {
+            json!({
+                "kind": "rsa-pss", "bits": 2048, "exponent": 65537,
+                "hash": "sha512", "saltLength": salt
+            })
+        };
+        // A 2048-bit modulus with SHA-512 allows at most 190 salt bytes.
+        assert!(matches!(
+            run("generate", &opts(191).to_string(), &[], &[], &[]),
+            Err(Operation)
+        ));
+        let valid = invoke("generate", opts(190), &[], &[], &[]);
+        let Key::Rsa(part, _) = decode_canonical(&valid).unwrap() else {
+            panic!("expected RSA-PSS key");
+        };
+        let invalid = Key::Rsa(
+            part,
+            PssPolicy::Restricted {
+                hash: Hash::Sha512,
+                salt: 191,
+            },
+        );
+        for (key, format) in [(invalid.public(), "spki"), (invalid, "pkcs8")] {
+            assert!(matches!(
+                run(
+                    "import",
+                    &json!({"format": format}).to_string(),
+                    &key.encode(format).unwrap(),
+                    &[],
+                    &[]
+                ),
+                Err(InvalidKey)
+            ));
+        }
+    }
+
+    #[test]
+    fn asymmetric_operands_have_operation_specific_size_limits() {
+        for (op, data, extra) in [
+            ("verify", 0, MAX_RSA_BYTES + 1),
+            ("derive", 0, MAX_KEY + 1),
+            ("encrypt", MAX_RSA_BYTES + 1, 0),
+            ("decrypt", MAX_RSA_BYTES + 1, 0),
+            ("aesKwWrap", MAX_KEY, 0),
+            ("aesKwUnwrap", MAX_KEY + 8, 0),
+        ] {
+            assert!(
+                matches!(validate_input_sizes(op, 2, 0, data, extra), Err(Limit)),
+                "{op}"
+            );
+            assert!(
+                matches!(
+                    run(op, "{}", &[], &vec![0; data], &vec![0; extra]),
+                    Err(Limit)
+                ),
+                "{op}"
+            );
+        }
+        assert!(matches!(
+            validate_input_sizes("sign", 2, 1, MAX_DATA, 0),
+            Err(Limit)
+        ));
+        assert!(matches!(
+            validate_input_sizes("aesKwWrap", 2, 16, 17, 0),
+            Err(Operation)
+        ));
+        assert!(validate_input_sizes("aesKwWrap", 2, 16, MAX_KEY - 8, 0).is_ok());
+        assert!(validate_input_sizes("aesKwUnwrap", 2, 16, MAX_KEY, 0).is_ok());
     }
 }

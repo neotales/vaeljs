@@ -1540,7 +1540,10 @@ declare module "node:crypto" {
    * const { publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
    * ```
    */
-  export function generateKeyPairSync(type: KeyPairType, options?: Omit<KeyPairOptions, "publicKeyEncoding" | "privateKeyEncoding">): { publicKey: KeyObject; privateKey: KeyObject };
+  export function generateKeyPairSync(type: KeyPairType, options?: Omit<KeyPairOptions, "publicKeyEncoding" | "privateKeyEncoding"> & {
+    publicKeyEncoding?: never;
+    privateKeyEncoding?: never;
+  }): { publicKey: KeyObject; privateKey: KeyObject };
   /**
    * Generate a key pair and apply the requested export encodings.
    * @example

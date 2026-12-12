@@ -48,11 +48,6 @@ function startsWithBytes(actual, expected) {
     return true;
 }
 
-/** Match VaelJS's plain `Error` rejection with an exact recorded message. */
-function isPlainErrorWithMessage(error, message) {
-    return error?.name === "Error" && String(error?.message ?? "") === message;
-}
-
 /** Match only a rejection that names the unsupported AES-GCM tag length policy. */
 function isPolicyTagLengthRejection(error) {
     if (error?.name !== "Error" && error?.name !== "OperationError") return false;
@@ -180,35 +175,6 @@ const GCM_INVALID_TAG_LENGTH_DIVERGENCES = new Set([
     "AES-GCM 256-bit key, 96-bit iv, illegal tag length 95-bits",
     "AES-GCM 256-bit key, 96-bit iv, illegal tag length 129-bits",
 ]);
-
-/**
- * AES-CBC negative vectors currently rejected with a plain `Error` instead of
- * `DOMException("OperationError")`. Keyed by `usage:vector name`; a spec-correct
- * `OperationError` for a recorded entry is a stale divergence and fails.
- */
-const CBC_PLAIN_ERROR_DIVERGENCES = new Set([
-    "encrypt:AES-CBC 128-bit key, 64-bit IV",
-    "encrypt:AES-CBC 128-bit key, 192-bit IV",
-    "encrypt:AES-CBC 192-bit key, 64-bit IV",
-    "encrypt:AES-CBC 192-bit key, 192-bit IV",
-    "encrypt:AES-CBC 256-bit key, 64-bit IV",
-    "encrypt:AES-CBC 256-bit key, 192-bit IV",
-    "decrypt:AES-CBC 128-bit key, zeroPadChar",
-    "decrypt:AES-CBC 128-bit key, bigPadChar",
-    "decrypt:AES-CBC 128-bit key, inconsistentPadChars",
-    "decrypt:AES-CBC 192-bit key, zeroPadChar",
-    "decrypt:AES-CBC 192-bit key, bigPadChar",
-    "decrypt:AES-CBC 192-bit key, inconsistentPadChars",
-    "decrypt:AES-CBC 256-bit key, zeroPadChar",
-    "decrypt:AES-CBC 256-bit key, bigPadChar",
-    "decrypt:AES-CBC 256-bit key, inconsistentPadChars",
-]);
-
-const CBC_RECORDED_MESSAGES = {
-    encrypt: "iv has the wrong length for the cipher algorithm",
-    decrypt: "invalid cipher padding or block length",
-};
-
 
 test("WPT WebCryptoAPI digest vectors (SHA-2)", async () => {
     const vectors = evaluateVectors(
@@ -436,9 +402,6 @@ test("WPT WebCryptoAPI AES-CBC vectors", async () => {
     );
 
     let passed = 0;
-    let known = 0;
-    const observed = new Set();
-    const stale = [];
     const failures = [];
 
     const fail = (label, detail) => failures.push(`${label}: ${detail}`);
@@ -480,11 +443,8 @@ test("WPT WebCryptoAPI AES-CBC vectors", async () => {
         passed++;
     }
 
-    /** Classify one negative CBC operation against the recorded divergence. */
     async function checkNegative(vector, usage, input) {
         const label = vector.name;
-        const recordKey = `${usage}:${label}`;
-        const recorded = CBC_PLAIN_ERROR_DIVERGENCES.has(recordKey);
         let key;
         try {
             key = await subtle.importKey("raw", vector.keyBuffer, { name: "AES-CBC" }, false, [usage]);
@@ -505,28 +465,11 @@ test("WPT WebCryptoAPI AES-CBC vectors", async () => {
             fail(label, `expected OperationError but ${usage} resolved successfully`);
             return;
         }
-        if (rejection?.name === "OperationError") {
-            if (recorded) {
-                observed.add(recordKey);
-                stale.push(`${recordKey}: recorded plain-Error divergence now rejects with OperationError`);
-            } else {
-                passed++;
-            }
+        if (rejection instanceof DOMException && rejection.name === "OperationError") {
+            passed++;
             return;
         }
-        if (!recorded) {
-            fail(label, `unrecorded divergence: expected OperationError, got ${rejection?.name}: ${rejection?.message}`);
-            return;
-        }
-        if (isPlainErrorWithMessage(rejection, CBC_RECORDED_MESSAGES[usage])) {
-            observed.add(recordKey);
-            known++;
-            return;
-        }
-        fail(
-            label,
-            `recorded plain-Error divergence changed to ${rejection?.name}: ${rejection?.message}`,
-        );
+        fail(label, `expected DOMException (OperationError), got ${rejection?.name}: ${rejection?.message}`);
     }
 
     for (const vector of vectors.failing) {
@@ -536,12 +479,7 @@ test("WPT WebCryptoAPI AES-CBC vectors", async () => {
         await checkNegative(vector, "decrypt", vector.result);
     }
 
-    for (const recordKey of CBC_PLAIN_ERROR_DIVERGENCES) {
-        if (!observed.has(recordKey)) failures.push(`${recordKey}: recorded plain-Error divergence was not exercised`);
-    }
-    for (const message of stale) failures.push(`stale divergence: ${message}`);
-
-    console.log(`WPT AES-CBC: ${passed} passed, ${known} known divergences, ${stale.length} stale divergences`);
+    console.log(`WPT AES-CBC: ${passed} passed`);
     reportFailures("AES-CBC", failures);
     assert.ok(passed > 0, "expected AES-CBC vectors to execute");
 });

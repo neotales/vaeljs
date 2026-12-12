@@ -3578,20 +3578,7 @@ fn op_node_crypto_random_bytes(size: f64) -> Result<Vec<u8>, NodeOpError> {
     random_bytes(size).map_err(map_random_bytes_err)
 }
 
-fn read_asymmetric_bytes<'s, 'i>(
-    scope: &mut v8::PinScope<'s, 'i>,
-    value: v8::Local<'s, v8::Value>,
-    limit: usize,
-) -> Result<Zeroizing<Vec<u8>>, NodeOpError> {
-    let view = v8::Local::<v8::Uint8Array>::try_from(value)
-        .map_err(|_| NodeOpError::type_err("asymmetric input must be a Uint8Array"))?;
-    if view.byte_length() > limit {
-        return Err(map_asymmetric_error(
-            vaeljs_node_core::crypto_asymmetric::AsymmetricError::Limit,
-        ));
-    }
-    read_v8_bytes(scope, value, "asymmetric input must be a Uint8Array").map(Zeroizing::new)
-}
+const ASYMMETRIC_BYTES_TYPE: &str = "asymmetric input must be a Uint8Array";
 
 fn map_asymmetric_error(
     error: vaeljs_node_core::crypto_asymmetric::AsymmetricError,
@@ -3609,10 +3596,24 @@ fn op_node_crypto_asymmetric<'s, 'i>(
     data: v8::Local<'s, v8::Value>,
     extra: v8::Local<'s, v8::Value>,
 ) -> Result<Vec<u8>, NodeOpError> {
-    use vaeljs_node_core::crypto_asymmetric::{MAX_DATA, MAX_KEY, run};
-    let key = read_asymmetric_bytes(scope, key, MAX_KEY)?;
-    let data = read_asymmetric_bytes(scope, data, MAX_DATA)?;
-    let extra = read_asymmetric_bytes(scope, extra, MAX_DATA)?;
+    use vaeljs_node_core::crypto_asymmetric::{run, validate_input_sizes};
+    let size = |value| {
+        v8::Local::<v8::Uint8Array>::try_from(value)
+            .map(|view| view.byte_length())
+            .map_err(|_| NodeOpError::type_err(ASYMMETRIC_BYTES_TYPE))
+    };
+    validate_input_sizes(
+        operation,
+        options.len(),
+        size(key)?,
+        size(data)?,
+        size(extra)?,
+    )
+    .map_err(map_asymmetric_error)?;
+    let mut read = |value| read_v8_bytes(scope, value, ASYMMETRIC_BYTES_TYPE).map(Zeroizing::new);
+    let key = read(key)?;
+    let data = read(data)?;
+    let extra = read(extra)?;
     Ok(run(operation, options, &key, &data, &extra)
         .map_err(map_asymmetric_error)?
         .to_vec())
@@ -3634,8 +3635,36 @@ impl Default for AsymmetricBudget {
     }
 }
 
+struct AsymmetricOutput(Zeroizing<Vec<u8>>);
+
+impl<'s> deno_core::ToV8<'s> for AsymmetricOutput {
+    type Error = NodeOpError;
+
+    fn to_v8<'i>(
+        self,
+        scope: &mut v8::PinScope<'s, 'i>,
+    ) -> Result<v8::Local<'s, v8::Value>, Self::Error> {
+        // Only hand off the bytes after allocating the property name. The
+        // promise resolves the null-prototype envelope, never the byte view.
+        let failure = || NodeOpError::type_err("cannot transfer asymmetric result");
+        let key = v8::String::new(scope, "bytes").ok_or_else(failure)?;
+        let len = self.0.len();
+        let store = v8::ArrayBuffer::new_backing_store_from_vec(self.0.to_vec()).make_shared();
+        let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+        let bytes = v8::Uint8Array::new(scope, buffer, 0, len).ok_or_else(failure)?;
+        let null = v8::null(scope);
+        Ok(v8::Object::with_prototype_and_properties(
+            scope,
+            null.into(),
+            &[key.into()],
+            &[bytes.into()],
+        )
+        .into())
+    }
+}
+
 #[op2]
-#[buffer]
+#[scoped]
 async fn op_node_crypto_asymmetric_async(
     state: Rc<RefCell<OpState>>,
     #[string] operation: String,
@@ -3643,11 +3672,16 @@ async fn op_node_crypto_asymmetric_async(
     #[buffer] key: JsBuffer,
     #[buffer] data: JsBuffer,
     #[buffer] extra: JsBuffer,
-) -> Result<Vec<u8>, NodeOpError> {
-    use vaeljs_node_core::crypto_asymmetric::{AsymmetricError, MAX_DATA, MAX_KEY, run};
-    if key.len() > MAX_KEY || data.len() > MAX_DATA || extra.len() > MAX_DATA {
-        return Err(map_asymmetric_error(AsymmetricError::Limit));
-    }
+) -> Result<AsymmetricOutput, NodeOpError> {
+    use vaeljs_node_core::crypto_asymmetric::{run, validate_input_sizes};
+    validate_input_sizes(
+        &operation,
+        options.len(),
+        key.len(),
+        data.len(),
+        extra.len(),
+    )
+    .map_err(map_asymmetric_error)?;
     let pending_bytes = (key.len() + data.len() + extra.len()) as u32;
     let busy = || {
         NodeOpError::new(
@@ -3673,9 +3707,9 @@ async fn op_node_crypto_asymmetric_async(
     let extra = Zeroizing::new(extra.to_vec());
     run_blocking(move || {
         let _reservation = (job, memory);
-        Ok(run(&operation, &options, &key, &data, &extra)
-            .map_err(map_asymmetric_error)?
-            .to_vec())
+        run(&operation, &options, &key, &data, &extra)
+            .map(AsymmetricOutput)
+            .map_err(map_asymmetric_error)
     })
     .await
 }
