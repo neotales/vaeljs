@@ -722,6 +722,7 @@ fn is_unc_specifier(specifier: &str) -> bool {
     specifier.starts_with("\\\\") || specifier.starts_with("//") || specifier.starts_with('\\')
 }
 
+#[cfg(not(windows))]
 fn has_windows_drive_prefix(specifier: &str) -> bool {
     let bytes = specifier.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
