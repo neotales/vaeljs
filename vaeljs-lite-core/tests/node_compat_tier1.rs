@@ -168,13 +168,18 @@ all.push("node:net", "node:tls", "node:dns", "node:dns/promises", "node:http", "
 {timers_dyn}
 for (const spec of all) {{
     const ns = await import(spec);
-    if (!ns || ns.default === undefined) {{
-        throw new Error(`dynamic import(${{spec}}) missing default export`);
+    const value = Vael.getBuiltInModule(spec);
+    if (value === undefined || value !== ns.default || value !== procMod.getBuiltinModule(spec)) {{
+        throw new Error(`registry singleton mismatch for ${{spec}}`);
     }}
 }}
+const listed = Vael.getBuiltInModulesList().filter((s) => s.startsWith("node:"));
+strictEqual([...listed].sort().join(), [...all].sort().join());
+strictEqual(Vael.getBuiltInModule("fs"), undefined);
 
 // V8-only modules must be rejected on Lite
 for (const v8Only of ["node:sqlite"]) {{
+    strictEqual(Vael.getBuiltInModule(v8Only), undefined);
     let loaded = false;
     try {{
         await import(v8Only);
@@ -193,6 +198,24 @@ for (const v8Only of ["node:sqlite"]) {{
         .run_source("v8_only_static.js", "import 'node:sqlite';")
         .expect_err("static import of V8-only SQLite");
     assert!(err.to_string().contains("node:"), "{err}");
+}
+
+#[test]
+fn node_registry_respects_runtime_opt_out() {
+    let mut runtime =
+        Runtime::with_options(vaeljs_lite_core::RuntimeOptions::new().with_node_compat(false))
+            .unwrap();
+    runtime
+        .run_source(
+            "node-registry-disabled.mjs",
+            r#"
+            if (Vael.getBuiltInModulesList().some((s) => s.startsWith("node:"))
+                || Vael.getBuiltInModule("node:fs") !== undefined) {
+                throw new Error("disabled Node built-ins appeared in the registry");
+            }
+            "#,
+        )
+        .unwrap();
 }
 
 #[test]

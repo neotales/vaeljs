@@ -90,12 +90,61 @@ interface VaelConsole {
 }
 
 /**
- * Mapping from canonical `vael:*` built-in module specifiers available in the
+ * Mapping from canonical `vael:*` and `node:*` built-in module specifiers available in the
  * `vjs` (`vaeljs`, V8) profile to the object returned by `Vael.getBuiltInModule`.
  *
  * @since 0.0.0-alpha.0
  */
 interface VaelBuiltInModuleMap {
+  "node:assert": typeof import("node:assert").default | undefined;
+  "node:assert/strict": typeof import("node:assert/strict").default | undefined;
+  "node:async_hooks": typeof import("node:async_hooks").default | undefined;
+  "node:buffer": typeof import("node:buffer").default | undefined;
+  "node:child_process": typeof import("node:child_process").default | undefined;
+  "node:console": typeof import("node:console").default | undefined;
+  "node:constants": typeof import("node:constants").default | undefined;
+  "node:crypto": typeof import("node:crypto").default | undefined;
+  "node:dgram": typeof import("node:dgram").default | undefined;
+  "node:diagnostics_channel": typeof import("node:diagnostics_channel").default | undefined;
+  "node:dns": typeof import("node:dns").default | undefined;
+  "node:dns/promises": typeof import("node:dns/promises").default | undefined;
+  "node:events": typeof import("node:events").default | undefined;
+  "node:fs": typeof import("node:fs").default | undefined;
+  "node:fs/promises": typeof import("node:fs/promises").default | undefined;
+  "node:http": typeof import("node:http").default | undefined;
+  "node:http2": typeof import("node:http2").default | undefined;
+  "node:https": typeof import("node:https").default | undefined;
+  "node:module": typeof import("node:module").default | undefined;
+  "node:net": typeof import("node:net").default | undefined;
+  "node:os": typeof import("node:os").default | undefined;
+  "node:path": typeof import("node:path").default | undefined;
+  "node:path/posix": typeof import("node:path/posix").default | undefined;
+  "node:path/win32": typeof import("node:path/win32").default | undefined;
+  "node:perf_hooks": typeof import("node:perf_hooks").default | undefined;
+  "node:process": typeof import("node:process").default | undefined;
+  "node:punycode": typeof import("node:punycode").default | undefined;
+  "node:querystring": typeof import("node:querystring").default | undefined;
+  "node:readline": typeof import("node:readline").default | undefined;
+  "node:readline/promises": typeof import("node:readline/promises").default | undefined;
+  "node:sqlite": typeof import("node:sqlite").default | undefined;
+  "node:stream": typeof import("node:stream").default | undefined;
+  "node:stream/consumers": typeof import("node:stream/consumers").default | undefined;
+  "node:stream/promises": typeof import("node:stream/promises").default | undefined;
+  "node:stream/web": typeof import("node:stream/web").default | undefined;
+  "node:string_decoder": typeof import("node:string_decoder").default | undefined;
+  "node:sys": typeof import("node:sys").default | undefined;
+  "node:test": typeof import("node:test").default | undefined;
+  "node:test/reporters": typeof import("node:test/reporters").default | undefined;
+  "node:timers": typeof import("node:timers").default | undefined;
+  "node:timers/promises": typeof import("node:timers/promises").default | undefined;
+  "node:tls": typeof import("node:tls").default | undefined;
+  "node:tty": typeof import("node:tty").default | undefined;
+  "node:url": typeof import("node:url").default | undefined;
+  "node:util": typeof import("node:util").default | undefined;
+  "node:util/types": typeof import("node:util/types").default | undefined;
+  "node:v8": typeof import("node:v8").default | undefined;
+  "node:worker_threads": typeof import("node:worker_threads").default | undefined;
+  "node:zlib": typeof import("node:zlib").default | undefined;
   /** Built-in `vael:age` module object. @since 0.0.0-alpha.0 */
   "vael:age": typeof import("vael:age");
   /** Opt-in built-in `vael:amqp` module object (requires Cargo feature `vael-amqp`). @since 0.0.0-alpha.2 */
@@ -257,10 +306,11 @@ interface VaelGlobal {
   readonly engine: "vael";
 
   /**
-   * Return the cached built-in module object for a canonical `vael:*` specifier,
-   * or `undefined` when the specifier is not registered.
+   * Return the cached built-in for a canonical `vael:*` or `node:*` specifier.
+   * Enabled `node:*` entries share the ESM default and Node's built-in lookup
+   * value. Bare names and unavailable specifiers return `undefined`.
    *
-   * @param specifier Canonical `vael:*` built-in module specifier.
+   * @param specifier Canonical built-in module specifier.
    * @returns The cached built-in module object for `specifier`.
    * @throws {TypeError} when `specifier` is not a string.
    * @example
@@ -278,7 +328,7 @@ interface VaelGlobal {
   getBuiltInModule<K extends keyof VaelBuiltInModuleMap>(specifier: K): VaelBuiltInModuleMap[K];
 
   /**
-   * Return the cached built-in module object for a canonical `vael:*` specifier,
+   * Return the cached built-in module object for a canonical specifier,
    * or `undefined` when the specifier is not registered.
    *
    * @param specifier Module specifier string to look up.
@@ -289,10 +339,10 @@ interface VaelGlobal {
   getBuiltInModule(specifier: string): unknown;
 
   /**
-   * Return the frozen array of canonical `vael:*` specifiers enabled in this
-   * runtime, in registration order.
+   * Return the frozen array of canonical built-in specifiers enabled in this
+   * runtime, in registration order. No `node:*` entries with `--no-node-compat`.
    *
-   * @returns Frozen array of registered `vael:*` module specifiers.
+   * @returns Frozen array of registered `vael:*` and `node:*` specifiers.
    * @example
    * ```ts
    * const modules = Vael.getBuiltInModulesList();

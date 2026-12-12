@@ -3892,7 +3892,7 @@
         registerEnabledLazyGroups(registerLazy);
     }
 
-    // One canonical `vael:` specifier per built-in, in the registry's insertion
+    // One canonical specifier per built-in, in the registry's insertion
     // order. Building this from `modules` keeps the public list aligned with
     // what `getBuiltInModule` and the loader actually implement, including the
     // `vael:uuid/v4` and `vael:uuid/v7` subpaths.
@@ -3907,9 +3907,11 @@
     rebuildBuiltInList();
 
     let testOverridden = false;
+    const nodeEntry = {};
+    let getNodeBuiltin;
 
     /**
-     * Return a built-in module by its canonical `vael:` specifier, or
+     * Return a built-in module by its canonical `vael:` or `node:` specifier, or
      * `undefined` when the specifier is not implemented. The same module
      * object is returned for every lookup. A bare registry name such as
      * `"age"` is not a key and returns `undefined`.
@@ -3921,6 +3923,7 @@
             throw new makeTypeError("module name must be a string");
         }
         const existing = mapGet(modules, name);
+        if (existing === nodeEntry) return getNodeBuiltin(name);
         if (existing === undefined) {
             return undefined;
         }
@@ -3940,16 +3943,21 @@
     /**
      * Return every implemented built-in module specifier as one frozen array.
      *
-     * Entries are in registration order and are the canonical `vael:`
-     * specifiers only, including the `uuid/v4` and `uuid/v7` subpaths. The
-     * array is frozen and the same array is returned for every call, so a
-     * caller cannot change later results. It lists no bare names and no Node
-     * modules: bare imports are not built-in modules and a `node:` opt-in is
-     * not implemented.
+     * Entries are in registration order and never include bare names.
+     * The same frozen array is returned for every call after bootstrap.
      */
     function getBuiltInModulesList() {
         return builtInModuleList;
     }
+
+    defineProperty(globalThis, "__vaelRegisterNodeBuiltIns", {
+        value(specifiers, lookup) {
+            getNodeBuiltin = lookup;
+            for (let i = 0; i < specifiers.length; i++) mapSet(modules, specifiers[i], nodeEntry);
+            rebuildBuiltInList();
+        },
+        configurable: true,
+    });
 
     // One-shot host-module registration hook consumed and deleted by Rust
     // during `Runtime::assemble` before user code runs.
@@ -3980,9 +3988,6 @@
         enumerable: false,
         configurable: true,
     });
-
-    // The engine name is `vael` for this V8 runtime. The QuickJS runtime reports
-    // `vael-lite` with an empty built-in module list.
 
     Object.defineProperty(globalThis, "Vael", {
         value: Object.freeze({ engine, getBuiltInModule, getBuiltInModulesList }),

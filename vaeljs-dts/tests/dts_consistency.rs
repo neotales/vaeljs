@@ -661,6 +661,14 @@ fn strip_node_timers_module_exports(source: &str) -> String {
     source.replace("setTimeout", "")
 }
 
+fn strip_node_process_registry_entry(source: &str) -> String {
+    // The registry's typed ESM module entry is not an ambient process global.
+    source.replace(
+        r#""node:process": typeof import("node:process").default | undefined;"#,
+        "",
+    )
+}
+
 fn assert_no_forbidden_globals(label: &str, source: &str, is_node_module: bool) {
     // `ServeMux.fetch` is an instance method on `ServeMux` inside `vael:http`,
     // not a global `fetch` function. Strip those exact member occurrences
@@ -739,6 +747,7 @@ fn assert_no_forbidden_globals(label: &str, source: &str, is_node_module: bool) 
 
     let is_globals_dts = label.ends_with("::globals.d.ts");
     let list = if is_globals_dts {
+        sanitized = strip_node_process_registry_entry(&sanitized);
         GLOBALS_DTS_FORBIDDEN
     } else if is_node_module {
         ALWAYS_FORBIDDEN_GLOBALS
@@ -996,9 +1005,10 @@ fn globals_and_index_match_profile_surfaces() {
             "V8 globals.d.ts missing default Web global `{expected}`"
         );
     }
+    let v8_global_identifiers = strip_node_process_registry_entry(v8_globals);
     for forbidden_node_global in forbidden_node_only_globals {
         assert!(
-            !contains_identifier_word(v8_globals, forbidden_node_global),
+            !contains_identifier_word(&v8_global_identifiers, forbidden_node_global),
             "V8 globals.d.ts must never declare opt-in Node global `{forbidden_node_global}`"
         );
     }
@@ -1011,17 +1021,10 @@ fn globals_and_index_match_profile_surfaces() {
     }
     for spec in V8_SPECIFIERS {
         let key = format!("\"{spec}\":");
-        if spec.starts_with("vael:") {
-            assert!(
-                v8_globals.contains(&key),
-                "V8 VaelBuiltInModuleMap must include {spec}"
-            );
-        } else {
-            assert!(
-                !v8_globals.contains(&key),
-                "V8 VaelBuiltInModuleMap must NOT include {spec}"
-            );
-        }
+        assert!(
+            v8_globals.contains(&key),
+            "V8 VaelBuiltInModuleMap must include {spec}"
+        );
     }
 
     let lite_globals = globals_dts(Profile::Lite);
@@ -1042,9 +1045,10 @@ fn globals_and_index_match_profile_surfaces() {
             "Lite globals.d.ts missing default Web global `{expected}`"
         );
     }
+    let lite_global_identifiers = strip_node_process_registry_entry(lite_globals);
     for forbidden_node_global in forbidden_node_only_globals {
         assert!(
-            !contains_identifier_word(lite_globals, forbidden_node_global),
+            !contains_identifier_word(&lite_global_identifiers, forbidden_node_global),
             "Lite globals.d.ts must never declare opt-in Node global `{forbidden_node_global}`"
         );
     }
@@ -1074,17 +1078,10 @@ fn globals_and_index_match_profile_surfaces() {
     }
     for spec in LITE_SPECIFIERS {
         let key = format!("\"{spec}\":");
-        if spec.starts_with("vael:") {
-            assert!(
-                lite_globals.contains(&key),
-                "Lite VaelBuiltInModuleMap must include {spec}"
-            );
-        } else {
-            assert!(
-                !lite_globals.contains(&key),
-                "Lite VaelBuiltInModuleMap must NOT include {spec}"
-            );
-        }
+        assert!(
+            lite_globals.contains(&key),
+            "Lite VaelBuiltInModuleMap must include {spec}"
+        );
     }
     for spec in V8_ONLY_SPECIFIERS {
         let key = format!("\"{spec}\":");

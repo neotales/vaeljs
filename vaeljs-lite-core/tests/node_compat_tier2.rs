@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use vaeljs_lite_core::Runtime;
+use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
 #[path = "node_compat_tier2/node_builtins.rs"]
 mod node_builtins;
@@ -11,6 +11,36 @@ mod node_builtins;
 fn run(source: &str) -> Result<(), vaeljs_lite_core::Error> {
     let mut rt = Runtime::new()?;
     rt.run_source("node_compat_tier2_test.js", source)
+}
+
+#[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+#[test]
+fn http_upgrade_hands_off_the_raw_socket() {
+    run(include_str!("../../tests/js/shared/node_http_upgrade.mjs")).unwrap();
+}
+
+#[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+#[test]
+fn http_upgrade_preserves_pipelined_bytes_and_socket_ownership() {
+    run(include_str!(
+        "../../tests/js/shared/node_http_upgrade_ownership.mjs"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn tty_supports_color_and_process_brand() {
+    for force_tty in [false, true] {
+        let mut runtime =
+            Runtime::with_options(RuntimeOptions::new().with_force_tty(force_tty)).unwrap();
+        let source = include_str!("../../tests/js/shared/node_tty_supports_color.mjs");
+        runtime
+            .run_source(
+                "node-tty-supports-color.mjs",
+                &format!("{source}\ncheckTty({force_tty});"),
+            )
+            .unwrap();
+    }
 }
 
 fn escape_js_str(path: &Path) -> String {

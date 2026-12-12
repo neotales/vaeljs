@@ -3,6 +3,15 @@
     // -------------------------------------------------------------------------
     let httpMod = null;
     let attachHttpConnection = null;
+    const httpUpgradedSockets = new WeakSet();
+
+    function closeAllHttpConnections(server) {
+        // The transport still accounts for upgraded sockets until they close,
+        // but only the upgrade owner may close them.
+        for (const socket of server._connections) {
+            if (!httpUpgradedSockets.has(socket)) socket.destroy();
+        }
+    }
 
     if (typeof host.netTcpConnect === "function" && netMod !== null) {
         const HTTP_MAX_HEADER_SIZE = 16384;
@@ -456,6 +465,27 @@
                 return { mode: "length", length: len };
             }
             return { mode: "none", length: 0 };
+        }
+
+        function wantsUpgrade(headers) {
+            if (!hasOwn(headers, "upgrade")) return false;
+            const trimOws = (value) => value.replace(/^[ \t]+|[ \t]+$/g, "");
+            for (const value of headers.upgrade.split(",")) {
+                const parts = trimOws(value).split("/");
+                if (parts.length > 2 || !parts.every((part) => HTTP_HEADER_TOKEN_RE.test(part))) {
+                    throw makeNodeError(makeError, "HPE_INVALID_HEADER_TOKEN", "Invalid Upgrade protocol");
+                }
+            }
+            if (!hasOwn(headers, "connection")) return false;
+            let upgrade = false;
+            for (const value of headers.connection.split(",")) {
+                const token = trimOws(value);
+                if (!HTTP_HEADER_TOKEN_RE.test(token)) {
+                    throw makeNodeError(makeError, "HPE_INVALID_HEADER_TOKEN", "Invalid Connection option");
+                }
+                if (token.toLowerCase() === "upgrade") upgrade = true;
+            }
+            return upgrade;
         }
 
         function createChunkedBodyDecoder(onChunk, onEnd, onError) {
@@ -1539,17 +1569,17 @@
             let pausedForPipeline = false;
             let pausedForBody = false;
             let bodyPending = null;
-            let failed = false;
+            let parserStopped = false;
 
             function pauseForPipeline() {
-                if (!pausedForPipeline && !failed && !socket.destroyed && typeof socket.pause === "function") {
+                if (!pausedForPipeline && !parserStopped && !socket.destroyed && typeof socket.pause === "function") {
                     pausedForPipeline = true;
                     socket.pause();
                 }
             }
 
             function resumeFromPipeline() {
-                if (pausedForPipeline && !failed && !socket.destroyed && typeof socket.resume === "function") {
+                if (pausedForPipeline && !parserStopped && !socket.destroyed && typeof socket.resume === "function") {
                     pausedForPipeline = false;
                     if (!pausedForBody) socket.resume();
                 }
@@ -1580,18 +1610,18 @@
             }
 
             function readRequestBody(req) {
-                if (!pausedForBody || activeReq !== req || failed || socket.destroyed) return;
+                if (!pausedForBody || activeReq !== req || parserStopped || socket.destroyed) return;
                 pausedForBody = false;
                 const pending = bodyPending;
                 bodyPending = null;
                 if (pending?.length > 0) feedChunked(pending);
-                if (!pausedForBody && !pausedForPipeline && !failed && !socket.destroyed) socket.resume();
+                if (!pausedForBody && !pausedForPipeline && !parserStopped && !socket.destroyed) socket.resume();
             }
 
             function abortActiveRequest() {
                 if (activeReq === null) return false;
                 const req = activeReq;
-                failed = true;
+                parserStopped = true;
                 activeReq = null;
                 activeRes = null;
                 req[kRequestBodyRead] = undefined;
@@ -1610,8 +1640,8 @@
             }
 
             function failPendingOverflow() {
-                if (failed) return;
-                failed = true;
+                if (parserStopped) return;
+                parserStopped = true;
                 pausedForPipeline = false;
                 waitingForResFinish = false;
                 header.reset();
@@ -1623,8 +1653,8 @@
             }
 
             function sendBadRequest(status, msg) {
-                if (failed) return;
-                failed = true;
+                if (parserStopped) return;
+                parserStopped = true;
                 pausedForPipeline = false;
                 waitingForResFinish = false;
                 header.reset();
@@ -1660,14 +1690,14 @@
                     const keep = activeRes.shouldKeepAlive;
                     activeRes = null;
                     if (!keep) {
-                        failed = true;
+                        parserStopped = true;
                         pausedForPipeline = false;
                         header.reset();
                     } else {
                         if (header.length > 0) {
                             processBuffer();
                         }
-                        if (!failed && !socket.destroyed && !(activeRes !== null && header.end >= 0)) {
+                        if (!parserStopped && !socket.destroyed && !(activeRes !== null && header.end >= 0)) {
                             resumeFromPipeline();
                         }
                     }
@@ -1680,7 +1710,7 @@
             }
 
             function processBuffer() {
-                while (!failed && !socket.destroyed && activeReq === null && activeRes === null) {
+                while (!parserStopped && !socket.destroyed && activeReq === null && activeRes === null) {
                     if (isHeaderOverflow(header)) {
                         sendBadRequest(431, "Request Header Fields Too Large");
                         return;
@@ -1701,25 +1731,57 @@
                     }
                     let parsed;
                     let framing;
+                    let upgrade;
                     try {
                         parsed = parseRawHeaderLines(lines);
                         framing = resolveFramingMode(parsed);
+                        upgrade = wantsUpgrade(parsed.headers);
                     } catch {
                         sendBadRequest(400, "Bad Request");
                         return;
                     }
 
+                    const httpVersion = `${m[3]}.${m[4]}`;
+                    if (upgrade && (httpVersion !== "1.1" || framing.mode === "chunked" || framing.length > 0)) {
+                        sendBadRequest(400, "Bad Request");
+                        return;
+                    }
                     const req = new IncomingMessage(socket);
-                    req[kRequestBodyRead] = () => readRequestBody(req);
                     req.method = m[1];
                     req.url = m[2];
-                    req.httpVersion = `${m[3]}.${m[4]}`;
+                    req.httpVersion = httpVersion;
                     req.httpVersionMajor = Number(m[3]);
                     req.httpVersionMinor = Number(m[4]);
                     req.headers = parsed.headers;
                     req.rawHeaders = parsed.rawHeaders;
                     req.headersDistinct = parsed.headersDistinct;
 
+                    const bodyStart = joined.subarray(termEnd + 1);
+                    if (upgrade) {
+                        // Nothing after the header boundary belongs to the HTTP parser.
+                        // In particular, head may contain raw protocol bytes, not text.
+                        parserStopped = true;
+                        pausedForPipeline = false;
+                        pausedForBody = false;
+                        socket.removeListener("data", onData);
+                        socket.removeListener("end", onEnd);
+                        socket.removeListener("close", abortActiveRequest);
+                        if (server.listenerCount("upgrade") === 0) {
+                            socket.destroy();
+                            return;
+                        }
+                        req.upgrade = true;
+                        req.complete = true;
+                        req.push(null);
+                        // Clear explicit flow without draining pending bytes. A data
+                        // listener, read(), or resume() from the new owner can take over.
+                        httpUpgradedSockets.add(socket);
+                        socket.pause();
+                        server.emit("upgrade", req, socket, toBuffer(bodyStart));
+                        return;
+                    }
+
+                    req[kRequestBodyRead] = () => readRequestBody(req);
                     const res = new ServerResponse(req);
                     activeReq = req;
                     activeRes = res;
@@ -1732,21 +1794,20 @@
                             activeRes = null;
                             waitingForResFinish = false;
                             if (!keep) {
-                                failed = true;
+                                parserStopped = true;
                                 pausedForPipeline = false;
                                 header.reset();
                             } else {
                                 if (header.length > 0) {
                                     processBuffer();
                                 }
-                                if (!failed && !socket.destroyed && !(activeRes !== null && header.end >= 0)) {
+                                if (!parserStopped && !socket.destroyed && !(activeRes !== null && header.end >= 0)) {
                                     resumeFromPipeline();
                                 }
                             }
                         }
                     });
 
-                    const bodyStart = joined.subarray(termEnd + 1);
                     server.emit("request", req, res);
 
                     if (framing.mode === "chunked") {
@@ -1769,8 +1830,8 @@
                 }
             }
 
-            socket.on("data", (chunk) => {
-                if (failed) return;
+            function onData(chunk) {
+                if (parserStopped) return;
                 const bytes = chunk instanceof makeUint8Array ? chunk : toBytes(chunk, "utf8");
                 if (activeReq === null) {
                     header.push(bytes);
@@ -1784,7 +1845,7 @@
                             return;
                         }
                         processBuffer();
-                        if (!failed && !socket.destroyed && !(activeRes !== null && header.end >= 0)) {
+                        if (!parserStopped && !socket.destroyed && !(activeRes !== null && header.end >= 0)) {
                             resumeFromPipeline();
                         }
                     } else if (header.end >= 0 || isHeaderOverflow(header)) {
@@ -1795,14 +1856,16 @@
                 } else if (bodyMode === "length") {
                     feedFixed(bytes);
                 }
-            });
+            }
 
-            socket.on("end", () => {
+            function onEnd() {
                 if (!abortActiveRequest() && activeRes === null && !socket.destroyed) {
                     if (header.length > 0) socket.destroy();
                     else socket.end();
                 }
-            });
+            }
+            socket.on("data", onData);
+            socket.on("end", onEnd);
             socket.on("close", abortActiveRequest);
         };
 
@@ -1838,6 +1901,10 @@
                     this.on("timeout", callback);
                 }
                 return this;
+            }
+
+            closeAllConnections() {
+                closeAllHttpConnections(this);
             }
         }
 

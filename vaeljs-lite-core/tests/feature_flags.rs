@@ -174,7 +174,7 @@ fn the_module_list_matches_the_selected_features() {
     let source = format!(
         r#"
 const list = Vael.getBuiltInModulesList();
-if (JSON.stringify(list) !== JSON.stringify({})) {{
+if (JSON.stringify(list.filter((s) => !s.startsWith("node:"))) !== JSON.stringify({})) {{
     throw new Error(`unexpected list: ${{JSON.stringify(list)}}`);
 }}
 if (!Object.isFrozen(list)) throw new Error("the list is not frozen");
@@ -1252,13 +1252,10 @@ if (imported) throw new Error("vael:slices was importable while disabled");
 fn node_compat_is_present_on_lite_and_respects_runtime_opt_out() {
     run(r#"
 const list = Vael.getBuiltInModulesList();
-if (list.some((spec) => spec.startsWith("node:"))) {
-    throw new Error(`node:* leaked into Vael.getBuiltInModulesList(): ${JSON.stringify(list)}`);
-}
-if (Vael.getBuiltInModule("node:path") !== undefined) {
-    throw new Error("Vael.getBuiltInModule(\"node:path\") must return undefined");
-}
 const nodePath = await import("node:path");
+if (!list.includes("node:path") || Vael.getBuiltInModule("node:path") !== nodePath.default) {
+    throw new Error("Vael must list and return the enabled node:path singleton");
+}
 if (nodePath.posix.join("a", "b") !== "a/b") {
     throw new Error("node:path failed");
 }
@@ -1310,6 +1307,7 @@ if (bareImported) throw new Error("bare \"fs\" was importable");
 #[cfg(not(feature = "node-compat"))]
 fn node_compat_is_absent_on_lite_when_feature_is_disabled() {
     run(r#"
+if (Vael.getBuiltInModulesList().some((s) => s.startsWith("node:"))) throw new Error("node: leaked");
 if (Vael.getBuiltInModule("node:path") !== undefined) {
     throw new Error("Vael.getBuiltInModule(\"node:path\") returned a module");
 }

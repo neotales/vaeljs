@@ -1065,8 +1065,7 @@ mod v8_worker_bridge {
                 import { Worker } from "node:worker_threads";
 
                 // 1 MiB request is clamped to V8's 8 MiB floor (`MIN_V8_HEAP_LIMIT_BYTES`).
-                // Because 8 MiB is genuinely enforced on the child V8 isolate (less than
-                // node_compat + worker_host boot footprint), it must report `8` on
+                // With the current bootstrap footprint, it must report `8` on
                 // worker.resourceLimits and fail cleanly with heap limit exceeded + exit(1)
                 // rather than silently dropping or widening the limit.
                 const low = new Worker(
@@ -1140,6 +1139,20 @@ mod v8_worker_bridge {
                     throw new Error(`unexpected clamped limits: ${JSON.stringify(clamped)}`);
                 }
                 await cappedExited;
+
+                // A worker that can start at 16 MiB still runs with that limit.
+                // Allocate incrementally so this exercises the terminating
+                // callback, not V8's separate monolithic allocation path.
+                const growth = new Worker(
+                    "const live = []; for (let i = 0; i < 512; i++) live.push(Array(16_384).fill(i));",
+                    { eval: true, resourceLimits: { maxOldGenerationSizeMb: 16 } },
+                );
+                let growthError;
+                growth.once("error", (err) => { growthError = err; });
+                const growthExit = await new Promise((resolve) => growth.once("exit", resolve));
+                if (growthExit !== 1 || !/heap memory limit exceeded/i.test(String(growthError?.message))) {
+                    throw new Error(`expected enforced 16 MiB guest heap limit, got ${growthExit} / ${growthError}`);
+                }
                 "#,
             )
             .expect("effective V8 8 MiB floor test");
