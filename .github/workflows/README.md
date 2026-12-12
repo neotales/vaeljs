@@ -331,7 +331,8 @@ builds `vjs` and `vjs-lite` with pinned Rust `1.100.0`, and executes live read-o
 network smoke tests (with 3x retry on transient upstream network errors) in ephemeral
 temporary directories (`XDG_CACHE_HOME` isolated per run, cleaned up on exit):
 1. `registry.npmjs.org`: `vael:fetch` (`fetchSync` + `fetch`), live `npm:` ESM
-   resolution (`npm:escape-string-regexp@5.0.0`), and `--offline` CAS replay.
+   resolution (`npm:escape-string-regexp@5.0.0`), then `add` to pin the package
+   and `--offline --frozen-lockfile` CAS replay in an isolated project per engine.
 2. `jsr.io`: live `jsr:` module resolution (`jsr:@std/bytes@1.0.4/equals`).
 3. `raw.githubusercontent.com`, `gh:`, and `github:`: `--allow-remote` HTTPS module resolution.
 
