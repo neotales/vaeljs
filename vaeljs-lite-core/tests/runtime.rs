@@ -2124,6 +2124,48 @@ function inner() {
 function outer() { inner(); }
 outer();
 
+// Missing function identities trim the whole stack; a non-function is ignored.
+const missing = {};
+Error.captureStackTrace(missing, function notOnStack() {});
+if (missing.stack.length !== 0) throw new Error("missing constructorOpt was ignored");
+function nonFunctionOpt() {
+    const captured = {};
+    Error.captureStackTrace(captured, 42);
+    if (captured.stack[0].getFunctionName() !== "nonFunctionOpt") throw new Error("shim frame leaked");
+}
+nonFunctionOpt();
+
+const lazy = Object.defineProperty({}, "other", { value: 17 });
+let calls = 0;
+Error.prepareStackTrace = () => { throw new Error("old hook ran"); };
+Error.captureStackTrace(lazy);
+const marker = {};
+Error.prepareStackTrace = (error, sites) => {
+    if (error !== lazy || !Array.isArray(sites)) throw new Error("wrong hook arguments");
+    calls++;
+    return marker;
+};
+if (calls !== 0 || lazy.stack !== marker || lazy.stack !== marker || calls !== 1) {
+    throw new Error("capture did not use the current hook exactly once");
+}
+const other = Object.getOwnPropertyDescriptor(lazy, "other");
+if (other.configurable || other.writable || other.enumerable || other.value !== 17) {
+    throw new Error("unrelated descriptor changed");
+}
+const locked = Object.defineProperty({}, "stack", { value: "locked" });
+let refused = false;
+try { Error.captureStackTrace(locked); } catch (error) { refused = error instanceof TypeError; }
+if (!refused || locked.stack !== "locked") throw new Error("nonconfigurable stack was changed");
+
+const retry = {};
+Error.captureStackTrace(retry);
+Error.prepareStackTrace = () => { throw marker; };
+let thrown;
+try { void retry.stack; } catch (error) { thrown = error; }
+if (thrown !== marker) throw new Error("hook exception was swallowed");
+Error.prepareStackTrace = () => undefined;
+if (retry.stack !== undefined) throw new Error("hook could not be retried");
+
 // The property is a configurable accessor: assigning replaces it.
 target.stack = "replaced";
 if (target.stack !== "replaced") throw new Error("stack setter missing");

@@ -2042,6 +2042,7 @@ impl Runtime {
         }
         context
             .with(|ctx| -> rquickjs::Result<()> {
+                let prepare_stack_trace = prepare_stack_trace_descriptor(&ctx)?;
                 #[cfg(feature = "node-compat")]
                 if node_compat {
                     #[cfg(feature = "node-compat")]
@@ -2086,7 +2087,7 @@ impl Runtime {
                 let _ = node_compat;
                 #[cfg(feature = "intl-segmenter")]
                 crate::intl_segmenter::install(&ctx)?;
-                install_prepare_stack_trace(&ctx)?;
+                install_prepare_stack_trace(&ctx, prepare_stack_trace)?;
                 callbacks.init_intrinsics(&ctx)?;
                 #[cfg(feature = "vael-fs")]
                 {
@@ -3926,25 +3927,38 @@ fn read_test_report(ctx: &Ctx<'_>, value: Value<'_>) -> Result<TestReport, Error
 
 /// Installs a V8-compatible `Error.prepareStackTrace` / `CallSite` shim.
 ///
-/// QuickJS ignores `Error.prepareStackTrace`, so packages such as `depd` see a
-/// string stack and crash on `stack[1].isEval()`. The getter returns the
-/// original string unless that property is a function. No extra globals are
-/// installed. The confined `createRequire` caller walk captures the intrinsic
-/// getter before this replacement, so a later hook still fails closed there.
-fn install_prepare_stack_trace(ctx: &rquickjs::Ctx<'_>) -> rquickjs::Result<()> {
-    ctx.eval::<(), _>(PREPARE_STACK_TRACE_SHIM)?;
-    Ok(())
+/// QuickJS formats stacks eagerly, but packages such as `depd` install a hook
+/// only for the duration of a stack read. Keep the hook lazy and leave the
+/// intrinsic getter available to the confined `createRequire` caller walk,
+/// which takes its own reference before this replacement.
+fn install_prepare_stack_trace<'js>(
+    ctx: &Ctx<'js>,
+    native_prepare: Value<'js>,
+) -> rquickjs::Result<()> {
+    let install: Function = ctx.eval(PREPARE_STACK_TRACE_SHIM)?;
+    install.call((native_prepare,))
 }
 
-const PREPARE_STACK_TRACE_SHIM: &str = r#"(function () {
-  var prepDesc = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
-  if (prepDesc && prepDesc.configurable) {
-    try {
-      delete Error.prepareStackTrace;
-    } catch (_err) {}
-  }
+fn prepare_stack_trace_descriptor<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    // Confined CommonJS removes the native accessors so guest assignment
+    // cannot write the engine's hidden formatting slot after bootstrap.
+    ctx.eval(r#"Object.getOwnPropertyDescriptor(Error, "prepareStackTrace")"#)
+}
+
+const PREPARE_STACK_TRACE_SHIM: &str = r#"(function (prepDesc) {
+  var currentPrep = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
   var desc = Object.getOwnPropertyDescriptor(Error.prototype, "stack");
-  if (!desc || typeof desc.get !== "function") return;
+  var capture = Object.getOwnPropertyDescriptor(Error, "captureStackTrace");
+  // Only adapt the pinned QuickJS intrinsics, not custom descriptors.
+  if (!desc || typeof desc.get !== "function" || !prepDesc || !prepDesc.configurable ||
+      typeof prepDesc.get !== "function" || typeof prepDesc.set !== "function" ||
+      (currentPrep && (!currentPrep.configurable || currentPrep.get !== prepDesc.get ||
+        currentPrep.set !== prepDesc.set)) ||
+      !capture || !capture.configurable || typeof capture.value !== "function" ||
+      !/^function captureStackTrace\(\)\s*\{\s*\[native code\]\s*\}$/.test(
+        Function.prototype.toString.call(capture.value)) ||
+      Reflect.apply(prepDesc.get, Error, []) !== undefined) return;
+  delete Error.prepareStackTrace;
   var original = desc.get;
   var preparing = false;
   function isDigits(text) {
@@ -4031,38 +4045,47 @@ const PREPARE_STACK_TRACE_SHIM: &str = r#"(function () {
       preparing = false;
     }
   }
-  Object.defineProperty(Error.prototype, "stack", {
-    configurable: true,
-    enumerable: false,
-    get: stackGet
-  });
-  // QuickJS-NG already provides a native `Error.captureStackTrace(target,
-  // constructorOpt)`, but it writes the raw string stack directly and ignores
-  // `Error.prepareStackTrace`. `depd` (via `express`, `http-errors`, `send`,
-  // `serve-static`, and `body-parser`) reads `obj.stack[1].getFileName()`.
-  // Wrap the native implementation unconditionally: capture with the native
-  // constructorOpt trimming, then expose a lazy, overwritable getter that runs
-  // the current `Error.prepareStackTrace` hook on first access.
-  var nativeCapture = typeof Error.captureStackTrace === "function" ? Error.captureStackTrace : null;
+  Object.defineProperty(Error.prototype, "stack", { get: stackGet });
+
+  var nativeCapture = capture.value;
+  var defineProperty = Object.defineProperty;
+  var create = Object.create;
+  var apply = Reflect.apply;
+  var errorToString = Error.prototype.toString;
+  var errorConstructor = Error;
+
+  // Native capture resolves constructorOpt by identity and gives us structured
+  // frames. Collect only their formatted locations: the guest hook runs later
+  // and gets the target and the same CallSite interface as ordinary errors.
+  function captureFrames(_helper, frames) {
+    // QuickJS falls back to the untrimmed stack when the filter isn't found.
+    // In that case our wrapper is still the first frame; V8 returns no frames.
+    if (frames.length && frames[0].getFunction() === captureStackTrace) return "";
+    var raw = "";
+    for (var i = 0; i < frames.length; i++) {
+      var frame = frames[i];
+      var name = frame.getFunctionName() || "<anonymous>";
+      var file = frame.getFileName() || "native";
+      var line = frame.getLineNumber();
+      var column = frame.getColumnNumber();
+      raw += "\n    at " + name + " (" + file +
+        (line === null ? "" : ":" + line + ":" + column) + ")";
+    }
+    return raw;
+  }
   function captureStackTrace(target, constructorOpt) {
     if (target === null || (typeof target !== "object" && typeof target !== "function")) {
       throw new TypeError("The target object must be an object or function");
     }
-    var raw;
-    if (nativeCapture) {
-      var helper = {};
-      try {
-        nativeCapture.call(Error, helper, constructorOpt || captureStackTrace);
-      } catch (_err) {
-        helper = null;
-      }
-      if (helper && typeof helper.stack === "string") raw = helper.stack;
+    var helper = create(null);
+    var previous = apply(prepDesc.get, errorConstructor, []);
+    apply(prepDesc.set, errorConstructor, [captureFrames]);
+    try {
+      nativeCapture(helper, typeof constructorOpt === "function" ? constructorOpt : captureStackTrace);
+    } finally {
+      apply(prepDesc.set, errorConstructor, [previous]);
     }
-    if (raw === undefined) {
-      var err = new Error();
-      raw = original.call(err);
-    }
-    if (typeof raw !== "string") raw = "";
+    var raw = typeof helper.stack === "string" ? helper.stack : "";
     var computed;
     var hasComputed = false;
     function compute() {
@@ -4070,22 +4093,22 @@ const PREPARE_STACK_TRACE_SHIM: &str = r#"(function () {
       if (preparing) return raw;
       preparing = true;
       try {
-        var hook = Error.prepareStackTrace;
-        computed = typeof hook === "function" ? hook.call(Error, target, parseSites(raw)) : raw;
-      } catch (_err) {
-        computed = raw;
+        var hook = errorConstructor.prepareStackTrace;
+        computed = typeof hook === "function"
+          ? apply(hook, errorConstructor, [target, parseSites(raw)])
+          : apply(errorToString, target, []) + raw;
+        hasComputed = true;
       } finally {
         preparing = false;
-        hasComputed = true;
       }
       return computed;
     }
-    Object.defineProperty(target, "stack", {
+    defineProperty(target, "stack", {
       configurable: true,
       enumerable: false,
       get: compute,
       set: function (value) {
-        Object.defineProperty(target, "stack", {
+        defineProperty(target, "stack", {
           configurable: true,
           enumerable: false,
           writable: true,
@@ -4094,16 +4117,8 @@ const PREPARE_STACK_TRACE_SHIM: &str = r#"(function () {
       }
     });
   }
-  try {
-    Object.defineProperty(Error, "captureStackTrace", {
-      configurable: true,
-      writable: true,
-      value: captureStackTrace
-    });
-  } catch (_err) {
-    Error.captureStackTrace = captureStackTrace;
-  }
-})();"#;
+  defineProperty(errorConstructor, "captureStackTrace", { value: captureStackTrace });
+})"#;
 
 /// Returns whether QuickJS has at least one queued job.
 ///
@@ -4778,6 +4793,38 @@ fn caught_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_shim_does_not_replace_a_custom_capture_descriptor() {
+        // Only the private initializer can see a context before installation.
+        let runtime = rquickjs::Runtime::new().unwrap();
+        let context = Context::full(&runtime).unwrap();
+        context.with(|ctx| {
+            ctx.eval::<(), _>(
+                r#"
+globalThis.customCapture = function captureStackTrace(target) { target.stack = "custom"; };
+Object.defineProperty(Error, "captureStackTrace", {
+  configurable: true, enumerable: true, writable: false, value: customCapture
+});
+"#,
+            )
+            .unwrap();
+            let prepare = prepare_stack_trace_descriptor(&ctx).unwrap();
+            install_prepare_stack_trace(&ctx, prepare).unwrap();
+            assert!(
+                ctx.eval::<bool, _>(
+                    r#"
+const desc = Object.getOwnPropertyDescriptor(Error, "captureStackTrace");
+const captured = {};
+Error.captureStackTrace(captured);
+desc.value === customCapture && desc.configurable && desc.enumerable &&
+  !desc.writable && captured.stack === "custom";
+"#
+                )
+                .unwrap()
+            );
+        });
+    }
 
     #[cfg(feature = "virtual-fs")]
     #[test]
