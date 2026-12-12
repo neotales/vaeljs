@@ -759,23 +759,11 @@ fn resolve_uint8_array_buffer<'js>(
     feature = "vael-archive",
     feature = "vael-keepass",
     feature = "vael-crypto",
-    feature = "vael-darwin",
-    feature = "vael-darwin-plist",
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
-    feature = "vael-win32",
-    feature = "vael-win32-pe",
-    feature = "node-compat",
     feature = "virtual-fs",
-    all(
-        not(target_arch = "wasm32"),
-        any(
-            feature = "vael-linux",
-            feature = "vael-os",
-            feature = "vael-os-facades"
-        )
-    )
+    all(feature = "vael-os", not(target_arch = "wasm32"))
 ))]
 pub(super) fn with_uint8_array_bytes_ex<'js, T>(
     ctx: &Ctx<'js>,
