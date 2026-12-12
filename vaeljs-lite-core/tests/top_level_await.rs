@@ -101,6 +101,71 @@ if (globalThis.left || globalThis.right || globalThis.entry) throw Error("ancest
 }
 
 #[test]
+fn parallel_diamond_imports_trace_rejection_order() {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, source) in [
+        (
+            "leaf.js",
+            r#"
+globalThis.trace.push("leaf");
+await globalThis.releaseLeaf;
+globalThis.trace.push("throw");
+throw "shared rejection";
+"#,
+        ),
+        (
+            "left.js",
+            "import './leaf.js'; globalThis.trace.push('left body');",
+        ),
+        (
+            "right.js",
+            "import './leaf.js'; globalThis.trace.push('right body');",
+        ),
+        (
+            "diamond.js",
+            "import './left.js'; import './right.js'; globalThis.trace.push('diamond body');",
+        ),
+        (
+            "entry.js",
+            r#"
+globalThis.trace = [];
+let release;
+globalThis.releaseLeaf = new Promise(resolve => { release = resolve; });
+function observe(promise, label) {
+    return promise.then(() => { throw Error(`${label} fulfilled`); }, reason => {
+        if (reason !== "shared rejection") throw reason;
+        globalThis.trace.push(label);
+    });
+}
+const left = observe(import("./left.js"), "left");
+const right = observe(import("./right.js"), "right");
+const diamond = observe(import("./diamond.js"), "diamond");
+// Let the three import jobs attach to the suspended graph before rejecting.
+await 0;
+release();
+await Promise.all([left, right, diamond]);
+export function readTrace() { return globalThis.trace.join(", "); }
+"#,
+        ),
+    ] {
+        fs::write(dir.path().join(file), source).unwrap();
+    }
+    let mut runtime =
+        Runtime::with_options(RuntimeOptions::new().with_interrupt_budget(32)).unwrap();
+    let loaded = runtime.load_file(dir.path().join("entry.js")).unwrap();
+    let HostValue::String(trace) = runtime.call_export(&loaded, "readTrace", vec![]).unwrap()
+    else {
+        panic!("trace must be a string");
+    };
+    // Phase 2 (QuickJS-NG / Test262 rejection-order): the pinned engine
+    // recurses into async parents before rejecting the current module, so
+    // diamond precedes left. Node v26.14.0 and current Test262 expect the
+    // current module to reject first (here: left, diamond, right).
+    // ES2022 sorts by async evaluation order on fulfillment, not rejection.
+    assert_eq!(trace, "leaf, throw, diamond, left, right");
+}
+
+#[test]
 fn diamond_and_cycle_share_one_async_leaf_evaluation() {
     let dir = tempfile::tempdir().unwrap();
     for (file, source) in [

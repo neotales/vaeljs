@@ -2207,6 +2207,7 @@ impl Runtime {
                 evaluated.promise,
                 "host module top-level await did not settle",
                 true,
+                &mut 0,
             )?;
             self.ctx().with(|ctx| {
                 let map_error = |error| self.map_entry_error(&ctx, spec, error);
@@ -2685,8 +2686,9 @@ impl Runtime {
     /// [`Runtime::call_function`], and [`Runtime::call_export`] calls.
     ///
     /// Awaits module evaluation and drains queued microtasks, but leaves
-    /// background timers and other host work alive for later turns. If
-    /// evaluation is abandoned while pending, the session cannot be reused.
+    /// background timers and other host work alive for later turns. Evaluation
+    /// and the trailing drain share one job budget. If evaluation is abandoned
+    /// while pending or the job budget is exhausted, the session cannot be reused.
     ///
     /// Calling inside an active Tokio runtime (when `tokio-reactor` is enabled)
     /// returns [`Error::BlockingInAsyncContext`]; use
@@ -3018,6 +3020,7 @@ impl Runtime {
                     evaluated.promise,
                     UNSETTLED_MODULE,
                     true,
+                    &mut 0,
                 )
             })
             .map(|_| ());
@@ -3034,7 +3037,13 @@ impl Runtime {
             |_, _| Ok(()),
         ) {
             Ok(evaluated) => self
-                .drive_promise_root_async(&display_name, evaluated.promise, UNSETTLED_MODULE, true)
+                .drive_promise_root_async(
+                    &display_name,
+                    evaluated.promise,
+                    UNSETTLED_MODULE,
+                    true,
+                    &mut 0,
+                )
                 .await
                 .map(|_| ()),
             Err(error) => Err(error),
@@ -3049,15 +3058,17 @@ impl Runtime {
     ) -> Result<LoadedModule, Error> {
         let display_name = entry_display_name(&name);
         let evaluated = self.begin_session_load(&name, &display_name, source)?;
+        let mut jobs = 0;
         let drive_res = self
             .drive_promise_root_sync(
                 &display_name,
                 evaluated.promise.clone(),
                 UNSETTLED_MODULE,
                 false,
+                &mut jobs,
             )
             .map(|_| ());
-        self.finalize_session_load(name, display_name, evaluated, drive_res)
+        self.finalize_session_load(name, display_name, evaluated, drive_res, &mut jobs)
     }
 
     async fn load_prepared_module_async(
@@ -3067,16 +3078,18 @@ impl Runtime {
     ) -> Result<LoadedModule, Error> {
         let display_name = entry_display_name(&name);
         let evaluated = self.begin_session_load(&name, &display_name, source)?;
+        let mut jobs = 0;
         let drive_res = self
             .drive_promise_root_async(
                 &display_name,
                 evaluated.promise.clone(),
                 UNSETTLED_MODULE,
                 false,
+                &mut jobs,
             )
             .await
             .map(|_| ());
-        self.finalize_session_load(name, display_name, evaluated, drive_res)
+        self.finalize_session_load(name, display_name, evaluated, drive_res, &mut jobs)
     }
 
     fn begin_session_load(
@@ -3137,9 +3150,14 @@ impl Runtime {
         display_name: String,
         evaluated: ModuleEvaluation<DeferredNamespace>,
         drive_result: Result<(), Error>,
+        jobs: &mut usize,
     ) -> Result<LoadedModule, Error> {
-        let result =
-            drive_result.and_then(|()| self.ctx().with(|ctx| self.drain_jobs(&ctx, &display_name)));
+        // Drain only queued jobs, not unrelated host work, using the load's
+        // existing budget: settlement does not start a new turn.
+        let result = drive_result.and_then(|()| {
+            self.ctx()
+                .with(|ctx| self.drain_jobs(&ctx, &display_name, jobs))
+        });
         if let Err(error) = &result {
             let evaluation_pending = !self.oom_flag.load(Ordering::Acquire)
                 && self.ctx().with(|ctx| {
@@ -3235,31 +3253,19 @@ impl Runtime {
             if let Some(promise) = result_val.clone().into_promise() {
                 return Ok(Err(Persistent::save(&ctx, promise)));
             }
-            let mut jobs = 0usize;
-            while is_job_pending(&ctx) {
-                step_job(
-                    &ctx,
-                    label,
-                    &mut jobs,
-                    memory_limited,
-                    oom_flag,
-                    #[cfg(feature = "remote")]
-                    redactions,
-                )?;
-            }
+            self.drain_jobs(&ctx, label, &mut 0)?;
             let host_val = crate::host_bridge::js_to_host_value(&ctx, &result_val, &self.callbacks)
                 .map_err(|err| err.into_crate_error())?;
             Ok(Ok(host_val))
         })
     }
 
-    fn drain_jobs(&self, ctx: &Ctx<'_>, label: &str) -> Result<(), Error> {
-        let mut jobs = 0;
+    fn drain_jobs(&self, ctx: &Ctx<'_>, label: &str, jobs: &mut usize) -> Result<(), Error> {
         while is_job_pending(ctx) {
             step_job(
                 ctx,
                 label,
-                &mut jobs,
+                jobs,
                 self.memory_limit.is_some(),
                 &self.oom_flag,
                 #[cfg(feature = "remote")]
@@ -3273,10 +3279,11 @@ impl Runtime {
         &self,
         label: &str,
         val_root: Persistent<Value<'static>>,
+        jobs: &mut usize,
     ) -> Result<HostValue, Error> {
         let val_res = self.ctx().with(|ctx| {
             let map_error = |error| self.map_entry_error(&ctx, label, error);
-            self.drain_jobs(&ctx, label)?;
+            self.drain_jobs(&ctx, label, jobs)?;
             #[cfg(feature = "vael-test")]
             flush_unhandled_rejections(&ctx, &self.rejections).map_err(map_error)?;
             let val = val_root.restore(&ctx).map_err(map_error)?;
@@ -3329,11 +3336,13 @@ impl Runtime {
                 Ok(host_val)
             }
             Err(promise_root) => {
+                let mut jobs = 0;
                 let val_root = match self.drive_promise_root_sync(
                     label,
                     promise_root,
                     "exported or callback Promise could not settle",
                     false,
+                    &mut jobs,
                 ) {
                     Ok(root) => root,
                     Err(err) => {
@@ -3346,7 +3355,7 @@ impl Runtime {
                         return Err(err);
                     }
                 };
-                self.finalize_call_value(label, val_root)
+                self.finalize_call_value(label, val_root, &mut jobs)
             }
         }
     }
@@ -3380,12 +3389,14 @@ impl Runtime {
                 Ok(host_val)
             }
             Err(promise_root) => {
+                let mut jobs = 0;
                 let val_root = match self
                     .drive_promise_root_async(
                         label,
                         promise_root,
                         "exported or callback Promise could not settle",
                         false,
+                        &mut jobs,
                     )
                     .await
                 {
@@ -3400,7 +3411,7 @@ impl Runtime {
                         return Err(err);
                     }
                 };
-                self.finalize_call_value(label, val_root)
+                self.finalize_call_value(label, val_root, &mut jobs)
             }
         }
     }
@@ -3427,6 +3438,7 @@ impl Runtime {
                 promise_root,
                 "test runner did not settle; a test returned a Promise that never resolved",
                 false,
+                &mut 0,
             ) {
                 Ok(val_root) => self.finish_test_runner(val_root),
                 Err(error) => Err(match error {
@@ -3458,6 +3470,7 @@ impl Runtime {
                     promise_root,
                     "test runner did not settle; a test returned a Promise that never resolved",
                     false,
+                    &mut 0,
                 )
                 .await
             {
@@ -3547,11 +3560,11 @@ impl Runtime {
         promise_root: Persistent<Promise<'static>>,
         unsettled_message: &str,
         drain_trailing: bool,
+        jobs: &mut usize,
     ) -> Result<Persistent<Value<'static>>, Error> {
         #[cfg(feature = "remote")]
         let redactions = self.redactions.as_ref();
         let memory_limited = self.memory_limit.is_some();
-        let mut jobs = 0usize;
         let mut settled_output: Option<Persistent<Value<'static>>> = None;
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         let termination_flag = self
@@ -3571,7 +3584,7 @@ impl Runtime {
                 unsettled_message,
                 drain_trailing,
                 true,
-                &mut jobs,
+                jobs,
                 &mut settled_output,
                 &self.exit_state,
                 termination,
@@ -3598,11 +3611,11 @@ impl Runtime {
         promise_root: Persistent<Promise<'static>>,
         unsettled_message: &str,
         drain_trailing: bool,
+        jobs: &mut usize,
     ) -> Result<Persistent<Value<'static>>, Error> {
         #[cfg(feature = "remote")]
         let redactions = self.redactions.as_ref();
         let memory_limited = self.memory_limit.is_some();
-        let mut jobs = 0usize;
         let mut settled_output: Option<Persistent<Value<'static>>> = None;
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         let termination_flag = self
@@ -3624,7 +3637,7 @@ impl Runtime {
                     unsettled_message,
                     drain_trailing,
                     wait_in_place,
-                    &mut jobs,
+                    jobs,
                     &mut settled_output,
                     &self.exit_state,
                     termination,
@@ -4048,21 +4061,26 @@ const PREPARE_STACK_TRACE_SHIM: &str = r#"(function (prepDesc) {
   Object.defineProperty(Error.prototype, "stack", { get: stackGet });
 
   var nativeCapture = capture.value;
+  var getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  var hasOwn = Object.hasOwn;
   var defineProperty = Object.defineProperty;
   var create = Object.create;
   var apply = Reflect.apply;
+  var floor = Math.floor;
+  var min = Math.min;
   var errorToString = Error.prototype.toString;
   var errorConstructor = Error;
 
   // Native capture resolves constructorOpt by identity and gives us structured
   // frames. Collect only their formatted locations: the guest hook runs later
   // and gets the target and the same CallSite interface as ordinary errors.
-  function captureFrames(_helper, frames) {
+  function captureFrames(frames, limit) {
     // QuickJS falls back to the untrimmed stack when the filter isn't found.
     // In that case our wrapper is still the first frame; V8 returns no frames.
     if (frames.length && frames[0].getFunction() === captureStackTrace) return "";
+    var count = typeof limit === "number" ? min(frames.length, floor(limit)) : frames.length;
     var raw = "";
-    for (var i = 0; i < frames.length; i++) {
+    for (var i = 0; i < count; i++) {
       var frame = frames[i];
       var name = frame.getFunctionName() || "<anonymous>";
       var file = frame.getFileName() || "native";
@@ -4077,9 +4095,16 @@ const PREPARE_STACK_TRACE_SHIM: &str = r#"(function (prepDesc) {
     if (target === null || (typeof target !== "object" && typeof target !== "function")) {
       throw new TypeError("The target object must be an object or function");
     }
+    // QuickJS already consumes its native accessor's limit. Confined CommonJS
+    // removes that accessor to protect the private caller walk; honor a public
+    // numeric data property here, without writing the private slot.
+    var limitDesc = getOwnPropertyDescriptor(errorConstructor, "stackTraceLimit");
+    var limit = limitDesc && hasOwn(limitDesc, "value") ? limitDesc.value : undefined;
     var helper = create(null);
     var previous = apply(prepDesc.get, errorConstructor, []);
-    apply(prepDesc.set, errorConstructor, [captureFrames]);
+    apply(prepDesc.set, errorConstructor, [function (_helper, frames) {
+      return captureFrames(frames, limit);
+    }]);
     try {
       nativeCapture(helper, typeof constructorOpt === "function" ? constructorOpt : captureStackTrace);
     } finally {
@@ -4108,12 +4133,8 @@ const PREPARE_STACK_TRACE_SHIM: &str = r#"(function (prepDesc) {
       enumerable: false,
       get: compute,
       set: function (value) {
-        defineProperty(target, "stack", {
-          configurable: true,
-          enumerable: false,
-          writable: true,
-          value: value
-        });
+        computed = value;
+        hasComputed = true;
       }
     });
   }
@@ -5051,6 +5072,50 @@ Promise.resolve().then(() => {{ globalThis.__extra = 1; }});
             .with(|ctx| ctx.eval::<bool, _>("globalThis.__extra !== undefined"))
             .expect("inspect marker");
         assert!(!extra_ran, "the over-budget job ran before failing");
+    }
+
+    #[test]
+    fn session_load_shares_job_budget_across_settlement() {
+        use std::task::{Context, Poll, Waker};
+
+        let source = r#"
+for (let i = 0; i < 60000; i++) await 0;
+let n = 0;
+function step() {
+    if (++n < 60000) Promise.resolve().then(step);
+    else globalThis.extra = true;
+}
+step();
+"#;
+        for asynchronous in [false, true] {
+            let mut runtime = Runtime::new().expect("runtime");
+            let result = if asynchronous {
+                let mut cx = Context::from_waker(Waker::noop());
+                let Poll::Ready(result) =
+                    std::pin::pin!(runtime.load_source_async("split-budget.js", source))
+                        .poll(&mut cx)
+                else {
+                    panic!("a microtask-only load should not park");
+                };
+                result
+            } else {
+                runtime.load_source("split-budget.js", source)
+            };
+            assert!(
+                matches!(result, Err(Error::NonConvergingJobs { jobs, .. }) if jobs == JOB_BUDGET),
+                "async={asynchronous}: {result:?}"
+            );
+            // Inspect directly because the public API must reject the next turn.
+            let extra_ran = runtime
+                .ctx()
+                .with(|ctx| ctx.eval::<bool, _>("globalThis.extra === true"))
+                .expect("inspect marker");
+            assert!(!extra_ran, "the over-budget job ran before failing");
+            assert!(matches!(
+                runtime.load_source("next.js", ""),
+                Err(Error::RuntimeConsumed)
+            ));
+        }
     }
 
     #[test]
