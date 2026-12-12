@@ -96,6 +96,16 @@ pub(crate) struct ServerAddressInfo {
     port: u16,
 }
 
+impl From<SocketAddr> for ServerAddressInfo {
+    fn from(addr: SocketAddr) -> Self {
+        Self {
+            address: addr.ip().to_string(),
+            family: if addr.is_ipv4() { "IPv4" } else { "IPv6" },
+            port: addr.port(),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct NetSocketEntry {
     reader: Arc<AsyncMutex<Option<NetReadHalf>>>,
@@ -1285,6 +1295,14 @@ fn insert_tls_stream(
     Ok(id)
 }
 
+#[cfg(feature = "node-http2")]
+pub(crate) fn register_accepted_tls_stream(
+    state: &Rc<RefCell<OpState>>,
+    stream: tokio_rustls::server::TlsStream<TcpStream>,
+) -> Result<u32, NetOpError> {
+    insert_tls_stream(&net_state(state), TlsStream::Server(stream))
+}
+
 #[op2]
 pub(crate) async fn op_node_tls_connect(
     state: Rc<RefCell<OpState>>,
@@ -1383,20 +1401,9 @@ pub(crate) async fn op_node_tls_upgrade(
     insert_tls_stream(&inner, TlsStream::Client(tls))
 }
 
-#[op2]
-pub(crate) async fn op_node_tls_listen(
-    state: Rc<RefCell<OpState>>,
-    #[string] host: String,
-    port: u16,
-    _backlog: u32,
-    #[serde] opts: TlsListenOpts,
-) -> Result<u32, NetOpError> {
-    let inner = net_state(&state);
-    check_table_cap(
-        &inner.tls_servers,
-        MAX_OPEN_TLS_SERVERS,
-        "maximum open TLS servers reached",
-    )?;
+pub(crate) fn build_tls_server_config(
+    opts: TlsListenOpts,
+) -> Result<rustls::ServerConfig, NetOpError> {
     if opts.passphrase.is_some() {
         return Err(node_err(
             "ERR_OSSL_EVP_BAD_DECRYPT",
@@ -1487,7 +1494,24 @@ pub(crate) async fn op_node_tls_listen(
     if let Some(ref alpns) = opts.alpn_protocols {
         cfg.alpn_protocols = alpns.iter().map(|s| s.as_bytes().to_vec()).collect();
     }
+    Ok(cfg)
+}
 
+#[op2]
+pub(crate) async fn op_node_tls_listen(
+    state: Rc<RefCell<OpState>>,
+    #[string] host: String,
+    port: u16,
+    _backlog: u32,
+    #[serde] opts: TlsListenOpts,
+) -> Result<u32, NetOpError> {
+    let inner = net_state(&state);
+    check_table_cap(
+        &inner.tls_servers,
+        MAX_OPEN_TLS_SERVERS,
+        "maximum open TLS servers reached",
+    )?;
+    let cfg = build_tls_server_config(opts)?;
     let listener = TcpListener::bind((host.as_str(), port))
         .await
         .map_err(|e| io_err("TLS listen failed", &e))?;

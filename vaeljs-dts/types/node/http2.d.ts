@@ -1,19 +1,17 @@
 /**
- * Node-compatible HTTP/2 client APIs (`node:http2`).
+ * Node-compatible HTTP/2 client and server APIs (`node:http2`).
  *
  * Available in `vjs` only (not available in `vjs-lite`). Requires the
  * `node-http2` Cargo feature, which implies `node-compat` and is enabled by
  * default; a `--no-default-features --features node-compat` build omits
- * `node:http2`, so select `node-http2` explicitly to include it. The Phase 1
- * surface is a pure-Rust `h2` client over h2c or TLS. TLS sessions advertise
- * only `h2` and reject a peer that negotiates no ALPN. Server constructors are
- * present but fail closed with `ERR_NOT_IMPLEMENTED`.
+ * `node:http2`, so select `node-http2` explicitly to include it. Servers
+ * accept prior-knowledge h2c or TLS. TLS servers can opt into HTTP/1.1
+ * fallback with `allowHTTP1`; the HTTP/2 client always requires `h2` ALPN.
  *
- * Several Node capabilities are deliberately absent or narrower in Phase 1:
- * `session.settings()` only queries the settings supplied to `connect()`,
- * `session.goaway()` and extended CONNECT are unsupported, server request
- * handling is not implemented, successful PING callbacks receive no echoed
- * payload, and received GOAWAY events expose no last-stream ID or debug data.
+ * Client SETTINGS updates, client-initiated GOAWAY, server push, file
+ * responses, custom PING/GOAWAY payloads, and handshakes on existing sockets
+ * are not supported. Received GOAWAY events expose no last-stream ID or
+ * debug data.
  *
  * @example
  * ```ts
@@ -48,10 +46,30 @@ declare module "node:http2" {
   type StreamReadable = import("node:stream").Readable;
   /** Local alias so interfaces can extend the imported `node:stream` types. @since 0.0.0-alpha.14 */
   type StreamWritable = import("node:stream").Writable;
-  /** Local alias so interfaces can extend the imported `node:net` server. @since 0.0.0-alpha.14 */
-  type NetServer = import("node:net").Server;
-  /** Local alias so interfaces can extend the imported `node:tls` server. @since 0.0.0-alpha.14 */
-  type TlsServer = import("node:tls").Server;
+  type ServerAddress = import("node:net").AddressInfo;
+  type Http1Request = import("node:http").IncomingMessage;
+  type Http1Response = import("node:http").ServerResponse;
+
+  /** HTTP/2 server settings are clamped to bounded decoder and flow-control limits. */
+  export interface ServerOptions {
+    settings?: Settings;
+  }
+
+  /** TLS credentials and ALPN options for the HTTP/2 listener. */
+  export interface SecureServerOptions extends ServerOptions {
+    key?: string | Uint8Array;
+    cert?: string | Uint8Array | Array<string | Uint8Array>;
+    ca?: string | Uint8Array | Array<string | Uint8Array>;
+    /** Encrypted PEM keys are not supported; supplying a passphrase fails closed. */
+    passphrase?: string;
+    requestCert?: boolean;
+    rejectUnauthorized?: boolean;
+    minVersion?: "TLSv1.2" | "TLSv1.3";
+    maxVersion?: "TLSv1.2" | "TLSv1.3";
+    ALPNProtocols?: string[];
+    /** Allow HTTP/1.1 when it is negotiated or the peer did not offer ALPN. */
+    allowHTTP1?: boolean;
+  }
 
   /**
    * Symbol used to mark outgoing request headers as sensitive. Values marked
@@ -204,7 +222,7 @@ declare module "node:http2" {
   export interface Http2SessionSocket {
     /** Whether the transport is encrypted. @since 0.0.0-alpha.14 */
     readonly encrypted: boolean;
-    /** Negotiated ALPN protocol (`"h2"` for TLS, `false` for h2c). @since 0.0.0-alpha.14 */
+    /** `"h2"` for TLS; `"h2c"` (server) or `false` (client) for plaintext. @since 0.0.0-alpha.14 */
     readonly alpnProtocol: string | false;
     /** Remote address, when known. @since 0.0.0-alpha.14 */
     readonly remoteAddress?: string;
@@ -456,13 +474,68 @@ declare module "node:http2" {
     destroy(error?: Error, callback?: () => void): void;
   }
 
-  /**
-   * Server-side HTTP/2 session. At runtime this is the same constructor as
-   * {@link Http2Session}; the distinct declaration exists for Node API parity.
-   *
-   * @since 0.0.0-alpha.14
-   */
-  export class ServerHttp2Session extends Http2Session {}
+  /** Server-side HTTP/2 session emitted on `session`. */
+  export class ServerHttp2Session extends Http2Session {
+    readonly alpnProtocol: "h2" | "h2c";
+    readonly socket: Http2SessionSocket;
+    readonly encrypted: boolean;
+    readonly localSettings: Settings;
+    /** Peer stream limit observed by the connection; other peer parameters are unavailable. */
+    readonly remoteSettings: Pick<Settings, "maxConcurrentStreams">;
+    /**
+     * Snapshots local settings or queues a bounded `initialWindowSize` update.
+     * The callback reports acceptance by the connection, not peer acknowledgment.
+     * @example
+     * ```ts
+     * session.settings({ initialWindowSize: 32768 }, (error) => {
+     *   if (error) session.destroy(error);
+     * });
+     * ```
+     */
+    settings(callback: (error: Error | null, settings?: Settings, duration?: number) => void): void;
+    settings(settings: Pick<Settings, "initialWindowSize">, callback?: (error: Error | null, settings?: Settings, duration?: number) => void): void;
+    /**
+     * Sends a PING; custom payloads are unsupported.
+     * @example
+     * ```ts
+     * session.ping((error, duration) => console.log(error ?? duration));
+     * ```
+     */
+    ping(callback: (error: Error | null, duration?: number, payload?: null) => void): boolean;
+    /**
+     * Stops admitting streams and sends GOAWAY. Code `0` drains existing streams.
+     * @example
+     * ```ts
+     * session.goaway();
+     * ```
+     */
+    goaway(code?: number): void;
+    /**
+     * Gracefully closes after active streams complete.
+     * @example
+     * ```ts
+     * session.close(() => console.log("drained"));
+     * ```
+     */
+    close(callback?: () => void): void;
+    /**
+     * Cancels the session and all active streams.
+     * @example
+     * ```ts
+     * session.destroy();
+     * ```
+     */
+    destroy(error?: Error): void;
+    /**
+     * Observes incoming streams or session lifecycle events.
+     * @example
+     * ```ts
+     * session.on("stream", (stream) => stream.end("ok"));
+     * ```
+     */
+    on(event: "stream", listener: (stream: ServerHttp2Stream, headers: IncomingHttpHeaders, flags: number) => void): this;
+    on(event: string | symbol, listener: (...args: any[]) => void): this;
+  }
 
   /**
    * HTTP/2 stream. Extends the `node:stream` `Duplex` surface at runtime.
@@ -473,7 +546,7 @@ declare module "node:http2" {
     /** Stream id, or `0` before the request headers are sent. @since 0.0.0-alpha.14 */
     readonly id: number;
     /** Session that owns the stream. @since 0.0.0-alpha.14 */
-    readonly session: ClientHttp2Session | null;
+    readonly session: ClientHttp2Session | ServerHttp2Session | null;
     /** Whether the stream was destroyed. @since 0.0.0-alpha.14 */
     readonly destroyed: boolean;
     /** RST_STREAM error code, when the stream was reset. @since 0.0.0-alpha.14 */
@@ -513,74 +586,130 @@ declare module "node:http2" {
   export interface Http2Stream extends StreamDuplex {}
 
   /** Client-side HTTP/2 request/response stream. @since 0.0.0-alpha.14 */
-  export class ClientHttp2Stream extends Http2Stream {}
+  export class ClientHttp2Stream extends Http2Stream {
+    readonly session: ClientHttp2Session | null;
+  }
 
-  /** Server-side HTTP/2 stream. Runtime alias of {@link Http2Stream}. @since 0.0.0-alpha.14 */
-  export class ServerHttp2Stream extends Http2Stream {}
+  /** Bidirectional server-side HTTP/2 stream. */
+  export class ServerHttp2Stream extends Http2Stream {
+    readonly session: ServerHttp2Session;
+    readonly headersSent: boolean;
+    /**
+     * Sends the response head once. `:status` defaults to 200.
+     * @example
+     * ```ts
+     * stream.respond({ ":status": 201, "content-type": "text/plain" });
+     * stream.end("created");
+     * ```
+     */
+    respond(headers?: OutgoingHttpHeaders, options?: { endStream?: boolean; waitForTrailers?: boolean }): void;
+    /**
+     * Sends trailing headers after `wantTrailers` when `waitForTrailers` was set.
+     * @example
+     * ```ts
+     * stream.respond({ ":status": 200 }, { waitForTrailers: true });
+     * stream.once("wantTrailers", () => stream.sendTrailers({ "x-result": "ok" }));
+     * stream.end();
+     * ```
+     */
+    sendTrailers(headers?: OutgoingHttpHeaders): void;
+    /**
+     * File responses are unsupported; throws `ERR_NOT_IMPLEMENTED`.
+     * @example
+     * ```ts
+     * try { stream.respondWithFile("index.html"); } catch { stream.close(); }
+     * ```
+     */
+    respondWithFile(path: string): never;
+  }
 
   /**
-   * `createServer()` result. `listen()` fails closed in Phase 1.
+   * Bounded TCP listener for prior-knowledge HTTP/2.
    *
    * @since 0.0.0-alpha.14
    */
-  export class Http2Server {
+  export class Http2Server<Request = Http2ServerRequest, Response = Http2ServerResponse> {
+    readonly listening: boolean;
     /** Session timeout in milliseconds. @since 0.0.0-alpha.14 */
     timeout: number;
     /** Keep-alive timeout in milliseconds. @since 0.0.0-alpha.14 */
     keepAliveTimeout: number;
-    /** Register a `session` listener. @since 0.0.0-alpha.14 */
+    /**
+     * Observes sessions, streams, compatibility requests, or listener lifecycle.
+     * @example
+     * ```ts
+     * server.on("request", (_request, response) => response.end("ok"));
+     * ```
+     */
     on(event: "session", listener: (session: ServerHttp2Session) => void): this;
-    /** Register a `request` listener. @since 0.0.0-alpha.14 */
-    on(event: "request", listener: (request: Http2ServerRequest, response: Http2ServerResponse) => void): this;
-    /** Register any other event listener. @since 0.0.0-alpha.14 */
+    on(event: "stream", listener: (stream: ServerHttp2Stream, headers: IncomingHttpHeaders, flags: number) => void): this;
+    on(event: "request", listener: (request: Request, response: Response) => void): this;
     on(event: string | symbol, listener: (...args: any[]) => void): this;
     /**
-     * Throws `ERR_NOT_IMPLEMENTED` in Phase 1.
-     *
-     * @since 0.0.0-alpha.14
+     * Listens on a TCP port. Use `0` to allocate an ephemeral port.
+     * @example
+     * ```ts
+     * server.listen(0, "127.0.0.1", () => console.log(server.address()?.port));
+     * ```
      */
-    listen(...args: any[]): never;
-    /** Set the idle timeout; defaults to 120000 ms when omitted. @since 0.0.0-alpha.14 */
-    setTimeout(msecs?: number, callback?: () => void): this;
-  }
-
-  /** The `node:net` `Server` surface exposed by the h2c server shell. @since 0.0.0-alpha.14 */
-  export interface Http2Server extends NetServer {}
-
-  /**
-   * `createSecureServer()` result. `listen()` fails closed in Phase 1.
-   *
-   * @since 0.0.0-alpha.14
-   */
-  export class Http2SecureServer {
-    /** Session timeout in milliseconds. @since 0.0.0-alpha.14 */
-    timeout: number;
-    /** Keep-alive timeout in milliseconds. @since 0.0.0-alpha.14 */
-    keepAliveTimeout: number;
-    /** Register a `request` listener. @since 0.0.0-alpha.14 */
-    on(event: "request", listener: (request: Http2ServerRequest, response: Http2ServerResponse) => void): this;
-    /** Register any other event listener. @since 0.0.0-alpha.14 */
-    on(event: string | symbol, listener: (...args: any[]) => void): this;
+    listen(port?: number, hostname?: string | (() => void), callback?: () => void): this;
+    listen(options: { port?: number; host?: string }, callback?: () => void): this;
     /**
-     * Throws `ERR_NOT_IMPLEMENTED` in Phase 1.
-     *
-     * @since 0.0.0-alpha.14
+     * Returns the bound address, or `null` when not listening.
+     * @example
+     * ```ts
+     * console.log(server.address()?.port);
+     * ```
      */
-    listen(...args: any[]): never;
-    /** Set the idle timeout; defaults to 120000 ms when omitted. @since 0.0.0-alpha.14 */
-    setTimeout(msecs?: number, callback?: () => void): this;
+    address(): ServerAddress | null;
+    /**
+     * Stops accepting connections and cancels active sessions.
+     * @example
+     * ```ts
+     * server.close((error) => { if (error) console.error(error); });
+     * ```
+     */
+    close(callback?: (error?: Error) => void): this;
+    /**
+     * Sets the HTTP/2 session inactivity timeout in milliseconds (120000 by
+     * default, or 0 to disable). By default an idle session is destroyed.
+     * @example
+     * ```ts
+     * server.setTimeout(5000, (session) => session.destroy());
+     * ```
+     */
+    setTimeout(msecs?: number, callback?: (session: ServerHttp2Session) => void): this;
+    /**
+     * Keeps the listener and HTTP/2 sessions referenced.
+     * @example
+     * ```ts
+     * server.ref();
+     * ```
+     */
+    ref(): this;
+    /**
+     * Allows exit when only the listener and unreferenced HTTP/2 sessions remain.
+     * @example
+     * ```ts
+     * server.unref();
+     * ```
+     */
+    unref(): this;
   }
 
-  /** The `node:tls` `Server` surface exposed by the TLS server shell. @since 0.0.0-alpha.14 */
-  export interface Http2SecureServer extends TlsServer {}
+  /** TLS listener with optional HTTP/1.1 ALPN fallback. */
+  export class Http2SecureServer extends Http2Server<Http2ServerRequest | Http1Request, Http2ServerResponse | Http1Response> {}
 
   /**
-   * Incoming HTTP/2 server request shell. Phase 1 cannot produce instances
-   * because server listening is not implemented.
+   * Incoming HTTP/2 request exposed by the compatibility `request` event.
    *
    * @since 0.0.0-alpha.14
    */
   export class Http2ServerRequest {
+    readonly stream: ServerHttp2Stream;
+    readonly socket: Http2SessionSocket;
+    readonly rawHeaders: string[];
+    readonly complete: boolean;
     /** Whether the request was aborted. @since 0.0.0-alpha.14 */
     aborted: boolean;
     /** HTTP version string (`"2.0"`). @since 0.0.0-alpha.14 */
@@ -603,19 +732,63 @@ declare module "node:http2" {
     readonly scheme?: string;
   }
 
-  /** The `node:stream` `Readable` surface of a server request shell. @since 0.0.0-alpha.14 */
+  /** Readable body of a server request. @since 0.0.0-alpha.14 */
   export interface Http2ServerRequest extends StreamReadable {}
 
   /**
-   * Outgoing HTTP/2 server response shell. Only the inherited `Writable`
-   * surface exists in Phase 1: `statusCode`, `writeHead`, and other helpers are
-   * not implemented and are intentionally not declared.
+   * Writable response exposed by the compatibility `request` event.
    *
    * @since 0.0.0-alpha.14
    */
-  export class Http2ServerResponse {}
+  export class Http2ServerResponse {
+    readonly stream: ServerHttp2Stream;
+    readonly socket: Http2SessionSocket;
+    statusCode: number;
+    readonly headersSent: boolean;
+    /**
+     * Sets a header before the response head is sent.
+     * @example
+     * ```ts
+     * response.setHeader("content-type", "text/plain");
+     * ```
+     */
+    setHeader(name: string, value: string | number | readonly string[]): this;
+    /**
+     * Looks up a header by case-insensitive name.
+     * @example
+     * ```ts
+     * console.log(response.getHeader("content-type"));
+     * ```
+     */
+    getHeader(name: string): string | number | readonly string[] | undefined;
+    /**
+     * Removes a header before the response head is sent.
+     * @example
+     * ```ts
+     * response.removeHeader("content-length");
+     * ```
+     */
+    removeHeader(name: string): void;
+    /**
+     * Sends the response head.
+     * @example
+     * ```ts
+     * response.writeHead(201, { "content-type": "text/plain" });
+     * ```
+     */
+    writeHead(statusCode: number, headers?: OutgoingHttpHeaders): this;
+    /**
+     * Queues trailing headers for the end of the response.
+     * @example
+     * ```ts
+     * response.addTrailers({ "x-result": "ok" });
+     * response.end();
+     * ```
+     */
+    addTrailers(headers: OutgoingHttpHeaders): void;
+  }
 
-  /** The `node:stream` `Writable` surface of the server response shell. @since 0.0.0-alpha.14 */
+  /** Writable body of the server response. @since 0.0.0-alpha.14 */
   export interface Http2ServerResponse extends StreamWritable {}
 
   /** The 240 `http2.constants` values provided by this runtime (`HTTP2_HEADER_*`, `HTTP2_METHOD_*`, `HTTP_STATUS_*`, `NGHTTP2_*`, and numeric limit/flag constants). @since 0.0.0-alpha.14 */
@@ -656,7 +829,7 @@ declare module "node:http2" {
    */
   export function getUnpackedSettings(buffer: Uint8Array): Settings;
   /**
-   * Create an h2c server shell. `listen()` fails closed in Phase 1.
+   * Creates a plaintext HTTP/2 server (prior knowledge, not HTTP Upgrade).
    *
    * @example
    * ```ts
@@ -666,13 +839,13 @@ declare module "node:http2" {
    */
   export function createServer(requestListener?: (request: Http2ServerRequest, response: Http2ServerResponse) => void): Http2Server;
   /**
-   * Create an h2c server shell. `listen()` fails closed in Phase 1.
+   * Creates a plaintext HTTP/2 server with bounded initial settings.
    *
    * @since 0.0.0-alpha.14
    */
-  export function createServer(options?: Record<string, unknown>, requestListener?: (request: Http2ServerRequest, response: Http2ServerResponse) => void): Http2Server;
+  export function createServer(options?: ServerOptions, requestListener?: (request: Http2ServerRequest, response: Http2ServerResponse) => void): Http2Server;
   /**
-   * Create an h2 TLS server shell. `listen()` fails closed in Phase 1.
+   * Creates a TLS server. Set `allowHTTP1` to also serve HTTPS/1.1 requests.
    *
    * @example
    * ```ts
@@ -680,7 +853,7 @@ declare module "node:http2" {
    * ```
    * @since 0.0.0-alpha.14
    */
-  export function createSecureServer(options?: Record<string, unknown>, requestListener?: (request: Http2ServerRequest, response: Http2ServerResponse) => void): Http2SecureServer;
+  export function createSecureServer(options?: SecureServerOptions, requestListener?: (request: Http2ServerRequest | Http1Request, response: Http2ServerResponse | Http1Response) => void): Http2SecureServer;
   export function createSecureServer(requestListener: (request: Http2ServerRequest, response: Http2ServerResponse) => void): Http2SecureServer;
   /**
    * Server-side handshake helper.

@@ -823,7 +823,7 @@ const LAZY_GROUP_HTTP_SOURCE: &str = lazy_group_factory!(
         "\n",
         include_str!("js/https.js"),
     ),
-    r#"{ modules: { "node:http": httpMod, "node:https": httpsMod } }"#
+    r#"{ modules: { "node:http": httpMod, "node:https": httpsMod }, internal: { attachHttpConnection } }"#
 );
 
 const LAZY_GROUP_HTTP2_SOURCE: &str = lazy_group_factory!(
@@ -831,6 +831,7 @@ const LAZY_GROUP_HTTP2_SOURCE: &str = lazy_group_factory!(
     const tlsMod = deps._getBuiltin("node:tls");
     const { Readable, Writable, Duplex } = deps._getBuiltin("node:stream");
     const { kReadableState } = deps._getInternal("stream");
+    const attachHttpConnection = (server, socket) => deps._getInternal("http").attachHttpConnection(server, socket);
     const refOpPromise = host.refOpPromise;
     const unrefOpPromise = host.unrefOpPromise;"#,
     include_str!("js/http2.js"),

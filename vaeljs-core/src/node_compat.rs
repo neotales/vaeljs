@@ -6633,6 +6633,16 @@ fn build_v8_node_bootstrap() -> &'static str {
         http2StreamClose: ops.op_node_http2_stream_close,
         http2StreamConsume: ops.op_node_http2_stream_consume,
         http2StreamRelease: ops.op_node_http2_stream_release,
+        http2ServerListen: (hostName, port, settings, tls, allowHTTP1) =>
+            ops.op_node_http2_server_listen(hostName, port, {{
+                settings, tls: tls === null ? null : normalizeTlsOpts(tls), allowHttp1: allowHTTP1,
+            }}),
+        http2ServerNext: ops.op_node_http2_server_next,
+        http2ServerClose: ops.op_node_http2_server_close,
+        http2ServerGoaway: ops.op_node_http2_server_goaway,
+        http2ServerWindow: ops.op_node_http2_server_window,
+        http2ServerRespond: ops.op_node_http2_server_respond,
+        http2ServerTrailers: ops.op_node_http2_server_trailers,
         dnsLookup: ops.op_node_dns_lookup,
         dnsLookupService: ops.op_node_dns_lookup_service,
         dnsGetServers: ops.op_node_dns_get_servers,
