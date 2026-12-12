@@ -1249,7 +1249,7 @@ if (!Object.isFrozen(conn)) throw Error("conn is not frozen");
 if (Object.getPrototypeOf(sftp) !== null) throw Error("conn.sftp prototype is not null");
 if (!Object.isFrozen(sftp)) throw Error("conn.sftp is not frozen");
 const sftpKeys = Object.keys(sftp).sort().join(",");
-if (sftpKeys !== "download,downloadSync,mkdir,mkdirSync,readDir,readDirSync,remove,removeSync,rmdir,rmdirSync,stat,statSync,upload,uploadSync") {{
+if (sftpKeys !== "download,downloadSync,mkdir,mkdirSync,readDir,readDirSync,readFile,readFileSync,readTextFile,readTextFileSync,remove,removeSync,rmdir,rmdirSync,stat,statSync,upload,uploadSync,writeFile,writeFileSync,writeTextFile,writeTextFileSync") {{
     throw Error("unexpected sftp keys: " + sftpKeys);
 }}
 if (sftp.stat.length !== 1 || sftp.readDir.length !== 1 || sftp.mkdir.length !== 1) {{
@@ -1805,6 +1805,8 @@ if (!(exec1.stderr instanceof Uint8Array) || exec1.text() !== "hello-v8" ||
 
 // sftp.mkdir
 conn.sftp.mkdirSync({remote_dir}, {{ mode: 0o750 }});
+{memory_checks}
+await checkMemorySftp(conn, {remote_dir});
 
 // sftp.upload
 const upRes = conn.sftp.uploadSync({local_src}, {remote_file}, {{ mode: 0o640 }});
@@ -1951,6 +1953,7 @@ if (!closedErr || closedErr.code !== "VAEL_SSH_CLOSED") {{
         remote_file = js_string(remote_file.to_str().expect("utf8 remote_file")),
         local_dst = js_string(local_dst.to_str().expect("utf8 local_dst")),
         missing_remote = js_string(missing_remote.to_str().expect("utf8 missing_remote")),
+        memory_checks = include_str!("../../../tests/js/fixtures/ssh-memory.js"),
         payload_len = payload.len(),
     ));
 

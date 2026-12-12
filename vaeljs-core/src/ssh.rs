@@ -757,10 +757,10 @@ fn copy_bytes(
         return Err(type_error());
     };
     let Some(buffer) = view.buffer(scope) else {
-        return Err(argument_error());
+        return Err(type_error());
     };
     if buffer.was_detached() {
-        return Err(argument_error());
+        return Err(type_error());
     }
     if buffer.get_backing_store().is_shared() {
         return Err(type_error());
@@ -773,7 +773,7 @@ fn copy_bytes(
     bytes.try_reserve_exact(length).map_err(|_| limit_error())?;
     bytes.resize(length, 0);
     if view.copy_contents(&mut bytes) != length {
-        return Err(argument_error());
+        return Err(type_error());
     }
     Ok(bytes)
 }
@@ -1292,6 +1292,119 @@ fn parse_download_options<'s>(
 
 struct SshConnectOptionsArg(Result<ConnectOptions, BindingError>);
 
+enum MemoryTransfer {
+    Read {
+        max_bytes: u64,
+        text: bool,
+    },
+    Write {
+        bytes: Vec<u8>,
+        options: vaeljs_std::ssh::SftpWriteOptions,
+    },
+}
+
+impl MemoryTransfer {
+    fn parse<'s>(
+        scope: &v8::PinScope<'s, '_>,
+        request: v8::Local<'s, v8::Value>,
+    ) -> Result<Self, BindingError> {
+        use vaeljs_std::ssh::{MAX_TRANSFER_BYTES, SftpWriteOptions};
+        // The facade constructs this private tuple with own data properties.
+        let request = v8::Local::<v8::Array>::try_from(request).map_err(|_| type_error())?;
+        let options = request.get_index(scope, 0).ok_or_else(type_error)?;
+        let text = request
+            .get_index(scope, 1)
+            .is_some_and(|value| value.is_true());
+        let write = request.length() == 3;
+        let mut parsed = SftpWriteOptions::default();
+        parse_optional_options(scope, options, |_, key, value| {
+            match key {
+                "maxBytes" => {
+                    parsed.max_bytes = optional_integer_in_range(value, 1, MAX_TRANSFER_BYTES)?
+                        .unwrap_or(MAX_TRANSFER_BYTES)
+                }
+                "overwrite" if write => parsed.overwrite = optional_bool(value)?.unwrap_or(true),
+                "mode" if write => {
+                    parsed.mode = optional_integer_in_range(value, 0, 0o7777)?.map(|m| m as u32)
+                }
+                _ => return Err(type_error()),
+            }
+            Ok(())
+        })?;
+        if !write {
+            return Ok(Self::Read {
+                max_bytes: parsed.max_bytes,
+                text,
+            });
+        }
+        let data = request.get_index(scope, 2).ok_or_else(type_error)?;
+        let max = parsed.max_bytes as usize;
+        let bytes = if text {
+            let string = v8::Local::<v8::String>::try_from(data).map_err(|_| type_error())?;
+            copy_string(scope, string, max)?.into_bytes()
+        } else {
+            copy_bytes(scope, data, max)?
+        };
+        Ok(Self::Write {
+            bytes,
+            options: parsed,
+        })
+    }
+
+    fn run(self, conn: &mut Connection, path: &str) -> Result<MemoryOutput, SshError> {
+        match self {
+            Self::Read {
+                max_bytes,
+                text: true,
+            } => conn
+                .sftp_read_text_file(path, max_bytes)
+                .map(MemoryOutput::Text),
+            Self::Read {
+                max_bytes,
+                text: false,
+            } => conn
+                .sftp_read_file(path, max_bytes)
+                .map(MemoryOutput::Bytes),
+            Self::Write { bytes, options } => conn
+                .sftp_write_file(path, &bytes, &options)
+                .map(|()| MemoryOutput::Unit),
+        }
+    }
+}
+
+enum MemoryOutput {
+    Bytes(Vec<u8>),
+    Text(String),
+    Unit,
+}
+
+impl MemoryOutput {
+    fn response<'s>(self, scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Value> {
+        let value = match self {
+            Self::Unit => return ok_unit(scope),
+            Self::Bytes(bytes) => bytes_to_v8(scope, bytes).map(Into::into),
+            Self::Text(text) => v8::String::new(scope, &text).map(Into::into),
+        };
+        match value {
+            Some(value) => ok_value(scope, value),
+            None => failure(scope, limit_error()),
+        }
+    }
+}
+
+struct SshMemoryTransferArg(Result<MemoryTransfer, BindingError>);
+
+impl<'a> FromV8<'a> for SshMemoryTransferArg {
+    type Error = JsErrorBox;
+
+    fn from_v8<'i>(
+        scope: &mut v8::PinScope<'a, 'i>,
+        value: v8::Local<'a, v8::Value>,
+    ) -> Result<Self, Self::Error> {
+        Ok(Self(MemoryTransfer::parse(scope, value)))
+    }
+}
+
 impl<'a> FromV8<'a> for SshConnectOptionsArg {
     type Error = JsErrorBox;
 
@@ -1383,6 +1496,7 @@ impl<'a> FromV8<'a> for SshDownloadOptsArg {
 
 enum SshOpOutcome {
     Unit,
+    Memory(MemoryOutput),
     Connect(ResourceId),
     Exec(ExecOutput, Arc<SshConnInner>),
     Stat(SftpStat),
@@ -1413,6 +1527,7 @@ impl<'a> ToV8<'a> for SshOpOutcome {
     ) -> Result<v8::Local<'a, v8::Value>, Self::Error> {
         let value = match self {
             Self::Unit => ok_unit(scope),
+            Self::Memory(result) => result.response(scope),
             Self::Connect(rid) => {
                 let object = response(scope);
                 set(scope, object, "ok", v8::Boolean::new(scope, true).into());
@@ -2095,6 +2210,47 @@ fn op_vael_ssh_sftp_download_sync<'s, 'i>(
     )
 }
 
+#[op2]
+async fn op_vael_ssh_sftp_memory(
+    state: Rc<RefCell<OpState>>,
+    #[smi] rid: ResourceId,
+    #[scoped] path: SshPathArg,
+    #[scoped] request: SshMemoryTransferArg,
+) -> SshOpOutcome {
+    run_async_conn_op(
+        state,
+        rid,
+        move || {
+            let path = validate_remote_path(path.0?)?;
+            let transfer = request.0?;
+            Ok(move |conn: &mut Connection| transfer.run(conn, &path))
+        },
+        |result, _| SshOpOutcome::Memory(result),
+    )
+    .await
+}
+
+#[op2]
+fn op_vael_ssh_sftp_memory_sync<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: &mut OpState,
+    #[smi] rid: ResourceId,
+    path: v8::Local<'s, v8::Value>,
+    request: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let parsed = read_raw_path(scope, path)
+        .and_then(validate_remote_path)
+        .and_then(|path| Ok((path, MemoryTransfer::parse(scope, request)?)));
+    run_sync_conn_op(
+        scope,
+        state,
+        rid,
+        || parsed,
+        |conn, (path, transfer)| transfer.run(conn, &path),
+        |scope, result, _, _| result.response(scope),
+    )
+}
+
 deno_core::extension!(
     vaeljs_ssh,
     ops = [
@@ -2107,6 +2263,8 @@ deno_core::extension!(
         op_vael_ssh_close_sync,
         op_vael_ssh_is_closed,
         op_vael_ssh_sftp_stat,
+        op_vael_ssh_sftp_memory,
+        op_vael_ssh_sftp_memory_sync,
         op_vael_ssh_sftp_stat_sync,
         op_vael_ssh_sftp_read_dir,
         op_vael_ssh_sftp_read_dir_sync,

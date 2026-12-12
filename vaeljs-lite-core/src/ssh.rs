@@ -595,6 +595,16 @@ fn read_string_inner<'js, T>(
         return Err(Exception::throw_type(ctx, type_msg));
     }
     let raw = ctx.as_raw().as_ptr();
+    // A primitive string's own UTF-16 length is a lower bound on its UTF-8
+    // length. Reject obviously oversized input before allocating a C string.
+    let mut units = 0_i64;
+    // SAFETY: The checked string lives in this context, and `units` is writable.
+    if unsafe { qjs::JS_GetLength(raw, value.as_raw(), &mut units) } < 0 {
+        return Err(rquickjs::Error::Exception);
+    }
+    if units as u64 > max as u64 {
+        return Err(on_too_long(ctx));
+    }
     let mut len: qjs::size_t = 0;
     let ptr = unsafe { qjs::JS_ToCStringLen2(raw, &mut len, value.as_raw(), false) };
     if ptr.is_null() {
@@ -1174,6 +1184,38 @@ fn build_sftp_object<'js>(ctx: &Ctx<'js>, id: u32, conn: &Object<'js>) -> Result
     let sftp_cls = Class::instance(ctx.clone(), SftpBrand(conn.clone()))?;
     let sftp = (*sftp_cls).clone();
     set_null_proto(ctx, &sftp)?;
+    for (name, write, text, asynchronous) in [
+        ("readFile", false, false, true),
+        ("readFileSync", false, false, false),
+        ("readTextFile", false, true, true),
+        ("readTextFileSync", false, true, false),
+        ("writeFile", true, false, true),
+        ("writeFileSync", true, false, false),
+        ("writeTextFile", true, true, true),
+        ("writeTextFileSync", true, true, false),
+    ] {
+        define_sftp_method(
+            ctx,
+            &sftp,
+            name,
+            1 + usize::from(write),
+            move |ctx: Ctx<'js>, args| {
+                let run = |ctx: &Ctx<'js>| {
+                    let work = parse_memory_transfer(ctx, &args, write, text)?;
+                    if asynchronous {
+                        run_async_conn_op(ctx, id, work, memory_output_to_js)
+                    } else {
+                        memory_output_to_js(ctx, run_sync_conn_op(ctx, id, work)?)
+                    }
+                };
+                if asynchronous {
+                    catch_to_rejected_promise(&ctx, run)
+                } else {
+                    run(&ctx)
+                }
+            },
+        )?;
+    }
     define_sftp_method(ctx, &sftp, "stat", 1, move |ctx: Ctx<'js>, args| {
         sftp_stat_async(&ctx, id, args)
     })?;
@@ -1658,6 +1700,86 @@ fn parse_download_args<'js>(
     let remote_path = copy_remote_path(ctx, &args.0[0])?;
     let local_path = copy_local_path(ctx, &args.0[1])?;
     Ok((remote_path, local_path, transfer_opts))
+}
+
+enum MemoryOutput {
+    Bytes(Vec<u8>),
+    Text(String),
+    Unit,
+}
+
+fn memory_output_to_js<'js>(ctx: &Ctx<'js>, output: MemoryOutput) -> Result<Value<'js>> {
+    use rquickjs::IntoJs as _;
+    match output {
+        MemoryOutput::Bytes(bytes) => Ok(TypedArray::<u8>::new(ctx.clone(), bytes)?.into_value()),
+        MemoryOutput::Text(text) => text.into_js(ctx),
+        MemoryOutput::Unit => Ok(Value::new_undefined(ctx.clone())),
+    }
+}
+
+fn parse_memory_transfer<'js>(
+    ctx: &Ctx<'js>,
+    args: &Rest<Value<'js>>,
+    write: bool,
+    text: bool,
+) -> Result<
+    impl FnOnce(&mut Connection) -> std::result::Result<MemoryOutput, SshError> + Send + 'static + use<>,
+> {
+    use vaeljs_std::ssh::{MAX_TRANSFER_BYTES, SftpWriteOptions};
+    let required = 1 + usize::from(write);
+    if !(required..=required + 1).contains(&args.0.len()) {
+        return Err(Exception::throw_type(ctx, "invalid SFTP argument count"));
+    }
+    let path = copy_remote_path(ctx, &args.0[0])?;
+    let mut options = SftpWriteOptions::default();
+    parse_options(
+        ctx,
+        args.0.get(required),
+        "SFTP options must be an object",
+        |ctx, key, value| {
+            match key {
+                "maxBytes" => {
+                    options.max_bytes = optional_int_range(
+                        ctx,
+                        Some(value),
+                        MAX_TRANSFER_BYTES,
+                        1,
+                        MAX_TRANSFER_BYTES,
+                        "maxBytes",
+                    )?
+                }
+                "overwrite" if write => {
+                    options.overwrite =
+                        optional_bool(ctx, Some(value), true, "overwrite must be a boolean")?
+                }
+                "mode" if write => options.mode = optional_mode(ctx, Some(value))?,
+                _ => return Err(Exception::throw_type(ctx, "unknown SFTP file option")),
+            }
+            Ok(())
+        },
+    )?;
+    let bytes = if write {
+        let value = &args.0[1];
+        let max = options.max_bytes as usize;
+        Some(if text {
+            copy_string(ctx, value, "text must be a string", max)?.into_bytes()
+        } else {
+            copy_bytes(ctx, value, "data must be a Uint8Array", max)?
+        })
+    } else {
+        None
+    };
+    Ok(move |conn: &mut Connection| match bytes {
+        Some(bytes) => conn
+            .sftp_write_file(&path, &bytes, &options)
+            .map(|()| MemoryOutput::Unit),
+        None if text => conn
+            .sftp_read_text_file(&path, options.max_bytes)
+            .map(MemoryOutput::Text),
+        None => conn
+            .sftp_read_file(&path, options.max_bytes)
+            .map(MemoryOutput::Bytes),
+    })
 }
 
 fn sftp_stat_async<'js>(ctx: &Ctx<'js>, id: u32, args: Rest<Value<'js>>) -> Result<Value<'js>> {

@@ -568,6 +568,51 @@ fn sshd_sftp_full_roundtrip_limits_atomicity_and_error_recovery() {
     let payload: Vec<u8> = (0..(160 * 1024 + 313))
         .map(|i| ((i * 31 + 7) % 256) as u8)
         .collect();
+    let memory_path = remote_root.join("memory.bin");
+    let memory_path = memory_path.to_str().unwrap();
+    let write_options = vaeljs_std::ssh::SftpWriteOptions {
+        max_bytes: payload.len() as u64,
+        overwrite: false,
+        mode: Some(0o600),
+    };
+    conn.sftp_write_file(memory_path, &payload, &write_options)
+        .unwrap();
+    assert_eq!(
+        fs::metadata(memory_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        conn.sftp_read_file(memory_path, payload.len() as u64)
+            .unwrap(),
+        payload
+    );
+    assert_eq!(
+        conn.sftp_read_file(memory_path, payload.len() as u64 - 1)
+            .unwrap_err()
+            .code(),
+        SshErrorCode::Limit
+    );
+    assert_eq!(
+        conn.sftp_read_text_file(memory_path, payload.len() as u64)
+            .unwrap_err()
+            .code(),
+        SshErrorCode::InvalidUtf8
+    );
+    assert_eq!(
+        conn.sftp_write_file(memory_path, b"replacement", &write_options)
+            .unwrap_err()
+            .code(),
+        SshErrorCode::Sftp
+    );
+    conn.sftp_write_file(memory_path, "café 🌍".as_bytes(), &Default::default())
+        .unwrap();
+    assert_eq!(
+        conn.sftp_read_text_file(memory_path, 10).unwrap(),
+        "café 🌍"
+    );
+    conn.sftp_remove(memory_path).unwrap();
+    assert!(!conn.is_closed());
+
     let local_src = local_dir.join("src.bin");
     {
         let mut f = fs::File::create(&local_src).expect("create local src");

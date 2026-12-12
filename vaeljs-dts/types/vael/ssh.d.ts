@@ -89,6 +89,8 @@ declare module "vael:ssh" {
     | "VAEL_SSH_IO"
     /** SFTP protocol or remote filesystem error. @since 0.0.0-alpha.2 */
     | "VAEL_SSH_SFTP"
+    /** In-memory SFTP text read rejected malformed UTF-8. @since 0.0.0-alpha.16 */
+    | "VAEL_SSH_INVALID_UTF8"
     | "VAEL_SSH_INTERNAL";
 
   /**
@@ -382,16 +384,158 @@ declare module "vael:ssh" {
   }
 
   /**
+   * Options for in-memory SFTP reads.
+   * @since 0.0.0-alpha.16
+   */
+  export interface SftpReadOptions {
+    /** Positive byte limit, up to and defaulting to 64 MiB. @since 0.0.0-alpha.16 */
+    maxBytes?: number;
+  }
+
+  /**
+   * Options for in-memory SFTP writes.
+   * @since 0.0.0-alpha.16
+   */
+  export interface SftpWriteOptions {
+    /** Positive byte limit, up to and defaulting to 64 MiB. @since 0.0.0-alpha.16 */
+    maxBytes?: number;
+    /** Replace existing contents (default `true`). @since 0.0.0-alpha.16 */
+    overwrite?: boolean;
+    /** POSIX creation permissions, subject to server policy. @since 0.0.0-alpha.16 */
+    mode?: number;
+  }
+
+  /**
    * SFTP v3 client scoped to an authenticated `SshConnection`, providing
    * async worker-pool methods and `*Sync` counterparts.
    *
    * Pre-flight validation errors, `"VAEL_SSH_BUSY"`, and SFTP protocol status
    * errors (`"VAEL_SSH_SFTP"`) leave the parent `SshConnection` open. Fatal
    * transport, session, or `sftpTimeoutMs` deadline errors close the connection.
+   * In-memory file methods resolve paths on the server, including symlinks.
    *
    * @since 0.0.0-alpha.2
    */
   export interface SshSftp {
+    /**
+     * Read a remote file into memory using the connection's SFTP deadline.
+     * @throws {TypeError | RangeError} for invalid paths, options, or limits.
+     * @throws {Error} on SFTP or connection failure, or `VAEL_SSH_LIMIT` if the file exceeds `maxBytes`.
+     * @example
+     * ```ts
+     * import type { SshSftp } from "vael:ssh";
+     * async function readConfig(sftp: SshSftp) {
+     *   return await sftp.readFile("config.bin", { maxBytes: 4096 });
+     * }
+     * ```
+     * @since 0.0.0-alpha.16
+     */
+    readFile(remotePath: string, options?: SftpReadOptions): Promise<Uint8Array>;
+
+    /**
+     * Block while reading a remote file into memory.
+     * @throws {TypeError | RangeError} for invalid input.
+     * @throws {Error} on SFTP or connection failure, or `VAEL_SSH_LIMIT` if the file exceeds `maxBytes`.
+     * @example
+     * ```ts
+     * import type { SshSftp } from "vael:ssh";
+     * function readConfig(sftp: SshSftp) {
+     *   return sftp.readFileSync("config.bin", { maxBytes: 4096 });
+     * }
+     * ```
+     * @since 0.0.0-alpha.16
+     */
+    readFileSync(remotePath: string, options?: SftpReadOptions): Uint8Array;
+
+    /**
+     * Read a remote UTF-8 file into memory without replacing invalid sequences.
+     * @throws {TypeError | RangeError} for invalid input.
+     * @throws {Error} on SFTP or connection failure, `VAEL_SSH_LIMIT` for excess bytes, or `VAEL_SSH_INVALID_UTF8` for invalid text.
+     * @example
+     * ```ts
+     * import type { SshSftp } from "vael:ssh";
+     * async function readConfig(sftp: SshSftp) {
+     *   return await sftp.readTextFile("config.toml");
+     * }
+     * ```
+     * @since 0.0.0-alpha.16
+     */
+    readTextFile(remotePath: string, options?: SftpReadOptions): Promise<string>;
+
+    /**
+     * Block while reading a remote file and decoding strict UTF-8.
+     * @throws {TypeError | RangeError} for invalid input.
+     * @throws {Error} on SFTP or connection failure, `VAEL_SSH_LIMIT` for excess bytes, or `VAEL_SSH_INVALID_UTF8` for invalid text.
+     * @example
+     * ```ts
+     * import type { SshSftp } from "vael:ssh";
+     * function readConfig(sftp: SshSftp) {
+     *   return sftp.readTextFileSync("config.toml");
+     * }
+     * ```
+     * @since 0.0.0-alpha.16
+     */
+    readTextFileSync(remotePath: string, options?: SftpReadOptions): string;
+
+    /**
+     * Write a copy of `data` to the remote file without local staging. Not atomic.
+     * @throws {TypeError | RangeError} for invalid input or a detached/shared buffer.
+     * @throws {Error} on SFTP or connection failure, or `VAEL_SSH_LIMIT` if data exceeds `maxBytes`.
+     * @example
+     * ```ts
+     * import type { SshSftp } from "vael:ssh";
+     * async function writeConfig(sftp: SshSftp, data: Uint8Array) {
+     *   await sftp.writeFile("config.bin", data, { overwrite: false });
+     * }
+     * ```
+     * @since 0.0.0-alpha.16
+     */
+    writeFile(remotePath: string, data: Uint8Array, options?: SftpWriteOptions): Promise<void>;
+
+    /**
+     * Block while writing bytes to the remote file. Not atomic.
+     * @throws {TypeError | RangeError} for invalid input or a detached/shared buffer.
+     * @throws {Error} on SFTP or connection failure, or `VAEL_SSH_LIMIT` if data exceeds `maxBytes`.
+     * @example
+     * ```ts
+     * import type { SshSftp } from "vael:ssh";
+     * function writeConfig(sftp: SshSftp, data: Uint8Array) {
+     *   sftp.writeFileSync("config.bin", data, { overwrite: false });
+     * }
+     * ```
+     * @since 0.0.0-alpha.16
+     */
+    writeFileSync(remotePath: string, data: Uint8Array, options?: SftpWriteOptions): void;
+
+    /**
+     * Encode UTF-8 and write text to the remote file. Not atomic.
+     * @throws {TypeError | RangeError} for invalid input.
+     * @throws {Error} on SFTP or connection failure, invalid Unicode, or `VAEL_SSH_LIMIT` if encoded text exceeds `maxBytes`.
+     * @example
+     * ```ts
+     * import type { SshSftp } from "vael:ssh";
+     * async function writeConfig(sftp: SshSftp) {
+     *   await sftp.writeTextFile("config.toml", "enabled = true\n", { mode: 0o600 });
+     * }
+     * ```
+     * @since 0.0.0-alpha.16
+     */
+    writeTextFile(remotePath: string, text: string, options?: SftpWriteOptions): Promise<void>;
+
+    /**
+     * Block while encoding UTF-8 and writing text to the remote file. Not atomic.
+     * @throws {TypeError | RangeError} for invalid input.
+     * @throws {Error} on SFTP or connection failure, invalid Unicode, or `VAEL_SSH_LIMIT` if encoded text exceeds `maxBytes`.
+     * @example
+     * ```ts
+     * import type { SshSftp } from "vael:ssh";
+     * function writeConfig(sftp: SshSftp) {
+     *   sftp.writeTextFileSync("config.toml", "enabled = true\n", { mode: 0o600 });
+     * }
+     * ```
+     * @since 0.0.0-alpha.16
+     */
+    writeTextFileSync(remotePath: string, text: string, options?: SftpWriteOptions): void;
     /**
      * Asynchronously query metadata (following symbolic links) for a remote path.
      *

@@ -281,6 +281,16 @@ pub(crate) fn validate_transfer_options(options: &SftpTransferOptions) -> Result
     Ok(())
 }
 
+fn validate_memory_limit(max_bytes: u64) -> Result<(), SshError> {
+    if max_bytes == 0 {
+        return Err(SshError::argument("maxBytes must be at least 1"));
+    }
+    if max_bytes > super::MAX_TRANSFER_BYTES {
+        return Err(SshError::limit("maxBytes exceeds the in-memory SFTP limit"));
+    }
+    Ok(())
+}
+
 fn sftp_stat_from_attrs(attrs: &SftpAttributes) -> SftpStat {
     const S_IFMT: u32 = 0o170_000;
     const S_IFREG: u32 = 0o100_000;
@@ -442,6 +452,115 @@ pub(crate) fn stat(
             .stat(remote_path)
             .map_err(|err| classify_sftp_error(err, sftp.transport_mut()))?;
         Ok(sftp_stat_from_attrs(&attrs))
+    })
+}
+
+/// Close a remotely opened handle on success and recoverable failures. Only
+/// a broken session (including a failed close exchange) supersedes an error.
+fn with_remote_handle<R>(
+    sftp: &mut SftpClient<&mut SftpChannelStream<'_>>,
+    path: &str,
+    flags: SftpOpenFlags,
+    attrs: &SftpAttributes,
+    op: impl FnOnce(&mut SftpClient<&mut SftpChannelStream<'_>>, &SftpHandle) -> Result<R, OpError>,
+) -> Result<R, OpError> {
+    let handle = sftp
+        .open_with_attributes(path, flags, attrs)
+        .map_err(|err| classify_sftp_error(err, sftp.transport_mut()))?;
+    let result = op(sftp, &handle);
+    if !matches!(result, Err(OpError::Fatal(_))) {
+        close_remote_handle(sftp, handle)?;
+    }
+    result
+}
+
+pub(crate) fn read_file(
+    active: &mut Option<ActiveConnection>,
+    timeout: Duration,
+    path: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, SshError> {
+    if active.is_none() {
+        return Err(SshError::Closed);
+    }
+    validate_remote_path(path)?;
+    validate_memory_limit(max_bytes)?;
+    run_sftp_session(active, timeout, |sftp| {
+        with_remote_handle(
+            sftp,
+            path,
+            SftpOpenFlags::READ,
+            &SftpAttributes::new(),
+            |sftp, handle| {
+                let limit = || OpError::NonFatal(SshError::limit("remote file exceeds maxBytes"));
+                let mut bytes = Vec::new();
+                loop {
+                    // Probe one byte beyond the budget to distinguish exact size
+                    // from overflow, even if remote size metadata is stale.
+                    let remaining = max_bytes - bytes.len() as u64;
+                    let request = (remaining + 1).min(SFTP_CHUNK_SIZE as u64) as u32;
+                    let reply = sftp
+                        .read(handle, bytes.len() as u64, request)
+                        .map_err(|err| classify_sftp_error(err, sftp.transport_mut()))?;
+                    let SftpReadResult::Data(chunk) = reply else {
+                        return Ok(bytes);
+                    };
+                    if chunk.is_empty() {
+                        return Ok(bytes);
+                    }
+                    if chunk.len() as u64 > remaining {
+                        return Err(limit());
+                    }
+                    let required = bytes.len() + chunk.len();
+                    if required > bytes.capacity() {
+                        let target = required.max(bytes.capacity() * 2).min(max_bytes as usize);
+                        bytes
+                            .try_reserve_exact(target - bytes.len())
+                            .map_err(|_| OpError::NonFatal(SshError::default_limit()))?;
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+            },
+        )
+    })
+}
+
+pub(crate) fn write_file(
+    active: &mut Option<ActiveConnection>,
+    timeout: Duration,
+    path: &str,
+    bytes: &[u8],
+    opts: &super::SftpWriteOptions,
+) -> Result<(), SshError> {
+    if active.is_none() {
+        return Err(SshError::Closed);
+    }
+    validate_remote_path(path)?;
+    validate_memory_limit(opts.max_bytes)?;
+    if bytes.len() as u64 > opts.max_bytes {
+        return Err(SshError::limit("data exceeds maxBytes"));
+    }
+    if opts.mode.is_some_and(|mode| mode > 0o7777) {
+        return Err(SshError::argument("mode exceeds the POSIX permission bits"));
+    }
+    let flags = SftpOpenFlags::WRITE
+        | SftpOpenFlags::CREAT
+        | if opts.overwrite {
+            SftpOpenFlags::TRUNC
+        } else {
+            SftpOpenFlags::EXCL
+        };
+    let attrs = SftpAttributes::new().with_permissions(opts.mode);
+    run_sftp_session(active, timeout, |sftp| {
+        with_remote_handle(sftp, path, flags, &attrs, |sftp, handle| {
+            let mut offset = 0;
+            for chunk in bytes.chunks(SFTP_CHUNK_SIZE) {
+                sftp.write(handle, offset, chunk)
+                    .map_err(|err| classify_sftp_error(err, sftp.transport_mut()))?;
+                offset += chunk.len() as u64;
+            }
+            Ok(())
+        })
     })
 }
 

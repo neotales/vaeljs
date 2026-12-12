@@ -405,6 +405,29 @@ impl Connection {
         self.active.is_none()
     }
 
+    /// Reads a remote file into memory without creating a local file.
+    /// `max_bytes` must be in `1..=MAX_TRANSFER_BYTES`.
+    pub fn sftp_read_file(&mut self, path: &str, max_bytes: u64) -> Result<Vec<u8>, SshError> {
+        let result = sftp::read_file(&mut self.active, self.sftp_timeout, path, max_bytes);
+        self.finish_sftp(result)
+    }
+
+    /// Like `sftp_read_file`, but rejects invalid UTF-8 without closing the connection.
+    pub fn sftp_read_text_file(&mut self, path: &str, max_bytes: u64) -> Result<String, SshError> {
+        String::from_utf8(self.sftp_read_file(path, max_bytes)?).map_err(|_| SshError::InvalidUtf8)
+    }
+
+    /// Writes bytes directly to a remote file. A failure after opening may leave partial data.
+    pub fn sftp_write_file(
+        &mut self,
+        path: &str,
+        bytes: &[u8],
+        options: &super::SftpWriteOptions,
+    ) -> Result<(), SshError> {
+        let result = sftp::write_file(&mut self.active, self.sftp_timeout, path, bytes, options);
+        self.finish_sftp(result)
+    }
+
     /// Returns a cloneable [`ShutdownHandle`] that can abortively shut down
     /// this connection's TCP socket from another thread while an operation is
     /// in flight.

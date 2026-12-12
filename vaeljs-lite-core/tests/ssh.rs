@@ -1593,6 +1593,8 @@ if (Object.getPrototypeOf(conn.sftp) !== null || !Object.isFrozen(conn.sftp)) {{
 }}
 
 conn.sftp.mkdirSync({remote_dir}, {{ mode: 0o750 }});
+{memory_checks}
+await checkMemorySftp(conn, {remote_dir});
 const dirStat = conn.sftp.statSync({remote_dir});
 if (!dirStat.isDir || dirStat.isFile || dirStat.isSymlink) throw Error("dir stat flags");
 if (!Object.isFrozen(dirStat) || Object.getPrototypeOf(dirStat) !== null) {{
@@ -1779,6 +1781,7 @@ if (!explicitConn.closed) throw Error("async conn.close() did not mark connectio
             local_dst = js_string(local_dst.to_str().expect("utf8 local_dst")),
             local_too_big = js_string(local_too_big.to_str().expect("utf8 local_too_big")),
             remote_missing = js_string(remote_missing.to_str().expect("utf8 remote_missing")),
+            memory_checks = include_str!("../../tests/js/fixtures/ssh-memory.js"),
             payload_len = payload.len(),
         ));
 

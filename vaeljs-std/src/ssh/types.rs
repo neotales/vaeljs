@@ -65,6 +65,9 @@ pub const DEFAULT_SFTP_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Hard upper bound on `max_bytes` for SFTP file transfers (512 MiB).
 pub const HARD_MAX_SFTP_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Hard ceiling for in-memory SFTP transfers (64 MiB per operation).
+pub const MAX_TRANSFER_BYTES: u64 = DEFAULT_SFTP_MAX_BYTES;
+
 /// Maximum number of entries returned by [`crate::ssh::Connection::sftp_read_dir`].
 pub const MAX_SFTP_DIR_ENTRIES: usize = 100_000;
 
@@ -557,6 +560,27 @@ pub struct SftpTransferOptions {
     pub mode: Option<u32>,
     /// Whether symbolic links are followed on the local/remote source path.
     pub follow_symlinks: bool,
+}
+
+/// Options for an in-memory SFTP write.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SftpWriteOptions {
+    /// Maximum UTF-8 or binary byte length (`1..=MAX_TRANSFER_BYTES`).
+    pub max_bytes: u64,
+    /// Whether to replace the contents of an existing destination.
+    pub overwrite: bool,
+    /// POSIX permission bits sent to the server when opening a new file.
+    pub mode: Option<u32>,
+}
+
+impl Default for SftpWriteOptions {
+    fn default() -> Self {
+        Self {
+            max_bytes: MAX_TRANSFER_BYTES,
+            overwrite: true,
+            mode: None,
+        }
+    }
 }
 
 impl Default for SftpTransferOptions {
