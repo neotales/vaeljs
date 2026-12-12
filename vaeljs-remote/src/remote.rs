@@ -130,6 +130,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_REMOTE_MODULES: usize = 256;
 /// Default maximum aggregate remote body bytes loaded by one runtime.
 const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_NPM_MAX_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 /// Default maximum HTTP requests one runtime may make, including retries and
 /// redirects.
 const DEFAULT_MAX_REQUESTS: usize = 512;
@@ -270,7 +271,7 @@ pub enum RemoteError {
 pub struct RemoteOptions {
     timeout: Duration,
     max_module_bytes: usize,
-    max_total_bytes: usize,
+    max_total_bytes: Option<usize>,
     max_remote_modules: usize,
     max_requests: usize,
     max_redirects: u32,
@@ -283,7 +284,7 @@ impl Default for RemoteOptions {
         Self {
             timeout: DEFAULT_TIMEOUT,
             max_module_bytes: DEFAULT_MAX_MODULE_BYTES,
-            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
+            max_total_bytes: None,
             max_remote_modules: DEFAULT_MAX_REMOTE_MODULES,
             max_requests: DEFAULT_MAX_REQUESTS,
             max_redirects: DEFAULT_MAX_REDIRECTS,
@@ -323,11 +324,10 @@ impl RemoteOptions {
 
     /// Sets the aggregate remote body limit for one runtime, in bytes.
     ///
-    /// Every distinct remote module body loaded by the runtime counts once,
-    /// including a body served from the cache. The entry module counts. A zero
-    /// limit rejects the first non-empty module.
+    /// Each accepted body counts, including cache replays, entry modules and
+    /// npm registry responses. A zero limit rejects the first non-empty body.
     pub fn with_max_total_bytes(mut self, max_total_bytes: usize) -> Self {
-        self.max_total_bytes = max_total_bytes;
+        self.max_total_bytes = Some(max_total_bytes);
         self
     }
 
@@ -392,7 +392,7 @@ impl RemoteOptions {
 
     /// Returns the aggregate remote body limit, in bytes.
     pub fn max_total_bytes(&self) -> usize {
-        self.max_total_bytes
+        self.max_total_bytes.unwrap_or(DEFAULT_MAX_TOTAL_BYTES)
     }
 
     /// Returns how many distinct remote modules one runtime may load.
@@ -591,6 +591,7 @@ pub trait RemoteTransport: Send + Sync {
 struct RemoteBudget {
     modules: AtomicUsize,
     bytes: AtomicUsize,
+    npm_bytes: AtomicUsize,
     requests: AtomicUsize,
 }
 
@@ -605,6 +606,7 @@ impl RemoteBudget {
         options: &'a RemoteOptions,
         charge_module: bool,
         retain_on_error: bool,
+        npm_defaults: bool,
     ) -> Result<Admission<'a>, RemoteError> {
         if charge_module {
             let modules = self.modules.fetch_add(1, Ordering::SeqCst) + 1;
@@ -617,7 +619,17 @@ impl RemoteBudget {
         }
         Ok(Admission {
             budget: self,
-            options,
+            bytes: if npm_defaults {
+                &self.npm_bytes
+            } else {
+                &self.bytes
+            },
+            byte_limit: if npm_defaults {
+                DEFAULT_NPM_MAX_TOTAL_BYTES
+            } else {
+                options.max_total_bytes()
+            },
+            count_cached_bytes: !npm_defaults,
             module_charged: charge_module,
             retain_on_error,
             committed: false,
@@ -639,7 +651,9 @@ impl RemoteBudget {
 /// A module admitted into the graph but not yet charged for its body.
 struct Admission<'a> {
     budget: &'a RemoteBudget,
-    options: &'a RemoteOptions,
+    bytes: &'a AtomicUsize,
+    byte_limit: usize,
+    count_cached_bytes: bool,
     module_charged: bool,
     /// Failed imports keep their distinct-attempt slot; failed entry
     /// preflights do not.
@@ -650,27 +664,28 @@ struct Admission<'a> {
 impl Admission<'_> {
     /// Returns how many more body bytes the graph may accept.
     fn remaining_bytes(&self) -> usize {
-        self.options
-            .max_total_bytes
-            .saturating_sub(self.budget.bytes.load(Ordering::SeqCst))
+        self.byte_limit
+            .saturating_sub(self.bytes.load(Ordering::SeqCst))
     }
 
     /// Charges the body bytes. On failure the admission is rolled back and the
     /// caller must not publish the cache entry.
     fn commit(&mut self, bytes: usize) -> Result<(), RemoteError> {
-        let total = self
-            .budget
-            .bytes
-            .fetch_add(bytes, Ordering::SeqCst)
-            .saturating_add(bytes);
-        if total > self.options.max_total_bytes {
-            self.budget.bytes.fetch_sub(bytes, Ordering::SeqCst);
-            return Err(RemoteError::TotalByteLimitExceeded {
-                limit: self.options.max_total_bytes,
-            });
-        }
+        self.bytes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |total| {
+                total
+                    .checked_add(bytes)
+                    .filter(|&next| next <= self.byte_limit)
+            })
+            .map_err(|_| RemoteError::TotalByteLimitExceeded {
+                limit: self.byte_limit,
+            })?;
         self.committed = true;
         Ok(())
+    }
+
+    fn commit_cached(&mut self, bytes: usize) -> Result<(), RemoteError> {
+        self.commit(if self.count_cached_bytes { bytes } else { 0 })
     }
 }
 
@@ -689,6 +704,7 @@ pub type Redactions = Arc<Mutex<BTreeSet<String>>>;
 #[derive(Clone)]
 pub struct RemoteClient {
     options: RemoteOptions,
+    npm_defaults: bool,
     transport: Arc<dyn RemoteTransport>,
     cache: Option<Arc<Cache>>,
     budget: Arc<RemoteBudget>,
@@ -712,6 +728,7 @@ impl RemoteClient {
         let dns_timeout = options.timeout.min(DEFAULT_DNS_TIMEOUT);
         Self {
             options,
+            npm_defaults: false,
             transport: Arc::new(UreqTransport::new_with_dns_timeout(
                 allow_private_ips,
                 dns_timeout,
@@ -736,6 +753,7 @@ impl RemoteClient {
             .map(|dir| Arc::new(Cache::new(dir.clone())));
         Self {
             options,
+            npm_defaults: false,
             transport,
             cache,
             budget: Arc::new(RemoteBudget::default()),
@@ -743,6 +761,18 @@ impl RemoteClient {
             local_revision: Arc::new(AtomicU64::new(0)),
             redactions: Arc::new(Mutex::new(BTreeSet::new())),
         }
+    }
+
+    /// Uses the npm registry's default 128 MiB transfer budget. It accumulates
+    /// across clones and registry requests made by this client. Cache hits
+    /// (including 304 revalidation) still obey the per-body limit but do not
+    /// spend transfer bytes. Request and module limits remain shared with
+    /// ordinary remote fetches. An explicit total-byte limit keeps the shared
+    /// accounting, including cache replays, unchanged.
+    #[must_use]
+    pub fn for_npm_registry(mut self) -> Self {
+        self.npm_defaults = self.options.max_total_bytes.is_none();
+        self
     }
 
     /// Refunds one committed module after a preflight failure.
@@ -762,6 +792,7 @@ impl RemoteClient {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        // Entry mode always charges the ordinary module-byte counter.
         self.budget.bytes.fetch_sub(bytes, Ordering::SeqCst);
     }
 
@@ -999,9 +1030,12 @@ impl RemoteClient {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains(&key);
-        let mut admission = self
-            .budget
-            .admit(&self.options, !already_attempted, !entry_mode)?;
+        let mut admission = self.budget.admit(
+            &self.options,
+            !already_attempted,
+            !entry_mode,
+            self.npm_defaults && !entry_mode,
+        )?;
         if !already_attempted {
             self.attempted
                 .lock()
@@ -1092,7 +1126,7 @@ impl RemoteClient {
                 && cached.is_fresh(now)
             {
                 self.record_url(&current)?;
-                admission.commit(cached.body.len())?;
+                admission.commit_cached(cached.body.len())?;
                 if redirects > 0 && current != initial {
                     if redirect_no_store {
                         if let (Some(gen0), Some(cache)) =
@@ -1196,7 +1230,7 @@ impl RemoteClient {
                     last_modified: response.last_modified,
                 };
                 self.record_url(&current)?;
-                admission.commit(cached.body.len())?;
+                admission.commit_cached(cached.body.len())?;
                 let expected_representation = cached.representation.clone();
                 if let (Some(generation), Some(cache)) =
                     (request_generation.as_deref(), &self.cache)

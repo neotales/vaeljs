@@ -477,7 +477,7 @@ impl RemoteNpmRegistry {
         Self {
             origin: trimmed,
             origin_overridden,
-            client,
+            client: client.for_npm_registry(),
             limits: NpmLimits::default(),
             npmrc: NpmrcConfig::default(),
         }
@@ -503,7 +503,7 @@ impl RemoteNpmRegistry {
         Self {
             origin: effective_origin,
             origin_overridden,
-            client,
+            client: client.for_npm_registry(),
             limits: NpmLimits::default(),
             npmrc,
         }

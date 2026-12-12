@@ -2748,6 +2748,70 @@ fn packument_fetch_sends_abbreviated_accept_and_tarball_does_not() {
 }
 
 #[test]
+fn npm_registry_default_budget_separates_network_from_cache_replays() {
+    use std::io::{self, Read};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use vaeljs_npm::{DEFAULT_REGISTRY_ORIGIN, RemoteNpmRegistry};
+    use vaeljs_remote::{
+        RemoteClient, RemoteOptions, RemoteRequest, RemoteResponse, RemoteTransport,
+    };
+
+    const MIB: usize = 1024 * 1024;
+    struct Blobs(AtomicUsize);
+    impl RemoteTransport for Blobs {
+        fn get(&self, _: &RemoteRequest<'_>) -> Result<RemoteResponse, String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(RemoteResponse {
+                status: 200,
+                location: None,
+                declared_length: Some(16 * MIB as u64),
+                etag: None,
+                last_modified: None,
+                cache_control: Some("max-age=3600".into()),
+                date: None,
+                age: None,
+                content_type: None,
+                body: Box::new(io::repeat(42).take(16 * MIB as u64)),
+            })
+        }
+    }
+
+    let cache = tempfile::tempdir().unwrap();
+    let blobs = Arc::new(Blobs(AtomicUsize::new(0)));
+    let options = RemoteOptions::new().with_cache_dir(cache.path());
+    let client = RemoteClient::with_transport(options.clone(), blobs.clone());
+    let registry = RemoteNpmRegistry::with_client(DEFAULT_REGISTRY_ORIGIN, client.clone());
+    let first = "https://registry.npmjs.org/fixture/-/first.tgz";
+    assert_eq!(registry.fetch_tarball(first, "").unwrap().len(), 16 * MIB);
+    for _ in 0..8 {
+        registry.fetch_tarball(first, "").unwrap();
+    }
+    assert_eq!(blobs.0.load(Ordering::Relaxed), 1);
+    for index in 1..8 {
+        let url = format!("https://registry.npmjs.org/fixture/-/{index}.tgz");
+        registry.fetch_tarball(&url, "").unwrap();
+    }
+    let excess = "https://registry.npmjs.org/fixture/-/excess.tgz";
+    let error = registry.fetch_tarball(excess, "").unwrap_err();
+    assert!(
+        error.to_string().contains("0 byte remaining graph budget"),
+        "{error}"
+    );
+    // A registry budget does not reduce the default budget for HTTPS modules.
+    client.fetch(&url::Url::parse(excess).unwrap()).unwrap();
+
+    let explicit = RemoteNpmRegistry::with_client(
+        DEFAULT_REGISTRY_ORIGIN,
+        RemoteClient::with_transport(options.with_max_total_bytes(16 * MIB), blobs),
+    );
+    explicit.fetch_tarball(first, "").unwrap();
+    let error = explicit.fetch_tarball(first, "").unwrap_err();
+    assert!(error.to_string().contains("16777216"), "{error}");
+}
+
+#[test]
 fn packument_406_retries_without_accept_and_unexpected_content_type_fails() {
     use std::io::Cursor;
     use std::sync::{Arc, Mutex};
@@ -2794,7 +2858,7 @@ fn packument_406_retries_without_accept_and_unexpected_content_type_fails() {
             ScriptedReply {
                 status: 406,
                 content_type: Some("application/json".to_owned()),
-                body: Vec::new(),
+                body: b"unsupported representation".to_vec(),
             },
             ScriptedReply {
                 status: 200,
@@ -2804,7 +2868,14 @@ fn packument_406_retries_without_accept_and_unexpected_content_type_fails() {
         ]),
         seen: Mutex::new(Vec::new()),
     });
-    let client = RemoteClient::with_transport(RemoteOptions::new().without_cache(), script.clone());
+    let client = RemoteClient::with_transport(
+        RemoteOptions::new()
+            .without_cache()
+            .with_max_total_bytes(script.responses.lock().unwrap()[1].body.len())
+            .with_max_remote_modules(1)
+            .with_max_requests(2),
+        script.clone(),
+    );
     let registry = RemoteNpmRegistry::with_client("https://registry.npmjs.org", client);
     registry
         .fetch_packument(&PackageName::parse("pkg").unwrap())
