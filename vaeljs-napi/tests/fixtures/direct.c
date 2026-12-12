@@ -1,7 +1,5 @@
 #include "napi.h"
 #include <assert.h>
-#include <pthread.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -10,7 +8,49 @@
 } } while (0)
 #define METHOD(name, callback) { name, NULL, callback, NULL, NULL, NULL, 0, NULL }
 
-static _Atomic int cleanups, wraps, buffers, instances, aborted;
+#ifdef _WIN32
+typedef DWORD thread_id;
+typedef HANDLE thread_handle;
+typedef volatile LONG atomic_count;
+#define THREAD_RESULT DWORD WINAPI
+#define THREAD_DONE 0
+#define current_thread() GetCurrentThreadId()
+#define same_thread(a, b) ((a) == (b))
+#define increment_count(count) ((void)InterlockedIncrement(&(count)))
+#define read_count(count) ((int)InterlockedExchangeAdd(&(count), 0))
+
+static void start_thread(thread_handle *handle, LPTHREAD_START_ROUTINE run, void *data) {
+    *handle = CreateThread(NULL, 0, run, data, 0, NULL);
+    assert(*handle != NULL);
+}
+
+static void join_thread(thread_handle handle) {
+    assert(WaitForSingleObject(handle, INFINITE) == WAIT_OBJECT_0);
+    assert(CloseHandle(handle));
+}
+#else
+#include <pthread.h>
+#include <stdatomic.h>
+typedef pthread_t thread_id;
+typedef pthread_t thread_handle;
+typedef _Atomic int atomic_count;
+#define THREAD_RESULT void *
+#define THREAD_DONE NULL
+#define current_thread() pthread_self()
+#define same_thread(a, b) pthread_equal((a), (b))
+#define increment_count(count) ((void)atomic_fetch_add(&(count), 1))
+#define read_count(count) atomic_load(&(count))
+
+static void start_thread(thread_handle *handle, void *(*run)(void *), void *data) {
+    assert(pthread_create(handle, NULL, run, data) == 0);
+}
+
+static void join_thread(thread_handle handle) {
+    assert(pthread_join(handle, NULL) == 0);
+}
+#endif
+
+static atomic_count cleanups, wraps, buffers, instances, aborted;
 static unsigned char *aliased;
 
 static napi_value integer(napi_env env, int x) {
@@ -21,11 +61,12 @@ static napi_value integer(napi_env env, int x) {
 
 static napi_value label(napi_env env) {
     napi_value value;
-    OK(napi_create_string_utf8(env, "native café", (size_t)-1, &value));
+    OK(napi_create_string_utf8(env, "native caf\xc3\xa9", (size_t)-1, &value));
     return value;
 }
 
 static napi_value sync_values(napi_env env, napi_callback_info info) {
+    static const uint16_t utf16_sample[3] = {0x2603, 0xd83d, 0xde42};
     napi_value arg, result, array, escaped, utf16, discard;
     uint16_t units[5];
     int32_t number;
@@ -42,7 +83,7 @@ static napi_value sync_values(napi_env env, napi_callback_info info) {
     OK(napi_close_handle_scope(env, scope));
     OK(napi_create_array(env, &array));
     OK(napi_set_element(env, array, 0, label(env)));
-    OK(napi_create_string_utf16(env, (uint16_t[]){0x2603, 0xd83d, 0xde42}, 3, &utf16));
+    OK(napi_create_string_utf16(env, utf16_sample, 3, &utf16));
     OK(napi_get_value_string_utf16(env, utf16, units, 5, &len));
     assert(len == 3 && units[0] == 0x2603 && units[2] == 0xde42 && !units[3]);
     OK(napi_set_element(env, array, 1, utf16));
@@ -57,7 +98,7 @@ static void wrapped(napi_env env, void *data, void *hint) {
     (void)hint;
     assert(env != NULL);
     free(data);
-    wraps++;
+    increment_count(wraps);
 }
 
 static napi_value counter(napi_env env, napi_callback_info info) {
@@ -83,7 +124,7 @@ static void buffer_free(napi_env env, void *data, void *hint) {
     assert(data == hint);
     assert(((unsigned char *)data)[1] == 19);
     free(data);
-    buffers++;
+    increment_count(buffers);
 }
 
 static napi_value buffer(napi_env env, napi_callback_info info) {
@@ -143,7 +184,7 @@ static napi_value reject(napi_env env, napi_callback_info info) {
 }
 
 struct work {
-    pthread_t owner;
+    thread_id owner;
     napi_async_work work;
     napi_deferred deferred;
     int result;
@@ -151,7 +192,7 @@ struct work {
 
 static void execute(napi_env env, void *data) {
     struct work *job = data;
-    assert(!pthread_equal(job->owner, pthread_self()));
+    assert(!same_thread(job->owner, current_thread()));
     napi_value invalid;
     assert(napi_get_undefined(env, &invalid) == 23);
     job->result = 73;
@@ -159,7 +200,7 @@ static void execute(napi_env env, void *data) {
 
 static void complete(napi_env env, int status, void *data) {
     struct work *job = data;
-    assert(pthread_equal(job->owner, pthread_self()));
+    assert(same_thread(job->owner, current_thread()));
     assert(status == 0);
     OK(napi_resolve_deferred(env, job->deferred, integer(env, job->result)));
     OK(napi_delete_async_work(env, job->work));
@@ -171,7 +212,7 @@ static napi_value work(napi_env env, napi_callback_info info) {
     napi_value promise;
     struct work *job = calloc(1, sizeof(*job));
     assert(job != NULL);
-    job->owner = pthread_self();
+    job->owner = current_thread();
     OK(napi_create_promise(env, &job->deferred, &promise));
     OK(napi_create_async_work(env, NULL, label(env), execute, complete, job, &job->work));
     OK(napi_queue_async_work(env, job->work));
@@ -179,22 +220,23 @@ static napi_value work(napi_env env, napi_callback_info info) {
 }
 
 struct thread {
-    pthread_t owner, worker;
+    thread_id owner;
+    thread_handle worker;
     napi_threadsafe_function function;
 };
 
-static void *produce(void *data) {
+static THREAD_RESULT produce(void *data) {
     struct thread *thread = data;
-    assert(!pthread_equal(thread->owner, pthread_self()));
+    assert(!same_thread(thread->owner, current_thread()));
     OK(napi_call_threadsafe_function(thread->function, NULL, 0));
     OK(napi_release_threadsafe_function(thread->function, 0));
-    return NULL;
+    return THREAD_DONE;
 }
 
 static void consume(napi_env env, napi_value cb, void *context, void *unused) {
     (void)unused;
     struct thread *thread = context;
-    assert(pthread_equal(thread->owner, pthread_self()));
+    assert(same_thread(thread->owner, current_thread()));
     napi_value recv, value = integer(env, 99);
     OK(napi_get_undefined(env, &recv));
     OK(napi_call_function(env, recv, cb, 1, &value, NULL));
@@ -203,7 +245,7 @@ static void consume(napi_env env, napi_value cb, void *context, void *unused) {
 static void join(napi_env env, void *data, void *hint) {
     (void)env; (void)hint;
     struct thread *thread = data;
-    assert(pthread_join(thread->worker, NULL) == 0);
+    join_thread(thread->worker);
     free(thread);
 }
 
@@ -213,17 +255,17 @@ static napi_value threadsafe(napi_env env, napi_callback_info info) {
     OK(napi_get_cb_info(env, info, &argc, &cb, NULL, NULL));
     struct thread *thread = calloc(1, sizeof(*thread));
     assert(thread != NULL);
-    thread->owner = pthread_self();
+    thread->owner = current_thread();
     OK(napi_create_threadsafe_function(env, cb, NULL, label(env), 1, 1,
                                       thread, join, thread, consume, &thread->function));
-    assert(pthread_create(&thread->worker, NULL, produce, thread) == 0);
+    start_thread(&thread->worker, produce, thread);
     return NULL;
 }
 
 static void consume_aborted(napi_env env, napi_value cb, void *context, void *data) {
     (void)context; (void)data;
     assert(env == NULL && cb == NULL);
-    aborted++;
+    increment_count(aborted);
 }
 
 static napi_value saturate(napi_env env, napi_callback_info info) {
@@ -242,30 +284,30 @@ static napi_value counts(napi_env env, napi_callback_info info) {
     (void)info;
     napi_value array;
     OK(napi_create_array(env, &array));
-    OK(napi_set_element(env, array, 0, integer(env, cleanups)));
-    OK(napi_set_element(env, array, 1, integer(env, wraps)));
-    OK(napi_set_element(env, array, 2, integer(env, buffers)));
-    OK(napi_set_element(env, array, 3, integer(env, instances)));
-    OK(napi_set_element(env, array, 4, integer(env, aborted)));
+    OK(napi_set_element(env, array, 0, integer(env, read_count(cleanups))));
+    OK(napi_set_element(env, array, 1, integer(env, read_count(wraps))));
+    OK(napi_set_element(env, array, 2, integer(env, read_count(buffers))));
+    OK(napi_set_element(env, array, 3, integer(env, read_count(instances))));
+    OK(napi_set_element(env, array, 4, integer(env, read_count(aborted))));
     return array;
 }
 
 static void cleanup(void *data) {
     (void)data;
-    cleanups++;
+    increment_count(cleanups);
 }
 
 static void instance(napi_env env, void *data, void *hint) {
     (void)data; (void)hint;
     assert(env != NULL);
-    instances++;
+    increment_count(instances);
 }
 
-int32_t node_api_module_get_api_version_v1(void) {
+VAEL_NAPI_EXPORT int32_t node_api_module_get_api_version_v1(void) {
     return 1;
 }
 
-napi_value napi_register_module_v1(napi_env env, napi_value exports) {
+VAEL_NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports) {
     uint32_t version;
     OK(napi_get_version(env, &version));
     assert(version == 1);

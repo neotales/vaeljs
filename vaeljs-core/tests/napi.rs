@@ -1,4 +1,11 @@
-#![cfg(all(feature = "native-addons", target_os = "linux"))]
+#![cfg(all(
+    feature = "native-addons",
+    any(
+        target_os = "linux",
+        target_os = "macos",
+        all(target_os = "windows", target_env = "msvc")
+    )
+))]
 
 use std::{
     fs,

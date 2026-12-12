@@ -14,8 +14,7 @@ a Node.js conformance claim. Addons declaring a higher ABI level are rejected;
 add-ons without the optional version getter may be tried but are not
 guaranteed to work. npm materialization, selector grants, workers, libuv,
 Node's async-hooks semantics, legacy V8 addons, and native ESM are not
-supported. The executable export lists for macOS and MSVC are unverified;
-the live integration tests use Linux ELF and a system C compiler.
+supported.
 
 Embedders must enable the feature and explicitly use
 `RuntimeOptions::with_allow_native(true)`. Link the supplied export list into
@@ -28,7 +27,17 @@ pre-dispose addon cleanup. Never use this option for untrusted scripts.
 
 `exports.in` is the reviewed exact symbol set. Rust's retention function takes
 each exported address and the build script uses the same list to create the
-final linker table. The CLI integration test compares `nm -D` against it.
+final linker table. The CLI integration tests compare executable exports
+against it on Linux (dynamic ELF symbols via `nm -D`), macOS (Mach-O symbols
+via `nm -gU`), and Windows MSVC (PE export directory). Feature-off builds
+must export no Node-API symbols.
+
+The runtime and CLI integration tests compile `.node` fixtures with system
+`cc` on Linux and macOS. On Windows, run Cargo from an MSVC developer shell
+so `cl.exe` and the Windows SDK are available. Unix fixtures bind by dynamic
+lookup; Windows fixtures look up symbols in the running executable without
+an import library. The tests exercise both an exported addon entry point
+and constructor registration.
 
 `function.rs`, `js_native_api.rs`, `lib.rs`, `node_api.rs`, `util.rs`, and
 `value.rs` adapt MIT-licensed `deno_napi` 0.191.0 at Deno revision

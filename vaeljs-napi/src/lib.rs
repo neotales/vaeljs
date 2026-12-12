@@ -116,6 +116,8 @@ pub const NAPI_AUTO_LENGTH: usize = usize::MAX;
 pub const NAPI_MODULE_VERSION: i32 = 1;
 
 thread_local! {
+    // LoadLibrary initializers can call napi_module_register under the loader
+    // lock. Keep this slot const-initialized and free of destructors or locks.
     static REGISTRATION: Cell<Registration> = const { Cell::new(Registration::Inactive) };
 }
 

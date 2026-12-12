@@ -1,7 +1,32 @@
 /* Minimal declarations from the public Node-API C ABI. */
+#ifndef VAEL_FIXTURE_NAPI_H
+#define VAEL_FIXTURE_NAPI_H
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#ifdef _WIN32
+#include <assert.h>
+#include <windows.h>
+#define VAEL_NAPI_EXPORT __declspec(dllexport)
+
+/* Resolve from the running executable, without a host-specific import library.
+ * C4191 warns about converting FARPROC to the exact C ABI signature.
+ */
+#pragma warning(push)
+#pragma warning(disable : 4191)
+#define VAEL_NAPI_IMPORT(type, name, params, args, ret) \
+    static inline type name params { \
+        typedef type (__cdecl *host_fn) params; \
+        host_fn call = (host_fn)GetProcAddress(GetModuleHandleW(NULL), #name); \
+        assert(call != NULL); \
+        ret call args; \
+    }
+#else
+#define VAEL_NAPI_EXPORT __attribute__((visibility("default")))
+#define VAEL_NAPI_IMPORT(type, name, params, args, ret) type name params;
+#endif
 
 typedef struct napi_env__ *napi_env;
 typedef struct napi_value__ *napi_value;
@@ -37,45 +62,90 @@ typedef struct {
     void *reserved[4];
 } napi_module;
 
-void napi_module_register(napi_module *);
-int napi_add_env_cleanup_hook(napi_env, void (*)(void *), void *);
-int napi_set_instance_data(napi_env, void *, napi_finalize, void *);
-int napi_create_int32(napi_env, int32_t, napi_value *);
-int napi_get_value_int32(napi_env, napi_value, int32_t *);
-int napi_get_version(napi_env, uint32_t *);
-int napi_create_string_utf8(napi_env, const char *, size_t, napi_value *);
-int napi_create_string_utf16(napi_env, const uint16_t *, size_t, napi_value *);
-int napi_get_value_string_utf16(napi_env, napi_value, uint16_t *, size_t, size_t *);
-int napi_create_object(napi_env, napi_value *);
-int napi_create_array(napi_env, napi_value *);
-int napi_set_element(napi_env, napi_value, uint32_t, napi_value);
-int napi_set_named_property(napi_env, napi_value, const char *, napi_value);
-int napi_define_properties(napi_env, napi_value, size_t, const napi_property_descriptor *);
-int napi_define_class(napi_env, const char *, size_t, napi_callback, void *, size_t,
-                      const napi_property_descriptor *, napi_value *);
-int napi_get_undefined(napi_env, napi_value *);
-int napi_get_cb_info(napi_env, napi_callback_info, size_t *, napi_value *, napi_value *, void **);
-int napi_call_function(napi_env, napi_value, napi_value, size_t, const napi_value *, napi_value *);
-int napi_wrap(napi_env, napi_value, void *, napi_finalize, void *, napi_ref *);
-int napi_unwrap(napi_env, napi_value, void **);
-int napi_create_external_buffer(napi_env, size_t, void *, napi_finalize, void *, napi_value *);
-int napi_is_buffer(napi_env, napi_value, bool *);
-int napi_throw_error(napi_env, const char *, const char *);
-int napi_get_and_clear_last_exception(napi_env, napi_value *);
-int napi_create_promise(napi_env, napi_deferred *, napi_value *);
-int napi_resolve_deferred(napi_env, napi_deferred, napi_value);
-int napi_reject_deferred(napi_env, napi_deferred, napi_value);
-int napi_create_async_work(napi_env, napi_value, napi_value, napi_async_execute_callback,
-                          napi_async_complete_callback, void *, napi_async_work *);
-int napi_queue_async_work(napi_env, napi_async_work);
-int napi_delete_async_work(napi_env, napi_async_work);
-int napi_create_threadsafe_function(napi_env, napi_value, napi_value, napi_value, size_t,
-                                   size_t, void *, napi_finalize, void *,
-                                   napi_threadsafe_function_call_js, napi_threadsafe_function *);
-int napi_call_threadsafe_function(napi_threadsafe_function, void *, int);
-int napi_release_threadsafe_function(napi_threadsafe_function, int);
-int napi_open_handle_scope(napi_env, napi_handle_scope *);
-int napi_close_handle_scope(napi_env, napi_handle_scope);
-int napi_open_escapable_handle_scope(napi_env, napi_escapable_handle_scope *);
-int napi_close_escapable_handle_scope(napi_env, napi_escapable_handle_scope);
-int napi_escape_handle(napi_env, napi_escapable_handle_scope, napi_value, napi_value *);
+VAEL_NAPI_IMPORT(void, napi_module_register, (napi_module *module), (module), )
+#define VAEL_NAPI_STATUS(name, params, args) VAEL_NAPI_IMPORT(int, name, params, args, return)
+VAEL_NAPI_STATUS(napi_add_env_cleanup_hook, (napi_env env, void (*hook)(void *), void *data),
+                (env, hook, data))
+VAEL_NAPI_STATUS(napi_set_instance_data, (napi_env env, void *data, napi_finalize finalize, void *hint),
+                (env, data, finalize, hint))
+VAEL_NAPI_STATUS(napi_create_int32, (napi_env env, int32_t number, napi_value *out), (env, number, out))
+VAEL_NAPI_STATUS(napi_get_value_int32, (napi_env env, napi_value value, int32_t *out), (env, value, out))
+VAEL_NAPI_STATUS(napi_get_version, (napi_env env, uint32_t *out), (env, out))
+VAEL_NAPI_STATUS(napi_create_string_utf8,
+                (napi_env env, const char *text, size_t len, napi_value *out), (env, text, len, out))
+VAEL_NAPI_STATUS(napi_create_string_utf16,
+                (napi_env env, const uint16_t *text, size_t len, napi_value *out), (env, text, len, out))
+VAEL_NAPI_STATUS(napi_get_value_string_utf16,
+                (napi_env env, napi_value value, uint16_t *text, size_t cap, size_t *len),
+                (env, value, text, cap, len))
+VAEL_NAPI_STATUS(napi_create_object, (napi_env env, napi_value *out), (env, out))
+VAEL_NAPI_STATUS(napi_create_array, (napi_env env, napi_value *out), (env, out))
+VAEL_NAPI_STATUS(napi_set_element, (napi_env env, napi_value array, uint32_t index, napi_value value),
+                (env, array, index, value))
+VAEL_NAPI_STATUS(napi_set_named_property,
+                (napi_env env, napi_value object, const char *name, napi_value value),
+                (env, object, name, value))
+VAEL_NAPI_STATUS(napi_define_properties,
+                (napi_env env, napi_value object, size_t count, const napi_property_descriptor *props),
+                (env, object, count, props))
+VAEL_NAPI_STATUS(napi_define_class,
+                (napi_env env, const char *name, size_t len, napi_callback ctor, void *data,
+                 size_t count, const napi_property_descriptor *props, napi_value *out),
+                (env, name, len, ctor, data, count, props, out))
+VAEL_NAPI_STATUS(napi_get_undefined, (napi_env env, napi_value *out), (env, out))
+VAEL_NAPI_STATUS(napi_get_cb_info,
+                (napi_env env, napi_callback_info info, size_t *argc, napi_value *argv,
+                 napi_value *receiver, void **data),
+                (env, info, argc, argv, receiver, data))
+VAEL_NAPI_STATUS(napi_call_function,
+                (napi_env env, napi_value receiver, napi_value fn, size_t argc,
+                 const napi_value *argv, napi_value *out),
+                (env, receiver, fn, argc, argv, out))
+VAEL_NAPI_STATUS(napi_wrap,
+                (napi_env env, napi_value object, void *data, napi_finalize finalize,
+                 void *hint, napi_ref *ref),
+                (env, object, data, finalize, hint, ref))
+VAEL_NAPI_STATUS(napi_unwrap, (napi_env env, napi_value object, void **out), (env, object, out))
+VAEL_NAPI_STATUS(napi_create_external_buffer,
+                (napi_env env, size_t len, void *data, napi_finalize finalize,
+                 void *hint, napi_value *out),
+                (env, len, data, finalize, hint, out))
+VAEL_NAPI_STATUS(napi_is_buffer, (napi_env env, napi_value value, bool *out), (env, value, out))
+VAEL_NAPI_STATUS(napi_throw_error, (napi_env env, const char *code, const char *message),
+                (env, code, message))
+VAEL_NAPI_STATUS(napi_get_and_clear_last_exception, (napi_env env, napi_value *out), (env, out))
+VAEL_NAPI_STATUS(napi_create_promise, (napi_env env, napi_deferred *deferred, napi_value *out),
+                (env, deferred, out))
+VAEL_NAPI_STATUS(napi_resolve_deferred, (napi_env env, napi_deferred deferred, napi_value value),
+                (env, deferred, value))
+VAEL_NAPI_STATUS(napi_reject_deferred, (napi_env env, napi_deferred deferred, napi_value value),
+                (env, deferred, value))
+VAEL_NAPI_STATUS(napi_create_async_work,
+                (napi_env env, napi_value resource, napi_value name, napi_async_execute_callback execute,
+                 napi_async_complete_callback complete, void *data, napi_async_work *out),
+                (env, resource, name, execute, complete, data, out))
+VAEL_NAPI_STATUS(napi_queue_async_work, (napi_env env, napi_async_work work), (env, work))
+VAEL_NAPI_STATUS(napi_delete_async_work, (napi_env env, napi_async_work work), (env, work))
+VAEL_NAPI_STATUS(napi_create_threadsafe_function,
+                (napi_env env, napi_value fn, napi_value resource, napi_value name, size_t max_queue,
+                 size_t threads, void *data, napi_finalize finalize, void *context,
+                 napi_threadsafe_function_call_js call_js, napi_threadsafe_function *out),
+                (env, fn, resource, name, max_queue, threads, data, finalize, context, call_js, out))
+VAEL_NAPI_STATUS(napi_call_threadsafe_function, (napi_threadsafe_function fn, void *data, int mode),
+                (fn, data, mode))
+VAEL_NAPI_STATUS(napi_release_threadsafe_function, (napi_threadsafe_function fn, int mode), (fn, mode))
+VAEL_NAPI_STATUS(napi_open_handle_scope, (napi_env env, napi_handle_scope *out), (env, out))
+VAEL_NAPI_STATUS(napi_close_handle_scope, (napi_env env, napi_handle_scope scope), (env, scope))
+VAEL_NAPI_STATUS(napi_open_escapable_handle_scope, (napi_env env, napi_escapable_handle_scope *out),
+                (env, out))
+VAEL_NAPI_STATUS(napi_close_escapable_handle_scope, (napi_env env, napi_escapable_handle_scope scope),
+                (env, scope))
+VAEL_NAPI_STATUS(napi_escape_handle,
+                (napi_env env, napi_escapable_handle_scope scope, napi_value value, napi_value *out),
+                (env, scope, value, out))
+#undef VAEL_NAPI_STATUS
+#undef VAEL_NAPI_IMPORT
+#ifdef _WIN32
+#pragma warning(pop)
+#endif
+#endif

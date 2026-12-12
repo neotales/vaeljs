@@ -7,37 +7,55 @@ pub const OUTPUT: &str = concat!(
 
 pub fn fixtures(dir: &Path) {
     fs::write(dir.join("napi.h"), include_bytes!("napi.h")).unwrap();
-    fs::write(dir.join("direct.c"), include_bytes!("direct.c")).unwrap();
-    fs::write(dir.join("constructor.c"), include_bytes!("constructor.c")).unwrap();
     fs::write(dir.join("exercise.mjs"), include_bytes!("exercise.mjs")).unwrap();
-    fs::write(
-        dir.join("invalid.c"),
-        "int not_an_addon(void) { return 1; }\n",
-    )
-    .unwrap();
-    fs::write(
-        dir.join("too_new.c"),
-        "#include <stdint.h>\nint32_t node_api_module_get_api_version_v1(void) { return 9; }\n",
-    )
-    .unwrap();
-    fs::write(
-        dir.join("throws.c"),
-        "#include \"napi.h\"\nnapi_value napi_register_module_v1(napi_env env, napi_value exports) { (void)exports; napi_throw_error(env, \"FIXTURE_INIT\", \"initializer threw\"); return NULL; }\n",
-    )
-    .unwrap();
-    for name in ["direct", "constructor", "invalid", "too_new", "throws"] {
-        let output = Command::new("cc")
+    for (name, source) in [
+        ("direct", include_str!("direct.c")),
+        ("constructor", include_str!("constructor.c")),
+        ("invalid", include_str!("invalid.c")),
+        ("too_new", include_str!("too_new.c")),
+        ("throws", include_str!("throws.c")),
+    ] {
+        fs::write(dir.join(format!("{name}.c")), source).unwrap();
+        let output = compiler(name)
             .current_dir(dir)
-            .args([
-                "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-pthread",
-            ])
-            .args([format!("{name}.c"), "-o".into(), format!("{name}.node")])
             .output()
-            .expect("system CC is required for native-addon execution tests");
+            .expect(if cfg!(windows) {
+                "run native-addon tests from an MSVC developer shell (cl.exe and Windows SDK required)"
+            } else {
+                "system cc is required for native-addon execution tests"
+            });
         assert!(
             output.status.success(),
-            "{}",
+            "compiling {name}.node failed ({})\n{}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        assert!(dir.join(format!("{name}.node")).is_file());
     }
+}
+
+#[cfg(unix)]
+fn compiler(name: &str) -> Command {
+    let mut command = Command::new("cc");
+    command.args([
+        "-std=c11", "-Wall", "-Wextra", "-Werror", "-fPIC", "-pthread",
+    ]);
+    #[cfg(target_os = "linux")]
+    command.arg("-shared");
+    #[cfg(target_os = "macos")]
+    command.args(["-dynamiclib", "-undefined", "dynamic_lookup"]);
+    command.args([format!("{name}.c"), "-o".into(), format!("{name}.node")]);
+    command
+}
+
+#[cfg(windows)]
+fn compiler(name: &str) -> Command {
+    // The Windows runner calls vcvars before Cargo and passes through its environment.
+    let mut command = Command::new("cl.exe");
+    command
+        .args(["/nologo", "/LD", "/std:c11", "/W4", "/WX", "/utf-8"])
+        .arg(format!("{name}.c"))
+        .args(["/link".into(), format!("/OUT:{name}.node")]);
+    command
 }
