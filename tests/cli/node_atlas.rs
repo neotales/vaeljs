@@ -74,6 +74,22 @@ export function outside(inside) { return createRequire(inside); }
     )
     .unwrap();
     fs::write(root.join("main.mjs"), include_str!("local_cjs_root.mjs")).unwrap();
+    fs::write(
+        root.join("worker.mjs"),
+        r#"
+import { createRequire } from "node:module";
+import { parentPort } from "node:worker_threads";
+
+let code;
+try {
+    createRequire(import.meta.url);
+} catch (error) {
+    code = error.code;
+}
+parentPort.postMessage(code);
+"#,
+    )
+    .unwrap();
     for lane in ["C", "G"] {
         success(
             profile(dir.path(), lane)
@@ -93,6 +109,13 @@ export function outside(inside) { return createRequire(inside); }
                     "project/main.mjs",
                     symlink,
                 ])
+                .output()
+                .unwrap(),
+            "local CJS confined",
+        );
+        success(
+            profile(dir.path(), lane)
+                .args(["--local-cjs-root", "project", "project/main.mjs", symlink])
                 .output()
                 .unwrap(),
             "local CJS confined",

@@ -88,11 +88,13 @@ globals, Node globals and npm CommonJS; disabling only Node globals keeps Web
 globals.
 
 For local ESM scripts that need `createRequire()`, opt in with
-`vjs run --local-cjs-root <dir> script.mjs` (or `vjs-lite`). The directory is
-resolved relative to the invocation directory. Both the real caller and the
-parent supplied to `createRequire()` must be inside it. This confines CommonJS
-file resolution, not what allowed built-ins can do. Choose a trusted, stable
-directory. The flag requires Node compatibility but not npm or Node globals;
+`vjs --local-cjs-root <dir> script.mjs` (or `vjs-lite`). The flag comes before
+the script; after a script or task name it is forwarded as an argument. The
+`run` alias is optional and does not override a file or task named `run`. The
+directory is resolved relative to the invocation directory. Both the real
+caller and the parent supplied to `createRequire()` must be inside it. This
+confines CommonJS file resolution, not what allowed built-ins can do. Choose a
+trusted, stable directory. The flag requires Node compatibility but not npm or Node globals;
 there is no automatic root, global `require`, or inheritance by workers.
 
 `add` and `install` ignore dependency hooks by default and warn by name.

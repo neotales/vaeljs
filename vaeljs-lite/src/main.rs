@@ -559,8 +559,7 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
     Ok(command)
 }
 
-/// The optional `run` spelling is only reserved for an explicit local CJS
-/// grant. Otherwise a file or a task literally named `run` keeps its meaning.
+/// Look for an explicit local CJS grant in the option prefix after `run`.
 fn has_local_cjs_root_option(mut args: &[OsString]) -> bool {
     while let Some((arg, rest)) = args.split_first() {
         match arg.to_str() {
@@ -598,8 +597,11 @@ fn parse_args_with_local_root(
             Some("run")
                 if !explicit_run
                     && eval.is_none()
-                    && (root.is_some() || has_local_cjs_root_option(&args[index + 1..])) =>
+                    && !is_regular_file(argument)
+                    && (root.is_some() || has_local_cjs_root_option(&args[index + 1..]))
+                    && !tasks_cli::task_defined("run", &config)? =>
             {
+                // Use the alias only if the positional file/task lookup has no match.
                 explicit_run = true;
                 index += 1;
             }
