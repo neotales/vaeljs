@@ -1195,6 +1195,11 @@
             : () => ({ Readable, Writable, kReadableState });
 
         function defineFsStreamField(stream, key, value) {
+            const desc = getOwnPropertyDescriptor(stream, key);
+            if (desc !== undefined && !hasOwn(desc, "get") && !hasOwn(desc, "set") && desc.writable === true) {
+                objectDefineProperty(stream, key, { __proto__: null, value });
+                return;
+            }
             objectDefineProperty(stream, key, {
                 __proto__: null,
                 value,

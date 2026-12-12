@@ -407,6 +407,51 @@ async function checkStreamFdHandoff(create, configurable) {
     }
 }
 
+async function checkStreamLockedDataHandoff(create) {
+    const root = fs.mkdtempSync(join(tmpdir(), "vaeljs-stream-locked-fields-"));
+    const target = join(root, "file");
+    let stream;
+    let watchdog;
+    try {
+        fs.writeFileSync(target, "x");
+        stream = create(target);
+        assert.strictEquals(stream.pending, true);
+        for (const key of ["_fd", "pending"]) {
+            Object.defineProperty(stream, key, { writable: true, enumerable: false, configurable: false });
+        }
+
+        let opened;
+        await new Promise((resolve, reject) => {
+            watchdog = delay(() => reject(new Error("stream did not close after open")), 2000);
+            stream.once("error", reject);
+            stream.once("open", (fd) => {
+                opened = { fd, currentFd: stream._fd, pending: stream.pending };
+                stream.destroy();
+            });
+            // Destroy can emit close before it emits error.
+            stream.once("close", () => delay(resolve, 0));
+        });
+
+        assert.strictEquals(typeof opened?.fd, "number");
+        assert.strictEquals(opened.currentFd, opened.fd);
+        assert.strictEquals(opened.pending, false);
+        assert.strictEquals(stream.closed, true);
+        assert.strictEquals(stream.destroyed, true);
+        for (const [key, value] of [["_fd", null], ["pending", false]]) {
+            const descriptor = Object.getOwnPropertyDescriptor(stream, key);
+            assert.strictEquals(descriptor.value, value);
+            assert.strictEquals(descriptor.writable, true);
+            assert.strictEquals(descriptor.enumerable, false);
+            assert.strictEquals(descriptor.configurable, false);
+        }
+        assertAllFdSlotsAvailable(target);
+    } finally {
+        clearTimeout(watchdog);
+        stream?.destroy();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+}
+
 for (const [api, keys] of [
     ["createReadStream", ["flags", "mode", "autoClose", "emitClose", "start", "end", "fd"]],
     ["createWriteStream", ["flags", "mode", "autoClose", "emitClose", "flush", "start", "fd"]],
@@ -415,6 +460,8 @@ for (const [api, keys] of [
         test(`node:fs ${api} hands off its descriptor with a ${configurable ? "configurable" : "non-configurable"} _fd accessor`,
             () => checkStreamFdHandoff(fs[api], configurable));
     }
+    test(`node:fs ${api} hands off its descriptor with non-configurable writable fields`,
+        () => checkStreamLockedDataHandoff(fs[api]));
     test(`node:fs ${api} reads constructor options in order`, () => {
         const reads = [];
         const options = {};
