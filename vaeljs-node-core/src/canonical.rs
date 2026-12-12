@@ -37,6 +37,7 @@ pub const SUPPORTED_NODE_MODULES: &[&str] = &[
     "node:tty",
     "node:module",
     "node:console",
+    "node:dgram",
     "node:net",
     "node:tls",
     "node:http",
@@ -96,6 +97,7 @@ pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = &[
     "node:tty",
     "node:module",
     "node:console",
+    "node:dgram",
     "node:readline",
     "node:readline/promises",
     "node:async_hooks",
@@ -306,6 +308,7 @@ mod tests {
             "node:tty",
             "node:module",
             "node:console",
+            "node:dgram",
         ] {
             assert!(is_supported_lite_node_module(spec));
         }

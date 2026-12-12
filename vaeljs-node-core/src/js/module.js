@@ -47,6 +47,7 @@
         builtinModuleList.push("timers", "timers/promises");
     }
     builtinModuleList.push("async_hooks", "readline", "readline/promises");
+    if (typeof host.dgramCreate === "function") builtinModuleList.push("dgram");
     if (isV8) {
         builtinModuleList.push(
             "dns",

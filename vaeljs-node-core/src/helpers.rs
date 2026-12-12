@@ -106,6 +106,11 @@ macro_rules! build_node_compat_factory {
             "\n",
             include_str!("js/web_fetch.js"),
             "\n",
+            "const dgramSubscribeAbort = webFetchExports.subscribeSocketAbort;\n",
+            "const dgramEmit = fnCallBind(EventEmitter.prototype.emit);\n",
+            "const dgramOn = fnCallBind(EventEmitter.prototype.on);\n",
+            include_str!("js/dgram.js"),
+            "\n",
             r#"
     const result = {
         "node:path": pathMod,
@@ -144,6 +149,7 @@ macro_rules! build_node_compat_factory {
         "node:worker_threads": workerThreadsMod,
     };
     if (sqliteMod !== undefined) result["node:sqlite"] = sqliteMod;
+    if (dgramMod !== undefined) result["node:dgram"] = dgramMod;
     if (hasFsPromises) {
         result["node:fs/promises"] = fsPromisesMod;
     }
@@ -411,6 +417,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
 
     const __vaelBootEeProtos = objectFreeze({
         emit: fnCallBind(EventEmitter.prototype.emit),
+        on: fnCallBind(EventEmitter.prototype.on),
     });
 
     const coreModules = objectCreate(null);
@@ -461,6 +468,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     lazySpecToGroup["node:zlib"] = "zlib";
     lazySpecToGroup["node:tty"] = "tty";
     lazySpecToGroup["node:worker_threads"] = "worker_threads";
+    if (typeof host.dgramCreate === "function") lazySpecToGroup["node:dgram"] = "dgram";
     if (isV8) {
         lazySpecToGroup["node:net"] = "net";
         lazySpecToGroup["node:tls"] = "tls";
@@ -579,6 +587,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         _channels,
         _getBuiltin: (spec) => getBuiltinModuleFn(spec),
         _newAbortController: webFetchExports.newAbortController,
+        _dgramSubscribeAbort: webFetchExports.subscribeSocketAbort,
         _getInternal: (groupName) => {
             ensureGroup(groupName);
             return loadedInternals[groupName];
@@ -857,6 +866,14 @@ const LAZY_GROUP_NET_SOURCE: &str = lazy_group_factory!(
     r#"{ modules: { "node:net": netMod } }"#
 );
 
+const LAZY_GROUP_DGRAM_SOURCE: &str = lazy_group_factory!(
+    r#"    const dgramSubscribeAbort = deps._dgramSubscribeAbort;
+    const dgramEmit = __vaelBootEeProtos.emit;
+    const dgramOn = __vaelBootEeProtos.on;"#,
+    include_str!("js/dgram.js"),
+    r#"{ modules: { "node:dgram": dgramMod } }"#
+);
+
 const LAZY_GROUP_TLS_SOURCE: &str = lazy_group_factory!(
     r#"    const netMod = deps._getBuiltin("node:net");
     const { Duplex } = deps._getBuiltin("node:stream");"#,
@@ -917,6 +934,7 @@ pub fn lazy_node_group_source(group: &str, is_v8: bool) -> Option<&'static str> 
         "zlib" => Some(LAZY_GROUP_ZLIB_SOURCE),
         "tty" => Some(LAZY_GROUP_TTY_SOURCE),
         "worker_threads" => Some(LAZY_GROUP_WORKER_THREADS_SOURCE),
+        "dgram" => Some(LAZY_GROUP_DGRAM_SOURCE),
         "net" if is_v8 => Some(LAZY_GROUP_NET_SOURCE),
         "tls" if is_v8 => Some(LAZY_GROUP_TLS_SOURCE),
         "dns" if is_v8 => Some(LAZY_GROUP_DNS_SOURCE),

@@ -41,6 +41,12 @@ signature = "=3.0.0"
 aes = { version = "=0.9.4", features = ["zeroize"] }
 subtle = "=2.6.1"
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+socket2 = { version = "0.6.5", features = ["all"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["net"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 
