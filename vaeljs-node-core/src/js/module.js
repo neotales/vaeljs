@@ -60,12 +60,10 @@
             builtinModuleList.push("http2");
         }
     }
-    builtinModuleList.sort();
-
-    const builtinModulesFrozen = Object.freeze(builtinModuleList);
     const builtinModuleSet = new Set(builtinModuleList);
     const prefixOnlyBuiltins = new Set(["node:test", "node:test/reporters"]);
     if (typeof host.sqlite === "function") prefixOnlyBuiltins.add("node:sqlite");
+    const builtinModulesFrozen = Object.freeze(builtinModuleList.concat([...prefixOnlyBuiltins]).sort());
 
     function isBuiltinFn(id) {
         if (typeof id !== "string" || id.length === 0) return false;

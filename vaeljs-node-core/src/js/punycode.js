@@ -1,6 +1,13 @@
     // RFC 3492, sections 6.1–6.3. Node uses the original signed 32-bit limit.
     const punycodeMod = (() => {
         const limit = 0x7fffffff;
+        // Both Bootstring loops can take quadratic work. Domain conversion
+        // also checks the entire input, not just the labels it transforms.
+        const maxInput = 4096;
+        function checkLength(input) {
+            if (typeof input !== "string") throw new TypeError("Punycode input must be a string");
+            if (input.length > maxInput) throw new RangeError("Punycode input exceeds 4096 units");
+        }
         const base = 36;
         const threshold = (k, bias) => Math.min(26, Math.max(1, k - bias));
         const invalid = () => { throw new RangeError("Invalid input"); };
@@ -18,17 +25,29 @@
             return k + Math.floor(36 * delta / (delta + 38));
         }
 
-        const ucs2 = {
-            decode(input) {
-                return Array.from(input, (point) => point.codePointAt(0));
-            },
-            encode(points) {
-                return bootArrayFrom(points, (point) => String.fromCodePoint(point)).join("");
-            },
-        };
+        function decodeCodePoints(input) {
+            checkLength(input);
+            const points = [];
+            for (let index = 0; index < input.length; index++) {
+                const high = bootStringCharCodeAt(input, index);
+                const low = bootStringCharCodeAt(input, index + 1);
+                if (high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff) {
+                    points.push((high - 0xd800) * 0x400 + low - 0xdc00 + 0x10000);
+                    index++;
+                } else points.push(high);
+            }
+            return points;
+        }
+
+        function encodeCodePoints(points) {
+            return bootArrayFrom(points, (point, index) => {
+                if (index >= maxInput) throw new RangeError("Punycode input exceeds 4096 units");
+                return String.fromCodePoint(point);
+            }).join("");
+        }
 
         function encode(input) {
-            const points = ucs2.decode(input);
+            const points = decodeCodePoints(input);
             const output = points.filter((point) => point < 128).map((point) => stringFromCharCode(point));
             const basic = output.length;
             if (basic) output.push("-");
@@ -65,6 +84,7 @@
         }
 
         function decode(input) {
+            checkLength(input);
             const output = [];
             const basic = Math.max(0, input.lastIndexOf("-"));
             for (let j = 0; j < basic; j++) {
@@ -98,10 +118,11 @@
                 i %= count;
                 output.splice(i++, 0, n);
             }
-            return ucs2.encode(output);
+            return encodeCodePoints(output);
         }
 
         function mapDomain(input, mapper) {
+            checkLength(input);
             const parts = input.split("@");
             const local = parts.length > 1 ? parts[0] + "@" : "";
             return local + (parts[1] ?? parts[0]).replace(/[.\u3002\uFF0E\uFF61]/g, ".")
@@ -109,7 +130,7 @@
         }
 
         return {
-            version: "2.1.0", ucs2, decode, encode,
+            version: "2.1.0", ucs2: { decode: decodeCodePoints, encode: encodeCodePoints }, decode, encode,
             toASCII: (input) => mapDomain(input, (label) =>
                 /[^\x00-\x7F]/.test(label) ? "xn--" + encode(label) : label),
             toUnicode: (input) => mapDomain(input, (label) =>

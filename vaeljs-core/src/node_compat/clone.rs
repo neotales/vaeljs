@@ -143,7 +143,11 @@ impl v8::ValueDeserializerImpl for ReadView {
 }
 
 enum CloneState {
-    Writing(v8::ValueSerializer<'static>),
+    Writing {
+        writer: v8::ValueSerializer<'static>,
+        // None means a value write failed after possibly assigning object IDs.
+        output: Option<Vec<u8>>,
+    },
     Reading(v8::ValueDeserializer<'static>),
 }
 
@@ -173,7 +177,10 @@ pub(super) fn op_node_v8_writer(
     };
     let writer = v8::ValueSerializer::new(scope, Box::new(delegate));
     writer.set_treat_array_buffer_views_as_host_objects(default_views);
-    NativeClone(RefCell::new(CloneState::Writing(writer)))
+    NativeClone(RefCell::new(CloneState::Writing {
+        writer,
+        output: Some(Vec::new()),
+    }))
 }
 
 #[op2]
@@ -204,36 +211,68 @@ pub(super) fn op_node_v8_clone<'s>(
     first: f64,
     second: f64,
 ) -> Result<v8::Local<'s, v8::Value>, NodeOpError> {
-    let busy = handle.0.try_borrow_mut().map_err(|_| invalid())?;
+    let mut busy = handle.0.try_borrow_mut().map_err(|_| invalid())?;
     let context = scope.get_current_context();
-    match &*busy {
-        CloneState::Writing(writer) => match action {
-            "header" => writer.write_header(),
-            "value" => {
-                let success = writer.write_value(context, value).ok_or_else(invalid)?;
-                return Ok(v8::Boolean::new(scope, success).into());
-            }
-            "uint32" => writer.write_uint32(first as u32),
-            "uint64" => {
-                writer.write_uint64((u64::from(first as u32) << 32) | u64::from(second as u32))
-            }
-            "double" => writer.write_double(first),
-            "transfer" => {
-                writer.transfer_array_buffer(first as u32, value.try_into().map_err(|_| invalid())?)
-            }
-            "bytes" => {
-                let bytes =
-                    v8::Local::<v8::ArrayBufferView>::try_from(value).map_err(|_| invalid())?;
-                if bytes.byte_length() > MAX_BYTES {
-                    return Err(invalid());
+    match &mut *busy {
+        CloneState::Writing { writer, output } => {
+            let bytes = output.as_mut().ok_or_else(invalid)?;
+            match action {
+                "release" => return byte_result(scope, std::mem::take(bytes)),
+                "transfer" => writer
+                    .transfer_array_buffer(first as u32, value.try_into().map_err(|_| invalid())?),
+                "bytes" => {
+                    let view =
+                        v8::Local::<v8::ArrayBufferView>::try_from(value).map_err(|_| invalid())?;
+                    let start = bytes.len();
+                    let end = start.checked_add(view.byte_length()).ok_or_else(invalid)?;
+                    if end > MAX_BYTES {
+                        return Err(invalid());
+                    }
+                    bytes.resize(end, 0);
+                    if view.copy_contents(&mut bytes[start..]) != end - start {
+                        bytes.truncate(start);
+                        return Err(invalid());
+                    }
                 }
-                let mut snapshot = vec![0; bytes.byte_length()];
-                bytes.copy_contents(&mut snapshot);
-                writer.write_raw_bytes(&snapshot);
+                "header" | "value" | "uint32" | "uint64" | "double" => {
+                    // rusty_v8 exposes the bytes only via release(), which drains
+                    // the buffer but preserves object and transfer IDs. Seed the
+                    // previous offset's parity for V8's two-byte string padding.
+                    let prefix = bytes.len() % 2;
+                    if prefix != 0 {
+                        writer.write_raw_bytes(&[0]);
+                    }
+                    match action {
+                        "header" => writer.write_header(),
+                        "uint32" => writer.write_uint32(first as u32),
+                        "uint64" => writer.write_uint64(
+                            (u64::from(first as u32) << 32) | u64::from(second as u32),
+                        ),
+                        "double" => writer.write_double(first),
+                        _ => {
+                            if writer.write_value(context, value) != Some(true) {
+                                drop(writer.release());
+                                *output = None;
+                                return Err(invalid());
+                            }
+                        }
+                    };
+                    let chunk = writer.release();
+                    let chunk = &chunk[prefix..];
+                    if chunk.len() > MAX_BYTES - bytes.len() {
+                        if action == "value" {
+                            *output = None;
+                        }
+                        return Err(invalid());
+                    }
+                    bytes.extend_from_slice(chunk);
+                    if action == "value" {
+                        return Ok(v8::Boolean::new(scope, true).into());
+                    }
+                }
+                _ => return Err(invalid()),
             }
-            "release" => return byte_result(scope, writer.release()),
-            _ => return Err(invalid()),
-        },
+        }
         CloneState::Reading(reader) => match action {
             "header" => {
                 if reader.read_header(context) != Some(true) {

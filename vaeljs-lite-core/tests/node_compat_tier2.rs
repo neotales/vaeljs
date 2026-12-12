@@ -331,7 +331,8 @@ fn node_module_exports_and_find_package_json() {
     let expected_pkg = escape_js_str(&pkg_json);
     let entry_str = escape_js_str(&entry_file);
 
-    let expected_builtin_count = if cfg!(feature = "timers") { 38 } else { 36 };
+    let expected_builtin_count = vaeljs_node_core::canonical::SUPPORTED_LITE_NODE_MODULES.len()
+        - 2 * usize::from(!cfg!(feature = "timers"));
     let expected_builtins = if cfg!(feature = "timers") {
         r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "async_hooks", "readline", "readline/promises", "timers", "timers/promises", "tty", "module", "v8", "worker_threads"]"#
     } else {
@@ -358,7 +359,7 @@ strictEqual(builtinModules.length, {expected_builtin_count});
 for (const expected of {expected_builtins}) {{
     ok(builtinModules.includes(expected), `missing ${{expected}}`);
 }}
-for (const v8Only of ["http", "https", "net", "tls", "dns"{rejected_timers}]) {{
+for (const v8Only of ["http", "https", "net", "tls", "dns", "node:sqlite"{rejected_timers}]) {{
     strictEqual(builtinModules.includes(v8Only), false, `Lite must not list ${{v8Only}}`);
 }}
 

@@ -5,6 +5,7 @@
         const cap = 32 * 1024 * 1024;
         const maxDepth = 128;
         const maxReferences = 262144;
+        const maxArrayLength = 1_000_000;
         const defaultViews = Symbol();
         const viewNames = ["Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array",
             "Uint16Array", "Int32Array", "Uint32Array", "Float32Array", "Float64Array",
@@ -15,6 +16,11 @@
             buffer: 14, view: 15, error: 16, transferred: 17, viewBytes: 18,
         };
         const invalid = () => { throw new RangeError("Invalid or oversized VaelJS clone data"); };
+        function checkArrayKey(key, length) {
+            const index = +key;
+            if (key === "length" || (index >= length && index < 0xffffffff
+                && (index >>> 0) === index && String(index) === key)) invalid();
+        }
         const bytesOf = (value) => {
             const bytes = readViewSlice(value);
             if (bytes === null || isSharedArrayBuffer(taBufferOf(bytes))) {
@@ -70,7 +76,7 @@
             }
             writeRawBytes(value) {
                 const bytes = bytesOf(value);
-                const offset = this.#reserve(bytes.length);
+                const offset = this.#reserve(taByteLengthOf(bytes));
                 typedArraySet(this.#bytes, bytes, offset);
             }
             transferArrayBuffer(id, buffer) {
@@ -119,8 +125,11 @@
                 if (this.#seen.size >= maxReferences) invalid();
                 this.#seen.set(value, this.#seen.size);
                 const write = (child) => this.#value(child, depth + 1);
+                let arrayLength;
                 if (arrayIsArray(value)) {
-                    this.#byte(tag.array); this.writeUint32(value.length);
+                    arrayLength = value.length;
+                    if (!bootNumberIsSafeInteger(arrayLength) || arrayLength < 0 || arrayLength > maxArrayLength) invalid();
+                    this.#byte(tag.array); this.writeUint32(arrayLength);
                 } else if (value instanceof Date) {
                     this.#byte(tag.date); this.writeDouble(value.getTime()); return;
                 } else if (value instanceof RegExp) {
@@ -173,7 +182,11 @@
                 }
                 const keys = objectKeys(value);
                 this.writeUint32(keys.length);
-                for (const key of keys) { this.#string(key); write(value[key]); }
+                for (const key of keys) {
+                    if (arrayLength !== undefined) checkArrayKey(key, arrayLength);
+                    this.#string(key);
+                    write(value[key]);
+                }
             }
         }
 
@@ -194,8 +207,9 @@
             #transfers = new Map();
             constructor(buffer) {
                 const bytes = bytesOf(buffer);
-                if (bytes.length > cap) invalid();
-                const snapshot = new makeUint8Array(bytes.length);
+                const length = taByteLengthOf(bytes);
+                if (length > cap) invalid();
+                const snapshot = new makeUint8Array(length);
                 typedArraySet(snapshot, bytes);
                 this.#data = new DataView(snapshot.buffer);
             }
@@ -275,11 +289,13 @@
                 switch (type) {
                     case tag.object:
                     case tag.array: {
-                        const result = save(type === tag.array ? new Array(this.readUint32()) : {});
+                        const length = type === tag.array ? this.readUint32() : undefined;
+                        if (length > maxArrayLength) invalid();
+                        const result = save(length === undefined ? {} : new Array(length));
                         const count = this.#count(5);
                         for (let i = 0; i < count; i++) {
                             const key = this.#string();
-                            if (type === tag.array && key === "length") invalid();
+                            if (length !== undefined) checkArrayKey(key, length);
                             defineDataProp(result, key, read());
                         }
                         return result;

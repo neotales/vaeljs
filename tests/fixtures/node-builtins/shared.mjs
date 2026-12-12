@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
-import { isBuiltin } from "node:module";
+import { builtinModules, isBuiltin } from "node:module";
 import process from "node:process";
 import * as sys from "node:sys";
 import * as util from "node:util";
@@ -13,6 +13,11 @@ assert.equal(sys.default, process.getBuiltinModule("sys"));
 assert.equal(sys.format, util.format);
 assert.ok(isBuiltin("sys"));
 assert.ok(isBuiltin("node:test/reporters"));
+assert.ok(builtinModules.includes("node:test"));
+assert.ok(builtinModules.includes("node:test/reporters"));
+assert.equal(builtinModules.includes("node:sqlite"), isBuiltin("node:sqlite"));
+assert.ok(Object.isFrozen(builtinModules));
+assert.deepEqual(builtinModules, [...builtinModules].sort());
 assert.equal(isBuiltin("test"), false);
 for (const bare of ["test", "test/reporters", "sqlite"]) assert.equal(process.getBuiltinModule(bare), undefined);
 assert.equal(process.getBuiltinModule("node:punycode"), punycode);
@@ -29,6 +34,9 @@ assert.equal(punycode.ucs2.encode([97, 0x1f4a9, 0xd800]), "a💩\ud800");
 assert.equal(punycode.ucs2.encode(Uint32Array.of(0x1f4a9)), "💩");
 for (const input of ["z", "ü-abc", "99999999999999999999999999"]) {
     assert.throws(() => punycode.decode(input), RangeError);
+}
+for (const convert of [punycode.encode, punycode.decode, punycode.toASCII, punycode.toUnicode]) {
+    assert.throws(() => convert("a".repeat(65_537)), RangeError);
 }
 
 const before = v8.getHeapStatistics();
@@ -117,6 +125,11 @@ if (v8.getHeapSpaceStatistics().length === 0) {
     for (let i = 0; i < 140; i++) deep = { deep };
     assert.throws(() => v8.serialize(deep), RangeError);
     assert.throws(() => v8.serialize(new ArrayBuffer(33 * 1024 * 1024)), RangeError);
+    assert.throws(() => v8.serialize(new Array(1_000_001)), RangeError);
+    const lyingArray = new Proxy([0], { get: (target, key) => key === "length" ? 0 : target[key] });
+    assert.throws(() => v8.serialize(lyingArray), RangeError);
+    assert.throws(() => v8.deserialize(Buffer.from("564a4c0109ffffffff00000000", "hex")), RangeError);
+    assert.throws(() => v8.deserialize(Buffer.from("564a4c0109010000000100000001000000310001", "hex")), RangeError);
 } else {
     assert.ok(before.heap_size_limit > before.used_heap_size);
     assert.ok(v8.getHeapSpaceStatistics().some((space) => space.space_used_size > 0));
@@ -129,4 +142,28 @@ if (v8.getHeapSpaceStatistics().length === 0) {
     assert.equal(v8.serialize(Buffer.from([3, 4])).toString("hex").slice(4), "5c0a020304");
     assert.ok(Buffer.isBuffer(v8.deserialize(Buffer.from("ff0f5c0a020304", "hex"))));
     assert.equal(onlyView.toString("hex").slice(4), "5c01020304");
+
+    const stream = new v8.Serializer();
+    const object = { text: "☃" };
+    stream.writeHeader();
+    stream.writeUint32(1);
+    stream.writeValue(object);
+    stream.writeValue(object);
+    const roundTrip = new v8.Deserializer(stream.releaseBuffer());
+    roundTrip.readHeader();
+    assert.equal(roundTrip.readUint32(), 1);
+    const first = roundTrip.readValue();
+    assert.equal(first.text, "☃");
+    assert.equal(roundTrip.readValue(), first);
+
+    const bounded = new v8.Serializer();
+    const bytes = new Uint8Array(16 * 1024 * 1024);
+    bounded.writeRawBytes(bytes);
+    bounded.writeRawBytes(bytes.subarray(1));
+    assert.throws(() => bounded.writeDouble(0), RangeError);
+    bounded.writeUint32(0);
+    assert.throws(() => bounded.writeRawBytes(bytes.subarray(0, 1)), RangeError);
+    assert.equal(bounded.releaseBuffer().length, 32 * 1024 * 1024);
+    bounded.writeValue(bytes);
+    assert.throws(() => bounded.writeValue(new Uint8Array(bytes.length)), RangeError);
 }

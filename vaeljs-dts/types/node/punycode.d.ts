@@ -1,5 +1,6 @@
 /**
  * RFC 3492 Punycode conversion without WHATWG/IDNA normalization.
+ * Input exceeding 4,096 UTF-16 code units (or code points for `ucs2.encode`) throws RangeError.
  * @since Unreleased
  */
 declare module "node:punycode" {

@@ -73,6 +73,9 @@ declare module "node:v8" {
      */
     setDeserializeMainFunction(callback: (...args: any[]) => unknown, data?: unknown): void;
   }
+  /** Writes at most 32 MiB of cumulative output before each `releaseBuffer()`.
+   * An over-budget write throws a RangeError. Discard the serializer after a failed `writeValue()`.
+   */
   export class Serializer {
     /** @example
      * ```ts
