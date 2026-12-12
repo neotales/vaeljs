@@ -341,6 +341,50 @@ pub fn domain_to_unicode(domain: &str) -> Result<String, NodeCoreError> {
 /// back to the canonical `npm://` URL.
 pub const VAEL_NPM_VIRTUAL_ROOT: &str = "/__vael_npm__";
 
+/// Returns the unparsed package tail for a virtual filesystem path.
+/// A reserved spelling that is not canonical enough to resolve returns an
+/// empty tail, not `None`: the caller must not pass it through to the OS.
+pub fn npm_fs_path(path: &str) -> Option<String> {
+    let forward = path.replace('\\', "/");
+    if let Some(tail) = forward
+        .strip_prefix('/')
+        .map(|rest| rest.trim_start_matches('/'))
+        .and_then(|rest| rest.strip_prefix(&VAEL_NPM_VIRTUAL_ROOT[1..]))
+        .filter(|tail| tail.is_empty() || tail.starts_with('/'))
+    {
+        return Some(tail.trim_start_matches('/').to_owned());
+    }
+    // Also reserve native absolute aliases (e.g. /./<root> and Windows
+    // drive-qualified paths). Never interpret these as package identities.
+    let path = std::path::Path::new(path);
+    if path.has_root() {
+        use std::path::Component::{Normal, ParentDir};
+        let mut depth = 0usize;
+        for component in path.components() {
+            match component {
+                ParentDir => depth = depth.saturating_sub(1),
+                Normal(name) => {
+                    if depth == 0 {
+                        let root = &VAEL_NPM_VIRTUAL_ROOT[1..];
+                        if name == root
+                            || (cfg!(windows)
+                                && name
+                                    .to_string_lossy()
+                                    .trim_end_matches(['.', ' '])
+                                    .eq_ignore_ascii_case(root))
+                        {
+                            return Some(String::new());
+                        }
+                    }
+                    depth += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 /// Converts a `file:` URL string into a local [`PathBuf`].
 ///
 /// A canonical confined `npm://` package URL is the one exception: it becomes

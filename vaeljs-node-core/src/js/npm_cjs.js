@@ -15,6 +15,8 @@
 //   ERR_REQUIRE_ASYNC_MODULE if that graph has top-level await. For "builtin",
 //   id is "node:...".
 // cjsHost.loadCjsSource(id) -> string   (UTF-8, capped at 16 MiB on the Rust side)
+// cjsHost.npmFilePath?(id) -> canonical virtual filename for npm CJS bindings.
+// Hosts without a virtual filesystem continue exposing the canonical URL.
 // cjsHost.canCreateRequire(filename, engineStack) ->
 //   { allowed: boolean, parentId?: string, dirname?: string }
 //   engineStack is the boot-captured Error stack getter's string, or null when
@@ -63,6 +65,8 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
     const NativeString = String;
     const NativeFunction = Function;
     const NativeSyntaxErrorProto = SyntaxError.prototype;
+    const jsonParse = JSON.parse;
+    const npmFilePath = objectHasOwn(cjsHost, "npmFilePath") ? cjsHost.npmFilePath : null;
     const NativeError = Error;
     const NativeProxy = Proxy;
     const NativeURL = typeof URL === "function" ? URL : undefined;
@@ -678,7 +682,7 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         if (typeof source !== "string") {
             throw makeError("ERR_INVALID_ARG_TYPE", "cjsHost.loadCjsSource must return a string");
         }
-        const parsed = JSON.parse(stripBomAndShebang(source));
+        const parsed = jsonParse(stripBomAndShebang(source));
         const entry = objectCreate(null);
         defineDataProp(entry, "exports", parsed);
         defineDataProp(entry, "id", id);
@@ -800,12 +804,17 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
             if (typeof binder !== "function") {
                 throw makeError("ERR_INVALID_ARG_TYPE", "CJS wrapper did not compile");
             }
+            // Keep the URL as the cache, resolver and engine-stack identity.
+            // Only the public CJS path bindings name the virtual filesystem.
+            const filename = npmFilePath !== null && startsWith(id, "npm://")
+                ? applyIntrinsic(npmFilePath, cjsHost, [id])
+                : id;
             const args = [
                 entry.exports,
                 childRequire,
                 entry,
-                id,
-                dir,
+                filename,
+                filename === id ? dir : dirnameOf(filename),
             ];
             if (compiled.strict) {
                 // Strict activations forbid caller/arguments reflection, so
@@ -864,7 +873,9 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
                 "requireNpm URL was not minted by this loader",
             );
         }
-        return loadCjs(url, gate.dirname || dirnameOf(url), null, null);
+        const dirname = gate.dirname || dirnameOf(url);
+        if (slice(url, -5) === ".json") return loadJson(url, dirname);
+        return loadCjs(url, dirname, null, null);
     }
 
     function createRequireForParent(filename) {

@@ -1,0 +1,95 @@
+import * as fs from "node:fs";
+import * as promises from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = import.meta.dirname ?? dirname(fileURLToPath(import.meta.url));
+const asset = join(root, "data", "nested", "message.txt");
+const backslashes = asset.replaceAll("/", "\\");
+const manifest = join(root, "package.json");
+const slashRoot = root.replaceAll("\\", "/");
+const missing = `${slashRoot}/../0/data/nested/message.txt`;
+const callback = (fn, ...args) => new Promise((resolve, reject) => {
+    fn(...args, (error, value) => error ? reject(error) : resolve(value));
+});
+function check(condition, label) {
+    if (!condition) throw new Error(label);
+}
+async function rejects(code, operation) {
+    try {
+        await operation();
+    } catch (error) {
+        if (error.code === code) return;
+        throw error;
+    }
+    throw new Error(`expected ${code}`);
+}
+
+check(fs.readFileSync(backslashes, "utf8") === "hello", "sync read");
+check(fs.readFileSync(new URL("./data/nested/message.txt", import.meta.url), "utf8") === "hello", "URL read");
+check(await callback(fs.readFile, asset, "utf8") === "hello", "callback read");
+check(await promises.readFile(`${root}/data/../data/./nested/message.txt`, "utf8") === "hello", "promise read");
+const stat = fs.statSync(asset);
+check(stat.isFile() && stat.size === 5 && (stat.mode & 0o777) === 0o444, "file stat");
+const dir = await callback(fs.lstat, join(root, "data"));
+check(dir.isDirectory() && !dir.isSymbolicLink() && (dir.mode & 0o777) === 0o555, "directory stat");
+check((await promises.stat(root)).isDirectory(), "package root stat");
+check(fs.existsSync(manifest) && !fs.existsSync(missing), "exists");
+await rejects("ENOENT", () => promises.stat(missing));
+await rejects("ENOENT", () => promises.readFile("/__vael_npm__"));
+await rejects("ENOENT", () => promises.stat(`/./${slashRoot.slice(1)}/package.json`));
+await rejects("ENOENT", () => promises.readFile(slashRoot.replace("/0", "/p00000000000000000000000000000000") + "/package.json"));
+await rejects("ENOENT", () => promises.readFile(`${root}/not-present`));
+fs.accessSync(asset, fs.constants.R_OK);
+await callback(fs.access, root, fs.constants.X_OK);
+await rejects("EACCES", () => fs.accessSync(asset, fs.constants.X_OK));
+await rejects("EACCES", () => promises.access(manifest, fs.constants.W_OK));
+const names = fs.readdirSync(root);
+check(names.join(",") === "check.cjs,data,index.mjs,package.json", "direct sorted readdir");
+const entries = await callback(fs.readdir, root, { recursive: true, withFileTypes: true });
+check(entries.map(e => e.name).join(",") === "check.cjs,data,nested,message.txt,index.mjs,package.json", "recursive sorted readdir");
+check(entries[2].isDirectory() && entries[3].isFile() && entries[3].parentPath.endsWith("/data/nested"), "recursive dirents");
+check((await promises.readdir(`${root}/data`, { recursive: true })).join(",") === "nested,nested/message.txt", "recursive relative names");
+const canonical = fileURLToPath(new URL("./data/nested/message.txt", import.meta.url));
+check(await callback(fs.realpath, `${root}/./data/nested/message.txt`) === canonical, "canonical realpath");
+const bytes = new Uint8Array(3);
+const fd = fs.openSync(asset, "r");
+try {
+    check(fs.fstatSync(fd).size === 5, "fstat");
+    check(fs.readSync(fd, bytes) === 3 && String.fromCharCode(...bytes) === "hel", "fd cursor first read");
+    check(fs.readSync(fd, bytes, 0, 2, 0) === 2 && String.fromCharCode(...bytes) === "hel", "positional read");
+    check(fs.readSync(fd, bytes) === 2 && String.fromCharCode(...bytes) === "lol", "positional read did not move cursor");
+    await rejects("EROFS", () => fs.writeSync(fd, "no"));
+} finally {
+    fs.closeSync(fd);
+}
+await rejects("EBADF", () => fs.fstatSync(fd));
+const callbackFd = await callback(fs.open, asset, "r");
+fs.closeSync(callbackFd);
+const handle = await promises.open(asset, 0); // O_RDONLY
+try {
+    check((await handle.stat()).isFile() && await handle.readFile("utf8") === "hello", "promise FileHandle read");
+    await rejects("EROFS", () => handle.truncate(0));
+} finally {
+    await handle.close();
+}
+for (const operation of [
+    () => fs.writeFileSync(asset, "changed"),
+    () => callback(fs.appendFile, asset, "changed"),
+    () => promises.mkdir(`${root}/new`),
+    () => promises.rm(`${root}/missing`, { force: true }),
+    () => fs.rmdirSync(root),
+    () => promises.unlink(asset),
+    () => callback(fs.rename, manifest, `${root}/moved`),
+    () => promises.copyFile("missing-source", missing),
+    () => promises.cp("missing-source", missing),
+    () => promises.cp(asset, missing, { filter: () => { throw new Error("filter ran"); } }),
+    () => fs.truncateSync(asset),
+    () => promises.chmod(asset, 0o777),
+    () => callback(fs.utimes, asset, 0, 0),
+    () => promises.symlink("target", missing),
+    () => fs.openSync(asset, "r+"),
+    () => callback(fs.open, missing, 0x40), // O_CREAT
+    () => promises.open(asset, "a"),
+]) await rejects("EROFS", operation);
+check(await promises.readFile(asset, "utf8") === "hello", "mutations left content intact");

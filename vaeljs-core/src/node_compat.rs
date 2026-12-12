@@ -2015,6 +2015,61 @@ fn op_node_url_domain_to_unicode<'s, 'i>(
 
 // ---------------------------------------------------------------------------
 // fs sync ops
+
+#[cfg(feature = "npm")]
+fn npm_fs_loader(state: &OpState) -> Result<&crate::npm_loader::NpmLoader, NodeOpError> {
+    state
+        .try_borrow::<Rc<crate::npm_loader::NpmLoader>>()
+        .map(Rc::as_ref)
+        .ok_or_else(|| npm_fs_error(vaeljs_npm::virtual_fs::VirtualFsError::NotFound))
+}
+
+#[cfg(feature = "npm")]
+fn npm_fs_error(error: vaeljs_npm::virtual_fs::VirtualFsError) -> NodeOpError {
+    NodeOpError::new("Error", Some(error.code()), error.to_string())
+}
+
+#[cfg(feature = "npm")]
+#[op2(fast)]
+fn op_node_fs_is_npm_path(#[string] path: &str) -> bool {
+    vaeljs_node_core::url::npm_fs_path(path).is_some()
+}
+
+#[cfg(feature = "npm")]
+#[op2]
+#[buffer]
+fn op_node_fs_npm_read(state: &OpState, #[string] path: &str) -> Result<Vec<u8>, NodeOpError> {
+    npm_fs_loader(state)?
+        .with_virtual_entry(path, |entry| {
+            entry.file()?.read(DEFAULT_MAX_FS_READ_BYTES as usize)
+        })
+        .map_err(npm_fs_error)
+}
+
+#[cfg(feature = "npm")]
+#[op2]
+#[serde]
+fn op_node_fs_npm_stat(
+    state: &OpState,
+    #[string] path: &str,
+) -> Result<vaeljs_npm::virtual_fs::VirtualMetadata, NodeOpError> {
+    npm_fs_loader(state)?
+        .with_virtual_entry(path, |entry| Ok(entry.metadata()))
+        .map_err(npm_fs_error)
+}
+
+#[cfg(feature = "npm")]
+#[op2]
+#[serde]
+fn op_node_fs_npm_readdir(
+    state: &OpState,
+    #[string] path: &str,
+    recursive: bool,
+) -> Result<Vec<vaeljs_npm::virtual_fs::VirtualDirEntry>, NodeOpError> {
+    npm_fs_loader(state)?
+        .with_virtual_entry(path, |entry| entry.read_dir(recursive))
+        .map_err(npm_fs_error)
+}
 // ---------------------------------------------------------------------------
 
 fn unlink_impl(path: &str) -> Result<(), NodeOpError> {
@@ -2414,7 +2469,23 @@ async fn run_blocking<T: Send + 'static>(
 
 #[op2]
 #[buffer]
-async fn op_node_fs_read_file_async(#[string] path: String) -> Result<Vec<u8>, NodeOpError> {
+async fn op_node_fs_read_file_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+) -> Result<Vec<u8>, NodeOpError> {
+    #[cfg(not(feature = "npm"))]
+    let _ = state;
+    #[cfg(feature = "npm")]
+    if vaeljs_node_core::url::npm_fs_path(&path).is_some() {
+        let file = npm_fs_loader(&state.borrow())?
+            .with_virtual_entry(&path, |entry| entry.file())
+            .map_err(npm_fs_error)?;
+        return run_blocking(move || {
+            file.read(DEFAULT_MAX_FS_READ_BYTES as usize)
+                .map_err(npm_fs_error)
+        })
+        .await;
+    }
     run_blocking(move || {
         read_file(
             path,
@@ -5201,6 +5272,18 @@ deno_core::extension!(
     docs = "Private host ops for Node.js compatibility modules (`node:*`)."
 );
 
+#[cfg(feature = "npm")]
+deno_core::extension!(
+    vaeljs_node_npm_fs,
+    ops = [
+        op_node_fs_is_npm_path,
+        op_node_fs_npm_read,
+        op_node_fs_npm_stat,
+        op_node_fs_npm_readdir,
+    ],
+    docs = "Private host ops for the read-only npm mount in node:fs."
+);
+
 const PATH_EXPORTS: &[FastStaticString] = &[
     ascii_str!("sep"),
     ascii_str!("delimiter"),
@@ -6349,6 +6432,10 @@ fn build_v8_node_bootstrap() -> &'static str {
         urlUpdate: ops.op_node_url_update,
         urlDomainToAscii: ops.op_node_url_domain_to_ascii,
         urlDomainToUnicode: ops.op_node_url_domain_to_unicode,
+        fsIsNpmPath: ops.op_node_fs_is_npm_path,
+        fsNpmRead: ops.op_node_fs_npm_read,
+        fsNpmStat: ops.op_node_fs_npm_stat,
+        fsNpmReaddir: ops.op_node_fs_npm_readdir,
         fsReadFileSync: ops.op_node_fs_read_file_sync,
         fsWriteFileSync: ops.op_node_fs_write_file_sync,
         fsExistsSync: ops.op_node_fs_exists_sync,

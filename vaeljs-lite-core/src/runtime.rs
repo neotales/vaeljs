@@ -1789,8 +1789,8 @@ impl Runtime {
         #[cfg(all(feature = "remote", not(feature = "npm")))]
         let _ = remote_cache_dir;
 
-        #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
-        let npm_for_cjs = Rc::clone(&npm);
+        #[cfg(all(feature = "npm", feature = "node-compat"))]
+        let npm_for_node = Rc::clone(&npm);
         // `local_cjs_root` does not exist on wasm32. When `node-compat` is on
         // and the target is not wasm32, the closure below reads it.
         #[cfg(all(not(feature = "node-compat"), not(target_arch = "wasm32")))]
@@ -2031,6 +2031,9 @@ impl Runtime {
                 )?;
                 #[cfg(feature = "node-compat")]
                 if node_compat {
+                    #[cfg(feature = "npm")]
+                    ctx.store_userdata(crate::node_compat::NpmFsLoader(Rc::clone(&npm_for_node)))
+                        .map_err(|_| rquickjs::Error::Unknown)?;
                     crate::node_compat::install(
                         &ctx,
                         Rc::clone(&exit_state),
@@ -2045,7 +2048,7 @@ impl Runtime {
                                 local_cjs_root.is_some() || {
                                     #[cfg(feature = "npm")]
                                     {
-                                        npm_for_cjs.npm_cjs()
+                                        npm_for_node.npm_cjs()
                                     }
                                     #[cfg(not(feature = "npm"))]
                                     {
@@ -2093,7 +2096,7 @@ impl Runtime {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         #[cfg(feature = "npm")]
-                        let npm_handle = Some(Rc::clone(&npm_for_cjs));
+                        let npm_handle = Some(Rc::clone(&npm_for_node));
                         #[cfg(not(feature = "npm"))]
                         let npm_handle: Option<Rc<()>> = None;
                         let _ = &npm_handle;
@@ -2105,7 +2108,7 @@ impl Runtime {
                         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
                         policy.set_blocked_builtins(blocked_builtins.clone());
                         #[cfg(feature = "npm")]
-                        let enable_cjs = local_cjs_root.is_some() || npm_for_cjs.npm_cjs();
+                        let enable_cjs = local_cjs_root.is_some() || npm_for_node.npm_cjs();
                         #[cfg(not(feature = "npm"))]
                         let enable_cjs = local_cjs_root.is_some();
                         if enable_cjs {

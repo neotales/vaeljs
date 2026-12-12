@@ -1066,6 +1066,9 @@ pub(crate) fn runtime_bootstrap_source() -> String {
       }}
       return loaded.source;
     }},
+    npmFilePath(id) {{
+      return ops.op_node_url_file_to_path(id);
+    }},
     canCreateRequire(filename) {{
       // Caller comes from the native V8 stack inside the op, not this argument.
       return ops.op_npm_cjs_can_create_require(capabilityToken, filename);

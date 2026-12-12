@@ -623,6 +623,14 @@ pub(crate) fn instantiate<'js>(
     )?;
     let policy_facade = Rc::clone(&policy);
     host.set(
+        "npmFilePath",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, id: String| {
+            vaeljs_node_core::url::npm_url_to_virtual_path(&id)
+                .map(|path| path.to_string_lossy().into_owned())
+                .map_err(|err| throw_coded(&ctx, "ERR_INVALID_URL", &err.to_string()))
+        })?,
+    )?;
+    host.set(
         "allowFacade",
         Function::new(ctx.clone(), move |ctx, url: String| {
             allow_facade_object(&ctx, &policy_facade, &url)

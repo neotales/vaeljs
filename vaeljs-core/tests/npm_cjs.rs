@@ -16,6 +16,8 @@ use vaeljs_npm::{
     CasStore, DEFAULT_REGISTRY_ORIGIN, LockedPackage, Lockfile, NpmLimits, TarballIngestor,
 };
 
+include!("support/npm_fs_json_cases.rs");
+
 fn write_file(root: &Path, relative: &str, content: &str) -> PathBuf {
     let path = root.join(relative);
     if let Some(parent) = path.parent() {
