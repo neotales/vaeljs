@@ -1776,6 +1776,8 @@ impl Runtime {
         let node_compat = node_compat && !in_virtual_fs;
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         let allow_web_crypto = !blocked_builtins.iter().any(|name| name == "vael:crypto");
+        // This is only used where the native Web or Node compatibility installer is built.
+        #[cfg(any(not(target_arch = "wasm32"), feature = "node-compat"))]
         #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
         let allow_web_crypto = true;
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]

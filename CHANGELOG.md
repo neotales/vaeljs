@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Lite uses the published `vaeljs-quickjs` fork (0.15.1) to fix top-level await settlement and rejection ordering across module graphs, and RegExp `/v` parsing and matching.
 - Added `node:fs.read`, `write`, `close`, `fstat`, `fsync`, `ftruncate`, `truncate`, `symlink`, `readlink`, `chmod`, and `cp` callbacks on both engines. `util.promisify` preserves the byte count and original input for `read` and `write`. (Atlas 0004)
 - Streaming UTF-16LE and UTF-16BE `TextDecoder` no longer emit lone surrogates and reset correctly after fatal malformed input or a final flush. `Buffer` decoding is unchanged. (Atlas 0006)
 

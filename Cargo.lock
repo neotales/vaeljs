@@ -3477,35 +3477,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rquickjs"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a4dcc7db1e888829a16605ecec1c3a9a77aced8f768f2edd8206aabfeeef5eb"
-dependencies = [
- "rquickjs-core",
-]
-
-[[package]]
-name = "rquickjs-core"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e1d41096cc0f517c0549e590c4aeca7ddde905b5e8db4a30b184210378f5bc5"
-dependencies = [
- "hashbrown 0.17.2",
- "relative-path",
- "rquickjs-sys",
-]
-
-[[package]]
-name = "rquickjs-sys"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0204d8d85764c3e52c58764a91cfcd962d4f3eeb7cba6f37f570e86d4c3a940"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "rsa"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5199,7 +5170,6 @@ dependencies = [
  "flate2",
  "getrandom 0.4.4",
  "neotales-ssh",
- "rquickjs",
  "rustls",
  "serde_json",
  "sha2",
@@ -5216,6 +5186,7 @@ dependencies = [
  "vaeljs-node-core",
  "vaeljs-npm",
  "vaeljs-remote",
+ "vaeljs-rquickjs-core",
  "vaeljs-std",
  "webpki-roots 1.0.12",
  "zeroize",
@@ -5335,6 +5306,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vaeljs-quickjs-sys"
+version = "0.15.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce0f4f2588713016ec612aeba7be50ed97f761286f74931b51c68d4785e8725e"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "vaeljs-remote"
 version = "0.0.0-alpha.15"
 dependencies = [
@@ -5351,6 +5331,17 @@ dependencies = [
  "url",
  "vaeljs-manifest",
  "vaeljs-module-policy",
+]
+
+[[package]]
+name = "vaeljs-rquickjs-core"
+version = "0.15.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b36667a7cc95594222cf8aee3d161ce8a4fbd87ee02a8a3c1ab732b476779e92"
+dependencies = [
+ "hashbrown 0.17.2",
+ "relative-path",
+ "vaeljs-quickjs-sys",
 ]
 
 [[package]]

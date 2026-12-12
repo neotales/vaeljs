@@ -96,8 +96,11 @@ Jobs:
   plus `vaeljs-lite-core` `wasm32-unknown-unknown` `clippy -D warnings` (without Linux `lld` `RUSTFLAGS`).
 - **engine-isolation (`ubuntu-24.04`)**: Runs `python3 eng/generate-lite-sbom-ws.py --self-test`
   and verifies via `cargo tree --locked` (without `Swatinem/rust-cache`) that:
-  1. Default workspace and `vaeljs` graphs exclude `rquickjs` (`rquickjs`, `rquickjs-core`, `rquickjs-sys`).
-  2. `vaeljs-lite` excludes `deno_core`, `deno_v8`, `v8`, `tokio`, `hyper`, `tar`, `vaeljs-messaging-core`, and `vaeljs-lsp`.
+  1. Default workspace and `vaeljs` graphs exclude stock and forked QuickJS crates
+     (`rquickjs`, `rquickjs-core`, `rquickjs-sys`, `vaeljs-quickjs-sys`, `vaeljs-rquickjs-core`).
+  2. `vaeljs-lite` and `vaeljs-lite-core` exclude `deno_core`, `deno_v8`, `v8`, `tokio`,
+     `hyper`, `tar`, `vaeljs-messaging-core`, and `vaeljs-lsp`, and reject graphs with
+     both `rquickjs-sys` and `vaeljs-quickjs-sys` (both emit `libquickjs.a`).
   3. `vaeljs-dts` has zero normal dependencies.
   4. `vaeljs-module-policy --no-default-features` has zero normal dependencies.
   5. `vaeljs-builtins`, `vaeljs-lsp`, `vaeljs-node-core`, and `vaeljs-std --all-features` normal graphs exclude JS engines, `tokio`, and `hyper` (`vaeljs-dbapi` and `vaeljs-messaging-core` exclude JS engines), and `vaeljs-std --no-default-features --features crypto,os,template` excludes `neotales-ssh`.
@@ -193,16 +196,18 @@ Jobs:
   - Runs `step-security/harden-runner` (`egress-policy: audit`).
   - Generates an SPDX JSON SBOM (`anchore/sbom-action`) and CycloneDX JSON SBOMs (`cargo-cyclonedx@0.5.10`):
     - `vjs-<tag>.cdx.json`: generated from `vaeljs` in the full workspace and
-      verified with `jq -e` to be non-empty CycloneDX with zero `sqlx` or `rquickjs` components.
+      verified with `jq -e` to be non-empty CycloneDX with no `sqlx`, stock QuickJS, or forked QuickJS components.
     - `vjs-lite-<tag>.cdx.json`: generated via `eng/generate-lite-sbom-ws.py prepare`
       and `verify --platform x86_64-unknown-linux-gnu` in an isolated temporary
       workspace excluding `vaeljs`, `vaeljs-core`, `vaeljs-dbapi`, `vaeljs-lsp`,
       and `vaeljs-messaging-core` (with `vaeljs-dbapi` staged under `workspace.exclude`
       with materialized manifest fields so `vaeljs-lite-core`'s off-by-default
       optional `vael-db` path dependency resolves without activating) using the
-      exact pinned `Cargo.lock`; verified via `jq -e` to have zero `tokio`,
+      exact pinned `Cargo.lock`, including the published QuickJS fork crates.
+      Verified via `jq -e` to have zero `tokio`,
       `tokio-macros`, `v8`, `deno_v8`, `deno_core`, `sqlx`, `neotales-dbapi`,
-      `neotales-migration`, or `vaeljs-dbapi` components.
+      `neotales-migration`, or `vaeljs-dbapi` components and not to mix stock and
+      forked QuickJS sys crates.
   - Downloads all 20 archives into `dist/`, stages the 3 SBOMs, generates and
     verifies `SHA256SUMS.txt`, attests SLSA build provenance (`actions/attest-build-provenance` v4.2.2)
     and **all 3 SBOMs** via `actions/attest` v4.2.2 (SPDX SBOM across all 20 archives,

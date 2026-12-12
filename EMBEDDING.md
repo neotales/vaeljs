@@ -3,7 +3,7 @@
 VaelJS exposes two embeddable ECMAScript / erasable TypeScript runtimes that share one engine-neutral **Embedder Host Plugin API** (`vaeljs_module_policy::host`), one module policy (`vaeljs-module-policy`), and one built-in specification (`vaeljs-builtins`, `vaeljs-std`, `vaeljs-node-core`):
 
 * **`vaeljs-core`** — V8 (`deno_core 0.413.0`) + internal Tokio & Hyper drivers (native-only).
-* **`vaeljs-lite-core`** — QuickJS-NG (`rquickjs 0.15.0`) with a zero-Tokio default `HostReactor`, opt-in `tokio-reactor` / `vael-db*` features, `virtual-fs`, and `wasm32-unknown-unknown` support.
+* **`vaeljs-lite-core`** — QuickJS-NG (`vaeljs-rquickjs-core 0.15.1`) with a zero-Tokio default `HostReactor`, opt-in `tokio-reactor` / `vael-db*` features, `virtual-fs`, and `wasm32-unknown-unknown` support.
 
 Host plugins written against `HostModule`, `HostValue`, `HostError`, `HostMarshalLimits`, and `JsFunctionHandle` compile identically against either runtime crate with zero `deno_core`, `v8`, or `rquickjs` imports in your application.
 
@@ -13,7 +13,7 @@ Host plugins written against `HostModule`, `HostValue`, `HostError`, `HostMarsha
 
 | Dimension | `vaeljs-core` (V8 Native) | `vaeljs-lite-core` Default (QuickJS Zero-Tokio) | `vaeljs-lite-core` + `tokio-reactor` / `vael-db-all` | `vaeljs-lite-core` (`wasm32-unknown-unknown`) |
 | :--- | :--- | :--- | :--- | :--- |
-| **JS Engine** | V8 (`deno_core 0.413.0`) | QuickJS-NG (`rquickjs 0.15.0`) | QuickJS-NG (`rquickjs 0.15.0`) | QuickJS-NG (`rquickjs 0.15.0`) |
+| **JS Engine** | V8 (`deno_core 0.413.0`) | QuickJS-NG (`vaeljs-rquickjs-core 0.15.1`) | QuickJS-NG (`vaeljs-rquickjs-core 0.15.1`) | QuickJS-NG (`vaeljs-rquickjs-core 0.15.1`) |
 | **`Vael.engine`** | `"vael"` | `"vael-lite"` | `"vael-lite"` | `"vael-lite"` |
 | **Tokio Dependency** | Always (internal `driver` + `ops` Tokio runtimes) | **Zero Tokio** (`HostReactor` + `Condvar` + `WorkerPool`) | **Opt-in Tokio** (`RuntimeOptions::with_tokio_handle` or lazy runtime) | **Zero Tokio** (`tokio` compiled out) |
 | **Default Built-ins** | `69 vael:*` + `39 node:*` (`108` default; `111` with opt-in messaging) | `63 vael:*` + `30 node:*` (`93` default) | `92` default + `vael:db` & `vael:db/migrate` (`sqlite`..`all`) | Up to `32` pure/VFS `vael:*` modules (see [Wasm Matrix](#5-explicit-wasm-wasm32-unknown-unknown-compatibility-matrix)) |

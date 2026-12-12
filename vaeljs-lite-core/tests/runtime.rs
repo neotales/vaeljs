@@ -31,6 +31,65 @@ console.log(value);
 }
 
 #[test]
+fn regexp_v_accepts_hyphen_outside_sets() {
+    Runtime::new()
+        .unwrap()
+        .run_source(
+            "regexp-hyphen.js",
+            r#"
+if (!/-256(?:color)?$/iv.test("x-256color")) throw Error("literal hyphen");
+if (!new RegExp("-256(?:color)?$", "iv").test("x-256COLOR")) {
+    throw Error("constructor hyphen");
+}
+"#,
+        )
+        .unwrap();
+}
+
+#[test]
+fn regexp_v_accepts_doubled_punctuation_outside_sets() {
+    Runtime::new()
+        .unwrap()
+        .run_source(
+            "regexp-punctuation.js",
+            r#"if (!/^!!$/v.test("!!")) throw Error("literal !!");"#,
+        )
+        .unwrap();
+}
+
+#[test]
+fn regexp_v_still_enforces_class_rules_and_leaves_u_unchanged() {
+    Runtime::new()
+        .unwrap()
+        .run_source(
+            "regexp-classes.js",
+            r#"
+for (const source of ["[!!]", "[-]"]) {
+    try {
+        new RegExp(source, "v");
+        throw Error(`accepted invalid /${source}/v`);
+    } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+    }
+}
+const subtraction = /^[\p{ASCII}--[0-9]]$/v;
+const intersection = /^[[a-z]&&[aeiou]]$/v;
+if (!subtraction.test("A") || subtraction.test("5") || subtraction.test("é")) {
+    throw Error("set subtraction");
+}
+if (!intersection.test("a") || intersection.test("b") || intersection.test("A")) {
+    throw Error("set intersection");
+}
+if (!/[\-]/v.test("-")) throw Error("escaped class hyphen");
+if (!/[-!!]/u.test("-") || !/[!!]/u.test("!") || !/^-!!$/u.test("-!!")) {
+    throw Error("changed Unicode-mode parsing");
+}
+"#,
+        )
+        .unwrap();
+}
+
+#[test]
 fn console_handles_lone_surrogates_in_all_feature_builds() {
     let mut runtime = Runtime::new().expect("runtime");
     runtime

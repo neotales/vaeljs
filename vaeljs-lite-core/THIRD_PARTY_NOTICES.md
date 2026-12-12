@@ -4,14 +4,15 @@
 their copyright and permission notices. It is not a complete dependency-license
 inventory for the workspace.
 
-No source code from the NeoLiteJS repository at `/home/dev/work/neolitejs` was
-copied into this crate. That checkout was read as a design reference for
-embedding QuickJS. The shared module-policy code comes from this repository's
-own MIT-licensed `vaeljs-core`.
+NeoLiteJS was a design reference for embedding QuickJS; no source code from
+that repository was copied into this crate. The shared module-policy code
+comes from this repository's own MIT-licensed `vaeljs-core`.
 
-## rquickjs 0.14.0
+## rquickjs 0.15.0 (VaelJS fork 0.15.1)
 
-Source: <https://github.com/DelSkayn/rquickjs>.
+Source: [`rquickjs` at `65683b3`](https://github.com/DelSkayn/rquickjs/tree/65683b3eb73a1818287357ddf2c3fddd23d281d4),
+forked in [neotales/vaeljs-quickjs](https://github.com/neotales/vaeljs-quickjs)
+and published as `vaeljs-rquickjs-core` 0.15.1 and `vaeljs-quickjs-sys` 0.15.1.
 
 Copyright (c) 2020 Mees Delzenne
 Copyright (c) 2025 Rquickjs Contributors
@@ -43,10 +44,10 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## QuickJS-NG
+## QuickJS-NG 0.18.0
 
 Source: <https://github.com/quickjs-ng/quickjs>, vendored by `rquickjs-sys`
-0.14.0.
+0.15.0 and patched in `vaeljs-quickjs-sys` 0.15.1.
 
 Copyright (c) 2017-2026 Fabrice Bellard
 Copyright (c) 2017-2024 Charlie Gordon

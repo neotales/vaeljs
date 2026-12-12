@@ -547,6 +547,8 @@ jobs:
     name: Engine Graph Isolation
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    env:
+      QUICKJS_PACKAGES: 'rquickjs(-core|-sys)?|vaeljs-quickjs-sys|vaeljs-rquickjs-core'
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -565,17 +567,18 @@ jobs:
       - name: Verify V8 graph excludes QuickJS and default vaeljs excludes vaeljs-messaging-core
         run: |
           set -euo pipefail
+          quickjs="^(${QUICKJS_PACKAGES}) v"
           v8_default_tree=$(cargo tree --locked --prefix none)
-          if grep -Eq '^rquickjs(-core|-sys)? v' <<<"${v8_default_tree}"; then
-            echo "ERROR: default workspace graph unexpectedly contains rquickjs" >&2
-            grep -E '^rquickjs(-core|-sys)? v' <<<"${v8_default_tree}" >&2
+          if grep -Eq "${quickjs}" <<<"${v8_default_tree}"; then
+            echo "ERROR: default workspace graph unexpectedly contains QuickJS" >&2
+            grep -E "${quickjs}" <<<"${v8_default_tree}" >&2
             exit 1
           fi
 
           vaeljs_tree=$(cargo tree --locked -p vaeljs --prefix none)
-          if grep -Eq '^rquickjs(-core|-sys)? v' <<<"${vaeljs_tree}"; then
-            echo "ERROR: vaeljs graph unexpectedly contains rquickjs" >&2
-            grep -E '^rquickjs(-core|-sys)? v' <<<"${vaeljs_tree}" >&2
+          if grep -Eq "${quickjs}" <<<"${vaeljs_tree}"; then
+            echo "ERROR: vaeljs graph unexpectedly contains QuickJS" >&2
+            grep -E "${quickjs}" <<<"${vaeljs_tree}" >&2
             exit 1
           fi
           if grep -Eq '^vaeljs-messaging-core v' <<<"${vaeljs_tree}"; then
@@ -584,7 +587,7 @@ jobs:
             exit 1
           fi
 
-      - name: Verify QuickJS graph excludes V8, deno_core, tokio, hyper, tar, vaeljs-messaging-core, and vaeljs-lsp
+      - name: Verify default Lite graphs exclude forbidden crates and do not mix QuickJS sys crates
         run: |
           set -euo pipefail
           forbidden='^(deno_core|deno_v8|v8|tokio|hyper|tar|vaeljs-messaging-core|vaeljs-lsp) v'
@@ -593,6 +596,13 @@ jobs:
             if grep -Eq "${forbidden}" <<<"${lite_tree}"; then
               echo "ERROR: ${pkg} graph unexpectedly contains V8, deno_core, tokio, hyper, tar, vaeljs-messaging-core, or vaeljs-lsp" >&2
               grep -E "${forbidden}" <<<"${lite_tree}" >&2
+              exit 1
+            fi
+            # Both sys crates build libquickjs.a with the same native symbols.
+            if grep -Eq '^rquickjs-sys v' <<<"${lite_tree}" \
+              && grep -Eq '^vaeljs-quickjs-sys v' <<<"${lite_tree}"; then
+              echo "ERROR: ${pkg} graph mixes stock and forked QuickJS sys crates" >&2
+              grep -E '^(rquickjs-sys|vaeljs-quickjs-sys) v' <<<"${lite_tree}" >&2
               exit 1
             fi
           done
@@ -617,7 +627,7 @@ jobs:
       - name: Verify engine-neutral shared crates exclude engines (and tokio/hyper where sync)
         run: |
           set -euo pipefail
-          js_engines='deno_core|deno_v8|v8|rquickjs|rquickjs-core|rquickjs-sys'
+          js_engines="deno_core|deno_v8|v8|${QUICKJS_PACKAGES}"
           for pkg in \
             vaeljs-builtins \
             vaeljs-lsp \
@@ -665,17 +675,18 @@ jobs:
       - name: Verify offline vaeljs-remote and vaeljs-npm exclude ureq and engines
         run: |
           set -euo pipefail
+          forbidden="^(ureq|deno_core|deno_v8|v8|${QUICKJS_PACKAGES}) v"
           remote_offline_tree=$(cargo tree --locked -e normal -p vaeljs-remote --no-default-features --prefix none)
-          if grep -Eq '^(ureq|deno_core|deno_v8|v8|rquickjs|rquickjs-core|rquickjs-sys) v' <<<"${remote_offline_tree}"; then
+          if grep -Eq "${forbidden}" <<<"${remote_offline_tree}"; then
             echo "ERROR: vaeljs-remote --no-default-features normal graph unexpectedly contains ureq or a JS engine" >&2
-            grep -E '^(ureq|deno_core|deno_v8|v8|rquickjs|rquickjs-core|rquickjs-sys) v' <<<"${remote_offline_tree}" >&2
+            grep -E "${forbidden}" <<<"${remote_offline_tree}" >&2
             exit 1
           fi
 
           npm_default_tree=$(cargo tree --locked -e normal -p vaeljs-npm --prefix none)
-          if grep -Eq '^(ureq|deno_core|deno_v8|v8|rquickjs|rquickjs-core|rquickjs-sys) v' <<<"${npm_default_tree}"; then
+          if grep -Eq "${forbidden}" <<<"${npm_default_tree}"; then
             echo "ERROR: vaeljs-npm normal graph unexpectedly contains ureq or a JS engine" >&2
-            grep -E '^(ureq|deno_core|deno_v8|v8|rquickjs|rquickjs-core|rquickjs-sys) v' <<<"${npm_default_tree}" >&2
+            grep -E "${forbidden}" <<<"${npm_default_tree}" >&2
             exit 1
           fi
 

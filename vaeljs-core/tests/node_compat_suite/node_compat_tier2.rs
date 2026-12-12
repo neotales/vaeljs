@@ -61,7 +61,7 @@ fn tty_supports_color_and_process_brand() {
 #[test]
 fn tty_supports_color_unicode_sets_on_v8() {
     // supports-color v11 uses a literal with a hyphen outside a class.
-    // Registry rquickjs-sys 0.15.0 rejects it, so this probe is V8-only.
+    // Lite checks the same pattern in its runtime integration tests.
     run_js(
         r#"
         import assert from "node:assert/strict";

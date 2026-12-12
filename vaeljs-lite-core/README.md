@@ -22,7 +22,7 @@ cargo add vaeljs-lite-core --no-default-features
 
 ## What you can do 🔧
 
-**Embed and run a module file synchronously.** `Runtime::new` constructs a local-only QuickJS-NG runtime (`rquickjs 0.15.0`) with zero `tokio`, zero `hyper`, and zero V8/`deno_core`. See `examples/embed.rs` (`cargo run -p vaeljs-lite-core --example embed -- examples/hello.js`).
+**Embed and run a module file synchronously.** `Runtime::new` constructs a local-only QuickJS-NG runtime with zero `tokio`, zero `hyper`, and zero V8/`deno_core`. Lite uses the published `vaeljs-rquickjs-core 0.15.1` and `vaeljs-quickjs-sys 0.15.1` crates from the [VaelJS QuickJS fork](https://github.com/neotales/vaeljs-quickjs), which fixes top-level await module settlement and rejection order, and RegExp `/v` parsing. See `examples/embed.rs` (`cargo run -p vaeljs-lite-core --example embed -- examples/hello.js`).
 
 ```rust,no_run
 use vaeljs_lite_core::Runtime;
@@ -266,7 +266,6 @@ For the full cross-engine matrix, see [`../EMBEDDING.md`](../EMBEDDING.md#5-expl
 
 ## Limitations
 
-* **QuickJS Unicode Sets:** The published `rquickjs-sys` 0.15.0 rejects `/-256(?:color)?$/iv`, the pattern used by `supports-color` v11. QuickJS-NG's `get_class_atom` applies the `/v` punctuation rule outside character classes. This does not affect the native `node:tty` color methods or the `node:process` brand.
 * **Native UDP:** `node:dgram` works without Tokio when `node-compat` is enabled. Its reactor-owned driver is not available on `wasm32` or in `virtual-fs` mode.
 * **Zero Tokio, zero V8, zero Hyper by default:** No HTTP server (`vael:http`) or broker clients (`vael:{redis,nats,amqp}`). Default native builds use the zero-Tokio `HostReactor` + `WorkerPool` + `TimerQueue`; `wasm32` and builds without `timers` reject timer calls with `VAEL_CONCURRENCY_NO_TIMER` / `VAEL_TEST_NO_TIMER`.
 * **Native networking:** `node:net`, `node:tls`, `node:dns`, `node:dns/promises`, `node:http`, and `node:https` use standard-library sockets and verified rustls TLS 1.2/1.3, without Tokio. `node:http2` exposes settings, constants, and classes; transport methods fail with `ERR_NOT_IMPLEMENTED`. Networking is omitted on Wasm and denied in virtual-FS mode. TCP listens accept numeric IPs and `localhost`; Unix IPC, outgoing local bind, `ipv6Only`, custom cipher lists and insecure client verification are not supported. Backlog and TCP keepalive options do not configure OS socket settings. Normal shutdown joins dial and resolver threads; a stalled OS hostname lookup can delay shutdown even after its JavaScript promise times out.
