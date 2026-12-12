@@ -105,6 +105,9 @@
         ? Error.captureStackTrace.bind(Error)
         : null;
     const bootQueueMicrotask = typeof queueMicrotask === "function" ? queueMicrotask : null;
+    function nodeBuiltinNeedsPrefix(bare) {
+        return bare === "sqlite" || bare === "test" || bare === "test/reporters";
+    }
     const bootProtos = (() => {
         const NativeWeakMapCtor = WeakMap;
         const NativeWeakSetCtor = WeakSet;
@@ -180,6 +183,9 @@
             setValuesIntrinsic: fnCallBind(NativeSetCtor.prototype.values),
             stringCharCodeAt: bootStringCharCodeAt,
             typedArrayCtors,
+            cloneErrorCtors: objectFreeze({
+                __proto__: null, Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError,
+            }),
             NativeArrayBuffer: makeArrayBuffer,
             NativeDataView: DataView,
             NativeDate: NativeDateCtor,

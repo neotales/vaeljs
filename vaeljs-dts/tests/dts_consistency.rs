@@ -404,6 +404,11 @@ const V8_SPECIFIERS: &[&str] = &[
     "node:util",
     "node:util/types",
     "node:v8",
+    "node:sys",
+    "node:punycode",
+    "node:test",
+    "node:test/reporters",
+    "node:sqlite",
     "node:worker_threads",
     "node:zlib",
 ];
@@ -506,6 +511,10 @@ const LITE_SPECIFIERS: &[&str] = &[
     "node:util",
     "node:util/types",
     "node:v8",
+    "node:sys",
+    "node:punycode",
+    "node:test",
+    "node:test/reporters",
     "node:worker_threads",
     "node:zlib",
 ];
@@ -527,6 +536,7 @@ const V8_ONLY_SPECIFIERS: &[&str] = &[
     "node:https",
     "node:net",
     "node:tls",
+    "node:sqlite",
 ];
 
 /// Validates balanced delimiters `{}` / `()` / `[]` and closed comments/strings
@@ -811,14 +821,14 @@ fn profile_specifiers_and_metadata_match_expectations() {
             .iter()
             .filter(|s| s.starts_with("node:"))
             .count(),
-        43
+        48
     );
     assert_eq!(
         lite_expected
             .iter()
             .filter(|s| s.starts_with("node:"))
             .count(),
-        36
+        40
     );
 }
 

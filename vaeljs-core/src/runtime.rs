@@ -264,6 +264,9 @@ pub(crate) struct ProcessExitState {
     pub(crate) exited: bool,
     #[allow(dead_code)]
     pub(crate) exit_code: Option<i32>,
+    pub(crate) node_test_managed: bool,
+    pub(crate) node_test_entry_active: bool,
+    pub(crate) node_test_entry_done: Option<v8::Global<v8::Function>>,
 }
 
 /// Minimum V8 heap limit enforced when [`RuntimeOptions::with_memory_limit`] is
@@ -744,7 +747,7 @@ pub struct Runtime {
 /// Cumulative counts from the `test` built-in in one runtime.
 ///
 /// `total` counts executed tests, including pending ones. `passed`, `failed`,
-/// and `pending` partition it. `unhandled` is separate: it counts unhandled
+/// `pending`, and `skipped` partition it. `unhandled` is separate: it counts unhandled
 /// Promise rejections observed while the test module was active. A run is
 /// successful only when [`TestReport::all_passed`] is true, which requires no
 /// failure, no pending test, and no unhandled rejection.
@@ -761,6 +764,8 @@ pub struct TestReport {
     pub failed: u32,
     /// Tests registered without a callback.
     pub pending: u32,
+    /// Managed Node tests that were skipped, filtered, or marked todo.
+    pub skipped: u32,
     /// Unhandled Promise rejections observed while the test module was active.
     pub unhandled: u32,
     /// 1 when the event loop still reported pending work after the bounded
@@ -1858,6 +1863,8 @@ impl Runtime {
         #[cfg(feature = "node-compat")]
         if node_compat {
             extensions.push(crate::node_compat::vaeljs_node_compat::init());
+            #[cfg(feature = "vael-db")]
+            extensions.push(crate::node_compat::sqlite::vaeljs_node_sqlite::init());
             #[cfg(feature = "npm")]
             extensions.push(crate::node_compat::vaeljs_node_npm_fs::init());
         }
@@ -2055,6 +2062,13 @@ impl Runtime {
                     host_config.memory_limit,
                 )
                 .map_err(Error::NativeBuiltins)?;
+                #[cfg(feature = "vael-db")]
+                crate::node_compat::configure_sqlite(
+                    js,
+                    host_config.blocked_builtins.iter().any(|name| {
+                        matches!(name.as_str(), "node:fs" | "node:fs/promises" | "vael:fs")
+                    }),
+                );
             }
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             if let Some(termination) = runtime_termination.as_ref()
@@ -2101,6 +2115,12 @@ impl Runtime {
     /// `process.exit(code)`), if any.
     pub fn exit_code(&self) -> Option<i32> {
         self.exit_state.borrow().exit_code
+    }
+
+    /// Report `node:test` through `run_tests()` instead of standalone TAP.
+    /// Call before evaluating the test entry module.
+    pub fn use_node_test_harness(&mut self) {
+        self.exit_state.borrow_mut().node_test_managed = true;
     }
 
     /// Creates a JSR test runtime with explicit resource limits.
@@ -3247,7 +3267,6 @@ async fn finish_entry(js: &mut JsRuntime, module: deno_core::ModuleId) -> Result
                 js.v8_isolate().cancel_terminate_execution();
                 return Ok(());
             }
-            let evaluation = js.mod_evaluate(module);
             // A worker parked on a ref'd timer must still exit promptly when
             // its parent terminates it. Polling termination first keeps a
             // newly requested termination from running another JS turn.
@@ -3258,20 +3277,50 @@ async fn finish_entry(js: &mut JsRuntime, module: deno_core::ModuleId) -> Result
                     js.v8_isolate().cancel_terminate_execution();
                     return Ok(());
                 }
-                result = js.run_event_loop(PollEventLoopOptions::default()) => {
+                result = evaluate_and_drain_entry(js, module) => {
                     if termination.is_terminated() {
                         js.v8_isolate().cancel_terminate_execution();
                         return Ok(());
                     }
-                    result?;
-                    return Ok(evaluation.await?);
+                    return result;
                 }
             }
         }
     }
+    evaluate_and_drain_entry(js, module).await
+}
+
+async fn evaluate_and_drain_entry(
+    js: &mut JsRuntime,
+    module: deno_core::ModuleId,
+) -> Result<(), Error> {
+    let exit_state = js
+        .op_state()
+        .borrow()
+        .try_borrow::<Rc<RefCell<ProcessExitState>>>()
+        .cloned();
+    if let Some(state) = &exit_state {
+        state.borrow_mut().node_test_entry_active = true;
+    }
+    // Separate completion of top-level await from draining detached work:
+    // node:test can run root teardown after registration even if that teardown
+    // is what clears a ref'ed timer.
     let evaluation = js.mod_evaluate(module);
-    js.run_event_loop(PollEventLoopOptions::default()).await?;
-    Ok(evaluation.await?)
+    let result = js
+        .with_event_loop_promise(evaluation, PollEventLoopOptions::default())
+        .await;
+    let done = exit_state.and_then(|state| {
+        let mut state = state.borrow_mut();
+        state.node_test_entry_active = false;
+        state.node_test_entry_done.take()
+    });
+    result?;
+    if let Some(done) = done {
+        let call = js.call(&done);
+        js.with_event_loop_promise(call, PollEventLoopOptions::default())
+            .await?;
+    }
+    Ok(js.run_event_loop(PollEventLoopOptions::default()).await?)
 }
 
 /// The JavaScript expression the host evaluates to run the queued tests.
@@ -3376,11 +3425,13 @@ fn read_test_report(js: &mut JsRuntime, value: v8::Global<v8::Value>) -> Result<
     let passed = number("passed")?;
     let failed = number("failed")?;
     let pending = number("pending")?;
+    let skipped = number("skipped")?;
     let unhandled = number("unhandled")?;
     let unsettled = number("unsettled")?;
     if passed
         .checked_add(failed)
         .and_then(|count| count.checked_add(pending))
+        .and_then(|count| count.checked_add(skipped))
         != Some(total)
     {
         return Err(Error::TestRunner(
@@ -3432,6 +3483,7 @@ fn read_test_report(js: &mut JsRuntime, value: v8::Global<v8::Value>) -> Result<
         passed,
         failed,
         pending,
+        skipped,
         unhandled,
         unsettled,
         failures: lines,

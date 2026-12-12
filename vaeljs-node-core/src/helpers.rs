@@ -91,7 +91,18 @@ macro_rules! build_node_compat_factory {
             "\n",
             include_str!("js/constants.js"),
             "\n",
+            include_str!("js/v8_clone.js"),
+            "\n",
             include_str!("js/v8.js"),
+            "\n",
+            include_str!("js/punycode.js"),
+            "\n",
+            include_str!("js/test_reporters.js"),
+            "\n",
+            "const nodeTestNewController = () => webFetchExports.newAbortController();\n",
+            include_str!("js/test.js"),
+            "\n",
+            include_str!("js/sqlite.js"),
             "\n",
             include_str!("js/web_fetch.js"),
             "\n",
@@ -109,6 +120,7 @@ macro_rules! build_node_compat_factory {
         "node:crypto": cryptoMod,
         "node:events": eventsMod,
         "node:util": utilMod,
+        "node:sys": utilMod,
         "node:util/types": utilTypesMod,
         "node:assert": assertCallable,
         "node:assert/strict": assertStrictCallable,
@@ -126,8 +138,12 @@ macro_rules! build_node_compat_factory {
         "node:console": consoleMod,
         "node:constants": constantsMod,
         "node:v8": v8Mod,
+        "node:punycode": punycodeMod,
+        "node:test": nodeTestMod,
+        "node:test/reporters": testReportersMod,
         "node:worker_threads": workerThreadsMod,
     };
+    if (sqliteMod !== undefined) result["node:sqlite"] = sqliteMod;
     if (hasFsPromises) {
         result["node:fs/promises"] = fsPromisesMod;
     }
@@ -160,9 +176,9 @@ macro_rules! build_node_compat_factory {
         const reflectApplyIntrinsic = Reflect.apply;
         processMod.getBuiltinModule = function getBuiltinModule(specifier) {
             if (typeof specifier !== "string") return undefined;
-            const key = reflectApplyIntrinsic(startsWithIntrinsic, specifier, ["node:"])
-                ? specifier
-                : "node:" + specifier;
+            const prefixed = reflectApplyIntrinsic(startsWithIntrinsic, specifier, ["node:"]);
+            if (!prefixed && nodeBuiltinNeedsPrefix(specifier)) return undefined;
+            const key = prefixed ? specifier : "node:" + specifier;
             if (!reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [result, key])) return undefined;
             return result[key];
         };
@@ -408,6 +424,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     coreModules["node:crypto"] = cryptoMod;
     coreModules["node:events"] = eventsMod;
     coreModules["node:util"] = utilMod;
+    coreModules["node:sys"] = utilMod;
     coreModules["node:util/types"] = utilTypesMod;
     coreModules["node:stream/web"] = streamWebMod;
     coreModules["node:perf_hooks"] = perfHooksMod;
@@ -435,6 +452,10 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     lazySpecToGroup["node:constants"] = "constants";
     lazySpecToGroup["node:module"] = "module";
     lazySpecToGroup["node:v8"] = "v8";
+    lazySpecToGroup["node:punycode"] = "punycode";
+    lazySpecToGroup["node:test"] = "test";
+    lazySpecToGroup["node:test/reporters"] = "test_reporters";
+    if (typeof host.sqlite === "function") lazySpecToGroup["node:sqlite"] = "sqlite";
     lazySpecToGroup["node:readline"] = "readline";
     lazySpecToGroup["node:readline/promises"] = "readline";
     lazySpecToGroup["node:zlib"] = "zlib";
@@ -557,6 +578,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         queueMicrotask: bootQueueMicrotask,
         _channels,
         _getBuiltin: (spec) => getBuiltinModuleFn(spec),
+        _newAbortController: webFetchExports.newAbortController,
         _getInternal: (groupName) => {
             ensureGroup(groupName);
             return loadedInternals[groupName];
@@ -598,9 +620,9 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
 
     function getBuiltinModuleFn(specifier) {
         if (typeof specifier !== "string") return undefined;
-        const key = reflectApplyIntrinsic(startsWithIntrinsic, specifier, ["node:"])
-            ? specifier
-            : "node:" + specifier;
+        const prefixed = reflectApplyIntrinsic(startsWithIntrinsic, specifier, ["node:"]);
+        if (!prefixed && nodeBuiltinNeedsPrefix(specifier)) return undefined;
+        const key = prefixed ? specifier : "node:" + specifier;
         if (reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [coreModules, key])) {
             return coreModules[key];
         }
@@ -627,6 +649,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         "node:crypto": cryptoMod,
         "node:events": eventsMod,
         "node:util": utilMod,
+        "node:sys": utilMod,
         "node:util/types": utilTypesMod,
         "node:stream/web": streamWebMod,
         "node:perf_hooks": perfHooksMod,
@@ -766,8 +789,38 @@ const LAZY_GROUP_MODULE_SOURCE: &str = lazy_group_factory!(
 
 const LAZY_GROUP_V8_SOURCE: &str = lazy_group_factory!(
     "",
-    include_str!("js/v8.js"),
+    concat!(
+        include_str!("js/v8_clone.js"),
+        "\n",
+        include_str!("js/v8.js")
+    ),
     r#"{ modules: { "node:v8": v8Mod } }"#
+);
+
+const LAZY_GROUP_PUNYCODE_SOURCE: &str = lazy_group_factory!(
+    "",
+    include_str!("js/punycode.js"),
+    r#"{ modules: { "node:punycode": punycodeMod } }"#
+);
+
+const LAZY_GROUP_TEST_REPORTERS_SOURCE: &str = lazy_group_factory!(
+    "",
+    include_str!("js/test_reporters.js"),
+    r#"{ modules: { "node:test/reporters": testReportersMod } }"#
+);
+
+const LAZY_GROUP_TEST_SOURCE: &str = lazy_group_factory!(
+    r#"const assertStrictCallable = deps._getBuiltin("node:assert/strict");
+       const nodeTestNewController = deps._newAbortController;
+       const testReportersMod = deps._getBuiltin("node:test/reporters");"#,
+    include_str!("js/test.js"),
+    r#"{ modules: { "node:test": nodeTestMod } }"#
+);
+
+const LAZY_GROUP_SQLITE_SOURCE: &str = lazy_group_factory!(
+    "",
+    include_str!("js/sqlite.js"),
+    r#"{ modules: { "node:sqlite": sqliteMod } }"#
 );
 
 const LAZY_GROUP_READLINE_SOURCE: &str = lazy_group_factory!(
@@ -856,6 +909,10 @@ pub fn lazy_node_group_source(group: &str, is_v8: bool) -> Option<&'static str> 
         "constants" => Some(LAZY_GROUP_CONSTANTS_SOURCE),
         "module" => Some(LAZY_GROUP_MODULE_SOURCE),
         "v8" => Some(LAZY_GROUP_V8_SOURCE),
+        "punycode" => Some(LAZY_GROUP_PUNYCODE_SOURCE),
+        "test" => Some(LAZY_GROUP_TEST_SOURCE),
+        "test_reporters" => Some(LAZY_GROUP_TEST_REPORTERS_SOURCE),
+        "sqlite" if is_v8 => Some(LAZY_GROUP_SQLITE_SOURCE),
         "readline" => Some(LAZY_GROUP_READLINE_SOURCE),
         "zlib" => Some(LAZY_GROUP_ZLIB_SOURCE),
         "tty" => Some(LAZY_GROUP_TTY_SOURCE),

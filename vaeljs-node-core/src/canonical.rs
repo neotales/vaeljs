@@ -19,6 +19,7 @@ pub const SUPPORTED_NODE_MODULES: &[&str] = &[
     "node:crypto",
     "node:events",
     "node:util",
+    "node:sys",
     "node:util/types",
     "node:assert",
     "node:assert/strict",
@@ -48,6 +49,10 @@ pub const SUPPORTED_NODE_MODULES: &[&str] = &[
     "node:async_hooks",
     "node:constants",
     "node:v8",
+    "node:punycode",
+    "node:test",
+    "node:test/reporters",
+    "node:sqlite",
     "node:worker_threads",
 ];
 
@@ -58,7 +63,7 @@ pub const SUPPORTED_NODE_MODULES: &[&str] = &[
 /// `"node:readline"`, `"node:readline/promises"`, and `"node:async_hooks"`,
 /// excluding V8-only networking modules (`"node:net"`, `"node:tls"`,
 /// `"node:http"`, `"node:https"`, `"node:http2"`, `"node:dns"`,
-/// `"node:dns/promises"`).
+/// `"node:dns/promises"`) and `node:sqlite`.
 pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = &[
     "node:path",
     "node:path/posix",
@@ -73,6 +78,7 @@ pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = &[
     "node:crypto",
     "node:events",
     "node:util",
+    "node:sys",
     "node:util/types",
     "node:assert",
     "node:assert/strict",
@@ -95,6 +101,9 @@ pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = &[
     "node:async_hooks",
     "node:constants",
     "node:v8",
+    "node:punycode",
+    "node:test",
+    "node:test/reporters",
     "node:worker_threads",
 ];
 
@@ -140,15 +149,12 @@ const KNOWN_BARE_NODE_MODULES: &[&str] = &[
     "readline/promises",
     "repl",
     "sea",
-    "sqlite",
     "stream",
     "stream/consumers",
     "stream/promises",
     "stream/web",
     "string_decoder",
     "sys",
-    "test",
-    "test/reporters",
     "timers",
     "timers/promises",
     "tls",
@@ -163,6 +169,15 @@ const KNOWN_BARE_NODE_MODULES: &[&str] = &[
     "worker_threads",
     "zlib",
 ];
+
+/// Tests whether a supported Node module name requires an explicit `node:` prefix.
+#[must_use]
+pub fn is_prefix_only_node_module(specifier: &str) -> bool {
+    matches!(
+        specifier,
+        "node:sqlite" | "node:test" | "node:test/reporters"
+    )
+}
 
 /// Returns `true` if `specifier` is in [`SUPPORTED_NODE_MODULES`].
 ///
@@ -239,14 +254,15 @@ mod tests {
     }
 
     #[test]
-    fn every_supported_node_module_has_matching_bare_name() {
+    fn only_modules_that_allow_bare_specifiers_have_a_bare_name() {
         for spec in SUPPORTED_NODE_MODULES {
             let bare = spec
                 .strip_prefix("node:")
                 .expect("supported specifier must start with node:");
-            assert!(
+            assert_eq!(
                 is_known_bare_node_module(bare),
-                "bare name {bare:?} must be classified"
+                !is_prefix_only_node_module(spec),
+                "bare name {bare:?} classification"
             );
             assert!(is_supported_node_module(spec));
             assert!(!is_known_bare_node_module(spec));
@@ -261,8 +277,6 @@ mod tests {
 
     #[test]
     fn lite_supported_list_matches_v8_minus_v8_only_modules() {
-        assert_eq!(SUPPORTED_NODE_MODULES.len(), 43);
-        assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 36);
         let v8_only = [
             "node:net",
             "node:tls",
@@ -271,7 +285,12 @@ mod tests {
             "node:http2",
             "node:dns",
             "node:dns/promises",
+            "node:sqlite",
         ];
+        assert_eq!(
+            SUPPORTED_NODE_MODULES.len(),
+            SUPPORTED_LITE_NODE_MODULES.len() + v8_only.len()
+        );
         for spec in SUPPORTED_LITE_NODE_MODULES {
             assert!(is_supported_node_module(spec));
             assert!(is_supported_lite_node_module(spec));

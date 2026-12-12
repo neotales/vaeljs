@@ -4,7 +4,7 @@
 //! and `HostReactor`-backed asynchronous QuickJS host functions into
 //! [`vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE`], stores the resulting
 //! module objects in context-local [`NodeCompatState`] userdata, and serves the
-//! 36 Lite-supported `node:*` modules via `Module::declare_def`. V8-only
+//! Lite-supported `node:*` modules via `Module::declare_def`. V8-only
 //! networking modules (`node:net`, `node:tls`, `node:http`, `node:https`,
 //! `node:http2`, `node:dns`, and `node:dns/promises`) are excluded here;
 //! `node:readline`, `node:readline/promises`, and `node:async_hooks` are pure
@@ -653,6 +653,8 @@ const V8_NODE_EXPORTS: &[&str] = &[
     "startupSnapshot",
     "Serializer",
     "Deserializer",
+    "DefaultSerializer",
+    "DefaultDeserializer",
     "cachedDataVersionTag",
     "getHeapStatistics",
     "getHeapSpaceStatistics",
@@ -664,6 +666,26 @@ const V8_NODE_EXPORTS: &[&str] = &[
     "serialize",
     "deserialize",
 ];
+const PUNYCODE_EXPORTS: &[&str] = &[
+    "version",
+    "ucs2",
+    "encode",
+    "decode",
+    "toASCII",
+    "toUnicode",
+];
+const TEST_EXPORTS: &[&str] = &[
+    "test",
+    "it",
+    "describe",
+    "suite",
+    "before",
+    "after",
+    "beforeEach",
+    "afterEach",
+    "mock",
+];
+const TEST_REPORTERS_EXPORTS: &[&str] = &["tap", "spec", "dot", "junit", "lcov"];
 const WORKER_THREADS_EXPORTS: &[&str] = &[
     "BroadcastChannel",
     "MessageChannel",
@@ -816,6 +838,9 @@ pub(super) struct NodeCompatState {
     pub(super) async_hooks: Persistent<Object<'static>>,
     pub(super) constants: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) v8: RefCell<Option<Persistent<Object<'static>>>>,
+    punycode: RefCell<Option<Persistent<Object<'static>>>>,
+    node_test: RefCell<Option<Persistent<Object<'static>>>>,
+    test_reporters: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) worker_threads: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) web_globals: Persistent<Value<'static>>,
     pub(super) get_builtin: Persistent<Function<'static>>,
@@ -852,6 +877,9 @@ unsafe impl<'js> JsLifetime<'js> for NodeCompatState {
 /// Resolves an exact canonical `node:*` specifier supported by QuickJS
 /// (lowercase `node:` prefix only, excluding V8-only Tier 2 modules).
 pub(super) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
+    if specifier == "node:sys" {
+        return Some("node:util");
+    }
     #[cfg(not(all(feature = "timers", not(target_arch = "wasm32"))))]
     if matches!(specifier, "node:timers" | "node:timers/promises") {
         return None;
@@ -6981,6 +7009,57 @@ pub(super) fn install<'js>(
     host.set("createRequire", Value::new_undefined(ctx.clone()))?;
     host.set("isV8", false)?;
     host.set(
+        "nodeTestRegister",
+        ctx.eval::<Function<'_>, _>(
+            r#"((vael, options) => (name, fn) =>
+                vael.getBuiltInModule("vael:test").test(name, fn, options))(
+                    Vael, { __proto__: null, [Symbol.for("vael.internal.nodeTestResult")]: true })"#,
+        )?,
+    )?;
+    let test_state = Rc::clone(&exit_state);
+    host.set(
+        "nodeTestManaged",
+        Function::new(ctx.clone(), move || test_state.borrow().node_test_managed)?,
+    )?;
+    let test_state = Rc::clone(&exit_state);
+    host.set(
+        "nodeTestOnEntryDone",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, done: Function<'js>| {
+            let mut state = test_state.borrow_mut();
+            if !state.node_test_entry_active {
+                return false;
+            }
+            state.node_test_entry_done = Some(Persistent::save(&ctx, done));
+            true
+        })?,
+    )?;
+    host.set(
+        "v8Heap",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+            // SAFETY: the context is live and exclusively entered by this native callback.
+            let mut usage = std::mem::MaybeUninit::uninit();
+            let usage = unsafe {
+                rquickjs::qjs::JS_ComputeMemoryUsage(
+                    rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()),
+                    usage.as_mut_ptr(),
+                );
+                usage.assume_init()
+            };
+            let result = Object::new(ctx)?;
+            let limit = memory_limit.map_or(0, crate::runtime::effective_lite_memory_limit);
+            result.set("total_heap_size", usage.malloc_size as f64)?;
+            result.set("used_heap_size", usage.memory_used_size as f64)?;
+            result.set("heap_size_limit", limit as f64)?;
+            if limit != 0 {
+                result.set(
+                    "total_available_size",
+                    limit.saturating_sub(usage.malloc_size as usize) as f64,
+                )?;
+            }
+            Ok::<_, rquickjs::Error>(result)
+        })?,
+    )?;
+    host.set(
         "hasTimers",
         cfg!(all(feature = "timers", not(target_arch = "wasm32"))),
     )?;
@@ -8075,6 +8154,9 @@ pub(super) fn install<'js>(
         async_hooks: get_mod("node:async_hooks")?,
         constants: RefCell::new(None),
         v8: RefCell::new(None),
+        punycode: RefCell::new(None),
+        node_test: RefCell::new(None),
+        test_reporters: RefCell::new(None),
         worker_threads: RefCell::new(None),
         web_globals: Persistent::save(ctx, root.get::<_, Value<'js>>("__vaelWebGlobals")?),
         get_builtin,
@@ -8465,6 +8547,19 @@ lazy_node_module_def!(
 );
 lazy_node_module_def!(NodeV8Module, "node:v8", V8_NODE_EXPORTS, v8);
 lazy_node_module_def!(
+    NodePunycodeModule,
+    "node:punycode",
+    PUNYCODE_EXPORTS,
+    punycode
+);
+lazy_node_module_def!(NodeTestModule, "node:test", TEST_EXPORTS, node_test);
+lazy_node_module_def!(
+    NodeTestReportersModule,
+    "node:test/reporters",
+    TEST_REPORTERS_EXPORTS,
+    test_reporters
+);
+lazy_node_module_def!(
     NodeWorkerThreadsModule,
     "node:worker_threads",
     WORKER_THREADS_EXPORTS,
@@ -8537,6 +8632,11 @@ pub(super) fn declare_module<'js>(
         }
         "node:constants" => Module::declare_def::<NodeConstantsModule, _>(ctx.clone(), canonical),
         "node:v8" => Module::declare_def::<NodeV8Module, _>(ctx.clone(), canonical),
+        "node:punycode" => Module::declare_def::<NodePunycodeModule, _>(ctx.clone(), canonical),
+        "node:test" => Module::declare_def::<NodeTestModule, _>(ctx.clone(), canonical),
+        "node:test/reporters" => {
+            Module::declare_def::<NodeTestReportersModule, _>(ctx.clone(), canonical)
+        }
         "node:worker_threads" => {
             Module::declare_def::<NodeWorkerThreadsModule, _>(ctx.clone(), canonical)
         }

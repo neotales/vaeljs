@@ -116,6 +116,7 @@ fn v8_runtime_exports_match_vaeljs_dts_one_to_one() {
     let js = format!(
         r#"
 import {{ writeTextFileSync as writeTextFile }} from "vael:fs";
+import processForDrift from "node:process";
 
 const reportPath = {report_path};
 const list = Vael.getBuiltInModulesList();
@@ -181,6 +182,11 @@ const nodeList = [
     "node:util",
     "node:util/types",
     "node:v8",
+    "node:sys",
+    "node:punycode",
+    "node:test",
+    "node:test/reporters",
+    ...(processForDrift.getBuiltinModule("node:sqlite") ? ["node:sqlite"] : []),
     "node:worker_threads",
     "node:zlib",
 ];
@@ -264,7 +270,10 @@ writeTextFile(reportPath, JSON.stringify(report));
     let expected_node: Vec<_> = expected
         .iter()
         .zip(declared.iter())
-        .filter(|(exp, _)| exp.specifier.starts_with("node:"))
+        .filter(|(exp, _)| {
+            exp.specifier.starts_with("node:")
+                && (exp.specifier != "node:sqlite" || cfg!(feature = "vael-db"))
+        })
         .collect();
     let expected_vael_specs: Vec<&str> = expected_vael.iter().map(|(m, _)| m.specifier).collect();
     let declared_specs: Vec<&str> = declared.iter().map(|m| m.specifier.as_str()).collect();

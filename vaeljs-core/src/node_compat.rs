@@ -3,8 +3,7 @@
 //! All pure logic resides in [`vaeljs_node_core`]; this module provides the
 //! `deno_core` ops (synchronous and Tokio `spawn_blocking` / `time::sleep` async
 //! ops), evaluates [`vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE`], and eagerly
-//! registers and evaluates all 39 canonical `node:*` ESM facades in the V8
-//! module map.
+//! registers the canonical `node:*` ESM facades in the V8 module map.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -116,6 +115,13 @@ use crate::node_net_tls_dns::{
     op_node_tty_isatty,
 };
 use crate::runtime::ProcessExitState;
+
+mod clone;
+mod heap;
+#[cfg(feature = "vael-db")]
+pub(crate) mod sqlite;
+use clone::{op_node_v8_clone, op_node_v8_reader, op_node_v8_writer};
+use heap::{op_node_v8_code, op_node_v8_heap, op_node_v8_spaces};
 
 const MAX_CHILD_ARGS: usize = 4096;
 const MAX_CHILD_ENV: usize = 4096;
@@ -5263,10 +5269,40 @@ fn op_node_load_worker_host<'s, 'i>(
     .map_err(|msg| NodeOpError::new("Error", None, msg))
 }
 
+#[op2(fast)]
+fn op_node_test_managed(state: &OpState) -> bool {
+    state
+        .borrow::<Rc<RefCell<ProcessExitState>>>()
+        .borrow()
+        .node_test_managed
+}
+
+#[op2(fast)]
+fn op_node_test_on_entry_done(
+    scope: &mut v8::PinScope<'_, '_>,
+    state: &OpState,
+    done: v8::Local<v8::Function>,
+) -> bool {
+    let mut exit = state.borrow::<Rc<RefCell<ProcessExitState>>>().borrow_mut();
+    if !exit.node_test_entry_active {
+        return false;
+    }
+    exit.node_test_entry_done = Some(v8::Global::new(scope, done));
+    true
+}
+
 deno_core::extension!(
     vaeljs_node_compat,
     ops = [
         op_node_load_lazy_group,
+        op_node_test_managed,
+        op_node_test_on_entry_done,
+        op_node_v8_heap,
+        op_node_v8_spaces,
+        op_node_v8_code,
+        op_node_v8_clone,
+        op_node_v8_reader,
+        op_node_v8_writer,
         #[cfg(not(target_arch = "wasm32"))]
         op_node_load_worker_host,
         op_node_path_info,
@@ -6286,6 +6322,8 @@ const V8_EXPORTS: &[FastStaticString] = &[
     ascii_str!("startupSnapshot"),
     ascii_str!("Serializer"),
     ascii_str!("Deserializer"),
+    ascii_str!("DefaultSerializer"),
+    ascii_str!("DefaultDeserializer"),
     ascii_str!("cachedDataVersionTag"),
     ascii_str!("getHeapStatistics"),
     ascii_str!("getHeapSpaceStatistics"),
@@ -6296,6 +6334,40 @@ const V8_EXPORTS: &[FastStaticString] = &[
     ascii_str!("stopCoverage"),
     ascii_str!("serialize"),
     ascii_str!("deserialize"),
+];
+
+const PUNYCODE_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("version"),
+    ascii_str!("ucs2"),
+    ascii_str!("encode"),
+    ascii_str!("decode"),
+    ascii_str!("toASCII"),
+    ascii_str!("toUnicode"),
+];
+const TEST_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("test"),
+    ascii_str!("it"),
+    ascii_str!("describe"),
+    ascii_str!("suite"),
+    ascii_str!("before"),
+    ascii_str!("after"),
+    ascii_str!("beforeEach"),
+    ascii_str!("afterEach"),
+    ascii_str!("mock"),
+];
+const TEST_REPORTERS_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("tap"),
+    ascii_str!("spec"),
+    ascii_str!("dot"),
+    ascii_str!("junit"),
+    ascii_str!("lcov"),
+];
+#[cfg(feature = "vael-db")]
+const SQLITE_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("DatabaseSync"),
+    ascii_str!("StatementSync"),
+    ascii_str!("constants"),
+    ascii_str!("backup"),
 ];
 
 const WORKER_THREADS_EXPORTS: &[FastStaticString] = &[
@@ -6366,6 +6438,11 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     ("node:console", CONSOLE_EXPORTS),
     ("node:constants", CONSTANTS_EXPORTS),
     ("node:v8", V8_EXPORTS),
+    ("node:punycode", PUNYCODE_EXPORTS),
+    ("node:test", TEST_EXPORTS),
+    ("node:test/reporters", TEST_REPORTERS_EXPORTS),
+    #[cfg(feature = "vael-db")]
+    ("node:sqlite", SQLITE_EXPORTS),
     ("node:worker_threads", WORKER_THREADS_EXPORTS),
 ];
 
@@ -6617,6 +6694,19 @@ fn build_v8_node_bootstrap() -> &'static str {
 
     const host = {{
         isV8: true,
+        nodeTestManaged: ops.op_node_test_managed,
+        nodeTestOnEntryDone: ops.op_node_test_on_entry_done,
+        nodeTestRegister: ((vael, options) => (name, fn) =>
+            vael.getBuiltInModule("vael:test").test(name, fn, options))(
+                globalThis.Vael, {{ __proto__: null, [Symbol.for("vael.internal.nodeTestResult")]: true }}),
+        v8Heap: ops.op_node_v8_heap,
+        v8Spaces: ops.op_node_v8_spaces,
+        v8Code: ops.op_node_v8_code,
+        v8Writer: ops.op_node_v8_writer,
+        v8Reader: (bytes, prototype) => ops.op_node_v8_reader(rejectSab(bytes), prototype),
+        v8Clone: ops.op_node_v8_clone,
+        sqlite: ops.op_node_sqlite,
+        sqliteOpen: ops.op_node_sqlite_open,
         hasTimers: true,
         hasFsPromises: true,
         hasAsyncZlib: true,
@@ -7377,6 +7467,13 @@ pub(crate) fn web_fetch_shared(js: &mut JsRuntime) -> Option<Arc<WebFetchShared>
 
 /// Resolves an exact canonical `node:*` specifier (lowercase `node:` prefix only).
 pub(crate) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
+    if specifier == "node:sys" {
+        return Some("node:util");
+    }
+    #[cfg(not(feature = "vael-db"))]
+    if specifier == "node:sqlite" {
+        return None;
+    }
     #[cfg(not(feature = "node-http2"))]
     if specifier == "node:http2" {
         return None;
@@ -7385,4 +7482,11 @@ pub(crate) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
         .iter()
         .copied()
         .find(|&canonical| canonical == specifier)
+}
+
+#[cfg(feature = "vael-db")]
+pub(crate) fn configure_sqlite(js: &mut JsRuntime, memory_only: bool) {
+    let mut sqlite = sqlite::SqliteState::default();
+    sqlite.memory_only = memory_only;
+    js.op_state().borrow_mut().put(sqlite);
 }

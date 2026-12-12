@@ -24,12 +24,14 @@
         "path/win32",
         "perf_hooks",
         "process",
+        "punycode",
         "querystring",
         "stream",
         "stream/consumers",
         "stream/promises",
         "stream/web",
         "string_decoder",
+        "sys",
         "tty",
         "url",
         "util",
@@ -58,15 +60,15 @@
             builtinModuleList.push("http2");
         }
     }
-    builtinModuleList.sort();
-
-    const builtinModulesFrozen = Object.freeze(builtinModuleList);
     const builtinModuleSet = new Set(builtinModuleList);
+    const prefixOnlyBuiltins = new Set(["node:test", "node:test/reporters"]);
+    if (typeof host.sqlite === "function") prefixOnlyBuiltins.add("node:sqlite");
+    const builtinModulesFrozen = Object.freeze(builtinModuleList.concat([...prefixOnlyBuiltins]).sort());
 
     function isBuiltinFn(id) {
         if (typeof id !== "string" || id.length === 0) return false;
         const bare = id.startsWith("node:") ? id.slice(5) : id;
-        return builtinModuleSet.has(bare);
+        return builtinModuleSet.has(bare) || prefixOnlyBuiltins.has(id);
     }
 
     function createRequireFn(filename) {

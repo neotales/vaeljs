@@ -610,7 +610,11 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         const parentScope = isRoot ? null : instanceScope(parentId);
         function resolveTarget(specifier) {
             if (isRoot) {
-                const id = startsWith(specifier, "node:") ? specifier : "node:" + specifier;
+                const prefixed = startsWith(specifier, "node:");
+                if (!prefixed && (specifier === "sqlite" || specifier === "test" || specifier === "test/reporters")) {
+                    throw makeError("ERR_MODULE_NOT_FOUND", "built-in module requires the node: prefix");
+                }
+                const id = prefixed ? specifier : "node:" + specifier;
                 // Resolve the authorized builtin exactly once. The value travels
                 // with the result so require() does not look it up a second time.
                 const value = builtinModule(id);
