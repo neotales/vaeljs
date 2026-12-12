@@ -313,6 +313,7 @@ struct NpmFlags {
     frozen_lockfile: bool,
     offline: bool,
     npm_cjs: bool,
+    allow_native: bool,
 }
 
 impl Default for NpmFlags {
@@ -322,6 +323,7 @@ impl Default for NpmFlags {
             frozen_lockfile: false,
             offline: false,
             npm_cjs: true,
+            allow_native: false,
         }
     }
 }
@@ -731,6 +733,13 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
             return Err(add_install_cli::LIFECYCLE_POSITION.to_owned());
         }
         match argument.to_str() {
+            Some("--allow-native") => {
+                allow_native_flag(&mut npm)?;
+                index += 1;
+            }
+            Some(flag) if flag.starts_with("--allow-native=") => {
+                return Err(native_selector_error());
+            }
             Some("--allow-remote") => {
                 allow_remote.choose(AllowRemote::Enabled)?;
                 index += 1;
@@ -1255,6 +1264,18 @@ fn parse_test_args(
     let mut after_double_dash = false;
     let mut index = 0;
     while let Some(arg) = args.get(index) {
+        if !after_double_dash && arg == "--allow-native" {
+            allow_native_flag(&mut npm)?;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash
+            && arg
+                .to_str()
+                .is_some_and(|flag| flag.starts_with("--allow-native="))
+        {
+            return Err(native_selector_error());
+        }
         if !after_double_dash && add_install_cli::is_lifecycle_switch(arg) {
             return Err(add_install_cli::LIFECYCLE_POSITION.to_owned());
         }
@@ -1706,6 +1727,17 @@ fn run(
     npm: NpmFlags,
     compat: CompatInputs,
 ) -> ExitCode {
+    if matches!(&input, Input::Path(path) if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("node")))
+    {
+        let message = if !cfg!(feature = "native-addons") {
+            "ERR_NATIVE_NOT_BUILT: vjs was built without native-addons"
+        } else if !npm.allow_native {
+            "ERR_NATIVE_DENIED: native addons require --allow-native"
+        } else {
+            "ERR_NATIVE_FORMAT: a .node file is not a script; load it from trusted code"
+        };
+        return startup_failure(prog_name, message);
+    }
     let loaded = match load_config(config) {
         Ok(loaded) => loaded,
         Err(message) => {
@@ -1786,9 +1818,19 @@ fn create_runtime(
     discover_project_config: bool,
     argv: Option<Vec<String>>,
 ) -> Result<Runtime, Error> {
+    if npm.allow_native && (allow_remote || !compat.node_compat) {
+        return Err(Error::NativeBuiltins(
+            "ERR_NATIVE_DENIED: --allow-native requires local-only loading and Node compatibility"
+                .to_owned(),
+        ));
+    }
     let mut options = RuntimeOptions::new()
         .with_node_compat(compat.node_compat)
-        .with_node_globals(compat.node_globals);
+        .with_node_globals(compat.node_globals)
+        .with_allow_native(npm.allow_native);
+    if npm.allow_native && compat.npm_cjs {
+        options = options.with_local_cjs_root(".");
+    }
     if let Some(argv) = argv {
         options = options.with_script_argv(argv);
     }
@@ -1811,6 +1853,23 @@ fn create_runtime(
     #[cfg(not(feature = "npm"))]
     let _ = (npm, discover_project_config);
     Runtime::with_options(options)
+}
+
+fn allow_native_flag(flags: &mut NpmFlags) -> Result<(), String> {
+    if !cfg!(feature = "native-addons") {
+        return Err("ERR_NATIVE_NOT_BUILT: vjs was built without native-addons".to_owned());
+    }
+    flags.allow_native = true;
+    Ok(())
+}
+
+fn native_selector_error() -> String {
+    if cfg!(feature = "native-addons") {
+        "ERR_NATIVE_DENIED: selectors are unsupported; --allow-native is for trusted local code only"
+    } else {
+        "ERR_NATIVE_NOT_BUILT: vjs was built without native-addons"
+    }
+    .to_owned()
 }
 
 fn script_argv(input: &Input, script_args: Vec<OsString>) -> Vec<String> {
@@ -2142,6 +2201,7 @@ fn help(prog_name: &str) -> String {
         "  --no-allow-remote    force remote loading off, overriding VAELJS_ALLOW_REMOTE\n",
         "  --no-npm             disable npm: and package.json module resolution\n",
         "  --no-npm-cjs         keep npm: ESM loading but reject CommonJS package files\n",
+        "  --allow-native       authorize trusted local .node code (native-addons build only)\n",
         "  --frozen-lockfile    refuse npm resolutions not pinned in vael.lock\n",
         "  --offline            refuse network fetches; serve npm packages from the cache\n",
     );
@@ -2381,6 +2441,7 @@ mod tests {
                     frozen_lockfile: true,
                     offline: true,
                     npm_cjs: true,
+                    allow_native: false,
                 },
                 node_compat: true,
                 node_globals: NodeGlobals::Unspecified,
@@ -2403,6 +2464,7 @@ mod tests {
                     frozen_lockfile: true,
                     offline: true,
                     npm_cjs: true,
+                    allow_native: false,
                 },
                 node_compat: true,
                 node_globals: NodeGlobals::Unspecified,

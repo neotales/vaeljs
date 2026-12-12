@@ -349,6 +349,7 @@ fn resolve_host(
                 kind: match kind {
                     vaeljs_node_core::cjs_local::LocalCjsKind::Json => "json".to_owned(),
                     vaeljs_node_core::cjs_local::LocalCjsKind::Cjs => "cjs".to_owned(),
+                    vaeljs_node_core::cjs_local::LocalCjsKind::Native => "native".to_owned(),
                 },
                 id,
                 dirname: Some(dirname),

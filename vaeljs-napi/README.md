@@ -1,0 +1,49 @@
+# vaeljs-napi
+
+Experimental Node-API bridge for **trusted local `.node` files** on VaelJS's
+V8 runtime. The `native-addons` Cargo feature is off by default. Build with
+`cargo build -p vaeljs --features native-addons`; run a trusted local script
+with `vjs --allow-native script.mjs`. You can call `process.dlopen` or use
+confined CommonJS `require('./addon.node')` from a file under the working
+directory. Bare `--allow-native` is a grant to the entire script graph, not a
+sandbox or an integrity check. Native code, dependencies, and constructors
+have full process authority, bypass heap limits, and may crash or hang vjs.
+
+The prototype reports Node-API 1 and exercises selected later APIs. It is not
+a Node.js conformance claim. Addons declaring a higher ABI level are rejected;
+add-ons without the optional version getter may be tried but are not
+guaranteed to work. npm materialization, selector grants, workers, libuv,
+Node's async-hooks semantics, legacy V8 addons, and native ESM are not
+supported. The executable export lists for macOS and MSVC are unverified;
+the live integration tests use Linux ELF and a system C compiler.
+
+Embedders must enable the feature and explicitly use
+`RuntimeOptions::with_allow_native(true)`. Link the supplied export list into
+the **final executable** (not a Rust library): a direct `vaeljs-napi`
+dependency exposes `DEP_VAELJS_NODE_API_EXPORT_FLAG` to the executable's
+Cargo build script. See `vaeljs/build.rs`. The runtime already does the
+pre-dispose addon cleanup. Never use this option for untrusted scripts.
+
+## ABI and ownership
+
+`exports.in` is the reviewed exact symbol set. Rust's retention function takes
+each exported address and the build script uses the same list to create the
+final linker table. The CLI integration test compares `nm -D` against it.
+
+`function.rs`, `js_native_api.rs`, `lib.rs`, `node_api.rs`, `util.rs`, and
+`value.rs` adapt MIT-licensed `deno_napi` 0.191.0 at Deno revision
+`fe7ed012d92c642fd8e5607ac5a45d517538b5c5`; see `LICENSE-DENO.md`. The loader,
+export plumbing, scope storage, async worker lifecycle and TSFN queue are
+VaelJS-specific. No `deno_node`, Deno permissions or libuv are imported.
+
+This code assumes a C addon obeys Node-API pointer and handle lifetimes:
+live Env on its isolate thread, typed valid arguments/out-pointers, and no
+use of local handles after their scope closes. `napi_value` wraps the
+current V8 local slot, not the JS object's address. Cross-thread work does
+not move V8 handles; its execution barrier keeps Env storage alive while
+cooperative work returns. TSFN producers retain only a thread-safe queue
+token; the owner retains JS handles. Shutdown wakes blocked producers,
+waits on entered async execute callbacks, and drains owner finalizers before
+V8 disposal. Backing-store releases after shutdown have a null Env. Native
+libraries are never unloaded; previously resolved images stay pinned by
+canonical path. Restart the host to upgrade local addons.

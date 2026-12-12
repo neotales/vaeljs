@@ -242,6 +242,12 @@ jobs:
       - name: Test vaeljs-core and vaeljs (--no-default-features)
         run: cargo nextest run --locked -p vaeljs-core -p vaeljs --no-default-features
 
+      - name: Execute real Node-API shared objects on Linux
+        run: |
+          set -euo pipefail
+          cargo test --locked -p vaeljs-napi
+          cargo test --locked -p vaeljs-core -p vaeljs --features native-addons --test napi --test napi_cli
+
       - name: Test vaeljs-core db integration (vael-db-all) and check vaeljs CLI
         run: |
           set -euo pipefail
@@ -584,10 +590,33 @@ jobs:
             exit 1
           fi
 
+      - name: Verify Node-API stays opt-in and V8-only
+        run: |
+          set -euo pipefail
+          for pkg in vaeljs vaeljs-core vaeljs-lite vaeljs-lite-core vaeljs-node-core vaeljs-npm vaeljs-manifest vaeljs-module-policy; do
+            tree=$(cargo tree --locked -p "${pkg}" --prefix none)
+            if grep -q '^vaeljs-napi v' <<<"${tree}"; then
+              echo "ERROR: ${pkg} links Node-API code by default" >&2
+              exit 1
+            fi
+          done
+          native_tree=$(cargo tree --locked -p vaeljs --features native-addons --prefix none)
+          grep -q '^vaeljs-napi v' <<<"${native_tree}"
+          if grep -Eq '^rquickjs(-core|-sys)? v' <<<"${native_tree}"; then
+            echo "ERROR: native-addons pulled QuickJS into the V8 graph" >&2
+            exit 1
+          fi
+          test "$(grep -E '^v8 v' <<<"${native_tree}" | awk '{print $2}' | sort -u | wc -l)" -eq 1
+          wasm_tree=$(cargo tree --locked --manifest-path vaeljs-playground-wasm/Cargo.toml -e normal --target wasm32-unknown-unknown --prefix none)
+          if grep -q '^vaeljs-napi v' <<<"${wasm_tree}"; then
+            echo "ERROR: playground Wasm graph contains Node-API code" >&2
+            exit 1
+          fi
+
       - name: Verify QuickJS graph excludes V8, deno_core, tokio, hyper, tar, vaeljs-messaging-core, and vaeljs-lsp
         run: |
           set -euo pipefail
-          forbidden='^(deno_core|deno_v8|v8|tokio|hyper|tar|vaeljs-messaging-core|vaeljs-lsp) v'
+          forbidden='^(deno_core|deno_v8|v8|tokio|hyper|tar|vaeljs-messaging-core|vaeljs-lsp|vaeljs-napi) v'
           for pkg in vaeljs-lite vaeljs-lite-core; do
             lite_tree=$(cargo tree --locked -p "${pkg}" --prefix none)
             if grep -Eq "${forbidden}" <<<"${lite_tree}"; then
@@ -617,7 +646,7 @@ jobs:
       - name: Verify engine-neutral shared crates exclude engines (and tokio/hyper where sync)
         run: |
           set -euo pipefail
-          js_engines='deno_core|deno_v8|v8|rquickjs|rquickjs-core|rquickjs-sys'
+          js_engines='deno_core|deno_v8|v8|rquickjs|rquickjs-core|rquickjs-sys|vaeljs-napi'
           for pkg in \
             vaeljs-builtins \
             vaeljs-lsp \

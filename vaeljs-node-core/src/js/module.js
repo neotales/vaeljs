@@ -198,8 +198,8 @@
 
     // Inert compatibility extension table exposed as `Module._extensions` and
     // `require.extensions`. Confined CJS loading never dispatches through this
-    // map, so writes do not affect loading and the built-in handlers throw
-    // `ERR_UNSUPPORTED`.
+    // map, so writes do not affect loading. The native handler delegates
+    // to the same host gate as process.dlopen.
     const moduleExtensions = {
         ".js": function jsLoader(_mod, _filename) {
             throw makeNodeError(
@@ -215,12 +215,8 @@
                 "Module._extensions[\".json\"] is confined to CommonJS package loading",
             );
         },
-        ".node": function nodeLoader(_mod, _filename) {
-            throw makeNodeError(
-                makeError,
-                "ERR_UNSUPPORTED",
-                "Native .node addons are not supported in VaelJS",
-            );
+        ".node": function nodeLoader(mod, filename) {
+            return nativeDlopen(mod, filename);
         },
     };
 

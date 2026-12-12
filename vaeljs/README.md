@@ -1,5 +1,9 @@
 # vaeljs
 
+The experimental V8 native-addon build is off by default. See
+[vaeljs-napi](../vaeljs-napi/README.md) for trusted local `.node` loading
+with `--allow-native`, host privileges, and current limitations.
+
 Command-line ECMAScript and erasable TypeScript runtime built on `vaeljs-core`.
 
 By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0craft).

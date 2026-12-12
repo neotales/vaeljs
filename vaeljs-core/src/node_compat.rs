@@ -1081,6 +1081,8 @@ struct OsInfoDto {
 
 #[derive(Serialize)]
 struct ProcessVersionsDto {
+    #[cfg(feature = "native-addons")]
+    napi: &'static str,
     node: &'static str,
     vjs: &'static str,
     v8: &'static str,
@@ -1575,6 +1577,8 @@ fn op_node_process_info(state: &mut OpState) -> ProcessInfoDto {
         arch: os_arch(),
         version: "v22.0.0",
         versions: ProcessVersionsDto {
+            #[cfg(feature = "native-addons")]
+            napi: vaeljs_napi::ABI_VERSION_STR,
             node: "22.0.0",
             vjs: env!("CARGO_PKG_VERSION"),
             v8: v8::VERSION_STRING,
@@ -5242,6 +5246,7 @@ const OS_EXPORTS: &[FastStaticString] = &[
 const PROCESS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("argv"),
     ascii_str!("cwd"),
+    ascii_str!("dlopen"),
     ascii_str!("chdir"),
     ascii_str!("env"),
     ascii_str!("exit"),
@@ -6325,6 +6330,7 @@ fn build_v8_node_bootstrap() -> &'static str {
         osUserInfo: ops.op_node_os_user_info,
         osNetworkInterfaces: ops.op_node_os_network_interfaces,
         processInfo: ops.op_node_process_info,
+        nativeOpen: ops.op_vael_native_open,
         processExecPath: ops.op_node_process_exec_path,
         processWriteStdout: ops.op_node_process_write_stdout,
         processWriteStderr: ops.op_node_process_write_stderr,

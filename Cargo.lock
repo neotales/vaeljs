@@ -5082,6 +5082,7 @@ dependencies = [
  "vaeljs-lsp",
  "vaeljs-manifest",
  "vaeljs-module-policy",
+ "vaeljs-napi",
  "vaeljs-npm",
  "vaeljs-remote",
  "zeroize",
@@ -5134,6 +5135,7 @@ dependencies = [
  "vaeljs-manifest",
  "vaeljs-messaging-core",
  "vaeljs-module-policy",
+ "vaeljs-napi",
  "vaeljs-node-core",
  "vaeljs-npm",
  "vaeljs-remote",
@@ -5271,6 +5273,18 @@ dependencies = [
  "glob",
  "swc_ecma_visit",
  "url",
+]
+
+[[package]]
+name = "vaeljs-napi"
+version = "0.0.0-alpha.15"
+dependencies = [
+ "deno_core",
+ "deno_error",
+ "libloading",
+ "log",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

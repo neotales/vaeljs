@@ -791,6 +791,7 @@ pub struct RuntimeOptions {
     #[cfg(feature = "npm")]
     npm: NpmOptions,
     node_compat: bool,
+    allow_native: bool,
     node_globals: bool,
     #[cfg(feature = "npm")]
     npm_cjs: bool,
@@ -820,6 +821,7 @@ impl Default for RuntimeOptions {
             #[cfg(feature = "npm")]
             npm: NpmOptions::default(),
             node_compat: true,
+            allow_native: false,
             node_globals: false,
             script_argv: None,
             #[cfg(feature = "npm")]
@@ -845,6 +847,14 @@ impl Default for RuntimeOptions {
 }
 
 impl RuntimeOptions {
+    /// Authorize trusted local native addons with full process privileges.
+    /// Off by default. Has no effect on workers or a build without the
+    /// `native-addons` feature (which reports `ERR_NATIVE_NOT_BUILT`).
+    pub fn with_allow_native(mut self, allowed: bool) -> Self {
+        self.allow_native = allowed;
+        self
+    }
+
     /// Creates default options: local-only loading with no import resolver and
     /// `node:*` compatibility modules enabled (when compiled with `node-compat`).
     pub fn new() -> Self {
@@ -1148,6 +1158,8 @@ pub(crate) struct ScriptArgv(pub Vec<String>);
     derive(Default)
 )]
 struct HostRuntimeConfig {
+    #[cfg(feature = "native-addons")]
+    allow_native: bool,
     script_argv: Option<Vec<String>>,
     host_modules: Vec<HostModule>,
     marshal_limits: HostMarshalLimits,
@@ -1166,6 +1178,8 @@ struct HostRuntimeConfig {
 impl Default for HostRuntimeConfig {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "native-addons")]
+            allow_native: false,
             host_modules: Vec::new(),
             script_argv: None,
             marshal_limits: HostMarshalLimits::default(),
@@ -1393,6 +1407,8 @@ impl Runtime {
             .and_then(|r| r.cache_dir().map(Path::to_path_buf));
         let remote = options.remote.map(RemoteClient::new);
         let host_config = HostRuntimeConfig {
+            #[cfg(feature = "native-addons")]
+            allow_native: options.allow_native,
             script_argv: options.script_argv,
             host_modules: options.host_modules,
             marshal_limits: options.marshal_limits,
@@ -1541,6 +1557,8 @@ impl Runtime {
             .remote
             .map(|opts| RemoteClient::with_transport(opts, transport));
         let host_config = HostRuntimeConfig {
+            #[cfg(feature = "native-addons")]
+            allow_native: options.allow_native,
             script_argv: options.script_argv,
             host_modules: options.host_modules,
             marshal_limits: options.marshal_limits,
@@ -1858,6 +1876,8 @@ impl Runtime {
         #[cfg(feature = "node-compat")]
         if node_compat {
             extensions.push(crate::node_compat::vaeljs_node_compat::init());
+            #[cfg(feature = "native-addons")]
+            extensions.push(vaeljs_napi::extension(host_config.allow_native));
         }
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         if node_compat {
@@ -2878,6 +2898,8 @@ impl Drop for Runtime {
                 #[cfg(feature = "node-compat")]
                 crate::node_compat::cancel_web_fetches(js);
                 js.v8_isolate().cancel_terminate_execution();
+                #[cfg(feature = "native-addons")]
+                vaeljs_napi::shutdown(js);
                 js.remove_near_heap_limit_callback(0);
                 js.v8_isolate().remove_slot::<SharedHostCallbackRegistry>();
             }

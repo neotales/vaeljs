@@ -22,8 +22,8 @@
 //! post-open path. Those identity checks are not atomic with the open and are
 //! not a substitute for the Linux `/proc` check.
 //!
-//! `.node` addons are rejected. `.mjs` and `"type": "module"` targets fail
-//! with `ERR_REQUIRE_ESM`.
+//! `.node` targets are passed to the engine's native policy, never read as
+//! source. `.mjs` and `"type": "module"` targets fail with `ERR_REQUIRE_ESM`.
 //!
 //! This module does not install `Buffer`, `process`, or timers. It only decides
 //! which bytes a confined `require()` may see.
@@ -74,6 +74,8 @@ pub enum LocalCjsKind {
     Cjs,
     /// JSON text. The runtime parses it.
     Json,
+    /// Native addon; only the engine's synchronous native gate can open it.
+    Native,
 }
 
 /// Failure from confined local resolution or a verified read.
@@ -401,15 +403,15 @@ impl LocalCjsRoot {
     }
 
     fn classify_existing(&self, lexical: &Path) -> Result<Option<LocalCjsTarget>, LocalCjsError> {
-        if is_node_addon(lexical) {
-            return Err(LocalCjsError::new(
-                "ERR_UNSUPPORTED",
-                "native .node addons are not supported",
-            ));
-        }
         let Some(canonical) = self.contained_regular_file(lexical)? else {
             return Ok(None);
         };
+        if is_node_addon(lexical) && !is_node_addon(&canonical) {
+            return Err(LocalCjsError::new(
+                "ERR_NATIVE_PATH",
+                "native addon target must have a .node extension",
+            ));
+        }
         let kind = self.classify_kind(&canonical)?;
         let dirname = canonical
             .parent()
@@ -609,10 +611,7 @@ impl LocalCjsRoot {
             return Ok(LocalCjsKind::Json);
         }
         if ext.as_deref() == Some("node") {
-            return Err(LocalCjsError::new(
-                "ERR_UNSUPPORTED",
-                "native .node addons are not supported",
-            ));
+            return Ok(LocalCjsKind::Native);
         }
         if ext.as_deref() == Some("js") && self.nearest_type_is_module(path)? {
             return Err(LocalCjsError::new(

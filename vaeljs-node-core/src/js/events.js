@@ -866,7 +866,44 @@
         });
     }
 
+    const nativeOpen = host.nativeOpen;
+    const nativeBuffer = Buffer;
+    const nativeIsBuffer = Buffer.isBuffer;
+    function nativeDlopen(mod, filename, flags) {
+        if (typeof nativeOpen !== "function") {
+            throw isV8
+                ? makeNodeError(makeError, "ERR_NATIVE_NOT_BUILT", "ERR_NATIVE_NOT_BUILT: native addons were not built into vjs")
+                : makeNodeError(makeError, "ERR_NATIVE_UNSUPPORTED_ENGINE", "ERR_NATIVE_UNSUPPORTED_ENGINE: native addons are not supported by QuickJS");
+        }
+        if (mod === null || typeof mod !== "object" || typeof filename !== "string") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "dlopen requires a module object and local filename");
+        }
+        if (flags !== undefined) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", "dlopen flags are unsupported");
+        }
+        const exports = mod.exports;
+        if (exports === null || typeof exports !== "object") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "dlopen requires module.exports to be an object");
+        }
+        try {
+            mod.exports = nativeOpen(filename, exports, (buffer) => new nativeBuffer(buffer),
+                nativeIsBuffer, (error) => { throw error; }, () => {});
+        } catch (error) {
+            // Translate host errors without touching arbitrary addon exceptions.
+            const msg = error?.message;
+            if (typeof msg === "string") {
+                for (const code of ["ERR_NATIVE_DENIED", "ERR_NATIVE_PATH", "ERR_NATIVE_LOAD", "ERR_NATIVE_MODULE", "ERR_NATIVE_ABI"]) {
+                    if (msg.startsWith(code + ": ")) {
+                        throw makeNodeError(makeError, code, msg);
+                    }
+                }
+            }
+            throw error;
+        }
+    }
+
     const processMod = {
+        dlopen: nativeDlopen,
         argv: Object.freeze(procMeta.argv.slice()),
         argv0: procMeta.argv0 ?? procMeta.argv[0] ?? "vjs",
         execPath: typeof host.processExecPath === "function"

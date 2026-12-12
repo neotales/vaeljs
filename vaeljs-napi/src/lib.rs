@@ -1,0 +1,990 @@
+// Copyright 2018-2026 the Deno authors. MIT license.
+//! Trusted local addon prototype. Not a sandbox.
+#![allow(non_camel_case_types, non_upper_case_globals)]
+#![allow(
+    clippy::undocumented_unsafe_blocks,
+    reason = "inherited Deno ABI code; see README safety model"
+)]
+
+use deno_core::{ExternalOpsTracker, OpState, V8CrossThreadTaskSpawner, V8TaskSpawner, op2, v8};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    ffi::{CStr, c_char, c_void},
+    path::{Path, PathBuf},
+    ptr::{self, NonNull},
+    rc::Rc,
+    sync::{LazyLock, OnceLock},
+};
+use value::napi_value;
+mod async_work;
+mod function;
+mod js_native_api;
+mod node_api;
+mod scopes;
+mod tsfn;
+mod util;
+mod value;
+
+/// Experimental ABI floor; this is not a claim of full Node.js conformance.
+pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION_STR: &str = "1";
+
+macro_rules! exports {
+    ($($module:ident::$symbol:ident,)*) => {
+        // Every ABI wrapper must bind one of these markers at compile time.
+        // The address array below checks the reverse direction.
+        mod export_manifest {
+            $(pub(super) const $symbol: () = ();)*
+        }
+
+        fn retain_exports() {
+            // Observably reference every symbol, even with archive extraction and LTO.
+            std::hint::black_box([$($module::$symbol as *const (),)*]);
+        }
+    }
+}
+include!("../exports.in");
+pub type napi_status = i32;
+pub type napi_env = *mut c_void;
+pub type napi_callback_info = *mut c_void;
+pub type napi_deferred = *mut c_void;
+pub type napi_ref = *mut c_void;
+pub type napi_threadsafe_function = *mut c_void;
+pub type napi_handle_scope = *mut c_void;
+pub type napi_callback_scope = *mut c_void;
+pub type napi_escapable_handle_scope = *mut c_void;
+pub type napi_async_work = *mut c_void;
+pub type napi_async_context = *mut c_void;
+
+pub const napi_ok: napi_status = 0;
+pub const napi_invalid_arg: napi_status = 1;
+pub const napi_object_expected: napi_status = 2;
+pub const napi_string_expected: napi_status = 3;
+pub const napi_name_expected: napi_status = 4;
+pub const napi_function_expected: napi_status = 5;
+pub const napi_number_expected: napi_status = 6;
+pub const napi_boolean_expected: napi_status = 7;
+pub const napi_array_expected: napi_status = 8;
+pub const napi_generic_failure: napi_status = 9;
+pub const napi_pending_exception: napi_status = 10;
+pub const napi_cancelled: napi_status = 11;
+pub const napi_escape_called_twice: napi_status = 12;
+pub const napi_handle_scope_mismatch: napi_status = 13;
+pub const napi_callback_scope_mismatch: napi_status = 14;
+pub const napi_queue_full: napi_status = 15;
+pub const napi_closing: napi_status = 16;
+pub const napi_bigint_expected: napi_status = 17;
+pub const napi_date_expected: napi_status = 18;
+pub const napi_arraybuffer_expected: napi_status = 19;
+pub const napi_detachable_arraybuffer_expected: napi_status = 20;
+pub const napi_would_deadlock: napi_status = 21;
+pub const napi_no_external_buffers_allowed: napi_status = 22;
+pub const napi_cannot_run_js: napi_status = 23;
+
+pub static ERROR_MESSAGES: &[&CStr] = &[
+    c"",
+    c"Invalid argument",
+    c"An object was expected",
+    c"A string was expected",
+    c"A string or symbol was expected",
+    c"A function was expected",
+    c"A number was expected",
+    c"A boolean was expected",
+    c"An array was expected",
+    c"Unknown failure",
+    c"An exception is pending",
+    c"The async work item was cancelled",
+    c"napi_escape_handle already called on scope",
+    c"Invalid handle scope usage",
+    c"Invalid callback scope usage",
+    c"Thread-safe function queue is full",
+    c"Thread-safe function handle is closing",
+    c"A bigint was expected",
+    c"A date was expected",
+    c"An arraybuffer was expected",
+    c"A detachable arraybuffer was expected",
+    c"Main thread would deadlock",
+    c"External buffers are not allowed",
+    c"Cannot run JavaScript",
+];
+
+pub const NAPI_AUTO_LENGTH: usize = usize::MAX;
+
+/// `nm_version` value used by Node-API (N-API) modules. Legacy V8/nan addons
+/// registered via `node_module_register` use `NODE_MODULE_VERSION` instead.
+pub const NAPI_MODULE_VERSION: i32 = 1;
+
+thread_local! {
+    static REGISTRATION: Cell<Registration> = const { Cell::new(Registration::Inactive) };
+}
+
+#[derive(Clone, Copy)]
+enum Registration {
+    Inactive,
+    Empty,
+    Addon(napi_addon_register_func),
+    Invalid,
+}
+
+type napi_addon_register_func =
+    unsafe extern "C" fn(env: napi_env, exports: napi_value) -> napi_value;
+
+#[repr(C)]
+#[derive(Clone)]
+pub struct NapiModule {
+    pub nm_version: i32,
+    pub nm_flags: u32,
+    nm_filename: *const c_char,
+    pub nm_register_func: Option<napi_addon_register_func>,
+    nm_modname: *const c_char,
+    nm_priv: *mut c_void,
+    reserved: [*mut c_void; 4],
+}
+
+pub type napi_valuetype = i32;
+
+pub const napi_undefined: napi_valuetype = 0;
+pub const napi_null: napi_valuetype = 1;
+pub const napi_boolean: napi_valuetype = 2;
+pub const napi_number: napi_valuetype = 3;
+pub const napi_string: napi_valuetype = 4;
+pub const napi_symbol: napi_valuetype = 5;
+pub const napi_object: napi_valuetype = 6;
+pub const napi_function: napi_valuetype = 7;
+pub const napi_external: napi_valuetype = 8;
+pub const napi_bigint: napi_valuetype = 9;
+
+pub type napi_threadsafe_function_release_mode = i32;
+
+pub const napi_tsfn_release: napi_threadsafe_function_release_mode = 0;
+pub const napi_tsfn_abort: napi_threadsafe_function_release_mode = 1;
+
+pub type napi_threadsafe_function_call_mode = i32;
+
+pub const napi_tsfn_nonblocking: napi_threadsafe_function_call_mode = 0;
+pub const napi_tsfn_blocking: napi_threadsafe_function_call_mode = 1;
+
+pub type napi_key_collection_mode = i32;
+
+pub const napi_key_include_prototypes: napi_key_collection_mode = 0;
+pub const napi_key_own_only: napi_key_collection_mode = 1;
+
+pub type napi_key_filter = i32;
+
+pub const napi_key_all_properties: napi_key_filter = 0;
+pub const napi_key_writable: napi_key_filter = 1;
+pub const napi_key_enumerable: napi_key_filter = 1 << 1;
+pub const napi_key_configurable: napi_key_filter = 1 << 2;
+pub const napi_key_skip_strings: napi_key_filter = 1 << 3;
+pub const napi_key_skip_symbols: napi_key_filter = 1 << 4;
+
+pub type napi_key_conversion = i32;
+
+pub const napi_key_keep_numbers: napi_key_conversion = 0;
+pub const napi_key_numbers_to_strings: napi_key_conversion = 1;
+
+pub type napi_typedarray_type = i32;
+
+pub const napi_int8_array: napi_typedarray_type = 0;
+pub const napi_uint8_array: napi_typedarray_type = 1;
+pub const napi_uint8_clamped_array: napi_typedarray_type = 2;
+pub const napi_int16_array: napi_typedarray_type = 3;
+pub const napi_uint16_array: napi_typedarray_type = 4;
+pub const napi_int32_array: napi_typedarray_type = 5;
+pub const napi_uint32_array: napi_typedarray_type = 6;
+pub const napi_float32_array: napi_typedarray_type = 7;
+pub const napi_float64_array: napi_typedarray_type = 8;
+pub const napi_bigint64_array: napi_typedarray_type = 9;
+pub const napi_biguint64_array: napi_typedarray_type = 10;
+pub const napi_float16_array: napi_typedarray_type = 11;
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+pub struct napi_type_tag {
+    pub lower: u64,
+    pub upper: u64,
+}
+
+pub type napi_callback =
+    unsafe extern "C" fn(env: napi_env, info: napi_callback_info) -> napi_value<'static>;
+
+pub type napi_finalize =
+    unsafe extern "C" fn(env: napi_env, data: *mut c_void, finalize_hint: *mut c_void);
+
+pub type napi_async_execute_callback = unsafe extern "C" fn(env: napi_env, data: *mut c_void);
+
+pub type napi_async_complete_callback =
+    unsafe extern "C" fn(env: napi_env, status: napi_status, data: *mut c_void);
+
+pub type napi_threadsafe_function_call_js = unsafe extern "C" fn(
+    env: napi_env,
+    js_callback: napi_value,
+    context: *mut c_void,
+    data: *mut c_void,
+);
+
+pub type napi_cleanup_hook = unsafe extern "C" fn(data: *mut c_void);
+
+pub type napi_property_attributes = i32;
+
+pub const napi_default: napi_property_attributes = 0;
+pub const napi_writable: napi_property_attributes = 1 << 0;
+pub const napi_enumerable: napi_property_attributes = 1 << 1;
+pub const napi_configurable: napi_property_attributes = 1 << 2;
+pub const napi_static: napi_property_attributes = 1 << 10;
+pub const napi_default_method: napi_property_attributes = napi_writable | napi_configurable;
+pub const napi_default_jsproperty: napi_property_attributes =
+    napi_enumerable | napi_configurable | napi_writable;
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct napi_property_descriptor<'a> {
+    pub utf8name: *const c_char,
+    pub name: napi_value<'a>,
+    pub method: Option<napi_callback>,
+    pub getter: Option<napi_callback>,
+    pub setter: Option<napi_callback>,
+    pub value: napi_value<'a>,
+    pub attributes: napi_property_attributes,
+    pub data: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct napi_extended_error_info {
+    pub error_message: *const c_char,
+    pub engine_reserved: *mut c_void,
+    pub engine_error_code: i32,
+    pub error_code: Cell<napi_status>,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct napi_node_version {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+    pub release: *const c_char,
+}
+
+/// A pending NAPI finalizer callback to be called at environment shutdown.
+/// This matches Node.js's behavior of tracking references with finalize
+/// callbacks and calling them during `napi_env::DeleteMe()`.
+pub struct PendingNapiFinalizer {
+    /// Unique identity of this registration. Finalizers must be deregistered by
+    /// id, never by `data`: several live registrations can share the same `data`
+    /// pointer (addons routinely pass a null or repeated `native_object`), and
+    /// removing an arbitrary entry with a matching `data` leaves the entry whose
+    /// callback already ran behind, which then runs a second time at shutdown.
+    ///
+    /// `None` for entries in [`RefTracker::gc_ready`]: those were already
+    /// deregistered by id when the GC handed them over, and are only waiting for
+    /// a JS-safe point to run, so nothing can look them up again.
+    pub id: Option<NapiFinalizerId>,
+    pub env: napi_env,
+    pub cb: napi_finalize,
+    pub data: *mut c_void,
+    pub hint: *mut c_void,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NapiFinalizerId(u64);
+
+/// Tracked finalizer callbacks that should be called at shutdown.
+/// Matches Node.js `finalizing_reflist` / `reflist` behavior.
+#[derive(Default)]
+pub struct RefTracker {
+    next_id: u64,
+    pending: Vec<PendingNapiFinalizer>,
+    /// Finalizers whose objects have already been collected by the GC and are
+    /// waiting to run at the next point where JavaScript execution is legal
+    /// (see [`Env::defer_gc_finalizer`]). Kept separate from `pending` because
+    /// these are already committed to run exactly once — they must not be
+    /// confused with finalizers for objects that are still alive.
+    gc_ready: Vec<PendingNapiFinalizer>,
+    /// Whether an event-loop task has already been scheduled to drain
+    /// `gc_ready`. Avoids scheduling one task per collected object when a single
+    /// GC cycle reclaims many references at once.
+    drain_requested: bool,
+}
+
+impl RefTracker {
+    /// Removes and returns all finalizers still owed at environment teardown:
+    /// GC-collected finalizers that never got a chance to drain, plus
+    /// finalizers for objects that were never collected.
+    pub fn take_pending(&mut self) -> Vec<PendingNapiFinalizer> {
+        self.drain_requested = false;
+        let mut all = std::mem::take(&mut self.gc_ready);
+        all.append(&mut self.pending);
+        all
+    }
+
+    /// Queues a GC-collected finalizer to run at the next JS-safe point,
+    /// returning `true` if the caller should schedule a fresh drain task (i.e.
+    /// no drain was already pending).
+    fn defer(&mut self, finalizer: PendingNapiFinalizer) -> bool {
+        self.gc_ready.push(finalizer);
+        let need_schedule = !self.drain_requested;
+        self.drain_requested = true;
+        need_schedule
+    }
+
+    /// Removes and returns the GC-collected finalizers ready to run, clearing
+    /// the "drain requested" flag so that finalizers queued from here on
+    /// schedule a new drain task.
+    fn take_gc_ready(&mut self) -> Vec<PendingNapiFinalizer> {
+        self.drain_requested = false;
+        std::mem::take(&mut self.gc_ready)
+    }
+
+    fn add(
+        &mut self,
+        env: napi_env,
+        cb: napi_finalize,
+        data: *mut c_void,
+        hint: *mut c_void,
+    ) -> NapiFinalizerId {
+        let id = NapiFinalizerId(self.next_id);
+        self.next_id += 1;
+        self.pending.push(PendingNapiFinalizer {
+            id: Some(id),
+            env,
+            cb,
+            data,
+            hint,
+        });
+        id
+    }
+
+    /// Removes the entry with `id`, returning `true` if it was still pending.
+    /// The return value lets the GC weak callback and env teardown coordinate
+    /// the "run once" contract: whichever path removes the entry first runs the
+    /// finalizer, and the other observes `false` and skips it.
+    #[must_use = "the return value decides whether the finalizer may still \
+                be run"]
+    fn remove(&mut self, id: NapiFinalizerId) -> bool {
+        if let Some(pos) = self.pending.iter().rposition(|f| f.id == Some(id)) {
+            self.pending.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub struct NapiState {
+    allowed: bool,
+    closing: bool,
+    // Thread safe functions.
+    pub ref_tracker: Rc<RefCell<RefTracker>>,
+    pub env_ptrs: Vec<*mut Env>,
+    /// Per-isolate V8 Private key for napi_wrap/napi_unwrap.
+    /// Node.js stores this per-isolate so that objects wrapped by one addon
+    /// can be unwrapped by another. Lazily initialized on first addon load.
+    pub napi_wrap: Option<v8::Global<v8::Private>>,
+    /// Per-isolate V8 Private key for type tags.
+    pub type_tag: Option<v8::Global<v8::Private>>,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct InstanceData {
+    pub data: *mut c_void,
+    pub finalize_cb: Option<napi_finalize>,
+    pub finalize_hint: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+/// Env that is shared between all contexts in same native module.
+pub struct EnvShared {
+    pub instance_data: Option<InstanceData>,
+    pub napi_wrap: v8::Global<v8::Private>,
+    pub type_tag: v8::Global<v8::Private>,
+}
+
+impl EnvShared {
+    pub fn new(napi_wrap: v8::Global<v8::Private>, type_tag: v8::Global<v8::Private>) -> Self {
+        Self {
+            instance_data: None,
+            napi_wrap,
+            type_tag,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct Env {
+    context: NonNull<v8::Context>,
+    pub isolate_ptr: v8::UnsafeRawIsolatePtr,
+    scopes: scopes::Scopes,
+    work: HashMap<usize, async_work::Work>,
+    workers: std::sync::Arc<async_work::Workers>,
+    tsfns: HashMap<usize, tsfn::Function>,
+    next_id: usize,
+    closing: bool,
+    owner_thread: std::thread::ThreadId,
+    refs: std::collections::HashSet<*mut js_native_api::Reference>,
+    callbacks: Vec<NonNull<function::CallbackInfo>>,
+    externals: Vec<NonNull<js_native_api::ExternalWrapper>>,
+    deferred: HashMap<usize, v8::Global<v8::PromiseResolver>>,
+    backings: std::sync::Arc<deno_core::parking_lot::Mutex<util::BackingFinalizers>>,
+    pub open_callback_scopes: usize,
+    shared: EnvShared,
+    pub async_work_sender: V8CrossThreadTaskSpawner,
+    /// Same-thread event-loop task queue, used to run GC-collected finalizers at
+    /// the next JS-safe point (see [`Env::defer_gc_finalizer`]).
+    gc_finalizer_spawner: V8TaskSpawner,
+    cleanup_hooks: Vec<(napi_cleanup_hook, *mut c_void)>,
+    ref_tracker: Rc<RefCell<RefTracker>>,
+    external_ops_tracker: ExternalOpsTracker,
+    pub last_error: napi_extended_error_info,
+    pub last_exception: Option<v8::Global<v8::Value>>,
+    pub global: v8::Global<v8::Object>,
+    pub create_buffer: v8::Global<v8::Function>,
+    pub is_buffer: Option<v8::Global<v8::Function>>,
+    pub report_error: v8::Global<v8::Function>,
+    pub async_hooks_init: v8::Global<v8::Function>,
+    pub async_hooks_before: v8::Global<v8::Function>,
+    pub async_hooks_after: v8::Global<v8::Function>,
+    pub async_hooks_destroy: v8::Global<v8::Function>,
+    pub next_async_id: i64,
+}
+
+impl Env {
+    #[allow(clippy::too_many_arguments, reason = "construction")]
+    pub fn new(
+        isolate_ptr: v8::UnsafeRawIsolatePtr,
+        context: v8::Global<v8::Context>,
+        global: v8::Global<v8::Object>,
+        create_buffer: v8::Global<v8::Function>,
+        report_error: v8::Global<v8::Function>,
+        async_hooks_init: v8::Global<v8::Function>,
+        async_hooks_before: v8::Global<v8::Function>,
+        async_hooks_after: v8::Global<v8::Function>,
+        async_hooks_destroy: v8::Global<v8::Function>,
+        sender: V8CrossThreadTaskSpawner,
+        gc_finalizer_spawner: V8TaskSpawner,
+        shared: EnvShared,
+        ref_tracker: Rc<RefCell<RefTracker>>,
+        external_ops_tracker: ExternalOpsTracker,
+    ) -> Self {
+        Self {
+            isolate_ptr,
+            context: context.into_raw(),
+            global,
+            create_buffer,
+            is_buffer: None,
+            report_error,
+            async_hooks_init,
+            async_hooks_before,
+            async_hooks_after,
+            async_hooks_destroy,
+            next_async_id: 1,
+            shared,
+            scopes: scopes::Scopes::default(),
+            work: HashMap::new(),
+            workers: Default::default(),
+            tsfns: HashMap::new(),
+            next_id: 0,
+            closing: false,
+            owner_thread: std::thread::current().id(),
+            refs: Default::default(),
+            callbacks: Vec::new(),
+            externals: Vec::new(),
+            deferred: HashMap::new(),
+            backings: Default::default(),
+            open_callback_scopes: 0,
+            async_work_sender: sender,
+            gc_finalizer_spawner,
+            cleanup_hooks: Vec::new(),
+            ref_tracker,
+            external_ops_tracker,
+            last_error: napi_extended_error_info {
+                error_message: std::ptr::null(),
+                engine_reserved: std::ptr::null_mut(),
+                engine_error_code: 0,
+                error_code: Cell::new(napi_ok),
+            },
+            last_exception: None,
+        }
+    }
+
+    pub fn shared(&self) -> &EnvShared {
+        &self.shared
+    }
+
+    pub fn shared_mut(&mut self) -> &mut EnvShared {
+        &mut self.shared
+    }
+
+    fn next_handle(&mut self) -> Option<usize> {
+        self.next_id = self.next_id.checked_add(1)?;
+        Some(self.next_id)
+    }
+
+    #[inline]
+    pub fn isolate(&mut self) -> &mut v8::Isolate {
+        // SAFETY: Lifetime of `Isolate` is longer than `Env`.
+        unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut_unchecked(&mut self.isolate_ptr) }
+    }
+
+    pub fn context<'s>(&'s self) -> v8::Local<'s, v8::Context> {
+        // SAFETY: `v8::Local` is always non-null pointer; the `PinScope<'_, '_>` is
+        // already on the stack, but we don't have access to it.
+        unsafe { std::mem::transmute::<NonNull<v8::Context>, v8::Local<v8::Context>>(self.context) }
+    }
+
+    fn add_cleanup_hook(&mut self, hook: napi_cleanup_hook, data: *mut c_void) -> napi_status {
+        let hooks = &mut self.cleanup_hooks;
+        if hooks
+            .iter()
+            .any(|pair| std::ptr::fn_addr_eq(pair.0, hook) && pair.1 == data)
+        {
+            return napi_invalid_arg;
+        }
+        hooks.push((hook, data));
+        napi_ok
+    }
+
+    fn remove_cleanup_hook(&mut self, hook: napi_cleanup_hook, data: *mut c_void) -> napi_status {
+        let hooks = &mut self.cleanup_hooks;
+        match hooks
+            .iter()
+            .rposition(|&pair| std::ptr::fn_addr_eq(pair.0, hook) && pair.1 == data)
+        {
+            Some(index) => {
+                hooks.remove(index);
+                napi_ok
+            }
+            None => napi_invalid_arg,
+        }
+    }
+
+    pub fn add_ref_finalizer(
+        &self,
+        env: napi_env,
+        cb: napi_finalize,
+        data: *mut c_void,
+        hint: *mut c_void,
+    ) -> NapiFinalizerId {
+        self.ref_tracker.borrow_mut().add(env, cb, data, hint)
+    }
+
+    /// Deregisters a shutdown finalizer entry, returning `true` if it was still
+    /// pending (see [`RefTracker::remove`]).
+    #[must_use = "the return value decides whether the finalizer may still \
+                be run"]
+    pub fn remove_ref_finalizer(&self, id: NapiFinalizerId) -> bool {
+        self.ref_tracker.borrow_mut().remove(id)
+    }
+
+    /// Queues a GC-collected reference's finalizer to run at the next JS-safe
+    /// point on the event loop, the way Node drains finalizers from a
+    /// `SetImmediate` rather than from the GC.
+    ///
+    /// napi finalizers are allowed to call back into JavaScript (e.g.
+    /// `napi_call_function`), but V8's second-pass weak callback — where the GC
+    /// hands us collected references — runs inside a
+    /// `DisallowJavascriptExecutionScope`, so calling into JS there aborts the
+    /// process (#36568). A V8 `RequestInterrupt` is not enough either: it is
+    /// serviced from the stack guard, which V8 also checks while unwinding a GC,
+    /// so the drain can still land inside the disallowed scope. The same-thread
+    /// [`V8TaskSpawner`] instead runs the drain from `dispatch_task_spawner`
+    /// during an event-loop poll, with a real context scope and a microtask
+    /// checkpoint — a genuinely JS-safe point.
+    ///
+    /// This is *not* the cross-thread spawner that #33260 used and #34023
+    /// reverted: that hazard was a finalizer running twice, which the
+    /// `reset()` / `was_pending` run-once handshake (#36499) now prevents
+    /// independently. The task only pushes onto an isolate-local queue on the
+    /// isolate thread.
+    ///
+    /// Takes the `Env` as a raw pointer rather than `&mut self` on purpose: the
+    /// caller (the GC weak callback) already holds a `*mut Env`, and the queued
+    /// finalizer will mutate the `Env` through it long after this call returns.
+    /// Round-tripping that pointer through a reference here would hand the
+    /// finalizer a pointer derived from a borrow that has since ended.
+    ///
+    /// # Safety
+    ///
+    /// `env_ptr` must point to a live `Env` owned by this isolate's thread.
+    pub unsafe fn defer_gc_finalizer(
+        env_ptr: *mut Env,
+        cb: napi_finalize,
+        data: *mut c_void,
+        hint: *mut c_void,
+    ) {
+        // SAFETY: the caller guarantees `env_ptr` is live. This shared borrow only
+        // reads the two `Rc` fields and ends before this function returns, well
+        // before the deferred finalizer can mutate the `Env`.
+        let env = unsafe { &*env_ptr };
+        let need_schedule = env.ref_tracker.borrow_mut().defer(PendingNapiFinalizer {
+            // GC-ready entries were already deregistered by id, and nothing can
+            // look them up again.
+            id: None,
+            env: env_ptr as napi_env,
+            cb,
+            data,
+            hint,
+        });
+        // Only the first finalizer of a GC batch schedules a drain; the rest ride
+        // along on the same task (see `RefTracker::defer`).
+        if need_schedule {
+            let tracker = env.ref_tracker.clone();
+            env.gc_finalizer_spawner.spawn(move |scope| {
+                drain_gc_finalizers(scope, &tracker);
+            });
+        }
+    }
+}
+
+/// Runs the GC-collected finalizers queued by [`Env::defer_gc_finalizer`].
+/// Invoked from the event-loop task queue, so JavaScript execution is legal
+/// here and finalizers may call back into JS.
+fn drain_gc_finalizers(scope: &mut v8::PinScope, tracker: &RefCell<RefTracker>) {
+    // Take the batch before running anything: a finalizer may call
+    // `napi_delete_reference` (re-borrowing the tracker) or defer more
+    // finalizers (which then schedule their own task).
+    let ready = tracker.borrow_mut().take_gc_ready();
+    for f in ready {
+        // Backstop `TryCatch`: each napi entry point already traps its callback's
+        // exceptions into `env.last_exception`, but keep one here so a finalizer
+        // that still lets a throw escape cannot corrupt the shared event-loop
+        // `HandleScope` (`V8TaskSpawner::spawn`'s contract). Recreating it per
+        // finalizer clears any caught exception before the next one runs.
+        owner_callback(scope, f.env.cast(), || {
+            // SAFETY: Env, data and hint came from the live reference tracker.
+            unsafe { (f.cb)(f.env, f.data, f.hint) };
+        });
+    }
+}
+
+fn owner_callback(scope: &mut v8::PinScope, env: *mut Env, callback: impl FnOnce()) {
+    v8::tc_scope!(tc, scope);
+    // SAFETY: callers are owner-thread dispatch points with an entered isolate
+    // and an Env that cannot be disposed before this invocation returns.
+    let guard = unsafe { scopes::CallbackScopes::begin(env) };
+    callback();
+    drop(guard);
+    // SAFETY: the foreign callback has returned and no longer borrows Env.
+    let exception = unsafe { &mut *env }.last_exception.take();
+    if exception.is_some() || tc.has_caught() {
+        log::error!("Uncaught exception in native addon callback");
+    }
+}
+
+deno_core::extension!(vaeljs_native_addons,
+    ops = [op_vael_native_open],
+    options = { allowed: bool },
+    state = |state, options| {
+        retain_exports();
+        state.put(NapiState {
+            allowed: options.allowed,
+            closing: false,
+            ref_tracker: Rc::default(),
+            env_ptrs: Vec::new(),
+            napi_wrap: None,
+            type_tag: None,
+        });
+    },
+);
+
+pub fn extension(allowed: bool) -> deno_core::Extension {
+    vaeljs_native_addons::init(allowed)
+}
+
+#[derive(Clone, Copy, Debug, thiserror::Error, deno_error::JsError)]
+#[class(generic)]
+enum LoadError {
+    #[error("ERR_NATIVE_DENIED: native addons require explicit host authorization")]
+    Denied,
+    #[error("ERR_NATIVE_PATH: expected an existing local .node regular file")]
+    InvalidPath,
+    #[error("ERR_NATIVE_LOAD: the OS refused to open the native addon")]
+    Open,
+    #[error("ERR_NATIVE_MODULE: invalid or missing Node-API registration")]
+    Registration,
+    #[error("ERR_NATIVE_ABI: addon requests a Node-API version above the prototype floor")]
+    Version,
+    #[error("ERR_NATIVE_MODULE: native addon registration failed")]
+    Initialization,
+}
+
+type Image = OnceLock<Result<napi_addon_register_func, LoadError>>;
+static IMAGES: LazyLock<deno_core::parking_lot::Mutex<HashMap<PathBuf, std::sync::Arc<Image>>>> =
+    LazyLock::new(Default::default);
+
+fn image(path: &Path) -> Result<napi_addon_register_func, LoadError> {
+    // Don't recurse into OnceLock from a constructor. The map lock itself is
+    // never held during dlopen or while calling addon code.
+    if !matches!(REGISTRATION.get(), Registration::Inactive) {
+        return Err(LoadError::Registration);
+    }
+    let entry = IMAGES.lock().entry(path.to_owned()).or_default().clone();
+    *entry.get_or_init(|| {
+        REGISTRATION.set(Registration::Empty);
+        // SAFETY: the opt-in trusts this local image and its constructors with
+        // full process authority. The primary path has been canonicalized.
+        #[cfg(unix)]
+        let library = unsafe {
+            libloading::os::unix::Library::open(
+                Some(path),
+                libloading::os::unix::RTLD_NOW | libloading::os::unix::RTLD_LOCAL,
+            )
+        };
+        #[cfg(windows)]
+        let library = unsafe {
+            // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+            libloading::os::windows::Library::load_with_flags(path, 0x1100)
+        };
+        let registration = REGISTRATION.replace(Registration::Inactive);
+        let library = library.map_err(|_| LoadError::Open)?;
+        // Constructors have already run. Do not unload even on later rejection:
+        // a constructor may have started threads or retained function pointers.
+        let library = Box::leak(Box::new(library));
+        // SAFETY: these exact symbols are part of the trusted addon C ABI; the
+        // library has process lifetime, including subsequent isolate loads.
+        unsafe {
+            if let Ok(version) =
+                library.get::<unsafe extern "C" fn() -> i32>(b"node_api_module_get_api_version_v1")
+                && !(1..=ABI_VERSION as i32).contains(&version())
+            {
+                return Err(LoadError::Version);
+            }
+            match registration {
+                Registration::Addon(init) => Ok(init),
+                Registration::Empty => library
+                    .get::<napi_addon_register_func>(b"napi_register_module_v1")
+                    .map(|init| *init)
+                    .map_err(|_| LoadError::Registration),
+                _ => Err(LoadError::Registration),
+            }
+        }
+    })
+}
+
+#[op2(reentrant)]
+fn op_vael_native_open<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    isolate: &mut v8::Isolate,
+    state: Rc<RefCell<OpState>>,
+    #[string] filename: &str,
+    exports: v8::Local<'s, v8::Object>,
+    create_buffer: v8::Local<'s, v8::Function>,
+    is_buffer: v8::Local<'s, v8::Function>,
+    report_error: v8::Local<'s, v8::Function>,
+    async_hook: v8::Local<'s, v8::Function>,
+) -> Result<v8::Local<'s, v8::Value>, LoadError> {
+    let (sender, finalizer_sender, refs, tracker) = {
+        let state = state.borrow();
+        let napi = state.borrow::<NapiState>();
+        if !napi.allowed || napi.closing {
+            return Err(LoadError::Denied);
+        }
+        (
+            state.borrow::<V8CrossThreadTaskSpawner>().clone(),
+            state.borrow::<V8TaskSpawner>().clone(),
+            napi.ref_tracker.clone(),
+            state.external_ops_tracker.clone(),
+        )
+    };
+    let path = Path::new(filename);
+    if !is_addon_path(path) {
+        return Err(LoadError::InvalidPath);
+    }
+    let path = path.canonicalize().map_err(|_| LoadError::InvalidPath)?;
+    if !is_addon_path(&path) || !path.is_file() {
+        return Err(LoadError::InvalidPath);
+    }
+    let init = image(&path)?;
+
+    let context = scope.get_current_context();
+    let global = context.global(scope);
+    let wrap_key;
+    let tag_key;
+    {
+        let mut state = state.borrow_mut();
+        let napi = state.borrow_mut::<NapiState>();
+        wrap_key = napi
+            .napi_wrap
+            .get_or_insert_with(|| {
+                let key = v8::Private::new(scope, None);
+                v8::Global::new(scope, key)
+            })
+            .clone();
+        tag_key = napi
+            .type_tag
+            .get_or_insert_with(|| {
+                let key = v8::Private::new(scope, None);
+                v8::Global::new(scope, key)
+            })
+            .clone();
+    }
+    let mut env = Env::new(
+        // SAFETY: Env is isolate-local and shutdown runs before disposal.
+        unsafe { isolate.as_raw_isolate_ptr() },
+        v8::Global::new(scope, context),
+        v8::Global::new(scope, global),
+        v8::Global::new(scope, create_buffer),
+        v8::Global::new(scope, report_error),
+        v8::Global::new(scope, async_hook),
+        v8::Global::new(scope, async_hook),
+        v8::Global::new(scope, async_hook),
+        v8::Global::new(scope, async_hook),
+        sender,
+        finalizer_sender,
+        EnvShared::new(wrap_key, tag_key),
+        refs,
+        tracker,
+    );
+    env.is_buffer = Some(v8::Global::new(scope, is_buffer));
+    let env = Box::into_raw(Box::new(env));
+    state
+        .borrow_mut()
+        .borrow_mut::<NapiState>()
+        .env_ptrs
+        .push(env);
+    // SAFETY: this image's register callback was validated above. Env and
+    // exports belong to the active isolate and no OpState borrow is held.
+    let guard = unsafe { scopes::CallbackScopes::begin(env) };
+    let result = unsafe { init(env.cast(), exports.into()) };
+    let balanced = guard.balanced();
+    drop(guard);
+    if !balanced {
+        return Err(LoadError::Initialization);
+    }
+    // SAFETY: the callback has returned and Env stays owned by this isolate.
+    if let Some(exception) = unsafe { &mut *env }.last_exception.take() {
+        let exception = v8::Local::new(scope, exception);
+        scope.throw_exception(exception);
+        return Ok(v8::undefined(scope).into());
+    }
+    Ok(result.unwrap_or(exports.into()))
+}
+
+fn is_addon_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("node"))
+}
+
+/// Runs addon teardown on the isolate thread, before dropping V8.
+pub fn shutdown(runtime: &mut deno_core::JsRuntime) {
+    let (refs, envs) = {
+        let state = runtime.op_state();
+        let mut state = state.borrow_mut();
+        let Some(napi) = state.try_borrow_mut::<NapiState>() else {
+            return;
+        };
+        napi.closing = true;
+        (napi.ref_tracker.clone(), std::mem::take(&mut napi.env_ptrs))
+    };
+    if envs.is_empty() {
+        return;
+    }
+    deno_core::scope!(scope, runtime);
+    for &env in &envs {
+        // SAFETY: Env is live and exclusively driven by this isolate. Close
+        // TSFN queues before waiting, to wake blocked native producers.
+        unsafe {
+            (*env).closing = true;
+            tsfn::close_producers(env);
+        }
+    }
+    for &env in &envs {
+        // SAFETY: after the barrier no worker can use Env or work data.
+        unsafe {
+            (*env).workers.shutdown();
+            async_work::finish_all(scope, env);
+            tsfn::finish_all(scope, env);
+            let backings = (*env).backings.clone();
+            util::drain_backings(scope, env, &backings, true);
+        }
+    }
+    for &env in envs.iter().rev() {
+        // SAFETY: the Env belongs to this isolate and is not borrowed during
+        // the callbacks. Pop each entry first so hooks may remove others.
+        while let Some((hook, data)) = unsafe { (*env).cleanup_hooks.pop() } {
+            owner_callback(scope, env, || unsafe { hook(data) });
+        }
+    }
+    loop {
+        let pending = refs.borrow_mut().take_pending();
+        if pending.is_empty() {
+            break;
+        }
+        for f in pending {
+            owner_callback(scope, f.env.cast(), || {
+                // SAFETY: the tracker removes the entry before dispatch.
+                unsafe { (f.cb)(f.env, f.data, f.hint) };
+            });
+        }
+    }
+    for &env in &envs {
+        // SAFETY: this pointer was allocated by this isolate, is unique, and
+        // the shared instance data is taken once before calling foreign code.
+        unsafe {
+            if let Some(data) = (*env).shared_mut().instance_data.take()
+                && let Some(callback) = data.finalize_cb
+            {
+                owner_callback(scope, env, || {
+                    callback(env.cast(), data.data, data.finalize_hint)
+                });
+            }
+        }
+    }
+    for env in envs {
+        // SAFETY: all callbacks/work have been drained. Remove weak handles
+        // while Env is live, and reclaim globals before isolate disposal.
+        // V8 will not invoke the remaining JS functions during disposal.
+        unsafe {
+            js_native_api::drop_references(env);
+            let mut env = Box::from_raw(env);
+            while let Some(callback) = env.callbacks.pop() {
+                drop(Box::from_raw(callback.as_ptr()));
+            }
+            while let Some(external) = env.externals.pop() {
+                drop(Box::from_raw(external.as_ptr()));
+            }
+            let context = env.context;
+            drop(v8::Global::from_raw(env.isolate(), context));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" fn init(_: napi_env, exports: napi_value) -> napi_value {
+        exports
+    }
+
+    #[test]
+    fn constructor_registration_is_thread_local_validated_and_unambiguous() {
+        let module = NapiModule {
+            nm_version: NAPI_MODULE_VERSION,
+            nm_flags: 0,
+            nm_filename: ptr::null(),
+            nm_register_func: Some(init),
+            nm_modname: ptr::null(),
+            nm_priv: ptr::null_mut(),
+            reserved: [ptr::null_mut(); 4],
+        };
+        REGISTRATION.set(Registration::Empty);
+        assert!(
+            std::thread::spawn(|| matches!(REGISTRATION.get(), Registration::Inactive))
+                .join()
+                .unwrap()
+        );
+        // SAFETY: both calls receive the same valid, stack-live C descriptor.
+        unsafe { node_api::napi_module_register(&module) };
+        assert!(matches!(REGISTRATION.get(), Registration::Addon(_)));
+        unsafe { node_api::napi_module_register(&module) };
+        assert!(matches!(
+            REGISTRATION.replace(Registration::Inactive),
+            Registration::Invalid
+        ));
+    }
+}

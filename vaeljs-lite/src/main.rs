@@ -553,6 +553,11 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
             return Err(add_install_cli::LIFECYCLE_POSITION.to_owned());
         }
         match argument.to_str() {
+            Some(flag) if flag == "--allow-native" || flag.starts_with("--allow-native=") => {
+                return Err(
+                    "ERR_NATIVE_UNSUPPORTED_ENGINE: vjs-lite cannot load native addons".to_owned(),
+                );
+            }
             Some("--allow-remote") => {
                 #[cfg(not(feature = "remote"))]
                 return Err(
@@ -1044,6 +1049,15 @@ fn parse_test_args(
     let mut after_double_dash = false;
     let mut index = 0;
     while let Some(arg) = args.get(index) {
+        if !after_double_dash
+            && arg
+                .to_str()
+                .is_some_and(|flag| flag == "--allow-native" || flag.starts_with("--allow-native="))
+        {
+            return Err(
+                "ERR_NATIVE_UNSUPPORTED_ENGINE: vjs-lite cannot load native addons".to_owned(),
+            );
+        }
         if !after_double_dash && add_install_cli::is_lifecycle_switch(arg) {
             return Err(add_install_cli::LIFECYCLE_POSITION.to_owned());
         }
@@ -1423,6 +1437,13 @@ fn run(
     npm: NpmFlags,
     compat: CompatInputs,
 ) -> ExitCode {
+    if matches!(&input, Input::Path(path) if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("node")))
+    {
+        return startup_failure(
+            prog_name,
+            "ERR_NATIVE_UNSUPPORTED_ENGINE: vjs-lite cannot load native addons",
+        );
+    }
     let loaded = match load_config(config) {
         Ok(loaded) => loaded,
         Err(message) => {

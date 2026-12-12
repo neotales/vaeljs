@@ -630,6 +630,9 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
             if (resolved.kind === "cjs") {
                 return loadCjs(resolved.id, resolved.dirname, parentModule, parentScope);
             }
+            if (resolved.kind === "native") {
+                return loadCjs(resolved.id, resolved.dirname, parentModule, parentScope, true);
+            }
             if (resolved.kind === "esm") {
                 return loadEsm(resolved.id);
             }
@@ -741,7 +744,9 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         }
     }
 
-    function loadCjs(id, dirname, parentModule, parentScope) {
+    const nativeDlopen = builtinModule("node:process")?.dlopen;
+
+    function loadCjs(id, dirname, parentModule, parentScope, native = false) {
         const store = cacheStoreFor(instanceScope(id));
         // Node cycle rule: a re-entrant require returns the partial exports
         // and does not consume another depth slot.
@@ -790,6 +795,14 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         }
         depth += 1;
         try {
+            if (native) {
+                if (typeof nativeDlopen !== "function") {
+                    throw makeError("ERR_NATIVE_DENIED", "native addons are unavailable in this runtime");
+                }
+                nativeDlopen(entry, id);
+                entry.loaded = true;
+                return entry.exports;
+            }
             const source = cjsHost.loadCjsSource(id);
             if (typeof source !== "string") {
                 throw makeError("ERR_INVALID_ARG_TYPE", "cjsHost.loadCjsSource must return a string");
