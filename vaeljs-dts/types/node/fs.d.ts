@@ -77,6 +77,7 @@ declare module "node:fs" {
 
   /**
    * Directory creation options. Mode applies to each newly created directory.
+   * Inherited options are ignored; own option reads can invoke getters or proxy traps.
    * @since 0.0.0-alpha.16
    */
   export interface MkdirOptions {
@@ -2517,7 +2518,10 @@ declare module "node:fs" {
   /**
    * Open `path` and pass its numeric descriptor to the callback. The caller
    * must close the descriptor. Mode affects only Unix file creation.
-   * @throws {TypeError} when the callback or path type is invalid.
+   * Invalid argument types and invalid modes throw synchronously without
+   * invoking the callback; filesystem I/O errors are delivered to the callback.
+   * @throws {TypeError} for an invalid callback, path type, flags type, or mode type or octal string.
+   * @throws {RangeError} if `mode` is not an unsigned 32-bit integer.
    * @example
    * ```ts
    * import { closeSync, open } from "node:fs";
@@ -2532,6 +2536,9 @@ declare module "node:fs" {
 
   /**
    * Open with the default creation mode and report the descriptor by callback.
+   * Invalid argument types throw synchronously without invoking the callback; I/O errors
+   * are delivered to the callback. The caller must close a returned descriptor.
+   * @throws {TypeError} for an invalid callback, path type, or flags type.
    * @example
    * ```ts
    * import { closeSync, open } from "node:fs";
@@ -2545,6 +2552,9 @@ declare module "node:fs" {
 
   /**
    * Open for reading and report the descriptor by callback.
+   * Invalid argument types throw synchronously without invoking the callback; I/O errors
+   * are delivered to the callback. The caller must close a returned descriptor.
+   * @throws {TypeError} for an invalid callback or path type.
    * @example
    * ```ts
    * import { closeSync, open } from "node:fs";

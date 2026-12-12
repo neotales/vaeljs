@@ -165,8 +165,9 @@
 
     function mkdirOptions(options) {
         if (options !== null && typeof options === "object") {
+            // Like other FS options, own reads may invoke accessors or proxy traps.
             return {
-                recursive: Boolean(ownOpt(options, "recursive")),
+                recursive: !!ownOpt(options, "recursive"),
                 mode: parseModeArg(ownOpt(options, "mode"), 0o777),
             };
         }
@@ -1580,37 +1581,63 @@
         else callback(null);
     }
 
-    function dispatchFsCallback(callback, passValue, syncFn, promiseFn) {
+    function shieldFsPromise(promise) {
+        // These promises are fresh and private. An own constructor bypasses
+        // mutable Promise.prototype.constructor and Symbol.species.
+        objectDefineProperty(promise, "constructor", { __proto__: null, value: undefined });
+        return promise;
+    }
+
+    // In the lazy factory, queueMicrotask is the boot-captured dependency.
+    const fsQueueMicrotask = typeof queueMicrotask === "function" ? queueMicrotask : null;
+    const fsCallbackTick = fsQueueMicrotask ? null : shieldFsPromise(bootPromiseResolve());
+
+    function scheduleFsCallback(fn) {
+        const wrapped = bindAsyncContinuation(fn);
+        if (fsQueueMicrotask) fsQueueMicrotask(wrapped);
+        else bootPromiseThen(fsCallbackTick, wrapped);
+    }
+
+    function dispatchFsCallback(callback, passValue, syncFn, promiseFn, disposeUndelivered) {
         requireFsCallback(callback);
-        // Invoke `callback` outside any fs try/catch and outside the fs promise's
-        // rejection handler. A throw inside the user callback must surface once
-        // and must never be caught and delivered again as an fs error.
-        // `scheduleMicrotask` prefers `queueMicrotask`, so a throw is an uncaught
-        // exception in that job, not a rejection of the fs promise. The
-        // `Promise.resolve().then` fallback is a separate promise: its rejection
-        // does not re-enter this handler, so `callback` still runs at most once.
-        if (hasFsPromises) {
+        // Descriptor delivery must not depend on user-replaceable scheduling.
+        // Other callbacks retain their existing queueMicrotask behavior.
+        const schedule = disposeUndelivered ? scheduleFsCallback : scheduleMicrotask;
+        // Callback exceptions belong to the delivery job, not to the FS op.
+        // V8's async-op bridge uses Promise species before it returns its
+        // private promise, after starting native work. Defer a sync open
+        // instead if that bridge could invoke a caller's species hook.
+        if (hasFsPromises && (!disposeUndelivered || bootProtos.hasDefaultPromiseSpecies())) {
+            const onReady = (val) => {
+                try {
+                    schedule(() => deliverFsCallback(callback, passValue, null, val, false));
+                } catch (err) {
+                    // Scheduling failed before the callback got ownership.
+                    if (disposeUndelivered) disposeUndelivered(val);
+                    throw err;
+                }
+            };
+            const onError = (err) => schedule(() => callback(err));
             let promise;
             try {
                 promise = promiseFn();
             } catch (err) {
-                scheduleMicrotask(() => callback(err));
+                onError(err);
                 return;
             }
-            promise.then(
-                (val) => {
-                    scheduleMicrotask(() => {
-                        if (passValue) callback(null, val);
-                        else callback(null);
-                    });
-                },
-                (err) => {
-                    scheduleMicrotask(() => callback(err));
-                },
-            );
+            if (disposeUndelivered) {
+                // Lite's public .then normally binds the async context.
+                bootPromiseThen(
+                    shieldFsPromise(promise),
+                    bindAsyncContinuation(onReady),
+                    bindAsyncContinuation(onError),
+                );
+            } else {
+                promise.then(onReady, onError);
+            }
             return;
         }
-        scheduleMicrotask(() => {
+        schedule(() => {
             let value;
             let err;
             let failed = false;
@@ -1708,11 +1735,14 @@
             mode = undefined;
         }
         const resolved = resolveCallbackPath(callback, path);
+        const parsedFlags = parseOpenFlagsArg(flags);
+        const parsedMode = parseModeArg(mode, 0o666);
         dispatchFsCallback(
             callback,
             true,
-            () => fsSyncFields.openSync(resolved, flags, mode),
-            () => host.fsOpenAsync(resolved, parseOpenFlagsArg(flags), parseModeArg(mode, 0o666)),
+            () => host.fsOpenSync(resolved, parsedFlags, parsedMode),
+            () => host.fsOpenAsync(resolved, parsedFlags, parsedMode),
+            (fd) => host.fsCloseSync(fd),
         );
     };
     fsSyncFields.readdir = function readdir(path, options, callback) {

@@ -110,6 +110,8 @@
         const NativeMapCtor = Map;
         const NativeSetCtor = Set;
         const NativePromiseCtor = Promise;
+        const speciesKey = Symbol.species;
+        const promiseSpeciesGetter = getOwnPropertyDescriptor(NativePromiseCtor, speciesKey).get;
         const NativeDateCtor = Date;
         const NativeRegExpCtor = RegExp;
         const NativeBigIntCtor = typeof BigInt === "function" ? BigInt : undefined;
@@ -144,6 +146,12 @@
             weakSetAdd: WeakSet.prototype.add,
             weakSetHas: WeakSet.prototype.has,
             promiseThen: NativePromiseCtor.prototype.then,
+            hasDefaultPromiseSpecies() {
+                const ctor = getOwnPropertyDescriptor(NativePromiseCtor.prototype, "constructor");
+                const species = getOwnPropertyDescriptor(NativePromiseCtor, speciesKey);
+                return ctor !== undefined && hasOwn(ctor, "value") && ctor.value === NativePromiseCtor
+                    && species !== undefined && hasOwn(species, "get") && species.get === promiseSpeciesGetter;
+            },
             boundPromiseThen: bootPromiseThen,
             promiseResolveIntrinsic: bootPromiseResolve,
             arrayJoinIntrinsic: fnCallBind(arrayPrototype.join),
