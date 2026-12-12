@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Native `TextEncoder`, `TextDecoder`, and a WebCrypto subset work with `--no-node-compat` on V8 and QuickJS. A text-only QuickJS build does not install WebCrypto. Node compatibility adds extended WebCrypto without replacing the constructors or the `crypto` singleton. (Atlas 0007)
+- `vael:crypto`, `node:crypto`, and raw WebCrypto HMAC accept SHA-1 for HOTP interoperability. Unkeyed digests, KDF support, and the registered digest list are unchanged; SHA-1 HMAC JWK is unsupported. (Atlas 0009)
+
+### Fixed
+
+- Streaming UTF-16LE and UTF-16BE `TextDecoder` no longer emit lone surrogates and reset correctly after fatal malformed input or a final flush. `Buffer` decoding is unchanged. (Atlas 0006)
+
 ## [0.0.0-alpha.15] - 2026-12-11
 
 > **Alpha Pre-Release & Breaking Change Notice:** `vael:fs` switches to the async-first `@neotales/fs@0.0.0` API. Migrate synchronous callers to `*Sync` and replace removed APIs before upgrading. Public Rust and JavaScript APIs remain unstable. `latest.txt` now points to `v0.0.0-alpha.15`.

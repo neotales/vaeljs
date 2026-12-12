@@ -18,6 +18,11 @@ All module features are opt-in (`default = []`). Enable only the `vael:*` built-
 
 ## What you can do 🔧
 
+**Share native Web encoders and WebCrypto across engines (`web-intrinsics`).**
+The private realm installer accepts text conversion and cryptography operations
+from the engine. Node-compatible hosts can inject extended cryptography without
+changing the `crypto` singleton or the text constructors in that realm.
+
 **Run pure-Rust built-in logic (`chars`, `os`, `strings`, `uuid` features).** Classify Unicode 16.0 scalars, fold and trim UTF-16 code units, read normalized target metadata, and generate CSPRNG-backed RFC 9562 UUIDs without JS engine or I/O dependencies.
 
 ```rust

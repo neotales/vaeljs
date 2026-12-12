@@ -101,6 +101,8 @@ mod strings_streaming;
 mod uuid;
 #[path = "core_suite/vael.rs"]
 mod vael;
+#[path = "core_suite/web_platform.rs"]
+mod web_platform;
 #[cfg(feature = "vael-win32")]
 #[path = "core_suite/win32.rs"]
 mod win32;

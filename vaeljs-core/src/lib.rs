@@ -485,6 +485,7 @@ mod strings;
 mod template;
 mod typescript;
 mod uuid;
+mod web_platform;
 #[cfg(feature = "vael-win32")]
 mod win32;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]

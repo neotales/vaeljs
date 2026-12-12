@@ -1,0 +1,223 @@
+const stream = { stream: true };
+const hex = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+const units = (str) => Array.from({ length: str.length }, (_, i) => str.charCodeAt(i)).join(",");
+
+function equal(actual, expected, label) {
+    if (actual !== expected) throw new Error(`${label}: ${String(actual)} != ${String(expected)}`);
+}
+
+async function rejects(fn, expected, label) {
+    try {
+        await fn();
+    } catch (error) {
+        equal(error.name, expected, label);
+        return;
+    }
+    throw new Error(`${label}: expected ${expected}`);
+}
+
+export function testTextEncoding(Encoder = TextEncoder, Decoder = TextDecoder) {
+    const encoder = new Encoder();
+    const text = "Aé😀";
+    equal(hex(encoder.encode(text)), "41c3a9f09f9880", "UTF-8 encoding");
+    equal(new Decoder().decode(encoder.encode(text)), text, "UTF-8 round trip");
+    equal(hex(encoder.encode("\ud800")), "efbfbd", "encode isolated surrogate");
+    const dest = new Uint8Array(6);
+    const { read, written } = encoder.encodeInto(text, dest);
+    equal(read, 2, "encodeInto code units");
+    equal(written, 3, "encodeInto bytes");
+    equal(hex(dest), "41c3a9000000", "encodeInto does not split scalars");
+    equal(encoder.encodeInto("\udc00", dest).written, 3, "encodeInto isolated surrogate");
+    equal(hex(dest), "efbfbd000000", "encodeInto emits a replacement");
+    equal(new Decoder("ascii").decode(new Uint8Array([0x80])), "€", "Windows-1252 alias");
+
+    const utf8 = new Decoder("utf8", { fatal: true });
+    equal(utf8.decode(new Uint8Array([0xef, 0xbb]), stream), "", "UTF-8 BOM prefix");
+    equal(utf8.decode(new Uint8Array([0xbf, 0xf0, 0x9f]), stream), "", "UTF-8 BOM and partial scalar");
+    equal(utf8.decode(new Uint8Array([0x98, 0x80])), "😀", "UTF-8 scalar remainder");
+
+    for (const encoding of ["utf-16le", "utf-16be"]) {
+        const bytes = (...codeUnits) => new Uint8Array(codeUnits.flatMap((unit) =>
+            encoding === "utf-16le" ? [unit & 255, unit >> 8] : [unit >> 8, unit & 255]));
+        const high = bytes(0xd800);
+        const smile = bytes(0xd83d, 0xde00);
+        const bomAndA = bytes(0xfeff, 0x41);
+        const dangling = new Uint8Array([...high, bytes(0x41)[0]]);
+        const malformed = [
+            [high, "\ufffd"],
+            [dangling, "\ufffd"],
+            [bytes(0xdc00), "\ufffd"],
+            [new Uint8Array([0x41]), "\ufffd"],
+            [bytes(0xd800, 0x41), "\ufffdA"],
+            [bytes(0xd800, 0xd83d, 0xde00), "\ufffd😀"],
+        ];
+        for (const [input, output] of malformed) {
+            for (let split = 0; split <= input.length; split++) {
+                const decoder = new Decoder(encoding);
+                const first = decoder.decode(input.subarray(0, split), stream);
+                equal(units(first + decoder.decode(input.subarray(split))), units(output), `${encoding} malformed ${hex(input)} split ${split}`);
+            }
+            const fatal = new Decoder(encoding, { fatal: true });
+            equal(fatal.decode(bomAndA, stream), "A", "start fatal stream with BOM");
+            let error;
+            try { fatal.decode(input, stream); fatal.decode(); } catch (caught) { error = caught; }
+            equal(error instanceof TypeError, true, `${encoding} fatal ${hex(input)}`);
+            equal(error.code, "ERR_ENCODING_INVALID_ENCODED_DATA", "fatal error code");
+            equal(fatal.decode(bomAndA), "A", "fatal error resets pending bytes and BOM");
+        }
+        for (let split = 0; split < smile.length; split++) {
+            const decoder = new Decoder(encoding, { fatal: true });
+            equal(decoder.decode(smile.subarray(0, split), stream), "", "no early surrogate output");
+            equal(units(decoder.decode(smile.subarray(split))), units("😀"), "split surrogate pair");
+        }
+        const bytewise = new Decoder(encoding);
+        for (let i = 0; i < smile.length; i++) {
+            const backing = new Uint8Array([99, smile[i], 99]);
+            const view = new DataView(backing.buffer, 1, 1);
+            equal(units(bytewise.decode(view, stream)), i === 3 ? units("😀") : "", "bytewise copied offset view");
+            backing[1] ^= 255;
+            equal(bytewise.decode(undefined, stream), "", "empty stream does not flush");
+        }
+        const flush = new Decoder(encoding);
+        equal(flush.decode(dangling, stream), "", "retain pending high and odd byte");
+        equal(units(flush.decode()), "65533", "dangling flush emits one replacement");
+        equal(flush.decode(), "", "second flush is empty");
+        equal(flush.decode(bomAndA.subarray(0, 1), stream), "", "split BOM head");
+        equal(flush.decode(undefined, stream), "", "empty stream preserves pending BOM");
+        equal(flush.decode(bomAndA.subarray(1), stream), "A", "initial BOM stripped");
+        equal(flush.decode(undefined, stream), "", "empty stream preserves BOM state");
+        equal(units(flush.decode(bomAndA)), units("\ufeffA"), "subsequent BOM is data");
+        equal(flush.decode(bomAndA), "A", "final decode resets BOM");
+        equal(units(new Decoder(encoding, { ignoreBOM: true }).decode(bomAndA)), units("\ufeffA"), "ignoreBOM preserves initial BOM");
+    }
+}
+
+// RFC 2202 §2, RFC 4231 §4.2 and RFC 4226 / RFC 6238 counters.
+const utf8Bytes = (text) => new TextEncoder().encode(text);
+const vectors = () => [
+    ["SHA-1", new Uint8Array(20).fill(0x0b), utf8Bytes("Hi There"), "b617318655057264e28bc0b6fb378c8ef146be00"],
+    ["SHA-256", new Uint8Array(20).fill(0x0b), utf8Bytes("Hi There"), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"],
+    ["SHA-384", new Uint8Array(20).fill(0x0b), utf8Bytes("Hi There"), "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6"],
+    ...[["SHA-1", 20, 0, 755224], ["SHA-256", 32, 1, 46119246], ["SHA-512", 64, 1, 90693936]]
+        .map(([name, length, counter, otp]) => [
+            name, utf8Bytes("1234567890".repeat(7).slice(0, length)),
+            new Uint8Array([0, 0, 0, 0, 0, 0, 0, counter]), otp,
+        ]),
+];
+
+function assertVector(tag, expected, label) {
+    if (typeof expected === "string") equal(hex(tag), expected, label);
+    else {
+        const offset = tag[tag.length - 1] & 15;
+        const binary = ((tag[offset] & 127) << 24) | (tag[offset + 1] << 16) | (tag[offset + 2] << 8) | tag[offset + 3];
+        equal(binary % (expected === 755224 ? 1e6 : 1e8), expected, label);
+    }
+}
+
+export async function testWebCrypto() {
+    equal(crypto instanceof Crypto, true, "Crypto brand");
+    const subtle = crypto.subtle;
+    equal(subtle instanceof SubtleCrypto, true, "SubtleCrypto brand");
+    const backing = new Uint8Array([42, 0, 0, 0, 0, 42]);
+    const random = new Uint16Array(backing.buffer, 2, 1);
+    equal(crypto.getRandomValues(random), random, "random fills the given view");
+    equal(backing[0] + backing[5], 84, "random preserves guard bytes");
+    equal(crypto.getRandomValues(new Uint8Array(65536)).byteLength, 65536, "quota boundary");
+    await rejects(() => crypto.getRandomValues(new Uint32Array(16385)), "QuotaExceededError", "random quota counts bytes");
+    await rejects(() => crypto.getRandomValues(new Float32Array(1)), "TypeMismatchError", "random rejects floats");
+    await rejects(() => crypto.getRandomValues(new DataView(new ArrayBuffer(2))), "TypeMismatchError", "random rejects DataView");
+    equal(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(crypto.randomUUID()), true, "RFC 9562 v4 UUID");
+    const sha2 = await subtle.digest("SHA-256", utf8Bytes("abc"));
+    equal(hex(new Uint8Array(sha2)), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA-256 digest");
+    await rejects(() => subtle.digest("SHA-1", sha2), "NotSupportedError", "plain SHA-1 digest denied");
+    for (const hash of ["MD5", "unknown"]) {
+        await rejects(() => subtle.importKey("raw", new Uint8Array(16), { name: "HMAC", hash }, false, ["sign"]), "NotSupportedError", `${hash} Web HMAC`);
+    }
+    for (const [name, key, message, expected] of vectors()) {
+        const params = { name: "HMAC", hash: { name } };
+        const imported = await subtle.importKey("raw", key, params, false, ["sign", "verify"]);
+        equal(imported instanceof CryptoKey, true, `${name} brand`);
+        params.hash.name = "SHA-1";
+        const tag = new Uint8Array(await subtle.sign({ name: "HMAC", hash: "SHA-1" }, imported, message));
+        assertVector(tag, expected, `${name} web`);
+        equal(imported.algorithm.hash.name, name, "immutable imported digest metadata");
+        equal(await subtle.verify("HMAC", imported, tag, message), true, "matches");
+        equal(await subtle.verify("HMAC", imported, tag.subarray(1), message), false, "reject truncated tag");
+        tag[0] ^= 1;
+        equal(await subtle.verify("HMAC", imported, tag, message), false, "reject changed tag");
+        await rejects(() => subtle.exportKey("raw", imported), "InvalidAccessError", "nonextractable");
+    }
+    const verifyOnly = await subtle.importKey("raw", new Uint8Array(20), { name: "HMAC", hash: "SHA-1" }, false, ["verify"]);
+    await rejects(() => subtle.sign("HMAC", verifyOnly, sha2), "InvalidAccessError", "reject wrong usage");
+    await rejects(() => subtle.sign("HMAC", Object.create(CryptoKey.prototype), sha2), "InvalidAccessError", "reject fake key");
+    const sha1 = await subtle.importKey("raw", new Uint8Array(20), { name: "HMAC", hash: "SHA-1" }, true, ["sign"]);
+    await rejects(() => subtle.exportKey("jwk", sha1), "NotSupportedError", "reject SHA-1 HMAC JWK export");
+    await rejects(() => subtle.importKey("jwk", { kty: "oct", k: "AA" },
+        { name: "HMAC", hash: "SHA-1" }, true, ["sign"]), "NotSupportedError", "reject SHA-1 HMAC JWK import");
+}
+
+async function testModuleHmac(module, label, withAsync) {
+    for (const [name, key, message, expected] of vectors()) {
+        const alg = name.replace("-", ""); // Uppercase exercises ASCII case-insensitive parsing.
+        const split = message.length >> 1;
+        const mac = module.createHmac(alg, key);
+        try {
+            const tag = mac.update(message.subarray(0, split)).update(message.subarray(split)).digest();
+            assertVector(tag, expected, `${label} ${name} split updates`);
+        } finally {
+            if (withAsync) mac.close();
+        }
+        if (withAsync) assertVector(await module.hmacAsync(alg, key, message), expected, `${label} ${name} async`);
+    }
+    const code = withAsync ? "VAEL_CRYPTO_ALGORITHM" : "ERR_CRYPTO_HASH_UNKNOWN";
+    const check = async (fn) => {
+        try { await fn(); } catch (error) { equal(error.code, code, label); return; }
+        throw new Error(`${label}: accepted unsupported algorithm`);
+    };
+    for (const name of ["md5", "unknown"]) {
+        await check(() => module.createHmac(name, "key"));
+        if (withAsync) await check(() => module.hmacAsync(name, "key", "message"));
+    }
+    await check(() => module.createHash("sha1"));
+    if (withAsync) await check(() => module.hashAsync("sha1", "message"));
+    else equal(module.getHashes().some((hash) => hash.toLowerCase() === "sha1"), false, "Node digest list unchanged");
+}
+
+export async function run(profile) {
+    if (!["N", "C", "G"].includes(profile)) throw new Error("expected an explicit N/C/G profile");
+    const types = [typeof TextEncoder, typeof TextDecoder, typeof crypto, typeof Crypto, typeof SubtleCrypto].join(" ");
+    equal(types, "function function object function function", "Web global types");
+    equal(typeof CryptoKey, "function", "CryptoKey type");
+    const nodeTypes = [typeof process, typeof Buffer, typeof require].join(" ");
+    equal(nodeTypes, profile === "G" ? "object function undefined" : "undefined undefined undefined", "Node global types");
+    const nodeCount = Vael.getBuiltInModulesList().filter((name) => name.startsWith("node:")).length;
+    equal(nodeCount === 0, profile === "N", "Node registry");
+    testTextEncoding();
+    await testWebCrypto();
+    await testModuleHmac(await import("vael:crypto"), "vael:crypto", true);
+    if (profile === "N") {
+        for (const name of ["node:util", "node:crypto"]) {
+            let denied = false;
+            try { await import(name); } catch { denied = true; }
+            equal(denied, true, `${name} denied`);
+        }
+        await rejects(() => crypto.subtle.importKey("raw", new Uint8Array(16), "AES-GCM", false, ["encrypt"]),
+            "NotSupportedError", "native WebCrypto does not include AES");
+    } else {
+        const util = await import("node:util");
+        equal(util.TextEncoder, TextEncoder, "node:util encoder identity");
+        equal(util.TextDecoder, TextDecoder, "node:util decoder identity");
+        const node = await import("node:crypto");
+        equal(node.webcrypto, crypto, "node:crypto WebCrypto identity");
+        const rawBuffer = (await import("node:buffer")).Buffer.from([65, 0, 66]);
+        equal(units(rawBuffer.toString("utf16le")), "65", "Buffer still discards trailing odd bytes");
+        await testModuleHmac(node, "node:crypto", false);
+        const aes = await crypto.subtle.generateKey({ name: "AES-GCM", length: 128 }, false, ["encrypt", "decrypt"]);
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const encrypted = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aes, utf8Bytes("extended"));
+        equal(new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, aes, encrypted)), "extended", "extended AES adapter");
+    }
+    console.log(types);
+    console.log(`profile=${profile} node=${nodeTypes} node-builtins=${nodeCount}`);
+    console.log("0006 UTF-16LE/BE ok; 0007 web globals ok; 0009 HMAC ok (755224 46119246 90693936)");
+}

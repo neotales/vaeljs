@@ -122,6 +122,8 @@ mod github_pkg_loader;
 mod loader;
 mod reactor;
 mod runtime;
+#[cfg(any(not(target_arch = "wasm32"), feature = "node-compat"))]
+mod web_platform;
 
 #[cfg(feature = "vael-archive")]
 mod archive;

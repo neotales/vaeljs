@@ -1018,13 +1018,13 @@
      *
      * Calling the join op removes the job from the resource table immediately.
      * An unawaited result is retained by this promise, not by the table. The
-     * join op resolves to an empty `Uint8Array` only when the worker failed; a
-     * real digest is never empty, so that sentinel becomes
-     * `VAEL_CRYPTO_INTERNAL`.
+     * join op rejects if the worker could not produce a digest.
      */
     async function joinDigest(id, code) {
-        const bytes = await opAsyncJoin(id);
-        if (bytes.length === 0) {
+        let bytes;
+        try {
+            bytes = await opAsyncJoin(id);
+        } catch {
             throw hashError("VAEL_CRYPTO_INTERNAL", "the hash worker failed");
         }
         return code === 0 ? bytes : latin1String(bytes);

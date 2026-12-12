@@ -2,13 +2,33 @@
 //!
 //! The default feature set includes `vael-chars` and `vael-strings`. The
 //! `--no-default-features` matrix run must show an empty registry/list and
-//! unimportable specifiers, and must not compile the shared dependency.
+//! unimportable specifiers. The shared text globals do not register a module.
 
 use vaeljs_lite_core::Runtime;
 
 fn run(source: &str) -> Result<(), vaeljs_lite_core::Error> {
     let mut runtime = Runtime::new().expect("runtime");
     runtime.run_source("memory.js", source)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_web_platform_without_node_obeys_compile_time_crypto_availability() {
+    use vaeljs_lite_core::RuntimeOptions;
+
+    let probe = include_str!("../../tests/js/shared/native_web_platform.mjs");
+    let check = if cfg!(any(feature = "vael-crypto", feature = "node-compat")) {
+        "testTextEncoding(); await testWebCrypto();"
+    } else {
+        r#"testTextEncoding();
+        for (const name of ["crypto", "Crypto", "CryptoKey", "SubtleCrypto"]) {
+            if (name in globalThis) throw new Error(`${name} present in a text-only build`);
+        }"#
+    };
+    let mut runtime = Runtime::with_options(RuntimeOptions::new().with_node_compat(false)).unwrap();
+    runtime
+        .run_source("native-web-platform.mjs", &format!("{probe}\n{check}"))
+        .unwrap();
 }
 
 /// The canonical list this build selected, in registration order.

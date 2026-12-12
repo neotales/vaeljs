@@ -79,23 +79,6 @@ function installWebGlobals(nodeModules) {
         });
     }
 
-    function defineGetter(name, value, enumerable) {
-        if (value === undefined || value === null) {
-            return;
-        }
-        const existing = Object.getOwnPropertyDescriptor(globalThis, name);
-        if (existing && existing.configurable === false) {
-            return;
-        }
-        Object.defineProperty(globalThis, name, {
-            configurable: true,
-            enumerable: enumerable,
-            get: function getValue() {
-                return value;
-            },
-        });
-    }
-
     function readModule(key) {
         if (nodeModules === null || nodeModules === undefined) {
             return undefined;
@@ -174,17 +157,6 @@ function installWebGlobals(nodeModules) {
     const urlMod = readModule("node:url");
     installExport(urlMod, "URL", false);
     installExport(urlMod, "URLSearchParams", false);
-
-    const utilMod = readModule("node:util");
-    installExport(utilMod, "TextEncoder", false);
-    installExport(utilMod, "TextDecoder", false);
-
-    const cryptoMod = readModule("node:crypto");
-    const webcrypto = readExport(cryptoMod, "webcrypto");
-    defineGetter("crypto", webcrypto, true);
-    defineGlobal("Crypto", readExport(webBag, "Crypto"), false);
-    defineGlobal("SubtleCrypto", readExport(webBag, "SubtleCrypto"), false);
-    defineGlobal("CryptoKey", readExport(webBag, "CryptoKey"), false);
 
     const perfMod = readModule("node:perf_hooks");
     defineReplaceable("performance", readExport(perfMod, "performance"), true);

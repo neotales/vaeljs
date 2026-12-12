@@ -40,7 +40,7 @@ macro_rules! concat_sources {
 macro_rules! build_node_compat_factory {
     ($v8_net_section:expr) => {
         concat_sources!(
-            "(host) => {\n",
+            "(host, web) => {\n",
             include_str!("node_compat.js"),
             "\n",
             include_str!("js/fs.js"),
@@ -196,9 +196,6 @@ macro_rules! build_node_compat_factory {
     }
     {
         const webGlobalsBag = Object.freeze({
-            Crypto,
-            SubtleCrypto,
-            CryptoKey,
             File: webFetchExports.File,
             FormData: webFetchExports.FormData,
             Headers: webFetchExports.Headers,
@@ -206,7 +203,7 @@ macro_rules! build_node_compat_factory {
             Response: webFetchExports.Response,
             fetch: webFetchExports.fetch,
             bindAbort: webFetchExports.bindAbort,
-            bindDOMException: bindWebDomException,
+            bindDOMException: webCrypto?.bindWebDomException,
             getBlobState,
             getFileState,
             createBlobFromPrivateBytes,
@@ -230,11 +227,12 @@ macro_rules! build_node_compat_factory {
 }
 
 /// Shared ECMAScript factory source constructing all `node:*` built-in module
-/// objects from engine-supplied host primitives (`host`).
+/// objects from engine-supplied host primitives (`host`) and the private
+/// realm-local Web platform installer result (`web`).
 ///
 /// Evaluated once per runtime context in both `vaeljs-core` (V8) and
-/// `vaeljs-lite-core` (QuickJS) when `node-compat` is enabled. Installs nothing
-/// onto the global object.
+/// `vaeljs-lite-core` (QuickJS) when `node-compat` is enabled. Supplies the
+/// extended crypto adapters to `web`, but does not install Node globals.
 ///
 /// # Tier 2 Host Callbacks
 ///
@@ -374,7 +372,7 @@ macro_rules! lazy_group_factory {
 /// `tls`, `dns`, `zlib`, `readline`, `worker_threads`, etc.) are constructed on
 /// first access through the host-supplied `loadGroup(group)` callback.
 pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
-    "(host, loadGroup) => {\n",
+    "(host, loadGroup, web) => {\n",
     include_str!("node_compat.js"),
     "\n",
     r#"
@@ -672,9 +670,6 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         result["node:timers/promises"] = timersPromisesMod;
     }
     const webGlobalsBag = Object.freeze({
-        Crypto,
-        SubtleCrypto,
-        CryptoKey,
         File: webFetchExports.File,
         FormData: webFetchExports.FormData,
         Headers: webFetchExports.Headers,
@@ -682,7 +677,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         Response: webFetchExports.Response,
         fetch: webFetchExports.fetch,
         bindAbort: webFetchExports.bindAbort,
-        bindDOMException: bindWebDomException,
+        bindDOMException: webCrypto?.bindWebDomException,
         getBlobState,
         getFileState,
         createBlobFromPrivateBytes,
@@ -1205,7 +1200,7 @@ mod tests {
     #[test]
     fn node_compat_factory_source_registers_all_modules_without_globals() {
         let src = NODE_COMPAT_FACTORY_SOURCE.trim();
-        assert!(src.starts_with("(host) =>"));
+        assert!(src.starts_with("(host, web) =>"));
         assert!(src.ends_with('}'));
         assert!(!src.contains("globalThis"));
         assert!(!NPM_CJS_RUNTIME_SOURCE.trim().is_empty());
@@ -1268,7 +1263,7 @@ mod tests {
             );
         }
         let lite_src = NODE_COMPAT_LITE_FACTORY_SOURCE.trim();
-        assert!(lite_src.starts_with("(host) =>"));
+        assert!(lite_src.starts_with("(host, web) =>"));
         assert!(lite_src.ends_with('}'));
         assert!(!lite_src.contains("globalThis"));
     }
@@ -1526,13 +1521,6 @@ mod tests {
             "clearInterval",
             "URL",
             "URLSearchParams",
-            "TextEncoder",
-            "TextDecoder",
-            "crypto",
-            "webcrypto",
-            "Crypto",
-            "SubtleCrypto",
-            "CryptoKey",
             "performance",
             "PerformanceEntry",
             "PerformanceMark",
@@ -1632,7 +1620,7 @@ mod tests {
     #[test]
     fn lazy_core_and_group_sources_have_no_globals_and_cover_all_specifiers() {
         let core = NODE_COMPAT_CORE_FACTORY_SOURCE.trim();
-        assert!(core.starts_with("(host, loadGroup) =>"));
+        assert!(core.starts_with("(host, loadGroup, web) =>"));
         assert!(core.ends_with('}'));
         assert!(!core.contains("globalThis"));
 

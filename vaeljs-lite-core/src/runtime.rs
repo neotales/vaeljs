@@ -1749,6 +1749,10 @@ impl Runtime {
         let host_table = crate::loader::HostModuleTable::from_modules(&host_modules);
         let node_compat = node_compat && !in_virtual_fs;
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let allow_web_crypto = !blocked_builtins.iter().any(|name| name == "vael:crypto");
+        #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
+        let allow_web_crypto = true;
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         let worker_blocked_builtins = {
             let mut blocked = blocked_builtins.clone();
             for overridden in host_table.overridden_builtins() {
@@ -2074,6 +2078,10 @@ impl Runtime {
                     &reactor,
                     worker_env,
                 )?;
+                #[cfg(not(target_arch = "wasm32"))]
+                if !cfg!(feature = "node-compat") || !node_compat {
+                    crate::web_platform::install_native(&ctx, allow_web_crypto)?;
+                }
                 #[cfg(feature = "node-compat")]
                 if node_compat {
                     #[cfg(feature = "npm")]
@@ -2087,6 +2095,7 @@ impl Runtime {
                         stderr.clone(),
                         force_tty,
                         memory_limit,
+                        allow_web_crypto,
                         {
                             #[cfg(not(target_arch = "wasm32"))]
                             {
@@ -4963,6 +4972,45 @@ fn caught_message(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[test]
+    fn web_platform_respects_crypto_blocklist() {
+        for node_compat in [false, true] {
+            let mut runtime = super::Runtime::with_options(
+                super::RuntimeOptions::new()
+                    .with_node_compat(node_compat)
+                    .with_blocked_builtins(vec!["vael:crypto".into()]),
+            )
+            .unwrap();
+            runtime
+                .run_source(
+                    "blocked-web-platform.mjs",
+                    &format!(
+                        r#"
+for (const name of ["crypto", "Crypto", "CryptoKey", "SubtleCrypto"]) {{
+    if (name in globalThis) throw new Error(`${{name}} escaped the blocklist`);
+}}
+if (typeof TextDecoder !== "function") throw new Error("text was blocked too");
+if (Vael.getBuiltInModule("vael:crypto") !== undefined)
+    throw new Error("crypto registry escaped the blocklist");
+if (await import("vael:crypto").then(() => true, () => false))
+    throw new Error("crypto import escaped the blocklist");
+if ({node_compat}) {{
+    const node = await import("node:crypto");
+    if (node.webcrypto !== undefined) throw new Error("Node alias escaped the blocklist");
+    const key = node.createSecretKey(new Uint8Array(20));
+    let denied = false;
+    try {{ key.toCryptoKey({{ name: "HMAC", hash: "SHA-1" }}, false, ["sign"]); }}
+    catch (error) {{ denied = error.code === "ERR_CRYPTO_UNSUPPORTED_OPERATION"; }}
+    if (!denied) throw new Error("KeyObject escaped the blocklist");
+}}
+"#,
+                    ),
+                )
+                .unwrap();
+        }
+    }
+
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     #[test]
     fn node_registry_respects_worker_builtin_policy() {

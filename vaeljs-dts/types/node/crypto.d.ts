@@ -28,6 +28,12 @@ declare module "node:crypto" {
    * @since 0.0.0-alpha.0
    */
   export type DigestEncoding = "hex" | "base64" | "base64url" | "latin1" | "binary";
+
+  /** HMAC algorithms. SHA-1 is available only for legacy MAC interoperability. */
+  export type HmacAlgorithm = "sha1" | "sha256" | "sha384" | "sha512" | (string & {});
+
+  /** WebCrypto HMAC hashes. SHA-1 HMAC keys have no supported JWK representation. */
+  export type WebCryptoHmacHash = "SHA-1" | "SHA-256" | "SHA-384" | "SHA-512";
   /**
    * Binary or string input accepted by `Hash`, `Hmac`, and `pbkdf2Sync`.
    *
@@ -458,7 +464,7 @@ declare module "node:crypto" {
    */
   export interface WebSubtleCrypto {
     /**
-     * Compute a cryptographic digest.
+     * Compute an unkeyed SHA-256, SHA-384, or SHA-512 digest.
      *
      * @example
      * ```ts
@@ -605,6 +611,7 @@ declare module "node:crypto" {
     ): Promise<WebCryptoKey | WebCryptoKeyPair>;
     /**
      * Import raw, PKCS#8, SPKI, or JWK key material.
+     * Raw HMAC imports accept SHA-1 for interoperability; SHA-1 HMAC JWK is not supported.
      *
      * @example
      * ```ts
@@ -779,10 +786,10 @@ declare module "node:crypto" {
   /**
    * Create an incremental `Hmac` instance for `algorithm` and `key`.
    *
-   * Supports `"sha256"`, `"sha384"`, and `"sha512"` (case-insensitive), with
+   * Supports `"sha1"`, `"sha256"`, `"sha384"`, and `"sha512"` (case-insensitive), with
    * keys up to 1 MiB. Up to 1024 digest handles may be open simultaneously.
    *
-   * @param algorithm Hash algorithm name (`"sha256"`, `"sha384"`, or `"sha512"`).
+   * @param algorithm HMAC algorithm name; use `"sha1"` only for legacy interoperability.
    * @param key Secret HMAC key (UTF-8 string or byte view, max 1 MiB).
    * @returns Incremental `Hmac` instance.
    * @throws {TypeError} when `algorithm` is not a string or `key` has an invalid type.
@@ -797,7 +804,7 @@ declare module "node:crypto" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function createHmac(algorithm: string, key: BinaryLike | KeyObject): Hmac;
+  export function createHmac(algorithm: HmacAlgorithm, key: BinaryLike | KeyObject): Hmac;
   /**
    * Synchronously derive a key using PBKDF2-HMAC.
    *

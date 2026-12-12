@@ -1,6 +1,7 @@
 //! Incremental SHA-2 hashing, HMAC, output encodings, and one-shot helpers.
 //!
-//! Supported algorithms are `sha256`, `sha384`, and `sha512` (case-insensitive).
+//! Supported hashes are `sha256`, `sha384`, and `sha512` (case-insensitive).
+//! HMAC additionally accepts `sha1` for legacy interoperability.
 //! Output encodings are `binary` (raw digest bytes), `hex`, `base64`,
 //! `base64url` (unpadded), and `latin1`.
 
@@ -10,6 +11,7 @@ use std::fmt;
 use hmac::Hmac;
 use hmac::KeyInit;
 use hmac::Mac;
+use sha1::Sha1;
 use sha2::Digest;
 use sha2::Sha256;
 use sha2::Sha384;
@@ -59,6 +61,61 @@ impl HashAlgorithm {
             Self::Sha256 => 32,
             Self::Sha384 => 48,
             Self::Sha512 => 64,
+        }
+    }
+}
+
+/// Supported MAC algorithms. SHA-1 is only available for HMAC.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum HmacAlgorithm {
+    /// Legacy HMAC-SHA1 (20-byte tag).
+    Sha1,
+    /// HMAC using a SHA-2 hash.
+    Sha2(HashAlgorithm),
+}
+
+impl HmacAlgorithm {
+    /// Parse `sha1`, `sha256`, `sha384`, or `sha512` case-insensitively.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("sha1") {
+            Some(Self::Sha1)
+        } else {
+            HashAlgorithm::parse(name).map(Self::Sha2)
+        }
+    }
+
+    /// MAC length in bytes.
+    #[must_use]
+    pub const fn digest_len(self) -> usize {
+        match self {
+            Self::Sha1 => 20,
+            Self::Sha2(hash) => hash.digest_len(),
+        }
+    }
+}
+
+impl From<HashAlgorithm> for HmacAlgorithm {
+    fn from(hash: HashAlgorithm) -> Self {
+        Self::Sha2(hash)
+    }
+}
+
+/// A digest request with an algorithm valid for the requested operation.
+#[derive(Clone, Copy, Debug)]
+pub enum DigestAlgorithm {
+    /// Unkeyed SHA-2.
+    Hash(HashAlgorithm),
+    /// Keyed HMAC.
+    Hmac(HmacAlgorithm),
+}
+
+impl DigestAlgorithm {
+    /// Start a digest for this operation. `key` is used only for HMAC.
+    pub fn start(self, key: &[u8]) -> Result<DigestState, HashError> {
+        match self {
+            Self::Hash(hash) => Ok(DigestState::hash(hash)),
+            Self::Hmac(mac) => DigestState::hmac(mac, key),
         }
     }
 }
@@ -118,7 +175,7 @@ impl OutputEncoding {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[non_exhaustive]
 pub enum HashErrorCode {
-    /// The algorithm name is not one of the three supported SHA-2 names.
+    /// The algorithm name is not supported for the requested operation.
     Algorithm,
     /// The input or output encoding is unsupported.
     Encoding,
@@ -296,12 +353,13 @@ impl fmt::Debug for Hasher {
 }
 
 enum HmacInner {
+    Sha1(Hmac<Sha1>),
     Sha256(Hmac<Sha256>),
     Sha384(Hmac<Sha384>),
     Sha512(Hmac<Sha512>),
 }
 
-/// Incremental bounded HMAC-SHA2 hasher.
+/// Incremental bounded HMAC hasher.
 ///
 /// # Example
 ///
@@ -323,19 +381,22 @@ pub struct HmacHasher {
 
 impl HmacHasher {
     /// Create a keyed HMAC hasher, enforcing [`MAX_HMAC_KEY_BYTES`].
-    pub fn new(algorithm: HashAlgorithm, key: &[u8]) -> Result<Self, HashError> {
+    pub fn new(algorithm: impl Into<HmacAlgorithm>, key: &[u8]) -> Result<Self, HashError> {
         if key.len() > MAX_HMAC_KEY_BYTES {
             return Err(HashError::new(HashErrorCode::Limit));
         }
         let failed = || HashError::new(HashErrorCode::Internal);
-        let inner = match algorithm {
-            HashAlgorithm::Sha256 => {
+        let inner = match algorithm.into() {
+            HmacAlgorithm::Sha1 => {
+                HmacInner::Sha1(Hmac::<Sha1>::new_from_slice(key).map_err(|_| failed())?)
+            }
+            HmacAlgorithm::Sha2(HashAlgorithm::Sha256) => {
                 HmacInner::Sha256(Hmac::<Sha256>::new_from_slice(key).map_err(|_| failed())?)
             }
-            HashAlgorithm::Sha384 => {
+            HmacAlgorithm::Sha2(HashAlgorithm::Sha384) => {
                 HmacInner::Sha384(Hmac::<Sha384>::new_from_slice(key).map_err(|_| failed())?)
             }
-            HashAlgorithm::Sha512 => {
+            HmacAlgorithm::Sha2(HashAlgorithm::Sha512) => {
                 HmacInner::Sha512(Hmac::<Sha512>::new_from_slice(key).map_err(|_| failed())?)
             }
         };
@@ -358,6 +419,7 @@ impl HmacHasher {
             return Err(HashError::new(HashErrorCode::Limit));
         }
         match &mut self.inner {
+            HmacInner::Sha1(m) => m.update(data),
             HmacInner::Sha256(m) => m.update(data),
             HmacInner::Sha384(m) => m.update(data),
             HmacInner::Sha512(m) => m.update(data),
@@ -370,9 +432,21 @@ impl HmacHasher {
     #[must_use]
     pub fn finalize(self) -> Vec<u8> {
         match self.inner {
+            HmacInner::Sha1(m) => m.finalize().into_bytes().to_vec(),
             HmacInner::Sha256(m) => m.finalize().into_bytes().to_vec(),
             HmacInner::Sha384(m) => m.finalize().into_bytes().to_vec(),
             HmacInner::Sha512(m) => m.finalize().into_bytes().to_vec(),
+        }
+    }
+
+    /// Verify a full-length tag in constant time. Truncated tags are rejected.
+    #[must_use]
+    pub fn verify(self, tag: &[u8]) -> bool {
+        match self.inner {
+            HmacInner::Sha1(m) => m.verify_slice(tag).is_ok(),
+            HmacInner::Sha256(m) => m.verify_slice(tag).is_ok(),
+            HmacInner::Sha384(m) => m.verify_slice(tag).is_ok(),
+            HmacInner::Sha512(m) => m.verify_slice(tag).is_ok(),
         }
     }
 
@@ -386,9 +460,10 @@ impl HmacHasher {
 impl fmt::Debug for HmacHasher {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let algorithm = match self.inner {
-            HmacInner::Sha256(_) => HashAlgorithm::Sha256,
-            HmacInner::Sha384(_) => HashAlgorithm::Sha384,
-            HmacInner::Sha512(_) => HashAlgorithm::Sha512,
+            HmacInner::Sha1(_) => HmacAlgorithm::Sha1,
+            HmacInner::Sha256(_) => HashAlgorithm::Sha256.into(),
+            HmacInner::Sha384(_) => HashAlgorithm::Sha384.into(),
+            HmacInner::Sha512(_) => HashAlgorithm::Sha512.into(),
         };
         formatter
             .debug_struct("HmacHasher")
@@ -403,7 +478,7 @@ impl fmt::Debug for HmacHasher {
 pub enum DigestState {
     /// Incremental SHA-2 hash.
     Hash(Hasher),
-    /// Incremental HMAC-SHA2.
+    /// Incremental HMAC.
     Hmac(HmacHasher),
 }
 
@@ -415,7 +490,7 @@ impl DigestState {
     }
 
     /// Create an HMAC state for `algorithm` and `key`.
-    pub fn hmac(algorithm: HashAlgorithm, key: &[u8]) -> Result<Self, HashError> {
+    pub fn hmac(algorithm: impl Into<HmacAlgorithm>, key: &[u8]) -> Result<Self, HashError> {
         Ok(Self::Hmac(HmacHasher::new(algorithm, key)?))
     }
 
@@ -510,7 +585,11 @@ impl DigestTable {
     }
 
     /// Open a new incremental HMAC handle.
-    pub fn create_hmac(&mut self, algorithm: HashAlgorithm, key: &[u8]) -> Result<u32, HashError> {
+    pub fn create_hmac(
+        &mut self,
+        algorithm: impl Into<HmacAlgorithm>,
+        key: &[u8],
+    ) -> Result<u32, HashError> {
         if self.entries.len() >= self.max_open {
             return Err(HashError::new(HashErrorCode::TooManyObjects));
         }
@@ -576,7 +655,7 @@ pub fn digest(
 
 /// Compute a single-shot HMAC-SHA2 over `key` and `data`.
 pub fn hmac(
-    algorithm: HashAlgorithm,
+    algorithm: impl Into<HmacAlgorithm>,
     key: &[u8],
     data: &[u8],
     encoding: OutputEncoding,
@@ -737,6 +816,30 @@ mod tests {
         ] {
             assert_eq!(HashAlgorithm::parse(name), None, "{name:?}");
         }
+    }
+
+    // Unit test: exact RFC 2202 case 1 tag, full-length verification, and SHA-1 policy.
+    #[test]
+    fn rfc2202_sha1_is_a_mac_only() {
+        let algorithm = HmacAlgorithm::parse("sHa1").unwrap();
+        assert_eq!(algorithm.digest_len(), 20);
+        assert_eq!(HashAlgorithm::parse("sHa1"), None);
+        assert_eq!(HmacAlgorithm::parse("md5"), None);
+        let key = [0x0b; 20];
+        let expected = decode_hex("b617318655057264e28bc0b6fb378c8ef146be00");
+        let state = || {
+            let mut state = HmacHasher::new(algorithm, &key).unwrap();
+            state.update(b"Hi ").unwrap();
+            state.update(b"There").unwrap();
+            state
+        };
+        assert_eq!(state().finalize(), expected);
+        assert!(state().verify(&expected));
+        assert!(!state().verify(&expected[..19]));
+        assert_eq!(
+            hmac(algorithm, &key, b"Hi There", OutputEncoding::Binary).unwrap(),
+            expected
+        );
     }
 
     // Unit test: published RFC 4231 HMAC test vectors.

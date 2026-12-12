@@ -49,7 +49,9 @@ use vaeljs_node_core::crypto::cipher::{
     MAX_OPEN_CIPHER_BYTES, SymmetricAlgorithm,
 };
 use vaeljs_node_core::crypto::envelope::{EnvelopeErrorCode, random_bytes, random_int};
-use vaeljs_node_core::crypto::hash::{DigestTable, HashAlgorithm, HashErrorCode, OutputEncoding};
+use vaeljs_node_core::crypto::hash::{
+    DigestTable, HashAlgorithm, HashErrorCode, HmacAlgorithm, OutputEncoding,
+};
 use vaeljs_node_core::crypto::hkdf::{HkdfError, HkdfErrorCode, hkdf as core_hkdf};
 use vaeljs_node_core::crypto::password::pbkdf2_zeroizing as core_pbkdf2_zeroizing;
 use vaeljs_node_core::crypto::scrypt::{
@@ -2583,7 +2585,7 @@ fn host_crypto_hash_create(ctx: Ctx<'_>, algorithm: String) -> Result<u32> {
 }
 
 fn host_crypto_hmac_create<'js>(ctx: Ctx<'js>, algorithm: String, key: Value<'js>) -> Result<u32> {
-    let alg = HashAlgorithm::parse(&algorithm).ok_or_else(|| {
+    let alg = HmacAlgorithm::parse(&algorithm).ok_or_else(|| {
         throw_with_code(
             &ctx,
             None,
@@ -7187,6 +7189,7 @@ pub(super) fn install<'js>(
     stderr: Option<crate::runtime::StdoutSink>,
     force_tty: Option<bool>,
     memory_limit: Option<usize>,
+    allow_web_crypto: bool,
     enable_cjs: bool,
     #[cfg(not(target_arch = "wasm32"))] worker_install: Option<
         &crate::worker_threads::WorkerInstall,
@@ -8291,7 +8294,8 @@ pub(super) fn install<'js>(
     )?;
     let root: Object<'js> = {
         let factory: Function<'js> = ctx.eval(vaeljs_node_core::NODE_COMPAT_CORE_FACTORY_SOURCE)?;
-        factory.call((host, load_group))?
+        let web = crate::web_platform::install(ctx, allow_web_crypto)?;
+        factory.call((host, load_group, web))?
     };
 
     let get_mod = |key: &str| -> Result<Persistent<Object<'static>>> {
@@ -8486,8 +8490,6 @@ pub(super) fn install_web_globals<'js>(ctx: &Ctx<'js>) -> Result<()> {
     }
     root.set("node:buffer", state.buffer.clone().restore(ctx)?)?;
     root.set("node:url", state.url.clone().restore(ctx)?)?;
-    root.set("node:util", state.util.clone().restore(ctx)?)?;
-    root.set("node:crypto", state.crypto.clone().restore(ctx)?)?;
     root.set("node:perf_hooks", state.perf_hooks.clone().restore(ctx)?)?;
     root.set("node:stream/web", state.stream_web.clone().restore(ctx)?)?;
     #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
