@@ -18,7 +18,7 @@ All subsystems are opt-in (`default = []`). Enable only the module features your
 
 ## What you can do 🔧
 
-**Authenticated encryption, hashing, and Shamir secret sharing (`crypto` feature).** Seal and open NEO1 AES-256-GCM envelopes with associated data, hash with SHA-2 or BLAKE2/3, and split secrets over GF(256).
+**Authenticated encryption, hashing, and Shamir secret sharing (`crypto` feature).** Seal and open NEO1 AES-256-GCM envelopes with associated data, hash with SHA-2 or BLAKE2/3, and split secrets over GF(256). Incremental and one-shot HMAC also accept SHA-1 for legacy interoperability; unkeyed SHA-1 and SHA-1 KDFs are not enabled by that support.
 
 ```rust
 use vaeljs_std::crypto::envelope::{CryptoLimits, decrypt, encrypt, generate_envelope_key};

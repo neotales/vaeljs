@@ -1,8 +1,10 @@
 /**
  * Global runtime declarations for the `vjs-lite` (`vaeljs-lite`, QuickJS) profile.
  *
- * Declares `Vael`, `console`, and the default Web / WinterCG globals enabled
- * whenever node compatibility is active (`--no-node-compat` omits them).
+ * Declares `Vael`, `console`, and default Web globals. Text encoding works
+ * with `--no-node-compat`; the native WebCrypto subset is available with
+ * either the `vael-crypto` or `node-compat` Cargo feature. Other WinterCG
+ * globals and extended WebCrypto are available only with Node compatibility.
  * V8-only modules and opt-in legacy host globals (`--node-globals`) are absent
  * from this ambient surface.
  *
@@ -910,6 +912,16 @@ interface CountQueuingStrategyConstructor {
 /** WebCrypto algorithm dictionary or name. @since 0.0.0-alpha.14 */
 type AlgorithmIdentifier = string | { name: string; [key: string]: any };
 
+/** Supported hashes for WebCrypto HMAC keys. SHA-1 is for raw HMAC interoperability only. */
+type VaelWebHmacHash = "SHA-1" | "SHA-256" | "SHA-384" | "SHA-512";
+
+/** Parameters for importing a raw HMAC key. The hash stays bound to the imported key. */
+interface VaelWebHmacImportParams {
+  name: "HMAC";
+  hash: VaelWebHmacHash | { name: VaelWebHmacHash };
+  length?: number;
+}
+
 /** WebCrypto key usage tag. @since 0.0.0-alpha.14 */
 type KeyUsage =
   | "encrypt"
@@ -957,15 +969,31 @@ interface CryptoKeyConstructor {
 /** WebCrypto asynchronous cryptographic primitives container. @since 0.0.0-alpha.14 */
 interface SubtleCrypto {
   /**
-   * Compute a cryptographic digest over `data`.
+   * Compute an unkeyed SHA-256, SHA-384, or SHA-512 digest over `data`.
    *
    * @example
    * ```ts
-   * subtleCrypto.digest()
+   * await crypto.subtle.digest("SHA-256", new Uint8Array([1]))
    * ```
    * @since 0.0.0-alpha.14
    */
   digest(algorithm: AlgorithmIdentifier, data: VaelBinaryBufferSource): Promise<ArrayBuffer>;
+  /**
+   * Import a raw HMAC key for signing and/or verification, even without Node compatibility.
+   *
+   * @example
+   * ```ts
+   * const bytes = crypto.getRandomValues(new Uint8Array(32));
+   * const key = await crypto.subtle.importKey("raw", bytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+   * ```
+   */
+  importKey(
+    format: "raw",
+    keyData: VaelBinaryBufferSource,
+    algorithm: VaelWebHmacImportParams,
+    extractable: boolean,
+    keyUsages: readonly ("sign" | "verify")[],
+  ): Promise<CryptoKey>;
   /**
    * Import raw key material as a `CryptoKey`.
    *
@@ -1099,10 +1127,11 @@ interface Crypto {
   readonly subtle: SubtleCrypto;
   /**
    * Fill an integer `TypedArray` with cryptographically strong random values.
+   * Throws `QuotaExceededError` for views larger than 65,536 bytes.
    *
    * @example
    * ```ts
-   * crypto.getRandomValues()
+   * crypto.getRandomValues(new Uint8Array(16))
    * ```
    * @since 0.0.0-alpha.14
    */
@@ -3280,7 +3309,7 @@ declare const ByteLengthQueuingStrategy: ByteLengthQueuingStrategyConstructor;
 /** Chunk-count queuing strategy constructor. @since 0.0.0-alpha.14 */
 declare const CountQueuingStrategy: CountQueuingStrategyConstructor;
 
-/** Default WebCrypto instance on `globalThis.crypto`. @since 0.0.0-alpha.14 */
+/** WebCrypto instance, when compiled with a crypto backend and allowed by the host. @since 0.0.0-alpha.14 */
 declare const crypto: Crypto;
 /** WebCrypto `Crypto` constructor. @since 0.0.0-alpha.14 */
 declare const Crypto: CryptoConstructor;

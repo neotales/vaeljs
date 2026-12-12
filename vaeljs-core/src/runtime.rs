@@ -1862,6 +1862,7 @@ impl Runtime {
             vaeljs_ssh::init(),
             vaeljs_stdio::init(),
             vaeljs_uuid::init(),
+            crate::web_platform::vaeljs_web_platform::init(),
         ];
         #[cfg(feature = "vael-archive")]
         extensions.push(crate::archive::vaeljs_archive::init());
@@ -2148,6 +2149,13 @@ impl Runtime {
             };
             host_reg_result?;
             disable_result?;
+            if !cfg!(feature = "node-compat") || !node_compat {
+                let allow_crypto = !host_config
+                    .blocked_builtins
+                    .iter()
+                    .any(|name| name == "vael:crypto");
+                crate::web_platform::install(js, allow_crypto).map_err(Error::NativeBuiltins)?;
+            }
             #[cfg(feature = "node-compat")]
             if node_compat {
                 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -3776,6 +3784,44 @@ fn cjs_should_install(policy: &crate::npm_cjs::NpmCjsPolicy) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn web_platform_respects_crypto_blocklist() {
+        for node_compat in [false, true] {
+            if node_compat && !cfg!(feature = "node-compat") {
+                continue;
+            }
+            let mut options = super::RuntimeOptions::new().with_node_compat(node_compat);
+            options.blocked_builtins = vec!["vael:crypto".into()];
+            let mut runtime = super::Runtime::with_options(options).unwrap();
+            runtime
+                .run_source(
+                    "blocked-web-platform.mjs",
+                    &format!(
+                        r#"
+for (const name of ["crypto", "Crypto", "CryptoKey", "SubtleCrypto"]) {{
+    if (name in globalThis) throw new Error(`${{name}} escaped the blocklist`);
+}}
+if (typeof TextDecoder !== "function") throw new Error("text was blocked too");
+if (Vael.getBuiltInModule("vael:crypto") !== undefined)
+    throw new Error("crypto registry escaped the blocklist");
+if (await import("vael:crypto").then(() => true, () => false))
+    throw new Error("crypto import escaped the blocklist");
+if ({node_compat}) {{
+    const node = await import("node:crypto");
+    if (node.webcrypto !== undefined) throw new Error("Node alias escaped the blocklist");
+    const key = node.createSecretKey(new Uint8Array(20));
+    let denied = false;
+    try {{ key.toCryptoKey({{ name: "HMAC", hash: "SHA-1" }}, false, ["sign"]); }}
+    catch (error) {{ denied = error.code === "ERR_CRYPTO_UNSUPPORTED_OPERATION"; }}
+    if (!denied) throw new Error("KeyObject escaped the blocklist");
+}}
+"#,
+                    ),
+                )
+                .unwrap();
+        }
+    }
+
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     #[test]
     fn local_cjs_respects_builtin_blocklist() {

@@ -21,6 +21,7 @@ use std::mem::MaybeUninit;
 ))]
 use rquickjs::Array;
 #[cfg(any(
+    not(target_arch = "wasm32"),
     feature = "vael-archive",
     feature = "vael-keepass",
     feature = "vael-crypto",
@@ -371,6 +372,7 @@ fn own_data_property_by_atom<'js>(
 
 /// Reads an own getter function from `object` without invoking user traps.
 #[cfg(any(
+    not(target_arch = "wasm32"),
     feature = "vael-archive",
     feature = "vael-keepass",
     feature = "vael-crypto",
@@ -537,6 +539,7 @@ pub(super) fn with_uint8_array_bytes<'js, T>(
 }
 
 #[cfg(any(
+    not(target_arch = "wasm32"),
     feature = "vael-darwin",
     feature = "vael-darwin-plist",
     feature = "vael-ssh",
@@ -572,6 +575,7 @@ pub(super) fn with_uint8_array_bytes_non_shared<'js, T>(
 }
 
 #[cfg(any(
+    not(target_arch = "wasm32"),
     feature = "vael-archive",
     feature = "vael-keepass",
     feature = "vael-crypto",
@@ -647,6 +651,7 @@ pub(super) fn fs_uint8_alias<'js>(
 }
 
 #[cfg(any(
+    not(target_arch = "wasm32"),
     feature = "vael-archive",
     feature = "vael-keepass",
     feature = "vael-crypto",

@@ -156,6 +156,7 @@ pub(super) struct VaelState {
     pub(super) crypto_async_budget: std::sync::Arc<crate::crypto::CryptoAsyncBudget>,
     /// Internal QuickJS class ID for `SharedArrayBuffer`, if available.
     #[cfg(any(
+        not(target_arch = "wasm32"),
         feature = "vael-archive",
         feature = "vael-keepass",
         feature = "vael-crypto",
@@ -274,11 +275,12 @@ pub(super) struct VaelState {
     pub(super) in_virtual_fs: bool,
     /// The captured `%TypedArray%.prototype.byteLength` native getter.
     ///
-    /// Used by `vael:archive`, `vael:crypto`, `vael:exec`, `vael:fetch`,
+    /// Used by Web codecs, `vael:archive`, `vael:crypto`, `vael:exec`, `vael:fetch`,
     /// `vael:fs`, and `vael:ssh` to read the live byte length of
     /// length-tracking resizable-`ArrayBuffer` `Uint8Array` views without
     /// consulting mutable prototype properties.
     #[cfg(any(
+        not(target_arch = "wasm32"),
         feature = "vael-archive",
         feature = "vael-keepass",
         feature = "vael-crypto",
@@ -669,6 +671,7 @@ pub(super) fn install<'js>(
     #[cfg(feature = "vael-console")]
     let console: Option<Object<'js>> = Some(ctx.globals().get("console")?);
     #[cfg(any(
+        not(target_arch = "wasm32"),
         feature = "vael-archive",
         feature = "vael-keepass",
         feature = "vael-crypto",
@@ -709,6 +712,7 @@ pub(super) fn install<'js>(
     #[cfg(feature = "vael-exec")]
     let exec_children = Rc::new(RefCell::new(crate::exec::ExecChildTable::new()));
     #[cfg(any(
+        not(target_arch = "wasm32"),
         feature = "vael-archive",
         feature = "vael-keepass",
         feature = "vael-crypto",
@@ -867,6 +871,7 @@ pub(super) fn install<'js>(
         #[cfg(feature = "vael-crypto")]
         crypto_async_budget: std::sync::Arc::new(crate::crypto::CryptoAsyncBudget::default()),
         #[cfg(any(
+            not(target_arch = "wasm32"),
             feature = "vael-archive",
             feature = "vael-keepass",
             feature = "vael-crypto",
@@ -940,6 +945,7 @@ pub(super) fn install<'js>(
         virtual_fs_obj: RefCell::new(None),
         in_virtual_fs,
         #[cfg(any(
+            not(target_arch = "wasm32"),
             feature = "vael-archive",
             feature = "vael-keepass",
             feature = "vael-crypto",

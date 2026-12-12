@@ -84,11 +84,13 @@ fn main() -> Result<(), vaeljs_node_core::NodeCoreError> {
   plaintext. `Ok` does not authenticate the plaintext. See the
   [RustCrypto RSA timing advisory](https://github.com/RustCrypto/RSA/issues/626)
   before exposing RSA private operations to untrusted callers.
-* **Node key interop:** `KeyObject.from()` follows Node's compatibility behavior
-  and does not preserve WebCrypto usage or extractability restrictions.
-  Use `SubtleCrypto` exclusively if those restrictions are part of the
-  application's security policy. Incremental `createSign`/`createVerify` accept
-  at most 64 MiB and 65,536 nonempty updates per instance.
+* **Node key interop:** `KeyObject.from()` rejects non-extractable WebCrypto
+  keys. When a converted symmetric key is passed back to `toCryptoKey()`,
+  it retains its algorithm binding (including HMAC hash and bit length) and
+  cannot gain new usages. Node operations and export on extractable keys
+  are not confined by WebCrypto usage policies. Incremental
+  `createSign`/`createVerify` accept at most 64 MiB and 65,536 nonempty updates
+  per instance.
 
 * **Synchronous Rust primitives:** The event loops, native socket/TLS adapters, async filesystem and timer adapters, and streaming `spawn` adapters live in `vaeljs-core` and `vaeljs-lite-core`. The Node networking JavaScript facades are shared; HTTP/2 wire transport is V8-only.
 * **Bounded inputs and outputs:** Path lengths (`MAX_SINGLE_PATH_BYTES`, `MAX_AGGREGATE_PATH_BYTES`), buffer encode/decode sizes, and zlib output/expansion ratios enforce hard ceilings and return `NodeCoreError`.

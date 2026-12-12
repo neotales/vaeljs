@@ -39,7 +39,7 @@ intl-segmenter = ["dep:unicode-segmentation"]
 timers = []
 # The shared `ansi` (`vael:ansi`) terminal ANSI escape codes, styling, and color
 # detection module. Enables `vaeljs-builtins/ansi`.
-vael-ansi = ["dep:vaeljs-builtins", "vaeljs-builtins/ansi"]
+vael-ansi = ["vaeljs-builtins/ansi"]
 # The shared `archive` (`vael:archive`) hardened sync and `HostReactor`-backed
 # async archive module (`tar`, `tar.gz`, `tar.zst`, `zip`) backed by
 # `vaeljs-std/archive` (zero Tokio/hyper/`tar` crate). `--no-default-features`
@@ -48,19 +48,18 @@ vael-archive = ["dep:vaeljs-std", "vaeljs-std/archive"]
 # The `vael:keepass` KDBX module backed by `vaeljs-std/keepass`.
 vael-keepass = ["dep:vaeljs-std", "vaeljs-std/keepass", "dep:zeroize"]
 # The shared `assert` module and its Promise observation host hooks. This
-# enables the optional `vaeljs-builtins` dependency and its `assert` module.
-vael-assert = ["dep:vaeljs-builtins", "vaeljs-builtins/assert"]
+# enables the `vaeljs-builtins` `assert` module.
+vael-assert = ["vaeljs-builtins/assert"]
 # The shared `chars` Rust logic, native registry object, native module
-# declaration, and introspection list entry. This enables the optional
-# `vaeljs-builtins` dependency and its `chars` module.
-vael-chars = ["dep:vaeljs-builtins", "vaeljs-builtins/chars"]
+# declaration, and introspection list entry. Enables `vaeljs-builtins/chars`.
+vael-chars = ["vaeljs-builtins/chars"]
 # The shared `concurrency` (`vael:concurrency`) structured concurrency,
 # cancellation, and optional host timer module. Enables `vaeljs-builtins/concurrency`,
 # `vael-error`, and `vael-results`.
-vael-concurrency = ["dep:vaeljs-builtins", "vaeljs-builtins/concurrency", "vael-error", "vael-results"]
+vael-concurrency = ["vaeljs-builtins/concurrency", "vael-error", "vael-results"]
 # The shared `console` (`vael:console`) formatted global console (`log`, `debug`,
 # `info`, `warn`, `error`) and ESM wrapper. Enables `vaeljs-builtins/console`.
-vael-console = ["dep:vaeljs-builtins", "vaeljs-builtins/console"]
+vael-console = ["vaeljs-builtins/console"]
 # The shared `crypto` (`vael:crypto`) sync and `HostReactor`-backed async
 # cryptographic exports, native registry object, native module declaration, and
 # introspection list entry. This enables `vaeljs-std/crypto`;
@@ -81,7 +80,7 @@ vael-dotenv = ["dep:vaeljs-std", "vaeljs-std/dotenv", "dep:serde_json"]
 vael-env = ["dep:vaeljs-std", "vaeljs-std/env", "dep:serde_json"]
 # The shared `error` (`vael:error`) tagged error hierarchy, `Panic`, and
 # formatting utilities. Enables `vaeljs-builtins/error`.
-vael-error = ["dep:vaeljs-builtins", "vaeljs-builtins/error"]
+vael-error = ["vaeljs-builtins/error"]
 # The shared `exec` (`vael:exec`) sync and `HostReactor`-backed async process
 # execution, child streaming, PATH lookup, and advisory file locking module
 # backed by `vaeljs-std/exec` (zero Tokio/hyper). `--no-default-features` keeps
@@ -94,7 +93,7 @@ vael-fetch = ["dep:vaeljs-std", "vaeljs-std/fetch", "dep:serde_json"]
 # The shared `fmt` (`vael:fmt`, `vael:fmt/bytes`, `vael:fmt/duration`,
 # `vael:fmt/inspect`, `vael:fmt/printf`, `vael:fmt/strip-ansi-code`) formatting,
 # inspection, and stdout helpers. Enables `vaeljs-builtins/fmt`.
-vael-fmt = ["dep:vaeljs-builtins", "vaeljs-builtins/fmt"]
+vael-fmt = ["vaeljs-builtins/fmt"]
 # Both `vael:freebsd/*` modules backed by `vaeljs-std/freebsd` (zero Tokio; async
 # ops use `HostReactor`).
 vael-freebsd = ["dep:vaeljs-std", "vaeljs-std/freebsd"]
@@ -102,7 +101,7 @@ vael-freebsd = ["dep:vaeljs-std", "vaeljs-std/freebsd"]
 # native module declaration, and introspection list entry. This enables
 # `vaeljs-std/fs` (and its fallible `getrandom` dependency); `--no-default-features`
 # keeps all of them out.
-vael-fs = ["dep:vaeljs-std", "vaeljs-std/fs", "dep:vaeljs-builtins", "vaeljs-builtins/fs"]
+vael-fs = ["dep:vaeljs-std", "vaeljs-std/fs", "vaeljs-builtins/fs"]
 # The shared `html` (`vael:html`) synchronous HTML5 parser, CSS selector query,
 # and DOM manipulation module backed by `vaeljs-std/html` (zero Tokio/C deps;
 # works on wasm32 and virtual-fs). `--no-default-features` keeps it out.
@@ -113,42 +112,41 @@ vael-linux = ["dep:vaeljs-std", "vaeljs-std/linux", "dep:zeroize"]
 # The shared `os` (`vael:os`, `vael:os/dirs`) build constants, host release
 # metadata, XDG base dirs, and .NET SpecialFolder bindings backed by
 # `vaeljs-builtins/os` and `vaeljs-std/os`.
-vael-os = ["dep:vaeljs-builtins", "vaeljs-builtins/os", "dep:vaeljs-std", "vaeljs-std/os"]
+vael-os = ["vaeljs-builtins/os", "dep:vaeljs-std", "vaeljs-std/os"]
 # Cross-platform OS facade modules (`vael:os/keyring`, `vael:os/service`) backed
 # by `vaeljs-std/platform-facades` (zero Tokio; async ops use `HostReactor`).
 vael-os-facades = ["dep:vaeljs-std", "vaeljs-std/platform-facades", "dep:zeroize"]
 # The shared `path` (`vael:path`) lexical path implementation, host cwd helper,
 # and ESM wrapper. Enables `vaeljs-builtins/path`.
-vael-path = ["dep:vaeljs-builtins", "vaeljs-builtins/path"]
+vael-path = ["vaeljs-builtins/path"]
 # The shared `resilience` (`vael:resilience`, `vael:resilience/http`) circuit
 # breaker, bulkhead, rate limiter, retry, fallback, hedge, and HTTP policy
 # helpers. Enables `vaeljs-builtins/resilience`, `vael-error`, `vael-results`,
 # and `vael-concurrency`.
-vael-resilience = ["dep:vaeljs-builtins", "vaeljs-builtins/resilience", "vael-error", "vael-results", "vael-concurrency"]
+vael-resilience = ["vaeljs-builtins/resilience", "vael-error", "vael-results", "vael-concurrency"]
 # The shared `results` (`vael:results`) `Result`/`Ok`/`Fail`/`gen`/`tryCatch`
 # module. Enables `vaeljs-builtins/results` and `vael-error`.
-vael-results = ["dep:vaeljs-builtins", "vaeljs-builtins/results", "vael-error"]
+vael-results = ["vaeljs-builtins/results", "vael-error"]
 # The shared `slices` (`vael:slices`) live Array/TypedArray/CharSlice views and
 # ESM wrapper. Requires `vael-chars` because `CharSlice` captures `chars.toUpper`
 # and `chars.toLower`.
-vael-slices = ["dep:vaeljs-builtins", "vaeljs-builtins/slices", "vael-chars"]
+vael-slices = ["vaeljs-builtins/slices", "vael-chars"]
 # The shared `ssh` (`vael:ssh`) sync and `HostReactor`-backed async SSH/SFTP
 # client, native registry object, native module declaration, and introspection
 # list entry. This enables `vaeljs-std/ssh` (and `neotales-ssh`);
 # `--no-default-features` keeps all of them out.
 vael-ssh = ["dep:vaeljs-std", "vaeljs-std/ssh"]
 # Native synchronous byte streams; no reactor, Node, or npm dependency.
-vael-stdio = ["dep:vaeljs-builtins", "vaeljs-builtins/stdio"]
+vael-stdio = ["vaeljs-builtins/stdio"]
 # The shared `strings` Rust logic, native registry object, native module
-# declaration, and introspection list entry. This enables the optional
-# `vaeljs-builtins` dependency and its `strings` module.
-vael-strings = ["dep:vaeljs-builtins", "vaeljs-builtins/strings"]
+# declaration, and introspection list entry. Enables `vaeljs-builtins/strings`.
+vael-strings = ["vaeljs-builtins/strings"]
 # The shared `template` (`vael:template`) Go text/template and Sprig module
 # backed by `vaeljs-std/template`. `--no-default-features` keeps it out.
 vael-template = ["dep:vaeljs-std", "vaeljs-std/template", "dep:serde_json"]
 # The shared `test` module, its host hooks, and `Runtime::run_tests`. This
-# enables the optional `vaeljs-builtins` dependency and its `test` module.
-vael-test = ["dep:vaeljs-builtins", "vaeljs-builtins/test"]
+# enables the `vaeljs-builtins` `test` module.
+vael-test = ["vaeljs-builtins/test"]
 # All 3 `vael:unix/*` POSIX modules backed by `vaeljs-std/unix` (zero Tokio;
 # async ops use `HostReactor`).
 vael-unix = ["dep:vaeljs-std", "vaeljs-std/unix"]
@@ -156,7 +154,7 @@ vael-unix = ["dep:vaeljs-std", "vaeljs-std/unix"]
 # native registry objects, native module declarations, and introspection list
 # entries. This enables `vaeljs-builtins/uuid` (and its fallible `getrandom` +
 # `uuid::Builder` dependencies); `--no-default-features` keeps all of them out.
-vael-uuid = ["dep:vaeljs-builtins", "vaeljs-builtins/uuid"]
+vael-uuid = ["vaeljs-builtins/uuid"]
 # Pure-Rust PE `VS_VERSIONINFO` byte parser (`vael:win32/pe` `parseVersionInfo`)
 # backed by `vaeljs-std/win32-pe` (zero `unsafe`, zero Tokio, zero `windows-sys`).
 vael-win32-pe = ["dep:vaeljs-std", "vaeljs-std/win32-pe"]
@@ -192,7 +190,7 @@ typescript = ["vaeljs-module-policy/typescript"]
 cjs-exports = ["vaeljs-module-policy/cjs-exports"]
 # Bounded in-memory virtual filesystem for module loading and (when configured
 # on `RuntimeOptions`) a safe synchronous `vael:fs` virtual surface. Off by default.
-virtual-fs = ["dep:vaeljs-builtins", "vaeljs-builtins/fs", "dep:getrandom"]
+virtual-fs = ["vaeljs-builtins/fs", "dep:getrandom"]
 # Test-only streaming-read counters and remote transport hooks. Never enabled by
 # a normal build.
 test-support = ["vaeljs-remote?/test-support"]
@@ -201,7 +199,7 @@ test-support = ["vaeljs-remote?/test-support"]
 tokio-reactor = ["dep:tokio"]
 # Off-by-default `vael:db` and `vael:db/migrate` database surface (SQLite +
 # opt-in network drivers).
-vael-db = ["tokio-reactor", "dep:vaeljs-dbapi", "dep:vaeljs-builtins", "vaeljs-builtins/db", "dep:serde_json", "dep:zeroize"]
+vael-db = ["tokio-reactor", "dep:vaeljs-dbapi", "vaeljs-builtins/db", "dep:serde_json", "dep:zeroize"]
 # Off-by-default PostgreSQL driver for `vael:db`.
 vael-db-postgres = ["vael-db", "vaeljs-dbapi/postgres"]
 # Off-by-default MySQL driver for `vael:db`.
@@ -215,8 +213,8 @@ vael-db-all = ["vael-db-postgres", "vael-db-mysql", "vael-db-mariadb", "vael-db-
 
 [dependencies]
 getrandom = { workspace = true, optional = true }
-# The shared `vael:chars` Rust logic is enabled by the `vael-chars` feature.
-vaeljs-builtins = { workspace = true, optional = true }
+# Native text codecs use shared Web intrinsics even without default features.
+vaeljs-builtins = { workspace = true, features = ["web-intrinsics"] }
 vaeljs-manifest = { workspace = true, optional = true }
 vaeljs-module-policy.workspace = true
 vaeljs-node-core = { workspace = true, optional = true }

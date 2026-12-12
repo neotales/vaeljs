@@ -27,6 +27,7 @@ crypto = [
     "dep:cbc",
     "dep:getrandom",
     "dep:hmac",
+    "dep:sha1",
     "dep:pbkdf2",
     "dep:scrypt",
     "dep:sha2",
@@ -103,6 +104,7 @@ dom_query = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
+sha1 = { version = "0.11.0", default-features = false, optional = true }
 indexmap = { workspace = true, optional = true }
 neotales-dotenv = { workspace = true, optional = true }
 neotales-env = { workspace = true, optional = true }

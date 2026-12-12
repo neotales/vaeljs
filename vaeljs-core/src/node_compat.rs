@@ -53,7 +53,7 @@ use vaeljs_node_core::crypto::cipher::{
     MAX_OPEN_CIPHER_BYTES, SymmetricAlgorithm,
 };
 use vaeljs_node_core::crypto::envelope::{EnvelopeErrorCode, random_bytes, random_int};
-use vaeljs_node_core::crypto::hash::{DigestState, HashAlgorithm, MAX_OPEN_DIGESTS};
+use vaeljs_node_core::crypto::hash::{DigestState, HashAlgorithm, HmacAlgorithm, MAX_OPEN_DIGESTS};
 use vaeljs_node_core::crypto::hkdf::{HkdfError, HkdfErrorCode, hkdf as core_hkdf};
 use vaeljs_node_core::crypto::password::pbkdf2_zeroizing as core_pbkdf2_zeroizing;
 use vaeljs_node_core::crypto::scrypt::{
@@ -3768,14 +3768,12 @@ fn ensure_digest_capacity(state: &OpState) -> Result<(), NodeOpError> {
     Ok(())
 }
 
-fn parse_hash_alg_for_digest(name: &str) -> Result<HashAlgorithm, NodeOpError> {
-    HashAlgorithm::parse(name).ok_or_else(|| {
-        NodeOpError::new(
-            "Error",
-            Some("ERR_CRYPTO_HASH_UNKNOWN"),
-            "Digest method not supported",
-        )
-    })
+fn unsupported_digest() -> NodeOpError {
+    NodeOpError::new(
+        "Error",
+        Some("ERR_CRYPTO_HASH_UNKNOWN"),
+        "Digest method not supported",
+    )
 }
 
 fn parse_hash_alg_for_kdf(name: &str) -> Result<HashAlgorithm, NodeOpError> {
@@ -3795,7 +3793,7 @@ fn op_node_crypto_hash_create(
     #[string] algorithm: String,
 ) -> Result<ResourceId, NodeOpError> {
     ensure_digest_capacity(state)?;
-    let alg = parse_hash_alg_for_digest(&algorithm)?;
+    let alg = HashAlgorithm::parse(&algorithm).ok_or_else(unsupported_digest)?;
     let res = NodeDigestResource(RefCell::new(Some(DigestState::hash(alg))));
     Ok(state.resource_table.add(res))
 }
@@ -3809,7 +3807,7 @@ fn op_node_crypto_hmac_create<'s, 'i>(
     key: v8::Local<'s, v8::Value>,
 ) -> Result<ResourceId, NodeOpError> {
     ensure_digest_capacity(state)?;
-    let alg = parse_hash_alg_for_digest(&algorithm)?;
+    let alg = HmacAlgorithm::parse(&algorithm).ok_or_else(unsupported_digest)?;
     let key_bytes = read_v8_bytes(scope, key, "key must be a TypedArray or DataView")?;
     let digest = DigestState::hmac(alg, &key_bytes).map_err(|err| {
         let class = if err.code() == vaeljs_node_core::crypto::hash::HashErrorCode::Limit {
@@ -6490,9 +6488,10 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     ("node:worker_threads", WORKER_THREADS_EXPORTS),
 ];
 
-fn build_v8_node_bootstrap() -> &'static str {
+fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
     static BOOTSTRAP: OnceLock<&'static str> = OnceLock::new();
-    BOOTSTRAP.get_or_init(|| {
+    static WITHOUT_WEB_CRYPTO: OnceLock<&'static str> = OnceLock::new();
+    (if allow_web_crypto { &BOOTSTRAP } else { &WITHOUT_WEB_CRYPTO }).get_or_init(|| {
         let web_fetch_available = cfg!(all(feature = "vael-fetch", not(target_arch = "wasm32")));
         Box::leak(
             format!(
@@ -7205,7 +7204,7 @@ fn build_v8_node_bootstrap() -> &'static str {
         numberIsFinite: Number.isFinite,
         numberIsSafeInteger: Number.isSafeInteger,
     }});
-    const root = ({factory})(host, ops.op_node_load_lazy_group);
+    const root = ({factory})(host, ops.op_node_load_lazy_group, {web_platform});
     const eventsMod = root["node:events"];
     const eventEmitterCtor = eventsMod.EventEmitter;
     const wtEnv = Object.freeze({{
@@ -7235,6 +7234,7 @@ fn build_v8_node_bootstrap() -> &'static str {
 }})();
 "#,
                 factory = vaeljs_node_core::NODE_COMPAT_CORE_FACTORY_SOURCE,
+                web_platform = crate::web_platform::bootstrap(allow_web_crypto),
                 cjs_hook = ""
             )
             .into_boxed_str(),
@@ -7317,8 +7317,9 @@ pub(crate) fn install(
 ) -> Result<(), String> {
     js.op_state().borrow_mut().put(exit_state);
     js.op_state().borrow_mut().put(NodeProcessState::default());
+    let allow_web_crypto = !blocked_builtins.iter().any(|name| name == "vael:crypto");
     let modules_val = js
-        .execute_script("<vaeljs:node>", build_v8_node_bootstrap())
+        .execute_script("<vaeljs:node>", build_v8_node_bootstrap(allow_web_crypto))
         .map_err(|err| err.to_string())?;
 
     {
