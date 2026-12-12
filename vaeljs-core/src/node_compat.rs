@@ -1551,6 +1551,9 @@ fn op_node_process_info(state: &mut OpState) -> ProcessInfoDto {
     }
     let argv0 = argv[0].clone();
     let exe = exec_path().unwrap_or_else(|_| argv0.clone());
+    if let Some(script_argv) = state.try_borrow::<crate::runtime::ScriptArgv>() {
+        argv.clone_from(&script_argv.0);
+    }
     let (stdout_is_tty, stderr_is_tty) =
         if let Some(sinks) = state.try_borrow::<crate::host_bridge::HostIoSinks>() {
             (sinks.is_stdout_tty(), sinks.is_stderr_tty())

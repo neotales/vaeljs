@@ -1,5 +1,11 @@
 //! End-to-end tests for the `vaeljs` command.
 
+#[cfg(all(feature = "node-compat", unix))]
+mod script_argv {
+    const BIN: &str = env!("CARGO_BIN_EXE_vjs");
+    include!("../../tests/cli/script_argv.rs");
+}
+
 use std::fs;
 use std::io::Read;
 #[cfg(unix)]
@@ -1811,8 +1817,8 @@ vaeljs {version}
 Run an ECMAScript module, erasable TypeScript, or inline code.
 
 Usage:
-  vjs [KEY=VALUE...] [options] <file|url>
-  vjs [KEY=VALUE...] [options] -e <code>
+  vjs [KEY=VALUE...] [options] <file|url> [args...]
+  vjs [KEY=VALUE...] [options] -e <code> [-- args...]
   vjs [KEY=VALUE...] <subcommand> [options]
 
 Subcommands:
@@ -1961,10 +1967,6 @@ fn reports_bad_arguments_and_exits_2() {
         stderr(&help_with_file),
         "vjs: expected one input file, got 2\nTry 'vjs --help'.\n"
     );
-
-    let two_files = run_args(&["a.js", "b.js"]);
-    assert_eq!(two_files.status.code(), Some(2));
-    assert!(stderr(&two_files).contains("expected one input file"));
 
     let no_patterns = run_args(&["test"]);
     assert_eq!(no_patterns.status.code(), Some(2));

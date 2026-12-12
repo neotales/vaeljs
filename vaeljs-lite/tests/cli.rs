@@ -1,5 +1,11 @@
 //! End-to-end tests for the `vaeljs-lite` executable.
 
+#[cfg(all(feature = "node-compat", unix))]
+mod script_argv {
+    const BIN: &str = env!("CARGO_BIN_EXE_vjs-lite");
+    include!("../../tests/cli/script_argv.rs");
+}
+
 use std::fs;
 use std::process::Command;
 

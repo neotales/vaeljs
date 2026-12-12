@@ -1302,6 +1302,9 @@ fn host_process_info<'js>(
     }
     let argv0 = args[0].clone();
     let exec_path_val = exec_path().unwrap_or_else(|_| argv0.clone());
+    if let Some(script_argv) = ctx.userdata::<crate::runtime::ScriptArgv>() {
+        args.clone_from(&script_argv.0);
+    }
     for (idx, arg) in args.into_iter().enumerate() {
         argv.set(idx, arg)?;
     }

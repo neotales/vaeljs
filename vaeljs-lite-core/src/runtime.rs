@@ -676,6 +676,7 @@ pub(crate) struct ProcessExitState {
 /// Configuration options for constructing a [`Runtime`].
 #[derive(Debug, Clone)]
 pub struct RuntimeOptions {
+    script_argv: Option<Vec<String>>,
     #[cfg(feature = "remote")]
     remote: Option<RemoteOptions>,
     #[cfg(feature = "manifest")]
@@ -763,6 +764,7 @@ impl RuntimeOptions {
             npm: NpmOptions::default(),
             node_compat: true,
             node_globals: false,
+            script_argv: None,
             #[cfg(feature = "npm")]
             npm_cjs: true,
             bare_node_specifiers: false,
@@ -1013,6 +1015,12 @@ impl RuntimeOptions {
     #[must_use]
     pub fn with_node_globals(mut self, enabled: bool) -> Self {
         self.node_globals = enabled;
+        self
+    }
+
+    /// Overrides the script argument vector exposed by process introspection.
+    pub fn with_script_argv(mut self, argv: Vec<String>) -> Self {
+        self.script_argv = Some(argv);
         self
     }
 
@@ -1303,6 +1311,21 @@ pub struct Runtime {
     lifecycle: LifecycleState,
 }
 
+#[cfg(any(
+    feature = "node-compat",
+    all(feature = "vael-os", not(target_arch = "wasm32"))
+))]
+pub(crate) struct ScriptArgv(pub Vec<String>);
+
+// SAFETY: This owns only Rust strings, with no references to the JS context.
+#[cfg(any(
+    feature = "node-compat",
+    all(feature = "vael-os", not(target_arch = "wasm32"))
+))]
+unsafe impl<'js> rquickjs::JsLifetime<'js> for ScriptArgv {
+    type Changed<'to> = Self;
+}
+
 impl Runtime {
     /// Creates a QuickJS runtime, installs the file loader, and installs
     /// `console` and the native `Vael` introspection global.
@@ -1416,6 +1439,7 @@ impl Runtime {
             options.npm,
             options.node_compat,
             options.node_globals,
+            options.script_argv,
             #[cfg(feature = "npm")]
             options.npm_cjs,
             options.bare_node_specifiers,
@@ -1569,6 +1593,7 @@ impl Runtime {
             options.npm,
             options.node_compat,
             options.node_globals,
+            options.script_argv,
             #[cfg(feature = "npm")]
             options.npm_cjs,
             options.bare_node_specifiers,
@@ -1621,6 +1646,7 @@ impl Runtime {
         #[cfg(feature = "npm")] npm_options: NpmOptions,
         node_compat: bool,
         node_globals: bool,
+        script_argv: Option<Vec<String>>,
         #[cfg(feature = "npm")] npm_cjs: bool,
         bare_node_specifiers: bool,
         #[cfg(not(target_arch = "wasm32"))] local_cjs_root: Option<PathBuf>,
@@ -1937,6 +1963,19 @@ impl Runtime {
                 };
                 #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
                 let worker_env: Option<&std::collections::HashMap<String, String>> = None;
+                #[cfg(any(
+                    feature = "node-compat",
+                    all(feature = "vael-os", not(target_arch = "wasm32"))
+                ))]
+                if let Some(argv) = script_argv {
+                    ctx.store_userdata(ScriptArgv(argv))
+                        .map_err(|_| rquickjs::Error::Unknown)?;
+                }
+                #[cfg(not(any(
+                    feature = "node-compat",
+                    all(feature = "vael-os", not(target_arch = "wasm32"))
+                )))]
+                let _ = script_argv;
                 crate::vael::install(
                     &ctx,
                     stdout.as_ref(),

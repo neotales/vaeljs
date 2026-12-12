@@ -81,7 +81,8 @@ declare module "vael:os/proc" {
   }
 
   /**
-   * Return metadata for the current running task.
+   * Return metadata for the current running task. For a CLI script, `cmdline`
+   * contains the initial script argument vector, including the executable.
    *
    * @returns Frozen {@link ProcessInfo} record for the caller.
    * @throws {TypeError} when any argument is supplied.
