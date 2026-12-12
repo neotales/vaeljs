@@ -262,9 +262,8 @@ impl Connection {
     /// Runs one command synchronously and closes its session channel before
     /// returning.
     ///
-    /// Standard error from the remote process is discarded (while still
-    /// returning SSH channel window credit). Captured stdout is bounded by
-    /// [`MAX_OUTPUT_BYTES`], and `command` is bounded by [`MAX_COMMAND_BYTES`].
+    /// Captured stdout and stderr are each bounded by [`MAX_OUTPUT_BYTES`].
+    /// The command is bounded by [`MAX_COMMAND_BYTES`].
     ///
     /// * Returns [`crate::ssh::SshErrorCode::Closed`] if the connection is already
     ///   closed.
@@ -311,8 +310,8 @@ impl Connection {
     /// Queries metadata (`SSH_FXP_STAT`, following symbolic links) for `remote_path`.
     ///
     /// Pre-flight argument validation errors and SFTP protocol status errors
-    /// ([`crate::ssh::SshErrorCode::Sftp`]) leave the connection open. Fatal
-    /// transport, timeout, or channel errors close the connection fail-closed.
+    /// ([`crate::ssh::SshErrorCode::Sftp`]) leave the connection open if
+    /// cleanup succeeds. Fatal transport, timeout, or channel errors abort it.
     pub fn sftp_stat(&mut self, remote_path: &str) -> Result<SftpStat, SshError> {
         let res = sftp::stat(&mut self.active, self.sftp_timeout, remote_path);
         self.finish_sftp(res)
@@ -322,8 +321,8 @@ impl Connection {
     ///
     /// Entry count is capped at
     /// `max_entries.unwrap_or(MAX_SFTP_DIR_ENTRIES).min(MAX_SFTP_DIR_ENTRIES)`.
-    /// Exceeding the cap returns [`crate::ssh::SshErrorCode::Limit`] while closing
-    /// the SFTP channel cleanly and keeping the connection open.
+    /// Exceeding the cap returns [`crate::ssh::SshErrorCode::Limit`].
+    /// The connection stays open only if SFTP cleanup succeeds.
     pub fn sftp_read_dir(
         &mut self,
         remote_path: &str,
@@ -404,6 +403,31 @@ impl Connection {
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.active.is_none()
+    }
+
+    /// Reads a remote file into memory without creating a local file.
+    /// `max_bytes` must be in `1..=MAX_TRANSFER_BYTES`. Success requires
+    /// explicit EOF and an acknowledged close of the remote file handle.
+    pub fn sftp_read_file(&mut self, path: &str, max_bytes: u64) -> Result<Vec<u8>, SshError> {
+        let result = sftp::read_file(&mut self.active, self.sftp_timeout, path, max_bytes);
+        self.finish_sftp(result)
+    }
+
+    /// Like `sftp_read_file`, but rejects invalid UTF-8 without closing the connection.
+    pub fn sftp_read_text_file(&mut self, path: &str, max_bytes: u64) -> Result<String, SshError> {
+        String::from_utf8(self.sftp_read_file(path, max_bytes)?).map_err(|_| SshError::InvalidUtf8)
+    }
+
+    /// Writes bytes directly to a remote file. A failure after opening may
+    /// leave partial data. Success confirms handle close, not fsync.
+    pub fn sftp_write_file(
+        &mut self,
+        path: &str,
+        bytes: &[u8],
+        options: &super::SftpWriteOptions,
+    ) -> Result<(), SshError> {
+        let result = sftp::write_file(&mut self.active, self.sftp_timeout, path, bytes, options);
+        self.finish_sftp(result)
     }
 
     /// Returns a cloneable [`ShutdownHandle`] that can abortively shut down
@@ -889,7 +913,8 @@ fn run_exec(
         .request_exec(session, command, true)
         .map_err(|error| map_session_error(error, deadline))?;
 
-    let mut output = Vec::new();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
     let mut status = None;
     let mut sent_close = false;
     loop {
@@ -905,14 +930,19 @@ fn run_exec(
                 // Data may arrive after the exit status. Keep collecting
                 // until the channel closes and enforce the bound across the
                 // whole response, not just the portion before status.
-                if data.len() > MAX_OUTPUT_BYTES.saturating_sub(output.len()) {
-                    return Err(SshError::default_limit());
-                }
+                append_exec_output(&mut stdout, &data)?;
                 return_credit(sessions, session, data.len(), deadline)?;
-                output.extend_from_slice(&data);
             }
-            SessionEvent::ExtendedData { data, .. } => {
-                // stderr is discarded, but its channel credit is returned.
+            SessionEvent::ExtendedData {
+                data,
+                data_type_code,
+                ..
+            } => {
+                // RFC 4254 defines type 1 as stderr. Other types are ignored
+                // but still consume channel credit.
+                if data_type_code == 1 {
+                    append_exec_output(&mut stderr, &data)?;
+                }
                 return_credit(sessions, session, data.len(), deadline)?;
             }
             SessionEvent::ExitStatus {
@@ -950,9 +980,18 @@ fn run_exec(
 
     let status = status.ok_or(SshError::Session)?;
     Ok(ExecOutput {
-        stdout: output,
+        stdout,
+        stderr,
         status,
     })
+}
+
+fn append_exec_output(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), SshError> {
+    if bytes.len() > MAX_OUTPUT_BYTES - output.len() {
+        return Err(SshError::default_limit());
+    }
+    output.extend_from_slice(bytes);
+    Ok(())
 }
 
 /// Opens a session and waits until the server confirms it.

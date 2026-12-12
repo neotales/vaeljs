@@ -59,7 +59,10 @@ declare module "node:process" {
   }
 
   /**
-   * Command-line arguments passed to the runtime.
+   * In CLI scripts: `[execPath, absolute script path | URL | "[eval]", ...args]`.
+   * Runtime flags and CLI separators consumed by the runtime are excluded.
+   * Non-Unicode OS arguments and script paths are converted to UTF-8 lossily;
+   * invalid sequences are replaced with U+FFFD.
    *
    * @since 0.0.0-alpha.0
    */

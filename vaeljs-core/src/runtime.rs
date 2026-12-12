@@ -785,6 +785,7 @@ impl TestReport {
 /// (when compiled with the `node-compat` Cargo feature).
 #[derive(Clone, Debug)]
 pub struct RuntimeOptions {
+    script_argv: Option<Vec<String>>,
     remote: Option<RemoteOptions>,
     import_resolver: Option<ImportResolver>,
     #[cfg(feature = "npm")]
@@ -820,6 +821,7 @@ impl Default for RuntimeOptions {
             npm: NpmOptions::default(),
             node_compat: true,
             node_globals: false,
+            script_argv: None,
             #[cfg(feature = "npm")]
             npm_cjs: true,
             bare_node_specifiers: false,
@@ -940,6 +942,12 @@ impl RuntimeOptions {
     #[must_use]
     pub fn with_node_globals(mut self, enabled: bool) -> Self {
         self.node_globals = enabled;
+        self
+    }
+
+    /// Overrides the script argument vector exposed by process introspection.
+    pub fn with_script_argv(mut self, argv: Vec<String>) -> Self {
+        self.script_argv = Some(argv);
         self
     }
 
@@ -1129,6 +1137,8 @@ fn default_worker_entry_policy() -> vaeljs_node_core::worker_threads::WorkerEntr
     }
 }
 
+pub(crate) struct ScriptArgv(pub Vec<String>);
+
 // Under `node-compat` the worker bridge defaults on, which a derive cannot
 // express. Every other feature combination has only plain-default fields, so
 // derive there and keep the manual impl behind the same cfg that adds the
@@ -1138,6 +1148,7 @@ fn default_worker_entry_policy() -> vaeljs_node_core::worker_threads::WorkerEntr
     derive(Default)
 )]
 struct HostRuntimeConfig {
+    script_argv: Option<Vec<String>>,
     host_modules: Vec<HostModule>,
     marshal_limits: HostMarshalLimits,
     io_sinks: HostIoSinks,
@@ -1156,6 +1167,7 @@ impl Default for HostRuntimeConfig {
     fn default() -> Self {
         Self {
             host_modules: Vec::new(),
+            script_argv: None,
             marshal_limits: HostMarshalLimits::default(),
             io_sinks: HostIoSinks::default(),
             memory_limit: None,
@@ -1381,6 +1393,7 @@ impl Runtime {
             .and_then(|r| r.cache_dir().map(Path::to_path_buf));
         let remote = options.remote.map(RemoteClient::new);
         let host_config = HostRuntimeConfig {
+            script_argv: options.script_argv,
             host_modules: options.host_modules,
             marshal_limits: options.marshal_limits,
             io_sinks: HostIoSinks {
@@ -1528,6 +1541,7 @@ impl Runtime {
             .remote
             .map(|opts| RemoteClient::with_transport(opts, transport));
         let host_config = HostRuntimeConfig {
+            script_argv: options.script_argv,
             host_modules: options.host_modules,
             marshal_limits: options.marshal_limits,
             io_sinks: HostIoSinks {
@@ -1911,6 +1925,9 @@ impl Runtime {
             let mut state = state.borrow_mut();
             state.put(NativeModuleRegistry::default());
             state.put(host_config.io_sinks);
+            if let Some(argv) = host_config.script_argv {
+                state.put(ScriptArgv(argv));
+            }
             state.put(HostPluginRegistry::new(
                 &host_config.host_modules,
                 host_config.marshal_limits,

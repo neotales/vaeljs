@@ -26,7 +26,6 @@ fn lifecycle_switches_only_belong_to_add_install_option_positions() {
         ["--deny-lifecycle-scripts", "-e", "0"].as_slice(),
         ["test", "--allow-scripts", "a.test.js"].as_slice(),
         ["tasks", "--deny-lifecycle-scripts"].as_slice(),
-        ["file.js", "--allow-scripts"].as_slice(),
         ["install", "--allow-scripts", "./foo.js"].as_slice(),
         ["install", "--", "--deny-lifecycle-scripts"].as_slice(),
     ] {
@@ -39,7 +38,6 @@ fn lifecycle_switches_only_belong_to_add_install_option_positions() {
         ["types", "--profile", KEY_ARG].as_slice(),
         ["test", KEY_ARG, "a.test.js"].as_slice(),
         [KEY_ARG, "file.js"].as_slice(),
-        ["file.js", KEY_ARG].as_slice(),
         [KEY_ARG, "-e", "0"].as_slice(),
         ["-e", "0", KEY_ARG].as_slice(),
         ["tasks", KEY_ARG].as_slice(),
@@ -61,6 +59,52 @@ fn lifecycle_switches_only_belong_to_add_install_option_positions() {
     let out = run(root, &["--", file]);
     assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "literal file\n");
+}
+
+#[cfg(feature = "node-compat")]
+#[test]
+fn script_path_ends_config_and_compat_option_parsing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(
+        root.join("vael.jsonc"),
+        r#"{"name":"@test/app","compat":{"nodeGlobals":true}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("script.js"),
+        r#"import process from "node:process";
+console.log(JSON.stringify([typeof globalThis.process, ...process.argv.slice(2)]));"#,
+    )
+    .unwrap();
+
+    for (args, expected) in [
+        (
+            ["--no-config", "script.js", "--foo"].as_slice(),
+            r#"["undefined","--foo"]"#,
+        ),
+        (
+            ["script.js", "--no-config", "--allow-scripts"].as_slice(),
+            r#"["object","--no-config","--allow-scripts"]"#,
+        ),
+        (
+            [
+                "--config",
+                "vael.jsonc",
+                "script.js",
+                "--config",
+                "missing.jsonc",
+                "--no-node-globals",
+                "--no-node-compat",
+            ]
+            .as_slice(),
+            r#"["object","--config","missing.jsonc","--no-node-globals","--no-node-compat"]"#,
+        ),
+    ] {
+        let out = run(root, args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+    }
 }
 
 fn binary_name() -> &'static str {

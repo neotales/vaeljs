@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use vaeljs_std::ssh::{
     AuthConfig, ConnectOptions, DEFAULT_SFTP_MAX_BYTES, DEFAULT_SFTP_TIMEOUT_MS,
-    HARD_MAX_SFTP_BYTES, HostTrust, MAX_AGENT_SOCKET_BYTES, MAX_SFTP_DIR_ENTRIES,
+    HARD_MAX_SFTP_BYTES, HostTrust, MAX_AGENT_SOCKET_BYTES, MAX_OUTPUT_BYTES, MAX_SFTP_DIR_ENTRIES,
     MAX_SFTP_PATH_BYTES, SftpTransferOptions, SshErrorCode, SshState, Zeroizing, connect,
 };
 
@@ -353,14 +353,40 @@ fn sshd_key_auth_exec_and_host_key_pin_verification() {
             HostTrust::host_key(&sshd.host_key_blob).expect("valid host pin"),
         )
         .with_connect_timeout(Duration::from_secs(5))
-        .with_exec_timeout(Duration::from_secs(5)),
+        .with_exec_timeout(Duration::from_secs(30)),
     )
     .expect("connect with key auth");
 
-    let out = conn.exec(b"printf 'hello-sshd'").expect("exec");
+    let out = conn
+        .exec(b"printf 'hello-sshd'; printf 'warning' >&2")
+        .expect("exec");
     assert_eq!(out.status, 0);
     assert_eq!(out.stdout, b"hello-sshd");
-    conn.close();
+    assert_eq!(out.stderr, b"warning");
+
+    let out = conn
+        .exec(b"printf 'data'; printf 'failure' >&2; exit 42")
+        .expect("exec");
+    assert_eq!(out.status, 42);
+    assert_eq!(out.stdout, b"data");
+    assert_eq!(out.stderr, b"failure");
+
+    let stderr_at_limit = format!(
+        "awk 'BEGIN {{ for (i=0; i<{}; i++) printf \"%8192s\", \"\" }}' >&2",
+        MAX_OUTPUT_BYTES / 8192
+    );
+    let at_limit = format!("printf 'data'; {stderr_at_limit}");
+    let out = conn
+        .exec(at_limit.as_bytes())
+        .expect("independent stderr budget");
+    assert_eq!(out.stdout, b"data");
+    assert_eq!(out.stderr.len(), MAX_OUTPUT_BYTES);
+    let over_limit = format!("{stderr_at_limit}; printf x >&2");
+    assert_eq!(
+        conn.exec(over_limit.as_bytes()).unwrap_err().code(),
+        SshErrorCode::Limit
+    );
+    assert!(conn.is_closed());
 }
 
 #[test]
@@ -542,6 +568,51 @@ fn sshd_sftp_full_roundtrip_limits_atomicity_and_error_recovery() {
     let payload: Vec<u8> = (0..(160 * 1024 + 313))
         .map(|i| ((i * 31 + 7) % 256) as u8)
         .collect();
+    let memory_path = remote_root.join("memory.bin");
+    let memory_path = memory_path.to_str().unwrap();
+    let write_options = vaeljs_std::ssh::SftpWriteOptions {
+        max_bytes: payload.len() as u64,
+        overwrite: false,
+        mode: Some(0o600),
+    };
+    conn.sftp_write_file(memory_path, &payload, &write_options)
+        .unwrap();
+    assert_eq!(
+        fs::metadata(memory_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        conn.sftp_read_file(memory_path, payload.len() as u64)
+            .unwrap(),
+        payload
+    );
+    assert_eq!(
+        conn.sftp_read_file(memory_path, payload.len() as u64 - 1)
+            .unwrap_err()
+            .code(),
+        SshErrorCode::Limit
+    );
+    assert_eq!(
+        conn.sftp_read_text_file(memory_path, payload.len() as u64)
+            .unwrap_err()
+            .code(),
+        SshErrorCode::InvalidUtf8
+    );
+    assert_eq!(
+        conn.sftp_write_file(memory_path, b"replacement", &write_options)
+            .unwrap_err()
+            .code(),
+        SshErrorCode::Sftp
+    );
+    conn.sftp_write_file(memory_path, "café 🌍".as_bytes(), &Default::default())
+        .unwrap();
+    assert_eq!(
+        conn.sftp_read_text_file(memory_path, 10).unwrap(),
+        "café 🌍"
+    );
+    conn.sftp_remove(memory_path).unwrap();
+    assert!(!conn.is_closed());
+
     let local_src = local_dir.join("src.bin");
     {
         let mut f = fs::File::create(&local_src).expect("create local src");

@@ -1303,6 +1303,12 @@ expectCode("VAEL_SSH_CLOSED", () => conn.sftp.removeSync("/a"), "remove after cl
 expectCode("VAEL_SSH_CLOSED", () => conn.sftp.rmdirSync("/a"), "rmdir after close");
 expectCode("VAEL_SSH_CLOSED", () => conn.sftp.uploadSync("/a", "/b"), "upload after close");
 expectCode("VAEL_SSH_CLOSED", () => conn.sftp.downloadSync("/a", "/b"), "download after close");
+expectRange(() => conn.sftp.readFileSync("x", {{ maxBytes: 0 }}), "closed readFileSync range option");
+const invalidRead = conn.sftp.readFile("x", {{ maxBytes: 0 }});
+await invalidRead.then(
+    () => {{ throw Error("closed readFile unexpectedly resolved"); }},
+    (err) => {{ if (!(err instanceof RangeError)) throw err; }},
+);
 "#,
             port = fixture.port,
             password = js_string(TEST_PASSWORD),
@@ -1581,16 +1587,20 @@ function text(bytes) {{
     return out;
 }}
 
-const execRes = conn.execSync("printf 'lite-agent-ok'");
+const execRes = conn.execSync("printf 'lite-agent-ok'; printf 'warning' >&2");
 if (execRes.status !== 0 || text(execRes.stdout) !== "lite-agent-ok") {{
     throw Error("agent exec failed");
 }}
+if (!(execRes.stderr instanceof Uint8Array) || execRes.text() !== "lite-agent-ok" ||
+    execRes.stderrText() !== "warning") throw Error("agent exec streams");
 
 if (Object.getPrototypeOf(conn.sftp) !== null || !Object.isFrozen(conn.sftp)) {{
     throw Error("conn.sftp must be frozen null-prototype");
 }}
 
 conn.sftp.mkdirSync({remote_dir}, {{ mode: 0o750 }});
+{memory_checks}
+await checkMemorySftp(conn, {remote_dir});
 const dirStat = conn.sftp.statSync({remote_dir});
 if (!dirStat.isDir || dirStat.isFile || dirStat.isSymlink) throw Error("dir stat flags");
 if (!Object.isFrozen(dirStat) || Object.getPrototypeOf(dirStat) !== null) {{
@@ -1717,18 +1727,20 @@ if (!closedFailed) throw Error("sftp after close succeeded");
 
 // Async parity on the same live sshd + ssh-agent instance:
 {{
-    await using asyncConn = await connect({{
+    const connectionOptions = {{
         host: "127.0.0.1",
         port: {port},
         username: {username},
         agentSocket: {agent_sock},
         hostKey: {host_key},
         connectTimeoutMs: 5000,
-        execTimeoutMs: 5000,
+        execTimeoutMs: 30000,
         sftpTimeoutMs: 15000,
-    }});
-    const aExec = await asyncConn.exec("printf 'lite-async-sshd'");
-    if (aExec.status !== 0 || text(aExec.stdout) !== "lite-async-sshd") {{
+    }};
+    await using asyncConn = await connect(connectionOptions);
+    const aExec = await asyncConn.exec("printf 'lite-async-sshd'; printf 'failure' >&2; exit 42");
+    if (aExec.status !== 42 || text(aExec.stdout) !== "lite-async-sshd" ||
+        text(aExec.stderr) !== "failure" || aExec.stderrText() !== "failure") {{
         throw Error("async agent exec failed");
     }}
     await asyncConn.sftp.mkdir({remote_dir}, {{ mode: 0o750 }});
@@ -1742,7 +1754,18 @@ if (!closedFailed) throw Error("sftp after close succeeded");
     if (aDl.bytesTransferred !== {payload_len}) throw Error("async sftp download");
     await asyncConn.sftp.remove({remote_file});
     await asyncConn.sftp.rmdir({remote_dir});
+    const stderrAtLimit = "awk 'BEGIN {{ for (i=0; i<1024; i++) printf \"%8192s\", \"\" }}' >&2";
+    const bounded = await asyncConn.exec("printf ok; " + stderrAtLimit);
+    if (bounded.text() !== "ok" || bounded.stderr.length !== 8388608) throw Error("stderr budget");
+    const overflowConn = await connect(connectionOptions);
+    try {{
+        await overflowConn.exec(stderrAtLimit + "; printf x >&2");
+        throw Error("expected stderr limit");
+    }} catch (err) {{
+        if (err.code !== "VAEL_SSH_LIMIT" || !overflowConn.closed) throw err;
+    }}
     var disposedRef = asyncConn;
+    if (asyncConn.closed) throw Error("connection must still be open before disposal");
 }}
 if (!disposedRef.closed) throw Error("await using did not close async SshConnection");
 const explicitConn = await connect({{
@@ -1767,6 +1790,7 @@ if (!explicitConn.closed) throw Error("async conn.close() did not mark connectio
             local_dst = js_string(local_dst.to_str().expect("utf8 local_dst")),
             local_too_big = js_string(local_too_big.to_str().expect("utf8 local_too_big")),
             remote_missing = js_string(remote_missing.to_str().expect("utf8 remote_missing")),
+            memory_checks = include_str!("../../tests/js/fixtures/ssh-memory.js"),
             payload_len = payload.len(),
         ));
 

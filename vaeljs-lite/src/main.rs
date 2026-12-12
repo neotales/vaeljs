@@ -74,6 +74,7 @@ fn main() -> ExitCode {
         }
         Command::Run {
             input,
+            script_args,
             allow_remote,
             config,
             npm,
@@ -89,7 +90,14 @@ fn main() -> ExitCode {
                 Err(message) => return startup_failure(&prog_name, &message),
             };
             match CompatInputs::snapshot(node_globals, node_compat, npm) {
-                Ok(compat) => run(&prog_name, input, allow_remote, &config, npm, compat),
+                Ok(compat) => run(
+                    &prog_name,
+                    (input, script_args),
+                    allow_remote,
+                    &config,
+                    npm,
+                    compat,
+                ),
                 Err(message) => startup_failure(&prog_name, &message),
             }
         }
@@ -174,6 +182,7 @@ impl Default for NpmFlags {
 enum Command {
     Run {
         input: Input,
+        script_args: Vec<OsString>,
         allow_remote: AllowRemote,
         config: ConfigChoice,
         npm: NpmFlags,
@@ -714,13 +723,20 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
     }
 
     let rest = &args[index..];
-    if eval.is_some() && !rest.is_empty() {
-        return Err("`-e`/`--eval` cannot be combined with a file, URL, or subcommand".to_string());
-    }
     if let Some(code) = eval {
+        let script_args = match rest {
+            [] => Vec::new(),
+            [separator, trailing @ ..] if separator == "--" => trailing.to_vec(),
+            _ => {
+                return Err(
+                    "`-e`/`--eval` cannot be combined with a file, URL, or subcommand".to_string(),
+                );
+            }
+        };
         reject_node_globals_conflict(node_globals, node_compat)?;
         return Ok(Command::Run {
             input: Input::Eval(code),
+            script_args,
             allow_remote,
             config,
             npm,
@@ -743,12 +759,13 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
             "-h" | "--help" if rest.len() == 1 => return Ok(Command::Help),
             "-V" | "--version" if rest.len() == 1 => return Ok(Command::Version),
             "--" => {
-                if rest.len() != 2 {
-                    return Err("expected exactly one input file after `--`".to_string());
+                if rest.len() < 2 {
+                    return Err("expected an input file after `--`".to_string());
                 }
                 reject_node_globals_conflict(node_globals, node_compat)?;
                 return Ok(Command::Run {
                     input: classify_input(&rest[1]),
+                    script_args: rest[2..].to_vec(),
                     allow_remote,
                     config,
                     npm,
@@ -917,11 +934,8 @@ fn finish_positional(
     reject_node_globals_conflict(node_globals, node_compat)?;
     let too_many = || format!("expected one input file, got {}", rest.len());
     let Some(text) = first.to_str() else {
-        if rest.len() > 1 {
-            return Err(too_many());
-        }
         return Ok(file_command(
-            first,
+            (first, &rest[1..]),
             allow_remote,
             config,
             npm,
@@ -937,11 +951,8 @@ fn finish_positional(
         return Err(format!("unknown option `{text}`"));
     }
     if is_syntactic_file(text, first) || is_regular_file(first) {
-        if rest.len() > 1 {
-            return Err(too_many());
-        }
         return Ok(file_command(
-            first,
+            (first, &rest[1..]),
             allow_remote,
             config,
             npm,
@@ -960,11 +971,8 @@ fn finish_positional(
             env,
         });
     }
-    if rest.len() > 1 {
-        return Err(too_many());
-    }
     Ok(file_command(
-        first,
+        (first, &rest[1..]),
         allow_remote,
         config,
         npm,
@@ -975,7 +983,7 @@ fn finish_positional(
 }
 
 fn file_command(
-    input: &OsString,
+    (input, script_args): (&OsString, &[OsString]),
     allow_remote: AllowRemote,
     config: ConfigChoice,
     npm: NpmFlags,
@@ -985,6 +993,7 @@ fn file_command(
 ) -> Command {
     Command::Run {
         input: classify_input(input),
+        script_args: script_args.to_vec(),
         allow_remote,
         config,
         npm,
@@ -1342,10 +1351,14 @@ fn create_runtime(
     npm: NpmFlags,
     compat: EffectiveCompat,
     discover_project_config: bool,
+    argv: Option<Vec<String>>,
 ) -> Result<Runtime, Error> {
     let mut options = RuntimeOptions::new()
         .with_node_compat(compat.node_compat)
         .with_node_globals(compat.node_globals);
+    if let Some(argv) = argv {
+        options = options.with_script_argv(argv);
+    }
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     {
         options = options.with_worker_host(compat.node_compat);
@@ -1374,9 +1387,32 @@ fn create_runtime(
     Runtime::with_options(options)
 }
 
+fn script_argv(input: &Input, script_args: Vec<OsString>) -> Vec<String> {
+    let exe = std::env::current_exe().map_or_else(
+        |_| DEFAULT_PROG_NAME.to_owned(),
+        |path| path.to_string_lossy().into_owned(),
+    );
+    let entry = match input {
+        Input::Path(path) => std::path::absolute(path)
+            .unwrap_or_else(|_| path.clone())
+            .to_string_lossy()
+            .into_owned(),
+        Input::Url(url) => url.to_string(),
+        Input::Eval(_) => "[eval]".to_owned(),
+    };
+    [exe, entry]
+        .into_iter()
+        .chain(
+            script_args
+                .into_iter()
+                .map(|arg| arg.to_string_lossy().into_owned()),
+        )
+        .collect()
+}
+
 fn run(
     prog_name: &str,
-    input: Input,
+    (input, script_args): (Input, Vec<OsString>),
     allow_remote: bool,
     config: &ConfigChoice,
     npm: NpmFlags,
@@ -1413,6 +1449,7 @@ fn run(
         npm,
         effective,
         !matches!(config, ConfigChoice::Disabled),
+        Some(script_argv(&input, script_args)),
     ) {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -1532,6 +1569,7 @@ fn run_tests(
             npm,
             effective,
             !matches!(config, ConfigChoice::Disabled),
+            None,
         ) {
             Ok(runtime) => runtime,
             Err(error) => {
@@ -1716,8 +1754,8 @@ vaeljs-lite {version}
 Run an ECMAScript module, erasable TypeScript, or inline code on QuickJS.
 
 Usage:
-  {prog_name} [KEY=VALUE...] [options] {input_placeholder}
-  {prog_name} [KEY=VALUE...] [options] -e <code>
+  {prog_name} [KEY=VALUE...] [options] {input_placeholder} [args...]
+  {prog_name} [KEY=VALUE...] [options] -e <code> [-- args...]
   {prog_name} [KEY=VALUE...] <subcommand> [options]
 
 Subcommands:
@@ -1817,6 +1855,7 @@ mod tests {
             parse_args(args(&["--config", "custom.jsonc", "main.js"])),
             Ok(Command::Run {
                 input: Input::Path(PathBuf::from("main.js")),
+                script_args: Vec::new(),
                 allow_remote: AllowRemote::Unspecified,
                 config: ConfigChoice::Explicit(PathBuf::from("custom.jsonc")),
                 npm: NpmFlags::default(),
@@ -1841,6 +1880,7 @@ mod tests {
             parse_args(args(&["--no-node-compat", "main.js"])),
             Ok(Command::Run {
                 input: Input::Path(PathBuf::from("main.js")),
+                script_args: Vec::new(),
                 allow_remote: AllowRemote::Unspecified,
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
@@ -1878,6 +1918,7 @@ mod tests {
             parse_args(args(&["--allow-remote", "https://example.test/mod.ts"])),
             Ok(Command::Run {
                 input: Input::Url("https://example.test/mod.ts".to_string()),
+                script_args: Vec::new(),
                 allow_remote: AllowRemote::Enabled,
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
@@ -1935,6 +1976,7 @@ mod tests {
             ])),
             Ok(Command::Run {
                 input: Input::Path(PathBuf::from("main.js")),
+                script_args: Vec::new(),
                 allow_remote: AllowRemote::Unspecified,
                 config: ConfigChoice::Auto,
                 npm: NpmFlags {
@@ -2131,6 +2173,7 @@ mod tests {
             parse_args(args(&["-e", "console.log(1)"])),
             Ok(Command::Run {
                 input: Input::Eval("console.log(1)".to_string()),
+                script_args: Vec::new(),
                 allow_remote: AllowRemote::Unspecified,
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
@@ -2143,6 +2186,7 @@ mod tests {
             parse_args(args(&["--eval=const n: number = 1", "--no-config"])),
             Ok(Command::Run {
                 input: Input::Eval("const n: number = 1".to_string()),
+                script_args: Vec::new(),
                 allow_remote: AllowRemote::Unspecified,
                 config: ConfigChoice::Disabled,
                 npm: NpmFlags::default(),
@@ -2155,6 +2199,7 @@ mod tests {
             parse_args(args(&["--no-node-compat", "-e", "1"])),
             Ok(Command::Run {
                 input: Input::Eval("1".to_string()),
+                script_args: Vec::new(),
                 allow_remote: AllowRemote::Unspecified,
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
@@ -2194,6 +2239,7 @@ mod tests {
             parse_args(args(&["MY_VAR=test", "./script.vjs"])),
             Ok(Command::Run {
                 input: Input::Path(PathBuf::from("./script.vjs")),
+                script_args: Vec::new(),
                 allow_remote: AllowRemote::Unspecified,
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
@@ -2218,6 +2264,7 @@ mod tests {
             parse_args(args(&["FOO=1", "FOO=", "main.js"])),
             Ok(Command::Run {
                 input: Input::Path(PathBuf::from("main.js")),
+                script_args: Vec::new(),
                 allow_remote: AllowRemote::Unspecified,
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),
@@ -2286,6 +2333,7 @@ mod tests {
             parse_args(vec![path.clone()]),
             Ok(Command::Run {
                 input: Input::Path(PathBuf::from(path)),
+                script_args: Vec::new(),
                 allow_remote: AllowRemote::Unspecified,
                 config: ConfigChoice::Auto,
                 npm: NpmFlags::default(),

@@ -20,12 +20,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use std::time::{Duration, SystemTime};
 
+use deno_core::ExternalOpsTracker;
 use deno_core::FastStaticString;
 use deno_core::JsBuffer;
 use deno_core::JsRuntime;
 use deno_core::OpState;
 use deno_core::Resource;
 use deno_core::ResourceId;
+use deno_core::V8CrossThreadTaskSpawner;
 use deno_core::ascii_str;
 use deno_core::op2;
 use deno_core::v8;
@@ -55,10 +57,10 @@ use vaeljs_node_core::crypto::scrypt::{
     ScryptError, ScryptErrorCode, scrypt_derive as core_scrypt_derive,
 };
 use vaeljs_node_core::fs::{
-    CopyOptions, CpOptions, FdTable, FsErrorCode, MkdirOptions, ReadOptions, RemoveOptions,
-    SymlinkKind, WriteOptions, access, chmod, copy_file, cp, exists, lstat, mkdir,
-    parse_open_flags, read_dir, read_dir_recursive, read_file, readlink, realpath, remove, rename,
-    stat, symlink, truncate, utimes, write_file,
+    CopyOptions, CpOptions, FdTable, FsErrorCode, ReadOptions, RemoveOptions, SymlinkKind,
+    WriteOptions, access, chmod, copy_file, cp, exists, lstat, mkdir_with_mode, parse_open_flags,
+    read_dir, read_dir_recursive, read_file, readlink, realpath, remove, rename, stat, symlink,
+    truncate, utimes, write_file_with_creation_mode,
 };
 use vaeljs_node_core::helpers::{
     DEFAULT_MAX_FS_READ_BYTES, fs_error_code_str, mkdtemp, node_error_code_str, random_uuid,
@@ -1551,6 +1553,9 @@ fn op_node_process_info(state: &mut OpState) -> ProcessInfoDto {
     }
     let argv0 = argv[0].clone();
     let exe = exec_path().unwrap_or_else(|_| argv0.clone());
+    if let Some(script_argv) = state.try_borrow::<crate::runtime::ScriptArgv>() {
+        argv.clone_from(&script_argv.0);
+    }
     let (stdout_is_tty, stderr_is_tty) =
         if let Some(sinks) = state.try_borrow::<crate::host_bridge::HostIoSinks>() {
             (sinks.is_stdout_tty(), sinks.is_stderr_tty())
@@ -2097,6 +2102,7 @@ fn op_node_fs_write_file_sync<'s, 'i>(
     #[string] path: String,
     data: v8::Local<'s, v8::Value>,
     append: bool,
+    mode: u32,
 ) -> Result<(), NodeOpError> {
     let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
     let opts = WriteOptions {
@@ -2104,7 +2110,7 @@ fn op_node_fs_write_file_sync<'s, 'i>(
         create_new: false,
         append,
     };
-    write_file(path, &bytes, opts).map_err(NodeOpError::from_fs)
+    write_file_with_creation_mode(path, &bytes, opts, mode).map_err(NodeOpError::from_fs)
 }
 
 #[op2(fast)]
@@ -2147,8 +2153,12 @@ fn op_node_fs_utimes_sync(
 }
 
 #[op2(fast)]
-fn op_node_fs_mkdir_sync(#[string] path: String, recursive: bool) -> Result<(), NodeOpError> {
-    mkdir(path, MkdirOptions { recursive }).map_err(NodeOpError::from_fs)
+fn op_node_fs_mkdir_sync(
+    #[string] path: String,
+    recursive: bool,
+    mode: u32,
+) -> Result<(), NodeOpError> {
+    mkdir_with_mode(path, recursive, Some(mode & 0o7777)).map_err(NodeOpError::from_fs)
 }
 
 #[op2(fast)]
@@ -2422,6 +2432,7 @@ async fn op_node_fs_write_file_async(
     #[string] path: String,
     #[buffer(copy)] bytes: Vec<u8>,
     append: bool,
+    mode: u32,
 ) -> Result<(), NodeOpError> {
     run_blocking(move || {
         let opts = WriteOptions {
@@ -2429,7 +2440,7 @@ async fn op_node_fs_write_file_async(
             create_new: false,
             append,
         };
-        write_file(path, &bytes, opts).map_err(NodeOpError::from_fs)
+        write_file_with_creation_mode(path, &bytes, opts, mode).map_err(NodeOpError::from_fs)
     })
     .await
 }
@@ -2478,9 +2489,12 @@ async fn op_node_fs_utimes_async(
 async fn op_node_fs_mkdir_async(
     #[string] path: String,
     recursive: bool,
+    mode: u32,
 ) -> Result<(), NodeOpError> {
-    run_blocking(move || mkdir(path, MkdirOptions { recursive }).map_err(NodeOpError::from_fs))
-        .await
+    run_blocking(move || {
+        mkdir_with_mode(path, recursive, Some(mode & 0o7777)).map_err(NodeOpError::from_fs)
+    })
+    .await
 }
 
 #[op2]
@@ -2539,14 +2553,46 @@ async fn op_node_fs_mkdtemp_async(#[string] prefix: String) -> Result<String, No
     .await
 }
 
+/// Retains ownership across the blocking job and the isolate's completion queue.
+/// A dropped result (including isolate shutdown) closes the unhanded-off fd.
+struct PendingOpenFd {
+    table: Arc<Mutex<FdTableState>>,
+    fd: Option<u32>,
+}
+
+impl Drop for PendingOpenFd {
+    fn drop(&mut self) {
+        if let Some(fd) = self.fd.take() {
+            let _ = close_in_table(&self.table, fd);
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingFsOpens {
+    next_id: u64,
+    // Keep V8 handles in isolate-owned op state. Deno clears this state before
+    // disposing the isolate, even if a queued completion never runs.
+    resolvers: BTreeMap<u64, v8::Global<v8::PromiseResolver>>,
+}
+
+struct FsOpenEventLoopRef(ExternalOpsTracker);
+
+impl Drop for FsOpenEventLoopRef {
+    fn drop(&mut self) {
+        self.0.unref_op();
+    }
+}
+
 #[op2]
-async fn op_node_fs_open_async(
+fn op_node_fs_open_async<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
     state: Rc<RefCell<OpState>>,
     #[string] path: String,
     #[string] flags_str: Option<String>,
     flags_num: Option<f64>,
     mode: f64,
-) -> Result<u32, NodeOpError> {
+) -> Result<v8::Local<'s, v8::Value>, NodeOpError> {
     let parsed_mode = parse_nonneg_u32(mode, "mode")?;
     let parsed_flags = match (flags_str, flags_num) {
         (Some(s), _) => parse_open_flags(&s).map_err(NodeOpError::from_fs)?,
@@ -2557,8 +2603,70 @@ async fn op_node_fs_open_async(
             ));
         }
     };
-    let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
-    run_blocking(move || open_in_table(&fd_table, &path, parsed_flags, parsed_mode)).await
+    // Use a native promise, not the async-op bridge: that bridge installs
+    // promise ID metadata via prototype-sensitive assignment after dispatch.
+    let internal_error = || NodeOpError::new("Error", Some("EIO"), "could not start async open");
+    let runtime = tokio::runtime::Handle::try_current().map_err(|_| internal_error())?;
+    let resolver = v8::PromiseResolver::new(scope).ok_or_else(internal_error)?;
+    let promise = resolver.get_promise(scope);
+    let (id, table, spawner, waker, event_loop_ref) = {
+        let mut state = state.borrow_mut();
+        let table = state.borrow::<NodeFdTable>().0.clone();
+        let spawner = state.borrow::<V8CrossThreadTaskSpawner>().clone();
+        let waker = state.waker.clone();
+        let tracker = state.external_ops_tracker.clone();
+        let pending = state.borrow_mut::<PendingFsOpens>();
+        let id = pending.next_id;
+        pending.next_id = id.checked_add(1).ok_or_else(internal_error)?;
+        pending
+            .resolvers
+            .insert(id, v8::Global::new(scope, resolver));
+        tracker.ref_op();
+        (id, table, spawner, waker, FsOpenEventLoopRef(tracker))
+    };
+
+    runtime.spawn(async move {
+        let result = run_blocking(move || {
+            let fd = open_in_table(&table, &path, parsed_flags, parsed_mode)?;
+            Ok(PendingOpenFd {
+                table,
+                fd: Some(fd),
+            })
+        })
+        .await;
+        spawner.spawn(move |scope| {
+            let _event_loop_ref = event_loop_ref;
+            let state = JsRuntime::op_state_from(scope);
+            let resolver = state
+                .borrow_mut()
+                .borrow_mut::<PendingFsOpens>()
+                .resolvers
+                .remove(&id);
+            if let Some(resolver) = resolver
+                && !scope.is_execution_terminating()
+            {
+                v8::tc_scope!(let scope, scope);
+                let resolver = v8::Local::new(scope, resolver);
+                match result {
+                    Ok(mut pending) => {
+                        let fd =
+                            v8::Integer::new_from_unsigned(scope, pending.fd.expect("owned fd"));
+                        if resolver.resolve(scope, fd.into()) == Some(true) {
+                            pending.fd = None;
+                        }
+                    }
+                    Err(err) => {
+                        let error = deno_core::error::to_v8_error(scope, &err);
+                        let _ = resolver.reject(scope, error);
+                    }
+                }
+            }
+        });
+        // Also wake the event loop's already-registered waker. Posting can
+        // race the task spawner's own waker registration on the first poll.
+        waker.wake();
+    });
+    Ok(promise.into())
 }
 
 #[op2]
@@ -5081,6 +5189,7 @@ deno_core::extension!(
     ],
     state = |state| {
         state.put(NodeFdTable::default());
+        state.put(PendingFsOpens::default());
         state.put(NodeCipherTable::default());
         state.put(NodeTimerTable::default());
         state.put(WebFetchTable::default());
@@ -5186,6 +5295,7 @@ const FS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("realpathSync"),
     ascii_str!("mkdtempSync"),
     ascii_str!("openSync"),
+    ascii_str!("open"),
     ascii_str!("readSync"),
     ascii_str!("writeSync"),
     ascii_str!("closeSync"),
@@ -6267,7 +6377,7 @@ fn build_v8_node_bootstrap() -> &'static str {
         fsChmodSync: ops.op_node_fs_chmod_sync,
         fsCpSync: ops.op_node_fs_cp_sync,
         fsReadFileAsync: ops.op_node_fs_read_file_async,
-        fsWriteFileAsync: (path, data, append) => ops.op_node_fs_write_file_async(path, rejectSab(data), append),
+        fsWriteFileAsync: (path, data, append, mode) => ops.op_node_fs_write_file_async(path, rejectSab(data), append, mode),
         fsStatAsync: ops.op_node_fs_stat_async,
         fsReaddirAsync: ops.op_node_fs_readdir_async,
         fsReaddirRecursiveAsync: ops.op_node_fs_readdir_recursive_async,

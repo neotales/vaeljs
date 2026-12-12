@@ -1204,7 +1204,12 @@ fn proc_current_fn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<
         return Err(Exception::throw_type(&ctx, "current takes no arguments"));
     }
     match os_core::current_process() {
-        Ok(info) => process_info_to_js(&ctx, &info),
+        Ok(mut info) => {
+            if let Some(argv) = ctx.userdata::<crate::runtime::ScriptArgv>() {
+                info.cmdline.clone_from(&argv.0);
+            }
+            process_info_to_js(&ctx, &info)
+        }
         Err(err) => Err(throw_proc_error(&ctx, &err)),
     }
 }

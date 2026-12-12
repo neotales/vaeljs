@@ -64,6 +64,30 @@ declare module "node:fs" {
   export type FsCallback<T = undefined> = (err: Error | null, result?: T) => void;
 
   /**
+   * File write options. Mode applies only on Unix when a file is created and
+   * is filtered by the process umask.
+   * @since 0.0.0-alpha.16
+   */
+  export interface WriteFileOptions {
+    /** Encoding for string data (default UTF-8). @since 0.0.0-alpha.16 */
+    encoding?: TextEncoding | null;
+    /** Creation mode as a number or octal string (default `0o666`). @since 0.0.0-alpha.16 */
+    mode?: number | string;
+  }
+
+  /**
+   * Directory creation options. Mode applies to each newly created directory.
+   * Inherited options are ignored; own option reads can invoke getters or proxy traps.
+   * @since 0.0.0-alpha.16
+   */
+  export interface MkdirOptions {
+    /** Also create missing parents (default `false`). @since 0.0.0-alpha.16 */
+    recursive?: boolean;
+    /** Unix creation mode, filtered by the process umask (default `0o777`). @since 0.0.0-alpha.16 */
+    mode?: number | string;
+  }
+
+  /**
    * File metadata returned by `statSync`, `lstatSync`, `stat`, and `lstat`.
    *
    * @since 0.0.0-alpha.0
@@ -1159,7 +1183,7 @@ declare module "node:fs" {
      * ```
      * @since 0.0.0-alpha.0
      */
-    writeFile(path: PathInput, data: string | Uint8Array | ArrayBufferView, options?: TextEncoding | { encoding?: TextEncoding | null }): Promise<void>;
+    writeFile(path: PathInput, data: string | Uint8Array | ArrayBufferView, options?: TextEncoding | WriteFileOptions): Promise<void>;
     /**
      * Asynchronously append `data` to `path`, creating the file if it does not exist.
      *
@@ -1177,7 +1201,7 @@ declare module "node:fs" {
      * ```
      * @since 0.0.0-alpha.0
      */
-    appendFile(path: PathInput, data: string | Uint8Array | ArrayBufferView, options?: TextEncoding | { encoding?: TextEncoding | null }): Promise<void>;
+    appendFile(path: PathInput, data: string | Uint8Array | ArrayBufferView, options?: TextEncoding | WriteFileOptions): Promise<void>;
     /**
      * Asynchronously return `Stats` for `path`, following symbolic links.
      *
@@ -1264,7 +1288,7 @@ declare module "node:fs" {
      * ```
      * @since 0.0.0-alpha.0
      */
-    mkdir(path: PathInput, options?: { recursive?: boolean }): Promise<void>;
+    mkdir(path: PathInput, options?: number | string | MkdirOptions): Promise<void>;
     /**
      * Asynchronously remove files and directories at `path`.
      *
@@ -1572,7 +1596,7 @@ declare module "node:fs" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function writeFileSync(path: PathInput, data: string | Uint8Array | ArrayBufferView, options?: TextEncoding | { encoding?: TextEncoding | null }): void;
+  export function writeFileSync(path: PathInput, data: string | Uint8Array | ArrayBufferView, options?: TextEncoding | WriteFileOptions): void;
   /**
    * Synchronously append `data` to `path`, creating the file if it does not exist.
    *
@@ -1589,7 +1613,7 @@ declare module "node:fs" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function appendFileSync(path: PathInput, data: string | Uint8Array | ArrayBufferView, options?: TextEncoding | { encoding?: TextEncoding | null }): void;
+  export function appendFileSync(path: PathInput, data: string | Uint8Array | ArrayBufferView, options?: TextEncoding | WriteFileOptions): void;
   /**
    * Synchronously return `true` if `path` exists.
    *
@@ -1703,7 +1727,7 @@ declare module "node:fs" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function mkdirSync(path: PathInput, options?: { recursive?: boolean }): void;
+  export function mkdirSync(path: PathInput, options?: number | string | MkdirOptions): void;
   /**
    * Synchronously remove files and directories at `path`.
    *
@@ -2315,7 +2339,7 @@ declare module "node:fs" {
    * ```
    * @since 0.0.0-alpha.12
    */
-  export function writeFile(path: PathInput, data: string | Uint8Array, options: TextEncoding | { encoding?: TextEncoding | null }, callback: FsCallback): void;
+  export function writeFile(path: PathInput, data: string | Uint8Array, options: TextEncoding | WriteFileOptions, callback: FsCallback): void;
   /**
    * Asynchronously append to a file and invoke `callback(err)`.
    *
@@ -2358,7 +2382,7 @@ declare module "node:fs" {
    * ```
    * @since 0.0.0-alpha.12
    */
-  export function appendFile(path: PathInput, data: string | Uint8Array, options: TextEncoding | { encoding?: TextEncoding | null }, callback: FsCallback): void;
+  export function appendFile(path: PathInput, data: string | Uint8Array, options: TextEncoding | WriteFileOptions, callback: FsCallback): void;
   /**
    * Asynchronously stat `path` and invoke `callback(err, stats)`.
    *
@@ -2489,7 +2513,58 @@ declare module "node:fs" {
    * ```
    * @since 0.0.0-alpha.12
    */
-  export function mkdir(path: PathInput, options: { recursive?: boolean }, callback: (err: Error | null) => void): void;
+  export function mkdir(path: PathInput, options: number | string | MkdirOptions, callback: (err: Error | null) => void): void;
+
+  /**
+   * Open `path` and pass its numeric descriptor to the callback. The caller
+   * must close the descriptor. Mode affects only Unix file creation.
+   * Invalid argument types and invalid modes throw synchronously without
+   * invoking the callback; filesystem I/O errors are delivered to the callback.
+   * @throws {TypeError} for an invalid callback, path type, flags type, or mode type or octal string.
+   * @throws {RangeError} if `mode` is not an unsigned 32-bit integer.
+   * @example
+   * ```ts
+   * import { closeSync, open } from "node:fs";
+   * open("note.txt", "wx", 0o600, (error, fd) => {
+   *   if (error) throw error;
+   *   closeSync(fd);
+   * });
+   * ```
+   * @since 0.0.0-alpha.16
+   */
+  export function open(path: PathInput, flags: string | number | undefined, mode: string | number | undefined, callback: (err: Error | null, fd: number) => void): void;
+
+  /**
+   * Open with the default creation mode and report the descriptor by callback.
+   * Invalid argument types throw synchronously without invoking the callback; I/O errors
+   * are delivered to the callback. The caller must close a returned descriptor.
+   * @throws {TypeError} for an invalid callback, path type, or flags type.
+   * @example
+   * ```ts
+   * import { closeSync, open } from "node:fs";
+   * open("note.txt", "r", (error, fd) => {
+   *   if (!error) closeSync(fd);
+   * });
+   * ```
+   * @since 0.0.0-alpha.16
+   */
+  export function open(path: PathInput, flags: string | number | undefined, callback: (err: Error | null, fd: number) => void): void;
+
+  /**
+   * Open for reading and report the descriptor by callback.
+   * Invalid argument types throw synchronously without invoking the callback; I/O errors
+   * are delivered to the callback. The caller must close a returned descriptor.
+   * @throws {TypeError} for an invalid callback or path type.
+   * @example
+   * ```ts
+   * import { closeSync, open } from "node:fs";
+   * open("note.txt", (error, fd) => {
+   *   if (!error) closeSync(fd);
+   * });
+   * ```
+   * @since 0.0.0-alpha.16
+   */
+  export function open(path: PathInput, callback: (err: Error | null, fd: number) => void): void;
   /**
    * Asynchronously read a directory and invoke `callback(err, names)`.
    *
@@ -2894,6 +2969,8 @@ declare module "node:fs" {
     mkdtempSync: typeof mkdtempSync;
     /** Synchronously open a file descriptor. @since 0.0.0-alpha.2 */
     openSync: typeof openSync;
+    /** Open a file descriptor and report it by callback. @since 0.0.0-alpha.16 */
+    open: typeof open;
     /** Synchronously read from a file descriptor. @since 0.0.0-alpha.2 */
     readSync: typeof readSync;
     /** Synchronously write to a file descriptor. @since 0.0.0-alpha.2 */

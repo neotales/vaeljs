@@ -325,6 +325,8 @@ declare module "node:child_process" {
    *
    * Resolves to `{ stdout, stderr }` when called without a callback, or invokes
    * `callback(err, stdout, stderr)` when a trailing callback is provided.
+   * Unlike Node.js, it does not return a `ChildProcess` handle. Use `spawn()`
+   * when you need writable stdin.
    * Available in both `vjs` and native `vjs-lite` runtimes (not available on
    * `wasm32`).
    *

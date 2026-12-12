@@ -1317,9 +1317,15 @@ fn proc_error_outcome<'s>(
 }
 
 #[op2]
-fn op_vael_os_proc_current<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
+fn op_vael_os_proc_current<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+) -> v8::Local<'s, v8::Value> {
     match vaeljs_std::os::current_process() {
-        Ok(info) => {
+        Ok(mut info) => {
+            if let Some(argv) = state.try_borrow::<crate::runtime::ScriptArgv>() {
+                info.cmdline.clone_from(&argv.0);
+            }
             let val = process_info_to_v8(scope, &info);
             ok_outcome(scope, val)
         }

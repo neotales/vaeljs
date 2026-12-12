@@ -51,6 +51,8 @@ pub enum SshErrorCode {
     Io,
     /// An SFTP protocol or remote filesystem operation failed.
     Sftp,
+    /// A remote file is not valid UTF-8.
+    InvalidUtf8,
     /// An unexpected host-side failure occurred.
     Internal,
 }
@@ -77,6 +79,7 @@ impl SshErrorCode {
             Self::Busy => "VAEL_SSH_BUSY",
             Self::Io => "VAEL_SSH_IO",
             Self::Sftp => "VAEL_SSH_SFTP",
+            Self::InvalidUtf8 => "VAEL_SSH_INVALID_UTF8",
             Self::Internal => "VAEL_SSH_INTERNAL",
         }
     }
@@ -104,6 +107,7 @@ impl SshErrorCode {
             Self::Busy => "the SSH connection already has an operation in flight",
             Self::Io => "the SSH transport failed",
             Self::Sftp => "the SFTP operation failed",
+            Self::InvalidUtf8 => "remote file contents are not valid UTF-8",
             Self::Internal => "the SSH module encountered an internal error",
         }
     }
@@ -208,6 +212,9 @@ pub enum SshError {
         /// Fixed human-readable description of the SFTP failure.
         reason: &'static str,
     },
+    /// A remote file is not valid UTF-8.
+    #[error("remote file contents are not valid UTF-8")]
+    InvalidUtf8,
     /// An unexpected host-side failure occurred.
     #[error("the SSH module encountered an internal error")]
     Internal,
@@ -235,6 +242,7 @@ impl SshError {
             Self::Busy => SshErrorCode::Busy,
             Self::Io { .. } => SshErrorCode::Io,
             Self::Sftp { .. } => SshErrorCode::Sftp,
+            Self::InvalidUtf8 => SshErrorCode::InvalidUtf8,
             Self::Internal => SshErrorCode::Internal,
         }
     }

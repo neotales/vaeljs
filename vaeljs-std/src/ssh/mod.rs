@@ -98,7 +98,8 @@ pub use types::{
     MAX_EXEC_TIMEOUT_MS, MAX_HOST_BYTES, MAX_HOST_KEY_BYTES, MAX_KNOWN_HOSTS_BYTES,
     MAX_OPEN_CONNECTIONS, MAX_OUTPUT_BYTES, MAX_PASSPHRASE_BYTES, MAX_PASSWORD_BYTES,
     MAX_PRIVATE_KEY_BYTES, MAX_SFTP_DIR_ENTRIES, MAX_SFTP_PATH_BYTES, MAX_SFTP_TIMEOUT_MS,
-    MAX_USERNAME_BYTES, SftpDirEntry, SftpStat, SftpTransferOptions, SftpTransferResult,
+    MAX_TRANSFER_BYTES, MAX_USERNAME_BYTES, SftpDirEntry, SftpStat, SftpTransferOptions,
+    SftpTransferResult, SftpWriteOptions,
 };
 pub use zeroize::Zeroizing;
 

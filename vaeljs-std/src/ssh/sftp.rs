@@ -40,6 +40,27 @@ enum OpError {
     Fatal(SshError),
 }
 
+impl OpError {
+    fn into_error(self) -> SshError {
+        match self {
+            Self::NonFatal(err) | Self::Fatal(err) => err,
+        }
+    }
+}
+
+// A failed cleanup prevents reuse but must not hide why the operation failed.
+fn after_cleanup<R>(
+    result: Result<R, OpError>,
+    cleanup: Result<(), SshError>,
+) -> Result<R, OpError> {
+    match cleanup {
+        Ok(()) => result,
+        Err(cleanup) => Err(OpError::Fatal(
+            result.err().map_or(cleanup, OpError::into_error),
+        )),
+    }
+}
+
 struct TempFileGuard {
     path: Option<PathBuf>,
 }
@@ -281,6 +302,16 @@ pub(crate) fn validate_transfer_options(options: &SftpTransferOptions) -> Result
     Ok(())
 }
 
+fn validate_memory_limit(max_bytes: u64) -> Result<(), SshError> {
+    if max_bytes == 0 {
+        return Err(SshError::argument("maxBytes must be at least 1"));
+    }
+    if max_bytes > super::MAX_TRANSFER_BYTES {
+        return Err(SshError::limit("maxBytes exceeds the in-memory SFTP limit"));
+    }
+    Ok(())
+}
+
 fn sftp_stat_from_attrs(attrs: &SftpAttributes) -> SftpStat {
     const S_IFMT: u32 = 0o170_000;
     const S_IFREG: u32 = 0o100_000;
@@ -335,14 +366,19 @@ fn classify_sftp_error(error: SftpError, stream: &mut SftpChannelStream<'_>) -> 
     }
 }
 
-fn close_remote_handle(
+fn close_remote_handle<R>(
     sftp: &mut SftpClient<&mut SftpChannelStream<'_>>,
     handle: SftpHandle,
-) -> Result<(), OpError> {
-    match sftp.close(handle) {
-        Ok(()) | Err(SftpError::Status(_)) => Ok(()),
-        Err(err) => Err(classify_sftp_error(err, sftp.transport_mut())),
+    result: Result<R, OpError>,
+) -> Result<R, OpError> {
+    if matches!(result, Err(OpError::Fatal(_))) {
+        return result;
     }
+    // Even a valid failure status doesn't confirm handle release.
+    let cleanup = sftp
+        .close(handle)
+        .map_err(|err| classify_sftp_error(err, sftp.transport_mut()).into_error());
+    after_cleanup(result, cleanup)
 }
 
 fn open_sftp_channel(
@@ -392,37 +428,43 @@ where
         Ok(client) => client,
         Err(err) => {
             let classified = classify_sftp_error(err, &mut sftp_stream);
-            return match classified {
-                OpError::NonFatal(e) => match sftp_stream.finish() {
-                    Ok(()) => {
-                        *active_slot = Some(active);
-                        Err(e)
-                    }
-                    Err(finish_err) => Err(finish_err),
-                },
-                OpError::Fatal(e) => Err(e),
-            };
+            let result = finish_sftp_session::<R>(sftp_stream, Err(classified));
+            return restore_sftp_connection(active_slot, active, result);
         }
     };
 
     let op_result = op(&mut sftp);
     drop(sftp);
 
-    match op_result {
-        Ok(value) => match sftp_stream.finish() {
-            Ok(()) => {
-                *active_slot = Some(active);
-                Ok(value)
-            }
-            Err(err) => Err(err),
-        },
-        Err(OpError::NonFatal(err)) => match sftp_stream.finish() {
-            Ok(()) => {
-                *active_slot = Some(active);
-                Err(err)
-            }
-            Err(finish_err) => Err(finish_err),
-        },
+    let result = finish_sftp_session(sftp_stream, op_result);
+    restore_sftp_connection(active_slot, active, result)
+}
+
+fn finish_sftp_session<R>(
+    stream: SftpChannelStream<'_>,
+    result: Result<R, OpError>,
+) -> Result<R, OpError> {
+    if matches!(result, Err(OpError::Fatal(_))) {
+        return result;
+    }
+    after_cleanup(result, stream.finish())
+}
+
+fn restore_sftp_connection<R>(
+    active_slot: &mut Option<ActiveConnection>,
+    active: ActiveConnection,
+    result: Result<R, OpError>,
+) -> Result<R, SshError> {
+    match result {
+        Ok(value) => {
+            *active_slot = Some(active);
+            Ok(value)
+        }
+        Err(OpError::NonFatal(err)) => {
+            *active_slot = Some(active);
+            Err(err)
+        }
+        // Dropping the unrestored connection shuts down the transport.
         Err(OpError::Fatal(err)) => Err(err),
     }
 }
@@ -442,6 +484,116 @@ pub(crate) fn stat(
             .stat(remote_path)
             .map_err(|err| classify_sftp_error(err, sftp.transport_mut()))?;
         Ok(sftp_stat_from_attrs(&attrs))
+    })
+}
+
+/// Require an acknowledged close, but keep the primary error if cleanup fails.
+fn with_remote_handle<R>(
+    sftp: &mut SftpClient<&mut SftpChannelStream<'_>>,
+    path: &str,
+    flags: SftpOpenFlags,
+    attrs: &SftpAttributes,
+    op: impl FnOnce(&mut SftpClient<&mut SftpChannelStream<'_>>, &SftpHandle) -> Result<R, OpError>,
+) -> Result<R, OpError> {
+    let handle = sftp
+        .open_with_attributes(path, flags, attrs)
+        .map_err(|err| classify_sftp_error(err, sftp.transport_mut()))?;
+    let result = op(sftp, &handle);
+    close_remote_handle(sftp, handle, result)
+}
+
+fn empty_read_error() -> OpError {
+    OpError::NonFatal(SshError::sftp("SFTP read made no progress without EOF"))
+}
+
+pub(crate) fn read_file(
+    active: &mut Option<ActiveConnection>,
+    timeout: Duration,
+    path: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, SshError> {
+    if active.is_none() {
+        return Err(SshError::Closed);
+    }
+    validate_remote_path(path)?;
+    validate_memory_limit(max_bytes)?;
+    run_sftp_session(active, timeout, |sftp| {
+        with_remote_handle(
+            sftp,
+            path,
+            SftpOpenFlags::READ,
+            &SftpAttributes::new(),
+            |sftp, handle| {
+                let limit = || OpError::NonFatal(SshError::limit("remote file exceeds maxBytes"));
+                let mut bytes = Vec::new();
+                loop {
+                    // Probe one byte beyond the budget to distinguish exact size
+                    // from overflow, even if remote size metadata is stale.
+                    let remaining = max_bytes - bytes.len() as u64;
+                    let request = (remaining + 1).min(SFTP_CHUNK_SIZE as u64) as u32;
+                    let reply = sftp
+                        .read(handle, bytes.len() as u64, request)
+                        .map_err(|err| classify_sftp_error(err, sftp.transport_mut()))?;
+                    let chunk = match reply {
+                        SftpReadResult::Eof => return Ok(bytes),
+                        SftpReadResult::Data(chunk) => chunk,
+                    };
+                    if chunk.is_empty() {
+                        return Err(empty_read_error());
+                    }
+                    if chunk.len() as u64 > remaining {
+                        return Err(limit());
+                    }
+                    let required = bytes.len() + chunk.len();
+                    if required > bytes.capacity() {
+                        let target = required.max(bytes.capacity() * 2).min(max_bytes as usize);
+                        bytes
+                            .try_reserve_exact(target - bytes.len())
+                            .map_err(|_| OpError::NonFatal(SshError::default_limit()))?;
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+            },
+        )
+    })
+}
+
+pub(crate) fn write_file(
+    active: &mut Option<ActiveConnection>,
+    timeout: Duration,
+    path: &str,
+    bytes: &[u8],
+    opts: &super::SftpWriteOptions,
+) -> Result<(), SshError> {
+    if active.is_none() {
+        return Err(SshError::Closed);
+    }
+    validate_remote_path(path)?;
+    validate_memory_limit(opts.max_bytes)?;
+    if bytes.len() as u64 > opts.max_bytes {
+        return Err(SshError::limit("data exceeds maxBytes"));
+    }
+    if opts.mode.is_some_and(|mode| mode > 0o7777) {
+        return Err(SshError::argument("mode exceeds the POSIX permission bits"));
+    }
+    let flags = SftpOpenFlags::WRITE
+        | SftpOpenFlags::CREAT
+        | if opts.overwrite {
+            SftpOpenFlags::TRUNC
+        } else {
+            SftpOpenFlags::EXCL
+        };
+    let attrs = SftpAttributes::new().with_permissions(opts.mode);
+    run_sftp_session(active, timeout, |sftp| {
+        with_remote_handle(sftp, path, flags, &attrs, |sftp, handle| {
+            let mut offset = 0;
+            for chunk in bytes.chunks(SFTP_CHUNK_SIZE) {
+                sftp.write(handle, offset, chunk)
+                    .map_err(|err| classify_sftp_error(err, sftp.transport_mut()))?;
+                offset += chunk.len() as u64;
+            }
+            Ok(())
+        })
     })
 }
 
@@ -474,10 +626,9 @@ pub(crate) fn read_dir(
                             continue;
                         }
                         if entries.len() >= cap {
-                            close_remote_handle(sftp, handle)?;
-                            return Err(OpError::NonFatal(SshError::limit(
-                                "SFTP directory listing exceeded entry limit",
-                            )));
+                            let err =
+                                SshError::limit("SFTP directory listing exceeded entry limit");
+                            return close_remote_handle(sftp, handle, Err(OpError::NonFatal(err)));
                         }
                         entries.push(SftpDirEntry {
                             name,
@@ -488,15 +639,11 @@ pub(crate) fn read_dir(
                 }
                 Err(err) => {
                     let mapped = classify_sftp_error(err, sftp.transport_mut());
-                    if matches!(mapped, OpError::NonFatal(_)) {
-                        close_remote_handle(sftp, handle)?;
-                    }
-                    return Err(mapped);
+                    return close_remote_handle(sftp, handle, Err(mapped));
                 }
             }
         }
-        close_remote_handle(sftp, handle)?;
-        Ok(entries)
+        close_remote_handle(sftp, handle, Ok(entries))
     })
 }
 
@@ -649,30 +796,28 @@ pub(crate) fn upload(
                 Ok(n) => n,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) => {
-                    close_remote_handle(sftp, handle)?;
-                    return Err(OpError::NonFatal(SshError::io(err)));
+                    return close_remote_handle(
+                        sftp,
+                        handle,
+                        Err(OpError::NonFatal(SshError::io(err))),
+                    );
                 }
             };
-            let new_offset = offset
+            let Some(new_offset) = offset
                 .checked_add(n as u64)
-                .ok_or_else(|| OpError::NonFatal(SshError::default_limit()))?;
-            if new_offset > options.max_bytes {
-                close_remote_handle(sftp, handle)?;
-                return Err(OpError::NonFatal(SshError::limit(
-                    "local file exceeds maxBytes transfer limit",
-                )));
-            }
+                .filter(|&end| end <= options.max_bytes)
+            else {
+                let err = SshError::limit("local file exceeds maxBytes transfer limit");
+                return close_remote_handle(sftp, handle, Err(OpError::NonFatal(err)));
+            };
             if let Err(err) = sftp.write(&handle, offset, &buf[..n]) {
                 let mapped = classify_sftp_error(err, sftp.transport_mut());
-                if matches!(mapped, OpError::NonFatal(_)) {
-                    close_remote_handle(sftp, handle)?;
-                }
-                return Err(mapped);
+                return close_remote_handle(sftp, handle, Err(mapped));
             }
             offset = new_offset;
         }
 
-        close_remote_handle(sftp, handle)?;
+        close_remote_handle(sftp, handle, Ok(()))?;
         if let Some(perm) = options.mode {
             let attrs = SftpAttributes::new().with_permissions(Some(perm & 0o7777));
             sftp.setstat(remote_path, &attrs)
@@ -790,8 +935,11 @@ pub(crate) fn download(
         let (mut tmp_file, mut tmp_guard) = match create_sibling_temp_file(&parent_dir) {
             Ok(pair) => pair,
             Err(err) => {
-                close_remote_handle(sftp, handle)?;
-                return Err(OpError::NonFatal(SshError::io(err)));
+                return close_remote_handle(
+                    sftp,
+                    handle,
+                    Err(OpError::NonFatal(SshError::io(err))),
+                );
             }
         };
 
@@ -800,24 +948,26 @@ pub(crate) fn download(
             match sftp.read(&handle, offset, SFTP_CHUNK_SIZE as u32) {
                 Ok(SftpReadResult::Data(chunk)) => {
                     if chunk.is_empty() {
-                        break;
+                        return close_remote_handle(sftp, handle, Err(empty_read_error()));
                     }
                     let new_offset = match offset.checked_add(chunk.len() as u64) {
                         Some(val) if val <= options.max_bytes => val,
                         _ => {
                             drop(tmp_file);
                             drop(tmp_guard);
-                            close_remote_handle(sftp, handle)?;
-                            return Err(OpError::NonFatal(SshError::limit(
-                                "remote file exceeds maxBytes transfer limit",
-                            )));
+                            let err =
+                                SshError::limit("remote file exceeds maxBytes transfer limit");
+                            return close_remote_handle(sftp, handle, Err(OpError::NonFatal(err)));
                         }
                     };
                     if let Err(err) = tmp_file.write_all(&chunk) {
                         drop(tmp_file);
                         drop(tmp_guard);
-                        close_remote_handle(sftp, handle)?;
-                        return Err(OpError::NonFatal(SshError::io(err)));
+                        return close_remote_handle(
+                            sftp,
+                            handle,
+                            Err(OpError::NonFatal(SshError::io(err))),
+                        );
                     }
                     offset = new_offset;
                 }
@@ -826,15 +976,12 @@ pub(crate) fn download(
                     drop(tmp_file);
                     drop(tmp_guard);
                     let mapped = classify_sftp_error(err, sftp.transport_mut());
-                    if matches!(mapped, OpError::NonFatal(_)) {
-                        close_remote_handle(sftp, handle)?;
-                    }
-                    return Err(mapped);
+                    return close_remote_handle(sftp, handle, Err(mapped));
                 }
             }
         }
 
-        close_remote_handle(sftp, handle)?;
+        close_remote_handle(sftp, handle, Ok(()))?;
 
         #[cfg(unix)]
         if let Some(perm) = options.mode {
@@ -877,17 +1024,167 @@ pub(crate) fn download(
 
 #[cfg(test)]
 mod tests {
-    use std::net::{TcpListener, TcpStream};
+    use std::net::{Shutdown, TcpListener, TcpStream};
     use std::thread;
 
     use neotales_ssh::hostkey::Ed25519Signer;
     use neotales_ssh::session::{SessionDecision, SessionRequest};
+    use neotales_ssh::sftp::{
+        SSH_FX_EOF, SSH_FX_OK, SSH_FXP_CLOSE, SSH_FXP_DATA, SSH_FXP_HANDLE, SSH_FXP_INIT,
+        SSH_FXP_OPEN, SSH_FXP_READ, SSH_FXP_STATUS, SSH_FXP_VERSION, SSH_FXP_WRITE,
+    };
     use neotales_ssh::{
         ClientAuthMethod, ClientConfig, ServerAuthPolicy, ServerConfig, ServerSessions,
         authenticate_client, authenticate_server,
     };
 
     use super::*;
+    use crate::ssh::{
+        AuthConfig, ConnectOptions, Connection, HostTrust, SshErrorCode, Zeroizing, connect,
+    };
+
+    fn scripted_sftp(
+        replies: &[(u8, u8, &'static [u8])],
+        finish_channel: bool,
+        operation: impl FnOnce(&mut Connection),
+    ) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let signer = Ed25519Signer::from_seed(&mut [21; 32]);
+        let trust = HostTrust::host_key(&signer.public_key_blob().unwrap()).unwrap();
+        thread::scope(|scope| {
+            let server = scope.spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let socket = stream.try_clone().unwrap();
+                let mut transport = ServerConfig::new(signer).accept(stream).unwrap();
+                let policy = ServerAuthPolicy::new(4)
+                    .unwrap()
+                    .with_password_verifier(|candidate: &str| candidate == "pw");
+                authenticate_server(&mut transport, &policy).unwrap();
+                let mut sessions = ServerSessions::with_policy(transport, |req| match req {
+                    SessionRequest::Subsystem { name } if name == b"sftp" => {
+                        SessionDecision::accept(0)
+                    }
+                    _ => SessionDecision::reject(),
+                });
+                let mut input = Vec::new();
+                let mut next = 0;
+                while let Ok(event) = sessions.dispatch_one() {
+                    match event {
+                        SessionEvent::Data { session, data } => {
+                            input.extend_from_slice(&data);
+                            while input.len() >= 4 {
+                                let length =
+                                    u32::from_be_bytes(input[..4].try_into().unwrap()) as usize;
+                                if input.len() < 4 + length {
+                                    break;
+                                }
+                                let request = &input[4..4 + length];
+                                let (expected, kind, payload) = replies[next];
+                                assert_eq!(request[0], expected);
+                                let mut body = vec![kind];
+                                // INIT has a version but no request ID.
+                                if expected != SSH_FXP_INIT {
+                                    body.extend_from_slice(&request[1..5]);
+                                }
+                                body.extend_from_slice(payload);
+                                if kind == SSH_FXP_STATUS {
+                                    body.extend([0; 8]); // Empty message and language tag.
+                                }
+                                let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+                                frame.extend(body);
+                                sessions.send_data(session, &frame).unwrap();
+                                input.drain(..4 + length);
+                                next += 1;
+                                if next == replies.len() && !finish_channel {
+                                    // Deliver the SFTP status, then make an SSH
+                                    // channel CLOSE reply impossible.
+                                    socket.shutdown(Shutdown::Write).unwrap();
+                                }
+                            }
+                        }
+                        // ServerSessions already acknowledges SSH channel CLOSE.
+                        SessionEvent::Close { .. } => break,
+                        _ => {}
+                    }
+                }
+                assert_eq!(next, replies.len(), "client missed a scripted request");
+            });
+            let mut conn = connect(ConnectOptions::new(
+                "127.0.0.1",
+                port,
+                "user",
+                AuthConfig::Password(Zeroizing::new("pw".into())),
+                trust,
+            ))
+            .unwrap();
+            operation(&mut conn);
+            drop(conn);
+            server.join().unwrap();
+        });
+    }
+
+    const VERSION: (u8, u8, &[u8]) = (SSH_FXP_INIT, SSH_FXP_VERSION, &3_u32.to_be_bytes());
+    const HANDLE: (u8, u8, &[u8]) = (SSH_FXP_OPEN, SSH_FXP_HANDLE, b"\0\0\0\x01h");
+    const EOF: (u8, u8, &[u8]) = (SSH_FXP_READ, SSH_FXP_STATUS, &SSH_FX_EOF.to_be_bytes());
+    const BYTE: (u8, u8, &[u8]) = (SSH_FXP_READ, SSH_FXP_DATA, b"\0\0\0\x01x");
+    const CLOSE_OK: (u8, u8, &[u8]) = (SSH_FXP_CLOSE, SSH_FXP_STATUS, &SSH_FX_OK.to_be_bytes());
+    const CLOSE_DENIED: (u8, u8, &[u8]) = (
+        SSH_FXP_CLOSE,
+        SSH_FXP_STATUS,
+        &SSH_FX_PERMISSION_DENIED.to_be_bytes(),
+    );
+
+    #[test]
+    fn sftp_read_requires_acknowledged_handle_close() {
+        scripted_sftp(&[VERSION, HANDLE, BYTE, EOF, CLOSE_DENIED], true, |conn| {
+            let err = conn.sftp_read_file("file", 1).unwrap_err();
+            assert_eq!(err.code(), SshErrorCode::Sftp);
+            assert!(conn.is_closed());
+        });
+    }
+
+    #[test]
+    fn sftp_write_requires_acknowledged_handle_close() {
+        const WROTE: (u8, u8, &[u8]) = (SSH_FXP_WRITE, SSH_FXP_STATUS, &SSH_FX_OK.to_be_bytes());
+        scripted_sftp(&[VERSION, HANDLE, WROTE, CLOSE_DENIED], true, |conn| {
+            let err = conn
+                .sftp_write_file("file", b"x", &Default::default())
+                .unwrap_err();
+            assert_eq!(err.code(), SshErrorCode::Sftp);
+            assert!(conn.is_closed());
+        });
+    }
+
+    #[test]
+    fn sftp_preserves_limit_over_handle_or_channel_cleanup_failure() {
+        for (close, finish) in [(CLOSE_DENIED, true), (CLOSE_OK, false)] {
+            scripted_sftp(&[VERSION, HANDLE, BYTE, BYTE, close], finish, |conn| {
+                let err = conn.sftp_read_file("file", 1).unwrap_err();
+                assert_eq!(err.code(), SshErrorCode::Limit);
+                assert!(conn.is_closed());
+            });
+        }
+    }
+
+    #[test]
+    fn sftp_does_not_treat_empty_data_as_eof_after_a_prefix() {
+        let empty = (SSH_FXP_READ, SSH_FXP_DATA, &b"\0\0\0\0"[..]);
+        scripted_sftp(&[VERSION, HANDLE, BYTE, empty, CLOSE_OK], true, |conn| {
+            let err = conn.sftp_read_file("file", 1).unwrap_err();
+            assert_eq!(err.code(), SshErrorCode::Sftp);
+            assert!(
+                !conn.is_closed(),
+                "acknowledged cleanup leaves the connection usable"
+            );
+        });
+    }
 
     #[test]
     fn sftp_channel_stream_drains_buffered_data_after_peer_close_without_error() {

@@ -104,10 +104,10 @@
 
     function writeOptions(options, defaultAppend) {
         if (options === undefined || options === null) {
-            return { encoding: "utf8", append: defaultAppend };
+            return { encoding: "utf8", append: defaultAppend, mode: 0o666 };
         }
         if (typeof options === "string") {
-            return { encoding: normalizeEncoding(options), append: defaultAppend };
+            return { encoding: normalizeEncoding(options), append: defaultAppend, mode: 0o666 };
         }
         if (typeof options === "object") {
             const rawEnc = ownOpt(options, "encoding");
@@ -115,7 +115,8 @@
                 ? "utf8"
                 : normalizeEncoding(rawEnc);
             const append = defaultAppend || ownOpt(options, "flag") === "a";
-            return { encoding, append };
+            const mode = parseModeArg(ownOpt(options, "mode"), 0o666);
+            return { encoding, append, mode };
         }
         throw new makeTypeError("options must be a string or an object");
     }
@@ -135,25 +136,42 @@
         throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "flags must be a string or non-negative integer");
     }
 
+    function parseOctalMode(text) {
+        const invalid = () => makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", "mode must be a valid octal string");
+        if (text.length === 0) throw invalid();
+        let mode = 0;
+        for (let index = 0; index < text.length; index++) {
+            const digit = text[index];
+            if (digit < "0" || digit > "7") throw invalid();
+            mode = mode * 8 + (digit - "0");
+        }
+        return mode;
+    }
+
     function parseModeArg(mode, fallback) {
         if (mode === undefined || mode === null) {
             if (fallback !== undefined) return fallback;
             throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "mode must be a number or octal string");
         }
-        if (typeof mode === "number") {
-            if (!numberIsInteger(mode) || mode < 0) {
-                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "mode must be a non-negative integer");
-            }
-            return mode;
+        if (typeof mode === "string") mode = parseOctalMode(mode);
+        if (typeof mode !== "number") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "mode must be a number or octal string");
         }
-        if (typeof mode === "string") {
-            const parsed = Number.parseInt(mode, 8);
-            if (!numberIsInteger(parsed) || parsed < 0) {
-                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "mode must be a valid octal string");
-            }
-            return parsed;
+        if (!numberIsInteger(mode) || mode < 0 || mode > 0xffffffff) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "mode must be an unsigned 32-bit integer");
         }
-        throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "mode must be a number or octal string");
+        return mode;
+    }
+
+    function mkdirOptions(options) {
+        if (options !== null && typeof options === "object") {
+            // Like other FS options, own reads may invoke accessors or proxy traps.
+            return {
+                recursive: !!ownOpt(options, "recursive"),
+                mode: parseModeArg(ownOpt(options, "mode"), 0o777),
+            };
+        }
+        return { recursive: false, mode: parseModeArg(options, 0o777) };
     }
 
     function parsePositionArg(pos) {
@@ -467,10 +485,10 @@
                             return;
                         }
                         host.fsUnlinkSync(dest);
-                        host.fsMkdirSync(dest, false);
+                        host.fsMkdirSync(dest, false, 0o777);
                     }
                 } else {
-                    host.fsMkdirSync(dest, true);
+                    host.fsMkdirSync(dest, true, 0o777);
                 }
                 const entries = host.fsReaddirSync(src);
                 for (let i = 0; i < entries.length; i++) {
@@ -622,11 +640,11 @@
         },
         writeFileSync(path, data, options) {
             const opts = writeOptions(options, false);
-            host.fsWriteFileSync(toFsPath(path), toBytes(data, opts.encoding), opts.append);
+            host.fsWriteFileSync(toFsPath(path), toBytes(data, opts.encoding), opts.append, opts.mode);
         },
         appendFileSync(path, data, options) {
             const opts = writeOptions(options, true);
-            host.fsWriteFileSync(toFsPath(path), toBytes(data, opts.encoding), opts.append);
+            host.fsWriteFileSync(toFsPath(path), toBytes(data, opts.encoding), opts.append, opts.mode);
         },
         existsSync(path) {
             return host.fsExistsSync(toFsPath(path));
@@ -649,8 +667,8 @@
             host.fsUtimesSync(toFsPath(path), parseTimeLike(atime, "atime"), parseTimeLike(mtime, "mtime"));
         },
         mkdirSync(path, options) {
-            const recursive = Boolean(options && typeof options === "object" && ownOpt(options, "recursive"));
-            host.fsMkdirSync(toFsPath(path), recursive);
+            const { recursive, mode } = mkdirOptions(options);
+            host.fsMkdirSync(toFsPath(path), recursive, mode);
         },
         rmSync(path, options) {
             const recursive = Boolean(options && typeof options === "object" && ownOpt(options, "recursive"));
@@ -736,10 +754,9 @@
     let fsPromisesMod;
     if (hasFsPromises) {
         class FileHandle {
-            constructor(fd) {
-                this._fd = fd;
-                this._closed = false;
-            }
+            _fd;
+            _closed = false;
+            constructor(fd) { this._fd = fd; }
             get fd() {
                 return this._fd;
             }
@@ -911,10 +928,10 @@
                                 return;
                             }
                             await host.fsUnlinkAsync(dest);
-                            await host.fsMkdirAsync(dest, false);
+                            await host.fsMkdirAsync(dest, false, 0o777);
                         }
                     } else {
-                        await host.fsMkdirAsync(dest, true);
+                        await host.fsMkdirAsync(dest, true, 0o777);
                     }
                     const entries = await host.fsReaddirAsync(src);
                     for (let i = 0; i < entries.length; i++) {
@@ -976,6 +993,12 @@
             return { persistent, recursive, encoding, signal };
         }
 
+        // A FileHandle is not a thenable. Do not let async open's return
+        // consult Object.prototype.then after taking ownership of the fd.
+        objectDefineProperty(FileHandle.prototype, "then", {
+            __proto__: null, value: undefined, writable: true, configurable: true,
+        });
+
         fsPromisesMod = Object.freeze({
             async readFile(path, options) {
                 const enc = readEncodingOption(options);
@@ -984,11 +1007,11 @@
             },
             async writeFile(path, data, options) {
                 const opts = writeOptions(options, false);
-                await host.fsWriteFileAsync(toFsPath(path), toBytes(data, opts.encoding), opts.append);
+                await host.fsWriteFileAsync(toFsPath(path), toBytes(data, opts.encoding), opts.append, opts.mode);
             },
             async appendFile(path, data, options) {
                 const opts = writeOptions(options, true);
-                await host.fsWriteFileAsync(toFsPath(path), toBytes(data, opts.encoding), opts.append);
+                await host.fsWriteFileAsync(toFsPath(path), toBytes(data, opts.encoding), opts.append, opts.mode);
             },
             async stat(path) {
                 return new Stats(await host.fsStatAsync(toFsPath(path), true));
@@ -1012,8 +1035,8 @@
                 );
             },
             async mkdir(path, options) {
-                const recursive = Boolean(options && typeof options === "object" && ownOpt(options, "recursive"));
-                await host.fsMkdirAsync(toFsPath(path), recursive);
+                const { recursive, mode } = mkdirOptions(options);
+                await host.fsMkdirAsync(toFsPath(path), recursive, mode);
             },
             async rm(path, options) {
                 const recursive = Boolean(options && typeof options === "object" && ownOpt(options, "recursive"));
@@ -1040,7 +1063,11 @@
                 return await host.fsMkdtempAsync(assertString(prefix, "prefix"));
             },
             async open(path, flags, mode) {
-                const fd = await host.fsOpenAsync(toFsPath(path), parseOpenFlagsArg(flags), parseModeArg(mode, 0o666));
+                const promise = host.fsOpenAsync(toFsPath(path), parseOpenFlagsArg(flags), parseModeArg(mode, 0o666));
+                // Await the native promise directly, without looking up an
+                // inherited constructor or assimilating it through a guest .then.
+                objectDefineProperty(promise, "constructor", { __proto__: null, value: bootProtos.NativePromise });
+                const fd = await promise;
                 return new FileHandle(fd);
             },
             async access(path, mode = fsConstants.F_OK) {
@@ -1167,6 +1194,57 @@
             ? __vaelGetStreamBindings
             : () => ({ Readable, Writable, kReadableState });
 
+        function defineFsStreamField(stream, key, value) {
+            const desc = getOwnPropertyDescriptor(stream, key);
+            if (desc !== undefined && !hasOwn(desc, "get") && !hasOwn(desc, "set") && desc.writable === true) {
+                objectDefineProperty(stream, key, { __proto__: null, value });
+                return;
+            }
+            objectDefineProperty(stream, key, {
+                __proto__: null,
+                value,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+            });
+        }
+
+        function defineFsStreamFields(stream, fields) {
+            const keys = objectKeys(fields);
+            for (let i = 0; i < keys.length; i++) {
+                const key = keys[i];
+                defineFsStreamField(stream, key, fields[key]);
+            }
+        }
+
+        function clearFailedFsStreamPending(stream) {
+            // A locked field must not mask the open error or prevent destroy.
+            try { defineFsStreamField(stream, "pending", false); } catch {}
+        }
+
+        function claimFsStreamFd(stream, fd, ctorCompleted) {
+            let claimed = false;
+            try {
+                if (!ctorCompleted) return false;
+                defineFsStreamField(stream, "pending", false);
+                if (stream._closed || stream.destroyed) return false;
+                defineFsStreamField(stream, "_fd", fd);
+                claimed = true;
+                return true;
+            } finally {
+                if (!claimed) {
+                    // No stream owns this fd and it has no pending I/O.
+                    try { host.fsCloseSync(fd); } catch {}
+                }
+            }
+        }
+
+        function getFsStreamFdForClose(stream) {
+            // A failed handoff may leave an accessor in place, not an owned fd.
+            const descriptor = getOwnPropertyDescriptor(stream, "_fd");
+            return descriptor ? ownOpt(descriptor, "value") ?? null : null;
+        }
+
         function getReadStreamCtor() {
             if (ReadStreamCtor !== null) return ReadStreamCtor;
             const { Readable, kReadableState } = getStreamBindings();
@@ -1181,44 +1259,54 @@
                         autoDestroy: ownOpt(opts, "autoClose") !== false,
                         emitClose: ownOpt(opts, "emitClose") !== false,
                     });
-                    this.path = path;
-                    this.bytesRead = 0;
-                    this._flags = ownOpt(opts, "flags") ?? "r";
-                    this._mode = ownOpt(opts, "mode") ?? 0o666;
-                    this._autoClose = ownOpt(opts, "autoClose") !== false;
-                    this._emitClose = ownOpt(opts, "emitClose") !== false;
-                    this._start = ownOpt(opts, "start");
-                    this._end = ownOpt(opts, "end") ?? Infinity;
-                    this._pos = this._start !== undefined ? this._start : null;
-                    this._fd = ownOpt(opts, "fd") ?? null;
-                    this._ownsFd = this._fd === null;
-                    this.pending = this._fd === null;
-                    this._closed = false;
-                    this._closeEmitted = false;
-                    this._readInFlight = false;
-                    this._readPending = false;
-                    this._readPendingSize = 0;
-                    this._eof = false;
-                    if (this._fd === null) {
-                        host.fsOpenAsync(toFsPath(path), parseOpenFlagsArg(this._flags), parseModeArg(this._mode, 0o666))
-                            .then((fd) => {
-                                if (this._closed || this.destroyed) {
-                                    this.pending = false;
-                                    return host.fsCloseAsync(fd).catch(() => {});
-                                }
-                                this._fd = fd;
-                                this.pending = false;
-                                this.emit("open", fd);
-                                this.emit("ready");
-                                if (this._reading) {
-                                    this._reading = false;
-                                    this._doRead(this._readSize || 65536);
-                                }
-                            })
-                            .catch((err) => {
-                                this.pending = false;
-                                this.destroy(err);
-                            });
+                    const flags = ownOpt(opts, "flags") ?? "r";
+                    const mode = ownOpt(opts, "mode") ?? 0o666;
+                    const autoClose = ownOpt(opts, "autoClose") !== false;
+                    const emitClose = ownOpt(opts, "emitClose") !== false;
+                    const start = ownOpt(opts, "start");
+                    const end = ownOpt(opts, "end") ?? Infinity;
+                    const fd = ownOpt(opts, "fd") ?? null;
+                    defineFsStreamFields(this, {
+                        path,
+                        bytesRead: 0,
+                        _flags: flags,
+                        _mode: mode,
+                        _autoClose: autoClose,
+                        _emitClose: emitClose,
+                        _start: start,
+                        _end: end,
+                        _pos: start !== undefined ? start : null,
+                        _fd: fd,
+                        _ownsFd: fd === null,
+                        pending: fd === null,
+                        _closed: false,
+                        _closeEmitted: false,
+                        _readInFlight: false,
+                        _readPending: false,
+                        _readPendingSize: 0,
+                        _eof: false,
+                        _reading: false,
+                        _readSize: 0,
+                    });
+                    // Keep the base stream's live `destroyed` accessor.
+                    if (fd === null) {
+                        let ctorCompleted = false;
+                        const opened = startFsOpen(toFsPath(path), parseOpenFlagsArg(this._flags), parseModeArg(this._mode, 0o666));
+                        const ready = thenFsPromise(opened, (fd) => {
+                            if (!claimFsStreamFd(this, fd, ctorCompleted)) return;
+                            this.emit("open", fd);
+                            this.emit("ready");
+                            if (this._reading) {
+                                this._reading = false;
+                                this._doRead(this._readSize || 65536);
+                            }
+                        });
+                        thenFsPromise(ready, undefined, (err) => {
+                            if (!ctorCompleted) return;
+                            clearFailedFsStreamPending(this);
+                            this.destroy(err);
+                        });
+                        ctorCompleted = true;
                     } else {
                         scheduleMicrotask(() => {
                             if (!this._closed && !this.destroyed) {
@@ -1308,8 +1396,8 @@
                         }
                         if (typeof cb === "function") cb(err ?? null);
                     };
-                    if (this._fd !== null && this._ownsFd) {
-                        const fd = this._fd;
+                    const fd = this._ownsFd ? getFsStreamFdForClose(this) : null;
+                    if (fd !== null) {
                         this._fd = null;
                         host.fsCloseAsync(fd).then(() => finish(null), (err) => finish(err));
                     } else {
@@ -1341,44 +1429,49 @@
                         autoDestroy: ownOpt(opts, "autoClose") !== false,
                         emitClose: ownOpt(opts, "emitClose") !== false,
                     });
-                    this.path = path;
-                    this.bytesWritten = 0;
-                    this._flags = ownOpt(opts, "flags") ?? "w";
-                    this._mode = ownOpt(opts, "mode") ?? 0o666;
-                    this._autoClose = ownOpt(opts, "autoClose") !== false;
-                    this._emitClose = ownOpt(opts, "emitClose") !== false;
-                    this._flush = Boolean(ownOpt(opts, "flush"));
-                    this._pos = ownOpt(opts, "start") ?? null;
-                    this._fd = ownOpt(opts, "fd") ?? null;
-                    this._ownsFd = this._fd === null;
-                    this.pending = this._fd === null;
-                    this._closed = false;
-                    this._closeEmitted = false;
-                    this._openError = null;
-                    this._openPromise = this._fd === null
-                        ? host.fsOpenAsync(toFsPath(path), parseOpenFlagsArg(this._flags), parseModeArg(this._mode, 0o666))
-                            .then((fd) => {
-                                if (this._closed || this.destroyed) {
-                                    this.pending = false;
-                                    if (this._ownsFd) {
-                                        return host.fsCloseAsync(fd).catch(() => {}).then(() => null);
-                                    }
-                                    return null;
-                                }
-                                this._fd = fd;
-                                this.pending = false;
-                                this.emit("open", fd);
-                                this.emit("ready");
-                                return fd;
-                            })
-                            .catch((err) => {
-                                this.pending = false;
-                                this._openError = err;
-                                this.destroy(err);
-                                return null;
-                            })
-                        : Promise.resolve(this._fd);
-                    if (this._fd !== null) {
+                    const flags = ownOpt(opts, "flags") ?? "w";
+                    const mode = ownOpt(opts, "mode") ?? 0o666;
+                    const autoClose = ownOpt(opts, "autoClose") !== false;
+                    const emitClose = ownOpt(opts, "emitClose") !== false;
+                    const flush = Boolean(ownOpt(opts, "flush"));
+                    const pos = ownOpt(opts, "start") ?? null;
+                    const fd = ownOpt(opts, "fd") ?? null;
+                    defineFsStreamFields(this, {
+                        path,
+                        bytesWritten: 0,
+                        _flags: flags,
+                        _mode: mode,
+                        _autoClose: autoClose,
+                        _emitClose: emitClose,
+                        _flush: flush,
+                        _pos: pos,
+                        _fd: fd,
+                        _ownsFd: fd === null,
+                        pending: fd === null,
+                        _closed: false,
+                        _closeEmitted: false,
+                        _openError: null,
+                        _openPromise: undefined,
+                    });
+                    if (fd === null) {
+                        let ctorCompleted = false;
+                        const opened = startFsOpen(toFsPath(path), parseOpenFlagsArg(this._flags), parseModeArg(this._mode, 0o666));
+                        const ready = thenFsPromise(opened, (fd) => {
+                            if (!claimFsStreamFd(this, fd, ctorCompleted)) return null;
+                            this.emit("open", fd);
+                            this.emit("ready");
+                            return fd;
+                        });
+                        this._openPromise = thenFsPromise(ready, undefined, (err) => {
+                            if (!ctorCompleted) return null;
+                            clearFailedFsStreamPending(this);
+                            this._openError = err;
+                            this.destroy(err);
+                            return null;
+                        });
+                        ctorCompleted = true;
+                    } else {
+                        this._openPromise = Promise.resolve(this._fd);
                         scheduleMicrotask(() => {
                             if (!this._closed && !this.destroyed) {
                                 this.emit("open", this._fd);
@@ -1433,8 +1526,8 @@
                         }
                         if (typeof cb === "function") cb(err ?? null);
                     };
-                    if (this._fd !== null && this._ownsFd) {
-                        const fd = this._fd;
+                    const fd = this._ownsFd ? getFsStreamFdForClose(this) : null;
+                    if (fd !== null) {
                         this._fd = null;
                         host.fsCloseAsync(fd).then(() => finish(null), (err) => finish(err));
                     } else {
@@ -1563,34 +1656,53 @@
         else callback(null);
     }
 
+    function shieldFsPromise(promise) {
+        // These promises are fresh and private. An own constructor bypasses
+        // mutable Promise.prototype.constructor and Symbol.species.
+        objectDefineProperty(promise, "constructor", { __proto__: null, value: undefined });
+        return promise;
+    }
+
+    function thenFsPromise(promise, onReady, onError) {
+        return bootPromiseThen(
+            shieldFsPromise(promise),
+            bindAsyncContinuation(onReady),
+            bindAsyncContinuation(onError),
+        );
+    }
+
+    function startFsOpen(path, flags, mode) {
+        try {
+            return host.fsOpenAsync(path, flags, mode);
+        } catch (err) {
+            return bootPromiseReject(err);
+        }
+    }
+
+    // In the lazy factory, queueMicrotask is the boot-captured dependency.
+    const fsQueueMicrotask = typeof queueMicrotask === "function" ? queueMicrotask : null;
+    const fsCallbackTick = fsQueueMicrotask ? null : shieldFsPromise(bootPromiseResolve());
+
+    function scheduleFsCallback(fn) {
+        const wrapped = bindAsyncContinuation(fn);
+        if (fsQueueMicrotask) fsQueueMicrotask(wrapped);
+        else bootPromiseThen(fsCallbackTick, wrapped);
+    }
+
     function dispatchFsCallback(callback, passValue, syncFn, promiseFn) {
         requireFsCallback(callback);
-        // Invoke `callback` outside any fs try/catch and outside the fs promise's
-        // rejection handler. A throw inside the user callback must surface once
-        // and must never be caught and delivered again as an fs error.
-        // `scheduleMicrotask` prefers `queueMicrotask`, so a throw is an uncaught
-        // exception in that job, not a rejection of the fs promise. The
-        // `Promise.resolve().then` fallback is a separate promise: its rejection
-        // does not re-enter this handler, so `callback` still runs at most once.
+        // Callback exceptions belong to the delivery job, not to the FS op.
         if (hasFsPromises) {
+            const onReady = (val) => scheduleMicrotask(() => deliverFsCallback(callback, passValue, null, val, false));
+            const onError = (err) => scheduleMicrotask(() => callback(err));
             let promise;
             try {
                 promise = promiseFn();
             } catch (err) {
-                scheduleMicrotask(() => callback(err));
+                onError(err);
                 return;
             }
-            promise.then(
-                (val) => {
-                    scheduleMicrotask(() => {
-                        if (passValue) callback(null, val);
-                        else callback(null);
-                    });
-                },
-                (err) => {
-                    scheduleMicrotask(() => callback(err));
-                },
-            );
+            promise.then(onReady, onError);
             return;
         }
         scheduleMicrotask(() => {
@@ -1680,6 +1792,40 @@
             () => fsSyncFields.mkdirSync(resolved, shifted.middle),
             () => fsPromisesMod.mkdir(resolved, shifted.middle),
         );
+    };
+    fsSyncFields.open = function open(path, flags, mode, callback) {
+        if (typeof flags === "function") {
+            callback = flags;
+            flags = undefined;
+            mode = undefined;
+        } else if (typeof mode === "function") {
+            callback = mode;
+            mode = undefined;
+        }
+        const resolved = resolveCallbackPath(callback, path);
+        const parsedFlags = parseOpenFlagsArg(flags);
+        const parsedMode = parseModeArg(mode, 0o666);
+        if (!hasFsPromises) {
+            scheduleFsCallback(() => {
+                let fd;
+                try {
+                    fd = host.fsOpenSync(resolved, parsedFlags, parsedMode);
+                } catch (err) {
+                    callback(err);
+                    return;
+                }
+                callback(null, fd);
+            });
+            return;
+        }
+        thenFsPromise(startFsOpen(resolved, parsedFlags, parsedMode), (fd) => {
+            try {
+                scheduleFsCallback(() => callback(null, fd));
+            } catch (err) {
+                host.fsCloseSync(fd);
+                throw err;
+            }
+        }, (err) => scheduleFsCallback(() => callback(err)));
     };
     fsSyncFields.readdir = function readdir(path, options, callback) {
         const shifted = shiftOptional(options, callback);

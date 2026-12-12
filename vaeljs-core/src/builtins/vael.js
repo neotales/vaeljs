@@ -22,7 +22,7 @@
 // for binary age v1 post-quantum hybrid and X25519 encryption; `stdio` calls four
 // private host ops that copy or encode bytes, copy a byte range out of a private
 // snapshot, and write to the current process's standard output and standard
-// error. `ssh` calls twenty-one private host ops that dial one host, verify an
+// error. `ssh` calls private host ops that dial one host, verify an
 // explicit host-key pin or known-hosts document, authenticate (via password,
 // in-memory private key, or explicit Unix/Windows SSH agent opt-in), run one
 // command at a time, and perform bounded async-first (on a dedicated bounded
@@ -210,6 +210,9 @@
     const opSshConnectSync = sshOps.op_vael_ssh_connect_sync;
     const opSshExec = sshOps.op_vael_ssh_exec;
     const opSshExecSync = sshOps.op_vael_ssh_exec_sync;
+    const opSshSftpMemory = sshOps.op_vael_ssh_sftp_memory;
+    const opSshSftpMemorySync = sshOps.op_vael_ssh_sftp_memory_sync;
+    const opSshDecodeOutput = sshOps.op_vael_ssh_decode_output;
     const opSshClose = sshOps.op_vael_ssh_close;
     const opSshCloseSync = sshOps.op_vael_ssh_close_sync;
     const opSshIsClosed = sshOps.op_vael_ssh_is_closed;
@@ -1980,6 +1983,29 @@
         throw sshError(response.code, response.message);
     }
 
+    function decodeSshOutput(bytes) {
+        typedArrayIndexOf(bytes, 0, Infinity);
+        const response = opSshDecodeOutput(bytes);
+        if (!response.ok) throwSsh(response);
+        return response.value;
+    }
+
+    function checkSftpArity(count, required) {
+        if (count < required || count > required + 1) {
+            throw new makeTypeError("invalid SFTP argument count");
+        }
+    }
+
+    function sshExecResult({ stdout, stderr, status }) {
+        return {
+            stdout,
+            stderr,
+            status,
+            text() { return decodeSshOutput(this.stdout); },
+            stderrText() { return decodeSshOutput(this.stderr); },
+        };
+    }
+
     /**
      * An authenticated SSH connection supporting async-first and synchronous
      * command execution and SFTP.
@@ -2050,6 +2076,40 @@
             const conn = this;
             this.#sftp = freeze({
                 __proto__: null,
+                async readFile(path, options = undefined) {
+                    checkSftpArity(arguments.length, 1);
+                    return conn.#finishSftp(await opSshSftpMemory(id, path, [options, false]));
+                },
+                readFileSync(path, options = undefined) {
+                    checkSftpArity(arguments.length, 1);
+                    return conn.#finishSftp(opSshSftpMemorySync(id, path, [options, false]));
+                },
+                async readTextFile(path, options = undefined) {
+                    checkSftpArity(arguments.length, 1);
+                    return conn.#finishSftp(await opSshSftpMemory(id, path, [options, true]));
+                },
+                readTextFileSync(path, options = undefined) {
+                    checkSftpArity(arguments.length, 1);
+                    return conn.#finishSftp(opSshSftpMemorySync(id, path, [options, true]));
+                },
+                async writeFile(path, data, options = undefined) {
+                    checkSftpArity(arguments.length, 2);
+                    typedArrayIndexOf(data, 0, Infinity);
+                    conn.#finishSftp(await opSshSftpMemory(id, path, [options, false, data]));
+                },
+                writeFileSync(path, data, options = undefined) {
+                    checkSftpArity(arguments.length, 2);
+                    typedArrayIndexOf(data, 0, Infinity);
+                    conn.#finishSftp(opSshSftpMemorySync(id, path, [options, false, data]));
+                },
+                async writeTextFile(path, text, options = undefined) {
+                    checkSftpArity(arguments.length, 2);
+                    conn.#finishSftp(await opSshSftpMemory(id, path, [options, true, text]));
+                },
+                writeTextFileSync(path, text, options = undefined) {
+                    checkSftpArity(arguments.length, 2);
+                    conn.#finishSftp(opSshSftpMemorySync(id, path, [options, true, text]));
+                },
                 async stat(remotePath) {
                     if (arguments.length !== 1) {
                         throw new makeTypeError("sftp.stat takes exactly one argument");
@@ -2184,10 +2244,10 @@
 
         /**
          * Asynchronously execute one command on the blocking pool and return
-         * its captured stdout and exit status.
+         * its captured stdout, stderr, and exit status.
          *
          * @param {string | Uint8Array} command
-         * @returns {Promise<{stdout: Uint8Array, status: number}>}
+         * @returns {Promise<SshExecResult>}
          */
         async exec(command) {
             if (arguments.length !== 1) {
@@ -2198,15 +2258,15 @@
                 if (response.closed === true) this.#markClosed();
                 throwSsh(response);
             }
-            return { stdout: response.stdout, status: response.status };
+            return sshExecResult(response);
         }
 
         /**
-         * Synchronously execute one command and return its captured stdout and
+         * Synchronously execute one command and return its captured stdout, stderr, and
          * exit status.
          *
          * @param {string | Uint8Array} command
-         * @returns {{stdout: Uint8Array, status: number}}
+         * @returns {SshExecResult}
          */
         execSync(command) {
             if (arguments.length !== 1) {
@@ -2217,7 +2277,7 @@
                 if (response.closed === true) this.#markClosed();
                 throwSsh(response);
             }
-            return { stdout: response.stdout, status: response.status };
+            return sshExecResult(response);
         }
 
         async #close() {

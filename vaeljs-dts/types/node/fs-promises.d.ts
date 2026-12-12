@@ -733,7 +733,7 @@ declare module "node:fs/promises" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function writeFile(path: PathInput, data: string | Uint8Array | ArrayBufferView, options?: TextEncoding | { encoding?: TextEncoding | null }): Promise<void>;
+  export function writeFile(path: PathInput, data: string | Uint8Array | ArrayBufferView, options?: TextEncoding | import("node:fs").WriteFileOptions): Promise<void>;
   /**
    * Asynchronously append `data` to `path`, creating the file if it does not exist.
    *
@@ -751,7 +751,7 @@ declare module "node:fs/promises" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function appendFile(path: PathInput, data: string | Uint8Array | ArrayBufferView, options?: TextEncoding | { encoding?: TextEncoding | null }): Promise<void>;
+  export function appendFile(path: PathInput, data: string | Uint8Array | ArrayBufferView, options?: TextEncoding | import("node:fs").WriteFileOptions): Promise<void>;
   /**
    * Asynchronously return `Stats` for `path`, following symbolic links.
    *
@@ -838,7 +838,7 @@ declare module "node:fs/promises" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function mkdir(path: PathInput, options?: { recursive?: boolean }): Promise<void>;
+  export function mkdir(path: PathInput, options?: number | string | import("node:fs").MkdirOptions): Promise<void>;
   /**
    * Asynchronously remove files and directories at `path`.
    *

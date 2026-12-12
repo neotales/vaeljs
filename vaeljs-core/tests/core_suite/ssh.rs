@@ -1249,7 +1249,7 @@ if (!Object.isFrozen(conn)) throw Error("conn is not frozen");
 if (Object.getPrototypeOf(sftp) !== null) throw Error("conn.sftp prototype is not null");
 if (!Object.isFrozen(sftp)) throw Error("conn.sftp is not frozen");
 const sftpKeys = Object.keys(sftp).sort().join(",");
-if (sftpKeys !== "download,downloadSync,mkdir,mkdirSync,readDir,readDirSync,remove,removeSync,rmdir,rmdirSync,stat,statSync,upload,uploadSync") {{
+if (sftpKeys !== "download,downloadSync,mkdir,mkdirSync,readDir,readDirSync,readFile,readFileSync,readTextFile,readTextFileSync,remove,removeSync,rmdir,rmdirSync,stat,statSync,upload,uploadSync,writeFile,writeFileSync,writeTextFile,writeTextFileSync") {{
     throw Error("unexpected sftp keys: " + sftpKeys);
 }}
 if (sftp.stat.length !== 1 || sftp.readDir.length !== 1 || sftp.mkdir.length !== 1) {{
@@ -1429,6 +1429,12 @@ if (!conn.closed) throw Error("conn.closed not true after close()");
 expectType(() => statSync(123), "closed stat non-string");
 expectType(() => readDirSync("/a", {{ badOpt: 1 }}), "closed readDir unknown option");
 expectRange(() => mkdirSync("/a", {{ mode: -1 }}), "closed mkdir range option");
+expectRange(() => conn.sftp.readFileSync("x", {{ maxBytes: 0 }}), "closed readFileSync range option");
+const invalidRead = conn.sftp.readFile("x", {{ maxBytes: 0 }});
+await invalidRead.then(
+    () => {{ throw Error("closed readFile unexpectedly resolved"); }},
+    (err) => {{ if (!(err instanceof RangeError)) throw err; }},
+);
 expectCode("VAEL_SSH_CLOSED", () => statSync(""), "closed stat empty string");
 expectCode("VAEL_SSH_CLOSED", () => statSync("/a"), "detached stat after close");
 expectCode("VAEL_SSH_CLOSED", () => readDirSync("/a"), "detached readDir after close");
@@ -1785,24 +1791,29 @@ fn sshd_and_ssh_agent_end_to_end_sftp_and_exec() {
         r#"
 import {{ connectSync }} from "vael:ssh";
 
-const conn = connectSync({{
+const connectionOptions = {{
     host: "127.0.0.1",
     port: {port},
     username: {username},
     agentSocket: {agent_socket},
     hostKey: {host_key},
     connectTimeoutMs: 5000,
-    execTimeoutMs: 5000,
+    execTimeoutMs: 30000,
     sftpTimeoutMs: 5000,
-}});
+}};
+const conn = connectSync(connectionOptions);
 
 // exec via agentSocket auth
-const exec1 = conn.execSync("printf 'hello-v8'");
+const exec1 = conn.execSync("printf 'hello-v8'; printf 'warning' >&2");
 if (exec1.status !== 0) throw Error("exec1 status");
 if (String.fromCharCode(...exec1.stdout) !== "hello-v8") throw Error("exec1 stdout");
+if (!(exec1.stderr instanceof Uint8Array) || exec1.text() !== "hello-v8" ||
+    exec1.stderrText() !== "warning") throw Error("exec1 streams");
 
 // sftp.mkdir
 conn.sftp.mkdirSync({remote_dir}, {{ mode: 0o750 }});
+{memory_checks}
+await checkMemorySftp(conn, {remote_dir});
 
 // sftp.upload
 const upRes = conn.sftp.uploadSync({local_src}, {remote_file}, {{ mode: 0o640 }});
@@ -1919,6 +1930,17 @@ if (!afterRmErr || afterRmErr.code !== "VAEL_SSH_SFTP") {{
 }}
 if (conn.closed) throw Error("stat after rmdir closed connection");
 
+const stderrAtLimit = "awk 'BEGIN {{ for (i=0; i<1024; i++) printf \"%8192s\", \"\" }}' >&2";
+const bounded = conn.execSync("printf ok; " + stderrAtLimit);
+if (bounded.text() !== "ok" || bounded.stderr.length !== 8388608) throw Error("stderr budget");
+const overflowConn = connectSync(connectionOptions);
+try {{
+    overflowConn.execSync(stderrAtLimit + "; printf x >&2");
+    throw Error("expected stderr limit");
+}} catch (err) {{
+    if (err.code !== "VAEL_SSH_LIMIT" || !overflowConn.closed) throw err;
+}}
+if (conn.closed) throw Error("connection must still be open before closeSync()");
 conn.closeSync();
 if (!conn.closed) throw Error("close() did not mark closed");
 let closedErr = null;
@@ -1940,6 +1962,7 @@ if (!closedErr || closedErr.code !== "VAEL_SSH_CLOSED") {{
         remote_file = js_string(remote_file.to_str().expect("utf8 remote_file")),
         local_dst = js_string(local_dst.to_str().expect("utf8 local_dst")),
         missing_remote = js_string(missing_remote.to_str().expect("utf8 missing_remote")),
+        memory_checks = include_str!("../../../tests/js/fixtures/ssh-memory.js"),
         payload_len = payload.len(),
     ));
 
@@ -1969,9 +1992,11 @@ const conn = await connect({{
     sftpTimeoutMs: 5000,
 }});
 
-const exec1 = await conn.exec("printf 'hello-async'");
-if (exec1.status !== 0) throw Error("async exec1 status");
+const exec1 = await conn.exec("printf 'hello-async'; printf 'failure' >&2; exit 42");
+if (exec1.status !== 42) throw Error("async exec1 status");
 if (String.fromCharCode(...exec1.stdout) !== "hello-async") throw Error("async exec1 stdout");
+if (String.fromCharCode(...exec1.stderr) !== "failure" ||
+    exec1.stderrText() !== "failure") throw Error("async exec1 stderr");
 
 await conn.sftp.mkdir({remote_dir}, {{ mode: 0o750 }});
 const upRes = await conn.sftp.upload({local_src}, {remote_file}, {{ mode: 0o640 }});
