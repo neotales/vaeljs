@@ -15,8 +15,8 @@
 //!   modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   63 `vael:*` built-in modules, and 40 `node:*` compatibility modules —
-//!   103 modules total).
+//!   63 `vael:*` built-in modules, and 47 `node:*` compatibility modules —
+//!   110 default native modules. `node:http2` has no wire transport on Lite).
 //!
 //! # Example
 //!
@@ -50,8 +50,8 @@ pub enum Profile {
     /// 48 `node:*` compatibility modules — 120 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 63 `vael:*` built-ins, and 40
-    /// `node:*` compatibility modules — 103 modules total).
+    /// `console.{log,debug,info,warn,error}`, 63 `vael:*` built-ins, and 47
+    /// `node:*` compatibility modules — 110 default native modules).
     Lite,
 }
 

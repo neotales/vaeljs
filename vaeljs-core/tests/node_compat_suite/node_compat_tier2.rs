@@ -1777,6 +1777,29 @@ assert.deepEqual(addrs, ["127.0.0.99"]);
     assert_eq!(res.expect("mtls & dns spoof test"), None);
 }
 
+fn tls_loopback_fixture(source: &str) -> String {
+    let (cert, key) = generate_localhost_cert();
+    format!(
+        "const cert = {}; const key = {};\n{source}",
+        serde_json::to_string(&cert).unwrap(),
+        serde_json::to_string(&key).unwrap(),
+    )
+}
+
+#[test]
+fn tls_upgrade_publishes_explicit_ref_before_starting_idle_reads() {
+    let script = tls_loopback_fixture(include_str!(
+        "../../../tests/fixtures/node-tls-upgrade-ref.mjs"
+    ));
+    assert_eq!(run_js(&script).expect("TLS upgrade ref"), None);
+}
+
+#[test]
+fn https_keep_alive_does_not_reuse_a_different_tls_policy() {
+    let script = tls_loopback_fixture(include_str!("../../../tests/fixtures/node-https-pool.mjs"));
+    assert_eq!(run_js(&script).expect("HTTPS policy isolation"), None);
+}
+
 #[test]
 fn https_agent_false_and_pem_collision_and_concurrent_tls_and_pipelining() {
     let (cert_pem, key_pem) = generate_localhost_cert();

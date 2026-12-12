@@ -342,8 +342,10 @@ impl Client {
         {
             return Err(UNSUPPORTED.throw(ctx));
         }
+        let sni = opts.text("servername", 253)?;
         let name = opts
-            .text("servername", 253)?
+            .text("peerIdentity", 253)?
+            .or_else(|| sni.clone().filter(|name| !name.is_empty()))
             .map(ServerName::try_from)
             .transpose()
             .map_err(|_| INVALID.throw(ctx))?;
@@ -360,6 +362,7 @@ impl Client {
             builder.with_no_client_auth()
         };
         config.alpn_protocols = material.alpn(opts)?;
+        config.enable_sni = sni.as_deref() != Some("");
         config.resumption = rustls::client::Resumption::disabled();
         Ok(Self {
             config: Arc::new(config),

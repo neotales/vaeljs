@@ -268,35 +268,148 @@ import tls from "node:tls";
 import { once } from "node:events";
 import { rejects, strictEqual } from "node:assert";
 let peer;
-const server = tls.createServer({cert, key}, socket => { peer = socket; socket.end("upgraded"); });
+const server = tls.createServer({cert, key}, socket => {
+    strictEqual(socket.authorized, false);
+    peer = socket;
+    socket.end("upgraded");
+});
 await once(server.listen(0, "127.0.0.1"), "listening");
 const port = server.address().port;
-const base = net.connect(port, "127.0.0.1");
-const upgraded = new Promise((resolve, reject) => {
-    base.once("error", reject);
-    base.once("connect", () => {
-        const socket = tls.connect({socket: base, host: "127.0.0.1", ca: cert});
-        socket.once("error", reject);
-        const body = once(socket, "data");
-        socket.once("secureConnect", () => resolve({socket, body}));
-    });
+let accepts = 0;
+const forwarded = new Set();
+const proxy = net.createServer(inbound => {
+    accepts++;
+    const outbound = net.connect(port, "127.0.0.1");
+    forwarded.add(inbound);
+    forwarded.add(outbound);
+    inbound.pipe(outbound).pipe(inbound);
 });
-const {socket, body} = await upgraded;
+await once(proxy.listen(0, "127.0.0.1"), "listening");
+const proxyPort = proxy.address().port;
+const base = net.connect(proxyPort, "127.0.0.1").unref();
+strictEqual(base.connecting, true);
+let identity;
+const socket = tls.connect({socket: base, port: proxyPort, ca: cert, checkServerIdentity(name) { identity = name; }});
+socket.unref().ref();
+const body = once(socket, "data");
+await once(socket, "secureConnect");
+strictEqual(identity, "127.0.0.1");
+strictEqual(accepts, 1);
 strictEqual(base._socketId, null);
 strictEqual((await body)[0].toString(), "upgraded");
 socket.destroy();
 peer.destroy();
+for (const side of forwarded) side.destroy();
+await new Promise(resolve => proxy.close(resolve));
 await new Promise(resolve => server.close(resolve));
-const plain = net.createServer(s => s.unref());
+let plainPeer;
+const plain = net.createServer(s => { plainPeer = s; s.on("data", data => s.write(data)); });
 await once(plain.listen(0, "127.0.0.1"), "listening");
 const busy = net.connect(plain.address().port, "127.0.0.1");
 await once(busy, "connect"); // the base read was started after emitting connect
 await rejects(once(tls.connect({socket: busy, ca: cert}), "secureConnect"), {code:"EBUSY"});
+const echo = once(busy, "data");
+busy.write("plaintext");
+strictEqual((await echo)[0].toString(), "plaintext");
 busy.destroy();
+plainPeer.destroy();
 plain.closeAllConnections();
 plain.close();
 "#,
     ));
+}
+
+#[test]
+fn tls_upgrade_failure_detaches_consumed_socket_without_plaintext_error() {
+    run(&tls_script(
+        r#"
+import net from "node:net";
+import tls from "node:tls";
+import { once } from "node:events";
+import { deepStrictEqual, rejects, strictEqual } from "node:assert";
+const server = tls.createServer({cert, key});
+await once(server.listen(0, "127.0.0.1"), "listening");
+const base = net.connect(server.address().port, "127.0.0.1");
+const errors = [];
+base.on("error", err => errors.push(err.code));
+const baseClosed = once(base, "close");
+const client = new tls.TLSSocket(base, {ca: cert, servername:"wrong.example"});
+await rejects(once(client, "secureConnect"), {code:"ERR_TLS_CERT_ALTNAME_INVALID"});
+await baseClosed;
+strictEqual(base.destroyed, true);
+strictEqual(base._socketId, null);
+deepStrictEqual(errors, []);
+await new Promise(resolve => server.close(resolve));
+
+const closed = new net.Socket().destroy();
+await rejects(once(tls.connect({socket:closed}), "secureConnect"), {code:"ERR_STREAM_DESTROYED"});
+"#,
+    ));
+}
+
+#[test]
+fn tls_upgrade_publishes_explicit_ref_before_starting_idle_reads() {
+    run(&tls_script(include_str!(
+        "../../tests/fixtures/node-tls-upgrade-ref.mjs"
+    )));
+}
+
+#[test]
+fn tcp_and_tls_idle_server_close_once_per_listen_generation() {
+    run(&tls_script(
+        r#"
+import net from "node:net";
+import tls from "node:tls";
+import { once } from "node:events";
+import { setTimeout } from "node:timers/promises";
+import { strictEqual } from "node:assert";
+for (const server of [net.createServer(), tls.createServer({cert, key})]) {
+    let closes = 0;
+    server.on("close", () => closes++);
+    server.listen(0, "127.0.0.1", () => { throw Error("closed generation became listening"); });
+    await new Promise(resolve => server.close(resolve));
+    for (let generation = 2; generation <= 3; generation++) {
+        await once(server.listen(0, "127.0.0.1"), "listening");
+        await new Promise(resolve => server.close(resolve));
+        await setTimeout(20); // allow the old parked accept to complete
+        strictEqual(closes, generation);
+    }
+}
+"#,
+    ));
+}
+
+#[test]
+fn outgoing_tls_and_https_local_bind_reject_before_dial() {
+    run(r#"
+import net from "node:net";
+import tls from "node:tls";
+import https from "node:https";
+import { once } from "node:events";
+import { setTimeout } from "node:timers/promises";
+import { rejects, strictEqual } from "node:assert";
+let accepts = 0;
+const server = net.createServer(socket => { accepts++; socket.destroy(); });
+await once(server.listen(0, "127.0.0.1"), "listening");
+const target = {host:"127.0.0.1", port:server.address().port};
+for (const local of [{localAddress:"127.0.0.1"}, {localPort:0}]) {
+    await rejects(once(tls.connect({...target, ...local}), "secureConnect"), {code:"ERR_NOT_IMPLEMENTED"});
+    const request = https.request({...target, ...local});
+    const response = once(request, "response");
+    request.end();
+    await rejects(response, {code:"ERR_NOT_IMPLEMENTED"});
+}
+await setTimeout(20);
+strictEqual(accepts, 0);
+await new Promise(resolve => server.close(resolve));
+"#);
+}
+
+#[test]
+fn https_keep_alive_does_not_reuse_a_different_tls_policy() {
+    run(&tls_script(include_str!(
+        "../../tests/fixtures/node-https-pool.mjs"
+    )));
 }
 
 #[test]
@@ -420,6 +533,9 @@ strictEqual(decoded.enablePush, false);
 for (const op of [
     () => h2.connect("https://127.0.0.1"),
     () => new h2.ClientHttp2Session("https://127.0.0.1"),
+    () => new h2.ServerHttp2Session(),
+    ...["goaway", "close", "ping", "settings", "destroy", "ref", "unref", "setTimeout"]
+        .map(name => () => h2.ServerHttp2Session.prototype[name].call({})),
     () => h2.createServer(),
     () => h2.createSecureServer(),
     () => new h2.Http2Server().listen(0, "127.0.0.1"),

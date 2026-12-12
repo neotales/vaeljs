@@ -2237,13 +2237,43 @@
             continueNative(trackSessionOp(session, op), () => done(), done);
         }
 
+        function requireServerSessionTransport() {
+            if (typeof host.http2ServerListen !== "function") {
+                throw h2Error("ERR_NOT_IMPLEMENTED", "HTTP/2 server transport is unavailable");
+            }
+        }
+
         class ServerHttp2Session extends Http2Session {
+            constructor() {
+                requireServerSessionTransport();
+                super();
+            }
+
             get localSettings() { return { ...h2SessionStateOf(this).localSettings }; }
             get remoteSettings() { return { ...h2SessionStateOf(this).remoteSettings }; }
 
-            ping(...args) { return reflectApply(sessionPing, this, args); }
+            ping(...args) {
+                requireServerSessionTransport();
+                return reflectApply(sessionPing, this, args);
+            }
+
+            ref() {
+                requireServerSessionTransport();
+                return super.ref();
+            }
+
+            unref() {
+                requireServerSessionTransport();
+                return super.unref();
+            }
+
+            setTimeout(msecs, callback) {
+                requireServerSessionTransport();
+                return super.setTimeout(msecs, callback);
+            }
 
             settings(options, callback) {
+                requireServerSessionTransport();
                 const cb = typeof options === "function" ? options : callback;
                 const opts = typeof options === "function" ? undefined : options;
                 const state = h2SessionStateOf(this);
@@ -2283,6 +2313,7 @@
             }
 
             goaway(code = 0, lastStreamID, opaqueData) {
+                requireServerSessionTransport();
                 if (lastStreamID !== undefined || opaqueData !== undefined) {
                     throw h2Error("ERR_NOT_IMPLEMENTED", "Custom GOAWAY last-stream IDs and data are not supported");
                 }
@@ -2296,6 +2327,7 @@
             }
 
             close(callback) {
+                requireServerSessionTransport();
                 if (typeof callback === "function") {
                     if (this.destroyed) scheduleMicrotask(callback);
                     else this.once("close", callback);
@@ -2308,6 +2340,7 @@
             }
 
             destroy(error) {
+                requireServerSessionTransport();
                 if (this.destroyed) return;
                 const state = h2SessionStateOf(this);
                 if (state.id) ignoreRejection(trackSessionOp(this, host.http2SessionDestroy(state.id)));

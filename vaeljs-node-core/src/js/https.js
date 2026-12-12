@@ -4,6 +4,31 @@
     let httpsMod = null;
 
     if (typeof host.netTcpConnect === "function" && httpMod !== null && tlsMod !== null) {
+        const policyKeys = [
+            "ca", "cert", "key", "servername", "minVersion", "maxVersion",
+            "rejectUnauthorized", "ALPNProtocols", "ciphers", "checkServerIdentity",
+        ];
+        const stringifyPolicy = JSON.stringify;
+
+        function poolValue(value, allowArray = true) {
+            if (value == null) return "u";
+            if (typeof value === "string") return `s${stringifyPolicy(value)};`;
+            if (typeof value === "boolean") return value ? "t" : "f";
+            if (numberIsFinite(value)) return `n${value};`;
+            if (allowArray && arrayIsArray(value) && value.length <= 32767) {
+                let encoded = `a${value.length}:`;
+                for (let i = 0; i < value.length; i++) encoded += poolValue(value[i], false);
+                return encoded;
+            }
+            const bytes = readViewSlice(value);
+            if (bytes !== null && isRealArrayBuffer(taBufferOf(bytes))) {
+                return `b${host.bufferEncode(bytes, "base64")};`;
+            }
+            // Unknown or shared-backed material must reach native validation
+            // on a new connection, not be equated with a valid pooled policy.
+            throw new makeTypeError("TLS material cannot be pooled");
+        }
+
         class HttpsAgent extends httpMod.Agent {
             constructor(options = {}) {
                 super(options);
@@ -12,42 +37,51 @@
                 this._tlsOptions = options && typeof options === "object" ? options : {};
             }
 
-            getName(options = {}) {
-                const base = super.getName(options);
+            _connectionOptions(options) {
                 const opts = options && typeof options === "object" ? options : {};
-                const mergedReject = ownOpt(opts, "rejectUnauthorized") !== undefined
-                    ? ownOpt(opts, "rejectUnauthorized") !== false
-                    : ownOpt(this._tlsOptions, "rejectUnauthorized") !== false;
-                const servername = ownOpt(opts, "servername") ?? ownOpt(this._tlsOptions, "servername") ?? "";
-                const pemMarker = (v) => {
-                    if (!v) return "";
-                    if (arrayIsArray(v)) return `a[${v.length}]:${v.map(pemMarker).join("|")}`;
-                    if (typeof v === "string") return `s:${v.length}:${v}`;
-                    if (v instanceof makeUint8Array || bootArrayBufferIsView(v)) {
-                        return `b:${v.byteLength}:${host.bufferEncode(toBytes(v), "base64")}`;
-                    }
-                    return `u:${String(v)}`;
+                const merged = {
+                    socket: ownOpt(opts, "socket") ?? ownOpt(this._tlsOptions, "socket"),
+                    host: String(ownOpt(opts, "hostname") ?? ownOpt(opts, "host") ?? "localhost"),
+                    port: Number(ownOpt(opts, "port") ?? 443),
+                    [tlsHttp1Only]: true,
                 };
-                const caKey = pemMarker(ownOpt(opts, "ca") ?? ownOpt(this._tlsOptions, "ca"));
-                const certKey = pemMarker(ownOpt(opts, "cert") ?? ownOpt(this._tlsOptions, "cert"));
-                const minV = ownOpt(opts, "minVersion") ?? ownOpt(this._tlsOptions, "minVersion") ?? "";
-                const maxV = ownOpt(opts, "maxVersion") ?? ownOpt(this._tlsOptions, "maxVersion") ?? "";
-                const ciphers = ownOpt(opts, "ciphers") ?? ownOpt(this._tlsOptions, "ciphers");
-                const cipherKey = host.tlsAcceptsByteViews === true && ciphers !== undefined ? ":custom-ciphers" : "";
-                return `${base}:tls:${servername}:${mergedReject ? "1" : "0"}:${minV}:${maxV}:${caKey}:${certKey}${cipherKey}`;
+                for (const name of [...policyKeys, "localAddress", "localPort"]) {
+                    merged[name] = ownOpt(opts, name) ?? ownOpt(this._tlsOptions, name);
+                }
+                merged.rejectUnauthorized = merged.rejectUnauthorized !== false;
+                merged.minVersion ??= tlsMod.DEFAULT_MIN_VERSION;
+                merged.maxVersion ??= tlsMod.DEFAULT_MAX_VERSION;
+                merged.ALPNProtocols ??= ["http/1.1"];
+                return merged;
             }
 
-            createConnection(options, cb) {
-                const merged = {
-                    ...this._tlsOptions,
-                    ...(options && typeof options === "object" ? options : {}),
-                    port: Number((options && options.port) || 443),
-                    host: (options && (options.hostname || options.host)) || "localhost",
-                };
-                // This facade speaks HTTP/1.1, never h2, regardless of the
-                // caller's generic TLS ALPN list.
-                if (host.tlsAcceptsByteViews === true) merged.ALPNProtocols = ["http/1.1"];
-                return tlsMod.connect(merged, cb);
+            _poolName(effective) {
+                if (effective.checkServerIdentity != null || effective.socket != null) return null;
+                try {
+                    let key = poolValue(effective.host) + poolValue(effective.port)
+                        + poolValue(effective.localAddress) + poolValue(effective.localPort);
+                    for (const name of policyKeys) key += poolValue(effective[name]);
+                    // Hash the structured key rather than putting private key
+                    // material in the public Agent.freeSockets property names.
+                    return `https:${cryptoMod.createHash("sha256").update(key).digest("hex")}`;
+                } catch {
+                    return null;
+                }
+            }
+
+            getName(options = {}) {
+                const effective = this._connectionOptions(options);
+                return this._poolName(effective) ?? super.getName(effective);
+            }
+
+            _acquireSocket(options) {
+                const effective = this._connectionOptions(options);
+                return super._acquireSocket(options, this.keepAlive ? this._poolName(effective) : null,
+                    () => this.createConnection(options, undefined, effective));
+            }
+
+            createConnection(options, cb, effective = this._connectionOptions(options)) {
+                return tlsMod.connect(effective, cb);
             }
         }
 

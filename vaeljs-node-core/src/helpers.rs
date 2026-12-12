@@ -856,7 +856,7 @@ const LAZY_GROUP_TLS_SOURCE: &str = lazy_group_factory!(
     r#"    const netMod = deps._getBuiltin("node:net");
     const { Duplex } = deps._getBuiltin("node:stream");"#,
     include_str!("js/tls.js"),
-    r#"{ modules: { "node:tls": tlsMod } }"#
+    r#"{ modules: { "node:tls": tlsMod }, internal: { tlsHttp1Only } }"#
 );
 
 const LAZY_GROUP_DNS_SOURCE: &str = lazy_group_factory!(
@@ -868,6 +868,7 @@ const LAZY_GROUP_DNS_SOURCE: &str = lazy_group_factory!(
 const LAZY_GROUP_HTTP_SOURCE: &str = lazy_group_factory!(
     r#"    const netMod = deps._getBuiltin("node:net");
     const tlsMod = deps._getBuiltin("node:tls");
+    const { tlsHttp1Only } = deps._getInternal("tls");
     const { Readable, Writable } = deps._getBuiltin("node:stream");"#,
     concat!(
         include_str!("js/http.js"),

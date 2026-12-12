@@ -113,6 +113,7 @@ struct TlsSocketEntry {
     alpn: Option<String>,
     protocol: Option<String>,
     peer_cert_der: Option<Vec<u8>>,
+    authorized: bool,
     cancel: watch::Sender<bool>,
     _fallback_admission: Option<Arc<OwnedSemaphorePermit>>,
 }
@@ -1014,6 +1015,8 @@ impl PemOrArray {
 pub(crate) struct TlsConnectOpts {
     #[serde(default)]
     pub(crate) servername: Option<String>,
+    pub(crate) peer_identity: Option<String>,
+    pub(crate) ciphers: Option<String>,
     #[serde(default)]
     pub(crate) reject_unauthorized: Option<bool>,
     #[serde(default)]
@@ -1133,6 +1136,12 @@ fn select_protocol_versions(
 pub(crate) fn build_tls_client_config(
     opts: &TlsConnectOpts,
 ) -> Result<Arc<rustls::ClientConfig>, NetOpError> {
+    if opts.ciphers.is_some() {
+        return Err(node_err(
+            "ERR_NOT_IMPLEMENTED",
+            "Custom TLS ciphers are unsupported",
+        ));
+    }
     let versions =
         select_protocol_versions(opts.min_version.as_deref(), opts.max_version.as_deref())?;
     // Deliberately use the pure-Rust `ring` provider (`rustls 0.23.48` deprecated it in favor of `aws-lc-rs`).
@@ -1200,6 +1209,7 @@ pub(crate) fn build_tls_client_config(
     if let Some(ref alpns) = opts.alpn_protocols {
         config.alpn_protocols = alpns.iter().map(|s| s.as_bytes().to_vec()).collect();
     }
+    config.enable_sni = opts.servername.as_deref() != Some("");
     Ok(Arc::new(config))
 }
 
@@ -1223,6 +1233,8 @@ fn insert_tls_stream(
         .peer_certificates()
         .and_then(|c| c.first())
         .map(|d| d.as_ref().to_vec());
+    // The server only receives a peer cert through its client verifier.
+    let authorized = matches!(tls_stream, TlsStream::Server(_)) && peer_cert_der.is_some();
 
     let (r, w) = tokio::io::split(tls_stream);
     let (cancel, _) = watch::channel(false);
@@ -1234,6 +1246,7 @@ fn insert_tls_stream(
         alpn,
         protocol,
         peer_cert_der,
+        authorized,
         cancel,
         _fallback_admission: fallback_admission.map(Arc::new),
     };
@@ -1294,8 +1307,10 @@ pub(crate) async fn op_node_tls_connect(
         ));
     }
     let config = build_tls_client_config(&opts)?;
-    let sni_target = opts.servername.as_deref().unwrap_or(&host).to_owned();
-    let server_name = ServerName::try_from(sni_target)
+    let identity = opts
+        .peer_identity
+        .or_else(|| opts.servername.filter(|name| !name.is_empty()));
+    let server_name = ServerName::try_from(identity.unwrap_or_else(|| host.clone()))
         .map_err(|_| node_err("ERR_INVALID_ARG_VALUE", "Invalid TLS servername"))?;
 
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port)))
@@ -1323,42 +1338,51 @@ pub(crate) async fn op_node_tls_upgrade(
     #[serde] opts: TlsConnectOpts,
 ) -> Result<u32, NetOpError> {
     let inner = net_state(&state);
-    let entry = {
+    check_table_cap(
+        &inner.tls_sockets,
+        MAX_OPEN_TLS_SOCKETS,
+        "maximum open TLS sockets reached",
+    )?;
+    let config = build_tls_client_config(&opts)?;
+    let (r, w, server_name) = {
         let mut map = inner
             .sockets
             .lock()
             .map_err(|_| node_err("EIO", "socket table poisoned"))?;
-        map.remove(&socket_id)
-    }
-    .ok_or_else(|| node_err("ERR_STREAM_DESTROYED", "Base socket is closed"))?;
-
-    let r = entry
-        .reader
-        .lock()
-        .await
-        .take()
-        .ok_or_else(|| node_err("ERR_STREAM_DESTROYED", "Base socket reader closed"))?;
-    let w = entry
-        .writer
-        .lock()
-        .await
-        .take()
-        .ok_or_else(|| node_err("ERR_STREAM_DESTROYED", "Base socket writer closed"))?;
+        let entry = map
+            .get(&socket_id)
+            .cloned()
+            .ok_or_else(|| node_err("ERR_STREAM_DESTROYED", "Base socket is closed"))?;
+        let busy = |_| node_err("EBUSY", "Base socket has pending I/O");
+        let mut reader = entry.reader.try_lock().map_err(busy)?;
+        let mut writer = entry.writer.try_lock().map_err(busy)?;
+        if !matches!(reader.as_ref(), Some(NetReadHalf::Tcp(_)))
+            || !matches!(writer.as_ref(), Some(NetWriteHalf::Tcp(_)))
+        {
+            return Err(node_err(
+                "ENOTSUP",
+                "TLS upgrade requires a live TCP socket",
+            ));
+        }
+        let identity = opts
+            .peer_identity
+            .or_else(|| opts.servername.filter(|name| !name.is_empty()))
+            .or_else(|| entry.addr.into_remote_address())
+            .ok_or_else(|| node_err("ERR_INVALID_ARG_VALUE", "TLS peer identity is unavailable"))?;
+        let server_name = ServerName::try_from(identity)
+            .map_err(|_| node_err("ERR_INVALID_ARG_VALUE", "Invalid TLS servername"))?;
+        // Admission is the capability transition. No await or fallible
+        // config/identity validation occurs between the check and withdrawal.
+        map.remove(&socket_id);
+        (reader.take(), writer.take(), server_name)
+    };
     let tcp = match (r, w) {
-        (NetReadHalf::Tcp(rh), NetWriteHalf::Tcp(wh)) => rh
+        (Some(NetReadHalf::Tcp(rh)), Some(NetWriteHalf::Tcp(wh))) => rh
             .reunite(wh)
             .map_err(|_| node_err("EIO", "Failed to reunite TCP socket halves"))?,
-        #[cfg(unix)]
-        _ => return Err(node_err("ENOTSUP", "TLS upgrade requires a TCP socket")),
+        _ => unreachable!("live TCP halves checked before admission"),
     };
 
-    let config = build_tls_client_config(&opts)?;
-    let sni_target = opts
-        .servername
-        .or_else(|| entry.addr.into_remote_address())
-        .unwrap_or_else(|| "localhost".to_owned());
-    let server_name = ServerName::try_from(sni_target)
-        .map_err(|_| node_err("ERR_INVALID_ARG_VALUE", "Invalid TLS servername"))?;
     let connector = TlsConnector::from(config);
     let tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp))
         .await
@@ -1784,6 +1808,18 @@ pub(crate) fn op_node_tls_get_peer_certificate(
         .ok()
         .and_then(|m| m.get(&tls_id).and_then(|e| e.peer_cert_der.clone()))?;
     Some(extract_peer_cert_metadata(&der))
+}
+
+#[op2(fast)]
+pub(crate) fn op_node_tls_get_authorized(state: &mut OpState, tls_id: u32) -> bool {
+    state
+        .borrow::<NodeNetState>()
+        .inner
+        .tls_sockets
+        .lock()
+        .ok()
+        .and_then(|sockets| sockets.get(&tls_id).map(|entry| entry.authorized))
+        .unwrap_or(false)
 }
 
 #[op2]

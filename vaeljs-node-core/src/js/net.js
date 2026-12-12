@@ -615,6 +615,7 @@
                 this._serverId = null;
                 this._listening = false;
                 this._closing = false;
+                this._listenToken = {};
                 this._connections = new Set();
                 this.maxConnections = undefined;
             }
@@ -627,7 +628,7 @@
                 const parsed = normalizeServerListenArgs(portOrOpts, hostOrCb, backlogOrCb, maybeCb);
                 if (parsed.cb) this.once("listening", parsed.cb);
                 this._closing = false;
-                const listenToken = this._listenToken = {};
+                const listenToken = this._listenToken = { callback: parsed.cb };
 
                 const onListening = (serverId) => {
                     if (this._listenToken !== listenToken || this._closing) {
@@ -637,13 +638,16 @@
                     this._serverId = serverId;
                     if (this._unrefed) host.netServerUnref?.(serverId);
                     this._listening = true;
+                    listenToken.callback = null;
                     this.emit("listening");
-                    this._acceptLoop();
+                    this._acceptLoop(listenToken);
                 };
 
                 const onError = (err) => {
                     if (this._listenToken !== listenToken || this._closing) return;
                     this._listening = false;
+                    if (listenToken.callback) this.removeListener("listening", listenToken.callback);
+                    listenToken.callback = null;
                     this.emit("error", err);
                 };
 
@@ -657,19 +661,19 @@
                 return this;
             }
 
-            _acceptLoop() {
-                if (this._serverId === null || this._closing) return;
+            _acceptLoop(listenToken) {
+                if (this._listenToken !== listenToken || this._serverId === null || this._closing) return;
                 const serverId = this._serverId;
                 host.netServerAccept(serverId).then(
                     bindAsyncContinuation((socketId) => {
-                        if (socketId === null || this._closing || this._serverId !== serverId) {
+                        if (socketId === null || this._closing || this._listenToken !== listenToken) {
                             if (socketId !== null) host.netSocketDestroy(socketId);
-                            this._maybeEmitClose();
+                            this._maybeEmitClose(listenToken);
                             return;
                         }
                         if (this.maxConnections !== undefined && this._connections.size >= this.maxConnections) {
                             host.netSocketDestroy(socketId);
-                            this._acceptLoop();
+                            this._acceptLoop(listenToken);
                             return;
                         }
                         const sock = new Socket({
@@ -690,7 +694,7 @@
                         // unwrapped connection listener that calls als.enterWith() must
                         // not stain the promise created for the following connection.
                         const continueAccept = bindAsyncContinuation(() => {
-                            this._acceptLoop();
+                            this._acceptLoop(listenToken);
                         });
                         continueAccept();
                         this.emit("connection", sock);
@@ -699,16 +703,18 @@
                         }
                     }),
                     bindAsyncContinuation((err) => {
-                        if (!this._closing && this._serverId === serverId) {
+                        if (!this._closing && this._listenToken === listenToken) {
                             this.emit("error", err);
                         }
-                        this._maybeEmitClose();
+                        this._maybeEmitClose(listenToken);
                     }),
                 );
             }
 
-            _maybeEmitClose() {
-                if (this._closing && this._connections.size === 0 && this._serverId === null) {
+            _maybeEmitClose(token = this._listenToken) {
+                if (token === this._listenToken && !token.closed && this._closing
+                    && this._connections.size === 0 && this._serverId === null) {
+                    token.closed = true;
                     this.emit("close");
                 }
             }
@@ -726,12 +732,21 @@
             }
 
             close(cb) {
+                const token = this._listenToken;
+                if (token.closed) {
+                    if (typeof cb === "function") scheduleMicrotask(() => {
+                        cb(makeNodeError(makeError, "ERR_SERVER_NOT_RUNNING", "Server is not running"));
+                    });
+                    return this;
+                }
                 if (typeof cb === "function") {
                     this.once("close", cb);
                 }
                 if (this._closing) return this;
                 this._closing = true;
                 this._listening = false;
+                if (token.callback) this.removeListener("listening", token.callback);
+                token.callback = null;
                 const id = this._serverId;
                 this._serverId = null;
                 if (id !== null) {

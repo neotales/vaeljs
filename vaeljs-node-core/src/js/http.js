@@ -1021,9 +1021,8 @@
                 }
             }
 
-            _acquireSocket(options) {
-                const name = this.getName(options);
-                const freeList = this.freeSockets[name];
+            _acquireSocket(options, name = this.getName(options), connect = () => this.createConnection(options)) {
+                const freeList = name === null ? undefined : this.freeSockets[name];
                 if (this.keepAlive && arrayIsArray(freeList)) {
                     while (freeList.length > 0) {
                         const sock = freeList.pop();
@@ -1036,7 +1035,7 @@
                         }
                     }
                 }
-                const sock = this.createConnection(options);
+                const sock = connect();
                 if (this.keepAlive && typeof sock.setKeepAlive === "function") {
                     sock.setKeepAlive(true, this.keepAliveMsecs);
                 }
@@ -1050,7 +1049,7 @@
                 if (typeof socket?.setTimeout === "function") {
                     socket.setTimeout(0);
                 }
-                if (this.keepAlive && socket && !socket.destroyed && socket.readable && socket.writable) {
+                if (name !== null && this.keepAlive && socket && !socket.destroyed && socket.readable && socket.writable) {
                     if (!this.freeSockets[name]) this.freeSockets[name] = [];
                     if (this.freeSockets[name].length < this.maxFreeSockets) {
                         const list = this.freeSockets[name];
@@ -1355,7 +1354,7 @@
             _computeHead(bodyLenHint) {
                 this.headersSent = true;
                 if (!this.hasHeader("connection")) {
-                    const keep = this._agent && this._agent.keepAlive;
+                    const keep = this._agent && this._agent.keepAlive && this._agentKey !== null;
                     this._headers.set("connection", keep ? "keep-alive" : "close");
                     this._headerNames.set("connection", "Connection");
                 }

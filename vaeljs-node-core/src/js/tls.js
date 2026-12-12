@@ -2,6 +2,7 @@
     // node:tls
     // -------------------------------------------------------------------------
     let tlsMod = null;
+    const tlsHttp1Only = Symbol();
 
     if (typeof host.netTcpConnect === "function" && netMod !== null) {
         // Preserve view boundaries. The Lite host rejects shared and detached
@@ -149,12 +150,16 @@
                 } else if (socketOrOpts && typeof socketOrOpts === "object") {
                     opts = socketOrOpts;
                 }
+                baseSocket ??= ownOpt(opts, "socket") ?? null;
+                if (baseSocket !== null && !(baseSocket instanceof netMod.Socket)) {
+                    throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "socket must be a net.Socket");
+                }
                 super(opts);
                 this._baseSocket = baseSocket;
                 this._tlsId = ownOpt(opts, "_tlsId") ?? null;
                 this._options = opts;
                 this.encrypted = true;
-                this.authorized = this._tlsId !== null;
+                this.authorized = this._tlsId !== null && host.tlsGetAuthorized(this._tlsId) === true;
                 this.authorizationError = null;
                 this.alpnProtocol = false;
                 this.servername = ownOpt(opts, "servername") ?? undefined;
@@ -164,7 +169,9 @@
                 this._readingLoopActive = false;
                 this._readingPaused = false;
                 this._connectWaiters = [];
+                this._unrefed = Boolean(baseSocket?._unrefed);
                 this._refreshMetadata();
+                if (baseSocket !== null) this._connectTls(opts);
             }
 
             _refreshMetadata() {
@@ -207,13 +214,17 @@
                 };
             }
 
-            _connectTls(hostName, port, options, cb) {
-                if (cb) this.once("secureConnect", cb);
+            _connectTls(options) {
                 this.connecting = true;
+                const base = this._baseSocket;
+                const explicitHost = ownOpt(options, "host");
+                const hostName = explicitHost == null ? (base ? undefined : "localhost") : String(explicitHost);
                 const servernameOpt = ownOpt(options, "servername");
+                const identity = servernameOpt || hostName;
                 const checkFn = ownOpt(options, "checkServerIdentity");
                 const tlsOpts = {
-                    servername: servernameOpt ?? (netMod.isIP(hostName) === 0 ? hostName : undefined),
+                    servername: servernameOpt ?? (hostName && netMod.isIP(hostName) === 0 ? hostName : undefined),
+                    peerIdentity: identity,
                     rejectUnauthorized: ownOpt(options, "rejectUnauthorized") !== false,
                     ca: tlsMaterial(ownOpt(options, "ca"), 128),
                     cert: tlsMaterial(ownOpt(options, "cert"), 128),
@@ -222,56 +233,110 @@
                     minVersion: ownOpt(options, "minVersion"),
                     maxVersion: ownOpt(options, "maxVersion"),
                     ciphers: ownOpt(options, "ciphers"),
+                    localAddress: ownOpt(options, "localAddress"),
+                    localPort: ownOpt(options, "localPort"),
                 };
-                const base = this._baseSocket;
-                const upgrading = base && base._socketId !== null && typeof host.tlsUpgrade === "function";
-                if (upgrading) base._tlsTransferring = true;
-                const promise = upgrading ? host.tlsUpgrade(base._socketId, tlsOpts) : host.tlsConnect(hostName, port, tlsOpts);
 
-                promise.then(
-                    (tlsId) => {
-                        if (upgrading) base._socketId = null;
-                        if (this.destroyed) {
-                            host.tlsClose(tlsId);
-                            return;
+                const failed = (err) => {
+                    if (!this.destroyed) this.destroy(err);
+                };
+                const closed = () => makeNodeError(makeError, "ERR_STREAM_DESTROYED", "Base socket is closed");
+                const detach = () => {
+                    base._socketId = null;
+                    base.destroy();
+                };
+                const start = () => {
+                    let id = null;
+                    let promise;
+                    try {
+                        if (base) {
+                            id = base._socketId;
+                            if (base.destroyed || id === null) throw closed();
+                            if (typeof host.tlsUpgrade !== "function") {
+                                throw makeNodeError(makeError, "ERR_NOT_IMPLEMENTED", "TLS upgrade is unavailable");
+                            }
+                            promise = host.tlsUpgrade(id, tlsOpts);
+                        } else {
+                            promise = host.tlsConnect(hostName, Number(ownOpt(options, "port") ?? 443), tlsOpts);
                         }
-                        this._tlsId = tlsId;
-                        if (this._unrefed) host.netSocketUnref?.(tlsId);
-                        this.connecting = false;
-                        this.authorized = true;
-                        this._refreshMetadata();
-                        if (typeof checkFn === "function" && tlsOpts.servername) {
-                            const err = checkFn(tlsOpts.servername, this.getPeerCertificate(true));
-                            if (err) {
-                                this.authorized = false;
-                                this.authorizationError = err.code || err.message;
-                                if (tlsOpts.rejectUnauthorized) {
-                                    this.destroy(err);
-                                    return;
+                    } catch (err) {
+                        promise = bootPromiseReject(err);
+                    }
+                    promise.then(
+                        (tlsId) => {
+                            if (base) detach();
+                            if (this.destroyed) {
+                                host.tlsClose(tlsId);
+                                return;
+                            }
+                            this._tlsId = tlsId;
+                            this._applyRef();
+                            this.authorized = true;
+                            this._refreshMetadata();
+                            try {
+                                if (options[tlsHttp1Only] && this.alpnProtocol && this.alpnProtocol !== "http/1.1") {
+                                    throw makeNodeError(makeError, "ERR_TLS_ALPN_PROTOCOL", "HTTPS requires HTTP/1.1");
+                                }
+                                if (typeof checkFn === "function") {
+                                    const err = checkFn(identity ?? this.remoteAddress, this.getPeerCertificate(true));
+                                    if (err) {
+                                        this.authorized = false;
+                                        this.authorizationError = err.code || err.message;
+                                        if (tlsOpts.rejectUnauthorized) throw err;
+                                    }
+                                }
+                            } catch (err) {
+                                failed(err);
+                                return;
+                            }
+                            this.connecting = false;
+                            const waiters = this._connectWaiters.splice(0);
+                            for (let i = 0; i < waiters.length; i++) waiters[i](null);
+                            this.emit("connect");
+                            this.emit("secureConnect");
+                            this._startReadLoop();
+                        },
+                        (err) => {
+                            if (base) {
+                                // Native admission withdraws the TCP capability
+                                // before it starts the handshake. Only a refusal
+                                // that leaves that capability can resume reads.
+                                if (id !== null && !host.netSocketAddress(id)) detach();
+                                else {
+                                    base._tlsTransferring = false;
+                                    base._startReadLoop();
                                 }
                             }
-                        }
-                        const waiters = this._connectWaiters.splice(0);
-                        for (let i = 0; i < waiters.length; i++) {
-                            waiters[i](null);
-                        }
-                        this.emit("connect");
-                        this.emit("secureConnect");
-                        this._startReadLoop();
-                    },
-                    (err) => {
-                        if (upgrading) {
-                            base._tlsTransferring = false;
-                            base._startReadLoop();
-                        }
-                        this.connecting = false;
-                        const waiters = this._connectWaiters.splice(0);
-                        for (let i = 0; i < waiters.length; i++) {
-                            waiters[i](err);
-                        }
-                        this.destroy(err);
-                    },
-                );
+                            failed(err);
+                        },
+                    );
+                };
+
+                if (base) {
+                    if (base._tlsTransferring) {
+                        scheduleMicrotask(() => failed(makeNodeError(makeError, "EBUSY", "Base socket is already transferring")));
+                        return;
+                    }
+                    base._tlsTransferring = true;
+                    if (base.connecting && !base.destroyed) {
+                        const connected = () => { cleanup(); start(); };
+                        const refused = (err) => { cancel(); failed(err); };
+                        const onClose = () => refused(closed());
+                        const cleanup = () => {
+                            base.removeListener("connect", connected);
+                            base.removeListener("error", refused);
+                            base.removeListener("close", onClose);
+                            this._cancelBaseWait = null;
+                        };
+                        const cancel = () => { cleanup(); base._tlsTransferring = false; };
+                        this._cancelBaseWait = cancel;
+                        base.prependOnceListener("connect", connected);
+                        base.once("error", refused);
+                        base.once("close", onClose);
+                        return;
+                    }
+                }
+                start();
             }
 
             _startReadLoop() {
@@ -364,6 +429,7 @@
             }
 
             _destroy(err, callback) {
+                this._cancelBaseWait?.();
                 const id = this._tlsId;
                 this._tlsId = null;
                 this.connecting = false;
@@ -373,6 +439,10 @@
                     } catch {
                         // Ignore close errors.
                     }
+                }
+                const waiters = this._connectWaiters.splice(0);
+                for (let i = 0; i < waiters.length; i++) {
+                    waiters[i](err ?? makeNodeError(makeError, "ERR_STREAM_DESTROYED", "TLS socket is closed"));
                 }
                 callback(err);
             }
@@ -390,14 +460,17 @@
                 return this;
             }
             setKeepAlive() { return this; }
+            _applyRef() {
+                if (this._tlsId !== null) host.tlsSocketSetRef?.(this._tlsId, !this._unrefed);
+            }
             ref() {
                 this._unrefed = false;
-                if (host.tlsAcceptsByteViews === true && this._tlsId !== null) host.netSocketRef(this._tlsId);
+                this._applyRef();
                 return this;
             }
             unref() {
                 this._unrefed = true;
-                if (host.tlsAcceptsByteViews === true && this._tlsId !== null) host.netSocketUnref(this._tlsId);
+                this._applyRef();
                 return this;
             }
         }
@@ -419,6 +492,7 @@
                 this._serverId = null;
                 this._listening = false;
                 this._closing = false;
+                this._listenToken = {};
                 this._connections = new Set();
             }
 
@@ -454,7 +528,7 @@
                 }
                 if (cb) this.once("listening", cb);
                 this._closing = false;
-                const listenToken = this._listenToken = {};
+                const listenToken = this._listenToken = { callback: cb };
                 host.tlsListen(bindHost, port, backlog, {
                     key: tlsMaterial(ownOpt(this._options, "key")),
                     cert: tlsMaterial(ownOpt(this._options, "cert"), 128),
@@ -474,38 +548,34 @@
                             return;
                         }
                         this._serverId = serverId;
-                        if (this._unrefed && host.tlsAcceptsByteViews === true) host.netServerUnref(serverId);
+                        host.tlsServerSetRef?.(serverId, !this._unrefed);
                         this._listening = true;
+                        listenToken.callback = null;
                         this.emit("listening");
-                        this._acceptLoop();
+                        this._acceptLoop(listenToken);
                     },
                     (err) => {
                         if (this._listenToken !== listenToken || this._closing) return;
                         this._listening = false;
+                        if (listenToken.callback) this.removeListener("listening", listenToken.callback);
+                        listenToken.callback = null;
                         this.emit("error", err);
                     },
                 );
                 return this;
             }
 
-            _acceptLoop() {
-                if (this._serverId === null || this._closing) return;
+            _acceptLoop(listenToken) {
+                if (this._listenToken !== listenToken || this._serverId === null || this._closing) return;
                 const serverId = this._serverId;
                 host.tlsAccept(serverId).then(
                     (tlsId) => {
-                        if (tlsId === null || this._closing || this._serverId !== serverId) {
+                        if (tlsId === null || this._closing || this._listenToken !== listenToken) {
                             if (tlsId !== null) host.tlsClose(tlsId);
-                            this._maybeEmitClose();
+                            this._maybeEmitClose(listenToken);
                             return;
                         }
                         const sock = new TLSSocket({ _tlsId: tlsId });
-                        if (ownOpt(this._options, "requestCert")) {
-                            const peer = sock.getPeerCertificate();
-                            if (!peer || !peer.fingerprint256) {
-                                sock.authorized = false;
-                                sock.authorizationError = "UNABLE_TO_VERIFY_LEAF_SIGNATURE";
-                            }
-                        }
                         this._connections.add(sock);
                         sock.once("close", () => {
                             this._connections.delete(sock);
@@ -513,30 +583,23 @@
                         });
                         this.emit("secureConnection", sock);
                         sock._startReadLoop();
-                        this._acceptLoop();
+                        this._acceptLoop(listenToken);
                     },
                     (err) => {
-                        if (!this._closing && this._serverId === serverId) {
-                            if (
-                                err
-                                && typeof err.code === "string"
-                                && (err.code.startsWith("ERR_TLS_") || err.code === "ETIMEDOUT")
-                            ) {
-                                this.emit("tlsClientError", err, null);
-                                this._acceptLoop();
-                                return;
-                            }
+                        if (!this._closing && this._listenToken === listenToken) {
                             this.emit("tlsClientError", err, null);
-                            this._acceptLoop();
+                            this._acceptLoop(listenToken);
                             return;
                         }
-                        this._maybeEmitClose();
+                        this._maybeEmitClose(listenToken);
                     },
                 );
             }
 
-            _maybeEmitClose() {
-                if (this._closing && this._connections.size === 0 && this._serverId === null) {
+            _maybeEmitClose(token = this._listenToken) {
+                if (token === this._listenToken && !token.closed && this._closing
+                    && this._connections.size === 0 && this._serverId === null) {
+                    token.closed = true;
                     this.emit("close");
                 }
             }
@@ -548,21 +611,30 @@
 
             ref() {
                 this._unrefed = false;
-                if (host.tlsAcceptsByteViews === true && this._serverId !== null) host.netServerRef(this._serverId);
+                if (this._serverId !== null) host.tlsServerSetRef?.(this._serverId, true);
                 return this;
             }
 
             unref() {
                 this._unrefed = true;
-                if (host.tlsAcceptsByteViews === true && this._serverId !== null) host.netServerUnref(this._serverId);
+                if (this._serverId !== null) host.tlsServerSetRef?.(this._serverId, false);
                 return this;
             }
 
             close(cb) {
+                const token = this._listenToken;
+                if (token.closed) {
+                    if (typeof cb === "function") scheduleMicrotask(() => {
+                        cb(makeNodeError(makeError, "ERR_SERVER_NOT_RUNNING", "Server is not running"));
+                    });
+                    return this;
+                }
                 if (typeof cb === "function") this.once("close", cb);
                 if (this._closing) return this;
                 this._closing = true;
                 this._listening = false;
+                if (token.callback) this.removeListener("listening", token.callback);
+                token.callback = null;
                 const id = this._serverId;
                 this._serverId = null;
                 if (id !== null) {
@@ -599,10 +671,9 @@
                     cb = hostOrOpts;
                 }
             }
-            const sock = new TLSSocket(options.socket, options);
-            const hostName = String(options.host ?? "localhost");
-            const port = Number(options.port ?? 443);
-            sock._connectTls(hostName, port, options, cb);
+            const sock = new TLSSocket(options);
+            if (cb) sock.once("secureConnect", cb);
+            if (sock._baseSocket === null) sock._connectTls(options);
             return sock;
         }
 

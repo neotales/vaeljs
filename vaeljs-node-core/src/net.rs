@@ -1290,7 +1290,9 @@ fn decode_dns_name(packet: &[u8], start_offset: usize) -> Result<(String, usize)
                 let label_bytes = &packet[label_start..label_end];
                 if !label_bytes
                     .iter()
-                    .all(|&b| b.is_ascii() && b >= 0x21 && b != 0x7f)
+                    // Presentation names use dots as separators. A literal
+                    // dot inside a wire label cannot be represented losslessly.
+                    .all(|&b| b.is_ascii() && b >= 0x21 && b != 0x7f && b != b'.')
                 {
                     return Err(NodeCoreError::InvalidInput {
                         reason: "DNS response label contains invalid bytes",
@@ -1661,6 +1663,20 @@ mod tests {
         assert_eq!(
             parsed.answers[9].data,
             DnsRecordData::Ptr("host.example.com".to_owned())
+        );
+    }
+
+    #[test]
+    fn dns_rejects_a_literal_dot_inside_a_question_label() {
+        let mut packet = build_dns_query(7, "a.b", DnsRecordType::A.as_u16()).unwrap();
+        packet[2] = 0x81; // response, recursion desired
+        assert!(parse_dns_response_checked(&packet, 7, "A.B.", 1).is_ok());
+        packet.splice(12..17, [3, b'a', b'.', b'b', 0]);
+        assert_eq!(
+            parse_dns_response_checked(&packet, 7, "a.b", 1)
+                .unwrap_err()
+                .code(),
+            NodeCoreErrorCode::InvalidInput
         );
     }
 

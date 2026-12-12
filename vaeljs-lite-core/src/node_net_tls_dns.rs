@@ -132,6 +132,7 @@ struct Snapshot {
     alpn: Option<String>,
     protocol: Option<&'static str>,
     peer: Option<Json>,
+    authorized: bool,
 }
 
 struct Meta {
@@ -475,6 +476,9 @@ fn work(control: Arc<Control>) {
             let state = control.lock();
             state.stopped || !state.live_jobs.contains(&op)
         };
+        if cancelled() {
+            continue;
+        }
         let result = match job {
             Job::Connect(host, port, family) => {
                 let start = Instant::now();
@@ -507,6 +511,13 @@ fn work(control: Arc<Control>) {
 }
 
 fn resolve(host: &str, port: u16, family: u8) -> NetResult<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return if family == 0 || (family == 4) == ip.is_ipv4() {
+            Ok(vec![SocketAddr::new(ip, port)])
+        } else {
+            Err(NOT_FOUND)
+        };
+    }
     let mut results = Vec::new();
     for addr in (host, port).to_socket_addrs().map_err(|_| NOT_FOUND)? {
         if (family == 0 || (family == 4) == addr.is_ipv4()) && !results.contains(&addr) {
@@ -645,6 +656,10 @@ impl Socket {
                 .peer_certificates()
                 .and_then(|list| list.first())
                 .map(|cert| vaeljs_node_core::net::extract_peer_cert_metadata(cert.as_ref()));
+            // A server-side peer certificate is only present after rustls
+            // accepted it through the configured client verifier.
+            snapshot.authorized =
+                matches!(conn, rustls::Connection::Server(_)) && snapshot.peer.is_some();
         }
         snapshot
     }
@@ -749,14 +764,19 @@ impl Socket {
                 return Ok(true);
             }
         }
-        if let Some(op) = self.read {
-            // Reserve before heap allocation, not while an idle read is parked.
-            let permit = control.reserve(QUANTUM)?;
+        let read_limit = control.cap.min(QUANTUM);
+        if let Some(op) = self.read
+            && let Ok(permit) = control.reserve(read_limit)
+        {
+            // Under pressure leave the read parked without blocking writes.
+            // The driver retries on its idle tick; only allocate for delivery
+            // after reserving its full byte budget.
             let mut buf = [0_u8; QUANTUM];
+            let buf = &mut buf[..read_limit];
             let n = match &mut self.tls {
                 _ if self.received_eof => Some(0),
-                Some(conn) => ready(|| conn.reader().read(&mut buf))?,
-                None => ready(|| (&self.tcp).read(&mut buf))?,
+                Some(conn) => ready(|| conn.reader().read(buf))?,
+                None => ready(|| (&self.tcp).read(buf))?,
             };
             if let Some(n) = n {
                 self.read = None;
@@ -991,7 +1011,7 @@ impl Tables {
 
     fn job(&mut self, control: &Control, op: OpId, job: Job, kind: PendingKind) -> bool {
         let mut state = control.lock();
-        if state.jobs.len() >= MAX_WORK {
+        if state.stopped || state.jobs.len() >= MAX_WORK {
             return false;
         }
         let now = Instant::now();
@@ -1268,7 +1288,7 @@ fn drive(control: Arc<Control>) {
         jobs: HashMap::new(),
     };
     let mut scan = 0usize;
-    loop {
+    'driver: loop {
         let (commands, results) = {
             let mut state = control.lock();
             if state.stopped {
@@ -1281,6 +1301,9 @@ fn drive(control: Arc<Control>) {
             )
         };
         for (op, command) in commands {
+            if control.lock().stopped {
+                break 'driver;
+            }
             tables.command(&control, op, command);
         }
         for (op, result) in results {
@@ -1294,6 +1317,9 @@ fn drive(control: Arc<Control>) {
             active |= tables.poll_socket(id, &control);
         }
         for op in rotated(&tables.dns, scan) {
+            if control.lock().stopped {
+                break 'driver;
+            }
             if let Some(result) = tables.dns.get_mut(&op).and_then(dns::Query::poll) {
                 let query = tables.dns.remove(&op).expect("polled query exists");
                 control.lock().pending_dns -= 1;
@@ -1471,6 +1497,7 @@ enum Metric {
     Alpn,
     Protocol,
     Peer,
+    Authorized,
 }
 
 fn snapshot(reactor: &Reactor, id: Id, kind: Kind, listener: bool) -> Option<Arc<Snapshot>> {
@@ -1608,12 +1635,16 @@ pub(super) fn install<'js>(
         })
     })?;
     register("tlsConnect", |args, c| {
+        let opts = args.opts(2)?;
+        if !absent(&opts.value("localAddress")?) || !absent(&opts.value("localPort")?) {
+            return Err(UNSUPPORTED.throw(args.0));
+        }
         Ok(Cmd::Connect {
             id: c.id().map_err(|e| e.throw(args.0))?,
             host: host_name(args)?,
             port: args.port(1, false)?,
             family: 0,
-            tls: Some(tls::Client::parse(&args.opts(2)?, c)?),
+            tls: Some(tls::Client::parse(&opts, c)?),
         })
     })?;
     register("tlsListen", |args, c| {
@@ -1628,10 +1659,14 @@ pub(super) fn install<'js>(
         })
     })?;
     register("tlsUpgrade", |args, c| {
+        let opts = args.opts(1)?;
+        if !absent(&opts.value("localAddress")?) || !absent(&opts.value("localPort")?) {
+            return Err(UNSUPPORTED.throw(args.0));
+        }
         Ok(Cmd::Upgrade {
             old: args.id()?,
             id: c.id().map_err(|e| e.throw(args.0))?,
-            tls: tls::Client::parse(&args.opts(1)?, c)?,
+            tls: tls::Client::parse(&opts, c)?,
         })
     })?;
     for (kind, read, write, end, accept) in [
@@ -1679,6 +1714,7 @@ pub(super) fn install<'js>(
         ("tlsGetAlpnProtocol", Kind::Tls, false, Metric::Alpn),
         ("tlsGetProtocol", Kind::Tls, false, Metric::Protocol),
         ("tlsGetPeerCertificate", Kind::Tls, false, Metric::Peer),
+        ("tlsGetAuthorized", Kind::Tls, false, Metric::Authorized),
     ] {
         let reactor = reactor.clone();
         host.set(
@@ -1692,8 +1728,25 @@ pub(super) fn install<'js>(
                     Metric::Alpn => json!(snapshot.alpn),
                     Metric::Protocol => json!(snapshot.protocol),
                     Metric::Peer => snapshot.peer.clone().unwrap_or(Json::Null),
+                    Metric::Authorized => json!(snapshot.authorized),
                 };
                 ctx.json_parse(value.to_string())
+            })?,
+        )?;
+    }
+    for (name, listener) in [("tlsSocketSetRef", false), ("tlsServerSetRef", true)] {
+        let reactor = reactor.clone();
+        host.set(
+            name,
+            Function::new(ctx.clone(), move |id: Id, refed: bool| {
+                update(
+                    &reactor,
+                    id,
+                    Some(Kind::Tls),
+                    listener,
+                    Update::Ref(!refed),
+                    false,
+                );
             })?,
         )?;
     }
@@ -1786,6 +1839,66 @@ mod tests {
     use super::*;
 
     // Embedders may deny host workers even without the virtual module loader.
+    #[test]
+    fn parked_tcp_read_survives_delivery_budget_pressure_while_writes_progress() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut socket = Socket::new(listener.accept().unwrap().0).unwrap();
+        let control = Control {
+            state: Mutex::new(State::default()),
+            wake: Condvar::new(),
+            workers: Condvar::new(),
+            ids: Arc::new(AtomicU32::new(1)),
+            queue: Arc::new(CompletionQueue::new()),
+            cap: QUANTUM + 16,
+        };
+        let id = control.id().unwrap();
+        control.lock().sockets.insert(
+            id,
+            Meta {
+                kind: Kind::Tcp,
+                slot: Slot {
+                    parked: Some(1),
+                    writes: 1,
+                    ..Slot::default()
+                },
+            },
+        );
+        socket.read = Some(1);
+        let pressure = control.reserve(32).unwrap();
+        assert!(control.reserve(QUANTUM).is_err());
+        socket.writes.push_back(Write::Data(
+            2,
+            b"ping".to_vec(),
+            0,
+            control.reserve(4).unwrap(),
+        ));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !socket.writes.is_empty() {
+            assert!(socket.poll(id, &control).unwrap());
+            assert!(Instant::now() < deadline);
+        }
+        assert_eq!(socket.read, Some(1));
+        let mut received = [0; 4];
+        peer.read_exact(&mut received).unwrap();
+        assert_eq!(&received, b"ping");
+        peer.write_all(b"pong").unwrap();
+        assert!(socket.poll(id, &control).unwrap());
+        assert_eq!(socket.read, Some(1));
+
+        drop(pressure);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while socket.read.is_some() {
+            socket.poll(id, &control).unwrap();
+            assert!(Instant::now() < deadline);
+            thread::sleep(POLL);
+        }
+        assert_eq!(control.lock().sockets[&id].slot.parked, None);
+        assert_eq!(control.queue.accounted_bytes(), QUANTUM);
+    }
+
     #[test]
     fn denied_network_host_does_not_start_threads_or_read_resolver_config() {
         let runtime_context = rquickjs::Runtime::new().unwrap();

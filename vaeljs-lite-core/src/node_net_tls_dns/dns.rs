@@ -220,7 +220,7 @@ impl Query {
                 self.request.rrtype.as_u16(),
             )
             .ok();
-            Ok(response.filter(|res| valid(res, &self.request.name)))
+            Ok(response.filter(|res| valid(res, &self.request.name, self.request.rrtype)))
         })();
         match receive {
             Ok(Some(response)) => Some(rows(response, self.request.rrtype)),
@@ -234,7 +234,7 @@ impl Query {
     }
 }
 
-fn valid(response: &DnsResponse, name: &str) -> bool {
+fn valid(response: &DnsResponse, name: &str, rrtype: DnsRecordType) -> bool {
     if response.truncated
         || response.rcode > 5
         || response
@@ -246,7 +246,11 @@ fn valid(response: &DnsResponse, name: &str) -> bool {
     {
         return false;
     }
-    let mut chain = vec![name.trim_end_matches('.')];
+    let mut chain = vec![if name == "." {
+        name
+    } else {
+        name.trim_end_matches('.')
+    }];
     loop {
         let Some(owner) = chain.last() else {
             return false;
@@ -268,10 +272,16 @@ fn valid(response: &DnsResponse, name: &str) -> bool {
         }
         chain.push(target);
     }
-    response
-        .answers
-        .iter()
-        .all(|rr| chain.iter().any(|name| rr.name.eq_ignore_ascii_case(name)))
+    let terminal = chain[chain.len() - 1];
+    response.answers.iter().all(|rr| {
+        if matches!(rrtype, DnsRecordType::Any | DnsRecordType::Cname)
+            || matches!(rr.data, DnsRecordData::Cname(_))
+        {
+            chain.iter().any(|name| rr.name.eq_ignore_ascii_case(name))
+        } else {
+            rr.name.eq_ignore_ascii_case(terminal)
+        }
+    })
 }
 
 fn rows(response: DnsResponse, rrtype: DnsRecordType) -> NetResult<Json> {
@@ -295,5 +305,55 @@ fn rows(response: DnsResponse, rrtype: DnsRecordType) -> NetResult<Json> {
         Err(NetError("ENODATA", "DNS query returned no records"))
     } else {
         Ok(Json::Array(values))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vaeljs_node_core::net::DnsRecord;
+
+    #[test]
+    fn ordinary_queries_require_data_on_the_terminal_cname_owner() {
+        let record = |name: &str, kind: DnsRecordType, data| DnsRecord {
+            name: name.into(),
+            rtype: kind.as_u16(),
+            class: 1,
+            ttl: 1,
+            data,
+        };
+        let cname = |name, target: &str| {
+            record(
+                name,
+                DnsRecordType::Cname,
+                DnsRecordData::Cname(target.into()),
+            )
+        };
+        let address = |name| {
+            record(
+                name,
+                DnsRecordType::A,
+                DnsRecordData::A([192, 0, 2, 1].into()),
+            )
+        };
+        let mut response = DnsResponse {
+            id: 1,
+            rcode: 0,
+            authoritative: false,
+            truncated: false,
+            recursion_available: true,
+            answers: vec![
+                cname("Start.example", "middle.example"),
+                cname("Middle.example", "end.example"),
+                address("End.example"),
+            ],
+            authorities: vec![],
+            additionals: vec![],
+        };
+        assert!(valid(&response, "start.example.", DnsRecordType::A));
+        response.answers.push(address("middle.example"));
+        assert!(!valid(&response, "start.example", DnsRecordType::A));
+        assert!(valid(&response, "start.example", DnsRecordType::Any));
+        assert!(valid(&response, "start.example", DnsRecordType::Cname));
     }
 }
