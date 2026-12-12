@@ -6,17 +6,29 @@
 
 use vaeljs_lite_core::Runtime;
 
+#[cfg(not(target_arch = "wasm32"))]
+use vaeljs_lite_core::RuntimeOptions;
+
 fn run(source: &str) -> Result<(), vaeljs_lite_core::Error> {
     let mut runtime = Runtime::new().expect("runtime");
     runtime.run_source("memory.js", source)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn run_web_platform_probe(options: RuntimeOptions, check: &str) {
+    let probe = include_str!("../../tests/js/shared/native_web_platform.mjs");
+    let mut runtime = Runtime::with_options(options).unwrap();
+    runtime
+        .run_source("native-web-platform.mjs", &format!("{probe}\n{check}"))
+        .unwrap();
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(all(feature = "node-compat", feature = "vael-crypto"))
+))]
 #[test]
 fn native_web_platform_without_node_obeys_compile_time_crypto_availability() {
-    use vaeljs_lite_core::RuntimeOptions;
-
-    let probe = include_str!("../../tests/js/shared/native_web_platform.mjs");
     let check = if cfg!(any(feature = "vael-crypto", feature = "node-compat")) {
         "testTextEncoding(); await testWebCrypto();"
     } else {
@@ -25,10 +37,72 @@ fn native_web_platform_without_node_obeys_compile_time_crypto_availability() {
             if (name in globalThis) throw new Error(`${name} present in a text-only build`);
         }"#
     };
-    let mut runtime = Runtime::with_options(RuntimeOptions::new().with_node_compat(false)).unwrap();
-    runtime
-        .run_source("native-web-platform.mjs", &format!("{probe}\n{check}"))
-        .unwrap();
+    run_web_platform_probe(RuntimeOptions::new().with_node_compat(false), check);
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "node-compat",
+    feature = "vael-crypto"
+))]
+#[test]
+fn native_web_platform_without_node() {
+    run_web_platform_probe(
+        RuntimeOptions::new()
+            .with_node_compat(false)
+            .with_node_globals(false),
+        "await run('N');",
+    );
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "node-compat",
+    feature = "vael-crypto"
+))]
+#[test]
+fn native_web_platform_with_node_modules_only() {
+    run_web_platform_probe(
+        RuntimeOptions::new()
+            .with_node_compat(true)
+            .with_node_globals(false),
+        "await run('C');",
+    );
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "node-compat",
+    feature = "vael-crypto"
+))]
+#[test]
+fn native_web_platform_with_node_globals() {
+    run_web_platform_probe(
+        RuntimeOptions::new()
+            .with_node_compat(true)
+            .with_node_globals(true),
+        "await run('G');",
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_web_platform_text_decode_byte_limit() {
+    run_web_platform_probe(
+        RuntimeOptions::new().with_node_compat(false),
+        "await testTextDecodeByteLimit();",
+    );
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "node-compat"))]
+#[test]
+fn native_web_platform_aes_unwrap_ignores_inherited_setters() {
+    run_web_platform_probe(
+        RuntimeOptions::new()
+            .with_node_compat(true)
+            .with_node_globals(false),
+        "await testAesUnwrapHostResult();",
+    );
 }
 
 /// The canonical list this build selected, in registration order.

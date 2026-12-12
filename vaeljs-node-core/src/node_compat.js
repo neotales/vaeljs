@@ -2600,6 +2600,7 @@
                 type,
                 asymmetricKeyType: meta?.asymmetricKeyType,
                 info: meta?.info,
+                webCryptoSource: meta && ownOpt(meta, "webCryptoSource"),
                 symmetricKeySize: type === "secret" ? taByteLengthOf(stored) : undefined,
             });
         }
@@ -2653,9 +2654,17 @@
 
         static from(key) {
             const slot = webCrypto?.getCryptoKeySlot(key);
+            if (!slot) throw invalidKeyObject();
+            // Node's key operations use raw material and cannot enforce WebCrypto's
+            // extractability policy. Reject before copying a non-extractable key.
+            if (!slot.extractable) {
+                throw makeNodeError(makeTypeError, "ERR_CRYPTO_INVALID_KEY_OBJECT", "Cannot convert a non-extractable CryptoKey");
+            }
             const bytes = webCrypto?.getCryptoKeyRawBytes(key);
-            if (!slot || !bytes) throw invalidKeyObject();
-            return slot.type === "secret" ? new KeyObject(KEY_OBJECT_BRAND, "secret", bytes) : asymmetricKeyObject(bytes);
+            if (!bytes) throw invalidKeyObject();
+            return slot.type === "secret"
+                ? new KeyObject(KEY_OBJECT_BRAND, "secret", bytes, { __proto__: null, webCryptoSource: slot })
+                : asymmetricKeyObject(bytes);
         }
 
         toCryptoKey(algorithm, extractable, keyUsages) {
@@ -2669,7 +2678,7 @@
             const target = webCrypto.normalizeWebKeyTarget(name, algorithm);
             if (meta.type === "secret") {
                 const usages = webCrypto.normalizeKeyUsages(name, keyUsages, !!extractable, false);
-                return webCrypto.importKeyInternal(name, copyKeyBytes(bytes), target, !!extractable, usages);
+                return webCrypto.cryptoKeyFromSecretMaterial(bytes, name, target, !!extractable, usages, meta.webCryptoSource);
             }
             return webCrypto.makeAsymmetricCryptoKey(bytes, meta.info, name, !!extractable, keyUsages, target);
         }

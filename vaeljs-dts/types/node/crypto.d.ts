@@ -1252,7 +1252,8 @@ declare module "node:crypto" {
   export class KeyObject {
     private constructor();
     /**
-     * Convert an engine-owned Web Crypto key to a Node KeyObject.
+     * Convert an extractable, engine-owned Web Crypto key to a Node KeyObject.
+     * Throws `ERR_CRYPTO_INVALID_KEY_OBJECT` if the key is non-extractable.
      * @example
      * ```ts
      * import { KeyObject, webcrypto, type WebCryptoKeyPair } from "node:crypto";
@@ -1263,6 +1264,8 @@ declare module "node:crypto" {
     static from(key: WebCryptoKey): KeyObject;
     /**
      * Bind this key material to a Web Crypto algorithm and usage policy.
+     * Symmetric keys from `KeyObject.from()` keep their original algorithm
+     * binding and can only narrow their Web Crypto usages.
      * @example
      * ```ts
      * import { generateKeyPairSync } from "node:crypto";

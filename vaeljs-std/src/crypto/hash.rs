@@ -653,7 +653,7 @@ pub fn digest(
     Ok(hasher.finalize_encoded(encoding))
 }
 
-/// Compute a single-shot HMAC-SHA2 over `key` and `data`.
+/// Compute a single-shot HMAC over `key` and `data` using SHA-2 or legacy HMAC-SHA1.
 pub fn hmac(
     algorithm: impl Into<HmacAlgorithm>,
     key: &[u8],

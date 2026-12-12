@@ -1,4 +1,4 @@
-    function createTextEncoding(encodeUtf8, decodeUtf8) {
+    function createTextEncoding(encodeUtf8, decodeUtf8, maxDecodeBytes) {
         class TextEncoder {
             get encoding() { return "utf-8"; }
 
@@ -86,6 +86,8 @@
 
             constructor(label = "utf-8", options = {}) {
                 this.#encoding = normalizeLabel(stringCoerce(label));
+                // fatal, ignoreBOM, and stream follow Web IDL dictionary lookup,
+                // including inherited properties.
                 this.#fatal = !!options?.fatal;
                 this.#ignoreBOM = !!options?.ignoreBOM;
             }
@@ -156,15 +158,18 @@
                 let length = taByteLengthOf(bytes);
                 if (stream && length === 0) return "";
                 const pendingLength = taByteLengthOf(this.#pending);
-                if (pendingLength !== 0) {
-                    const combined = new makeUint8Array(pendingLength + length);
-                    typedArraySet(combined, this.#pending);
-                    typedArraySet(combined, bytes, pendingLength);
-                    bytes = combined;
-                    length += pendingLength;
-                    this.#pending = new makeUint8Array(0);
-                }
                 try {
+                    if (length + pendingLength > maxDecodeBytes) {
+                        throw new makeRangeError("BufferSource exceeds the byte limit");
+                    }
+                    if (pendingLength !== 0) {
+                        const combined = new makeUint8Array(pendingLength + length);
+                        typedArraySet(combined, this.#pending);
+                        typedArraySet(combined, bytes, pendingLength);
+                        bytes = combined;
+                        length += pendingLength;
+                        this.#pending = new makeUint8Array(0);
+                    }
                     let out = "";
                     if (this.#encoding === "windows-1252") {
                         for (let i = 0; i < length; i++) {

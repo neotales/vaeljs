@@ -117,12 +117,7 @@
             const arr = [];
             const len = usages.length;
             for (let i = 0; i < len; i++) {
-                objectDefineProperty(arr, i, {
-                    value: usages[i],
-                    writable: true,
-                    enumerable: true,
-                    configurable: true,
-                });
+                defineDataProp(arr, i, usages[i]);
             }
             return objectFreeze(arr);
         }
@@ -151,12 +146,7 @@
                 }
                 if (!setHas(seen, u)) {
                     setAdd(seen, u);
-                    objectDefineProperty(out, out.length, {
-                        value: u,
-                        writable: true,
-                        enumerable: true,
-                        configurable: true,
-                    });
+                    defineDataProp(out, out.length, u);
                 }
             };
             // Default array iteration must not read inherited index values.
@@ -226,6 +216,7 @@
             const desc = getOwnPropertyDescriptor(CryptoKey.prototype, prop);
             if (desc) {
                 objectDefineProperty(CryptoKey.prototype, prop, {
+                    __proto__: null,
                     get: desc.get,
                     enumerable: true,
                     configurable: false,
@@ -279,6 +270,7 @@
         function webCryptoKeyAlgorithm(algName, algorithm, raw) {
             const rawLen = taByteLengthOf(raw);
             if (algName === "HMAC") {
+                if (rawLen > MAX_HMAC_KEY_BYTES) throw webCryptoError("DataError", "HMAC key is too large");
                 const hash = algorithm.hash;
                 const length = ownOpt(algorithm, "length") ?? rawLen * 8;
                 if (length <= (rawLen - 1) * 8 || length > rawLen * 8 || length === 0) {
@@ -434,6 +426,7 @@
             if (name === "HMAC") {
                 const bits = target.length ?? (target.hash.name === "SHA-384" || target.hash.name === "SHA-512" ? 1024 : 512);
                 if (bits === 0) throw webCryptoError("OperationError", "HMAC length must be positive");
+                if (bits > MAX_HMAC_KEY_BYTES * 8) throw webCryptoError("OperationError", "HMAC key is too large");
                 return bits;
             }
             if (name === "HKDF" || name === "PBKDF2") return null;
@@ -615,6 +608,23 @@
                 typedArrayFill(raw, 0);
                 throw error;
             }
+        }
+
+        function cryptoKeyFromSecretMaterial(bytes, name, target, extractable, usages, source) {
+            if (source !== undefined) {
+                if (name !== source.algorithm.name ||
+                    (name === "HMAC" && (target.hash.name !== source.algorithm.hash.name ||
+                        (target.length !== undefined && target.length !== source.algorithm.length)))) {
+                    throw webCryptoError("InvalidAccessError", "Cannot change the original CryptoKey algorithm");
+                }
+                for (let i = 0; i < usages.length; i++) {
+                    if (!listHas(source.usages, usages[i])) {
+                        throw webCryptoError("InvalidAccessError", "Cannot widen the original CryptoKey usages");
+                    }
+                }
+                if (name === "HMAC") target.length = source.algorithm.length;
+            }
+            return importWebCryptoKey("raw", bytes, name, target, extractable, usages);
         }
 
         function webSignatureOptions(name, algorithm) {
@@ -937,7 +947,7 @@
                 if (name !== "key_ops") plain[name] = jwk[name];
             }
             const ops = [];
-            objectDefineProperty(ops, "toJSON", { value: undefined });
+            objectDefineProperty(ops, "toJSON", { __proto__: null, value: undefined });
             for (let i = 0; i < jwk.key_ops.length; i++) defineDataProp(ops, i, jwk.key_ops[i]);
             plain.key_ops = ops;
             return stringifyCryptoJson(plain);
@@ -988,5 +998,5 @@
 
         return { Crypto, CryptoKey, SubtleCrypto, webcryptoMod, bindWebDomException,
             getCryptoKeySlot, getCryptoKeyRawBytes, normalizeWebAlgName, normalizeWebKeyTarget,
-            normalizeKeyUsages, importKeyInternal, makeAsymmetricCryptoKey };
+            normalizeKeyUsages, cryptoKeyFromSecretMaterial, makeAsymmetricCryptoKey };
     }

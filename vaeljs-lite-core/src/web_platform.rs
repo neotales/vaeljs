@@ -146,6 +146,7 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, allowed: bool) -> Result<Object<'js>>
     let host = Object::new(ctx.clone())?;
     host.set("encodeUtf8", Function::new(ctx.clone(), text_encode)?)?;
     host.set("decodeUtf8", Function::new(ctx.clone(), text_decode)?)?;
+    host.set("maxTextDecodeBytes", MAX_TEXT_DECODE_BYTES)?;
     let allow_crypto = allowed && cfg!(any(feature = "node-compat", feature = "vael-crypto"));
     #[cfg(any(feature = "node-compat", feature = "vael-crypto"))]
     if allow_crypto {

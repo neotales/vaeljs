@@ -983,7 +983,7 @@ interface SubtleCrypto {
    *
    * @example
    * ```ts
-   * subtleCrypto.digest()
+   * await crypto.subtle.digest("SHA-256", new Uint8Array([1]))
    * ```
    * @since 0.0.0-alpha.14
    */
@@ -1141,7 +1141,7 @@ interface Crypto {
    *
    * @example
    * ```ts
-   * crypto.getRandomValues()
+   * crypto.getRandomValues(new Uint8Array(16))
    * ```
    * @since 0.0.0-alpha.14
    */

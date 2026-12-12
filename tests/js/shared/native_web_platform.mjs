@@ -92,6 +92,20 @@ export function testTextEncoding(Encoder = TextEncoder, Decoder = TextDecoder) {
     }
 }
 
+export async function testTextDecodeByteLimit() {
+    const cap = 64 * 1024 * 1024;
+    const input = new Uint8Array(cap + 1);
+    for (const label of ["utf-8", "utf-16le", "utf-16be", "windows-1252"]) {
+        await rejects(() => new TextDecoder(label).decode(input), "RangeError", `${label} byte cap`);
+    }
+    for (const label of ["utf-16le", "utf-16be"]) {
+        const decoder = new TextDecoder(label);
+        equal(decoder.decode(new Uint8Array([0]), stream), "", "retain one byte");
+        await rejects(() => decoder.decode(input.subarray(0, cap), stream), "RangeError", `${label} includes pending bytes`);
+        equal(decoder.decode(new Uint8Array([0])), "\0", "oversized stream leaves pending state intact");
+    }
+}
+
 // RFC 2202 §2, RFC 4231 §4.2 and RFC 4226 / RFC 6238 counters.
 const utf8Bytes = (text) => new TextEncoder().encode(text);
 const vectors = () => [
@@ -156,6 +170,83 @@ export async function testWebCrypto() {
         { name: "HMAC", hash: "SHA-1" }, true, ["sign"]), "NotSupportedError", "reject SHA-1 HMAC JWK import");
 }
 
+export async function testHmacKeySize(node) {
+    const subtle = crypto.subtle;
+    const cap = 1_048_576;
+    const algorithm = { name: "HMAC", hash: "SHA-1", length: cap * 8 };
+    const oversized = { ...algorithm, length: (cap + 1) * 8 };
+    const message = new Uint8Array([1]);
+    const usages = ["sign"];
+    const generated = await subtle.generateKey(algorithm, false, usages);
+    equal(generated.algorithm.length, cap * 8, "generated HMAC length at cap");
+    equal((await subtle.sign("HMAC", generated, message)).byteLength, 20, "sign with generated HMAC at cap");
+    await rejects(() => subtle.generateKey(oversized, false, usages),
+        "OperationError", "generated HMAC above cap");
+
+    const raw = new Uint8Array(cap + 1);
+    const converted = node.createSecretKey(raw.subarray(0, cap)).toCryptoKey(algorithm, false, usages);
+    equal(converted.algorithm.length, cap * 8, "converted HMAC length at cap");
+    equal((await subtle.sign("HMAC", converted, message)).byteLength, 20, "sign with converted HMAC at cap");
+    await rejects(() => node.createSecretKey(raw).toCryptoKey(oversized, false, usages),
+        "DataError", "converted HMAC above cap");
+    await rejects(() => subtle.importKey("raw", raw, oversized, false, usages), "DataError", "raw HMAC above cap");
+}
+
+async function testKeyObjectRestrictions(node) {
+    const subtle = crypto.subtle;
+    const algorithm = { name: "HMAC", hash: "SHA-256", length: 127 };
+    const material = new Uint8Array(16);
+    const restricted = await subtle.importKey("raw", material, algorithm, false, ["sign"]);
+    await rejects(() => node.KeyObject.from(restricted), "TypeError", "nonextractable HMAC cannot become a KeyObject");
+
+    const extractable = await subtle.importKey("raw", material, algorithm, true, ["sign"]);
+    const key = node.KeyObject.from(extractable);
+    const converted = key.toCryptoKey({ name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    equal(converted.algorithm.length, 127, "round trip retains HMAC bit length");
+    equal(converted.extractable, false, "round trip can narrow extractability");
+    await rejects(() => key.toCryptoKey({ ...algorithm, hash: "SHA-1" }, false, ["sign"]),
+        "InvalidAccessError", "round trip retains HMAC hash binding");
+    await rejects(() => key.toCryptoKey(algorithm, false, ["sign", "verify"]),
+        "InvalidAccessError", "round trip cannot widen usages");
+}
+
+async function testCryptoInternalDescriptors() {
+    const subtle = crypto.subtle;
+    const algorithm = { name: "HMAC", hash: "SHA-256" };
+    const wrappingAlgorithm = { name: "AES-GCM", iv: new Uint8Array(12) };
+    const wrappingKey = await subtle.importKey("raw", new Uint8Array(16), "AES-GCM", false, ["wrapKey"]);
+    try {
+        // An inherited accessor field must not be read during descriptor conversion.
+        Object.defineProperty(Object.prototype, "get", {
+            __proto__: null, configurable: true,
+            get() { throw new Error("internal descriptor inherited get"); },
+        });
+        const key = await subtle.importKey("raw", new Uint8Array(16), algorithm, true, ["sign"]);
+        const wrapped = await subtle.wrapKey("jwk", key, wrappingKey, wrappingAlgorithm);
+        equal(wrapped.byteLength > 0, true, "wrap JWK with independent internal descriptors");
+    } finally {
+        delete Object.prototype.get;
+    }
+}
+
+export async function testAesUnwrapHostResult() {
+    const subtle = crypto.subtle;
+    const algorithm = { name: "HMAC", hash: "SHA-256" };
+    const aes = { name: "AES-GCM", iv: new Uint8Array(12) };
+    const wrappingKey = await subtle.importKey("raw", new Uint8Array(16), "AES-GCM", false, ["wrapKey", "unwrapKey"]);
+    const key = await subtle.importKey("raw", new Uint8Array(32), algorithm, true, ["sign"]);
+    const wrapped = await subtle.wrapKey("raw", key, wrappingKey, aes);
+    let setterCalls = 0;
+    Object.defineProperty(Object.prototype, "data", { configurable: true, set() { setterCalls++; } });
+    try {
+        const unwrapped = await subtle.unwrapKey("raw", wrapped, wrappingKey, aes, algorithm, false, ["sign"]);
+        equal(unwrapped.extractable, false, "unwrapped HMAC is nonextractable");
+        equal(setterCalls, 0, "AES host result does not invoke an inherited setter");
+    } finally {
+        delete Object.prototype.data;
+    }
+}
+
 async function testModuleHmac(module, label, withAsync) {
     for (const [name, key, message, expected] of vectors()) {
         const alg = name.replace("-", ""); // Uppercase exercises ASCII case-insensitive parsing.
@@ -212,6 +303,9 @@ export async function run(profile) {
         const rawBuffer = (await import("node:buffer")).Buffer.from([65, 0, 66]);
         equal(units(rawBuffer.toString("utf16le")), "65", "Buffer still discards trailing odd bytes");
         await testModuleHmac(node, "node:crypto", false);
+        await testHmacKeySize(node);
+        await testKeyObjectRestrictions(node);
+        await testCryptoInternalDescriptors();
         const aes = await crypto.subtle.generateKey({ name: "AES-GCM", length: 128 }, false, ["encrypt", "decrypt"]);
         const iv = crypto.getRandomValues(new Uint8Array(12));
         const encrypted = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, aes, utf8Bytes("extended"));

@@ -161,6 +161,7 @@ pub(super) fn bootstrap(allow_crypto: bool) -> &'static str {
                 __proto__: null,
                 encodeUtf8: ops.op_web_encode_utf8,
                 decodeUtf8: ops.op_web_decode_utf8,
+                maxTextDecodeBytes: {MAX_TEXT_DECODE_BYTES},
                 randomBytes: ops.op_web_random_bytes,
                 digest: ops.op_web_digest,
                 hmac: ops.op_web_hmac,

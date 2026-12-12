@@ -98,7 +98,7 @@
     }
 
     function installWebPlatform(host, allowCrypto) {
-        const encoding = createTextEncoding(host.encodeUtf8, host.decodeUtf8);
+        const encoding = createTextEncoding(host.encodeUtf8, host.decodeUtf8, host.maxTextDecodeBytes);
         defineGlobal("TextEncoder", encoding.TextEncoder);
         defineGlobal("TextDecoder", encoding.TextDecoder);
 

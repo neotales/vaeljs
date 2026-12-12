@@ -2827,6 +2827,8 @@ fn host_crypto_cipher_final<'js>(ctx: Ctx<'js>, handle: u32) -> Result<Object<'j
     drop(state);
     let (data, auth_tag) = res?;
     let obj = Object::new(ctx.clone())?;
+    // Cipher output can contain private key material; never run inherited setters.
+    obj.set_prototype(None)?;
     obj.set("data", TypedArray::<u8>::new_copy(ctx.clone(), &data)?)?;
     if let Some(tag) = auth_tag {
         obj.set("authTag", TypedArray::<u8>::new_copy(ctx, &tag[..])?)?;
