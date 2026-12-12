@@ -1,3 +1,211 @@
+    // Route at the shared host boundary: callbacks, promises, streams and
+    // filtered cp all use these hooks. A reserved path never reaches a disk op.
+    const hasNpmFs = hasOwn(host, "fsIsNpmPath") && typeof host.fsIsNpmPath === "function";
+    const isNpmFsPath = hasNpmFs ? host.fsIsNpmPath : () => false;
+    const npmFsError = (code, message) => makeNodeError(makeError, code, message);
+    const npmFsReadOnly = () => {
+        throw npmFsError("EROFS", "npm package filesystem is read-only");
+    };
+    function guardNpmMutation(path) {
+        if (isNpmFsPath(path)) npmFsReadOnly();
+    }
+    const { fsMod, fsPromisesMod, toFsPath } = ((host) => {
+    if (hasNpmFs) {
+        const asPromise = async (fn, args) => reflectApplyIntrinsic(fn, undefined, args);
+        function route(name, virtual, virtualAsync = null) {
+            const syncName = `fs${name}Sync`;
+            const asyncName = `fs${name}Async`;
+            const sync = host[syncName];
+            const asyncOp = host[asyncName];
+            host[syncName] = (...args) => reflectApplyIntrinsic(
+                isNpmFsPath(args[0]) ? virtual : sync, undefined, args,
+            );
+            // Async readFile selects its own native hook to unwrap the
+            // private snapshot without awaiting a guest-visible byte view.
+            if (typeof asyncOp === "function" && virtualAsync !== false) {
+                const runVirtual = virtualAsync === null
+                    ? (args) => asPromise(virtual, args)
+                    : (args) => reflectApplyIntrinsic(virtualAsync, undefined, args);
+                host[asyncName] = (...args) => isNpmFsPath(args[0])
+                    ? runVirtual(args)
+                    : reflectApplyIntrinsic(asyncOp, undefined, args);
+            }
+        }
+        const stat = (meta) => ({
+            __proto__: null,
+            size: meta.size ?? 0,
+            isFile: meta.size !== null,
+            isDirectory: meta.size === null,
+            isSymbolicLink: false,
+            mode: meta.size === null ? 0o40555 : 0o100444,
+        });
+        const canonical = (meta) => `/__vael_npm__/${meta.path}`;
+        function list(path, recursive) {
+            const base = canonical(host.fsNpmStat(path));
+            const entries = host.fsNpmReaddir(path, recursive);
+            for (let i = 0; i < entries.length; i++) {
+                const { path: relative, directory } = entries[i];
+                const slash = bootProtos.stringLastIndexOfIntrinsic(relative, "/");
+                entries[i] = {
+                    __proto__: null,
+                    name: stringSlice(relative, slash + 1),
+                    relativePath: relative,
+                    parentPath: slash < 0 ? base : `${base}/${stringSlice(relative, 0, slash)}`,
+                    isFile: !directory,
+                    isDirectory: directory,
+                    isSymbolicLink: false,
+                };
+            }
+            return entries;
+        }
+        route("ReadFile", host.fsNpmRead, false);
+        route("Stat", (path) => stat(host.fsNpmStat(path)));
+        route("Exists", (path) => {
+            try {
+                host.fsNpmStat(path);
+                return true;
+            } catch (error) {
+                if (error.code === "ENOENT" || error.code === "ENOTDIR") return false;
+                throw error;
+            }
+        });
+        route("Realpath", (path) => canonical(host.fsNpmStat(path)));
+        route("Access", (path, mode) => {
+            if ((mode & ~7) !== 0) throw npmFsError("EINVAL", "invalid access mode flags");
+            const meta = host.fsNpmStat(path);
+            if ((mode & 2) || ((mode & 1) && meta.size !== null)) {
+                throw npmFsError("EACCES", "npm virtual path does not allow requested access");
+            }
+        });
+        route("Readdir", (path) => list(path, false));
+        route("ReaddirRecursive", (path) => list(path, true));
+        route("Readlink", (path) => {
+            host.fsNpmStat(path);
+            throw npmFsError("EINVAL", "npm virtual path is not a symlink");
+        });
+        const mutators = ["WriteFile", "Utimes", "Mkdir", "Rm", "Unlink", "Mkdtemp",
+            "Truncate", "Chmod", "Chown", "Lchmod", "Lchown", "Lutimes"];
+        for (let i = 0; i < mutators.length; i++) {
+            const name = mutators[i];
+            if (typeof host[`fs${name}Sync`] === "function") route(name, npmFsReadOnly);
+        }
+        const pairOps = ["Rename", "CopyFile", "Cp", "Symlink", "Link"];
+        const suffixes = ["Sync", "Async"];
+        for (let i = 0; i < pairOps.length; i++) {
+            for (let j = 0; j < suffixes.length; j++) {
+                const name = `fs${pairOps[i]}${suffixes[j]}`;
+                const original = host[name];
+                if (typeof original !== "function") continue;
+                host[name] = (...args) => {
+                    if (isNpmFsPath(args[1]) || isNpmFsPath(args[0])) {
+                        if (j === 1) return asPromise(npmFsReadOnly, []);
+                        npmFsReadOnly();
+                    }
+                    return reflectApplyIntrinsic(original, undefined, args);
+                };
+            }
+        }
+        const watch = host.fsWatch;
+        if (typeof watch === "function") {
+            host.fsWatch = (path, options, callback) => {
+                if (isNpmFsPath(path)) throw npmFsError("ENOSYS", "cannot watch an npm virtual path");
+                return watch(path, options, callback);
+            };
+        }
+
+        // Host descriptors fit in u32. Virtual descriptors are private to
+        // this runtime and hold a verified, read-only snapshot of the file.
+        const firstVirtualFd = 0x100000000;
+        let nextFd = firstVirtualFd;
+        let openBytes = 0;
+        let openCount = 0;
+        const openFiles = new Map();
+        function reserveFile(path, flags) {
+            if (flags !== "r" && flags !== "rs" && flags !== "sr" && flags !== 0) npmFsReadOnly();
+            const meta = host.fsNpmStat(path);
+            if (meta.size === null) throw npmFsError("EISDIR", "npm virtual path is a directory");
+            if (openCount >= 256 || openBytes + meta.size > MAX_FS_READ_BYTES) {
+                throw npmFsError("EMFILE", "npm virtual descriptor budget exceeded");
+            }
+            openBytes += meta.size;
+            openCount++;
+            return meta;
+        }
+        function releaseFile(meta) {
+            openBytes -= meta.size;
+            openCount--;
+        }
+        function installFile(meta, bytes) {
+            if (taByteLengthOf(bytes) !== meta.size) {
+                throw npmFsError("EIO", "npm virtual snapshot size differs from pinned metadata");
+            }
+            const fd = nextFd++;
+            bootProtos.mapSetIntrinsic(openFiles, fd, { __proto__: null, bytes, meta, position: 0 });
+            return fd;
+        }
+        route("Open", (path, flags) => {
+            const meta = reserveFile(path, flags);
+            try {
+                return installFile(meta, host.fsNpmRead(path));
+            } catch (error) {
+                releaseFile(meta);
+                throw error;
+            }
+        }, async (path, flags) => {
+            const meta = reserveFile(path, flags);
+            try {
+                const promise = host.fsNpmReadAsync(path);
+                objectDefineProperty(promise, "constructor", { __proto__: null, value: bootProtos.NativePromise });
+                const snapshot = await promise;
+                return installFile(meta, snapshot.bytes);
+            } catch (error) {
+                releaseFile(meta);
+                throw error;
+            }
+        });
+        function routeFd(name, virtual) {
+            const syncName = `fs${name}Sync`;
+            const asyncName = `fs${name}Async`;
+            const sync = host[syncName];
+            const asyncOp = host[asyncName];
+            const run = (args) => {
+                const fd = args[0];
+                const entry = bootProtos.mapGetIntrinsic(openFiles, fd);
+                if (entry === undefined) throw npmFsError("EBADF", "invalid npm virtual descriptor");
+                return virtual(entry, fd, args[1], args[2]);
+            };
+            if (typeof sync === "function") {
+                host[syncName] = (...args) => args[0] >= firstVirtualFd
+                    ? run(args)
+                    : reflectApplyIntrinsic(sync, undefined, args);
+            }
+            if (typeof asyncOp === "function") {
+                host[asyncName] = (...args) => args[0] >= firstVirtualFd
+                    ? asPromise(run, [args])
+                    : reflectApplyIntrinsic(asyncOp, undefined, args);
+            }
+        }
+        routeFd("Read", (entry, _fd, target, position) => {
+            const start = position ?? entry.position;
+            const count = Math.max(0, Math.min(taByteLengthOf(target), entry.meta.size - start));
+            if (count === 0) return 0;
+            const source = new makeUint8Array(taBufferOf(entry.bytes), taByteOffsetOf(entry.bytes) + start, count);
+            typedArraySet(target, source);
+            if (position === null) entry.position += count;
+            return count;
+        });
+        routeFd("Fstat", (entry) => stat(entry.meta));
+        routeFd("Close", (entry, fd) => {
+            bootProtos.mapDeleteIntrinsic(openFiles, fd);
+            releaseFile(entry.meta);
+        });
+        routeFd("Fsync", () => {});
+        routeFd("Fdatasync", () => {});
+        routeFd("Write", npmFsReadOnly);
+        routeFd("Ftruncate", npmFsReadOnly);
+        routeFd("Fchmod", npmFsReadOnly);
+    }
+
     function isUint8ArrayPath(value) {
         if (value instanceof makeUint8Array) return true;
         try {
@@ -586,6 +794,7 @@
 
     function rmdirSyncImpl(path, options) {
         const resolved = toFsPath(path);
+        guardNpmMutation(resolved);
         const opts = parseRmdirOptions(options);
         // Sync retryDelay is not a sleep. The isolate has no sync yield, so
         // retries run immediately instead of busy-spinning. Async rmdir waits
@@ -614,6 +823,7 @@
 
     async function rmdirAsyncImpl(path, options) {
         const resolved = toFsPath(path);
+        guardNpmMutation(resolved);
         const opts = parseRmdirOptions(options);
         const attempts = opts.recursive ? opts.maxRetries + 1 : 1;
         let lastErr;
@@ -739,6 +949,8 @@
         cpSync(src, dest, options) {
             const srcPath = toFsPath(src);
             const destPath = toFsPath(dest);
+            guardNpmMutation(srcPath);
+            guardNpmMutation(destPath);
             const { nativeOpts, filter } = normalizeCpOptions(options);
             if (filter !== null) {
                 checkCpPreflightSync(srcPath, destPath, nativeOpts);
@@ -1002,7 +1214,10 @@
         fsPromisesMod = Object.freeze({
             async readFile(path, options) {
                 const enc = readEncodingOption(options);
-                const bytes = await host.fsReadFileAsync(toFsPath(path));
+                const filename = toFsPath(path);
+                const bytes = isNpmFsPath(filename)
+                    ? (await host.fsNpmReadAsync(filename)).bytes
+                    : await host.fsReadFileAsync(filename);
                 return enc === null ? toBuffer(bytes) : host.bufferEncode(bytes, enc);
             },
             async writeFile(path, data, options) {
@@ -1089,6 +1304,8 @@
             async cp(src, dest, options) {
                 const srcPath = toFsPath(src);
                 const destPath = toFsPath(dest);
+                guardNpmMutation(srcPath);
+                guardNpmMutation(destPath);
                 const { nativeOpts, filter } = normalizeCpOptions(options);
                 if (filter !== null) {
                     await checkCpPreflightAsync(srcPath, destPath, nativeOpts);
@@ -1937,4 +2154,5 @@
     // `fs-extra` attach symbols and patch `ReadStream`/`WriteStream` on it.
     // The closures above stay private to this factory; only the facade object
     // is mutable, matching Node.
-    const fsMod = fsSyncFields;
+    return { fsMod: fsSyncFields, fsPromisesMod, toFsPath };
+    })(hasNpmFs ? { __proto__: null, ...host } : host);

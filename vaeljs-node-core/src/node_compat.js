@@ -167,6 +167,7 @@
             mapDeleteIntrinsic: fnCallBind(NativeMapCtor.prototype.delete),
             mapValuesIntrinsic: fnCallBind(NativeMapCtor.prototype.values),
             mapEntriesIntrinsic: fnCallBind(NativeMapCtor.prototype.entries),
+            stringLastIndexOfIntrinsic: fnCallBind(String.prototype.lastIndexOf),
             setAdd: NativeSetCtor.prototype.add,
             setHas: NativeSetCtor.prototype.has,
             setDelete: NativeSetCtor.prototype.delete,

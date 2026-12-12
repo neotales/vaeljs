@@ -1858,6 +1858,8 @@ impl Runtime {
         #[cfg(feature = "node-compat")]
         if node_compat {
             extensions.push(crate::node_compat::vaeljs_node_compat::init());
+            #[cfg(feature = "npm")]
+            extensions.push(crate::node_compat::vaeljs_node_npm_fs::init());
         }
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         if node_compat {
@@ -1933,6 +1935,10 @@ impl Runtime {
                 host_config.marshal_limits,
             ));
             state.put(callbacks.clone());
+            #[cfg(all(feature = "npm", feature = "node-compat"))]
+            if let Some(loader) = &runtime.loader {
+                state.put(loader.npm_handle());
+            }
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             state.put(Rc::clone(&cjs_policy));
             #[cfg(all(

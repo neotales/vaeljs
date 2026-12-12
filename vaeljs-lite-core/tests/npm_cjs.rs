@@ -16,6 +16,8 @@ use vaeljs_npm::{
     CasStore, DEFAULT_REGISTRY_ORIGIN, LockedPackage, Lockfile, NpmLimits, TarballIngestor,
 };
 
+include!("../../vaeljs-core/tests/support/npm_fs_json_cases.rs");
+
 fn write_file(root: &Path, relative: &str, content: &str) -> PathBuf {
     let path = root.join(relative);
     if let Some(parent) = path.parent() {
@@ -2588,11 +2590,9 @@ fn create_require_directory_anchor_denies_foreign_instance_directory() {
                 "main.mjs",
                 r#"
 import {createRequire} from 'node:module';
-import {fileURLToPath} from 'node:url';
 import {dirname} from 'node:path';
 const req = createRequire(import.meta.url);
-const foreignUrl = req.resolve("anchor-foreign");
-const foreignDir = dirname(fileURLToPath(foreignUrl));
+const foreignDir = dirname(req.resolve("anchor-foreign"));
 let denied = false;
 try { createRequire(foreignDir + '/'); } catch (err) { denied = err && err.code === 'ERR_UNSUPPORTED'; }
 if (!denied) throw Error('foreign instance directory anchor was accepted');

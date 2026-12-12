@@ -1661,6 +1661,40 @@ fn host_url_domain_to_unicode<'js>(ctx: Ctx<'js>, domain_val: Value<'js>) -> Res
     domain_to_unicode(&domain).map_err(|e| throw_core_error(&ctx, e))
 }
 
+#[cfg(feature = "npm")]
+pub(super) struct NpmFsLoader(pub Rc<crate::npm_loader::NpmLoader>);
+
+// SAFETY: the loader has no QuickJS-lifetime-bound fields.
+#[cfg(feature = "npm")]
+unsafe impl<'js> JsLifetime<'js> for NpmFsLoader {
+    type Changed<'to> = Self;
+}
+
+#[cfg(feature = "npm")]
+fn with_npm_fs_entry<T>(
+    ctx: &Ctx<'_>,
+    path: &str,
+    operation: impl FnOnce(
+        vaeljs_npm::virtual_fs::VirtualEntry<'_>,
+    ) -> std::result::Result<T, vaeljs_npm::virtual_fs::VirtualFsError>,
+) -> Result<T> {
+    let result = ctx
+        .userdata::<NpmFsLoader>()
+        .ok_or(vaeljs_npm::virtual_fs::VirtualFsError::NotFound)
+        .and_then(|loader| loader.0.with_virtual_entry(path, operation));
+    result.map_err(|error| throw_with_code(ctx, None, Some(error.code()), &error.to_string()))
+}
+
+#[cfg(feature = "npm")]
+fn npm_fs_json<'js>(
+    ctx: &Ctx<'js>,
+    json: std::result::Result<String, serde_json::Error>,
+) -> Result<Value<'js>> {
+    let text = json
+        .map_err(|_| Exception::throw_internal(ctx, "cannot serialize npm filesystem metadata"))?;
+    ctx.json_parse(text)
+}
+
 fn host_fs_read_file_sync<'js>(ctx: Ctx<'js>, path: String) -> Result<TypedArray<'js, u8>> {
     let bytes = read_file(
         path,
@@ -3065,6 +3099,62 @@ fn host_fs_read_file_async<'js>(
             Err(err) => fs_error_outcome(ctx, err),
         },
     )
+}
+
+#[cfg(all(feature = "npm", not(target_arch = "wasm32")))]
+fn host_fs_npm_read_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let file = with_npm_fs_entry(ctx, &path, |entry| entry.file())?;
+        if file.size() > DEFAULT_MAX_FS_READ_BYTES {
+            return Err(throw_with_code(
+                ctx,
+                None,
+                Some("ERR_FS_FILE_TOO_LARGE"),
+                "npm virtual file exceeds the read limit",
+            ));
+        }
+        // Include a minimum charge for the job and its queued completion so
+        // even empty files cannot build up an unbounded queue.
+        let completions = reactor.borrow().completions_handle();
+        let reservation = completions
+            .reserve_bytes_with_cap(
+                file.size().max(4096) as usize,
+                DEFAULT_MAX_FS_READ_BYTES as usize,
+            )
+            .map_err(|_| {
+                throw_with_code(
+                    ctx,
+                    None,
+                    Some("EAGAIN"),
+                    "npm virtual read budget exceeded",
+                )
+            })?;
+        spawn_node_async(
+            ctx,
+            reactor,
+            // The completion converter owns the reservation until delivery,
+            // or until the pending job/completion is dropped.
+            move || (file.read(DEFAULT_MAX_FS_READ_BYTES as usize), reservation),
+            |ctx, (result, _reservation)| match result {
+                Ok(bytes) => {
+                    let snapshot = Object::new(ctx.clone())?;
+                    snapshot.set_prototype(None)?;
+                    snapshot.set("bytes", TypedArray::<u8>::new(ctx.clone(), bytes)?)?;
+                    Ok(crate::reactor::JsOutcome::Resolve(snapshot.into_value()))
+                }
+                Err(error) => Ok(crate::reactor::JsOutcome::Reject(make_error_value(
+                    ctx,
+                    None,
+                    Some(error.code()),
+                    &error.to_string(),
+                )?)),
+            },
+        )
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -6975,6 +7065,43 @@ pub(super) fn install<'js>(
         Function::new(ctx.clone(), host_url_domain_to_unicode)?,
     )?;
 
+    #[cfg(feature = "npm")]
+    {
+        host.set(
+            "fsIsNpmPath",
+            Function::new(ctx.clone(), |path: String| {
+                vaeljs_node_core::url::npm_fs_path(&path).is_some()
+            })?,
+        )?;
+        host.set(
+            "fsNpmRead",
+            Function::new(ctx.clone(), |ctx: Ctx<'js>, path: String| {
+                let bytes = with_npm_fs_entry(&ctx, &path, |entry| {
+                    entry.file()?.read(DEFAULT_MAX_FS_READ_BYTES as usize)
+                })?;
+                TypedArray::<u8>::new(ctx, bytes)
+            })?,
+        )?;
+        host.set(
+            "fsNpmStat",
+            Function::new(ctx.clone(), |ctx: Ctx<'js>, path: String| {
+                let metadata = with_npm_fs_entry(&ctx, &path, |entry| Ok(entry.metadata()))?;
+                npm_fs_json(&ctx, serde_json::to_string(&metadata))
+            })?,
+        )?;
+        host.set(
+            "fsNpmReaddir",
+            Function::new(
+                ctx.clone(),
+                |ctx: Ctx<'js>, path: String, recursive: bool| {
+                    let entries =
+                        with_npm_fs_entry(&ctx, &path, |entry| entry.read_dir(recursive))?;
+                    npm_fs_json(&ctx, serde_json::to_string(&entries))
+                },
+            )?,
+        )?;
+    }
+
     host.set(
         "fsReadFileSync",
         Function::new(ctx.clone(), host_fs_read_file_sync)?,
@@ -7221,6 +7348,10 @@ pub(super) fn install<'js>(
 
         bind_reactor!("fsReadFileAsync", |ctx, r, path: String| {
             host_fs_read_file_async(ctx, r, path)
+        });
+        #[cfg(feature = "npm")]
+        bind_reactor!("fsNpmReadAsync", |ctx, r, path: String| {
+            host_fs_npm_read_async(ctx, r, path)
         });
         bind_reactor!(
             "fsWriteFileAsync",

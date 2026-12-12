@@ -2045,6 +2045,16 @@ impl FileLoader {
         name: &str,
         url: &Url,
     ) -> Result<Module<'js, Declared>> {
+        if url.query() == Some(vaeljs_npm::resolver::JSON_ROOT_FACADE_QUERY) {
+            let mut file_url = url.clone();
+            file_url.set_query(None);
+            if let Some(state) = ctx.userdata::<crate::npm_cjs::NpmCjsRuntime>() {
+                state.policy.mint_facade(name);
+                state.policy.mint_facade(file_url.as_str());
+            }
+            let source = vaeljs_module_policy::render_cjs_facade(file_url.as_str(), &[]);
+            return Module::declare(ctx.clone(), name, source);
+        }
         let (file, bytes) = self
             .npm
             .load_classified(url)
@@ -2213,9 +2223,12 @@ impl FileLoader {
     fn read_attribute_bytes(&self, canonical: &str) -> Result<(Vec<u8>, Option<String>, String)> {
         #[cfg(feature = "npm")]
         if canonical.starts_with("npm://") {
-            let url = Url::parse(canonical).map_err(|error| {
+            let mut url = Url::parse(canonical).map_err(|error| {
                 Error::new_loading_message(display_specifier(canonical), error.to_string())
             })?;
+            if url.query() == Some(vaeljs_npm::resolver::JSON_ROOT_FACADE_QUERY) {
+                url.set_query(None);
+            }
             let bytes = self.npm.read_pinned_bytes(&url).map_err(|reason| {
                 Error::new_loading_message(display_specifier(canonical), reason)
             })?;
