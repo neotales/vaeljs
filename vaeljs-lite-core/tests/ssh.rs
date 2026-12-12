@@ -1303,6 +1303,12 @@ expectCode("VAEL_SSH_CLOSED", () => conn.sftp.removeSync("/a"), "remove after cl
 expectCode("VAEL_SSH_CLOSED", () => conn.sftp.rmdirSync("/a"), "rmdir after close");
 expectCode("VAEL_SSH_CLOSED", () => conn.sftp.uploadSync("/a", "/b"), "upload after close");
 expectCode("VAEL_SSH_CLOSED", () => conn.sftp.downloadSync("/a", "/b"), "download after close");
+expectRange(() => conn.sftp.readFileSync("x", {{ maxBytes: 0 }}), "closed readFileSync range option");
+const invalidRead = conn.sftp.readFile("x", {{ maxBytes: 0 }});
+await invalidRead.then(
+    () => {{ throw Error("closed readFile unexpectedly resolved"); }},
+    (err) => {{ if (!(err instanceof RangeError)) throw err; }},
+);
 "#,
             port = fixture.port,
             password = js_string(TEST_PASSWORD),
@@ -1721,7 +1727,7 @@ if (!closedFailed) throw Error("sftp after close succeeded");
 
 // Async parity on the same live sshd + ssh-agent instance:
 {{
-    await using asyncConn = await connect({{
+    const connectionOptions = {{
         host: "127.0.0.1",
         port: {port},
         username: {username},
@@ -1730,7 +1736,8 @@ if (!closedFailed) throw Error("sftp after close succeeded");
         connectTimeoutMs: 5000,
         execTimeoutMs: 30000,
         sftpTimeoutMs: 15000,
-    }});
+    }};
+    await using asyncConn = await connect(connectionOptions);
     const aExec = await asyncConn.exec("printf 'lite-async-sshd'; printf 'failure' >&2; exit 42");
     if (aExec.status !== 42 || text(aExec.stdout) !== "lite-async-sshd" ||
         text(aExec.stderr) !== "failure" || aExec.stderrText() !== "failure") {{
@@ -1750,13 +1757,15 @@ if (!closedFailed) throw Error("sftp after close succeeded");
     const stderrAtLimit = "awk 'BEGIN {{ for (i=0; i<1024; i++) printf \"%8192s\", \"\" }}' >&2";
     const bounded = await asyncConn.exec("printf ok; " + stderrAtLimit);
     if (bounded.text() !== "ok" || bounded.stderr.length !== 8388608) throw Error("stderr budget");
+    const overflowConn = await connect(connectionOptions);
     try {{
-        await asyncConn.exec(stderrAtLimit + "; printf x >&2");
+        await overflowConn.exec(stderrAtLimit + "; printf x >&2");
         throw Error("expected stderr limit");
     }} catch (err) {{
-        if (err.code !== "VAEL_SSH_LIMIT" || !asyncConn.closed) throw err;
+        if (err.code !== "VAEL_SSH_LIMIT" || !overflowConn.closed) throw err;
     }}
     var disposedRef = asyncConn;
+    if (asyncConn.closed) throw Error("connection must still be open before disposal");
 }}
 if (!disposedRef.closed) throw Error("await using did not close async SshConnection");
 const explicitConn = await connect({{

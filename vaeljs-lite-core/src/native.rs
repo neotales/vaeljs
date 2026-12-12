@@ -539,6 +539,7 @@ pub(super) fn with_uint8_array_bytes<'js, T>(
 #[cfg(any(
     feature = "vael-darwin",
     feature = "vael-darwin-plist",
+    feature = "vael-ssh",
     feature = "vael-win32",
     feature = "vael-win32-pe",
     feature = "node-compat",
@@ -553,21 +554,21 @@ pub(super) fn with_uint8_array_bytes_non_shared<'js, T>(
     type_msg: &str,
     f: impl FnOnce(&[u8]) -> Result<T>,
 ) -> Result<T> {
-    with_uint8_array_bytes_ex(
-        ctx,
-        value,
-        type_msg,
-        |ctx| Exception::throw_type(ctx, "Uint8Array buffer is detached or out of bounds"),
-        |slice, is_shared| {
-            if is_shared {
-                return Err(Exception::throw_type(
-                    ctx,
-                    "SharedArrayBuffer-backed inputs are not supported",
-                ));
-            }
-            f(slice)
-        },
-    )
+    let resolved = resolve_uint8_array_buffer(ctx, value, type_msg, |ctx| {
+        Exception::throw_type(ctx, "Uint8Array buffer is detached or out of bounds")
+    })?;
+    if resolved.is_shared {
+        return Err(Exception::throw_type(
+            ctx,
+            "SharedArrayBuffer-backed inputs are not supported",
+        ));
+    }
+    // SAFETY: the resolved view keeps its backing buffer alive, its range is
+    // in bounds, and no JavaScript executes while the slice is alive.
+    let slice = unsafe {
+        &std::slice::from_raw_parts(resolved.ptr, resolved.buf_size)[resolved.offset..resolved.end]
+    };
+    f(slice)
 }
 
 #[cfg(any(
@@ -763,7 +764,6 @@ fn resolve_uint8_array_buffer<'js>(
     feature = "vael-exec",
     feature = "vael-fetch",
     feature = "vael-fs",
-    feature = "vael-ssh",
     feature = "vael-win32",
     feature = "vael-win32-pe",
     feature = "node-compat",

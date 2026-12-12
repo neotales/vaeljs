@@ -310,8 +310,8 @@ impl Connection {
     /// Queries metadata (`SSH_FXP_STAT`, following symbolic links) for `remote_path`.
     ///
     /// Pre-flight argument validation errors and SFTP protocol status errors
-    /// ([`crate::ssh::SshErrorCode::Sftp`]) leave the connection open. Fatal
-    /// transport, timeout, or channel errors close the connection fail-closed.
+    /// ([`crate::ssh::SshErrorCode::Sftp`]) leave the connection open if
+    /// cleanup succeeds. Fatal transport, timeout, or channel errors abort it.
     pub fn sftp_stat(&mut self, remote_path: &str) -> Result<SftpStat, SshError> {
         let res = sftp::stat(&mut self.active, self.sftp_timeout, remote_path);
         self.finish_sftp(res)
@@ -321,8 +321,8 @@ impl Connection {
     ///
     /// Entry count is capped at
     /// `max_entries.unwrap_or(MAX_SFTP_DIR_ENTRIES).min(MAX_SFTP_DIR_ENTRIES)`.
-    /// Exceeding the cap returns [`crate::ssh::SshErrorCode::Limit`] while closing
-    /// the SFTP channel cleanly and keeping the connection open.
+    /// Exceeding the cap returns [`crate::ssh::SshErrorCode::Limit`].
+    /// The connection stays open only if SFTP cleanup succeeds.
     pub fn sftp_read_dir(
         &mut self,
         remote_path: &str,
@@ -406,7 +406,8 @@ impl Connection {
     }
 
     /// Reads a remote file into memory without creating a local file.
-    /// `max_bytes` must be in `1..=MAX_TRANSFER_BYTES`.
+    /// `max_bytes` must be in `1..=MAX_TRANSFER_BYTES`. Success requires
+    /// explicit EOF and an acknowledged close of the remote file handle.
     pub fn sftp_read_file(&mut self, path: &str, max_bytes: u64) -> Result<Vec<u8>, SshError> {
         let result = sftp::read_file(&mut self.active, self.sftp_timeout, path, max_bytes);
         self.finish_sftp(result)
@@ -417,7 +418,8 @@ impl Connection {
         String::from_utf8(self.sftp_read_file(path, max_bytes)?).map_err(|_| SshError::InvalidUtf8)
     }
 
-    /// Writes bytes directly to a remote file. A failure after opening may leave partial data.
+    /// Writes bytes directly to a remote file. A failure after opening may
+    /// leave partial data. Success confirms handle close, not fsync.
     pub fn sftp_write_file(
         &mut self,
         path: &str,

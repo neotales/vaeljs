@@ -37,7 +37,8 @@ use vaeljs_std::ssh::{
 
 use crate::native::{
     catch_to_rejected_promise, define_own_method, define_own_prop, freeze_native, make_coded_error,
-    parse_options, resolved_promise, set_null_proto, throw_coded_error, with_uint8_array_bytes_ex,
+    parse_options, resolved_promise, set_null_proto, throw_coded_error,
+    with_uint8_array_bytes_non_shared,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::reactor::{CancelHandle, JsOutcome, WorkerPool};
@@ -747,28 +748,16 @@ fn copy_bytes<'js>(
     type_msg: &str,
     max: usize,
 ) -> Result<Vec<u8>> {
-    with_uint8_array_bytes_ex(
-        ctx,
-        value,
-        type_msg,
-        |ctx| Exception::throw_type(ctx, "Uint8Array buffer is detached or out of bounds"),
-        |slice, is_shared| {
-            if is_shared {
-                return Err(Exception::throw_type(
-                    ctx,
-                    "SharedArrayBuffer-backed Uint8Array is not supported",
-                ));
-            }
-            if slice.len() > max {
-                return Err(limit_error(ctx));
-            }
-            let mut out = Vec::new();
-            out.try_reserve_exact(slice.len())
-                .map_err(|_| limit_error(ctx))?;
-            out.extend_from_slice(slice);
-            Ok(out)
-        },
-    )
+    with_uint8_array_bytes_non_shared(ctx, value, type_msg, |slice| {
+        if slice.len() > max {
+            return Err(limit_error(ctx));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(slice.len())
+            .map_err(|_| limit_error(ctx))?;
+        out.extend_from_slice(slice);
+        Ok(out)
+    })
 }
 
 fn optional_bytes<'js>(
@@ -798,28 +787,16 @@ fn optional_secret_bytes<'js>(
     if value.is_undefined() {
         return Ok(None);
     }
-    with_uint8_array_bytes_ex(
-        ctx,
-        value,
-        type_msg,
-        |ctx| Exception::throw_type(ctx, "Uint8Array buffer is detached or out of bounds"),
-        |slice, is_shared| {
-            if is_shared {
-                return Err(Exception::throw_type(
-                    ctx,
-                    "SharedArrayBuffer-backed Uint8Array is not supported",
-                ));
-            }
-            if slice.len() > max {
-                return Err(limit_error(ctx));
-            }
-            let mut out = Zeroizing::new(Vec::new());
-            out.try_reserve_exact(slice.len())
-                .map_err(|_| limit_error(ctx))?;
-            out.extend_from_slice(slice);
-            Ok(Some(out))
-        },
-    )
+    with_uint8_array_bytes_non_shared(ctx, value, type_msg, |slice| {
+        if slice.len() > max {
+            return Err(limit_error(ctx));
+        }
+        let mut out = Zeroizing::new(Vec::new());
+        out.try_reserve_exact(slice.len())
+            .map_err(|_| limit_error(ctx))?;
+        out.extend_from_slice(slice);
+        Ok(Some(out))
+    })
 }
 
 fn optional_bool<'js>(

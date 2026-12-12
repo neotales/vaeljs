@@ -2217,14 +2217,19 @@ async fn op_vael_ssh_sftp_memory(
     #[scoped] path: SshPathArg,
     #[scoped] request: SshMemoryTransferArg,
 ) -> SshOpOutcome {
+    // In-memory transfers validate before acquiring a connection, as in Lite.
+    let (path, transfer) = match path
+        .0
+        .and_then(validate_remote_path)
+        .and_then(|path| Ok((path, request.0?)))
+    {
+        Ok(args) => args,
+        Err(err) => return SshOpOutcome::err(err, false),
+    };
     run_async_conn_op(
         state,
         rid,
-        move || {
-            let path = validate_remote_path(path.0?)?;
-            let transfer = request.0?;
-            Ok(move |conn: &mut Connection| transfer.run(conn, &path))
-        },
+        move || Ok(move |conn: &mut Connection| transfer.run(conn, &path)),
         |result, _| SshOpOutcome::Memory(result),
     )
     .await
@@ -2238,14 +2243,18 @@ fn op_vael_ssh_sftp_memory_sync<'s>(
     path: v8::Local<'s, v8::Value>,
     request: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
-    let parsed = read_raw_path(scope, path)
+    let parsed = match read_raw_path(scope, path)
         .and_then(validate_remote_path)
-        .and_then(|path| Ok((path, MemoryTransfer::parse(scope, request)?)));
+        .and_then(|path| Ok((path, MemoryTransfer::parse(scope, request)?)))
+    {
+        Ok(args) => args,
+        Err(err) => return failure(scope, err),
+    };
     run_sync_conn_op(
         scope,
         state,
         rid,
-        || parsed,
+        || Ok(parsed),
         |conn, (path, transfer)| transfer.run(conn, &path),
         |scope, result, _, _| result.response(scope),
     )

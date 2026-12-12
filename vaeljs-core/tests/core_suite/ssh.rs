@@ -1429,6 +1429,12 @@ if (!conn.closed) throw Error("conn.closed not true after close()");
 expectType(() => statSync(123), "closed stat non-string");
 expectType(() => readDirSync("/a", {{ badOpt: 1 }}), "closed readDir unknown option");
 expectRange(() => mkdirSync("/a", {{ mode: -1 }}), "closed mkdir range option");
+expectRange(() => conn.sftp.readFileSync("x", {{ maxBytes: 0 }}), "closed readFileSync range option");
+const invalidRead = conn.sftp.readFile("x", {{ maxBytes: 0 }});
+await invalidRead.then(
+    () => {{ throw Error("closed readFile unexpectedly resolved"); }},
+    (err) => {{ if (!(err instanceof RangeError)) throw err; }},
+);
 expectCode("VAEL_SSH_CLOSED", () => statSync(""), "closed stat empty string");
 expectCode("VAEL_SSH_CLOSED", () => statSync("/a"), "detached stat after close");
 expectCode("VAEL_SSH_CLOSED", () => readDirSync("/a"), "detached readDir after close");
@@ -1785,7 +1791,7 @@ fn sshd_and_ssh_agent_end_to_end_sftp_and_exec() {
         r#"
 import {{ connectSync }} from "vael:ssh";
 
-const conn = connectSync({{
+const connectionOptions = {{
     host: "127.0.0.1",
     port: {port},
     username: {username},
@@ -1794,7 +1800,8 @@ const conn = connectSync({{
     connectTimeoutMs: 5000,
     execTimeoutMs: 30000,
     sftpTimeoutMs: 5000,
-}});
+}};
+const conn = connectSync(connectionOptions);
 
 // exec via agentSocket auth
 const exec1 = conn.execSync("printf 'hello-v8'; printf 'warning' >&2");
@@ -1926,12 +1933,14 @@ if (conn.closed) throw Error("stat after rmdir closed connection");
 const stderrAtLimit = "awk 'BEGIN {{ for (i=0; i<1024; i++) printf \"%8192s\", \"\" }}' >&2";
 const bounded = conn.execSync("printf ok; " + stderrAtLimit);
 if (bounded.text() !== "ok" || bounded.stderr.length !== 8388608) throw Error("stderr budget");
+const overflowConn = connectSync(connectionOptions);
 try {{
-    conn.execSync(stderrAtLimit + "; printf x >&2");
+    overflowConn.execSync(stderrAtLimit + "; printf x >&2");
     throw Error("expected stderr limit");
 }} catch (err) {{
-    if (err.code !== "VAEL_SSH_LIMIT" || !conn.closed) throw err;
+    if (err.code !== "VAEL_SSH_LIMIT" || !overflowConn.closed) throw err;
 }}
+if (conn.closed) throw Error("connection must still be open before closeSync()");
 conn.closeSync();
 if (!conn.closed) throw Error("close() did not mark closed");
 let closedErr = null;
