@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -971,9 +971,11 @@ fn redirect_policy_error_rejects_locationless_3xx_in_sync_and_stream() {
 
 #[test]
 fn stream_open_is_header_first_handles_slow_ttfb_chunked_1xx_and_cancel() {
-    // 1. Slow TTFB (120ms > 50ms IO poll slice) succeeds + header-first returns before delayed chunk.
+    // 1. Slow TTFB (120ms > 50ms IO poll slice) succeeds. Gate each body
+    // chunk on client progress rather than guessing which thread runs first.
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let addr = listener.local_addr().expect("addr");
+    let (release_chunk, wait_for_release) = mpsc::channel();
     let handle = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept");
         let mut req_buf = [0u8; 2048];
@@ -983,45 +985,42 @@ fn stream_open_is_header_first_handles_slow_ttfb_chunked_1xx_and_cancel() {
         stream
             .write_all(
                 b"HTTP/1.1 103 Early Hints\r\nLink: </pre.js>\r\n\r\n\
-HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n\
-5\r\nfirst\r\n",
+HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n",
             )
             .unwrap();
         stream.flush().unwrap();
-        thread::sleep(Duration::from_millis(200));
-        let _ = stream.write_all(b"4\r\nlast\r\n0\r\n\r\n");
-        let _ = stream.flush();
+        // One-byte payloads also make read_chunk assertions independent of TCP segmentation.
+        for chunk in [b"1\r\nf\r\n".as_slice(), b"1\r\nl\r\n0\r\n\r\n"] {
+            // If the client fails, dropping its sender lets the server exit.
+            if wait_for_release.recv().is_err() {
+                return;
+            }
+            stream.write_all(chunk).unwrap();
+            stream.flush().unwrap();
+        }
     });
 
     let token = FetchCancelToken::new();
-    let t0 = Instant::now();
-    let resp = fetch_stream_open(
+    // The generous deadline bounds a regression that waits for body bytes.
+    let resp = fetch_stream_open_with_deadline(
         &format!("http://{addr}/stream"),
         &FetchOptions {
             allow_private_ips: true,
             ..Default::default()
         },
+        Instant::now() + Duration::from_secs(10),
         &token,
     )
     .expect("stream open");
-    // Headers settled BEFORE the 200ms second chunk arrived.
-    let open_elapsed = t0.elapsed();
-    assert!(
-        open_elapsed < Duration::from_millis(260),
-        "open waited for delayed body chunk: {open_elapsed:?}"
-    );
     assert_eq!(resp.status, 200);
     let mut reader = resp.body.expect("body reader present");
+    release_chunk.send(()).unwrap();
     let (first, first_eof) = reader.read_chunk(1024).unwrap();
     assert!(!first_eof);
-    assert_eq!(first, b"first");
-    assert!(
-        t0.elapsed() < Duration::from_millis(260),
-        "first chunk waited for second chunk: {:?}",
-        t0.elapsed()
-    );
+    assert_eq!(first, b"f");
+    release_chunk.send(()).unwrap();
     let (second, second_eof) = reader.read_chunk(1024).unwrap();
-    assert_eq!(second, b"last");
+    assert_eq!(second, b"l");
     if !second_eof {
         let (tail, tail_eof) = reader.read_chunk(1024).unwrap();
         assert!(tail.is_empty());
@@ -1031,23 +1030,22 @@ HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\
     assert!(after_eof.is_empty());
     assert!(done_again);
     drop(reader);
-    let _ = handle.join();
+    handle.join().unwrap();
 
-    // 2. Active cancel unblocks stalled stream read immediately.
+    // 2. Cancellation unblocks a stalled read before its deadline, while the
+    // peer is still connected and has not sent the rest of the body.
     let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind cancel");
     let addr2 = listener2.local_addr().expect("addr2");
-    let server_stop = Arc::new(AtomicBool::new(false));
-    let server_stop_bg = Arc::clone(&server_stop);
+    let (server_stop, stall_until_stop) = mpsc::channel::<()>();
     let handle2 = thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener2.accept() {
-            let mut req_buf = [0u8; 2048];
-            let _ = stream.read(&mut req_buf);
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhi");
-            let _ = stream.flush();
-            while !server_stop_bg.load(Ordering::Acquire) {
-                thread::sleep(Duration::from_millis(20));
-            }
-        }
+        let (mut stream, _) = listener2.accept().expect("accept");
+        let mut req_buf = [0u8; 2048];
+        let _ = stream.read(&mut req_buf);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nh")
+            .unwrap();
+        stream.flush().unwrap();
+        let _ = stall_until_stop.recv();
     });
 
     let token2 = FetchCancelToken::new();
@@ -1064,22 +1062,17 @@ HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\
     let mut reader2 = resp2.body.expect("reader");
     let (head, head_eof) = reader2.read_chunk(64).unwrap();
     assert!(!head_eof);
-    assert_eq!(head, b"hi");
+    assert_eq!(head, b"h");
     let token2_killer = token2.clone();
-    thread::spawn(move || {
+    let canceller = thread::spawn(move || {
         thread::sleep(Duration::from_millis(40));
         token2_killer.cancel();
     });
-    let cancel_t0 = Instant::now();
     let err = reader2.read_chunk(64).unwrap_err();
     assert_eq!(err.code(), FetchErrorCode::Cancelled);
-    assert!(
-        cancel_t0.elapsed() < Duration::from_millis(500),
-        "cancel took too long: {:?}",
-        cancel_t0.elapsed()
-    );
-    server_stop.store(true, Ordering::Release);
-    let _ = handle2.join();
+    drop(server_stop);
+    canceller.join().unwrap();
+    handle2.join().unwrap();
 }
 
 #[test]
