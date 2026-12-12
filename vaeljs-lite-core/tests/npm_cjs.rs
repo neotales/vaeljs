@@ -139,8 +139,16 @@ fn lock_one(project: &Path, name: &str, version: &str, sri: &str, tree: &str) {
 }
 
 fn run(project: &Path, cache: &Path, script: &str) -> Result<(), String> {
+    run_with_options(
+        project,
+        RuntimeOptions::new().with_npm_cache_dir(cache),
+        script,
+    )
+}
+
+fn run_with_options(project: &Path, options: RuntimeOptions, script: &str) -> Result<(), String> {
     let main = write_file(project, "main.mjs", script);
-    Runtime::with_options(RuntimeOptions::new().with_npm_cache_dir(cache))
+    Runtime::with_options(options)
         .unwrap()
         .run_file(&main)
         .map_err(|err| err.to_string())
@@ -3021,6 +3029,7 @@ if (ok !== 1 || esmOk !== 2) {
 
 #[test]
 fn reexport_discovery_budget_holds_end_to_end_when_package_meta_cache_is_saturated() {
+    const SUBDIRS_PER_SATURATOR: usize = 40;
     let project = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let cas = CasStore::new(cache.path());
@@ -3049,6 +3058,7 @@ Object.assign(exports, require("./d5/mod.js"));
             ),
             ("d1/package.json", &d_pkgs[0]),
             ("d1/mod.js", "exports.fromD1 = 1;\n"),
+            ("d1/warm.mjs", "export {};\n"),
             ("d2/package.json", &d_pkgs[1]),
             ("d2/mod.js", "exports.fromD2 = 2;\n"),
             ("d3/package.json", &d_pkgs[2]),
@@ -3060,8 +3070,8 @@ Object.assign(exports, require("./d5/mod.js"));
         ],
     );
 
-    // Two pure-ESM packages statically importing 2,100 subdirs each (= 4,200 distinct
-    // package.json SHA-256 entries > 4,096) fill PackageMetaCache fast without runtime loops.
+    // Two pure-ESM packages statically import 80 distinct subdir manifests,
+    // more than the test cache can hold.
     let build_sat = |prefix: &str, count: usize| -> Vec<(String, String)> {
         let mut out = Vec::with_capacity(count * 2 + 2);
         out.push((
@@ -3083,8 +3093,8 @@ Object.assign(exports, require("./d5/mod.js"));
         out.push(("entry.mjs".to_owned(), entry));
         out
     };
-    let sat_a_owned = build_sat("sat-e2e-a", 2100);
-    let sat_b_owned = build_sat("sat-e2e-b", 2100);
+    let sat_a_owned = build_sat("sat-e2e-a", SUBDIRS_PER_SATURATOR);
+    let sat_b_owned = build_sat("sat-e2e-b", SUBDIRS_PER_SATURATOR);
     let sat_a_refs: Vec<(&str, &str)> = sat_a_owned
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -3118,13 +3128,18 @@ Object.assign(exports, require("./d5/mod.js"));
     lock.write_atomic(&project.path().join("vael.lock"))
         .unwrap();
 
-    run(
+    run_with_options(
         project.path(),
-        cache.path(),
+        RuntimeOptions::new()
+            .with_npm_cache_dir(cache.path())
+            .with_small_package_meta_cache_for_tests(),
         r#"
-// Saturate PackageMetaCache (>4,096 distinct entries) before resolving budget-sat.
+// Saturate PackageMetaCache before attempting to prime the d1 manifest.
 import "npm:sat-e2e-a@1.0.0";
 import "npm:sat-e2e-b@1.0.0";
+// If d1 could still enter the cache, discovery would get it for free and
+// have room in the byte budget for d5. This must be a miss on a full cache.
+await import("npm:budget-sat@1.0.0/d1/warm.mjs");
 const mod = await import("npm:budget-sat@1.0.0");
 if (mod.fromD1 !== 1 || mod.fromD2 !== 2 || mod.fromD3 !== 3 || mod.fromD4 !== 4) {
   throw new Error("expected first 4 subdirs within discovery metadata budget");

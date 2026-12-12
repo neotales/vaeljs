@@ -1087,6 +1087,14 @@ impl RuntimeOptions {
         self
     }
 
+    /// Uses a fixed 64-entry npm package metadata cache for saturation tests.
+    #[cfg(feature = "npm")]
+    #[doc(hidden)]
+    pub fn with_small_package_meta_cache_for_tests(mut self) -> Self {
+        self.npm = self.npm.with_small_package_meta_cache_for_tests();
+        self
+    }
+
     /// Registers one embedder-defined [`HostModule`] for ESM `import` (and
     /// `Vael.getBuiltInModule` when its specifier uses the `vael:` scheme).
     pub fn with_host_module(mut self, module: HostModule) -> Self {

@@ -105,9 +105,25 @@ const MAX_PACKAGE_META_CACHE_ENTRIES: usize = 4_096;
 
 type PackageMetaCacheMap = HashMap<(String, u64), Arc<PackageJson>>;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct PackageMetaCache {
     entries: Arc<Mutex<PackageMetaCacheMap>>,
+    entry_limit: usize,
+}
+
+impl Default for PackageMetaCache {
+    fn default() -> Self {
+        Self::with_entry_limit(MAX_PACKAGE_META_CACHE_ENTRIES)
+    }
+}
+
+impl PackageMetaCache {
+    pub(crate) fn with_entry_limit(entry_limit: usize) -> Self {
+        Self {
+            entries: Arc::default(),
+            entry_limit,
+        }
+    }
 }
 
 impl std::fmt::Debug for PackageMetaCache {
@@ -165,7 +181,7 @@ pub(crate) fn load_package_json_cached(
     let arc = Arc::new(parsed);
     if let Some(cache) = cache
         && let Ok(mut guard) = cache.entries.lock()
-        && guard.len() < MAX_PACKAGE_META_CACHE_ENTRIES
+        && guard.len() < cache.entry_limit
     {
         guard.insert(key, Arc::clone(&arc));
     }
@@ -1220,6 +1236,12 @@ mod cjs_tests {
     use super::*;
     use crate::cas::CasStore;
     use crate::tarball::{PackageTree, TreeFileEntry};
+
+    // Pin the production resource bound independently of the small test cache.
+    #[test]
+    fn package_meta_cache_default_is_4096_entries() {
+        assert_eq!(PackageMetaCache::default().entry_limit, 4096);
+    }
 
     struct Store {
         _tmp: tempfile::TempDir,

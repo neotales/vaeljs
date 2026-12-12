@@ -1061,6 +1061,14 @@ impl ResolvedNpmGraph {
         })
     }
 
+    /// Replaces the metadata cache with an empty, fixed 64-entry cache for tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_small_package_meta_cache_for_tests(mut self) -> Self {
+        self.meta_cache = PackageMetaCache::with_entry_limit(64);
+        self
+    }
+
     /// Returns the registry origin URL used for this graph.
     pub fn registry_origin(&self) -> &str {
         &self.registry_origin

@@ -40,6 +40,7 @@ pub struct NpmOptions {
     discover_project_npmrc: bool,
     allow_project_npmrc_auth: bool,
     npmrc_home_dir: Option<PathBuf>,
+    small_package_meta_cache_for_tests: bool,
 }
 
 impl Default for NpmOptions {
@@ -54,6 +55,7 @@ impl Default for NpmOptions {
             discover_project_npmrc: true,
             allow_project_npmrc_auth: false,
             npmrc_home_dir: None,
+            small_package_meta_cache_for_tests: false,
         }
     }
 }
@@ -89,6 +91,11 @@ impl NpmOptions {
     /// Overrides the CAS cache root directory used for npm packages.
     pub fn with_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.cache_dir = Some(dir.into());
+        self
+    }
+
+    pub(crate) fn with_small_package_meta_cache_for_tests(mut self) -> Self {
+        self.small_package_meta_cache_for_tests = true;
         self
     }
 
@@ -289,12 +296,21 @@ impl NpmLoader {
         )
         .map_err(|err| err.to_string())?;
         drop(lockfiles);
-        let mut graph_slot = self.graph.borrow_mut();
-        match graph_slot.as_mut() {
-            Some(existing) => existing.merge(sub_graph),
-            None => *graph_slot = Some(sub_graph),
-        }
+        self.merge_graph(sub_graph);
         Ok(url)
+    }
+
+    fn merge_graph(&self, sub_graph: ResolvedNpmGraph) {
+        let mut graph_slot = self.graph.borrow_mut();
+        if let Some(existing) = graph_slot.as_mut() {
+            existing.merge(sub_graph);
+        } else {
+            *graph_slot = Some(if self.options.small_package_meta_cache_for_tests {
+                sub_graph.with_small_package_meta_cache_for_tests()
+            } else {
+                sub_graph
+            });
+        }
     }
 
     /// Enables or disables CommonJS facades inside `npm:` (`--no-npm-cjs`).
@@ -866,11 +882,7 @@ impl NpmLoader {
                 .map_err(|err| err.to_string())?;
         }
 
-        let mut graph_slot = self.graph.borrow_mut();
-        match graph_slot.as_mut() {
-            Some(existing) => existing.merge(sub_graph),
-            None => *graph_slot = Some(sub_graph),
-        }
+        self.merge_graph(sub_graph);
         Ok(())
     }
 }

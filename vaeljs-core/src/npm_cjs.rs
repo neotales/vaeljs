@@ -1541,9 +1541,10 @@ mod tests {
 
     // Unit test justified by code-ergonomics.md § Testing Cases 1 & 2: observes internal
     // `cas().verified_read_count()` directly on `cjs_reexport_read` after saturating
-    // the 4,096-entry `PackageMetaCache`.
+    // a small `PackageMetaCache`.
     #[test]
     fn cjs_reexport_read_performs_zero_extra_manifest_reads_when_cache_saturated() {
+        const SUBDIRS_PER_SATURATOR: usize = 40;
         let project = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
         let cas = CasStore::new(cache.path());
@@ -1585,8 +1586,8 @@ mod tests {
             }
             files
         };
-        let (a_sri, a_tree) = seed_pkg(&cas, build_sat_files("sat-a", 2100));
-        let (b_sri, b_tree) = seed_pkg(&cas, build_sat_files("sat-b", 2100));
+        let (a_sri, a_tree) = seed_pkg(&cas, build_sat_files("sat-a", SUBDIRS_PER_SATURATOR));
+        let (b_sri, b_tree) = seed_pkg(&cas, build_sat_files("sat-b", SUBDIRS_PER_SATURATOR));
 
         let mut lock = Lockfile::new();
         lock_entry(&mut lock, "target-pkg", "1.0.0", &t_sri, &t_tree);
@@ -1598,7 +1599,8 @@ mod tests {
         let npm = NpmLoader::new(
             NpmOptions::new()
                 .with_cache_dir(cache.path())
-                .with_offline(true),
+                .with_offline(true)
+                .with_small_package_meta_cache_for_tests(),
             None,
             None,
             Some(project.path().to_path_buf()),
@@ -1606,11 +1608,11 @@ mod tests {
         let referrer = Url::from_file_path(project.path().join("main.mjs"))
             .unwrap()
             .to_string();
-        // Saturate PackageMetaCache (>4,096 distinct package.json SHA-256 entries)
+        // Saturate PackageMetaCache (80 distinct subdir package.json entries)
         // BEFORE resolving target-pkg so target-pkg/package.json and
         // target-pkg/sub/package.json cannot enter the cache and remain misses.
         for pkg in ["sat-a", "sat-b"] {
-            for i in 0..2100 {
+            for i in 0..SUBDIRS_PER_SATURATOR {
                 npm.resolve_npm_specifier(&format!("npm:{pkg}@1.0.0/p{i}/index.js"), &referrer)
                     .expect("saturate cache");
             }
