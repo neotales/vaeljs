@@ -8,11 +8,11 @@ NeoLiteJS was a design reference for embedding QuickJS; no source code from
 that repository was copied into this crate. The shared module-policy code
 comes from this repository's own MIT-licensed `vaeljs-core`.
 
-## rquickjs 0.15.0 (VaelJS fork 0.15.1)
+## rquickjs 0.15.0 (VaelJS fork 0.0.0-alpha.0)
 
 Source: [`rquickjs` at `65683b3`](https://github.com/DelSkayn/rquickjs/tree/65683b3eb73a1818287357ddf2c3fddd23d281d4),
 forked in [neotales/vaeljs-quickjs](https://github.com/neotales/vaeljs-quickjs)
-and published as `vaeljs-rquickjs-core` 0.15.1 and `vaeljs-quickjs-sys` 0.15.1.
+and published as `vaeljs-rquickjs-core` 0.0.0-alpha.0 and `vaeljs-quickjs-sys` 0.0.0-alpha.0.
 
 Copyright (c) 2020 Mees Delzenne
 Copyright (c) 2025 Rquickjs Contributors
@@ -47,7 +47,7 @@ SOFTWARE.
 ## QuickJS-NG 0.18.0
 
 Source: <https://github.com/quickjs-ng/quickjs>, vendored by `rquickjs-sys`
-0.15.0 and patched in `vaeljs-quickjs-sys` 0.15.1.
+0.15.0 and patched in `vaeljs-quickjs-sys` 0.0.0-alpha.0.
 
 Copyright (c) 2017-2026 Fabrice Bellard
 Copyright (c) 2017-2024 Charlie Gordon

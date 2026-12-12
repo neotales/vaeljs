@@ -22,7 +22,7 @@ cargo add vaeljs-lite-core --no-default-features
 
 ## What you can do 🔧
 
-**Embed and run a module file synchronously.** `Runtime::new` constructs a local-only QuickJS-NG runtime with zero `tokio`, zero `hyper`, and zero V8/`deno_core`. Lite uses the published `vaeljs-rquickjs-core 0.15.1` and `vaeljs-quickjs-sys 0.15.1` crates from the [VaelJS QuickJS fork](https://github.com/neotales/vaeljs-quickjs), which fixes top-level await module settlement and rejection order, and RegExp `/v` parsing. See `examples/embed.rs` (`cargo run -p vaeljs-lite-core --example embed -- examples/hello.js`).
+**Embed and run a module file synchronously.** `Runtime::new` constructs a local-only QuickJS-NG runtime with zero `tokio`, zero `hyper`, and zero V8/`deno_core`. Lite uses the published `vaeljs-rquickjs-core 0.0.0-alpha.0` and `vaeljs-quickjs-sys 0.0.0-alpha.0` crates from the [VaelJS QuickJS fork](https://github.com/neotales/vaeljs-quickjs), which fixes top-level await module settlement and rejection order, and RegExp `/v` parsing. See `examples/embed.rs` (`cargo run -p vaeljs-lite-core --example embed -- examples/hello.js`).
 
 ```rust,no_run
 use vaeljs_lite_core::Runtime;

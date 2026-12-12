@@ -61,7 +61,7 @@ for optional built-in lookups that work across runtimes.
 
 | Feature | `vjs` (`vaeljs`) | `vjs-lite` (`vaeljs-lite`) |
 | --- | --- | --- |
-| **JS Engine** | V8 (`deno_core 0.413.0`) | QuickJS-NG (`vaeljs-rquickjs-core 0.15.1`) |
+| **JS Engine** | V8 (`deno_core 0.413.0`) | QuickJS-NG (`vaeljs-rquickjs-core 0.0.0-alpha.0`) |
 | **Rust `Vael.engine`** | `"vael"` | `"vael-lite"` |
 | **Erasable `.ts` / `.mts` / `.vts`** | Yes (`deno_ast`) | Yes (`deno_ast`, opt-outable) |
 | **Async I/O, Timers & Server** | Yes (Tokio + Hyper + `vael:http` / `vael:db` / `vael:cron`) | Zero-Tokio `HostReactor` + `WorkerPool` + native timers (`vael:{fetch,ssh,archive,crypto,exec}`, `vael:test { timeout }`, `node:{timers*,fs/promises,zlib,crypto,child_process}`; no `vael:http`/`cron` or default `vael:db`) |

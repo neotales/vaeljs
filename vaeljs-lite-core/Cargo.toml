@@ -223,7 +223,7 @@ vaeljs-remote = { workspace = true, optional = true }
 vaeljs-std = { workspace = true, optional = true }
 # Keep the `rquickjs` import name. Lite needs the fork's core loader and
 # filesystem resolution helpers, not the rquickjs facade.
-rquickjs = { package = "vaeljs-rquickjs-core", version = "=0.15.1", default-features = false, features = ["loader", "std"] }
+rquickjs = { package = "vaeljs-rquickjs-core", version = "=0.0.0-alpha.0", default-features = false, features = ["loader", "std"] }
 serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
 unicode-segmentation = { workspace = true, optional = true }
