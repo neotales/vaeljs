@@ -239,8 +239,11 @@ const server = tls.createServer({cert, key, ca:cert, requestCert:true, maxVersio
 await once(server.listen(0, "127.0.0.1"), "listening");
 const opts = {host:"127.0.0.1", port:server.address().port, ca:cert, maxVersion:"TLSv1.2"};
 const handshakeError = once(server, "tlsClientError");
+// The peer can close while the client's TLS flight is still being written.
+// The server must report the TLS rejection; the client's kernel can report
+// an aborted, reset, or broken connection before it delivers the alert.
 await rejects(once(tls.connect(opts), "secureConnect"),
-    e => ["ERR_TLS_HANDSHAKE_FAILED", "EPIPE", "ECONNRESET"].includes(e.code));
+    e => ["ERR_TLS_HANDSHAKE_FAILED", "EPIPE", "ECONNRESET", "ECONNABORTED"].includes(e.code));
 strictEqual((await handshakeError)[0].code, "ERR_TLS_HANDSHAKE_FAILED");
 const accepted = once(server, "secureConnection");
 const client = tls.connect({...opts, cert, key});
