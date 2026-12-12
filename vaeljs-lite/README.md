@@ -36,6 +36,12 @@ Arguments after the script path go to `node:process`'s `argv`, including any
 literal `--` there (as in Node.js and Deno). With inline code, use
 `vjs-lite -e '…' -- --flag value`; the separator itself is not passed to the script.
 
+For a manifest task or `package.json` script, use `vjs-lite tasks run <name> [args...]`
+or `vjs-lite tasks <name> [args...]`. A task named `run` takes precedence over the
+alias. Arguments are appended literally to the target task's final command
+unless the task uses positional references such as `$1` or `${2}`. Dependencies
+receive no arguments.
+
 **Run async and synchronous SSH commands and SFTP transfers (`vael:ssh`).** `vjs-lite` provides both async (`await connect` / `await conn.exec` / `conn.sftp.*`, `[Symbol.asyncDispose]()`) via the zero-Tokio `HostReactor` and synchronous (`connectSync` / `execSync` / `conn.sftp.*Sync`, `[Symbol.dispose]()`) surfaces with mandatory `hostKey` or `knownHosts` verification:
 
 ```ts
