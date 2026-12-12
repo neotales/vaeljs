@@ -57,6 +57,12 @@ pub mod specifier;
 pub mod tarball;
 pub(crate) mod workspace_install;
 
+/// Fixtures for workspace tests; not part of the supported resolver API.
+#[cfg(feature = "test-support")]
+pub mod test_support {
+    pub use crate::resolver::test_support::with_small_package_meta_cache;
+}
+
 pub use semver as npm_semver;
 
 pub use cas::{CasDigest, CasError, CasStore, sha256_hex};

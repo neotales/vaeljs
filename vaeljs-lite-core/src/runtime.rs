@@ -1088,9 +1088,13 @@ impl RuntimeOptions {
     }
 
     /// Uses a fixed 64-entry npm package metadata cache for saturation tests.
-    #[cfg(feature = "npm")]
-    #[doc(hidden)]
-    pub fn with_small_package_meta_cache_for_tests(mut self) -> Self {
+    #[cfg(all(
+        test,
+        feature = "npm",
+        feature = "node-compat",
+        not(target_arch = "wasm32")
+    ))]
+    pub(crate) fn with_small_package_meta_cache_for_tests(mut self) -> Self {
         self.npm = self.npm.with_small_package_meta_cache_for_tests();
         self
     }

@@ -42,6 +42,7 @@ pub struct NpmOptions {
     discover_project_npmrc: bool,
     allow_project_npmrc_auth: bool,
     npmrc_home_dir: Option<PathBuf>,
+    #[cfg(all(test, feature = "node-compat", not(target_arch = "wasm32")))]
     small_package_meta_cache_for_tests: bool,
 }
 
@@ -57,6 +58,7 @@ impl Default for NpmOptions {
             discover_project_npmrc: true,
             allow_project_npmrc_auth: false,
             npmrc_home_dir: None,
+            #[cfg(all(test, feature = "node-compat", not(target_arch = "wasm32")))]
             small_package_meta_cache_for_tests: false,
         }
     }
@@ -96,6 +98,7 @@ impl NpmOptions {
         self
     }
 
+    #[cfg(all(test, feature = "node-compat", not(target_arch = "wasm32")))]
     pub(crate) fn with_small_package_meta_cache_for_tests(mut self) -> Self {
         self.small_package_meta_cache_for_tests = true;
         self
@@ -311,11 +314,13 @@ impl NpmLoader {
         if let Some(existing) = graph_slot.as_mut() {
             existing.merge(sub_graph);
         } else {
-            *graph_slot = Some(if self.options.small_package_meta_cache_for_tests {
-                sub_graph.with_small_package_meta_cache_for_tests()
+            #[cfg(all(test, feature = "node-compat", not(target_arch = "wasm32")))]
+            let sub_graph = if self.options.small_package_meta_cache_for_tests {
+                vaeljs_npm::test_support::with_small_package_meta_cache(sub_graph)
             } else {
                 sub_graph
-            });
+            };
+            *graph_slot = Some(sub_graph);
         }
     }
 

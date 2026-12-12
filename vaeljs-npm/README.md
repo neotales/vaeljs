@@ -97,6 +97,7 @@ fn main() -> Result<(), vaeljs_npm::CasError> {
 | Feature | Default | What It Enables |
 | --- | --- | --- |
 | `network` | No | Enables `vaeljs-remote/network` and `RemoteNpmRegistry::new` over `ureq` + `rustls` |
+| `test-support` | No | Internal cache-saturation fixture support for the engine crates' tests. |
 
 ## Limitations
 

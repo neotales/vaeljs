@@ -139,16 +139,8 @@ fn lock_one(project: &Path, name: &str, version: &str, sri: &str, tree: &str) {
 }
 
 fn run(project: &Path, cache: &Path, script: &str) -> Result<(), String> {
-    run_with_options(
-        project,
-        RuntimeOptions::new().with_npm_cache_dir(cache),
-        script,
-    )
-}
-
-fn run_with_options(project: &Path, options: RuntimeOptions, script: &str) -> Result<(), String> {
     let main = write_file(project, "main.mjs", script);
-    Runtime::with_options(options)
+    Runtime::with_options(RuntimeOptions::new().with_npm_cache_dir(cache))
         .unwrap()
         .run_file(&main)
         .map_err(|err| err.to_string())
@@ -3025,131 +3017,6 @@ if (ok !== 1 || esmOk !== 2) {
 "#,
     )
     .expect("regex after ternary ? must pass CJS and ESM guards");
-}
-
-#[test]
-fn reexport_discovery_budget_holds_end_to_end_when_package_meta_cache_is_saturated() {
-    const SUBDIRS_PER_SATURATOR: usize = 40;
-    let project = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
-    let cas = CasStore::new(cache.path());
-
-    let pad = " ".repeat(1000 * 1024);
-    let d_pkgs: Vec<String> = (1..=5)
-        .map(|k| format!(r#"{{"_id":"d{k}","type":"commonjs","_pad":"{pad}"}}"#))
-        .collect();
-
-    let (t_sri, t_tree) = seed(
-        &cas,
-        &[
-            (
-                "package.json",
-                r#"{"name":"budget-sat","version":"1.0.0","main":"index.js"}"#,
-            ),
-            (
-                "index.js",
-                r#"
-Object.assign(exports, require("./d1/mod.js"));
-Object.assign(exports, require("./d2/mod.js"));
-Object.assign(exports, require("./d3/mod.js"));
-Object.assign(exports, require("./d4/mod.js"));
-Object.assign(exports, require("./d5/mod.js"));
-"#,
-            ),
-            ("d1/package.json", &d_pkgs[0]),
-            ("d1/mod.js", "exports.fromD1 = 1;\n"),
-            ("d1/warm.mjs", "export {};\n"),
-            ("d2/package.json", &d_pkgs[1]),
-            ("d2/mod.js", "exports.fromD2 = 2;\n"),
-            ("d3/package.json", &d_pkgs[2]),
-            ("d3/mod.js", "exports.fromD3 = 3;\n"),
-            ("d4/package.json", &d_pkgs[3]),
-            ("d4/mod.js", "exports.fromD4 = 4;\n"),
-            ("d5/package.json", &d_pkgs[4]),
-            ("d5/mod.js", "exports.fromD5 = 5;\n"),
-        ],
-    );
-
-    // Two pure-ESM packages statically import 80 distinct subdir manifests,
-    // more than the test cache can hold.
-    let build_sat = |prefix: &str, count: usize| -> Vec<(String, String)> {
-        let mut out = Vec::with_capacity(count * 2 + 2);
-        out.push((
-            "package.json".to_owned(),
-            format!(
-                r#"{{"name":"{prefix}","version":"1.0.0","type":"module","exports":"./entry.mjs"}}"#
-            ),
-        ));
-        let mut entry = String::new();
-        for i in 0..count {
-            entry.push_str(&format!("import \"./g{i}/m.mjs\";\n"));
-            out.push((
-                format!("g{i}/package.json"),
-                format!(r#"{{"name":"{prefix}-g{i}","type":"module"}}"#),
-            ));
-            out.push((format!("g{i}/m.mjs"), "export const x = 1;\n".to_owned()));
-        }
-        entry.push_str("export const ok = 1;\n");
-        out.push(("entry.mjs".to_owned(), entry));
-        out
-    };
-    let sat_a_owned = build_sat("sat-e2e-a", SUBDIRS_PER_SATURATOR);
-    let sat_b_owned = build_sat("sat-e2e-b", SUBDIRS_PER_SATURATOR);
-    let sat_a_refs: Vec<(&str, &str)> = sat_a_owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    let sat_b_refs: Vec<(&str, &str)> = sat_b_owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    let (a_sri, a_tree) = seed(&cas, &sat_a_refs);
-    let (b_sri, b_tree) = seed(&cas, &sat_b_refs);
-
-    let mut lock = vaeljs_npm::Lockfile::new();
-    for (name, sri, tree) in [
-        ("budget-sat", t_sri, t_tree),
-        ("sat-e2e-a", a_sri, a_tree),
-        ("sat-e2e-b", b_sri, b_tree),
-    ] {
-        lock.specifiers
-            .insert(format!("{name}@1.0.0"), format!("{name}@1.0.0"));
-        lock.packages.insert(
-            format!("{name}@1.0.0"),
-            vaeljs_npm::LockedPackage {
-                version: "1.0.0".to_owned(),
-                integrity: sri,
-                tree_sha256: Some(tree),
-                tarball_url: format!("https://registry.npmjs.org/{name}/-/1.0.0.tgz"),
-                dependencies: Default::default(),
-            },
-        );
-    }
-    lock.write_atomic(&project.path().join("vael.lock"))
-        .unwrap();
-
-    run_with_options(
-        project.path(),
-        RuntimeOptions::new()
-            .with_npm_cache_dir(cache.path())
-            .with_small_package_meta_cache_for_tests(),
-        r#"
-// Saturate PackageMetaCache before attempting to prime the d1 manifest.
-import "npm:sat-e2e-a@1.0.0";
-import "npm:sat-e2e-b@1.0.0";
-// If d1 could still enter the cache, discovery would get it for free and
-// have room in the byte budget for d5. This must be a miss on a full cache.
-await import("npm:budget-sat@1.0.0/d1/warm.mjs");
-const mod = await import("npm:budget-sat@1.0.0");
-if (mod.fromD1 !== 1 || mod.fromD2 !== 2 || mod.fromD3 !== 3 || mod.fromD4 !== 4) {
-  throw new Error("expected first 4 subdirs within discovery metadata budget");
-}
-if ("fromD5" in mod) {
-  throw new Error("expected d5 skipped after discovery metadata budget cap");
-}
-"#,
-    )
-    .expect("first 4 subdirs must pass and d5 must be skipped after discovery budget even with cache saturated");
 }
 
 #[cfg(feature = "node-compat")]

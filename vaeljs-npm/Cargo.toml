@@ -19,6 +19,7 @@ categories = ["development-tools", "config", "encoding"]
 # tarball ingestion, and offline/mock graph resolution.
 default = []
 network = ["vaeljs-remote/network"]
+test-support = []
 
 [dependencies]
 base64.workspace = true
