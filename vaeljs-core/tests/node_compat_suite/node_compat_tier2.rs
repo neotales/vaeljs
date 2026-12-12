@@ -2701,7 +2701,7 @@ mod http2_tier2 {
         }
     }
 
-    fn h2_constants_and_fail_closed_script() -> &'static str {
+    fn h2_constants_and_listen_script() -> &'static str {
         r#"
 import assert from "node:assert/strict";
 import http2 from "node:http2";
@@ -2765,10 +2765,14 @@ assert.throws(() => http2.getUnpackedSettings(Buffer.from([0, 1])), /multiple of
 
 const httpServer = http2.createServer();
 assert.ok(httpServer instanceof http2.Http2Server);
-assert.throws(() => httpServer.listen(0), /not implemented/i);
+await new Promise((resolve, reject) => {
+    httpServer.once("error", reject);
+    httpServer.listen(0, "127.0.0.1", resolve);
+});
+assert.ok(httpServer.address().port > 0);
+await new Promise((resolve, reject) => httpServer.close(error => error ? reject(error) : resolve()));
 const secureServer = http2.createSecureServer({});
 assert.ok(secureServer instanceof http2.Http2SecureServer);
-assert.throws(() => secureServer.listen(0), /not implemented/i);
 assert.throws(() => http2.performServerHandshake(), /not implemented/i);
 
 assert.equal(typeof http2.Http2ServerRequest, "function");
@@ -2805,9 +2809,67 @@ headerSession.destroy();
     }
 
     #[test]
-    fn v8_node_http2_constants_settings_and_server_fail_closed() {
+    fn v8_node_http2_constants_settings_and_server_listen() {
         assert_eq!(
-            run_js(h2_constants_and_fail_closed_script()).expect("http2 constants test"),
+            run_js(h2_constants_and_listen_script()).expect("http2 constants test"),
+            None
+        );
+    }
+
+    const SERVER_SCRIPT: &str = include_str!("../../../tests/js/fixtures/node_http2_server.js");
+
+    #[test]
+    fn v8_node_http2_server_multiplexes_and_streams_h2c() {
+        assert_eq!(
+            run_js(&format!("{SERVER_SCRIPT}\nawait withDeadline(plaintext);"))
+                .expect("h2c server"),
+            None
+        );
+    }
+
+    #[test]
+    fn v8_node_http2_server_negotiates_h2_and_optional_http1() {
+        let (cert, key) = generate_localhost_cert();
+        let key = serde_json::to_string(&key).expect("key JSON");
+        let cert = serde_json::to_string(&cert).expect("cert JSON");
+        assert_eq!(
+            run_js(&format!(
+                "{SERVER_SCRIPT}\nawait withDeadline(phase => secure({key}, {cert}, phase));"
+            ))
+            .expect("TLS h2 server"),
+            None
+        );
+    }
+
+    #[test]
+    fn v8_node_http2_server_bounds_listeners_and_cancels_handshakes() {
+        assert_eq!(
+            run_js(&format!(
+                "{SERVER_SCRIPT}\nawait withDeadline(listenerLifecycle);"
+            ))
+            .expect("HTTP/2 server lifecycle"),
+            None
+        );
+    }
+
+    #[test]
+    fn v8_node_http2_server_stream_lifecycle_and_backpressure() {
+        assert_eq!(
+            run_js(&format!(
+                "{SERVER_SCRIPT}\nawait withDeadline(streamLifecycle);"
+            ))
+            .expect("HTTP/2 stream lifecycle"),
+            None
+        );
+    }
+
+    #[test]
+    fn v8_node_http1_server_bounds_and_aborts_request_bodies() {
+        assert_eq!(
+            run_js(&format!(
+                "{SERVER_SCRIPT}\nawait withDeadline(plaintextHttp1);"
+            ))
+            .expect("HTTP/1 request lifecycle"),
             None
         );
     }

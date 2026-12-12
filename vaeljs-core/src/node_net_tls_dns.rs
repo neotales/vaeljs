@@ -33,7 +33,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use vaeljs_node_core::net::{
     DnsRecordData, DnsRecordType, build_dns_query, ip_in_range, ip_in_subnet, is_ip,
@@ -96,6 +96,16 @@ pub(crate) struct ServerAddressInfo {
     port: u16,
 }
 
+impl From<SocketAddr> for ServerAddressInfo {
+    fn from(addr: SocketAddr) -> Self {
+        Self {
+            address: addr.ip().to_string(),
+            family: if addr.is_ipv4() { "IPv4" } else { "IPv6" },
+            port: addr.port(),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct NetSocketEntry {
     reader: Arc<AsyncMutex<Option<NetReadHalf>>>,
@@ -137,6 +147,7 @@ struct TlsSocketEntry {
     protocol: Option<String>,
     peer_cert_der: Option<Vec<u8>>,
     cancel: watch::Sender<bool>,
+    _fallback_admission: Option<Arc<OwnedSemaphorePermit>>,
 }
 
 enum TlsAcceptEvent {
@@ -1245,6 +1256,7 @@ pub(crate) fn build_tls_client_config(
 fn insert_tls_stream(
     inner: &Arc<NetInner>,
     tls_stream: TlsStream<TcpStream>,
+    fallback_admission: Option<OwnedSemaphorePermit>,
 ) -> Result<u32, NetOpError> {
     let (tcp_ref, conn) = tls_stream.get_ref();
     let addr = tcp_socket_addr_info(tcp_ref);
@@ -1273,6 +1285,7 @@ fn insert_tls_stream(
         protocol,
         peer_cert_der,
         cancel,
+        _fallback_admission: fallback_admission.map(Arc::new),
     };
     let mut map = inner
         .tls_sockets
@@ -1283,6 +1296,32 @@ fn insert_tls_stream(
     }
     map.insert(id, entry);
     Ok(id)
+}
+
+#[cfg(feature = "node-http2")]
+pub(crate) fn register_accepted_tls_stream(
+    state: &Rc<RefCell<OpState>>,
+    stream: tokio_rustls::server::TlsStream<TcpStream>,
+    admission: OwnedSemaphorePermit,
+) -> Result<u32, NetOpError> {
+    insert_tls_stream(
+        &net_state(state),
+        TlsStream::Server(stream),
+        Some(admission),
+    )
+}
+
+#[cfg(feature = "node-http2")]
+pub(crate) fn build_http2_tls_server_config(
+    mut opts: TlsListenOpts,
+    allow_http1: bool,
+) -> Result<rustls::ServerConfig, NetOpError> {
+    let mut protocols = vec!["h2".to_owned()];
+    if allow_http1 {
+        protocols.push("http/1.1".to_owned());
+    }
+    opts.alpn_protocols = Some(protocols);
+    build_tls_server_config(opts)
 }
 
 #[op2]
@@ -1324,7 +1363,7 @@ pub(crate) async fn op_node_tls_connect(
             )
         })?;
 
-    insert_tls_stream(&inner, TlsStream::Client(tls))
+    insert_tls_stream(&inner, TlsStream::Client(tls), None)
 }
 
 #[op2]
@@ -1380,23 +1419,12 @@ pub(crate) async fn op_node_tls_upgrade(
                 format!("TLS handshake failed: {e}"),
             )
         })?;
-    insert_tls_stream(&inner, TlsStream::Client(tls))
+    insert_tls_stream(&inner, TlsStream::Client(tls), None)
 }
 
-#[op2]
-pub(crate) async fn op_node_tls_listen(
-    state: Rc<RefCell<OpState>>,
-    #[string] host: String,
-    port: u16,
-    _backlog: u32,
-    #[serde] opts: TlsListenOpts,
-) -> Result<u32, NetOpError> {
-    let inner = net_state(&state);
-    check_table_cap(
-        &inner.tls_servers,
-        MAX_OPEN_TLS_SERVERS,
-        "maximum open TLS servers reached",
-    )?;
+pub(crate) fn build_tls_server_config(
+    opts: TlsListenOpts,
+) -> Result<rustls::ServerConfig, NetOpError> {
     if opts.passphrase.is_some() {
         return Err(node_err(
             "ERR_OSSL_EVP_BAD_DECRYPT",
@@ -1487,7 +1515,24 @@ pub(crate) async fn op_node_tls_listen(
     if let Some(ref alpns) = opts.alpn_protocols {
         cfg.alpn_protocols = alpns.iter().map(|s| s.as_bytes().to_vec()).collect();
     }
+    Ok(cfg)
+}
 
+#[op2]
+pub(crate) async fn op_node_tls_listen(
+    state: Rc<RefCell<OpState>>,
+    #[string] host: String,
+    port: u16,
+    _backlog: u32,
+    #[serde] opts: TlsListenOpts,
+) -> Result<u32, NetOpError> {
+    let inner = net_state(&state);
+    check_table_cap(
+        &inner.tls_servers,
+        MAX_OPEN_TLS_SERVERS,
+        "maximum open TLS servers reached",
+    )?;
+    let cfg = build_tls_server_config(opts)?;
     let listener = TcpListener::bind((host.as_str(), port))
         .await
         .map_err(|e| io_err("TLS listen failed", &e))?;
@@ -1557,7 +1602,7 @@ pub(crate) async fn op_node_tls_listen(
                     biased;
                     _ = hs_cancel.changed() => return,
                     res = tokio::time::timeout(CONNECT_TIMEOUT, acc.accept(stream)) => match res {
-                        Ok(Ok(tls)) => match insert_tls_stream(&inner_hs, TlsStream::Server(tls)) {
+                        Ok(Ok(tls)) => match insert_tls_stream(&inner_hs, TlsStream::Server(tls), None) {
                             Ok(tls_id) => TlsAcceptEvent::Stream(tls_id),
                             Err(e) => TlsAcceptEvent::Error(e),
                         },
