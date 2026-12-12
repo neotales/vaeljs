@@ -953,6 +953,7 @@ dependencies = [
  "digest 0.11.3",
  "ff",
  "group",
+ "hkdf",
  "hybrid-array",
  "pem-rfc7468",
  "pkcs8",
@@ -1205,6 +1206,15 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
+name = "hkdf"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018"
+dependencies = [
+ "hmac",
+]
 
 [[package]]
 name = "hmac"
@@ -3575,6 +3585,7 @@ name = "vaeljs-lite-core"
 version = "0.0.0-alpha.15"
 dependencies = [
  "rquickjs",
+ "rustls",
  "serde_json",
  "thiserror",
  "tokio",
@@ -3588,6 +3599,7 @@ dependencies = [
  "vaeljs-npm",
  "vaeljs-remote",
  "vaeljs-std",
+ "webpki-roots 1.0.12",
  "zeroize",
 ]
 
@@ -3616,15 +3628,34 @@ dependencies = [
 name = "vaeljs-node-core"
 version = "0.0.0-alpha.15"
 dependencies = [
+ "aes",
  "base64 0.23.1",
  "brotli",
  "crc32fast",
+ "ed25519-dalek",
  "flate2",
+ "getrandom 0.4.4",
  "idna",
+ "p256",
+ "p384",
+ "p521",
+ "pkcs8",
+ "rsa",
+ "rustix",
+ "sec1",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "sha2",
+ "signature",
+ "socket2",
+ "subtle",
  "thiserror",
  "url",
  "vaeljs-builtins",
  "vaeljs-std",
+ "x25519-dalek",
+ "zeroize",
  "zstd",
 ]
 
@@ -3694,6 +3725,7 @@ dependencies = [
  "scrypt",
  "serde",
  "serde_json",
+ "sha1 0.11.0",
  "sha2",
  "thiserror",
  "ureq",
