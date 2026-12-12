@@ -273,6 +273,7 @@ macro_rules! build_node_compat_factory {
 /// - `host.http2SessionClose(sessionId: number) -> Promise<void>` / `host.http2SessionDestroy(sessionId: number) -> Promise<void>`: Gracefully drain or immediately tear down a session.
 /// - `host.http2Request(sessionId: number, headers: [string, string][], sensitive: string[], endStream: boolean) -> Promise<number>`: Sends validated request headers and resolves the HTTP/2 stream id.
 /// - `host.http2StreamNext(sessionId: number, streamId: number) -> Promise<object>`: Yields `headers`, `response`, `data`, `trailers`, `end`, `reset`, or `error`; a discarded stream rejects with `ERR_HTTP2_STREAM_CANCEL` instead of looking like clean EOF.
+/// - `host.http2ServerStreamTerminal(sessionId: number, streamId: number) -> Promise<object | null>`: Observes a server stream reset/error independently of queued DATA, or `null` when both native drivers finish normally.
 /// - `host.http2StreamWrite(sessionId: number, streamId: number, data: Uint8Array) -> Promise<number>` / `host.http2StreamEnd` / `host.http2StreamClose(sessionId, streamId, code)`: Bounded request-body and RST_STREAM controls. Write budget is reserved before the native copy.
 /// - `host.http2StreamConsume(sessionId: number, streamId: number, bytes: number) -> Promise<void>`: Releases HTTP/2 receive credit only after JS consumes data.
 /// - `host.http2StreamRelease(sessionId: number, streamId: number) -> Promise<void>`: Drops consume/finished bookkeeping for a terminal stream.

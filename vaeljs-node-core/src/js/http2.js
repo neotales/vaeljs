@@ -1586,6 +1586,26 @@
         }
 
         // ----- streams -------------------------------------------------------
+        async function* iterateBody(stream) {
+            stream.pause();
+            let wake;
+            const notify = () => wake?.();
+            for (const event of ["readable", "end", "close", "error"]) stream.on(event, notify);
+            try {
+                while (true) {
+                    if (stream.errored) throw stream.errored;
+                    if (stream.destroyed || stream.readableEnded) return;
+                    const ready = new Promise(resolve => { wake = resolve; });
+                    const chunk = stream.read();
+                    if (chunk !== null) yield chunk;
+                    else if (!stream.destroyed && !stream.readableEnded) await ready;
+                }
+            } finally {
+                for (const event of ["readable", "end", "close", "error"]) stream.removeListener(event, notify);
+                if (!stream.destroyed && !stream.readableEnded) stream.destroy();
+            }
+        }
+
         class Http2Stream extends Duplex {
             constructor(options) {
                 super({ allowHalfOpen: true, ...(options && typeof options === "object" ? options : {}) });
@@ -1614,6 +1634,11 @@
                     paused: false,
                     restart: false,
                 });
+                // Credit raw bytes only when Readable delivers or discards them,
+                // before decoding can change the chunk's byte length.
+                this[kReadableState].consume = (chunk) => {
+                    if (chunk.byteLength > 0) this._acknowledgeBytes(chunk.byteLength);
+                };
             }
 
             get session() {
@@ -1634,24 +1659,6 @@
                 }
             }
 
-            _acknowledgeData(chunk) {
-                if (chunk === null || chunk === undefined) return;
-                let bytes;
-                if (typeof chunk === "string") {
-                    const rs = this[kReadableState];
-                    try {
-                        bytes = Buffer.byteLength(chunk, rs && rs.encoding ? rs.encoding : "utf8");
-                    } catch {
-                        bytes = chunk.length;
-                    }
-                } else if (typeof chunk.byteLength === "number") {
-                    bytes = chunk.byteLength;
-                } else {
-                    return;
-                }
-                if (bytes > 0) this._acknowledgeBytes(bytes);
-            }
-
             _acknowledgeBytes(bytes) {
                 const state = h2StreamStateOf(this);
                 const session = state.session;
@@ -1664,23 +1671,11 @@
                 ));
             }
 
-            emit(eventName, ...args) {
-                if (eventName === "data" && args.length > 0) this._acknowledgeData(args[0]);
-                return super.emit(eventName, ...args);
-            }
+            [Symbol.asyncIterator]() { return iterateBody(this); }
 
             read(size) {
-                const chunk = super.read(size);
-                if (chunk !== null && chunk !== undefined) this._acknowledgeData(chunk);
-                return chunk;
-            }
-
-            async *[Symbol.asyncIterator]() {
-                const iterator = super[Symbol.asyncIterator]();
-                for await (const chunk of iterator) {
-                    this._acknowledgeData(chunk);
-                    yield chunk;
-                }
+                h2StreamStateOf(this).readRequested = true;
+                return super.read(size);
             }
 
             _touch() {
@@ -1893,14 +1888,7 @@
                             host.http2StreamNext(h2SessionStateOf(session).id, state.sid),
                         ));
                     } catch (error) {
-                        if (state.server && error?.code === "ERR_HTTP2_STREAM_CANCEL") {
-                            if (!state.recvEnded && !this.destroyed) {
-                                this.aborted = true;
-                                state.nativeClosed = true;
-                                this.destroy();
-                            }
-                            return;
-                        }
+                        if (state.server && error?.code === "ERR_HTTP2_STREAM_CANCEL") return;
                         this.destroy(error);
                         return;
                     }
@@ -1941,32 +1929,31 @@
                     } else if (event.type === "end") {
                         state.recvEnded = true;
                         if (!this.readableEnded) this.push(null);
-                        if (!state.server) return;
-                    } else if (event.type === "reset") {
-                        state.nativeClosed = true;
-                        this.rstCode = event.code;
-                        this.aborted = true;
-                        if (event.code === 0 || event.code === 8) {
-                            this.destroy();
-                        } else {
-                            this.destroy(h2Error(
-                                "ERR_HTTP2_STREAM_ERROR",
-                                `HTTP/2 stream reset with code ${event.code}`,
-                            ));
-                        }
                         return;
-                    } else if (event.type === "error") {
-                        state.nativeClosed = true;
-                        if (typeof event.reason === "number") this.rstCode = event.reason;
-                        this.destroy(h2Error(
-                            event.code || "ERR_HTTP2_STREAM_ERROR",
-                            event.message || "HTTP/2 stream error",
-                        ));
+                    } else if (event.type === "reset" || event.type === "error") {
+                        destroyFromPeer(this, state, event);
                         return;
                     } else {
                         throw new Error("unknown HTTP/2 stream event type: " + String(event.type));
                     }
                 }
+            }
+        }
+
+        function destroyFromPeer(stream, state, event) {
+            if (stream.destroyed) return;
+            state.nativeClosed = true;
+            if (event.type === "reset") {
+                stream.rstCode = event.code;
+                stream.aborted = true;
+                stream.destroy(event.code === 0 || event.code === 8 ? undefined : h2Error(
+                    "ERR_HTTP2_STREAM_ERROR", `HTTP/2 stream reset with code ${event.code}`,
+                ));
+            } else {
+                if (typeof event.reason === "number") stream.rstCode = event.reason;
+                stream.destroy(h2Error(
+                    event.code || "ERR_HTTP2_STREAM_ERROR", event.message || "HTTP/2 stream error",
+                ));
             }
         }
 
@@ -2130,6 +2117,9 @@
                 if (setHas(H2_FORBIDDEN_HEADERS, name) || name === "te") {
                     throw h2Error("ERR_HTTP2_INVALID_CONNECTION_HEADERS", "Connection-specific HTTP/2 response header");
                 }
+                if (trailers && (name === "content-length" || name === "host" || name === "trailer")) {
+                    throw h2Error("ERR_HTTP2_INVALID_HEADER_VALUE", "Framing or routing header in HTTP/2 trailers");
+                }
                 const value = headers[original];
                 for (const item of arrayIsArray(value) ? value : [value]) {
                     appendHeaderPair(collector, name, stringifyH2HeaderValue(name, item));
@@ -2142,6 +2132,10 @@
             constructor() {
                 super({ autoDestroy: true, allowHalfOpen: true, decodeStrings: false });
                 h2StreamStateOf(this).server = true;
+                this.once("finish", () => {
+                    // Respect explicit pause and pull-mode readers.
+                    if (this.readableFlowing === null && !h2StreamStateOf(this).readRequested) this.resume();
+                });
             }
 
             get headersSent() {
@@ -2215,8 +2209,8 @@
                 state.finalCallback = callback;
                 if (state.waitForTrailers) {
                     state.trailersReady = true;
-                    this.emit("wantTrailers");
-                } else finishServerStream(this, []);
+                    if (!this.emit("wantTrailers")) this.sendTrailers();
+                } else finishServerStream(this, null);
             }
 
             _startPump() { return reflectApply(startStreamPump, this, []); }
@@ -2227,7 +2221,7 @@
             const state = h2StreamStateOf(stream);
             const session = state.session;
             const id = h2SessionStateOf(session).id;
-            const op = trailers.length === 0
+            const op = trailers === null
                 ? host.http2StreamEnd(id, state.sid)
                 : host.http2ServerTrailers(id, state.sid, trailers);
             const done = (error) => {
@@ -2385,6 +2379,13 @@
             stream.id = event.id;
             stream.headers = headers;
             setAdd(sessionState.streams, stream);
+            continueNative(trackSessionOp(session,
+                host.http2ServerStreamTerminal(sessionState.id, state.sid),
+            ), (event) => {
+                if (event !== null) destroyFromPeer(stream, state, event);
+            }, (error) => {
+                if (!stream.destroyed) stream.destroy(error);
+            });
             try {
                 session.emit("stream", stream, headers, event.flags);
                 server.emit("stream", stream, headers, event.flags);
@@ -2663,11 +2664,23 @@
             _read() {
                 if (!this._readingBody) {
                     this._readingBody = true;
-                    this.stream?.on("data", (chunk) => {
-                        if (!this.push(chunk)) this.stream.pause();
-                    });
+                    this.stream?.on("readable", () => this._pullBody());
                 }
-                this.stream?.resume();
+                this._pullBody();
+            }
+
+            _pullBody() {
+                while (!this.destroyed && this.stream && this.readableLength < this.readableHighWaterMark) {
+                    const chunk = this.stream.read();
+                    if (chunk === null || !this.push(chunk)) return;
+                }
+            }
+
+            [Symbol.asyncIterator]() { return iterateBody(this); }
+
+            pause() {
+                this.stream?.pause();
+                return super.pause();
             }
 
             _destroy(error, callback) {
@@ -2703,7 +2716,7 @@
                 validateH2HeaderName(name);
                 const key = name.toLowerCase();
                 const next = { ...this.#headers, [key]: value };
-                responsePairs(next, true);
+                responsePairs(next);
                 this.#headers = next;
                 return this;
             }
@@ -2746,11 +2759,14 @@
                 try {
                     if (!this.headersSent) this.writeHead(this.statusCode);
                     this.stream.end(callback);
-                    // Discard unread request data once the response is complete.
-                    if (this.stream.readableFlowing === null) this.stream.resume();
                 } catch (error) {
                     callback(error);
                 }
+            }
+
+            _destroy(error, callback) {
+                if (!this.writableFinished && this.stream && !this.stream.destroyed) this.stream.destroy();
+                callback(error);
             }
         }
 

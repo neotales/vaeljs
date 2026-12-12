@@ -519,11 +519,11 @@
                             const slice = data.subarray(pos, pos + take);
                             pos += take;
                             remaining -= take;
-                            if (take > 0) {
-                                onChunk(toBuffer(slice));
-                            }
                             if (remaining === 0) {
                                 mode = "data-cr";
+                            }
+                            if (take > 0 && onChunk(toBuffer(slice)) === false) {
+                                return data.subarray(pos);
                             }
                         } else if (mode === "data-cr") {
                             if (data[pos++] !== 13) {
@@ -580,6 +580,8 @@
             };
         }
 
+        const kRequestBodyRead = Symbol("requestBodyRead");
+
         class IncomingMessage extends Readable {
             constructor(socket) {
                 super();
@@ -600,7 +602,7 @@
                 this.statusMessage = null;
             }
 
-            _read() {}
+            _read() { this[kRequestBodyRead]?.(); }
 
             setTimeout(msecs, cb) {
                 if (this.socket && typeof this.socket.setTimeout === "function") {
@@ -1308,7 +1310,7 @@
                         if (framing.mode === "chunked") {
                             mode = "chunked";
                             chunkDecoder = createChunkedBodyDecoder(
-                                (c) => incoming.push(c),
+                                (c) => { incoming.push(c); },
                                 (leftover) => finishResponse(Boolean(leftover && leftover.length > 0)),
                                 (err) => onError(err),
                             );
@@ -1536,6 +1538,8 @@
             let chunkDecoder = null;
             let waitingForResFinish = false;
             let pausedForPipeline = false;
+            let pausedForBody = false;
+            let bodyPending = null;
             let failed = false;
 
             function pauseForPipeline() {
@@ -1548,8 +1552,62 @@
             function resumeFromPipeline() {
                 if (pausedForPipeline && !failed && !socket.destroyed && typeof socket.resume === "function") {
                     pausedForPipeline = false;
-                    socket.resume();
+                    if (!pausedForBody) socket.resume();
                 }
+            }
+
+            function pushRequestBody(chunk) {
+                if (activeReq.push(chunk)) return true;
+                pausedForBody = true;
+                socket.pause();
+                return false;
+            }
+
+            function feedChunked(bytes) {
+                const decoder = chunkDecoder;
+                const remaining = decoder.push(bytes);
+                if (pausedForBody && chunkDecoder === decoder) bodyPending = remaining;
+            }
+
+            function feedFixed(bytes) {
+                const take = Math.min(bodyRemaining, bytes.length);
+                bodyRemaining -= take;
+                if (bodyRemaining === 0) {
+                    if (take > 0) activeReq.push(toBuffer(bytes.subarray(0, take)));
+                    finishRequestBody(bytes.subarray(take));
+                } else if (take > 0) {
+                    pushRequestBody(toBuffer(bytes.subarray(0, take)));
+                }
+            }
+
+            function readRequestBody(req) {
+                if (!pausedForBody || activeReq !== req || failed || socket.destroyed) return;
+                pausedForBody = false;
+                const pending = bodyPending;
+                bodyPending = null;
+                if (pending?.length > 0) feedChunked(pending);
+                if (!pausedForBody && !pausedForPipeline && !failed && !socket.destroyed) socket.resume();
+            }
+
+            function abortActiveRequest() {
+                if (activeReq === null) return false;
+                const req = activeReq;
+                failed = true;
+                activeReq = null;
+                activeRes = null;
+                req[kRequestBodyRead] = undefined;
+                bodyMode = null;
+                chunkDecoder = null;
+                bodyPending = null;
+                header.reset();
+                req.aborted = true;
+                try {
+                    req.emit("aborted");
+                } finally {
+                    req.destroy();
+                    socket.destroy();
+                }
+                return true;
             }
 
             function failPendingOverflow() {
@@ -1584,6 +1642,7 @@
 
             function finishRequestBody(leftover) {
                 if (activeReq) {
+                    activeReq[kRequestBodyRead] = undefined;
                     activeReq.complete = true;
                     activeReq.push(null);
                 }
@@ -1652,6 +1711,7 @@
                     }
 
                     const req = new IncomingMessage(socket);
+                    req[kRequestBodyRead] = () => readRequestBody(req);
                     req.method = m[1];
                     req.url = m[2];
                     req.httpVersion = `${m[3]}.${m[4]}`;
@@ -1667,6 +1727,7 @@
                     waitingForResFinish = false;
 
                     res.once("finish", () => {
+                        if (activeReq === req && req.readableFlowing === null) req.resume();
                         if (waitingForResFinish && activeRes === res) {
                             const keep = res.shouldKeepAlive;
                             activeRes = null;
@@ -1692,30 +1753,17 @@
                     if (framing.mode === "chunked") {
                         bodyMode = "chunked";
                         chunkDecoder = createChunkedBodyDecoder(
-                            (c) => req.push(c),
+                            pushRequestBody,
                             (leftover) => finishRequestBody(leftover),
                             () => sendBadRequest(400, "Bad Request"),
                         );
-                        if (bodyStart.length > 0) chunkDecoder.push(bodyStart);
+                        if (bodyStart.length > 0) feedChunked(bodyStart);
                         if (activeReq !== null) return;
                     } else if (framing.mode === "length") {
                         bodyMode = "length";
                         bodyRemaining = framing.length;
-                        if (bodyRemaining === 0) {
-                            finishRequestBody(bodyStart);
-                        } else if (bodyStart.length > 0) {
-                            const takeLen = Math.min(bodyRemaining, bodyStart.length);
-                            bodyRemaining -= takeLen;
-                            req.push(toBuffer(bodyStart.subarray(0, takeLen)));
-                            const leftover = bodyStart.subarray(takeLen);
-                            if (bodyRemaining === 0) {
-                                finishRequestBody(leftover);
-                            } else {
-                                return;
-                            }
-                        } else {
-                            return;
-                        }
+                        feedFixed(bodyStart);
+                        if (activeReq !== null) return;
                     } else {
                         finishRequestBody(bodyStart);
                     }
@@ -1744,27 +1792,19 @@
                         pauseForPipeline();
                     }
                 } else if (bodyMode === "chunked") {
-                    chunkDecoder.push(bytes);
+                    feedChunked(bytes);
                 } else if (bodyMode === "length") {
-                    const takeLen = Math.min(bodyRemaining, bytes.length);
-                    bodyRemaining -= takeLen;
-                    if (takeLen > 0) activeReq.push(toBuffer(bytes.subarray(0, takeLen)));
-                    const leftover = bytes.subarray(takeLen);
-                    if (bodyRemaining === 0) {
-                        finishRequestBody(leftover);
-                    }
+                    feedFixed(bytes);
                 }
             });
 
             socket.on("end", () => {
-                if (activeReq && !activeReq.complete) {
-                    activeReq.complete = true;
-                    activeReq.push(null);
-                } else if (activeReq === null && activeRes === null && !socket.destroyed) {
+                if (!abortActiveRequest() && activeRes === null && !socket.destroyed) {
                     if (header.length > 0) socket.destroy();
                     else socket.end();
                 }
             });
+            socket.on("close", abortActiveRequest);
         };
 
         class HttpServer extends netMod.Server {

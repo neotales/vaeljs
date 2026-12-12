@@ -40,6 +40,8 @@
  * @since 0.0.0-alpha.14
  */
 declare module "node:http2" {
+  import { EventEmitter } from "node:events";
+
   /** Local alias so interfaces can extend the imported `node:stream` types. @since 0.0.0-alpha.14 */
   type StreamDuplex = import("node:stream").Duplex;
   /** Local alias so interfaces can extend the imported `node:stream` types. @since 0.0.0-alpha.14 */
@@ -66,8 +68,12 @@ declare module "node:http2" {
     rejectUnauthorized?: boolean;
     minVersion?: "TLSv1.2" | "TLSv1.3";
     maxVersion?: "TLSv1.2" | "TLSv1.3";
-    ALPNProtocols?: string[];
-    /** Allow HTTP/1.1 when it is negotiated or the peer did not offer ALPN. */
+    /** Ignored by the HTTP/2 listener: `allowHTTP1` determines the advertised protocols. */
+    ALPNProtocols?: readonly string[];
+    /**
+     * Advertise `h2` followed by `http/1.1` and allow HTTP/1.1 when negotiated
+     * or when the peer did not offer ALPN. By default only `h2` is advertised.
+     */
     allowHTTP1?: boolean;
   }
 
@@ -628,7 +634,7 @@ declare module "node:http2" {
    *
    * @since 0.0.0-alpha.14
    */
-  export class Http2Server<Request = Http2ServerRequest, Response = Http2ServerResponse> {
+  export class Http2Server<Request = Http2ServerRequest, Response = Http2ServerResponse> extends EventEmitter {
     readonly listening: boolean;
     /** Session timeout in milliseconds. @since 0.0.0-alpha.14 */
     timeout: number;
@@ -644,7 +650,13 @@ declare module "node:http2" {
     on(event: "session", listener: (session: ServerHttp2Session) => void): this;
     on(event: "stream", listener: (stream: ServerHttp2Stream, headers: IncomingHttpHeaders, flags: number) => void): this;
     on(event: "request", listener: (request: Request, response: Response) => void): this;
+    on(event: "error", listener: (error: Error) => void): this;
     on(event: string | symbol, listener: (...args: any[]) => void): this;
+    once(event: "session", listener: (session: ServerHttp2Session) => void): this;
+    once(event: "stream", listener: (stream: ServerHttp2Stream, headers: IncomingHttpHeaders, flags: number) => void): this;
+    once(event: "request", listener: (request: Request, response: Response) => void): this;
+    once(event: "error", listener: (error: Error) => void): this;
+    once(event: string | symbol, listener: (...args: any[]) => void): this;
     /**
      * Listens on a TCP port. Use `0` to allocate an ephemeral port.
      * @example

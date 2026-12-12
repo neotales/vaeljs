@@ -3,13 +3,12 @@
 //! The module is optional: it is compiled only with the `node-http2` feature,
 //! which implies `node-compat` (the JS module is registered only there). It is
 //! never compiled for wasm and uses the pure-Rust [`h2`] crate over [`tokio`]
-//! `TcpStream` (h2c) or `tokio_rustls` (TLS with `ALPNProtocols: ["h2"]`).
+//! `TcpStream` (h2c) or `tokio_rustls` (TLS with ALPN).
 //!
-//! It enforces per-isolate session/stream permits acquired before any I/O (so
-//! overlapping connects cannot bypass the caps), isolates bound write buffers,
-//! bounds read events and ties receive credit to downstream delivery, rejects
-//! `SharedArrayBuffer` writes at the JS boundary, and fails closed on TLS
-//! verification or ALPN negotiation.
+//! It bounds pending handshakes separately from sessions and streams, caps
+//! write buffers and read events, and ties receive credit to downstream
+//! delivery. It rejects `SharedArrayBuffer` writes at the JS boundary and
+//! fails closed on TLS verification or ALPN negotiation.
 
 #![forbid(unsafe_code)]
 
@@ -37,12 +36,16 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, on
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::node_net_tls_dns::{
-    PemOrArray, ServerAddressInfo, TlsConnectOpts, TlsListenOpts, build_tls_client_config,
-    build_tls_server_config, register_accepted_tls_stream,
+    PemOrArray, ServerAddressInfo, TlsConnectOpts, TlsListenOpts, build_http2_tls_server_config,
+    build_tls_client_config, register_accepted_tls_stream,
 };
 
 const MAX_OPEN_HTTP2_SERVERS: usize = 64;
 const MAX_OPEN_HTTP2_SESSIONS: usize = 128;
+// One reserved handshake per listener, plus an isolate-wide shared pool.
+const MAX_SHARED_PENDING_HANDSHAKES: usize = 64;
+const MAX_PENDING_HANDSHAKES_PER_LISTENER: usize = 16;
+const MAX_HTTP1_FALLBACK_CONNECTIONS: usize = 128;
 const MAX_SERVER_CONCURRENT_STREAMS: u32 = 256;
 const MAX_SERVER_EVENT_BACKLOG: usize = 32;
 const MAX_SERVER_STREAM_BACKLOG: usize = 64;
@@ -86,7 +89,12 @@ const CLOSE_FLUSH_GRACE: Duration = Duration::from_millis(50);
 /// let an abandoned JS reader hold the connection's permit indefinitely.
 const CLOSE_READ_GRACE: Duration = Duration::from_secs(1);
 
-type StreamEventReceiver = Arc<AsyncMutex<mpsc::Receiver<Http2StreamEvent>>>;
+struct StreamEvents {
+    data: AsyncMutex<mpsc::Receiver<Http2StreamEvent>>,
+    terminal: watch::Receiver<Option<Http2StreamEvent>>,
+}
+
+type StreamEventReceiver = Arc<StreamEvents>;
 
 // h2 0.4.21 queues informational heads internally before this wrapper can
 // poll them. We poll concurrently with final response delivery and enforce a
@@ -140,6 +148,7 @@ struct ConsumeState {
     flow: Option<h2::FlowControl>,
     received: u64,
     released: u64,
+    eof: bool,
 }
 
 type ConsumeRef = Arc<std::sync::Mutex<ConsumeState>>;
@@ -147,10 +156,8 @@ type ConsumeRef = Arc<std::sync::Mutex<ConsumeState>>;
 fn release_remaining(consume: &ConsumeRef) {
     if let Ok(mut state) = consume.lock() {
         let remaining = state.received.saturating_sub(state.released);
-        if remaining == 0 {
-            return;
-        }
-        if let Some(flow) = state.flow.as_mut()
+        if let Some(mut flow) = state.flow.take()
+            && remaining > 0
             && flow.release_capacity(remaining as usize).is_ok()
         {
             state.released += remaining;
@@ -163,6 +170,23 @@ fn cleanup_consume(inner: &Http2Inner, session_id: u32, stream_id: u32) {
         && let Some(consume) = map.remove(&(session_id, stream_id))
     {
         release_remaining(&consume);
+    }
+}
+
+fn retire_consumed(inner: &Http2Inner, key: (u32, u32)) {
+    if let Ok(mut map) = inner.streams_consume.lock()
+        && map.get(&key).is_some_and(|consume| {
+            let Ok(mut state) = consume.lock() else {
+                return false;
+            };
+            if !state.eof || state.received != state.released {
+                return false;
+            }
+            state.flow = None;
+            true
+        })
+    {
+        map.remove(&key);
     }
 }
 
@@ -180,6 +204,8 @@ struct Http2Inner {
     next_reservation: AtomicU32,
     server_permits: AtomicUsize,
     session_permits: AtomicUsize,
+    shared_handshakes: Arc<Semaphore>,
+    fallback_connections: Arc<Semaphore>,
     stream_permits: AtomicUsize,
     write_budget: Arc<Semaphore>,
 }
@@ -207,6 +233,8 @@ impl Default for Http2Inner {
             next_reservation: AtomicU32::new(0),
             server_permits: AtomicUsize::new(0),
             session_permits: AtomicUsize::new(0),
+            shared_handshakes: Arc::new(Semaphore::new(MAX_SHARED_PENDING_HANDSHAKES)),
+            fallback_connections: Arc::new(Semaphore::new(MAX_HTTP1_FALLBACK_CONNECTIONS)),
             stream_permits: AtomicUsize::new(0),
             write_budget: Arc::new(Semaphore::new(MAX_HTTP2_WRITE_BUDGET)),
         }
@@ -371,13 +399,16 @@ struct StreamState {
     session: std::sync::Weak<SessionShared>,
     inner: std::sync::Weak<Http2Inner>,
     cancel: watch::Sender<bool>,
-    events: Arc<AsyncMutex<mpsc::Receiver<Http2StreamEvent>>>,
+    events: StreamEventReceiver,
+    terminal: Option<watch::Sender<Option<Http2StreamEvent>>>,
+    request_method: Option<Method>,
     consume: ConsumeRef,
     close_code: AtomicU32,
     suppress_reset: AtomicBool,
     send_done: AtomicBool,
-    recv_done: AtomicBool,
+    recv_done: watch::Sender<bool>,
     cleaned: AtomicBool,
+    discard_events: AtomicBool,
     _permit: Permit,
 }
 
@@ -399,10 +430,10 @@ fn mark_stream_done(state: &Arc<StreamState>, send_done: bool, recv_done: bool) 
         state.send_done.store(true, Ordering::SeqCst);
     }
     if recv_done {
-        state.recv_done.store(true, Ordering::SeqCst);
+        state.recv_done.send_replace(true);
     }
     if state.send_done.load(Ordering::SeqCst)
-        && state.recv_done.load(Ordering::SeqCst)
+        && *state.recv_done.borrow()
         && !state.cleaned.swap(true, Ordering::SeqCst)
     {
         let session = state.session.upgrade();
@@ -411,7 +442,15 @@ fn mark_stream_done(state: &Arc<StreamState>, send_done: bool, recv_done: bool) 
         if let Some(inner) = state.inner.upgrade() {
             // Terminal stream: no reserved write chunk can still be committed.
             inner.drop_stream_reservations(state.session_id, state.id);
+            if state
+                .terminal
+                .as_ref()
+                .is_some_and(|terminal| terminal.borrow().is_some())
+            {
+                cleanup_consume(&inner, state.session_id, state.id);
+            }
             if let Ok(mut finished) = inner.finished_streams.lock()
+                && !state.discard_events.load(Ordering::SeqCst)
                 && !session.as_ref().is_some_and(|session| {
                     session.server_control.is_some() && *session.cancel.borrow()
                 })
@@ -571,7 +610,8 @@ fn io_error(error: &std::io::Error, context: &str) -> Http2OpError {
         std::io::ErrorKind::NotFound => "ENOENT",
         std::io::ErrorKind::TimedOut => "ETIMEDOUT",
         std::io::ErrorKind::BrokenPipe => "EPIPE",
-        _ => "ERR_HTTP2_STREAM_ERROR",
+        std::io::ErrorKind::UnexpectedEof => "ERR_HTTP2_UNEXPECTED_EOF",
+        _ => "EIO",
     };
     Http2OpError::new("Error", code, format!("{context}: {error}"))
 }
@@ -652,7 +692,7 @@ pub(crate) enum Http2SessionEvent {
     },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(crate) enum Http2StreamEvent {
     Headers {
@@ -682,13 +722,15 @@ pub(crate) enum Http2StreamEvent {
 }
 
 enum StreamCommand {
-    Respond(Response<()>, bool),
+    Respond(Response<()>, bool, Option<u64>),
     Write {
         data: Vec<u8>,
         budget: OwnedSemaphorePermit,
     },
-    End,
-    Trailers(HeaderMap),
+    Finish {
+        trailers: Option<HeaderMap>,
+        reply: Option<oneshot::Sender<Result<(), Http2OpError>>>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -1065,6 +1107,7 @@ async fn emit_stream_event(
 enum SendOutcome {
     Sent,
     Cancelled,
+    Closed,
     Error(h2::Error),
 }
 
@@ -1086,7 +1129,7 @@ async fn send_all(
                     match polled {
                         Some(Ok(_)) => continue,
                         Some(Err(error)) => return SendOutcome::Error(error),
-                        None => return SendOutcome::Cancelled,
+                        None => return SendOutcome::Closed,
                     }
                 }
             }
@@ -1121,7 +1164,11 @@ async fn drive_send(
     let mut sent: u64 = 0;
 
     if config.end_stream {
-        // The request headers carried END_STREAM; there is no send side to drive.
+        if config.server {
+            watch_response_reset(&mut send, &events, &state, &mut cancel, &mut session_cancel)
+                .await;
+            reset_cancelled_send(&mut send, &state, &cancel, &session_cancel);
+        }
         mark_stream_done(&state, true, false);
         return;
     }
@@ -1144,18 +1191,11 @@ async fn drive_send(
                     if let Some(expected) = config.expected_length
                         && sent + data.len() as u64 > expected
                     {
-                        let _ = emit_stream_event(
-                            &events,
-                            Http2StreamEvent::Error {
-                                code: "ERR_HTTP2_STREAM_ERROR".to_owned(),
-                                message: "request body exceeds the declared content-length".to_owned(),
-                                reason: None,
-                            },
-                            &mut cancel,
-                            &mut session_cancel,
-                        ).await;
-                        state.suppress_reset.store(true, Ordering::SeqCst);
-                        let _ = state.cancel.send(true);
+                        let event = length_error(config.server, "exceeds the declared content-length");
+                        if config.server {
+                            send.send_reset(h2::Reason::PROTOCOL_ERROR);
+                        }
+                        emit_terminal_and_cancel(&events, &state, event, &mut cancel, &mut session_cancel).await;
                         break;
                     }
                     match send_all(&mut send, &data, &mut cancel, &mut session_cancel).await {
@@ -1164,6 +1204,14 @@ async fn drive_send(
                             drop(budget);
                         }
                         SendOutcome::Cancelled => break,
+                        SendOutcome::Closed => {
+                            // h2's capacity poll can return None on a peer reset;
+                            // it does not carry the reset reason.
+                            if config.server {
+                                watch_response_reset(&mut send, &events, &state, &mut cancel, &mut session_cancel).await;
+                            }
+                            break;
+                        }
                         SendOutcome::Error(error) => {
                             if config.server {
                                 emit_terminal_and_cancel(
@@ -1187,29 +1235,36 @@ async fn drive_send(
                         }
                     }
                 }
-                Some(end @ (StreamCommand::End | StreamCommand::Trailers(_))) => {
+                Some(StreamCommand::Finish { trailers, reply }) => {
                     if let Some(expected) = config.expected_length
                         && sent != expected
                     {
-                        let _ = emit_stream_event(
-                            &events,
-                            Http2StreamEvent::Error {
-                                code: "ERR_HTTP2_STREAM_ERROR".to_owned(),
-                                message: "request body length does not match content-length".to_owned(),
-                                reason: None,
-                            },
-                            &mut cancel,
-                            &mut session_cancel,
-                        ).await;
-                        state.suppress_reset.store(true, Ordering::SeqCst);
-                        let _ = state.cancel.send(true);
+                        let event = length_error(config.server, "length does not match content-length");
+                        if config.server {
+                            send.send_reset(h2::Reason::PROTOCOL_ERROR);
+                        }
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Err(http2_err("ERR_HTTP2_STREAM_ERROR",
+                                "response body length does not match content-length")));
+                        }
+                        emit_terminal_and_cancel(&events, &state, event, &mut cancel, &mut session_cancel).await;
                         break;
                     }
-                    let result = match end {
-                        StreamCommand::Trailers(headers) => send.send_trailers(headers),
-                        _ => send.send_data(Bytes::new(), true),
+                    let result = match trailers {
+                        Some(headers) => send.send_trailers(headers),
+                        None => send.send_data(Bytes::new(), true),
                     };
-                    if let Err(error) = result {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(result.as_ref().map(|_| ())
+                            .map_err(|err| h2_error(err, "HTTP/2 response end failed")));
+                    }
+                    if config.server {
+                        if let Err(error) = result {
+                            emit_terminal_and_cancel(&events, &state, reset_event(&error), &mut cancel, &mut session_cancel).await;
+                        } else {
+                            watch_response_reset(&mut send, &events, &state, &mut cancel, &mut session_cancel).await;
+                        }
+                    } else if let Err(error) = result {
                         let _ = emit_stream_event(
                             &events,
                             Http2StreamEvent::Error {
@@ -1228,6 +1283,16 @@ async fn drive_send(
         }
     }
 
+    reset_cancelled_send(&mut send, &state, &cancel, &session_cancel);
+    mark_stream_done(&state, true, false);
+}
+
+fn reset_cancelled_send(
+    send: &mut SendStream<Bytes>,
+    state: &StreamState,
+    cancel: &watch::Receiver<bool>,
+    session_cancel: &watch::Receiver<bool>,
+) {
     if !state.suppress_reset.load(Ordering::SeqCst) {
         if *cancel.borrow() {
             send.send_reset(h2::Reason::from(state.close_code.load(Ordering::SeqCst)));
@@ -1235,7 +1300,38 @@ async fn drive_send(
             send.send_reset(h2::Reason::CANCEL);
         }
     }
-    mark_stream_done(&state, true, false);
+}
+
+fn length_error(server: bool, detail: &str) -> Http2StreamEvent {
+    let side = if server { "response" } else { "request" };
+    Http2StreamEvent::Error {
+        code: "ERR_HTTP2_STREAM_ERROR".to_owned(),
+        message: format!("{side} body {detail}"),
+        reason: server.then(|| u32::from(h2::Reason::PROTOCOL_ERROR)),
+    }
+}
+
+async fn watch_response_reset(
+    send: &mut SendStream<Bytes>,
+    events: &mpsc::Sender<Http2StreamEvent>,
+    state: &Arc<StreamState>,
+    cancel: &mut watch::Receiver<bool>,
+    session_cancel: &mut watch::Receiver<bool>,
+) {
+    let mut recv_done = state.recv_done.subscribe();
+    tokio::select! {
+        biased;
+        _ = wait_cancel(cancel) => {}
+        _ = wait_cancel(session_cancel) => {}
+        _ = wait_cancel(&mut recv_done) => {}
+        reset = std::future::poll_fn(|cx| send.poll_reset(cx)) => {
+            let event = match reset {
+                Ok(reason) => Http2StreamEvent::Reset { code: u32::from(reason) },
+                Err(error) => reset_event(&error),
+            };
+            emit_terminal_and_cancel(events, state, event, cancel, session_cancel).await;
+        }
+    }
 }
 
 fn reset_event(error: &h2::Error) -> Http2StreamEvent {
@@ -1258,9 +1354,28 @@ async fn emit_terminal_and_cancel(
     cancel: &mut watch::Receiver<bool>,
     session_cancel: &mut watch::Receiver<bool>,
 ) {
-    let _ = emit_stream_event(events, event, cancel, session_cancel).await;
+    let event = if let Some(terminal) = &state.terminal {
+        publish_terminal(terminal, event);
+        None
+    } else {
+        Some(event)
+    };
+    if let Some(event) = event {
+        let _ = emit_stream_event(events, event, cancel, session_cancel).await;
+    }
     state.suppress_reset.store(true, Ordering::SeqCst);
-    let _ = state.cancel.send(true);
+    state.cancel.send_replace(true);
+}
+
+fn publish_terminal(terminal: &watch::Sender<Option<Http2StreamEvent>>, event: Http2StreamEvent) {
+    // Retain the first terminal event without waiting for space behind DATA.
+    terminal.send_if_modified(|slot| {
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(event);
+        true
+    });
 }
 
 async fn drive_recv(
@@ -1485,21 +1600,32 @@ async fn drive_body(
     };
     match trailers {
         Ok(Some(trailers)) => {
-            let headers = match collect_headers_bounded(&trailers) {
+            let headers = match validate_trailer_names(&trailers)
+                .and_then(|()| collect_headers_bounded(&trailers))
+            {
                 Ok(headers) => headers,
                 Err(error) => {
-                    emit_terminal_and_cancel(
-                        &events,
-                        &state,
-                        Http2StreamEvent::Error {
-                            code: error.code.to_owned(),
-                            message: error.message,
-                            reason: None,
-                        },
-                        &mut cancel,
-                        &mut session_cancel,
-                    )
-                    .await;
+                    let event = Http2StreamEvent::Error {
+                        code: error.code.to_owned(),
+                        message: error.message,
+                        reason: Some(u32::from(h2::Reason::PROTOCOL_ERROR)),
+                    };
+                    if let Some(terminal) = &state.terminal {
+                        state
+                            .close_code
+                            .store(u32::from(h2::Reason::PROTOCOL_ERROR), Ordering::SeqCst);
+                        publish_terminal(terminal, event);
+                        state.cancel.send_replace(true);
+                    } else {
+                        emit_terminal_and_cancel(
+                            &events,
+                            &state,
+                            event,
+                            &mut cancel,
+                            &mut session_cancel,
+                        )
+                        .await;
+                    }
                     mark_stream_done(&state, false, true);
                     return;
                 }
@@ -1529,6 +1655,14 @@ async fn drive_body(
             .await;
             mark_stream_done(&state, false, true);
             return;
+        }
+    }
+    if state.terminal.is_some() {
+        if let Ok(mut consume) = state.consume.lock() {
+            consume.eof = true;
+        }
+        if let Some(inner) = state.inner.upgrade() {
+            retire_consumed(&inner, (state.session_id, state.id));
         }
     }
     let _ = emit_stream_event(
@@ -2159,7 +2293,8 @@ pub(crate) async fn op_node_http2_request(
     drop(send_guard);
     let stream_id = u32::from(send_stream.stream_id());
 
-    let (state, command_rx, event_tx) = register_stream(&inner, &entry, stream_id, stream_permit)?;
+    let (state, command_rx, event_tx) =
+        register_stream(&inner, &entry, stream_id, stream_permit, None)?;
     let stream_cancel_rx = state.cancel.subscribe();
     tokio::spawn(drive_send(
         send_stream,
@@ -2195,16 +2330,22 @@ fn register_stream(
     entry: &Arc<SessionShared>,
     stream_id: u32,
     stream_permit: Permit,
+    request_method: Option<Method>,
 ) -> Result<StreamDriverParts, Http2OpError> {
     let session_id = entry.id;
     let (command_tx, command_rx) = mpsc::channel(MAX_HTTP2_COMMAND_BACKLOG);
     let (event_tx, event_rx) = mpsc::channel(MAX_HTTP2_EVENT_BACKLOG);
     let (stream_cancel, _) = watch::channel(false);
-    let events = Arc::new(AsyncMutex::new(event_rx));
+    let (terminal_tx, terminal_rx) = watch::channel(None);
+    let events = Arc::new(StreamEvents {
+        data: AsyncMutex::new(event_rx),
+        terminal: terminal_rx,
+    });
     let consume: ConsumeRef = Arc::new(std::sync::Mutex::new(ConsumeState {
         flow: None,
         received: 0,
         released: 0,
+        eof: false,
     }));
     inner
         .streams_consume
@@ -2218,12 +2359,15 @@ fn register_stream(
         inner: Arc::downgrade(inner),
         cancel: stream_cancel,
         events: Arc::clone(&events),
+        terminal: entry.server_control.is_some().then_some(terminal_tx),
+        request_method,
         consume,
         close_code: AtomicU32::new(8),
         suppress_reset: AtomicBool::new(false),
         send_done: AtomicBool::new(false),
-        recv_done: AtomicBool::new(false),
+        recv_done: watch::channel(false).0,
         cleaned: AtomicBool::new(false),
+        discard_events: AtomicBool::new(false),
         _permit: stream_permit,
     });
     let stream_entry = Arc::new(StreamEntry {
@@ -2239,11 +2383,11 @@ fn register_stream(
     Ok((state, command_rx, event_tx))
 }
 
-async fn stream_next_impl(
+fn stream_events(
     inner: &Arc<Http2Inner>,
     session_id: u32,
     stream_id: u32,
-) -> Result<Http2StreamEvent, Http2OpError> {
+) -> Result<(StreamEventReceiver, bool), Http2OpError> {
     let session = session_entry(inner, session_id).ok();
     let server = session
         .as_ref()
@@ -2272,7 +2416,16 @@ async fn stream_next_impl(
             }
         },
     };
-    let mut receiver = events.lock().await;
+    Ok((events, server))
+}
+
+async fn stream_next_impl(
+    inner: &Arc<Http2Inner>,
+    session_id: u32,
+    stream_id: u32,
+) -> Result<Http2StreamEvent, Http2OpError> {
+    let (events, server) = stream_events(inner, session_id, stream_id)?;
+    let mut receiver = events.data.lock().await;
     let event = receiver.recv().await.ok_or_else(|| {
         http2_err(
             "ERR_HTTP2_STREAM_CANCEL",
@@ -2285,9 +2438,28 @@ async fn stream_next_impl(
     ) || (!server && matches!(event, Http2StreamEvent::End)))
         && let Ok(mut finished) = inner.finished_streams.lock()
     {
-        finished.remove(&finish_key);
+        finished.remove(&(session_id, stream_id));
     }
     Ok(event)
+}
+
+#[op2]
+#[serde]
+pub(crate) async fn op_node_http2_server_stream_terminal(
+    state: Rc<RefCell<OpState>>,
+    session_id: u32,
+    stream_id: u32,
+) -> Result<Option<Http2StreamEvent>, Http2OpError> {
+    let (events, _) = stream_events(&http2_state(&state), session_id, stream_id)?;
+    let mut terminal = events.terminal.clone();
+    loop {
+        if let Some(event) = terminal.borrow_and_update().clone() {
+            return Ok(Some(event));
+        }
+        if terminal.changed().await.is_err() {
+            return Ok(None);
+        }
+    }
 }
 
 #[op2]
@@ -2472,11 +2644,29 @@ pub(crate) async fn op_node_http2_stream_end(
     let inner = http2_state(&state);
     let session = session_entry(&inner, session_id)?;
     let entry = stream_entry(&session, stream_id)?;
+    finish_stream(&entry, None, session.server_control.is_some()).await
+}
+
+async fn finish_stream(
+    entry: &StreamEntry,
+    trailers: Option<HeaderMap>,
+    confirm: bool,
+) -> Result<(), Http2OpError> {
+    let (reply, completion) = if confirm {
+        let (reply, completion) = oneshot::channel();
+        (Some(reply), Some(completion))
+    } else {
+        (None, None)
+    };
+    let destroyed = || http2_err("ERR_HTTP2_INVALID_STREAM", "The stream has been destroyed");
     entry
         .commands
-        .send(StreamCommand::End)
+        .send(StreamCommand::Finish { trailers, reply })
         .await
-        .map_err(|_| http2_err("ERR_HTTP2_INVALID_STREAM", "The stream has been destroyed"))?;
+        .map_err(|_| destroyed())?;
+    if let Some(completion) = completion {
+        completion.await.map_err(|_| destroyed())??;
+    }
     Ok(())
 }
 
@@ -2491,6 +2681,7 @@ pub(crate) async fn op_node_http2_stream_close(
     if let Ok(session) = session_entry(&inner, session_id)
         && let Ok(entry) = stream_entry(&session, stream_id)
     {
+        entry.state.discard_events.store(true, Ordering::SeqCst);
         entry.state.close_code.store(code, Ordering::SeqCst);
         let _ = entry.state.cancel.send(true);
     }
@@ -2536,6 +2727,11 @@ pub(crate) async fn op_node_http2_stream_consume(
     flow.release_capacity(bytes as usize)
         .map_err(|error| h2_error(&error, "HTTP/2 receive credit release failed"))?;
     consume.released += u64::from(bytes);
+    let drained = consume.eof && consume.received == consume.released;
+    drop(consume);
+    if drained {
+        retire_consumed(&inner, (session_id, stream_id));
+    }
     Ok(())
 }
 
@@ -2546,6 +2742,11 @@ pub(crate) async fn op_node_http2_stream_release(
     stream_id: u32,
 ) -> Result<(), Http2OpError> {
     let inner = http2_state(&state);
+    if let Ok(session) = session_entry(&inner, session_id)
+        && let Ok(entry) = stream_entry(&session, stream_id)
+    {
+        entry.state.discard_events.store(true, Ordering::SeqCst);
+    }
     cleanup_consume(&inner, session_id, stream_id);
     if let Ok(mut finished) = inner.finished_streams.lock() {
         finished.remove(&(session_id, stream_id));
@@ -2567,7 +2768,10 @@ enum Accepted {
     Session(Http2SessionInfo),
     // Keep ownership of the transport (and its admission slot) in the queue
     // until JS actually accepts it. Closing the queue drops undelivered TLS.
-    Http1(Box<tokio_rustls::server::TlsStream<TcpStream>>, Permit),
+    Http1(
+        Box<tokio_rustls::server::TlsStream<TcpStream>>,
+        OwnedSemaphorePermit,
+    ),
     Error(Http2OpError, bool, bool),
 }
 
@@ -2668,14 +2872,8 @@ pub(crate) async fn op_node_http2_server_listen(
     };
     let builder = configure_server(&mut options.settings);
     let tls = if let Some(opts) = options.tls {
-        let mut config = build_tls_server_config(opts)
+        let config = build_http2_tls_server_config(opts, options.allow_http1)
             .map_err(|err| http2_err(err.code(), err.message().to_owned()))?;
-        if config.alpn_protocols.is_empty() {
-            config.alpn_protocols.push(b"h2".to_vec());
-            if options.allow_http1 {
-                config.alpn_protocols.push(b"http/1.1".to_vec());
-            }
-        }
         Some(TlsAcceptor::from(Arc::new(config)))
     } else {
         None
@@ -2732,6 +2930,8 @@ async fn drive_listener(
     inner: &Arc<Http2Inner>,
 ) {
     let config = Arc::new(config);
+    let listener_handshakes = Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES_PER_LISTENER));
+    let reserved_handshake = Arc::new(Semaphore::new(1));
     let mut connections = tokio::task::JoinSet::new();
     let (child_cancel, child_rx) = watch::channel(false);
     loop {
@@ -2741,8 +2941,14 @@ async fn drive_listener(
             _ = connections.join_next(), if !connections.is_empty() => {}
             incoming = listener.accept() => match incoming {
                 Ok((tcp, _)) => {
-                    let Some(permit) = inner.acquire_session() else { continue };
-                    connections.spawn(drive_accepted(tcp, Arc::clone(&config), events.clone(), child_rx.clone(), permit));
+                    let Ok(listener_permit) = Arc::clone(&listener_handshakes).try_acquire_owned() else { continue };
+                    let Ok(isolate_permit) = Arc::clone(&reserved_handshake).try_acquire_owned()
+                        .or_else(|_| Arc::clone(&inner.shared_handshakes).try_acquire_owned()) else { continue };
+                    let pending = PendingHandshake {
+                        deadline: tokio::time::Instant::now() + CONNECT_TIMEOUT,
+                        _permits: (listener_permit, isolate_permit),
+                    };
+                    connections.spawn(drive_accepted(tcp, Arc::clone(&config), events.clone(), child_rx.clone(), Arc::clone(inner), pending));
                 }
                 Err(err) => {
                     let _ = events.try_send(Accepted::Error(io_error(&err, "HTTP/2 accept failed"), false, true));
@@ -2757,12 +2963,18 @@ async fn drive_listener(
     while connections.join_next().await.is_some() {}
 }
 
+struct PendingHandshake {
+    deadline: tokio::time::Instant,
+    _permits: (OwnedSemaphorePermit, OwnedSemaphorePermit),
+}
+
 async fn drive_accepted(
     tcp: TcpStream,
     config: Arc<ServerConfig>,
     accepted: mpsc::Sender<Accepted>,
     mut cancel: watch::Receiver<bool>,
-    permit: Permit,
+    inner: Arc<Http2Inner>,
+    pending: PendingHandshake,
 ) {
     let local = tcp.local_addr().ok();
     let remote = tcp.peer_addr().ok();
@@ -2773,16 +2985,27 @@ async fn drive_accepted(
         let result = tokio::select! {
             biased;
             _ = wait_cancel(&mut cancel) => return,
-            result = tokio::time::timeout(CONNECT_TIMEOUT, tls.accept(tcp)) => result,
+            result = tokio::time::timeout_at(pending.deadline, tls.accept(tcp)) => result,
         };
         let mut tls = match result {
             Ok(Ok(tls)) => tls,
-            _ => {
-                let _ = accepted.try_send(Accepted::Error(
-                    http2_err("ERR_TLS_HANDSHAKE", "HTTP/2 TLS handshake failed"),
-                    true,
-                    false,
-                ));
+            failure => {
+                let error = match failure {
+                    Ok(Err(err))
+                        if err
+                            .get_ref()
+                            .is_some_and(|source| source.is::<rustls::Error>()) =>
+                    {
+                        http2_err(
+                            tls_handshake_code(&err),
+                            format!("HTTP/2 TLS handshake failed: {err}"),
+                        )
+                    }
+                    Ok(Err(err)) => io_error(&err, "HTTP/2 TLS handshake I/O failed"),
+                    Err(_) => http2_err("ETIMEDOUT", "HTTP/2 TLS handshake timed out"),
+                    Ok(Ok(_)) => unreachable!(),
+                };
+                let _ = accepted.try_send(Accepted::Error(error, true, false));
                 return;
             }
         };
@@ -2790,7 +3013,9 @@ async fn drive_accepted(
         match conn.alpn_protocol() {
             Some(b"h2") => {}
             Some(b"http/1.1") | None if config.allow_http1 => {
-                let _ = accepted.try_send(Accepted::Http1(Box::new(tls), permit));
+                if let Ok(permit) = Arc::clone(&inner.fallback_connections).try_acquire_owned() {
+                    let _ = accepted.try_send(Accepted::Http1(Box::new(tls), permit));
+                }
                 return;
             }
             _ => {
@@ -2815,20 +3040,26 @@ async fn drive_accepted(
     let mut connection = tokio::select! {
         biased;
         _ = wait_cancel(&mut cancel) => return,
-        result = tokio::time::timeout(CONNECT_TIMEOUT, config.builder.handshake::<_, Bytes>(io)) => match result {
+        result = tokio::time::timeout_at(pending.deadline, config.builder.handshake::<_, Bytes>(io)) => match result {
             Ok(Ok(connection)) => connection,
-            _ => {
-                let _ = accepted.try_send(Accepted::Error(
-                    http2_err("ERR_HTTP2_SESSION_ERROR", "HTTP/2 server handshake failed"), false, false,
-                ));
+            failure => {
+                let error = match failure {
+                    Ok(Err(err)) => match err.get_io() {
+                        Some(io) => io_error(io, "HTTP/2 preface I/O failed"),
+                        None => http2_err("ERR_HTTP2_SESSION_ERROR", format!("HTTP/2 preface failed: {err}")),
+                    },
+                    Err(_) => http2_err("ETIMEDOUT", "HTTP/2 preface timed out"),
+                    Ok(Ok(_)) => unreachable!(),
+                };
+                let _ = accepted.try_send(Accepted::Error(error, false, false));
                 return;
             }
         },
     };
-    let Ok(delivery) = accepted.try_reserve() else {
+    drop(pending);
+    let (Some(permit), Ok(delivery)) = (inner.acquire_session(), accepted.try_reserve()) else {
         return;
     };
-    let inner = Arc::clone(&permit.inner);
     let id = inner.alloc_id();
     let scheme = if encrypted { "https" } else { "http" }.to_owned();
     let (event_tx, event_rx) = mpsc::channel(MAX_SERVER_STREAM_BACKLOG);
@@ -2955,6 +3186,10 @@ fn accept_request(
         return;
     };
     let (parts, body) = request.into_parts();
+    if !valid_request_routing(&parts) {
+        respond.send_reset(h2::Reason::PROTOCOL_ERROR);
+        return;
+    }
     let flags = u8::from(body.is_end_stream());
     let Ok(regular) = collect_headers_bounded(&parts.headers) else {
         respond.send_reset(h2::Reason::PROTOCOL_ERROR);
@@ -2980,7 +3215,9 @@ fn accept_request(
         return;
     }
     let id = u32::from(respond.stream_id());
-    let Ok((state, commands, stream_events)) = register_stream(inner, shared, id, permit) else {
+    let Ok((state, commands, stream_events)) =
+        register_stream(inner, shared, id, permit, Some(parts.method))
+    else {
         respond.send_reset(h2::Reason::INTERNAL_ERROR);
         return;
     };
@@ -3004,6 +3241,30 @@ fn accept_request(
         flags,
         peer_max_concurrent_streams,
     });
+}
+
+fn valid_request_routing(parts: &http::request::Parts) -> bool {
+    let authority = parts.uri.authority().map(http::uri::Authority::as_str);
+    if authority.is_some_and(|authority| authority.contains(['@', ','])) {
+        return false;
+    }
+    let mut hosts = parts.headers.get_all(http::header::HOST).iter();
+    if let Some(host) = hosts.next() {
+        let Ok(host) = host.to_str() else {
+            return false;
+        };
+        if hosts.next().is_some()
+            || host.contains(['@', ','])
+            || host.parse::<http::uri::Authority>().is_err()
+            || authority.is_some_and(|authority| !authority.eq_ignore_ascii_case(host))
+        {
+            return false;
+        }
+    }
+    parts
+        .extensions
+        .get::<h2::ext::Protocol>()
+        .is_none_or(|protocol| HeaderName::from_bytes(protocol.as_str().as_bytes()).is_ok())
 }
 
 async fn drive_response(
@@ -3032,14 +3293,14 @@ async fn drive_response(
             None
         }
         command = commands.recv() => match command {
-            Some(StreamCommand::Respond(head, end_stream)) => {
-                Some((respond.send_response(head, end_stream), end_stream))
+            Some(StreamCommand::Respond(head, end_stream, expected_length)) => {
+                Some((respond.send_response(head, end_stream), end_stream, expected_length))
             }
             _ => None,
         },
     };
     match result {
-        Some((Ok(send), end_stream)) => {
+        Some((Ok(send), end_stream, expected_length)) => {
             drive_send(
                 send,
                 commands,
@@ -3049,13 +3310,13 @@ async fn drive_response(
                 session_cancel,
                 SendConfig {
                     end_stream,
-                    expected_length: None,
+                    expected_length,
                     server: true,
                 },
             )
             .await;
         }
-        Some((Err(err), _)) => {
+        Some((Err(err), _, _)) => {
             emit_terminal_and_cancel(
                 &events,
                 &state,
@@ -3086,26 +3347,30 @@ pub(crate) async fn op_node_http2_server_next(
     let Some(entry) = entry else { return Ok(None) };
     let mut events = entry.events.lock().await;
     let mut cancel = entry.cancel.subscribe();
-    let event = tokio::select! {
-        biased;
-        _ = wait_cancel(&mut cancel) => None,
-        event = events.recv() => event,
-    };
-    Ok(match event {
-        Some(Accepted::Session(info)) => Some(ServerEvent::Session { info }),
-        Some(Accepted::Http1(tls, _permit)) => {
-            let id = register_accepted_tls_stream(&state, *tls)
-                .map_err(|err| http2_err(err.code(), err.message().to_owned()))?;
-            Some(ServerEvent::Http1 { id })
-        }
-        Some(Accepted::Error(err, tls, fatal)) => Some(ServerEvent::Error {
-            code: err.code,
-            message: err.message,
-            tls,
-            fatal,
-        }),
-        None => None,
-    })
+    loop {
+        let event = tokio::select! {
+            biased;
+            _ = wait_cancel(&mut cancel) => None,
+            event = events.recv() => event,
+        };
+        return Ok(match event {
+            Some(Accepted::Session(info)) => Some(ServerEvent::Session { info }),
+            Some(Accepted::Http1(tls, permit)) => {
+                match register_accepted_tls_stream(&state, *tls, permit) {
+                    Ok(id) => Some(ServerEvent::Http1 { id }),
+                    Err(err) if err.code() == "EMFILE" => continue,
+                    Err(err) => return Err(http2_err(err.code(), err.message().to_owned())),
+                }
+            }
+            Some(Accepted::Error(err, tls, fatal)) => Some(ServerEvent::Error {
+                code: err.code,
+                message: err.message,
+                tls,
+                fatal,
+            }),
+            None => None,
+        });
+    }
 }
 
 #[op2]
@@ -3217,6 +3482,46 @@ fn response_headers(pairs: Vec<(String, String)>) -> Result<HeaderMap, Http2OpEr
     Ok(result)
 }
 
+fn response_content_length(headers: &HeaderMap) -> Result<Option<u64>, Http2OpError> {
+    let mut values = headers.get_all(http::header::CONTENT_LENGTH).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(http2_err(
+            "ERR_HTTP2_HEADER_SINGLE_VALUE",
+            "The \"content-length\" header must only have a single value",
+        ));
+    }
+    value
+        .to_str()
+        .ok()
+        .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|value| value.parse().ok())
+        .map(Some)
+        .ok_or_else(|| {
+            http2_err(
+                "ERR_HTTP2_INVALID_HEADER_VALUE",
+                "Invalid content-length value",
+            )
+        })
+}
+
+fn validate_trailer_names(headers: &HeaderMap) -> Result<(), Http2OpError> {
+    if headers.keys().any(|name| {
+        matches!(
+            name.as_str(),
+            "content-length" | "transfer-encoding" | "host" | "trailer" | "te"
+        )
+    }) {
+        return Err(http2_err(
+            "ERR_HTTP2_INVALID_HEADER_VALUE",
+            "Framing or routing header in HTTP/2 trailers",
+        ));
+    }
+    Ok(())
+}
+
 #[op2]
 pub(crate) fn op_node_http2_server_respond(
     state: &mut OpState,
@@ -3236,9 +3541,26 @@ pub(crate) fn op_node_http2_server_respond(
     let mut response = Response::new(());
     *response.status_mut() = status;
     *response.headers_mut() = response_headers(pairs)?;
+    let declared_length = response_content_length(response.headers())?;
+    let method = entry.state.request_method.as_ref();
+    let exempt = method == Some(&Method::HEAD)
+        || (method == Some(&Method::CONNECT) && status.is_success())
+        || status.is_informational()
+        || matches!(status.as_u16(), 204 | 304);
+    let expected_length = if exempt { None } else { declared_length };
+    if end_stream && expected_length.is_some_and(|length| length != 0) {
+        return Err(http2_err(
+            "ERR_HTTP2_STREAM_ERROR",
+            "An ended response must not declare a nonzero content-length",
+        ));
+    }
     entry
         .commands
-        .try_send(StreamCommand::Respond(response, end_stream))
+        .try_send(StreamCommand::Respond(
+            response,
+            end_stream,
+            expected_length,
+        ))
         .map_err(|_| {
             http2_err(
                 "ERR_HTTP2_INVALID_STREAM",
@@ -3257,11 +3579,8 @@ pub(crate) async fn op_node_http2_server_trailers(
     let session = session_entry(&http2_state(&state), session_id)?;
     let entry = stream_entry(&session, stream_id)?;
     let headers = response_headers(pairs)?;
-    entry
-        .commands
-        .send(StreamCommand::Trailers(headers))
-        .await
-        .map_err(|_| http2_err("ERR_HTTP2_INVALID_STREAM", "The stream has been destroyed"))
+    validate_trailer_names(&headers)?;
+    finish_stream(&entry, Some(headers), true).await
 }
 
 deno_core::extension!(
@@ -3274,6 +3593,7 @@ deno_core::extension!(
         op_node_http2_session_destroy,
         op_node_http2_request,
         op_node_http2_stream_next,
+        op_node_http2_server_stream_terminal,
         op_node_http2_stream_write_reserve,
         op_node_http2_stream_write,
         op_node_http2_stream_write_cancel,
@@ -3292,7 +3612,7 @@ deno_core::extension!(
     state = |state| {
         state.put(NodeHttp2State::default());
     },
-    docs = "Private host ops for the optional V8 `node:http2` client."
+    docs = "Private host ops for the optional V8 `node:http2` module."
 );
 
 #[cfg(test)]
@@ -3300,6 +3620,58 @@ mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
 
+    #[test]
+    fn request_routing_accepts_a_single_agreeing_host() {
+        let (mut parts, ()) = Request::builder()
+            .uri("https://example.test:8443/")
+            .header("host", "EXAMPLE.test:8443")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(valid_request_routing(&parts));
+        parts
+            .headers
+            .append("host", HeaderValue::from_static("example.test:8443"));
+        assert!(!valid_request_routing(&parts));
+        parts
+            .headers
+            .insert("host", HeaderValue::from_static("other.test"));
+        assert!(!valid_request_routing(&parts));
+    }
+
+    #[test]
+    fn extended_connect_protocol_must_be_a_token() {
+        let (mut parts, ()) = Request::builder()
+            .method(Method::CONNECT)
+            .uri("https://example.test/")
+            .body(())
+            .unwrap()
+            .into_parts();
+        parts
+            .extensions
+            .insert(h2::ext::Protocol::from_static("websocket"));
+        assert!(valid_request_routing(&parts));
+        parts
+            .extensions
+            .insert(h2::ext::Protocol::from_static("two words"));
+        assert!(!valid_request_routing(&parts));
+    }
+
+    #[test]
+    fn trailers_cannot_add_framing_or_routing_information() {
+        for name in [
+            "content-length",
+            "transfer-encoding",
+            "host",
+            "trailer",
+            "te",
+        ] {
+            let mut trailers = HeaderMap::new();
+            trailers.insert(name, HeaderValue::from_static("value"));
+            assert!(validate_trailer_names(&trailers).is_err());
+        }
+        assert!(response_headers(vec![(":status".to_owned(), "200".to_owned())]).is_err());
+    }
     async fn advertised_settings(settings: Http2Settings) -> std::collections::HashMap<u16, u32> {
         let (client, mut peer) = tokio::io::duplex(4096);
         let mut builder = h2::client::Builder::new();
@@ -3375,7 +3747,10 @@ mod tests {
     #[tokio::test]
     async fn finished_stream_queue_eviction_is_bounded() {
         let (_tx, rx) = mpsc::channel(1);
-        let events = Arc::new(AsyncMutex::new(rx));
+        let events = Arc::new(StreamEvents {
+            data: AsyncMutex::new(rx),
+            terminal: watch::channel(None).1,
+        });
         let mut finished = HashMap::new();
         for index in 0..=MAX_FINISHED_HTTP2_STREAMS {
             publish_finished(&mut finished, (1, index as u32), Arc::clone(&events));

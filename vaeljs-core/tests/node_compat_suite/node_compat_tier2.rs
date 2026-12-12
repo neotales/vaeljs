@@ -2853,6 +2853,28 @@ headerSession.destroy();
     }
 
     #[test]
+    fn v8_node_http2_server_stream_lifecycle_and_backpressure() {
+        assert_eq!(
+            run_js(&format!(
+                "{SERVER_SCRIPT}\nawait withDeadline(streamLifecycle);"
+            ))
+            .expect("HTTP/2 stream lifecycle"),
+            None
+        );
+    }
+
+    #[test]
+    fn v8_node_http1_server_bounds_and_aborts_request_bodies() {
+        assert_eq!(
+            run_js(&format!(
+                "{SERVER_SCRIPT}\nawait withDeadline(plaintextHttp1);"
+            ))
+            .expect("HTTP/1 request lifecycle"),
+            None
+        );
+    }
+
+    #[test]
     fn v8_node_http2_h2c_client_request_and_trailers() {
         let server = spawn_h2c_server(H2Mode::Echo);
         let port = server.port;

@@ -6626,6 +6626,7 @@ fn build_v8_node_bootstrap() -> &'static str {
         http2SessionDestroy: ops.op_node_http2_session_destroy,
         http2Request: ops.op_node_http2_request,
         http2StreamNext: ops.op_node_http2_stream_next,
+        http2ServerStreamTerminal: ops.op_node_http2_server_stream_terminal,
         http2StreamWriteReserve: ops.op_node_http2_stream_write_reserve,
         http2StreamWrite: ops.op_node_http2_stream_write,
         http2StreamWriteCancel: ops.op_node_http2_stream_write_cancel,

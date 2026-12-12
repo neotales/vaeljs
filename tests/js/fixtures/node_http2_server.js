@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { once } from "node:events";
+import http from "node:http";
 import http2 from "node:http2";
 import https from "node:https";
 import net from "node:net";
@@ -55,6 +56,7 @@ async function plaintext(phase) {
     const server = http2.createServer({ settings: { maxConcurrentStreams: 999 } });
     const observed = [];
     const sessions = [];
+    const parallelClosed = [];
     server.on("session", session => {
         sessions.push(session);
         assert.ok(session instanceof http2.ServerHttp2Session);
@@ -69,6 +71,7 @@ async function plaintext(phase) {
         assert.ok(stream.session instanceof http2.ServerHttp2Session);
         assert.equal(observed.at(-1), stream.id);
         const path = headers[":path"];
+        if (path.startsWith("/parallel/")) parallelClosed.push(once(stream, "close"));
         if (path === "/cancel") {
             stream.close(http2.constants.NGHTTP2_CANCEL);
             assert.equal(stream.rstCode, http2.constants.NGHTTP2_CANCEL);
@@ -123,9 +126,6 @@ async function plaintext(phase) {
     await once(session, "connect");
     const requests = Array.from({ length: 16 }, (_, index) =>
         exchange(session, { ":path": `/parallel/${index}` }));
-    const payload = "x".repeat(144 * 1024);
-    const post = exchange(session, { ":method": "POST", ":path": "/post" },
-        Array.from({ length: 9 }, () => Buffer.alloc(16 * 1024, 120)));
     phase("multiplexed exchanges");
     const results = await Promise.all(requests);
     for (const [index, result] of results.entries()) {
@@ -133,7 +133,13 @@ async function plaintext(phase) {
         assert.equal(result.headers["x-path"], `/parallel/${index}`);
         assert.equal(result.body, `/parallel/${index}`);
     }
-    const reply = await post;
+    phase("parallel server streams close before session shutdown");
+    assert.equal(parallelClosed.length, 16);
+    await Promise.all(parallelClosed);
+    phase("bidirectional upload");
+    const payload = "x".repeat(144 * 1024);
+    const reply = await exchange(session, { ":method": "POST", ":path": "/post" },
+        Array.from({ length: 9 }, () => Buffer.alloc(16 * 1024, 120)));
     assert.equal(reply.headers[":status"], 202);
     assert.equal(reply.headers["x-method"], "POST");
     assert.equal(reply.body, payload);
@@ -235,7 +241,9 @@ async function checkGoaway(server, port) {
 
 async function secure(key, cert, phase) {
     for (const allowHTTP1 of [false, true]) {
-        const server = http2.createSecureServer({ key, cert, allowHTTP1 }, (req, res) => {
+        const ALPNProtocols = allowHTTP1 ? ["h2"] : ["http/1.1", "h2"];
+        const server = http2.createSecureServer({ key, cert, allowHTTP1, ALPNProtocols }, (req, res) => {
+            if (req.url.startsWith("/body-check")) return;
             const isHttp2 = req.httpVersion === "2.0";
             if (isHttp2) {
                 assert.ok(req instanceof http2.Http2ServerRequest);
@@ -278,6 +286,10 @@ async function secure(key, cert, phase) {
         assert.equal(peer.alpnProtocol, "h2");
         assert.equal(session.alpnProtocol, "h2");
         assert.equal(peer.socket.encrypted, true);
+        const dual = tls.connect({ host: "127.0.0.1", port, ca: cert, ALPNProtocols: ["http/1.1", "h2"] });
+        await once(dual, "secureConnect");
+        assert.equal(dual.alpnProtocol, "h2");
+        dual.destroy();
         phase(`TLS HTTP/2 exchange (allowHTTP1=${allowHTTP1})`);
         const h2 = await exchange(session, { ":method": "POST", ":path": "/h2", "x-input": "yes" }, ["secure"]);
         assert.equal(h2.headers[":status"], 201);
@@ -312,6 +324,9 @@ async function secure(key, cert, phase) {
                 assert.equal(h1.res.headers["x-url"], "/fallback");
                 assert.equal(h1.body, "echo:fallback");
             }
+            await http1RequestBodies(server, () => tls.connect({
+                host: "127.0.0.1", port, ca: cert, ALPNProtocols: ["http/1.1"],
+            }), "secureConnect", phase);
         } else {
             phase("TLS without ALPN and fallback disabled");
             const unknown = tls.connect({ host: "127.0.0.1", port, ca: cert });
@@ -328,7 +343,7 @@ async function secure(key, cert, phase) {
     }
 }
 
-async function listenerLifecycle() {
+async function listenerLifecycle(phase) {
     const servers = Array.from({ length: 64 }, () => http2.createServer());
     const ports = await Promise.all(servers.map(bind));
     const extra = http2.createServer();
@@ -350,6 +365,17 @@ async function listenerLifecycle() {
         resolve();
     }));
     const port = await bind(idleServer);
+    phase("invalid HTTP/2 preface diagnostic");
+    const diagnostic = once(idleServer, "sessionError");
+    const wrongProtocol = net.connect(port, "127.0.0.1");
+    wrongProtocol.on("error", () => {}); // The server can close with unread application bytes.
+    await once(wrongProtocol, "connect");
+    wrongProtocol.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    const [error, peer] = await diagnostic;
+    assert.equal(error.code, "ERR_HTTP2_SESSION_ERROR");
+    assert.match(error.message, /HTTP\/2 preface failed:.*protocol error/i);
+    assert.equal(peer, null);
+    wrongProtocol.destroy();
     const idle = http2.connect(`http://127.0.0.1:${port}`);
     idle.on("error", () => {});
     await idled;
@@ -359,4 +385,191 @@ async function listenerLifecycle() {
     const unrefed = http2.createServer();
     await bind(unrefed);
     unrefed.unref(); // A bound listener alone must not keep the isolate alive.
+}
+
+async function streamLifecycle(phase) {
+    const server = http2.createServer();
+    const chunk = Buffer.alloc(8192, 120);
+    const upload = Array(96).fill(chunk); // Exceeds both the receive window and native write queue.
+    let releaseBody;
+    let firstChunk;
+    const readBody = async (req, res) => {
+        let size = 0;
+        for await (const data of req) {
+            size += data.length;
+            if (size === data.length) {
+                await new Promise(resolve => {
+                    releaseBody = resolve;
+                    firstChunk(req);
+                });
+            }
+        }
+        res.end(String(size));
+    };
+    let pausedStream;
+    let attached;
+    let earlyClosed;
+    const serverLengthErrors = [];
+    server.on("stream", (stream, headers) => {
+        const path = headers[":path"];
+        if (path === "/raw-iterator") {
+            void readBody(stream, stream);
+        } else if (path === "/early") {
+            earlyClosed = once(stream, "close");
+            stream.end("early");
+        } else if (path === "/paused" || path === "/paused-after-response") {
+            stream.pause();
+            pausedStream = stream;
+            attached();
+            if (path === "/paused-after-response") stream.end("early");
+        } else if (path === "/no-trailer-listener") {
+            stream.respond({}, { waitForTrailers: true });
+            stream.end("complete");
+        } else if (path === "/length") {
+            assert.throws(() => stream.respond({ "content-length": "+4" }), { code: "ERR_HTTP2_INVALID_HEADER_VALUE" });
+            assert.throws(() => stream.respond({ "content-length": ["4", "4"] }), { code: "ERR_HTTP2_HEADER_SINGLE_VALUE" });
+            assert.throws(() => stream.respond({ "content-length": 4 }, { endStream: true }), { code: "ERR_HTTP2_STREAM_ERROR" });
+            stream.respond({ "content-length": 4 }, { waitForTrailers: true });
+            stream.once("wantTrailers", () => {
+                assert.throws(() => stream.sendTrailers({ "content-length": 4 }), { code: "ERR_HTTP2_INVALID_HEADER_VALUE" });
+                assert.throws(() => stream.sendTrailers({ host: "example.test" }), { code: "ERR_HTTP2_INVALID_HEADER_VALUE" });
+                setTimeout(() => stream.sendTrailers({ "x-result": "valid" }), 0);
+            });
+            stream.end("four");
+        } else if (path === "/short" || path === "/long") {
+            serverLengthErrors.push(once(stream, "error"));
+            stream.respond({ "content-length": 4 });
+            stream.end(path === "/short" ? "a" : "abcde");
+        } else if (path === "/head") {
+            stream.respond({ "content-length": 4 });
+        }
+    });
+    const compat = http2.createServer((req, res) => {
+        if (req.url === "/destroy") res.destroy();
+        else if (req.url === "/compat-iterator") void readBody(req, res);
+        else res.end("sibling");
+    });
+    const [port, compatPort] = await Promise.all([bind(server), bind(compat)]);
+    const session = http2.connect(`http://127.0.0.1:${port}`);
+    const compatSession = http2.connect(`http://127.0.0.1:${compatPort}`);
+    await Promise.all([once(session, "connect"), once(compatSession, "connect")]);
+
+    phase("early response and subsequent upload");
+    assert.equal((await exchange(session, { ":method": "POST", ":path": "/early" }, upload)).body, "early");
+    await earlyClosed;
+    for (const [client, path] of [[session, "/raw-iterator"], [compatSession, "/compat-iterator"]]) {
+        phase(`stalled iterator ${path}`);
+        const entered = new Promise(resolve => { firstChunk = resolve; });
+        const req = client.request({ ":method": "POST", ":path": path });
+        let finished = false;
+        req.once("finish", () => { finished = true; });
+        let body = "";
+        req.on("data", data => { body += data.toString(); });
+        const response = once(req, "end");
+        for (const part of upload) req.write(part);
+        req.end();
+        const reader = await entered;
+        await new Promise(resolve => setTimeout(resolve, 30));
+        assert.equal(finished, false);
+        assert.ok(reader.readableLength < 2 * reader.readableHighWaterMark);
+        releaseBody();
+        await response;
+        assert.equal(body, String(chunk.length * upload.length));
+    }
+
+    for (const path of ["/paused", "/paused-after-response"]) {
+        phase(`peer cancellation with a paused reader (${path})`);
+        const attachment = new Promise(resolve => { attached = resolve; });
+        const req = session.request({ ":method": "POST", ":path": path });
+        const responseEnd = path === "/paused-after-response" ? once(req, "end") : null;
+        req.resume();
+        req.write(chunk);
+        await attachment;
+        if (pausedStream.readableLength === 0) await once(pausedStream, "readable");
+        if (responseEnd) await responseEnd;
+        const closed = once(pausedStream, "close");
+        req.close(http2.constants.NGHTTP2_CANCEL);
+        await closed;
+        assert.equal(pausedStream.rstCode, http2.constants.NGHTTP2_CANCEL);
+        assert.equal(pausedStream.readableEnded, false);
+    }
+
+    phase("premature response destroy");
+    const destroyed = compatSession.request({ ":path": "/destroy" });
+    const reset = once(destroyed, "close");
+    destroyed.end();
+    const [sibling] = await Promise.all([exchange(compatSession, { ":path": "/sibling" }), reset]);
+    assert.equal(sibling.body, "sibling");
+    assert.equal(destroyed.rstCode, http2.constants.NGHTTP2_CANCEL);
+
+    phase("trailers and response length");
+    assert.equal((await exchange(session, { ":path": "/no-trailer-listener" })).body, "complete");
+    const valid = await exchange(session, { ":path": "/length" });
+    assert.equal(valid.body, "four");
+    assert.equal(valid.trailers["x-result"], "valid");
+    for (const path of ["/short", "/long"]) {
+        await assert.rejects(exchange(session, { ":path": path }), { code: "ERR_HTTP2_STREAM_ERROR" });
+        const [error] = await serverLengthErrors.at(-1);
+        assert.equal(error.code, "ERR_HTTP2_STREAM_ERROR");
+        assert.match(error.message, /response body.*content-length/);
+    }
+    const head = await exchange(session, { ":path": "/head", ":method": "HEAD" });
+    assert.equal(head.headers["content-length"], "4");
+    assert.equal(head.body, "");
+    session.on("error", () => {});
+    compatSession.on("error", () => {});
+    await Promise.all([stop(server), stop(compat)]);
+}
+
+async function http1RequestBodies(server, connect, connectEvent, phase) {
+    for (const chunked of [false, true]) {
+        const data = "x".repeat(256 * 1024);
+        const framing = chunked ? "Transfer-Encoding: chunked" : `Content-Length: ${data.length}`;
+        const head = `POST /body-check HTTP/1.1\r\nHost: localhost\r\n${framing}\r\n\r\n`;
+        const framedBody = chunked ? `${data.length.toString(16)}\r\n${data}\r\n0\r\n\r\n` : data;
+
+        phase(`HTTP/1 ${chunked ? "chunked" : "fixed"} backpressure (${connectEvent})`);
+        const request = once(server, "request");
+        const socket = connect();
+        await once(socket, connectEvent);
+        socket.write(head + framedBody);
+        const [req, res] = await request;
+        await new Promise(resolve => setTimeout(resolve, 30));
+        assert.equal(req.complete, false);
+        assert.ok(req.readableLength <= req.readableHighWaterMark + 64 * 1024);
+        let bytes = 0;
+        const end = once(req, "end");
+        req.on("data", part => { bytes += part.length; });
+        await end;
+        assert.equal(req.complete, true);
+        assert.equal(bytes, data.length);
+        res.end();
+        socket.destroy();
+
+        phase(`HTTP/1 ${chunked ? "chunked" : "fixed"} truncated upload (${connectEvent})`);
+        const incomplete = once(server, "request");
+        const trunc = connect();
+        await once(trunc, connectEvent);
+        trunc.write(head + (chunked ? "4\r\nx" : "x"));
+        const [partial] = await incomplete;
+        const aborted = once(partial, "aborted");
+        const closed = once(partial, "close");
+        let ended = false;
+        partial.on("end", () => { ended = true; });
+        partial.resume();
+        trunc.end();
+        await aborted;
+        await closed;
+        assert.equal(ended, false);
+        assert.equal(partial.aborted, true);
+        assert.equal(partial.complete, false);
+        trunc.destroy();
+    }
+}
+
+async function plaintextHttp1(phase) {
+    const server = http.createServer();
+    const port = await bind(server);
+    await http1RequestBodies(server, () => net.connect(port, "127.0.0.1"), "connect", phase);
+    await stop(server);
 }
