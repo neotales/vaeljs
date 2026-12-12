@@ -16,6 +16,7 @@ fn run(root: &Path, args: &[&str]) -> Output {
         .env_remove("VAELJS_NODE_GLOBALS")
         .env_remove("VAEL_BIN")
         .env_remove("VAEL_TASK_MARKER")
+        .env_remove("REVIEW_UNSET")
         .args(args)
         .output()
         .unwrap()
@@ -153,10 +154,7 @@ fn appends_only_to_final_command_and_preserves_redirection() {
     }
     assert_eq!(success(run(root, &["redirect", "arg"])), "");
     assert_eq!(fs::read_to_string(root.join("out.txt")).unwrap(), "a arg\n");
-    startup_error(
-        run(root, &["invalid", "arg"]),
-        "parse error at 1:6: unterminated single-quoted string",
-    );
+    startup_error(run(root, &["invalid", "arg"]), "parse error at 1:6");
     startup_error(
         run(root, &["trailing-backslash", "arg"]),
         "cannot append extra arguments",
@@ -177,6 +175,7 @@ fn explicit_references_suppress_appending_and_compound_shapes_fail_closed() {
             "literal": "echo '$1'",
             "escaped": r"echo \$1",
             "zero": "echo $0",
+            "zero-and-first": "echo $0 $1",
             "group": "(echo ok)",
             "condition": "if true { echo ok; }",
             "positional-group": "(echo $2)",
@@ -199,7 +198,8 @@ fn explicit_references_suppress_appending_and_compound_shapes_fail_closed() {
     for name in ["literal", "escaped"] {
         assert_eq!(success(run(root, &[name, "arg"])), "$1 arg\n");
     }
-    assert_eq!(success(run(root, &["zero", "arg"])), "vrun arg\n");
+    startup_error(run(root, &["zero", "arg"]), "environment expansion failed");
+    assert_eq!(success(run(root, &["zero-and-first", "arg"])), "vrun arg\n");
     for name in ["group", "condition"] {
         assert_eq!(success(run(root, &[name])), "ok\n");
         startup_error(
@@ -211,6 +211,129 @@ fn explicit_references_suppress_appending_and_compound_shapes_fail_closed() {
         success(run(root, &["positional-group", "first", "second"])),
         "second\n"
     );
+}
+
+#[test]
+fn assignment_only_tasks_never_promote_an_argument_to_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    manifest(
+        root,
+        "vael.jsonc",
+        json!({
+            "assignment": "MODE=dev",
+            "expanded-assignment": r#"A=1 B="$MODE""#,
+            "prefixed": "MODE=dev echo ok",
+        }),
+    );
+    fs::write(
+        root.join("package.json"),
+        r#"{"scripts":{"package-assignment":"MODE=dev","package-prefixed":"MODE=dev echo ok"}}"#,
+    )
+    .unwrap();
+    for name in ["assignment", "expanded-assignment", "package-assignment"] {
+        assert_eq!(success(run(root, &[name])), "");
+        startup_error(
+            run(root, &["tasks", "run", name, "echo", "must-not-run"]),
+            "cannot append extra arguments",
+        );
+    }
+    for name in ["prefixed", "package-prefixed"] {
+        assert_eq!(success(run(root, &[name, "arg"])), "ok arg\n");
+    }
+}
+
+#[test]
+fn dotenv_only_sees_forwarded_args_in_positional_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    manifest(
+        root,
+        "vael.jsonc",
+        json!({
+            "append": r#"dotenv .env; echo "$FROM_DOTENV""#,
+            "bind": r#"dotenv .env; echo "$FROM_DOTENV" "$1""#,
+        }),
+    );
+    fs::write(root.join(".env"), "FROM_DOTENV=$1\n").unwrap();
+    // The pinned runner rejects unbound numeric references rather than expanding
+    // them to empty strings. If append mode also bound args, this would succeed.
+    startup_error(
+        run(root, &["append", "arg"]),
+        "environment expansion failed",
+    );
+    assert_eq!(success(run(root, &["bind", "arg"])), "arg arg\n");
+
+    // With a literal dotenv value, only the final command receives the arg.
+    fs::write(root.join(".env"), "FROM_DOTENV='$1'\n").unwrap();
+    assert_eq!(success(run(root, &["append", "arg"])), "$1 arg\n");
+}
+
+#[test]
+fn assign_fallback_is_literal_but_named_defaults_use_positionals() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    manifest(
+        root,
+        "vael.jsonc",
+        json!({
+            "assign": "echo ${REVIEW_UNSET:=$1}",
+            "default": "echo ${REVIEW_UNSET:-$1}",
+            "colon": "echo ${REVIEW_UNSET:$1}",
+            "numeric-assign": "echo ${1:=unused}",
+        }),
+    );
+    assert_eq!(
+        success(run(root, &["assign", "echo", "sample"])),
+        "$1 echo sample\n"
+    );
+    for name in ["default", "colon", "numeric-assign"] {
+        assert_eq!(success(run(root, &[name, "echo", "sample"])), "echo\n");
+    }
+}
+
+#[test]
+fn invalid_target_arguments_are_rejected_before_dependencies_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    manifest(
+        root,
+        "vael.jsonc",
+        json!({
+            "dep": "echo ran > dependency.txt",
+            "assignment": { "command": "MODE=dev", "dependencies": ["dep"] },
+            "group": { "command": "(echo ok)", "dependencies": ["dep"] },
+        }),
+    );
+    for name in ["assignment", "group"] {
+        startup_error(
+            run(root, &["tasks", "run", name, "echo", "arg"]),
+            "cannot append extra arguments",
+        );
+        assert!(!root.join("dependency.txt").exists(), "{name}");
+    }
+}
+
+#[test]
+fn task_startup_diagnostics_do_not_echo_inline_environment_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    manifest(
+        root,
+        "vael.jsonc",
+        json!({ "bad-exit": "exit $SECRET_CODE", "missing-dotenv": "dotenv $SECRET_CODE" }),
+    );
+    fs::write(
+        root.join("package.json"),
+        r#"{"scripts":{"package-bad-exit":"exit $SECRET_CODE"}}"#,
+    )
+    .unwrap();
+    for name in ["bad-exit", "missing-dotenv", "package-bad-exit"] {
+        let output = run(root, &["tasks", "run", "SECRET_CODE=topsecret-999", name]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("topsecret-999"), "{stderr}");
+        startup_error(output, &format!("task '{name}' failed to start:"));
+    }
 }
 
 #[test]
@@ -250,13 +373,26 @@ fn run_alias_resolves_the_target_after_config_and_inline_environment() {
         assert_eq!(success(run(root, args)), "env:prod --flag\n");
     }
     for flag in ["-h", "--help"] {
-        let help = success(run(root, &["tasks", "VAEL_TASK_MARKER=prod", "run", flag]));
+        let help = success(run(
+            root,
+            &["tasks", "VAEL_TASK_MARKER=not-in-help", "run", flag],
+        ));
         assert_eq!(help, success(run(root, &["tasks", flag])));
         assert!(
             help.contains(&format!("{PROG} tasks [run] <name> [args...]")),
             "{help}"
         );
-        assert!(!help.contains("prod"), "{help}");
+        assert!(
+            help.contains(&format!(
+                "{PROG} tasks --config vael.json run MODE=prod build --watch"
+            )),
+            "{help}"
+        );
+        assert!(
+            help.contains("assignment-only statement or compound block"),
+            "{help}"
+        );
+        assert!(!help.contains("not-in-help"), "{help}");
     }
     for (args, message) in [
         (["tasks", "run", "missing"].as_slice(), "no task 'missing'"),
