@@ -842,6 +842,7 @@ pub struct RuntimeOptions {
     host_modules: Vec<HostModule>,
     marshal_limits: HostMarshalLimits,
     stdout: Option<OutputSink>,
+    stdin: Option<vaeljs_builtins::stdio::Stdin>,
     stderr: Option<OutputSink>,
     force_tty: Option<bool>,
     memory_limit: Option<usize>,
@@ -872,6 +873,7 @@ impl Default for RuntimeOptions {
             host_modules: Vec::new(),
             marshal_limits: HostMarshalLimits::default(),
             stdout: None,
+            stdin: None,
             stderr: None,
             force_tty: None,
             memory_limit: None,
@@ -1070,6 +1072,14 @@ impl RuntimeOptions {
         self
     }
 
+    /// Supplies a blocking reader to `vael:stdio`. Defaults to unavailable.
+    /// Closing the JS wrapper does not close the reader or propagate it to workers.
+    #[must_use]
+    pub fn with_stdin<R: io::Read + Send + 'static>(mut self, reader: Arc<Mutex<R>>) -> Self {
+        self.stdin = Some(vaeljs_builtins::stdio::Stdin::new(reader));
+        self
+    }
+
     /// Overrides TTY detection (`isStdoutTty` / `node:tty` `isatty`) across
     /// `vael:ansi`, `node:process`, and `node:tty`.
     ///
@@ -1194,6 +1204,7 @@ struct HostRuntimeConfig {
     host_modules: Vec<HostModule>,
     marshal_limits: HostMarshalLimits,
     io_sinks: HostIoSinks,
+    stdin: Option<vaeljs_builtins::stdio::Stdin>,
     memory_limit: Option<usize>,
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     worker_host: bool,
@@ -1212,6 +1223,7 @@ impl Default for HostRuntimeConfig {
             script_argv: None,
             marshal_limits: HostMarshalLimits::default(),
             io_sinks: HostIoSinks::default(),
+            stdin: None,
             memory_limit: None,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             worker_host: true,
@@ -1438,6 +1450,7 @@ impl Runtime {
             script_argv: options.script_argv,
             host_modules: options.host_modules,
             marshal_limits: options.marshal_limits,
+            stdin: options.stdin,
             io_sinks: HostIoSinks {
                 stdout: options.stdout,
                 stderr: options.stderr,
@@ -1586,6 +1599,7 @@ impl Runtime {
             script_argv: options.script_argv,
             host_modules: options.host_modules,
             marshal_limits: options.marshal_limits,
+            stdin: options.stdin,
             io_sinks: HostIoSinks {
                 stdout: options.stdout,
                 stderr: options.stderr,
@@ -2009,6 +2023,9 @@ impl Runtime {
             let mut state = state.borrow_mut();
             state.put(NativeModuleRegistry::default());
             state.put(host_config.io_sinks);
+            if let Some(stdin) = host_config.stdin {
+                state.put(stdin);
+            }
             if let Some(argv) = host_config.script_argv {
                 state.put(ScriptArgv(argv));
             }
@@ -3759,6 +3776,62 @@ fn cjs_should_install(policy: &crate::npm_cjs::NpmCjsPolicy) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[test]
+    fn local_cjs_respects_builtin_blocklist() {
+        use super::{Runtime, RuntimeOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main.mjs");
+        std::fs::write(
+            &main,
+            r#"
+            import { createRequire } from "node:module";
+            const load = createRequire(import.meta.url);
+            if (typeof load("node:path").join !== "function") throw new Error("allowed builtin");
+            for (const call of [() => load("node:fs"), () => load.resolve("node:fs")]) {
+                let denied = false;
+                try { call(); } catch (err) { denied = err.code === "ERR_UNSUPPORTED"; }
+                if (!denied) throw new Error("blocked builtin was not rejected");
+            }
+        "#,
+        )
+        .unwrap();
+        Runtime::with_options(
+            RuntimeOptions::new()
+                .with_local_cjs_root(dir.path())
+                .with_blocked_builtins(vec!["node:fs".into()]),
+        )
+        .unwrap()
+        .run_file(&main)
+        .unwrap();
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[test]
+    fn stdio_respects_builtin_blocklist() {
+        use super::{Runtime, RuntimeOptions};
+        Runtime::with_options(
+            RuntimeOptions::new().with_blocked_builtins(vec!["vael:stdio".into()]),
+        )
+        .unwrap()
+        .run_source(
+            "stdio-blocked.mjs",
+            r#"
+            const specifier = "vael:stdio";
+            if (Vael.getBuiltInModulesList().includes(specifier)
+                || Vael.getBuiltInModule(specifier) !== undefined) {
+                throw new Error("blocked stdio is visible in the registry");
+            }
+            for (const name of [specifier, "VAEL:stdio"]) {
+                let imported = false;
+                try { await import(name); imported = true; } catch {}
+                if (imported) throw new Error("blocked stdio is importable");
+            }
+            "#,
+        )
+        .unwrap();
+    }
+
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     #[test]
     fn node_registry_respects_worker_builtin_policy() {

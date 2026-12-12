@@ -419,6 +419,33 @@ fn run_alias_resolves_the_target_after_config_and_inline_environment() {
 }
 
 #[test]
+fn literal_run_forwards_local_cjs_root_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let args = ["run", "--local-cjs-root", ".", "other.mjs"];
+    fs::write(root.join("other.mjs"), "console.log('other file');").unwrap();
+    manifest(
+        root,
+        "vael.jsonc",
+        json!({ "run": "echo manifest-run" }),
+    );
+    assert_eq!(
+        success(run(root, &args)),
+        "manifest-run --local-cjs-root . other.mjs\n"
+    );
+    fs::remove_file(root.join("vael.jsonc")).unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"scripts":{"run":"echo package-run"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        success(run(root, &args)),
+        "package-run --local-cjs-root . other.mjs\n"
+    );
+}
+
+#[test]
 fn literal_run_wins_and_only_the_requested_task_receives_arguments() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

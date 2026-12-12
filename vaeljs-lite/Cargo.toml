@@ -19,7 +19,7 @@ name = "vjs-lite"
 path = "src/main.rs"
 
 [features]
-default = ["intl-segmenter", "vael-ansi", "vael-archive", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-keepass", "vael-linux", "vael-os-facades", "vael-template", "vael-unix", "vael-win32", "node-compat", "remote", "npm"]
+default = ["intl-segmenter", "vael-ansi", "vael-archive", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-keepass", "vael-linux", "vael-os-facades", "vael-stdio", "vael-template", "vael-unix", "vael-win32", "node-compat", "remote", "npm"]
 # Enables pure-Rust `Intl.Segmenter` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 intl-segmenter = ["vaeljs-lite-core/intl-segmenter"]
 # Enables `vael:ansi` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
@@ -50,6 +50,8 @@ vael-keepass = ["vaeljs-lite-core/vael-keepass"]
 vael-linux = ["vaeljs-lite-core/vael-linux"]
 # Enables `vael:os/keyring` and `vael:os/service` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 vael-os-facades = ["vaeljs-lite-core/vael-os-facades"]
+# Enables native synchronous `vael:stdio` without a reactor dependency.
+vael-stdio = ["vaeljs-lite-core/vael-stdio"]
 # Enables `vael:template` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 vael-template = ["vaeljs-lite-core/vael-template"]
 # Enables all 3 `vael:unix/*` modules in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.

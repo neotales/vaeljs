@@ -35,12 +35,12 @@ use deno_error::AdditionalProperties;
 use deno_error::JsErrorClass;
 use deno_error::PropertyValue;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
 #[cfg(any(
     feature = "npm",
     all(feature = "vael-fetch", not(target_arch = "wasm32"))
 ))]
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{Notify, Semaphore};
 use vaeljs_node_core::buffer::{
     Encoding, byte_length as buf_byte_length, decode as buf_decode, is_ascii as buf_is_ascii,
     is_utf8 as buf_is_utf8, try_encode as buf_try_encode,

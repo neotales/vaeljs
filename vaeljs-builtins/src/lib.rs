@@ -100,6 +100,8 @@ pub mod resilience;
 pub mod results;
 #[cfg(feature = "slices")]
 pub mod slices;
+#[cfg(feature = "stdio")]
+pub mod stdio;
 #[cfg(feature = "strings")]
 pub mod strings;
 #[cfg(feature = "test")]

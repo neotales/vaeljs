@@ -64,7 +64,10 @@ const FALLBACK_CONSOLE_SHIM: &str = r#"
 pub(super) struct StdoutSink(std::sync::Arc<std::sync::Mutex<dyn io::Write + Send>>);
 
 impl StdoutSink {
-    #[cfg(feature = "node-compat")]
+    #[cfg(any(
+        feature = "node-compat",
+        all(feature = "vael-stdio", not(target_arch = "wasm32"))
+    ))]
     pub(super) fn write_bytes(&self, bytes: &[u8]) -> io::Result<usize> {
         let mut writer = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
         writer.write_all(bytes)?;
@@ -701,6 +704,8 @@ pub struct RuntimeOptions {
     #[cfg(not(target_arch = "wasm32"))]
     local_cjs_root: Option<PathBuf>,
     stdout: Option<StdoutSink>,
+    #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+    stdin: Option<vaeljs_builtins::stdio::Stdin>,
     stderr: Option<StdoutSink>,
     memory_limit: Option<usize>,
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -781,6 +786,8 @@ impl RuntimeOptions {
             #[cfg(not(target_arch = "wasm32"))]
             local_cjs_root: None,
             stdout: None,
+            #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+            stdin: None,
             stderr: None,
             memory_limit: None,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -806,8 +813,8 @@ impl RuntimeOptions {
         }
     }
 
-    /// Redirects stdout writes from `console`, `vael:test`, `vael:fmt`, and
-    /// `node:process` to `writer`.
+    /// Redirects stdout writes from `console`, `vael:test`, `vael:fmt`,
+    /// `vael:stdio`, and `node:process` to `writer`.
     ///
     /// By default stdout writes go to the process standard output. When a
     /// custom sink is configured, `node:process` (`process.stdout.isTTY`) and
@@ -821,8 +828,8 @@ impl RuntimeOptions {
         self
     }
 
-    /// Redirects stderr writes from `console`, `vael:test`, fallback console
-    /// error output, and `node:process` to `writer`.
+    /// Redirects stderr writes from `console`, `vael:test`, `vael:stdio`,
+    /// and `node:process` to `writer`.
     ///
     /// By default stderr writes go to the process standard error. When a
     /// custom sink is configured, `node:process` (`process.stderr.isTTY`) and
@@ -833,6 +840,18 @@ impl RuntimeOptions {
         writer: std::sync::Arc<std::sync::Mutex<W>>,
     ) -> Self {
         self.stderr = Some(StdoutSink(writer));
+        self
+    }
+
+    /// Supplies a blocking reader to `vael:stdio`. Defaults to unavailable.
+    /// Closing the JS wrapper does not close the reader or propagate it to workers.
+    #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn with_stdin<R: io::Read + Send + 'static>(
+        mut self,
+        reader: std::sync::Arc<std::sync::Mutex<R>>,
+    ) -> Self {
+        self.stdin = Some(vaeljs_builtins::stdio::Stdin::new(reader));
         self
     }
 
@@ -1492,6 +1511,8 @@ impl Runtime {
             options.bare_node_specifiers,
             #[cfg(not(target_arch = "wasm32"))]
             options.local_cjs_root,
+            #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+            options.stdin,
             options.stdout,
             options.stderr,
             options.memory_limit,
@@ -1646,6 +1667,8 @@ impl Runtime {
             options.bare_node_specifiers,
             #[cfg(not(target_arch = "wasm32"))]
             options.local_cjs_root,
+            #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+            options.stdin,
             options.stdout,
             options.stderr,
             options.memory_limit,
@@ -1703,6 +1726,9 @@ impl Runtime {
         #[cfg(feature = "npm")] npm_cjs: bool,
         bare_node_specifiers: bool,
         #[cfg(not(target_arch = "wasm32"))] local_cjs_root: Option<PathBuf>,
+        #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))] stdin: Option<
+            vaeljs_builtins::stdio::Stdin,
+        >,
         stdout: Option<StdoutSink>,
         stderr: Option<StdoutSink>,
         memory_limit: Option<usize>,
@@ -2066,6 +2092,8 @@ impl Runtime {
                     &ctx,
                     stdout.as_ref(),
                     stderr.as_ref(),
+                    #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+                    stdin,
                     force_tty,
                     #[cfg(feature = "virtual-fs")]
                     virtual_fs.as_ref(),
@@ -4963,6 +4991,66 @@ fn caught_message(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[test]
+    fn local_cjs_respects_builtin_blocklist() {
+        use super::{Runtime, RuntimeOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main.mjs");
+        std::fs::write(
+            &main,
+            r#"
+            import { createRequire } from "node:module";
+            const load = createRequire(import.meta.url);
+            if (typeof load("node:path").join !== "function") throw new Error("allowed builtin");
+            for (const call of [() => load("node:fs"), () => load.resolve("node:fs")]) {
+                let denied = false;
+                try { call(); } catch (err) { denied = err.code === "ERR_ACCESS_DENIED"; }
+                if (!denied) throw new Error("blocked builtin was not rejected");
+            }
+        "#,
+        )
+        .unwrap();
+        Runtime::with_options(
+            RuntimeOptions::new()
+                .with_local_cjs_root(dir.path())
+                .with_blocked_builtins(vec!["node:fs".into()]),
+        )
+        .unwrap()
+        .run_file(&main)
+        .unwrap();
+    }
+
+    #[cfg(all(
+        feature = "node-compat",
+        feature = "vael-stdio",
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn stdio_respects_builtin_blocklist() {
+        use super::{Runtime, RuntimeOptions};
+        Runtime::with_options(
+            RuntimeOptions::new().with_blocked_builtins(vec!["vael:stdio".into()]),
+        )
+        .unwrap()
+        .run_source(
+            "stdio-blocked.mjs",
+            r#"
+            const specifier = "vael:stdio";
+            if (Vael.getBuiltInModulesList().includes(specifier)
+                || Vael.getBuiltInModule(specifier) !== undefined) {
+                throw new Error("blocked stdio is visible in the registry");
+            }
+            for (const name of [specifier, "VAEL:stdio"]) {
+                let imported = false;
+                try { await import(name); imported = true; } catch {}
+                if (imported) throw new Error("blocked stdio is importable");
+            }
+            "#,
+        )
+        .unwrap();
+    }
+
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     #[test]
     fn node_registry_respects_worker_builtin_policy() {

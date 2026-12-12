@@ -63,17 +63,9 @@
 //!   stdout/stderr (when `vael-console` is enabled; minimal `log`/`error` when
 //!   opted out).
 //! * A minimal `Vael` global reports `engine` `"vael-lite"`. With default
-//!   features enabled, Lite ships 67 built-in modules: 32 canonical `vael:*`
-//!   modules (`vael:ansi`, `vael:archive`, `vael:assert`, `vael:chars`,
-//!   `vael:concurrency`, `vael:console`, `vael:crypto`, `vael:error`,
-//!   `vael:exec`, `vael:fetch`, `vael:fmt`, `vael:fmt/bytes`,
-//!   `vael:fmt/duration`, `vael:fmt/inspect`, `vael:fmt/printf`,
-//!   `vael:fmt/strip-ansi-code`, `vael:fs`, `vael:fs/acl`, `vael:os`,
-//!   `vael:os/dirs`, `vael:path`, `vael:resilience`, `vael:resilience/http`,
-//!   `vael:results`, `vael:slices`, `vael:ssh`, `vael:strings`,
-//!   `vael:template`, `vael:test`, `vael:uuid`, `vael:uuid/v4`, and
-//!   `vael:uuid/v7`) plus 35 `node:*` compatibility modules (`node-compat`),
-//!   with both sync and `HostReactor`-backed async surfaces. Opt-in
+//!   features enabled, native Lite ships 64 `vael:*` modules, including
+//!   synchronous byte streams (`vael:stdio`), and 49 `node:*` compatibility
+//!   modules, with both sync and `HostReactor`-backed async surfaces. Opt-in
 //!   `tokio-reactor` and `vael-db`..`vael-db-all` add `vael:db` and
 //!   `vael:db/migrate` on non-`wasm32` targets without putting Tokio in default
 //!   builds.
@@ -82,7 +74,7 @@
 //!   cached registry object (frozen for every module except `vael:console`,
 //!   which is the live mutable `globalThis.console` object) whose named exports
 //!   share identity with the module namespace exports; the namespace itself is
-//!   a distinct object. A bare name, `node:*` specifier, or another scheme
+//!   a distinct object. A bare name, unavailable built-in, or another scheme
 //!   returns `undefined`; a non-string name throws `TypeError`. With
 //!   `default-features = false` the registry and list are empty and no module
 //!   source is compiled in.
@@ -110,7 +102,7 @@
 //!   `node:dns/promises`, `node:http`, and `node:https` use a zero-Tokio driver.
 //!   `node:http2` exposes settings and classes but does not open connections.
 //! * **V8-only modules are absent.** This includes `vael:age`, `vael:cron`,
-//!   `vael:stdio`, and `node:sqlite`.
+//!   and `node:sqlite`.
 //! * **No sandbox.** Permissions, host capabilities, and isolation are not
 //!   implemented (outside opt-in `virtual-fs` path/module confinement).
 //!
@@ -194,6 +186,8 @@ mod promise;
 mod remote_loader;
 #[cfg(feature = "vael-ssh")]
 mod ssh;
+#[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+mod stdio;
 #[cfg(feature = "vael-strings")]
 mod strings;
 #[cfg(feature = "vael-template")]

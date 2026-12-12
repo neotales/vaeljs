@@ -27,6 +27,8 @@ use rquickjs::{
 /// objects between runtime creation and a later import. The persistent roots are
 /// released when the context is dropped, while the runtime is still alive.
 pub(super) struct VaelState {
+    #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+    stdio: Persistent<Object<'static>>,
     /// Bootstrap-captured `Object.freeze` intrinsic.
     pub(super) object_freeze: Persistent<Function<'static>>,
     /// Bootstrap-captured `JSON.parse` intrinsic.
@@ -489,16 +491,26 @@ unsafe impl<'js> JsLifetime<'js> for VaelState {
 /// `undefined` for every other string; a non-string name throws the intrinsic
 /// `TypeError`.
 #[cfg_attr(
-    all(feature = "virtual-fs", feature = "vael-test"),
+    any(
+        all(feature = "virtual-fs", feature = "vael-test"),
+        all(
+            feature = "vael-stdio",
+            not(target_arch = "wasm32"),
+            any(feature = "virtual-fs", feature = "vael-test")
+        )
+    ),
     expect(
         clippy::too_many_arguments,
-        reason = "independent optional VFS and test bootstrap inputs coexist in this feature union"
+        reason = "independent optional bootstrap inputs coexist in this feature union"
     )
 )]
 pub(super) fn install<'js>(
     ctx: &Ctx<'js>,
     stdout: Option<&crate::runtime::StdoutSink>,
     stderr: Option<&crate::runtime::StdoutSink>,
+    #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))] stdin: Option<
+        vaeljs_builtins::stdio::Stdin,
+    >,
     force_tty: Option<bool>,
     #[cfg(feature = "virtual-fs")] virtual_fs: Option<&Rc<RefCell<crate::virtual_fs::VirtualFs>>>,
     #[cfg(feature = "vael-test")] rejections: &Rc<RefCell<crate::runtime::RejectionState>>,
@@ -506,6 +518,8 @@ pub(super) fn install<'js>(
     worker_env: Option<&std::collections::HashMap<String, String>>,
 ) -> Result<()> {
     let is_worker = worker_env.is_some();
+    #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+    let stdio = Persistent::save(ctx, crate::stdio::install(ctx, stdin, stdout, stderr)?);
     #[cfg(any(
         feature = "vael-env",
         feature = "node-compat",
@@ -774,6 +788,8 @@ pub(super) fn install<'js>(
     let db_state = crate::db::DbState::new(ctx)?;
 
     ctx.store_userdata(VaelState {
+        #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+        stdio,
         object_freeze,
         json_parse,
         json_stringify,
@@ -2311,6 +2327,10 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         if let Some(host_obj) = state.host_modules.borrow().get(name) {
             return Ok(Some(host_obj.clone().restore(ctx)?.into_value()));
         }
+        #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+        if name == vaeljs_builtins::stdio::SPECIFIER {
+            return Ok(Some(state.stdio.clone().restore(ctx)?.into_value()));
+        }
         state.in_virtual_fs
     };
     let _ = in_virtual_fs;
@@ -3051,6 +3071,8 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
     if !in_virtual_fs {
         specs.push(vaeljs_std::ssh::SPECIFIER);
     }
+    #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+    specs.push(vaeljs_builtins::stdio::SPECIFIER);
     #[cfg(feature = "vael-strings")]
     specs.push(vaeljs_builtins::strings::SPECIFIER);
     #[cfg(feature = "vael-template")]

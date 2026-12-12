@@ -45,6 +45,7 @@
 /// <reference path="./vael/results.d.ts" />
 /// <reference path="./vael/slices.d.ts" />
 /// <reference path="./vael/ssh.d.ts" />
+/// <reference path="./vael/stdio.d.ts" />
 /// <reference path="./vael/strings.d.ts" />
 /// <reference path="./vael/template.d.ts" />
 /// <reference path="./vael/test.d.ts" />

@@ -166,6 +166,9 @@ fn expected_list() -> (String, usize) {
     if cfg!(feature = "vael-ssh") {
         entries.push(r#""vael:ssh""#);
     }
+    if cfg!(all(feature = "vael-stdio", not(target_arch = "wasm32"))) {
+        entries.push(r#""vael:stdio""#);
+    }
     if cfg!(feature = "vael-strings") {
         entries.push(r#""vael:strings""#);
     }
@@ -2453,6 +2456,9 @@ fn lazy_native_capability_tables_ignore_object_prototype_setters() {
     }
     if cfg!(feature = "vael-ssh") {
         specs.push("vael:ssh");
+    }
+    if cfg!(all(feature = "vael-stdio", not(target_arch = "wasm32"))) {
+        specs.push("vael:stdio");
     }
     if cfg!(feature = "vael-strings") {
         specs.push("vael:strings");

@@ -73,6 +73,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::Run {
+            local_cjs_root,
             input,
             script_args,
             allow_remote,
@@ -97,6 +98,7 @@ fn main() -> ExitCode {
                     &config,
                     npm,
                     compat,
+                    local_cjs_root,
                 ),
                 Err(message) => startup_failure(&prog_name, &message),
             }
@@ -183,6 +185,7 @@ impl Default for NpmFlags {
 enum Command {
     Run {
         input: Input,
+        local_cjs_root: Option<PathBuf>,
         script_args: Vec<OsString>,
         allow_remote: AllowRemote,
         config: ConfigChoice,
@@ -538,6 +541,43 @@ fn set_eval(slot: &mut Option<String>, code: String) -> Result<(), String> {
 }
 
 fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
+    let mut root = None;
+    let mut command = parse_args_with_local_root(args, &mut root)?;
+    if let Some(root) = root {
+        let Command::Run {
+            input: Input::Path(_),
+            local_cjs_root,
+            ..
+        } = &mut command
+        else {
+            return Err(
+                "`--local-cjs-root` is only valid when running a local script file".to_string(),
+            );
+        };
+        *local_cjs_root = Some(root);
+    }
+    Ok(command)
+}
+
+/// Look for an explicit local CJS grant in the option prefix after `run`.
+fn has_local_cjs_root_option(mut args: &[OsString]) -> bool {
+    while let Some((arg, rest)) = args.split_first() {
+        match arg.to_str() {
+            Some("--local-cjs-root") => return true,
+            Some("--" | "-e" | "--eval") => return false,
+            Some("--config") => args = rest.get(1..).unwrap_or_default(),
+            Some(arg) if arg.starts_with("--") => args = rest,
+            _ if os_arg_has_env_key_prefix(arg) => args = rest,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn parse_args_with_local_root(
+    args: Vec<OsString>,
+    root: &mut Option<PathBuf>,
+) -> Result<Command, String> {
     let mut allow_remote = AllowRemote::Unspecified;
     let mut node_globals = NodeGlobals::Unspecified;
     let mut config = ConfigChoice::Auto;
@@ -548,11 +588,36 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
     let mut env: Vec<(String, String)> = Vec::new();
     let mut add_prefix = add_install_cli::AddPrefix::default();
     let mut index = 0;
+    let mut explicit_run = false;
     while let Some(argument) = args.get(index) {
         if add_install_cli::is_lifecycle_switch(argument) {
             return Err(add_install_cli::LIFECYCLE_POSITION.to_owned());
         }
         match argument.to_str() {
+            Some("run")
+                if !explicit_run
+                    && eval.is_none()
+                    && !is_regular_file(argument)
+                    && (root.is_some() || has_local_cjs_root_option(&args[index + 1..]))
+                    && !tasks_cli::task_defined("run", &config)? =>
+            {
+                // Use the alias only if the positional file/task lookup has no match.
+                explicit_run = true;
+                index += 1;
+            }
+            Some("--local-cjs-root") => {
+                if root.is_some() {
+                    return Err("`--local-cjs-root` cannot be specified more than once".to_string());
+                }
+                let dir = args
+                    .get(index + 1)
+                    .filter(|dir| !dir.is_empty() && !os_arg_starts_with(dir, "-"))
+                    .ok_or_else(|| {
+                        "`--local-cjs-root` requires a non-empty directory".to_string()
+                    })?;
+                *root = Some(PathBuf::from(dir));
+                index += 2;
+            }
             Some("--allow-remote") => {
                 #[cfg(not(feature = "remote"))]
                 return Err(
@@ -738,6 +803,7 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
         };
         reject_node_globals_conflict(node_globals, node_compat)?;
         return Ok(Command::Run {
+            local_cjs_root: None,
             input: Input::Eval(code),
             script_args,
             allow_remote,
@@ -751,6 +817,19 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
     let Some(first) = rest.first() else {
         return Err("no input file".to_string());
     };
+
+    if explicit_run && !add_prefix.is_set() && !os_arg_starts_with(first, "-") {
+        reject_node_globals_conflict(node_globals, node_compat)?;
+        return Ok(file_command(
+            (first, &rest[1..]),
+            allow_remote,
+            config,
+            npm,
+            node_compat,
+            node_globals,
+            env,
+        ));
+    }
 
     if let Some(option) = first.to_str() {
         if add_prefix.is_set() && option != "add" {
@@ -767,6 +846,7 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
                 }
                 reject_node_globals_conflict(node_globals, node_compat)?;
                 return Ok(Command::Run {
+                    local_cjs_root: None,
                     input: classify_input(&rest[1]),
                     script_args: rest[2..].to_vec(),
                     allow_remote,
@@ -997,6 +1077,7 @@ fn file_command(
     env: Vec<(String, String)>,
 ) -> Command {
     Command::Run {
+        local_cjs_root: None,
         input: classify_input(input),
         script_args: script_args.to_vec(),
         allow_remote,
@@ -1356,14 +1437,11 @@ fn create_runtime(
     npm: NpmFlags,
     compat: EffectiveCompat,
     discover_project_config: bool,
-    argv: Option<Vec<String>>,
+    options: RuntimeOptions,
 ) -> Result<Runtime, Error> {
-    let mut options = RuntimeOptions::new()
+    let mut options = options
         .with_node_compat(compat.node_compat)
         .with_node_globals(compat.node_globals);
-    if let Some(argv) = argv {
-        options = options.with_script_argv(argv);
-    }
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     {
         options = options.with_worker_host(compat.node_compat);
@@ -1422,6 +1500,7 @@ fn run(
     config: &ConfigChoice,
     npm: NpmFlags,
     compat: CompatInputs,
+    local_cjs_root: Option<PathBuf>,
 ) -> ExitCode {
     let loaded = match load_config(config) {
         Ok(loaded) => loaded,
@@ -1448,13 +1527,44 @@ fn run(
         Err(message) => return startup_failure(prog_name, &message),
     };
 
+    let mut options = RuntimeOptions::new().with_script_argv(script_argv(&input, script_args));
+    if let Some(root) = local_cjs_root {
+        if !effective.node_compat
+            || !cfg!(all(feature = "node-compat", not(target_arch = "wasm32")))
+        {
+            return startup_failure(
+                prog_name,
+                "`--local-cjs-root` requires enabled Node compatibility",
+            );
+        }
+        let Ok(root) = root.canonicalize() else {
+            return startup_failure(
+                prog_name,
+                "`--local-cjs-root` requires an existing directory",
+            );
+        };
+        if !root.is_dir() {
+            return startup_failure(
+                prog_name,
+                "`--local-cjs-root` requires an existing directory",
+            );
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            options = options.with_local_cjs_root(root);
+        }
+    }
+    #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+    if matches!(input, Input::Path(_)) {
+        options = options.with_stdin(std::sync::Arc::new(std::sync::Mutex::new(std::io::stdin())));
+    }
     let mut runtime = match create_runtime(
         allow_remote,
         entry,
         npm,
         effective,
         !matches!(config, ConfigChoice::Disabled),
-        Some(script_argv(&input, script_args)),
+        options,
     ) {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -1576,7 +1686,7 @@ fn run_tests(
             npm,
             effective,
             !matches!(config, ConfigChoice::Disabled),
-            None,
+            RuntimeOptions::new(),
         ) {
             Ok(runtime) => runtime,
             Err(error) => {
@@ -1779,6 +1889,7 @@ Subcommands:
 Options:
   -e, --eval <code>    evaluate code instead of a file
 {remote_options}  --no-node-compat     disable built-in node:* compatibility modules
+  --local-cjs-root <dir>  grant confined createRequire() to local scripts (run only)
   --node-globals       install Node.js globals on globalThis (default: off)
   --no-node-globals    force Node.js globals off, overriding VAELJS_NODE_GLOBALS
   --config <path>      use an explicit vael.jsonc or vael.json
@@ -1867,6 +1978,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["--config", "custom.jsonc", "main.js"])),
             Ok(Command::Run {
+                local_cjs_root: None,
                 input: Input::Path(PathBuf::from("main.js")),
                 script_args: Vec::new(),
                 allow_remote: AllowRemote::Unspecified,
@@ -1892,6 +2004,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["--no-node-compat", "main.js"])),
             Ok(Command::Run {
+                local_cjs_root: None,
                 input: Input::Path(PathBuf::from("main.js")),
                 script_args: Vec::new(),
                 allow_remote: AllowRemote::Unspecified,
@@ -1930,6 +2043,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["--allow-remote", "https://example.test/mod.ts"])),
             Ok(Command::Run {
+                local_cjs_root: None,
                 input: Input::Url("https://example.test/mod.ts".to_string()),
                 script_args: Vec::new(),
                 allow_remote: AllowRemote::Enabled,
@@ -1988,6 +2102,7 @@ mod tests {
                 "main.js"
             ])),
             Ok(Command::Run {
+                local_cjs_root: None,
                 input: Input::Path(PathBuf::from("main.js")),
                 script_args: Vec::new(),
                 allow_remote: AllowRemote::Unspecified,
@@ -2185,6 +2300,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["-e", "console.log(1)"])),
             Ok(Command::Run {
+                local_cjs_root: None,
                 input: Input::Eval("console.log(1)".to_string()),
                 script_args: Vec::new(),
                 allow_remote: AllowRemote::Unspecified,
@@ -2198,6 +2314,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["--eval=const n: number = 1", "--no-config"])),
             Ok(Command::Run {
+                local_cjs_root: None,
                 input: Input::Eval("const n: number = 1".to_string()),
                 script_args: Vec::new(),
                 allow_remote: AllowRemote::Unspecified,
@@ -2211,6 +2328,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["--no-node-compat", "-e", "1"])),
             Ok(Command::Run {
+                local_cjs_root: None,
                 input: Input::Eval("1".to_string()),
                 script_args: Vec::new(),
                 allow_remote: AllowRemote::Unspecified,
@@ -2251,6 +2369,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["MY_VAR=test", "./script.vjs"])),
             Ok(Command::Run {
+                local_cjs_root: None,
                 input: Input::Path(PathBuf::from("./script.vjs")),
                 script_args: Vec::new(),
                 allow_remote: AllowRemote::Unspecified,
@@ -2276,6 +2395,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["FOO=1", "FOO=", "main.js"])),
             Ok(Command::Run {
+                local_cjs_root: None,
                 input: Input::Path(PathBuf::from("main.js")),
                 script_args: Vec::new(),
                 allow_remote: AllowRemote::Unspecified,
@@ -2345,6 +2465,7 @@ mod tests {
         assert_eq!(
             parse_args(vec![path.clone()]),
             Ok(Command::Run {
+                local_cjs_root: None,
                 input: Input::Path(PathBuf::from(path)),
                 script_args: Vec::new(),
                 allow_remote: AllowRemote::Unspecified,

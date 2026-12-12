@@ -1,6 +1,19 @@
 //! End-to-end tests for the `vaeljs` command.
 
 #[cfg(feature = "node-compat")]
+mod node_atlas {
+    const BIN: &str = env!("CARGO_BIN_EXE_vjs");
+    const PROG: &str = "vjs";
+    include!("../../tests/cli/node_atlas.rs");
+}
+
+mod stdio {
+    const BIN: &str = env!("CARGO_BIN_EXE_vjs");
+    const PROG: &str = "vjs";
+    include!("../../tests/cli/stdio.rs");
+}
+
+#[cfg(feature = "node-compat")]
 mod script_argv {
     const BIN: &str = env!("CARGO_BIN_EXE_vjs");
     include!("../../tests/cli/script_argv.rs");
@@ -1836,6 +1849,7 @@ Subcommands:
 Options:
   -e, --eval <code>    evaluate code instead of a file
 {remote_options}  --no-node-compat     disable built-in node:* compatibility modules
+  --local-cjs-root <dir>  grant confined createRequire() to local scripts (run only)
   --node-globals       install Node.js globals on globalThis (default: off)
   --no-node-globals    force Node.js globals off, overriding VAELJS_NODE_GLOBALS
   --config <path>      use an explicit vael.jsonc or vael.json
@@ -3805,10 +3819,9 @@ try {
     assert!(printed.contains("1 failed"), "{printed}");
 }
 
-/// `node:test` is not an alias. Node modules need an explicit opt-in, which
-/// this build does not have.
+/// `node:test` is not an alias for `vael:test` with Node compatibility disabled.
 #[test]
-fn test_command_rejects_node_test_without_an_opt_in() {
+fn test_command_rejects_node_test_with_node_compat_disabled() {
     let project = Project::new();
     let file = project.write(
         "node.test.js",
@@ -3816,14 +3829,16 @@ fn test_command_rejects_node_test_without_an_opt_in() {
     );
     let path = file.to_str().expect("utf-8 path");
 
-    let output = run_args(&["test", path]);
+    let output = run_args(&["test", "--no-node-compat", path]);
 
     assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
     let message = stderr(&output);
-    assert!(
-        message.contains("Node.js built-in modules are not implemented"),
-        "{message}"
-    );
+    let reason = if cfg!(feature = "node-compat") {
+        "Node.js built-in modules are disabled (--no-node-compat)"
+    } else {
+        "Node.js built-in modules are not implemented"
+    };
+    assert!(message.contains(reason), "{message}");
     assert!(message.contains("node:test"), "{message}");
 }
 
