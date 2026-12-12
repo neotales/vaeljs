@@ -189,12 +189,14 @@ slot 0 runs std and Lite, and slot 1 runs V8. Each runner keeps its own
 run if the default is already occupied by a checkout this tool did not create.
 `--allow-dirty` still tests the committed revision, not local edits. `--cmd`
 runs trusted Bash or PowerShell on each selected runner; do not pass credentials
-in the command.
+in the command. PowerShell `--cmd` scripts that intentionally handle an
+expected nonzero native exit code should explicitly end with `exit 0`.
 
 Atlas is discovered beside the worktree or the main checkout unless
 `--atlas-dir` or `NEOTALES_WORK_DIR` is set. SSH uses a private temporary config
 instead of loading the user's SSH config; host-key verification still uses
-OpenSSH's default known-hosts files.
+OpenSSH's default known-hosts files. The runner tries the LAN route first and
+uses OpenSSH `sftp` to upload the bundle and runner script on Windows.
 
 ## Documentation
 

@@ -212,10 +212,15 @@ test('wrappers check HEAD, use pinned Rust, and keep custom code out of the oute
   assert.match(bash, /exec 'rust@1\.100\.0'/);
   assert.ok(bash.includes(Buffer.from(custom).toString('base64')));
   const payload = remotePayload(checkout, revision, windows);
-  assert.equal(payload.prefix.toString('utf8'), ps);
-  assert.ok(payload.command.length < 8191);
-  const encoded = payload.command.split(' ').at(-1);
-  assert.ok(Buffer.from(encoded, 'base64').toString('utf16le').includes(`byte[] ${payload.prefix.length}`));
+  assert.equal(payload.script, ps);
+  assert.equal(payload.command, 'powershell.exe -NoProfile -NonInteractive -InputFormat None '
+    + `-ExecutionPolicy Bypass -File ${checkout}.lock\\runner.ps1`);
+  for (const command of [payload.lockCommand, payload.cleanupCommand]) {
+    assert.match(command, /^powershell\.exe -NoProfile -NonInteractive -InputFormat None -EncodedCommand /);
+    assert.ok(command.length < 8191);
+    const encoded = command.split(' ').at(-1);
+    assert.doesNotMatch(Buffer.from(encoded, 'base64').toString('utf16le'), /OpenStandardInput|ReadToEnd/);
+  }
   assert.throws(() => macScript('../path', revision, mac), /invalid checkout/);
   assert.throws(() => windowsScript(checkout, 'not a SHA', windows), /invalid checkout/);
 });
@@ -285,8 +290,9 @@ set -eu
 });
 
 // cmd and Visual Studio are fixtures, not a substitute for native MSVC verification.
-test('Windows bootstrap consumes a real bundle, reports missing MSVC, and propagates cmd exit', {
+test('Windows lock and runner verify a real bundle, preserve warm target, and clean up on failure', {
   skip: process.platform !== 'linux' || (!pwsh && 'PowerShell is not available'),
+  timeout: 20_000,
 }, (t) => {
   const directory = fixture(t);
   const source = join(directory, 'source');
@@ -298,18 +304,61 @@ test('Windows bootstrap consumes a real bundle, reports missing MSVC, and propag
   const bundle = join(directory, 'head.bundle');
   packHead(source, sha, bundle);
   const [lane] = planTargets(parseOptions(['--os=windows']));
-  const { command, prefix } = remotePayload(checkout, sha, lane);
-  const remote = () => invoke(pwsh, command.split(' ').slice(1), {
+  const runPowerShell = (args) => invoke(pwsh, args, {
+    cwd: home,
     env: {
       ...process.env, HOME: home, PATH: `${bin}${delimiter}${process.env.PATH}`, ProgramFiles: programFiles,
     },
-    input: Buffer.concat([prefix, readFileSync(bundle)]),
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
   const lock = join(home, `${checkout}.lock`);
+  const remoteRepo = join(home, checkout);
+  const lockArgs = remotePayload(checkout, sha, lane).lockCommand.split(' ').slice(1);
+  const acquire = () => {
+    const result = runPowerShell(lockArgs);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), 'LAN_VERIFY_LOCKED');
+  };
+  const remote = (wanted = sha) => {
+    acquire();
+    writeFileSync(join(lock, 'head.bundle'), readFileSync(bundle));
+    const payload = remotePayload(checkout, wanted, lane);
+    const runner = join(lock, 'runner.ps1');
+    writeFileSync(runner, payload.script);
+    const args = payload.command.split(' ').slice(1);
+    // PowerShell is real; translate only the Windows path separator for the Linux fixture.
+    args[args.length - 1] = args.at(-1).replaceAll('\\', '/');
+    const result = runPowerShell(args);
+    assert.equal(result.stdout.trim(), 'LAN_VERIFY_STARTED', result.stderr);
+    assert.ok(!existsSync(lock));
+    return result;
+  };
   const missing = remote();
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /MSVC vcvars64\.bat not found/);
+  assert.equal(git(remoteRepo, 'rev-parse', 'HEAD'), sha);
+
+  acquire();
+  const sentinel = join(lock, 'existing');
+  writeFileSync(sentinel, 'another attempt');
+  const busy = runPowerShell(lockArgs);
+  assert.notEqual(busy.status, 0);
+  assert.equal(busy.stdout, '');
+  assert.match(busy.stderr, /Cannot acquire checkout lock/);
+  assert.equal(readFileSync(sentinel, 'utf8'), 'another attempt');
+  const acquireScript = Buffer.from(lockArgs.at(-1), 'base64').toString('utf16le');
+  // Simulate both contenders passing New-Item's existence check.
+  const raced = runPowerShell([...lockArgs.slice(0, -1), Buffer.from(
+    `function New-Item {}\n${acquireScript}`, 'utf16le',
+  ).toString('base64')]);
+  assert.notEqual(raced.status, 0);
+  assert.equal(raced.stdout, '');
+  assert.match(raced.stderr, /Cannot acquire checkout lock/);
+  const { cleanupCommand } = remotePayload(checkout, sha, lane);
+  const cleanup = runPowerShell(cleanupCommand.split(' ').slice(1));
+  assert.equal(cleanup.status, 0, cleanup.stderr);
   assert.ok(!existsSync(lock));
+  assert.equal(git(remoteRepo, 'rev-parse', 'HEAD'), sha);
   const build = join(programFiles, 'Microsoft Visual Studio', '2022', 'BuildTools', 'VC', 'Auxiliary', 'Build');
   mkdirSync(build, { recursive: true });
   writeFileSync(join(build, 'vcvars64.bat'), '');
@@ -319,12 +368,32 @@ test -f "$LAN_VCVARS"
 test -f "../${checkout}.lock/run.cmd"
 test ! -e "../${checkout}.lock/head.bundle"
 test "$CARGO_TARGET_DIR" = "$PWD/target"
-exit 37
+test -f target/warm
+exit 0
 `, { mode: 0o700 });
+  const warm = join(remoteRepo, 'target', 'warm');
+  mkdirSync(dirname(warm));
+  writeFileSync(warm, 'warm artifact');
+  const refreshed = remote();
+  assert.equal(refreshed.status, 0, refreshed.stderr);
+  assert.equal(readFileSync(warm, 'utf8'), 'warm artifact');
+  writeFileSync(join(bin, 'cmd.exe'), '#!/bin/sh\nexit 37\n', { mode: 0o700 });
   const executed = remote();
   assert.equal(executed.status, 37, executed.stderr);
-  assert.equal(git(join(home, checkout), 'rev-parse', 'HEAD'), sha);
-  assert.ok(!existsSync(lock));
+  const wrong = remote(revision);
+  assert.notEqual(wrong.status, 0);
+  assert.match(wrong.stderr, /Bundle revision mismatch/);
+  assert.equal(git(remoteRepo, 'rev-parse', 'HEAD'), sha);
+  git(remoteRepo, 'config', '--local', '--unset', 'lan-verify.managed');
+  const unmanaged = remote();
+  assert.notEqual(unmanaged.status, 0);
+  assert.match(unmanaged.stderr, /Remote checkout is not managed/);
+  git(remoteRepo, 'config', '--local', 'lan-verify.managed', 'true');
+  writeFileSync(join(remoteRepo, 'snapshot.txt'), 'local modification');
+  const dirty = remote();
+  assert.notEqual(dirty.status, 0);
+  assert.match(dirty.stderr, /Remote checkout is dirty/);
+  assert.equal(readFileSync(join(remoteRepo, 'snapshot.txt'), 'utf8'), 'local modification');
 });
 
 test('generated PowerShell custom.ps1 reports cmdlet failure, success, native status, and explicit exit', {
@@ -352,7 +421,7 @@ test('generated PowerShell custom.ps1 reports cmdlet failure, success, native st
   }
 });
 
-test('mock SSH verifies private config, agent discovery, fallback, cleanup and sanitized failures', {
+test('mock SSH and SFTP verify LAN-first routing, private config, Windows handoff and cleanup', {
   skip: process.platform === 'win32',
 }, async (t) => {
   const directory = fixture(t);
@@ -379,29 +448,58 @@ test('mock SSH verifies private config, agent discovery, fallback, cleanup and s
 export function requireHosts() {
   const target = ${JSON.stringify(target)};
   target.sshTarget = process.env.MOCK_SSH_TARGET ?? target.sshTarget;
-  return { macosTest: target, testRunners: { macos: [target] } };
+  return { macosTest: target, windowsTest: target, testRunners: { macos: [target], windows: [target] } };
 }
 export function lanSshTarget(host: {user: string; lanIp: string}) {
   return host.user + '@' + host.lanIp;
 }
 `);
-  writeFileSync(join(bin, 'ssh'), `#!/bin/sh
-exec "$MOCK_SSH_RUNTIME" "$MOCK_SSH_SCRIPT" "$@"
+  for (const program of ['ssh', 'sftp']) {
+    writeFileSync(join(bin, program), `#!/bin/sh
+exec "$MOCK_SSH_RUNTIME" "$MOCK_SSH_SCRIPT" ${program} "$@"
 `, { mode: 0o700 });
-  const script = join(bin, 'ssh.mjs');
-  const log = join(directory, 'ssh.jsonl');
+  }
+  const script = join(bin, 'transport.mjs');
+  const log = join(directory, 'transport.jsonl');
   writeFileSync(script, `
-import { appendFileSync, readFileSync, statSync } from 'node:fs';
+import { appendFileSync, fstatSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-const argv = process.argv.slice(2);
+const [program, ...argv] = process.argv.slice(2);
 const config = join(process.cwd(), argv[argv.indexOf('-F') + 1]);
 const content = readFileSync(config, 'utf8');
+const command = argv.at(-1);
+const control = command.includes('-EncodedCommand ')
+  ? Buffer.from(command.split(' ').at(-1), 'base64').toString('utf16le') : '';
+const stage = program === 'sftp' ? 'upload' : control.includes('New-Item') ? 'lock'
+  : control.includes('Remove-Item') ? 'cleanup' : 'run';
+const batch = stage === 'upload' ? readFileSync(argv[1], 'utf8') : undefined;
+const uploads = batch?.trimEnd().split('\\n').map((line) => {
+  const [, local, remote] = line.split(' ');
+  return { remote, data: readFileSync(local).toString('base64') };
+});
+const stdin = fstatSync(0).isCharacterDevice() ? 'ignored' : readFileSync(0).toString('base64');
 appendFileSync(process.env.MOCK_SSH_LOG, JSON.stringify({
-  argv, config, content, agent: process.env.SSH_AUTH_SOCK,
+  program, argv, config, content, stage, uploads, stdin, agent: process.env.SSH_AUTH_SOCK,
   configMode: statSync(config).mode & 0o777, dirMode: statSync(process.cwd()).mode & 0o777,
 }) + '\\n');
-readFileSync(0);
-if (content.includes('HostName ${hostname}\\n')) process.exit(255);
+if (process.env.MOCK_LAN_DOWN === '1' && content.includes('HostName ${lanIp}\\n')) process.exit(255);
+if (stage === 'lock') {
+  if (process.env.MOCK_LOCK_BUSY === '1') {
+    console.error('Cannot acquire checkout lock');
+    process.exit(1);
+  }
+  console.log('LAN_VERIFY_LOCKED');
+  process.exit(0);
+}
+if (stage === 'upload') {
+  if (process.env.MOCK_UPLOAD_FAILURE === '1') {
+    console.error('upload diagnostic ${user} ${hostname} ${lanIp} ' + process.cwd());
+    process.exit(255);
+  }
+  process.exit(0);
+}
+if (stage === 'cleanup') process.exit(0);
+if (process.env.MOCK_EXEC_DISCONNECT === '1') process.exit(255);
 console.log('LAN_VERIFY_STARTED');
 if (process.env.MOCK_SSH_FAILURE === '1') {
   console.log('test fs::validates ... FAILED\\ntest result: FAILED. 2 passed; 1 failed; 0 ignored');
@@ -411,14 +509,34 @@ if (process.env.MOCK_SSH_FAILURE === '1') {
   console.log('test result: ok. 2 passed; 0 failed; 0 ignored');
 }
 `);
-  const run = (extra) => runCliAsync(['--os=macos', '--atlas-dir', atlas], repo, {
+  const run = (os, extra) => runCliAsync(['--os', os, '--checkout-dir', checkout, '--atlas-dir', atlas], repo, {
     ...process.env, ...extra, TMPDIR: directory, XDG_RUNTIME_DIR: runtime, SSH_AUTH_SOCK: repo,
     PATH: `${bin}${delimiter}${process.env.PATH}`, MOCK_SSH_RUNTIME: process.execPath,
     MOCK_SSH_SCRIPT: script, MOCK_SSH_LOG: log,
   });
+  const attemptsFromLog = () => readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  const checkConnection = (attempt, host) => {
+    assert.equal(attempt.agent, socket);
+    assert.equal(attempt.content, [
+      'Host lan-target', `  HostName ${host}`, `  User ${user}`,
+      ...(host === hostname ? ['  Port 2222'] : []), '  BatchMode yes', '  StrictHostKeyChecking yes',
+      '  ConnectTimeout 12', '  IdentitiesOnly no', '',
+    ].join('\n'));
+    for (const literal of [user, hostname, lanIp, directory, dirname(attempt.config)]) {
+      assert.ok(attempt.argv.every((arg) => !arg.includes(literal)));
+    }
+    assert.equal(attempt.configMode, 0o600);
+    assert.equal(attempt.dirMode, 0o700);
+    assert.ok(!existsSync(attempt.config));
+    assert.ok(!existsSync(dirname(attempt.config)));
+    const configArg = attempt.argv[attempt.argv.indexOf('-F') + 1];
+    assert.match(configArg, /^[\w.-]+\.conf$/);
+    return ['-F', configArg, '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+      '-o', 'ConnectTimeout=12', '--', 'lan-target'];
+  };
   for (const status of [0, 1]) {
     writeFileSync(log, '');
-    const result = await run({ MOCK_SSH_FAILURE: String(status) });
+    const result = await run('macos', { MOCK_SSH_FAILURE: String(status), MOCK_LAN_DOWN: '1' });
     assert.equal(result.status, status, result.stderr);
     assert.ok(result.stdout.includes(sha));
     if (status === 1) {
@@ -426,33 +544,66 @@ if (process.env.MOCK_SSH_FAILURE === '1') {
       assert.match(result.stdout, /fs::validates/);
       assert.match(result.stderr, /diagnostic \[redacted\] \[redacted\] \[redacted\]/);
     }
-    const attempts = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    const attempts = attemptsFromLog();
     assert.equal(attempts.length, 2);
     for (const [index, attempt] of attempts.entries()) {
-      const configArg = attempt.argv[2];
-      assert.ok(configArg);
-      assert.equal(attempt.agent, socket);
       assert.deepEqual(attempt.argv.slice(0, -1), [
-        '-T', '-F', configArg, '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-        '-o', 'ConnectTimeout=12', '--', 'lan-target',
+        '-T', ...checkConnection(attempt, index === 0 ? lanIp : hostname),
       ]);
-      for (const literal of [user, hostname, lanIp]) {
-        assert.ok(attempt.argv.every((arg) => !arg.includes(literal)));
+      assert.equal(attempt.program, 'ssh');
+      assert.match(Buffer.from(attempt.stdin, 'base64').toString('utf8'), /^# v[23] git bundle/);
+    }
+  }
+  const [windowsLane] = planTargets(parseOptions(['--os=windows']));
+  const payload = remotePayload(checkout, sha, windowsLane);
+  for (const { extra, stages, error } of [
+    { extra: { MOCK_LAN_DOWN: '1' }, stages: ['lock', 'lock', 'upload', 'run'] },
+    { extra: {}, stages: ['lock', 'upload', 'run'] },
+    { extra: { MOCK_LOCK_BUSY: '1' }, stages: ['lock'], error: /Cannot acquire checkout lock/ },
+    {
+      extra: { MOCK_UPLOAD_FAILURE: '1' }, stages: ['lock', 'upload', 'cleanup'],
+      error: /Windows SFTP upload did not finish/,
+    },
+    {
+      extra: { MOCK_EXEC_DISCONNECT: '1' }, stages: ['lock', 'upload', 'run'],
+      error: /Remote wrapper did not start/,
+    },
+  ]) {
+    writeFileSync(log, '');
+    const result = await run('windows', extra);
+    assert.equal(result.status, error ? 1 : 0, result.stderr);
+    if (error) assert.match(result.stderr, error);
+    const attempts = attemptsFromLog();
+    assert.deepEqual(attempts.map(({ stage }) => stage), stages);
+    const activeConfig = attempts.at(-1).config;
+    for (const [index, attempt] of attempts.entries()) {
+      const fallback = extra.MOCK_LAN_DOWN && index > 0;
+      const target = checkConnection(attempt, fallback ? hostname : lanIp);
+      assert.equal(attempt.config === activeConfig, !extra.MOCK_LAN_DOWN || index > 0);
+      assert.equal(attempt.stdin, 'ignored');
+      if (attempt.stage === 'upload') {
+        assert.equal(attempt.program, 'sftp');
+        assert.match(attempt.argv[1], /^[\w.-]+\.sftp$/);
+        assert.deepEqual(attempt.argv, ['-b', attempt.argv[1], ...target]);
+        const [bundle, runner] = attempt.uploads;
+        assert.equal(attempt.uploads.length, 2);
+        assert.equal(bundle.remote, `${checkout}.lock/head.bundle`);
+        assert.match(Buffer.from(bundle.data, 'base64').toString('utf8'), new RegExp(`${sha} HEAD`));
+        assert.equal(runner.remote, `${checkout}.lock/runner.ps1`);
+        assert.equal(Buffer.from(runner.data, 'base64').toString('utf8'), payload.script);
+      } else {
+        const command = { lock: payload.lockCommand, run: payload.command, cleanup: payload.cleanupCommand };
+        assert.equal(attempt.program, 'ssh');
+        assert.deepEqual(attempt.argv, ['-n', '-T', ...target, command[attempt.stage]]);
       }
-      assert.equal(attempt.content, [
-        'Host lan-target', `  HostName ${index === 0 ? hostname : lanIp}`, `  User ${user}`,
-        ...(index === 0 ? ['  Port 2222'] : []), '  BatchMode yes', '  StrictHostKeyChecking yes',
-        '  ConnectTimeout 12', '  IdentitiesOnly no', '',
-      ].join('\n'));
-      assert.equal(attempt.configMode, 0o600);
-      assert.equal(attempt.dirMode, 0o700);
-      assert.ok(!existsSync(attempt.config));
-      assert.ok(!existsSync(dirname(attempt.config)));
+    }
+    if (extra.MOCK_UPLOAD_FAILURE) {
+      assert.match(result.stderr, /upload diagnostic (?:\[redacted\] ){3}\[redacted\]/);
     }
   }
   for (const malformed of [`${user}@${hostname}\n`, `${user} name@${hostname}`, `${user}@${hostname}%`, `${user}@${hostname}:0`]) {
     writeFileSync(log, '');
-    const result = await run({ MOCK_SSH_TARGET: malformed });
+    const result = await run('macos', { MOCK_SSH_TARGET: malformed });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /Invalid SSH target in Atlas/);
     assert.equal(readFileSync(log, 'utf8'), '');

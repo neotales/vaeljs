@@ -6,13 +6,13 @@ import { isIP } from 'node:net';
 import { constants, homedir, hostname, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs, stripVTControlCharacters } from 'node:util';
 
 const rust = 'rust@1.100.0';
 const ready = 'LAN_VERIFY_STARTED';
+const locked = 'LAN_VERIFY_LOCKED';
 const revisionPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const checkoutPattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/;
 const std = [['cargo', 'test', '--locked', '-p', 'vaeljs-std', '--all-features',
@@ -326,25 +326,17 @@ ${[['rustc', '-vV'], ['cargo', '-V'], ...commands]
     `powershell.exe -NoProfile -NonInteractive -File ..\\${name}.lock\\suite.ps1`,
     'exit /b %ERRORLEVEL%',
   ].join('\r\n');
-  return String.raw`param([System.IO.Stream] $BundleInput)
-$ErrorActionPreference = 'Stop'
-[Console]::WriteLine('${ready}')
-Set-Location -LiteralPath $HOME
+  return String.raw`$ErrorActionPreference = 'Stop'
 $checkout = Join-Path $HOME '${name}'
 $lock = "$checkout.lock"
-try {
-  New-Item -ItemType Directory -Path $lock | Out-Null
-} catch {
-  throw 'Cannot acquire checkout lock; ensure the slot is idle before removing a stale lock.'
-}
 function Run-Git {
   & git @args
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 try {
+  [Console]::WriteLine('${ready}')
   $bundle = Join-Path $lock 'head.bundle'
-  $file = [IO.File]::Open($bundle, 'CreateNew')
-  try { $BundleInput.CopyTo($file) } finally { $file.Dispose() }
+  if (!(Test-Path -LiteralPath $bundle -PathType Leaf)) { throw 'Uploaded bundle is missing.' }
   if (!(Test-Path -LiteralPath $checkout)) {
     New-Item -ItemType Directory -Path $checkout | Out-Null
     Run-Git init --quiet $checkout
@@ -385,22 +377,30 @@ try {
 
 export function remotePayload(name, revision, lane) {
   if (lane.os === 'macos') return { command: `bash -c ${quoteBash(macScript(name, revision, lane))}` };
-  // Windows OpenSSH may start cmd.exe (limited to 8191 characters). Send only a small,
-  // fixed bootstrap in argv; stdin is exactly N UTF-8 script bytes followed by the bundle.
-  const prefix = Buffer.from(windowsScript(name, revision, lane), 'utf8');
-  const bootstrap = `
+  const script = windowsScript(name, revision, lane);
+  const lockDirectory = `${name}.lock`;
+  const powershell = 'powershell.exe -NoProfile -NonInteractive -InputFormat None';
+  const lockPath = `Join-Path $HOME '${lockDirectory}'`;
+  const acquire = `
 $ErrorActionPreference = 'Stop'
-$stream = [Console]::OpenStandardInput()
-$bytes = New-Object byte[] ${prefix.length}
-$offset = 0
-while ($offset -lt $bytes.Length) {
-  $count = $stream.Read($bytes, $offset, $bytes.Length - $offset)
-  if ($count -eq 0) { throw 'Incomplete runner script.' }
-  $offset += $count
+$lock = ${lockPath}
+try {
+  New-Item -ItemType Directory -Path $lock | Out-Null
+  # New-Item checks existence separately from directory creation. Claim the
+  # lock atomically even if two contenders both get past that check.
+  [IO.File]::Open((Join-Path $lock 'owner'), 'CreateNew').Dispose()
+} catch {
+  throw 'Cannot acquire checkout lock; ensure the slot is idle before removing a stale lock.'
 }
-& ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString($bytes))) $stream
+[Console]::WriteLine('${locked}')
 `;
-  return { command: `powershell.exe -NoProfile -NonInteractive -EncodedCommand ${psBase64(bootstrap)}`, prefix };
+  const cleanup = `Remove-Item -LiteralPath (${lockPath}) -Recurse -Force -ErrorAction Stop`;
+  return {
+    command: `${powershell} -ExecutionPolicy Bypass -File ${lockDirectory}\\runner.ps1`,
+    lockCommand: `${powershell} -EncodedCommand ${psBase64(acquire)}`,
+    cleanupCommand: `${powershell} -EncodedCommand ${psBase64(cleanup)}`,
+    lockDirectory, script,
+  };
 }
 
 export function summarizeOutput(lines) {
@@ -439,7 +439,7 @@ function resolveTarget(inventory, lane) {
     throw new CliError('Native x86_64 runner slot is not configured in Atlas.');
   }
   const lan = inventory.lanSshTarget(runner);
-  const routes = [...new Set([runner.sshTarget, lan].filter(Boolean))].map(parseSshRoute);
+  const routes = [...new Set([lan, runner.sshTarget].filter(Boolean))].map(parseSshRoute);
   return {
     routes,
     secrets: [runner.hostname, runner.user, runner.lanIp, runner.sshTarget, lan,
@@ -469,8 +469,7 @@ function parseSshRoute(route) {
   throw new CliError('Invalid SSH target in Atlas.');
 }
 
-async function runSsh({ user, host, port }, payload, bundle, agent, config) {
-  const directory = dirname(bundle);
+async function writeSshConfig({ user, host, port }, directory, config) {
   await writeFile(join(directory, config), [
     'Host lan-target',
     `  HostName ${host}`,
@@ -482,12 +481,12 @@ async function runSsh({ user, host, port }, payload, bundle, agent, config) {
     '  IdentitiesOnly no',
     '',
   ].join('\n'), { mode: 0o600, flag: 'wx' });
+}
 
-  // A relative -F path also keeps the local temp directory out of the process arguments.
-  const child = spawn('ssh', [
-    '-T', '-F', config, '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-    '-o', 'ConnectTimeout=12', '--', 'lan-target', payload.command,
-  ], { cwd: directory, env: { ...process.env, SSH_AUTH_SOCK: agent } });
+async function runTransport(program, args, connection, { input, marker = ready } = {}) {
+  const child = spawn(program, args, {
+    ...connection, stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+  });
   const completed = new Promise((resolveResult) => {
     child.once('error', () => resolveResult({ code: null, signal: null }));
     child.once('close', (code, signal) => resolveResult({ code, signal }));
@@ -499,7 +498,7 @@ async function runSsh({ user, host, port }, payload, bundle, agent, config) {
     const lines = createInterface({ input: output, crlfDelay: Infinity });
     lines.on('line', (raw) => {
       const line = raw.length > 8192 ? '[oversized output line omitted]' : terminalText(raw);
-      if (output === child.stdout && line === ready) {
+      if (output === child.stdout && line === marker) {
         started = true;
       } else {
         countLine(counts, line);
@@ -509,13 +508,51 @@ async function runSsh({ user, host, port }, payload, bundle, agent, config) {
     });
     lines.on('error', () => child.kill());
   }
-  const input = Readable.from((async function* () {
-    if (payload.prefix) yield payload.prefix;
-    yield* createReadStream(bundle);
-  })(), { objectMode: false });
-  const transferred = pipeline(input, child.stdin).then(() => true, () => false);
+  const transferred = input ? pipeline(createReadStream(input), child.stdin).then(() => true, () => false) : true;
   const [{ code, signal }, sent] = await Promise.all([completed, transferred]);
   return { code, signal, sent, started, counts, tail };
+}
+
+async function runAttempt(lane, route, payload, bundle, agent, config) {
+  const cwd = dirname(bundle);
+  await writeSshConfig(route, cwd, config);
+  const connection = { cwd, env: { ...process.env, SSH_AUTH_SOCK: agent } };
+  // Relative config and batch paths keep the local temp directory out of argv.
+  const target = ['-F', config, '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+    '-o', 'ConnectTimeout=12', '--', 'lan-target'];
+  if (lane.os === 'macos') {
+    const result = await runTransport('ssh', ['-T', ...target, payload.command], connection, { input: bundle });
+    return { ...result, retryable: result.code === 255 && !result.started };
+  }
+
+  // Windows OpenSSH can fail to deliver stdin EOF to PowerShell. Use SFTP for
+  // both files, and never attach an input pipe to any of the Windows commands.
+  const ssh = (command, options) => runTransport('ssh', ['-n', '-T', ...target, command], connection, options);
+  const runner = `${config}.ps1`;
+  const batch = `${config}.sftp`;
+  await writeFile(join(cwd, runner), payload.script, { mode: 0o600, flag: 'wx' });
+  await writeFile(join(cwd, batch), [
+    `put ${basename(bundle)} ${payload.lockDirectory}/head.bundle`,
+    `put ${runner} ${payload.lockDirectory}/runner.ps1`,
+    '',
+  ].join('\n'), { mode: 0o600, flag: 'wx' });
+
+  const acquired = await ssh(payload.lockCommand, { marker: locked });
+  if (!acquired.started) {
+    return { ...acquired, retryable: acquired.code === 255, failReason: 'Windows checkout lock was not acquired.' };
+  }
+  let handedOff = false;
+  try {
+    if (acquired.code !== 0) return { ...acquired, failReason: 'Windows checkout lock did not finish acquiring.' };
+    const uploaded = await runTransport('sftp', ['-b', batch, ...target], connection);
+    if (uploaded.code !== 0) return { ...uploaded, failReason: 'Windows SFTP upload did not finish.' };
+    // Once dispatched, the runner owns cleanup. A lost connection does not
+    // prove it stopped, so do not remove its lock or try another route.
+    handedOff = true;
+    return await ssh(payload.command);
+  } finally {
+    if (!handedOff) await ssh(payload.cleanupCommand).catch(() => {});
+  }
 }
 
 async function runLane(lane, worktree, options, inventory, bundle, agent) {
@@ -523,20 +560,20 @@ async function runLane(lane, worktree, options, inventory, bundle, agent) {
   let secrets = [];
   try {
     const target = resolveTarget(inventory, lane);
-    secrets = target.secrets;
+    secrets = [...target.secrets, dirname(bundle)];
     const payload = remotePayload(options['checkout-dir'], worktree.revision, lane);
     let outcome;
     for (const [index, route] of target.routes.entries()) {
       const config = `ssh-${lane.os}-${lane.slot}-${index}.conf`;
-      outcome = await runSsh(route, payload, bundle, agent, config);
-      // Only fall back for a transport failure before the remote wrapper started.
-      if (outcome.code !== 255 || outcome.started) break;
+      outcome = await runAttempt(lane, route, payload, bundle, agent, config);
+      // Only fall back for a transport failure before the remote wrapper or lock starts.
+      if (!outcome.retryable) break;
     }
     const { counts, code, signal, sent, started, tail } = outcome;
     const requireTests = lane.suite !== 'smoke' && lane.suite !== 'custom';
-    const failReason = !started ? 'Remote wrapper did not start; check SSH access and the remote shell.'
+    const failReason = outcome.failReason ?? (!started ? 'Remote wrapper did not start; check SSH access and the remote shell.'
       : !sent ? 'Bundle transfer did not finish.'
-        : requireTests && !counts.passed && !counts.failed ? 'No executed tests reported.' : '';
+        : requireTests && !counts.passed && !counts.failed ? 'No executed tests reported.' : '');
     const exit = code ?? (signal ? `signal ${signal} (${128 + constants.signals[signal]})` : 'not started');
     return { ...lane, ok: code === 0 && !failReason, exit, counts, failReason, tail, secrets,
       seconds: ((performance.now() - start) / 1000).toFixed(1) };
