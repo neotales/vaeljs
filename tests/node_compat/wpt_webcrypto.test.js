@@ -11,9 +11,6 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const WEB_CRYPTO_DIR = join(HERE, "vendor", "wpt", "webcrypto");
 const subtle = globalThis.crypto.subtle;
 
-const POLICY_SHA1 =
-    "Intentional VaelJS policy: sha2-only crypto rejects SHA-1 digests and SHA-1-based KDF/MAC";
-
 /** Read a vendored WPT script relative to the WebCryptoAPI vector directory. */
 function readScript(relativePath) {
     return readTextFileSync(join(WEB_CRYPTO_DIR, relativePath));
@@ -220,17 +217,12 @@ test("WPT WebCryptoAPI digest vectors (SHA-2)", async () => {
     assert.ok(passed > 0, "expected digest vectors to execute");
 });
 
-test("WPT WebCryptoAPI HMAC vectors (SHA-2)", async () => {
+test("WPT WebCryptoAPI raw HMAC vectors (SHA-1 and SHA-2)", async () => {
     const vectors = evaluateVectors(["sign_verify/hmac_vectors.js"], "getTestVectors()");
     let passed = 0;
-    let policed = 0;
     const failures = [];
 
     for (const vector of vectors) {
-        if (vector.hash === "SHA-1") {
-            policed++;
-            continue;
-        }
         try {
             const algorithm = { name: "HMAC", hash: vector.hash };
             const key = await subtle.importKey("raw", vector.keyBuffer, algorithm, false, ["sign", "verify"]);
@@ -250,9 +242,10 @@ test("WPT WebCryptoAPI HMAC vectors (SHA-2)", async () => {
         }
     }
 
-    console.log(`WPT HMAC: ${passed} passed, ${policed} SHA-1 vectors skipped by policy`);
+    console.log(`WPT HMAC: ${passed} passed`);
     reportFailures("HMAC", failures);
-    assert.ok(passed > 0, "expected HMAC vectors to execute");
+    assert.ok(vectors.some((vector) => vector.hash === "SHA-1"), "expected a SHA-1 HMAC vector");
+    assert.strictEquals(passed, vectors.length);
 });
 
 test("WPT WebCryptoAPI AES-GCM vectors", async () => {
@@ -588,22 +581,21 @@ test("WPT WebCryptoAPI HKDF vectors (SHA-2)", async () => {
     assert.ok(passed > 0, "expected HKDF vectors to execute");
 });
 
-test("WPT WebCryptoAPI SHA-1 policy rejection", async () => {
-    let rejected = 0;
-    for (const operation of [
-        () => subtle.digest("SHA-1", new Uint8Array([1, 2, 3])),
-        async () => {
-            const key = await subtle.importKey("raw", new Uint8Array(16), { name: "HMAC", hash: "SHA-1" }, false, [
-                "sign",
-            ]);
-            return subtle.sign({ name: "HMAC", hash: "SHA-1" }, key, new Uint8Array([1]));
-        },
+test("WPT WebCryptoAPI SHA-1 is rejected for unkeyed digests and key derivation", async () => {
+    const bytes = new Uint8Array([1, 2, 3]);
+    const pbkdf2 = await subtle.importKey("raw", bytes, "PBKDF2", false, ["deriveBits"]);
+    const hkdf = await subtle.importKey("raw", bytes, "HKDF", false, ["deriveBits"]);
+    for (const [label, operation] of [
+        ["digest", () => subtle.digest("SHA-1", bytes)],
+        ["PBKDF2", () => subtle.deriveBits({ name: "PBKDF2", hash: "SHA-1", salt: bytes, iterations: 1 }, pbkdf2, 128)],
+        ["HKDF", () => subtle.deriveBits({ name: "HKDF", hash: "SHA-1", salt: bytes, info: bytes }, hkdf, 128)],
     ]) {
+        let rejection;
         try {
             await operation();
-        } catch {
-            rejected++;
+        } catch (error) {
+            rejection = error;
         }
+        assert.strictEquals(rejection?.name, "NotSupportedError", `SHA-1 ${label}`);
     }
-    assert.strictEquals(rejected, 2, POLICY_SHA1);
 });

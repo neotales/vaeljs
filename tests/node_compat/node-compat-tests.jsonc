@@ -14,9 +14,9 @@
       "verifiedBy": "policy_divergences.test.js"
     },
     {
-      "id": "sha2-only-crypto",
+      "id": "sha2-digests-and-kdfs",
       "module": "node:crypto",
-      "policy": "Reject MD5, SHA-1, SHA-224, and RIPEMD digests; allow SHA-2 family (sha256, sha384, sha512)",
+      "policy": "Use SHA-256, SHA-384, and SHA-512 for unkeyed digests and KDFs; permit SHA-1 only for HMAC interoperability",
       "verifiedBy": "policy_divergences.test.js"
     },
     {
@@ -65,7 +65,7 @@
       "vjs": "pass",
       "vjsLite": "pass",
       "category": "policy-divergence",
-      "reason": "Enforces intentional VaelJS security policies (shell: true rejected, MD5/SHA-1 rejected, strict hex fail-closed)"
+      "reason": "Enforces shell isolation, the SHA-1 exception for HMAC only, and fail-closed hex decoding"
     },
     "parallel/test-assert-typedarray-deepequal.mjs": {
       "module": "node:assert",

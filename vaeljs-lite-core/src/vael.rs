@@ -3195,14 +3195,11 @@ pub(super) fn disable_builtins<'js>(ctx: &Ctx<'js>, blocked: &[String]) -> Resul
         blocked_set.insert(spec.clone());
         let before = entries.len();
         entries.retain(|existing| {
-            if existing == spec {
-                return false;
-            }
+            let is_blocked = existing == spec;
             #[cfg(feature = "node-compat")]
-            if crate::node_compat::resolve_specifier(existing).is_some_and(|name| name == spec) {
-                return false;
-            }
-            true
+            let is_blocked = is_blocked
+                || crate::node_compat::resolve_specifier(existing) == Some(spec.as_str());
+            !is_blocked
         });
         if entries.len() != before {
             changed = true;
