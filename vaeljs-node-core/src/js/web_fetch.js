@@ -89,7 +89,9 @@
     const stringToLowerCase = fnCallBind(String.prototype.toLowerCase);
     const stringToUpperCase = fnCallBind(String.prototype.toUpperCase);
     const stringCharCodeAt = fnCallBind(String.prototype.charCodeAt);
+    const stringRepeat = fnCallBind(String.prototype.repeat);
     const stringReplace = fnCallBind(String.prototype.replace);
+    const regExpExec = fnCallBind(RegExp.prototype.exec);
     const regExpTest = fnCallBind(RegExp.prototype.test);
 
     function defineDataElem(arr, idx, value) {
@@ -104,37 +106,86 @@
     const UTF8_MODE_RAW = 0;
     const UTF8_MODE_ESCAPE_PARAM = 1;
     const UTF8_MODE_STRIP_CTL = 2;
+    const UTF8_SCAN_CHUNK_UNITS = 16 * 1024;
+    const UTF8_NON_ASCII = /[^\x00-\x7f]/;
+    const UTF8_NON_PLAIN_PARAM = /[\x00\r\n"\u0080-\uffff]/;
+    const UTF8_NON_ESCAPED_PARAM = /[^\x00\r\n"]/;
 
     function measureUtf8WithMode(str, limit, mode) {
         let bytes = 0;
         const len = str.length;
-        for (let i = 0; i < len; i++) {
-            const c = stringCharCodeAt(str, i);
-            if (mode === UTF8_MODE_ESCAPE_PARAM && (c === 0x00 || c === 0x0d || c === 0x0a || c === 0x22)) {
-                bytes += 3;
-            } else if (mode === UTF8_MODE_STRIP_CTL && (c === 0x00 || c === 0x0d || c === 0x0a)) {
-                continue;
-            } else if (c < 0x80) {
-                bytes += 1;
-            } else if (c < 0x800) {
-                bytes += 2;
-            } else if (c >= 0xd800 && c <= 0xdbff) {
-                if (i + 1 < len) {
-                    const next = stringCharCodeAt(str, i + 1);
-                    if (next >= 0xdc00 && next <= 0xdfff) {
-                        i += 1;
-                        bytes += 4;
+        // Even a surrogate pair takes four bytes for two code units. Only
+        // strip mode can emit fewer bytes than the number of input units.
+        if (len !== 0 && mode !== UTF8_MODE_STRIP_CTL && limit !== undefined && len > limit) {
+            throw new makeRangeError(`Body exceeded maximum byte limit of ${limit}`);
+        }
+        const escape = mode === UTF8_MODE_ESCAPE_PARAM;
+        let escapedRun = "";
+        if (escape && len >= UTF8_SCAN_CHUNK_UNITS) {
+            const first = stringSlice(str, 0, 1);
+            if (regExpExec(UTF8_NON_ESCAPED_PARAM, first) === null) {
+                escapedRun = stringRepeat(first, UTF8_SCAN_CHUNK_UNITS);
+            }
+        }
+        for (let i = 0; i < len;) {
+            let scanEnd = len;
+            if (mode !== UTF8_MODE_STRIP_CTL && len - i >= 256) {
+                if (i + UTF8_SCAN_CHUNK_UNITS < len) scanEnd = i + UTF8_SCAN_CHUNK_UNITS;
+                let width = 0;
+                // Repeated escapes are common in oversized parameters. Compare
+                // the whole run in the engine without allocating another slice.
+                if (escapedRun !== "" && stringStartsWith(str, escapedRun, i)) {
+                    width = 3;
+                } else {
+                    const chunk = stringSlice(str, i, scanEnd);
+                    // Single-code-unit searches have no backtracking or lastIndex
+                    // state. Call exec directly: even a captured .test would
+                    // look up .exec dynamically.
+                    if (regExpExec(escape ? UTF8_NON_PLAIN_PARAM : UTF8_NON_ASCII, chunk) === null) {
+                        width = 1;
+                    } else if (escape && regExpExec(UTF8_NON_ESCAPED_PARAM, chunk) === null) {
+                        width = 3;
+                    }
+                }
+                if (width !== 0) {
+                    bytes += (scanEnd - i) * width;
+                    if (limit !== undefined && bytes > limit) {
+                        throw new makeRangeError(`Body exceeded maximum byte limit of ${limit}`);
+                    }
+                    i = scanEnd;
+                    continue;
+                }
+            }
+            // Look ahead in str, not the slice, so a surrogate pair can cross
+            // a scan boundary. The next iteration starts after both units.
+            for (; i < scanEnd; i++) {
+                const c = stringCharCodeAt(str, i);
+                if (escape && (c === 0x00 || c === 0x0d || c === 0x0a || c === 0x22)) {
+                    bytes += 3;
+                } else if (mode === UTF8_MODE_STRIP_CTL && (c === 0x00 || c === 0x0d || c === 0x0a)) {
+                    continue;
+                } else if (c < 0x80) {
+                    bytes += 1;
+                } else if (c < 0x800) {
+                    bytes += 2;
+                } else if (c >= 0xd800 && c <= 0xdbff) {
+                    if (i + 1 < len) {
+                        const next = stringCharCodeAt(str, i + 1);
+                        if (next >= 0xdc00 && next <= 0xdfff) {
+                            i += 1;
+                            bytes += 4;
+                        } else {
+                            bytes += 3;
+                        }
                     } else {
                         bytes += 3;
                     }
                 } else {
                     bytes += 3;
                 }
-            } else {
-                bytes += 3;
-            }
-            if (limit !== undefined && bytes > limit) {
-                throw new makeRangeError(`Body exceeded maximum byte limit of ${limit}`);
+                if (limit !== undefined && bytes > limit) {
+                    throw new makeRangeError(`Body exceeded maximum byte limit of ${limit}`);
+                }
             }
         }
         return bytes;
