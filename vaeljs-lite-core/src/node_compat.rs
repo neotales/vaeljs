@@ -4,9 +4,8 @@
 //! and `HostReactor`-backed asynchronous QuickJS host functions into
 //! [`vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE`], stores the resulting
 //! module objects in context-local [`NodeCompatState`] userdata, and serves the
-//! Lite-supported `node:*` modules via `Module::declare_def`. V8-only
-//! networking modules (`node:net`, `node:tls`, `node:http`, `node:https`,
-//! `node:http2`, `node:dns`, and `node:dns/promises`) are excluded here;
+//! Lite-supported `node:*` modules via `Module::declare_def`. Networking
+//! groups are available on native targets only;
 //! `node:readline`, `node:readline/promises`, and `node:async_hooks` are pure
 //! JavaScript and shared with the V8 runtime.
 
@@ -757,6 +756,144 @@ const READLINE_EXPORTS: &[&str] = &[
     "promises",
 ];
 const READLINE_PROMISES_EXPORTS: &[&str] = &["Interface", "Readline", "createInterface"];
+#[cfg(not(target_arch = "wasm32"))]
+const NET_EXPORTS: &[&str] = &[
+    "SocketAddress",
+    "BlockList",
+    "Socket",
+    "Server",
+    "createServer",
+    "createConnection",
+    "connect",
+    "isIP",
+    "isIPv4",
+    "isIPv6",
+    "getDefaultAutoSelectFamily",
+    "setDefaultAutoSelectFamily",
+    "getDefaultAutoSelectFamilyAttemptTimeout",
+    "setDefaultAutoSelectFamilyAttemptTimeout",
+];
+
+#[cfg(not(target_arch = "wasm32"))]
+const TLS_EXPORTS: &[&str] = &[
+    "TLSSocket",
+    "Server",
+    "DEFAULT_CIPHERS",
+    "DEFAULT_ECDH_CURVE",
+    "DEFAULT_MAX_VERSION",
+    "DEFAULT_MIN_VERSION",
+    "rootCertificates",
+    "checkServerIdentity",
+    "connect",
+    "createSecureContext",
+    "createServer",
+    "getCiphers",
+];
+
+#[cfg(not(target_arch = "wasm32"))]
+const DNS_EXPORTS: &[&str] = &[
+    "Resolver",
+    "ADDRCONFIG",
+    "ALL",
+    "V4MAPPED",
+    "BADFAMILY",
+    "BADFLAGS",
+    "BADHINTS",
+    "BADNAME",
+    "BADQUERY",
+    "BADRESP",
+    "BADSTR",
+    "CANCELLED",
+    "CONNREFUSED",
+    "DESTRUCTION",
+    "EOF",
+    "FILE",
+    "FORMERR",
+    "LOADIPHLPAPI",
+    "NODATA",
+    "NOMEM",
+    "NONAME",
+    "NOTFOUND",
+    "NOTIMP",
+    "NOTINITIALIZED",
+    "REFUSED",
+    "SERVFAIL",
+    "TIMEOUT",
+    "ADDRGETNETWORKPARAMS",
+    "getDefaultResultOrder",
+    "setDefaultResultOrder",
+    "getServers",
+    "setServers",
+    "lookup",
+    "lookupService",
+    "resolve",
+    "resolve4",
+    "resolve6",
+    "resolveAny",
+    "resolveCname",
+    "resolveMx",
+    "resolveNaptr",
+    "resolveNs",
+    "resolvePtr",
+    "resolveSoa",
+    "resolveSrv",
+    "resolveTxt",
+    "reverse",
+    "promises",
+];
+
+#[cfg(not(target_arch = "wasm32"))]
+const HTTP_EXPORTS: &[&str] = &[
+    "Agent",
+    "IncomingMessage",
+    "OutgoingMessage",
+    "ServerResponse",
+    "ClientRequest",
+    "Server",
+    "METHODS",
+    "STATUS_CODES",
+    "globalAgent",
+    "maxHeaderSize",
+    "createServer",
+    "request",
+    "get",
+    "validateHeaderName",
+    "validateHeaderValue",
+];
+
+#[cfg(not(target_arch = "wasm32"))]
+const HTTPS_EXPORTS: &[&str] = &[
+    "Agent",
+    "Server",
+    "globalAgent",
+    "createServer",
+    "request",
+    "get",
+];
+
+#[cfg(not(target_arch = "wasm32"))]
+const HTTP2_EXPORTS: &[&str] = &[
+    "connect",
+    "constants",
+    "createServer",
+    "createSecureServer",
+    "getDefaultSettings",
+    "getPackedSettings",
+    "getUnpackedSettings",
+    "performServerHandshake",
+    "sensitiveHeaders",
+    "Http2Session",
+    "ClientHttp2Session",
+    "ServerHttp2Session",
+    "Http2Stream",
+    "ClientHttp2Stream",
+    "ServerHttp2Stream",
+    "Http2Server",
+    "Http2SecureServer",
+    "Http2ServerRequest",
+    "Http2ServerResponse",
+];
+
 const TTY_EXPORTS: &[&str] = &["isatty"];
 const MODULE_EXPORTS: &[&str] = &[
     "Module",
@@ -830,6 +967,20 @@ pub(super) struct NodeCompatState {
     pub(super) zlib: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) diagnostics_channel: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) perf_hooks: Persistent<Object<'static>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) net: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) tls: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) dns: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) dns_promises: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) http: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) https: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) http2: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) tty: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) module: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) console: RefCell<Option<Persistent<Object<'static>>>>,
@@ -875,7 +1026,7 @@ unsafe impl<'js> JsLifetime<'js> for NodeCompatState {
 }
 
 /// Resolves an exact canonical `node:*` specifier supported by QuickJS
-/// (lowercase `node:` prefix only, excluding V8-only Tier 2 modules).
+/// (lowercase `node:` prefix only).
 pub(super) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
     if specifier == "node:sys" {
         return Some("node:util");
@@ -885,7 +1036,17 @@ pub(super) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
         return None;
     }
     #[cfg(target_arch = "wasm32")]
-    if specifier == "node:fs/promises" {
+    if matches!(
+        specifier,
+        "node:fs/promises"
+            | "node:net"
+            | "node:tls"
+            | "node:dns"
+            | "node:dns/promises"
+            | "node:http"
+            | "node:https"
+            | "node:http2"
+    ) {
         return None;
     }
     vaeljs_node_core::canonical::SUPPORTED_LITE_NODE_MODULES
@@ -970,6 +1131,19 @@ fn current_cwd_lossy_safe() -> String {
         .ok()
         .and_then(|p| p.into_os_string().into_string().ok())
         .unwrap_or_default()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn network_string_length(ctx: &Ctx<'_>, text: &JsString<'_>) -> Result<usize> {
+    let mut len: i64 = 0;
+    // SAFETY: both arguments are live in this context; the length of a
+    // rooted string primitive is intrinsic and cannot call guest code.
+    let rc =
+        unsafe { qjs::JS_GetLength(ctx.as_raw().as_ptr(), text.as_value().as_raw(), &mut len) };
+    if rc < 0 {
+        return Err(rquickjs::Error::Exception);
+    }
+    usize::try_from(len).map_err(|_| Exception::throw_range(ctx, "string length out of range"))
 }
 
 fn array_length(ctx: &Ctx<'_>, array: &Array<'_>) -> Result<usize> {
@@ -7008,6 +7182,8 @@ pub(super) fn install<'js>(
     set_null_proto(ctx, &host)?;
     host.set("createRequire", Value::new_undefined(ctx.clone()))?;
     host.set("isV8", false)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::node_net_tls_dns::install(ctx, &host, reactor, memory_limit)?;
     host.set(
         "nodeTestRegister",
         ctx.eval::<Function<'_>, _>(
@@ -8146,6 +8322,20 @@ pub(super) fn install<'js>(
         zlib: RefCell::new(None),
         diagnostics_channel: RefCell::new(None),
         perf_hooks: get_mod("node:perf_hooks")?,
+        #[cfg(not(target_arch = "wasm32"))]
+        net: RefCell::new(None),
+        #[cfg(not(target_arch = "wasm32"))]
+        tls: RefCell::new(None),
+        #[cfg(not(target_arch = "wasm32"))]
+        dns: RefCell::new(None),
+        #[cfg(not(target_arch = "wasm32"))]
+        dns_promises: RefCell::new(None),
+        #[cfg(not(target_arch = "wasm32"))]
+        http: RefCell::new(None),
+        #[cfg(not(target_arch = "wasm32"))]
+        https: RefCell::new(None),
+        #[cfg(not(target_arch = "wasm32"))]
+        http2: RefCell::new(None),
         tty: RefCell::new(None),
         module: RefCell::new(None),
         console: RefCell::new(None),
@@ -8517,6 +8707,25 @@ lazy_node_module_def!(
     diagnostics_channel
 );
 node_module_def!(NodePerfHooksModule, PERF_HOOKS_EXPORTS, perf_hooks);
+#[cfg(not(target_arch = "wasm32"))]
+lazy_node_module_def!(NodeNetModule, "node:net", NET_EXPORTS, net);
+#[cfg(not(target_arch = "wasm32"))]
+lazy_node_module_def!(NodeTlsModule, "node:tls", TLS_EXPORTS, tls);
+#[cfg(not(target_arch = "wasm32"))]
+lazy_node_module_def!(NodeDnsModule, "node:dns", DNS_EXPORTS, dns);
+#[cfg(not(target_arch = "wasm32"))]
+lazy_node_module_def!(
+    NodeDnsPromisesModule,
+    "node:dns/promises",
+    DNS_EXPORTS,
+    dns_promises
+);
+#[cfg(not(target_arch = "wasm32"))]
+lazy_node_module_def!(NodeHttpModule, "node:http", HTTP_EXPORTS, http);
+#[cfg(not(target_arch = "wasm32"))]
+lazy_node_module_def!(NodeHttpsModule, "node:https", HTTPS_EXPORTS, https);
+#[cfg(not(target_arch = "wasm32"))]
+lazy_node_module_def!(NodeHttp2Module, "node:http2", HTTP2_EXPORTS, http2);
 lazy_node_module_def!(NodeTtyModule, "node:tty", TTY_EXPORTS, tty);
 lazy_node_module_def!(
     NodeModuleModule,
@@ -8620,6 +8829,22 @@ pub(super) fn declare_module<'js>(
             Module::declare_def::<NodeDiagnosticsChannelModule, _>(ctx.clone(), canonical)
         }
         "node:perf_hooks" => Module::declare_def::<NodePerfHooksModule, _>(ctx.clone(), canonical),
+        #[cfg(not(target_arch = "wasm32"))]
+        "node:net" => Module::declare_def::<NodeNetModule, _>(ctx.clone(), canonical),
+        #[cfg(not(target_arch = "wasm32"))]
+        "node:tls" => Module::declare_def::<NodeTlsModule, _>(ctx.clone(), canonical),
+        #[cfg(not(target_arch = "wasm32"))]
+        "node:dns" => Module::declare_def::<NodeDnsModule, _>(ctx.clone(), canonical),
+        #[cfg(not(target_arch = "wasm32"))]
+        "node:dns/promises" => {
+            Module::declare_def::<NodeDnsPromisesModule, _>(ctx.clone(), canonical)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        "node:http" => Module::declare_def::<NodeHttpModule, _>(ctx.clone(), canonical),
+        #[cfg(not(target_arch = "wasm32"))]
+        "node:https" => Module::declare_def::<NodeHttpsModule, _>(ctx.clone(), canonical),
+        #[cfg(not(target_arch = "wasm32"))]
+        "node:http2" => Module::declare_def::<NodeHttp2Module, _>(ctx.clone(), canonical),
         "node:tty" => Module::declare_def::<NodeTtyModule, _>(ctx.clone(), canonical),
         "node:module" => Module::declare_def::<NodeModuleModule, _>(ctx.clone(), canonical),
         "node:console" => Module::declare_def::<NodeConsoleModule, _>(ctx.clone(), canonical),

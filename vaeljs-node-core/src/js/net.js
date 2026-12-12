@@ -1,9 +1,9 @@
     // -------------------------------------------------------------------------
-    // node:net (V8 only)
+    // node:net
     // -------------------------------------------------------------------------
     let netMod = null;
 
-    if (isV8) {
+    if (typeof host.netTcpConnect === "function") {
         let defaultAutoSelectFamily = true;
         let defaultAutoSelectFamilyAttemptTimeout = 250;
 
@@ -322,6 +322,7 @@
                         return;
                     }
                     this._socketId = socketId;
+                    if (this._unrefed) host.netSocketUnref?.(socketId);
                     this.connecting = false;
                     this._refreshAddresses();
                     if (this._noDelay !== undefined) {
@@ -370,11 +371,11 @@
             }
 
             _startReadLoop() {
-                if (this._readingLoopActive || this._socketId === null || this.destroyed) return;
+                if (this._tlsTransferring || this._readingLoopActive || this._socketId === null || this.destroyed) return;
                 this._readingLoopActive = true;
                 this._readingPaused = false;
                 const pump = () => {
-                    if (this.destroyed || this._socketId === null || this._readingPaused) {
+                    if (this.destroyed || this._tlsTransferring || this._socketId === null || this._readingPaused) {
                         this._readingLoopActive = false;
                         return;
                     }
@@ -387,21 +388,7 @@
                             }
                             if (chunk === null) {
                                 this._readingLoopActive = false;
-                                this.push(null);
-                                // Empty EOF on an unpaused socket (flowing === null, nothing
-                                // buffered) must end the readable side. Defer read() so
-                                // listeners attached in this turn — including from the
-                                // `readable` microtask push(null) just queued — still observe
-                                // `end`/`finish`/`close`. An explicit pause or buffered bytes
-                                // wait for read()/resume(). Re-check so a pause in between
-                                // does not force `end`, and so `end` cannot fire twice.
-                                if (this.readableFlowing === null && this.readableLength === 0) {
-                                    scheduleMicrotask(() => {
-                                        if (!this.destroyed && this.readableFlowing === null && this.readableLength === 0) {
-                                            this.read();
-                                        }
-                                    });
-                                }
+                                socketReadableEof(this);
                                 return;
                             }
                             if (chunk.length > 0) {
@@ -545,6 +532,7 @@
             }
 
             ref() {
+                this._unrefed = false;
                 if (this._socketId !== null && typeof host.netSocketRef === "function") {
                     host.netSocketRef(this._socketId);
                 }
@@ -552,6 +540,7 @@
             }
 
             unref() {
+                this._unrefed = true;
                 if (this._socketId !== null && typeof host.netSocketUnref === "function") {
                     host.netSocketUnref(this._socketId);
                 }
@@ -638,15 +627,22 @@
                 const parsed = normalizeServerListenArgs(portOrOpts, hostOrCb, backlogOrCb, maybeCb);
                 if (parsed.cb) this.once("listening", parsed.cb);
                 this._closing = false;
+                const listenToken = this._listenToken = {};
 
                 const onListening = (serverId) => {
+                    if (this._listenToken !== listenToken || this._closing) {
+                        host.netServerClose(serverId);
+                        return;
+                    }
                     this._serverId = serverId;
+                    if (this._unrefed) host.netServerUnref?.(serverId);
                     this._listening = true;
                     this.emit("listening");
                     this._acceptLoop();
                 };
 
                 const onError = (err) => {
+                    if (this._listenToken !== listenToken || this._closing) return;
                     this._listening = false;
                     this.emit("error", err);
                 };
@@ -663,9 +659,11 @@
 
             _acceptLoop() {
                 if (this._serverId === null || this._closing) return;
-                host.netServerAccept(this._serverId).then(
+                const serverId = this._serverId;
+                host.netServerAccept(serverId).then(
                     bindAsyncContinuation((socketId) => {
-                        if (socketId === null || this._closing) {
+                        if (socketId === null || this._closing || this._serverId !== serverId) {
+                            if (socketId !== null) host.netSocketDestroy(socketId);
                             this._maybeEmitClose();
                             return;
                         }
@@ -701,7 +699,7 @@
                         }
                     }),
                     bindAsyncContinuation((err) => {
-                        if (!this._closing) {
+                        if (!this._closing && this._serverId === serverId) {
                             this.emit("error", err);
                         }
                         this._maybeEmitClose();
@@ -760,6 +758,7 @@
             }
 
             ref() {
+                this._unrefed = false;
                 if (this._serverId !== null && typeof host.netServerRef === "function") {
                     host.netServerRef(this._serverId);
                 }
@@ -767,6 +766,7 @@
             }
 
             unref() {
+                this._unrefed = true;
                 if (this._serverId !== null && typeof host.netServerUnref === "function") {
                     host.netServerUnref(this._serverId);
                 }

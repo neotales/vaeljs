@@ -1,9 +1,9 @@
     // -------------------------------------------------------------------------
-    // node:https (V8 only)
+    // node:https
     // -------------------------------------------------------------------------
     let httpsMod = null;
 
-    if (isV8 && httpMod !== null && tlsMod !== null) {
+    if (typeof host.netTcpConnect === "function" && httpMod !== null && tlsMod !== null) {
         class HttpsAgent extends httpMod.Agent {
             constructor(options = {}) {
                 super(options);
@@ -32,7 +32,9 @@
                 const certKey = pemMarker(ownOpt(opts, "cert") ?? ownOpt(this._tlsOptions, "cert"));
                 const minV = ownOpt(opts, "minVersion") ?? ownOpt(this._tlsOptions, "minVersion") ?? "";
                 const maxV = ownOpt(opts, "maxVersion") ?? ownOpt(this._tlsOptions, "maxVersion") ?? "";
-                return `${base}:tls:${servername}:${mergedReject ? "1" : "0"}:${minV}:${maxV}:${caKey}:${certKey}`;
+                const ciphers = ownOpt(opts, "ciphers") ?? ownOpt(this._tlsOptions, "ciphers");
+                const cipherKey = host.tlsAcceptsByteViews === true && ciphers !== undefined ? ":custom-ciphers" : "";
+                return `${base}:tls:${servername}:${mergedReject ? "1" : "0"}:${minV}:${maxV}:${caKey}:${certKey}${cipherKey}`;
             }
 
             createConnection(options, cb) {
@@ -42,6 +44,9 @@
                     port: Number((options && options.port) || 443),
                     host: (options && (options.hostname || options.host)) || "localhost",
                 };
+                // This facade speaks HTTP/1.1, never h2, regardless of the
+                // caller's generic TLS ALPN list.
+                if (host.tlsAcceptsByteViews === true) merged.ALPNProtocols = ["http/1.1"];
                 return tlsMod.connect(merged, cb);
             }
         }
@@ -57,7 +62,7 @@
                 } else if (options && typeof options === "object") {
                     opts = options;
                 }
-                super(opts);
+                super(host.tlsAcceptsByteViews === true ? { ...opts, ALPNProtocols: ["http/1.1"] } : opts);
                 this.timeout = 0;
                 this.keepAliveTimeout = 5000;
                 this.headersTimeout = 60000;

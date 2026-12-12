@@ -1,0 +1,1874 @@
+//! Native Lite Node networking. Only the driver owns descriptors; the JS
+//! thread publishes bounded commands and reads immutable address snapshots.
+
+#![forbid(unsafe_code)]
+
+mod dns;
+mod tls;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{self, Read, Write as _};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use rquickjs::function::Rest;
+use rquickjs::{Ctx, FromJs, Function, Object, Promise, Result, TypedArray, Value};
+use serde_json::{Value as Json, json};
+use vaeljs_node_core::net::{
+    ServerAddressInfo, SocketAddressInfo, ip_in_range, ip_in_subnet, is_ip, parse_ip,
+};
+
+use crate::native::with_uint8_array_bytes_non_shared;
+use crate::reactor::{
+    ByteReservation, CompletionQueue, HostReactor, JsOutcome, MAX_COMPLETION_QUEUE_BYTES,
+    MAX_IN_FLIGHT_OPS, OpId,
+};
+
+const MAX_OPEN_SOCKETS: usize = 512;
+const MAX_OPEN_SERVERS: usize = 64;
+const MAX_DNS: usize = 64;
+const MAX_COMMANDS: usize = 1024;
+const MAX_WORK: usize = 64;
+const MAX_LISTENER_HANDSHAKES: usize = 16;
+const QUANTUM: usize = 64 * 1024;
+const MAX_WRITE: usize = 16 * 1024 * 1024;
+const POLL: Duration = Duration::from_millis(2);
+const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+type Id = u32;
+type NetResult<T> = std::result::Result<T, NetError>;
+
+#[derive(Clone, Copy, Debug)]
+struct NetError(&'static str, &'static str);
+
+const CLOSED: NetError = NetError("ERR_STREAM_DESTROYED", "Network handle is closed");
+const BUSY: NetError = NetError("EBUSY", "Network operation or queue is busy");
+const FULL: NetError = NetError("EMFILE", "Network handle limit reached");
+const INVALID: NetError = NetError("ERR_INVALID_ARG_VALUE", "Invalid network argument");
+const UNSUPPORTED: NetError = NetError("ERR_NOT_IMPLEMENTED", "Network option is not supported");
+const NOT_FOUND: NetError = NetError("ENOTFOUND", "Name or address family not found");
+const TIMEOUT: NetError = NetError("ETIMEDOUT", "Network operation timed out");
+const BUDGET: NetError = NetError("ENOBUFS", "Network byte budget exhausted");
+
+impl NetError {
+    fn io(error: io::Error) -> Self {
+        use io::ErrorKind as K;
+        match error.kind() {
+            K::ConnectionRefused => Self("ECONNREFUSED", "Connection refused"),
+            K::ConnectionReset | K::UnexpectedEof => Self("ECONNRESET", "Connection reset"),
+            K::ConnectionAborted => Self("ECONNABORTED", "Connection aborted"),
+            K::AddrInUse => Self("EADDRINUSE", "Address already in use"),
+            K::AddrNotAvailable => Self("EADDRNOTAVAIL", "Address is unavailable"),
+            K::BrokenPipe | K::NotConnected => Self("EPIPE", "Socket is not writable"),
+            K::PermissionDenied => Self("EACCES", "Network access denied"),
+            K::TimedOut => TIMEOUT,
+            _ => Self("EIO", "Network I/O failed"),
+        }
+    }
+
+    fn throw(self, ctx: &Ctx<'_>) -> rquickjs::Error {
+        crate::node_compat::throw_with_code(ctx, None, Some(self.0), self.1)
+    }
+}
+
+enum Output {
+    Null,
+    Void,
+    Number(u32),
+    Bytes(Vec<u8>, ByteReservation),
+    Dns(Json, ByteReservation),
+}
+
+fn finish(queue: &CompletionQueue, op: OpId, result: NetResult<Output>) {
+    queue.push_resolve(
+        op,
+        Box::new(move |ctx| {
+            let value = match result {
+                Ok(Output::Null) => Value::new_null(ctx.clone()),
+                Ok(Output::Void) => Value::new_undefined(ctx.clone()),
+                Ok(Output::Number(n)) => rquickjs::IntoJs::into_js(n, ctx)?,
+                Ok(Output::Bytes(bytes, _permit)) => {
+                    TypedArray::<u8>::new(ctx.clone(), bytes)?.into_value()
+                }
+                Ok(Output::Dns(json, _permit)) => ctx.json_parse(json.to_string())?,
+                Err(error) => {
+                    error.throw(ctx);
+                    return Ok(JsOutcome::Reject(ctx.catch()));
+                }
+            };
+            Ok(JsOutcome::Resolve(value))
+        }),
+    );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Tcp,
+    Tls,
+}
+
+#[derive(Default)]
+struct Slot {
+    snapshot: Option<Arc<Snapshot>>,
+    closed: bool,
+    unref: bool,
+    parked: Option<OpId>,
+    writes: usize,
+    ending: bool,
+    transferring: bool,
+    no_delay: Option<bool>,
+}
+
+#[derive(Default)]
+struct Snapshot {
+    #[allow(clippy::struct_field_names)]
+    address: Json,
+    alpn: Option<String>,
+    protocol: Option<&'static str>,
+    peer: Option<Json>,
+}
+
+struct Meta {
+    kind: Kind,
+    slot: Slot,
+}
+
+#[derive(Default)]
+struct State {
+    stopped: bool,
+    notified: bool,
+    sockets: HashMap<Id, Meta>,
+    listeners: HashMap<Id, Meta>,
+    pending_dns: usize,
+    accepting: usize,
+    commands: VecDeque<(OpId, Cmd)>,
+    jobs: VecDeque<(OpId, Job)>,
+    live_jobs: HashSet<OpId>,
+    results: VecDeque<(OpId, JobResult)>,
+}
+
+struct Control {
+    state: Mutex<State>,
+    wake: Condvar,
+    workers: Condvar,
+    ids: Arc<AtomicU32>,
+    queue: Arc<CompletionQueue>,
+    cap: usize,
+}
+
+impl Control {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn notify(&self, state: &mut State) {
+        state.notified = true;
+        self.wake.notify_one();
+    }
+
+    fn stop(&self) {
+        self.lock().stopped = true;
+        self.wake.notify_one();
+        self.workers.notify_all();
+    }
+
+    fn id(&self) -> NetResult<Id> {
+        self.ids
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| FULL)
+    }
+
+    fn reserve(&self, bytes: usize) -> NetResult<ByteReservation> {
+        self.queue
+            .reserve_bytes_with_cap(bytes, self.cap)
+            .map_err(|_| BUDGET)
+    }
+
+    fn finish(&self, op: OpId, result: NetResult<Output>) {
+        finish(&self.queue, op, result);
+    }
+}
+
+pub(super) struct NetRuntime {
+    shared: Arc<Control>,
+    joins: RefCell<Vec<JoinHandle<()>>>,
+    hook: u64,
+}
+
+impl NetRuntime {
+    fn start(queue: Arc<CompletionQueue>, ids: Arc<AtomicU32>, cap: usize) -> NetResult<Rc<Self>> {
+        let shared = Arc::new(Control {
+            state: Mutex::new(State::default()),
+            wake: Condvar::new(),
+            workers: Condvar::new(),
+            ids,
+            queue,
+            cap,
+        });
+        let weak = Arc::downgrade(&shared);
+        let hook = shared
+            .queue
+            .register_cancel_hook(Arc::new(move || {
+                if let Some(shared) = weak.upgrade() {
+                    shared.stop();
+                }
+            }))
+            .ok_or(CLOSED)?;
+        let runtime = Rc::new(Self {
+            shared,
+            joins: RefCell::new(Vec::new()),
+            hook,
+        });
+        for (name, run) in [
+            ("lite-net-dial", work as fn(Arc<Control>)),
+            ("lite-net-dial", work),
+            ("lite-net-driver", drive),
+        ] {
+            let shared = runtime.shared.clone();
+            let thread = thread::Builder::new()
+                .name(name.into())
+                .spawn(move || run(shared))
+                .map_err(NetError::io)?;
+            runtime.joins.borrow_mut().push(thread);
+        }
+        Ok(runtime)
+    }
+
+    pub(super) fn shutdown(&self) {
+        self.shared.stop();
+        self.shared.queue.unregister_cancel_hook(self.hook);
+        let threads = self.joins.take();
+        for thread in threads {
+            let _ = thread.join();
+        }
+        // Drop queued configs, byte permits, and any late dial results before
+        // the reactor clears completion roots.
+        let dropped = {
+            let mut state = self.shared.lock();
+            std::mem::replace(
+                &mut *state,
+                State {
+                    stopped: true,
+                    ..State::default()
+                },
+            )
+        };
+        drop(dropped);
+    }
+}
+
+impl Drop for NetRuntime {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+type Reactor = Rc<RefCell<HostReactor>>;
+
+fn runtime(reactor: &Reactor, cap: usize) -> NetResult<Rc<NetRuntime>> {
+    let (queue, ids) = {
+        let reactor = reactor.borrow();
+        if !reactor.allow_host_workers() {
+            return Err(NetError("EACCES", "Host networking is disabled"));
+        }
+        if let Some(net) = &reactor.net {
+            return Ok(net.clone());
+        }
+        (reactor.completions_handle(), reactor.net_ids.clone())
+    };
+    let net = NetRuntime::start(queue, ids, cap)?;
+    reactor.borrow_mut().net = Some(net.clone());
+    Ok(net)
+}
+
+fn reject<'js>(ctx: &Ctx<'js>, err: rquickjs::Error) -> Result<Promise<'js>> {
+    let reason = if matches!(err, rquickjs::Error::Exception) {
+        ctx.catch()
+    } else {
+        INVALID.throw(ctx);
+        ctx.catch()
+    };
+    let (promise, _, reject) = Promise::new(ctx)?;
+    reject.call::<_, ()>((reason,))?;
+    Ok(promise)
+}
+
+enum Cmd {
+    Connect {
+        id: Id,
+        host: String,
+        port: u16,
+        family: u8,
+        tls: Option<tls::Client>,
+    },
+    Listen {
+        id: Id,
+        addr: SocketAddr,
+        tls: Option<tls::Server>,
+    },
+    Upgrade {
+        old: Id,
+        id: Id,
+        tls: tls::Client,
+    },
+    Read(Id, Kind),
+    Write(Id, Kind, Vec<u8>, ByteReservation),
+    End(Id, Kind),
+    Accept(Id, Kind),
+    Resolve(Job, ByteReservation),
+    Query(dns::Request, ByteReservation),
+}
+
+impl Cmd {
+    /// Called after allocating the Promise and before publishing the command.
+    /// Nothing on this path runs guest code.
+    fn admit(&self, state: &mut State, op: OpId) -> NetResult<bool> {
+        fn slot(table: &mut HashMap<Id, Meta>, id: Id, kind: Kind) -> NetResult<&mut Slot> {
+            table
+                .get_mut(&id)
+                .filter(|m| m.kind == kind && !m.slot.closed && m.slot.snapshot.is_some())
+                .map(|m| &mut m.slot)
+                .ok_or(CLOSED)
+        }
+        if state.stopped {
+            return Err(CLOSED);
+        }
+        if state.commands.len() >= MAX_COMMANDS {
+            return Err(BUSY);
+        }
+        let insert = |table: &mut HashMap<Id, Meta>, id, kind| {
+            table.insert(
+                id,
+                Meta {
+                    kind,
+                    slot: Slot::default(),
+                },
+            );
+        };
+        let kind = |is_tls| if is_tls { Kind::Tls } else { Kind::Tcp };
+        match self {
+            Self::Connect { id, tls, .. } => {
+                if state.sockets.len() + state.accepting >= MAX_OPEN_SOCKETS {
+                    return Err(FULL);
+                }
+                insert(&mut state.sockets, *id, kind(tls.is_some()));
+            }
+            Self::Listen { id, tls, .. } => {
+                if state.listeners.len() >= MAX_OPEN_SERVERS {
+                    return Err(FULL);
+                }
+                insert(&mut state.listeners, *id, kind(tls.is_some()));
+            }
+            Self::Upgrade { old, .. } => {
+                let slot = slot(&mut state.sockets, *old, Kind::Tcp)?;
+                if slot.parked.is_some() || slot.writes != 0 || slot.ending {
+                    return Err(BUSY);
+                }
+                // Remove the plaintext capability before publishing work.
+                slot.snapshot = None;
+                slot.transferring = true;
+            }
+            Self::Resolve(..) | Self::Query(..) => {
+                if state.pending_dns >= MAX_DNS {
+                    return Err(BUSY);
+                }
+                state.pending_dns += 1;
+            }
+            Self::Read(id, kind) | Self::Accept(id, kind) => {
+                let table = if matches!(self, Self::Read(..)) {
+                    &mut state.sockets
+                } else {
+                    &mut state.listeners
+                };
+                let slot = slot(table, *id, *kind)?;
+                if slot.parked.is_some() {
+                    return Err(BUSY);
+                }
+                slot.parked = Some(op);
+                return Ok(slot.unref);
+            }
+            Self::Write(id, kind, ..) | Self::End(id, kind) => {
+                let slot = slot(&mut state.sockets, *id, *kind)?;
+                if slot.ending {
+                    return Err(NetError("EPIPE", "Socket has ended"));
+                }
+                slot.writes += 1;
+                slot.ending = matches!(self, Self::End(..));
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn submit<'js>(ctx: &Ctx<'js>, r: &Reactor, n: &NetRuntime, cmd: Cmd) -> Result<Promise<'js>> {
+    if r.borrow().pending_promises_len() >= MAX_IN_FLIGHT_OPS {
+        return reject(ctx, BUSY.throw(ctx));
+    }
+    let created = r.borrow_mut().create_promise(ctx, false, None);
+    let (op, promise) = match created {
+        Ok(pair) => pair,
+        Err(err) => return reject(ctx, err),
+    };
+    let admission = {
+        let mut state = n.shared.lock();
+        cmd.admit(&mut state, op).inspect(|_| {
+            state.commands.push_back((op, cmd));
+            n.shared.notify(&mut state);
+        })
+    };
+    match admission {
+        Ok(unref) => {
+            if unref {
+                r.borrow_mut().set_op_unref(op, true);
+            }
+            Ok(promise)
+        }
+        Err(error) => {
+            r.borrow_mut().cancel_op(op);
+            reject(ctx, error.throw(ctx))
+        }
+    }
+}
+
+enum Job {
+    Connect(String, u16, u8),
+    Lookup(String, u8),
+}
+
+enum JobResult {
+    Dialing,
+    Dial(NetResult<TcpStream>),
+    Lookup(NetResult<Json>),
+}
+
+fn work(control: Arc<Control>) {
+    loop {
+        let (op, job) = {
+            let mut state = control.lock();
+            loop {
+                if state.stopped {
+                    return;
+                }
+                if let Some(job) = state.jobs.pop_front() {
+                    break job;
+                }
+                state = control
+                    .workers
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let send = |result| {
+            let mut state = control.lock();
+            if !state.stopped && state.live_jobs.contains(&op) {
+                state.results.push_back((op, result));
+                control.notify(&mut state);
+            }
+        };
+        let cancelled = || {
+            let state = control.lock();
+            state.stopped || !state.live_jobs.contains(&op)
+        };
+        let result = match job {
+            Job::Connect(host, port, family) => {
+                let start = Instant::now();
+                let result = resolve(&host, port, family).and_then(|addrs| {
+                    if start.elapsed() >= LOOKUP_TIMEOUT || cancelled() {
+                        return Err(TIMEOUT);
+                    }
+                    send(JobResult::Dialing);
+                    let mut last = NOT_FOUND;
+                    for addr in addrs {
+                        let time = DIAL_TIMEOUT.saturating_sub(start.elapsed());
+                        if time.is_zero() || cancelled() {
+                            return Err(TIMEOUT);
+                        }
+                        match TcpStream::connect_timeout(&addr, time.min(Duration::from_secs(5))) {
+                            Ok(stream) => return Ok(stream),
+                            Err(error) => last = NetError::io(error),
+                        }
+                    }
+                    Err(last)
+                });
+                JobResult::Dial(result)
+            }
+            Job::Lookup(host, family) => {
+                JobResult::Lookup(resolve(&host, 0, family).map(dns::lookup_rows))
+            }
+        };
+        send(result);
+    }
+}
+
+fn resolve(host: &str, port: u16, family: u8) -> NetResult<Vec<SocketAddr>> {
+    let mut results = Vec::new();
+    for addr in (host, port).to_socket_addrs().map_err(|_| NOT_FOUND)? {
+        if (family == 0 || (family == 4) == addr.is_ipv4()) && !results.contains(&addr) {
+            results.push(addr);
+            if results.len() == 64 {
+                break;
+            }
+        }
+    }
+    if results.is_empty() {
+        Err(NOT_FOUND)
+    } else {
+        Ok(results)
+    }
+}
+
+struct PendingJob {
+    submitted: Instant,
+    deadline: Instant,
+    kind: PendingKind,
+}
+
+enum PendingKind {
+    Connect(Id, Option<(tls::Client, String)>),
+    Lookup(ByteReservation),
+}
+
+struct Tables {
+    sockets: HashMap<Id, Socket>,
+    listeners: HashMap<Id, Listener>,
+    dns: HashMap<OpId, dns::Query>,
+    jobs: HashMap<OpId, PendingJob>,
+}
+
+struct Listener {
+    tcp: TcpListener,
+    config: Option<tls::Server>,
+    accept: Option<OpId>,
+    handshakes: Vec<Id>,
+    ready: VecDeque<Id>,
+}
+
+struct Handshake {
+    target: HandshakeTarget,
+    deadline: Instant,
+}
+
+enum HandshakeTarget {
+    Connect(OpId),
+    Accept(Id),
+}
+
+enum Write {
+    Data(OpId, Vec<u8>, usize, ByteReservation),
+    End(OpId, bool),
+}
+
+struct Socket {
+    tcp: TcpStream,
+    tls: Option<rustls::Connection>,
+    _tls_bytes: Option<ByteReservation>,
+    _tls_config_bytes: Option<Arc<Vec<ByteReservation>>>,
+    read: Option<OpId>,
+    received_eof: bool,
+    writes: VecDeque<Write>,
+    handshake: Option<Handshake>,
+    no_delay: Option<bool>,
+}
+
+impl Socket {
+    fn new(tcp: TcpStream) -> NetResult<Self> {
+        tcp.set_nonblocking(true).map_err(NetError::io)?;
+        Ok(Self {
+            tcp,
+            tls: None,
+            _tls_bytes: None,
+            _tls_config_bytes: None,
+            read: None,
+            received_eof: false,
+            writes: VecDeque::new(),
+            handshake: None,
+            no_delay: None,
+        })
+    }
+
+    fn secure(
+        &mut self,
+        control: &Control,
+        target: HandshakeTarget,
+        side: tls::Side<'_>,
+    ) -> NetResult<()> {
+        let permit = control.reserve(tls::CONNECTION_BYTES)?;
+        let (mut conn, config_permit) = side.connection(&self.tcp)?;
+        conn.set_buffer_limit(Some(QUANTUM));
+        self.tls = Some(conn);
+        self._tls_bytes = Some(permit);
+        self._tls_config_bytes = Some(config_permit);
+        self.handshake = Some(Handshake {
+            target,
+            deadline: Instant::now() + DIAL_TIMEOUT,
+        });
+        Ok(())
+    }
+
+    fn abort(mut self, control: &Control, error: NetError) -> Option<Handshake> {
+        let _ = self.tcp.shutdown(Shutdown::Both);
+        if let Some(op) = self.read {
+            control.finish(op, Err(error));
+        }
+        for write in self.writes {
+            match write {
+                Write::Data(op, _, _, _) | Write::End(op, _) => control.finish(op, Err(error)),
+            }
+        }
+        self.handshake.take()
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let mut snapshot = Snapshot {
+            address: json!(SocketAddressInfo::new(
+                self.tcp.local_addr().ok(),
+                self.tcp.peer_addr().ok()
+            )),
+            ..Snapshot::default()
+        };
+        if let Some(conn) = &self.tls {
+            snapshot.alpn = conn
+                .alpn_protocol()
+                .map(|b| String::from_utf8_lossy(b).into_owned());
+            snapshot.protocol = match conn.protocol_version() {
+                Some(rustls::ProtocolVersion::TLSv1_2) => Some("TLSv1.2"),
+                Some(rustls::ProtocolVersion::TLSv1_3) => Some("TLSv1.3"),
+                _ => None,
+            };
+            snapshot.peer = conn
+                .peer_certificates()
+                .and_then(|list| list.first())
+                .map(|cert| vaeljs_node_core::net::extract_peer_cert_metadata(cert.as_ref()));
+        }
+        snapshot
+    }
+}
+
+/// Retry interrupted syscalls; a nonblocking descriptor is never waited on
+/// from inside the driver. TLS writes also use this adaptor's 64 KiB budget.
+fn ready<T>(mut f: impl FnMut() -> io::Result<T>) -> NetResult<Option<T>> {
+    loop {
+        match f() {
+            Ok(value) => return Ok(Some(value)),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(e) => return Err(NetError::io(e)),
+        }
+    }
+}
+
+struct LimitedWriter<'a>(&'a TcpStream, usize);
+
+impl io::Write for LimitedWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.1 == 0 {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let n = self.0.write(&buf[..buf.len().min(self.1)])?;
+        self.1 -= n;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn pump_tls(
+    conn: &mut rustls::Connection,
+    tcp: &TcpStream,
+    writer: &mut LimitedWriter<'_>,
+    read: bool,
+) -> NetResult<()> {
+    if conn.wants_write() && ready(|| conn.write_tls(writer))? == Some(0) {
+        return Err(NetError("EPIPE", "TLS socket is not writable"));
+    }
+    if read && conn.wants_read() {
+        let mut reader = tcp.take(QUANTUM as u64);
+        if let Some(n) = ready(|| conn.read_tls(&mut reader))? {
+            if n == 0 && conn.is_handshaking() {
+                return Err(NetError(
+                    "ERR_TLS_HANDSHAKE_FAILED",
+                    "TLS handshake ended early",
+                ));
+            }
+            if let Err(error) = conn.process_new_packets() {
+                // Send a fatal alert when the descriptor can take it without
+                // blocking; preserve the original verification failure.
+                let _ = conn.write_tls(writer);
+                return Err(tls::protocol_error(error));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Socket {
+    fn poll(&mut self, id: Id, control: &Control) -> NetResult<bool> {
+        let Some((no_delay, transferring)) = control
+            .lock()
+            .sockets
+            .get(&id)
+            .filter(|m| !m.slot.closed)
+            .map(|m| (m.slot.no_delay, m.slot.transferring))
+        else {
+            return Err(CLOSED);
+        };
+        if transferring {
+            return Ok(false);
+        }
+        if no_delay != self.no_delay {
+            self.tcp
+                .set_nodelay(no_delay.unwrap_or(false))
+                .map_err(NetError::io)?;
+            self.no_delay = no_delay;
+        }
+        let mut writer = LimitedWriter(&self.tcp, QUANTUM);
+        if let Some(conn) = &mut self.tls {
+            // Outbound records (including close_notify) may remain after a
+            // read, but never consume more network input without demand.
+            pump_tls(
+                conn,
+                &self.tcp,
+                &mut writer,
+                self.handshake.is_some() || self.read.is_some(),
+            )?;
+            if let Some(handshake) = &self.handshake {
+                if !conn.is_handshaking() && !conn.wants_write() {
+                    return Ok(false);
+                }
+                if Instant::now() >= handshake.deadline {
+                    return Err(TIMEOUT);
+                }
+                return Ok(true);
+            }
+        }
+        if let Some(op) = self.read {
+            // Reserve before heap allocation, not while an idle read is parked.
+            let permit = control.reserve(QUANTUM)?;
+            let mut buf = [0_u8; QUANTUM];
+            let n = match &mut self.tls {
+                _ if self.received_eof => Some(0),
+                Some(conn) => ready(|| conn.reader().read(&mut buf))?,
+                None => ready(|| (&self.tcp).read(&mut buf))?,
+            };
+            if let Some(n) = n {
+                self.read = None;
+                clear_parked(control, id, false);
+                let out = if n == 0 {
+                    self.received_eof = true;
+                    Output::Null
+                } else {
+                    Output::Bytes(buf[..n].to_vec(), permit)
+                };
+                control.finish(op, Ok(out));
+            }
+        }
+        let mut complete = None;
+        if let Some(write) = self.writes.front_mut() {
+            match write {
+                Write::Data(op, bytes, offset, _permit) => {
+                    if *offset < bytes.len() {
+                        let slice = &bytes[*offset..bytes.len().min(*offset + QUANTUM)];
+                        let n = match &mut self.tls {
+                            // Do not enqueue additional plaintext behind an
+                            // already backpressured TLS record.
+                            Some(conn) if conn.wants_write() => None,
+                            Some(conn) => ready(|| conn.writer().write(slice))?,
+                            None => ready(|| writer.write(slice))?,
+                        };
+                        match n {
+                            Some(0) => {
+                                return Err(NetError("EPIPE", "Socket write made no progress"));
+                            }
+                            Some(n) => *offset += n,
+                            None => {}
+                        }
+                    }
+                    if *offset == bytes.len() && !self.tls.as_ref().is_some_and(|c| c.wants_write())
+                    {
+                        complete = Some((*op, Output::Number(bytes.len() as u32)));
+                    }
+                }
+                Write::End(op, sent) => {
+                    if let Some(conn) = &mut self.tls
+                        && !*sent
+                    {
+                        conn.send_close_notify();
+                        *sent = true;
+                    }
+                    if !self.tls.as_ref().is_some_and(|c| c.wants_write())
+                        && ready(|| match self.tcp.shutdown(Shutdown::Write) {
+                            // Some kernels report ENOTCONN after exchanging
+                            // both FINs. A clean peer EOF and a fully flushed
+                            // write half are already the desired outcome.
+                            Err(err)
+                                if self.received_eof
+                                    && err.kind() == io::ErrorKind::NotConnected =>
+                            {
+                                Ok(())
+                            }
+                            result => result,
+                        })?
+                        .is_some()
+                    {
+                        complete = Some((*op, Output::Void));
+                    }
+                }
+            }
+        }
+        if let Some((op, value)) = complete {
+            self.writes.pop_front();
+            if let Some(meta) = control.lock().sockets.get_mut(&id) {
+                meta.slot.writes -= 1;
+            }
+            control.finish(op, Ok(value));
+        }
+        Ok(self.read.is_some()
+            || !self.writes.is_empty()
+            || self.tls.as_ref().is_some_and(|c| c.wants_write()))
+    }
+}
+
+fn clear_parked(control: &Control, id: Id, listener: bool) {
+    let mut state = control.lock();
+    let table = if listener {
+        &mut state.listeners
+    } else {
+        &mut state.sockets
+    };
+    if let Some(meta) = table.get_mut(&id) {
+        meta.slot.parked = None;
+    }
+}
+
+fn publish(control: &Control, id: Id, snapshot: Snapshot) {
+    if let Some(meta) = control.lock().sockets.get_mut(&id) {
+        meta.slot.snapshot = Some(Arc::new(snapshot));
+    }
+}
+
+impl Tables {
+    fn command(&mut self, control: &Control, op: OpId, cmd: Cmd) {
+        let result = match cmd {
+            Cmd::Connect {
+                id,
+                host,
+                port,
+                family,
+                tls,
+            } => {
+                let tls = tls.map(|tls| (tls, host.clone()));
+                if self.job(
+                    control,
+                    op,
+                    Job::Connect(host, port, family),
+                    PendingKind::Connect(id, tls),
+                ) {
+                    return;
+                }
+                control.lock().sockets.remove(&id);
+                Err(BUSY)
+            }
+            Cmd::Listen { id, addr, tls } => {
+                let listening = (|| {
+                    let tcp = TcpListener::bind(addr).map_err(NetError::io)?;
+                    tcp.set_nonblocking(true).map_err(NetError::io)?;
+                    let addr = tcp.local_addr().map_err(NetError::io)?;
+                    let address = json!(ServerAddressInfo::from(addr));
+                    let mut state = control.lock();
+                    let meta = state.listeners.get_mut(&id).ok_or(CLOSED)?;
+                    meta.slot.snapshot = Some(Arc::new(Snapshot {
+                        address,
+                        ..Snapshot::default()
+                    }));
+                    drop(state);
+                    self.listeners.insert(
+                        id,
+                        Listener {
+                            tcp,
+                            config: tls,
+                            accept: None,
+                            handshakes: Vec::new(),
+                            ready: VecDeque::new(),
+                        },
+                    );
+                    Ok(Output::Number(id))
+                })();
+                if listening.is_err() {
+                    control.lock().listeners.remove(&id);
+                }
+                listening
+            }
+            Cmd::Upgrade { old, id, tls } => {
+                {
+                    let mut state = control.lock();
+                    if let Some(mut meta) = state.sockets.remove(&old)
+                        && !meta.slot.closed
+                    {
+                        meta.kind = Kind::Tls;
+                        meta.slot.transferring = false;
+                        state.sockets.insert(id, meta);
+                    }
+                }
+                let upgraded = self
+                    .sockets
+                    .remove(&old)
+                    .ok_or(CLOSED)
+                    .and_then(|mut socket| {
+                        if !control.lock().sockets.contains_key(&id) {
+                            return Err(CLOSED);
+                        }
+                        socket.secure(
+                            control,
+                            HandshakeTarget::Connect(op),
+                            tls::Side::Client(&tls, None),
+                        )?;
+                        self.sockets.insert(id, socket);
+                        Ok(())
+                    });
+                if let Err(error) = upgraded {
+                    control.lock().sockets.remove(&id);
+                    Err(error)
+                } else {
+                    return;
+                }
+            }
+            Cmd::Read(id, _) => {
+                if let Some(socket) = self.sockets.get_mut(&id) {
+                    socket.read = Some(op);
+                    return;
+                }
+                Err(CLOSED)
+            }
+            Cmd::Write(id, _, bytes, permit) => {
+                if let Some(socket) = self.sockets.get_mut(&id) {
+                    socket.writes.push_back(Write::Data(op, bytes, 0, permit));
+                    return;
+                }
+                Err(CLOSED)
+            }
+            Cmd::End(id, _) => {
+                if let Some(socket) = self.sockets.get_mut(&id) {
+                    socket.writes.push_back(Write::End(op, false));
+                    return;
+                }
+                Err(CLOSED)
+            }
+            Cmd::Accept(id, _) => {
+                if let Some(listener) = self.listeners.get_mut(&id) {
+                    listener.accept = Some(op);
+                    return;
+                }
+                Ok(Output::Null)
+            }
+            Cmd::Resolve(job, permit) => {
+                if self.job(control, op, job, PendingKind::Lookup(permit)) {
+                    return;
+                }
+                control.lock().pending_dns -= 1;
+                Err(BUSY)
+            }
+            Cmd::Query(request, permit) => match dns::Query::start(request, permit) {
+                Ok(query) => {
+                    self.dns.insert(op, query);
+                    return;
+                }
+                Err(error) => {
+                    control.lock().pending_dns -= 1;
+                    Err(error)
+                }
+            },
+        };
+        control.finish(op, result);
+    }
+
+    fn job(&mut self, control: &Control, op: OpId, job: Job, kind: PendingKind) -> bool {
+        let mut state = control.lock();
+        if state.jobs.len() >= MAX_WORK {
+            return false;
+        }
+        let now = Instant::now();
+        self.jobs.insert(
+            op,
+            PendingJob {
+                submitted: now,
+                deadline: now + LOOKUP_TIMEOUT,
+                kind,
+            },
+        );
+        state.jobs.push_back((op, job));
+        state.live_jobs.insert(op);
+        control.workers.notify_one();
+        true
+    }
+
+    fn job_done(&mut self, control: &Control, op: OpId, result: JobResult) {
+        let Some(job) = self.jobs.get_mut(&op) else {
+            return;
+        };
+        if Instant::now() >= job.deadline {
+            self.job_timeout(control, op);
+            return;
+        }
+        if matches!(result, JobResult::Dialing) {
+            job.deadline = job.submitted + DIAL_TIMEOUT;
+            return;
+        }
+        let Some(job) = self.jobs.remove(&op) else {
+            return;
+        };
+        control.lock().live_jobs.remove(&op);
+        match (job.kind, result) {
+            (PendingKind::Connect(id, tls), JobResult::Dial(result)) => {
+                let result = result.and_then(Socket::new).and_then(|mut socket| {
+                    if let Some((tls, host)) = tls {
+                        socket.secure(
+                            control,
+                            HandshakeTarget::Connect(op),
+                            tls::Side::Client(&tls, Some(&host)),
+                        )?;
+                        self.sockets.insert(id, socket);
+                        Ok(None)
+                    } else {
+                        publish(control, id, socket.snapshot());
+                        self.sockets.insert(id, socket);
+                        Ok(Some(Output::Number(id)))
+                    }
+                });
+                match result {
+                    Ok(None) => {}
+                    Ok(Some(value)) => control.finish(op, Ok(value)),
+                    Err(error) => {
+                        control.lock().sockets.remove(&id);
+                        control.finish(op, Err(error));
+                    }
+                }
+            }
+            (PendingKind::Lookup(permit), JobResult::Lookup(result)) => {
+                control.lock().pending_dns -= 1;
+                control.finish(op, result.map(|value| Output::Dns(value, permit)));
+            }
+            _ => unreachable!("worker result matches its operation"),
+        }
+    }
+
+    fn job_timeout(&mut self, control: &Control, op: OpId) {
+        if let Some(job) = self.jobs.remove(&op) {
+            let mut state = control.lock();
+            state.live_jobs.remove(&op);
+            state.jobs.retain(|(queued, _)| *queued != op);
+            match job.kind {
+                PendingKind::Connect(id, _) => {
+                    state.sockets.remove(&id);
+                }
+                PendingKind::Lookup(_) => state.pending_dns -= 1,
+            }
+            drop(state);
+            control.finish(op, Err(TIMEOUT));
+        }
+    }
+
+    fn poll_listener(&mut self, id: Id, control: &Control) -> bool {
+        let Some(mut listener) = self.listeners.remove(&id) else {
+            return false;
+        };
+        if control
+            .lock()
+            .listeners
+            .get(&id)
+            .is_none_or(|m| m.slot.closed)
+        {
+            drop(listener.tcp);
+            for sid in listener.handshakes.into_iter().chain(listener.ready) {
+                self.close_socket(sid, control, CLOSED);
+            }
+            control.lock().listeners.remove(&id);
+            if let Some(op) = listener.accept {
+                control.finish(op, Ok(Output::Null));
+            }
+            return false;
+        }
+        // Only this driver adds accepted slots. JS may reserve a dial slot
+        // concurrently, so reserve under the same lock before accepting.
+        if let Some(op) = listener.accept {
+            if let Some(sid) = listener.ready.pop_front() {
+                listener.accept = None;
+                clear_parked(control, id, true);
+                control.finish(op, Ok(Output::Number(sid)));
+            } else if listener.handshakes.len() < MAX_LISTENER_HANDSHAKES {
+                match self.accept_tcp(control, id, &mut listener) {
+                    Ok(None) => {}
+                    result => {
+                        listener.accept = None;
+                        clear_parked(control, id, true);
+                        control
+                            .finish(op, result.map(|id| id.map_or(Output::Null, Output::Number)));
+                    }
+                }
+            }
+        }
+        let active = listener.accept.is_some();
+        self.listeners.insert(id, listener);
+        active
+    }
+
+    fn accept_tcp(
+        &mut self,
+        control: &Control,
+        id: Id,
+        listener: &mut Listener,
+    ) -> NetResult<Option<Id>> {
+        let reserved = {
+            let mut state = control.lock();
+            if state.sockets.len() + state.accepting >= MAX_OPEN_SOCKETS {
+                false
+            } else {
+                state.accepting += 1;
+                true
+            }
+        };
+        if !reserved {
+            return Ok(None);
+        }
+        let accepted = ready(|| listener.tcp.accept());
+        let admitted = {
+            let mut state = control.lock();
+            state.accepting -= 1;
+            accepted.and_then(|accepted| {
+                accepted
+                    .map(|(stream, _)| {
+                        let sid = control.id()?;
+                        state.sockets.insert(
+                            sid,
+                            Meta {
+                                kind: if listener.config.is_some() {
+                                    Kind::Tls
+                                } else {
+                                    Kind::Tcp
+                                },
+                                slot: Slot::default(),
+                            },
+                        );
+                        Ok((sid, stream))
+                    })
+                    .transpose()
+            })
+        };
+        admitted.and_then(|accepted| {
+            let Some((sid, stream)) = accepted else {
+                return Ok(None);
+            };
+            let install = (|| {
+                let mut socket = Socket::new(stream)?;
+                let ready = if let Some(config) = &listener.config {
+                    socket.secure(
+                        control,
+                        HandshakeTarget::Accept(id),
+                        tls::Side::Server(config),
+                    )?;
+                    listener.handshakes.push(sid);
+                    None
+                } else {
+                    publish(control, sid, socket.snapshot());
+                    Some(sid)
+                };
+                self.sockets.insert(sid, socket);
+                Ok(ready)
+            })();
+            if install.is_err() {
+                control.lock().sockets.remove(&sid);
+            }
+            install
+        })
+    }
+
+    fn established(&mut self, control: &Control, id: Id, n: Handshake, result: NetResult<()>) {
+        let result = result.map(|()| Output::Number(id));
+        match n.target {
+            HandshakeTarget::Connect(op) => control.finish(op, result),
+            HandshakeTarget::Accept(listener_id) => {
+                let Some(listener) = self.listeners.get_mut(&listener_id) else {
+                    // The closed listener still owns its accept promise.
+                    return;
+                };
+                let closed = control
+                    .lock()
+                    .listeners
+                    .get(&listener_id)
+                    .is_none_or(|m| m.slot.closed);
+                if closed && result.is_ok() {
+                    // The close sweep still owns this descriptor.
+                    return;
+                }
+                listener.handshakes.retain(|sid| *sid != id);
+                if closed {
+                    return;
+                }
+                if let Some(op) = listener.accept.take() {
+                    clear_parked(control, listener_id, true);
+                    control.finish(op, result);
+                } else if result.is_ok() {
+                    listener.ready.push_back(id);
+                }
+            }
+        }
+    }
+
+    fn close_socket(&mut self, id: Id, control: &Control, error: NetError) {
+        if let Some(socket) = self.sockets.remove(&id)
+            && let Some(pending) = socket.abort(control, error)
+        {
+            self.established(control, id, pending, Err(error));
+        }
+        control.lock().sockets.remove(&id);
+    }
+
+    fn poll_socket(&mut self, id: Id, control: &Control) -> bool {
+        let Some(socket) = self.sockets.get_mut(&id) else {
+            return false;
+        };
+        match socket.poll(id, control) {
+            Ok(active) => {
+                if !active && let Some(pending) = socket.handshake.take() {
+                    publish(control, id, socket.snapshot());
+                    self.established(control, id, pending, Ok(()));
+                }
+                active
+            }
+            Err(error) => {
+                self.close_socket(id, control, error);
+                false
+            }
+        }
+    }
+}
+
+fn rotated<T: Copy + Ord, V>(table: &HashMap<T, V>, scan: usize) -> Vec<T> {
+    let mut ids: Vec<_> = table.keys().copied().collect();
+    ids.sort_unstable();
+    if !ids.is_empty() {
+        let start = scan % ids.len();
+        ids.rotate_left(start);
+    }
+    ids
+}
+
+fn drive(control: Arc<Control>) {
+    let mut tables = Tables {
+        sockets: HashMap::new(),
+        listeners: HashMap::new(),
+        dns: HashMap::new(),
+        jobs: HashMap::new(),
+    };
+    let mut scan = 0usize;
+    loop {
+        let (commands, results) = {
+            let mut state = control.lock();
+            if state.stopped {
+                break;
+            }
+            state.notified = false;
+            (
+                std::mem::take(&mut state.commands),
+                std::mem::take(&mut state.results),
+            )
+        };
+        for (op, command) in commands {
+            tables.command(&control, op, command);
+        }
+        for (op, result) in results {
+            tables.job_done(&control, op, result);
+        }
+        let mut active = !tables.jobs.is_empty() || !tables.dns.is_empty();
+        for id in rotated(&tables.listeners, scan) {
+            active |= tables.poll_listener(id, &control);
+        }
+        for id in rotated(&tables.sockets, scan) {
+            active |= tables.poll_socket(id, &control);
+        }
+        for op in rotated(&tables.dns, scan) {
+            if let Some(result) = tables.dns.get_mut(&op).and_then(dns::Query::poll) {
+                let query = tables.dns.remove(&op).expect("polled query exists");
+                control.lock().pending_dns -= 1;
+                control.finish(op, result.map(|json| Output::Dns(json, query.permit)));
+            }
+        }
+        let now = Instant::now();
+        for op in rotated(&tables.jobs, scan) {
+            if now >= tables.jobs[&op].deadline {
+                tables.job_timeout(&control, op);
+            }
+        }
+        scan = scan.wrapping_add(1);
+        let state = control.lock();
+        if !state.stopped && !state.notified {
+            if active {
+                drop(control.wake.wait_timeout(state, POLL));
+            } else {
+                drop(control.wake.wait(state));
+            }
+        }
+    }
+    for (_, socket) in tables.sockets {
+        let _ = socket.tcp.shutdown(Shutdown::Both);
+    }
+}
+
+struct Args<'a, 'js>(&'a Ctx<'js>, &'a [Value<'js>]);
+
+impl<'js> Args<'_, 'js> {
+    fn value(&self, index: usize) -> Value<'js> {
+        self.1
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| Value::new_undefined(self.0.clone()))
+    }
+
+    fn get<T: FromJs<'js>>(&self, index: usize) -> Result<T> {
+        T::from_js(self.0, self.value(index))
+    }
+
+    fn text(&self, index: usize, limit: usize) -> Result<String> {
+        bounded_text(self.0, self.value(index), limit)
+    }
+
+    fn opts(&self, index: usize) -> Result<Options<'js>> {
+        let value = self.value(index);
+        if absent(&value) {
+            Ok(Options(self.0.clone(), None))
+        } else {
+            Ok(Options(
+                self.0.clone(),
+                Some(Object::from_js(self.0, value)?),
+            ))
+        }
+    }
+
+    fn port(&self, index: usize, bind: bool) -> Result<u16> {
+        self.value(index)
+            .as_number()
+            .filter(|n| n.fract() == 0.0 && (if bind { 0.0 } else { 1.0 }..=65535.0).contains(n))
+            .map(|n| n as u16)
+            .ok_or_else(|| NetError("ERR_SOCKET_BAD_PORT", "Invalid port").throw(self.0))
+    }
+
+    fn id(&self) -> Result<Id> {
+        self.value(0)
+            .as_number()
+            .filter(|n| n.fract() == 0.0 && (1.0..=f64::from(u32::MAX)).contains(n))
+            .map(|n| n as u32)
+            .ok_or_else(|| INVALID.throw(self.0))
+    }
+}
+
+fn absent(value: &Value<'_>) -> bool {
+    value.is_undefined() || value.is_null()
+}
+
+fn bounded_text<'js>(ctx: &Ctx<'js>, value: Value<'js>, limit: usize) -> Result<String> {
+    let text = rquickjs::String::from_js(ctx, value)?;
+    if crate::node_compat::network_string_length(ctx, &text)? > limit {
+        return Err(INVALID.throw(ctx));
+    }
+    let text = text.to_string()?;
+    if text.len() > limit {
+        return Err(INVALID.throw(ctx));
+    }
+    Ok(text)
+}
+
+struct Options<'js>(Ctx<'js>, Option<Object<'js>>);
+
+impl<'js> Options<'js> {
+    fn value(&self, name: &str) -> Result<Value<'js>> {
+        self.1.as_ref().map_or_else(
+            || Ok(Value::new_undefined(self.0.clone())),
+            |obj| obj.get(name),
+        )
+    }
+
+    fn get<T: FromJs<'js>>(&self, name: &str) -> Result<Option<T>> {
+        let value = self.value(name)?;
+        if absent(&value) {
+            Ok(None)
+        } else {
+            T::from_js(&self.0, value).map(Some)
+        }
+    }
+
+    fn text(&self, name: &str, limit: usize) -> Result<Option<String>> {
+        let value = self.value(name)?;
+        if absent(&value) {
+            Ok(None)
+        } else {
+            bounded_text(&self.0, value, limit).map(Some)
+        }
+    }
+
+    fn family(&self) -> Result<u8> {
+        match self.get::<f64>("family")?.unwrap_or(0.0) {
+            0.0 => Ok(0),
+            4.0 => Ok(4),
+            6.0 => Ok(6),
+            _ => Err(INVALID.throw(&self.0)),
+        }
+    }
+}
+
+fn host_name(args: &Args<'_, '_>) -> Result<String> {
+    let name = args.text(0, 253)?;
+    if name.is_empty() || name.contains('\0') {
+        return Err(NOT_FOUND.throw(args.0));
+    }
+    Ok(name)
+}
+
+fn bind_address(args: &Args<'_, '_>) -> Result<SocketAddr> {
+    let host = host_name(args)?;
+    let ip = if host.eq_ignore_ascii_case("localhost") {
+        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    } else {
+        host.parse().map_err(|_| UNSUPPORTED.throw(args.0))?
+    };
+    Ok(SocketAddr::new(ip, args.port(1, true)?))
+}
+
+fn async_hook<'js>(
+    ctx: &Ctx<'js>,
+    host: &Object<'js>,
+    reactor: &Reactor,
+    cap: usize,
+    name: &str,
+    command: impl Fn(&Args<'_, '_>, &Control) -> Result<Cmd> + 'static,
+) -> Result<()> {
+    let reactor = reactor.clone();
+    host.set(
+        name,
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            let parsed = (|| {
+                let net = runtime(&reactor, cap).map_err(|e| e.throw(&ctx))?;
+                let cmd = command(&Args(&ctx, &args.0), &net.shared)?;
+                submit(&ctx, &reactor, &net, cmd)
+            })();
+            match parsed {
+                Ok(promise) => Ok(promise),
+                Err(err) => reject(&ctx, err),
+            }
+        })?,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Metric {
+    Address,
+    Alpn,
+    Protocol,
+    Peer,
+}
+
+fn snapshot(reactor: &Reactor, id: Id, kind: Kind, listener: bool) -> Option<Arc<Snapshot>> {
+    let net = reactor.borrow().net.clone()?;
+    let state = net.shared.lock();
+    let table = if listener {
+        &state.listeners
+    } else {
+        &state.sockets
+    };
+    table
+        .get(&id)
+        .filter(|m| m.kind == kind && !m.slot.closed)?
+        .slot
+        .snapshot
+        .clone()
+}
+
+#[derive(Clone, Copy)]
+enum Update {
+    Close,
+    Ref(bool),
+    NoDelay,
+    KeepAlive,
+}
+
+fn update(
+    reactor: &Reactor,
+    id: Id,
+    kind: Option<Kind>,
+    listener: bool,
+    update: Update,
+    flag: bool,
+) {
+    let Some(net) = reactor.borrow().net.clone() else {
+        return;
+    };
+    let unref = {
+        let mut state = net.shared.lock();
+        let table = if listener {
+            &mut state.listeners
+        } else {
+            &mut state.sockets
+        };
+        let Some(meta) = table
+            .get_mut(&id)
+            .filter(|m| kind.is_none_or(|kind| m.kind == kind))
+        else {
+            return;
+        };
+        let slot = &mut meta.slot;
+        let mut unref = None;
+        match update {
+            Update::Close => slot.closed = true,
+            Update::Ref(value) => {
+                slot.unref = value;
+                unref = slot.parked.map(|op| (op, value));
+            }
+            Update::NoDelay => slot.no_delay = Some(flag),
+            // std provides no portable TCP keepalive setter.
+            Update::KeepAlive => return,
+        }
+        net.shared.notify(&mut state);
+        unref
+    };
+    if let Some((op, value)) = unref {
+        reactor.borrow_mut().set_op_unref(op, value);
+    }
+}
+
+pub(super) fn install<'js>(
+    ctx: &Ctx<'js>,
+    host: &Object<'js>,
+    reactor: &Reactor,
+    memory_limit: Option<usize>,
+) -> Result<()> {
+    let cap = memory_limit
+        .unwrap_or(MAX_COMPLETION_QUEUE_BYTES)
+        .min(MAX_COMPLETION_QUEUE_BYTES);
+    let register = |name, command: fn(&Args<'_, '_>, &Control) -> Result<Cmd>| {
+        async_hook(ctx, host, reactor, cap, name, command)
+    };
+    host.set("hasHttp2Surface", true)?;
+    host.set("tlsAcceptsByteViews", true)?;
+    host.set(
+        "netIsIP",
+        Function::new(ctx.clone(), |s: String| is_ip(&s))?,
+    )?;
+    host.set(
+        "netIpInSubnet",
+        Function::new(ctx.clone(), |ip: String, network: String, prefix: u8| {
+            parse_ip(&ip)
+                .zip(parse_ip(&network))
+                .is_some_and(|(ip, network)| ip_in_subnet(ip, network, prefix).unwrap_or(false))
+        })?,
+    )?;
+    host.set(
+        "netIpInRange",
+        Function::new(ctx.clone(), |ip: String, start: String, end: String| {
+            parse_ip(&ip)
+                .zip(parse_ip(&start))
+                .zip(parse_ip(&end))
+                .is_some_and(|((ip, start), end)| ip_in_range(ip, start, end).unwrap_or(false))
+        })?,
+    )?;
+    for name in ["netUnixConnect", "netUnixListen"] {
+        host.set(
+            name,
+            Function::new(ctx.clone(), |ctx: Ctx<'js>, _: Rest<Value<'js>>| {
+                reject(&ctx, UNSUPPORTED.throw(&ctx))
+            })?,
+        )?;
+    }
+    register("netTcpConnect", |args, c| {
+        let opts = args.opts(2)?;
+        if !absent(&opts.value("localAddress")?) || !absent(&opts.value("localPort")?) {
+            return Err(UNSUPPORTED.throw(args.0));
+        }
+        Ok(Cmd::Connect {
+            id: c.id().map_err(|e| e.throw(args.0))?,
+            host: host_name(args)?,
+            port: args.port(1, false)?,
+            family: opts.family()?,
+            tls: None,
+        })
+    })?;
+    register("netTcpListen", |args, c| {
+        if args.opts(3)?.get::<bool>("ipv6Only")? == Some(true) {
+            return Err(UNSUPPORTED.throw(args.0));
+        }
+        Ok(Cmd::Listen {
+            id: c.id().map_err(|e| e.throw(args.0))?,
+            addr: bind_address(args)?,
+            tls: None,
+        })
+    })?;
+    register("tlsConnect", |args, c| {
+        Ok(Cmd::Connect {
+            id: c.id().map_err(|e| e.throw(args.0))?,
+            host: host_name(args)?,
+            port: args.port(1, false)?,
+            family: 0,
+            tls: Some(tls::Client::parse(&args.opts(2)?, c)?),
+        })
+    })?;
+    register("tlsListen", |args, c| {
+        let opts = args.opts(3)?;
+        if opts.get::<bool>("ipv6Only")? == Some(true) {
+            return Err(UNSUPPORTED.throw(args.0));
+        }
+        Ok(Cmd::Listen {
+            id: c.id().map_err(|e| e.throw(args.0))?,
+            addr: bind_address(args)?,
+            tls: Some(tls::Server::parse(&opts, c)?),
+        })
+    })?;
+    register("tlsUpgrade", |args, c| {
+        Ok(Cmd::Upgrade {
+            old: args.id()?,
+            id: c.id().map_err(|e| e.throw(args.0))?,
+            tls: tls::Client::parse(&args.opts(1)?, c)?,
+        })
+    })?;
+    for (kind, read, write, end, accept) in [
+        (
+            Kind::Tcp,
+            "netSocketRead",
+            "netSocketWrite",
+            "netSocketEnd",
+            "netServerAccept",
+        ),
+        (Kind::Tls, "tlsRead", "tlsWrite", "tlsEnd", "tlsAccept"),
+    ] {
+        async_hook(ctx, host, reactor, cap, read, move |args, _| {
+            Ok(Cmd::Read(args.id()?, kind))
+        })?;
+        async_hook(ctx, host, reactor, cap, end, move |args, _| {
+            Ok(Cmd::End(args.id()?, kind))
+        })?;
+        async_hook(ctx, host, reactor, cap, accept, move |args, _| {
+            Ok(Cmd::Accept(args.id()?, kind))
+        })?;
+        async_hook(ctx, host, reactor, cap, write, move |args, c| {
+            let id = args.id()?;
+            with_uint8_array_bytes_non_shared(
+                args.0,
+                &args.value(1),
+                "Expected a Uint8Array",
+                |bytes| {
+                    if bytes.len() > MAX_WRITE {
+                        return Err(
+                            NetError("ERR_OUT_OF_RANGE", "Write exceeds 16 MiB").throw(args.0)
+                        );
+                    }
+                    let permit = c.reserve(bytes.len()).map_err(|e| e.throw(args.0))?;
+                    Ok(Cmd::Write(id, kind, bytes.to_vec(), permit))
+                },
+            )
+        })?;
+    }
+    for (name, kind, listener, metric) in [
+        ("netSocketAddress", Kind::Tcp, false, Metric::Address),
+        ("netServerAddress", Kind::Tcp, true, Metric::Address),
+        ("tlsSocketAddress", Kind::Tls, false, Metric::Address),
+        ("tlsServerAddress", Kind::Tls, true, Metric::Address),
+        ("tlsGetAlpnProtocol", Kind::Tls, false, Metric::Alpn),
+        ("tlsGetProtocol", Kind::Tls, false, Metric::Protocol),
+        ("tlsGetPeerCertificate", Kind::Tls, false, Metric::Peer),
+    ] {
+        let reactor = reactor.clone();
+        host.set(
+            name,
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: Id| {
+                let Some(snapshot) = snapshot(&reactor, id, kind, listener) else {
+                    return Ok(Value::new_null(ctx));
+                };
+                let value = match metric {
+                    Metric::Address => snapshot.address.clone(),
+                    Metric::Alpn => json!(snapshot.alpn),
+                    Metric::Protocol => json!(snapshot.protocol),
+                    Metric::Peer => snapshot.peer.clone().unwrap_or(Json::Null),
+                };
+                ctx.json_parse(value.to_string())
+            })?,
+        )?;
+    }
+    for (name, kind, listener, action) in [
+        ("netSocketDestroy", Some(Kind::Tcp), false, Update::Close),
+        ("netServerClose", Some(Kind::Tcp), true, Update::Close),
+        ("tlsClose", Some(Kind::Tls), false, Update::Close),
+        ("tlsServerClose", Some(Kind::Tls), true, Update::Close),
+        ("netSocketSetNoDelay", None, false, Update::NoDelay),
+        ("netSocketSetKeepAlive", None, false, Update::KeepAlive),
+        ("netSocketRef", None, false, Update::Ref(false)),
+        ("netSocketUnref", None, false, Update::Ref(true)),
+        ("netServerRef", None, true, Update::Ref(false)),
+        ("netServerUnref", None, true, Update::Ref(true)),
+    ] {
+        let reactor = reactor.clone();
+        host.set(
+            name,
+            Function::new(ctx.clone(), move |id: Id, args: Rest<Value<'js>>| {
+                update(
+                    &reactor,
+                    id,
+                    kind,
+                    listener,
+                    action,
+                    args.0.first().and_then(Value::as_bool).unwrap_or(false),
+                );
+            })?,
+        )?;
+    }
+    host.set(
+        "tlsRootCertificates",
+        Function::new(ctx.clone(), Vec::<String>::new)?,
+    )?;
+    let gate = reactor.clone();
+    host.set(
+        "dnsGetServers",
+        Function::new(ctx.clone(), move || {
+            let allowed = gate.borrow().allow_host_workers();
+            if allowed { dns::servers() } else { Vec::new() }
+        })?,
+    )?;
+    register("dnsLookup", |args, c| {
+        let job = Job::Lookup(host_name(args)?, args.opts(1)?.family()?);
+        if c.lock().pending_dns >= MAX_DNS {
+            return Err(BUSY.throw(args.0));
+        }
+        Ok(Cmd::Resolve(
+            job,
+            c.reserve(dns::LOOKUP_BYTES).map_err(|e| e.throw(args.0))?,
+        ))
+    })?;
+    host.set(
+        "dnsLookupService",
+        Function::new(ctx.clone(), {
+            let reactor = reactor.clone();
+            move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+                if !reactor.borrow().allow_host_workers() {
+                    return reject(
+                        &ctx,
+                        NetError("EACCES", "Host networking is disabled").throw(&ctx),
+                    );
+                }
+                let result = dns::service(&Args(&ctx, &args.0));
+                match result {
+                    Ok(json) => {
+                        let (promise, resolve, _) = Promise::new(&ctx)?;
+                        resolve.call::<_, ()>((ctx.json_parse(json.to_string())?,))?;
+                        Ok(promise)
+                    }
+                    Err(err) => reject(&ctx, err),
+                }
+            }
+        })?,
+    )?;
+    register("dnsUdpQuery", |args, c| {
+        if c.lock().pending_dns >= MAX_DNS {
+            return Err(BUSY.throw(args.0));
+        }
+        let permit = c
+            .reserve(dns::RESPONSE_BYTES)
+            .map_err(|e| e.throw(args.0))?;
+        Ok(Cmd::Query(dns::Request::parse(args)?, permit))
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Embedders may deny host workers even without the virtual module loader.
+    #[test]
+    fn denied_network_host_does_not_start_threads_or_read_resolver_config() {
+        let runtime_context = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime_context).unwrap();
+        let reactor = Rc::new(RefCell::new(HostReactor::new(false)));
+        context.with(|ctx| {
+            let host = Object::new(ctx.clone()).unwrap();
+            install(&ctx, &host, &reactor, None).unwrap();
+            ctx.globals().set("host", host).unwrap();
+            ctx.eval::<(), _>(
+                r#"
+                globalThis.code = null;
+                if (host.dnsGetServers().length !== 0) throw Error("host resolver config leaked");
+                host.netTcpListen("127.0.0.1", 0, 1, {}).catch(e => { globalThis.code = e.code; });
+            "#,
+            )
+            .unwrap();
+            ctx.drain_jobs().unwrap();
+            assert_eq!(ctx.globals().get::<_, String>("code").unwrap(), "EACCES");
+            assert!(reactor.borrow().net.is_none());
+        });
+    }
+
+    // Internal lifecycle invariant: external loopback tests can see that a
+    // descriptor closes, but not whether worker handles, roots and permits
+    // were released before the next run.
+    #[test]
+    fn reset_joins_actor_and_reclaims_pending_roots_and_bytes() {
+        let runtime_context = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime_context).unwrap();
+        let reactor = Rc::new(RefCell::new(HostReactor::new(true)));
+        let mut last = 0;
+        context.with(|ctx| {
+            for _ in 0..4 {
+                let net = runtime(&reactor, MAX_COMPLETION_QUEUE_BYTES).expect("network starts");
+                assert_eq!(net.joins.borrow().len(), 3);
+                let id = net.shared.id().expect("new ID");
+                assert!(id > last);
+                last = id;
+                submit(
+                    &ctx,
+                    &reactor,
+                    &net,
+                    Cmd::Listen {
+                        id,
+                        addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                        tls: None,
+                    },
+                )
+                .unwrap();
+                net.shared.queue.wait_timeout(Duration::from_secs(2));
+                let snapshot = snapshot(&reactor, id, Kind::Tcp, true).expect("listener bound");
+                let port = snapshot.address["port"].as_u64().unwrap() as u16;
+                submit(&ctx, &reactor, &net, Cmd::Accept(id, Kind::Tcp)).unwrap();
+                let bytes = net
+                    .shared
+                    .reserve(dns::LOOKUP_BYTES)
+                    .expect("reserve DNS bytes");
+                submit(
+                    &ctx,
+                    &reactor,
+                    &net,
+                    Cmd::Resolve(Job::Lookup("localhost".into(), 4), bytes),
+                )
+                .unwrap();
+                assert_eq!(reactor.borrow().pending_promises_len(), 3);
+                assert_eq!(net.shared.queue.accounted_bytes(), dns::LOOKUP_BYTES);
+                reactor.borrow_mut().clear_roots_between_runs();
+                assert!(net.joins.borrow().is_empty());
+                assert_eq!(reactor.borrow().pending_promises_len(), 0);
+                assert_eq!(net.shared.queue.accounted_bytes(), 0);
+                assert!(net.shared.queue.is_empty());
+                let state = net.shared.lock();
+                assert!(state.stopped && state.sockets.is_empty() && state.listeners.is_empty());
+                assert!(
+                    state.live_jobs.is_empty()
+                        && state.commands.is_empty()
+                        && state.jobs.is_empty()
+                );
+                assert_eq!(state.pending_dns, 0);
+                drop(state);
+                TcpListener::bind(("127.0.0.1", port)).expect("descriptor released at reset");
+            }
+        });
+    }
+}

@@ -272,6 +272,20 @@
         }
     }
 
+    function socketReadableEof(socket) {
+        socket.push(null);
+        // Empty EOF on an unpaused socket should end the readable side even
+        // when nobody started flowing. Give listeners attached in this turn
+        // a chance to see `end` and honor explicit pause or buffered bytes.
+        if (socket.readableFlowing === null && socket.readableLength === 0) {
+            scheduleMicrotask(() => {
+                if (!socket.destroyed && socket.readableFlowing === null && socket.readableLength === 0) {
+                    socket.read();
+                }
+            });
+        }
+    }
+
     function bindAsyncContinuation(fn) {
         if (typeof fn !== "function") return fn;
         return wrapAsyncCallback ? wrapAsyncCallback(fn) : fn;

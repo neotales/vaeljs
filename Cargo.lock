@@ -5200,6 +5200,7 @@ dependencies = [
  "getrandom 0.4.4",
  "neotales-ssh",
  "rquickjs",
+ "rustls",
  "serde_json",
  "sha2",
  "tempfile",
@@ -5216,6 +5217,7 @@ dependencies = [
  "vaeljs-npm",
  "vaeljs-remote",
  "vaeljs-std",
+ "webpki-roots 1.0.12",
  "zeroize",
 ]
 
@@ -5292,6 +5294,7 @@ dependencies = [
  "pkcs8",
  "rsa",
  "sec1",
+ "serde",
  "serde_json",
  "sha1 0.11.0",
  "sha2",

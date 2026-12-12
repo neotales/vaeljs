@@ -1,10 +1,10 @@
     // -------------------------------------------------------------------------
-    // node:http (V8 only)
+    // node:http
     // -------------------------------------------------------------------------
     let httpMod = null;
     let attachHttpConnection = null;
 
-    if (isV8 && netMod !== null) {
+    if (typeof host.netTcpConnect === "function" && netMod !== null) {
         const HTTP_MAX_HEADER_SIZE = 16384;
         const HTTP_COALESCE_MAX_BYTES = 64 * 1024;
         const HTTP_MAX_CHUNK_BYTES = 16 * 1024 * 1024;

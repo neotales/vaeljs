@@ -1,9 +1,10 @@
     // -------------------------------------------------------------------------
-    // node:http2 (V8 only, optional `node-http2` Rust backend)
+    // node:http2 (optional V8 `node-http2` transport)
     // -------------------------------------------------------------------------
     let http2Mod = null;
 
-    if (isV8 && netMod !== null && tlsMod !== null && typeof host.http2Connect === "function") {
+    if (typeof host.netTcpConnect === "function" && netMod !== null && tlsMod !== null
+        && (host.hasHttp2Surface === true || typeof host.http2Connect === "function")) {
         const H2_MAX_HEADER_BYTES = 64 * 1024;
         const H2_MAX_HEADERS = 256;
         const H2_MAX_WRITE_CHUNK = 16 * 1024 * 1024;
@@ -1140,6 +1141,9 @@
 
         class ClientHttp2Session extends Http2Session {
             constructor(authority, options) {
+                if (typeof host.http2Connect !== "function") {
+                    throw h2Error("ERR_NOT_IMPLEMENTED", "HTTP/2 client transport is unavailable");
+                }
                 super();
                 this.connecting = true;
                 this.alpnProtocol = false;
@@ -2415,6 +2419,9 @@
             get listening() { return wmGet(serverStates, this).phase === "listening"; }
 
             listen(...args) {
+                if (typeof host.http2ServerListen !== "function") {
+                    throw h2Error("ERR_NOT_IMPLEMENTED", "HTTP/2 server transport is unavailable");
+                }
                 const state = wmGet(serverStates, this);
                 if (state.phase !== "idle") throw h2Error("ERR_SERVER_ALREADY_LISTEN", "HTTP/2 server is already listening");
                 const [target, hostname] = args;
@@ -2771,10 +2778,16 @@
         }
 
         function createServer(options, requestListener) {
+            if (host.hasHttp2Surface === true && typeof host.http2Connect !== "function") {
+                throw h2Error("ERR_NOT_IMPLEMENTED", "HTTP/2 server transport is unavailable");
+            }
             return new Http2Server(options, requestListener);
         }
 
         function createSecureServer(options, requestListener) {
+            if (host.hasHttp2Surface === true && typeof host.http2Connect !== "function") {
+                throw h2Error("ERR_NOT_IMPLEMENTED", "HTTP/2 server transport is unavailable");
+            }
             return new Http2SecureServer(options, requestListener);
         }
 

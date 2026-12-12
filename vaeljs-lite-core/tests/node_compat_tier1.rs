@@ -40,7 +40,7 @@ strictEqual(typeof timersPromisesMod.setTimeout, "function");
     let timers_dyn = if cfg!(feature = "timers") {
         r#"
 all.push("node:timers", "node:timers/promises");
-strictEqual(all.length, 40);
+strictEqual(all.length, 47);
 "#
     } else {
         r#"
@@ -164,6 +164,7 @@ all.push("node:console");
 all.push("node:constants");
 all.push("node:v8", "node:sys", "node:punycode", "node:test", "node:test/reporters");
 all.push("node:worker_threads");
+all.push("node:net", "node:tls", "node:dns", "node:dns/promises", "node:http", "node:https", "node:http2");
 {timers_dyn}
 for (const spec of all) {{
     const ns = await import(spec);
@@ -173,7 +174,7 @@ for (const spec of all) {{
 }}
 
 // V8-only modules must be rejected on Lite
-for (const v8Only of ["node:net", "node:http", "node:http2", "node:https", "node:sqlite"]) {{
+for (const v8Only of ["node:sqlite"]) {{
     let loaded = false;
     try {{
         await import(v8Only);
@@ -187,13 +188,11 @@ for (const v8Only of ["node:net", "node:http", "node:http2", "node:https", "node
     );
     run(&script).expect("all supported modules and rejections");
 
-    for v8_only in ["node:net", "node:http", "node:http2", "node:https"] {
-        let mut rt = Runtime::new().expect("runtime");
-        let err = rt
-            .run_source("v8_only_static.js", &format!("import '{v8_only}';\n"))
-            .expect_err(&format!("static import '{v8_only}' must fail on Lite"));
-        assert!(err.to_string().contains("node:"), "{err}");
-    }
+    let err = Runtime::new()
+        .expect("runtime")
+        .run_source("v8_only_static.js", "import 'node:sqlite';")
+        .expect_err("static import of V8-only SQLite");
+    assert!(err.to_string().contains("node:"), "{err}");
 }
 
 #[test]

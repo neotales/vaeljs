@@ -190,7 +190,10 @@
         // Own properties only: tests pollute Object.prototype._writableState.
         const ws = ownOpt(stream, "_writableState");
         if (!ws || rs.destroyed || ws.destroyed) return !ws && rs.endEmitted && rs.autoDestroy;
-        if (ownOpt(stream, "allowHalfOpen") === false) return rs.ended && ws.finished;
+        // EOF receipt is not end delivery. If the write side finished first,
+        // destroying on `ended` suppresses a queued `end` or discards buffered
+        // bytes on a paused socket.
+        if (ownOpt(stream, "allowHalfOpen") === false) return rs.endEmitted && ws.finished;
         return rs.endEmitted && ws.finished && (rs.autoDestroy || ws.autoDestroy);
     }
 
@@ -332,9 +335,6 @@
                                 }
                             });
                         }
-                        // Destroy only if the writable side is already finished. This does
-                        // not end() the writable side, and it does not destroy before that.
-                        maybeDestroyAfterShutdown(this, rs);
                     } else if (rs.flowing === true) {
                         scheduleMicrotask(() => drainReadable(this, rs));
                     } else {

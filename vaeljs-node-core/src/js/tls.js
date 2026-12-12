@@ -1,9 +1,21 @@
     // -------------------------------------------------------------------------
-    // node:tls (V8 only)
+    // node:tls
     // -------------------------------------------------------------------------
     let tlsMod = null;
 
-    if (isV8 && netMod !== null) {
+    if (typeof host.netTcpConnect === "function" && netMod !== null) {
+        // Preserve view boundaries. The Lite host rejects shared and detached
+        // backing stores before copying; do not turn either into ordinary bytes.
+        function tlsMaterial(value, limit = 0) {
+            if (host.tlsAcceptsByteViews !== true) return value;
+            const view = (item) => readViewSlice(item) ?? item;
+            if (limit !== 0 && arrayIsArray(value) && value.length <= limit) {
+                const out = [];
+                for (let i = 0; i < value.length; i++) out.push(view(value[i]));
+                return out;
+            }
+            return view(value);
+        }
         const DEFAULT_CIPHERS =
             "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:"
             + "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256";
@@ -203,25 +215,28 @@
                 const tlsOpts = {
                     servername: servernameOpt ?? (netMod.isIP(hostName) === 0 ? hostName : undefined),
                     rejectUnauthorized: ownOpt(options, "rejectUnauthorized") !== false,
-                    ca: ownOpt(options, "ca"),
-                    cert: ownOpt(options, "cert"),
-                    key: ownOpt(options, "key"),
-                    ALPNProtocols: ownOpt(options, "ALPNProtocols"),
+                    ca: tlsMaterial(ownOpt(options, "ca"), 128),
+                    cert: tlsMaterial(ownOpt(options, "cert"), 128),
+                    key: tlsMaterial(ownOpt(options, "key")),
+                    ALPNProtocols: tlsMaterial(ownOpt(options, "ALPNProtocols"), 32767),
                     minVersion: ownOpt(options, "minVersion"),
                     maxVersion: ownOpt(options, "maxVersion"),
                     ciphers: ownOpt(options, "ciphers"),
                 };
-                const promise = this._baseSocket && this._baseSocket._socketId !== null && typeof host.tlsUpgrade === "function"
-                    ? host.tlsUpgrade(this._baseSocket._socketId, tlsOpts)
-                    : host.tlsConnect(hostName, port, tlsOpts);
+                const base = this._baseSocket;
+                const upgrading = base && base._socketId !== null && typeof host.tlsUpgrade === "function";
+                if (upgrading) base._tlsTransferring = true;
+                const promise = upgrading ? host.tlsUpgrade(base._socketId, tlsOpts) : host.tlsConnect(hostName, port, tlsOpts);
 
                 promise.then(
                     (tlsId) => {
+                        if (upgrading) base._socketId = null;
                         if (this.destroyed) {
                             host.tlsClose(tlsId);
                             return;
                         }
                         this._tlsId = tlsId;
+                        if (this._unrefed) host.netSocketUnref?.(tlsId);
                         this.connecting = false;
                         this.authorized = true;
                         this._refreshMetadata();
@@ -245,6 +260,10 @@
                         this._startReadLoop();
                     },
                     (err) => {
+                        if (upgrading) {
+                            base._tlsTransferring = false;
+                            base._startReadLoop();
+                        }
                         this.connecting = false;
                         const waiters = this._connectWaiters.splice(0);
                         for (let i = 0; i < waiters.length; i++) {
@@ -272,7 +291,7 @@
                             }
                             if (chunk === null) {
                                 this._readingLoopActive = false;
-                                this.push(null);
+                                socketReadableEof(this);
                                 return;
                             }
                             if (chunk.length > 0) {
@@ -364,10 +383,23 @@
                 return this;
             }
 
-            setNoDelay() { return this; }
+            setNoDelay(on = true) {
+                if (host.tlsAcceptsByteViews === true && this._tlsId !== null) {
+                    host.netSocketSetNoDelay(this._tlsId, Boolean(on));
+                }
+                return this;
+            }
             setKeepAlive() { return this; }
-            ref() { return this; }
-            unref() { return this; }
+            ref() {
+                this._unrefed = false;
+                if (host.tlsAcceptsByteViews === true && this._tlsId !== null) host.netSocketRef(this._tlsId);
+                return this;
+            }
+            unref() {
+                this._unrefed = true;
+                if (host.tlsAcceptsByteViews === true && this._tlsId !== null) host.netSocketUnref(this._tlsId);
+                return this;
+            }
         }
 
         class TlsServer extends EventEmitter {
@@ -399,10 +431,12 @@
                 let bindHost = "0.0.0.0";
                 let backlog = 511;
                 let cb = null;
+                let ipv6Only;
                 if (portOrOpts && typeof portOrOpts === "object") {
                     port = Number(ownOpt(portOrOpts, "port") ?? 0);
                     bindHost = String(ownOpt(portOrOpts, "host") ?? "0.0.0.0");
                     backlog = Number(ownOpt(portOrOpts, "backlog") ?? 511);
+                    ipv6Only = ownOpt(portOrOpts, "ipv6Only");
                     if (typeof hostOrCb === "function") cb = hostOrCb;
                 } else {
                     if (portOrOpts !== undefined) port = Number(portOrOpts);
@@ -420,24 +454,33 @@
                 }
                 if (cb) this.once("listening", cb);
                 this._closing = false;
+                const listenToken = this._listenToken = {};
                 host.tlsListen(bindHost, port, backlog, {
-                    key: ownOpt(this._options, "key"),
-                    cert: ownOpt(this._options, "cert"),
-                    ca: ownOpt(this._options, "ca"),
+                    key: tlsMaterial(ownOpt(this._options, "key")),
+                    cert: tlsMaterial(ownOpt(this._options, "cert"), 128),
+                    ca: tlsMaterial(ownOpt(this._options, "ca"), 128),
                     passphrase: ownOpt(this._options, "passphrase"),
-                    ALPNProtocols: ownOpt(this._options, "ALPNProtocols"),
+                    ciphers: ownOpt(this._options, "ciphers"),
+                    ipv6Only,
+                    ALPNProtocols: tlsMaterial(ownOpt(this._options, "ALPNProtocols"), 32767),
                     minVersion: ownOpt(this._options, "minVersion"),
                     maxVersion: ownOpt(this._options, "maxVersion"),
                     requestCert: Boolean(ownOpt(this._options, "requestCert")),
                     rejectUnauthorized: ownOpt(this._options, "rejectUnauthorized") !== false,
                 }).then(
                     (serverId) => {
+                        if (this._listenToken !== listenToken || this._closing) {
+                            host.tlsServerClose(serverId);
+                            return;
+                        }
                         this._serverId = serverId;
+                        if (this._unrefed && host.tlsAcceptsByteViews === true) host.netServerUnref(serverId);
                         this._listening = true;
                         this.emit("listening");
                         this._acceptLoop();
                     },
                     (err) => {
+                        if (this._listenToken !== listenToken || this._closing) return;
                         this._listening = false;
                         this.emit("error", err);
                     },
@@ -447,9 +490,11 @@
 
             _acceptLoop() {
                 if (this._serverId === null || this._closing) return;
-                host.tlsAccept(this._serverId).then(
+                const serverId = this._serverId;
+                host.tlsAccept(serverId).then(
                     (tlsId) => {
-                        if (tlsId === null || this._closing) {
+                        if (tlsId === null || this._closing || this._serverId !== serverId) {
+                            if (tlsId !== null) host.tlsClose(tlsId);
                             this._maybeEmitClose();
                             return;
                         }
@@ -471,7 +516,7 @@
                         this._acceptLoop();
                     },
                     (err) => {
-                        if (!this._closing) {
+                        if (!this._closing && this._serverId === serverId) {
                             if (
                                 err
                                 && typeof err.code === "string"
@@ -499,6 +544,18 @@
             address() {
                 if (this._serverId === null || typeof host.tlsServerAddress !== "function") return null;
                 return host.tlsServerAddress(this._serverId);
+            }
+
+            ref() {
+                this._unrefed = false;
+                if (host.tlsAcceptsByteViews === true && this._serverId !== null) host.netServerRef(this._serverId);
+                return this;
+            }
+
+            unref() {
+                this._unrefed = true;
+                if (host.tlsAcceptsByteViews === true && this._serverId !== null) host.netServerUnref(this._serverId);
+                return this;
             }
 
             close(cb) {
