@@ -1828,6 +1828,7 @@ Options:
   --no-node-globals    force Node.js globals off, overriding VAELJS_NODE_GLOBALS
   --config <path>      use an explicit vael.jsonc or vael.json
   --no-config          disable vael.jsonc and vael.json discovery
+                       manifest compat sets per-entry nodeGlobals, nodeCompat, npmCjs
   -h, --help           show this help
   -V, --version        show the version
   --                   end option parsing

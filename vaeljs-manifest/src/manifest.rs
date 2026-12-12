@@ -131,6 +131,8 @@ pub struct Manifest {
     /// Normalized import-map entries resolved by [`crate::ImportResolver`].
     /// Not installed into a runtime.
     pub imports: ImportMap,
+    /// Optional runtime compatibility settings.
+    pub compat: crate::Compat,
     /// Workspace member directory globs, expanded by [`crate::Workspace::load`].
     pub workspaces: Vec<Pattern>,
     /// Optional non-secret database and migration metadata.
@@ -176,6 +178,7 @@ impl Manifest {
         let mut include = Vec::new();
         let mut exclude = Vec::new();
         let mut imports = ImportMap::default();
+        let mut compat = crate::Compat::default();
         let mut workspaces = Vec::new();
         let mut db = None;
         let mut tasks = crate::TaskMap::default();
@@ -190,6 +193,7 @@ impl Manifest {
                 "include" => include = parse_patterns(value, "include")?,
                 "exclude" => exclude = parse_patterns(value, "exclude")?,
                 "imports" => imports = parse_imports(value)?,
+                "compat" => compat = crate::Compat::parse(value)?,
                 "workspaces" => workspaces = parse_patterns(value, "workspaces")?,
                 "db" => db = Some(parse_db(value)?),
                 "tasks" => tasks = crate::tasks::parse_tasks(value)?,
@@ -213,6 +217,7 @@ impl Manifest {
             include,
             exclude,
             imports,
+            compat,
             workspaces,
             db,
             tasks,

@@ -61,8 +61,10 @@
 //! [`Manifest::from_path`], [`discover_manifest`], [`Workspace::load`], and
 //! [`ImportResolver`] read only bounded local manifest metadata.
 
+mod compat;
 mod discovery;
 mod edit;
+mod entry;
 mod error;
 pub mod jsonc;
 mod manifest;
@@ -71,10 +73,12 @@ mod specifier;
 mod tasks;
 mod workspace;
 
+pub use compat::{Compat, CompatCapabilities, CompatError, EffectiveCompat};
 pub use discovery::DiscoveredManifest;
 pub use discovery::MAX_DISCOVERY_DEPTH;
 pub use discovery::discover_manifest;
 pub use edit::edit_string_member;
+pub use entry::{EntryConfig, EntryDiscovery, LoadedConfig};
 pub use error::Error;
 pub use manifest::DbConfig;
 pub use manifest::DbDriver;
