@@ -90,7 +90,7 @@ fn main() -> Result<(), vaeljs_node_core::NodeCoreError> {
   application's security policy. Incremental `createSign`/`createVerify` accept
   at most 64 MiB and 65,536 nonempty updates per instance.
 
-* **Synchronous Rust primitives:** Async Tier 1 (`node:fs/promises`, `node:timers`, `node:timers/promises`), streaming `spawn` host adapters, and V8-only Tier 2 (`node:net`, `node:tls`, `node:http`, `node:http2`, `node:https`, `node:dns`, `node:dns/promises`) event-loop and Tokio/TLS adapters live in `vaeljs-core` and `vaeljs-lite-core`, not in this crate.
+* **Synchronous Rust primitives:** The event loops, native socket/TLS adapters, async filesystem and timer adapters, and streaming `spawn` adapters live in `vaeljs-core` and `vaeljs-lite-core`. The Node networking JavaScript facades are shared; HTTP/2 wire transport is V8-only.
 * **Bounded inputs and outputs:** Path lengths (`MAX_SINGLE_PATH_BYTES`, `MAX_AGGREGATE_PATH_BYTES`), buffer encode/decode sizes, and zlib output/expansion ratios enforce hard ceilings and return `NodeCoreError`.
 
 ## Built-in compatibility notes

@@ -171,6 +171,14 @@ __TIMERS_SUPPORTED__
     "node:util/types",
     "node:worker_threads",
     "node:zlib",
+    "node:net",
+    "node:tls",
+    "node:http",
+    "node:http2",
+    "node:https",
+    "node:dgram",
+    "node:dns",
+    "node:dns/promises",
 ];
 for (const spec of supported) {
     const ns = await import(spec);
@@ -181,13 +189,7 @@ for (const spec of supported) {
 
 // V8-only Tier 2 modules (and feature-disabled timers) must be rejected on Lite
 for (const v8Only of [
-    "node:net",
-    "node:tls",
-    "node:http",
-    "node:http2",
-    "node:https",
-    "node:dns",
-    "node:dns/promises",
+    "node:sqlite",
 __TIMERS_REJECTED__
 ]) {
     let loaded = false;
@@ -359,7 +361,7 @@ strictEqual(builtinModules.length, {expected_builtin_count});
 for (const expected of {expected_builtins}) {{
     ok(builtinModules.includes(expected), `missing ${{expected}}`);
 }}
-for (const v8Only of ["http", "https", "net", "tls", "dns", "node:sqlite"{rejected_timers}]) {{
+for (const v8Only of ["node:sqlite"{rejected_timers}]) {{
     strictEqual(builtinModules.includes(v8Only), false, `Lite must not list ${{v8Only}}`);
 }}
 
@@ -368,8 +370,11 @@ strictEqual(isBuiltin("diagnostics_channel"), true);
 strictEqual(isBuiltin("perf_hooks"), true);
 strictEqual(isBuiltin("tty"), true);
 strictEqual(isBuiltin("module"), true);
-strictEqual(isBuiltin("node:http"), false);
-strictEqual(isBuiltin("http"), false);
+for (const name of ["net", "tls", "dns", "dns/promises", "http", "https", "http2"]) {{
+    ok(builtinModules.includes(name));
+    strictEqual(isBuiltin(name), true);
+    strictEqual(isBuiltin("node:" + name), true);
+}}
 strictEqual(isBuiltin("not-a-module"), false);
 
 throws(() => createRequire("{entry_str}"), (err) => err && err.code === "ERR_UNSUPPORTED");

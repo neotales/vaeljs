@@ -48,7 +48,7 @@
     }
     builtinModuleList.push("async_hooks", "readline", "readline/promises");
     if (typeof host.dgramCreate === "function") builtinModuleList.push("dgram");
-    if (isV8) {
+    if (typeof host.netTcpConnect === "function") {
         builtinModuleList.push(
             "dns",
             "dns/promises",
@@ -57,7 +57,7 @@
             "net",
             "tls",
         );
-        if (typeof host.http2Connect === "function") {
+        if (host.hasHttp2Surface === true || typeof host.http2Connect === "function") {
             builtinModuleList.push("http2");
         }
     }

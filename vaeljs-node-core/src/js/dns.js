@@ -1,10 +1,10 @@
     // -------------------------------------------------------------------------
-    // node:dns & node:dns/promises (V8 only)
+    // node:dns & node:dns/promises
     // -------------------------------------------------------------------------
     let dnsMod = null;
     let dnsPromisesMod = null;
 
-    if (isV8 && netMod !== null) {
+    if (typeof host.netTcpConnect === "function" && netMod !== null) {
         const DNS_CONSTANTS = {
             ADDRCONFIG: 32,
             V4MAPPED: 8,

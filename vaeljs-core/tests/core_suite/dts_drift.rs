@@ -149,6 +149,7 @@ const nodeList = [
     "node:console",
     "node:constants",
     "node:crypto",
+    "node:dgram",
     "node:diagnostics_channel",
     "node:dns",
     "node:dns/promises",

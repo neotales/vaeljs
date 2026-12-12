@@ -1,0 +1,618 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::net::{TcpListener, UdpSocket};
+use std::time::Duration;
+
+use base64::Engine as _;
+use vaeljs_lite_core::{Runtime, RuntimeOptions};
+
+fn run(source: &str) {
+    let mut runtime = Runtime::new().expect("runtime");
+    runtime
+        .run_source("lite-net.mjs", source)
+        .expect("network script");
+}
+
+// This public loopback-only test certificate has a deliberately public
+// Ed25519 seed (32 zero bytes). It is never a trusted production identity.
+const CERT: &str = "-----BEGIN CERTIFICATE-----
+MIIBMzCB5qADAgECAgEBMAUGAytlcDAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwIBcN
+MDAwMTAxMDAwMDAwWhgPMjA5OTAxMDEwMDAwMDBaMBQxEjAQBgNVBAMMCWxvY2Fs
+aG9zdDAqMAUGAytlcAMhADtqJ7zOtqQtYqOo0CpvDXNlMhV3HeJDpjrASKGLWdop
+o1swWTAMBgNVHRMBAf8EAjAAMBoGA1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATAd
+BgNVHSUEFjAUBggrBgEFBQcDAQYIKwYBBQUHAwIwDgYDVR0PAQH/BAQDAgeAMAUG
+AytlcANBANZwSXhDaiHCgSwW5ejXdBFPQgVYjCGKV/fsZrkfLFXL27nJ6QlCDe2V
+i8dK/3ynGaCD6Wo2rjpZgil8dfPO+Ac=
+-----END CERTIFICATE-----
+";
+
+fn tls_script(source: &str) -> String {
+    let mut pkcs8 = [
+        0x30, 0x2e, 2, 1, 0, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 4, 0x22, 4, 0x20,
+    ]
+    .to_vec();
+    pkcs8.extend([0; 32]);
+    let key = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        base64::engine::general_purpose::STANDARD.encode(pkcs8)
+    );
+    format!(
+        "const cert = {}; const key = {};\n{source}",
+        serde_json::to_string(CERT).unwrap(),
+        serde_json::to_string(&key).unwrap()
+    )
+}
+
+#[test]
+fn tcp_duplex_with_concurrent_idle_listeners_timers_and_clean_eof() {
+    run(r#"
+import net from "node:net";
+import { once } from "node:events";
+import { setTimeout } from "node:timers/promises";
+import { strictEqual, ok } from "node:assert";
+async function collect(s) {
+    const chunks = [];
+    s.setEncoding("utf8");
+    s.on("data", c => chunks.push(c));
+    await once(s, "end");
+    return chunks.join("");
+}
+const idle = Array.from({length: 6}, () => net.createServer());
+await Promise.all(idle.map(s => once(s.listen(0, "127.0.0.1"), "listening")));
+const server = net.createServer({allowHalfOpen: true});
+await once(server.listen(0, "127.0.0.1"), "listening");
+const addr = server.address();
+ok(addr.port > 0);
+strictEqual(addr.family, "IPv4");
+const accepted = once(server, "connection");
+const c = net.connect(addr.port, addr.address);
+const [s] = await accepted;
+await setTimeout(15);
+const incoming = collect(s);
+const outgoing = collect(c);
+const deadline = setTimeout(2000, undefined, {ref:false}).then(() => { throw Error("TCP duplex timed out"); });
+c.end("a".repeat(180000));
+strictEqual((await Promise.race([incoming, deadline])).length, 180000);
+s.write("first");
+s.end("second");
+strictEqual(await Promise.race([outgoing, deadline]), "firstsecond");
+c.destroy();
+s.destroy();
+await Promise.all([...idle, server].map(s => new Promise(resolve => s.close(resolve))));
+"#);
+}
+
+#[test]
+fn socket_unref_reactor_exit_and_late_close_races() {
+    for _ in 0..4 {
+        run(r#"
+import net from "node:net";
+import { once } from "node:events";
+import { setTimeout } from "node:timers/promises";
+const doomed = net.createServer(() => { throw Error("late accept"); });
+doomed.listen(0, "127.0.0.1", () => { throw Error("late listen"); });
+doomed.close();
+const server = net.createServer(peer => peer.unref());
+await once(server.listen(0, "127.0.0.1"), "listening");
+const accepted = once(server, "connection");
+const late = net.connect(server.address().port, "127.0.0.1");
+late.destroy();
+const client = net.connect(server.address().port, "127.0.0.1");
+await once(client, "connect");
+const [peer] = await accepted;
+peer.unref();
+client.unref();
+server.unref();
+await setTimeout(12);
+if (!server.listening) throw Error("unref closed the server");
+"#);
+    }
+}
+
+#[test]
+fn listener_limit_and_explicitly_unsupported_socket_options() {
+    run(r#"
+import net from "node:net";
+import { once } from "node:events";
+import { rejects } from "node:assert";
+const listeners = Array.from({length: 64}, () => net.createServer());
+await Promise.all(listeners.map(s => once(s.listen(0, "127.0.0.1"), "listening")));
+await rejects(once(net.createServer().listen(0, "127.0.0.1"), "listening"), {code:"EMFILE"});
+await rejects(once(net.connect({port: 12345, localAddress: "127.0.0.1"}), "connect"), {code:"ERR_NOT_IMPLEMENTED"});
+await rejects(once(net.createServer().listen({port: 0, host: "::", ipv6Only: true}), "listening"), {code:"ERR_NOT_IMPLEMENTED"});
+await rejects(once(net.connect({path:"unused-socket"}), "connect"), {code:"ERR_NOT_IMPLEMENTED"});
+await Promise.all(listeners.map(s => new Promise(resolve => s.close(resolve))));
+"#);
+}
+
+#[test]
+fn socket_pool_limits_clients_and_accepts_together_and_reuses_slots() {
+    run(r#"
+import net from "node:net";
+import { once } from "node:events";
+import { rejects, strictEqual } from "node:assert";
+import { setTimeout } from "node:timers/promises";
+const server = net.createServer();
+await once(server.listen(0, "127.0.0.1"), "listening");
+const port = server.address().port;
+async function pair() {
+    const accept = once(server, "connection");
+    const client = net.connect(port, "127.0.0.1");
+    const [, [peer]] = await Promise.all([once(client, "connect"), accept]);
+    return [client, peer];
+}
+const sockets = [];
+for (let i = 0; i < 256; i++) sockets.push(...await pair());
+await rejects(once(net.connect(port, "127.0.0.1"), "connect"), {code:"EMFILE"});
+for (const socket of sockets.splice(0, 2)) socket.destroy();
+await setTimeout(20);
+sockets.push(...await pair());
+strictEqual(sockets.length, 512);
+for (const socket of sockets) socket.destroy();
+await new Promise(resolve => server.close(resolve));
+"#);
+}
+
+#[test]
+fn verified_tls_metadata_alpn_and_fail_closed_options() {
+    run(&tls_script(
+        r#"
+import tls from "node:tls";
+import { Buffer } from "node:buffer";
+import { once } from "node:events";
+import { strictEqual, ok, rejects } from "node:assert";
+const bytes = Buffer.from(cert);
+const server = tls.createServer({
+    cert: [new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)],
+    key: Buffer.from(key),
+    ALPNProtocols: ["http/1.1", "h2"],
+    minVersion: "TLSv1.2", maxVersion: "TLSv1.2",
+}, s => s.end("verified"));
+await once(server.listen(0, "127.0.0.1"), "listening");
+const options = {port: server.address().port, host: "127.0.0.1", ca: [bytes]};
+for (const [overrides, code] of [
+    [{servername: "wrong.invalid"}, "ERR_TLS_CERT_ALTNAME_INVALID"],
+    [{ca: undefined}, "UNABLE_TO_VERIFY_LEAF_SIGNATURE"],
+    [{rejectUnauthorized: false}, "ERR_NOT_IMPLEMENTED"],
+    [{ciphers: "anything"}, "ERR_NOT_IMPLEMENTED"],
+]) {
+    await rejects(once(tls.connect({...options, ...overrides}), "secureConnect"), {code});
+}
+let serverSocket;
+server.on("secureConnection", s => { serverSocket = s; });
+const client = tls.connect({...options, ALPNProtocols: [Buffer.from("http/1.1")]});
+let body = "";
+client.setEncoding("utf8").on("data", chunk => body += chunk);
+const end = once(client, "end");
+await once(client, "secureConnect");
+strictEqual(client.authorized, true);
+strictEqual(client.alpnProtocol, "http/1.1");
+strictEqual(client.getProtocol(), "TLSv1.2");
+strictEqual(client.getPeerCertificate().subject.CN, "localhost");
+ok(client.getPeerCertificate().subjectaltname.includes("127.0.0.1"));
+ok(/^(?:[A-F0-9]{2}:){31}[A-F0-9]{2}$/.test(client.getPeerCertificate().fingerprint256));
+await end;
+strictEqual(body, "verified");
+client.destroy();
+serverSocket.destroy();
+await new Promise(resolve => server.close(resolve));
+strictEqual(tls.rootCertificates.length, 0);
+"#,
+    ));
+}
+
+#[test]
+fn idle_tcp_peer_cannot_block_a_second_tls_handshake() {
+    run(&tls_script(
+        r#"
+import net from "node:net";
+import tls from "node:tls";
+import { once } from "node:events";
+import { setTimeout } from "node:timers/promises";
+const server = tls.createServer({cert, key});
+await once(server.listen(0, "127.0.0.1"), "listening");
+const host = "127.0.0.1", port = server.address().port;
+const idle = net.connect(port, host);
+await once(idle, "connect");
+const accept = once(server, "secureConnection");
+const client = tls.connect({host, port, ca:cert});
+const [, [peer]] = await Promise.race([
+    Promise.all([once(client, "secureConnect"), accept]),
+    setTimeout(2000, undefined, {ref:false}).then(() => { throw Error("idle peer blocked accept"); }),
+]);
+client.destroy();
+peer.destroy();
+await new Promise(resolve => server.close(resolve));
+idle.destroy();
+"#,
+    ));
+}
+
+#[test]
+fn mutual_tls_requires_a_verified_client_certificate() {
+    run(&tls_script(
+        r#"
+import tls from "node:tls";
+import { once } from "node:events";
+import { rejects, strictEqual } from "node:assert";
+const server = tls.createServer({cert, key, ca:cert, requestCert:true, maxVersion:"TLSv1.2"});
+await once(server.listen(0, "127.0.0.1"), "listening");
+const opts = {host:"127.0.0.1", port:server.address().port, ca:cert, maxVersion:"TLSv1.2"};
+const handshakeError = once(server, "tlsClientError");
+// The peer can close while the client's TLS flight is still being written.
+// The server must report the TLS rejection; the client's kernel can report
+// an aborted, reset, or broken connection before it delivers the alert.
+await rejects(once(tls.connect(opts), "secureConnect"),
+    e => ["ERR_TLS_HANDSHAKE_FAILED", "EPIPE", "ECONNRESET", "ECONNABORTED"].includes(e.code));
+strictEqual((await handshakeError)[0].code, "ERR_TLS_HANDSHAKE_FAILED");
+const accepted = once(server, "secureConnection");
+const client = tls.connect({...opts, cert, key});
+const [, [serverSocket]] = await Promise.all([once(client, "secureConnect"), accepted]);
+strictEqual(serverSocket.authorized, true);
+strictEqual(serverSocket.getPeerCertificate().subject.CN, "localhost");
+const closed = Promise.all([once(client, "close"), once(serverSocket, "close")]);
+serverSocket.on("end", () => serverSocket.end());
+client.end();
+await closed.catch(e => { throw Error(`mutual TLS shutdown: ${e.code}: ${e.message}`); });
+await new Promise(resolve => server.close(resolve));
+"#,
+    ));
+}
+
+#[test]
+fn upgrade_consumes_idle_plaintext_socket_and_rejects_busy_socket() {
+    run(&tls_script(
+        r#"
+import net from "node:net";
+import tls from "node:tls";
+import { once } from "node:events";
+import { rejects, strictEqual } from "node:assert";
+let peer;
+const server = tls.createServer({cert, key}, socket => {
+    strictEqual(socket.authorized, false);
+    peer = socket;
+    socket.end("upgraded");
+});
+await once(server.listen(0, "127.0.0.1"), "listening");
+const port = server.address().port;
+let accepts = 0;
+const forwarded = new Set();
+const proxy = net.createServer(inbound => {
+    accepts++;
+    const outbound = net.connect(port, "127.0.0.1");
+    forwarded.add(inbound);
+    forwarded.add(outbound);
+    inbound.pipe(outbound).pipe(inbound);
+});
+await once(proxy.listen(0, "127.0.0.1"), "listening");
+const proxyPort = proxy.address().port;
+const base = net.connect(proxyPort, "127.0.0.1").unref();
+strictEqual(base.connecting, true);
+let identity;
+const socket = tls.connect({socket: base, port: proxyPort, ca: cert, checkServerIdentity(name) { identity = name; }});
+socket.unref().ref();
+const body = once(socket, "data");
+await once(socket, "secureConnect");
+strictEqual(identity, "127.0.0.1");
+strictEqual(accepts, 1);
+strictEqual(base._socketId, null);
+strictEqual((await body)[0].toString(), "upgraded");
+socket.destroy();
+peer.destroy();
+for (const side of forwarded) side.destroy();
+await new Promise(resolve => proxy.close(resolve));
+await new Promise(resolve => server.close(resolve));
+let plainPeer;
+const plain = net.createServer(s => { plainPeer = s; s.on("data", data => s.write(data)); });
+await once(plain.listen(0, "127.0.0.1"), "listening");
+const busy = net.connect(plain.address().port, "127.0.0.1");
+await once(busy, "connect"); // the base read was started after emitting connect
+await rejects(once(tls.connect({socket: busy, ca: cert}), "secureConnect"), {code:"EBUSY"});
+const echo = once(busy, "data");
+busy.write("plaintext");
+strictEqual((await echo)[0].toString(), "plaintext");
+busy.destroy();
+plainPeer.destroy();
+plain.closeAllConnections();
+plain.close();
+"#,
+    ));
+}
+
+#[test]
+fn tls_upgrade_failure_detaches_consumed_socket_without_plaintext_error() {
+    run(&tls_script(
+        r#"
+import net from "node:net";
+import tls from "node:tls";
+import { once } from "node:events";
+import { deepStrictEqual, rejects, strictEqual } from "node:assert";
+const server = tls.createServer({cert, key});
+await once(server.listen(0, "127.0.0.1"), "listening");
+const base = net.connect(server.address().port, "127.0.0.1");
+const errors = [];
+base.on("error", err => errors.push(err.code));
+const baseClosed = once(base, "close");
+const client = new tls.TLSSocket(base, {ca: cert, servername:"wrong.example"});
+await rejects(once(client, "secureConnect"), {code:"ERR_TLS_CERT_ALTNAME_INVALID"});
+await baseClosed;
+strictEqual(base.destroyed, true);
+strictEqual(base._socketId, null);
+deepStrictEqual(errors, []);
+await new Promise(resolve => server.close(resolve));
+
+const closed = new net.Socket().destroy();
+await rejects(once(tls.connect({socket:closed}), "secureConnect"), {code:"ERR_STREAM_DESTROYED"});
+"#,
+    ));
+}
+
+#[test]
+fn tls_upgrade_publishes_explicit_ref_before_starting_idle_reads() {
+    run(&tls_script(include_str!(
+        "../../tests/fixtures/node-tls-upgrade-ref.mjs"
+    )));
+}
+
+#[test]
+fn tcp_and_tls_idle_server_close_once_per_listen_generation() {
+    run(&tls_script(
+        r#"
+import net from "node:net";
+import tls from "node:tls";
+import { once } from "node:events";
+import { setTimeout } from "node:timers/promises";
+import { strictEqual } from "node:assert";
+for (const server of [net.createServer(), tls.createServer({cert, key})]) {
+    let closes = 0;
+    server.on("close", () => closes++);
+    server.listen(0, "127.0.0.1", () => { throw Error("closed generation became listening"); });
+    await new Promise(resolve => server.close(resolve));
+    for (let generation = 2; generation <= 3; generation++) {
+        await once(server.listen(0, "127.0.0.1"), "listening");
+        await new Promise(resolve => server.close(resolve));
+        await setTimeout(20); // allow the old parked accept to complete
+        strictEqual(closes, generation);
+    }
+}
+"#,
+    ));
+}
+
+#[test]
+fn outgoing_tls_and_https_local_bind_reject_before_dial() {
+    run(r#"
+import net from "node:net";
+import tls from "node:tls";
+import https from "node:https";
+import { once } from "node:events";
+import { setTimeout } from "node:timers/promises";
+import { rejects, strictEqual } from "node:assert";
+let accepts = 0;
+const server = net.createServer(socket => { accepts++; socket.destroy(); });
+await once(server.listen(0, "127.0.0.1"), "listening");
+const target = {host:"127.0.0.1", port:server.address().port};
+for (const local of [{localAddress:"127.0.0.1"}, {localPort:0}]) {
+    await rejects(once(tls.connect({...target, ...local}), "secureConnect"), {code:"ERR_NOT_IMPLEMENTED"});
+    const request = https.request({...target, ...local});
+    const response = once(request, "response");
+    request.end();
+    await rejects(response, {code:"ERR_NOT_IMPLEMENTED"});
+}
+await setTimeout(20);
+strictEqual(accepts, 0);
+await new Promise(resolve => server.close(resolve));
+"#);
+}
+
+#[test]
+fn https_keep_alive_does_not_reuse_a_different_tls_policy() {
+    run(&tls_script(include_str!(
+        "../../tests/fixtures/node-https-pool.mjs"
+    )));
+}
+
+#[test]
+fn loopback_http_and_https_stream_get_and_chunked_post() {
+    run(&tls_script(
+        r#"
+import http from "node:http";
+import https from "node:https";
+import { once } from "node:events";
+import { strictEqual } from "node:assert";
+import { setTimeout } from "node:timers/promises";
+async function body(stream) {
+    stream.setEncoding("utf8");
+    let content = "";
+    stream.on("data", chunk => content += chunk);
+    await once(stream, "end");
+    return content;
+}
+for (const mod of [http, https]) {
+    let requests = 0;
+    const server = mod.createServer(mod === https ? {cert, key, ALPNProtocols:["h2"]} : {}, async (req, res) => {
+        requests++;
+        const content = await body(req);
+        if (req.method === "POST") strictEqual(req.headers["transfer-encoding"], "chunked");
+        if (mod === https) strictEqual(req.socket.alpnProtocol, "http/1.1");
+        res.write(req.url + ":");
+        await setTimeout(5);
+        res.end(content);
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const options = {host: "127.0.0.1", port: server.address().port, ca: cert, agent:false};
+    const [first] = await once(mod.get({...options, path:"/get"}), "response");
+    strictEqual(await body(first), "/get:");
+    const req = mod.request({...options, method:"POST", path:"/post"});
+    const response = once(req, "response");
+    req.write("abc");
+    await setTimeout(5);
+    req.end("def");
+    strictEqual(await body((await response)[0]), "/post:abcdef");
+    strictEqual(requests, 2);
+    await new Promise(resolve => server.close(resolve));
+}
+"#,
+    ));
+}
+
+#[test]
+fn dns_ignores_spoofed_answers_and_times_out_without_valid_response() {
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let port = udp.local_addr().unwrap().port();
+    let mock = std::thread::spawn(move || {
+        let mut packet = [0; 4096];
+        for good in [true, false] {
+            let (n, client) = udp.recv_from(&mut packet).unwrap();
+            let mut answer = packet[..n].to_vec();
+            answer[2..4].copy_from_slice(&[0x81, 0x80]);
+            answer[6..8].copy_from_slice(&[0, 1]);
+            answer.extend([0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 192, 0, 2, 5]);
+            let mut wrong_id = answer.clone();
+            wrong_id[0] ^= 1;
+            udp.send_to(&wrong_id, client).unwrap();
+            let mut wrong_question = answer.clone();
+            wrong_question[13] = b'x';
+            udp.send_to(&wrong_question, client).unwrap();
+            let mut wrong_owner = answer.clone();
+            wrong_owner.splice(n..n + 2, [3, b'b', b'a', b'd', 0]);
+            udp.send_to(&wrong_owner, client).unwrap();
+            let mut truncated = answer.clone();
+            truncated[2] |= 2;
+            udp.send_to(&truncated, client).unwrap();
+            let mut not_in = answer.clone();
+            not_in[n + 5] = 3;
+            udp.send_to(&not_in, client).unwrap();
+            let spoof = UdpSocket::bind("127.0.0.1:0").unwrap();
+            spoof.send_to(&answer, client).unwrap();
+            if good {
+                udp.send_to(&answer, client).unwrap();
+            }
+        }
+        udp // Keep the resolver endpoint open during the timeout.
+    });
+    let mut runtime = Runtime::new().unwrap();
+    let result = runtime.run_source(
+        "dns-loopback.mjs",
+        &r#"
+import dns from "node:dns";
+import dp from "node:dns/promises";
+import { deepStrictEqual, rejects, strictEqual } from "node:assert";
+import { getBuiltinModule } from "node:process";
+strictEqual(getBuiltinModule("dns/promises"), dp);
+strictEqual(getBuiltinModule("node:dns"), dns);
+deepStrictEqual(await dp.lookup("localhost", {family:4, all:true}), [{address:"127.0.0.1", family:4}]);
+deepStrictEqual(await dp.lookupService("127.0.0.1", 80), {hostname:"localhost", service:"http"});
+const resolver = new dp.Resolver();
+resolver.setServers(["127.0.0.1:PORT"]);
+resolver.setLocalAddress("127.0.0.1");
+deepStrictEqual(await resolver.resolve4("loop.test", {ttl:true}), [{address:"192.0.2.5", ttl:30}]);
+await rejects(resolver.resolve4("loop.test"), {code:"ETIMEDOUT"});
+"#.replace("PORT", &port.to_string()),
+    );
+    drop(mock.join().unwrap());
+    result.expect("DNS operations");
+}
+
+#[test]
+fn http2_settings_and_module_identity_but_no_transport() {
+    run(r#"
+import h2 from "node:http2";
+import { getBuiltinModule } from "node:process";
+import { strictEqual, throws } from "node:assert";
+for (const name of ["net", "tls", "dns", "dns/promises", "http", "https", "http2"]) {
+    const loaded = await import("node:" + name);
+    strictEqual(loaded.default, getBuiltinModule(name));
+    strictEqual(loaded.default, getBuiltinModule("node:" + name));
+}
+const original = {initialWindowSize: 4096, enablePush: false};
+const decoded = h2.getUnpackedSettings(h2.getPackedSettings(original));
+strictEqual(decoded.initialWindowSize, 4096);
+strictEqual(decoded.enablePush, false);
+for (const op of [
+    () => h2.connect("https://127.0.0.1"),
+    () => new h2.ClientHttp2Session("https://127.0.0.1"),
+    () => new h2.ServerHttp2Session(),
+    ...["goaway", "close", "ping", "settings", "destroy", "ref", "unref", "setTimeout"]
+        .map(name => () => h2.ServerHttp2Session.prototype[name].call({})),
+    () => h2.createServer(),
+    () => h2.createSecureServer(),
+    () => new h2.Http2Server().listen(0, "127.0.0.1"),
+    () => h2.performServerHandshake(),
+]) throws(op, {code:"ERR_NOT_IMPLEMENTED"});
+"#);
+}
+
+#[test]
+fn dropped_runtime_releases_listeners() {
+    for _ in 0..4 {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        run(&format!(
+            r#"
+import net from "node:net";
+import {{ once }} from "node:events";
+const server = net.createServer();
+await once(server.listen({}, "127.0.0.1"), "listening");
+server.unref();
+"#,
+            addr.port()
+        ));
+        TcpListener::bind(addr).expect("listener released before Runtime::drop returns");
+    }
+}
+
+#[test]
+fn commonjs_and_process_reuse_esm_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.mjs");
+    std::fs::write(
+        &path,
+        r#"
+import { strictEqual } from "node:assert";
+import { createRequire } from "node:module";
+import { getBuiltinModule } from "node:process";
+const require = createRequire(import.meta.url);
+for (const name of ["net", "tls", "dns", "dns/promises", "http", "https", "http2"]) {
+    const builtin = (await import("node:" + name)).default;
+    strictEqual(require(name), builtin);
+    strictEqual(require("node:" + name), builtin);
+    strictEqual(getBuiltinModule(name), builtin);
+}
+"#,
+    )
+    .unwrap();
+    Runtime::with_options(RuntimeOptions::new().with_local_cjs_root(dir.path()))
+        .unwrap()
+        .run_file(path)
+        .unwrap();
+}
+
+#[cfg(feature = "virtual-fs")]
+#[test]
+fn virtual_filesystem_denies_network_work() {
+    for module in [
+        "net",
+        "tls",
+        "dns",
+        "dns/promises",
+        "http",
+        "https",
+        "http2",
+    ] {
+        let source = format!("import 'node:{module}';");
+        let err = Runtime::with_options(
+            RuntimeOptions::new()
+                .with_virtual_fs([("/main.mjs".into(), source.as_bytes().into())].into()),
+        )
+        .unwrap()
+        .run_file("/main.mjs")
+        .expect_err("virtual filesystem must not import native networking");
+        assert!(
+            err.to_string()
+                .contains("Node.js built-in modules are disabled")
+        );
+    }
+}

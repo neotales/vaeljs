@@ -26,8 +26,7 @@ use rustls::SignatureScheme;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
+use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -35,9 +34,11 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
+pub(crate) use vaeljs_node_core::net::ServerAddressInfo;
 use vaeljs_node_core::net::{
-    DnsRecordData, DnsRecordType, build_dns_query, ip_in_range, ip_in_subnet, is_ip,
-    parse_dns_response_checked,
+    DnsLookupEntry, DnsRecordType, DnsServiceEntry, SocketAddressInfo, build_dns_query,
+    dns_data_to_json, dns_lookup_rows, dns_service, extract_peer_cert_metadata, ip_in_range,
+    ip_in_subnet, is_ip, parse_dns_response_checked,
 };
 use vaeljs_node_core::tty::isatty;
 
@@ -70,40 +71,6 @@ enum NetWriteHalf {
     Tcp(OwnedWriteHalf),
     #[cfg(unix)]
     Unix(WriteHalf<UnixStream>),
-}
-
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct SocketAddressInfo {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    local_address: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    local_port: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    local_family: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    remote_address: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    remote_port: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    remote_family: Option<&'static str>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub(crate) struct ServerAddressInfo {
-    address: String,
-    family: &'static str,
-    port: u16,
-}
-
-impl From<SocketAddr> for ServerAddressInfo {
-    fn from(addr: SocketAddr) -> Self {
-        Self {
-            address: addr.ip().to_string(),
-            family: if addr.is_ipv4() { "IPv4" } else { "IPv6" },
-            port: addr.port(),
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -146,6 +113,7 @@ struct TlsSocketEntry {
     alpn: Option<String>,
     protocol: Option<String>,
     peer_cert_der: Option<Vec<u8>>,
+    authorized: bool,
     cancel: watch::Sender<bool>,
     _fallback_admission: Option<Arc<OwnedSemaphorePermit>>,
 }
@@ -306,21 +274,8 @@ fn io_err(context: &str, err: &io::Error) -> NetOpError {
     NetOpError::new("Error", code, format!("{context} ({code})"))
 }
 
-fn family_name(addr: &SocketAddr) -> &'static str {
-    if addr.is_ipv4() { "IPv4" } else { "IPv6" }
-}
-
 fn tcp_socket_addr_info(stream: &TcpStream) -> SocketAddressInfo {
-    let local = stream.local_addr().ok();
-    let peer = stream.peer_addr().ok();
-    SocketAddressInfo {
-        local_address: local.map(|a| a.ip().to_string()),
-        local_port: local.map(|a| a.port()),
-        local_family: local.as_ref().map(family_name),
-        remote_address: peer.map(|a| a.ip().to_string()),
-        remote_port: peer.map(|a| a.port()),
-        remote_family: peer.as_ref().map(family_name),
-    }
+    SocketAddressInfo::new(stream.local_addr().ok(), stream.peer_addr().ok())
 }
 
 // ---------------------------------------------------------------------------
@@ -832,11 +787,7 @@ pub(crate) async fn op_node_net_tcp_listen(
     let id = inner.alloc_id();
     let entry = NetServerEntry {
         listener: ListenerKind::Tcp(Arc::new(AsyncMutex::new(listener))),
-        tcp_addr: Some(ServerAddressInfo {
-            address: local.ip().to_string(),
-            family: family_name(&local),
-            port: local.port(),
-        }),
+        tcp_addr: Some(local.into()),
         #[cfg(unix)]
         unix_path: None,
         cancel,
@@ -1064,6 +1015,8 @@ impl PemOrArray {
 pub(crate) struct TlsConnectOpts {
     #[serde(default)]
     pub(crate) servername: Option<String>,
+    pub(crate) peer_identity: Option<String>,
+    pub(crate) ciphers: Option<String>,
     #[serde(default)]
     pub(crate) reject_unauthorized: Option<bool>,
     #[serde(default)]
@@ -1183,6 +1136,12 @@ fn select_protocol_versions(
 pub(crate) fn build_tls_client_config(
     opts: &TlsConnectOpts,
 ) -> Result<Arc<rustls::ClientConfig>, NetOpError> {
+    if opts.ciphers.is_some() {
+        return Err(node_err(
+            "ERR_NOT_IMPLEMENTED",
+            "Custom TLS ciphers are unsupported",
+        ));
+    }
     let versions =
         select_protocol_versions(opts.min_version.as_deref(), opts.max_version.as_deref())?;
     // Deliberately use the pure-Rust `ring` provider (`rustls 0.23.48` deprecated it in favor of `aws-lc-rs`).
@@ -1250,6 +1209,7 @@ pub(crate) fn build_tls_client_config(
     if let Some(ref alpns) = opts.alpn_protocols {
         config.alpn_protocols = alpns.iter().map(|s| s.as_bytes().to_vec()).collect();
     }
+    config.enable_sni = opts.servername.as_deref() != Some("");
     Ok(Arc::new(config))
 }
 
@@ -1273,6 +1233,8 @@ fn insert_tls_stream(
         .peer_certificates()
         .and_then(|c| c.first())
         .map(|d| d.as_ref().to_vec());
+    // The server only receives a peer cert through its client verifier.
+    let authorized = matches!(tls_stream, TlsStream::Server(_)) && peer_cert_der.is_some();
 
     let (r, w) = tokio::io::split(tls_stream);
     let (cancel, _) = watch::channel(false);
@@ -1284,6 +1246,7 @@ fn insert_tls_stream(
         alpn,
         protocol,
         peer_cert_der,
+        authorized,
         cancel,
         _fallback_admission: fallback_admission.map(Arc::new),
     };
@@ -1344,8 +1307,10 @@ pub(crate) async fn op_node_tls_connect(
         ));
     }
     let config = build_tls_client_config(&opts)?;
-    let sni_target = opts.servername.as_deref().unwrap_or(&host).to_owned();
-    let server_name = ServerName::try_from(sni_target)
+    let identity = opts
+        .peer_identity
+        .or_else(|| opts.servername.filter(|name| !name.is_empty()));
+    let server_name = ServerName::try_from(identity.unwrap_or_else(|| host.clone()))
         .map_err(|_| node_err("ERR_INVALID_ARG_VALUE", "Invalid TLS servername"))?;
 
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port)))
@@ -1373,42 +1338,51 @@ pub(crate) async fn op_node_tls_upgrade(
     #[serde] opts: TlsConnectOpts,
 ) -> Result<u32, NetOpError> {
     let inner = net_state(&state);
-    let entry = {
+    check_table_cap(
+        &inner.tls_sockets,
+        MAX_OPEN_TLS_SOCKETS,
+        "maximum open TLS sockets reached",
+    )?;
+    let config = build_tls_client_config(&opts)?;
+    let (r, w, server_name) = {
         let mut map = inner
             .sockets
             .lock()
             .map_err(|_| node_err("EIO", "socket table poisoned"))?;
-        map.remove(&socket_id)
-    }
-    .ok_or_else(|| node_err("ERR_STREAM_DESTROYED", "Base socket is closed"))?;
-
-    let r = entry
-        .reader
-        .lock()
-        .await
-        .take()
-        .ok_or_else(|| node_err("ERR_STREAM_DESTROYED", "Base socket reader closed"))?;
-    let w = entry
-        .writer
-        .lock()
-        .await
-        .take()
-        .ok_or_else(|| node_err("ERR_STREAM_DESTROYED", "Base socket writer closed"))?;
+        let entry = map
+            .get(&socket_id)
+            .cloned()
+            .ok_or_else(|| node_err("ERR_STREAM_DESTROYED", "Base socket is closed"))?;
+        let busy = |_| node_err("EBUSY", "Base socket has pending I/O");
+        let mut reader = entry.reader.try_lock().map_err(busy)?;
+        let mut writer = entry.writer.try_lock().map_err(busy)?;
+        if !matches!(reader.as_ref(), Some(NetReadHalf::Tcp(_)))
+            || !matches!(writer.as_ref(), Some(NetWriteHalf::Tcp(_)))
+        {
+            return Err(node_err(
+                "ENOTSUP",
+                "TLS upgrade requires a live TCP socket",
+            ));
+        }
+        let identity = opts
+            .peer_identity
+            .or_else(|| opts.servername.filter(|name| !name.is_empty()))
+            .or_else(|| entry.addr.into_remote_address())
+            .ok_or_else(|| node_err("ERR_INVALID_ARG_VALUE", "TLS peer identity is unavailable"))?;
+        let server_name = ServerName::try_from(identity)
+            .map_err(|_| node_err("ERR_INVALID_ARG_VALUE", "Invalid TLS servername"))?;
+        // Admission is the capability transition. No await or fallible
+        // config/identity validation occurs between the check and withdrawal.
+        map.remove(&socket_id);
+        (reader.take(), writer.take(), server_name)
+    };
     let tcp = match (r, w) {
-        (NetReadHalf::Tcp(rh), NetWriteHalf::Tcp(wh)) => rh
+        (Some(NetReadHalf::Tcp(rh)), Some(NetWriteHalf::Tcp(wh))) => rh
             .reunite(wh)
             .map_err(|_| node_err("EIO", "Failed to reunite TCP socket halves"))?,
-        #[cfg(unix)]
-        _ => return Err(node_err("ENOTSUP", "TLS upgrade requires a TCP socket")),
+        _ => unreachable!("live TCP halves checked before admission"),
     };
 
-    let config = build_tls_client_config(&opts)?;
-    let sni_target = opts
-        .servername
-        .or(entry.addr.remote_address)
-        .unwrap_or_else(|| "localhost".to_owned());
-    let server_name = ServerName::try_from(sni_target)
-        .map_err(|_| node_err("ERR_INVALID_ARG_VALUE", "Invalid TLS servername"))?;
     let connector = TlsConnector::from(config);
     let tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(server_name, tcp))
         .await
@@ -1544,11 +1518,7 @@ pub(crate) async fn op_node_tls_listen(
     let id = inner.alloc_id();
     let entry = TlsServerEntry {
         accepted_rx: Arc::new(AsyncMutex::new(accepted_rx)),
-        addr: ServerAddressInfo {
-            address: local.ip().to_string(),
-            family: family_name(&local),
-            port: local.port(),
-        },
+        addr: local.into(),
         cancel: cancel.clone(),
     };
     {
@@ -1840,6 +1810,18 @@ pub(crate) fn op_node_tls_get_peer_certificate(
     Some(extract_peer_cert_metadata(&der))
 }
 
+#[op2(fast)]
+pub(crate) fn op_node_tls_get_authorized(state: &mut OpState, tls_id: u32) -> bool {
+    state
+        .borrow::<NodeNetState>()
+        .inner
+        .tls_sockets
+        .lock()
+        .ok()
+        .and_then(|sockets| sockets.get(&tls_id).map(|entry| entry.authorized))
+        .unwrap_or(false)
+}
+
 #[op2]
 #[serde]
 pub(crate) fn op_node_tls_root_certificates() -> Vec<String> {
@@ -1932,180 +1914,6 @@ fn wrap_trust_anchor_as_pem(subject_der: &[u8], spki_der: &[u8]) -> String {
     pem
 }
 
-fn read_der_tlv(slice: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    let &tag = slice.first()?;
-    let &len_b = slice.get(1)?;
-    let (len, hdr_len) = if len_b < 0x80 {
-        (usize::from(len_b), 2usize)
-    } else {
-        let count = usize::from(len_b & 0x7f);
-        if count == 0 || count > 4 || slice.len() < 2 + count {
-            return None;
-        }
-        let mut len = 0usize;
-        for &b in &slice[2..2 + count] {
-            len = (len << 8) | usize::from(b);
-        }
-        (len, 2 + count)
-    };
-    let end = hdr_len.checked_add(len)?;
-    if end > slice.len() {
-        return None;
-    }
-    Some((tag, &slice[hdr_len..end], &slice[end..]))
-}
-
-fn extract_cn_from_name(name_der: &[u8]) -> Option<String> {
-    // OID 2.5.4.3 (CN) = [0x55, 0x04, 0x03]
-    let mut cur = name_der;
-    while !cur.is_empty() {
-        let (tag, rdn_body, rest) = read_der_tlv(cur)?;
-        cur = rest;
-        if tag != 0x31 {
-            continue;
-        }
-        let mut inner = rdn_body;
-        while !inner.is_empty() {
-            let (t2, attr_body, r2) = read_der_tlv(inner)?;
-            inner = r2;
-            if t2 != 0x30 {
-                continue;
-            }
-            let (oid_tag, oid_val, after_oid) = read_der_tlv(attr_body)?;
-            if oid_tag == 0x06 && oid_val == [0x55, 0x04, 0x03] {
-                let (_, val_bytes, _) = read_der_tlv(after_oid)?;
-                if let Ok(s) = std::str::from_utf8(val_bytes)
-                    && !s.contains('\0')
-                {
-                    return Some(s.to_owned());
-                }
-            }
-        }
-    }
-    None
-}
-
-fn extract_san_from_extensions(ext_seq: &[u8]) -> Vec<String> {
-    // OID 2.5.29.17 (subjectAltName) = [0x55, 0x1d, 0x11]
-    let mut out = Vec::new();
-    let mut cur = ext_seq;
-    while let Some((tag, ext_body, rest)) = read_der_tlv(cur) {
-        cur = rest;
-        if tag != 0x30 {
-            continue;
-        }
-        let Some((oid_tag, oid_val, mut after_oid)) = read_der_tlv(ext_body) else {
-            continue;
-        };
-        if oid_tag != 0x06 || oid_val != [0x55, 0x1d, 0x11] {
-            continue;
-        }
-        // Optional BOOLEAN critical flag before OCTET STRING
-        if let Some((t, _, r)) = read_der_tlv(after_oid)
-            && t == 0x01
-        {
-            after_oid = r;
-        }
-        let Some((oct_tag, oct_body, _)) = read_der_tlv(after_oid) else {
-            continue;
-        };
-        if oct_tag != 0x04 {
-            continue;
-        }
-        let Some((seq_tag, mut san_seq, _)) = read_der_tlv(oct_body) else {
-            continue;
-        };
-        if seq_tag != 0x30 {
-            continue;
-        }
-        while let Some((gtag, gval, grest)) = read_der_tlv(san_seq) {
-            san_seq = grest;
-            if gtag == 0x82 {
-                if let Ok(dns) = std::str::from_utf8(gval)
-                    && !dns.contains('\0')
-                    && !dns.contains(',')
-                {
-                    out.push(format!("DNS:{dns}"));
-                }
-            } else if gtag == 0x87 {
-                if gval.len() == 4 {
-                    let ip = std::net::Ipv4Addr::new(gval[0], gval[1], gval[2], gval[3]);
-                    out.push(format!("IP Address:{ip}"));
-                } else if gval.len() == 16 {
-                    let mut octs = [0u8; 16];
-                    octs.copy_from_slice(gval);
-                    let ip = std::net::Ipv6Addr::from(octs);
-                    out.push(format!("IP Address:{ip}"));
-                }
-            }
-        }
-    }
-    out
-}
-
-fn extract_peer_cert_metadata(der: &[u8]) -> serde_json::Value {
-    let mut hasher = Sha256::new();
-    hasher.update(der);
-    let digest = hasher.finalize();
-    let fp256 = digest
-        .iter()
-        .map(|b| format!("{b:02X}"))
-        .collect::<Vec<_>>()
-        .join(":");
-
-    let mut issuer_cn = None;
-    let mut subject_cn = None;
-    let mut san_list = Vec::new();
-
-    if let Some((0x30, cert_body, _)) = read_der_tlv(der)
-        && let Some((0x30, mut tbs, _)) = read_der_tlv(cert_body)
-    {
-        // Optional [0] version
-        if let Some((0xa0, _, r)) = read_der_tlv(tbs) {
-            tbs = r;
-        }
-        // serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo, ...
-        if let Some((_, _, r1)) = read_der_tlv(tbs)
-            && let Some((_, _, r2)) = read_der_tlv(r1)
-            && let Some((0x30, iss_body, r3)) = read_der_tlv(r2)
-        {
-            issuer_cn = extract_cn_from_name(iss_body);
-            if let Some((_, _, r4)) = read_der_tlv(r3)
-                && let Some((0x30, subj_body, mut tail)) = read_der_tlv(r4)
-            {
-                subject_cn = extract_cn_from_name(subj_body);
-                while let Some((t, body, r)) = read_der_tlv(tail) {
-                    tail = r;
-                    if t == 0xa3
-                        && let Some((0x30, ext_seq, _)) = read_der_tlv(body)
-                    {
-                        san_list = extract_san_from_extensions(ext_seq);
-                    }
-                }
-            }
-        }
-    }
-
-    let mut obj = serde_json::Map::new();
-    if let Some(cn) = subject_cn {
-        obj.insert("subject".to_owned(), serde_json::json!({ "CN": cn }));
-    }
-    if let Some(cn) = issuer_cn {
-        obj.insert("issuer".to_owned(), serde_json::json!({ "CN": cn }));
-    }
-    if !san_list.is_empty() {
-        obj.insert(
-            "subjectaltname".to_owned(),
-            serde_json::Value::String(san_list.join(", ")),
-        );
-    }
-    obj.insert(
-        "fingerprint256".to_owned(),
-        serde_json::Value::String(fp256),
-    );
-    serde_json::Value::Object(obj)
-}
-
 // ---------------------------------------------------------------------------
 // `node:dns` & `node:dns/promises`
 // ---------------------------------------------------------------------------
@@ -2115,18 +1923,6 @@ fn extract_peer_cert_metadata(der: &[u8]) -> serde_json::Value {
 pub(crate) struct DnsLookupOpts {
     #[serde(default)]
     family: Option<u8>,
-}
-
-#[derive(Serialize)]
-pub(crate) struct DnsLookupEntry {
-    address: String,
-    family: u8,
-}
-
-#[derive(Serialize)]
-pub(crate) struct DnsServiceEntry {
-    hostname: String,
-    service: String,
 }
 
 #[op2]
@@ -2147,21 +1943,7 @@ pub(crate) async fn op_node_dns_lookup(
     .map_err(|_| node_err("ETIMEDOUT", "DNS lookup timed out"))?
     .map_err(|_| node_err("ENOTFOUND", "getaddrinfo ENOTFOUND"))?;
 
-    let mut seen = Vec::new();
-    for addr in addrs {
-        let ip = addr.ip();
-        let fam = if ip.is_ipv4() { 4u8 } else { 6u8 };
-        if family != 0 && family != fam {
-            continue;
-        }
-        let s = ip.to_string();
-        if !seen.iter().any(|e: &DnsLookupEntry| e.address == s) {
-            seen.push(DnsLookupEntry {
-                address: s,
-                family: fam,
-            });
-        }
-    }
+    let seen = dns_lookup_rows(addrs, family);
     if seen.is_empty() {
         return Err(node_err("ENOTFOUND", "getaddrinfo ENOTFOUND"));
     }
@@ -2177,26 +1959,7 @@ pub(crate) async fn op_node_dns_lookup_service(
     let ip: IpAddr = address
         .parse()
         .map_err(|_| node_err("ERR_INVALID_ARG_VALUE", "Invalid IP address"))?;
-    let service = match port {
-        21 => "ftp".to_owned(),
-        22 => "ssh".to_owned(),
-        25 => "smtp".to_owned(),
-        53 => "domain".to_owned(),
-        80 => "http".to_owned(),
-        110 => "pop3".to_owned(),
-        143 => "imap".to_owned(),
-        443 => "https".to_owned(),
-        3306 => "mysql".to_owned(),
-        5432 => "postgresql".to_owned(),
-        6379 => "redis".to_owned(),
-        _ => port.to_string(),
-    };
-    let hostname = if ip.is_loopback() {
-        "localhost".to_owned()
-    } else {
-        ip.to_string()
-    };
-    Ok(DnsServiceEntry { hostname, service })
+    Ok(dns_service(ip, port))
 }
 
 #[cfg(windows)]
@@ -2273,136 +2036,6 @@ fn dns_rrtype_from_str(s: &str) -> Result<DnsRecordType, NetOpError> {
         "NAPTR" => Ok(DnsRecordType::Naptr),
         "ANY" => Ok(DnsRecordType::Any),
         _ => Err(node_err("ERR_INVALID_ARG_VALUE", "Unsupported DNS rrtype")),
-    }
-}
-
-fn dns_data_to_json(
-    data: DnsRecordData,
-    ttl: u32,
-    include_type: bool,
-) -> Option<serde_json::Value> {
-    match data {
-        DnsRecordData::A(ip) => {
-            if include_type {
-                Some(serde_json::json!({ "type": "A", "address": ip.to_string(), "ttl": ttl }))
-            } else {
-                Some(serde_json::json!({ "address": ip.to_string(), "ttl": ttl }))
-            }
-        }
-        DnsRecordData::Aaaa(ip) => {
-            if include_type {
-                Some(serde_json::json!({ "type": "AAAA", "address": ip.to_string(), "ttl": ttl }))
-            } else {
-                Some(serde_json::json!({ "address": ip.to_string(), "ttl": ttl }))
-            }
-        }
-        DnsRecordData::Cname(v) => {
-            if include_type {
-                Some(serde_json::json!({ "type": "CNAME", "value": v }))
-            } else {
-                Some(serde_json::Value::String(v))
-            }
-        }
-        DnsRecordData::Ns(v) => {
-            if include_type {
-                Some(serde_json::json!({ "type": "NS", "value": v }))
-            } else {
-                Some(serde_json::Value::String(v))
-            }
-        }
-        DnsRecordData::Ptr(v) => {
-            if include_type {
-                Some(serde_json::json!({ "type": "PTR", "value": v }))
-            } else {
-                Some(serde_json::Value::String(v))
-            }
-        }
-        DnsRecordData::Mx {
-            preference,
-            exchange,
-        } => {
-            if include_type {
-                Some(
-                    serde_json::json!({ "type": "MX", "priority": preference, "exchange": exchange }),
-                )
-            } else {
-                Some(serde_json::json!({ "priority": preference, "exchange": exchange }))
-            }
-        }
-        DnsRecordData::Txt(chunks) => {
-            let entries: Vec<String> = chunks
-                .into_iter()
-                .map(|c| String::from_utf8_lossy(&c).into_owned())
-                .collect();
-            if include_type {
-                Some(serde_json::json!({ "type": "TXT", "entries": entries }))
-            } else {
-                Some(serde_json::Value::Array(
-                    entries.into_iter().map(serde_json::Value::String).collect(),
-                ))
-            }
-        }
-        DnsRecordData::Soa {
-            mname,
-            rname,
-            serial,
-            refresh,
-            retry,
-            expire,
-            minimum,
-        } => {
-            let mut obj = serde_json::json!({
-                "nsname": mname,
-                "hostmaster": rname,
-                "serial": serial,
-                "refresh": refresh,
-                "retry": retry,
-                "expire": expire,
-                "minttl": minimum,
-            });
-            if include_type && let Some(m) = obj.as_object_mut() {
-                m.insert("type".to_owned(), serde_json::json!("SOA"));
-            }
-            Some(obj)
-        }
-        DnsRecordData::Srv {
-            priority,
-            weight,
-            port,
-            target,
-        } => {
-            if include_type {
-                Some(
-                    serde_json::json!({ "type": "SRV", "priority": priority, "weight": weight, "port": port, "name": target }),
-                )
-            } else {
-                Some(
-                    serde_json::json!({ "priority": priority, "weight": weight, "port": port, "name": target }),
-                )
-            }
-        }
-        DnsRecordData::Naptr {
-            order,
-            preference,
-            flags,
-            service,
-            regexp,
-            replacement,
-        } => {
-            let mut obj = serde_json::json!({
-                "order": order,
-                "preference": preference,
-                "flags": flags,
-                "service": service,
-                "regexp": regexp,
-                "replacement": replacement,
-            });
-            if include_type && let Some(m) = obj.as_object_mut() {
-                m.insert("type".to_owned(), serde_json::json!("NAPTR"));
-            }
-            Some(obj)
-        }
-        DnsRecordData::Other { .. } => None,
     }
 }
 

@@ -1,9 +1,10 @@
     // -------------------------------------------------------------------------
-    // node:http2 (V8 only, optional `node-http2` Rust backend)
+    // node:http2 (optional V8 `node-http2` transport)
     // -------------------------------------------------------------------------
     let http2Mod = null;
 
-    if (isV8 && netMod !== null && tlsMod !== null && typeof host.http2Connect === "function") {
+    if (typeof host.netTcpConnect === "function" && netMod !== null && tlsMod !== null
+        && (host.hasHttp2Surface === true || typeof host.http2Connect === "function")) {
         const H2_MAX_HEADER_BYTES = 64 * 1024;
         const H2_MAX_HEADERS = 256;
         const H2_MAX_WRITE_CHUNK = 16 * 1024 * 1024;
@@ -1140,6 +1141,9 @@
 
         class ClientHttp2Session extends Http2Session {
             constructor(authority, options) {
+                if (typeof host.http2Connect !== "function") {
+                    throw h2Error("ERR_NOT_IMPLEMENTED", "HTTP/2 client transport is unavailable");
+                }
                 super();
                 this.connecting = true;
                 this.alpnProtocol = false;
@@ -2233,13 +2237,43 @@
             continueNative(trackSessionOp(session, op), () => done(), done);
         }
 
+        function requireServerSessionTransport() {
+            if (typeof host.http2ServerListen !== "function") {
+                throw h2Error("ERR_NOT_IMPLEMENTED", "HTTP/2 server transport is unavailable");
+            }
+        }
+
         class ServerHttp2Session extends Http2Session {
+            constructor() {
+                requireServerSessionTransport();
+                super();
+            }
+
             get localSettings() { return { ...h2SessionStateOf(this).localSettings }; }
             get remoteSettings() { return { ...h2SessionStateOf(this).remoteSettings }; }
 
-            ping(...args) { return reflectApply(sessionPing, this, args); }
+            ping(...args) {
+                requireServerSessionTransport();
+                return reflectApply(sessionPing, this, args);
+            }
+
+            ref() {
+                requireServerSessionTransport();
+                return super.ref();
+            }
+
+            unref() {
+                requireServerSessionTransport();
+                return super.unref();
+            }
+
+            setTimeout(msecs, callback) {
+                requireServerSessionTransport();
+                return super.setTimeout(msecs, callback);
+            }
 
             settings(options, callback) {
+                requireServerSessionTransport();
                 const cb = typeof options === "function" ? options : callback;
                 const opts = typeof options === "function" ? undefined : options;
                 const state = h2SessionStateOf(this);
@@ -2279,6 +2313,7 @@
             }
 
             goaway(code = 0, lastStreamID, opaqueData) {
+                requireServerSessionTransport();
                 if (lastStreamID !== undefined || opaqueData !== undefined) {
                     throw h2Error("ERR_NOT_IMPLEMENTED", "Custom GOAWAY last-stream IDs and data are not supported");
                 }
@@ -2292,6 +2327,7 @@
             }
 
             close(callback) {
+                requireServerSessionTransport();
                 if (typeof callback === "function") {
                     if (this.destroyed) scheduleMicrotask(callback);
                     else this.once("close", callback);
@@ -2304,6 +2340,7 @@
             }
 
             destroy(error) {
+                requireServerSessionTransport();
                 if (this.destroyed) return;
                 const state = h2SessionStateOf(this);
                 if (state.id) ignoreRejection(trackSessionOp(this, host.http2SessionDestroy(state.id)));
@@ -2415,6 +2452,9 @@
             get listening() { return wmGet(serverStates, this).phase === "listening"; }
 
             listen(...args) {
+                if (typeof host.http2ServerListen !== "function") {
+                    throw h2Error("ERR_NOT_IMPLEMENTED", "HTTP/2 server transport is unavailable");
+                }
                 const state = wmGet(serverStates, this);
                 if (state.phase !== "idle") throw h2Error("ERR_SERVER_ALREADY_LISTEN", "HTTP/2 server is already listening");
                 const [target, hostname] = args;
@@ -2771,10 +2811,16 @@
         }
 
         function createServer(options, requestListener) {
+            if (host.hasHttp2Surface === true && typeof host.http2Connect !== "function") {
+                throw h2Error("ERR_NOT_IMPLEMENTED", "HTTP/2 server transport is unavailable");
+            }
             return new Http2Server(options, requestListener);
         }
 
         function createSecureServer(options, requestListener) {
+            if (host.hasHttp2Surface === true && typeof host.http2Connect !== "function") {
+                throw h2Error("ERR_NOT_IMPLEMENTED", "HTTP/2 server transport is unavailable");
+            }
             return new Http2SecureServer(options, requestListener);
         }
 

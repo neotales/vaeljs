@@ -106,10 +106,11 @@
 //!   explicitly enables `tokio-reactor` / `vael-db*`). On `wasm32` (and in
 //!   `virtual-fs` mode for yielding ops), background host workers are disabled
 //!   and unresolved external awaits fail closed instead of hanging.
-//! * **V8-only modules are absent.** `vael:age`, `vael:cron`, `vael:stdio`,
-//!   and Tier 2 network `node:*` modules (`node:net`, `node:tls`, `node:http`,
-//!   `node:https`, `node:dns`, `node:dns/promises`) are not importable here,
-//!   and the `Vael` list does not claim them.
+//! * **Networking is native-only.** `node:net`, `node:tls`, `node:dns`,
+//!   `node:dns/promises`, `node:http`, and `node:https` use a zero-Tokio driver.
+//!   `node:http2` exposes settings and classes but does not open connections.
+//! * **V8-only modules are absent.** This includes `vael:age`, `vael:cron`,
+//!   `vael:stdio`, and `node:sqlite`.
 //! * **No sandbox.** Permissions, host capabilities, and isolation are not
 //!   implemented (outside opt-in `virtual-fs` path/module confinement).
 //!
@@ -158,6 +159,8 @@ mod node_child_spawn;
 mod node_compat;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
 mod node_dgram;
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+mod node_net_tls_dns;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
 mod npm_cjs;
 #[cfg(feature = "npm")]

@@ -488,10 +488,16 @@ const LITE_SPECIFIERS: &[&str] = &[
     "node:crypto",
     "node:dgram",
     "node:diagnostics_channel",
+    "node:dns",
+    "node:dns/promises",
     "node:events",
     "node:fs",
     "node:fs/promises",
+    "node:http",
+    "node:http2",
+    "node:https",
     "node:module",
+    "node:net",
     "node:os",
     "node:path",
     "node:path/posix",
@@ -508,6 +514,7 @@ const LITE_SPECIFIERS: &[&str] = &[
     "node:string_decoder",
     "node:timers",
     "node:timers/promises",
+    "node:tls",
     "node:tty",
     "node:url",
     "node:util",
@@ -531,13 +538,6 @@ const V8_ONLY_SPECIFIERS: &[&str] = &[
     "vael:nats",
     "vael:redis",
     "vael:stdio",
-    "node:dns",
-    "node:dns/promises",
-    "node:http",
-    "node:http2",
-    "node:https",
-    "node:net",
-    "node:tls",
     "node:sqlite",
 ];
 
@@ -830,7 +830,7 @@ fn profile_specifiers_and_metadata_match_expectations() {
             .iter()
             .filter(|s| s.starts_with("node:"))
             .count(),
-        41
+        48
     );
 }
 

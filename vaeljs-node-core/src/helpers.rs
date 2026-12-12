@@ -162,12 +162,12 @@ macro_rules! build_node_compat_factory {
     result["node:readline"] = readlineMod;
     result["node:readline/promises"] = readlinePromisesMod;
     result["node:async_hooks"] = asyncHooksMod;
-    if (isV8) {
+    if (typeof host.netTcpConnect === "function") {
         result["node:net"] = netMod;
         result["node:tls"] = tlsMod;
         result["node:http"] = httpMod;
         result["node:https"] = httpsMod;
-        if (http2Mod !== null) {
+        if (host.hasHttp2Surface === true || typeof host.http2Connect === "function") {
             result["node:http2"] = http2Mod;
         }
         result["node:dns"] = dnsMod;
@@ -316,13 +316,8 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = build_node_compat_factory!(concat!(
     include_str!("js/dns.js"),
 ));
 
-/// QuickJS / Lite variant of [`NODE_COMPAT_FACTORY_SOURCE`] omitting V8-only
-/// networking modules (`node:net`, `node:tls`, `node:http`, `node:https`,
-/// `node:http2`, `node:dns`, `node:dns/promises`) so low-memory QuickJS
-/// runtimes do not parse or retain dead V8 networking code (~260 KiB).
-pub const NODE_COMPAT_LITE_FACTORY_SOURCE: &str = build_node_compat_factory!(
-    "const netMod = null, tlsMod = null, httpMod = null, httpsMod = null, http2Mod = null, dnsMod = null, dnsPromisesMod = null;"
-);
+/// Shared eager factory. The Lite runtime itself loads groups on demand.
+pub const NODE_COMPAT_LITE_FACTORY_SOURCE: &str = NODE_COMPAT_FACTORY_SOURCE;
 
 macro_rules! lazy_group_factory {
     ($bindings:expr, $body:expr, $return_expr:expr) => {
@@ -342,7 +337,7 @@ macro_rules! lazy_group_factory {
         mathTrunc, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate,
         objectDefineProperty, objectFreeze, objectKeys, osMeta, osMod, ownOpt, pathMod,
         processMod, promiseThen, bootPromiseThen, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
-        scheduleMicrotask, setAdd, setHas, snapshotProcessEnv,
+        scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
         stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
         stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim,
         stringReplace, stringReplaceAll, bootStringCharCodeAt, bootDecodeURIComponent, reflectOwnKeys,
@@ -473,14 +468,14 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     lazySpecToGroup["node:tty"] = "tty";
     lazySpecToGroup["node:worker_threads"] = "worker_threads";
     if (typeof host.dgramCreate === "function") lazySpecToGroup["node:dgram"] = "dgram";
-    if (isV8) {
+    if (typeof host.netTcpConnect === "function") {
         lazySpecToGroup["node:net"] = "net";
         lazySpecToGroup["node:tls"] = "tls";
         lazySpecToGroup["node:http"] = "http";
         lazySpecToGroup["node:https"] = "http";
         lazySpecToGroup["node:dns"] = "dns";
         lazySpecToGroup["node:dns/promises"] = "dns";
-        if (typeof host.http2Connect === "function") {
+        if (host.hasHttp2Surface === true || typeof host.http2Connect === "function") {
             lazySpecToGroup["node:http2"] = "http2";
         }
     }
@@ -552,7 +547,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         mathTrunc, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate,
         objectDefineProperty, objectFreeze, objectKeys, osMeta, osMod, ownOpt, pathMod,
         processMod, promiseThen, bootPromiseThen, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
-        scheduleMicrotask, setAdd, setHas, snapshotProcessEnv,
+        scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
         stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
         stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim,
         stringReplace, stringReplaceAll, bootStringCharCodeAt, bootDecodeURIComponent, reflectOwnKeys,
@@ -850,7 +845,7 @@ const LAZY_GROUP_ZLIB_SOURCE: &str = lazy_group_factory!(
 );
 
 const LAZY_GROUP_TTY_SOURCE: &str = lazy_group_factory!(
-    r#"    const netMod = isV8 ? deps._getBuiltin("node:net") : null;"#,
+    r#"    const netMod = typeof host.netTcpConnect === "function" ? deps._getBuiltin("node:net") : null;"#,
     include_str!("js/tty.js"),
     r#"{ modules: { "node:tty": ttyMod } }"#
 );
@@ -884,7 +879,7 @@ const LAZY_GROUP_TLS_SOURCE: &str = lazy_group_factory!(
     r#"    const netMod = deps._getBuiltin("node:net");
     const { Duplex } = deps._getBuiltin("node:stream");"#,
     include_str!("js/tls.js"),
-    r#"{ modules: { "node:tls": tlsMod } }"#
+    r#"{ modules: { "node:tls": tlsMod }, internal: { tlsHttp1Only } }"#
 );
 
 const LAZY_GROUP_DNS_SOURCE: &str = lazy_group_factory!(
@@ -896,6 +891,7 @@ const LAZY_GROUP_DNS_SOURCE: &str = lazy_group_factory!(
 const LAZY_GROUP_HTTP_SOURCE: &str = lazy_group_factory!(
     r#"    const netMod = deps._getBuiltin("node:net");
     const tlsMod = deps._getBuiltin("node:tls");
+    const { tlsHttp1Only } = deps._getInternal("tls");
     const { Readable, Writable } = deps._getBuiltin("node:stream");"#,
     concat!(
         include_str!("js/http.js"),
@@ -941,11 +937,11 @@ pub fn lazy_node_group_source(group: &str, is_v8: bool) -> Option<&'static str> 
         "tty" => Some(LAZY_GROUP_TTY_SOURCE),
         "worker_threads" => Some(LAZY_GROUP_WORKER_THREADS_SOURCE),
         "dgram" => Some(LAZY_GROUP_DGRAM_SOURCE),
-        "net" if is_v8 => Some(LAZY_GROUP_NET_SOURCE),
-        "tls" if is_v8 => Some(LAZY_GROUP_TLS_SOURCE),
-        "dns" if is_v8 => Some(LAZY_GROUP_DNS_SOURCE),
-        "http" if is_v8 => Some(LAZY_GROUP_HTTP_SOURCE),
-        "http2" if is_v8 => Some(LAZY_GROUP_HTTP2_SOURCE),
+        "net" => Some(LAZY_GROUP_NET_SOURCE),
+        "tls" => Some(LAZY_GROUP_TLS_SOURCE),
+        "dns" => Some(LAZY_GROUP_DNS_SOURCE),
+        "http" => Some(LAZY_GROUP_HTTP_SOURCE),
+        "http2" => Some(LAZY_GROUP_HTTP2_SOURCE),
         _ => None,
     }
 }
@@ -1645,8 +1641,13 @@ mod tests {
             "zlib",
             "tty",
             "worker_threads",
+            "net",
+            "tls",
+            "dns",
+            "http",
+            "http2",
         ];
-        let v8_only_groups = ["net", "tls", "dns", "http", "http2"];
+        let v8_only_groups = ["sqlite"];
         let mut combined_lite = core.to_owned();
         let mut combined_v8 = core.to_owned();
         for group in shared_groups {

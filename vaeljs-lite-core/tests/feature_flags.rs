@@ -1249,7 +1249,7 @@ if (imported) throw new Error("vael:slices was importable while disabled");
 
 #[test]
 #[cfg(feature = "node-compat")]
-fn node_compat_is_present_on_lite_respects_runtime_opt_out_and_excludes_fs_promises() {
+fn node_compat_is_present_on_lite_and_respects_runtime_opt_out() {
     run(r#"
 const list = Vael.getBuiltInModulesList();
 if (list.some((spec) => spec.startsWith("node:"))) {
@@ -1266,14 +1266,8 @@ let promisesMod = await import("node:fs/promises");
 if (typeof promisesMod.readFile !== "function") {
     throw new Error("node:fs/promises.readFile must be available in vaeljs-lite");
 }
-let netImported = false;
-try {
-    await import("node:net");
-    netImported = true;
-} catch {
-    // Expected: node:net is V8-only Tier 2.
-}
-if (netImported) throw new Error("node:net must not be available in vaeljs-lite");
+const net = await import("node:net");
+if (net.isIP("127.0.0.1") !== 4) throw new Error("missing Lite native networking");
 let bareImported = false;
 try {
     await import("fs");

@@ -115,10 +115,10 @@ use crate::node_net_tls_dns::{
     op_node_net_socket_write, op_node_net_tcp_connect, op_node_net_tcp_listen,
     op_node_net_unix_connect, op_node_net_unix_listen, op_node_tls_accept, op_node_tls_close,
     op_node_tls_connect, op_node_tls_end, op_node_tls_get_alpn_protocol,
-    op_node_tls_get_peer_certificate, op_node_tls_get_protocol, op_node_tls_listen,
-    op_node_tls_read, op_node_tls_root_certificates, op_node_tls_server_address,
-    op_node_tls_server_close, op_node_tls_socket_address, op_node_tls_upgrade, op_node_tls_write,
-    op_node_tty_isatty,
+    op_node_tls_get_authorized, op_node_tls_get_peer_certificate, op_node_tls_get_protocol,
+    op_node_tls_listen, op_node_tls_read, op_node_tls_root_certificates,
+    op_node_tls_server_address, op_node_tls_server_close, op_node_tls_socket_address,
+    op_node_tls_upgrade, op_node_tls_write, op_node_tty_isatty,
 };
 use crate::runtime::ProcessExitState;
 
@@ -5527,6 +5527,7 @@ deno_core::extension!(
         op_node_tls_close,
         op_node_tls_server_close,
         op_node_tls_get_alpn_protocol,
+        op_node_tls_get_authorized,
         op_node_tls_get_protocol,
         op_node_tls_socket_address,
         op_node_tls_server_address,
@@ -6712,8 +6713,41 @@ fn build_v8_node_bootstrap() -> &'static str {
         promise.then(drop, drop);
         return promise;
     }}
-    let hostNetHelpers;
-    let hostServerHelpers;
+    function refTrackedRead(op) {{
+        const states = new Map();
+        const get = (id) => {{
+            let entry = states.get(id);
+            if (!entry) {{
+                entry = {{ hasRef: true, pending: new Set() }};
+                states.set(id, entry);
+            }}
+            return entry;
+        }};
+        return {{
+            read(id) {{
+                const entry = get(id);
+                const promise = op(id);
+                if (!entry.hasRef) unrefOpPromise(promise);
+                entry.pending.add(promise);
+                const drop = () => entry.pending.delete(promise);
+                promise.then(drop, drop);
+                return promise;
+            }},
+            setRef(id, refed) {{
+                const entry = get(id);
+                entry.hasRef = refed;
+                for (const promise of entry.pending) {{
+                    if (refed) refOpPromise(promise);
+                    else unrefOpPromise(promise);
+                }}
+            }},
+            clear(id) {{ states.delete(id); }},
+        }};
+    }}
+    const tcpReads = refTrackedRead(ops.op_node_net_socket_read);
+    const tcpAccepts = refTrackedRead(ops.op_node_net_server_accept);
+    const tlsReads = refTrackedRead(ops.op_node_tls_read);
+    const tlsAccepts = refTrackedRead(ops.op_node_tls_accept);
 
     const host = {{
         isV8: true,
@@ -6986,104 +7020,53 @@ fn build_v8_node_bootstrap() -> &'static str {
         netIpInRange: ops.op_node_net_ip_in_range,
         netTcpConnect: ops.op_node_net_tcp_connect,
         netUnixConnect: ops.op_node_net_unix_connect,
-        netSocketRead: (() => {{
-            const socketRefStates = new Map();
-            const getState = (id) => {{
-                let entry = socketRefStates.get(id);
-                if (!entry) {{
-                    entry = {{ hasRef: true, pending: new Set() }};
-                    socketRefStates.set(id, entry);
-                }}
-                return entry;
-            }};
-            hostNetHelpers = {{
-                refSocket(id) {{
-                    const entry = getState(id);
-                    entry.hasRef = true;
-                    for (const p of entry.pending) refOpPromise(p);
-                }},
-                unrefSocket(id) {{
-                    const entry = getState(id);
-                    entry.hasRef = false;
-                    for (const p of entry.pending) unrefOpPromise(p);
-                }},
-                cleanupSocket(id) {{
-                    socketRefStates.delete(id);
-                }},
-            }};
-            return (id) => {{
-                const entry = getState(id);
-                const p = ops.op_node_net_socket_read(id);
-                if (!entry.hasRef) unrefOpPromise(p);
-                entry.pending.add(p);
-                p.then(() => entry.pending.delete(p), () => entry.pending.delete(p));
-                return p;
-            }};
-        }})(),
+        netSocketRead: tcpReads.read,
         netSocketWrite: (id, data) => ops.op_node_net_socket_write(id, rejectSab(data)),
         netSocketEnd: ops.op_node_net_socket_end,
         netSocketDestroy: (id) => {{
-            hostNetHelpers.cleanupSocket(id);
+            tcpReads.clear(id);
             ops.op_node_net_socket_destroy(id);
         }},
         netSocketSetNoDelay: ops.op_node_net_socket_set_nodelay,
         netSocketSetKeepAlive: ops.op_node_net_socket_set_keepalive,
         netSocketAddress: ops.op_node_net_socket_address,
-        netSocketRef: (id) => hostNetHelpers.refSocket(id),
-        netSocketUnref: (id) => hostNetHelpers.unrefSocket(id),
+        netSocketRef: (id) => tcpReads.setRef(id, true),
+        netSocketUnref: (id) => tcpReads.setRef(id, false),
         netTcpListen: ops.op_node_net_tcp_listen,
         netUnixListen: ops.op_node_net_unix_listen,
-        netServerAccept: (() => {{
-            const serverRefStates = new Map();
-            const getState = (id) => {{
-                let entry = serverRefStates.get(id);
-                if (!entry) {{
-                    entry = {{ hasRef: true, pending: new Set() }};
-                    serverRefStates.set(id, entry);
-                }}
-                return entry;
-            }};
-            hostServerHelpers = {{
-                refServer(id) {{
-                    const entry = getState(id);
-                    entry.hasRef = true;
-                    for (const p of entry.pending) refOpPromise(p);
-                }},
-                unrefServer(id) {{
-                    const entry = getState(id);
-                    entry.hasRef = false;
-                    for (const p of entry.pending) unrefOpPromise(p);
-                }},
-                cleanupServer(id) {{
-                    serverRefStates.delete(id);
-                }},
-            }};
-            return (id) => {{
-                const entry = getState(id);
-                const p = ops.op_node_net_server_accept(id);
-                if (!entry.hasRef) unrefOpPromise(p);
-                entry.pending.add(p);
-                p.then(() => entry.pending.delete(p), () => entry.pending.delete(p));
-                return p;
-            }};
-        }})(),
+        netServerAccept: tcpAccepts.read,
         netServerClose: (id) => {{
-            hostServerHelpers.cleanupServer(id);
+            tcpAccepts.clear(id);
             ops.op_node_net_server_close(id);
         }},
         netServerAddress: ops.op_node_net_server_address,
-        netServerRef: (id) => hostServerHelpers.refServer(id),
-        netServerUnref: (id) => hostServerHelpers.unrefServer(id),
+        netServerRef: (id) => tcpAccepts.setRef(id, true),
+        netServerUnref: (id) => tcpAccepts.setRef(id, false),
         tlsRootCertificates: ops.op_node_tls_root_certificates,
         tlsConnect: (hostName, port, tlsOpts) => ops.op_node_tls_connect(hostName, port, normalizeTlsOpts(tlsOpts)),
-        tlsUpgrade: (socketId, tlsOpts) => ops.op_node_tls_upgrade(socketId, normalizeTlsOpts(tlsOpts)),
+        tlsUpgrade: (id, tlsOpts) => {{
+            const promise = ops.op_node_tls_upgrade(id, normalizeTlsOpts(tlsOpts));
+            promise.then(() => tcpReads.clear(id), () => {{
+                if (!ops.op_node_net_socket_address(id)) tcpReads.clear(id);
+            }});
+            return promise;
+        }},
         tlsListen: (bindHost, port, backlog, tlsOpts) => ops.op_node_tls_listen(bindHost, port, backlog, normalizeTlsOpts(tlsOpts)),
-        tlsAccept: ops.op_node_tls_accept,
-        tlsRead: ops.op_node_tls_read,
+        tlsAccept: tlsAccepts.read,
+        tlsRead: tlsReads.read,
+        tlsSocketSetRef: tlsReads.setRef,
+        tlsServerSetRef: tlsAccepts.setRef,
         tlsWrite: (id, data) => ops.op_node_tls_write(id, rejectSab(data)),
         tlsEnd: ops.op_node_tls_end,
-        tlsClose: ops.op_node_tls_close,
-        tlsServerClose: ops.op_node_tls_server_close,
+        tlsClose: (id) => {{
+            tlsReads.clear(id);
+            ops.op_node_tls_close(id);
+        }},
+        tlsServerClose: (id) => {{
+            tlsAccepts.clear(id);
+            ops.op_node_tls_server_close(id);
+        }},
+        tlsGetAuthorized: ops.op_node_tls_get_authorized,
         tlsGetAlpnProtocol: ops.op_node_tls_get_alpn_protocol,
         tlsGetProtocol: ops.op_node_tls_get_protocol,
         tlsSocketAddress: ops.op_node_tls_socket_address,

@@ -24,6 +24,7 @@ vaeljs-std = { workspace = true, features = ["crypto", "fs", "os"] }
 thiserror.workspace = true
 idna.workspace = true
 url.workspace = true
+serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 getrandom = { workspace = true, features = ["sys_rng"] }
 zeroize.workspace = true

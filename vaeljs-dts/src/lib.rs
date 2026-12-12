@@ -15,8 +15,9 @@
 //!   modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   63 `vael:*` built-in modules, and 41 `node:*` compatibility modules —
-//!   104 modules total).
+//!   63 `vael:*` built-in modules, and 48 `node:*` compatibility modules —
+//!   111 default native modules. `node:http2` has no wire transport on Lite).
+
 //!
 //! # Example
 //!
@@ -50,8 +51,8 @@ pub enum Profile {
     /// 49 `node:*` compatibility modules — 121 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 63 `vael:*` built-ins, and 41
-    /// `node:*` compatibility modules — 104 modules total).
+    /// `console.{log,debug,info,warn,error}`, 63 `vael:*` built-ins, and 48
+    /// `node:*` compatibility modules — 111 default native modules).
     Lite,
 }
 
@@ -1313,6 +1314,16 @@ const LITE_FILES: &[DtsFile] = &[
         content: NODE_DIAGNOSTICS_CHANNEL_DTS,
     },
     DtsFile {
+        path: "node/dns.d.ts",
+        specifier: Some("node:dns"),
+        content: NODE_DNS_DTS,
+    },
+    DtsFile {
+        path: "node/dns/promises.d.ts",
+        specifier: Some("node:dns/promises"),
+        content: NODE_DNS_PROMISES_DTS,
+    },
+    DtsFile {
         path: "node/events.d.ts",
         specifier: Some("node:events"),
         content: NODE_EVENTS_DTS,
@@ -1328,9 +1339,29 @@ const LITE_FILES: &[DtsFile] = &[
         content: NODE_FS_PROMISES_DTS,
     },
     DtsFile {
+        path: "node/http.d.ts",
+        specifier: Some("node:http"),
+        content: NODE_HTTP_DTS,
+    },
+    DtsFile {
+        path: "node/http2.d.ts",
+        specifier: Some("node:http2"),
+        content: NODE_HTTP2_DTS,
+    },
+    DtsFile {
+        path: "node/https.d.ts",
+        specifier: Some("node:https"),
+        content: NODE_HTTPS_DTS,
+    },
+    DtsFile {
         path: "node/module.d.ts",
         specifier: Some("node:module"),
         content: NODE_MODULE_DTS,
+    },
+    DtsFile {
+        path: "node/net.d.ts",
+        specifier: Some("node:net"),
+        content: NODE_NET_DTS,
     },
     DtsFile {
         path: "node/os.d.ts",
@@ -1411,6 +1442,11 @@ const LITE_FILES: &[DtsFile] = &[
         path: "node/timers/promises.d.ts",
         specifier: Some("node:timers/promises"),
         content: NODE_TIMERS_PROMISES_DTS,
+    },
+    DtsFile {
+        path: "node/tls.d.ts",
+        specifier: Some("node:tls"),
+        content: NODE_TLS_DTS,
     },
     DtsFile {
         path: "node/tty.d.ts",
@@ -4144,10 +4180,16 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_CRYPTO_EXPORTS,
     NODE_DGRAM_EXPORTS,
     NODE_DIAGNOSTICS_CHANNEL_EXPORTS,
+    NODE_DNS_EXPORTS,
+    NODE_DNS_PROMISES_EXPORTS,
     NODE_EVENTS_EXPORTS,
     NODE_FS_EXPORTS,
     NODE_FS_PROMISES_EXPORTS,
+    NODE_HTTP_EXPORTS,
+    NODE_HTTP2_EXPORTS,
+    NODE_HTTPS_EXPORTS,
     NODE_MODULE_EXPORTS,
+    NODE_NET_EXPORTS,
     NODE_OS_EXPORTS,
     NODE_PATH_EXPORTS,
     NODE_PATH_POSIX_EXPORTS,
@@ -4164,6 +4206,7 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_STRING_DECODER_EXPORTS,
     NODE_TIMERS_EXPORTS,
     NODE_TIMERS_PROMISES_EXPORTS,
+    NODE_TLS_EXPORTS,
     NODE_TTY_LITE_EXPORTS,
     NODE_URL_EXPORTS,
     NODE_UTIL_EXPORTS,

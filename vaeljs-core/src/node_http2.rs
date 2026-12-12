@@ -1788,6 +1788,7 @@ pub(crate) async fn op_node_http2_connect(
                 alpn_protocols: Some(vec!["h2".to_owned()]),
                 min_version: opts.min_version,
                 max_version: opts.max_version,
+                ..TlsConnectOpts::default()
             };
             let config = build_tls_client_config(&tls_opts)
                 .map_err(|error| http2_err(error.code(), error.message().to_owned()))?;

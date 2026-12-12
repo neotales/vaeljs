@@ -3756,8 +3756,18 @@ impl Runtime {
     /// Releases every retained timer, promise, stream, and worker root while
     /// the context is alive.
     fn clear_timer_roots(&self) {
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        self.stop_node_network();
         self.ctx()
             .with(|_ctx| self.reactor.borrow_mut().clear_roots_between_runs());
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    fn stop_node_network(&self) {
+        let network = self.reactor.borrow_mut().net.take();
+        if let Some(network) = network {
+            network.shutdown();
+        }
     }
 
     /// Turns rejections still unhandled after the drain into one error.
@@ -3809,6 +3819,8 @@ impl Drop for Runtime {
         if let Some(host) = &self.worker_host {
             host.shutdown();
         }
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        self.stop_node_network();
         // Clear all Persistent roots and cancel/abort background work while the
         // QuickJS Context and Runtime are still alive.
         self.reactor.borrow_mut().shutdown_and_clear();
