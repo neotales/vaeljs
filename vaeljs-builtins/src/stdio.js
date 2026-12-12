@@ -335,8 +335,11 @@ function createVaelStdio(host, MAX_BYTES) {
     // registry and every import. They use the current process's own standard
     // descriptors; closing one retires the wrapper and leaves the descriptor
     // open for console and for the other references to this same object.
-    const stdout = hostWritable(1, "stdout");
-    const stderr = hostWritable(2, "stderr");
+    // Freeze the instances and their shared method dispatch; private state
+    // can still change when a writer is ended or closed.
+    const stdout = freeze(hostWritable(1, "stdout"));
+    const stderr = freeze(hostWritable(2, "stderr"));
+    freeze(Writable.prototype);
 
     // A frozen module object, like `chars`, `crypto`, and `age`: the properties
     // cannot be replaced, but the classes and the shared stream objects are the

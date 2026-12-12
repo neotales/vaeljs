@@ -12,6 +12,7 @@ use crate::runtime::StdoutSink;
 #[derive(Clone, Copy)]
 enum Failure {
     Type,
+    ReadTargetType,
     Detached,
     Limit,
     Argument,
@@ -24,6 +25,10 @@ impl Failure {
     fn details(self) -> (&'static str, &'static str) {
         match self {
             Self::Type => ("", "argument must be an attached Uint8Array or a string"),
+            Self::ReadTargetType => (
+                "",
+                "readSync target must be an attached, nonempty Uint8Array",
+            ),
             Self::Detached => (
                 "VAEL_STDIO_DETACHED",
                 "the Uint8Array buffer is detached or out of bounds",
@@ -133,7 +138,8 @@ fn bytes_response<'js>(ctx: &Ctx<'js>, outcome: Outcome<Vec<u8>>) -> Result<Obje
 }
 
 fn read(input: Option<&Stdin>, target: Value<'_>) -> Outcome<Vec<u8>> {
-    let len = length(&view(target)?)?;
+    let target = TypedArray::from_value(target).map_err(|_| Failure::ReadTargetType)?;
+    let len = length(&target)?;
     if len == 0 {
         return Err(Failure::Argument);
     }

@@ -41,6 +41,8 @@ impl StdioError {
 enum ErrorCode {
     /// The value is not an accepted JavaScript type, reported as `TypeError`.
     Type,
+    /// `stdin.readSync` accepts only a `Uint8Array` target.
+    ReadTargetType,
     Detached,
     Limit,
     Argument,
@@ -52,14 +54,14 @@ enum ErrorCode {
 impl ErrorCode {
     fn js_class(self) -> &'static str {
         match self {
-            Self::Type => "TypeError",
+            Self::Type | Self::ReadTargetType => "TypeError",
             _ => "StdioError",
         }
     }
 
     fn as_str(self) -> Option<&'static str> {
         match self {
-            Self::Type => None,
+            Self::Type | Self::ReadTargetType => None,
             Self::Detached => Some("VAEL_STDIO_DETACHED"),
             Self::Limit => Some("VAEL_STDIO_LIMIT"),
             Self::Argument => Some("VAEL_STDIO_ARGUMENT"),
@@ -72,6 +74,7 @@ impl ErrorCode {
     fn message(self) -> &'static str {
         match self {
             Self::Type => "argument must be an attached Uint8Array or a string",
+            Self::ReadTargetType => "readSync target must be an attached, nonempty Uint8Array",
             Self::Detached => "the Uint8Array buffer is detached",
             Self::Limit => "byte data exceeds the stdio size limit",
             Self::Argument => "invalid stdio argument",
@@ -487,7 +490,12 @@ fn op_vael_stdio_read<'s, 'i>(
     value: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let result = (|| {
-        let length = checked_view(scope, value)?.length;
+        let length = checked_view(scope, value)
+            .map_err(|error| match error.code {
+                ErrorCode::Type => StdioError::new(ErrorCode::ReadTargetType),
+                _ => error,
+            })?
+            .length;
         if length == 0 {
             return Err(StdioError::new(ErrorCode::Argument));
         }
