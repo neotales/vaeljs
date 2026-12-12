@@ -564,7 +564,7 @@ declare module "node:crypto" {
     deriveBits(
       algorithm: string | Record<string, unknown>,
       baseKey: WebCryptoKey,
-      length: number,
+      length?: number | null,
     ): Promise<ArrayBuffer>;
     /**
      * Derive a `WebCryptoKey` from a base key.
@@ -646,7 +646,37 @@ declare module "node:crypto" {
     exportKey(format: "raw" | "pkcs8" | "spki", key: WebCryptoKey): Promise<ArrayBuffer>;
     /** Export key material in JWK format. @since 0.0.0-alpha.2 */
     exportKey(format: "jwk", key: WebCryptoKey): Promise<Record<string, unknown>>;
+    /**
+     * Export and encrypt a key using a key with `wrapKey` usage.
+     * @example
+     * ```ts
+     * import { webcrypto, type WebCryptoKey } from "node:crypto";
+     * const s = webcrypto.subtle;
+     * const kek = await s.generateKey({ name: "AES-KW", length: 128 }, false, ["wrapKey"]) as WebCryptoKey;
+     * const key = await s.generateKey({ name: "AES-GCM", length: 128 }, true, ["encrypt"]) as WebCryptoKey;
+     * const wrapped = await s.wrapKey("raw", key, kek, "AES-KW");
+     * ```
+     */
+    wrapKey(format: WebKeyFormat, key: WebCryptoKey, wrappingKey: WebCryptoKey, algorithm: string | Record<string, unknown>): Promise<ArrayBuffer>;
+    /**
+     * Decrypt and import a key using a key with `unwrapKey` usage.
+     * @example
+     * ```ts
+     * import { webcrypto, type WebCryptoKey } from "node:crypto";
+     * const s = webcrypto.subtle;
+     * const kek = await s.generateKey({ name: "AES-KW", length: 128 }, false, ["wrapKey", "unwrapKey"]) as WebCryptoKey;
+     * const key = await s.generateKey({ name: "AES-GCM", length: 128 }, true, ["encrypt"]) as WebCryptoKey;
+     * const wrapped = await s.wrapKey("raw", key, kek, "AES-KW");
+     * const restored = await s.unwrapKey("raw", wrapped, kek, "AES-KW", "AES-GCM", false, ["encrypt"]);
+     * ```
+     */
+    unwrapKey(format: WebKeyFormat, wrappedKey: ArrayBufferView | ArrayBuffer, unwrappingKey: WebCryptoKey,
+      algorithm: string | Record<string, unknown>, unwrappedKeyAlgorithm: string | Record<string, unknown>,
+      extractable: boolean, keyUsages: readonly string[]): Promise<WebCryptoKey>;
   }
+
+  /** Key encodings understood by SubtleCrypto. */
+  export type WebKeyFormat = "raw" | "pkcs8" | "spki" | "jwk";
 
   /**
    * Web Cryptography API object exposed as `crypto.webcrypto`.
@@ -1213,12 +1243,40 @@ declare module "node:crypto" {
    *
    */
   export class KeyObject {
+    private constructor();
+    /**
+     * Convert an engine-owned Web Crypto key to a Node KeyObject.
+     * @example
+     * ```ts
+     * import { KeyObject, webcrypto, type WebCryptoKeyPair } from "node:crypto";
+     * const pair = await webcrypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]) as WebCryptoKeyPair;
+     * const key = KeyObject.from(pair.publicKey);
+     * ```
+     */
+    static from(key: WebCryptoKey): KeyObject;
+    /**
+     * Bind this key material to a Web Crypto algorithm and usage policy.
+     * @example
+     * ```ts
+     * import { generateKeyPairSync } from "node:crypto";
+     * const { publicKey } = generateKeyPairSync("ed25519");
+     * const key = publicKey.toCryptoKey("Ed25519", true, ["verify"]);
+     * ```
+     */
+    toCryptoKey(algorithm: string | Record<string, unknown>, extractable: boolean, keyUsages: readonly string[]): WebCryptoKey;
     /** `"secret"`, `"private"`, or `"public"`. */
     readonly type: "secret" | "private" | "public";
     /** Asymmetric algorithm name, or `undefined` for secret keys. */
     readonly asymmetricKeyType?: string;
     /** Asymmetric details when known. */
-    readonly asymmetricKeyDetails?: object;
+    readonly asymmetricKeyDetails?: {
+      modulusLength?: number;
+      publicExponent?: bigint;
+      namedCurve?: string;
+      hashAlgorithm?: string;
+      mgf1HashAlgorithm?: string;
+      saltLength?: number;
+    };
     /** Secret key size in bytes, or `undefined` for asymmetric keys. */
     readonly symmetricKeySize?: number;
     /**
@@ -1234,7 +1292,11 @@ declare module "node:crypto" {
      * console.log(key.export().byteLength);
      * ```
      */
-    export(options?: { encoding?: string; format?: string }): Uint8Array | string;
+    export(): Uint8Array | string;
+    export(options: { format: "jwk" }): JsonWebKey;
+    export(options: { format: "der"; type: AsymmetricKeyEncoding }): Uint8Array;
+    export(options: { format: "pem"; type?: AsymmetricKeyEncoding }): string;
+    export(options: KeyExportOptions): Uint8Array | string | JsonWebKey;
     /**
      * Compare this key with `other`.
      *
@@ -1265,122 +1327,264 @@ declare module "node:crypto" {
    * ```
    */
   export function createSecretKey(key: Uint8Array | string, encoding?: string): KeyObject;
+  /** JWK object with RFC 7517 member names. */
+  export type JsonWebKey = Record<string, unknown>;
+  /** ASN.1 schema used for PEM or DER. */
+  export type AsymmetricKeyEncoding = "pkcs1" | "pkcs8" | "spki" | "sec1";
+  /** Unencrypted key export options. */
+  export interface KeyExportOptions {
+    format?: "pem" | "der" | "jwk" | "buffer";
+    type?: AsymmetricKeyEncoding;
+    encoding?: string;
+  }
+  /** Key handles and unencrypted PEM, DER or JWK options. DER requires `type`. */
+  export type AsymmetricKeyInput = string | ArrayBufferView | ArrayBuffer | KeyObject | WebCryptoKey | {
+    key: string | ArrayBufferView | ArrayBuffer | KeyObject | WebCryptoKey | JsonWebKey;
+    format?: "pem" | "der" | "jwk";
+    type?: AsymmetricKeyEncoding;
+  };
+  /** Signature padding, PSS salt length, and ECDSA signature encoding. */
+  export type SignatureKey = AsymmetricKeyInput | (Extract<AsymmetricKeyInput, { key: unknown }> & {
+    padding?: number;
+    saltLength?: number;
+    dsaEncoding?: "der" | "ieee-p1363";
+  });
+  /** RSA encryption padding and OAEP digest/label. */
+  export type RsaEncryptionKey = AsymmetricKeyInput | (Extract<AsymmetricKeyInput, { key: unknown }> & {
+    padding?: number;
+    oaepHash?: string;
+    oaepLabel?: ArrayBufferView | ArrayBuffer;
+  });
   /**
-   * Create a private `KeyObject` from PEM.
-   *
-   * @param key PEM string, bytes, or `{ key }`.
-   * @returns Private key.
+   * Create a private key from unencrypted PEM, DER or JWK.
    * @example
    * ```ts
-   * import { createPrivateKey } from "node:crypto";
-   *
-   * const pem = "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n";
-   * console.log(createPrivateKey(pem).type);
+   * import { createPrivateKey, generateKeyPairSync } from "node:crypto";
+   * const { privateKey } = generateKeyPairSync("ed25519");
+   * const pem = privateKey.export({ format: "pem", type: "pkcs8" });
+   * const restored = createPrivateKey(pem);
    * ```
    */
-  export function createPrivateKey(key: string | Uint8Array | { key: string | Uint8Array }): KeyObject;
+  export function createPrivateKey(key: AsymmetricKeyInput): KeyObject;
   /**
-   * Create a public `KeyObject` from a public PEM or public `KeyObject`.
-   *
-   * Deriving a public key from a private `KeyObject` or a private PEM throws
-   * `ERR_NOT_IMPLEMENTED`. The private bytes are not relabeled as public and
-   * are not included in the error message.
-   *
-   * @param key Public PEM string, bytes, `{ key }`, or a public `KeyObject`.
-   * @returns Public key.
-   * @throws {Error} with `code` `"ERR_NOT_IMPLEMENTED"` when `key` is private.
+   * Import a public key or derive one from private key material.
    * @example
    * ```ts
-   * import { createPublicKey } from "node:crypto";
-   *
-   * const pem = "-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----\n";
-   * console.log(createPublicKey(pem).type);
+   * import { createPublicKey, generateKeyPairSync } from "node:crypto";
+   * const { privateKey } = generateKeyPairSync("ed25519");
+   * console.log(createPublicKey(privateKey).type); // public
    * ```
    */
-  export function createPublicKey(key: string | Uint8Array | KeyObject | { key: string | Uint8Array }): KeyObject;
+  export function createPublicKey(key: AsymmetricKeyInput): KeyObject;
+  /** Incremental signer; `sign()` finalizes the instance. */
+  export interface Sign {
+    /**
+     * Append message data.
+     * @example
+     * ```ts
+     * import { createSign } from "node:crypto";
+     * const signer = createSign("sha256").update("first").update("second");
+     * ```
+     */
+    update(data: BinaryLike, encoding?: string): this;
+    /**
+     * Return a signature as bytes.
+     * @example
+     * ```ts
+     * import { createSign, generateKeyPairSync } from "node:crypto";
+     * const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+     * const signature = createSign("sha256").update("hello").sign(privateKey);
+     * ```
+     */
+    sign(key: SignatureKey, encoding?: "buffer"): Uint8Array;
+    /**
+     * Return the signature as an encoded string.
+     * @example
+     * ```ts
+     * import { createSign, generateKeyPairSync } from "node:crypto";
+     * const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+     * const signature = createSign("sha256").update("hello").sign(privateKey, "base64");
+     * ```
+     */
+    sign(key: SignatureKey, encoding: string): string;
+  }
+  /** Incremental verifier; `verify()` finalizes the instance. */
+  export interface Verify {
+    /**
+     * Append message data.
+     * @example
+     * ```ts
+     * import { createVerify } from "node:crypto";
+     * const verifier = createVerify("sha256").update("first").update("second");
+     * ```
+     */
+    update(data: BinaryLike, encoding?: string): this;
+    /**
+     * Check the signature against message data appended so far.
+     * @example
+     * ```ts
+     * import { createVerify, generateKeyPairSync, sign } from "node:crypto";
+     * const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+     * console.log(createVerify("sha256").update("hello").verify(publicKey, sign("sha256", "hello", privateKey)));
+     * ```
+     */
+    verify(key: SignatureKey, signature: BinaryLike, encoding?: string): boolean;
+  }
   /**
-   * Create a signer. Asymmetric `sign()` throws `ERR_NOT_IMPLEMENTED` after accepting a `KeyObject`.
-   *
-   * @param algorithm Digest name.
-   * @returns Signer with `update` and `sign`.
+   * Create an incremental RSA or ECDSA signer.
    * @example
    * ```ts
-   * import { createSign } from "node:crypto";
-   *
-   * const signer = createSign("SHA256");
-   * signer.update("payload");
+   * import { createSign, generateKeyPairSync } from "node:crypto";
+   * const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+   * const signature = createSign("sha256").update("hello").sign(privateKey);
    * ```
    */
-  export function createSign(algorithm: string): { update(data: Uint8Array | string, encoding?: string): unknown; sign(key: unknown, encoding?: string): Uint8Array };
+  export function createSign(algorithm: string): Sign;
   /**
-   * Create a verifier. Asymmetric `verify()` throws `ERR_NOT_IMPLEMENTED` after accepting a `KeyObject`.
-   *
-   * @param algorithm Digest name.
-   * @returns Verifier with `update` and `verify`.
+   * Create an incremental RSA or ECDSA verifier.
    * @example
    * ```ts
-   * import { createVerify } from "node:crypto";
-   *
-   * const verifier = createVerify("SHA256");
-   * verifier.update("payload");
+   * import { createVerify, generateKeyPairSync, sign } from "node:crypto";
+   * const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+   * const verified = createVerify("sha256").update("hello").verify(publicKey, sign("sha256", "hello", privateKey));
    * ```
    */
-  export function createVerify(algorithm: string): { update(data: Uint8Array | string, encoding?: string): unknown; verify(key: unknown, signature: Uint8Array | string, encoding?: string): boolean };
+  export function createVerify(algorithm: string): Verify;
   /**
-   * One-shot sign. Throws `ERR_NOT_IMPLEMENTED` after accepting `key`.
-   *
-   * @param algorithm Digest name.
-   * @param data Payload.
-   * @param key Key material or `KeyObject`.
+   * Sign a message. Pass `null` for Ed25519, or a digest name for RSA/ECDSA.
    * @example
    * ```ts
-   * import { createSecretKey } from "node:crypto";
-   *
-   * console.log(createSecretKey(new Uint8Array([1, 2, 3, 4])).type);
+   * import { generateKeyPairSync, sign } from "node:crypto";
+   * const { privateKey } = generateKeyPairSync("ed25519");
+   * const signature = sign(null, "hello", privateKey);
    * ```
    */
-  export function sign(algorithm: string, data: Uint8Array | string, key: unknown): Uint8Array;
+  export function sign(algorithm: string | null, data: BinaryLike, key: SignatureKey): Uint8Array;
   /**
-   * One-shot verify. Throws `ERR_NOT_IMPLEMENTED` after accepting `key`.
-   *
-   * @param algorithm Digest name.
-   * @param data Payload.
-   * @param key Key material or `KeyObject`.
-   * @param signature Signature bytes.
+   * Sign and deliver the result to a callback.
    * @example
    * ```ts
-   * import { createSecretKey } from "node:crypto";
-   *
-   * console.log(createSecretKey(new Uint8Array([1, 2, 3, 4])).symmetricKeySize);
+   * import { generateKeyPairSync, sign } from "node:crypto";
+   * const { privateKey } = generateKeyPairSync("ed25519");
+   * sign(null, "hello", privateKey, (err, signature) => {
+   *   if (err) throw err;
+   *   console.log(signature.byteLength);
+   * });
    * ```
    */
-  export function verify(algorithm: string, data: Uint8Array | string, key: unknown, signature: Uint8Array | string): boolean;
+  export function sign(algorithm: string | null, data: BinaryLike, key: SignatureKey, callback: (err: Error | null, signature: Uint8Array) => void): void;
   /**
-   * Public-key encrypt. Throws `ERR_NOT_IMPLEMENTED` after accepting `key`.
-   *
-   * @param key Public key.
-   * @param buffer Plaintext.
+   * Verify a message signature. Pass `null` for Ed25519.
    * @example
    * ```ts
-   * import { createSecretKey } from "node:crypto";
-   *
-   * console.log(createSecretKey(new Uint8Array([9])).type === "secret");
+   * import { generateKeyPairSync, sign, verify } from "node:crypto";
+   * const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+   * console.log(verify(null, "hello", publicKey, sign(null, "hello", privateKey)));
    * ```
    */
-  export function publicEncrypt(key: unknown, buffer: Uint8Array): Uint8Array;
+  export function verify(algorithm: string | null, data: BinaryLike, key: SignatureKey, signature: BinaryLike): boolean;
   /**
-   * Private-key decrypt. Throws `ERR_NOT_IMPLEMENTED` after accepting `key`.
-   *
-   * @param key Private key.
-   * @param buffer Ciphertext.
+   * Verify and deliver the result to a callback.
    * @example
    * ```ts
-   * import { createSecretKey } from "node:crypto";
-   *
-   * console.log(createSecretKey(new Uint8Array([9])).equals(createSecretKey(new Uint8Array([9]))));
+   * import { generateKeyPairSync, sign, verify } from "node:crypto";
+   * const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+   * verify(null, "hello", publicKey, sign(null, "hello", privateKey), (err, valid) => {
+   *   if (err) throw err;
+   *   console.log(valid);
+   * });
    * ```
    */
-  export function privateDecrypt(key: unknown, buffer: Uint8Array): Uint8Array;
+  export function verify(algorithm: string | null, data: BinaryLike, key: SignatureKey, signature: BinaryLike, callback: (err: Error | null, valid: boolean) => void): void;
+  /**
+   * Encrypt with RSA-OAEP (default) or RSA PKCS#1 v1.5.
+   * @example
+   * ```ts
+   * import { generateKeyPairSync, publicEncrypt } from "node:crypto";
+   * const { publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+   * const ciphertext = publicEncrypt({ key: publicKey, oaepHash: "sha256" }, "hello");
+   * ```
+   */
+  export function publicEncrypt(key: RsaEncryptionKey, buffer: BinaryLike): Uint8Array;
+  /**
+   * Decrypt RSA ciphertext. PKCS#1 v1.5 implicit rejection can return synthetic plaintext.
+   * @example
+   * ```ts
+   * import { generateKeyPairSync, publicEncrypt, privateDecrypt } from "node:crypto";
+   * const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+   * const ciphertext = publicEncrypt({ key: publicKey, oaepHash: "sha256" }, "hello");
+   * const plaintext = privateDecrypt({ key: privateKey, oaepHash: "sha256" }, ciphertext);
+   * ```
+   */
+  export function privateDecrypt(key: RsaEncryptionKey, buffer: BinaryLike): Uint8Array;
+  /** Algorithms supported for generating key pairs. */
+  export type KeyPairType = "rsa" | "rsa-pss" | "ec" | "ed25519" | "x25519";
+  /** RSA generation accepts 2048–4096 bits; EC generation requires a named curve. */
+  export interface KeyPairOptions {
+    modulusLength?: number;
+    publicExponent?: number;
+    namedCurve?: string;
+    hashAlgorithm?: string;
+    mgf1HashAlgorithm?: string;
+    saltLength?: number;
+    publicKeyEncoding?: KeyExportOptions;
+    privateKeyEncoding?: KeyExportOptions;
+  }
+  /** Generated key or encoded output when an encoding is requested. */
+  export type GeneratedKey = KeyObject | Uint8Array | string | JsonWebKey;
+  /**
+   * Generate a key pair, returning handles unless an encoding is requested.
+   * @example
+   * ```ts
+   * import { generateKeyPairSync } from "node:crypto";
+   * const { publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+   * ```
+   */
+  export function generateKeyPairSync(type: KeyPairType, options?: Omit<KeyPairOptions, "publicKeyEncoding" | "privateKeyEncoding">): { publicKey: KeyObject; privateKey: KeyObject };
+  /**
+   * Generate a key pair and apply the requested export encodings.
+   * @example
+   * ```ts
+   * import { generateKeyPairSync } from "node:crypto";
+   * const { publicKey } = generateKeyPairSync("ed25519", { publicKeyEncoding: { format: "pem", type: "spki" } });
+   * ```
+   */
+  export function generateKeyPairSync(type: KeyPairType, options: KeyPairOptions): { publicKey: GeneratedKey; privateKey: GeneratedKey };
+  /**
+   * Generate an Ed25519 or X25519 key pair with default options.
+   * @example
+   * ```ts
+   * import { generateKeyPair } from "node:crypto";
+   * generateKeyPair("x25519", (err, publicKey) => {
+   *   if (err) throw err;
+   *   console.log(publicKey.asymmetricKeyType);
+   * });
+   * ```
+   */
+  export function generateKeyPair(type: "ed25519" | "x25519", callback: (err: Error | null, publicKey: KeyObject, privateKey: KeyObject) => void): void;
+  /**
+   * Generate a key pair and deliver the result to a callback.
+   * @example
+   * ```ts
+   * import { generateKeyPair } from "node:crypto";
+   * generateKeyPair("ec", { namedCurve: "P-256" }, (err, publicKey) => {
+   *   if (err) throw err;
+   *   console.log(publicKey);
+   * });
+   * ```
+   */
+  export function generateKeyPair(type: KeyPairType, options: KeyPairOptions, callback: (err: Error | null, publicKey: GeneratedKey, privateKey: GeneratedKey) => void): void;
+  /**
+   * Derive an EC or X25519 shared secret from compatible keys.
+   * @example
+   * ```ts
+   * import { diffieHellman, generateKeyPairSync } from "node:crypto";
+   * const alice = generateKeyPairSync("x25519");
+   * const bob = generateKeyPairSync("x25519");
+   * const shared = diffieHellman({ privateKey: alice.privateKey, publicKey: bob.publicKey });
+   * ```
+   */
+  export function diffieHellman(options: { privateKey: KeyObject; publicKey: KeyObject }): Uint8Array;
 
   /**
    * Default export mirroring `node:crypto` named exports.
@@ -1428,6 +1632,19 @@ declare module "node:crypto" {
     readonly webcrypto: WebCrypto;
     /** Cryptographic constants. @since 0.0.0-alpha.2 */
     readonly constants: CryptoConstants;
+    KeyObject: typeof KeyObject;
+    createSecretKey: typeof createSecretKey;
+    createPrivateKey: typeof createPrivateKey;
+    createPublicKey: typeof createPublicKey;
+    createSign: typeof createSign;
+    createVerify: typeof createVerify;
+    sign: typeof sign;
+    verify: typeof verify;
+    generateKeyPairSync: typeof generateKeyPairSync;
+    generateKeyPair: typeof generateKeyPair;
+    diffieHellman: typeof diffieHellman;
+    publicEncrypt: typeof publicEncrypt;
+    privateDecrypt: typeof privateDecrypt;
   };
   /**
    * Default export object providing all `node:crypto` functions.

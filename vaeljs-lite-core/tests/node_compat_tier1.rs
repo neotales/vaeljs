@@ -18,6 +18,14 @@ fn escape_js_str(path: &Path) -> String {
 }
 
 #[test]
+fn lite_asymmetric_crypto() {
+    run(include_str!(
+        "../../tests/js/shared/node_asymmetric_crypto.mjs"
+    ))
+    .unwrap();
+}
+
+#[test]
 fn all_36_lite_modules_import_and_rejects_v8_only_and_globals() {
     let timers_imports = if cfg!(feature = "timers") {
         r#"

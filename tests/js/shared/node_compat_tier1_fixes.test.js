@@ -7,7 +7,7 @@ import { join } from "node:path";
 import constants from "node:constants";
 import v8 from "node:v8";
 import { Buffer } from "node:buffer";
-import { createHmac, createPrivateKey, createPublicKey, createSecretKey, KeyObject } from "node:crypto";
+import { createHmac, createPrivateKey, createPublicKey, createSecretKey, generateKeyPairSync, KeyObject } from "node:crypto";
 import {
     constants as zlibConstants,
     createZstdDecompress,
@@ -102,28 +102,25 @@ test("async_hooks.createHook is chainable on both engines", async () => {
     assert.strictEquals(bad, true);
 });
 
-test("createPublicKey rejects private material without echoing it", () => {
+test("createPublicKey derives public material and rejects invalid PEM without echoing it", () => {
     const privatePem = "-----BEGIN PRIVATE KEY-----\nSECRET-PEM-BYTES-DO-NOT-LEAK\n-----END PRIVATE KEY-----\n";
-    const publicPem = "-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----\n";
-    const privateKey = createPrivateKey(privatePem);
-    assert.strictEquals(privateKey.type, "private");
-    for (const input of [privatePem, privateKey]) {
+    for (const importKey of [createPrivateKey, createPublicKey]) {
         let threw = false;
         try {
-            createPublicKey(input);
+            importKey(privatePem);
         } catch (err) {
-            threw = err && err.code === "ERR_NOT_IMPLEMENTED";
+            threw = err && err.code === "ERR_CRYPTO_INVALID_KEY_OBJECT";
             const message = err && typeof err.message === "string" ? err.message : "";
             assert.strictEquals(message.includes("SECRET-PEM-BYTES-DO-NOT-LEAK"), false);
             assert.strictEquals(message.includes("BEGIN PRIVATE KEY"), false);
         }
         assert.strictEquals(threw, true);
     }
-    const publicKey = createPublicKey(publicPem);
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    assert.strictEquals(createPublicKey(privateKey).equals(publicKey), true);
+    assert.strictEquals(createPublicKey(privateKey.export({ format: "pem", type: "pkcs8" })).equals(publicKey), true);
     assert.strictEquals(publicKey.type, "public");
-    assert.strictEquals(publicKey.asymmetricKeyType, undefined);
-    const rsaPem = "-----BEGIN RSA PUBLIC KEY-----\nMIIB\n-----END RSA PUBLIC KEY-----\n";
-    assert.strictEquals(createPublicKey(rsaPem).asymmetricKeyType, "rsa");
+    assert.strictEquals(publicKey.asymmetricKeyType, "ed25519");
     assert.strictEquals(Object.getOwnPropertyDescriptor(Object.getPrototypeOf(publicKey), "type").set, undefined);
     let mutated = false;
     try {

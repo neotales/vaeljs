@@ -59,12 +59,35 @@ fn main() -> Result<(), vaeljs_node_core::NodeCoreError> {
 * **`canonical`**: Authoritative specifier lists (`SUPPORTED_NODE_MODULES`, `SUPPORTED_LITE_NODE_MODULES`) and bare-name guard (`is_known_bare_node_module`) so bare names like `"fs"` are never silently aliased to `vael:*`.
 * **`child_process`**: Shell-free `spawn_sync` with concurrent bounded pipe draining and timeout reaping, plus the shared streaming `spawn` factory (`stdio` `"pipe"`, `"ignore"`, and `"inherit"`). Omitting `options.env` forwards a snapshot of `process.env`, including runtime overrides and deletions; providing `env` replaces that snapshot completely.
 * **`crypto` / `fs`**: Direct re-exports of `vaeljs_std::crypto` and `vaeljs_std::fs`.
+* **`crypto_asymmetric`**: Shared RustCrypto backend for `crypto.subtle` and
+  `node:crypto`. Supports RSA signatures and OAEP, ECDSA and ECDH on P-256,
+  P-384 and P-521, Ed25519 signatures, X25519 agreement, and AES key wrapping.
+  The engine adapters pass bytes rather than engine-specific key handles. Both
+  runtimes dispatch asynchronous generation and asymmetric operations through
+  bounded worker queues.
 * **`net`**: Strict IPv4/IPv6 parsing, CIDR/`BlockList` containment helpers, and bounded RFC 1035 DNS wire-format query/response codecs.
 * **`os` / `path` / `process` / `tty` / `url` / `zlib`**: Bounded host metadata, POSIX/Win32 lexical paths (`matches_glob`, `to_namespaced_path`), `exec_path`, env snapshot, `getBuiltinModule`, stdio, monotonic clock, `isatty`, hardened `file:` URL handling, and gzip/deflate/unzip/Brotli plus incremental streams and `crc32`.
 * **`worker_threads`**: Engine-neutral structured-clone wire codec IR (`WorkerValue` / `WorkerGraph`), bounded message queues, worker entry policy, and tree-wide `WorkerBudget` / `MAX_WORKER_DEPTH` slot guards.
 * **`NODE_COMPAT_FACTORY_SOURCE`**: Shared strict-ESM module factory embedded by both runtimes with zero `globalThis` leakage. Streaming `spawn` stdio, `process.env` snapshot forwarding, `process.getBuiltinModule`, `constants`, `v8`, and shared `worker_threads` live in this factory; the host adapters live in `vaeljs-core` and `vaeljs-lite-core`.
 
 ## Limitations
+
+* **Asymmetric key policy:** RSA generation accepts 2048–4096-bit moduli;
+  import accepts 1024–4096 bits. Public exponents are 3 and 65537. Key input
+  is limited to 16 KiB. PEM and DER import/export are unencrypted; certificates,
+  multiprime RSA, and explicit EC parameters are unsupported. Restricted RSA-PSS
+  keys require matching signature and MGF1 digests and an explicit or key-default
+  salt length. JWK cannot represent RSA-PSS key restrictions; use PKCS#8 or SPKI.
+* **RSA encryption:** Prefer OAEP for new protocols. PKCS#1 v1.5 private decryption
+  uses the RustCrypto backend's implicit rejection, which can return synthetic
+  plaintext. `Ok` does not authenticate the plaintext. See the
+  [RustCrypto RSA timing advisory](https://github.com/RustCrypto/RSA/issues/626)
+  before exposing RSA private operations to untrusted callers.
+* **Node key interop:** `KeyObject.from()` follows Node's compatibility behavior
+  and does not preserve WebCrypto usage or extractability restrictions.
+  Use `SubtleCrypto` exclusively if those restrictions are part of the
+  application's security policy. Incremental `createSign`/`createVerify` accept
+  at most 64 MiB and 65,536 nonempty updates per instance.
 
 * **Synchronous Rust primitives:** Async Tier 1 (`node:fs/promises`, `node:timers`, `node:timers/promises`), streaming `spawn` host adapters, and V8-only Tier 2 (`node:net`, `node:tls`, `node:http`, `node:http2`, `node:https`, `node:dns`, `node:dns/promises`) event-loop and Tokio/TLS adapters live in `vaeljs-core` and `vaeljs-lite-core`, not in this crate.
 * **Bounded inputs and outputs:** Path lengths (`MAX_SINGLE_PATH_BYTES`, `MAX_AGGREGATE_PATH_BYTES`), buffer encode/decode sizes, and zlib output/expansion ratios enforce hard ceilings and return `NodeCoreError`.

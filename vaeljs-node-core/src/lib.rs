@@ -54,6 +54,7 @@ pub mod child_process;
 pub mod cjs_caller;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cjs_local;
+pub mod crypto_asymmetric;
 pub mod error;
 pub mod helpers;
 pub mod net;

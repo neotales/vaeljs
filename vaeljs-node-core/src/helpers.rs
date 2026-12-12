@@ -1492,6 +1492,20 @@ mod tests {
     }
 
     #[test]
+    fn asymmetric_crypto_is_in_both_factories() {
+        for source in [NODE_COMPAT_FACTORY_SOURCE, NODE_COMPAT_LITE_FACTORY_SOURCE] {
+            for name in [
+                "generateKeyPairSync",
+                "generateKeyPair",
+                "diffieHellman",
+                "toCryptoKey",
+            ] {
+                assert!(source.contains(name), "factory missing {name}");
+            }
+        }
+    }
+
+    #[test]
     fn node_globals_install_source_is_a_named_function() {
         let src = NODE_GLOBALS_INSTALL_SOURCE;
         assert!(
