@@ -1,10 +1,11 @@
-use std::sync::{Arc, mpsc};
+#[cfg(unix)]
+use std::sync::Arc;
+use std::sync::mpsc;
 use std::time::Duration;
 
-use vaeljs_std::os::{
-    Signal, SignalError, SignalSendTarget, send_signal, subscribe_signal, supported_signals,
-    wait_for_signal,
-};
+use vaeljs_std::os::{Signal, SignalError, supported_signals, wait_for_signal};
+#[cfg(unix)]
+use vaeljs_std::os::{SignalSendTarget, send_signal, subscribe_signal};
 
 #[test]
 fn supported_signals_table_and_timeout_work() {

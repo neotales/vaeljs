@@ -90,7 +90,7 @@ impl Signal {
         }
     }
 
-    #[cfg(any(unix, test))]
+    #[cfg(unix)]
     #[must_use]
     const fn index(self) -> usize {
         (self as u8 as usize) - 1

@@ -21,15 +21,15 @@ const MAX_NET_INTERFACES: usize = 4_096;
 const MAX_UNICAST_PER_ADAPTER: usize = 1_024;
 
 /// Maximum buffer size for reading `/proc/cpuinfo` (`4 MiB`).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 const MAX_CPUINFO_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum buffer size for reading `/proc/meminfo` (`64 KiB`).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 const MAX_MEMINFO_BYTES: usize = 64 * 1024;
 
 /// Maximum buffer size for reading `/proc/uptime` (`256` bytes).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 const MAX_UPTIME_BYTES: usize = 256;
 
 /// Error returned by system information queries.

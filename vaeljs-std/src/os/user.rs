@@ -971,7 +971,10 @@ mod win_impl {
         let Some((account_name, sid_str, domain, use_kind)) = found else {
             return Ok(None);
         };
-        if !matches!(use_kind, SidTypeUser | SidTypeWellKnownGroup) {
+        // Win32 SID_NAME_USE constants use PascalCase.
+        #[allow(non_upper_case_globals)]
+        let is_user = matches!(use_kind, SidTypeUser | SidTypeWellKnownGroup);
+        if !is_user {
             return Ok(None);
         }
 
@@ -1007,10 +1010,13 @@ mod win_impl {
         let Some((account_name, sid_str, domain, use_kind)) = found else {
             return Ok(None);
         };
-        if !matches!(
+        // Win32 SID_NAME_USE constants use PascalCase.
+        #[allow(non_upper_case_globals)]
+        let is_group = matches!(
             use_kind,
             SidTypeGroup | SidTypeAlias | SidTypeWellKnownGroup
-        ) {
+        );
+        if !is_group {
             return Ok(None);
         }
         Ok(Some(OsGroup {

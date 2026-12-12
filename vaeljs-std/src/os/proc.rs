@@ -15,11 +15,11 @@
 pub const MAX_PROCESS_COUNT: usize = 65_536;
 
 /// Maximum bytes read from a single `/proc/<pid>/stat` or `status` file (`64 KiB`).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 const MAX_PROC_FILE_BYTES: usize = 64 * 1024;
 
 /// Maximum bytes read from `cmdline` / `KERN_PROCARGS2` (`64 KiB`).
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 const MAX_CMDLINE_BYTES: usize = 64 * 1024;
 
 /// Maximum number of arguments parsed from a process `cmdline`.

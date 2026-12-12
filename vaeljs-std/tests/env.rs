@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 
+#[cfg(unix)]
+use vaeljs_std::env::StdEnvError;
 use vaeljs_std::env::{
     AllowedCommand, CommandSubstitutionOptions, EnvDiff, EnvErrorCode, ExpandOptions,
-    MemoryEnvStore, Platform, Shell, StdEnvError, expand, is_url_like, parse_shell,
+    MemoryEnvStore, Platform, Shell, expand, is_url_like, parse_shell,
 };
 
 #[test]

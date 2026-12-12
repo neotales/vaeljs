@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use vaeljs_std::win32::{Win32Error, accounts, cred, env, registry, scheduler, service, shortcut};
+#[cfg(not(target_os = "windows"))]
 use zeroize::Zeroizing;
 
 #[test]
