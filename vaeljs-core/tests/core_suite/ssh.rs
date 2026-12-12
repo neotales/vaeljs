@@ -1792,14 +1792,16 @@ const conn = connectSync({{
     agentSocket: {agent_socket},
     hostKey: {host_key},
     connectTimeoutMs: 5000,
-    execTimeoutMs: 5000,
+    execTimeoutMs: 30000,
     sftpTimeoutMs: 5000,
 }});
 
 // exec via agentSocket auth
-const exec1 = conn.execSync("printf 'hello-v8'");
+const exec1 = conn.execSync("printf 'hello-v8'; printf 'warning' >&2");
 if (exec1.status !== 0) throw Error("exec1 status");
 if (String.fromCharCode(...exec1.stdout) !== "hello-v8") throw Error("exec1 stdout");
+if (!(exec1.stderr instanceof Uint8Array) || exec1.text() !== "hello-v8" ||
+    exec1.stderrText() !== "warning") throw Error("exec1 streams");
 
 // sftp.mkdir
 conn.sftp.mkdirSync({remote_dir}, {{ mode: 0o750 }});
@@ -1919,6 +1921,15 @@ if (!afterRmErr || afterRmErr.code !== "VAEL_SSH_SFTP") {{
 }}
 if (conn.closed) throw Error("stat after rmdir closed connection");
 
+const stderrAtLimit = "awk 'BEGIN {{ for (i=0; i<1024; i++) printf \"%8192s\", \"\" }}' >&2";
+const bounded = conn.execSync("printf ok; " + stderrAtLimit);
+if (bounded.text() !== "ok" || bounded.stderr.length !== 8388608) throw Error("stderr budget");
+try {{
+    conn.execSync(stderrAtLimit + "; printf x >&2");
+    throw Error("expected stderr limit");
+}} catch (err) {{
+    if (err.code !== "VAEL_SSH_LIMIT" || !conn.closed) throw err;
+}}
 conn.closeSync();
 if (!conn.closed) throw Error("close() did not mark closed");
 let closedErr = null;
@@ -1969,9 +1980,11 @@ const conn = await connect({{
     sftpTimeoutMs: 5000,
 }});
 
-const exec1 = await conn.exec("printf 'hello-async'");
-if (exec1.status !== 0) throw Error("async exec1 status");
+const exec1 = await conn.exec("printf 'hello-async'; printf 'failure' >&2; exit 42");
+if (exec1.status !== 42) throw Error("async exec1 status");
 if (String.fromCharCode(...exec1.stdout) !== "hello-async") throw Error("async exec1 stdout");
+if (String.fromCharCode(...exec1.stderr) !== "failure" ||
+    exec1.stderrText() !== "failure") throw Error("async exec1 stderr");
 
 await conn.sftp.mkdir({remote_dir}, {{ mode: 0o750 }});
 const upRes = await conn.sftp.upload({local_src}, {remote_file}, {{ mode: 0o640 }});

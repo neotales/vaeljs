@@ -1581,10 +1581,12 @@ function text(bytes) {{
     return out;
 }}
 
-const execRes = conn.execSync("printf 'lite-agent-ok'");
+const execRes = conn.execSync("printf 'lite-agent-ok'; printf 'warning' >&2");
 if (execRes.status !== 0 || text(execRes.stdout) !== "lite-agent-ok") {{
     throw Error("agent exec failed");
 }}
+if (!(execRes.stderr instanceof Uint8Array) || execRes.text() !== "lite-agent-ok" ||
+    execRes.stderrText() !== "warning") throw Error("agent exec streams");
 
 if (Object.getPrototypeOf(conn.sftp) !== null || !Object.isFrozen(conn.sftp)) {{
     throw Error("conn.sftp must be frozen null-prototype");
@@ -1724,11 +1726,12 @@ if (!closedFailed) throw Error("sftp after close succeeded");
         agentSocket: {agent_sock},
         hostKey: {host_key},
         connectTimeoutMs: 5000,
-        execTimeoutMs: 5000,
+        execTimeoutMs: 30000,
         sftpTimeoutMs: 15000,
     }});
-    const aExec = await asyncConn.exec("printf 'lite-async-sshd'");
-    if (aExec.status !== 0 || text(aExec.stdout) !== "lite-async-sshd") {{
+    const aExec = await asyncConn.exec("printf 'lite-async-sshd'; printf 'failure' >&2; exit 42");
+    if (aExec.status !== 42 || text(aExec.stdout) !== "lite-async-sshd" ||
+        text(aExec.stderr) !== "failure" || aExec.stderrText() !== "failure") {{
         throw Error("async agent exec failed");
     }}
     await asyncConn.sftp.mkdir({remote_dir}, {{ mode: 0o750 }});
@@ -1742,6 +1745,15 @@ if (!closedFailed) throw Error("sftp after close succeeded");
     if (aDl.bytesTransferred !== {payload_len}) throw Error("async sftp download");
     await asyncConn.sftp.remove({remote_file});
     await asyncConn.sftp.rmdir({remote_dir});
+    const stderrAtLimit = "awk 'BEGIN {{ for (i=0; i<1024; i++) printf \"%8192s\", \"\" }}' >&2";
+    const bounded = await asyncConn.exec("printf ok; " + stderrAtLimit);
+    if (bounded.text() !== "ok" || bounded.stderr.length !== 8388608) throw Error("stderr budget");
+    try {{
+        await asyncConn.exec(stderrAtLimit + "; printf x >&2");
+        throw Error("expected stderr limit");
+    }} catch (err) {{
+        if (err.code !== "VAEL_SSH_LIMIT" || !asyncConn.closed) throw err;
+    }}
     var disposedRef = asyncConn;
 }}
 if (!disposedRef.closed) throw Error("await using did not close async SshConnection");

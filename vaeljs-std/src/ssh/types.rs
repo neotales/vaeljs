@@ -13,7 +13,7 @@ use crate::ssh::error::SshError;
 /// Largest command accepted by [`crate::ssh::Connection::exec`], in bytes, before the request is sent.
 pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
 
-/// Largest stdout captured from one [`crate::ssh::Connection::exec`], in bytes.
+/// Largest stdout or stderr stream captured from one [`crate::ssh::Connection::exec`], in bytes.
 ///
 /// A command that produces more fails with [`crate::ssh::SshErrorCode::Limit`] and
 /// closes the connection rather than draining unbounded output.
@@ -502,8 +502,10 @@ impl ConnectOptions {
 /// Captured result of one synchronous SSH command execution.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExecOutput {
-    /// Captured standard output bytes (standard error is discarded).
+    /// Captured standard output bytes.
     pub stdout: Vec<u8>,
+    /// Captured standard error bytes, bounded independently of stdout.
+    pub stderr: Vec<u8>,
     /// Exit status reported by the remote process.
     pub status: u32,
 }

@@ -1862,8 +1862,10 @@ fn read_command<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Vec<u8>> {
 }
 
 fn exec_output_to_js<'js>(ctx: &Ctx<'js>, id: u32, output: ExecOutput) -> Result<Object<'js>> {
-    let stdout = match TypedArray::<u8>::new(ctx.clone(), output.stdout) {
-        Ok(array) => array,
+    let (stdout, stderr) = match TypedArray::<u8>::new(ctx.clone(), output.stdout)
+        .and_then(|stdout| Ok((stdout, TypedArray::<u8>::new(ctx.clone(), output.stderr)?)))
+    {
+        Ok(arrays) => arrays,
         Err(err) => {
             let _ = close_and_unregister_ssh(ctx, id);
             return Err(err);
@@ -1878,12 +1880,39 @@ fn exec_output_to_js<'js>(ctx: &Ctx<'js>, id: u32, output: ExecOutput) -> Result
             .configurable(),
     )?;
     result.prop(
+        "stderr",
+        Property::from(stderr)
+            .writable()
+            .enumerable()
+            .configurable(),
+    )?;
+    result.prop(
         "status",
         Property::from(f64::from(output.status))
             .writable()
             .enumerable()
             .configurable(),
     )?;
+    for (method, field) in [("text", "stdout"), ("stderrText", "stderr")] {
+        result.prop(
+            method,
+            Property::from(Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, this: This<Object<'js>>| -> Result<String> {
+                    let bytes = copy_bytes(
+                        &ctx,
+                        &this.0.get(field)?,
+                        "expected Uint8Array",
+                        MAX_OUTPUT_BYTES,
+                    )?;
+                    Ok(String::from_utf8_lossy(&bytes).into_owned())
+                },
+            )?)
+            .writable()
+            .enumerable()
+            .configurable(),
+        )?;
+    }
     Ok(result)
 }
 

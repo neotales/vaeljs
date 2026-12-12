@@ -210,6 +210,7 @@
     const opSshConnectSync = sshOps.op_vael_ssh_connect_sync;
     const opSshExec = sshOps.op_vael_ssh_exec;
     const opSshExecSync = sshOps.op_vael_ssh_exec_sync;
+    const opSshDecodeOutput = sshOps.op_vael_ssh_decode_output;
     const opSshClose = sshOps.op_vael_ssh_close;
     const opSshCloseSync = sshOps.op_vael_ssh_close_sync;
     const opSshIsClosed = sshOps.op_vael_ssh_is_closed;
@@ -1980,6 +1981,22 @@
         throw sshError(response.code, response.message);
     }
 
+    function decodeSshOutput(bytes) {
+        const response = opSshDecodeOutput(bytes);
+        if (!response.ok) throwSsh(response);
+        return response.value;
+    }
+
+    function sshExecResult({ stdout, stderr, status }) {
+        return {
+            stdout,
+            stderr,
+            status,
+            text() { return decodeSshOutput(this.stdout); },
+            stderrText() { return decodeSshOutput(this.stderr); },
+        };
+    }
+
     /**
      * An authenticated SSH connection supporting async-first and synchronous
      * command execution and SFTP.
@@ -2184,10 +2201,10 @@
 
         /**
          * Asynchronously execute one command on the blocking pool and return
-         * its captured stdout and exit status.
+         * its captured stdout, stderr, and exit status.
          *
          * @param {string | Uint8Array} command
-         * @returns {Promise<{stdout: Uint8Array, status: number}>}
+         * @returns {Promise<SshExecResult>}
          */
         async exec(command) {
             if (arguments.length !== 1) {
@@ -2198,15 +2215,15 @@
                 if (response.closed === true) this.#markClosed();
                 throwSsh(response);
             }
-            return { stdout: response.stdout, status: response.status };
+            return sshExecResult(response);
         }
 
         /**
-         * Synchronously execute one command and return its captured stdout and
+         * Synchronously execute one command and return its captured stdout, stderr, and
          * exit status.
          *
          * @param {string | Uint8Array} command
-         * @returns {{stdout: Uint8Array, status: number}}
+         * @returns {SshExecResult}
          */
         execSync(command) {
             if (arguments.length !== 1) {
@@ -2217,7 +2234,7 @@
                 if (response.closed === true) this.#markClosed();
                 throwSsh(response);
             }
-            return { stdout: response.stdout, status: response.status };
+            return sshExecResult(response);
         }
 
         async #close() {

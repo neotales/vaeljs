@@ -40,8 +40,8 @@ declare module "vael:ssh" {
   export const MAX_COMMAND_BYTES: 65536;
 
   /**
-   * Maximum captured stdout byte length returned by `SshConnection.exec` and
-   * `SshConnection.execSync` (8 MiB).
+   * Maximum captured byte length per stream (8 MiB each for stdout and stderr).
+   * If either stream exceeds the limit, exec fails and closes the connection.
    *
    * @since 0.0.0-alpha.0
    */
@@ -243,10 +243,42 @@ declare module "vael:ssh" {
    * @since 0.0.0-alpha.0
    */
   export interface SshExecResult {
-    /** Captured remote stdout bytes (at most `MAX_OUTPUT_BYTES`). Remote stderr is discarded. @since 0.0.0-alpha.0 */
+    /** Captured remote stdout bytes (at most `MAX_OUTPUT_BYTES`). @since 0.0.0-alpha.0 */
     stdout: Uint8Array;
+    /** Captured remote stderr bytes (at most `MAX_OUTPUT_BYTES`). @since 0.0.0-alpha.16 */
+    stderr: Uint8Array;
     /** Remote exit status code. @since 0.0.0-alpha.0 */
     status: number;
+
+    /**
+     * Decode stdout as UTF-8, replacing malformed sequences with U+FFFD.
+     * @throws {TypeError} if stdout is not a live, unshared Uint8Array.
+     * @throws {Error} if stdout exceeds `MAX_OUTPUT_BYTES`.
+     * @example
+     * ```ts
+     * import type { SshExecResult } from "vael:ssh";
+     * function printOutput(result: SshExecResult) {
+     *   console.log(result.text());
+     * }
+     * ```
+     * @since 0.0.0-alpha.16
+     */
+    text(): string;
+
+    /**
+     * Decode stderr as UTF-8, replacing malformed sequences with U+FFFD.
+     * @throws {TypeError} if stderr is not a live, unshared Uint8Array.
+     * @throws {Error} if stderr exceeds `MAX_OUTPUT_BYTES`.
+     * @example
+     * ```ts
+     * import type { SshExecResult } from "vael:ssh";
+     * function printDiagnostics(result: SshExecResult) {
+     *   console.error(result.stderrText());
+     * }
+     * ```
+     * @since 0.0.0-alpha.16
+     */
+    stderrText(): string;
   }
 
   /**
@@ -751,10 +783,10 @@ declare module "vael:ssh" {
 
     /**
      * Asynchronously execute a single command on the remote host without
-     * blocking the V8 event loop.
+     * blocking the JavaScript event loop.
      *
      * @param command UTF-8 string or raw bytes (max `MAX_COMMAND_BYTES`).
-     * @returns Promise resolving to `{ stdout, status }` from the remote command.
+     * @returns Promise resolving to separately captured stdout, stderr, and exit status.
      * @throws {TypeError} on wrong arity or invalid `command` type (or detached `Uint8Array`).
      * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`, `"VAEL_SSH_BUSY"`, `"VAEL_SSH_LIMIT"`, `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_SESSION"`, `"VAEL_SSH_IO"`, or `"VAEL_SSH_INTERNAL"`.
      * @example
@@ -768,7 +800,8 @@ declare module "vael:ssh" {
      *   agent: true,
      * });
      * const res = await conn.exec("id -un");
-     * console.log(res.status, new TextDecoder().decode(res.stdout).trim());
+     * console.log(res.status, res.text().trim());
+     * if (res.stderr.length) console.error(res.stderrText());
      * ```
      * @since 0.0.0-alpha.4
      */
@@ -778,7 +811,7 @@ declare module "vael:ssh" {
      * Synchronously execute a single command on the remote host.
      *
      * @param command UTF-8 string or raw bytes (max `MAX_COMMAND_BYTES`).
-     * @returns `{ stdout, status }` result from the remote command.
+     * @returns Separately captured stdout, stderr, and exit status.
      * @throws {TypeError} on wrong arity or invalid `command` type (or detached `Uint8Array`).
      * @throws {Error} (`name = "SshError"`) with `code` `"VAEL_SSH_CLOSED"`, `"VAEL_SSH_BUSY"`, `"VAEL_SSH_LIMIT"`, `"VAEL_SSH_TIMEOUT"`, `"VAEL_SSH_SESSION"`, `"VAEL_SSH_IO"`, or `"VAEL_SSH_INTERNAL"`.
      * @example

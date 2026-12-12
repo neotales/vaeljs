@@ -31,10 +31,10 @@ use vaeljs_std::ssh::{
     DEFAULT_SFTP_MAX_BYTES, DEFAULT_SFTP_TIMEOUT_MS, ExecOutput, HARD_MAX_SFTP_BYTES, HostTrust,
     MAX_AGENT_SOCKET_BYTES, MAX_COMMAND_BYTES, MAX_CONNECT_TIMEOUT_MS, MAX_EXEC_TIMEOUT_MS,
     MAX_HOST_BYTES, MAX_HOST_KEY_BYTES, MAX_KNOWN_HOSTS_BYTES, MAX_OPEN_CONNECTIONS,
-    MAX_PASSPHRASE_BYTES, MAX_PASSWORD_BYTES, MAX_PRIVATE_KEY_BYTES, MAX_SFTP_DIR_ENTRIES,
-    MAX_SFTP_PATH_BYTES, MAX_SFTP_TIMEOUT_MS, MAX_USERNAME_BYTES, SftpDirEntry, SftpStat,
-    SftpTransferOptions, SftpTransferResult, ShutdownHandle, SshError, Zeroizing, validate_host,
-    validate_username,
+    MAX_OUTPUT_BYTES, MAX_PASSPHRASE_BYTES, MAX_PASSWORD_BYTES, MAX_PRIVATE_KEY_BYTES,
+    MAX_SFTP_DIR_ENTRIES, MAX_SFTP_PATH_BYTES, MAX_SFTP_TIMEOUT_MS, MAX_USERNAME_BYTES,
+    SftpDirEntry, SftpStat, SftpTransferOptions, SftpTransferResult, ShutdownHandle, SshError,
+    Zeroizing, validate_host, validate_username,
 };
 
 /// V8 binding-level or core SSH failure carried back to `vael.js` as data.
@@ -741,6 +741,18 @@ fn read_raw_command(
             Err(err) => Err(err),
         };
     }
+    match copy_bytes(scope, value, MAX_COMMAND_BYTES) {
+        Ok(bytes) => Ok(RawCommand::Bytes(bytes)),
+        Err(BindingError::Ssh(SshError::Limit { .. })) => Ok(RawCommand::TooLong),
+        Err(err) => Err(err),
+    }
+}
+
+fn copy_bytes(
+    scope: &v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+    max: usize,
+) -> Result<Vec<u8>, BindingError> {
     let Ok(view) = v8::Local::<v8::Uint8Array>::try_from(value) else {
         return Err(type_error());
     };
@@ -754,8 +766,8 @@ fn read_raw_command(
         return Err(type_error());
     }
     let length = view.byte_length();
-    if length > MAX_COMMAND_BYTES {
-        return Ok(RawCommand::TooLong);
+    if length > max {
+        return Err(limit_error());
     }
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(length).map_err(|_| limit_error())?;
@@ -763,7 +775,7 @@ fn read_raw_command(
     if view.copy_contents(&mut bytes) != length {
         return Err(argument_error());
     }
-    Ok(RawCommand::Bytes(bytes))
+    Ok(bytes)
 }
 
 fn validate_command(raw: RawCommand) -> Result<Vec<u8>, BindingError> {
@@ -1023,9 +1035,14 @@ fn exec_ok_to_v8<'s>(
         on_alloc_fail();
         return failure_closed(scope, limit_error());
     };
+    let Some(stderr) = bytes_to_v8(scope, output.stderr) else {
+        on_alloc_fail();
+        return failure_closed(scope, limit_error());
+    };
     let object = response(scope);
     set(scope, object, "ok", v8::Boolean::new(scope, true).into());
     set(scope, object, "stdout", stdout.into());
+    set(scope, object, "stderr", stderr.into());
     set(
         scope,
         object,
@@ -1665,6 +1682,21 @@ fn op_vael_ssh_exec_sync<'s, 'i>(
 }
 
 #[op2]
+fn op_vael_ssh_decode_output<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let bytes = match copy_bytes(scope, value, MAX_OUTPUT_BYTES) {
+        Ok(bytes) => bytes,
+        Err(err) => return failure(scope, err),
+    };
+    match v8::String::new(scope, &String::from_utf8_lossy(&bytes)) {
+        Some(text) => ok_value(scope, text.into()),
+        None => failure(scope, limit_error()),
+    }
+}
+
+#[op2]
 async fn op_vael_ssh_close(state: Rc<RefCell<OpState>>, #[smi] rid: ResourceId) -> bool {
     close_connection_rid(&mut state.borrow_mut(), rid)
 }
@@ -2070,6 +2102,7 @@ deno_core::extension!(
         op_vael_ssh_connect_sync,
         op_vael_ssh_exec,
         op_vael_ssh_exec_sync,
+        op_vael_ssh_decode_output,
         op_vael_ssh_close,
         op_vael_ssh_close_sync,
         op_vael_ssh_is_closed,

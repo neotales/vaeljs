@@ -262,9 +262,8 @@ impl Connection {
     /// Runs one command synchronously and closes its session channel before
     /// returning.
     ///
-    /// Standard error from the remote process is discarded (while still
-    /// returning SSH channel window credit). Captured stdout is bounded by
-    /// [`MAX_OUTPUT_BYTES`], and `command` is bounded by [`MAX_COMMAND_BYTES`].
+    /// Captured stdout and stderr are each bounded by [`MAX_OUTPUT_BYTES`].
+    /// The command is bounded by [`MAX_COMMAND_BYTES`].
     ///
     /// * Returns [`crate::ssh::SshErrorCode::Closed`] if the connection is already
     ///   closed.
@@ -889,7 +888,8 @@ fn run_exec(
         .request_exec(session, command, true)
         .map_err(|error| map_session_error(error, deadline))?;
 
-    let mut output = Vec::new();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
     let mut status = None;
     let mut sent_close = false;
     loop {
@@ -905,14 +905,19 @@ fn run_exec(
                 // Data may arrive after the exit status. Keep collecting
                 // until the channel closes and enforce the bound across the
                 // whole response, not just the portion before status.
-                if data.len() > MAX_OUTPUT_BYTES.saturating_sub(output.len()) {
-                    return Err(SshError::default_limit());
-                }
+                append_exec_output(&mut stdout, &data)?;
                 return_credit(sessions, session, data.len(), deadline)?;
-                output.extend_from_slice(&data);
             }
-            SessionEvent::ExtendedData { data, .. } => {
-                // stderr is discarded, but its channel credit is returned.
+            SessionEvent::ExtendedData {
+                data,
+                data_type_code,
+                ..
+            } => {
+                // RFC 4254 defines type 1 as stderr. Other types are ignored
+                // but still consume channel credit.
+                if data_type_code == 1 {
+                    append_exec_output(&mut stderr, &data)?;
+                }
                 return_credit(sessions, session, data.len(), deadline)?;
             }
             SessionEvent::ExitStatus {
@@ -950,9 +955,18 @@ fn run_exec(
 
     let status = status.ok_or(SshError::Session)?;
     Ok(ExecOutput {
-        stdout: output,
+        stdout,
+        stderr,
         status,
     })
+}
+
+fn append_exec_output(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), SshError> {
+    if bytes.len() > MAX_OUTPUT_BYTES - output.len() {
+        return Err(SshError::default_limit());
+    }
+    output.extend_from_slice(bytes);
+    Ok(())
 }
 
 /// Opens a session and waits until the server confirms it.
