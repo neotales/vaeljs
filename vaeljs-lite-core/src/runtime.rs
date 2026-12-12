@@ -1327,6 +1327,8 @@ unsafe impl Allocator for MemoryLimitedAllocator {
 pub struct Runtime {
     context: Option<Context>,
     _runtime: Option<rquickjs::Runtime>,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    vm: Option<Rc<crate::node_vm::VmState>>,
     runtime_id: usize,
     next_module_id: usize,
     loaded_namespaces: HashMap<usize, Persistent<Object<'static>>>,
@@ -1931,6 +1933,10 @@ impl Runtime {
         let interrupted = Rc::new(Cell::new(false));
         let interrupted_cb = Rc::clone(&interrupted);
         let mut interrupt_ticks = 0u64;
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let vm_deadlines = Rc::new(RefCell::new(vaeljs_node_core::vm::Deadlines::default()));
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let interrupt_vm = Rc::clone(&vm_deadlines);
         runtime.set_interrupt_handler(Some(Box::new(move || {
             if interrupt_exit.borrow().exited {
                 return true;
@@ -1952,6 +1958,11 @@ impl Runtime {
                     return true;
                 }
             }
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            {
+                interrupt_vm.borrow_mut().interrupt()
+            }
+            #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
             false
         })));
         runtime.set_loader(resolver, loader);
@@ -1964,6 +1975,27 @@ impl Runtime {
                 }
             }
         })?;
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let vm = node_compat.then(|| {
+            let oom = Arc::clone(&oom_flag);
+            let exit = Rc::clone(&exit_state);
+            let budget = Rc::clone(&interrupted);
+            let worker = Rc::clone(&worker_termination);
+            Rc::new(crate::node_vm::VmState::new(
+                &runtime,
+                &context,
+                vm_deadlines,
+                Box::new(move || {
+                    oom.load(Ordering::Acquire)
+                        || exit.borrow().exited
+                        || budget.get()
+                        || worker
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|signal| signal.is_terminated())
+                }),
+            ))
+        });
         context
             .with(|ctx| -> rquickjs::Result<()> {
                 // QuickJS-NG's `Context::full` installs `globalThis.performance`
@@ -2076,6 +2108,8 @@ impl Runtime {
                         },
                         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
                         worker_install.as_ref(),
+                        #[cfg(not(target_arch = "wasm32"))]
+                        vm.as_ref().expect("node compatibility is enabled"),
                     )?;
                 }
                 Ok(())
@@ -2181,6 +2215,8 @@ impl Runtime {
         let built = Self {
             context: Some(context),
             _runtime: Some(runtime),
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            vm,
             runtime_id,
             next_module_id: 1,
             loaded_namespaces: HashMap::new(),
@@ -3847,6 +3883,10 @@ impl Drop for Runtime {
 
         if let Some(ctx) = &self.context {
             ctx.with(|ctx| {
+                #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+                if let Some(vm) = self.vm.as_ref() {
+                    vm.clear();
+                }
                 #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
                 if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
                     state.os_signal_listeners.borrow_mut().clear();
@@ -3868,6 +3908,8 @@ impl Drop for Runtime {
             });
         }
 
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        drop(self.vm.take());
         drop(self.context.take());
         drop(self._runtime.take());
 

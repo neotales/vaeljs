@@ -1942,6 +1942,13 @@ impl Runtime {
                 host_config.marshal_limits,
             ));
             state.put(callbacks.clone());
+            #[cfg(feature = "node-compat")]
+            state.put(Rc::new(crate::node_vm::VmState::new(
+                Arc::clone(&oom_flag),
+                Rc::clone(&exit_state),
+                #[cfg(not(target_arch = "wasm32"))]
+                runtime_termination.clone(),
+            )));
             #[cfg(all(feature = "npm", feature = "node-compat"))]
             if let Some(loader) = &runtime.loader {
                 state.put(loader.npm_handle());
@@ -1981,6 +1988,26 @@ impl Runtime {
             });
         }
         let init_result = (|| -> Result<(), Error> {
+            // deno_core installs its native Wasm streaming hook even without
+            // deno_web, but that hook panics if the runtime did not register
+            // a JS handler. Reject both streaming APIs through its supported
+            // abort path; ordinary byte-buffer Wasm compilation is unchanged.
+            js.execute_script(
+                "<vaeljs:wasm-streaming>",
+                deno_core::ModuleCodeString::from_static(
+                    r#"(() => {
+                        const { setWasmStreamingCallback, abortWasmStreaming } = Deno.core;
+                        const TypeErrorCtor = TypeError;
+                        const define = Object.defineProperty;
+                        setWasmStreamingCallback((_source, rid) => {
+                            const error = new TypeErrorCtor("WebAssembly streaming is not supported");
+                            define(error, "code", { __proto__: null, value: "ERR_NOT_IMPLEMENTED" });
+                            abortWasmStreaming(rid, error);
+                        });
+                    })();"#,
+                ),
+            )
+            .map_err(|error| Error::Core(error.into()))?;
             // Immutable global lexical binding (not a globalThis property).
             // Native eager facades and the private lazy node registry share
             // this bootstrap own-read boundary; no guest .call lookup occurs.

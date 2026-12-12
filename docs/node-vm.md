@@ -1,0 +1,70 @@
+# `node:vm` capabilities and limits
+
+`node:vm` is not a security sandbox. Main-realm scripts deliberately see the
+sanitized runtime global. A fresh QuickJS realm has its own ECMAScript
+intrinsics and does not receive VaelJS host APIs, Node globals or a module
+loader. Objects, prototypes, accessors and functions passed to that realm keep
+their identities and can carry authority. Use a separate restricted process
+with a data-only interface to run hostile code.
+
+```js
+import { compileFunction, Script } from "node:vm";
+
+new Script("40 + 2").runInThisContext({ timeout: 100 }); // 42
+compileFunction("return n + 1", ["n"])(41);             // 42
+```
+
+| Feature | V8 | Native QuickJS |
+| --- | --- | --- |
+| `Script`, `runInThisContext`, `compileFunction` | Yes | Yes |
+| `createContext`, `runInContext`, `runInNewContext`, `DONT_CONTEXTIFY` | `ERR_NOT_IMPLEMENTED` | Yes |
+| `compileFunction` with ordered `contextExtensions` | Ordinary objects | Empty only |
+| `compileFunction` with `parsingContext` | `ERR_NOT_IMPLEMENTED` | Yes |
+| Synchronous execution deadline | Yes | Yes |
+| `afterEvaluate`, disabled code generation, `breakOnSigint: true` | `ERR_NOT_IMPLEMENTED` | `ERR_NOT_IMPLEMENTED` |
+
+On QuickJS, `createContext(sandbox)` returns the same object. Own properties
+are synchronized at `runInContext` boundaries, including on ordinary throws.
+Configurable properties are forwarded through guest accessors; descriptors of
+those forwarded properties on the guest global are not identical to those of the
+sandbox. Lexical bindings stay in the realm. Use `DONT_CONTEXTIFY` if you need the
+actual guest global and exact global object descriptors. Successful allocations
+hold strong roots until runtime teardown, including contexts allocated by
+`runInNewContext`. The limit is 32 per runtime, not 32 concurrent calls.
+
+Scripts accept up to 1 MiB of UTF-8 source (including `compileFunction`
+parameters), 256 parameter names and 4,096 sandbox keys. Metadata strings are
+limited to 4,096 UTF-8 bytes. `timeout` is an integer in milliseconds from 1 to
+4,294,967,295. The earliest nested deadline wins; a timeout is not a rollback and
+does not cover blocking host calls or promise work that runs later. QuickJS
+skips sandbox reconciliation while unwinding an uncatchable interrupt.
+
+VM code does not get a dynamic import callback, even when passed
+`USE_MAIN_CONTEXT_DEFAULT_LOADER`. QuickJS also denies imports from `<input>`
+because its loader cannot distinguish a normal dynamic `Function` from a VM
+`compileFunction` after it has escaped. Caller authorization uses engine
+resource identities rather than `filename` or `sourceURL`. Diagnostic
+`error.vmLocation` is separate from the engine stack. It carries the display
+filename and adjusted source coordinates when the runtime can identify a VM
+frame on a thrown native error. `displayErrors: false` omits that metadata.
+
+V8 guest realms remain disabled with `deno_core` 0.413.0. The
+isolate-wide promise-rejection callback unconditionally reads the current
+context's Deno state slot before tracking the rejection. A bare V8 context
+doesn't have that slot. Tagging script imports with Deno's native VM option
+does not make promise rejection, stack handling, or other isolate-wide guest
+callbacks safe. This implementation only compiles and runs in the initialized
+main context and does not replace Deno callbacks.
+V8's buffered WebAssembly APIs remain available. VaelJS registers a rejection
+handler for `compileStreaming` and `instantiateStreaming`, which would
+otherwise abort the runtime when Deno's native hook finds no JS handler.
+
+## Locked package probes
+
+Copy `tests/js/fixtures/node_vm_packages/` to a disposable project. Pin and
+cache `npm:jiti@2.4.2`, `npm:tailwindcss@3.4.17`, and `npm:jsdom@26.1.0` with
+`vjs add`, then run `jiti-wrapper.mjs`, `tailwind-config.mjs`, and
+`jsdom-window.mjs` with each CLI's `--offline --frozen-lockfile --node-globals`.
+These are behavioral probes, not promises of compatibility: jiti and Tailwind
+hit the CommonJS caller policy on both engines. jsdom stops at guest creation
+on V8 and at the missing guest `Intl` on Lite.

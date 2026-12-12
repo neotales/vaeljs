@@ -300,13 +300,13 @@ fn diagnostics_cover_syntax_builtins_bare_node_extensions_and_relative_files() {
         "node:test",
         "node:punycode",
         "node:sys",
+        "node:vm",
     ] {
         assert!(
             !msgs.iter().any(|message| message.contains(supported)),
             "{msgs:?}"
         );
     }
-    assert!(msgs.iter().any(|m| m.contains("node:vm")), "{msgs:?}");
     assert!(
         msgs.iter()
             .any(|m| m.contains("use \"node:fs\" or \"vael:fs\"")),

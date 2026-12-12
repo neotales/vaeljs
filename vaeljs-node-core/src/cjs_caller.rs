@@ -53,6 +53,7 @@ pub fn is_untrusted_frame(name: &str) -> bool {
             name,
             "<input>" | "<eval>" | "eval" | "<anonymous>" | "evalcode"
         )
+        || name.starts_with(crate::vm::ORIGIN_PREFIX)
 }
 
 /// Returns whether `name` is an internal bootstrap or QuickJS engine placeholder.
@@ -79,11 +80,11 @@ pub fn first_external_caller(stack: &str) -> Option<String> {
         let Some(name) = script_name_from_stack_line(line) else {
             continue;
         };
-        if is_internal_caller_frame(&name) {
-            continue;
-        }
         if is_untrusted_frame(&name) {
             return Some(UNTRUSTED_CALLER.to_owned());
+        }
+        if is_internal_caller_frame(&name) {
+            continue;
         }
         return Some(name);
     }

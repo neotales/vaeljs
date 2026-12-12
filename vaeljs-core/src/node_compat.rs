@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use std::time::{Duration, SystemTime};
 
+use crate::node_vm::{op_node_vm_check, op_node_vm_compile_function, op_node_vm_run};
 use deno_core::ExternalOpsTracker;
 use deno_core::FastStaticString;
 use deno_core::JsBuffer;
@@ -152,14 +153,18 @@ struct NodeProcessState {
 }
 
 #[derive(Debug)]
-struct NodeOpError {
+pub(crate) struct NodeOpError {
     class: &'static str,
     code: Option<&'static str>,
     message: String,
 }
 
 impl NodeOpError {
-    fn new(class: &'static str, code: Option<&'static str>, message: impl Into<String>) -> Self {
+    pub(crate) fn new(
+        class: &'static str,
+        code: Option<&'static str>,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             class,
             code,
@@ -5304,6 +5309,9 @@ deno_core::extension!(
         op_node_test_managed,
         op_node_test_on_entry_done,
         op_node_v8_heap,
+        op_node_vm_check,
+        op_node_vm_run,
+        op_node_vm_compile_function,
         op_node_v8_spaces,
         op_node_v8_code,
         op_node_v8_clone,
@@ -6358,6 +6366,17 @@ const V8_EXPORTS: &[FastStaticString] = &[
     ascii_str!("serialize"),
     ascii_str!("deserialize"),
 ];
+const VM_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("Script"),
+    ascii_str!("createScript"),
+    ascii_str!("createContext"),
+    ascii_str!("isContext"),
+    ascii_str!("runInContext"),
+    ascii_str!("runInNewContext"),
+    ascii_str!("runInThisContext"),
+    ascii_str!("compileFunction"),
+    ascii_str!("constants"),
+];
 
 const PUNYCODE_EXPORTS: &[FastStaticString] = &[
     ascii_str!("version"),
@@ -6462,6 +6481,7 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     ("node:console", CONSOLE_EXPORTS),
     ("node:constants", CONSTANTS_EXPORTS),
     ("node:v8", V8_EXPORTS),
+    ("node:vm", VM_EXPORTS),
     ("node:punycode", PUNYCODE_EXPORTS),
     ("node:test", TEST_EXPORTS),
     ("node:test/reporters", TEST_REPORTERS_EXPORTS),
@@ -6757,6 +6777,9 @@ fn build_v8_node_bootstrap() -> &'static str {
             vael.getBuiltInModule("vael:test").test(name, fn, options))(
                 globalThis.Vael, {{ __proto__: null, [Symbol.for("vael.internal.nodeTestResult")]: true }}),
         v8Heap: ops.op_node_v8_heap,
+        vmCheck: ops.op_node_vm_check,
+        vmRun: ops.op_node_vm_run,
+        vmCompileFunction: ops.op_node_vm_compile_function,
         v8Spaces: ops.op_node_v8_spaces,
         v8Code: ops.op_node_v8_code,
         v8Writer: ops.op_node_v8_writer,

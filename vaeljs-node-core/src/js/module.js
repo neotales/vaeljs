@@ -61,6 +61,7 @@
             builtinModuleList.push("http2");
         }
     }
+    if (typeof host.vmCheck === "function") builtinModuleList.push("vm");
     const builtinModuleSet = new Set(builtinModuleList);
     const prefixOnlyBuiltins = new Set(["node:test", "node:test/reporters"]);
     if (typeof host.sqlite === "function") prefixOnlyBuiltins.add("node:sqlite");

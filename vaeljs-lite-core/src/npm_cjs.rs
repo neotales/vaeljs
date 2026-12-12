@@ -648,16 +648,32 @@ pub(crate) fn instantiate<'js>(
         "canCreateRequire",
         Function::new(
             ctx.clone(),
-            move |ctx, filename: String, stack: Opt<String>| {
+            move |ctx: Ctx<'js>, filename: String, stack: Opt<String>| {
                 // The stack string is produced by the boot-captured intrinsic
                 // getter. The runtime returns no string while
                 // Error.prepareStackTrace or a short stackTraceLimit is
                 // installed. `<input>` / `<eval>` / unknown frames stop here
                 // and are not skipped to an outer ESM caller.
-                let caller = stack
+                use vaeljs_node_core::cjs_caller;
+                let native = (0..128)
+                    .filter_map(|level| ctx.script_or_module_name(level))
+                    .filter_map(|atom| atom.to_string().ok())
+                    .find(|name| !cjs_caller::is_internal_caller_frame(name));
+                let parsed = stack
                     .0
                     .as_deref()
-                    .and_then(vaeljs_node_core::cjs_caller::first_external_caller);
+                    .and_then(cjs_caller::first_external_caller);
+                let caller = if crate::node_vm::foreign_context(&ctx)
+                    || native
+                        .as_deref()
+                        .is_some_and(cjs_caller::is_untrusted_frame)
+                    || stack.0.is_none()
+                    || (native.is_some() && parsed.is_none())
+                {
+                    Some(cjs_caller::UNTRUSTED_CALLER.to_owned())
+                } else {
+                    parsed
+                };
                 can_create(&ctx, &policy, &filename, caller.as_deref())
             },
         )?,

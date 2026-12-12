@@ -738,24 +738,16 @@ fn caller_url_from_stack(scope: &mut v8::PinScope<'_, '_>) -> Option<String> {
         if frame.is_wasm() {
             return untrusted_caller();
         }
-        // Module evaluation can be marked eval while still naming the npm://
-        // script. CJS `new Function` bodies do not: get_script_name ignores
-        // `//# sourceURL=`, so an eval frame without an npm:// name stays untrusted.
-        if frame.is_eval() {
-            let Some(script) = frame.get_script_name(scope) else {
-                return untrusted_caller();
-            };
-            let name = script.to_rust_string_lossy(scope);
-            if name.starts_with("npm://") {
-                return Some(name);
-            }
-            return untrusted_caller();
-        }
         let Some(script) = frame.get_script_name(scope) else {
             return untrusted_caller();
         };
         let name = script.to_rust_string_lossy(scope);
-        if name.trim().is_empty() || vaeljs_node_core::cjs_caller::is_untrusted_frame(&name) {
+        if vaeljs_node_core::cjs_caller::is_untrusted_frame(&name) {
+            return untrusted_caller();
+        }
+        // Module evaluation can be marked eval while still natively naming
+        // the npm:// script. A VM resource or sourceURL is not that identity.
+        if frame.is_eval() && !name.starts_with("npm://") {
             return untrusted_caller();
         }
         // Skip only known bootstrap names, and only when the frame is not eval.

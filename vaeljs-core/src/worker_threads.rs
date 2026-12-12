@@ -145,6 +145,12 @@ pub(crate) fn is_worker() -> bool {
     current_role().is_some()
 }
 
+/// An uncaught-error shutdown can interrupt V8 without setting the explicit
+/// terminate() signal. VM deadline handlers must not cancel that interruption.
+pub(crate) fn is_current_worker_closing() -> bool {
+    current_role().is_some_and(|role| role.shared.closed.load(Ordering::Acquire))
+}
+
 pub(crate) fn current_process_env() -> HashMap<String, String> {
     current_role()
         .map(|role| role.process_env.clone())

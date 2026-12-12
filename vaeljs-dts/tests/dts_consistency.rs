@@ -405,6 +405,7 @@ const V8_SPECIFIERS: &[&str] = &[
     "node:util",
     "node:util/types",
     "node:v8",
+    "node:vm",
     "node:sys",
     "node:punycode",
     "node:test",
@@ -520,6 +521,7 @@ const LITE_SPECIFIERS: &[&str] = &[
     "node:util",
     "node:util/types",
     "node:v8",
+    "node:vm",
     "node:sys",
     "node:punycode",
     "node:test",
@@ -823,14 +825,14 @@ fn profile_specifiers_and_metadata_match_expectations() {
             .iter()
             .filter(|s| s.starts_with("node:"))
             .count(),
-        49
+        50
     );
     assert_eq!(
         lite_expected
             .iter()
             .filter(|s| s.starts_with("node:"))
             .count(),
-        48
+        49
     );
 }
 

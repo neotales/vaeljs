@@ -294,10 +294,10 @@
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
-      "vjsExpectedError": "cannot resolve `node:vm`",
-      "vjsLiteExpectedError": "Error resolving module 'node:vm'",
-      "category": "unsupported-module",
-      "reason": "Imports node:vm (Not Planned)"
+      "vjsExpectedError": "Cross-realm contexts on V8 is not supported by node:vm",
+      "vjsLiteExpectedError": "a=%21-._~%27%28%29%2A",
+      "category": "policy-divergence",
+      "reason": "V8 does not create guest realms; Lite passes the guest object case but encodes punctuation differently"
     },
     "parallel/test-stream-pipeline-queued-end-in-destroy.mjs": {
       "module": "node:stream",
@@ -417,20 +417,20 @@
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
-      "vjsExpectedError": "cannot resolve `node:vm`",
-      "vjsLiteExpectedError": "Error resolving module 'node:vm'",
+      "vjsExpectedError": "cannot resolve `internal/util`",
+      "vjsLiteExpectedError": "Error resolving module 'internal/util'",
       "category": "unsupported-module",
-      "reason": "Requires --expose-internals (internal/util) and node:vm (Not Planned)"
+      "reason": "Requires --expose-internals (internal/util)"
     },
     "parallel/test-util-types.mjs": {
       "module": "node:util/types",
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
-      "vjsExpectedError": "cannot resolve `node:vm`",
-      "vjsLiteExpectedError": "Error resolving module 'node:vm'",
+      "vjsExpectedError": "cannot resolve `internal/test/binding`",
+      "vjsLiteExpectedError": "Error resolving module 'internal/test/binding'",
       "category": "unsupported-module",
-      "reason": "Requires --expose-internals (internal/test/binding) and node:vm (Not Planned)"
+      "reason": "Requires --expose-internals (internal/test/binding)"
     },
     "parallel/test-zlib-brotli-from-string.mjs": {
       "module": "node:zlib",
