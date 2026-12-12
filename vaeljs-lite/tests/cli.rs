@@ -1,6 +1,20 @@
 //! End-to-end tests for the `vaeljs-lite` executable.
 
 #[cfg(feature = "node-compat")]
+mod node_atlas {
+    const BIN: &str = env!("CARGO_BIN_EXE_vjs-lite");
+    const PROG: &str = "vjs-lite";
+    include!("../../tests/cli/node_atlas.rs");
+}
+
+#[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+mod stdio {
+    const BIN: &str = env!("CARGO_BIN_EXE_vjs-lite");
+    const PROG: &str = "vjs-lite";
+    include!("../../tests/cli/stdio.rs");
+}
+
+#[cfg(feature = "node-compat")]
 mod script_argv {
     const BIN: &str = env!("CARGO_BIN_EXE_vjs-lite");
     include!("../../tests/cli/script_argv.rs");
@@ -60,7 +74,7 @@ fn exposes_the_lite_engine_and_the_shared_builtin() {
         "main.js",
         r#"
 console.log(Vael.engine);
-console.log(Vael.getBuiltInModulesList().length);
+console.log(Vael.getBuiltInModulesList().filter((name) => name.startsWith("vael:")).length);
 console.log(Object.isFrozen(Vael.getBuiltInModulesList()));
 console.log(typeof Vael.getBuiltInModule("vael:age"));
 console.log(typeof Vael.getBuiltInModule("age"));
@@ -124,7 +138,12 @@ console.log(typeof Vael.getBuiltInModule("vael:win32/shortcut"));
 
     let output = run(&[file.as_os_str()]);
     assert!(output.status.success(), "{}", stderr(&output));
+    let stdio_count = usize::from(cfg!(all(
+        feature = "vael-stdio",
+        not(target_arch = "wasm32")
+    )));
     let expected_count = 26
+        + stdio_count
         + usize::from(cfg!(feature = "vael-ansi"))
         + usize::from(cfg!(feature = "vael-archive"))
         + usize::from(cfg!(feature = "vael-dotenv"))

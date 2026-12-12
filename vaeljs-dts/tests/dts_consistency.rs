@@ -462,6 +462,7 @@ const LITE_SPECIFIERS: &[&str] = &[
     "vael:results",
     "vael:slices",
     "vael:ssh",
+    "vael:stdio",
     "vael:strings",
     "vael:template",
     "vael:test",
@@ -539,7 +540,6 @@ const V8_ONLY_SPECIFIERS: &[&str] = &[
     "vael:http",
     "vael:nats",
     "vael:redis",
-    "vael:stdio",
     "node:sqlite",
 ];
 
@@ -1140,6 +1140,13 @@ fn globals_and_index_match_profile_surfaces() {
     let lite_ssh = module_dts(Profile::Lite, "vael:ssh").expect("Lite vael:ssh dts");
     let v8_ssh = module_dts(Profile::V8, "vael:ssh").expect("V8 vael:ssh dts");
     assert_eq!(lite_ssh, v8_ssh, "vael:ssh shares canonical V8/Lite dts");
+
+    let lite_stdio = module_dts(Profile::Lite, "vael:stdio").expect("Lite vael:stdio dts");
+    let v8_stdio = module_dts(Profile::V8, "vael:stdio").expect("V8 vael:stdio dts");
+    assert_eq!(
+        lite_stdio, v8_stdio,
+        "vael:stdio shares canonical V8/Lite dts"
+    );
 
     let lite_node_child =
         module_dts(Profile::Lite, "node:child_process").expect("Lite node:child_process dts");

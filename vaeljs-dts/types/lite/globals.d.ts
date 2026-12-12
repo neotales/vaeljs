@@ -238,6 +238,8 @@ interface VaelBuiltInModuleMap {
   "vael:slices": typeof import("vael:slices");
   /** Built-in `vael:ssh` module object. @since 0.0.0-alpha.0 */
   "vael:ssh": typeof import("vael:ssh");
+  /** Native `vael:stdio` module object (default `vael-stdio` feature). */
+  "vael:stdio": typeof import("vael:stdio");
   /** Built-in `vael:strings` module object. @since 0.0.0-alpha.0 */
   "vael:strings": typeof import("vael:strings");
   /** Built-in `vael:template` module object. @since 0.0.0-alpha.0 */

@@ -75,6 +75,8 @@ slices = ["chars"]
 # it explicitly. It uses the same Unicode General_Category crate for the
 # JavaScript whitespace set that `String.prototype.trim` uses.
 strings = ["dep:unicode-general-category"]
+# Shared synchronous byte stream facade and bounded host input adapter.
+stdio = []
 # The shared `vael:test` ECMAScript implementation and descriptor. Zero engine
 # dependencies and zero I/O; each engine supplies output, Promise, and queue
 # hooks.

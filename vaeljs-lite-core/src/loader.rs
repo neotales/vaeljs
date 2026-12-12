@@ -228,6 +228,10 @@ pub(super) fn resolve_vael_builtin(name: &str) -> Option<&'static str> {
 }
 
 fn exact_vael_builtin(name: &str) -> Option<&'static str> {
+    #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+    if name == vaeljs_builtins::stdio::SPECIFIER {
+        return Some(vaeljs_builtins::stdio::SPECIFIER);
+    }
     #[cfg(feature = "vael-archive")]
     if name == crate::archive::SPECIFIER {
         return Some(crate::archive::SPECIFIER);
@@ -2335,6 +2339,10 @@ impl Loader for FileLoader {
         }
         if let Some(entry) = self.host_modules.find_by_specifier(name, Some(true)) {
             return Module::declare(ctx.clone(), name, entry.wrapper_source.as_str());
+        }
+        #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+        if name == vaeljs_builtins::stdio::SPECIFIER {
+            return Module::declare_def::<crate::stdio::StdioModule, _>(ctx.clone(), name);
         }
         #[cfg(feature = "node-compat")]
         if self.node_compat

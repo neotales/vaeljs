@@ -1,139 +1,15 @@
-//! Synchronous byte streams and process standard output for `vael:stdio`.
-//!
-//! The JavaScript module object is installed by [`crate::builtins`] and is
-//! exposed as `Vael.getBuiltInModule("vael:stdio")` and
-//! `import ... from "vael:stdio"`. This file registers the private host ops it
-//! calls: one validates and copies bytes or UTF-8 text, one validates a read
-//! target, one copies a byte range out of a private snapshot, and one writes to
-//! the process's own standard output or standard error.
-//!
-//! # Scope
-//!
-//! The public surface is a memory-backed `Readable` over a bounded snapshot of
-//! a `Uint8Array`, a memory-backed `Writable` over a bounded growable buffer,
-//! and two shared `Writable` instances for the current process's stdout and
-//! stderr. It is **not** Node's `stream` module, Node's `process`, or the WHATWG
-//! Streams API. There are no events, listeners, promises, `pipe`, `on`,
-//! backpressure, `Buffer` values, or encodings other than UTF-8 for string
-//! arguments. Standard input, files, the working directory, the environment,
-//! child processes, and the network are deliberately absent: this module adds
-//! no filesystem or process authority. Writing to stdout and stderr uses the
-//! same two descriptors the installed `console` already writes to, so it grants
-//! no new capability. This is not a sandbox or an isolation boundary.
-//!
-//! The API shape, the bounded in-memory reader/writer, and the code-based error
-//! reporting are informed by the MIT-licensed `vael:io` and `vael:process`
-//! modules in the NeoLiteJS project. No source code is copied from them, and no
-//! Node, Web, or NeoLiteJS compatibility is claimed.
-//!
-//! # Synchronous contract
-//!
-//! Every operation is synchronous and runs on the thread that owns the isolate.
-//! A memory stream copies at most [`MAX_BYTES`] and never touches the operating
-//! system. A host `writeSync` blocks until every byte has been accepted by the
-//! operating system or an error occurs; it does not yield to the event loop,
-//! has no timeout, and cannot be cancelled. If the consumer of the descriptor
-//! stops reading, the call can block indefinitely. There is no asynchronous or
-//! callback form in this slice, and none is faked: a future asynchronous surface
-//! will be additive, `Promise`-based, and will perform its work on a real
-//! asynchronous path rather than wrapping a blocking call in a resolved
-//! `Promise`.
-//!
-//! # Reads, writes, and partial results
-//!
-//! `Readable.readSync(target)` copies at most `target.byteLength` bytes and
-//! returns the number copied. It can copy fewer bytes than the target holds, so
-//! a caller that wants all bytes must loop until it returns `0`. Exactly `0`
-//! means end of file; end of file is not an exception. An empty target is an
-//! argument error rather than an ambiguous zero. Closing a reader makes further
-//! reads throw `VAEL_STDIO_CLOSED`.
-//!
-//! `Writable.writeSync(chunk)` accepts a `Uint8Array` or a string encoded as
-//! UTF-8 and returns the number of bytes accepted. A memory writer is
-//! all-or-nothing: it appends the entire chunk and returns its byte length, or
-//! it throws without changing the stream; it never returns a short count. A host
-//! writer performs one blocking write and returns the byte length on success. A
-//! host write that throws may already have put some bytes on the descriptor
-//! because a system write can be partially completed before failing; there is
-//! no rollback and no retry. The count is never short, so a successful call
-//! needs no retry loop. Bytes written through this module and bytes written by
-//! `console` share the same descriptor and are ordered by the calls that ran.
-//!
-//! `Writable.end()` retires the stream for writing but keeps memory-backed
-//! content readable through `toUint8Array()`; on a host writer it does not close
-//! the process descriptor. `Writable.close()` is terminal: it implies `end()`
-//! and releases memory-backed content. On a host writer it only retires this
-//! wrapper; the process descriptor stays open. Both are idempotent.
-//!
-//! # Ownership and bounds
-//!
-//! `Readable` copies the current byte range of its input view at construction,
-//! so mutating, detaching, or resizing the caller's buffer afterwards does not
-//! change the reader. `Writable` owns a copy of every appended chunk.
-//! `toUint8Array()` returns a fresh `Uint8Array` owned by the caller; changing
-//! it does not change the writer. `close()` never detaches a caller's buffer.
-//!
-//! [`MAX_BYTES`] bounds a reader's snapshot, one `writeSync` chunk, and a memory
-//! writer's retained content. A memory writer is implemented as one coalesced
-//! buffer whose capacity never exceeds [`MAX_BYTES`], rather than a chunk or
-//! record per write; an empty write retains nothing. Growing the buffer
-//! may briefly hold the old and new buffer at once. A refused copy or append is
-//! reported before any state changes. The limit is per stream: this slice has no
-//! aggregate native budget, and a `Uint8Array` returned by `toUint8Array()` is
-//! JavaScript-owned and outside it. A string argument is encoded and measured in
-//! UTF-8 bytes; the reported count is bytes, not UTF-16 code units. The
-//! JavaScript heap, V8, and the Rust allocator allocate too, so recovery from
-//! out-of-memory is not guaranteed.
-//!
-//! # Views and errors
-//!
-//! Inputs are checked through V8's internal typed-array brand and captured
-//! intrinsics, so a forged, proxied, or detached view is rejected rather than
-//! read as empty. A detached view reports `VAEL_STDIO_DETACHED`. Offset views are
-//! copied from their own byte range. Shared and resizable backing buffers are
-//! accepted because the copy runs without executing JavaScript.
-//!
-//! Range copies used by `readSync` and `toUint8Array` are made with V8's native
-//! view constructor and `copy_contents`, never with
-//! `%TypedArray%.prototype.subarray`. Replacing `Uint8Array[Symbol.species]`,
-//! `Uint8Array.prototype.constructor`, or a typed-array prototype method
-//! therefore cannot run JavaScript, receive the private snapshot buffer, or
-//! re-enter the module during a read. The wrapper's only typed-array writes use
-//! the captured intrinsic `set`, which does not consult species.
-//!
-//! A value of the wrong type throws `TypeError`. Other failures are an ordinary
-//! `Error` with `name = "StdioError"` and one stable own `code`:
-//!
-//! * `VAEL_STDIO_ARGUMENT` — an empty read target or an invalid internal
-//!   argument.
-//! * `VAEL_STDIO_DETACHED` — the view's backing store is detached.
-//! * `VAEL_STDIO_LIMIT` — the data would exceed [`MAX_BYTES`] or memory
-//!   reservation failed.
-//! * `VAEL_STDIO_CLOSED` — the stream has been closed.
-//! * `VAEL_STDIO_ENDED` — the writer has ended.
-//! * `VAEL_STDIO_NOT_MEMORY` — `toUint8Array` was called on a host writer.
-//! * `VAEL_STDIO_WRITE` — the operating-system write failed.
-//!
-//! Messages are fixed except for the operating-system error text in
-//! `VAEL_STDIO_WRITE`; they never include the rejected bytes. The host ops return
-//! a null-prototype result object instead of throwing, and the JavaScript
-//! wrapper turns it into the documented exception.
+//! Private V8 byte and host I/O operations for the shared `vael:stdio` facade.
+//! The adapter validates typed-array views natively before copying or reading.
+//! See the module declarations for the public stream and error contracts.
 
-use std::io::ErrorKind;
 use std::io::Write;
 
 use deno_core::OpState;
 use deno_core::op2;
 use deno_core::v8;
+use vaeljs_builtins::stdio::{MAX_BYTES, ReadError, Stdin};
 
 use crate::host_bridge::HostIoSinks;
-
-/// Largest number of bytes one memory-backed stream retains, and the largest
-/// single chunk accepted by `writeSync`.
-///
-/// The JavaScript module exports the same value as `MAX_BYTES`. The tests
-/// exercise the boundary, so the two constants cannot drift silently.
-pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// The stream selector passed by the JavaScript wrapper for standard output.
 const STDOUT: usize = 1;
@@ -144,23 +20,14 @@ const STDERR: usize = 2;
 #[derive(Debug)]
 struct StdioError {
     code: ErrorCode,
-    message: String,
+    message: &'static str,
 }
 
 impl StdioError {
     fn new(code: ErrorCode) -> Self {
         Self {
             code,
-            message: code.message().to_string(),
-        }
-    }
-
-    /// A write failure names the stream and the operating-system error, never
-    /// the bytes that were being written.
-    fn write(stream: Stream, source: &std::io::Error) -> Self {
-        Self {
-            code: ErrorCode::Write,
-            message: format!("cannot write to {}: {source}", stream.name()),
+            message: code.message(),
         }
     }
 }
@@ -168,7 +35,7 @@ impl StdioError {
 /// Stable failure kinds produced by the host side.
 ///
 /// The JavaScript-only codes (`VAEL_STDIO_CLOSED`, `VAEL_STDIO_ENDED`, and
-/// `VAEL_STDIO_NOT_MEMORY`) are constructed in `vael.js`; they never come from an
+/// `VAEL_STDIO_NOT_MEMORY`) are constructed in the shared facade; they never come from an
 /// op because the wrapper checks them before calling one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ErrorCode {
@@ -178,6 +45,8 @@ enum ErrorCode {
     Limit,
     Argument,
     Write,
+    Unavailable,
+    Read,
 }
 
 impl ErrorCode {
@@ -195,6 +64,8 @@ impl ErrorCode {
             Self::Limit => Some("VAEL_STDIO_LIMIT"),
             Self::Argument => Some("VAEL_STDIO_ARGUMENT"),
             Self::Write => Some("VAEL_STDIO_WRITE"),
+            Self::Unavailable => Some("VAEL_STDIO_UNAVAILABLE"),
+            Self::Read => Some("VAEL_STDIO_READ"),
         }
     }
 
@@ -205,6 +76,8 @@ impl ErrorCode {
             Self::Limit => "byte data exceeds the stdio size limit",
             Self::Argument => "invalid stdio argument",
             Self::Write => "cannot write to the standard stream",
+            Self::Unavailable => "standard input is unavailable",
+            Self::Read => "cannot read from standard input",
         }
     }
 }
@@ -217,13 +90,6 @@ enum Stream {
 }
 
 impl Stream {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Stdout => "standard output",
-            Self::Stderr => "standard error",
-        }
-    }
-
     /// Reads the selector without consulting JavaScript hooks.
     fn from_value<'s>(
         scope: &v8::PinScope<'s, '_>,
@@ -236,62 +102,27 @@ impl Stream {
         }
     }
 
-    /// Writes every byte and flushes, retrying interrupted and would-block
-    /// writes as `deno_core`'s own print op does.
-    ///
-    /// The descriptor is the process's, not a per-runtime duplicate. The loop
-    /// can spin while a nonblocking descriptor stays full, which is the
-    /// documented synchronous-blocking behaviour rather than a hidden retry
-    /// queue.
+    /// Writes every byte and flushes without exposing host error text.
     fn write_with_sinks(
         self,
         sinks: Option<&HostIoSinks>,
         bytes: &[u8],
     ) -> Result<usize, StdioError> {
-        if let Some(sinks) = sinks {
-            let result = match self {
-                Self::Stdout => sinks.write_stdout(bytes),
-                Self::Stderr => sinks.write_stderr(bytes),
-            };
-            result.map_err(|source| StdioError::write(self, &source))?;
-            return Ok(bytes.len());
-        }
-        let result = match self {
-            Self::Stdout => {
-                let stdout = std::io::stdout();
-                write_all(stdout.lock(), bytes)
-            }
-            Self::Stderr => {
-                let stderr = std::io::stderr();
-                write_all(stderr.lock(), bytes)
-            }
+        let result = match (self, sinks) {
+            (Self::Stdout, Some(sinks)) if sinks.stdout.is_some() => sinks.write_stdout(bytes),
+            (Self::Stderr, Some(sinks)) if sinks.stderr.is_some() => sinks.write_stderr(bytes),
+            (Self::Stdout, _) => write_all(std::io::stdout().lock(), bytes),
+            (Self::Stderr, _) => write_all(std::io::stderr().lock(), bytes),
         };
-        result.map_err(|source| StdioError::write(self, &source))?;
+        result.map_err(|_| StdioError::new(ErrorCode::Write))?;
         Ok(bytes.len())
     }
 }
 
 /// Writes `bytes` completely and flushes the writer.
 ///
-/// `Write::write_all` reports a would-block error instead of retrying, so the
-/// loop is explicit. A zero-length write for a non-empty buffer is treated as a
-/// hard failure rather than spinning forever.
 fn write_all(mut writer: impl Write, bytes: &[u8]) -> std::io::Result<()> {
-    let mut pending = bytes;
-    while !pending.is_empty() {
-        match writer.write(pending) {
-            Ok(0) => {
-                return Err(std::io::Error::new(
-                    ErrorKind::WriteZero,
-                    "the stream accepted no bytes",
-                ));
-            }
-            Ok(written) => pending = &pending[written..],
-            Err(error) if error.kind() == ErrorKind::WouldBlock => std::thread::yield_now(),
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
+    writer.write_all(bytes)?;
     writer.flush()
 }
 
@@ -511,7 +342,7 @@ fn set_failure<'s>(
     if let Some(code) = error.code.as_str() {
         set_string(scope, object, "code", code);
     }
-    set_string(scope, object, "message", &error.message);
+    set_string(scope, object, "message", error.message);
 }
 
 /// Wraps a Rust byte vector as a `Uint8Array` that owns its backing store.
@@ -607,7 +438,6 @@ fn op_vael_stdio_view_length<'s, 'i>(
     number_outcome(scope, result)
 }
 
-/// Validates a chunk and writes it to the current process's stdout or stderr.
 /// Copies a byte range into a fresh `Uint8Array`.
 ///
 /// `Readable.readSync` uses this on its private snapshot and `toUint8Array` uses
@@ -632,6 +462,7 @@ fn op_vael_stdio_slice<'s, 'i>(
     copy_outcome(scope, result)
 }
 
+/// Validates a chunk and writes it to the configured stdout or stderr.
 #[op2]
 fn op_vael_stdio_write<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
@@ -648,13 +479,43 @@ fn op_vael_stdio_write<'s, 'i>(
     number_outcome(scope, result)
 }
 
+/// Validates the full view before checking for or consuming host input.
+#[op2]
+fn op_vael_stdio_read<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &OpState,
+    value: v8::Local<'s, v8::Value>,
+) -> v8::Local<'s, v8::Value> {
+    let result = (|| {
+        let length = checked_view(scope, value)?.length;
+        if length == 0 {
+            return Err(StdioError::new(ErrorCode::Argument));
+        }
+        if length > MAX_BYTES {
+            return Err(StdioError::new(ErrorCode::Limit));
+        }
+        let reader = state
+            .try_borrow::<Stdin>()
+            .ok_or_else(|| StdioError::new(ErrorCode::Unavailable))?;
+        reader.read(length).map_err(|error| {
+            StdioError::new(match error {
+                ReadError::Limit => ErrorCode::Limit,
+                ReadError::Empty => ErrorCode::Argument,
+                ReadError::Read => ErrorCode::Read,
+            })
+        })
+    })();
+    copy_outcome(scope, result)
+}
+
 deno_core::extension!(
     vaeljs_stdio,
     ops = [
         op_vael_stdio_copy,
         op_vael_stdio_view_length,
         op_vael_stdio_slice,
-        op_vael_stdio_write
+        op_vael_stdio_write,
+        op_vael_stdio_read
     ],
     docs = "Synchronous byte-copy, range-copy, and process-standard-stream ops behind `Vael.getBuiltInModule(\"vael:stdio\")`."
 );

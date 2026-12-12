@@ -6,6 +6,21 @@
 
 use vaeljs_lite_core::Runtime;
 
+#[cfg(not(all(feature = "vael-stdio", not(target_arch = "wasm32"))))]
+#[test]
+fn stdio_absent_when_disabled() {
+    run(r#"
+        if (Vael.getBuiltInModulesList().includes("vael:stdio")) throw new Error("listed");
+        if (Vael.getBuiltInModule("vael:stdio") !== undefined) throw new Error("registered");
+        for (const spec of ["vael:stdio", "VAEL:stdio"]) {
+            let loaded = false;
+            try { await import(spec); loaded = true; } catch {}
+            if (loaded) throw new Error("importable");
+        }
+        "#)
+    .unwrap();
+}
+
 fn run(source: &str) -> Result<(), vaeljs_lite_core::Error> {
     let mut runtime = Runtime::new().expect("runtime");
     runtime.run_source("memory.js", source)
@@ -132,6 +147,9 @@ fn expected_list() -> String {
     }
     if cfg!(feature = "vael-ssh") {
         entries.push(r#""vael:ssh""#);
+    }
+    if cfg!(all(feature = "vael-stdio", not(target_arch = "wasm32"))) {
+        entries.push(r#""vael:stdio""#);
     }
     if cfg!(feature = "vael-strings") {
         entries.push(r#""vael:strings""#);

@@ -705,7 +705,7 @@ mod tests {
     #[test]
     fn indexes_lite_profile_modules() {
         let index = DtsIndex::build(Profile::Lite);
-        assert_eq!(index.vael_specifiers().count(), 63);
+        assert_eq!(index.vael_specifiers().count(), 64);
         let supported = vaeljs_node_core::canonical::SUPPORTED_LITE_NODE_MODULES;
         let node_set: BTreeSet<&str> = index.node_specifiers().collect();
         assert_eq!(node_set, supported.iter().copied().collect());

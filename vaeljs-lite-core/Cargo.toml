@@ -28,7 +28,7 @@ categories = ["compilers", "web-programming"]
 # what the command advertises. Cargo features are additive and unify across the
 # dependency graph: a feature is present whenever any dependent enables it.
 # Selection is compile-time surface selection, not a sandbox.
-default = ["timers", "intl-segmenter", "vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-concurrency", "vael-console", "vael-crypto", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-fs", "vael-html", "vael-keepass", "vael-linux", "vael-os", "vael-os-facades", "vael-path", "vael-resilience", "vael-results", "vael-slices", "vael-ssh", "vael-strings", "vael-template", "vael-test", "vael-unix", "vael-uuid", "vael-win32", "node-compat", "typescript", "remote", "npm"]
+default = ["timers", "intl-segmenter", "vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-concurrency", "vael-console", "vael-crypto", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-fs", "vael-html", "vael-keepass", "vael-linux", "vael-os", "vael-os-facades", "vael-path", "vael-resilience", "vael-results", "vael-slices", "vael-ssh", "vael-stdio", "vael-strings", "vael-template", "vael-test", "vael-unix", "vael-uuid", "vael-win32", "node-compat", "typescript", "remote", "npm"]
 # Pure-Rust `Intl.Segmenter` (UAX #29 grapheme/word/sentence boundaries) on
 # `globalThis.Intl`. No ICU/CLDR data and no C dependency; works on `wasm32`.
 # `--no-default-features` leaves `Intl` untouched (QuickJS has no built-in
@@ -137,6 +137,8 @@ vael-slices = ["dep:vaeljs-builtins", "vaeljs-builtins/slices", "vael-chars"]
 # list entry. This enables `vaeljs-std/ssh` (and `neotales-ssh`);
 # `--no-default-features` keeps all of them out.
 vael-ssh = ["dep:vaeljs-std", "vaeljs-std/ssh"]
+# Native synchronous byte streams; no reactor, Node, or npm dependency.
+vael-stdio = ["dep:vaeljs-builtins", "vaeljs-builtins/stdio"]
 # The shared `strings` Rust logic, native registry object, native module
 # declaration, and introspection list entry. This enables the optional
 # `vaeljs-builtins` dependency and its `strings` module.

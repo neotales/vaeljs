@@ -881,7 +881,15 @@ fn build_vael_shim() -> String {
         } else {
             marker_pos
         };
-        if let Some(replacement) = substitute_vael_token(&src[token_start..token_end]) {
+        let token = &src[token_start..token_end];
+        let replacement = match token {
+            "__VAEL_STDIO_FACTORY__" => Some(Cow::Borrowed(vaeljs_builtins::stdio::FACTORY_SOURCE)),
+            "__VAEL_STDIO_MAX_BYTES__" => {
+                Some(Cow::Owned(vaeljs_builtins::stdio::MAX_BYTES.to_string()))
+            }
+            _ => substitute_vael_token(token),
+        };
+        if let Some(replacement) = replacement {
             shim.push_str(&src[cursor..token_start]);
             shim.push_str(&replacement);
             cursor = token_end;
@@ -1333,7 +1341,7 @@ const SSH_MODULE: &str = include_str!("builtins/ssh.esm.js");
 /// Only `vael:stdio` resolves to this URL. It is the canonical and only module
 /// specifier for this built-in, so the engine caches one module instance for
 /// every importer. It is not a `file:` URL and is never read from disk.
-pub(crate) const STDIO_SPECIFIER: &str = "vael:stdio";
+pub(crate) use vaeljs_builtins::stdio::SPECIFIER as STDIO_SPECIFIER;
 
 /// The ECMAScript module source served for [`STDIO_SPECIFIER`].
 ///

@@ -144,7 +144,7 @@ http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
-vaeljs-builtins = { workspace = true, features = ["assert", "console", "fs", "os", "path", "test", "uuid"] }
+vaeljs-builtins = { workspace = true, features = ["assert", "console", "fs", "os", "path", "stdio", "test", "uuid"] }
 vaeljs-dbapi = { workspace = true, optional = true }
 rusqlite = { version = "0.43.0", default-features = false, features = ["cache", "column_metadata", "column_decltype", "hooks", "limits"], optional = true }
 vaeljs-manifest.workspace = true

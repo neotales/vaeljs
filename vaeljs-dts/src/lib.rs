@@ -11,12 +11,12 @@
 //!
 //! * [`Profile::V8`] targets the full `vjs` (`vaeljs`) binary (`Vael.engine === "vael"`,
 //!   `console.{log,debug,info,warn,error}`, 72 `vael:*` built-in modules — 69 default
-//!   plus 3 opt-in messaging modules — and 49 `node:*` compatibility modules — 121
+//!   plus 3 opt-in messaging modules — and 50 `node:*` compatibility modules — 122
 //!   modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   63 `vael:*` built-in modules, and 48 `node:*` compatibility modules —
-//!   111 default native modules. `node:http2` has no wire transport on Lite).
+//!   64 `vael:*` built-in modules, and 49 `node:*` compatibility modules —
+//!   113 default native modules. `node:http2` has no wire transport on Lite).
 
 //!
 //! # Example
@@ -48,11 +48,11 @@ use std::path::{Component, Path, PathBuf};
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
     /// methods, 72 `vael:*` built-ins — 69 default + 3 opt-in messaging — and
-    /// 49 `node:*` compatibility modules — 121 modules total).
+    /// 50 `node:*` compatibility modules — 122 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 63 `vael:*` built-ins, and 48
-    /// `node:*` compatibility modules — 111 default native modules).
+    /// `console.{log,debug,info,warn,error}`, 64 `vael:*` built-ins, and 49
+    /// `node:*` compatibility modules — 113 default native modules).
     Lite,
 }
 
@@ -1183,6 +1183,11 @@ const LITE_FILES: &[DtsFile] = &[
         path: "vael/ssh.d.ts",
         specifier: Some("vael:ssh"),
         content: VAEL_SSH_DTS,
+    },
+    DtsFile {
+        path: "vael/stdio.d.ts",
+        specifier: Some("vael:stdio"),
+        content: VAEL_STDIO_DTS,
     },
     DtsFile {
         path: "vael/strings.d.ts",
@@ -2330,7 +2335,14 @@ const SSH_EXPORTS: ModuleExports = ModuleExports {
 
 const STDIO_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:stdio",
-    exports: &["MAX_BYTES", "Readable", "Writable", "stdout", "stderr"],
+    exports: &[
+        "MAX_BYTES",
+        "Readable",
+        "Writable",
+        "stdin",
+        "stdout",
+        "stderr",
+    ],
     has_default: false,
 };
 
@@ -4181,6 +4193,7 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     RESULTS_EXPORTS,
     SLICES_EXPORTS,
     SSH_EXPORTS,
+    STDIO_EXPORTS,
     STRINGS_EXPORTS,
     TEMPLATE_EXPORTS,
     TEST_EXPORTS,
