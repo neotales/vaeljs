@@ -335,16 +335,16 @@ if (importedMigrate) throw new Error("vael:db/migrate was importable while disab
 
 #[test]
 #[cfg(feature = "node-compat")]
-fn node_compat_is_present_when_enabled_and_stays_isolated_from_vael_registry() {
+fn node_compat_exposes_canonical_modules_in_the_vael_registry() {
     run(r#"
 const list = Vael.getBuiltInModulesList();
-if (list.some((spec) => spec.startsWith("node:"))) {
-    throw new Error(`node:* leaked into Vael.getBuiltInModulesList(): ${JSON.stringify(list)}`);
-}
-if (Vael.getBuiltInModule("node:path") !== undefined) {
-    throw new Error("Vael.getBuiltInModule(\"node:path\") must return undefined");
-}
 const nodePath = await import("node:path");
+if (!list.includes("node:path") || Vael.getBuiltInModule("node:path") !== nodePath.default) {
+    throw new Error("Vael must list node:path and return its ESM default");
+}
+if (list.includes("path") || Vael.getBuiltInModule("path") !== undefined) {
+    throw new Error("The bare path alias must not appear in the Vael registry");
+}
 if (nodePath.posix.join("a", "b") !== "a/b") {
     throw new Error("node:path failed");
 }

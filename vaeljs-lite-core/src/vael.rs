@@ -2889,7 +2889,32 @@ fn get_builtin<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> 
         return Err(Exception::throw_type(&ctx, "module name must be a string"));
     }
     let name = JsString::from_value(value)?.to_string()?;
+    #[cfg(feature = "node-compat")]
+    if name.starts_with("node:") {
+        let listed = ctx
+            .userdata::<VaelState>()
+            .is_some_and(|state| state.list_entries.borrow().iter().any(|spec| spec == &name));
+        if listed {
+            return crate::node_compat::process_get_builtin(&ctx)?.call((name,));
+        }
+        return Ok(Value::new_undefined(ctx));
+    }
     Ok(resolve_builtin(&ctx, &name)?.unwrap_or_else(|| Value::new_undefined(ctx.clone())))
+}
+
+/// Adds the same enabled specifiers as the Node loader, without running lazy factories.
+#[cfg(feature = "node-compat")]
+pub(super) fn register_node_builtins(ctx: &Ctx<'_>) -> Result<()> {
+    let state = ctx
+        .userdata::<VaelState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    state.list_entries.borrow_mut().extend(
+        vaeljs_node_core::canonical::SUPPORTED_LITE_NODE_MODULES
+            .iter()
+            .filter(|spec| crate::node_compat::resolve_specifier(spec).is_some())
+            .map(ToString::to_string),
+    );
+    rebuild_builtin_list(ctx, &state)
 }
 
 /// Returns the list of built-in `vael:*` specifiers active for a runtime
@@ -3117,13 +3142,7 @@ pub(super) fn register_host_module<'js>(
         }
     }
     if added {
-        let entries = state.list_entries.borrow();
-        let next_list = Array::new(ctx.clone())?;
-        for (idx, item) in entries.iter().enumerate() {
-            next_list.set(idx, item.as_str())?;
-        }
-        freeze(ctx, next_list.as_object())?;
-        *state.list.borrow_mut() = Persistent::save(ctx, next_list);
+        rebuild_builtin_list(ctx, &state)?;
     }
     Ok(())
 }
@@ -3147,20 +3166,35 @@ pub(super) fn disable_builtins<'js>(ctx: &Ctx<'js>, blocked: &[String]) -> Resul
     for spec in blocked {
         blocked_set.insert(spec.clone());
         let before = entries.len();
-        entries.retain(|existing| existing != spec);
+        entries.retain(|existing| {
+            if existing == spec {
+                return false;
+            }
+            #[cfg(feature = "node-compat")]
+            if crate::node_compat::resolve_specifier(existing).is_some_and(|name| name == spec) {
+                return false;
+            }
+            true
+        });
         if entries.len() != before {
             changed = true;
         }
     }
     drop(blocked_set);
+    drop(entries);
     if changed {
-        let next_list = Array::new(ctx.clone())?;
-        for (idx, item) in entries.iter().enumerate() {
-            next_list.set(idx, item.as_str())?;
-        }
-        freeze(ctx, next_list.as_object())?;
-        *state.list.borrow_mut() = Persistent::save(ctx, next_list);
+        rebuild_builtin_list(ctx, &state)?;
     }
+    Ok(())
+}
+
+fn rebuild_builtin_list(ctx: &Ctx<'_>, state: &VaelState) -> Result<()> {
+    let next_list = Array::new(ctx.clone())?;
+    for (idx, item) in state.list_entries.borrow().iter().enumerate() {
+        next_list.set(idx, item.as_str())?;
+    }
+    freeze(ctx, next_list.as_object())?;
+    *state.list.borrow_mut() = Persistent::save(ctx, next_list);
     Ok(())
 }
 

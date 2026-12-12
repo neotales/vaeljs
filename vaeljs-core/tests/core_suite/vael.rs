@@ -168,7 +168,7 @@ const list = Vael.getBuiltInModulesList();
 const expected = __EXPECTED_LIST__;
 
 if (Vael.engine !== "vael") throw new Error(`engine: ${Vael.engine}`);
-if (JSON.stringify(list) !== JSON.stringify(expected)) {
+if (JSON.stringify(list.filter((s) => !s.startsWith("node:"))) !== JSON.stringify(expected)) {
     throw new Error(`unexpected list: ${JSON.stringify(list)}`);
 }
 if (Vael.getBuiltInModulesList() !== list) {
@@ -204,7 +204,9 @@ for (const attempt of attempts) {
     }
     if (!threw) throw new Error("a mutation attempt did not throw TypeError");
 }
-if (JSON.stringify(list) !== JSON.stringify(expected)) throw new Error("list changed");
+if (JSON.stringify(list.filter((s) => !s.startsWith("node:"))) !== JSON.stringify(expected)) {
+    throw new Error("list changed");
+}
 "#;
     run_js(&source.replace("__EXPECTED_LIST__", &expected_specifiers()));
 }
@@ -216,13 +218,14 @@ fn every_listed_specifier_resolves_to_one_importable_module() {
 const list = Vael.getBuiltInModulesList();
 
 for (const specifier of list) {
-    if (typeof specifier !== "string" || !specifier.startsWith("vael:")) {
+    if (typeof specifier !== "string" || !/^(vael|node):/.test(specifier)) {
         throw new Error(`not a canonical specifier: ${String(specifier)}`);
     }
     if (Vael.getBuiltInModule(specifier) === undefined) {
         throw new Error(`registry is missing ${specifier}`);
     }
-    if (import.meta.resolve(specifier) !== specifier) {
+    const canonical = specifier === "node:sys" ? "node:util" : specifier;
+    if (import.meta.resolve(specifier) !== canonical) {
         throw new Error(`${specifier} did not resolve to itself`);
     }
     const namespace = await import(specifier);
@@ -231,11 +234,32 @@ for (const specifier of list) {
     }
 }
 
-for (const name of ["node:test", "node:fs", "node:path", "node:os", "fs", "process", "version"]) {
+for (const name of ["node:unknown", "NODE:fs", "fs", "process", "version"]) {
     if (list.includes(name)) throw new Error(`list claims ${name}`);
     if (Vael.getBuiltInModule(name) !== undefined) {
         throw new Error(`registry returns a module for ${name}`);
     }
+}
+"#,
+    );
+}
+
+#[test]
+#[cfg(not(feature = "node-compat"))]
+fn v8_node_compat_is_absent_when_feature_is_disabled() {
+    run_js(
+        r#"
+if (Vael.getBuiltInModulesList().some((s) => s.startsWith("node:"))) throw new Error("node: leaked");
+for (const spec of ["node:path", "node:fs", "node:process", "node:events", "node:timers", "node:zlib"]) {
+    if (Vael.getBuiltInModule(spec) !== undefined) throw new Error(`registry exposed ${spec}`);
+    let imported = false;
+    try {
+        await import(spec);
+        imported = true;
+    } catch (error) {
+        if (!String(error).includes("Node.js built-in")) throw error;
+    }
+    if (imported) throw new Error(`loader exposed ${spec}`);
 }
 "#,
     );
@@ -248,7 +272,8 @@ fn bare_registry_names_are_not_importable() {
 // Every name behind a canonical specifier is also a bare string. None of the
 // bare forms is a built-in module: the loader must reject them and the registry
 // must not expose them. This is the negative half of the canonical-only rule.
-const names = Vael.getBuiltInModulesList().map((specifier) => specifier.slice("vael:".length));
+const names = Vael.getBuiltInModulesList()
+    .filter((s) => s.startsWith("vael:")).map((s) => s.slice("vael:".length));
 
 for (const name of names) {
     if (Vael.getBuiltInModule(name) !== undefined) {

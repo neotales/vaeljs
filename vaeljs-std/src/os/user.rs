@@ -635,10 +635,11 @@ mod win_impl {
     };
     use windows_sys::Win32::Security::{
         GetTokenInformation, IsValidSid, LookupAccountNameW, LookupAccountSidW, PSID,
-        SID_AND_ATTRIBUTES, SID_NAME_USE, SidTypeAlias, SidTypeGroup, SidTypeUser,
-        SidTypeWellKnownGroup, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS,
-        TOKEN_PRIMARY_GROUP, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenGroups,
-        TokenPrimaryGroup, TokenUser,
+        SID_AND_ATTRIBUTES, SID_NAME_USE, SidTypeAlias as SID_TYPE_ALIAS,
+        SidTypeGroup as SID_TYPE_GROUP, SidTypeUser as SID_TYPE_USER,
+        SidTypeWellKnownGroup as SID_TYPE_WELL_KNOWN_GROUP, TOKEN_ELEVATION, TOKEN_GROUPS,
+        TOKEN_INFORMATION_CLASS, TOKEN_PRIMARY_GROUP, TOKEN_QUERY, TOKEN_USER, TokenElevation,
+        TokenGroups, TokenPrimaryGroup, TokenUser,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -872,9 +873,14 @@ mod win_impl {
         })
     }
 
-    fn lookup_account_by_name(
-        name: &str,
-    ) -> Result<Option<(String, String, Option<String>, SID_NAME_USE)>, UserError> {
+    struct Account {
+        name: String,
+        sid: String,
+        domain: Option<String>,
+        kind: SID_NAME_USE,
+    }
+
+    fn lookup_account_by_name(name: &str) -> Result<Option<Account>, UserError> {
         if name.contains('\0') {
             return Err(UserError::InvalidInput("name must not contain NUL bytes"));
         }
@@ -937,12 +943,15 @@ mod win_impl {
         // Canonical account name via `LookupAccountSidW` so short name is normalized.
         let (canonical_name, canonical_dom, _) = unsafe { lookup_account_sid(psid) }?;
         let domain = canonical_dom.or_else(|| (!dom.is_empty()).then_some(dom));
-        Ok(Some((canonical_name, sid_str, domain, use_kind)))
+        Ok(Some(Account {
+            name: canonical_name,
+            sid: sid_str,
+            domain,
+            kind: use_kind,
+        }))
     }
 
-    fn lookup_account_by_sid_str(
-        sid_text: &str,
-    ) -> Result<Option<(String, String, Option<String>, SID_NAME_USE)>, UserError> {
+    fn lookup_account_by_sid_str(sid_text: &str) -> Result<Option<Account>, UserError> {
         if sid_text.contains('\0') {
             return Err(UserError::InvalidInput("SID must not contain NUL bytes"));
         }
@@ -956,7 +965,12 @@ mod win_impl {
         let _guard = LocalFreeGuard(psid);
         let sid_str = unsafe { sid_to_string(psid) }?;
         let (name, domain, use_kind) = unsafe { lookup_account_sid(psid) }?;
-        Ok(Some((name, sid_str, domain, use_kind)))
+        Ok(Some(Account {
+            name,
+            sid: sid_str,
+            domain,
+            kind: use_kind,
+        }))
     }
 
     pub(super) fn lookup(key: LookupKey<'_>) -> Result<Option<OsUser>, UserError> {
@@ -968,29 +982,27 @@ mod win_impl {
         } else {
             lookup_account_by_name(name)?
         };
-        let Some((account_name, sid_str, domain, use_kind)) = found else {
+        let Some(account) = found else {
             return Ok(None);
         };
-        // Win32 SID_NAME_USE constants use PascalCase.
-        #[allow(non_upper_case_globals)]
-        let is_user = matches!(use_kind, SidTypeUser | SidTypeWellKnownGroup);
+        let is_user = matches!(account.kind, SID_TYPE_USER | SID_TYPE_WELL_KNOWN_GROUP);
         if !is_user {
             return Ok(None);
         }
 
         // Enrich with current user's home/primaryGroup if this resolves to current user.
         if let Ok(cur) = current()
-            && cur.sid.as_deref() == Some(sid_str.as_str())
+            && cur.sid.as_deref() == Some(account.sid.as_str())
         {
             return Ok(Some(cur));
         }
 
         Ok(Some(OsUser {
-            username: account_name,
+            username: account.name,
             uid: None,
             gid: None,
-            sid: Some(sid_str),
-            domain,
+            sid: Some(account.sid),
+            domain: account.domain,
             full_name: None,
             home_dir: None,
             shell: None,
@@ -1007,23 +1019,21 @@ mod win_impl {
         } else {
             lookup_account_by_name(name)?
         };
-        let Some((account_name, sid_str, domain, use_kind)) = found else {
+        let Some(account) = found else {
             return Ok(None);
         };
-        // Win32 SID_NAME_USE constants use PascalCase.
-        #[allow(non_upper_case_globals)]
         let is_group = matches!(
-            use_kind,
-            SidTypeGroup | SidTypeAlias | SidTypeWellKnownGroup
+            account.kind,
+            SID_TYPE_GROUP | SID_TYPE_ALIAS | SID_TYPE_WELL_KNOWN_GROUP
         );
         if !is_group {
             return Ok(None);
         }
         Ok(Some(OsGroup {
-            name: account_name,
+            name: account.name,
             gid: None,
-            sid: Some(sid_str),
-            domain,
+            sid: Some(account.sid),
+            domain: account.domain,
         }))
     }
 

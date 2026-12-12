@@ -360,6 +360,36 @@ declare module "node:process" {
     readonly fd: number;
     /** Whether the stream is connected to an interactive terminal (TTY). @since 0.0.0-alpha.2 */
     readonly isTTY?: boolean;
+    /**
+     * Color depth in bits; available when connected to a TTY.
+     *
+     * @example
+     * ```ts
+     * import { stdout } from "node:process";
+     * console.log(stdout.getColorDepth?.());
+     * ```
+     */
+    getColorDepth?(env?: Record<string, string | undefined>): number;
+    /**
+     * Whether at least `count` colors are supported; available on a TTY.
+     *
+     * @example
+     * ```ts
+     * import { stdout } from "node:process";
+     * console.log(stdout.hasColors?.(256));
+     * ```
+     */
+    hasColors?(count?: number, env?: Record<string, string | undefined>): boolean;
+    /**
+     * Whether at least 16 colors are supported with the given environment.
+     *
+     * @example
+     * ```ts
+     * import { stdout } from "node:process";
+     * console.log(stdout.hasColors?.({ TERM: "dumb" }));
+     * ```
+     */
+    hasColors?(env?: Record<string, string | undefined>): boolean;
     /** Terminal column width when `isTTY` is `true`. @since 0.0.0-alpha.2 */
     readonly columns?: number;
     /** Terminal row height when `isTTY` is `true`. @since 0.0.0-alpha.2 */
@@ -447,6 +477,8 @@ declare module "node:process" {
    * @since 0.0.0-alpha.2
    */
   export interface ProcessObject {
+    /** The Node process brand (`Object.prototype.toString.call(process)`). */
+    readonly [Symbol.toStringTag]: "process";
     /** Command-line arguments passed to the runtime. @since 0.0.0-alpha.0 */
     readonly argv: typeof argv;
     /** Original value of `argv[0]` passed at startup. @since 0.0.0-alpha.2 */

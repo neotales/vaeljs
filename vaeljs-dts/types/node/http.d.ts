@@ -277,6 +277,8 @@ declare module "node:http" {
     readonly trailers: Record<string, string | undefined>;
     /** Parsed HTTP trailers with array values. @since 0.0.0-alpha.2 */
     readonly trailersDistinct: Record<string, string[]>;
+    /** `true` on an HTTP/1 request passed to a server's `"upgrade"` listener. */
+    readonly upgrade?: boolean;
     /** Request URL path and query string on server requests. @since 0.0.0-alpha.2 */
     url?: string;
     /** Whether the stream is currently readable. @since 0.0.0-alpha.2 */
@@ -1684,7 +1686,7 @@ declare module "node:http" {
      */
     close(callback?: (err?: Error) => void): this;
     /**
-     * Immediately close all connected sockets.
+     * Immediately close all HTTP connections, leaving upgraded sockets open.
      *
      * @example
      * ```ts
@@ -1764,6 +1766,26 @@ declare module "node:http" {
      */
     unref(): this;
     /**
+     * Take ownership of a socket after a bodyless HTTP/1.1 protocol upgrade request.
+     * `head` contains bytes already read beyond the headers and can be empty.
+     * With no upgrade listener, the server closes the connection.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * const server = createServer();
+     * server.on("upgrade", (_req, socket) => {
+     *   socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+     * });
+     * ```
+     */
+    on(eventName: "upgrade", listener: (
+      req: IncomingMessage,
+      socket: import("node:net").Socket,
+      head: import("node:buffer").Buffer,
+    ) => void): this;
+    /**
      * Register an event listener.
      *
      * @example
@@ -1776,6 +1798,25 @@ declare module "node:http" {
      * @since 0.0.0-alpha.2
      */
     on(eventName: string | symbol, listener: (...args: any[]) => void): this;
+    /**
+     * Register a one-time HTTP/1.1 protocol upgrade listener.
+     *
+     * @example
+     * ```ts
+     * import { createServer } from "node:http";
+     *
+     * const server = createServer();
+     * server.once("upgrade", (_req, socket, head) => {
+     *   console.log("Buffered bytes:", head.length);
+     *   socket.destroy();
+     * });
+     * ```
+     */
+    once(eventName: "upgrade", listener: (
+      req: IncomingMessage,
+      socket: import("node:net").Socket,
+      head: import("node:buffer").Buffer,
+    ) => void): this;
     /**
      * Register a one-time event listener.
      *

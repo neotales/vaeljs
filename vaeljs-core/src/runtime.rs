@@ -16,7 +16,7 @@
 //!
 //! The type is not `Send` and must be used from the thread that created it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -558,6 +558,32 @@ impl WorkerEnvData {
 }
 /// Unwind grace added once when V8's near-heap-limit callback fires.
 const V8_OOM_UNWIND_GRACE_BYTES: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    // Runtime construction runs synchronously on the isolate thread and does
+    // not execute guest code or call back into the Vael embedder.
+    static DENO_BOOTSTRAP_HEAP_LIMIT_REACHED: Cell<bool> = const { Cell::new(false) };
+}
+
+extern "C" fn deno_bootstrap_near_heap_limit(
+    _data: *mut std::ffi::c_void,
+    current_limit: usize,
+    _initial_limit: usize,
+) -> usize {
+    if DENO_BOOTSTRAP_HEAP_LIMIT_REACHED.replace(true) {
+        current_limit
+    } else {
+        current_limit.saturating_add(V8_OOM_UNWIND_GRACE_BYTES)
+    }
+}
+
+fn install_deno_bootstrap_heap_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_, ()>,
+    template: v8::Local<'s, v8::ObjectTemplate>,
+) -> v8::Local<'s, v8::ObjectTemplate> {
+    scope.add_near_heap_limit_callback(deno_bootstrap_near_heap_limit, std::ptr::null_mut());
+    template
+}
 
 static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -1890,15 +1916,53 @@ impl Runtime {
         let effective_memory_limit = host_config.memory_limit.map(effective_v8_memory_limit);
         let create_params = effective_memory_limit
             .map(|effective_limit| v8::Isolate::create_params().heap_limits(0, effective_limit));
-        let js = {
+        let js_result = {
             let _guard = driver.enter();
-            JsRuntime::new(DenoRuntimeOptions {
+            if effective_memory_limit.is_some() {
+                // Deno compiles its own sources inside try_new, before Vael
+                // can install the usual terminating callback. V8 only gives
+                // old space ~2 MiB at the 8 MiB floor; GC timing can make
+                // that phase hit the limit. Let trusted bootstrap unwind
+                // normally (Deno expects its own scripts to complete), then
+                // reject the runtime, never running guest code on the grace.
+                DENO_BOOTSTRAP_HEAP_LIMIT_REACHED.set(false);
+                extensions.push(deno_core::Extension {
+                    name: "vaeljs_bootstrap_heap_guard",
+                    global_template_middleware: Some(install_deno_bootstrap_heap_callback),
+                    ..Default::default()
+                });
+            }
+            let result = JsRuntime::try_new(DenoRuntimeOptions {
                 module_loader: Some(module_loader),
                 extensions,
                 create_params,
                 validate_import_attributes_cb: Some(Box::new(validate_import_attributes)),
                 ..Default::default()
-            })
+            });
+            let result = result.map(|mut js| {
+                if effective_memory_limit.is_some() {
+                    js.v8_isolate()
+                        .remove_near_heap_limit_callback(deno_bootstrap_near_heap_limit, 0);
+                }
+                js
+            });
+            if effective_memory_limit.is_some() && DENO_BOOTSTRAP_HEAP_LIMIT_REACHED.replace(false)
+            {
+                drop(result);
+                Err(Error::MemoryLimitExceeded)
+            } else {
+                result.map_err(Error::Core)
+            }
+        };
+        let js = match js_result {
+            Ok(js) => js,
+            Err(error) => {
+                // Match Runtime::drop: construction may be called from within
+                // another Tokio runtime, where blocking on shutdown can panic.
+                ops.shutdown_background();
+                driver.shutdown_background();
+                return Err(error);
+            }
         };
         let exit_state = Rc::new(RefCell::new(ProcessExitState::default()));
         let callbacks = SharedHostCallbackRegistry::new(host_config.marshal_limits);
@@ -2027,7 +2091,6 @@ impl Runtime {
             } else {
                 Ok(())
             };
-            remove_host_module_hook(js);
             host_reg_result?;
             disable_result?;
             #[cfg(feature = "node-compat")]
@@ -2060,6 +2123,7 @@ impl Runtime {
                     enable_cjs,
                     node_globals && node_compat,
                     host_config.memory_limit,
+                    &host_config.blocked_builtins,
                 )
                 .map_err(Error::NativeBuiltins)?;
                 #[cfg(feature = "vael-db")]
@@ -2070,6 +2134,7 @@ impl Runtime {
                     }),
                 );
             }
+            remove_builtin_registry_hooks(js);
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             if let Some(termination) = runtime_termination.as_ref()
                 && let Some(hook) = crate::node_compat::web_fetch_cancel_hook(js)
@@ -3077,16 +3142,18 @@ fn disable_vael_builtins(js: &mut JsRuntime, blocked: &[String]) -> Result<(), E
     Ok(())
 }
 
-/// Removes the temporary `__vaelRegisterHostModule` and `__vaelDisableBuiltIn`
-/// hooks from `globalThis`.
-fn remove_host_module_hook(js: &mut JsRuntime) {
+/// Removes all temporary built-in registry hooks from `globalThis`.
+fn remove_builtin_registry_hooks(js: &mut JsRuntime) {
     deno_core::scope!(scope, js);
     let global = scope.get_current_context().global(scope);
-    if let Some(hook_key) = v8::String::new(scope, "__vaelRegisterHostModule") {
-        let _ = global.delete(scope, hook_key.into());
-    }
-    if let Some(disable_key) = v8::String::new(scope, "__vaelDisableBuiltIn") {
-        let _ = global.delete(scope, disable_key.into());
+    for name in [
+        "__vaelRegisterHostModule",
+        "__vaelDisableBuiltIn",
+        "__vaelRegisterNodeBuiltIns",
+    ] {
+        if let Some(key) = v8::String::new(scope, name) {
+            let _ = global.delete(scope, key.into());
+        }
     }
 }
 
@@ -3651,6 +3718,58 @@ fn cjs_should_install(policy: &crate::npm_cjs::NpmCjsPolicy) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[test]
+    fn node_registry_respects_worker_builtin_policy() {
+        let mut runtime = super::Runtime::with_options(
+            super::RuntimeOptions::new()
+                .with_worker_host(true)
+                .with_blocked_builtins(vec!["node:fs".into(), "node:util".into()]),
+        )
+        .unwrap();
+        runtime
+            .run_source(
+                "node-registry-blocked-worker.mjs",
+                r#"
+                import assert from "node:assert/strict";
+                import process from "node:process";
+                import path from "node:path";
+                import { Worker } from "node:worker_threads";
+
+                assert.equal(Vael.getBuiltInModule("node:path"), path);
+                assert.equal(Vael.getBuiltInModule("node:path"), process.getBuiltinModule("node:path"));
+                for (const spec of ["node:fs", "node:util", "node:sys"]) {
+                    assert.equal(Vael.getBuiltInModule(spec), undefined);
+                    assert.ok(!Vael.getBuiltInModulesList().includes(spec));
+                    await assert.rejects(import(spec));
+                }
+
+                const child = new Worker(`
+                    import path from "node:path";
+                    import process from "node:process";
+                    import { parentPort } from "node:worker_threads";
+                    const list = Vael.getBuiltInModulesList();
+                    parentPort.postMessage(
+                        list.includes("node:path") &&
+                        Vael.getBuiltInModule("node:path") === path &&
+                        path === process.getBuiltinModule("node:path") &&
+                        ["node:fs", "node:util", "node:sys", "fs"].every(
+                            (s) => !list.includes(s) && Vael.getBuiltInModule(s) === undefined
+                        )
+                    );
+                    parentPort.close();
+                `, { eval: true });
+                const exited = new Promise((resolve) => child.once("exit", resolve));
+                assert.equal(await new Promise((resolve, reject) => {
+                    child.once("message", resolve);
+                    child.once("error", reject);
+                }), true);
+                assert.equal(await exited, 0);
+                "#,
+            )
+            .unwrap();
+    }
+
     use super::Runtime;
     use super::console_shim;
     use crate::Error;

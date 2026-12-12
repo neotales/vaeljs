@@ -2077,6 +2077,7 @@ impl Runtime {
                         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
                         worker_install.as_ref(),
                     )?;
+                    crate::vael::register_node_builtins(&ctx)?;
                 }
                 Ok(())
             })
@@ -4924,6 +4925,58 @@ fn caught_message(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[test]
+    fn node_registry_respects_worker_builtin_policy() {
+        let mut runtime = super::Runtime::with_options(
+            super::RuntimeOptions::new()
+                .with_worker_host(true)
+                .with_blocked_builtins(vec!["node:fs".into(), "node:util".into()]),
+        )
+        .unwrap();
+        runtime
+            .run_source(
+                "node-registry-blocked-worker.mjs",
+                r#"
+                import assert from "node:assert/strict";
+                import process from "node:process";
+                import path from "node:path";
+                import { Worker } from "node:worker_threads";
+
+                assert.equal(Vael.getBuiltInModule("node:path"), path);
+                assert.equal(Vael.getBuiltInModule("node:path"), process.getBuiltinModule("node:path"));
+                for (const spec of ["node:fs", "node:util", "node:sys"]) {
+                    assert.equal(Vael.getBuiltInModule(spec), undefined);
+                    assert.ok(!Vael.getBuiltInModulesList().includes(spec));
+                    await assert.rejects(import(spec));
+                }
+
+                const child = new Worker(`
+                    import path from "node:path";
+                    import process from "node:process";
+                    import { parentPort } from "node:worker_threads";
+                    const list = Vael.getBuiltInModulesList();
+                    parentPort.postMessage(
+                        list.includes("node:path") &&
+                        Vael.getBuiltInModule("node:path") === path &&
+                        path === process.getBuiltinModule("node:path") &&
+                        ["node:fs", "node:util", "node:sys", "fs"].every(
+                            (s) => !list.includes(s) && Vael.getBuiltInModule(s) === undefined
+                        )
+                    );
+                    parentPort.close();
+                `, { eval: true });
+                const exited = new Promise((resolve) => child.once("exit", resolve));
+                assert.equal(await new Promise((resolve, reject) => {
+                    child.once("message", resolve);
+                    child.once("error", reject);
+                }), true);
+                assert.equal(await exited, 0);
+                "#,
+            )
+            .unwrap();
+    }
+
     use super::*;
 
     #[test]

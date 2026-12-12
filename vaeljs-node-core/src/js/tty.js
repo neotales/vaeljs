@@ -31,27 +31,6 @@
             }
         }
 
-        function computeTtyColorDepth(isTty, envArg) {
-            const env = envArg && typeof envArg === "object" ? envArg : processMod.env;
-            if (env.NO_COLOR !== undefined && env.NO_COLOR !== "") {
-                return 1;
-            }
-            if (env.FORCE_COLOR !== undefined) {
-                const fc = String(env.FORCE_COLOR).trim();
-                if (fc === "0" || fc === "false") return 1;
-                if (fc === "2") return 8;
-                if (fc === "3") return 24;
-                if (fc === "1" || fc === "true" || fc === "") return 4;
-            }
-            if (!isTty) return 1;
-            const colorterm = String(env.COLORTERM || "").toLowerCase();
-            if (colorterm === "truecolor" || colorterm === "24bit") return 24;
-            const term = String(env.TERM || "").toLowerCase();
-            if (term.includes("256color")) return 8;
-            if (term === "dumb") return 1;
-            return 4;
-        }
-
         class WriteStream extends netMod.Socket {
             constructor(fd) {
                 super();
@@ -100,17 +79,7 @@
             }
 
             hasColors(countOrEnv, maybeEnv) {
-                let count = 16;
-                let env = maybeEnv;
-                if (typeof countOrEnv === "object" && countOrEnv !== null) {
-                    env = countOrEnv;
-                } else if (countOrEnv !== undefined) {
-                    count = Number(countOrEnv);
-                }
-                if (!numberIsFinite(count) || count < 2) {
-                    throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "count must be >= 2");
-                }
-                return 2 ** this.getColorDepth(env) >= count;
+                return ttyHasColors.call(this, countOrEnv, maybeEnv);
             }
 
             clearLine(dir, callback) {

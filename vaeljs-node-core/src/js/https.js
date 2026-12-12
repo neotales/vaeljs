@@ -116,6 +116,10 @@
                 }
                 return this;
             }
+
+            closeAllConnections() {
+                closeAllHttpConnections(this);
+            }
         }
 
         function httpsCreateServerFn(options, requestListener) {

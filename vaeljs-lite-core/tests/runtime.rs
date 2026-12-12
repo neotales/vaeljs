@@ -210,7 +210,7 @@ fn vael_reports_the_lite_engine_and_the_canonical_shared_module() {
 const list = Vael.getBuiltInModulesList();
 if (Vael.engine !== "vael-lite") throw new Error(`engine: ${Vael.engine}`);
 if (!Array.isArray(list)) throw new Error("module list is not an array");
-if (JSON.stringify(list) !== JSON.stringify(__EXPECTED_LIST__)) {
+if (JSON.stringify(list.filter((s) => !s.startsWith("node:"))) !== JSON.stringify(__EXPECTED_LIST__)) {
     throw new Error(`unexpected module list: ${JSON.stringify(list)}`);
 }
 if (Vael.getBuiltInModulesList() !== list) {
@@ -234,7 +234,7 @@ for (const name of [
     "fmt/bytes", "fmt/duration", "fmt/inspect", "fmt/printf",
     "fmt/strip-ansi-code", "os", "path", "slices", "ssh", "stdio", "strings",
     "test", "uuid", "uuid/v4", "uuid/v7", "vael:age", "vael:cron",
-    "vael:fmt/unknown", "node:test", "node:fs", "fs", "", "__proto__",
+    "vael:fmt/unknown", "node:unknown", "NODE:fs", "fs", "", "__proto__",
     "constructor", "vael:ansi?x", "vael:ansi#x", "vael:chars?x", "vael:chars#x",
     "vael:fmt?x", "vael:fmt#x",
 ]) {
@@ -267,7 +267,9 @@ try {
     mutationThrew = error instanceof TypeError;
 }
 if (!mutationThrew) throw new Error("a list mutation did not throw TypeError");
-if (list.length !== __EXPECTED_LENGTH__) throw new Error("the module list changed");
+if (list.filter((s) => !s.startsWith("node:")).length !== __EXPECTED_LENGTH__) {
+    throw new Error("the module list changed");
+}
 "#;
     let (list_json, list_len) = expected_list();
     let source = source

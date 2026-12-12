@@ -27,6 +27,55 @@ fn generate_localhost_cert() -> (String, String) {
     (certified.cert.pem(), certified.signing_key.serialize_pem())
 }
 
+#[test]
+fn http_upgrade_hands_off_the_raw_socket() {
+    run_js(include_str!(
+        "../../../tests/js/shared/node_http_upgrade.mjs"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn http_upgrade_preserves_pipelined_bytes_and_socket_ownership() {
+    run_js(include_str!(
+        "../../../tests/js/shared/node_http_upgrade_ownership.mjs"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn tty_supports_color_and_process_brand() {
+    for force_tty in [false, true] {
+        let mut runtime =
+            Runtime::with_options(RuntimeOptions::new().with_force_tty(force_tty)).unwrap();
+        let source = include_str!("../../../tests/js/shared/node_tty_supports_color.mjs");
+        runtime
+            .run_source(
+                "node-tty-supports-color.mjs",
+                &format!("{source}\ncheckTty({force_tty});"),
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn tty_supports_color_unicode_sets_on_v8() {
+    // supports-color v11 uses a literal with a hyphen outside a class.
+    // Registry rquickjs-sys 0.15.0 rejects it, so this probe is V8-only.
+    run_js(
+        r#"
+        import assert from "node:assert/strict";
+        assert.ok(/-256(?:color)?$/iv.test("XTERM-256COLOR"));
+        assert.ok(new RegExp("-256(?:color)?$", "iv").test("xterm-256"));
+        assert.ok(/&&/v.test("&&"));
+        assert.throws(() => new RegExp("[-]", "v"), SyntaxError);
+        assert.throws(() => new RegExp("[!!]", "v"), SyntaxError);
+        assert.ok(/[\-]/v.test("-"));
+        "#,
+    )
+    .unwrap();
+}
+
 fn encode_dns_name(name: &str) -> Vec<u8> {
     let mut out = Vec::new();
     for label in name.trim_end_matches('.').split('.') {

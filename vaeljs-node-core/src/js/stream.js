@@ -1504,22 +1504,4 @@
     Stream.promises = streamPromisesMod;
     Stream.consumers = streamConsumersMod;
 
-    const streamMod = Object.freeze({
-        Stream,
-        Readable,
-        Writable,
-        Duplex,
-        Transform,
-        PassThrough,
-        pipeline: pipelineFn,
-        finished: finishedFn,
-        compose: composeFn,
-        addAbortSignal,
-        isErrored: isErroredFn,
-        isReadable: isReadableFn,
-        isWritable: isWritableFn,
-        getDefaultHighWaterMark,
-        setDefaultHighWaterMark,
-        promises: streamPromisesMod,
-        consumers: streamConsumersMod,
-    });
+    const streamMod = Stream;

@@ -8517,7 +8517,6 @@ fn cjs_create_require<'js>(ctx: Ctx<'js>, filename: Value<'js>) -> Result<Value<
 }
 
 /// Returns the boot-captured `process.getBuiltinModule` function after [`install`].
-#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn process_get_builtin<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
     let state = ctx
         .userdata::<NodeCompatState>()
@@ -8563,30 +8562,17 @@ fn resolve_lazy_module<'js>(
     Ok(obj)
 }
 
-fn export_module_obj<'js>(
-    exports: &Exports<'js>,
-    names: &[&str],
-    default_prop: Option<&str>,
-    obj: Object<'js>,
-) -> Result<()> {
+fn export_module_obj<'js>(exports: &Exports<'js>, names: &[&str], obj: Object<'js>) -> Result<()> {
     for name in names {
         let value: Value<'js> = obj.get(*name)?;
         exports.export(*name, value)?;
     }
-    if let Some(prop_name) = default_prop {
-        let default_val: Value<'js> = obj.get(prop_name)?;
-        exports.export("default", default_val)?;
-    } else {
-        exports.export("default", obj)?;
-    }
+    exports.export("default", obj)?;
     Ok(())
 }
 
 macro_rules! node_module_def {
     ($struct_name:ident, $exports:expr, $field:ident) => {
-        node_module_def!($struct_name, $exports, $field, None);
-    };
-    ($struct_name:ident, $exports:expr, $field:ident, $default_prop:expr) => {
         pub(super) struct $struct_name;
 
         impl ModuleDef for $struct_name {
@@ -8600,7 +8586,7 @@ macro_rules! node_module_def {
 
             fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
                 let obj = resolve_module(ctx, "", |s| &s.$field)?;
-                export_module_obj(exports, $exports, $default_prop, obj)
+                export_module_obj(exports, $exports, obj)
             }
         }
     };
@@ -8608,9 +8594,6 @@ macro_rules! node_module_def {
 
 macro_rules! lazy_node_module_def {
     ($struct_name:ident, $specifier:expr, $exports:expr, $field:ident) => {
-        lazy_node_module_def!($struct_name, $specifier, $exports, $field, None);
-    };
-    ($struct_name:ident, $specifier:expr, $exports:expr, $field:ident, $default_prop:expr) => {
         pub(super) struct $struct_name;
 
         impl ModuleDef for $struct_name {
@@ -8624,7 +8607,7 @@ macro_rules! lazy_node_module_def {
 
             fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
                 let obj = resolve_lazy_module(ctx, $specifier, |s| &s.$field)?;
-                export_module_obj(exports, $exports, $default_prop, obj)
+                export_module_obj(exports, $exports, obj)
             }
         }
     };
@@ -8652,12 +8635,7 @@ lazy_node_module_def!(
 node_module_def!(NodeBufferModule, BUFFER_EXPORTS, buffer);
 node_module_def!(NodeUrlModule, URL_EXPORTS, url);
 node_module_def!(NodeCryptoModule, CRYPTO_EXPORTS, crypto);
-node_module_def!(
-    NodeEventsModule,
-    EVENTS_EXPORTS,
-    events,
-    Some("EventEmitter")
-);
+node_module_def!(NodeEventsModule, EVENTS_EXPORTS, events);
 node_module_def!(NodeUtilModule, UTIL_EXPORTS, util);
 node_module_def!(NodeUtilTypesModule, UTIL_TYPES_EXPORTS, util_types);
 lazy_node_module_def!(NodeAssertModule, "node:assert", ASSERT_EXPORTS, assert);
@@ -8675,13 +8653,7 @@ node_module_def!(
     TIMERS_PROMISES_EXPORTS,
     timers_promises
 );
-lazy_node_module_def!(
-    NodeStreamModule,
-    "node:stream",
-    STREAM_EXPORTS,
-    stream,
-    Some("Stream")
-);
+lazy_node_module_def!(NodeStreamModule, "node:stream", STREAM_EXPORTS, stream);
 lazy_node_module_def!(
     NodeStreamPromisesModule,
     "node:stream/promises",
@@ -8742,13 +8714,7 @@ lazy_node_module_def!(
     &["createSocket", "Socket"],
     dgram
 );
-lazy_node_module_def!(
-    NodeModuleModule,
-    "node:module",
-    MODULE_EXPORTS,
-    module,
-    Some("Module")
-);
+lazy_node_module_def!(NodeModuleModule, "node:module", MODULE_EXPORTS, module);
 lazy_node_module_def!(NodeConsoleModule, "node:console", CONSOLE_EXPORTS, console);
 lazy_node_module_def!(
     NodeReadlineModule,

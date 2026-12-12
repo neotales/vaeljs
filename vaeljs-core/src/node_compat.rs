@@ -7235,17 +7235,7 @@ pub(crate) fn facade_source(specifier: &str) -> Option<&'static str> {
         for &(spec, export_names) in MODULE_SPECS {
             let names: Vec<&str> = export_names.iter().map(|s| s.as_str()).collect();
             let get_expr = format!("_get({})", crate::builtins::js_string(spec));
-            let default_prop = match spec {
-                "node:events" => Some("EventEmitter"),
-                "node:stream" => Some("Stream"),
-                "node:module" => Some("Module"),
-                _ => None,
-            };
-            let body = if default_prop.is_some() {
-                crate::runtime::build_esm_facade_with_default(&get_expr, &names, default_prop)
-            } else {
-                crate::runtime::build_esm_facade(&get_expr, &names, true)
-            };
+            let body = crate::runtime::build_esm_facade(&get_expr, &names, true);
             let full =
                 format!("import {{ _get, _getOwn as __vael_get_own }} from \"{NODE_INTERNAL_REGISTRY_SPECIFIER}\";\n{body}");
             out.insert(spec, Box::leak(full.into_boxed_str()) as &'static str);
@@ -7300,6 +7290,7 @@ pub(crate) fn install(
     enable_cjs: bool,
     node_globals: bool,
     memory_limit: Option<usize>,
+    blocked_builtins: &[String],
 ) -> Result<(), String> {
     js.op_state().borrow_mut().put(exit_state);
     js.op_state().borrow_mut().put(NodeProcessState::default());
@@ -7387,7 +7378,7 @@ pub(crate) fn install(
         }
     }
     let web_globals_result = if register_result.is_ok() {
-        install_web_globals(js)
+        register_vael_node_builtins(js, blocked_builtins).and_then(|()| install_web_globals(js))
     } else {
         Ok(())
     };
@@ -7411,6 +7402,31 @@ pub(crate) fn install(
     web_globals_result?;
     globals_result?;
     cleanup_result?;
+    Ok(())
+}
+
+/// Registers the enabled specifiers without constructing their lazy modules.
+fn register_vael_node_builtins(js: &mut JsRuntime, blocked: &[String]) -> Result<(), String> {
+    let specifiers = vaeljs_node_core::canonical::SUPPORTED_NODE_MODULES
+        .iter()
+        .copied()
+        .filter(|spec| {
+            resolve_specifier(spec).is_some_and(|canonical| {
+                !blocked
+                    .iter()
+                    .any(|entry| entry == spec || entry == canonical)
+            })
+        })
+        .map(crate::builtins::js_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    js.execute_script(
+        "<vaeljs:node-registry>",
+        format!(
+            "__vaelRegisterNodeBuiltIns([{specifiers}], {NODE_BOOTSTRAP_GLOBAL}.__vaelGetBuiltin);"
+        ),
+    )
+    .map_err(|err| err.to_string())?;
     Ok(())
 }
 
