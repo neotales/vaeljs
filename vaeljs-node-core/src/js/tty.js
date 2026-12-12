@@ -1,5 +1,5 @@
     // -------------------------------------------------------------------------
-    // node:tty (Shared: V8 & Lite; ReadStream & WriteStream V8-only)
+    // node:tty (Shared: V8 & Lite; ReadStream V8-only)
     // -------------------------------------------------------------------------
     function ttyIsatty(fd) {
         if (typeof fd !== "number" || !numberIsInteger(fd) || fd < 0) {
@@ -30,8 +30,13 @@
                 return this;
             }
         }
+        ttyFields.ReadStream = ReadStream;
+    }
 
-        class WriteStream extends netMod.Socket {
+    // Keep V8's Socket inheritance; Lite only needs Writable for stdio.
+    {
+        const Base = isV8 && netMod !== null ? netMod.Socket : Writable;
+        class WriteStream extends Base {
             constructor(fd) {
                 super();
                 this.fd = fd;
@@ -79,7 +84,7 @@
             }
 
             hasColors(countOrEnv, maybeEnv) {
-                return ttyHasColors.call(this, countOrEnv, maybeEnv);
+                return reflectApplyIntrinsic(ttyHasColors, this, [countOrEnv, maybeEnv]);
             }
 
             clearLine(dir, callback) {
@@ -121,7 +126,6 @@
             }
         }
 
-        ttyFields.ReadStream = ReadStream;
         ttyFields.WriteStream = WriteStream;
     }
 

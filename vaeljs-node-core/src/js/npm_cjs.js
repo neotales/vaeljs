@@ -180,10 +180,10 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
 
     // Raise the engine slot before user code can shrink it. QuickJS defaults
     // the slot to 10, which can drop the caller under the internal prefix.
-    // QuickJS accessors write hidden slots that build_backtrace reads, so
-    // those setters are removed: a later assignment is an own property the
-    // walk rejects, and it cannot write the slot. V8 has no stack getter at
-    // boot and keeps its data property so the raised limit stays visible.
+    // QuickJS accessors write hidden slots that build_backtrace reads. Keep
+    // the raised limit visible as a data property: depd reads it before
+    // capturing its stack, but assignments must not change the engine slot
+    // used by the caller walk. V8 already exposes a data property.
     if (typeof bootLimitSet === "function") {
         try {
             applyIntrinsic(bootLimitSet, NativeError, [128]);
@@ -197,9 +197,14 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         try {
             delete NativeError.prepareStackTrace;
         } catch (_err) {}
-        try {
-            delete NativeError.stackTraceLimit;
-        } catch (_err) {}
+        if (typeof bootLimitGet === "function" && bootLimit.configurable) {
+            objectDefineProperty(NativeError, "stackTraceLimit", {
+                __proto__: null,
+                value: applyIntrinsic(bootLimitGet, NativeError, []),
+                writable: true,
+                configurable: true,
+            });
+        }
     }
 
     function readBoot(getter, target) {

@@ -919,7 +919,7 @@ const HTTP2_EXPORTS: &[&str] = &[
     "Http2ServerResponse",
 ];
 
-const TTY_EXPORTS: &[&str] = &["isatty"];
+const TTY_EXPORTS: &[&str] = &["WriteStream", "isatty"];
 const MODULE_EXPORTS: &[&str] = &[
     "Module",
     "_cache",

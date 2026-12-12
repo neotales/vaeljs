@@ -3777,7 +3777,7 @@ const NODE_TTY_EXPORTS: ModuleExports = ModuleExports {
 
 const NODE_TTY_LITE_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:tty",
-    exports: &["isatty"],
+    exports: &["WriteStream", "isatty"],
     has_default: true,
 };
 

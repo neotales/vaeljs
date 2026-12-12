@@ -335,7 +335,7 @@ macro_rules! lazy_group_factory {
         hasOwn, inspectFn, installLegacyCallable, isDeepLooseEqual, isDeepStrictEqual,
         isRealArrayBuffer, isSharedArrayBuffer, makeArrayBuffer,
         makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap,
-        mathTrunc, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth,
+        mathTrunc, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth, ttyHasColors,
         objectDefineProperty, objectFreeze, objectKeys, osMeta, osMod, ownOpt, pathMod,
         processMod, promiseThen, bootPromiseThen, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
         scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
@@ -546,7 +546,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         hasOwn, inspectFn, installLegacyCallable, isDeepLooseEqual, isDeepStrictEqual,
         isRealArrayBuffer, isSharedArrayBuffer, makeArrayBuffer,
         makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap,
-        mathTrunc, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth,
+        mathTrunc, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth, ttyHasColors,
         objectDefineProperty, objectFreeze, objectKeys, osMeta, osMod, ownOpt, pathMod,
         processMod, promiseThen, bootPromiseThen, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
         scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
@@ -850,7 +850,8 @@ const LAZY_GROUP_ZLIB_SOURCE: &str = lazy_group_factory!(
 );
 
 const LAZY_GROUP_TTY_SOURCE: &str = lazy_group_factory!(
-    r#"    const netMod = typeof host.netTcpConnect === "function" ? deps._getBuiltin("node:net") : null;"#,
+    r#"    const netMod = isV8 && typeof host.netTcpConnect === "function" ? deps._getBuiltin("node:net") : null;
+    const Writable = netMod === null ? deps._getBuiltin("node:stream").Writable : undefined;"#,
     include_str!("js/tty.js"),
     r#"{ modules: { "node:tty": ttyMod } }"#
 );

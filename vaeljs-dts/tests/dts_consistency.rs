@@ -1188,8 +1188,8 @@ fn globals_and_index_match_profile_surfaces() {
 
     let lite_tty = module_dts(Profile::Lite, "node:tty").expect("Lite node:tty dts");
     let v8_tty = module_dts(Profile::V8, "node:tty").expect("V8 node:tty dts");
-    assert!(!lite_tty.contains("ReadStream"));
-    assert!(!lite_tty.contains("WriteStream"));
+    assert!(!lite_tty.contains("export class ReadStream"));
+    assert!(lite_tty.contains("export class WriteStream"));
     assert!(v8_tty.contains("export class ReadStream"));
     assert!(v8_tty.contains("export class WriteStream"));
 

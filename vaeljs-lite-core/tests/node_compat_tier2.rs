@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use vaeljs_lite_core::{Runtime, RuntimeOptions};
+use vaeljs_lite_core::Runtime;
 
 #[path = "node_compat_tier2/node_builtins.rs"]
 mod node_builtins;
@@ -26,21 +26,6 @@ fn http_upgrade_preserves_pipelined_bytes_and_socket_ownership() {
         "../../tests/js/shared/node_http_upgrade_ownership.mjs"
     ))
     .unwrap();
-}
-
-#[test]
-fn tty_supports_color_and_process_brand() {
-    for force_tty in [false, true] {
-        let mut runtime =
-            Runtime::with_options(RuntimeOptions::new().with_force_tty(force_tty)).unwrap();
-        let source = include_str!("../../tests/js/shared/node_tty_supports_color.mjs");
-        runtime
-            .run_source(
-                "node-tty-supports-color.mjs",
-                &format!("{source}\ncheckTty({force_tty});"),
-            )
-            .unwrap();
-    }
 }
 
 fn escape_js_str(path: &Path) -> String {
@@ -82,7 +67,7 @@ import perfDefault, {
     constants as perfConstants,
     performance,
 } from "node:perf_hooks";
-import ttyDefault, { isatty } from "node:tty";
+import ttyDefault, { isatty, WriteStream } from "node:tty";
 import modDefault, {
     builtinModules,
     createRequire,
@@ -121,7 +106,8 @@ strictEqual(perfDefault.monitorEventLoopDelay, undefined);
 strictEqual(typeof isatty, "function");
 strictEqual(ttyDefault.isatty, isatty);
 strictEqual(ttyDefault.ReadStream, undefined);
-strictEqual(ttyDefault.WriteStream, undefined);
+strictEqual(typeof WriteStream, "function");
+strictEqual(ttyDefault.WriteStream, WriteStream);
 
 ok(Array.isArray(builtinModules));
 strictEqual(Object.isFrozen(builtinModules), true);

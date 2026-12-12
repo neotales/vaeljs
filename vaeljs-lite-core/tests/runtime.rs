@@ -2112,6 +2112,21 @@ test("vjs test", () => {
     assert_eq!(report.passed, 1);
 }
 
+#[cfg(feature = "node-compat")]
+#[test]
+fn tty_supports_color_and_process_brand() {
+    let source = include_str!("../../tests/js/shared/node_tty_supports_color.mjs");
+    for force_tty in [false, true] {
+        Runtime::with_options(vaeljs_lite_core::RuntimeOptions::new().with_force_tty(force_tty))
+            .expect("runtime")
+            .run_source(
+                "node-tty-supports-color.mjs",
+                &format!("{source}\ncheckTty({force_tty});"),
+            )
+            .expect("terminal color methods");
+    }
+}
+
 #[test]
 fn depd_prepare_stack_trace_receives_call_sites() {
     let mut runtime = Runtime::new().expect("runtime");
@@ -2239,6 +2254,72 @@ if (typeof plain.stack !== "string" || plain.stack.indexOf("capture-stack") === 
 "#,
         )
         .expect("Error.captureStackTrace honors prepareStackTrace");
+}
+
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+#[test]
+fn depd_capture_stack_trace_preserves_indexed_cjs_caller() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(
+        &dir,
+        "capture.cjs",
+        r#"
+function getStack() {
+  var limit = Error.stackTraceLimit
+  var obj = {}
+  var prep = Error.prepareStackTrace
+
+  Error.prepareStackTrace = prepareObjectStackTrace
+  Error.stackTraceLimit = Math.max(10, limit)
+
+  Error.captureStackTrace(obj)
+  var stack = obj.stack.slice(1)
+
+  Error.prepareStackTrace = prep
+  Error.stackTraceLimit = limit
+  return stack
+}
+
+function prepareObjectStackTrace(obj, stack) {
+  return stack
+}
+
+module.exports = function depd() {
+  const stack = getStack()
+  if (stack[0]?.getFunctionName() !== "depd") throw new Error("wrong capture prefix")
+  const caller = stack[1]
+  return [caller.getFileName(), caller.getLineNumber(), caller.getColumnNumber()]
+}
+"#,
+    );
+    write(
+        &dir,
+        "consumer.cjs",
+        r#"
+const depd = require("./capture.cjs")
+function cjsCaller() { return depd() }
+module.exports = cjsCaller()
+"#,
+    );
+    let entry = write(
+        &dir,
+        "entry.mjs",
+        r#"
+import { createRequire } from "node:module";
+const [file, line, column] = createRequire(import.meta.url)("./consumer.cjs");
+if (typeof file !== "string" || !file || !(line > 0) || !(column > 0)) {
+  throw new Error(`missing CJS location: ${file}:${line}:${column}`);
+}
+const limit = Object.getOwnPropertyDescriptor(Error, "stackTraceLimit");
+if (typeof limit?.value !== "number" || !limit.writable || limit.enumerable) {
+  throw new Error("stackTraceLimit must remain a public data property");
+}
+"#,
+    );
+    Runtime::with_options(vaeljs_lite_core::RuntimeOptions::new().with_local_cjs_root(dir.path()))
+        .expect("runtime with confined CJS")
+        .run_file(&entry)
+        .expect("depd-style capture preserves the CJS caller");
 }
 
 #[test]

@@ -1,8 +1,7 @@
 /**
  * Node-compatible TTY detection and terminal stream classes (`node:tty`).
  *
- * Available in `vjs` (`vjs-lite` exports `isatty` and `default` only, omitting
- * `ReadStream` and `WriteStream`). Enabled by default unless `--no-node-compat`
+ * Available in `vjs` (`vjs-lite` omits `ReadStream`). Enabled by default unless `--no-node-compat`
  * is passed.
  *
  * @example

@@ -4262,8 +4262,8 @@ const PREPARE_STACK_TRACE_SHIM: &str = r#"(function (prepDesc) {
       throw new TypeError("The target object must be an object or function");
     }
     // QuickJS already consumes its native accessor's limit. Confined CommonJS
-    // removes that accessor to protect the private caller walk; honor a public
-    // numeric data property here, without writing the private slot.
+    // replaces the accessor with a data property to protect the private caller
+    // walk. Honor that public limit here without writing the private slot.
     var limitDesc = getOwnPropertyDescriptor(errorConstructor, "stackTraceLimit");
     var limit = limitDesc && hasOwn(limitDesc, "value") ? limitDesc.value : undefined;
     var helper = create(null);

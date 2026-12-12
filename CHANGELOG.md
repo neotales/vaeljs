@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Node compatibility:** Fixed `tty.WriteStream.hasColors()` on V8 and exposed `tty.WriteStream` on Lite with the same color detection. Lite now preserves a numeric `Error.stackTraceLimit` in confined CommonJS so depd can capture the caller when loading Express and Koa.
 - **QuickJS TLA & RegExp `/v` fixes (`vaeljs-rquickjs-core` `0.0.0-alpha.0`, `vaeljs-quickjs-sys` `0.0.0-alpha.0`):** Switched Lite from upstream `rquickjs` to the published `vaeljs-rquickjs-core` (`0.0.0-alpha.0`) and `vaeljs-quickjs-sys` (`0.0.0-alpha.0`) crates to fix top-level await settlement and rejection ordering across module graphs and RegExp `/v` parsing and matching; also deferred/quarantined unfinished TLA session namespaces, shared settlement and trailing drain job budgets, and preserved lazy `Error.captureStackTrace` semantics.
 - **Streaming UTF-16 `TextDecoder` surrogate handling:** Streaming `utf-16le` and `utf-16be` `TextDecoder` no longer emits lone surrogates across chunk boundaries and resets state cleanly after fatal malformed input or a final flush (`Buffer` decoding is unchanged).
 - **`node:fs` creation modes & descriptor/stream ownership:** Honored `mode` when creating files and directories (including filtered `cp` directory creation), validated callback and async `open` arguments before dispatch, and prevented orphaned descriptors or prototype-accessor interception during `ReadStream`/`WriteStream` and `FileHandle` handoff.
