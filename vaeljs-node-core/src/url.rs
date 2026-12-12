@@ -354,32 +354,38 @@ pub fn npm_fs_path(path: &str) -> Option<String> {
     {
         return Some(tail.trim_start_matches('/').to_owned());
     }
-    // Also reserve native absolute aliases (e.g. /./<root> and Windows
-    // drive-qualified paths). Never interpret these as package identities.
-    let path = std::path::Path::new(path);
-    if path.has_root() {
-        use std::path::Component::{Normal, ParentDir};
-        let mut depth = 0usize;
-        for component in path.components() {
-            match component {
-                ParentDir => depth = depth.saturating_sub(1),
-                Normal(name) => {
-                    if depth == 0 {
-                        let root = &VAEL_NPM_VIRTUAL_ROOT[1..];
-                        if name == root
-                            || (cfg!(windows)
-                                && name
-                                    .to_string_lossy()
-                                    .trim_end_matches(['.', ' '])
-                                    .eq_ignore_ascii_case(root))
-                        {
-                            return Some(String::new());
-                        }
+    // Reserve native aliases too, including cwd-relative paths and Windows
+    // drive-qualified paths. Never interpret these as package identities or
+    // consult the host filesystem beyond obtaining the working directory.
+    let path = Path::new(path);
+    let absolute;
+    let path = if path.has_root() {
+        path
+    } else {
+        absolute = std::path::absolute(path).ok()?;
+        &absolute
+    };
+    use std::path::Component::{Normal, ParentDir};
+    let mut depth = 0usize;
+    for component in path.components() {
+        match component {
+            ParentDir => depth = depth.saturating_sub(1),
+            Normal(name) => {
+                if depth == 0 {
+                    let root = &VAEL_NPM_VIRTUAL_ROOT[1..];
+                    if name == root
+                        || (cfg!(windows)
+                            && name
+                                .to_string_lossy()
+                                .trim_end_matches(['.', ' '])
+                                .eq_ignore_ascii_case(root))
+                    {
+                        return Some(String::new());
                     }
-                    depth += 1;
                 }
-                _ => {}
+                depth += 1;
             }
+            _ => {}
         }
     }
     None

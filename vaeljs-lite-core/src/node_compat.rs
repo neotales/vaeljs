@@ -3081,28 +3081,6 @@ fn host_fs_read_file_async<'js>(
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
     path: String,
 ) -> Result<Value<'js>> {
-    #[cfg(feature = "npm")]
-    if vaeljs_node_core::url::npm_fs_path(&path).is_some() {
-        return catch_to_rejected_promise(&ctx, |ctx| {
-            let file = with_npm_fs_entry(ctx, &path, |entry| entry.file())?;
-            spawn_node_async(
-                ctx,
-                reactor,
-                move || file.read(DEFAULT_MAX_FS_READ_BYTES as usize),
-                |ctx, result| match result {
-                    Ok(bytes) => Ok(crate::reactor::JsOutcome::Resolve(
-                        TypedArray::<u8>::new(ctx.clone(), bytes)?.into_value(),
-                    )),
-                    Err(error) => Ok(crate::reactor::JsOutcome::Reject(make_error_value(
-                        ctx,
-                        None,
-                        Some(error.code()),
-                        &error.to_string(),
-                    )?)),
-                },
-            )
-        });
-    }
     spawn_node_async(
         &ctx,
         reactor,
@@ -3121,6 +3099,62 @@ fn host_fs_read_file_async<'js>(
             Err(err) => fs_error_outcome(ctx, err),
         },
     )
+}
+
+#[cfg(all(feature = "npm", not(target_arch = "wasm32")))]
+fn host_fs_npm_read_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let file = with_npm_fs_entry(ctx, &path, |entry| entry.file())?;
+        if file.size() > DEFAULT_MAX_FS_READ_BYTES {
+            return Err(throw_with_code(
+                ctx,
+                None,
+                Some("ERR_FS_FILE_TOO_LARGE"),
+                "npm virtual file exceeds the read limit",
+            ));
+        }
+        // Include a minimum charge for the job and its queued completion so
+        // even empty files cannot build up an unbounded queue.
+        let completions = reactor.borrow().completions_handle();
+        let reservation = completions
+            .reserve_bytes_with_cap(
+                file.size().max(4096) as usize,
+                DEFAULT_MAX_FS_READ_BYTES as usize,
+            )
+            .map_err(|_| {
+                throw_with_code(
+                    ctx,
+                    None,
+                    Some("EAGAIN"),
+                    "npm virtual read budget exceeded",
+                )
+            })?;
+        spawn_node_async(
+            ctx,
+            reactor,
+            // The completion converter owns the reservation until delivery,
+            // or until the pending job/completion is dropped.
+            move || (file.read(DEFAULT_MAX_FS_READ_BYTES as usize), reservation),
+            |ctx, (result, _reservation)| match result {
+                Ok(bytes) => {
+                    let snapshot = Object::new(ctx.clone())?;
+                    snapshot.set_prototype(None)?;
+                    snapshot.set("bytes", TypedArray::<u8>::new(ctx.clone(), bytes)?)?;
+                    Ok(crate::reactor::JsOutcome::Resolve(snapshot.into_value()))
+                }
+                Err(error) => Ok(crate::reactor::JsOutcome::Reject(make_error_value(
+                    ctx,
+                    None,
+                    Some(error.code()),
+                    &error.to_string(),
+                )?)),
+            },
+        )
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -7314,6 +7348,10 @@ pub(super) fn install<'js>(
 
         bind_reactor!("fsReadFileAsync", |ctx, r, path: String| {
             host_fs_read_file_async(ctx, r, path)
+        });
+        #[cfg(feature = "npm")]
+        bind_reactor!("fsNpmReadAsync", |ctx, r, path: String| {
+            host_fs_npm_read_async(ctx, r, path)
         });
         bind_reactor!(
             "fsWriteFileAsync",

@@ -40,6 +40,10 @@ await rejects("ENOENT", () => promises.readFile("/__vael_npm__"));
 await rejects("ENOENT", () => promises.stat(`/./${slashRoot.slice(1)}/package.json`));
 await rejects("ENOENT", () => promises.readFile(slashRoot.replace("/0", "/p00000000000000000000000000000000") + "/package.json"));
 await rejects("ENOENT", () => promises.readFile(`${root}/not-present`));
+for (const suffix of ["/.", "/child"]) {
+    await rejects("ENOTDIR", () => fs.statSync(asset + suffix));
+    await rejects("ENOTDIR", () => promises.stat(asset + suffix));
+}
 fs.accessSync(asset, fs.constants.R_OK);
 await callback(fs.access, root, fs.constants.X_OK);
 await rejects("EACCES", () => fs.accessSync(asset, fs.constants.X_OK));
@@ -72,6 +76,31 @@ try {
     await rejects("EROFS", () => handle.truncate(0));
 } finally {
     await handle.close();
+}
+let intercepted = false;
+Object.defineProperty(Object.prototype, "then", {
+    configurable: true,
+    value(resolve) {
+        if (this instanceof Uint8Array) {
+            intercepted = true;
+            const replacement = Uint8Array.of(0, 0, 0, 0, 0);
+            Object.defineProperty(replacement, "then", { value: undefined });
+            resolve(replacement);
+        } else {
+            resolve(undefined);
+        }
+    },
+});
+let snapshot;
+try {
+    snapshot = await promises.open(asset);
+} finally {
+    delete Object.prototype.then;
+}
+try {
+    check(!intercepted && await snapshot.readFile("utf8") === "hello", "async open verified snapshot");
+} finally {
+    await snapshot.close();
 }
 for (const operation of [
     () => fs.writeFileSync(asset, "changed"),

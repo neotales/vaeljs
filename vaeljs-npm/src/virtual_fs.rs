@@ -8,6 +8,7 @@ use url::Url;
 use crate::cas::{CasError, CasStore};
 use crate::resolver::{ResolvedNpmGraph, ResolvedNpmPackage};
 use crate::specifier::{has_windows_drive_prefix, parse_virtual_url};
+use crate::tarball::PackageTree;
 
 const MAX_DIRECTORY_DEPTH: usize = 64;
 const MAX_DIRECTORY_ENTRIES: usize = 65_536;
@@ -64,6 +65,11 @@ pub struct VirtualFile {
 }
 
 impl VirtualFile {
+    /// Exact size pinned by the verified package tree, before opening the blob.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
     /// Reads the pinned bytes within both the CAS cap and caller's byte limit.
     pub fn read(&self, max_bytes: usize) -> Result<Vec<u8>, VirtualFsError> {
         self.cas
@@ -124,23 +130,7 @@ impl ResolvedNpmGraph {
         }
         let parsed = parse_virtual_url(&url).map_err(|_| NotFound)?;
         let package = self.package_for_identity(&parsed).map_err(|_| NotFound)?;
-        let mut components = Vec::new();
-        for part in parts {
-            match part {
-                "." => {}
-                ".." => {
-                    components.pop().ok_or(NotFound)?;
-                }
-                part if part.contains('\\')
-                    || has_windows_drive_prefix(part)
-                    || part.eq_ignore_ascii_case("node_modules") =>
-                {
-                    return Err(NotFound);
-                }
-                part => components.push(part),
-            }
-        }
-        let relative = components.join("/");
+        let relative = relative_path(&package.tree, parts)?;
         let size = if relative.is_empty() {
             None
         } else {
@@ -170,6 +160,38 @@ impl ResolvedNpmGraph {
             size,
         })
     }
+}
+
+fn relative_path<'a>(
+    tree: &PackageTree,
+    parts: impl Iterator<Item = &'a str>,
+) -> Result<String, VirtualFsError> {
+    use VirtualFsError::{NotDirectory, NotFound};
+    let mut offsets = Vec::new();
+    let mut relative = String::new();
+    for part in parts {
+        if !relative.is_empty() && tree.get_file(&relative).is_some() {
+            return Err(NotDirectory);
+        }
+        match part {
+            "." => {}
+            ".." => relative.truncate(offsets.pop().ok_or(NotFound)?),
+            part if part.contains('\\')
+                || has_windows_drive_prefix(part)
+                || part.eq_ignore_ascii_case("node_modules") =>
+            {
+                return Err(NotFound);
+            }
+            part => {
+                offsets.push(relative.len());
+                if !relative.is_empty() {
+                    relative.push('/');
+                }
+                relative.push_str(part);
+            }
+        }
+    }
+    Ok(relative)
 }
 
 impl VirtualEntry<'_> {
@@ -240,5 +262,44 @@ impl VirtualEntry<'_> {
                 directory,
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tarball::TreeFileEntry;
+
+    // Exercise path traversal without building a registered package and CAS.
+    #[test]
+    fn regular_file_prefix_is_not_a_directory() {
+        let tree = PackageTree {
+            version: 1,
+            integrity: String::new(),
+            files: BTreeMap::from([(
+                "dir/file".into(),
+                TreeFileEntry {
+                    sha256: String::new(),
+                    size: 0,
+                },
+            )]),
+            skipped_native: Vec::new(),
+            has_binding_gyp: false,
+            tree_sha256: String::new(),
+        };
+        for path in ["dir/file/.", "dir/file/child", "dir/file/../file"] {
+            assert!(matches!(
+                relative_path(&tree, path.split('/')),
+                Err(VirtualFsError::NotDirectory)
+            ));
+        }
+        assert_eq!(
+            relative_path(&tree, "dir/./../dir/file".split('/')).unwrap(),
+            "dir/file"
+        );
+        assert!(matches!(
+            relative_path(&tree, "dir/../../file".split('/')),
+            Err(VirtualFsError::NotFound)
+        ));
     }
 }

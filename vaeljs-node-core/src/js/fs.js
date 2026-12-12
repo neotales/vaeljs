@@ -20,8 +20,8 @@
             host[syncName] = (...args) => reflectApplyIntrinsic(
                 isNpmFsPath(args[0]) ? virtual : sync, undefined, args,
             );
-            // Native readFileAsync resolves a graph-owned plan before
-            // dispatching the verified CAS read on the engine's worker pool.
+            // Async readFile selects its own native hook to unwrap the
+            // private snapshot without awaiting a guest-visible byte view.
             if (typeof asyncOp === "function" && virtualAsync !== false) {
                 const runVirtual = virtualAsync === null
                     ? (args) => asPromise(virtual, args)
@@ -136,6 +136,9 @@
             openCount--;
         }
         function installFile(meta, bytes) {
+            if (taByteLengthOf(bytes) !== meta.size) {
+                throw npmFsError("EIO", "npm virtual snapshot size differs from pinned metadata");
+            }
             const fd = nextFd++;
             bootProtos.mapSetIntrinsic(openFiles, fd, { __proto__: null, bytes, meta, position: 0 });
             return fd;
@@ -151,9 +154,10 @@
         }, async (path, flags) => {
             const meta = reserveFile(path, flags);
             try {
-                const promise = host.fsReadFileAsync(path);
+                const promise = host.fsNpmReadAsync(path);
                 objectDefineProperty(promise, "constructor", { __proto__: null, value: bootProtos.NativePromise });
-                return installFile(meta, await promise);
+                const snapshot = await promise;
+                return installFile(meta, snapshot.bytes);
             } catch (error) {
                 releaseFile(meta);
                 throw error;
@@ -1210,7 +1214,10 @@
         fsPromisesMod = Object.freeze({
             async readFile(path, options) {
                 const enc = readEncodingOption(options);
-                const bytes = await host.fsReadFileAsync(toFsPath(path));
+                const filename = toFsPath(path);
+                const bytes = isNpmFsPath(filename)
+                    ? (await host.fsNpmReadAsync(filename)).bytes
+                    : await host.fsReadFileAsync(filename);
                 return enc === null ? toBuffer(bytes) : host.bufferEncode(bytes, enc);
             },
             async writeFile(path, data, options) {

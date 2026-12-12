@@ -36,7 +36,10 @@ use deno_error::JsErrorClass;
 use deno_error::PropertyValue;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
-#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
+#[cfg(any(
+    feature = "npm",
+    all(feature = "vael-fetch", not(target_arch = "wasm32"))
+))]
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use vaeljs_node_core::buffer::{
     Encoding, byte_length as buf_byte_length, decode as buf_decode, is_ascii as buf_is_ascii,
@@ -2030,6 +2033,83 @@ fn npm_fs_error(error: vaeljs_npm::virtual_fs::VirtualFsError) -> NodeOpError {
 }
 
 #[cfg(feature = "npm")]
+struct NpmReadBudget {
+    jobs: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+}
+
+#[cfg(feature = "npm")]
+impl Default for NpmReadBudget {
+    fn default() -> Self {
+        Self {
+            jobs: Arc::new(Semaphore::new(64)),
+            bytes: Arc::new(Semaphore::new(DEFAULT_MAX_FS_READ_BYTES as usize)),
+        }
+    }
+}
+
+#[cfg(feature = "npm")]
+impl NpmReadBudget {
+    fn reserve(&self, size: u64) -> Result<NpmReadReservation, NodeOpError> {
+        if size > DEFAULT_MAX_FS_READ_BYTES {
+            return Err(NodeOpError::new(
+                "Error",
+                Some("ERR_FS_FILE_TOO_LARGE"),
+                "npm virtual file exceeds the read limit",
+            ));
+        }
+        let exhausted =
+            |_| NodeOpError::new("Error", Some("EAGAIN"), "npm virtual read budget exceeded");
+        Ok(NpmReadReservation {
+            _job: Arc::clone(&self.jobs)
+                .try_acquire_owned()
+                .map_err(exhausted)?,
+            _bytes: Arc::clone(&self.bytes)
+                .try_acquire_many_owned(size as u32)
+                .map_err(exhausted)?,
+        })
+    }
+}
+
+#[cfg(feature = "npm")]
+struct NpmReadReservation {
+    _job: OwnedSemaphorePermit,
+    _bytes: OwnedSemaphorePermit,
+}
+
+#[cfg(feature = "npm")]
+struct NpmReadSnapshot {
+    bytes: Vec<u8>,
+    _reservation: NpmReadReservation,
+}
+
+#[cfg(feature = "npm")]
+impl<'s> deno_core::ToV8<'s> for NpmReadSnapshot {
+    type Error = NodeOpError;
+
+    fn to_v8<'i>(
+        self,
+        scope: &mut v8::PinScope<'s, 'i>,
+    ) -> Result<v8::Local<'s, v8::Value>, Self::Error> {
+        let len = self.bytes.len();
+        let store = v8::ArrayBuffer::new_backing_store_from_vec(self.bytes).make_shared();
+        let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+        let failure =
+            || NodeOpError::new("Error", Some("EIO"), "cannot transfer npm read snapshot");
+        let bytes = v8::Uint8Array::new(scope, buffer, 0, len).ok_or_else(failure)?;
+        let null = v8::null(scope);
+        let key = v8::String::new(scope, "bytes").ok_or_else(failure)?;
+        let object = v8::Object::with_prototype_and_properties(
+            scope,
+            null.into(),
+            &[key.into()],
+            &[bytes.into()],
+        );
+        Ok(object.into())
+    }
+}
+
+#[cfg(feature = "npm")]
 #[op2(fast)]
 fn op_node_fs_is_npm_path(#[string] path: &str) -> bool {
     vaeljs_node_core::url::npm_fs_path(path).is_some()
@@ -2469,23 +2549,7 @@ async fn run_blocking<T: Send + 'static>(
 
 #[op2]
 #[buffer]
-async fn op_node_fs_read_file_async(
-    state: Rc<RefCell<OpState>>,
-    #[string] path: String,
-) -> Result<Vec<u8>, NodeOpError> {
-    #[cfg(not(feature = "npm"))]
-    let _ = state;
-    #[cfg(feature = "npm")]
-    if vaeljs_node_core::url::npm_fs_path(&path).is_some() {
-        let file = npm_fs_loader(&state.borrow())?
-            .with_virtual_entry(&path, |entry| entry.file())
-            .map_err(npm_fs_error)?;
-        return run_blocking(move || {
-            file.read(DEFAULT_MAX_FS_READ_BYTES as usize)
-                .map_err(npm_fs_error)
-        })
-        .await;
-    }
+async fn op_node_fs_read_file_async(#[string] path: String) -> Result<Vec<u8>, NodeOpError> {
     run_blocking(move || {
         read_file(
             path,
@@ -2494,6 +2558,33 @@ async fn op_node_fs_read_file_async(
             },
         )
         .map_err(NodeOpError::from_fs)
+    })
+    .await
+}
+
+#[cfg(feature = "npm")]
+#[op2]
+#[scoped]
+async fn op_node_fs_npm_read_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+) -> Result<NpmReadSnapshot, NodeOpError> {
+    let (file, reservation) = {
+        let state = state.borrow();
+        let file = npm_fs_loader(&state)?
+            .with_virtual_entry(&path, |entry| entry.file())
+            .map_err(npm_fs_error)?;
+        let reservation = state.borrow::<NpmReadBudget>().reserve(file.size())?;
+        (file, reservation)
+    };
+    run_blocking(move || {
+        let bytes = file
+            .read(DEFAULT_MAX_FS_READ_BYTES as usize)
+            .map_err(npm_fs_error)?;
+        Ok(NpmReadSnapshot {
+            bytes,
+            _reservation: reservation,
+        })
     })
     .await
 }
@@ -5278,9 +5369,11 @@ deno_core::extension!(
     ops = [
         op_node_fs_is_npm_path,
         op_node_fs_npm_read,
+        op_node_fs_npm_read_async,
         op_node_fs_npm_stat,
         op_node_fs_npm_readdir,
     ],
+    state = |state| state.put(NpmReadBudget::default()),
     docs = "Private host ops for the read-only npm mount in node:fs."
 );
 
@@ -6434,6 +6527,7 @@ fn build_v8_node_bootstrap() -> &'static str {
         urlDomainToUnicode: ops.op_node_url_domain_to_unicode,
         fsIsNpmPath: ops.op_node_fs_is_npm_path,
         fsNpmRead: ops.op_node_fs_npm_read,
+        fsNpmReadAsync: ops.op_node_fs_npm_read_async,
         fsNpmStat: ops.op_node_fs_npm_stat,
         fsNpmReaddir: ops.op_node_fs_npm_readdir,
         fsReadFileSync: ops.op_node_fs_read_file_sync,

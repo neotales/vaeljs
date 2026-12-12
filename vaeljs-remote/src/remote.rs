@@ -324,8 +324,11 @@ impl RemoteOptions {
 
     /// Sets the aggregate remote body limit for one runtime, in bytes.
     ///
-    /// Each accepted body counts, including cache replays, entry modules and
-    /// npm registry responses. A zero limit rejects the first non-empty body.
+    /// An explicit limit replaces the separate default npm budget of 128 MiB
+    /// of cold registry body transfers (excluding cache replays). The explicit
+    /// limit is shared by remote modules and npm registry responses, and
+    /// counts accepted bodies including cache replays and entry modules. A
+    /// zero limit rejects every non-empty body.
     pub fn with_max_total_bytes(mut self, max_total_bytes: usize) -> Self {
         self.max_total_bytes = Some(max_total_bytes);
         self
@@ -390,9 +393,20 @@ impl RemoteOptions {
         self.max_module_bytes
     }
 
-    /// Returns the aggregate remote body limit, in bytes.
+    /// Returns the aggregate remote body limit in bytes (64 MiB by default).
+    ///
+    /// Without an explicit override, npm uses a separate 128 MiB cold registry
+    /// transfer budget, excluding cache replays. An explicit limit is shared
+    /// by remote modules and npm and includes cache replays. Use
+    /// [`Self::explicit_max_total_bytes`] when copying the override.
     pub fn max_total_bytes(&self) -> usize {
         self.max_total_bytes.unwrap_or(DEFAULT_MAX_TOTAL_BYTES)
+    }
+
+    /// Returns the explicit shared byte limit, or `None` to keep the defaults
+    /// (including the separate cold npm budget).
+    pub fn explicit_max_total_bytes(&self) -> Option<usize> {
+        self.max_total_bytes
     }
 
     /// Returns how many distinct remote modules one runtime may load.
@@ -599,8 +613,9 @@ impl RemoteBudget {
     /// Admits one module before any network or cache work.
     ///
     /// The module slot is held by the returned [`Admission`] and is released if
-    /// the fetch fails or the admission is dropped without a commit. Bytes are
-    /// only charged by `commit`, after the body is known.
+    /// the fetch fails or the admission is dropped without a commit, unless
+    /// `retain_on_error` is set. By default npm cold bytes are metered as they
+    /// arrive; otherwise bytes are charged when a body is accepted.
     fn admit<'a>(
         &'a self,
         options: &'a RemoteOptions,
@@ -668,8 +683,8 @@ impl Admission<'_> {
             .saturating_sub(self.bytes.load(Ordering::SeqCst))
     }
 
-    /// Charges the body bytes. On failure the admission is rolled back and the
-    /// caller must not publish the cache entry.
+    /// Charges accepted body bytes and commits the module. If charging fails,
+    /// the caller must not publish the cache entry.
     fn commit(&mut self, bytes: usize) -> Result<(), RemoteError> {
         self.bytes
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |total| {
@@ -685,7 +700,57 @@ impl Admission<'_> {
     }
 
     fn commit_cached(&mut self, bytes: usize) -> Result<(), RemoteError> {
-        self.commit(if self.count_cached_bytes { bytes } else { 0 })
+        if self.count_cached_bytes {
+            return self.commit(bytes);
+        }
+        self.committed = true;
+        Ok(())
+    }
+
+    /// Reserves space for a read before calling the transport. The extra byte
+    /// permits an EOF probe when a response exactly fills the aggregate cap.
+    fn reserve_cold_read(&self, capacity: usize) -> Result<ColdRead<'_>, RemoteError> {
+        let probe_limit = self.byte_limit + 1;
+        let start = self
+            .bytes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+                (used < probe_limit).then(|| used + capacity.min(probe_limit - used))
+            })
+            .map_err(|_| RemoteError::TotalByteLimitExceeded {
+                limit: self.byte_limit,
+            })?;
+        let reserved = capacity.min(probe_limit - start);
+        Ok(ColdRead {
+            counter: self.bytes,
+            reserved,
+            unused: reserved,
+            start,
+            limit: self.byte_limit,
+        })
+    }
+}
+
+struct ColdRead<'a> {
+    counter: &'a AtomicUsize,
+    reserved: usize,
+    unused: usize,
+    start: usize,
+    limit: usize,
+}
+
+impl ColdRead<'_> {
+    fn record(&mut self, bytes: usize) -> Result<(), RemoteError> {
+        self.unused = self.reserved - bytes;
+        if self.start + bytes > self.limit {
+            return Err(RemoteError::TotalByteLimitExceeded { limit: self.limit });
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ColdRead<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.unused, Ordering::SeqCst);
     }
 }
 
@@ -771,7 +836,7 @@ impl RemoteClient {
     /// accounting, including cache replays, unchanged.
     #[must_use]
     pub fn for_npm_registry(mut self) -> Self {
-        self.npm_defaults = self.options.max_total_bytes.is_none();
+        self.npm_defaults = self.options.explicit_max_total_bytes().is_none();
         self
     }
 
@@ -1354,9 +1419,22 @@ impl RemoteClient {
                     budget_label,
                 });
             }
-            let body = read_bounded(response.body, limit, deadline, &current, budget_label)?;
+            let cold_meter = (!admission.count_cached_bytes).then_some(&*admission);
+            let body = read_bounded(
+                response.body,
+                limit,
+                deadline,
+                &current,
+                budget_label,
+                cold_meter,
+            )?;
             self.record_url(&current)?;
-            admission.commit(body.len())?;
+            if admission.count_cached_bytes {
+                admission.commit(body.len())?;
+            } else {
+                // The transfer already spent its bytes, even on rejection.
+                admission.committed = true;
+            }
             let directives = CacheDirectives::parse(response.cache_control.as_deref());
             let representation = representation_id(&body, response.etag.as_deref());
             if !bypass_cache
@@ -1503,13 +1581,14 @@ pub fn diagnostic_url(url: &Url) -> Url {
     clean
 }
 
-/// Reads at most `limit` bytes, checking the deadline between reads.
+/// Buffers at most `limit` bytes, checking the deadline between reads.
 fn read_bounded(
     mut body: Box<dyn Read + Send>,
     limit: usize,
     deadline: Instant,
     url: &Url,
     budget_label: &'static str,
+    cold_meter: Option<&Admission<'_>>,
 ) -> Result<Vec<u8>, RemoteError> {
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 8192];
@@ -1519,12 +1598,28 @@ fn read_bounded(
                 url: display_url(url),
             });
         }
-        let read = body
-            .read(&mut buffer)
-            .map_err(|error| RemoteError::BodyReadFailed {
+        // Only the cold path reserves before reading; explicit limits still
+        // count accepted bodies. Retain consumed bytes, refund the unused slice.
+        let mut reservation = cold_meter
+            .map(|meter| meter.reserve_cold_read(buffer.len().min(limit - bytes.len() + 1)))
+            .transpose()?;
+        let capacity = reservation
+            .as_ref()
+            .map_or(buffer.len(), |read| read.reserved);
+        let read =
+            body.read(&mut buffer[..capacity])
+                .map_err(|error| RemoteError::BodyReadFailed {
+                    url: display_url(url),
+                    reason: error.to_string(),
+                })?;
+        if let Some(reservation) = &mut reservation {
+            reservation.record(read)?;
+        }
+        if Instant::now() >= deadline {
+            return Err(RemoteError::BodyTimedOut {
                 url: display_url(url),
-                reason: error.to_string(),
-            })?;
+            });
+        }
         if read == 0 {
             return Ok(bytes);
         }
@@ -4890,6 +4985,64 @@ mod tests {
         retry
             .fetch_entry(&other)
             .expect("the failed cached entry must not retain a redaction URL");
+    }
+
+    // Inspect the exact counter without transferring the default 128 MiB.
+    #[test]
+    fn cold_npm_budget_charges_partial_and_oversized_bodies() {
+        use std::sync::atomic::Ordering;
+
+        struct FailedBody;
+        impl Read for FailedBody {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("scripted body failure"))
+            }
+        }
+        let partial = || RemoteResponse {
+            body: Box::new((&b"ab"[..]).chain(FailedBody)),
+            ..response(200, None, "")
+        };
+        let url = Url::parse("https://example.test/registry").unwrap();
+        let options = RemoteOptions::new().with_max_module_bytes(3);
+        assert_eq!(options.explicit_max_total_bytes(), None);
+        for explicit in [None, Some(3)] {
+            let options = match explicit {
+                Some(limit) => options.clone().with_max_total_bytes(limit),
+                None => options.clone(),
+            };
+            assert_eq!(options.explicit_max_total_bytes(), explicit);
+            let client = client(
+                options,
+                ScriptedTransport::new(vec![
+                    partial(),
+                    response(200, None, "abcd"),
+                    response(200, None, "abc"),
+                ]),
+            )
+            .for_npm_registry();
+            assert!(matches!(
+                client.fetch(&url),
+                Err(RemoteError::BodyReadFailed { .. })
+            ));
+            assert!(matches!(
+                client.fetch(&url),
+                Err(RemoteError::BodyLimitExceeded { .. })
+            ));
+            assert_eq!(
+                client.budget.npm_bytes.load(Ordering::SeqCst),
+                if explicit.is_none() { 6 } else { 0 }
+            );
+            assert_eq!(client.budget.bytes.load(Ordering::SeqCst), 0);
+            assert_eq!(client.fetch(&url).unwrap().body, b"abc");
+            assert_eq!(
+                client.budget.npm_bytes.load(Ordering::SeqCst),
+                if explicit.is_none() { 9 } else { 0 }
+            );
+            assert_eq!(
+                client.budget.bytes.load(Ordering::SeqCst),
+                explicit.unwrap_or(0)
+            );
+        }
     }
 
     #[test]
