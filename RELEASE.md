@@ -112,7 +112,7 @@ tagged checkout:
         brand-new crates).
      2. **Existing crate versions** (`HTTP 200` on
         `GET /api/v1/crates/<crate>`): burst of **30** versions, then **1
-        version every 1 minute (60s)**, so all 15 crates in future `alpha.5`+
+        version every 1 minute (60s)**, so all 15 crates in subsequent
         releases fit within the 30-crate burst and publish without the
         10-minute cooldown.
    - After confirming `<crate>/<version>` is not already published (`HTTP 200`),
@@ -123,7 +123,7 @@ tagged checkout:
        (default `610s` = 10 min + 10s clock-skew buffer; `0` disables proactive
        sleep) has elapsed since crate #1 (after the burst) or the previous new
        crate, and printing the exact UTC resume timestamp.
-     - `200` marks the crate as **existing**, so future releases (e.g., `alpha.5`+)
+     - `200` marks the crate as **existing**, so subsequent releases
        **automatically skip** the 10-minute new-crate cooldown and publish
        without multi-minute waits.
      - `--dry-run` never performs proactive 10-minute sleeps.
@@ -209,10 +209,17 @@ a clean, tagged checkout, then configure OIDC:
 
 ## 5. Subsequent Tag-Driven Releases
 
-1. Set the new version and refresh `Cargo.lock`:
+1. Set the new version, align `vaeljs-playground-wasm/Cargo.toml`
+   `[package].version` (`eng/version-consistency.py --set` updates its
+   `vaeljs-lite-core` dependency pin, not its own `[package].version`), and
+   refresh the workspace and standalone `Cargo.lock` files:
    ```bash
    python3 eng/version-consistency.py --set X.Y.Z
+   # Also update [package].version in vaeljs-playground-wasm/Cargo.toml to X.Y.Z
    cargo update --workspace
+   cargo update --workspace --manifest-path vaeljs-playground-wasm/Cargo.toml
+   cargo update --workspace --manifest-path examples/embed-v8/Cargo.toml
+   cargo update --workspace --manifest-path examples/embed-lite-tokio/Cargo.toml
    ```
 2. Update `CHANGELOG.md` with the `## [X.Y.Z]` section.
 3. Validate locally (never publish from a dirty working tree):
@@ -221,7 +228,7 @@ a clean, tagged checkout, then configure OIDC:
    python3 eng/package-preflight.py --self-test
    python3 eng/build-npm-types.py --self-test
    ```
-4. Commit and merge the release prep PR to `main`.
+4. Commit and merge the release prep PR to `dev`.
 5. Create and push an annotated tag matching `v<workspace_version>`:
    ```bash
    git tag -a vX.Y.Z -m "vX.Y.Z"
@@ -332,7 +339,7 @@ until both pointers move.
 | HTTP 429 / new-crate cooldown | `new-crate cooldown; sleeping <N>s until <UTC>` or `rate limited; sleeping <N>s until <UTC> before retry` (`>=60s` existing, `>=610s` brand-new bare 429) | Wait for automatic retry/cooldown; if `--max-attempts` exhausts or batch stopped via `--max-crates`, re-run workflow or `./eng/publish-crates.sh --from <crate> --new-crate-burst 0` |
 | Sibling index lag | `unpublished workspace sibling(s) pending crates.io index` | `publish-crates.sh` sleeps `20s` and retries; re-run if `--max-attempts` exhausts |
 | OIDC auth failure | `crates-io-auth-action` or `cargo publish` returns 401/403 | Verify Trusted Publisher (`neotales/vaeljs`, `publish-crates.yml`, empty environment) on the failing crate |
-| Non-retryable `cargo publish` failure | Compile error, tarball verification error, or external dep error | Aborts immediately with exit `1`; fix the crate on `dev`/`main` and cut a new patch release |
+| Non-retryable `cargo publish` failure | Compile error, tarball verification error, or external dep error | Aborts immediately with exit `1`; fix the crate on `dev` and cut a new patch release |
 | npm OIDC / Trusted Publisher failure (once re-enabled) | `npm publish --provenance` fails with 401/403/404 | Verify package bootstrap and Trusted Publisher (`neotales/vaeljs`, the npm types publish workflow, `environment: production`) on npmjs.com |
 | npm tarball content drift | `eng/build-npm-types.py check-registry` exits `1` with SHA-256 diff | Never republish over an existing version; cut a new patch or prerelease tag |
 | `latest.txt` ahead of assets | `install.sh` / `install.ps1` resolve a tag whose `SHA256SUMS.txt` or archive 404s and exit non-zero before extract | Point both `latest.txt` files back at the last tag whose assets are downloadable, or wait until `release.yml` finishes and then move the pointers |

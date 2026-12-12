@@ -7,16 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- **Rust source-compatibility (`vaeljs-core`, `vaeljs-lite-core`):** Publicly re-exported `TestReport` gained `pub skipped: u32` (counting skipped, filtered, or todo managed `node:test` cases). Exhaustive struct literals and pattern matches on `TestReport` must initialize `skipped: 0` (or use `..Default::default()`) and match with `..`.
+
 ### Added
 
-- Native `TextEncoder`, `TextDecoder`, and a WebCrypto subset work with `--no-node-compat` on V8 and QuickJS. A text-only QuickJS build does not install WebCrypto. Node compatibility adds extended WebCrypto without replacing the constructors or the `crypto` singleton. (Atlas 0007)
-- `vael:crypto`, `node:crypto`, and raw WebCrypto HMAC accept SHA-1 for HOTP interoperability. Unkeyed digests, KDF support, and the registered digest list are unchanged; SHA-1 HMAC JWK is unsupported. (Atlas 0009)
+- **Expanded `node:*` built-ins (`50` on V8 / `49` on Lite, `47` on Lite without `timers`):**
+  - **V8 `node:http2` server (`vaeljs-core`, `node-http2`):** Added HTTP/2 server support over TCP and TLS with ALPN negotiation, `allowHTTP1` fallback to the HTTPS parser, bounded HTTP/1 buffering, framing checks, and stream backpressure/close handling.
+  - **Lite zero-Tokio Node networking (`vaeljs-lite-core`, `node-compat`):** Added native `node:net`, `node:tls` (`rustls`), `node:dns`, `node:dns/promises`, `node:http`, and `node:https` over `HostReactor`; `node:http2` exposes settings and module exports on Lite without wire transport (transport entry points fail with `ERR_NOT_IMPLEMENTED`).
+  - **UDP sockets (`node:dgram`):** Added IPv4/IPv6 UDP sockets across V8 (cancellable Tokio readiness) and zero-Tokio Lite (`HostReactor`).
+  - **Confined `node:vm` (`docs/node-vm.md`):** Added main-realm `Script`, `runInThisContext`, and `compileFunction` on V8 and QuickJS, plus bounded QuickJS guest realms (`createContext`, `runInContext`, `runInNewContext`, `DONT_CONTEXTIFY`; up to 32 contexts per runtime, 4,096 bridged keys). V8 guest realms remain unsupported (`ERR_NOT_IMPLEMENTED`); neither engine exposes `node:vm` as a hostile-code security boundary.
+  - **Test runner, introspection, serialization, and SQLite:** Added `node:test` and `node:test/reporters` (TAP/JUnit integrated into CLI `test` runs), `node:sys`, `node:punycode`, expanded `node:v8` serialization (`serialize`/`deserialize` and native V8 heap/clone bindings), and V8-only `node:sqlite` (behind `vael-db` + `node-compat`, with safe PRAGMA allowlists and bounded statement slots).
+  - **Asymmetric WebCrypto & `node:crypto` parity:** Added asymmetric WebCrypto (`ECDSA`, `Ed25519`, `RSA-PSS`, `RSASSA-PKCS1-v1_5`, `ECDH`, `X25519`) and expanded `KeyObject`, `generateKeyPair`, `sign`, and `verify` across both engines.
+  - **`node:fs` descriptor callbacks and sibling wrappers:** Added `node:fs.read`, `write`, `close`, `fstat`, `fsync`, `ftruncate`, `truncate`, `symlink`, `readlink`, `chmod`, and `cp` callbacks on both engines (`util.promisify` preserves byte count and original input for `read` and `write`).
+  - **Process/TTY, HTTP upgrade, and worker parity:** Added `node:http` `upgrade` event and socket ownership transfer, `node:tty` `getColorDepth`/`hasColors`, `node:process` branding/properties, and worker heap guard enforcement.
+- **Native Web globals without Node compatibility:** Native `TextEncoder`, `TextDecoder`, and a WebCrypto subset (random values, UUIDs, SHA-2 digests, and raw HMAC import, sign, and verify) work with `--no-node-compat` on V8 and QuickJS (QuickJS requires `vael-crypto` or `node-compat` for WebCrypto; a text-only QuickJS build omits WebCrypto). Node compatibility extends WebCrypto without replacing the constructors or `crypto` singleton.
+- **RFC 4226/6238 HOTP/TOTP HMAC-SHA1 interoperability:** `vael:crypto`, `node:crypto`, and raw WebCrypto HMAC accept SHA-1 for HOTP/TOTP interoperability. Unkeyed digests, KDF support, and the registered digest list are unchanged; SHA-1 HMAC JWK is unsupported.
+- **`Vael.getBuiltInModule("node:*")` & JSR guide (`docs/jsr-publishing.md`):** Added `Vael.getBuiltInModule("node:*")` lookup on both native engines when Node compatibility is enabled, and documented guarded multi-runtime optional built-in lookups for JSR packages.
+- **Cross-engine `vael:stdio` (`vael-stdio`):** Added native synchronous `stdin`, `stdout`, and `stderr` byte streams (plus `RuntimeOptions::with_stdin`) by default across V8 and QuickJS without Tokio, Node, or npm dependencies (absent on `wasm32`).
+- **Confined `--local-cjs-root <dir>` (`vjs`, `vjs-lite`, `RuntimeOptions::with_local_cjs_root`):** Opt-in confined `createRequire()` root for local ESM scripts (requires Node compatibility; not inherited by workers or `node:vm`).
+- **Read-only npm VFS, JSON roots, 128 MiB cold registry budget, and npm lifecycle policy:**
+  - Mounted verified `npm:` package contents read-only in `node:fs` (metadata, sorted directory listings, and bounded read-only descriptors), added separate ESM facade support for CJS-package JSON root entrypoints, and gave default cold registry fetches a separate 128 MiB body budget (cache replays exempt; explicit total limits remain shared).
+  - `add` and `install` ignore dependency lifecycle scripts by default with name warnings, add `--deny-lifecycle-scripts` and `--allow-scripts` selection, and verify detached `vael.scripts.lock` plans with `--script-key` Ed25519 keys (script execution remains disabled and returns unsupported).
+- **`vael:ssh` in-memory SFTP & stderr helpers:** Added bounded in-memory `conn.sftp.readFile`/`readFileSync`, `readTextFile`/`readTextFileSync`, `writeFile`/`writeFileSync`, and `writeTextFile`/`writeTextFileSync` (default/max 64 MiB, `VAEL_SSH_INVALID_UTF8`), plus `SshExecResult.stderr`, `.text()`, and `.stderrText()`.
+- **Per-manifest-entry compatibility config (`vael.jsonc` / `vael.json`):** Added `compat` (`nodeCompat`, `nodeGlobals`, `npmCjs`) resolution per manifest and workspace member, with `--no-config` skipping manifest discovery.
+
+### Changed
+
+- **Behavior — `--no-node-compat` keeps native Web globals:** Disabling Node compatibility no longer suppresses native `TextEncoder`, `TextDecoder`, or the WebCrypto subset (`crypto`, `Crypto`, `SubtleCrypto`, `CryptoKey`); scripts that polyfill these globals when absent should guard polyfills with feature checks.
+- **Behavior — Default Lite exposes `vael:stdio` and zero-Tokio Node networking:** Default `vjs-lite` and `vaeljs-lite-core` builds now enable `vael:stdio` and native `node:net`, `node:tls`, `node:dns`, `node:dns/promises`, `node:http`, `node:https`, and `node:dgram` (plus exports-only `node:http2`); use `--no-default-features` or `virtual-fs` when embedding minimal surfaces.
+- **Behavior — CLI script/task trailing arguments & `tasks run` alias:** Arguments after a script path or task name are forwarded literally (`process.argv` / `vael:os/proc` for scripts; appended to the final task command) instead of being parsed as CLI flags, and `vjs tasks run <task>` / `vjs-lite tasks run <task>` acts as an optional alias when no file or task named `run` exists.
+- **Behavior — Separate SSH stderr capture (`vael:ssh`):** `SshConnection.exec()` and `execSync()` now capture remote stderr into `result.stderr` (up to `MAX_OUTPUT_BYTES` = 8 MiB per stream, failing and closing the connection if either stream exceeds the cap) rather than discarding stderr.
+- **CLI compatibility precedence:** Manifest `compat` defaults are overridden by `VAELJS_NODE_GLOBALS` and CLI flags (`--node-globals`, `--no-node-globals`, `--no-node-compat`, `--no-npm-cjs`).
 
 ### Fixed
 
-- Lite uses the published `vaeljs-quickjs` fork (0.0.0-alpha.0) to fix top-level await settlement and rejection ordering across module graphs, and RegExp `/v` parsing and matching.
-- Added `node:fs.read`, `write`, `close`, `fstat`, `fsync`, `ftruncate`, `truncate`, `symlink`, `readlink`, `chmod`, and `cp` callbacks on both engines. `util.promisify` preserves the byte count and original input for `read` and `write`. (Atlas 0004)
-- Streaming UTF-16LE and UTF-16BE `TextDecoder` no longer emit lone surrogates and reset correctly after fatal malformed input or a final flush. `Buffer` decoding is unchanged. (Atlas 0006)
+- **QuickJS TLA & RegExp `/v` fixes (`vaeljs-rquickjs-core` `0.0.0-alpha.0`, `vaeljs-quickjs-sys` `0.0.0-alpha.0`):** Switched Lite from upstream `rquickjs` to the published `vaeljs-rquickjs-core` (`0.0.0-alpha.0`) and `vaeljs-quickjs-sys` (`0.0.0-alpha.0`) crates to fix top-level await settlement and rejection ordering across module graphs and RegExp `/v` parsing and matching; also deferred/quarantined unfinished TLA session namespaces, shared settlement and trailing drain job budgets, and preserved lazy `Error.captureStackTrace` semantics.
+- **Streaming UTF-16 `TextDecoder` surrogate handling:** Streaming `utf-16le` and `utf-16be` `TextDecoder` no longer emits lone surrogates across chunk boundaries and resets state cleanly after fatal malformed input or a final flush (`Buffer` decoding is unchanged).
+- **`node:fs` creation modes & descriptor/stream ownership:** Honored `mode` when creating files and directories (including filtered `cp` directory creation), validated callback and async `open` arguments before dispatch, and prevented orphaned descriptors or prototype-accessor interception during `ReadStream`/`WriteStream` and `FileHandle` handoff.
+- **SFTP cleanup & `require(esm)` package URL preservation:** Required explicit EOF and acknowledged SFTP close/cleanup (preserving primary transfer errors), and preserved resolved package instance URLs during `require(esm)` preflight scans.
+- **Cross-OS build & CI fixes (`vaeljs-std`, `eng/lan-verify.mjs`):** Gated Linux-only POSIX ACL error code imports, eliminated Windows target compiler warnings, pinned npm packages before nightly offline replay, scoped CI Rust build cache saves to `dev`, and added `eng/lan-verify.mjs` for pre-push native verification on internal runners.
 
 ## [0.0.0-alpha.15] - 2026-12-11
 
