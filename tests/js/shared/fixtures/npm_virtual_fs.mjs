@@ -86,7 +86,19 @@ try {
 } finally {
     await callback(fs.close, callbackFd);
 }
-await rejects("EBADF", () => callback(fs.read, callbackFd, bytes));
+await new Promise((resolve, reject) => {
+    let returned = false;
+    fs.read(callbackFd, bytes, (error, count, original) => {
+        try {
+            check(returned && error?.code === "EBADF", "closed issued fd reports async EBADF");
+            check(count === 0 && original === bytes, "closed issued fd preserves callback arguments");
+            resolve();
+        } catch (failure) {
+            reject(failure);
+        }
+    });
+    returned = true;
+});
 const noCallbackFd = fs.openSync(asset);
 check(fs.close(noCallbackFd) === undefined, "close without callback");
 await rejects("EBADF", () => callback(fs.fstat, noCallbackFd));
@@ -114,6 +126,11 @@ Object.defineProperty(Object.prototype, "then", {
 let snapshot;
 try {
     snapshot = await promises.open(asset);
+    for (const recursive of [false, true]) {
+        const listing = await callback(fs.readdir, join(root, "data"), { recursive });
+        check(listing?.join(",") === (recursive ? "nested,nested/message.txt" : "nested"),
+            "async npm readdir ignores inherited then");
+    }
 } finally {
     delete Object.prototype.then;
 }

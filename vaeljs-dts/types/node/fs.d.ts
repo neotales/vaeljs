@@ -2099,7 +2099,7 @@ declare module "node:fs" {
    * ```
    * @since 0.0.0-alpha.2
    */
-  export function fstatSync(fd: number): Stats;
+  export function fstatSync(fd: number, options?: { bigint?: false } | null): Stats;
   /**
    * Synchronously flush all modified file data and metadata for `fd` to storage.
    *
@@ -2246,7 +2246,9 @@ declare module "node:fs" {
    * ```
    * @since 0.0.0-alpha.2
    */
-  export function cpSync(src: PathInput, dest: PathInput, options?: CpOptions): void;
+  export function cpSync(src: PathInput, dest: PathInput, options?: Omit<CpOptions, "filter"> & {
+    filter?: (source: string, destination: string) => boolean;
+  }): void;
   /**
    * Open a readable stream for `path`.
    *
@@ -2841,7 +2843,7 @@ declare module "node:fs" {
    */
   export function fstat(fd: number, callback: FsCallback<Stats>): void;
   /**
-   * Report numeric metadata for an open descriptor; options are reserved.
+   * Report numeric metadata for an open descriptor. `bigint: true` is unsupported.
    * @example
    * ```ts
    * import { close, fstat, openSync } from "node:fs";
@@ -2849,7 +2851,7 @@ declare module "node:fs" {
    * fstat(fd, {}, (error, info) => { close(fd); if (!error) console.log(info?.size); });
    * ```
    */
-  export function fstat(fd: number, options: object | null | undefined, callback: FsCallback<Stats>): void;
+  export function fstat(fd: number, options: { bigint?: false } | null | undefined, callback: FsCallback<Stats>): void;
   /**
    * Flush a descriptor's pending writes to storage.
    * @example
@@ -2962,7 +2964,8 @@ declare module "node:fs" {
    */
   export function cp(src: PathInput, dest: PathInput, callback: FsCallback): void;
   /**
-   * Copy with options, including recursive copying and an optional asynchronous filter.
+   * Copy with options, including recursive copying and an optional filter.
+   * On runtimes without native async filesystem support the filter must return a boolean.
    * @example
    * ```ts
    * import { cp } from "node:fs";

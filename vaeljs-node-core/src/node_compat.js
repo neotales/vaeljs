@@ -105,6 +105,7 @@
     const bootPromiseReject = Promise.reject.bind(Promise);
     const bootArrayFrom = Array.from;
     const bootArrayBufferIsView = ArrayBuffer.isView;
+    const BigIntCtor = BigInt;
     const bootNumberIsNaN = Number.isNaN;
     const bootNumberIsSafeInteger = Number.isSafeInteger;
     const bootNumberParseInt = Number.parseInt;
@@ -123,7 +124,6 @@
         const NativePromiseCtor = Promise;
         const NativeDateCtor = Date;
         const NativeRegExpCtor = RegExp;
-        const NativeBigIntCtor = typeof BigInt === "function" ? BigInt : undefined;
         const abDetachedDesc = getOwnPropertyDescriptor(arrayBufferProto, "detached");
         const typedArrayCtors = objectFreeze({
             __proto__: null,
@@ -206,7 +206,7 @@
             NativeNumber: numberCoerce,
             NativeString: stringCoerce,
             NativeError: makeError,
-            NativeBigInt: NativeBigIntCtor,
+            NativeBigInt: BigIntCtor,
         });
     })();
     const bootErrorStackInfo = (() => {

@@ -1361,6 +1361,21 @@ fn parse_opt_non_neg_u64<'js>(
     parse_non_neg_u64(ctx, num, name).map(Some)
 }
 
+fn validate_read_position(ctx: &Ctx<'_>, position: Option<u64>, len: usize) -> Result<()> {
+    if position.is_some_and(|pos| {
+        pos.checked_add(len as u64)
+            .is_none_or(|end| end > i64::MAX as u64)
+    }) {
+        return Err(throw_with_code(
+            ctx,
+            Some("RangeError"),
+            Some("ERR_OUT_OF_RANGE"),
+            "position is out of range",
+        ));
+    }
+    Ok(())
+}
+
 fn parse_fd_arg(ctx: &Ctx<'_>, fd: f64) -> Result<u32> {
     let raw = parse_non_neg_u64(ctx, fd, "fd")?;
     u32::try_from(raw)
@@ -2129,6 +2144,7 @@ fn host_fs_read_sync<'js>(
         None => None,
     };
     with_uint8_array_bytes_mut(&ctx, &target_view, "expected Uint8Array", |slice| {
+        validate_read_position(&ctx, pos, slice.len())?;
         let state = ctx
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
@@ -3811,6 +3827,7 @@ fn host_fs_read_async<'js>(
             with_uint8_array_bytes_non_shared(ctx, &target_view, "expected Uint8Array", |s| {
                 Ok(s.len())
             })?;
+        validate_read_position(ctx, pos, max_len)?;
         let state = ctx
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;

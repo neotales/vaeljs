@@ -10,6 +10,20 @@
         if (isNpmFsPath(path)) npmFsReadOnly();
     }
     const { fsMod, fsPromisesMod, toFsPath } = ((host) => {
+    const BigIntCtor = bootProtos.NativeBigInt;
+
+    function shieldFsResult(value) {
+        // Promise resolution reads `then` even on plain host result objects.
+        objectDefineProperty(value, "then", {
+            __proto__: null, value: undefined, writable: true, configurable: true,
+        });
+        return value;
+    }
+
+    // Virtual descriptors are outside the native host table. Issuance is
+    // monotonic so a closed snapshot still routes to the async EBADF path.
+    const firstVirtualFd = 0x100000000;
+    let nextVirtualFd = firstVirtualFd;
     if (hasNpmFs) {
         const asPromise = async (fn, args) => reflectApplyIntrinsic(fn, undefined, args);
         function route(name, virtual, virtualAsync = null) {
@@ -77,8 +91,8 @@
                 throw npmFsError("EACCES", "npm virtual path does not allow requested access");
             }
         });
-        route("Readdir", (path) => list(path, false));
-        route("ReaddirRecursive", (path) => list(path, true));
+        route("Readdir", (path) => list(path, false), async (path) => shieldFsResult(list(path, false)));
+        route("ReaddirRecursive", (path) => list(path, true), async (path) => shieldFsResult(list(path, true)));
         route("Readlink", (path) => {
             host.fsNpmStat(path);
             throw npmFsError("EINVAL", "npm virtual path is not a symlink");
@@ -113,10 +127,6 @@
             };
         }
 
-        // Host descriptors fit in u32. Virtual descriptors are private to
-        // this runtime and hold a verified, read-only snapshot of the file.
-        const firstVirtualFd = 0x100000000;
-        let nextFd = firstVirtualFd;
         let openBytes = 0;
         let openCount = 0;
         const openFiles = new Map();
@@ -139,7 +149,7 @@
             if (taByteLengthOf(bytes) !== meta.size) {
                 throw npmFsError("EIO", "npm virtual snapshot size differs from pinned metadata");
             }
-            const fd = nextFd++;
+            const fd = nextVirtualFd++;
             bootProtos.mapSetIntrinsic(openFiles, fd, { __proto__: null, bytes, meta, position: 0 });
             return fd;
         }
@@ -451,6 +461,12 @@
         throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "options must be an object");
     }
 
+    function validateFstatOptions(options) {
+        if (ownOpt(fsOptions(options), "bigint") === true) {
+            throw makeNodeError(makeTypeError, "ERR_NOT_IMPLEMENTED", "BigInt fstat results are not supported");
+        }
+    }
+
     function readlinkEncoding(options) {
         const enc = typeof options === "string" ? options : ownOpt(fsOptions(options), "encoding");
         return enc === "buffer" ? enc : fsTextEncoding(enc);
@@ -539,6 +555,8 @@
         isBlockDevice() { return this._isBlockDevice; }
         isCharacterDevice() { return this._isCharacterDevice; }
     }
+
+    shieldFsResult(Stats.prototype);
 
     class Dirent {
         constructor(raw, parentPath) {
@@ -692,16 +710,20 @@
                 }
             }
         }
+        return st;
     }
 
     function cpSyncWithFilter(src, dest, nativeOpts, filter, state, depth) {
         validateCpStep(state, depth);
-        if (!filter(src, dest)) return;
-        const st = nativeOpts.dereference ? host.fsStatSync(src, true) : host.fsStatSync(src, false);
+        const shouldCopy = filter(src, dest);
+        if (typeof shouldCopy !== "boolean") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_RETURN_VALUE", "filter must return a boolean for synchronous copy");
+        }
+        if (!shouldCopy) return;
+        // The filter may change what either path resolves to. Recheck before
+        // mutating this entry; this is not an atomic filesystem guard.
+        const st = checkCpPreflightSync(src, dest, nativeOpts);
         if (st.isDirectory) {
-            if (!nativeOpts.recursive) {
-                throw makeNodeError(makeError, "EISDIR", "cannot copy a directory without recursive: true");
-            }
             let canonDir = null;
             if (nativeOpts.dereference) {
                 canonDir = host.fsRealpathSync(src);
@@ -944,8 +966,10 @@
         closeSync(fd) {
             host.fsCloseSync(parseFd(fd));
         },
-        fstatSync(fd) {
-            return new Stats(host.fsFstatSync(parseFd(fd)));
+        fstatSync(fd, options) {
+            const parsed = parseFd(fd);
+            validateFstatOptions(options);
+            return new Stats(host.fsFstatSync(parsed));
         },
         fsyncSync(fd) {
             host.fsFsyncSync(parseFd(fd));
@@ -1142,16 +1166,15 @@
                     }
                 }
             }
+            // This is a private record, already shielded by the host.
+            return st;
         }
 
         async function cpAsyncWithFilter(src, dest, nativeOpts, filter, state, depth) {
             validateCpStep(state, depth);
             if (!(await filter(src, dest))) return;
-            const st = nativeOpts.dereference ? await host.fsStatAsync(src, true) : await host.fsStatAsync(src, false);
+            const st = await checkCpPreflightAsync(src, dest, nativeOpts);
             if (st.isDirectory) {
-                if (!nativeOpts.recursive) {
-                    throw makeNodeError(makeError, "EISDIR", "cannot copy a directory without recursive: true");
-                }
                 let canonDir = null;
                 if (nativeOpts.dereference) {
                     canonDir = await host.fsRealpathAsync(src);
@@ -1280,7 +1303,7 @@
                 const entries = flags.recursive
                     ? await host.fsReaddirRecursiveAsync(resolved)
                     : await host.fsReaddirAsync(resolved);
-                return mapReaddirEntries(entries, resolved, flags);
+                return shieldFsResult(mapReaddirEntries(entries, resolved, flags));
             },
             async utimes(path, atime, mtime) {
                 await host.fsUtimesAsync(
@@ -2126,8 +2149,8 @@
         if (typeof fd !== "number") {
             throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "fd must be a number");
         }
-        // npm snapshot descriptors occupy a separate range above the u32 host table.
-        if (!bootNumberIsSafeInteger(fd) || fd < 0 || (fd > 0x7fffffff && (!hasNpmFs || fd < 0x100000000))) {
+        const issuedVirtual = fd >= firstVirtualFd && fd < nextVirtualFd;
+        if (!bootNumberIsSafeInteger(fd) || fd < 0 || (fd > 0x7fffffff && !issuedVirtual)) {
             throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "fd is out of range");
         }
         return fd;
@@ -2147,7 +2170,9 @@
         if (value === undefined || value === null || value === -1) return null;
         if (allowBigInt && typeof value === "bigint") {
             if (value === -1n) return null;
-            if (value < 0n || value > 0x7fff_ffff_ffff_ffffn - BigInt(length)) {
+            const max = hasFsPromises ? 0x7fff_ffff_ffff_ffffn : 0x1f_ffff_ffff_ffffn;
+            const span = length > 0 ? BigIntCtor(length) : 0n;
+            if (value < 0n || value > max || value + span > 0x7fff_ffff_ffff_ffffn) {
                 throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "position is out of range");
             }
             return value;
@@ -2155,11 +2180,16 @@
         return fsInteger(value, "position", 0, 0x1f_ffff_ffff_ffff);
     }
 
-    function callbackSlice(buffer, offset, length) {
+    function callbackView(buffer) {
         const view = readViewSlice(buffer);
         if (view === null) {
             throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "buffer must be an ArrayBufferView");
         }
+        return view;
+    }
+
+    function callbackWriteSlice(buffer, offset, length) {
+        const view = callbackView(buffer);
         const size = taByteLengthOf(view);
         const start = fsInteger(offset ?? 0, "offset", 0, size);
         const count = fsInteger(length ?? size - start, "length", 0, size - start);
@@ -2169,7 +2199,8 @@
 
     fsSyncFields.read = function read(fd, buffer, offset, length, position, callback) {
         fd = callbackFd(fd);
-        if (arguments.length <= 4) {
+        const useOptions = arguments.length <= 4;
+        if (useOptions) {
             let options;
             if (arguments.length === 4) {
                 callback = length;
@@ -2189,14 +2220,23 @@
             length = options === undefined ? undefined : ownOpt(options, "length");
             position = options === undefined ? undefined : ownOpt(options, "position");
         }
+        const view = callbackView(buffer);
         requireFsCallback(callback);
-        const slice = callbackSlice(buffer, offset, length);
-        const size = taByteLengthOf(slice);
+        const start = fsInteger(offset ?? 0, "offset", 0, 0x1f_ffff_ffff_ffff);
+        const byteLength = taByteLengthOf(view);
+        // Node applies ToInt32 to length. Only the options overloads supply
+        // a default before coercion; null still becomes zero.
+        const size = (useOptions && length === undefined ? byteLength - start : length) | 0;
         const pos = callbackPosition(position, size, true);
         if (size === 0) {
             scheduleFsCallback(() => callback(null, 0, buffer));
             return;
         }
+        if (byteLength === 0) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", "buffer is empty and cannot be written");
+        }
+        fsInteger(size, "length", 0, byteLength - start);
+        const slice = new makeUint8Array(taBufferOf(view), taByteOffsetOf(view) + start, size);
         // The host must not write directly into shared memory. Stage the
         // read in private bytes, then copy just the bytes read on this thread.
         const shared = isSharedArrayBuffer(taBufferOf(slice));
@@ -2204,7 +2244,7 @@
         // The bridge carries BigInt offsets as decimal text, never as f64.
         const big = typeof pos === "bigint";
         dispatchFsOperation(
-            () => host.fsReadSync(fd, target, big ? Number(pos) : pos),
+            () => host.fsReadSync(fd, target, big ? bootProtos.NativeNumber(pos) : pos),
             () => host.fsReadAsync(fd, target, big ? null : pos, big ? `${pos}` : undefined),
             (count) => {
                 if (shared) typedArraySet(slice, new makeUint8Array(taBufferOf(target), 0, count));
@@ -2240,7 +2280,7 @@
                 length = ownOpt(options, "length");
                 position = ownOpt(options, "position");
             }
-            bytes = callbackSlice(data, offset, length);
+            bytes = callbackWriteSlice(data, offset, length);
             pos = callbackPosition(position, 0, false);
             if (isSharedArrayBuffer(taBufferOf(bytes))) {
                 const snapshot = new makeUint8Array(taByteLengthOf(bytes));
@@ -2292,7 +2332,7 @@
         const shifted = shiftOptional(options, callback);
         requireFsCallback(shifted.callback);
         fd = callbackFd(fd);
-        fsOptions(shifted.middle);
+        validateFstatOptions(shifted.middle);
         dispatchFsResult(shifted.callback, () => host.fsFstatSync(fd), () => host.fsFstatAsync(fd), (raw) => new Stats(raw));
     };
     fsSyncFields.fsync = function fsync(fd, callback) {

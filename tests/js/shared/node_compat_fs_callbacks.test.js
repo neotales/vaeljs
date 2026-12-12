@@ -485,6 +485,18 @@ test("node:fs callback read overloads, byte views, and descriptor cursor", async
             assert.strictEquals(positional[2], view);
             assert.strictEquals(Buffer.from(backing).toString(), "..ef..");
 
+            // The read path must use the boot intrinsic, not a guest global.
+            const originalBigInt = globalThis.BigInt;
+            try {
+                globalThis.BigInt = () => { throw new Error("guest BigInt called"); };
+                const [error, count] = await callbackArgs(read, fd, buffer, 0, 1, 1n);
+                assert.strictEquals(error, null);
+                assert.strictEquals(count, 1);
+                assert.strictEquals(buffer[0], 0x62);
+            } finally {
+                globalThis.BigInt = originalBigInt;
+            }
+
             const typed = new Uint16Array(2);
             const sequential = await callbackArgs(read, fd, { buffer: typed, length: 2, position: -1n });
             assert.strictEquals(sequential[0], null);
@@ -535,6 +547,7 @@ test("node:fs callback read overloads, byte views, and descriptor cursor", async
                 ["ERR_OUT_OF_RANGE", (cb) => read(fd, buffer, { offset: 1, length: 4 }, cb)],
                 ["ERR_OUT_OF_RANGE", (cb) => read(fd, buffer, { length: -1 }, cb)],
                 ["ERR_OUT_OF_RANGE", (cb) => read(fd, buffer, { position: 2n ** 63n }, cb)],
+                ["ERR_OUT_OF_RANGE", (cb) => read(fd, buffer, { position: (1n << 63n) - 1n, length: 1 }, cb)],
                 ["ERR_OUT_OF_RANGE", (cb) => read(fd, buffer, { position: Number.MAX_SAFE_INTEGER + 1 }, cb)],
                 ["ERR_INVALID_ARG_TYPE", (cb) => read(fd, buffer, { position: "0" }, cb)],
             ];
@@ -547,6 +560,61 @@ test("node:fs callback read overloads, byte views, and descriptor cursor", async
         assert.strictEquals(count, 0);
         assert.strictEquals(original, buffer);
         expectCode((await callbackArgs(fs.close, fd))[0], "EBADF");
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("node:fs read coerces length without consuming bytes on zero-length reads", async () => {
+    const root = fs.mkdtempSync(join(tmpdir(), "vaeljs-fs-read-length-"));
+    const path = join(root, "data");
+    try {
+        fs.writeFileSync(path, "abcdef");
+        const fd = fs.openSync(path, "r");
+        const view = new Uint8Array(2);
+        try {
+            for (const args of [
+                [view, 0, undefined, null],
+                [{ buffer: view, length: null }],
+                [view, view.byteLength, 0, null],
+                [view, view.byteLength + 1, 0, null],
+            ]) {
+                const [error, count, original] = await callbackArgs(read, fd, ...args);
+                assert.strictEquals(error, null);
+                assert.strictEquals(count, 0);
+                assert.strictEquals(original, view);
+                assert.strictEquals(Buffer.from(view).toString(), "\0\0");
+            }
+
+            const [defaultError, defaultCount] =
+                await callbackArgs(read, fd, { buffer: view, length: undefined });
+            assert.strictEquals(defaultError, null);
+            assert.strictEquals(defaultCount, 2);
+            assert.strictEquals(Buffer.from(view).toString(), "ab");
+
+            const [coercedError, coercedCount] = await callbackArgs(read, fd, view, 0, "1", null);
+            assert.strictEquals(coercedError, null);
+            assert.strictEquals(coercedCount, 1);
+            assert.strictEquals(Buffer.from(view).toString(), "cb");
+
+            const empty = assertSyncThrow((cb) => read(fd, new Uint8Array(0), 0, 1, null, cb));
+            assert.ok(empty instanceof TypeError);
+            expectCode(empty, "ERR_INVALID_ARG_VALUE");
+            const invalidPosition = assertSyncThrow((cb) => read(fd, view, 0, 0, "bad", cb));
+            assert.ok(invalidPosition instanceof TypeError);
+            expectCode(invalidPosition, "ERR_INVALID_ARG_TYPE");
+            const invalidOffset = assertSyncThrow((cb) => read(fd, view, -1, 0, null, cb));
+            assert.ok(invalidOffset instanceof RangeError);
+            expectCode(invalidOffset, "ERR_OUT_OF_RANGE");
+            assert.strictEquals((await callbackArgs(read, fd, view, 0, 1, null))[1], 1);
+            assert.strictEquals(view[0], 0x64);
+        } finally {
+            fs.closeSync(fd);
+        }
+
+        const unissued = assertSyncThrow((cb) => read(2 ** 40, cb));
+        assert.ok(unissued instanceof RangeError);
+        expectCode(unissued, "ERR_OUT_OF_RANGE");
     } finally {
         fs.rmSync(root, { recursive: true, force: true });
     }
@@ -580,6 +648,15 @@ test("node:fs sibling callbacks dispatch native operations and preserve argument
             assert.strictEquals(fs.readFileSync(path, "utf8"), "B!Bzxy");
             assert.strictEquals((await callbackArgs(fs.fsync, fd)).length, 1);
             assert.strictEquals((await callbackValue(fs.fstat, [fd, {}])).size, 6);
+            assert.strictEquals((await callbackValue(fs.fstat, [fd, { bigint: false }])).size, 6);
+            for (const run of [
+                (cb) => fs.fstat(fd, { bigint: true }, cb),
+                () => fs.fstatSync(fd, { bigint: true }),
+            ]) {
+                const error = assertSyncThrow(run);
+                assert.ok(error instanceof TypeError);
+                expectCode(error, "ERR_NOT_IMPLEMENTED");
+            }
             await callbackValue(fs.ftruncate, [fd, 2]);
             assert.strictEquals((await callbackValue(fs.fstat, [fd])).size, 2);
             await callbackValue(fs.ftruncate, [fd]);
@@ -605,6 +682,12 @@ test("node:fs sibling callbacks dispatch native operations and preserve argument
         assert.strictEquals(filterCalled, true);
         assert.strictEquals(fs.readFileSync(copy, "utf8"), "abcd");
         assert.strictEquals(fs.readFileSync(filtered, "utf8"), "abcd");
+        const skipped = join(root, "skipped");
+        await callbackValue(fs.cp, [path, skipped, { filter: async () => false }]);
+        const invalidFilter = assertSyncThrow(() => fs.cpSync(path, skipped, { filter: async () => false }));
+        assert.ok(invalidFilter instanceof TypeError);
+        expectCode(invalidFilter, "ERR_INVALID_RETURN_VALUE");
+        assert.strictEquals(fs.existsSync(skipped), false);
         await callbackValue(fs.truncate, [copy, 2]);
         assert.strictEquals(fs.readFileSync(copy, "utf8"), "ab");
         await callbackValue(fs.truncate, [copy]);
@@ -665,6 +748,12 @@ test("node:fs callback options and results ignore inherited properties", async (
             const [err, stats] = await callbackArgs(fs.fstat, fd);
             assert.strictEquals(err, null);
             assert.strictEquals(stats.size, 7);
+            assert.strictEquals((await fsp.stat(path)).size, 7);
+            for (const recursive of [false, true]) {
+                const [listError, names] = await callbackArgs(fs.readdir, tree, { recursive });
+                assert.strictEquals(listError, null);
+                assert.strictEquals(names.join(","), "entry");
+            }
             const [copyError] = await callbackArgs(fs.cp, tree, copy, { recursive: true, filter: () => true });
             assert.strictEquals(copyError, null);
         } finally {
