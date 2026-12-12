@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.0.0-alpha.15] - 2026-12-11
 
-> **Alpha Pre-Release & Breaking Change Notice:** `vael:fs` switches to the async-first `@neotales/fs@0.0.0` API. Migrate synchronous callers to `*Sync` and replace removed APIs before upgrading. Public Rust and JavaScript APIs remain unstable. `latest.txt` stays at `v0.0.0-alpha.14` until the alpha.15 release assets are available over HTTPS.
+> **Alpha Pre-Release & Breaking Change Notice:** `vael:fs` switches to the async-first `@neotales/fs@0.0.0` API. Migrate synchronous callers to `*Sync` and replace removed APIs before upgrading. Public Rust and JavaScript APIs remain unstable. `latest.txt` now points to `v0.0.0-alpha.15`.
 
 ### Breaking Changes
 

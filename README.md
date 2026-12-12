@@ -19,7 +19,7 @@ Linux, macOS, and Windows Git Bash, MSYS2, and Cygwin (`install.sh`; HTTPS, TLS 
 ```sh
 curl -fsSL https://vaeljs.com/install.sh | bash
 curl -fsSL https://vaeljs.com/install.sh | bash -s -- --lite
-curl -fsSL https://vaeljs.com/install.sh | bash -s -- --all --version v0.0.0-alpha.14
+curl -fsSL https://vaeljs.com/install.sh | bash -s -- --all --version v0.0.0-alpha.15
 ```
 
 Windows PowerShell 5.1 or PowerShell 7+, and PowerShell 7+ on Linux or macOS (`install.ps1`). On Windows, `Unblock-File` runs only after the checksum matches. On Linux and macOS, `install.ps1` does not edit shell profiles.
