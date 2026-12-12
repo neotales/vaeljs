@@ -18,8 +18,10 @@ use a normal `node:*` import. On hosts with a `process` global,
 ## Copy-paste TypeScript example
 
 This example reports the platform when available and returns `undefined`
-instead of guessing on an unsupported runtime. The small structural types keep
-the package independent of VaelJS and Node ambient declarations.
+instead of guessing on an unsupported runtime. It uses `"windows"` for Windows
+on all hosts, including those where `node:os` returns `"win32"`. The small
+structural types keep the package independent of VaelJS and Node ambient
+declarations.
 
 ```ts
 type VaelOs = { platform: string };
@@ -36,7 +38,8 @@ export function runtimePlatform(): string | undefined {
 
   const nodeOs = (host.Vael?.getBuiltInModule?.("node:os") ??
     host.process?.getBuiltinModule?.("node:os")) as NodeOs | undefined;
-  return typeof nodeOs?.platform === "function" ? nodeOs.platform() : undefined;
+  const platform = typeof nodeOs?.platform === "function" ? nodeOs.platform() : undefined;
+  return platform === "win32" ? "windows" : platform;
 }
 ```
 
