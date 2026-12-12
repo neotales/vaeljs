@@ -171,6 +171,25 @@ cargo clippy --locked --all-targets -- -D warnings
 
 Prebuilt release archives for 6 targets (`linux`, `macos`, `windows` × `amd64`, `arm64`) with `SHA256SUMS.txt` and bundled `types/` are published on [GitHub Releases](https://github.com/neotales/vaeljs/releases).
 
+### Pre-push native checks on internal runners
+
+With current Node.js or Bun, the Atlas runner inventory, a loaded SSH agent, and
+verified host keys already in `known_hosts`:
+
+```sh
+node eng/lan-verify.mjs --slot both --dry-run
+node eng/lan-verify.mjs --slot both
+node eng/lan-verify.mjs --os windows --suite fs
+```
+
+The runner sends committed `HEAD` only. It refuses local edits by default and
+never replaces a dirty remote checkout. Slot 0 runs std and Lite, and slot 1
+runs V8 when selecting `both`. Each runner keeps its own `target/` between
+invocations. Use a fresh `--checkout-dir` name for the first run if the default
+is already occupied by a checkout this tool did not create. `--allow-dirty`
+still tests the committed revision, not local edits. `--cmd` runs trusted Bash
+or PowerShell on each selected runner; do not pass credentials in the command.
+
 ## Documentation
 
 The VaelJS documentation site lives at [**vaeljs.com**](https://vaeljs.com) and is maintained in [`neotales/vaeljs-site`](https://github.com/neotales/vaeljs-site) (see [`docs/README.md`](docs/README.md); [`vaeljs-dts/types/`](vaeljs-dts/types/) remains the API and `@since` source of truth in this repository):
