@@ -2,15 +2,17 @@ import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { DatabaseSync, StatementSync, backup, constants } from "node:sqlite";
 import process from "node:process";
-import { isBuiltin } from "node:module";
+import { builtinModules, isBuiltin } from "node:module";
 
 assert.ok(isBuiltin("node:sqlite"));
+assert.ok(builtinModules.includes("node:sqlite"));
 assert.equal(isBuiltin("sqlite"), false);
 assert.equal(process.getBuiltinModule("node:sqlite").DatabaseSync, DatabaseSync);
 assert.equal(constants.SQLITE_CHANGESET_ABORT, 2);
 assert.throws(() => new StatementSync(), TypeError);
 assert.throws(() => new DatabaseSync(":memory:", { allowExtension: true }), { code: "ERR_SQLITE_EXTENSION_DISABLED" });
 assert.throws(() => new DatabaseSync("bad\0path"), TypeError);
+assert.throws(() => new DatabaseSync(":memory:", { timeout: 60_001 }), RangeError);
 const db = new DatabaseSync(":memory:", { open: false });
 assert.equal(db.isOpen, false);
 db.open();
@@ -48,6 +50,54 @@ assert.equal(db.prepare("SELECT id FROM sample WHERE id = ?").get(900), undefine
 assert.throws(() => db.prepare("SELECT $x, :x").get({ x: 1 }), { code: "ERR_INVALID_STATE" });
 assert.throws(() => db.exec("SELECT load_extension(NULL)"), { code: "ERR_SQLITE_ERROR" });
 assert.throws(() => db.exec("ATTACH DATABASE ':memory:' AS extra"), { code: "ERR_SQLITE_ERROR" });
+for (const sql of ["PRAGMA hard_heap_limit = 0", "PRAGMA soft_heap_limit = 0", "PRAGMA shrink_memory",
+    "PRAGMA threads = 0", "PRAGMA analysis_limit = 0", "PRAGMA busy_timeout = 60001"]) {
+    assert.throws(() => db.exec(sql), { code: "ERR_SQLITE_ERROR" });
+}
+assert.equal(db.prepare("PRAGMA busy_timeout").get().timeout, 0);
+db.exec("VACUUM");
+db.exec("CREATE TABLE t(a); INSERT INTO t VALUES (1)");
+const changing = db.prepare("SELECT * FROM t");
+assert.deepEqual(Object.keys(changing.get()), ["a"]);
+db.exec("ALTER TABLE t ADD COLUMN b INTEGER DEFAULT 3");
+assert.deepEqual(Object.entries(changing.get()), [["a", 1], ["b", 3]]);
+changing[Symbol.dispose]();
+changing.close();
+assert.throws(() => changing.get(), { code: "ERR_INVALID_STATE" });
+assert.throws(() => changing.sourceSQL, { code: "ERR_INVALID_STATE" });
+
+const blob = db.prepare("SELECT ? AS blob");
+const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+const lengthDescriptor = Object.getOwnPropertyDescriptor(typedArrayPrototype, "length");
+const iterator = typedArrayPrototype[Symbol.iterator];
+let blobRow;
+try {
+    Object.defineProperty(typedArrayPrototype, "length", { get() { return 0; } });
+    typedArrayPrototype[Symbol.iterator] = () => { throw new Error("must not iterate"); };
+    blobRow = blob.get(new Uint8Array([1, 2, 3]).subarray(1));
+} finally {
+    Object.defineProperty(typedArrayPrototype, "length", lengthDescriptor);
+    typedArrayPrototype[Symbol.iterator] = iterator;
+}
+assert.deepEqual(Array.from(blobRow.blob), [2, 3]);
+blob.close();
+
+const recursive = "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < ";
+const manyRows = db.prepare(`${recursive}100001) SELECT x FROM n`);
+for (const operation of ["run", "all", "iterate"]) {
+    assert.throws(() => manyRows[operation](), { code: "ERR_OUT_OF_RANGE" });
+}
+manyRows.close();
+const expensive = `${recursive}2000000) SELECT sum(x) FROM n`;
+assert.throws(() => db.exec(expensive), { code: "ERR_SQLITE_ERROR" });
+const aggregate = db.prepare(expensive);
+for (const operation of ["run", "all", "get"]) {
+    assert.throws(() => aggregate[operation](), { code: "ERR_SQLITE_ERROR" });
+}
+aggregate.close();
+const longSql = db.prepare(`SELECT 1 AS n /* ${"x".repeat(20_000)} */`);
+assert.equal(longSql.get().n, 1);
+longSql.close();
 assert.throws(() => db.function("stub", () => 1), { code: "ERR_NOT_IMPLEMENTED" });
 await assert.rejects(backup(db, "unused"), { code: "ERR_NOT_IMPLEMENTED" });
 db[Symbol.dispose]();
@@ -58,6 +108,12 @@ assert.throws(() => query.get(), { code: "ERR_INVALID_STATE" });
 const held = Array.from({ length: 256 }, () => db.prepare("SELECT 1"));
 assert.throws(() => db.prepare("SELECT 2"), RangeError);
 assert.equal(Object.values(held[255].get())[0], 1);
+for (const statement of held) statement.close();
+for (let i = 0; i < 300; i++) {
+    const statement = db.prepare(`SELECT ${i} AS n`);
+    assert.equal(statement.get().n, i);
+    statement.close();
+}
 db.close();
 const open = Array.from({ length: 32 }, () => new DatabaseSync(":memory:"));
 assert.throws(() => new DatabaseSync(":memory:"), RangeError);

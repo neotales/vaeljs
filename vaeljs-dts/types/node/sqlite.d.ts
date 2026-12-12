@@ -1,6 +1,9 @@
 /**
  * Synchronous SQLite on the V8 runtime with the `vael-db` feature.
  * Extension loading is disabled. Close databases explicitly or use `using`.
+ * Only approved connection-local and read-only PRAGMAs are allowed.
+ * SQL execution is bounded to approximately 10 million SQLite VM steps
+ * per call; statements that return rows may step at most 100,000 rows.
  * @since Unreleased
  */
 declare module "node:sqlite" {
@@ -10,7 +13,7 @@ declare module "node:sqlite" {
     enableForeignKeyConstraints?: boolean;
     enableDoubleQuotedStringLiterals?: boolean;
     allowExtension?: false;
-    /** Busy timeout in milliseconds. Defaults to zero. */
+    /** Busy timeout in milliseconds, from 0 to 60,000. Defaults to zero. */
     timeout?: number;
   }
   export type SQLInputValue = null | number | bigint | string | Uint8Array;
@@ -106,6 +109,26 @@ declare module "node:sqlite" {
   }
   export class StatementSync {
     private constructor();
+    /** Releases the statement slot immediately. Repeated calls are safe; other operations throw `ERR_INVALID_STATE` after close.
+     * @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
+     * const stmt = db.prepare("SELECT 1");
+     * stmt.close();
+     * ```
+     */
+    close(): void;
+    /** Releases the statement slot, like `close()`.
+     * @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
+     * using stmt = db.prepare("SELECT 1");
+     * console.log(stmt.get());
+     * ```
+     */
+    [Symbol.dispose](): void;
     /** @example
      * ```ts
      * import { DatabaseSync } from "node:sqlite";

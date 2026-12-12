@@ -2,9 +2,11 @@ use std::cell::{Cell, RefCell};
 use std::ffi::CString;
 use std::ptr;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use deno_core::{OpState, op2, v8};
+use deno_core::{JsBuffer, OpState, ToJsBuffer, op2, v8};
 use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
@@ -18,7 +20,12 @@ const MAX_OPEN_DBS: usize = 32;
 const MAX_STATEMENTS: usize = 256;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SQL_BYTES: usize = 1024 * 1024;
+// At most 4 MiB of SQL text in the per-connection LRU (excluding bytecode).
+const MAX_CACHED_SQL_BYTES: usize = 16 * 1024;
 const MAX_ROWS: usize = 100_000;
+const MAX_BUSY_MS: u32 = 60_000;
+const PROGRESS_INTERVAL: i32 = 1_000;
+const PROGRESS_BUDGET: usize = 10_000;
 
 deno_core::extension!(
     vaeljs_node_sqlite,
@@ -36,6 +43,7 @@ pub(super) struct Database(RefCell<Option<Opened>>);
 struct Opened {
     connection: Connection,
     opened: Rc<Cell<usize>>,
+    progress: Arc<AtomicUsize>,
 }
 
 impl Drop for Opened {
@@ -89,15 +97,7 @@ fn authorize(context: AuthContext<'_>) -> Authorization {
         AuthAction::Pragma {
             pragma_name,
             pragma_value,
-        } if pragma_value.is_some() => [
-            "temp_store",
-            "temp_store_directory",
-            "data_store_directory",
-            "trusted_schema",
-            "writable_schema",
-        ]
-        .iter()
-        .any(|name| pragma_name.eq_ignore_ascii_case(name)),
+        } => !allowed_pragma(pragma_name, pragma_value.is_some()),
         _ => false,
     };
     if unsafe_action {
@@ -105,6 +105,46 @@ fn authorize(context: AuthContext<'_>) -> Authorization {
     } else {
         Authorization::Allow
     }
+}
+
+fn allowed_pragma(name: &str, has_argument: bool) -> bool {
+    let in_list = |names: &[&str]| names.iter().any(|item| name.eq_ignore_ascii_case(item));
+    // Fail closed for new SQLite PRAGMAs and for side effects that do not
+    // require an argument (e.g. shrink_memory). Only known local operations
+    // and introspection are allowed; in particular SQL cannot raise busy_timeout.
+    in_list(&[
+        "application_id",
+        "defer_foreign_keys",
+        "foreign_keys",
+        "foreign_key_check",
+        "foreign_key_list",
+        "index_info",
+        "index_list",
+        "index_xinfo",
+        "integrity_check",
+        "quick_check",
+        "table_info",
+        "table_list",
+        "table_xinfo",
+        "user_version",
+    ]) || (!has_argument
+        && in_list(&[
+            "busy_timeout",
+            "collation_list",
+            "compile_options",
+            "database_list",
+            "encoding",
+            "freelist_count",
+            "function_list",
+            "journal_mode",
+            "module_list",
+            "page_count",
+            "page_size",
+            "pragma_list",
+            "schema_version",
+            "temp_store",
+            "trusted_schema",
+        ]))
 }
 
 #[op2]
@@ -115,7 +155,7 @@ pub(super) fn op_node_sqlite_open(
     #[serde] options: Options,
 ) -> Result<Database, NodeOpError> {
     let state = state.borrow::<SqliteState>();
-    if state.opened.get() >= MAX_OPEN_DBS {
+    if state.opened.get() >= MAX_OPEN_DBS || options.timeout > MAX_BUSY_MS {
         return Err(limit_error());
     }
     if path.is_empty() || path.contains('\0') || path.starts_with("file:") {
@@ -166,11 +206,26 @@ pub(super) fn op_node_sqlite_open(
     connection
         .authorizer(Some(authorize))
         .map_err(sqlite_error)?;
+    let progress = Arc::new(AtomicUsize::new(PROGRESS_BUDGET));
+    let remaining = Arc::clone(&progress);
+    connection
+        .progress_handler(
+            PROGRESS_INTERVAL,
+            Some(move || {
+                // This connection is entered serially. Atomic storage only
+                // satisfies rusqlite's Send requirement for hook state.
+                let left = remaining.load(Ordering::Relaxed).saturating_sub(1);
+                remaining.store(left, Ordering::Relaxed);
+                left == 0
+            }),
+        )
+        .map_err(sqlite_error)?;
     connection.set_prepared_statement_cache_capacity(MAX_STATEMENTS);
     state.opened.set(state.opened.get() + 1);
     Ok(Database(RefCell::new(Some(Opened {
         connection,
         opened: Rc::clone(&state.opened),
+        progress,
     }))))
 }
 
@@ -178,9 +233,9 @@ pub(super) fn op_node_sqlite_open(
 #[serde(rename_all = "camelCase")]
 pub(super) struct Bindings {
     #[serde(default)]
-    named: Vec<(String, CellValue)>,
+    named: Vec<(String, CellValue<JsBuffer>)>,
     #[serde(default)]
-    positional: Vec<CellValue>,
+    positional: Vec<CellValue<JsBuffer>>,
     #[serde(default)]
     bare: bool,
     #[serde(default)]
@@ -188,16 +243,22 @@ pub(super) struct Bindings {
 }
 
 #[derive(Deserialize, Serialize)]
-enum CellValue {
+enum CellValue<Blob = ToJsBuffer> {
     Null,
     Integer(String),
     Real(f64),
     Text(String),
-    Blob(Vec<u8>),
+    Blob(Blob),
 }
 
-impl CellValue {
-    fn into_sql(self) -> Result<Value, NodeOpError> {
+impl CellValue<JsBuffer> {
+    fn into_sql(self, budget: &mut usize) -> Result<Value, NodeOpError> {
+        let size = match &self {
+            Self::Text(text) | Self::Integer(text) => text.len(),
+            Self::Blob(bytes) => bytes.len(),
+            _ => 0,
+        };
+        *budget = budget.checked_sub(24 + size).ok_or_else(limit_error)?;
         Ok(match self {
             Self::Null => Value::Null,
             Self::Integer(decimal) => Value::Integer(decimal.parse().map_err(|_| {
@@ -208,10 +269,12 @@ impl CellValue {
             })?),
             Self::Real(value) => Value::Real(value),
             Self::Text(value) => Value::Text(value),
-            Self::Blob(value) => Value::Blob(value),
+            Self::Blob(value) => Value::Blob(value.to_vec()),
         })
     }
+}
 
+impl CellValue {
     fn read(value: ValueRef<'_>, budget: &mut usize, big_ints: bool) -> Result<Self, NodeOpError> {
         let size = match value {
             ValueRef::Blob(bytes) | ValueRef::Text(bytes) => bytes.len(),
@@ -230,7 +293,7 @@ impl CellValue {
             ValueRef::Integer(value) => Self::Real(value as f64),
             ValueRef::Real(value) => Self::Real(value),
             ValueRef::Text(bytes) => Self::Text(String::from_utf8_lossy(bytes).into_owned()),
-            ValueRef::Blob(bytes) => Self::Blob(bytes.to_vec()),
+            ValueRef::Blob(bytes) => Self::Blob(ToJsBuffer::from(bytes.to_vec())),
         })
     }
 }
@@ -239,7 +302,9 @@ fn bind(statement: &mut Statement<'_>, bindings: Bindings) -> Result<(), NodeOpE
     statement.clear_bindings();
     let count = statement.parameter_count();
     let mut used = vec![false; count + 1];
+    let mut budget = MAX_BYTES;
     for (name, value) in bindings.named {
+        budget = budget.checked_sub(name.len()).ok_or_else(limit_error)?;
         let exact = statement
             .parameter_index(name.as_str())
             .map_err(sqlite_error)?;
@@ -261,7 +326,7 @@ fn bind(statement: &mut Statement<'_>, bindings: Bindings) -> Result<(), NodeOpE
         let index = index.ok_or_else(|| state_error("Unknown named SQLite parameter"))?;
         used[index] = true;
         statement
-            .raw_bind_parameter(index, value.into_sql()?)
+            .raw_bind_parameter(index, value.into_sql(&mut budget)?)
             .map_err(sqlite_error)?;
     }
     let mut positions = (1..=count)
@@ -278,7 +343,7 @@ fn bind(statement: &mut Statement<'_>, bindings: Bindings) -> Result<(), NodeOpE
             .next()
             .ok_or_else(|| state_error("Too many positional SQLite parameters"))?;
         statement
-            .raw_bind_parameter(index, value.into_sql()?)
+            .raw_bind_parameter(index, value.into_sql(&mut budget)?)
             .map_err(sqlite_error)?;
     }
     Ok(())
@@ -367,16 +432,17 @@ pub(super) fn op_node_sqlite(
         slot.take();
         return Ok(out);
     }
-    let conn = &slot
+    let opened = slot
         .as_ref()
-        .ok_or_else(|| state_error("Database is not open"))?
-        .connection;
+        .ok_or_else(|| state_error("Database is not open"))?;
+    let conn = &opened.connection;
     if sql.contains('\0') {
         return Err(NodeOpError::type_err("SQL text cannot contain NUL"));
     }
     if sql.len() > MAX_SQL_BYTES {
         return Err(limit_error());
     }
+    opened.progress.store(PROGRESS_BUDGET, Ordering::Relaxed);
     match action {
         "transaction" => out.transaction = !conn.is_autocommit(),
         "location" => {
@@ -396,9 +462,17 @@ pub(super) fn op_node_sqlite(
             } else {
                 sql
             };
-            let mut stmt = conn.prepare_cached(sql).map_err(sqlite_error)?;
+            let mut cached;
+            let mut uncached;
+            let stmt = if sql.len() <= MAX_CACHED_SQL_BYTES {
+                cached = conn.prepare_cached(sql).map_err(sqlite_error)?;
+                &mut *cached
+            } else {
+                uncached = conn.prepare(sql).map_err(sqlite_error)?;
+                &mut uncached
+            };
             let big_ints = bindings.big_ints;
-            bind(&mut stmt, bindings)?;
+            bind(stmt, bindings)?;
             out.expanded = stmt.expanded_sql();
             if action == "prepare" {
                 return Ok(out);
@@ -418,16 +492,23 @@ pub(super) fn op_node_sqlite(
                 return Ok(out);
             }
             let mut budget = MAX_BYTES;
-            out.names = stmt.column_names().map(str::to_owned).collect();
             let mut rows = stmt.raw_query();
+            let mut stepped = 0;
             while let Some(row) = rows.next().map_err(sqlite_error)? {
+                stepped += 1;
+                if stepped > MAX_ROWS {
+                    return Err(limit_error());
+                }
                 if action == "run" {
                     continue;
                 }
-                if out.rows.len() >= MAX_ROWS {
-                    return Err(limit_error());
+                let current = row.as_ref();
+                if stepped == 1 {
+                    // A cached SELECT * can recompile on the first step
+                    // after DDL. Pre-step metadata may describe the old table.
+                    out.names = current.column_names().map(str::to_owned).collect();
                 }
-                let values = (0..out.names.len())
+                let values = (0..current.column_count())
                     .map(|index| {
                         let value = row.get_ref(index).map_err(sqlite_error)?;
                         CellValue::read(value, &mut budget, big_ints)

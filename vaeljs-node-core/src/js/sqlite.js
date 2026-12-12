@@ -27,7 +27,7 @@
                 }
                 if (options.allowExtension) throw sqliteError("ERR_SQLITE_EXTENSION_DISABLED", "SQLite extensions are disabled");
                 const timeout = options.timeout ?? 0;
-                if (!bootNumberIsSafeInteger(timeout) || timeout < 0 || timeout > 2147483647) throw new RangeError("Invalid SQLite timeout");
+                if (!bootNumberIsSafeInteger(timeout) || timeout < 0 || timeout > 60_000) throw new RangeError("Invalid SQLite timeout");
                 this.#options = { readOnly: options.readOnly ?? false, foreignKeys: options.enableForeignKeyConstraints ?? true,
                     doubleQuotes: options.enableDoubleQuotedStringLiterals ?? false, timeout };
                 this.#state = { handle: null, statements: 0 };
@@ -77,8 +77,11 @@
                 if (taTagOf(value) === "Uint8Array") {
                     const bytes = readViewSlice(value);
                     if (bytes !== null && !isSharedArrayBuffer(taBufferOf(bytes))) {
-                        charge(bytes.length);
-                        return { Blob: bootArrayFrom(bytes) };
+                        const length = taByteLengthOf(bytes);
+                        charge(length);
+                        const copy = new makeUint8Array(length);
+                        typedArraySet(copy, bytes);
+                        return { Blob: copy };
                     }
                 }
                 throw new TypeError("SQLite values must be null, Number, BigInt, string, or Uint8Array");
@@ -100,7 +103,7 @@
             if (hasOwn(value, "Integer")) return BigInt(value.Integer);
             if (hasOwn(value, "Real")) return value.Real;
             if (hasOwn(value, "Text")) return value.Text;
-            return new makeUint8Array(value.Blob);
+            return value.Blob;
         }
 
         class StatementSync {
@@ -109,10 +112,23 @@
                 if (secret !== token) throw new TypeError("Illegal constructor");
                 this.#state = { database, sql, expanded, bare: true, bigInts: false };
                 database.statements++;
-                statementFinalizer?.register(this, database);
+                if (statementFinalizer) finalizationRegister(statementFinalizer, this, database, this);
             }
-            #call(action, args) {
+            #requireState() {
+                if (this.#state === null) throw stateError("Statement is closed");
+                if (this.#state.database.handle === null) throw stateError("Database is not open");
+                return this.#state;
+            }
+            close() {
                 const state = this.#state;
+                if (state === null) return;
+                this.#state = null;
+                if (statementFinalizer) finalizationUnregister(statementFinalizer, this);
+                state.database.statements--;
+            }
+            [Symbol.dispose]() { this.close(); }
+            #call(action, args) {
+                const state = this.#requireState();
                 const out = dbCall(state.database, action, state.sql, bindings(args, state.bare, state.bigInts));
                 if (action !== "columns") state.expanded = out.expanded;
                 return out;
@@ -139,15 +155,17 @@
                     return column;
                 });
             }
-            get sourceSQL() { return this.#state.sql; }
-            get expandedSQL() { return this.#state.expanded; }
+            get sourceSQL() { return this.#requireState().sql; }
+            get expandedSQL() { return this.#requireState().expanded; }
             setAllowBareNamedParameters(value) {
+                const state = this.#requireState();
                 if (typeof value !== "boolean") throw new TypeError("Expected a boolean");
-                this.#state.bare = value;
+                state.bare = value;
             }
             setReadBigInts(value) {
+                const state = this.#requireState();
                 if (typeof value !== "boolean") throw new TypeError("Expected a boolean");
-                this.#state.bigInts = value;
+                state.bigInts = value;
             }
         }
         const constants = objectFreeze({
