@@ -97,6 +97,9 @@ declare module "node:constants" {
   export const RSA_PKCS1_PADDING: number;
   export const RSA_PKCS1_OAEP_PADDING: number;
   export const RSA_PKCS1_PSS_PADDING: number;
+  export const RSA_PSS_SALTLEN_DIGEST: number;
+  export const RSA_PSS_SALTLEN_MAX_SIGN: number;
+  export const RSA_PSS_SALTLEN_AUTO: number;
   export const POINT_CONVERSION_COMPRESSED: number;
   export const POINT_CONVERSION_UNCOMPRESSED: number;
   export const defaultCoreCipherList: string;
@@ -190,6 +193,9 @@ declare module "node:constants" {
     RSA_PKCS1_PADDING: number;
     RSA_PKCS1_OAEP_PADDING: number;
     RSA_PKCS1_PSS_PADDING: number;
+    RSA_PSS_SALTLEN_DIGEST: number;
+    RSA_PSS_SALTLEN_MAX_SIGN: number;
+    RSA_PSS_SALTLEN_AUTO: number;
     POINT_CONVERSION_COMPRESSED: number;
     POINT_CONVERSION_UNCOMPRESSED: number;
     defaultCoreCipherList: string;

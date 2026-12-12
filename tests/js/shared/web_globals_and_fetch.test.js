@@ -811,7 +811,7 @@ test("Pass-3 WebCrypto secrecy, intrinsic isolation, and strict algorithm/usage 
         await assert.rejects(() => crypto.subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt: iv12, iterations: 10 }, hkdfKey, { name: "AES-GCM", length: 128 }, false, ["encrypt"]), isInvalidAccess);
         await assert.rejects(() => crypto.subtle.sign("HMAC", gcmKey, plaintext), isInvalidAccess);
         await assert.rejects(() => crypto.subtle.generateKey({ name: "AES-GCM", length: 128 }, false, ["deriveBits"]), isSyntaxErr);
-        await assert.rejects(() => crypto.subtle.importKey("raw", rawKeyBytes, "HMAC", false, []), isSyntaxErr);
+        await assert.rejects(() => crypto.subtle.importKey("raw", rawKeyBytes, { name: "HMAC", hash: "SHA-256" }, false, []), isSyntaxErr);
         await assert.rejects(() => crypto.subtle.importKey("raw", rawKeyBytes, "HKDF", true, ["deriveBits"]), isSyntaxErr);
         await assert.rejects(() => crypto.subtle.generateKey({ name: "HKDF" }, false, ["deriveBits"]), isNotSupported);
     } finally {

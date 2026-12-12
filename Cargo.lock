@@ -5277,16 +5277,32 @@ dependencies = [
 name = "vaeljs-node-core"
 version = "0.0.0-alpha.15"
 dependencies = [
+ "aes",
  "base64 0.23.1",
  "brotli",
  "crc32fast",
+ "ed25519-dalek",
  "flate2",
+ "getrandom 0.4.4",
  "idna",
+ "p256",
+ "p384",
+ "p521",
+ "pkcs8",
+ "rsa",
+ "sec1",
+ "serde_json",
+ "sha1 0.11.0",
+ "sha2",
+ "signature",
+ "subtle",
  "tempfile",
  "thiserror",
  "url",
  "vaeljs-builtins",
  "vaeljs-std",
+ "x25519-dalek",
+ "zeroize",
  "zstd",
 ]
 

@@ -179,6 +179,7 @@ macro_rules! build_node_compat_factory {
             Response: webFetchExports.Response,
             fetch: webFetchExports.fetch,
             bindAbort: webFetchExports.bindAbort,
+            bindDOMException: bindWebDomException,
             getBlobState,
             getFileState,
             createBlobFromPrivateBytes,
@@ -646,6 +647,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         Response: webFetchExports.Response,
         fetch: webFetchExports.fetch,
         bindAbort: webFetchExports.bindAbort,
+        bindDOMException: bindWebDomException,
         getBlobState,
         getFileState,
         createBlobFromPrivateBytes,
@@ -1488,6 +1490,20 @@ mod tests {
                 !src.contains(node_only),
                 "web globals must not install {node_only}"
             );
+        }
+    }
+
+    #[test]
+    fn asymmetric_crypto_is_in_both_factories() {
+        for source in [NODE_COMPAT_FACTORY_SOURCE, NODE_COMPAT_LITE_FACTORY_SOURCE] {
+            for name in [
+                "generateKeyPairSync",
+                "generateKeyPair",
+                "diffieHellman",
+                "toCryptoKey",
+            ] {
+                assert!(source.contains(name), "factory missing {name}");
+            }
         }
     }
 

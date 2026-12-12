@@ -340,6 +340,9 @@ const CRYPTO_EXPORTS: &[&str] = &[
     "createPublicKey",
     "createSign",
     "createVerify",
+    "generateKeyPairSync",
+    "generateKeyPair",
+    "diffieHellman",
     "sign",
     "verify",
     "publicEncrypt",
@@ -638,6 +641,9 @@ const CONSTANTS_EXPORTS: &[&str] = &[
     "RSA_PKCS1_PADDING",
     "RSA_PKCS1_OAEP_PADDING",
     "RSA_PKCS1_PSS_PADDING",
+    "RSA_PSS_SALTLEN_DIGEST",
+    "RSA_PSS_SALTLEN_MAX_SIGN",
+    "RSA_PSS_SALTLEN_AUTO",
     "POINT_CONVERSION_COMPRESSED",
     "POINT_CONVERSION_UNCOMPRESSED",
     "defaultCoreCipherList",
@@ -2265,6 +2271,60 @@ fn host_crypto_random_bytes<'js>(ctx: Ctx<'js>, size: usize) -> Result<TypedArra
         throw_with_code(&ctx, kind, Some(err.code().as_str()), &err.to_string())
     })?;
     TypedArray::<u8>::new(ctx, bytes)
+}
+
+fn host_crypto_asymmetric<'js>(
+    ctx: Ctx<'js>,
+    operation: String,
+    options: String,
+    key: Value<'js>,
+    data: Value<'js>,
+    extra: Value<'js>,
+) -> Result<TypedArray<'js, u8>> {
+    use vaeljs_node_core::crypto_asymmetric::run;
+    asymmetric_input_size(&ctx, &operation, &options, &key, &data, &extra)?;
+    let key = copy_asymmetric_input(&ctx, &key)?;
+    let data = copy_asymmetric_input(&ctx, &data)?;
+    let extra = copy_asymmetric_input(&ctx, &extra)?;
+    let output = run(&operation, &options, &key, &data, &extra)
+        .map_err(|err| throw_asymmetric_error(&ctx, err))?;
+    TypedArray::<u8>::new_copy(ctx, &output)
+}
+
+fn throw_asymmetric_error(
+    ctx: &Ctx<'_>,
+    err: vaeljs_node_core::crypto_asymmetric::AsymmetricError,
+) -> rquickjs::Error {
+    throw_with_code(ctx, None, Some(err.code()), &err.to_string())
+}
+
+const ASYMMETRIC_BYTES_TYPE: &str = "asymmetric input must be a Uint8Array";
+
+fn asymmetric_input_size<'js>(
+    ctx: &Ctx<'js>,
+    operation: &str,
+    options: &str,
+    key: &Value<'js>,
+    data: &Value<'js>,
+    extra: &Value<'js>,
+) -> Result<usize> {
+    use vaeljs_node_core::crypto_asymmetric::validate_input_sizes;
+    let size =
+        |value| {
+            with_uint8_array_bytes_non_shared(ctx, value, ASYMMETRIC_BYTES_TYPE, |bytes| {
+                Ok(bytes.len())
+            })
+        };
+    let (key, data, extra) = (size(key)?, size(data)?, size(extra)?);
+    validate_input_sizes(operation, options.len(), key, data, extra)
+        .map_err(|err| throw_asymmetric_error(ctx, err))?;
+    Ok(key + data + extra)
+}
+
+fn copy_asymmetric_input<'js>(ctx: &Ctx<'js>, input: &Value<'js>) -> Result<Zeroizing<Vec<u8>>> {
+    with_uint8_array_bytes_non_shared(ctx, input, ASYMMETRIC_BYTES_TYPE, |bytes| {
+        Ok(Zeroizing::new(bytes.to_vec()))
+    })
 }
 
 fn host_crypto_random_uuid(ctx: Ctx<'_>) -> Result<String> {
@@ -4660,6 +4720,60 @@ fn host_child_exec_file_async<'js>(
 // ---------------------------------------------------------------------------
 // node:crypto async host bindings
 // ---------------------------------------------------------------------------
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_crypto_asymmetric_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    operation: String,
+    options: String,
+    key: Value<'js>,
+    data: Value<'js>,
+    extra: Value<'js>,
+) -> Result<Value<'js>> {
+    use vaeljs_node_core::crypto_asymmetric::run;
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let pending_bytes = asymmetric_input_size(ctx, &operation, &options, &key, &data, &extra)?;
+        let reservation = ctx
+            .userdata::<NodeCompatState>()
+            .ok_or(rquickjs::Error::Unknown)?
+            .crypto_async_budget
+            .reserve(pending_bytes)
+            .ok_or_else(|| {
+                throw_with_code(
+                    ctx,
+                    Some("RangeError"),
+                    Some("ERR_CRYPTO_BUSY"),
+                    "too much asynchronous crypto work is pending",
+                )
+            })?;
+        let key = copy_asymmetric_input(ctx, &key)?;
+        let data = copy_asymmetric_input(ctx, &data)?;
+        let extra = copy_asymmetric_input(ctx, &extra)?;
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || {
+                let _reservation = reservation;
+                run(&operation, &options, &key, &data, &extra)
+            },
+            |ctx, result| match result {
+                Ok(out) => {
+                    let envelope = Object::new(ctx.clone())?;
+                    envelope.set_prototype(None)?;
+                    envelope.set("bytes", TypedArray::<u8>::new_copy(ctx.clone(), &out)?)?;
+                    Ok(crate::reactor::JsOutcome::Resolve(envelope.into_value()))
+                }
+                Err(err) => Ok(crate::reactor::JsOutcome::Reject(make_error_value(
+                    ctx,
+                    None,
+                    Some(err.code()),
+                    &err.to_string(),
+                )?)),
+            },
+        )
+    })
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn host_crypto_pbkdf2_async<'js>(
@@ -7206,6 +7320,10 @@ pub(super) fn install<'js>(
         Function::new(ctx.clone(), host_crypto_random_bytes)?,
     )?;
     host.set(
+        "cryptoAsymmetric",
+        Function::new(ctx.clone(), host_crypto_asymmetric)?,
+    )?;
+    host.set(
         "cryptoRandomUUID",
         Function::new(ctx.clone(), host_crypto_random_uuid)?,
     )?;
@@ -7577,6 +7695,18 @@ pub(super) fn install<'js>(
             )?;
         }
 
+        bind_reactor!(
+            "cryptoAsymmetricAsync",
+            |ctx,
+             r,
+             op: String,
+             opts: String,
+             key: Value<'js>,
+             data: Value<'js>,
+             extra: Value<'js>| {
+                host_crypto_asymmetric_async(ctx, r, op, opts, key, data, extra)
+            }
+        );
         bind_reactor!(
             "cryptoPbkdf2Async",
             |ctx,

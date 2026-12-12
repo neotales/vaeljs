@@ -14,6 +14,7 @@ function installWebGlobals(nodeModules) {
     const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
     const objectKeys = Object.keys;
     const reflectOwnKeys = Reflect.ownKeys;
+    const stringCoerce = String;
     const makeWeakMap = WeakMap;
     const makeMap = Map;
     const makeSet = Set;
@@ -306,12 +307,11 @@ function installWebGlobals(nodeModules) {
     if (typeof DomExceptionCtor !== "function") {
         class DOMException extends Error {
             constructor(message = "", name = "Error") {
-                const msg = message === undefined ? "" : String(message);
-                const errName = name === undefined || name === "" ? "Error" : String(name);
+                const msg = message === undefined ? "" : stringCoerce(message);
+                const errName = name === undefined || name === "" ? "Error" : stringCoerce(name);
                 super(msg);
-                this.name = errName;
-                this.message = msg;
-                Object.defineProperty(this, "code", {
+                defineData(this, "name", errName);
+                defineProperty(this, "code", {
                     value: domExceptionCode(errName),
                     writable: true,
                     configurable: true,
@@ -323,6 +323,8 @@ function installWebGlobals(nodeModules) {
         DomExceptionCtor = DOMException;
         defineGlobal("DOMException", DOMException, false);
     }
+    const bindDOMException = readExport(webBag, "bindDOMException");
+    if (typeof bindDOMException === "function") bindDOMException(DomExceptionCtor);
 
     function nowMs() {
         const perf = globalThis.performance;
@@ -1038,7 +1040,6 @@ function installWebGlobals(nodeModules) {
     const makeDate = Date;
     const makeRegExp = RegExp;
     const makeArray = Array;
-    const stringCoerce = String;
     const objectCreate = Object.create;
     const arrayIsArray = Array.isArray;
     const numberIsInteger = Number.isInteger;

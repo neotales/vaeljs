@@ -647,6 +647,14 @@ try {
 }
 
 #[test]
+fn v8_asymmetric_crypto() {
+    run(include_str!(
+        "../../../tests/js/shared/node_asymmetric_crypto.mjs"
+    ))
+    .unwrap();
+}
+
+#[test]
 fn v8_tier1_crypto_ciphers_scrypt_hkdf_random_webcrypto_and_limits() {
     run(r#"
 import assert from "node:assert/strict";

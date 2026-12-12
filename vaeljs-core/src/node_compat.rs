@@ -3578,6 +3578,142 @@ fn op_node_crypto_random_bytes(size: f64) -> Result<Vec<u8>, NodeOpError> {
     random_bytes(size).map_err(map_random_bytes_err)
 }
 
+const ASYMMETRIC_BYTES_TYPE: &str = "asymmetric input must be a Uint8Array";
+
+fn map_asymmetric_error(
+    error: vaeljs_node_core::crypto_asymmetric::AsymmetricError,
+) -> NodeOpError {
+    NodeOpError::new("Error", Some(error.code()), error.to_string())
+}
+
+#[op2]
+#[buffer]
+fn op_node_crypto_asymmetric<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    #[string] operation: &str,
+    #[string] options: &str,
+    key: v8::Local<'s, v8::Value>,
+    data: v8::Local<'s, v8::Value>,
+    extra: v8::Local<'s, v8::Value>,
+) -> Result<Vec<u8>, NodeOpError> {
+    use vaeljs_node_core::crypto_asymmetric::{run, validate_input_sizes};
+    let size = |value| {
+        v8::Local::<v8::Uint8Array>::try_from(value)
+            .map(|view| view.byte_length())
+            .map_err(|_| NodeOpError::type_err(ASYMMETRIC_BYTES_TYPE))
+    };
+    validate_input_sizes(
+        operation,
+        options.len(),
+        size(key)?,
+        size(data)?,
+        size(extra)?,
+    )
+    .map_err(map_asymmetric_error)?;
+    let mut read = |value| read_v8_bytes(scope, value, ASYMMETRIC_BYTES_TYPE).map(Zeroizing::new);
+    let key = read(key)?;
+    let data = read(data)?;
+    let extra = read(extra)?;
+    Ok(run(operation, options, &key, &data, &extra)
+        .map_err(map_asymmetric_error)?
+        .to_vec())
+}
+
+struct AsymmetricBudget {
+    jobs: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+}
+
+impl Default for AsymmetricBudget {
+    fn default() -> Self {
+        Self {
+            jobs: Arc::new(Semaphore::new(64)),
+            bytes: Arc::new(Semaphore::new(
+                vaeljs_node_core::crypto_asymmetric::MAX_DATA,
+            )),
+        }
+    }
+}
+
+struct AsymmetricOutput(Zeroizing<Vec<u8>>);
+
+impl<'s> deno_core::ToV8<'s> for AsymmetricOutput {
+    type Error = NodeOpError;
+
+    fn to_v8<'i>(
+        self,
+        scope: &mut v8::PinScope<'s, 'i>,
+    ) -> Result<v8::Local<'s, v8::Value>, Self::Error> {
+        // Only hand off the bytes after allocating the property name. The
+        // promise resolves the null-prototype envelope, never the byte view.
+        let failure = || NodeOpError::type_err("cannot transfer asymmetric result");
+        let key = v8::String::new(scope, "bytes").ok_or_else(failure)?;
+        let len = self.0.len();
+        let store = v8::ArrayBuffer::new_backing_store_from_vec(self.0.to_vec()).make_shared();
+        let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+        let bytes = v8::Uint8Array::new(scope, buffer, 0, len).ok_or_else(failure)?;
+        let null = v8::null(scope);
+        Ok(v8::Object::with_prototype_and_properties(
+            scope,
+            null.into(),
+            &[key.into()],
+            &[bytes.into()],
+        )
+        .into())
+    }
+}
+
+#[op2]
+#[scoped]
+async fn op_node_crypto_asymmetric_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] operation: String,
+    #[string] options: String,
+    #[buffer] key: JsBuffer,
+    #[buffer] data: JsBuffer,
+    #[buffer] extra: JsBuffer,
+) -> Result<AsymmetricOutput, NodeOpError> {
+    use vaeljs_node_core::crypto_asymmetric::{run, validate_input_sizes};
+    validate_input_sizes(
+        &operation,
+        options.len(),
+        key.len(),
+        data.len(),
+        extra.len(),
+    )
+    .map_err(map_asymmetric_error)?;
+    let pending_bytes = (key.len() + data.len() + extra.len()) as u32;
+    let busy = || {
+        NodeOpError::new(
+            "RangeError",
+            Some("ERR_CRYPTO_BUSY"),
+            "too much asynchronous crypto work is pending",
+        )
+    };
+    let (job, memory) = {
+        let state = state.borrow();
+        let budget = state.borrow::<AsymmetricBudget>();
+        (
+            Arc::clone(&budget.jobs)
+                .try_acquire_owned()
+                .map_err(|_| busy())?,
+            Arc::clone(&budget.bytes)
+                .try_acquire_many_owned(pending_bytes)
+                .map_err(|_| busy())?,
+        )
+    };
+    let key = Zeroizing::new(key.to_vec());
+    let data = Zeroizing::new(data.to_vec());
+    let extra = Zeroizing::new(extra.to_vec());
+    run_blocking(move || {
+        let _reservation = (job, memory);
+        run(&operation, &options, &key, &data, &extra)
+            .map(AsymmetricOutput)
+            .map_err(map_asymmetric_error)
+    })
+    .await
+}
+
 #[op2]
 #[buffer]
 async fn op_node_crypto_random_bytes_async(size: f64) -> Result<Vec<u8>, NodeOpError> {
@@ -5250,6 +5386,8 @@ deno_core::extension!(
         op_node_child_release,
         op_node_crypto_random_bytes,
         op_node_crypto_random_bytes_async,
+        op_node_crypto_asymmetric,
+        op_node_crypto_asymmetric_async,
         op_node_crypto_random_uuid,
         op_node_crypto_random_int,
         op_node_crypto_hash_create,
@@ -5353,6 +5491,7 @@ deno_core::extension!(
         state.put(NodeFdTable::default());
         state.put(PendingFsOpens::default());
         state.put(NodeCipherTable::default());
+        state.put(AsymmetricBudget::default());
         state.put(NodeTimerTable::default());
         state.put(WebFetchTable::default());
         state.put(NodeWatcherTable::default());
@@ -5596,6 +5735,9 @@ const CRYPTO_EXPORTS: &[FastStaticString] = &[
     ascii_str!("createPublicKey"),
     ascii_str!("createSign"),
     ascii_str!("createVerify"),
+    ascii_str!("generateKeyPairSync"),
+    ascii_str!("generateKeyPair"),
+    ascii_str!("diffieHellman"),
     ascii_str!("sign"),
     ascii_str!("verify"),
     ascii_str!("publicEncrypt"),
@@ -6131,6 +6273,9 @@ const CONSTANTS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("RSA_PKCS1_PADDING"),
     ascii_str!("RSA_PKCS1_OAEP_PADDING"),
     ascii_str!("RSA_PKCS1_PSS_PADDING"),
+    ascii_str!("RSA_PSS_SALTLEN_DIGEST"),
+    ascii_str!("RSA_PSS_SALTLEN_MAX_SIGN"),
+    ascii_str!("RSA_PSS_SALTLEN_AUTO"),
     ascii_str!("POINT_CONVERSION_COMPRESSED"),
     ascii_str!("POINT_CONVERSION_UNCOMPRESSED"),
     ascii_str!("defaultCoreCipherList"),
@@ -6633,6 +6778,9 @@ fn build_v8_node_bootstrap() -> &'static str {
                 : ops.op_node_child_exec_file_async(cmd, args, opts, false, new Uint8Array(0));
         }},
         cryptoRandomBytes: ops.op_node_crypto_random_bytes,
+        cryptoAsymmetric: ops.op_node_crypto_asymmetric,
+        cryptoAsymmetricAsync: (op, opts, key, data, extra) =>
+            ops.op_node_crypto_asymmetric_async(op, opts, rejectSab(key), rejectSab(data), rejectSab(extra)),
         cryptoRandomBytesAsync: ops.op_node_crypto_random_bytes_async,
         cryptoRandomUUID: ops.op_node_crypto_random_uuid,
         cryptoRandomInt: ops.op_node_crypto_random_int,
