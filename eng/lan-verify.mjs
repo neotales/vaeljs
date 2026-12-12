@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from 'node:child_process';
 import { createReadStream, statSync } from 'node:fs';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { constants, homedir, hostname, tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -36,7 +36,7 @@ const usage = `Usage: node eng/lan-verify.mjs [options]
   --slot <0|1|both>                default: 0; both splits std+lite and v8
   --suite <std|lite|v8|fs|smoke>   default: std; applies to a single slot
   --cmd <custom command>          trusted remote Bash or PowerShell, replaces each selected suite
-  --atlas-dir <path>               default: $NEOTALES_WORK_DIR/atlas or ../atlas
+  --atlas-dir <path>               default: $NEOTALES_WORK_DIR/atlas or Atlas beside the worktree/main checkout
   --checkout-dir <name>            default: vaeljs-lan-verify (relative to the remote home)
   --allow-dirty                    send committed HEAD only even with local edits
   --dry-run                        print the plan without loading Atlas or connecting`;
@@ -51,7 +51,7 @@ export function parseOptions(args) {
       options: {
         os: { type: 'string', default: 'all' },
         slot: { type: 'string', default: '0' },
-        suite: { type: 'string', default: 'std' },
+        suite: { type: 'string' },
         cmd: { type: 'string' },
         'atlas-dir': { type: 'string' },
         'checkout-dir': { type: 'string', default: 'vaeljs-lan-verify' },
@@ -65,10 +65,12 @@ export function parseOptions(args) {
   }
   if (!['all', 'windows', 'macos'].includes(values.os)) throw new CliError('Invalid --os. See --help.');
   if (!['0', '1', 'both'].includes(values.slot)) throw new CliError('Invalid --slot. See --help.');
-  if (!Object.hasOwn(suites, values.suite)) throw new CliError('Invalid --suite. See --help.');
-  if (values.slot === 'both' && values.suite !== 'std') {
+  const suiteExplicit = values.suite !== undefined;
+  if (values.slot === 'both' && suiteExplicit) {
     throw new CliError('--slot both fixes the suites to std+lite and v8; omit --suite.');
   }
+  values.suite ??= 'std';
+  if (!Object.hasOwn(suites, values.suite)) throw new CliError('Invalid --suite. See --help.');
   if (!checkoutPattern.test(values['checkout-dir']) ||
       /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/i.test(values['checkout-dir'])) {
     throw new CliError('Invalid --checkout-dir: use a portable directory name (letters, digits, -, _).');
@@ -99,6 +101,12 @@ function terminalText(text) {
     ['\n', '\t'].includes(char) ? char : '');
 }
 
+const fileExtensions = new Set([
+  'rs', 'js', 'mjs', 'cjs', 'ts', 'mts', 'cts', 'jsx', 'tsx', 'json', 'jsonc', 'toml', 'yml', 'yaml',
+  'md', 'sh', 'ps1', 'cmd', 'bat', 'exe', 'lib', 'dll', 'so', 'dylib', 'txt', 'lock', 'vts', 'vjs',
+  'py', 'c', 'h', 'cpp',
+]);
+
 export function sanitizeOutput(text, secrets = []) {
   // Match configured home paths in either slash convention. Escape every literal before
   // joining the alternatives; none of the supplied identifiers can inject regex syntax.
@@ -110,6 +118,8 @@ export function sanitizeOutput(text, secrets = []) {
   const known = escaped.length ? cleaned.replace(new RegExp(escaped.join('|'), 'gi'), '[redacted]') : cleaned;
   return known
     .replace(/(?:\b[A-Z]:)?[\\/](?:Users|home)[\\/][^\\/\s"'<>]+/gi, '[home]')
+    .replace(/(?:[A-Za-z0-9_.+\\-]+|\[redacted\])@(?:\[redacted\]|\[[A-Za-z0-9:.%_-]+\]|[A-Za-z0-9_.:%-]+)/g,
+      '[address]')
     .replace(/[A-Za-z0-9_.:%-]+/g, (token) => {
       // First handle whole IPv6 tokens (including scope IDs), then handle
       // IPv4 and DNS labels between delimiters such as a trailing colon.
@@ -118,7 +128,8 @@ export function sanitizeOutput(text, secrets = []) {
       return token.split(':').map((part) => {
         const name = part.endsWith('.') ? part.slice(0, -1) : part;
         return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(name) ||
-          /^(?:[A-Za-z0-9_-]+\.)+[A-Za-z][A-Za-z0-9-]*$/.test(name)
+          (/^(?:[A-Za-z0-9_-]+\.)+[A-Za-z][A-Za-z0-9-]*$/.test(name) &&
+            !fileExtensions.has(name.slice(name.lastIndexOf('.') + 1).toLowerCase()))
           ? '[address]' : part;
       }).join(':');
     });
@@ -156,6 +167,16 @@ export function inspectWorktree(cwd, allowDirty) {
   const revision = git(root, 'rev-parse', '--verify', 'HEAD');
   if (!revisionPattern.test(revision)) throw new CliError('Could not resolve an immutable Git revision.');
   return { root, revision };
+}
+
+export function resolveAtlasDir(cwd, repoRoot, explicit, workDir) {
+  if (explicit !== undefined) return resolve(cwd, explicit);
+  if (workDir) return resolve(cwd, workDir, 'atlas');
+
+  const sibling = resolve(repoRoot, '..', 'atlas');
+  if (statSync(join(sibling, 'eng', 'vars', 'index.ts'), { throwIfNoEntry: false })?.isFile()) return sibling;
+  const common = resolve(repoRoot, git(repoRoot, 'rev-parse', '--git-common-dir'));
+  return basename(common) === '.git' ? resolve(dirname(common), '..', 'atlas') : sibling;
 }
 
 export function packHead(root, revision, bundle) {
@@ -277,10 +298,14 @@ export function windowsScript(name, revision, lane) {
   const commands = hasCustom
     ? [['powershell.exe', '-NoProfile', '-NonInteractive', '-File', `..\\${name}.lock\\custom.ps1`]]
     : lane.commands;
+  // Capture $? before the epilogue runs any commands. A cmdlet may fail without a native exit code.
   const saveCustom = hasCustom
-    ? `\n  [IO.File]::WriteAllBytes((Join-Path $lock 'custom.ps1'), [Convert]::FromBase64String('${utf8Base64(
-      '\uFEFF' + lane.custom + '\nif (-not $?) { if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; exit 1 }',
-    )}'))`
+    ? `\n  [IO.File]::WriteAllBytes((Join-Path $lock 'custom.ps1'), [Convert]::FromBase64String('${utf8Base64(`\uFEFF${lane.custom}
+$lanVerifySucceeded = $?
+if ($LASTEXITCODE -is [int] -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+if (-not $lanVerifySucceeded) { exit 1 }
+exit 0
+`)}'))`
     : '';
   const suiteScript = `
 $ErrorActionPreference = 'Stop'
@@ -414,21 +439,55 @@ function resolveTarget(inventory, lane) {
     throw new CliError('Native x86_64 runner slot is not configured in Atlas.');
   }
   const lan = inventory.lanSshTarget(runner);
+  const routes = [...new Set([runner.sshTarget, lan].filter(Boolean))].map(parseSshRoute);
   return {
-    routes: [...new Set([runner.sshTarget, lan].filter(Boolean))],
+    routes,
     secrets: [runner.hostname, runner.user, runner.lanIp, runner.sshTarget, lan,
-      runner.hostname?.split('.')[0]],
+      runner.hostname?.split('.')[0], ...routes.flatMap(({ user, host }) =>
+        [user, host, isIP(host) ? null : host.split('.')[0]])],
   };
 }
 
-async function runSsh(route, payload, bundle, agent) {
-  if (!/^[A-Za-z0-9_.\\-]+@[A-Za-z0-9_.:-]+$/.test(route)) {
-    throw new CliError('Invalid SSH target in Atlas.');
+function parseSshRoute(route) {
+  // Permit DNS names, plain IPs and host:port (bracket IPv6 when specifying a port).
+  // Check the full match: JavaScript's $ can match before a final newline.
+  const address = typeof route === 'string' &&
+    /^([A-Za-z0-9_][A-Za-z0-9_.-]*)@([A-Za-z0-9_.:[\]-]+)$/.exec(route);
+  if (address && address[0] === route) {
+    const [, user, destination] = address;
+    if (isIP(destination) === 6) return { user, host: destination };
+    const ipv6 = /^\[([a-f0-9:.]+)\](?::([0-9]+))?$/i.exec(destination);
+    const dns = /^([A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?(?:\.[A-Za-z0-9_](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?)*\.?)(?::([0-9]+))?$/.exec(destination);
+    const match = ipv6 && isIP(ipv6[1]) === 6 ? ipv6 : dns;
+    if (match) {
+      const [, host, port] = match;
+      if (port === undefined || (Number(port) >= 1 && Number(port) <= 65535)) {
+        return { user, host, port: port === undefined ? undefined : Number(port) };
+      }
+    }
   }
+  throw new CliError('Invalid SSH target in Atlas.');
+}
+
+async function runSsh({ user, host, port }, payload, bundle, agent, config) {
+  const directory = dirname(bundle);
+  await writeFile(join(directory, config), [
+    'Host lan-target',
+    `  HostName ${host}`,
+    `  User ${user}`,
+    ...(port === undefined ? [] : [`  Port ${port}`]),
+    '  BatchMode yes',
+    '  StrictHostKeyChecking yes',
+    '  ConnectTimeout 12',
+    '  IdentitiesOnly no',
+    '',
+  ].join('\n'), { mode: 0o600, flag: 'wx' });
+
+  // A relative -F path also keeps the local temp directory out of the process arguments.
   const child = spawn('ssh', [
-    '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-    '-o', 'ConnectTimeout=12', '--', route, payload.command,
-  ], { env: { ...process.env, SSH_AUTH_SOCK: agent } });
+    '-T', '-F', config, '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+    '-o', 'ConnectTimeout=12', '--', 'lan-target', payload.command,
+  ], { cwd: directory, env: { ...process.env, SSH_AUTH_SOCK: agent } });
   const completed = new Promise((resolveResult) => {
     child.once('error', () => resolveResult({ code: null, signal: null }));
     child.once('close', (code, signal) => resolveResult({ code, signal }));
@@ -467,8 +526,9 @@ async function runLane(lane, worktree, options, inventory, bundle, agent) {
     secrets = target.secrets;
     const payload = remotePayload(options['checkout-dir'], worktree.revision, lane);
     let outcome;
-    for (const route of target.routes) {
-      outcome = await runSsh(route, payload, bundle, agent);
+    for (const [index, route] of target.routes.entries()) {
+      const config = `ssh-${lane.os}-${lane.slot}-${index}.conf`;
+      outcome = await runSsh(route, payload, bundle, agent, config);
       // Only fall back for a transport failure before the remote wrapper started.
       if (outcome.code !== 255 || outcome.started) break;
     }
@@ -513,14 +573,13 @@ export async function main(args, { cwd = process.cwd(), inventory = loadInventor
     }
     const agent = findAgent();
     if (!agent) throw new CliError('No SSH agent socket found. Start an agent and load the authorized key.');
-    const atlasDir = resolve(cwd, options['atlas-dir'] ??
-      (process.env.NEOTALES_WORK_DIR ? join(process.env.NEOTALES_WORK_DIR, 'atlas') : join(dirname(worktree.root), 'atlas')));
+    const atlasDir = resolveAtlasDir(cwd, worktree.root, options['atlas-dir'], process.env.NEOTALES_WORK_DIR);
     const hostInventory = await inventory(atlasDir);
-    directory = await mkdtemp(join(tmpdir(), 'vaeljs-lan-'));
+    directory = await mkdtemp(resolve(tmpdir(), 'vaeljs-lan-'));
     const bundle = join(directory, 'head.bundle');
     packHead(worktree.root, worktree.revision, bundle);
     const results = await Promise.all(lanes.map((lane) =>
-      runLane(lane, worktree, options, hostInventory, bundle, agent)));
+      runLane(lane, worktree, options, hostInventory, bundle, resolve(agent))));
     const secrets = [homedir(), process.env.USER, process.env.USERNAME, hostname(), worktree.root,
       ...results.flatMap((result) => result.secrets)];
     console.log(`Native verification of ${worktree.revision}`);

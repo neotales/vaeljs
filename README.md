@@ -183,12 +183,18 @@ node eng/lan-verify.mjs --os windows --suite fs
 ```
 
 The runner sends committed `HEAD` only. It refuses local edits by default and
-never replaces a dirty remote checkout. Slot 0 runs std and Lite, and slot 1
-runs V8 when selecting `both`. Each runner keeps its own `target/` between
-invocations. Use a fresh `--checkout-dir` name for the first run if the default
-is already occupied by a checkout this tool did not create. `--allow-dirty`
-still tests the committed revision, not local edits. `--cmd` runs trusted Bash
-or PowerShell on each selected runner; do not pass credentials in the command.
+never replaces a dirty remote checkout. With `--slot both`, omit `--suite`:
+slot 0 runs std and Lite, and slot 1 runs V8. Each runner keeps its own
+`target/` between invocations. Use a fresh `--checkout-dir` name for the first
+run if the default is already occupied by a checkout this tool did not create.
+`--allow-dirty` still tests the committed revision, not local edits. `--cmd`
+runs trusted Bash or PowerShell on each selected runner; do not pass credentials
+in the command.
+
+Atlas is discovered beside the worktree or the main checkout unless
+`--atlas-dir` or `NEOTALES_WORK_DIR` is set. SSH uses a private temporary config
+instead of loading the user's SSH config; host-key verification still uses
+OpenSSH's default known-hosts files.
 
 ## Documentation
 

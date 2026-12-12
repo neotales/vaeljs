@@ -4,11 +4,11 @@ import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:net';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  findAgent, macScript, packHead, parseOptions, planTargets, remotePayload,
+  findAgent, macScript, packHead, parseOptions, planTargets, remotePayload, resolveAtlasDir,
   sanitizeOutput, summarizeOutput, windowsScript,
 } from './lan-verify.mjs';
 
@@ -16,6 +16,9 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const cli = fileURLToPath(new URL('./lan-verify.mjs', import.meta.url));
 const revision = 'a'.repeat(40);
 const checkout = 'verification-fixture';
+const pwsh = process.env.LAN_VERIFY_TEST_PWSH || (
+  spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', 'exit 0']).status === 0 ? 'pwsh' : null
+);
 
 function fixture(t) {
   // Keep disposable repositories and sockets in the project, even when TMPDIR is outside it.
@@ -87,6 +90,9 @@ test('options: rejects unknown flags, missing values, traversal and incompatible
     ['--atlas-dir='], ['--cmd= '], ['--cmd=\0'], ['--cmd=' + 'a'.repeat(8193)],
     ['--slot=both', '--suite=v8'],
   ]) assert.throws(() => parseOptions(args), Error);
+  for (const suite of ['std', 'lite']) {
+    assert.throws(() => parseOptions(['--slot', 'both', '--suite', suite]), /omit --suite/);
+  }
 });
 
 test('dry run checks dirt and ignores a missing inventory without showing custom commands', (t) => {
@@ -118,6 +124,28 @@ test('bundle contains one committed HEAD; a mismatched snapshot is refused', (t)
   assert.throws(() => packHead(directory, revision, bundle), /HEAD changed/);
 });
 
+test('Atlas resolution honors overrides and finds the main checkout sibling from a linked worktree', (t) => {
+  const directory = fixture(t);
+  const main = join(directory, 'main');
+  const linked = join(directory, 'trees', 'linked');
+  mkdirSync(main);
+  initRepo(main);
+  git(main, 'worktree', 'add', '--quiet', '--detach', linked, 'HEAD');
+  const atlas = join(directory, 'atlas');
+  const sibling = join(dirname(linked), 'atlas');
+  const installInventory = (dir) => {
+    const vars = join(dir, 'eng', 'vars');
+    mkdirSync(vars, { recursive: true });
+    writeFileSync(join(vars, 'index.ts'), '');
+  };
+  installInventory(atlas);
+  assert.equal(resolveAtlasDir(linked, linked), atlas);
+  installInventory(sibling);
+  assert.equal(resolveAtlasDir(linked, linked), sibling);
+  assert.equal(resolveAtlasDir(linked, linked, undefined, 'workspace'), join(linked, 'workspace', 'atlas'));
+  assert.equal(resolveAtlasDir(linked, linked, 'override', 'workspace'), join(linked, 'override'));
+});
+
 test('redaction removes IPv4, IPv6, FQDNs, aliases, user names and both home path styles', () => {
   const overlay = ['fixture-node', 'example', 'ts', 'net'].join('.');
   const domain = ['other-runner', 'example', 'invalid'].join('.');
@@ -140,6 +168,20 @@ test('redaction removes IPv4, IPv6, FQDNs, aliases, user names and both home pat
   assert.match(output, /matches::failed_case/);
   assert.equal(sanitizeOutput('C:\\Users\\someone /Users/another'), '[home] [home]');
   assert.equal(sanitizeOutput(`name x${'.'.repeat(5000)}:`), `name x${'.'.repeat(5000)}:`);
+});
+
+test('redaction preserves diagnostic filenames while removing addresses and home folders', () => {
+  const diagnostic = '--> vaeljs-std/src/fs/acl/macos.rs:14:29 eng/lan-verify.mjs Cargo.toml tests/js/shared/fs.test.js';
+  const route = ['fixture', 'node'].join('@');
+  const hosts = [['overlay', 'example', 'ts', 'net'], ['runner', 'local'], ['runner', 'lan']]
+    .map((labels) => labels.join('.')).join(' ');
+  const addresses = `${[192, 0, 2, 22].join('.')} [${['2001', 'db8', '', '42'].join(':')}]`;
+  const homes = [['', 'Users', 'alice'].join('/'), ['', 'home', 'alice'].join('/'), ['C:', 'Users', 'alice'].join('\\')];
+  const input = `${diagnostic}\n${route} ${hosts} ${addresses} ${homes.join(' ')}`;
+  assert.equal(sanitizeOutput(input),
+    `${diagnostic}\n[address] [address] [address] [address] [address] [[address]] [home] [home] [home]`);
+  const configuredHost = ['runner', 'rs'].join('.');
+  assert.equal(sanitizeOutput(configuredHost, [configuredHost]), '[redacted]');
 });
 
 test('wrappers check HEAD, use pinned Rust, and keep custom code out of the outer shell', () => {
@@ -242,36 +284,36 @@ set -eu
   assert.ok(!existsSync(lock));
 });
 
-// Opt in on Linux with a local PowerShell executable; cmd and Visual Studio are
-// fixtures here, not a substitute for native MSVC verification.
-if (process.platform === 'linux' && process.env.LAN_VERIFY_TEST_PWSH) {
-  test('Windows bootstrap consumes a real bundle, reports missing MSVC, and propagates cmd exit', (t) => {
-    const directory = fixture(t);
-    const source = join(directory, 'source');
-    const home = join(directory, 'runner home');
-    const bin = join(directory, 'bin');
-    const programFiles = join(directory, 'program files');
-    for (const path of [source, home, bin, programFiles]) mkdirSync(path);
-    const sha = initRepo(source);
-    const bundle = join(directory, 'head.bundle');
-    packHead(source, sha, bundle);
-    const [lane] = planTargets(parseOptions(['--os=windows']));
-    const { command, prefix } = remotePayload(checkout, sha, lane);
-    const remote = () => invoke(process.env.LAN_VERIFY_TEST_PWSH, command.split(' ').slice(1), {
-      env: {
-        ...process.env, HOME: home, PATH: `${bin}${delimiter}${process.env.PATH}`, ProgramFiles: programFiles,
-      },
-      input: Buffer.concat([prefix, readFileSync(bundle)]),
-    });
-    const lock = join(home, `${checkout}.lock`);
-    const missing = remote();
-    assert.equal(missing.status, 1);
-    assert.match(missing.stderr, /MSVC vcvars64\.bat not found/);
-    assert.ok(!existsSync(lock));
-    const build = join(programFiles, 'Microsoft Visual Studio', '2022', 'BuildTools', 'VC', 'Auxiliary', 'Build');
-    mkdirSync(build, { recursive: true });
-    writeFileSync(join(build, 'vcvars64.bat'), '');
-    writeFileSync(join(bin, 'cmd.exe'), `#!/bin/sh
+// cmd and Visual Studio are fixtures, not a substitute for native MSVC verification.
+test('Windows bootstrap consumes a real bundle, reports missing MSVC, and propagates cmd exit', {
+  skip: process.platform !== 'linux' || (!pwsh && 'PowerShell is not available'),
+}, (t) => {
+  const directory = fixture(t);
+  const source = join(directory, 'source');
+  const home = join(directory, 'runner home');
+  const bin = join(directory, 'bin');
+  const programFiles = join(directory, 'program files');
+  for (const path of [source, home, bin, programFiles]) mkdirSync(path);
+  const sha = initRepo(source);
+  const bundle = join(directory, 'head.bundle');
+  packHead(source, sha, bundle);
+  const [lane] = planTargets(parseOptions(['--os=windows']));
+  const { command, prefix } = remotePayload(checkout, sha, lane);
+  const remote = () => invoke(pwsh, command.split(' ').slice(1), {
+    env: {
+      ...process.env, HOME: home, PATH: `${bin}${delimiter}${process.env.PATH}`, ProgramFiles: programFiles,
+    },
+    input: Buffer.concat([prefix, readFileSync(bundle)]),
+  });
+  const lock = join(home, `${checkout}.lock`);
+  const missing = remote();
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /MSVC vcvars64\.bat not found/);
+  assert.ok(!existsSync(lock));
+  const build = join(programFiles, 'Microsoft Visual Studio', '2022', 'BuildTools', 'VC', 'Auxiliary', 'Build');
+  mkdirSync(build, { recursive: true });
+  writeFileSync(join(build, 'vcvars64.bat'), '');
+  writeFileSync(join(bin, 'cmd.exe'), `#!/bin/sh
 set -eu
 test -f "$LAN_VCVARS"
 test -f "../${checkout}.lock/run.cmd"
@@ -279,14 +321,38 @@ test ! -e "../${checkout}.lock/head.bundle"
 test "$CARGO_TARGET_DIR" = "$PWD/target"
 exit 37
 `, { mode: 0o700 });
-    const executed = remote();
-    assert.equal(executed.status, 37, executed.stderr);
-    assert.equal(git(join(home, checkout), 'rev-parse', 'HEAD'), sha);
-    assert.ok(!existsSync(lock));
-  });
-}
+  const executed = remote();
+  assert.equal(executed.status, 37, executed.stderr);
+  assert.equal(git(join(home, checkout), 'rev-parse', 'HEAD'), sha);
+  assert.ok(!existsSync(lock));
+});
 
-test('mock SSH verifies agent discovery, fallback, secure flags and sanitized failure summaries', {
+test('generated PowerShell custom.ps1 reports cmdlet failure, success, native status, and explicit exit', {
+  skip: !pwsh && 'PowerShell is not available',
+}, (t) => {
+  const directory = fixture(t);
+  for (const [script, status] of [
+    ['Write-Error "fixture failure"', 1],
+    ['Write-Output "ok"', 0],
+    ['& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -Command "exit 23"', 23],
+    ['exit 37', 37],
+  ]) {
+    const [lane] = planTargets(parseOptions(['--os=windows', '--cmd', script]));
+    // Run the generated file-writing statement, then run the actual file with -File.
+    const writer = windowsScript(checkout, revision, lane).split('\n')
+      .find((line) => line.includes("Join-Path $lock 'custom.ps1'"));
+    assert.ok(writer);
+    const result = invoke(pwsh, ['-NoProfile', '-NonInteractive', '-Command', `$lock = (Get-Location).Path; ${writer}`],
+      { cwd: directory });
+    assert.equal(result.status, 0, result.stderr);
+    const custom = invoke(pwsh, ['-NoProfile', '-NonInteractive', '-File', join(directory, 'custom.ps1')]);
+    assert.equal(custom.status, status, `${script}: ${custom.stderr}`);
+    if (status === 1) assert.match(custom.stderr, /fixture failure/);
+    if (status === 0) assert.equal(custom.stdout.trim(), 'ok');
+  }
+});
+
+test('mock SSH verifies private config, agent discovery, fallback, cleanup and sanitized failures', {
   skip: process.platform === 'win32',
 }, async (t) => {
   const directory = fixture(t);
@@ -308,34 +374,87 @@ test('mock SSH verifies agent discovery, fallback, secure flags and sanitized fa
   const user = 'fixture-user';
   const hostname = ['fixture-node', 'example', 'invalid'].join('.');
   const lanIp = [192, 0, 2, 42].join('.');
-  const target = { hostname, user, lanIp, sshTarget: `${user}@${hostname}`, arch: 'x86_64' };
+  const target = { hostname, user, lanIp, sshTarget: `${user}@${hostname}:2222`, arch: 'x86_64' };
   writeFileSync(join(vars, 'index.ts'), `
 export function requireHosts() {
-  return ${JSON.stringify({ macosTest: target, testRunners: { macos: [target] } })};
+  const target = ${JSON.stringify(target)};
+  target.sshTarget = process.env.MOCK_SSH_TARGET ?? target.sshTarget;
+  return { macosTest: target, testRunners: { macos: [target] } };
 }
 export function lanSshTarget(host: {user: string; lanIp: string}) {
   return host.user + '@' + host.lanIp;
 }
 `);
   writeFileSync(join(bin, 'ssh'), `#!/bin/sh
-set -eu
-[ "$SSH_AUTH_SOCK" = "$XDG_RUNTIME_DIR/gcr/ssh" ]
-[ "$1 $2 $3 $4 $5 $6 $7 $8" = '-T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=12 --' ]
-test -n "\${10}"
-cat >/dev/null
-if [ "$9" = '${target.sshTarget}' ]; then exit 255; fi
-[ "$9" = '${user}@${lanIp}' ]
-printf '%s\\n' 'LAN_VERIFY_STARTED' 'test fs::validates ... FAILED' 'test result: FAILED. 2 passed; 1 failed; 0 ignored'
-printf '%s\\n' 'diagnostic ${user} ${hostname} ${lanIp}' >&2
-exit 37
+exec "$MOCK_SSH_RUNTIME" "$MOCK_SSH_SCRIPT" "$@"
 `, { mode: 0o700 });
-  const result = await runCliAsync(['--os=macos', '--atlas-dir', atlas], repo, {
-    ...process.env, TMPDIR: directory, XDG_RUNTIME_DIR: runtime, SSH_AUTH_SOCK: repo,
-    PATH: `${bin}${delimiter}${process.env.PATH}`,
+  const script = join(bin, 'ssh.mjs');
+  const log = join(directory, 'ssh.jsonl');
+  writeFileSync(script, `
+import { appendFileSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+const argv = process.argv.slice(2);
+const config = join(process.cwd(), argv[argv.indexOf('-F') + 1]);
+const content = readFileSync(config, 'utf8');
+appendFileSync(process.env.MOCK_SSH_LOG, JSON.stringify({
+  argv, config, content, agent: process.env.SSH_AUTH_SOCK,
+  configMode: statSync(config).mode & 0o777, dirMode: statSync(process.cwd()).mode & 0o777,
+}) + '\\n');
+readFileSync(0);
+if (content.includes('HostName ${hostname}\\n')) process.exit(255);
+console.log('LAN_VERIFY_STARTED');
+if (process.env.MOCK_SSH_FAILURE === '1') {
+  console.log('test fs::validates ... FAILED\\ntest result: FAILED. 2 passed; 1 failed; 0 ignored');
+  console.error('diagnostic ${user} ${hostname} ${lanIp}');
+  process.exitCode = 37;
+} else {
+  console.log('test result: ok. 2 passed; 0 failed; 0 ignored');
+}
+`);
+  const run = (extra) => runCliAsync(['--os=macos', '--atlas-dir', atlas], repo, {
+    ...process.env, ...extra, TMPDIR: directory, XDG_RUNTIME_DIR: runtime, SSH_AUTH_SOCK: repo,
+    PATH: `${bin}${delimiter}${process.env.PATH}`, MOCK_SSH_RUNTIME: process.execPath,
+    MOCK_SSH_SCRIPT: script, MOCK_SSH_LOG: log,
   });
-  assert.equal(result.status, 1);
-  assert.ok(result.stdout.includes(sha));
-  assert.match(result.stdout, /macos\/0 +std +37 +2 +1 +0/);
-  assert.match(result.stdout, /fs::validates/);
-  assert.match(result.stderr, /diagnostic \[redacted\] \[redacted\] \[redacted\]/);
+  for (const status of [0, 1]) {
+    writeFileSync(log, '');
+    const result = await run({ MOCK_SSH_FAILURE: String(status) });
+    assert.equal(result.status, status, result.stderr);
+    assert.ok(result.stdout.includes(sha));
+    if (status === 1) {
+      assert.match(result.stdout, /macos\/0 +std +37 +2 +1 +0/);
+      assert.match(result.stdout, /fs::validates/);
+      assert.match(result.stderr, /diagnostic \[redacted\] \[redacted\] \[redacted\]/);
+    }
+    const attempts = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    assert.equal(attempts.length, 2);
+    for (const [index, attempt] of attempts.entries()) {
+      const configArg = attempt.argv[2];
+      assert.ok(configArg);
+      assert.equal(attempt.agent, socket);
+      assert.deepEqual(attempt.argv.slice(0, -1), [
+        '-T', '-F', configArg, '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+        '-o', 'ConnectTimeout=12', '--', 'lan-target',
+      ]);
+      for (const literal of [user, hostname, lanIp]) {
+        assert.ok(attempt.argv.every((arg) => !arg.includes(literal)));
+      }
+      assert.equal(attempt.content, [
+        'Host lan-target', `  HostName ${index === 0 ? hostname : lanIp}`, `  User ${user}`,
+        ...(index === 0 ? ['  Port 2222'] : []), '  BatchMode yes', '  StrictHostKeyChecking yes',
+        '  ConnectTimeout 12', '  IdentitiesOnly no', '',
+      ].join('\n'));
+      assert.equal(attempt.configMode, 0o600);
+      assert.equal(attempt.dirMode, 0o700);
+      assert.ok(!existsSync(attempt.config));
+      assert.ok(!existsSync(dirname(attempt.config)));
+    }
+  }
+  for (const malformed of [`${user}@${hostname}\n`, `${user} name@${hostname}`, `${user}@${hostname}%`, `${user}@${hostname}:0`]) {
+    writeFileSync(log, '');
+    const result = await run({ MOCK_SSH_TARGET: malformed });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Invalid SSH target in Atlas/);
+    assert.equal(readFileSync(log, 'utf8'), '');
+  }
 });
