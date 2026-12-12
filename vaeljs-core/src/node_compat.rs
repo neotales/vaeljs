@@ -104,7 +104,7 @@ use crate::node_dgram::{
     NodeDgramState, op_node_dgram_address, op_node_dgram_bind, op_node_dgram_close,
     op_node_dgram_connect, op_node_dgram_create, op_node_dgram_disconnect, op_node_dgram_ip_family,
     op_node_dgram_lookup, op_node_dgram_membership, op_node_dgram_option, op_node_dgram_recv,
-    op_node_dgram_send,
+    op_node_dgram_send, op_node_dgram_try_send,
 };
 use crate::node_net_tls_dns::{
     NodeNetState, op_node_dns_get_servers, op_node_dns_lookup, op_node_dns_lookup_service,
@@ -5497,6 +5497,7 @@ deno_core::extension!(
         op_node_dgram_option,
         op_node_dgram_membership,
         op_node_dgram_send,
+        op_node_dgram_try_send,
         op_node_dgram_recv,
         op_node_net_is_ip,
         op_node_net_ip_in_subnet,
@@ -6955,8 +6956,8 @@ fn build_v8_node_bootstrap() -> &'static str {
         dgramCreate: ops.op_node_dgram_create,
         dgramClose: ops.op_node_dgram_close,
         dgramIpFamily: ops.op_node_dgram_ip_family,
-        dgramLookup: (name, ipv6) => {{
-            const p = ops.op_node_dgram_lookup(name, ipv6);
+        dgramLookup: (id, name, ipv6) => {{
+            const p = ops.op_node_dgram_lookup(id, name, ipv6);
             return [p, p];
         }},
         dgramBind: ops.op_node_dgram_bind,
@@ -6970,7 +6971,10 @@ fn build_v8_node_bootstrap() -> &'static str {
             return [p, p];
         }},
         dgramSend: (id, data, name, port) => {{
-            const p = ops.op_node_dgram_send(id, rejectSab(data), name, port);
+            const bytes = rejectSab(data);
+            const size = ops.op_node_dgram_try_send(id, bytes, name, port);
+            if (size >= 0) return size;
+            const p = ops.op_node_dgram_send(id, bytes, name, port);
             return [p, p];
         }},
         dgramSetRef: (p, refed) => {{

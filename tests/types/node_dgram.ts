@@ -16,12 +16,15 @@ receiver.on("message", (msg, info) => {
 receiver.bind({ port: 0, address: "::1" }, () => {
     const { address, port, family } = receiver.address();
     const sender = createSocket(family === "IPv6" ? "udp6" : "udp4");
-    sender.send([Buffer.from("bytes"), "text"], port, address);
+    const view = new DataView(new ArrayBuffer(4));
+    sender.send([Buffer.from("bytes"), "text", view, new Int32Array(2)], port, address);
+    sender.send(view, 1, 2, port, address);
     sender.connect(port, address, (error) => {
         if (error) {
             sender.close();
             return;
         }
+        sender.send(new Uint16Array(2), 1, 2);
         sender.send("hello", 1, 3, (err, size) => {
             if (err) console.error(err.code);
             else if (size !== undefined) console.log(size.toFixed());

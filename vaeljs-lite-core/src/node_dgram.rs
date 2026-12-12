@@ -4,14 +4,14 @@
 
 use std::cell::RefCell;
 use std::io::{self, ErrorKind};
-use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{SocketAddr, UdpSocket};
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rquickjs::{Ctx, Function, IntoJs, Object, Promise, Result, TypedArray, convert::List};
-use vaeljs_node_core::dgram::{self, Bound, DgramError, SocketTable};
+use vaeljs_node_core::dgram::{self, Bound, DgramError, Permit, SocketTable};
 
 use crate::native::{make_coded_error, new_null_proto_object, with_uint8_array_bytes_non_shared};
 use crate::node_compat::throw_with_code;
@@ -28,8 +28,8 @@ pub(crate) struct DgramState {
 
 impl DgramState {
     pub(crate) fn clear(&mut self) {
-        self.driver = None; // stop and join before clearing the completion queue
         self.sockets.clear();
+        self.driver = None; // stop and join before clearing the completion queue
     }
 }
 
@@ -43,6 +43,7 @@ struct Job {
     op_id: OpId,
     socket: Arc<UdpSocket>,
     request: Request,
+    permit: Option<Permit>,
 }
 
 enum Reply {
@@ -66,15 +67,22 @@ impl Job {
                 })),
                 Err(error) => Some(Err(error)),
             },
-            Request::Send(data, target) => Some(
-                retry(match target {
-                    Some(addr) => self.socket.send_to(data, addr),
-                    None => self.socket.send(data),
-                })?
-                .map(Reply::Sent),
-            ),
+            Request::Send(data, target) => {
+                try_send(&self.socket, data, *target).map(|result| result.map(Reply::Sent))
+            }
         }
     }
+}
+
+fn try_send(
+    socket: &UdpSocket,
+    data: &[u8],
+    target: Option<SocketAddr>,
+) -> Option<std::result::Result<usize, DgramError>> {
+    retry(match target {
+        Some(addr) => socket.send_to(data, addr),
+        None => socket.send(data),
+    })
 }
 
 fn retry<T>(result: io::Result<T>) -> Option<std::result::Result<T, DgramError>> {
@@ -133,8 +141,9 @@ impl Driver {
                 let mut scratch = vec![0; dgram::RECV_CAPACITY];
                 let mut jobs = lock.lock().unwrap_or_else(|err| err.into_inner());
                 while !jobs.stopped {
-                    jobs.pending.retain(|job| {
+                    jobs.pending.retain_mut(|job| {
                         if let Some(result) = job.poll(&completions, &mut scratch) {
+                            drop(job.permit.take());
                             complete(&completions, job.op_id, result);
                             false
                         } else {
@@ -176,6 +185,34 @@ impl Driver {
             }
         });
         self.state.1.notify_one();
+    }
+
+    fn reassociate<T>(
+        &self,
+        id: u32,
+        completions: &CompletionQueue,
+        change: impl FnOnce() -> T,
+    ) -> T {
+        // Hold the same lock as poll() across the kernel peer change, including
+        // any rebind after AF_UNSPEC. Pending sends must never see the new peer.
+        let mut jobs = self.state.0.lock().unwrap_or_else(|err| err.into_inner());
+        jobs.pending.retain_mut(|job| {
+            if job.socket_id == id && matches!(job.request, Request::Send(..)) {
+                drop(job.permit.take());
+                complete(
+                    completions,
+                    job.op_id,
+                    Err(DgramError::new(
+                        "ERR_SOCKET_DGRAM_NOT_CONNECTED",
+                        "UDP peer changed before the send",
+                    )),
+                );
+                false
+            } else {
+                true
+            }
+        });
+        change()
     }
 }
 
@@ -229,6 +266,7 @@ fn submit<'js>(
     id: u32,
     socket: Arc<UdpSocket>,
     request: Request,
+    permit: Permit,
 ) -> Result<Object<'js>> {
     let completions = reactor.completions_handle();
     if reactor.dgram.driver.is_none() {
@@ -248,6 +286,7 @@ fn submit<'js>(
             op_id,
             socket,
             request,
+            permit: Some(permit),
         });
     Ok(result)
 }
@@ -255,23 +294,29 @@ fn submit<'js>(
 fn lookup<'js>(
     ctx: Ctx<'js>,
     reactor: &mut HostReactor,
+    id: u32,
     name: String,
     ipv6: bool,
 ) -> Result<Object<'js>> {
+    let lookup = as_js(
+        &ctx,
+        reactor
+            .dgram
+            .sockets
+            .get(id)
+            .and_then(|entry| entry.admit_lookup()),
+    )?;
     let (op_id, result) = pending(&ctx, reactor)?;
     let completions = reactor.completions_handle();
     // Only the finite OS resolver call uses the shared pool. UDP readiness
     // never holds a generic worker or puts a socket in a blocking syscall.
     let job = Box::new(move || {
-        let addr = (name.as_str(), 0)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut addrs| addrs.find(|addr| addr.is_ipv6() == ipv6));
+        let addr = lookup.resolve(&name, ipv6);
         completions.push_resolve(
             op_id,
             Box::new(move |ctx| match addr {
-                Some(addr) => Ok(JsOutcome::Resolve(dgram::host_name(addr).into_js(ctx)?)),
-                None => reject(ctx, DgramError::lookup()),
+                Ok(addr) => Ok(JsOutcome::Resolve(addr.into_js(ctx)?)),
+                Err(error) => reject(ctx, error),
             }),
         );
     });
@@ -305,10 +350,10 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
         as_js(&ctx, r.dgram.sockets.create(ipv6))
     });
     bind!("dgramClose", |r, id: u32| {
+        r.dgram.sockets.remove(id);
         if let Some(driver) = &r.dgram.driver {
             driver.close(id, &r.completions_handle());
         }
-        r.dgram.sockets.remove(id);
     });
     host.set(
         "dgramIpFamily",
@@ -318,9 +363,10 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
     )?;
     bind!("dgramLookup", |r,
                           ctx: Ctx<'js>,
+                          id: u32,
                           host: String,
                           ipv6: bool| {
-        lookup(ctx, r, host, ipv6)
+        lookup(ctx, r, id, host, ipv6)
     });
     bind!("dgramBind", |r,
                         ctx: Ctx<'js>,
@@ -361,22 +407,25 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
         let entry = as_js(&ctx, r.dgram.sockets.get(id))?;
         let addr = as_js(&ctx, dgram::address(&name, port, entry.ipv6))?;
         let bound = as_js(&ctx, entry.bound())?;
-        as_js(&ctx, bound.socket.connect(addr).map_err(DgramError::from))?;
+        let connect = || bound.socket.connect(addr).map_err(DgramError::from);
+        let result = match &r.dgram.driver {
+            Some(driver) => driver.reassociate(id, &r.completions_handle(), connect),
+            None => connect(),
+        };
+        as_js(&ctx, result)?;
         let peer = as_js(&ctx, bound.socket.peer_addr().map_err(DgramError::from))?;
         address_value(&ctx, peer)
     });
     bind!("dgramDisconnect", |r, ctx: Ctx<'js>, id: u32| {
         let entry = as_js(&ctx, r.dgram.sockets.get(id))?;
         let bound = as_js(&ctx, entry.bound())?;
-        // Exclude driver I/O between AF_UNSPEC and the possible rebind.
-        let _jobs = r
-            .dgram
-            .driver
-            .as_ref()
-            .map(|driver| driver.state.0.lock().unwrap_or_else(|err| err.into_inner()));
+        let disconnect = || dgram::disconnect(&dgram::socket_ref(&*bound.socket), bound.local);
         as_js(
             &ctx,
-            dgram::disconnect(&dgram::socket_ref(&*bound.socket), bound.local),
+            match &r.dgram.driver {
+                Some(driver) => driver.reassociate(id, &r.completions_handle(), disconnect),
+                None => disconnect(),
+            },
         )
     });
     bind!("dgramOption", |r,
@@ -411,7 +460,8 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
     bind!("dgramRecv", |r, ctx: Ctx<'js>, id: u32| {
         let entry = as_js(&ctx, r.dgram.sockets.get(id))?;
         let socket = as_js(&ctx, entry.bound())?.socket.clone();
-        submit(&ctx, r, id, socket, Request::Receive)
+        let permit = as_js(&ctx, entry.admit_recv())?;
+        submit(&ctx, r, id, socket, Request::Receive, permit)
     });
     bind!("dgramSend", |r,
                         ctx: Ctx<'js>,
@@ -421,27 +471,82 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
                         port: u16| {
         let entry = as_js(&ctx, r.dgram.sockets.get(id))?;
         let socket = as_js(&ctx, entry.bound())?.socket.clone();
+        let permit = as_js(&ctx, entry.admit_send())?;
         let target = if name.is_empty() {
             None
         } else {
             Some(as_js(&ctx, dgram::address(&name, port, entry.ipv6))?)
         };
-        let data = with_uint8_array_bytes_non_shared(
+        enum SendOutcome {
+            Sent(usize),
+            Retry(Vec<u8>),
+        }
+        let outcome = with_uint8_array_bytes_non_shared(
             &ctx,
             data.as_value(),
             "UDP payload must be a non-shared Uint8Array",
-            |bytes| Ok(dgram::check_payload(bytes.len()).map(|()| bytes.to_vec())),
+            |bytes| {
+                Ok(dgram::check_payload(bytes.len()).and_then(|()| {
+                    // Try on this turn; only backpressure needs a driver job and a copy.
+                    match try_send(&socket, bytes, target) {
+                        Some(result) => result.map(SendOutcome::Sent),
+                        None => Ok(SendOutcome::Retry(bytes.to_vec())),
+                    }
+                }))
+            },
         )?;
-        submit(
-            &ctx,
-            r,
-            id,
-            socket,
-            Request::Send(as_js(&ctx, data)?, target),
-        )
+        match as_js(&ctx, outcome)? {
+            SendOutcome::Sent(size) => (size as u32).into_js(&ctx),
+            SendOutcome::Retry(data) => {
+                submit(&ctx, r, id, socket, Request::Send(data, target), permit)
+                    .map(Object::into_value)
+            }
+        }
     });
     bind!("dgramSetRef", |r, id: f64, refed: bool| {
         r.set_op_unref(id as OpId, !refed);
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reassociation_flushes_blocked_sends_but_not_receives() {
+        // Hold a queued send without relying on OS socket-buffer saturation.
+        let driver = Driver {
+            state: Arc::new((Mutex::new(Jobs::default()), Condvar::new())),
+            thread: None,
+        };
+        let completions = CompletionQueue::new();
+        let mut sockets = SocketTable::<()>::default();
+        let id = sockets.create(false).unwrap();
+        let entry = sockets.get(id).unwrap();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        driver.submit(Job {
+            socket_id: id,
+            op_id: 1,
+            socket: socket.clone(),
+            request: Request::Send(vec![b'a'], None),
+            permit: Some(entry.admit_send().unwrap()),
+        });
+        driver.submit(Job {
+            socket_id: id,
+            op_id: 2,
+            socket,
+            request: Request::Receive,
+            permit: Some(entry.admit_recv().unwrap()),
+        });
+
+        driver.reassociate(id, &completions, || {
+            assert!(entry.admit_send().is_ok());
+            assert!(entry.admit_recv().is_err());
+        });
+        let jobs = driver.state.0.lock().unwrap();
+        assert_eq!(jobs.pending.len(), 1);
+        assert!(matches!(jobs.pending[0].request, Request::Receive));
+        assert_eq!(completions.pop_all().len(), 1);
+    }
 }

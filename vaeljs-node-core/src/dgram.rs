@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
@@ -24,6 +26,67 @@ pub const MAX_OPEN_DGRAM_SOCKETS: usize = 64;
 pub const MAX_DGRAM_PAYLOAD: usize = 65_507;
 /// Large enough to detect oversized IPv6 packets without truncating them.
 pub const RECV_CAPACITY: usize = 65_536;
+
+const MAX_PENDING_DGRAM_LOOKUPS: usize = 64;
+static LOOKUPS: LazyLock<Arc<AtomicUsize>> = LazyLock::new(Arc::default);
+
+/// Keeps a native admission slot occupied until the work completes or is discarded.
+pub struct Permit(Arc<AtomicUsize>);
+
+impl Permit {
+    fn acquire(
+        count: &Arc<AtomicUsize>,
+        limit: usize,
+        error: DgramError,
+    ) -> Result<Self, DgramError> {
+        count
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < limit).then_some(n + 1)
+            })
+            .map_err(|_| error)?;
+        Ok(Self(count.clone()))
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Admitted, socket-scoped lookup. The blocking job owns this through resolver exit.
+pub struct Lookup {
+    closed: Arc<AtomicBool>,
+    _permit: Permit,
+}
+
+impl Lookup {
+    /// Skips the OS resolver if the handle was already closed or reset.
+    pub fn resolve(self, host: &str, ipv6: bool) -> Result<String, DgramError> {
+        self.run(|| {
+            (host, 0)
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut addrs| addrs.find(|addr| addr.is_ipv6() == ipv6))
+                .map(host_name)
+                .ok_or_else(DgramError::lookup)
+        })
+    }
+
+    fn run(
+        &self,
+        resolve: impl FnOnce() -> Result<String, DgramError>,
+    ) -> Result<String, DgramError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(DgramError::closed());
+        }
+        let result = resolve();
+        if self.closed.load(Ordering::Acquire) {
+            return Err(DgramError::closed());
+        }
+        result
+    }
+}
 
 /// UDP error exposed by the engine adapters, without echoing host input.
 #[derive(Debug, thiserror::Error)]
@@ -283,6 +346,9 @@ pub struct Entry<T> {
     pub ipv6: bool,
     /// Native socket, if the bind succeeded.
     pub bound: Option<Bound<T>>,
+    closed: Arc<AtomicBool>,
+    recv: Arc<AtomicUsize>,
+    send: Arc<AtomicUsize>,
 }
 
 impl<T> Entry<T> {
@@ -291,6 +357,42 @@ impl<T> Entry<T> {
         self.bound.as_ref().ok_or_else(|| {
             DgramError::new("ERR_SOCKET_DGRAM_NOT_RUNNING", "UDP socket is not bound")
         })
+    }
+
+    /// Reserves resolver capacity across runtimes, including sockets closed while resolving.
+    pub fn admit_lookup(&self) -> Result<Lookup, DgramError> {
+        Ok(Lookup {
+            closed: self.closed.clone(),
+            _permit: Permit::acquire(
+                &LOOKUPS,
+                MAX_PENDING_DGRAM_LOOKUPS,
+                DgramError::new("EAGAIN", "UDP resolver queue is full"),
+            )?,
+        })
+    }
+
+    /// Reserves the handle's single native receive slot.
+    pub fn admit_recv(&self) -> Result<Permit, DgramError> {
+        Permit::acquire(
+            &self.recv,
+            1,
+            DgramError::new("ENOBUFS", "UDP receive already pending"),
+        )
+    }
+
+    /// Reserves the handle's single native send slot; the facade queues additional sends.
+    pub fn admit_send(&self) -> Result<Permit, DgramError> {
+        Permit::acquire(
+            &self.send,
+            1,
+            DgramError::new("ENOBUFS", "UDP send already pending"),
+        )
+    }
+}
+
+impl<T> Drop for Entry<T> {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
     }
 }
 
@@ -322,8 +424,16 @@ impl<T> SocketTable<T> {
             .next_id
             .checked_add(1)
             .ok_or_else(|| DgramError::new("EMFILE", "UDP socket handles exhausted"))?;
-        self.entries
-            .insert(self.next_id, Entry { ipv6, bound: None });
+        self.entries.insert(
+            self.next_id,
+            Entry {
+                ipv6,
+                bound: None,
+                closed: Arc::default(),
+                recv: Arc::default(),
+                send: Arc::default(),
+            },
+        );
         Ok(self.next_id)
     }
 
@@ -345,5 +455,57 @@ impl<T> SocketTable<T> {
     /// Drops all transports without recycling any ID.
     pub fn clear(&mut self) {
         self.entries.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_quota_covers_closed_handles_until_jobs_exit() {
+        let mut sockets = SocketTable::<()>::default();
+        let mut jobs = Vec::new();
+        for _ in 0..MAX_PENDING_DGRAM_LOOKUPS {
+            let id = sockets.create(false).unwrap();
+            jobs.push(sockets.get(id).unwrap().admit_lookup().unwrap());
+            sockets.remove(id);
+        }
+        let id = sockets.create(false).unwrap();
+        let entry = sockets.get(id).unwrap();
+        assert_eq!(entry.admit_lookup().err().unwrap().code, "EAGAIN");
+
+        let closed = jobs.pop().unwrap();
+        assert_eq!(
+            closed.run(|| panic!("closed lookup ran")).unwrap_err().code,
+            "EBADF"
+        );
+        assert_eq!(entry.admit_lookup().err().unwrap().code, "EAGAIN");
+        drop(closed);
+
+        let reset = entry.admit_lookup().unwrap();
+        sockets.clear();
+        assert_eq!(
+            reset.run(|| panic!("reset lookup ran")).unwrap_err().code,
+            "EBADF"
+        );
+    }
+
+    #[test]
+    fn io_slots_are_independent_per_handle_and_released_on_drop() {
+        let mut sockets = SocketTable::<()>::default();
+        let a = sockets.create(false).unwrap();
+        let b = sockets.create(false).unwrap();
+        let first = sockets.get(a).unwrap();
+        let second = sockets.get(b).unwrap();
+        let recv = first.admit_recv().unwrap();
+        let send = first.admit_send().unwrap();
+        assert_eq!(first.admit_recv().err().unwrap().code, "ENOBUFS");
+        assert_eq!(first.admit_send().err().unwrap().code, "ENOBUFS");
+        assert!(second.admit_recv().is_ok());
+        assert!(second.admit_send().is_ok());
+        drop((recv, send));
+        assert!(first.admit_recv().is_ok());
+        assert!(first.admit_send().is_ok());
     }
 }

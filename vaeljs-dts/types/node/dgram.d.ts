@@ -22,7 +22,8 @@ declare module "node:dgram" {
   import { EventEmitter } from "node:events";
 
   export type SocketType = "udp4" | "udp6";
-  export type Datagram = string | Uint8Array | readonly (string | Uint8Array)[];
+  /** Binary views use their byte offset and length; shared backing buffers are not supported. */
+  export type Datagram = string | ArrayBufferView | readonly (string | ArrayBufferView)[];
   export type SocketError = Error & { code?: string };
   export type SendCallback = (error: SocketError | null, bytes?: number) => void;
   export type MessageListener = (message: Buffer, rinfo: RemoteInfo) => void;
@@ -113,10 +114,10 @@ declare module "node:dgram" {
      */
     send(msg: Datagram, port: number, callback?: SendCallback): void;
     send(msg: Datagram, port: number, address?: string, callback?: SendCallback): void;
-    send(msg: string | Uint8Array, offset: number, length: number, port: number, callback?: SendCallback): void;
-    send(msg: string | Uint8Array, offset: number, length: number, port: number, address?: string, callback?: SendCallback): void;
+    send(msg: string | ArrayBufferView, offset: number, length: number, port: number, callback?: SendCallback): void;
+    send(msg: string | ArrayBufferView, offset: number, length: number, port: number, address?: string, callback?: SendCallback): void;
     send(msg: Datagram, callback?: SendCallback): void;
-    send(msg: string | Uint8Array, offset: number, length: number, callback?: SendCallback): void;
+    send(msg: string | ArrayBufferView, offset: number, length: number, callback?: SendCallback): void;
     /**
      * Associates a UDP peer without a handshake. Subsequent sends omit the destination.
      * @example
@@ -158,7 +159,7 @@ declare module "node:dgram" {
      */
     remoteAddress(): AddressInfo;
     /**
-     * Releases the socket once, even if called repeatedly.
+     * Releases the socket. Throws `ERR_SOCKET_DGRAM_NOT_RUNNING` if already closed.
      * @example
      * ```ts
      * import { createSocket } from "node:dgram";
@@ -167,7 +168,7 @@ declare module "node:dgram" {
      */
     close(callback?: () => void): this;
     /**
-     * Closes the socket and waits for close notification.
+     * Closes the socket and waits for close notification. Safe to repeat.
      * @example
      * ```ts
      * import { createSocket } from "node:dgram";

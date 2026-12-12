@@ -77,6 +77,14 @@
         return wrapper;
     }
 
+    // Return the exact registration so an async operation can undo its own
+    // listener on failure, even if the same callback was registered elsewhere.
+    function addTrackedOnce(emitter, eventName, listener) {
+        const wrapper = makeOnceWrapper(emitter, eventName, listener);
+        addListenerInternal(emitter, eventName, wrapper, false);
+        return wrapper;
+    }
+
     function handleRejectedListenerPromise(emitter, eventName, args, ret) {
         if (ret !== null && (typeof ret === "object" || typeof ret === "function") && typeof ret.then === "function") {
             ret.then(undefined, (err) => {

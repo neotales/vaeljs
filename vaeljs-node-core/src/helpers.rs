@@ -109,6 +109,8 @@ macro_rules! build_node_compat_factory {
             "const dgramSubscribeAbort = webFetchExports.subscribeSocketAbort;\n",
             "const dgramEmit = fnCallBind(EventEmitter.prototype.emit);\n",
             "const dgramOn = fnCallBind(EventEmitter.prototype.on);\n",
+            "const dgramOnce = addTrackedOnce;\n",
+            "const dgramRemove = fnCallBind(EventEmitter.prototype.removeListener);\n",
             include_str!("js/dgram.js"),
             "\n",
             r#"
@@ -418,6 +420,8 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     const __vaelBootEeProtos = objectFreeze({
         emit: fnCallBind(EventEmitter.prototype.emit),
         on: fnCallBind(EventEmitter.prototype.on),
+        trackedOnce: addTrackedOnce,
+        removeListener: fnCallBind(EventEmitter.prototype.removeListener),
     });
 
     const coreModules = objectCreate(null);
@@ -869,7 +873,9 @@ const LAZY_GROUP_NET_SOURCE: &str = lazy_group_factory!(
 const LAZY_GROUP_DGRAM_SOURCE: &str = lazy_group_factory!(
     r#"    const dgramSubscribeAbort = deps._dgramSubscribeAbort;
     const dgramEmit = __vaelBootEeProtos.emit;
-    const dgramOn = __vaelBootEeProtos.on;"#,
+    const dgramOn = __vaelBootEeProtos.on;
+    const dgramOnce = __vaelBootEeProtos.trackedOnce;
+    const dgramRemove = __vaelBootEeProtos.removeListener;"#,
     include_str!("js/dgram.js"),
     r#"{ modules: { "node:dgram": dgramMod } }"#
 );

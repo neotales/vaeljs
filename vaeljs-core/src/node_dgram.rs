@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 use std::future::poll_fn;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::task::Poll;
@@ -13,13 +14,17 @@ use deno_core::{OpState, ToV8, op2, v8};
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
-use vaeljs_node_core::dgram::{self, Bound, DgramError, SocketTable, address_parts};
+use vaeljs_node_core::dgram::{self, Bound, DgramError, Entry, SocketTable, address_parts};
 
 use crate::node_net_tls_dns::{NetOpError, node_err};
 
 type Address = (String, &'static str, u16);
 struct Packet(Vec<u8>, Address);
-type Socket = (Rc<UdpSocket>, watch::Sender<()>);
+pub(crate) struct Socket {
+    io: Rc<UdpSocket>,
+    recv_cancel: watch::Sender<()>,
+    send_cancel: watch::Sender<()>,
+}
 pub(crate) type NodeDgramState = SocketTable<Socket>;
 
 impl<'s> ToV8<'s> for Packet {
@@ -88,21 +93,27 @@ pub(crate) fn op_node_dgram_ip_family(#[string] host: &str) -> u32 {
 #[op2]
 #[string]
 pub(crate) async fn op_node_dgram_lookup(
+    state: Rc<RefCell<OpState>>,
+    id: u32,
     #[string] host: String,
     ipv6: bool,
 ) -> Result<String, NetOpError> {
-    let addrs = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        tokio::net::lookup_host((host.as_str(), 0)),
-    )
-    .await
-    .map_err(|_| node_err("ETIMEDOUT", "UDP hostname lookup timed out"))?
-    .map_err(|_| DgramError::lookup())?;
-    addrs
-        .filter(|addr| addr.is_ipv6() == ipv6)
-        .map(dgram::host_name)
-        .next()
-        .ok_or_else(|| DgramError::lookup().into())
+    let lookup = state
+        .borrow()
+        .borrow::<NodeDgramState>()
+        .get(id)?
+        .admit_lookup()?;
+    drop(state);
+    let mut task = tokio::task::spawn_blocking(move || lookup.resolve(&host, ipv6));
+    match tokio::time::timeout(std::time::Duration::from_secs(10), &mut task).await {
+        Ok(result) => Ok(result.map_err(|_| DgramError::lookup())??),
+        Err(_) => {
+            // Can abort a queued task, but an active resolver retains the permit
+            // until the OS call returns.
+            task.abort();
+            Err(node_err("ETIMEDOUT", "UDP hostname lookup timed out"))
+        }
+    }
 }
 
 #[op2]
@@ -124,7 +135,11 @@ pub(crate) fn op_node_dgram_bind(
     let (socket, local) = dgram::bind(addr, reuse, only_v6, recv, send)?;
     let socket = UdpSocket::from_std(socket).map_err(DgramError::from)?;
     entry.bound = Some(Bound {
-        socket: (Rc::new(socket), watch::channel(()).0),
+        socket: Socket {
+            io: Rc::new(socket),
+            recv_cancel: watch::channel(()).0,
+            send_cancel: watch::channel(()).0,
+        },
         local,
     });
     Ok(())
@@ -141,10 +156,11 @@ pub(crate) fn op_node_dgram_connect(
     let entry = state.borrow::<NodeDgramState>().get(id)?;
     let bound = entry.bound()?;
     let addr = dgram::address(host, port, entry.ipv6)?;
-    dgram::socket_ref(&*bound.socket.0)
+    bound.socket.send_cancel.send_replace(());
+    dgram::socket_ref(&*bound.socket.io)
         .connect(&addr.into())
         .map_err(DgramError::from)?;
-    let peer = bound.socket.0.peer_addr().map_err(DgramError::from)?;
+    let peer = bound.socket.io.peer_addr().map_err(DgramError::from)?;
     Ok(address_parts(peer))
 }
 
@@ -153,15 +169,16 @@ pub(crate) fn op_node_dgram_connect(
 pub(crate) fn op_node_dgram_address(state: &mut OpState, id: u32) -> Result<Address, NetOpError> {
     let bound = state.borrow::<NodeDgramState>().get(id)?.bound()?;
     Ok(address_parts(
-        bound.socket.0.local_addr().map_err(DgramError::from)?,
+        bound.socket.io.local_addr().map_err(DgramError::from)?,
     ))
 }
 
 #[op2(fast)]
 pub(crate) fn op_node_dgram_disconnect(state: &mut OpState, id: u32) -> Result<(), NetOpError> {
     let bound = state.borrow::<NodeDgramState>().get(id)?.bound()?;
+    bound.socket.send_cancel.send_replace(());
     Ok(dgram::disconnect(
-        &dgram::socket_ref(&*bound.socket.0),
+        &dgram::socket_ref(&*bound.socket.io),
         bound.local,
     )?)
 }
@@ -174,7 +191,7 @@ pub(crate) fn op_node_dgram_option(
     value: u32,
 ) -> Result<u32, NetOpError> {
     let entry = state.borrow::<NodeDgramState>().get(id)?;
-    let socket = &*entry.bound()?.socket.0;
+    let socket = &*entry.bound()?.socket.io;
     Ok(dgram::socket_option(
         &dgram::socket_ref(socket),
         entry.ipv6,
@@ -192,7 +209,7 @@ pub(crate) fn op_node_dgram_membership(
     join: bool,
 ) -> Result<(), NetOpError> {
     let entry = state.borrow::<NodeDgramState>().get(id)?;
-    let socket = &*entry.bound()?.socket.0;
+    let socket = &*entry.bound()?.socket.io;
     Ok(dgram::membership(
         &dgram::socket_ref(socket),
         entry.ipv6,
@@ -207,10 +224,15 @@ pub(crate) async fn op_node_dgram_recv(
     state: Rc<RefCell<OpState>>,
     id: u32,
 ) -> Result<Packet, NetOpError> {
-    let (socket, mut cancel) = {
+    let (socket, mut cancel, _permit) = {
         let state = state.borrow();
-        let (socket, cancel) = &state.borrow::<NodeDgramState>().get(id)?.bound()?.socket;
-        (Rc::downgrade(socket), cancel.subscribe())
+        let entry = state.borrow::<NodeDgramState>().get(id)?;
+        let socket = &entry.bound()?.socket;
+        (
+            Rc::downgrade(&socket.io),
+            socket.recv_cancel.subscribe(),
+            entry.admit_recv()?,
+        )
     };
     let mut data = vec![0; dgram::RECV_CAPACITY];
     let (size, peer) = tokio::select! {
@@ -228,6 +250,42 @@ pub(crate) async fn op_node_dgram_recv(
     Ok(Packet(data[..size].to_vec(), address_parts(peer)))
 }
 
+fn send_target(
+    entry: &Entry<Socket>,
+    host: &str,
+    port: u16,
+) -> Result<Option<SocketAddr>, DgramError> {
+    if host.is_empty() {
+        Ok(None)
+    } else {
+        dgram::address(host, port, entry.ipv6).map(Some)
+    }
+}
+
+#[op2(fast)]
+pub(crate) fn op_node_dgram_try_send(
+    state: &mut OpState,
+    id: u32,
+    #[buffer] data: &[u8],
+    #[string] host: &str,
+    port: u16,
+) -> Result<i32, NetOpError> {
+    dgram::check_payload(data.len())?;
+    let entry = state.borrow::<NodeDgramState>().get(id)?;
+    let socket = &entry.bound()?.socket;
+    let _permit = entry.admit_send()?;
+    let io = dgram::socket_ref(&*socket.io);
+    // The syscall can succeed before Tokio delivers a writable notification.
+    match match send_target(entry, host, port)? {
+        Some(addr) => io.send_to(data, &addr.into()),
+        None => io.send(data),
+    } {
+        Ok(size) => Ok(size as i32),
+        Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(-1),
+        Err(err) => Err(DgramError::from(err).into()),
+    }
+}
+
 #[op2]
 pub(crate) async fn op_node_dgram_send(
     state: Rc<RefCell<OpState>>,
@@ -237,20 +295,25 @@ pub(crate) async fn op_node_dgram_send(
     port: u16,
 ) -> Result<u32, NetOpError> {
     dgram::check_payload(data.len())?;
-    let (socket, mut cancel, target): (_, _, Option<SocketAddr>) = {
+    let (socket, mut cancel, target, _permit) = {
         let state = state.borrow();
         let entry = state.borrow::<NodeDgramState>().get(id)?;
-        let (socket, cancel) = &entry.bound()?.socket;
-        let target = if host.is_empty() {
-            None
-        } else {
-            Some(dgram::address(&host, port, entry.ipv6)?)
-        };
-        (Rc::downgrade(socket), cancel.subscribe(), target)
+        let socket = &entry.bound()?.socket;
+        let permit = entry.admit_send()?;
+        (
+            Rc::downgrade(&socket.io),
+            socket.send_cancel.subscribe(),
+            send_target(entry, &host, port)?,
+            permit,
+        )
     };
     let size = tokio::select! {
         biased;
-        _ = cancel.changed() => return Err(DgramError::closed().into()),
+        change = cancel.changed() => return Err(if change.is_ok() {
+            DgramError::new("ERR_SOCKET_DGRAM_NOT_CONNECTED", "UDP peer changed before the send")
+        } else {
+            DgramError::closed()
+        }.into()),
         result = poll_fn(|cx| {
             let Some(socket) = socket.upgrade() else { return Poll::Ready(Err(DgramError::closed())); };
             match target {

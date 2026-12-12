@@ -42,13 +42,10 @@
         const start = (work) => {
             void bootPromiseThen(work, undefined, (error) => scheduleMicrotask(() => { throw error; }));
         };
-        const closeCallback = (socket, callback) => {
-            if (callback !== undefined) scheduleMicrotask(() => reflectApplyIntrinsic(callback, socket, []));
-        };
         const checkRange = (offset, length, size) => {
             if (!numberIsInteger(offset) || !numberIsInteger(length)
                 || offset < 0 || length < 0 || offset > size || length > size - offset) {
-                throw fail("ERR_OUT_OF_RANGE", "Invalid UDP payload offset or length", makeRangeError);
+                throw fail("ERR_BUFFER_OUT_OF_BOUNDS", "UDP payload offset or length is outside the view", makeRangeError);
             }
         };
         function segment(value) {
@@ -56,10 +53,17 @@
                 if (value.length > maxPayload) throw tooLarge();
                 return toBytes(value, "utf8");
             }
-            if (taTagOf(value) !== "Uint8Array") throw invalid("payload");
-            const buffer = taBufferOf(value);
+            const typed = taTagOf(value) !== undefined;
+            let buffer;
+            try {
+                buffer = typed ? taBufferOf(value) : dvBufferOf(value);
+            } catch {
+                throw invalid("payload");
+            }
             if (isSharedArrayBuffer(buffer)) throw invalid("shared payload");
-            return value;
+            return new makeUint8Array(buffer,
+                typed ? taByteOffsetOf(value) : dvByteOffsetOf(value),
+                typed ? taByteLengthOf(value) : dvByteLengthOf(value));
         }
         function payload(message, offset, length) {
             if (!arrayIsArray(message)) {
@@ -114,6 +118,7 @@
             #lookupHook;
             #unsubscribe = null;
             #closed = false;
+            #closeEmitted = false;
             #refed = true;
             #bound = false;
             #binding = null;
@@ -166,14 +171,14 @@
                 if (this.#closed) throw closed();
             }
 
-            async #track(operation) {
+            async #track(operation, deliverOnClose = false) {
                 const promise = operation[0];
                 const token = operation[1];
-                const item = { token, prev: null, next: this.#pending };
+                const item = { token, deliverOnClose, prev: null, next: this.#pending };
                 if (this.#pending !== null) this.#pending.prev = item;
                 this.#pending = item;
                 try {
-                    if (!this.#refed || this.#closed) host.dgramSetRef(token, false);
+                    if (!this.#refed || (this.#closed && !deliverOnClose)) host.dgramSetRef(token, false);
                     return await promise;
                 } finally {
                     if (item.prev === null) this.#pending = item.next;
@@ -182,42 +187,45 @@
                 }
             }
 
-            async #lookup(name) {
+            #lookup(name) {
                 const expected = this.#ipv6 ? 6 : 4;
-                let address = name;
-                if (this.#lookupHook !== undefined || host.dgramIpFamily(name) === 0) {
-                    address = await new Promise((resolve, reject) => {
-                        const id = ++this.#nextLookup;
-                        const slot = { finish: (error, result) => {
-                            slot.finish = null;
-                            delete this.#lookupWaiters[id];
-                            if (error !== null && error !== undefined) reject(error);
-                            else if (typeof result === "string") resolve(result);
-                            else reject(fail("EINVAL", "UDP lookup did not return an IP address"));
-                        } };
-                        const done = lookupCallback(slot);
-                        this.#lookupWaiters[id] = done;
-                        try {
-                            if (this.#lookupHook !== undefined) {
-                                reflectApplyIntrinsic(this.#lookupHook, this, [name, expected, done]);
-                            } else {
-                                const pending = this.#track(host.dgramLookup(name, this.#ipv6));
-                                void bootPromiseThen(pending, (result) => done(null, result),
-                                    (error) => done(error ?? fail("ENOTFOUND", "UDP lookup failed")));
-                            }
-                        } catch (error) {
-                            done(error ?? fail("ENOTFOUND", "UDP lookup failed"));
+                const validate = (address) => {
+                    if (typeof address !== "string" || address.length > 253 || host.dgramIpFamily(address) !== expected) {
+                        throw fail("EINVAL", "UDP address does not match the socket family");
+                    }
+                    return address;
+                };
+                if (this.#lookupHook === undefined && host.dgramIpFamily(name) !== 0) {
+                    return validate(name);
+                }
+                return bootPromiseThen(new Promise((resolve, reject) => {
+                    const id = ++this.#nextLookup;
+                    const slot = { finish: (error, result) => {
+                        slot.finish = null;
+                        delete this.#lookupWaiters[id];
+                        if (error !== null && error !== undefined) reject(error);
+                        else if (typeof result === "string") resolve(result);
+                        else reject(fail("EINVAL", "UDP lookup did not return an IP address"));
+                    } };
+                    const done = lookupCallback(slot);
+                    this.#lookupWaiters[id] = done;
+                    try {
+                        if (this.#lookupHook !== undefined) {
+                            reflectApplyIntrinsic(this.#lookupHook, this, [name, expected, done]);
+                        } else {
+                            const pending = this.#track(host.dgramLookup(this.#id, name, this.#ipv6));
+                            void bootPromiseThen(pending, (result) => done(null, result),
+                                (error) => done(error ?? fail("ENOTFOUND", "UDP lookup failed")));
                         }
-                    });
-                }
-                if (typeof address !== "string" || address.length > 253 || host.dgramIpFamily(address) !== expected) {
-                    throw fail("EINVAL", "UDP address does not match the socket family");
-                }
-                return address;
+                    } catch (error) {
+                        done(error ?? fail("ENOTFOUND", "UDP lookup failed"));
+                    }
+                }), validate);
             }
 
-            #beginBind(port, name) {
+            #beginBind(port, name, callback) {
                 // Install the shared bind promise before lookup can call guest code.
+                let listener;
                 const binding = bootPromiseThen(bootPromiseResolve(), async () => {
                     try {
                         this.#live();
@@ -226,12 +234,16 @@
                             : (this.#ipv6 ? "::" : "0.0.0.0");
                         this.#live();
                         this.#bindNative(address, port);
+                    } catch (error) {
+                        if (listener !== undefined) dgramRemove(this, "listening", listener);
+                        throw error;
                     } finally {
-                        this.#binding = null;
+                        if (this.#binding === binding) this.#binding = null;
                     }
                     dgramEmit(this, "listening");
                 });
                 this.#binding = binding;
+                if (callback !== undefined) listener = dgramOnce(this, "listening", callback);
                 return binding;
             }
 
@@ -245,11 +257,15 @@
                 return this.#binding ?? (this.#bound ? undefined : this.#beginBind(0, undefined));
             }
 
-            bind(port, name, callback) {
+            #checkCanBind() {
                 this.#open();
                 if (this.#binding !== null || this.#bound) {
                     throw fail("ERR_SOCKET_ALREADY_BOUND", "UDP socket is already binding or bound");
                 }
+            }
+
+            bind(port, name, callback) {
+                this.#checkCanBind();
                 if (typeof port === "function") {
                     callback = port;
                     port = undefined;
@@ -261,12 +277,13 @@
                     callback = name;
                     name = undefined;
                 }
+                this.#checkCanBind();
                 checkCallback(callback);
                 checkAddress(name);
-                const work = this.#beginBind(checkPort(port === undefined ? 0 : port, true), name);
-                start(bootPromiseThen(work, () => {
-                    if (callback !== undefined && !this.#closed) reflectApplyIntrinsic(callback, this, []);
-                }, (error) => {
+                const work = this.#beginBind(checkPort(port === undefined ? 0 : port, true), name, callback);
+                start(bootPromiseThen(work, undefined, (error) => {
+                    // An exception in a listening listener isn't a bind failure.
+                    if (this.#bound) throw error;
                     if (!this.#closed) dgramEmit(this, "error", error);
                 }));
                 return this;
@@ -324,7 +341,7 @@
                         offset = args[0];
                         length = args[1];
                         if (!numberIsInteger(offset) || !numberIsInteger(length)) {
-                            throw fail("ERR_OUT_OF_RANGE", "Invalid UDP payload offset or length", makeRangeError);
+                            throw fail("ERR_BUFFER_OUT_OF_BOUNDS", "Invalid UDP payload offset or length", makeRangeError);
                         }
                         port = args[2];
                         name = end > 3 ? args[3] : undefined;
@@ -358,22 +375,29 @@
             async #send(job) {
                 let size, error;
                 try {
-                    await this.#ensureBound();
                     this.#live();
-                    const address = job.peer !== null ? "" : await this.#lookup(job.name || (this.#ipv6 ? "::1" : "127.0.0.1"));
+                    const binding = this.#ensureBound();
+                    if (binding !== undefined) await binding;
+                    this.#live();
+                    const lookup = job.peer !== null ? "" : this.#lookup(job.name || (this.#ipv6 ? "::1" : "127.0.0.1"));
+                    const address = typeof lookup === "string" ? lookup : await lookup;
                     this.#live();
                     if (job.peer !== null && job.peer !== this.#remote) {
                         throw fail("ERR_SOCKET_DGRAM_NOT_CONNECTED", "UDP peer changed before the send");
                     }
-                    size = await this.#track(host.dgramSend(this.#id, job.data, address, job.port ?? 0));
+                    const result = host.dgramSend(this.#id, job.data, address, job.port ?? 0);
+                    size = typeof result === "number" ? result : await this.#track(result, true);
                 } catch (err) {
                     error = err ?? fail("EIO", "UDP send failed");
                 }
-                if (this.#head !== job) return; // close already settled it
                 this.#head = job.next;
                 if (this.#head === null) this.#tail = null;
-                else start(this.#send(this.#head));
-                this.#finishSend(job, error, size);
+                else {
+                    const next = this.#head;
+                    scheduleMicrotask(() => start(this.#send(next)));
+                }
+                // Even a synchronous syscall result is delivered asynchronously.
+                scheduleMicrotask(() => this.#finishSend(job, error, size));
             }
 
             #finishSend(job, error, size) {
@@ -400,12 +424,20 @@
                 checkPort(port, false);
                 checkAddress(name);
                 this.#connecting = true;
-                start(this.#connect(port, name, callback));
+                let listener;
+                try {
+                    if (callback !== undefined) listener = dgramOnce(this, "connect", callback);
+                } catch (error) {
+                    this.#connecting = false;
+                    throw error;
+                }
+                start(this.#connect(port, name, callback, listener));
             }
 
-            async #connect(port, name, callback) {
+            async #connect(port, name, callback, listener) {
                 let error;
                 try {
+                    this.#live();
                     await this.#ensureBound();
                     this.#live();
                     const address = await this.#lookup(name || (this.#ipv6 ? "::1" : "127.0.0.1"));
@@ -416,9 +448,14 @@
                 } finally {
                     this.#connecting = false;
                 }
-                if (error === undefined) dgramEmit(this, "connect");
-                if (callback !== undefined) reflectApplyIntrinsic(callback, this, error === undefined ? [] : [error]);
-                else if (error !== undefined && !this.#closed) dgramEmit(this, "error", error);
+                if (error === undefined) {
+                    dgramEmit(this, "connect");
+                } else if (callback !== undefined) {
+                    dgramRemove(this, "connect", listener);
+                    reflectApplyIntrinsic(callback, this, [error]);
+                } else if (!this.#closed) {
+                    dgramEmit(this, "error", error);
+                }
             }
 
             disconnect() {
@@ -434,40 +471,43 @@
                 return info(this.#remote);
             }
 
-            #close(callback) {
-                if (this.#closed) {
-                    closeCallback(this, callback);
-                    return;
-                }
+            #close() {
+                if (this.#closed) return;
                 this.#closed = true;
                 if (this.#unsubscribe !== null) {
                     this.#unsubscribe();
                     this.#unsubscribe = null;
                 }
                 host.dgramClose(this.#id);
-                for (let op = this.#pending; op !== null; op = op.next) host.dgramSetRef(op.token, false);
+                for (let op = this.#pending; op !== null; op = op.next) {
+                    if (!op.deliverOnClose) host.dgramSetRef(op.token, false);
+                }
                 const ids = objectKeys(this.#lookupWaiters);
                 for (let i = 0; i < ids.length; i++) this.#lookupWaiters[ids[i]](closed());
-                let job = this.#head;
-                this.#head = this.#tail = null;
-                while (job !== null) {
-                    const cancelled = job;
-                    job = job.next;
-                    cancelled.next = null;
-                    scheduleMicrotask(() => this.#finishSend(cancelled, closed()));
-                }
-                scheduleMicrotask(() => dgramEmit(this, "close"));
-                closeCallback(this, callback);
+                // In-flight sends settle from the host; closing must not replace
+                // a completed result. Queued sends see #closed before submitting.
+                scheduleMicrotask(() => {
+                    this.#closeEmitted = true;
+                    dgramEmit(this, "close");
+                });
             }
 
             close(callback) {
+                this.#open();
                 checkCallback(callback);
-                this.#close(callback);
+                if (callback !== undefined) dgramOnce(this, "close", callback);
+                this.#close();
                 return this;
             }
 
             [Symbol.asyncDispose]() {
-                return new Promise((resolve) => this.#close(resolve));
+                return new Promise((resolve) => {
+                    if (this.#closeEmitted) resolve();
+                    else {
+                        dgramOnce(this, "close", resolve);
+                        this.#close();
+                    }
+                });
             }
 
             #setRef(refed) {
@@ -483,7 +523,12 @@
 
             #option(name, value) {
                 this.#open();
-                if (!this.#bound) throw fail("EBADF", "UDP socket is not bound");
+                if (!this.#bound) {
+                    if (name === "getRecvBufferSize" || name === "getSendBufferSize") {
+                        throw fail("ERR_SOCKET_BUFFER_SIZE", "Cannot get the buffer size of an unbound UDP socket");
+                    }
+                    throw fail("EBADF", "UDP socket is not bound");
+                }
                 return host.dgramOption(this.#id, name, value);
             }
 
