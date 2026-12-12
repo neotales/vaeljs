@@ -10,8 +10,10 @@ use std::fs;
 #[cfg(unix)]
 use std::path::Path;
 
+#[cfg(target_os = "linux")]
+use crate::fs::acl::error::AclErrorCode;
 #[cfg(unix)]
-use crate::fs::acl::error::{AclErrorCode, map_io_error};
+use crate::fs::acl::error::map_io_error;
 #[cfg(target_os = "linux")]
 use crate::fs::acl::xattr::{get_xattr, remove_xattr, set_xattr};
 #[cfg(unix)]
