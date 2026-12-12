@@ -498,7 +498,7 @@ if (stage === 'upload') {
   }
   process.exit(0);
 }
-if (stage === 'cleanup') process.exit(0);
+if (stage === 'cleanup') process.exit(process.env.MOCK_CLEANUP_FAILURE === '1' ? 255 : 0);
 if (process.env.MOCK_EXEC_DISCONNECT === '1') process.exit(255);
 console.log('LAN_VERIFY_STARTED');
 if (process.env.MOCK_SSH_FAILURE === '1') {
@@ -565,6 +565,10 @@ if (process.env.MOCK_SSH_FAILURE === '1') {
       error: /Windows SFTP upload did not finish/,
     },
     {
+      extra: { MOCK_UPLOAD_FAILURE: '1', MOCK_CLEANUP_FAILURE: '1' },
+      stages: ['lock', 'upload', 'cleanup'], error: /Windows SFTP upload did not finish/,
+    },
+    {
       extra: { MOCK_EXEC_DISCONNECT: '1' }, stages: ['lock', 'upload', 'run'],
       error: /Remote wrapper did not start/,
     },
@@ -599,6 +603,11 @@ if (process.env.MOCK_SSH_FAILURE === '1') {
     }
     if (extra.MOCK_UPLOAD_FAILURE) {
       assert.match(result.stderr, /upload diagnostic (?:\[redacted\] ){3}\[redacted\]/);
+    }
+    if (extra.MOCK_CLEANUP_FAILURE) {
+      assert.match(result.stderr, /lock cleanup could not be confirmed; verify the slot is idle before removing a stale lock/);
+    } else {
+      assert.doesNotMatch(result.stderr, /lock cleanup could not be confirmed/);
     }
   }
   for (const malformed of [`${user}@${hostname}\n`, `${user} name@${hostname}`, `${user}@${hostname}%`, `${user}@${hostname}:0`]) {

@@ -542,16 +542,26 @@ async function runAttempt(lane, route, payload, bundle, agent, config) {
     return { ...acquired, retryable: acquired.code === 255, failReason: 'Windows checkout lock was not acquired.' };
   }
   let handedOff = false;
+  let outcome;
   try {
-    if (acquired.code !== 0) return { ...acquired, failReason: 'Windows checkout lock did not finish acquiring.' };
+    if (acquired.code !== 0) return outcome = { ...acquired, failReason: 'Windows checkout lock did not finish acquiring.' };
     const uploaded = await runTransport('sftp', ['-b', batch, ...target], connection);
-    if (uploaded.code !== 0) return { ...uploaded, failReason: 'Windows SFTP upload did not finish.' };
+    if (uploaded.code !== 0) return outcome = { ...uploaded, failReason: 'Windows SFTP upload did not finish.' };
     // Once dispatched, the runner owns cleanup. A lost connection does not
     // prove it stopped, so do not remove its lock or try another route.
     handedOff = true;
     return await ssh(payload.command);
+  } catch (error) {
+    if (handedOff) throw error;
+    return outcome = { code: null, signal: null, sent: false, started: false, counts: summarizeOutput([]), tail: [],
+      failReason: error instanceof CliError ? error.message : 'Native runner failed to start.' };
   } finally {
-    if (!handedOff) await ssh(payload.cleanupCommand).catch(() => {});
+    if (!handedOff) {
+      const cleanup = await ssh(payload.cleanupCommand).catch(() => null);
+      if (cleanup?.code !== 0 && outcome) {
+        outcome.failReason += ' Warning: lock cleanup could not be confirmed; verify the slot is idle before removing a stale lock.';
+      }
+    }
   }
 }
 
