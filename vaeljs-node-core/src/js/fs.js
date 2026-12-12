@@ -485,10 +485,10 @@
                             return;
                         }
                         host.fsUnlinkSync(dest);
-                        host.fsMkdirSync(dest, false);
+                        host.fsMkdirSync(dest, false, 0o777);
                     }
                 } else {
-                    host.fsMkdirSync(dest, true);
+                    host.fsMkdirSync(dest, true, 0o777);
                 }
                 const entries = host.fsReaddirSync(src);
                 for (let i = 0; i < entries.length; i++) {
@@ -754,10 +754,9 @@
     let fsPromisesMod;
     if (hasFsPromises) {
         class FileHandle {
-            constructor(fd) {
-                this._fd = fd;
-                this._closed = false;
-            }
+            _fd;
+            _closed = false;
+            constructor(fd) { this._fd = fd; }
             get fd() {
                 return this._fd;
             }
@@ -929,10 +928,10 @@
                                 return;
                             }
                             await host.fsUnlinkAsync(dest);
-                            await host.fsMkdirAsync(dest, false);
+                            await host.fsMkdirAsync(dest, false, 0o777);
                         }
                     } else {
-                        await host.fsMkdirAsync(dest, true);
+                        await host.fsMkdirAsync(dest, true, 0o777);
                     }
                     const entries = await host.fsReaddirAsync(src);
                     for (let i = 0; i < entries.length; i++) {
@@ -993,6 +992,12 @@
             }
             return { persistent, recursive, encoding, signal };
         }
+
+        // A FileHandle is not a thenable. Do not let async open's return
+        // consult Object.prototype.then after taking ownership of the fd.
+        objectDefineProperty(FileHandle.prototype, "then", {
+            __proto__: null, value: undefined, writable: true, configurable: true,
+        });
 
         fsPromisesMod = Object.freeze({
             async readFile(path, options) {
@@ -1058,7 +1063,11 @@
                 return await host.fsMkdtempAsync(assertString(prefix, "prefix"));
             },
             async open(path, flags, mode) {
-                const fd = await host.fsOpenAsync(toFsPath(path), parseOpenFlagsArg(flags), parseModeArg(mode, 0o666));
+                const promise = host.fsOpenAsync(toFsPath(path), parseOpenFlagsArg(flags), parseModeArg(mode, 0o666));
+                // Await the native promise directly, without looking up an
+                // inherited constructor or assimilating it through a guest .then.
+                objectDefineProperty(promise, "constructor", { __proto__: null, value: bootProtos.NativePromise });
+                const fd = await promise;
                 return new FileHandle(fd);
             },
             async access(path, mode = fsConstants.F_OK) {
@@ -1218,25 +1227,27 @@
                     this._readPendingSize = 0;
                     this._eof = false;
                     if (this._fd === null) {
-                        host.fsOpenAsync(toFsPath(path), parseOpenFlagsArg(this._flags), parseModeArg(this._mode, 0o666))
-                            .then((fd) => {
-                                if (this._closed || this.destroyed) {
-                                    this.pending = false;
-                                    return host.fsCloseAsync(fd).catch(() => {});
-                                }
-                                this._fd = fd;
+                        const opened = startFsOpen(toFsPath(path), parseOpenFlagsArg(this._flags), parseModeArg(this._mode, 0o666));
+                        const ready = thenFsPromise(opened, (fd) => {
+                            if (this._closed || this.destroyed) {
                                 this.pending = false;
-                                this.emit("open", fd);
-                                this.emit("ready");
-                                if (this._reading) {
-                                    this._reading = false;
-                                    this._doRead(this._readSize || 65536);
-                                }
-                            })
-                            .catch((err) => {
-                                this.pending = false;
-                                this.destroy(err);
-                            });
+                                // This fd was never exposed and has no pending I/O.
+                                try { host.fsCloseSync(fd); } catch {}
+                                return;
+                            }
+                            this._fd = fd;
+                            this.pending = false;
+                            this.emit("open", fd);
+                            this.emit("ready");
+                            if (this._reading) {
+                                this._reading = false;
+                                this._doRead(this._readSize || 65536);
+                            }
+                        });
+                        thenFsPromise(ready, undefined, (err) => {
+                            this.pending = false;
+                            this.destroy(err);
+                        });
                     } else {
                         scheduleMicrotask(() => {
                             if (!this._closed && !this.destroyed) {
@@ -1373,30 +1384,30 @@
                     this._closed = false;
                     this._closeEmitted = false;
                     this._openError = null;
-                    this._openPromise = this._fd === null
-                        ? host.fsOpenAsync(toFsPath(path), parseOpenFlagsArg(this._flags), parseModeArg(this._mode, 0o666))
-                            .then((fd) => {
-                                if (this._closed || this.destroyed) {
-                                    this.pending = false;
-                                    if (this._ownsFd) {
-                                        return host.fsCloseAsync(fd).catch(() => {}).then(() => null);
-                                    }
-                                    return null;
+                    if (this._fd === null) {
+                        const opened = startFsOpen(toFsPath(path), parseOpenFlagsArg(this._flags), parseModeArg(this._mode, 0o666));
+                        const ready = thenFsPromise(opened, (fd) => {
+                            if (this._closed || this.destroyed) {
+                                this.pending = false;
+                                if (this._ownsFd) {
+                                    try { host.fsCloseSync(fd); } catch {}
                                 }
-                                this._fd = fd;
-                                this.pending = false;
-                                this.emit("open", fd);
-                                this.emit("ready");
-                                return fd;
-                            })
-                            .catch((err) => {
-                                this.pending = false;
-                                this._openError = err;
-                                this.destroy(err);
                                 return null;
-                            })
-                        : Promise.resolve(this._fd);
-                    if (this._fd !== null) {
+                            }
+                            this._fd = fd;
+                            this.pending = false;
+                            this.emit("open", fd);
+                            this.emit("ready");
+                            return fd;
+                        });
+                        this._openPromise = thenFsPromise(ready, undefined, (err) => {
+                            this.pending = false;
+                            this._openError = err;
+                            this.destroy(err);
+                            return null;
+                        });
+                    } else {
+                        this._openPromise = Promise.resolve(this._fd);
                         scheduleMicrotask(() => {
                             if (!this._closed && !this.destroyed) {
                                 this.emit("open", this._fd);
@@ -1588,6 +1599,22 @@
         return promise;
     }
 
+    function thenFsPromise(promise, onReady, onError) {
+        return bootPromiseThen(
+            shieldFsPromise(promise),
+            bindAsyncContinuation(onReady),
+            bindAsyncContinuation(onError),
+        );
+    }
+
+    function startFsOpen(path, flags, mode) {
+        try {
+            return host.fsOpenAsync(path, flags, mode);
+        } catch (err) {
+            return bootPromiseReject(err);
+        }
+    }
+
     // In the lazy factory, queueMicrotask is the boot-captured dependency.
     const fsQueueMicrotask = typeof queueMicrotask === "function" ? queueMicrotask : null;
     const fsCallbackTick = fsQueueMicrotask ? null : shieldFsPromise(bootPromiseResolve());
@@ -1598,26 +1625,12 @@
         else bootPromiseThen(fsCallbackTick, wrapped);
     }
 
-    function dispatchFsCallback(callback, passValue, syncFn, promiseFn, disposeUndelivered) {
+    function dispatchFsCallback(callback, passValue, syncFn, promiseFn) {
         requireFsCallback(callback);
-        // Descriptor delivery must not depend on user-replaceable scheduling.
-        // Other callbacks retain their existing queueMicrotask behavior.
-        const schedule = disposeUndelivered ? scheduleFsCallback : scheduleMicrotask;
         // Callback exceptions belong to the delivery job, not to the FS op.
-        // V8's async-op bridge uses Promise species before it returns its
-        // private promise, after starting native work. Defer a sync open
-        // instead if that bridge could invoke a caller's species hook.
-        if (hasFsPromises && (!disposeUndelivered || bootProtos.hasDefaultPromiseSpecies())) {
-            const onReady = (val) => {
-                try {
-                    schedule(() => deliverFsCallback(callback, passValue, null, val, false));
-                } catch (err) {
-                    // Scheduling failed before the callback got ownership.
-                    if (disposeUndelivered) disposeUndelivered(val);
-                    throw err;
-                }
-            };
-            const onError = (err) => schedule(() => callback(err));
+        if (hasFsPromises) {
+            const onReady = (val) => scheduleMicrotask(() => deliverFsCallback(callback, passValue, null, val, false));
+            const onError = (err) => scheduleMicrotask(() => callback(err));
             let promise;
             try {
                 promise = promiseFn();
@@ -1625,19 +1638,10 @@
                 onError(err);
                 return;
             }
-            if (disposeUndelivered) {
-                // Lite's public .then normally binds the async context.
-                bootPromiseThen(
-                    shieldFsPromise(promise),
-                    bindAsyncContinuation(onReady),
-                    bindAsyncContinuation(onError),
-                );
-            } else {
-                promise.then(onReady, onError);
-            }
+            promise.then(onReady, onError);
             return;
         }
-        schedule(() => {
+        scheduleMicrotask(() => {
             let value;
             let err;
             let failed = false;
@@ -1737,13 +1741,27 @@
         const resolved = resolveCallbackPath(callback, path);
         const parsedFlags = parseOpenFlagsArg(flags);
         const parsedMode = parseModeArg(mode, 0o666);
-        dispatchFsCallback(
-            callback,
-            true,
-            () => host.fsOpenSync(resolved, parsedFlags, parsedMode),
-            () => host.fsOpenAsync(resolved, parsedFlags, parsedMode),
-            (fd) => host.fsCloseSync(fd),
-        );
+        if (!hasFsPromises) {
+            scheduleFsCallback(() => {
+                let fd;
+                try {
+                    fd = host.fsOpenSync(resolved, parsedFlags, parsedMode);
+                } catch (err) {
+                    callback(err);
+                    return;
+                }
+                callback(null, fd);
+            });
+            return;
+        }
+        thenFsPromise(startFsOpen(resolved, parsedFlags, parsedMode), (fd) => {
+            try {
+                scheduleFsCallback(() => callback(null, fd));
+            } catch (err) {
+                host.fsCloseSync(fd);
+                throw err;
+            }
+        }, (err) => scheduleFsCallback(() => callback(err)));
     };
     fsSyncFields.readdir = function readdir(path, options, callback) {
         const shifted = shiftOptional(options, callback);

@@ -63,6 +63,29 @@ test("node:fs applies mode at creation in sync, callback, and promise APIs", asy
     }
 });
 
+for (const [api, copy] of [["cpSync", fs.cpSync], ["promises.cp", fsp.cp]]) {
+    for (const replace of [false, true]) {
+        test(`node:fs ${api} copies a filtered directory ${replace ? "over a file" : "to an absent destination"}`, async () => {
+            const root = fs.mkdtempSync(join(tmpdir(), "vaeljs-filtered-copy-"));
+            try {
+                const src = join(root, "src");
+                const dest = join(root, "dest");
+                fs.mkdirSync(src);
+                if (replace) fs.writeFileSync(dest, "replace me");
+                await copy(src, dest, { recursive: true, force: true, filter: () => true });
+                const stat = fs.statSync(dest);
+                assert.strictEquals(stat.isDirectory(), true);
+                assert.strictEquals(fs.readdirSync(dest).length, 0);
+                if (platform !== "win32") {
+                    assert.strictEquals(stat.mode & 0o777, fs.statSync(src).mode & 0o777);
+                }
+            } finally {
+                fs.rmSync(root, { recursive: true, force: true });
+            }
+        });
+    }
+}
+
 test("node:fs rejects invalid modes before creating files or directories", async () => {
     const root = fs.mkdtempSync(join(tmpdir(), "vaeljs-creation-validation-"));
     const target = join(root, "invalid");
@@ -108,7 +131,7 @@ test("node:fs rejects invalid modes before creating files or directories", async
     }
 });
 
-async function checkOpenCallback(hook) {
+async function checkOpenOwnership(api, hook) {
     const root = fs.mkdtempSync(join(tmpdir(), "vaeljs-open-intrinsics-"));
     const target = join(root, "file");
     const storage = new AsyncLocalStorage();
@@ -120,6 +143,10 @@ async function checkOpenCallback(hook) {
     const originalQueue = globalThis.queueMicrotask;
     const originalOpenSync = fs.openSync;
     const originalBoolean = globalThis.Boolean;
+    const metadataKey = hook === "object then" ? "then" : Symbol.for("Deno.core.internalPromiseId");
+    const metadataProto = hook === "promise metadata" ? promiseProto :
+        hook === "object metadata" || hook === "object then" ? Object.prototype : null;
+    const metadata = metadataProto && Object.getOwnPropertyDescriptor(metadataProto, metadataKey);
     const unexpected = () => { throw new Error("FS consulted a mutable intrinsic"); };
     const restore = () => {
         Object.defineProperty(promiseProto, "constructor", constructor);
@@ -128,6 +155,10 @@ async function checkOpenCallback(hook) {
         globalThis.queueMicrotask = originalQueue;
         fs.openSync = originalOpenSync;
         globalThis.Boolean = originalBoolean;
+        if (metadataProto) {
+            if (metadata) Object.defineProperty(metadataProto, metadataKey, metadata);
+            else delete metadataProto[metadataKey];
+        }
     };
     let calls = 0;
     try {
@@ -137,7 +168,7 @@ async function checkOpenCallback(hook) {
                 let synchronous = true;
                 const watchdog = delay(() => {
                     restore();
-                    reject(new Error("open callback not delivered"));
+                    reject(new Error(`${api} did not deliver a descriptor`));
                 }, 2000);
                 try {
                     promiseProto.then = unexpected;
@@ -146,20 +177,39 @@ async function checkOpenCallback(hook) {
                     } else if (hook === "species") {
                         Object.defineProperty(Promise, Symbol.species, { configurable: true, get: unexpected });
                     }
+                    if (metadataProto) {
+                        Object.defineProperty(metadataProto, metadataKey, {
+                            __proto__: null,
+                            configurable: true,
+                            get: unexpected,
+                            set: unexpected,
+                        });
+                    }
                     globalThis.queueMicrotask = unexpected;
                     fs.openSync = unexpected;
                     globalThis.Boolean = unexpected;
                     fs.mkdirSync(join(root, "parent", "child"), { recursive: true });
-                    storage.run(context, () => open(target, "wx", "600", (err, fd) => {
+                    const deliver = (err, result) => {
                         restore();
                         clearTimeout(watchdog);
                         calls++;
                         if (err) reject(err);
                         else if (synchronous || storage.getStore() !== context) {
-                            fs.closeSync(fd);
-                            reject(new Error("open callback ran synchronously or lost its async context"));
-                        } else resolve(fd);
-                    }));
+                            fs.closeSync(api === "open" ? result : result.fd);
+                            reject(new Error(`${api} ran synchronously or lost its async context`));
+                        } else resolve(result);
+                    };
+                    storage.run(context, () => {
+                        if (api === "open") {
+                            open(target, "wx", "600", deliver);
+                        } else {
+                            const pending = fsp.open(target, "wx", "600");
+                            // Subscribe without consulting the same hooks
+                            // installed to test the implementation.
+                            Object.defineProperty(pending, "constructor", { __proto__: null, value: undefined });
+                            originalThen.call(pending, (handle) => deliver(null, handle), deliver);
+                        }
+                    });
                     synchronous = false;
                 } catch (error) {
                     restore();
@@ -168,21 +218,39 @@ async function checkOpenCallback(hook) {
                 }
             }, 0);
         });
-        const fd = await opened;
-        try {
-            assert.strictEquals(fs.writeSync(fd, "x"), 1);
-        } finally {
-            fs.closeSync(fd);
+        const result = await opened;
+        if (api === "open") {
+            try {
+                assert.strictEquals(fs.writeSync(result, "x"), 1);
+            } finally {
+                fs.closeSync(result);
+            }
+        } else {
+            try {
+                assert.strictEquals((await result.write("x")).bytesWritten, 1);
+            } finally {
+                await result.close();
+            }
         }
         await new Promise((resolve) => delay(resolve, 0));
         assert.strictEquals(calls, 1);
         assert.strictEquals(fs.readFileSync(target, "utf8"), "x");
+        // Virtual fd numbers increase monotonically, so testing the next
+        // number alone cannot detect a leak. Check that all slots are free.
+        const held = [];
+        try {
+            for (let i = 0; i < 256; i++) held.push(fs.openSync(target));
+        } finally {
+            for (const fd of held) fs.closeSync(fd);
+        }
     } finally {
         restore();
         fs.rmSync(root, { recursive: true, force: true });
     }
 }
 
-test("node:fs open delivers one usable descriptor with mutated then and queueMicrotask", () => checkOpenCallback());
-test("node:fs open uses a private fallback with a mutated Promise constructor", () => checkOpenCallback("constructor"));
-test("node:fs open uses a private fallback with mutated Promise species", () => checkOpenCallback("species"));
+for (const api of ["open", "promises.open"]) {
+    for (const hook of ["then", "constructor", "species", "promise metadata", "object metadata", "object then"]) {
+        test(`node:fs ${api} delivers its descriptor with mutated ${hook}`, () => checkOpenOwnership(api, hook));
+    }
+}
