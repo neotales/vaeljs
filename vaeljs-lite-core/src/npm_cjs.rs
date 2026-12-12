@@ -721,10 +721,16 @@ fn prepare_require_esm_graph(
     npm: &NpmLoader,
     id: &str,
 ) -> Result<(), HostError> {
+    // The root was resolved under require conditions. Keep its full package
+    // instance URL, just like URLs resolved from each ESM referrer below.
+    let root = url::Url::parse(id).map_err(|err| HostError {
+        code: "ERR_INVALID_ARG_VALUE",
+        message: err.to_string(),
+    })?;
     let mut seen = HashSet::new();
-    let mut stack = vec![id.to_owned()];
-    while let Some(current) = stack.pop() {
-        if !seen.insert(current.clone()) {
+    let mut stack = vec![root.clone()];
+    while let Some(url) = stack.pop() {
+        if !seen.insert(url.clone()) {
             continue;
         }
         if seen.len() > REQUIRE_ESM_MAX_FILES {
@@ -733,17 +739,14 @@ fn prepare_require_esm_graph(
                 message: "require(esm) exceeded the confined module graph cap".to_owned(),
             });
         }
-        let url = url::Url::parse(&current).map_err(|err| HostError {
-            code: "ERR_INVALID_ARG_VALUE",
-            message: err.to_string(),
-        })?;
+        let current = url.as_str();
         let (file, bytes) = npm.load_classified(&url).map_err(|message| HostError {
             code: "ERR_MODULE_NOT_FOUND",
             message,
         })?;
-        policy.require_esm.note(&current);
+        policy.require_esm.note(current);
         if !matches!(file.load_kind, NpmLoadKind::Esm(_)) {
-            if current == id {
+            if url == root {
                 return Err(HostError {
                     code: "ERR_REQUIRE_ESM",
                     message: format!("cannot require() `{id}`: ERR_REQUIRE_ESM"),
@@ -755,14 +758,14 @@ fn prepare_require_esm_graph(
             code: "ERR_UNSUPPORTED",
             message: "npm: ECMAScript file is not valid UTF-8".to_owned(),
         })?;
-        let scan = vaeljs_module_policy::scan_esm_static(&current, &source).map_err(|message| {
+        let scan = vaeljs_module_policy::scan_esm_static(current, &source).map_err(|message| {
             HostError {
                 code: "ERR_REQUIRE_ESM",
                 message,
             }
         })?;
         if scan.top_level_await {
-            return Err(async_module_error(&current));
+            return Err(async_module_error(current));
         }
         for edge in scan.edges {
             if let Err(err) = vaeljs_module_policy::import_attr::validate_attributes(
@@ -784,7 +787,7 @@ fn prepare_require_esm_graph(
             match resolved {
                 crate::npm_loader::NpmReferrerAction::ResolvedUrl(next) => {
                     policy.require_esm.note(next.as_str());
-                    stack.push(next.to_string());
+                    stack.push(next);
                 }
                 crate::npm_loader::NpmReferrerAction::DelegateNodeBuiltin(_) => {}
                 crate::npm_loader::NpmReferrerAction::DelegateVaelBuiltin(builtin) => {

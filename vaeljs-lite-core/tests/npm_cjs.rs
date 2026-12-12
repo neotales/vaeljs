@@ -1984,9 +1984,13 @@ fn cross_package_require_esm_target() {
         &[
             (
                 "package.json",
-                r#"{"name":"app","version":"1.0.0","main":"index.cjs","dependencies":{"dep":"1.0.0"}}"#,
+                r#"{"name":"app","version":"1.0.0","main":"index.cjs","dependencies":{"@fixture/dep":"1.0.0"}}"#,
             ),
-            ("index.cjs", "module.exports = require('dep/entry.js');"),
+            (
+                "index.cjs",
+                include_str!("../../tests/js/fixtures/npm_cross_package_require_esm.js"),
+            ),
+            ("entry.js", "throw Error('wrong caller package');"),
         ],
     );
     let (b_sri, b_tree) = seed(
@@ -1994,13 +1998,18 @@ fn cross_package_require_esm_target() {
         &[
             (
                 "package.json",
-                r#"{"name":"dep","version":"1.0.0","type":"module","exports":{"./entry.js":{"import":"./wrong.js","require":"./entry.js"}}}"#,
+                r#"{"name":"@fixture/dep","version":"1.0.0","type":"module","exports":{"./entry.js":{"import":"./wrong.js","require":"./entry.js"},"./async.js":"./async.js"}}"#,
             ),
             (
                 "entry.js",
-                "import { value } from './inner.js'; export { value };",
+                "import { value } from './inner.js'; export { value }; export const url = import.meta.url;",
             ),
             ("inner.js", "export const value = 42;"),
+            (
+                "async.js",
+                "import './async-leaf.js'; globalThis.asyncEntryRan = true;",
+            ),
+            ("async-leaf.js", "globalThis.asyncLeafRan = true; await 0;"),
         ],
     );
     let mut lock = Lockfile::new();
@@ -2013,16 +2022,18 @@ fn cross_package_require_esm_target() {
             integrity: a_sri,
             tree_sha256: Some(a_tree),
             tarball_url: "https://registry.npmjs.org/app/-/app.tgz".into(),
-            dependencies: [("dep".into(), "dep@1.0.0".into())].into_iter().collect(),
+            dependencies: [("@fixture/dep".into(), "@fixture/dep@1.0.0".into())]
+                .into_iter()
+                .collect(),
         },
     );
     lock.packages.insert(
-        "dep@1.0.0".into(),
+        "@fixture/dep@1.0.0".into(),
         LockedPackage {
             version: "1.0.0".into(),
             integrity: b_sri,
             tree_sha256: Some(b_tree),
-            tarball_url: "https://registry.npmjs.org/dep/-/dep.tgz".into(),
+            tarball_url: format!("{DEFAULT_REGISTRY_ORIGIN}/@fixture/dep/-/dep.tgz"),
             dependencies: Default::default(),
         },
     );
@@ -2033,7 +2044,7 @@ fn cross_package_require_esm_target() {
         cache.path(),
         "import x from 'npm:app@1.0.0'; if(x.value !== 42) throw Error('wrong value');",
     )
-    .expect("cross package esm");
+    .expect("cross-package require(esm) succeeds only for a synchronous graph");
 }
 
 #[test]

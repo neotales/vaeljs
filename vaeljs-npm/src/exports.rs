@@ -334,8 +334,10 @@ pub enum ExportsError {
     #[error("invalid nested package.json: {0}")]
     PackageJson(#[from] PackageJsonError),
 
-    /// `require()` resolved a file that is ECMAScript. Node's require-of-ESM
-    /// is not implemented. The message always contains `ERR_REQUIRE_ESM`.
+    /// Strict [`ResolveMode::CjsRequire`] found an ECMAScript file.
+    /// Hosts that support `require(esm)` use [`ResolveMode::CjsRequireEsm`]
+    /// instead, retaining the resolved package instance URL on success.
+    /// The message always contains `ERR_REQUIRE_ESM`.
     #[error("cannot require() ECMAScript module `{path}` in package `{package}`: ERR_REQUIRE_ESM")]
     RequireEsm {
         /// Package that contained the ESM file.
