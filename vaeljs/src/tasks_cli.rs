@@ -565,10 +565,21 @@ fn run_one(
 }
 
 fn task_runner_error(error: ScriptError) -> String {
-    // Runner payloads can contain expanded operands, paths, and program names.
-    // Report the error category without interpolating those values.
+    // Keep expanded runtime operands redacted. The parser can also echo the
+    // raw source token for an invalid catch exit code.
     match error {
-        ScriptError::Parse { line, column, .. } => format!("parse error at {line}:{column}"),
+        ScriptError::Parse {
+            line,
+            column,
+            message,
+        } => {
+            let message = if message.starts_with("invalid exit code '") {
+                "invalid exit code after 'catch'"
+            } else {
+                &message
+            };
+            format!("parse error at {line}:{column}: {message}")
+        }
         ScriptError::Template(_) => "template error".to_owned(),
         ScriptError::Env(_) => "environment expansion failed".to_owned(),
         ScriptError::Exec(_) => "external command failed".to_owned(),
@@ -1170,7 +1181,11 @@ mod tests {
         }
         assert_eq!(
             prepare_task_command("echo '", &args),
-            Err("parse error at 1:6".into())
+            Err("parse error at 1:6: unterminated single-quoted string".into())
+        );
+        assert_eq!(
+            prepare_task_command("try { echo ok; } catch redact-me { echo ok; }", &args),
+            Err("parse error at 1:24: invalid exit code after 'catch'".into())
         );
         assert_eq!(
             prepare_task_command("(echo ok)", &[]),

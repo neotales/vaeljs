@@ -154,7 +154,9 @@ fn appends_only_to_final_command_and_preserves_redirection() {
     }
     assert_eq!(success(run(root, &["redirect", "arg"])), "");
     assert_eq!(fs::read_to_string(root.join("out.txt")).unwrap(), "a arg\n");
-    startup_error(run(root, &["invalid", "arg"]), "parse error at 1:6");
+    let message = "parse error at 1:6: unterminated single-quoted string";
+    startup_error(run(root, &["invalid"]), message);
+    startup_error(run(root, &["invalid", "arg"]), message);
     startup_error(
         run(root, &["trailing-backslash", "arg"]),
         "cannot append extra arguments",
