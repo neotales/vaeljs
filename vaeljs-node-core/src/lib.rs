@@ -48,6 +48,9 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod dgram;
+
 pub mod buffer;
 pub mod canonical;
 pub mod child_process;

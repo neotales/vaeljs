@@ -708,6 +708,12 @@ mod tests {
         let supported = vaeljs_node_core::canonical::SUPPORTED_LITE_NODE_MODULES;
         let node_set: BTreeSet<&str> = index.node_specifiers().collect();
         assert_eq!(node_set, supported.iter().copied().collect());
+        let dgram = index
+            .module("node:dgram")
+            .expect("node:dgram indexed for Lite");
+        assert!(dgram.has_default);
+        assert!(dgram.symbols.contains_key("createSocket"));
+        assert!(dgram.symbols.contains_key("Socket"));
         assert!(index.module("node:sqlite").is_none());
         assert!(index.module("vael:fs").is_some());
         assert!(index.module("vael:keepass").is_some());

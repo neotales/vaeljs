@@ -100,6 +100,12 @@ use vaeljs_std::fetch::{
 };
 use zeroize::Zeroizing;
 
+use crate::node_dgram::{
+    NodeDgramState, op_node_dgram_address, op_node_dgram_bind, op_node_dgram_close,
+    op_node_dgram_connect, op_node_dgram_create, op_node_dgram_disconnect, op_node_dgram_ip_family,
+    op_node_dgram_lookup, op_node_dgram_membership, op_node_dgram_option, op_node_dgram_recv,
+    op_node_dgram_send, op_node_dgram_try_send,
+};
 use crate::node_net_tls_dns::{
     NodeNetState, op_node_dns_get_servers, op_node_dns_lookup, op_node_dns_lookup_service,
     op_node_dns_udp_query, op_node_net_ip_in_range, op_node_net_ip_in_subnet, op_node_net_is_ip,
@@ -5480,6 +5486,19 @@ deno_core::extension!(
         op_node_web_fetch_read,
         op_node_web_fetch_cancel,
         op_node_tty_isatty,
+        op_node_dgram_create,
+        op_node_dgram_close,
+        op_node_dgram_ip_family,
+        op_node_dgram_lookup,
+        op_node_dgram_bind,
+        op_node_dgram_address,
+        op_node_dgram_connect,
+        op_node_dgram_disconnect,
+        op_node_dgram_option,
+        op_node_dgram_membership,
+        op_node_dgram_send,
+        op_node_dgram_try_send,
+        op_node_dgram_recv,
         op_node_net_is_ip,
         op_node_net_ip_in_subnet,
         op_node_net_ip_in_range,
@@ -5532,6 +5551,7 @@ deno_core::extension!(
         state.put(WebFetchTable::default());
         state.put(NodeWatcherTable::default());
         state.put(NodeNetState::default());
+        state.put(NodeDgramState::default());
         state.put(crate::node_child_spawn::NodeChildTable::default());
         state.put(ZlibStreamTable::default());
     },
@@ -6160,6 +6180,8 @@ const MODULE_EXPORTS: &[FastStaticString] = &[
     ascii_str!("wrapper"),
 ];
 
+const DGRAM_EXPORTS: &[FastStaticString] = &[ascii_str!("createSocket"), ascii_str!("Socket")];
+
 const NET_EXPORTS: &[FastStaticString] = &[
     ascii_str!("SocketAddress"),
     ascii_str!("BlockList"),
@@ -6420,6 +6442,7 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     ("node:string_decoder", STRING_DECODER_EXPORTS),
     ("node:querystring", QUERYSTRING_EXPORTS),
     ("node:zlib", ZLIB_EXPORTS),
+    ("node:dgram", DGRAM_EXPORTS),
     ("node:net", NET_EXPORTS),
     ("node:tls", TLS_EXPORTS),
     ("node:http", HTTP_EXPORTS),
@@ -6930,6 +6953,34 @@ fn build_v8_node_bootstrap() -> &'static str {
         timerUnref,
         utilIsProxy: ops.op_node_util_is_proxy,
         ttyIsatty: ops.op_node_tty_isatty,
+        dgramCreate: ops.op_node_dgram_create,
+        dgramClose: ops.op_node_dgram_close,
+        dgramIpFamily: ops.op_node_dgram_ip_family,
+        dgramLookup: (id, name, ipv6) => {{
+            const p = ops.op_node_dgram_lookup(id, name, ipv6);
+            return [p, p];
+        }},
+        dgramBind: ops.op_node_dgram_bind,
+        dgramAddress: ops.op_node_dgram_address,
+        dgramConnect: ops.op_node_dgram_connect,
+        dgramDisconnect: ops.op_node_dgram_disconnect,
+        dgramOption: ops.op_node_dgram_option,
+        dgramMembership: ops.op_node_dgram_membership,
+        dgramRecv: (id) => {{
+            const p = ops.op_node_dgram_recv(id);
+            return [p, p];
+        }},
+        dgramSend: (id, data, name, port) => {{
+            const bytes = rejectSab(data);
+            const size = ops.op_node_dgram_try_send(id, bytes, name, port);
+            if (size >= 0) return size;
+            const p = ops.op_node_dgram_send(id, bytes, name, port);
+            return [p, p];
+        }},
+        dgramSetRef: (p, refed) => {{
+            if (refed) refOpPromise(p);
+            else unrefOpPromise(p);
+        }},
         netIsIP: ops.op_node_net_is_ip,
         netIpInSubnet: ops.op_node_net_ip_in_subnet,
         netIpInRange: ops.op_node_net_ip_in_range,

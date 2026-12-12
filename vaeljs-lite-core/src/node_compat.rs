@@ -831,6 +831,8 @@ pub(super) struct NodeCompatState {
     pub(super) diagnostics_channel: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) perf_hooks: Persistent<Object<'static>>,
     pub(super) tty: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    dgram: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) module: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) console: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) readline: RefCell<Option<Persistent<Object<'static>>>>,
@@ -885,7 +887,7 @@ pub(super) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
         return None;
     }
     #[cfg(target_arch = "wasm32")]
-    if specifier == "node:fs/promises" {
+    if matches!(specifier, "node:fs/promises" | "node:dgram") {
         return None;
     }
     vaeljs_node_core::canonical::SUPPORTED_LITE_NODE_MODULES
@@ -7008,6 +7010,8 @@ pub(super) fn install<'js>(
     set_null_proto(ctx, &host)?;
     host.set("createRequire", Value::new_undefined(ctx.clone()))?;
     host.set("isV8", false)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::node_dgram::install(ctx, &host, reactor)?;
     host.set(
         "nodeTestRegister",
         ctx.eval::<Function<'_>, _>(
@@ -8147,6 +8151,8 @@ pub(super) fn install<'js>(
         diagnostics_channel: RefCell::new(None),
         perf_hooks: get_mod("node:perf_hooks")?,
         tty: RefCell::new(None),
+        #[cfg(not(target_arch = "wasm32"))]
+        dgram: RefCell::new(None),
         module: RefCell::new(None),
         console: RefCell::new(None),
         readline: RefCell::new(None),
@@ -8518,6 +8524,13 @@ lazy_node_module_def!(
 );
 node_module_def!(NodePerfHooksModule, PERF_HOOKS_EXPORTS, perf_hooks);
 lazy_node_module_def!(NodeTtyModule, "node:tty", TTY_EXPORTS, tty);
+#[cfg(not(target_arch = "wasm32"))]
+lazy_node_module_def!(
+    NodeDgramModule,
+    "node:dgram",
+    &["createSocket", "Socket"],
+    dgram
+);
 lazy_node_module_def!(
     NodeModuleModule,
     "node:module",
@@ -8621,6 +8634,8 @@ pub(super) fn declare_module<'js>(
         }
         "node:perf_hooks" => Module::declare_def::<NodePerfHooksModule, _>(ctx.clone(), canonical),
         "node:tty" => Module::declare_def::<NodeTtyModule, _>(ctx.clone(), canonical),
+        #[cfg(not(target_arch = "wasm32"))]
+        "node:dgram" => Module::declare_def::<NodeDgramModule, _>(ctx.clone(), canonical),
         "node:module" => Module::declare_def::<NodeModuleModule, _>(ctx.clone(), canonical),
         "node:console" => Module::declare_def::<NodeConsoleModule, _>(ctx.clone(), canonical),
         "node:readline" => Module::declare_def::<NodeReadlineModule, _>(ctx.clone(), canonical),

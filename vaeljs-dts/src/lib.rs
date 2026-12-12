@@ -11,12 +11,12 @@
 //!
 //! * [`Profile::V8`] targets the full `vjs` (`vaeljs`) binary (`Vael.engine === "vael"`,
 //!   `console.{log,debug,info,warn,error}`, 72 `vael:*` built-in modules — 69 default
-//!   plus 3 opt-in messaging modules — and 48 `node:*` compatibility modules — 120
+//!   plus 3 opt-in messaging modules — and 49 `node:*` compatibility modules — 121
 //!   modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   63 `vael:*` built-in modules, and 40 `node:*` compatibility modules —
-//!   103 modules total).
+//!   63 `vael:*` built-in modules, and 41 `node:*` compatibility modules —
+//!   104 modules total).
 //!
 //! # Example
 //!
@@ -47,11 +47,11 @@ use std::path::{Component, Path, PathBuf};
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
     /// methods, 72 `vael:*` built-ins — 69 default + 3 opt-in messaging — and
-    /// 48 `node:*` compatibility modules — 120 modules total).
+    /// 49 `node:*` compatibility modules — 121 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 63 `vael:*` built-ins, and 40
-    /// `node:*` compatibility modules — 103 modules total).
+    /// `console.{log,debug,info,warn,error}`, 63 `vael:*` built-ins, and 41
+    /// `node:*` compatibility modules — 104 modules total).
     Lite,
 }
 
@@ -274,6 +274,7 @@ const NODE_CHILD_PROCESS_DTS: &str = include_str!("../types/node/child_process.d
 const NODE_CONSOLE_DTS: &str = include_str!("../types/node/console.d.ts");
 const NODE_CONSTANTS_DTS: &str = include_str!("../types/node/constants.d.ts");
 const NODE_CRYPTO_DTS: &str = include_str!("../types/node/crypto.d.ts");
+const NODE_DGRAM_DTS: &str = include_str!("../types/node/dgram.d.ts");
 const NODE_DIAGNOSTICS_CHANNEL_DTS: &str = include_str!("../types/node/diagnostics_channel.d.ts");
 const NODE_DNS_DTS: &str = include_str!("../types/node/dns.d.ts");
 const NODE_DNS_PROMISES_DTS: &str = include_str!("../types/node/dns/promises.d.ts");
@@ -727,6 +728,11 @@ const V8_FILES: &[DtsFile] = &[
         path: "node/crypto.d.ts",
         specifier: Some("node:crypto"),
         content: NODE_CRYPTO_DTS,
+    },
+    DtsFile {
+        path: "node/dgram.d.ts",
+        specifier: Some("node:dgram"),
+        content: NODE_DGRAM_DTS,
     },
     DtsFile {
         path: "node/diagnostics_channel.d.ts",
@@ -1295,6 +1301,11 @@ const LITE_FILES: &[DtsFile] = &[
         path: "node/crypto.d.ts",
         specifier: Some("node:crypto"),
         content: NODE_CRYPTO_DTS,
+    },
+    DtsFile {
+        path: "node/dgram.d.ts",
+        specifier: Some("node:dgram"),
+        content: NODE_DGRAM_DTS,
     },
     DtsFile {
         path: "node/diagnostics_channel.d.ts",
@@ -3369,6 +3380,12 @@ const NODE_MODULE_EXPORTS: ModuleExports = ModuleExports {
     has_default: true,
 };
 
+const NODE_DGRAM_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:dgram",
+    exports: &["Socket", "createSocket"],
+    has_default: true,
+};
+
 const NODE_NET_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:net",
     exports: &[
@@ -4010,6 +4027,7 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_CONSOLE_EXPORTS,
     NODE_CONSTANTS_EXPORTS,
     NODE_CRYPTO_EXPORTS,
+    NODE_DGRAM_EXPORTS,
     NODE_DIAGNOSTICS_CHANNEL_EXPORTS,
     NODE_DNS_EXPORTS,
     NODE_DNS_PROMISES_EXPORTS,
@@ -4124,6 +4142,7 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_CONSOLE_EXPORTS,
     NODE_CONSTANTS_EXPORTS,
     NODE_CRYPTO_EXPORTS,
+    NODE_DGRAM_EXPORTS,
     NODE_DIAGNOSTICS_CHANNEL_EXPORTS,
     NODE_EVENTS_EXPORTS,
     NODE_FS_EXPORTS,

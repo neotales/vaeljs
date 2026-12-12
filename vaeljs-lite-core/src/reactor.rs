@@ -1089,6 +1089,8 @@ pub(crate) struct HostReactor {
     streams: HashMap<OpId, StreamEntry>,
     #[cfg(not(target_arch = "wasm32"))]
     workers: Option<WorkerPool>,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    pub(crate) dgram: crate::node_dgram::DgramState,
     #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
     embedder_tokio: Option<tokio::runtime::Handle>,
     #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
@@ -1134,6 +1136,8 @@ impl HostReactor {
             in_flight_cancels: HashMap::new(),
             streams: HashMap::new(),
             workers: None,
+            #[cfg(feature = "node-compat")]
+            dgram: crate::node_dgram::DgramState::default(),
             #[cfg(feature = "tokio-reactor")]
             embedder_tokio: None,
             #[cfg(feature = "tokio-reactor")]
@@ -1620,6 +1624,8 @@ impl HostReactor {
     pub(crate) fn shutdown_and_clear(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            #[cfg(feature = "node-compat")]
+            self.dgram.clear();
             self.cancel_all();
             self.completions.close_and_clear();
             if let Some(mut pool) = self.workers.take() {
@@ -1638,6 +1644,8 @@ impl HostReactor {
     pub(crate) fn clear_roots_between_runs(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            #[cfg(feature = "node-compat")]
+            self.dgram.clear();
             self.cancel_all();
             self.completions.clear_deadline_callbacks();
             let _ = self.completions.pop_all();

@@ -265,6 +265,7 @@ For the full cross-engine matrix, see [`../EMBEDDING.md`](../EMBEDDING.md#5-expl
 
 ## Limitations
 
+* **Native UDP:** `node:dgram` works without Tokio when `node-compat` is enabled. Its reactor-owned driver is not available on `wasm32` or in `virtual-fs` mode.
 * **Zero Tokio, zero V8, zero Hyper by default:** No HTTP server (`vael:http`) or broker clients (`vael:{redis,nats,amqp}`). Default native builds use the zero-Tokio `HostReactor` + `WorkerPool` + `TimerQueue`; `wasm32` and builds without `timers` reject timer calls with `VAEL_CONCURRENCY_NO_TIMER` / `VAEL_TEST_NO_TIMER`.
 * **V8-only modules are absent:** `vael:age`, `vael:amqp`, `vael:cron`, `vael:http`, `vael:nats`, `vael:redis`, `vael:stdio`, and Tier 2 network/TTY/V8 `node:*` modules (`node:dns`, `node:dns/promises`, `node:http`, `node:http2`, `node:https`, `node:net`, `node:tls`) are V8-only. `node:async_hooks`, `node:readline`, `node:readline/promises`, and `node:worker_threads` are available on both engines; Lite async-local context is not guaranteed across native `async`/`await`. `vael:db` / `vael:db/migrate` require opting into `vael-db`..`vael-db-all`.
 * **No non-erasable TypeScript, JSX, or type checking:** `enum`, `namespace`, parameter properties, `.tsx`, `.jsx`, `.cts`, and `.d.ts` are rejected.

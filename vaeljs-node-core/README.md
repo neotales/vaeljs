@@ -59,6 +59,7 @@ fn main() -> Result<(), vaeljs_node_core::NodeCoreError> {
 * **`canonical`**: Authoritative specifier lists (`SUPPORTED_NODE_MODULES`, `SUPPORTED_LITE_NODE_MODULES`) and bare-name guard (`is_known_bare_node_module`) so bare names like `"fs"` are never silently aliased to `vael:*`.
 * **`child_process`**: Shell-free `spawn_sync` with concurrent bounded pipe draining and timeout reaping, plus the shared streaming `spawn` factory (`stdio` `"pipe"`, `"ignore"`, and `"inherit"`). Omitting `options.env` forwards a snapshot of `process.env`, including runtime overrides and deletions; providing `env` replaces that snapshot completely.
 * **`crypto` / `fs`**: Direct re-exports of `vaeljs_std::crypto` and `vaeljs_std::fs`.
+* **`dgram`**: Shared UDPv4/UDPv6 socket options, multicast membership, and bounds. Native V8 uses Tokio and native Lite uses a dedicated `HostReactor` driver.
 * **`crypto_asymmetric`**: Shared RustCrypto backend for `crypto.subtle` and
   `node:crypto`. Supports RSA signatures and OAEP, ECDSA and ECDH on P-256,
   P-384 and P-521, Ed25519 signatures, X25519 agreement, and AES key wrapping.
@@ -98,6 +99,7 @@ fn main() -> Result<(), vaeljs_node_core::NodeCoreError> {
 * `node:v8` uses native heap counters and wire serialization on V8. On QuickJS, used and allocated bytes come from the engine and the heap limit is the configured allocator limit (zero means unset). QuickJS has no V8 heap spaces. Its clone wire version 1 is not compatible with Node/V8 bytes and is capped at 32 MiB, 128 levels of nesting, and 262,144 object references.
 * `node:test` emits TAP when run as a script, or reports roots through `vael:test` under the CLI `test` subcommand. Suites register children synchronously, `.only` selects among siblings in the current batch, and concurrency applies to sibling subtests. Lite needs its `timers` feature for deadlines. Reporter transforms consume supplied test events; the runner does not collect coverage.
 * `node:sqlite` is V8-only and requires `node-compat` plus `vael-db`. Connections are limited to 32 per isolate and 256 live statements per connection; `iterate()` materializes at most 100,000 rows and the result also has a byte budget. Extensions and attached database files are disabled. `backup` and scalar `function` registration report `ERR_NOT_IMPLEMENTED`.
+* `node:dgram` is native-only and requires `node-compat`. Each runtime allows up to 64 open sockets, 65,507 bytes per datagram, and 256 queued sends or 8 MiB of queued send data (whichever is reached first). A bound socket keeps the event loop alive until closed or unrefed. UDP does not guarantee delivery or ordering.
 
 ## Verification
 

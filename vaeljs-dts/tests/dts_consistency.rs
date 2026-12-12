@@ -371,6 +371,7 @@ const V8_SPECIFIERS: &[&str] = &[
     "node:console",
     "node:constants",
     "node:crypto",
+    "node:dgram",
     "node:diagnostics_channel",
     "node:dns",
     "node:dns/promises",
@@ -485,6 +486,7 @@ const LITE_SPECIFIERS: &[&str] = &[
     "node:console",
     "node:constants",
     "node:crypto",
+    "node:dgram",
     "node:diagnostics_channel",
     "node:events",
     "node:fs",
@@ -821,14 +823,14 @@ fn profile_specifiers_and_metadata_match_expectations() {
             .iter()
             .filter(|s| s.starts_with("node:"))
             .count(),
-        48
+        49
     );
     assert_eq!(
         lite_expected
             .iter()
             .filter(|s| s.starts_with("node:"))
             .count(),
-        40
+        41
     );
 }
 

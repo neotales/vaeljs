@@ -70,6 +70,7 @@
 /// <reference path="./node/console.d.ts" />
 /// <reference path="./node/constants.d.ts" />
 /// <reference path="./node/crypto.d.ts" />
+/// <reference path="./node/dgram.d.ts" />
 /// <reference path="./node/diagnostics_channel.d.ts" />
 /// <reference path="./node/events.d.ts" />
 /// <reference path="./node/fs.d.ts" />

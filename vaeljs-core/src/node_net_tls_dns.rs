@@ -281,7 +281,7 @@ impl JsErrorClass for NetOpError {
     }
 }
 
-fn node_err(code: &'static str, message: impl Into<String>) -> NetOpError {
+pub(crate) fn node_err(code: &'static str, message: impl Into<String>) -> NetOpError {
     let class = match code {
         "ERR_INVALID_ARG_VALUE" | "ERR_INVALID_IP_ADDRESS" => "TypeError",
         "ERR_OUT_OF_RANGE" | "ERR_SOCKET_BAD_PORT" => "RangeError",

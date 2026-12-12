@@ -285,6 +285,7 @@ fn canonical_supported_and_bare_node_modules() {
         "node:url",
         "node:buffer",
         "node:crypto",
+        "node:dgram",
     ];
     for spec in expected {
         assert!(SUPPORTED_NODE_MODULES.contains(&spec));
@@ -300,8 +301,8 @@ fn canonical_supported_and_bare_node_modules() {
     assert!(!is_known_bare_node_module("./fs"));
     assert!(!is_known_bare_node_module("lodash"));
 
-    assert_eq!(SUPPORTED_NODE_MODULES.len(), 48);
-    assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 40);
+    assert_eq!(SUPPORTED_NODE_MODULES.len(), 49);
+    assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 41);
     for spec in [
         "node:diagnostics_channel",
         "node:perf_hooks",
@@ -311,6 +312,7 @@ fn canonical_supported_and_bare_node_modules() {
         "node:timers",
         "node:timers/promises",
         "node:fs/promises",
+        "node:dgram",
         "node:punycode",
         "node:sys",
         "node:test",
