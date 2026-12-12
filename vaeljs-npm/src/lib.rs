@@ -48,6 +48,7 @@ pub mod github_install;
 pub mod install;
 pub mod jsr_install;
 pub mod jsr_lock;
+mod lifecycle;
 pub mod lockfile;
 pub mod npmrc;
 pub mod package_json;
@@ -74,8 +75,9 @@ pub use github_install::{
 };
 pub use install::{
     AddOptions, InstallFailure, InstallOptions, InstallReport, add_packages,
-    add_packages_with_clients, add_packages_with_github, add_packages_with_jsr, install_project,
-    install_project_with_clients, install_project_with_github, install_project_with_jsr,
+    add_packages_with_clients, add_packages_with_clients_and_policy, add_packages_with_github,
+    add_packages_with_jsr, install_project, install_project_with_clients,
+    install_project_with_clients_and_policy, install_project_with_github, install_project_with_jsr,
 };
 pub use jsr_install::{
     JsrFetchError, JsrRegistry, JsrRequest, JsrResolveOutput, PendingNpmLink, RemoteJsrRegistry,
@@ -85,6 +87,7 @@ pub use jsr_lock::{
     LockedJsrError, LockedJsrImport, LockedJsrModule, MISSING_PIN_MESSAGE, is_jsr_module_url,
     load_locked_url, read_lockfile_near, resolve_locked_import, resolve_locked_specifier,
 };
+pub use lifecycle::{LifecycleArgs, LifecyclePolicy};
 pub use lockfile::{
     LOCKFILE_NAME, LOCKFILE_VERSION, LOCKFILE_VERSION_V1, LOCKFILE_VERSION_V2,
     LockedEcosystemDependencies, LockedFile, LockedGithubPackage, LockedGithubSection,

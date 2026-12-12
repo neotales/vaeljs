@@ -31,6 +31,7 @@ use crate::github_install::{GithubPackageClient, prepare_github_package, read_lo
 use crate::jsr_install::{
     JsrInstallError, JsrRegistry, JsrRequest, link_npm_dependencies, resolve_jsr_graph,
 };
+use crate::lifecycle::{self, LifecyclePolicy};
 use crate::lockfile::{
     LOCKFILE_NAME, LOCKFILE_VERSION_V1, LOCKFILE_VERSION_V2, LockedFile, LockedGithubPackage,
     Lockfile, MAX_LOCKFILE_BYTES,
@@ -216,26 +217,62 @@ where
     R: NpmRegistry + ?Sized,
     G: GithubPackageClient + ?Sized,
 {
+    add_packages_with_clients_and_policy(
+        options,
+        registry,
+        jsr,
+        github,
+        &LifecyclePolicy::default(),
+    )
+}
+
+/// Like [`add_packages_with_clients`], with an explicit npm-only hook policy.
+/// Denied hooks and failed authorization leave project files untouched.
+pub fn add_packages_with_clients_and_policy<R, G>(
+    options: &AddOptions,
+    registry: Option<&R>,
+    jsr: Option<&dyn JsrRegistry>,
+    github: Option<&G>,
+    policy: &LifecyclePolicy,
+) -> Result<InstallReport, InstallFailure>
+where
+    R: NpmRegistry + ?Sized,
+    G: GithubPackageClient + ?Sized,
+{
     if options.specifiers.is_empty() {
         return Err(usage("`add` requires at least one package specifier"));
     }
     let parsed = parse_add_specifiers(&options.specifiers)?;
+    policy.reject_non_npm(
+        parsed
+            .iter()
+            .any(|item| !matches!(item.kind, AddKind::Npm { .. })),
+    )?;
     let target = select_add_target(options)?;
     reject_unimplemented(&parsed, &target)?;
     reject_target_flags(options, &target)?;
 
     let edit_dir = target_dir(&target)?;
-    let lock_dir = lock_directory(&edit_dir)?;
+    let (lock_dir, workspace_paths) = add_lock_layout(&edit_dir)?;
+    let lock_path = lock_dir.join(LOCKFILE_NAME);
+    let (mut lockfile, lock_bytes) = read_lock_snapshot(&lock_path)?;
+    let signed = SignedSnapshot::load(policy, &lock_dir, &lockfile, lock_bytes.as_deref())?;
+    let workspace_snapshots = if signed.is_some() {
+        workspace_paths
+            .into_iter()
+            .map(|path| read_text(&path, true).map(|text| (path, text)))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
     let cas = CasStore::new(&options.cache_root);
-    let resolved = resolve_npm_adds(&parsed, &target, options, registry, &cas, &lock_dir)?;
+    let resolved = resolve_npm_adds(&parsed, &target, options, registry, &lockfile)?;
     let github_adds = resolve_github_adds(&parsed, &target, options, github, &cas, &lock_dir)?;
     reject_key_collisions(&resolved, &github_adds)?;
     reject_existing_keys(&target, &resolved, &github_adds, options.dev)?;
 
     // Fetch and publish CAS objects before the advisory lock. The snapshots are
     // the bytes a concurrent writer must not have changed by the time we write.
-    let lock_path = lock_dir.join(LOCKFILE_NAME);
-    let (mut lockfile, lock_bytes) = read_lock_snapshot(&lock_path)?;
     let graph = resolve_graph(
         &resolved,
         &github_adds,
@@ -248,16 +285,32 @@ where
     reject_jsr_collisions(&resolved, &github_adds, &jsr_added)?;
     reject_existing_jsr_keys(&target, &jsr_added)?;
     record_github_adds(&mut lockfile, &github_adds)?;
-    let _lock = acquire_project_lock(&options.cache_root, &lock_dir)?;
-    ensure_unchanged(&lock_path, lock_bytes.as_deref())?;
-    ensure_unchanged(manifest_path(&target), manifest_snapshot(&target))?;
+    policy.audit(&graph)?;
     lockfile.version = LOCKFILE_VERSION_V2;
     let warnings = audit_warnings(&graph, &github_adds);
     let stdout = added_lines(&resolved, &jsr_added, &github_adds, &target);
     let lock_json = lockfile
         .to_json_pretty()
         .map_err(|err| InstallFailure::Runtime(err.to_string()))?;
-    if lock_json.as_bytes() != lock_bytes.as_deref().unwrap_or(&[]) {
+    let lock_changes = lock_json.as_bytes() != lock_bytes.as_deref().unwrap_or(&[]);
+    let recheck = || {
+        ensure_unchanged(&lock_path, lock_bytes.as_deref())?;
+        ensure_unchanged(manifest_path(&target), manifest_snapshot(&target))?;
+        for (path, text) in &workspace_snapshots {
+            ensure_unchanged(path, Some(text.as_bytes()))?;
+        }
+        Ok(())
+    };
+    let _lock = project_write_guard(
+        &options.cache_root,
+        &lock_dir,
+        policy,
+        signed.as_ref(),
+        &graph,
+        lock_changes,
+        recheck,
+    )?;
+    if lock_changes {
         write_if_unchanged(&lock_path, lock_bytes.as_deref(), &lock_json)?;
     }
     write_manifest(&target, &resolved, &jsr_added, &github_adds, options.dev)?;
@@ -342,7 +395,30 @@ where
     R: NpmRegistry + ?Sized,
     G: GithubPackageClient + ?Sized,
 {
+    install_project_with_clients_and_policy(
+        options,
+        registry,
+        jsr,
+        github,
+        &LifecyclePolicy::default(),
+    )
+}
+
+/// Like [`install_project_with_clients`], with an explicit npm-only hook policy.
+/// It covers the workspace-wide reachable graph, including in offline/frozen mode.
+pub fn install_project_with_clients_and_policy<R, G>(
+    options: &InstallOptions,
+    registry: Option<&R>,
+    jsr: Option<&dyn JsrRegistry>,
+    github: Option<&G>,
+    policy: &LifecyclePolicy,
+) -> Result<InstallReport, InstallFailure>
+where
+    R: NpmRegistry + ?Sized,
+    G: GithubPackageClient + ?Sized,
+{
     let loaded = load_install_inputs(options)?;
+    policy.reject_non_npm(loaded.has_other_sources)?;
     if loaded.requests.is_empty() && loaded.jsr.is_empty() && loaded.github.is_empty() {
         return Err(usage(
             "nothing to install; run vjs add or create vael.jsonc",
@@ -351,6 +427,7 @@ where
     let cas = CasStore::new(&options.cache_root);
     let lock_path = loaded.lock_dir.join(LOCKFILE_NAME);
     let (mut lockfile, lock_bytes) = read_lock_snapshot(&lock_path)?;
+    let signed = SignedSnapshot::load(policy, &loaded.lock_dir, &lockfile, lock_bytes.as_deref())?;
     let frozen = options.frozen_lockfile;
     let offline = options.offline || frozen;
     if frozen && !loaded.jsr.is_empty() && lockfile.version == LOCKFILE_VERSION_V1 {
@@ -407,10 +484,10 @@ where
     .map_err(|err| map_jsr_error(err, frozen))?;
     fill_github_npm_keys(&mut github_adds, &lockfile)?;
     record_github_adds(&mut lockfile, &github_adds)?;
+    policy.audit(&graph)?;
     let warnings = audit_warnings(&graph, &github_adds);
     let stdout = github_update_lines(&github_adds);
-    let _lock = acquire_project_lock(&options.cache_root, &loaded.lock_dir)?;
-    if !frozen && !options.offline {
+    let recheck = || {
         ensure_unchanged(&lock_path, lock_bytes.as_deref())?;
         for (path, text) in &loaded.vael_files {
             ensure_unchanged(path, Some(text.as_bytes()))?;
@@ -418,14 +495,39 @@ where
         if let Some((path, text)) = &loaded.package_file {
             ensure_unchanged(path, Some(text.as_bytes()))?;
         }
-        let version_upgrade = lockfile.version != LOCKFILE_VERSION_V2;
+        Ok(())
+    };
+    let will_write = !offline
+        && (modified
+            || jsr_modified
+            || lockfile.version != LOCKFILE_VERSION_V2
+            || !github_adds.is_empty());
+    let lock_json = if will_write {
         lockfile.version = LOCKFILE_VERSION_V2;
-        if modified || jsr_modified || version_upgrade || !github_adds.is_empty() {
-            let json = lockfile
+        Some(
+            lockfile
                 .to_json_pretty()
-                .map_err(|err| InstallFailure::Runtime(err.to_string()))?;
-            write_if_unchanged(&lock_path, lock_bytes.as_deref(), &json)?;
-        }
+                .map_err(|err| InstallFailure::Runtime(err.to_string()))?,
+        )
+    } else {
+        None
+    };
+    let will_change = lock_json
+        .as_ref()
+        .is_some_and(|json| Some(json.as_bytes()) != lock_bytes.as_deref());
+    let _lock = project_write_guard(
+        &options.cache_root,
+        &loaded.lock_dir,
+        policy,
+        signed.as_ref(),
+        &graph,
+        will_change,
+        recheck,
+    )?;
+    if let Some(json) = lock_json
+        && will_change
+    {
+        write_if_unchanged(&lock_path, lock_bytes.as_deref(), &json)?;
     }
     Ok(InstallReport {
         stdout,
@@ -433,11 +535,70 @@ where
     })
 }
 
+struct SignedSnapshot<'a> {
+    path: PathBuf,
+    sidecar: Vec<u8>,
+    lock: Lockfile,
+    lock_bytes: &'a [u8],
+}
+
+impl<'a> SignedSnapshot<'a> {
+    fn load(
+        policy: &LifecyclePolicy,
+        dir: &Path,
+        lock: &Lockfile,
+        lock_bytes: Option<&'a [u8]>,
+    ) -> Result<Option<Self>, InstallFailure> {
+        let path = dir.join(lifecycle::SIDECAR);
+        let sidecar = policy.sidecar(&path, lock, lock_bytes)?;
+        Ok(sidecar.zip(lock_bytes).map(|(sidecar, lock_bytes)| Self {
+            path,
+            sidecar,
+            lock: lock.clone(),
+            lock_bytes,
+        }))
+    }
+}
+
+/// Verification uses owned bytes outside the advisory lock. The same
+/// snapshots must still be current before execution and before any write.
+fn project_write_guard(
+    cache_root: &Path,
+    dir: &Path,
+    policy: &LifecyclePolicy,
+    signed: Option<&SignedSnapshot<'_>>,
+    graph: &ResolvedNpmGraph,
+    lock_changes: bool,
+    recheck: impl Fn() -> Result<(), InstallFailure>,
+) -> Result<ProjectLock, InstallFailure> {
+    let Some(signed) = signed else {
+        let guard = acquire_project_lock(cache_root, dir)?;
+        recheck()?;
+        return Ok(guard);
+    };
+    if lock_changes {
+        return Err(InstallFailure::Runtime(
+            "signed lifecycle policy refuses to change vael.lock; install without allow and review the new lock first".into(),
+        ));
+    }
+    let plan = policy.plan(graph, &signed.lock, signed.lock_bytes, &signed.sidecar)?;
+    let checked_lock = || {
+        let guard = acquire_project_lock(cache_root, dir)?;
+        recheck()?;
+        lifecycle::recheck_sidecar(&signed.path, &signed.sidecar)?;
+        Ok(guard)
+    };
+    drop(checked_lock()?);
+    lifecycle::execute(plan)?;
+    checked_lock()
+}
+
 struct InstallInputs {
     lock_dir: PathBuf,
     requests: Vec<NpmRootRequest>,
     jsr: Vec<JsrRequest>,
     github: Vec<GithubPackageSpecifier>,
+    has_other_sources: bool,
     /// `vael.jsonc` bytes read before fetch. A workspace includes the root and
     /// every member.
     vael_files: Vec<(PathBuf, String)>,
@@ -458,6 +619,7 @@ fn load_install_inputs(options: &InstallOptions) -> Result<InstallInputs, Instal
     let mut github_requests = Vec::new();
     let mut github = Vec::new();
     let mut seen_github = BTreeSet::new();
+    let mut has_other_sources = false;
     let mut vael_files = Vec::with_capacity(layout.vael_paths.len());
     for path in &layout.vael_paths {
         let text = read_text(path, true)?;
@@ -473,6 +635,7 @@ fn load_install_inputs(options: &InstallOptions) -> Result<InstallInputs, Instal
                     ));
                 }
                 NormalizedSpecifier::Jsr(jsr) => {
+                    has_other_sources = true;
                     let parsed = JsrSpecifier::parse(&jsr.canonical())
                         .map_err(|err| usage(err.to_string()))?;
                     let explicit = parsed.constraint.raw.clone().ok_or_else(|| {
@@ -489,10 +652,12 @@ fn load_install_inputs(options: &InstallOptions) -> Result<InstallInputs, Instal
                     ));
                 }
                 NormalizedSpecifier::Gh(_) => {
+                    has_other_sources = true;
                     // File-form `gh:` / `github:` stays a raw URL. install does
                     // not pin it and does not fail the rest of the manifest.
                 }
                 NormalizedSpecifier::GithubPackage(package) => {
+                    has_other_sources = true;
                     github_requests.push((
                         path.clone(),
                         key.to_owned(),
@@ -603,6 +768,7 @@ fn load_install_inputs(options: &InstallOptions) -> Result<InstallInputs, Instal
         requests,
         jsr,
         github,
+        has_other_sources,
         vael_files,
         package_file,
     })
@@ -1037,10 +1203,17 @@ fn target_dir(target: &ManifestTarget) -> Result<PathBuf, InstallFailure> {
 ///
 /// A `vael.jsonc` workspace root or member uses the workspace root so two
 /// sibling members serialize on one lock file. Anything else keeps `dir`.
-fn lock_directory(dir: &Path) -> Result<PathBuf, InstallFailure> {
+fn add_lock_layout(dir: &Path) -> Result<(PathBuf, Vec<PathBuf>), InstallFailure> {
     match classify_lock_home(dir).map_err(|err| usage(err.to_string()))? {
-        LockHome::Workspace { root_dir, .. } => Ok(root_dir),
-        LockHome::Standalone => Ok(dir.to_path_buf()),
+        LockHome::Workspace {
+            root_dir,
+            root_manifest,
+            mut member_manifests,
+        } => {
+            member_manifests.push(root_manifest);
+            Ok((root_dir, member_manifests))
+        }
+        LockHome::Standalone => Ok((dir.to_path_buf(), Vec::new())),
     }
 }
 
@@ -1081,8 +1254,7 @@ fn resolve_npm_adds<R: NpmRegistry + ?Sized>(
     target: &ManifestTarget,
     options: &AddOptions,
     registry: Option<&R>,
-    cas: &CasStore,
-    lock_dir: &Path,
+    lockfile: &Lockfile,
 ) -> Result<Vec<NpmAdd>, InstallFailure> {
     let mut out = Vec::new();
     for item in parsed {
@@ -1104,7 +1276,7 @@ fn resolve_npm_adds<R: NpmRegistry + ?Sized>(
             };
             let constraint = VersionConstraint::parse(token)
                 .map_err(|err| InstallFailure::Runtime(err.to_string()))?;
-            let resolved = offline_resolved_version(name, &constraint, lock_dir, cas)?;
+            let resolved = offline_resolved_version(name, &constraint, lockfile)?;
             let stored_token = token.clone();
             let stored_value = stored_value(target, name, &stored_token);
             out.push(NpmAdd {
@@ -1173,18 +1345,8 @@ fn stored_value(target: &ManifestTarget, name: &PackageName, token: &str) -> Str
 fn offline_resolved_version(
     name: &PackageName,
     constraint: &VersionConstraint,
-    project_dir: &Path,
-    _cas: &CasStore,
+    lockfile: &Lockfile,
 ) -> Result<String, InstallFailure> {
-    let lock_path = project_dir.join(LOCKFILE_NAME);
-    let lockfile = if lock_path.is_file() {
-        Lockfile::read_from_path(&lock_path)
-            .map_err(|err| InstallFailure::Runtime(err.to_string()))?
-    } else {
-        return Err(InstallFailure::Runtime(format!(
-            "offline npm resolution failed: specifier `{name}@{constraint}` is not in vael.lock and --offline disables network fetches"
-        )));
-    };
     let spec_key = format!("{name}@{constraint}");
     let pkg_key = lockfile.specifiers.get(&spec_key).ok_or_else(|| {
         InstallFailure::Runtime(format!(

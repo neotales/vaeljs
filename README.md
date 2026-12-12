@@ -8,7 +8,7 @@ By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0cr
 
 - **Erasable TypeScript out of the box:** Run `.ts`, `.mts`, `.vts`, `.js`, `.mjs`, and `.vjs` directly without a build step (`enum`, `namespace`, and transforms are rejected; no type-checking).
 - **Explicit `vael:*` standard library:** Canonical specifiers (`vael:http`, `vael:db`, `vael:template`, `vael:fs`, `vael:ssh`, `vael:crypto`, `vael:age`, `vael:cron`, `vael:env`, `vael:dotenv`, `vael:html`, `vael:test`, and platform `vael:os/*`, `vael:win32/*`, `vael:unix/*`, `vael:linux/*`, `vael:darwin/*`, `vael:freebsd/*`).
-- **Zero-`node_modules` `npm:`, remote & `vael.jsonc`:** Content-verified CAS cache, `vael.lock` v1, `.npmrc` scoped auth (`${ENV_VAR}`), `jsr:` / `gh:` / `https:` imports, `vael.jsonc` workspaces, and zero install scripts across both runtimes.
+- **Zero-`node_modules` `npm:`, remote & `vael.jsonc`:** Content-verified CAS cache, `vael.lock` v2, `.npmrc` scoped auth (`${ENV_VAR}`), `jsr:` / `gh:` / `https:` imports, `vael.jsonc` workspaces, and no automatic lifecycle scripts.
 - **Default Web/WinterCG globals & opt-outable `node:*` compatibility:** Standard Web globals (`fetch`/`Headers`/`Request`/`Response`, `crypto`/`Crypto`/`SubtleCrypto`/`CryptoKey`, Web Streams, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `URL`/`URLSearchParams`, `Blob`/`File`/`FormData`, `Event`/`CustomEvent`/`EventTarget`, `AbortController`/`AbortSignal`, `DOMException`, `structuredClone`, `MessageChannel`/`MessagePort`/`BroadcastChannel`, `queueMicrotask`, `setTimeout`/`clearTimeout`/`setInterval`/`clearInterval`, `performance`/`Performance*`) and core `node:*` modules (`43` in `vjs`, `36` in `vjs-lite`; `34` without the `timers` feature) are enabled by default (`--no-node-compat` omits both layers). Global `fetch()` follows standard WHATWG semantics and permits loopback/private endpoints (unlike SSRF-hardened `vael:fetch`). Node-specific globals (`global`, `process`, `Buffer`, `setImmediate`, `clearImmediate`) stay off unless `--node-globals` or `VAELJS_NODE_GLOBALS` is set; `--no-node-globals` overrides the env var, and `--no-node-compat` suppresses it.
 - **Go-style frameworkless web apps:** Immutable `(req, ctx) => Response` handlers over `vael:http` `ServeMux`, SQLite via `vael:db`, and XSS-safe `vael:template`.
 
@@ -69,6 +69,31 @@ Remote loading (`https:`, `gh:`, `github:`, `jsr:`, and network `npm:` fetches) 
 `node:http2` is compiled only with the `node-http2` feature, which implies `node-compat` and is on by default. A `--no-default-features --features node-compat` build keeps the other `node:*` modules but omits `node:http2`; select `node-http2` explicitly to include it.
 
 See [vjs vs vjs-lite](https://vaeljs.com/getting-started/vjs-vs-vjs-lite/) for the complete module and flag matrix, and [`EMBEDDING.md`](EMBEDDING.md#5-explicit-wasm-wasm32-unknown-unknown-compatibility-matrix) for the Rust embedding and Wasm (`wasm32`) compatibility matrix.
+
+### Project compatibility and npm lifecycle policy
+
+Both CLIs read runtime defaults from the entry's `vael.jsonc` or `vael.json`.
+For example, `"compat": {"nodeGlobals": true, "npmCjs": false}` enables Node
+globals and disables npm CommonJS for that project. Workspace members override
+individual keys, including `nodeCompat`. CLI flags such as `--no-npm-cjs` take
+precedence; `VAELJS_NODE_GLOBALS` also overrides the manifest's `nodeGlobals`.
+`--no-config` skips project defaults. Disabling Node compatibility disables Web
+globals, Node globals and npm CommonJS; disabling only Node globals keeps Web
+globals.
+
+`add` and `install` ignore dependency hooks by default and warn by name.
+Use `--deny-lifecycle-scripts` to reject any reachable declaration, including
+`prepare`. Use these switches only after the subcommand. A bare
+`add --allow-scripts a` selects the entire graph added by `a`;
+`--allow-scripts=a,@org/b@1.2.3` limits selection to matching npm packages.
+Signed requests require existing `vael.lock` v2 pins, a detached
+`vael.scripts.lock`, and `--script-key=<64 lowercase hex>` with the reviewer's
+Ed25519 public key.
+
+**Execution is not enabled.** A valid signed request still fails closed.
+Enabling it requires positive isolation tests on provisioned Linux with trusted
+bubblewrap, a minimal read-only shell root, and delegated cgroup v2. There is
+no host-shell fallback, and npm installs do not create `node_modules`.
 
 ## Built-in Modules Overview
 

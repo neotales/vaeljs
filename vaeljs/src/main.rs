@@ -715,6 +715,9 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
     let mut add_prefix = add_install_cli::AddPrefix::default();
     let mut index = 0;
     while let Some(argument) = args.get(index) {
+        if add_install_cli::is_lifecycle_switch(argument) {
+            return Err(add_install_cli::LIFECYCLE_POSITION.to_owned());
+        }
         match argument.to_str() {
             Some("--allow-remote") => {
                 allow_remote.choose(AllowRemote::Enabled)?;
@@ -1237,6 +1240,9 @@ fn parse_test_args(
     let mut after_double_dash = false;
     let mut index = 0;
     while let Some(arg) = args.get(index) {
+        if !after_double_dash && add_install_cli::is_lifecycle_switch(arg) {
+            return Err(add_install_cli::LIFECYCLE_POSITION.to_owned());
+        }
         let Some(value) = arg.to_str() else {
             return Err("test file or glob names must be valid UTF-8".to_string());
         };

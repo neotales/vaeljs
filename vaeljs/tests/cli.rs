@@ -8217,3 +8217,6 @@ fn node_globals_flag_env_eval_test_and_conflicts() {
         stderr(&types)
     );
 }
+const B2_BIN: &str = env!("CARGO_BIN_EXE_vjs");
+#[path = "../../tests/compat_and_scripts.rs"]
+mod compat_and_scripts;

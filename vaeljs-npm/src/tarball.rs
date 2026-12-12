@@ -445,6 +445,29 @@ fn archive_path(cache_root: &Path, registry_origin: &str, sha512_hex: &str) -> P
         .join(format!("sha512-{sha512_hex}.tgz"))
 }
 
+/// Recheck the cached compressed archive against its canonical SHA-512 SRI.
+pub(crate) fn verify_cached_archive(
+    cas: &CasStore,
+    origin: &str,
+    integrity: &str,
+) -> Result<(), TarballError> {
+    let expected = parse_sha512_sri(integrity)?;
+    let path = archive_path(cas.cache_root(), origin, &hex_lower(&expected));
+    let bytes = read_bounded_regular_file(
+        &path,
+        None,
+        NpmLimits::default().max_tarball_compressed_bytes,
+    )?;
+    let actual = format!("sha512-{}", BASE64_STANDARD.encode(Sha512::digest(&bytes)));
+    if actual != integrity {
+        return Err(TarballError::IntegrityMismatch {
+            expected: integrity.to_owned(),
+            actual,
+        });
+    }
+    Ok(())
+}
+
 fn tree_path(cache_root: &Path, registry_origin: &str, sha512_hex: &str) -> PathBuf {
     CasStore::new(cache_root)
         .npm_origin_dir(registry_origin)

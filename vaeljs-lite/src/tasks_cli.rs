@@ -86,6 +86,9 @@ pub(crate) fn parse_tasks_args(
     let mut index = 0;
     let mut assignments_started = false;
     while let Some(arg) = args.get(index) {
+        if crate::add_install_cli::is_lifecycle_switch(arg) {
+            return Err(crate::add_install_cli::LIFECYCLE_POSITION.to_owned());
+        }
         let Some(value) = arg.to_str() else {
             return Err("task names must be valid UTF-8".to_string());
         };
