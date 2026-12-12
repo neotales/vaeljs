@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Added `node:fs.read`, `write`, `close`, `fstat`, `fsync`, `ftruncate`, `truncate`, `symlink`, `readlink`, `chmod`, and `cp` callbacks on both engines. `util.promisify` preserves the byte count and original input for `read` and `write`. (Atlas 0004)
 - Streaming UTF-16LE and UTF-16BE `TextDecoder` no longer emit lone surrogates and reset correctly after fatal malformed input or a final flush. `Buffer` decoding is unchanged. (Atlas 0006)
 
 ## [0.0.0-alpha.15] - 2026-12-11

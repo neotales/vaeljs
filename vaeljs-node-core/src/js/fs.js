@@ -10,6 +10,20 @@
         if (isNpmFsPath(path)) npmFsReadOnly();
     }
     const { fsMod, fsPromisesMod, toFsPath } = ((host) => {
+    const BigIntCtor = bootProtos.NativeBigInt;
+
+    function shieldFsResult(value) {
+        // Promise resolution reads `then` even on plain host result objects.
+        objectDefineProperty(value, "then", {
+            __proto__: null, value: undefined, writable: true, configurable: true,
+        });
+        return value;
+    }
+
+    // Virtual descriptors are outside the native host table. Issuance is
+    // monotonic so a closed snapshot still routes to the async EBADF path.
+    const firstVirtualFd = 0x100000000;
+    let nextVirtualFd = firstVirtualFd;
     if (hasNpmFs) {
         const asPromise = async (fn, args) => reflectApplyIntrinsic(fn, undefined, args);
         function route(name, virtual, virtualAsync = null) {
@@ -77,8 +91,8 @@
                 throw npmFsError("EACCES", "npm virtual path does not allow requested access");
             }
         });
-        route("Readdir", (path) => list(path, false));
-        route("ReaddirRecursive", (path) => list(path, true));
+        route("Readdir", (path) => list(path, false), async (path) => shieldFsResult(list(path, false)));
+        route("ReaddirRecursive", (path) => list(path, true), async (path) => shieldFsResult(list(path, true)));
         route("Readlink", (path) => {
             host.fsNpmStat(path);
             throw npmFsError("EINVAL", "npm virtual path is not a symlink");
@@ -113,10 +127,6 @@
             };
         }
 
-        // Host descriptors fit in u32. Virtual descriptors are private to
-        // this runtime and hold a verified, read-only snapshot of the file.
-        const firstVirtualFd = 0x100000000;
-        let nextFd = firstVirtualFd;
         let openBytes = 0;
         let openCount = 0;
         const openFiles = new Map();
@@ -139,7 +149,7 @@
             if (taByteLengthOf(bytes) !== meta.size) {
                 throw npmFsError("EIO", "npm virtual snapshot size differs from pinned metadata");
             }
-            const fd = nextFd++;
+            const fd = nextVirtualFd++;
             bootProtos.mapSetIntrinsic(openFiles, fd, { __proto__: null, bytes, meta, position: 0 });
             return fd;
         }
@@ -172,7 +182,7 @@
                 const fd = args[0];
                 const entry = bootProtos.mapGetIntrinsic(openFiles, fd);
                 if (entry === undefined) throw npmFsError("EBADF", "invalid npm virtual descriptor");
-                return virtual(entry, fd, args[1], args[2]);
+                return virtual(entry, fd, args[1], args[2], args[3]);
             };
             if (typeof sync === "function") {
                 host[syncName] = (...args) => args[0] >= firstVirtualFd
@@ -185,13 +195,15 @@
                     : reflectApplyIntrinsic(asyncOp, undefined, args);
             }
         }
-        routeFd("Read", (entry, _fd, target, position) => {
-            const start = position ?? entry.position;
+        routeFd("Read", (entry, _fd, target, position, bigPosition) => {
+            // An offset too large to represent exactly as a Number is past
+            // the end of any npm snapshot.
+            const start = bigPosition === undefined ? position ?? entry.position : +bigPosition;
             const count = Math.max(0, Math.min(taByteLengthOf(target), entry.meta.size - start));
             if (count === 0) return 0;
             const source = new makeUint8Array(taBufferOf(entry.bytes), taByteOffsetOf(entry.bytes) + start, count);
             typedArraySet(target, source);
-            if (position === null) entry.position += count;
+            if (position === null && bigPosition === undefined) entry.position += count;
             return count;
         });
         routeFd("Fstat", (entry) => stat(entry.meta));
@@ -443,40 +455,56 @@
         };
     }
 
-    function formatReadlinkTarget(target, options) {
-        if (options === undefined || options === null) return target;
-        let enc = null;
-        if (typeof options === "string") {
-            enc = options;
-        } else if (typeof options === "object") {
-            enc = ownOpt(options, "encoding") ?? null;
-        } else {
-            throw new makeTypeError("options must be a string or an object");
+    function fsOptions(options) {
+        if (options === undefined || options === null) return { __proto__: null };
+        if (typeof options === "object" && !arrayIsArray(options)) return options;
+        throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "options must be an object");
+    }
+
+    function validateFstatOptions(options) {
+        if (ownOpt(fsOptions(options), "bigint") === true) {
+            throw makeNodeError(makeTypeError, "ERR_NOT_IMPLEMENTED", "BigInt fstat results are not supported");
         }
-        if (enc === null || enc === "utf8" || enc === "utf-8") return target;
+    }
+
+    function readlinkEncoding(options) {
+        const enc = typeof options === "string" ? options : ownOpt(fsOptions(options), "encoding");
+        return enc === "buffer" ? enc : fsTextEncoding(enc);
+    }
+
+    function fsTextEncoding(encoding) {
+        if (encoding != null && typeof encoding !== "string") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "encoding must be a string");
+        }
+        if (encoding != null) {
+            try {
+                return normalizeEncoding(encoding);
+            } catch {
+                throw makeNodeError(makeTypeError, "ERR_UNKNOWN_ENCODING", "unsupported encoding");
+            }
+        }
+        return "utf8";
+    }
+
+    function formatReadlinkTarget(target, enc) {
+        if (enc === "utf8") return target;
         const bytes = host.bufferDecode(target, "utf8");
         if (enc === "buffer") return toBuffer(bytes);
-        return host.bufferEncode(bytes, normalizeEncoding(enc));
+        return host.bufferEncode(bytes, enc);
     }
 
     function normalizeCpOptions(options) {
-        if (options === undefined || options === null) {
-            return {
-                nativeOpts: { recursive: false, force: true, errorOnExist: false, dereference: false, verbatimSymlinks: false },
-                filter: null,
-            };
-        }
-        if (typeof options !== "object") {
-            throw new makeTypeError("options must be an object");
-        }
+        options = fsOptions(options);
         const filter = ownOpt(options, "filter");
         if (filter !== undefined && typeof filter !== "function") {
             throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "options.filter must be a function");
         }
+        const force = ownOpt(options, "force");
         return {
             nativeOpts: {
+                __proto__: null,
                 recursive: Boolean(ownOpt(options, "recursive")),
-                force: ownOpt(options, "force") === undefined ? true : Boolean(ownOpt(options, "force")),
+                force: force === undefined ? true : Boolean(force),
                 errorOnExist: Boolean(ownOpt(options, "errorOnExist")),
                 dereference: Boolean(ownOpt(options, "dereference")),
                 verbatimSymlinks: Boolean(ownOpt(options, "verbatimSymlinks")),
@@ -485,25 +513,39 @@
         };
     }
 
+    function validateCpCallbackOptions(options) {
+        // The existing sync/promise APIs coerce flags. The callback API checks
+        // their types before starting work, and consumes each own option once.
+        options = fsOptions(options);
+        const flags = ["recursive", "force", "errorOnExist", "dereference", "verbatimSymlinks"];
+        const validated = { __proto__: null, filter: ownOpt(options, "filter") };
+        for (let i = 0; i < flags.length; i++) {
+            const name = flags[i];
+            const value = ownOpt(options, name);
+            if (value !== undefined && typeof value !== "boolean") {
+                throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `options.${name} must be a boolean`);
+            }
+            validated[name] = value;
+        }
+        return normalizeCpOptions(validated);
+    }
+
     class Stats {
         constructor(raw) {
-            this.size = raw.size ?? 0;
-            this.mode = raw.mode ?? 0;
-            this.atimeMs = raw.atimeMs ?? 0;
-            this.atime = new Date(this.atimeMs);
-            this.mtimeMs = raw.mtimeMs ?? 0;
-            this.mtime = new Date(this.mtimeMs);
-            this.ctimeMs = raw.ctimeMs ?? 0;
-            this.ctime = new Date(this.ctimeMs);
-            this.birthtimeMs = raw.birthtimeMs ?? 0;
-            this.birthtime = new Date(this.birthtimeMs);
-            this._isFile = Boolean(raw.isFile);
-            this._isDirectory = Boolean(raw.isDirectory);
-            this._isSymbolicLink = Boolean(raw.isSymbolicLink);
-            this._isFIFO = Boolean(raw.isFIFO);
-            this._isSocket = Boolean(raw.isSocket);
-            this._isBlockDevice = Boolean(raw.isBlockDevice);
-            this._isCharacterDevice = Boolean(raw.isCharacterDevice);
+            defineDataProp(this, "size", ownOpt(raw, "size") ?? 0);
+            defineDataProp(this, "mode", ownOpt(raw, "mode") ?? 0);
+            const times = ["atime", "mtime", "ctime", "birthtime"];
+            for (let i = 0; i < times.length; i++) {
+                const key = times[i];
+                const ms = ownOpt(raw, `${key}Ms`) ?? 0;
+                defineDataProp(this, `${key}Ms`, ms);
+                defineDataProp(this, key, new Date(ms));
+            }
+            const kinds = ["isFile", "isDirectory", "isSymbolicLink", "isFIFO", "isSocket", "isBlockDevice", "isCharacterDevice"];
+            for (let i = 0; i < kinds.length; i++) {
+                const key = kinds[i];
+                defineDataProp(this, `_${key}`, Boolean(ownOpt(raw, key)));
+            }
         }
         isFile() { return this._isFile; }
         isDirectory() { return this._isDirectory; }
@@ -513,6 +555,8 @@
         isBlockDevice() { return this._isBlockDevice; }
         isCharacterDevice() { return this._isCharacterDevice; }
     }
+
+    shieldFsResult(Stats.prototype);
 
     class Dirent {
         constructor(raw, parentPath) {
@@ -649,7 +693,7 @@
         const st = nativeOpts.dereference ? host.fsStatSync(src, true) : host.fsStatSync(src, false);
         if (st.isDirectory) {
             if (!nativeOpts.recursive) {
-                throw makeNodeError(makeError, "EISDIR", `Cannot copy directory without recursive: true: ${src}`);
+                throw makeNodeError(makeError, "EISDIR", "cannot copy a directory without recursive: true");
             }
             const srcCanon = host.fsRealpathSync(src);
             const destResolved = resolveCpDescendantSync(dest);
@@ -666,21 +710,25 @@
                 }
             }
         }
+        return st;
     }
 
     function cpSyncWithFilter(src, dest, nativeOpts, filter, state, depth) {
         validateCpStep(state, depth);
-        if (!filter(src, dest)) return;
-        const st = nativeOpts.dereference ? host.fsStatSync(src, true) : host.fsStatSync(src, false);
+        const shouldCopy = filter(src, dest);
+        if (typeof shouldCopy !== "boolean") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_RETURN_VALUE", "filter must return a boolean for synchronous copy");
+        }
+        if (!shouldCopy) return;
+        // The filter may change what either path resolves to. Recheck before
+        // mutating this entry; this is not an atomic filesystem guard.
+        const st = checkCpPreflightSync(src, dest, nativeOpts);
         if (st.isDirectory) {
-            if (!nativeOpts.recursive) {
-                throw makeNodeError(makeError, "EISDIR", `Cannot copy directory without recursive: true: ${src}`);
-            }
             let canonDir = null;
             if (nativeOpts.dereference) {
                 canonDir = host.fsRealpathSync(src);
                 if (state.activeDirs.has(canonDir)) {
-                    throw makeNodeError(makeError, "ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY", `cp detected directory symlink cycle: ${src}`);
+                    throw makeNodeError(makeError, "ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY", "cp detected a directory symlink cycle");
                 }
                 state.activeDirs.add(canonDir);
             }
@@ -689,7 +737,7 @@
                 if (destMeta !== null) {
                     if (!destMeta.isDirectory) {
                         if (!nativeOpts.force) {
-                            if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", `Destination exists: ${dest}`);
+                            if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", "destination already exists");
                             return;
                         }
                         host.fsUnlinkSync(dest);
@@ -713,7 +761,7 @@
             const destMeta = lstatMaybeSync(dest);
             if (destMeta !== null) {
                 if (!nativeOpts.force) {
-                    if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", `Destination exists: ${dest}`);
+                    if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", "destination already exists");
                     return;
                 }
                 host.fsUnlinkSync(dest);
@@ -730,7 +778,7 @@
         assertCpCopyableType(st);
         const destMeta = lstatMaybeSync(dest);
         if (!nativeOpts.force && destMeta !== null) {
-            if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", `Destination exists: ${dest}`);
+            if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", "destination already exists");
             return;
         }
         host.fsCopyFileSync(src, dest, nativeOpts.force);
@@ -918,8 +966,10 @@
         closeSync(fd) {
             host.fsCloseSync(parseFd(fd));
         },
-        fstatSync(fd) {
-            return new Stats(host.fsFstatSync(parseFd(fd)));
+        fstatSync(fd, options) {
+            const parsed = parseFd(fd);
+            validateFstatOptions(options);
+            return new Stats(host.fsFstatSync(parsed));
         },
         fsyncSync(fd) {
             host.fsFsyncSync(parseFd(fd));
@@ -941,7 +991,9 @@
             );
         },
         readlinkSync(path, options) {
-            return formatReadlinkTarget(host.fsReadlinkSync(toFsPath(path)), options);
+            const resolved = toFsPath(path);
+            const encoding = readlinkEncoding(options);
+            return formatReadlinkTarget(host.fsReadlinkSync(resolved), encoding);
         },
         chmodSync(path, mode) {
             host.fsChmodSync(toFsPath(path), parseModeArg(mode));
@@ -949,21 +1001,22 @@
         cpSync(src, dest, options) {
             const srcPath = toFsPath(src);
             const destPath = toFsPath(dest);
-            guardNpmMutation(srcPath);
-            guardNpmMutation(destPath);
-            const { nativeOpts, filter } = normalizeCpOptions(options);
-            if (filter !== null) {
-                checkCpPreflightSync(srcPath, destPath, nativeOpts);
-                cpSyncWithFilter(srcPath, destPath, nativeOpts, filter, { entries: 0, activeDirs: new Set() }, 0);
-            } else {
-                host.fsCpSync(srcPath, destPath, nativeOpts);
-            }
+            cpResolvedSync(srcPath, destPath, normalizeCpOptions(options));
         },
         constants: fsConstants,
         Dirent,
     };
 
+    function cpResolvedSync(src, dest, { nativeOpts, filter }) {
+        guardNpmMutation(src);
+        guardNpmMutation(dest);
+        if (filter === null) return host.fsCpSync(src, dest, nativeOpts);
+        checkCpPreflightSync(src, dest, nativeOpts);
+        cpSyncWithFilter(src, dest, nativeOpts, filter, { __proto__: null, entries: 0, activeDirs: new Set() }, 0);
+    }
+
     let fsPromisesMod;
+    let cpResolvedAsync;
     if (hasFsPromises) {
         class FileHandle {
             _fd;
@@ -1096,7 +1149,7 @@
             const st = nativeOpts.dereference ? await host.fsStatAsync(src, true) : await host.fsStatAsync(src, false);
             if (st.isDirectory) {
                 if (!nativeOpts.recursive) {
-                    throw makeNodeError(makeError, "EISDIR", `Cannot copy directory without recursive: true: ${src}`);
+                    throw makeNodeError(makeError, "EISDIR", "cannot copy a directory without recursive: true");
                 }
                 const srcCanon = await host.fsRealpathAsync(src);
                 const destResolved = await resolveCpDescendantAsync(dest);
@@ -1113,21 +1166,20 @@
                     }
                 }
             }
+            // This is a private record, already shielded by the host.
+            return st;
         }
 
         async function cpAsyncWithFilter(src, dest, nativeOpts, filter, state, depth) {
             validateCpStep(state, depth);
             if (!(await filter(src, dest))) return;
-            const st = nativeOpts.dereference ? await host.fsStatAsync(src, true) : await host.fsStatAsync(src, false);
+            const st = await checkCpPreflightAsync(src, dest, nativeOpts);
             if (st.isDirectory) {
-                if (!nativeOpts.recursive) {
-                    throw makeNodeError(makeError, "EISDIR", `Cannot copy directory without recursive: true: ${src}`);
-                }
                 let canonDir = null;
                 if (nativeOpts.dereference) {
                     canonDir = await host.fsRealpathAsync(src);
                     if (state.activeDirs.has(canonDir)) {
-                        throw makeNodeError(makeError, "ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY", `cp detected directory symlink cycle: ${src}`);
+                        throw makeNodeError(makeError, "ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY", "cp detected a directory symlink cycle");
                     }
                     state.activeDirs.add(canonDir);
                 }
@@ -1136,7 +1188,7 @@
                     if (destMeta !== null) {
                         if (!destMeta.isDirectory) {
                             if (!nativeOpts.force) {
-                                if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", `Destination exists: ${dest}`);
+                                if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", "destination already exists");
                                 return;
                             }
                             await host.fsUnlinkAsync(dest);
@@ -1160,7 +1212,7 @@
                 const destMeta = await lstatMaybeAsync(dest);
                 if (destMeta !== null) {
                     if (!nativeOpts.force) {
-                        if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", `Destination exists: ${dest}`);
+                        if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", "destination already exists");
                         return;
                     }
                     await host.fsUnlinkAsync(dest);
@@ -1177,7 +1229,7 @@
             assertCpCopyableType(st);
             const destMeta = await lstatMaybeAsync(dest);
             if (!nativeOpts.force && destMeta !== null) {
-                if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", `Destination exists: ${dest}`);
+                if (nativeOpts.errorOnExist) throw makeNodeError(makeError, "ERR_FS_CP_EEXIST", "destination already exists");
                 return;
             }
             await host.fsCopyFileAsync(src, dest, nativeOpts.force);
@@ -1211,6 +1263,17 @@
             __proto__: null, value: undefined, writable: true, configurable: true,
         });
 
+        cpResolvedAsync = async (src, dest, { nativeOpts, filter }) => {
+            guardNpmMutation(src);
+            guardNpmMutation(dest);
+            if (filter === null) {
+                await host.fsCpAsync(src, dest, nativeOpts);
+            } else {
+                await checkCpPreflightAsync(src, dest, nativeOpts);
+                await cpAsyncWithFilter(src, dest, nativeOpts, filter, { __proto__: null, entries: 0, activeDirs: new Set() }, 0);
+            }
+        };
+
         fsPromisesMod = Object.freeze({
             async readFile(path, options) {
                 const enc = readEncodingOption(options);
@@ -1240,7 +1303,7 @@
                 const entries = flags.recursive
                     ? await host.fsReaddirRecursiveAsync(resolved)
                     : await host.fsReaddirAsync(resolved);
-                return mapReaddirEntries(entries, resolved, flags);
+                return shieldFsResult(mapReaddirEntries(entries, resolved, flags));
             },
             async utimes(path, atime, mtime) {
                 await host.fsUtimesAsync(
@@ -1296,23 +1359,15 @@
                 );
             },
             async readlink(path, options) {
-                return formatReadlinkTarget(await host.fsReadlinkAsync(toFsPath(path)), options);
+                const resolved = toFsPath(path);
+                const encoding = readlinkEncoding(options);
+                return formatReadlinkTarget(await host.fsReadlinkAsync(resolved), encoding);
             },
             async chmod(path, mode) {
                 await host.fsChmodAsync(toFsPath(path), parseModeArg(mode));
             },
             async cp(src, dest, options) {
-                const srcPath = toFsPath(src);
-                const destPath = toFsPath(dest);
-                guardNpmMutation(srcPath);
-                guardNpmMutation(destPath);
-                const { nativeOpts, filter } = normalizeCpOptions(options);
-                if (filter !== null) {
-                    await checkCpPreflightAsync(srcPath, destPath, nativeOpts);
-                    await cpAsyncWithFilter(srcPath, destPath, nativeOpts, filter, { entries: 0, activeDirs: new Set() }, 0);
-                } else {
-                    await host.fsCpAsync(srcPath, destPath, nativeOpts);
-                }
+                await cpResolvedAsync(toFsPath(src), toFsPath(dest), normalizeCpOptions(options));
             },
             async truncate(path, len = 0) {
                 await host.fsTruncateAsync(toFsPath(path), validateNonNegInt(len ?? 0, "len"));
@@ -2044,6 +2099,297 @@
             }
         }, (err) => scheduleFsCallback(() => callback(err)));
     };
+
+    // Dispatch parsed arguments only. Keep user callbacks out of host promise
+    // reactions so an exception from a callback is never reported as I/O failure.
+    function dispatchFsOperation(syncOp, asyncOp, onReady, onError) {
+        if (hasFsPromises) {
+            let pending;
+            try {
+                pending = asyncOp();
+            } catch (err) {
+                scheduleFsCallback(() => onError(err));
+                return;
+            }
+            thenFsPromise(pending,
+                (value) => scheduleFsCallback(() => onReady(value)),
+                (err) => scheduleFsCallback(() => onError(err)));
+            return;
+        }
+        scheduleFsCallback(() => {
+            let value;
+            try {
+                value = syncOp();
+            } catch (err) {
+                onError(err);
+                return;
+            }
+            onReady(value);
+        });
+    }
+
+    function dispatchFsResult(callback, syncOp, asyncOp, format) {
+        dispatchFsOperation(syncOp, asyncOp, (value) => {
+            if (format === undefined) {
+                callback(null);
+                return;
+            }
+            let result;
+            try {
+                result = format(value);
+            } catch (err) {
+                callback(err);
+                return;
+            }
+            callback(null, result);
+        }, (err) => callback(err));
+    }
+
+    function callbackFd(fd) {
+        if (typeof fd !== "number") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "fd must be a number");
+        }
+        const issuedVirtual = fd >= firstVirtualFd && fd < nextVirtualFd;
+        if (!bootNumberIsSafeInteger(fd) || fd < 0 || (fd > 0x7fffffff && !issuedVirtual)) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "fd is out of range");
+        }
+        return fd;
+    }
+
+    function fsInteger(value, name, min, max) {
+        if (typeof value !== "number") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", `${name} must be a number`);
+        }
+        if (!bootNumberIsSafeInteger(value) || value < min || value > max) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", `${name} is out of range`);
+        }
+        return value;
+    }
+
+    function callbackPosition(value, length, allowBigInt) {
+        if (value === undefined || value === null || value === -1) return null;
+        if (allowBigInt && typeof value === "bigint") {
+            if (value === -1n) return null;
+            const max = hasFsPromises ? 0x7fff_ffff_ffff_ffffn : 0x1f_ffff_ffff_ffffn;
+            const span = length > 0 ? BigIntCtor(length) : 0n;
+            if (value < 0n || value > max || value + span > 0x7fff_ffff_ffff_ffffn) {
+                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "position is out of range");
+            }
+            return value;
+        }
+        return fsInteger(value, "position", 0, 0x1f_ffff_ffff_ffff);
+    }
+
+    function callbackView(buffer) {
+        const view = readViewSlice(buffer);
+        if (view === null) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "buffer must be an ArrayBufferView");
+        }
+        return view;
+    }
+
+    function callbackWriteSlice(buffer, offset, length) {
+        const view = callbackView(buffer);
+        const size = taByteLengthOf(view);
+        const start = fsInteger(offset ?? 0, "offset", 0, size);
+        const count = fsInteger(length ?? size - start, "length", 0, size - start);
+        // Do not consult the caller's view properties or TypedArray species.
+        return new makeUint8Array(taBufferOf(view), taByteOffsetOf(view) + start, count);
+    }
+
+    fsSyncFields.read = function read(fd, buffer, offset, length, position, callback) {
+        fd = callbackFd(fd);
+        const useOptions = arguments.length <= 4;
+        if (useOptions) {
+            let options;
+            if (arguments.length === 4) {
+                callback = length;
+                options = fsOptions(offset);
+            } else if (arguments.length === 3) {
+                callback = offset;
+                if (!bootArrayBufferIsView(buffer)) {
+                    options = fsOptions(buffer);
+                    buffer = ownOpt(options, "buffer");
+                    if (buffer === undefined) buffer = new Buffer(16384);
+                }
+            } else {
+                callback = buffer;
+                buffer = new Buffer(16384);
+            }
+            offset = options === undefined ? undefined : ownOpt(options, "offset");
+            length = options === undefined ? undefined : ownOpt(options, "length");
+            position = options === undefined ? undefined : ownOpt(options, "position");
+        }
+        const view = callbackView(buffer);
+        requireFsCallback(callback);
+        const start = fsInteger(offset ?? 0, "offset", 0, 0x1f_ffff_ffff_ffff);
+        const byteLength = taByteLengthOf(view);
+        // Node applies ToInt32 to length. Only the options overloads supply
+        // a default before coercion; null still becomes zero.
+        const size = (useOptions && length === undefined ? byteLength - start : length) | 0;
+        const pos = callbackPosition(position, size, true);
+        if (size === 0) {
+            scheduleFsCallback(() => callback(null, 0, buffer));
+            return;
+        }
+        if (byteLength === 0) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", "buffer is empty and cannot be written");
+        }
+        fsInteger(size, "length", 0, byteLength - start);
+        const slice = new makeUint8Array(taBufferOf(view), taByteOffsetOf(view) + start, size);
+        // The host must not write directly into shared memory. Stage the
+        // read in private bytes, then copy just the bytes read on this thread.
+        const shared = isSharedArrayBuffer(taBufferOf(slice));
+        const target = shared ? new makeUint8Array(size) : slice;
+        // The bridge carries BigInt offsets as decimal text, never as f64.
+        const big = typeof pos === "bigint";
+        dispatchFsOperation(
+            () => host.fsReadSync(fd, target, big ? bootProtos.NativeNumber(pos) : pos),
+            () => host.fsReadAsync(fd, target, big ? null : pos, big ? `${pos}` : undefined),
+            (count) => {
+                if (shared) typedArraySet(slice, new makeUint8Array(taBufferOf(target), 0, count));
+                callback(null, count, buffer);
+            },
+            (err) => callback(err, 0, buffer),
+        );
+    };
+
+    fsSyncFields.write = function write(fd, data, offset, length, position, callback) {
+        fd = callbackFd(fd);
+        const argc = arguments.length;
+        if (argc === 5) {
+            callback = position;
+            position = undefined;
+        } else if (argc === 4) {
+            callback = length;
+            length = undefined;
+        } else if (argc <= 3) {
+            callback = offset;
+            offset = undefined;
+        }
+        requireFsCallback(callback);
+        let bytes;
+        let pos;
+        if (typeof data === "string") {
+            pos = callbackPosition(offset, 0, false);
+            bytes = host.bufferDecode(data, fsTextEncoding(length));
+        } else {
+            if (argc === 4 && offset !== null && typeof offset === "object") {
+                const options = fsOptions(offset);
+                offset = ownOpt(options, "offset");
+                length = ownOpt(options, "length");
+                position = ownOpt(options, "position");
+            }
+            bytes = callbackWriteSlice(data, offset, length);
+            pos = callbackPosition(position, 0, false);
+            if (isSharedArrayBuffer(taBufferOf(bytes))) {
+                const snapshot = new makeUint8Array(taByteLengthOf(bytes));
+                typedArraySet(snapshot, bytes);
+                bytes = snapshot;
+            }
+        }
+        dispatchFsOperation(
+            () => host.fsWriteSync(fd, bytes, pos),
+            () => host.fsWriteAsync(fd, bytes, pos),
+            (count) => callback(null, count, data),
+            (err) => callback(err, 0, data),
+        );
+    };
+
+    function promisifyFsTransfer(operation, countKey) {
+        const custom = (...args) => new Promise((resolve, reject) => {
+            operation(...args, (err, count, buffer) => {
+                if (err !== null) {
+                    reject(err);
+                    return;
+                }
+                const result = { [countKey]: count, buffer };
+                // Prevent inherited `then` from intercepting resolution without
+                // changing the public object's prototype or its own keys.
+                objectDefineProperty(result, "then", { __proto__: null, value: undefined, configurable: true });
+                resolve(result);
+                delete result.then;
+            });
+        });
+        objectDefineProperty(operation, Symbol.for("nodejs.util.promisify.custom"), {
+            __proto__: null, value: custom, configurable: true,
+        });
+    }
+
+    promisifyFsTransfer(fsSyncFields.read, "bytesRead");
+    promisifyFsTransfer(fsSyncFields.write, "bytesWritten");
+
+    function defaultCloseCallback(err) {
+        if (err !== null) throw err;
+    }
+
+    fsSyncFields.close = function close(fd, callback = defaultCloseCallback) {
+        requireFsCallback(callback);
+        fd = callbackFd(fd);
+        dispatchFsResult(callback, () => host.fsCloseSync(fd), () => host.fsCloseAsync(fd));
+    };
+    fsSyncFields.fstat = function fstat(fd, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        requireFsCallback(shifted.callback);
+        fd = callbackFd(fd);
+        validateFstatOptions(shifted.middle);
+        dispatchFsResult(shifted.callback, () => host.fsFstatSync(fd), () => host.fsFstatAsync(fd), (raw) => new Stats(raw));
+    };
+    fsSyncFields.fsync = function fsync(fd, callback) {
+        requireFsCallback(callback);
+        fd = callbackFd(fd);
+        dispatchFsResult(callback, () => host.fsFsyncSync(fd), () => host.fsFsyncAsync(fd));
+    };
+    function truncateLength(value) {
+        return Math.max(0, fsInteger(value === undefined ? 0 : value, "len", -0x1f_ffff_ffff_ffff, 0x1f_ffff_ffff_ffff));
+    }
+    fsSyncFields.ftruncate = function ftruncate(fd, len, callback) {
+        const shifted = shiftOptional(len, callback);
+        requireFsCallback(shifted.callback);
+        fd = callbackFd(fd);
+        const size = truncateLength(shifted.middle);
+        dispatchFsResult(shifted.callback, () => host.fsFtruncateSync(fd, size), () => host.fsFtruncateAsync(fd, size));
+    };
+    fsSyncFields.truncate = function truncate(path, len, callback) {
+        const shifted = shiftOptional(len, callback);
+        const resolved = resolveCallbackPath(shifted.callback, path);
+        const size = truncateLength(shifted.middle);
+        dispatchFsResult(shifted.callback, () => host.fsTruncateSync(resolved, size), () => host.fsTruncateAsync(resolved, size));
+    };
+    fsSyncFields.symlink = function symlink(target, path, type, callback) {
+        const shifted = shiftOptional(type, callback);
+        const resolvedPath = resolveCallbackPath(shifted.callback, path);
+        const resolvedTarget = toFsPath(target);
+        const kind = shifted.middle ?? undefined;
+        if (kind !== undefined && kind !== "dir" && kind !== "file" && kind !== "junction") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", "type must be 'dir', 'file', or 'junction'");
+        }
+        dispatchFsResult(shifted.callback,
+            () => host.fsSymlinkSync(resolvedTarget, resolvedPath, kind),
+            () => host.fsSymlinkAsync(resolvedTarget, resolvedPath, kind));
+    };
+    fsSyncFields.readlink = function readlink(path, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        const resolved = resolveCallbackPath(shifted.callback, path);
+        const encoding = readlinkEncoding(shifted.middle);
+        dispatchFsResult(shifted.callback, () => host.fsReadlinkSync(resolved), () => host.fsReadlinkAsync(resolved),
+            (target) => formatReadlinkTarget(target, encoding));
+    };
+    fsSyncFields.chmod = function chmod(path, mode, callback) {
+        const resolved = resolveCallbackPath(callback, path);
+        const parsedMode = parseModeArg(mode);
+        dispatchFsResult(callback, () => host.fsChmodSync(resolved, parsedMode), () => host.fsChmodAsync(resolved, parsedMode));
+    };
+    fsSyncFields.cp = function cp(src, dest, options, callback) {
+        const shifted = shiftOptional(options, callback);
+        const resolvedSrc = resolveCallbackPath(shifted.callback, src);
+        const resolvedDest = toFsPath(dest);
+        const parsed = validateCpCallbackOptions(shifted.middle);
+        dispatchFsResult(shifted.callback,
+            () => cpResolvedSync(resolvedSrc, resolvedDest, parsed),
+            () => cpResolvedAsync(resolvedSrc, resolvedDest, parsed));
+    };
+
     fsSyncFields.readdir = function readdir(path, options, callback) {
         const shifted = shiftOptional(options, callback);
         const resolved = resolveCallbackPath(shifted.callback, path);

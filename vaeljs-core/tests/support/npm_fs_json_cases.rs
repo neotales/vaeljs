@@ -21,6 +21,12 @@ fn npm_virtual_fs_is_confined_and_read_only() {
                 r#"
                 const fs = require("node:fs");
                 const path = require("node:path");
+                for (const name of ["read", "write", "close", "fstat", "fsync", "ftruncate",
+                    "truncate", "symlink", "readlink", "chmod", "cp"]) {
+                    if (typeof fs[name] !== "function" || fs[name] !== Vael.getBuiltInModule("node:fs")[name]) {
+                        throw new Error("missing or inconsistent CommonJS fs export: " + name);
+                    }
+                }
                 if (__filename !== module.filename || module.id !== __filename ||
                     require.cache[__filename] !== module || !Object.keys(require.cache).includes(__filename)) {
                     throw new Error("inconsistent CommonJS filename or cache key");

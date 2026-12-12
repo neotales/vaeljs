@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as promises from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 const root = import.meta.dirname ?? dirname(fileURLToPath(import.meta.url));
 const asset = join(root, "data", "nested", "message.txt");
@@ -69,7 +70,38 @@ try {
 }
 await rejects("EBADF", () => fs.fstatSync(fd));
 const callbackFd = await callback(fs.open, asset, "r");
-fs.closeSync(callbackFd);
+try {
+    const read = promisify(fs.read);
+    check((await callback(fs.fstat, callbackFd)).size === 5, "callback virtual fstat");
+    const first = await read(callbackFd, { buffer: new Uint8Array(2) });
+    check(first.bytesRead === 2 && String.fromCharCode(...first.buffer) === "he", "callback virtual first read");
+    const positioned = await read(callbackFd, { buffer: new Uint8Array(2), position: 0n });
+    check(positioned.bytesRead === 2 && String.fromCharCode(...positioned.buffer) === "he", "callback virtual positional read");
+    const tail = await read(callbackFd, { position: -1 });
+    check(tail.bytesRead === 3 && tail.buffer.toString("utf8", 0, 3) === "llo", "callback virtual cursor unchanged");
+    check((await read(callbackFd)).bytesRead === 0, "callback virtual EOF");
+    await callback(fs.fsync, callbackFd);
+    await rejects("EROFS", () => callback(fs.write, callbackFd, "no"));
+    await rejects("EROFS", () => callback(fs.ftruncate, callbackFd));
+} finally {
+    await callback(fs.close, callbackFd);
+}
+await new Promise((resolve, reject) => {
+    let returned = false;
+    fs.read(callbackFd, bytes, (error, count, original) => {
+        try {
+            check(returned && error?.code === "EBADF", "closed issued fd reports async EBADF");
+            check(count === 0 && original === bytes, "closed issued fd preserves callback arguments");
+            resolve();
+        } catch (failure) {
+            reject(failure);
+        }
+    });
+    returned = true;
+});
+const noCallbackFd = fs.openSync(asset);
+check(fs.close(noCallbackFd) === undefined, "close without callback");
+await rejects("EBADF", () => callback(fs.fstat, noCallbackFd));
 const handle = await promises.open(asset, 0); // O_RDONLY
 try {
     check((await handle.stat()).isFile() && await handle.readFile("utf8") === "hello", "promise FileHandle read");
@@ -94,6 +126,11 @@ Object.defineProperty(Object.prototype, "then", {
 let snapshot;
 try {
     snapshot = await promises.open(asset);
+    for (const recursive of [false, true]) {
+        const listing = await callback(fs.readdir, join(root, "data"), { recursive });
+        check(listing?.join(",") === (recursive ? "nested,nested/message.txt" : "nested"),
+            "async npm readdir ignores inherited then");
+    }
 } finally {
     delete Object.prototype.then;
 }
@@ -113,12 +150,17 @@ for (const operation of [
     () => promises.copyFile("missing-source", missing),
     () => promises.cp("missing-source", missing),
     () => promises.cp(asset, missing, { filter: () => { throw new Error("filter ran"); } }),
+    () => callback(fs.cp, asset, missing, { filter: () => { throw new Error("filter ran"); } }),
     () => fs.truncateSync(asset),
+    () => callback(fs.truncate, asset),
     () => promises.chmod(asset, 0o777),
+    () => callback(fs.chmod, asset, 0o777),
     () => callback(fs.utimes, asset, 0, 0),
     () => promises.symlink("target", missing),
+    () => callback(fs.symlink, "target", missing),
     () => fs.openSync(asset, "r+"),
     () => callback(fs.open, missing, 0x40), // O_CREAT
     () => promises.open(asset, "a"),
 ]) await rejects("EROFS", operation);
+await rejects("EINVAL", () => callback(fs.readlink, asset));
 check(await promises.readFile(asset, "utf8") === "hello", "mutations left content intact");

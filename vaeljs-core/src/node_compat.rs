@@ -1200,6 +1200,30 @@ impl From<vaeljs_node_core::fs::FileInfo> for StatDto {
 }
 
 #[derive(Serialize)]
+struct AsyncFsResult<T>(T);
+
+impl<'s, T: Serialize> deno_core::ToV8<'s> for AsyncFsResult<T> {
+    type Error = NodeOpError;
+
+    fn to_v8<'i>(
+        self,
+        scope: &mut v8::PinScope<'s, 'i>,
+    ) -> Result<v8::Local<'s, v8::Value>, Self::Error> {
+        let failure =
+            || NodeOpError::new("Error", Some("EIO"), "cannot transfer filesystem result");
+        let value = deno_core::serde_v8::to_v8(scope, self).map_err(|_| failure())?;
+        let object = v8::Local::<v8::Object>::try_from(value).map_err(|_| failure())?;
+        let key = v8::String::new(scope, "then").ok_or_else(failure)?;
+        let undefined = v8::undefined(scope);
+        // A host promise must not assimilate an inherited guest `then`.
+        if object.create_data_property(scope, key.into(), undefined.into()) != Some(true) {
+            return Err(failure());
+        }
+        Ok(value)
+    }
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DirEntryDto {
     name: String,
@@ -2417,6 +2441,7 @@ fn op_node_fs_read_sync<'s, 'i>(
         ));
     }
     let length = view.byte_length();
+    validate_read_position(pos, length)?;
     let offset = view.byte_offset();
     let mut buf = Vec::new();
     buf.try_reserve_exact(length).map_err(|_| {
@@ -2625,34 +2650,36 @@ async fn op_node_fs_write_file_async(
 }
 
 #[op2]
-#[serde]
+#[scoped]
 async fn op_node_fs_stat_async(
     #[string] path: String,
     follow: bool,
-) -> Result<StatDto, NodeOpError> {
+) -> Result<AsyncFsResult<StatDto>, NodeOpError> {
     run_blocking(move || {
         let info = if follow {
             stat(path).map_err(NodeOpError::from_fs)?
         } else {
             lstat(path).map_err(NodeOpError::from_fs)?
         };
-        Ok(StatDto::from(info))
+        Ok(AsyncFsResult(StatDto::from(info)))
     })
     .await
 }
 
 #[op2]
-#[serde]
-async fn op_node_fs_readdir_async(#[string] path: String) -> Result<Vec<DirEntryDto>, NodeOpError> {
-    run_blocking(move || map_readdir_entries(&path)).await
+#[scoped]
+async fn op_node_fs_readdir_async(
+    #[string] path: String,
+) -> Result<AsyncFsResult<Vec<DirEntryDto>>, NodeOpError> {
+    run_blocking(move || map_readdir_entries(&path).map(AsyncFsResult)).await
 }
 
 #[op2]
-#[serde]
+#[scoped]
 async fn op_node_fs_readdir_recursive_async(
     #[string] path: String,
-) -> Result<Vec<RecursiveDirEntryDto>, NodeOpError> {
-    run_blocking(move || map_readdir_recursive(&path)).await
+) -> Result<AsyncFsResult<Vec<RecursiveDirEntryDto>>, NodeOpError> {
+    run_blocking(move || map_readdir_recursive(&path).map(AsyncFsResult)).await
 }
 
 #[op2]
@@ -2848,6 +2875,19 @@ fn op_node_fs_open_async<'s, 'i>(
     Ok(promise.into())
 }
 
+fn validate_read_position(position: Option<u64>, len: usize) -> Result<(), NodeOpError> {
+    if position.is_some_and(|pos| {
+        pos.checked_add(len as u64)
+            .is_none_or(|end| end > i64::MAX as u64)
+    }) {
+        return Err(NodeOpError::range_err(
+            Some("ERR_OUT_OF_RANGE"),
+            "position is out of range",
+        ));
+    }
+    Ok(())
+}
+
 #[op2]
 #[number]
 async fn op_node_fs_read_async(
@@ -2855,10 +2895,17 @@ async fn op_node_fs_read_async(
     fd: f64,
     #[buffer] mut target: JsBuffer,
     position: Option<f64>,
+    #[string] big_position: Option<String>,
 ) -> Result<usize, NodeOpError> {
     let fd = parse_nonneg_u32(fd, "fd")?;
-    let pos = parse_opt_nonneg_u64(position, "position")?;
+    let pos = match big_position {
+        Some(text) => Some(text.parse::<u64>().map_err(|_| {
+            NodeOpError::range_err(Some("ERR_OUT_OF_RANGE"), "position is out of range")
+        })?),
+        None => parse_opt_nonneg_u64(position, "position")?,
+    };
     let max_len = target.len();
+    validate_read_position(pos, max_len)?;
     let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
 
     let data = run_blocking(move || {
@@ -2915,11 +2962,11 @@ async fn op_node_fs_close_async(state: Rc<RefCell<OpState>>, fd: f64) -> Result<
 }
 
 #[op2]
-#[serde]
+#[scoped]
 async fn op_node_fs_fstat_async(
     state: Rc<RefCell<OpState>>,
     fd: f64,
-) -> Result<StatDto, NodeOpError> {
+) -> Result<AsyncFsResult<StatDto>, NodeOpError> {
     let fd = parse_nonneg_u32(fd, "fd")?;
     let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
     run_blocking(move || {
@@ -2928,6 +2975,7 @@ async fn op_node_fs_fstat_async(
             .table
             .fstat(fd)
             .map(StatDto::from)
+            .map(AsyncFsResult)
             .map_err(NodeOpError::from_fs)
     })
     .await
@@ -5675,17 +5723,28 @@ const FS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("openSync"),
     ascii_str!("open"),
     ascii_str!("readSync"),
+    ascii_str!("read"),
     ascii_str!("writeSync"),
+    ascii_str!("write"),
     ascii_str!("closeSync"),
+    ascii_str!("close"),
     ascii_str!("fstatSync"),
+    ascii_str!("fstat"),
     ascii_str!("fsyncSync"),
+    ascii_str!("fsync"),
     ascii_str!("ftruncateSync"),
+    ascii_str!("ftruncate"),
     ascii_str!("truncateSync"),
+    ascii_str!("truncate"),
     ascii_str!("accessSync"),
     ascii_str!("symlinkSync"),
+    ascii_str!("symlink"),
     ascii_str!("readlinkSync"),
+    ascii_str!("readlink"),
     ascii_str!("chmodSync"),
+    ascii_str!("chmod"),
     ascii_str!("cpSync"),
+    ascii_str!("cp"),
     ascii_str!("createReadStream"),
     ascii_str!("createWriteStream"),
     ascii_str!("watch"),
@@ -6893,7 +6952,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
             }}
             throw new TypeError("flags must be a string or non-negative integer");
         }},
-        fsReadAsync: (fd, targetView, pos) => ops.op_node_fs_read_async(fd, rejectSab(targetView), pos),
+        fsReadAsync: (fd, targetView, pos, bigPos) => ops.op_node_fs_read_async(fd, rejectSab(targetView), pos, bigPos),
         fsWriteAsync: (fd, dataView, pos) => ops.op_node_fs_write_async(fd, rejectSab(dataView), pos),
         fsCloseAsync: ops.op_node_fs_close_async,
         fsFstatAsync: ops.op_node_fs_fstat_async,
