@@ -36,18 +36,19 @@ fn forwards_script_arguments_without_reparsing() {
             String::from_utf8_lossy(&output.stderr)
         );
         let stdout = String::from_utf8(output.stdout).unwrap();
-        let entry = match args[0] {
-            "-e" => "[eval]".to_owned(),
-            "--" => dir.path().join(args[1]).to_string_lossy().into_owned(),
-            entry => dir.path().join(entry).to_string_lossy().into_owned(),
-        };
-        assert_eq!(
-            stdout.trim(),
-            format!(
-                "[{},{}",
-                serde_json::to_string(&entry).unwrap(),
-                &expected[1..]
-            )
-        );
+        let argv: Vec<String> = serde_json::from_str(stdout.trim()).unwrap();
+        let expected_tail: Vec<String> = serde_json::from_str(expected).unwrap();
+        assert_eq!(&argv[1..], expected_tail);
+        if args[0] == "-e" {
+            assert_eq!(argv[0], "[eval]");
+        } else {
+            let entry = if args[0] == "--" { args[1] } else { args[0] };
+            let path = std::path::Path::new(&argv[0]);
+            assert!(path.is_absolute(), "{path:?}");
+            assert_eq!(
+                path.canonicalize().unwrap(),
+                dir.path().join(entry).canonicalize().unwrap()
+            );
+        }
     }
 }
