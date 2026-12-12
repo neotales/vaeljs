@@ -3,8 +3,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#define OK(call) do { int status = (call); if (status) { \
-    fprintf(stderr, "%s:%d: %s -> %d\n", __FILE__, __LINE__, #call, status); abort(); \
+#define OK(call) do { int vael_ok_status = (call); if (vael_ok_status) { \
+    fprintf(stderr, "%s:%d: %s -> %d\n", __FILE__, __LINE__, #call, vael_ok_status); abort(); \
 } } while (0)
 #define METHOD(name, callback) { name, NULL, callback, NULL, NULL, NULL, 0, NULL }
 
