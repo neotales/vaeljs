@@ -1,6 +1,7 @@
 import test from "vael:test";
 import assert from "vael:assert";
 import { Buffer } from "node:buffer";
+import * as fsNamespace from "node:fs";
 import fs, {
     access,
     accessSync,
@@ -9,6 +10,7 @@ import fs, {
     lstat,
     mkdir,
     mkdtemp,
+    read,
     readFile,
     readdir,
     readdirSync,
@@ -27,6 +29,7 @@ import fs, {
 import fsp from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
+import process from "node:process";
 import { clearTimeout, setTimeout as delay } from "node:timers";
 import { promisify } from "node:util";
 
@@ -41,6 +44,21 @@ function callbackValue(fn, args) {
             if (err) reject(err);
             else resolve(value);
         });
+    });
+}
+
+function callbackArgs(fn, ...args) {
+    return new Promise((resolve, reject) => {
+        let returned = false;
+        const result = fn(...args, (...values) => {
+            if (!returned) reject(new Error("callback ran synchronously"));
+            else {
+                Object.defineProperty(values, "then", { __proto__: null, value: undefined });
+                resolve(values);
+            }
+        });
+        returned = true;
+        assert.strictEquals(result, undefined);
     });
 }
 
@@ -432,6 +450,233 @@ test("node:fs callback throw is not delivered again as an fs error", async () =>
         assert.ok(!errorCalls.some((call) => call.err && call.err.message === "user-callback-throw"));
     } finally {
         globalThis.queueMicrotask = previous;
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("node:fs callback read overloads, byte views, and descriptor cursor", async () => {
+    for (const mod of [fs, Vael.getBuiltInModule("node:fs"), process.getBuiltinModule("node:fs")]) {
+        for (const name of ["read", "write", "close", "fstat", "fsync", "ftruncate",
+            "truncate", "symlink", "readlink", "chmod", "cp"]) {
+            assert.strictEquals(typeof fsNamespace[name], "function", name);
+            assert.strictEquals(mod[name], fsNamespace[name], name);
+        }
+    }
+    assert.strictEquals(read, fs.read);
+    assert.strictEquals(typeof read[promisify.custom], "function");
+    const root = fs.mkdtempSync(join(tmpdir(), "vaeljs-fs-read-"));
+    try {
+        const path = join(root, "data");
+        fs.writeFileSync(path, "abcdefghi");
+        const fd = fs.openSync(path, "r");
+        const buffer = Buffer.alloc(4);
+        try {
+            const [err, n, same] = await callbackArgs(read, fd, buffer, 1, 2, null);
+            assert.strictEquals(err, null);
+            assert.strictEquals(n, 2);
+            assert.strictEquals(same, buffer);
+            assert.strictEquals(buffer.toString(), "\0ab\0");
+
+            const backing = new Uint8Array(6).fill(0x2e);
+            const view = new DataView(backing.buffer, 1, 4);
+            const positional = await callbackArgs(read, fd, view, { offset: 1, length: 2, position: 4n });
+            assert.strictEquals(positional[0], null);
+            assert.strictEquals(positional[1], 2);
+            assert.strictEquals(positional[2], view);
+            assert.strictEquals(Buffer.from(backing).toString(), "..ef..");
+
+            const typed = new Uint16Array(2);
+            const sequential = await callbackArgs(read, fd, { buffer: typed, length: 2, position: -1n });
+            assert.strictEquals(sequential[0], null);
+            assert.strictEquals(sequential[1], 2);
+            assert.strictEquals(sequential[2], typed);
+            assert.strictEquals(Buffer.from(typed.buffer).toString(), "cd\0\0");
+
+            const defaulted = await callbackArgs(read, fd, { position: 0, length: 1 });
+            assert.strictEquals(defaulted[0], null);
+            assert.strictEquals(defaulted[1], 1);
+            assert.strictEquals(defaulted[2].length, 16384);
+            assert.strictEquals(defaulted[2][0], 0x61);
+
+            const far = await callbackArgs(read, fd, buffer, { position: 9007199254740993n });
+            assert.strictEquals(far[0], null);
+            assert.strictEquals(far[1], 0);
+            assert.strictEquals((await callbackArgs(read, fd, buffer, { length: 0 }))[1], 0);
+            assert.strictEquals((await callbackArgs(read, fd, Buffer.alloc(1)))[2][0], 0x65);
+            const tail = await callbackArgs(read, fd);
+            assert.strictEquals(tail[0], null);
+            assert.strictEquals(tail[1], 4);
+            assert.ok(Buffer.isBuffer(tail[2]));
+            assert.strictEquals(tail[2].length, 16384);
+            assert.strictEquals(tail[2].toString("utf8", 0, 4), "fghi");
+            assert.strictEquals((await callbackArgs(read, fd))[1], 0);
+
+            const result = await promisify(read)(fd, buffer, { position: 0, length: 3 });
+            assert.strictEquals(result.bytesRead, 3);
+            assert.strictEquals(result.buffer, buffer);
+            assert.strictEquals(buffer.toString("utf8", 0, 3), "abc");
+
+            if (typeof SharedArrayBuffer === "function") {
+                const shared = new Uint8Array(new SharedArrayBuffer(2));
+                const [error, count, original] = await callbackArgs(read, fd, shared, { position: 0 });
+                assert.strictEquals(error, null);
+                assert.strictEquals(count, 2);
+                assert.strictEquals(original, shared);
+                assert.strictEquals(shared[1], 0x62);
+            }
+
+            const badReads = [
+                ["ERR_INVALID_ARG_TYPE", () => read(fd, buffer, {}, false)],
+                ["ERR_INVALID_ARG_TYPE", (cb) => read("3", cb)],
+                ["ERR_INVALID_ARG_TYPE", (cb) => read(fd, { buffer: new ArrayBuffer(4) }, cb)],
+                ["ERR_OUT_OF_RANGE", (cb) => read(-1, cb)],
+                ["ERR_OUT_OF_RANGE", (cb) => read(1.5, cb)],
+                ["ERR_OUT_OF_RANGE", (cb) => read(fd, buffer, 5, 1, null, cb)],
+                ["ERR_OUT_OF_RANGE", (cb) => read(fd, buffer, { offset: 1, length: 4 }, cb)],
+                ["ERR_OUT_OF_RANGE", (cb) => read(fd, buffer, { length: -1 }, cb)],
+                ["ERR_OUT_OF_RANGE", (cb) => read(fd, buffer, { position: 2n ** 63n }, cb)],
+                ["ERR_OUT_OF_RANGE", (cb) => read(fd, buffer, { position: Number.MAX_SAFE_INTEGER + 1 }, cb)],
+                ["ERR_INVALID_ARG_TYPE", (cb) => read(fd, buffer, { position: "0" }, cb)],
+            ];
+            for (const [code, run] of badReads) expectCode(assertSyncThrow(run), code);
+        } finally {
+            await callbackValue(fs.close, [fd]);
+        }
+        const [error, count, original] = await callbackArgs(read, fd, buffer);
+        expectCode(error, "EBADF");
+        assert.strictEquals(count, 0);
+        assert.strictEquals(original, buffer);
+        expectCode((await callbackArgs(fs.close, fd))[0], "EBADF");
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("node:fs sibling callbacks dispatch native operations and preserve arguments", async () => {
+    const root = fs.mkdtempSync(join(tmpdir(), "vaeljs-fs-siblings-"));
+    try {
+        const path = join(root, "data");
+        const fd = fs.openSync(path, "w+");
+        const input = Buffer.from("_BC_");
+        try {
+            assert.strictEquals(typeof fs.write[promisify.custom], "function");
+            assert.strictEquals((await callbackArgs(fs.write, fd, "a"))[1], 1);
+            const positioned = await callbackArgs(fs.write, fd, input, { offset: 1, length: 2, position: 2 });
+            assert.strictEquals(positioned[0], null);
+            assert.strictEquals(positioned[1], 2);
+            assert.strictEquals(positioned[2], input);
+            assert.strictEquals((await callbackArgs(fs.write, fd, Buffer.from("!")))[1], 1);
+            assert.strictEquals((await callbackArgs(fs.write, fd, input, 1, 1, 4))[1], 1);
+            assert.strictEquals((await callbackArgs(fs.write, fd, input, 1))[1], 3);
+            assert.strictEquals((await callbackArgs(fs.write, fd, input, 1, 1))[1], 1);
+            assert.strictEquals((await callbackArgs(fs.write, fd, "z", 3))[1], 1);
+            const result = await promisify(fs.write)(fd, "7879", 4, "hex");
+            assert.strictEquals(result.bytesWritten, 2);
+            assert.strictEquals(result.buffer, "7879");
+            assert.strictEquals(fs.readFileSync(path, "utf8"), "a!Bzxy");
+            const viewResult = await promisify(fs.write)(fd, input, { offset: 1, length: 1, position: 0 });
+            assert.strictEquals(viewResult.bytesWritten, 1);
+            assert.strictEquals(viewResult.buffer, input);
+            assert.strictEquals(fs.readFileSync(path, "utf8"), "B!Bzxy");
+            assert.strictEquals((await callbackArgs(fs.fsync, fd)).length, 1);
+            assert.strictEquals((await callbackValue(fs.fstat, [fd, {}])).size, 6);
+            await callbackValue(fs.ftruncate, [fd, 2]);
+            assert.strictEquals((await callbackValue(fs.fstat, [fd])).size, 2);
+            await callbackValue(fs.ftruncate, [fd]);
+            assert.strictEquals(fs.fstatSync(fd).size, 0);
+        } finally {
+            await callbackValue(fs.close, [fd]);
+        }
+        const [err, count, original] = await callbackArgs(fs.write, fd, input);
+        expectCode(err, "EBADF");
+        assert.strictEquals(count, 0);
+        assert.strictEquals(original, input);
+        expectCode((await callbackArgs(fs.fstat, fd))[0], "EBADF");
+
+        fs.writeFileSync(path, "abcd");
+        const copy = join(root, "copy");
+        const filtered = join(root, "filtered");
+        await callbackValue(fs.cp, [path, copy]);
+        let filterCalled = false;
+        await callbackValue(fs.cp, [path, filtered, { async filter(src, dest) {
+            filterCalled = true;
+            return src === path && dest === filtered;
+        } }]);
+        assert.strictEquals(filterCalled, true);
+        assert.strictEquals(fs.readFileSync(copy, "utf8"), "abcd");
+        assert.strictEquals(fs.readFileSync(filtered, "utf8"), "abcd");
+        await callbackValue(fs.truncate, [copy, 2]);
+        assert.strictEquals(fs.readFileSync(copy, "utf8"), "ab");
+        await callbackValue(fs.truncate, [copy]);
+        assert.strictEquals(fs.statSync(copy).size, 0);
+        await callbackValue(fs.chmod, [path, "600"]);
+        if (process.platform !== "win32") assert.strictEquals(fs.statSync(path).mode & 0o777, 0o600);
+
+        const link = join(root, "link");
+        try {
+            await callbackValue(fs.symlink, [path, link, "file"]);
+            assert.strictEquals(await callbackValue(fs.readlink, [link]), path);
+            const raw = await callbackValue(fs.readlink, [link, { encoding: "buffer" }]);
+            assert.ok(Buffer.isBuffer(raw));
+            assert.strictEquals(raw.toString(), path);
+        } catch (error) {
+            // Windows may require developer mode or elevation to create links.
+            if (process.platform !== "win32" || !["EPERM", "EACCES"].includes(error.code)) throw error;
+        }
+        for (const run of [
+            () => fs.fstat(fd), () => fs.fsync(fd), () => fs.ftruncate(fd),
+            () => fs.truncate(path), () => fs.symlink(path, link),
+            () => fs.readlink(link), () => fs.chmod(path, 0o600), () => fs.cp(path, copy),
+        ]) assertMissingCallback(run);
+        expectCode(assertSyncThrow((cb) => fs.ftruncate(fd, "2", cb)), "ERR_INVALID_ARG_TYPE");
+        expectCode(assertSyncThrow((cb) => fs.symlink(path, link, "bad", cb)), "ERR_INVALID_ARG_VALUE");
+        expectCode(assertSyncThrow((cb) => fs.readlink(link, "invalid-encoding", cb)), "ERR_UNKNOWN_ENCODING");
+        expectCode(assertSyncThrow((cb) => fs.cp(path, copy, { filter: true }, cb)), "ERR_INVALID_ARG_TYPE");
+        expectCode(assertSyncThrow((cb) => fs.cp(path, copy, { recursive: "yes" }, cb)), "ERR_INVALID_ARG_TYPE");
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("node:fs callback options and results ignore inherited properties", async () => {
+    const root = fs.mkdtempSync(join(tmpdir(), "vaeljs-fs-options-"));
+    try {
+        const path = join(root, "data");
+        fs.writeFileSync(path, "fixture");
+        const tree = join(root, "tree");
+        const copy = join(root, "copy");
+        fs.mkdirSync(tree);
+        fs.writeFileSync(join(tree, "entry"), "copy me");
+        const fd = fs.openSync(path, "r");
+        const readAsync = promisify(read);
+        let touched = false;
+        const inherited = () => {
+            touched = true;
+            throw new Error("inherited property consulted");
+        };
+        try {
+            Object.defineProperty(Object.prototype, "offset", { configurable: true, get: inherited });
+            Object.defineProperty(Object.prototype, "then", { configurable: true, get: inherited });
+            Object.defineProperty(Object.prototype, "size", { configurable: true, set: inherited });
+            Object.defineProperty(Object.prototype, "force", { configurable: true, get: inherited });
+            const result = await readAsync(fd, Buffer.alloc(2), { length: 2 });
+            assert.strictEquals(result.buffer.toString(), "fi");
+            assert.strictEquals(result.bytesRead, 2);
+            const [err, stats] = await callbackArgs(fs.fstat, fd);
+            assert.strictEquals(err, null);
+            assert.strictEquals(stats.size, 7);
+            const [copyError] = await callbackArgs(fs.cp, tree, copy, { recursive: true, filter: () => true });
+            assert.strictEquals(copyError, null);
+        } finally {
+            delete Object.prototype.offset;
+            delete Object.prototype.then;
+            delete Object.prototype.size;
+            delete Object.prototype.force;
+            fs.closeSync(fd);
+        }
+        assert.strictEquals(touched, false);
+        assert.strictEquals(fs.readFileSync(join(copy, "entry"), "utf8"), "copy me");
+    } finally {
         fs.rmSync(root, { recursive: true, force: true });
     }
 });

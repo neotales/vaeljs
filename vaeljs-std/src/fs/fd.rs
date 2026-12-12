@@ -7,6 +7,8 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Write as _};
+#[cfg(windows)]
+use std::io::{Seek as _, SeekFrom};
 use std::path::Path;
 
 use crate::fs::error::{FsError, map_io_error};
@@ -18,6 +20,19 @@ pub const MAX_OPEN_FDS: usize = 256;
 
 /// Lowest virtual file descriptor number (`0`, `1`, `2` stay reserved for stdio).
 pub const FIRST_VIRTUAL_FD: u32 = 3;
+
+#[cfg(windows)]
+fn with_preserved_cursor<T>(
+    mut file: &File,
+    operation: impl FnOnce(&File) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    // Windows FileExt position-based operations also move the file cursor.
+    // FdTable has exclusive access to the entry during both the I/O and restore.
+    let cursor = file.stream_position()?;
+    let result = operation(file);
+    let restored = file.seek(SeekFrom::Start(cursor));
+    result.and_then(|value| restored.map(|_| value))
+}
 
 /// Open for reading only.
 pub const O_RDONLY: u32 = 0;
@@ -135,15 +150,11 @@ impl FdTable {
     }
 
     fn get(&self, fd: u32) -> Result<&FdEntry, FsError> {
-        self.entries.get(&fd).ok_or(FsError::InvalidArgument {
-            reason: "bad file descriptor",
-        })
+        self.entries.get(&fd).ok_or(FsError::BadResource)
     }
 
     fn get_mut(&mut self, fd: u32) -> Result<&mut FdEntry, FsError> {
-        self.entries.get_mut(&fd).ok_or(FsError::InvalidArgument {
-            reason: "bad file descriptor",
-        })
+        self.entries.get_mut(&fd).ok_or(FsError::BadResource)
     }
 
     /// Opens `path` according to `flags` and `mode` (POSIX creation mode) and
@@ -257,9 +268,7 @@ impl FdTable {
     ) -> Result<usize, FsError> {
         let entry = self.get_mut(fd)?;
         if !entry.readable {
-            return Err(FsError::InvalidArgument {
-                reason: "file descriptor is not open for reading",
-            });
+            return Err(FsError::BadResource);
         }
         if let Some(pos) = position {
             #[cfg(unix)]
@@ -270,7 +279,8 @@ impl FdTable {
             #[cfg(windows)]
             {
                 use std::os::windows::fs::FileExt;
-                return entry.file.seek_read(buf, pos).map_err(map_io_error);
+                return with_preserved_cursor(&entry.file, |file| file.seek_read(buf, pos))
+                    .map_err(map_io_error);
             }
         }
         entry.file.read(buf).map_err(map_io_error)
@@ -281,9 +291,7 @@ impl FdTable {
     pub fn write(&mut self, fd: u32, data: &[u8], position: Option<u64>) -> Result<usize, FsError> {
         let entry = self.get_mut(fd)?;
         if !entry.writable {
-            return Err(FsError::InvalidArgument {
-                reason: "file descriptor is not open for writing",
-            });
+            return Err(FsError::BadResource);
         }
         if let Some(pos) = position
             && !entry.append
@@ -296,7 +304,8 @@ impl FdTable {
             #[cfg(windows)]
             {
                 use std::os::windows::fs::FileExt;
-                return entry.file.seek_write(data, pos).map_err(map_io_error);
+                return with_preserved_cursor(&entry.file, |file| file.seek_write(data, pos))
+                    .map_err(map_io_error);
             }
         }
         entry.file.write(data).map_err(map_io_error)
@@ -319,9 +328,7 @@ impl FdTable {
     pub fn ftruncate(&mut self, fd: u32, len: u64) -> Result<(), FsError> {
         let entry = self.get_mut(fd)?;
         if !entry.writable {
-            return Err(FsError::InvalidArgument {
-                reason: "file descriptor is not open for writing",
-            });
+            return Err(FsError::BadResource);
         }
         entry.file.set_len(len).map_err(map_io_error)
     }
@@ -346,9 +353,7 @@ impl FdTable {
     /// Closes `fd` and releases its slot in the descriptor table.
     pub fn close(&mut self, fd: u32) -> Result<(), FsError> {
         if self.entries.remove(&fd).is_none() {
-            return Err(FsError::InvalidArgument {
-                reason: "bad file descriptor",
-            });
+            return Err(FsError::BadResource);
         }
         Ok(())
     }
@@ -385,7 +390,7 @@ mod tests {
 
         assert_eq!(
             table.close(fd3).unwrap_err().code(),
-            FsErrorCode::InvalidArgument
+            FsErrorCode::BadResource
         );
     }
 
@@ -400,16 +405,18 @@ mod tests {
 
         assert_eq!(table.write(fd, b"abcdef", None).unwrap(), 6);
         assert_eq!(table.write(fd, b"XY", Some(2)).unwrap(), 2);
+        assert_eq!(table.write(fd, b"g", None).unwrap(), 1);
 
-        let mut buf = [0u8; 6];
+        let mut buf = [0u8; 7];
         let n = table.read(fd, &mut buf, Some(0)).unwrap();
-        assert_eq!(n, 6);
-        assert_eq!(&buf, b"abXYef");
+        assert_eq!(n, 7);
+        assert_eq!(&buf, b"abXYefg");
+        assert_eq!(table.read(fd, &mut buf, None).unwrap(), 0);
 
         table.fsync(fd).unwrap();
         let st = table.fstat(fd).unwrap();
         assert!(st.is_file);
-        assert_eq!(st.size, 6);
+        assert_eq!(st.size, 7);
 
         table.ftruncate(fd, 3).unwrap();
         let st2 = table.fstat(fd).unwrap();
@@ -417,15 +424,19 @@ mod tests {
 
         table.close(fd).unwrap();
 
-        // Read-only fd rejects write and ftruncate.
+        // Closed and wrong-access descriptors use the same error class.
+        assert_eq!(
+            table.read(fd, &mut buf, None).unwrap_err().code(),
+            FsErrorCode::BadResource
+        );
         let rfd = table.open(&file, O_RDONLY, 0).unwrap();
         assert_eq!(
             table.write(rfd, b"z", None).unwrap_err().code(),
-            FsErrorCode::InvalidArgument
+            FsErrorCode::BadResource
         );
         assert_eq!(
             table.ftruncate(rfd, 1).unwrap_err().code(),
-            FsErrorCode::InvalidArgument
+            FsErrorCode::BadResource
         );
         table.close(rfd).unwrap();
     }

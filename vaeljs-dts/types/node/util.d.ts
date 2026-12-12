@@ -104,6 +104,28 @@ declare module "node:util" {
    */
   export interface PromisifyFunction {
     /**
+     * Promisify a descriptor read, preserving both the count and the destination view.
+     * @example
+     * ```ts
+     * import { close, openSync, read } from "node:fs";
+     * import { promisify } from "node:util";
+     * const fd = openSync("note.txt", "r");
+     * try { console.log((await promisify(read)(fd)).bytesRead); } finally { close(fd); }
+     * ```
+     */
+    (fn: typeof import("node:fs").read): import("node:fs").PromisifiedRead;
+    /**
+     * Promisify a descriptor write, preserving both the count and the original input.
+     * @example
+     * ```ts
+     * import { close, openSync, write } from "node:fs";
+     * import { promisify } from "node:util";
+     * const fd = openSync("note.txt", "r+");
+     * try { console.log((await promisify(write)(fd, "A")).bytesWritten); } finally { close(fd); }
+     * ```
+     */
+    (fn: typeof import("node:fs").write): import("node:fs").PromisifiedWrite;
+    /**
      * Convert a Node-style callback function taking no extra arguments into one returning a `Promise`.
      *
      * @param fn Callback-style function `(callback) => void`.

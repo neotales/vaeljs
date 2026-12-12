@@ -1,5 +1,5 @@
 /**
- * Node-compatible synchronous and promise-based filesystem operations.
+ * Node-compatible synchronous, callback-based, and promise-based filesystem operations.
  *
  * Available in both `vjs` and native `vjs-lite` runtimes (including
  * `promises` and `node:fs/promises`; not available on `wasm32`). Enabled by
@@ -18,6 +18,7 @@
  * @since 0.0.0-alpha.0
  */
 declare module "node:fs" {
+  import type { Buffer } from "node:buffer";
   /**
    * Supported text encodings for filesystem string operations.
    *
@@ -449,7 +450,7 @@ declare module "node:fs" {
   }
 
   /**
-   * Options accepted by `cpSync()` and `promises.cp()`.
+   * Options accepted by `cpSync()`, `cp()`, and `promises.cp()`.
    *
    * @since 0.0.0-alpha.2
    */
@@ -468,6 +469,107 @@ declare module "node:fs" {
     preserveTimestamps?: boolean;
     /** Preserve symlink behavior without following links. @since 0.0.0-alpha.2 */
     verbatimSymlinks?: boolean;
+  }
+
+  /** Byte range and file position for a callback-based descriptor read. */
+  export interface ReadOptions {
+    /** Byte offset within the view (default `0`). */
+    offset?: number;
+    /** Maximum bytes to read (default `buffer.byteLength - offset`). */
+    length?: number;
+    /** `null`, `undefined`, or `-1` uses and advances the current file cursor. */
+    position?: number | bigint | null;
+  }
+
+  /** Write a byte range from an existing view. Inherited options are ignored. */
+  export interface WriteOptions {
+    /** Byte offset within the view (default `0`). */
+    offset?: number;
+    /** Maximum bytes to write (default `buffer.byteLength - offset`). */
+    length?: number;
+    /** `null`, `undefined`, or `-1` uses and advances the current file cursor. */
+    position?: number | null;
+  }
+
+  /** Transfer completion; I/O failure reports an error, zero bytes, and the original input. */
+  export type TransferCallback<T> = (error: Error | null, bytes: number, buffer: T) => void;
+
+  /** Overloads returned by `promisify(read)`. */
+  export interface PromisifiedRead {
+    /**
+     * @example
+     * ```ts
+     * import { close, openSync, read } from "node:fs";
+     * import { promisify } from "node:util";
+     * const fd = openSync("note.txt", "r");
+     * try { await promisify(read)(fd, new Uint8Array(8), 0, 8, 0n); } finally { close(fd); }
+     * ```
+     */
+    <T extends ArrayBufferView>(fd: number, buffer: T, offset: number, length: number, position: number | bigint | null | undefined): Promise<{ bytesRead: number; buffer: T }>;
+    /**
+     * @example
+     * ```ts
+     * import { close, openSync, read } from "node:fs";
+     * import { promisify } from "node:util";
+     * const fd = openSync("note.txt", "r");
+     * try { await promisify(read)(fd, new Uint8Array(8), { position: 1 }); } finally { close(fd); }
+     * ```
+     */
+    <T extends ArrayBufferView>(fd: number, buffer: T, options?: ReadOptions | null): Promise<{ bytesRead: number; buffer: T }>;
+    /**
+     * @example
+     * ```ts
+     * import { close, openSync, read } from "node:fs";
+     * import { promisify } from "node:util";
+     * const fd = openSync("note.txt", "r");
+     * try { await promisify(read)(fd, { buffer: new Uint8Array(8) }); } finally { close(fd); }
+     * ```
+     */
+    <T extends ArrayBufferView>(fd: number, options: ReadOptions & { buffer: T }): Promise<{ bytesRead: number; buffer: T }>;
+    /**
+     * @example
+     * ```ts
+     * import { close, openSync, read } from "node:fs";
+     * import { promisify } from "node:util";
+     * const fd = openSync("note.txt", "r");
+     * try { await promisify(read)(fd); } finally { close(fd); }
+     * ```
+     */
+    (fd: number, options?: (ReadOptions & { buffer?: undefined }) | null): Promise<{ bytesRead: number; buffer: Buffer }>;
+  }
+
+  /** Overloads returned by `promisify(write)`. */
+  export interface PromisifiedWrite {
+    /**
+     * @example
+     * ```ts
+     * import { close, openSync, write } from "node:fs";
+     * import { promisify } from "node:util";
+     * const fd = openSync("note.txt", "r+");
+     * try { await promisify(write)(fd, Uint8Array.of(65), 0, 1, 0); } finally { close(fd); }
+     * ```
+     */
+    <T extends ArrayBufferView>(fd: number, buffer: T, offset?: number, length?: number, position?: number | null): Promise<{ bytesWritten: number; buffer: T }>;
+    /**
+     * @example
+     * ```ts
+     * import { close, openSync, write } from "node:fs";
+     * import { promisify } from "node:util";
+     * const fd = openSync("note.txt", "r+");
+     * try { await promisify(write)(fd, Uint8Array.of(65), { position: 0 }); } finally { close(fd); }
+     * ```
+     */
+    <T extends ArrayBufferView>(fd: number, buffer: T, options: WriteOptions | null): Promise<{ bytesWritten: number; buffer: T }>;
+    /**
+     * @example
+     * ```ts
+     * import { close, openSync, write } from "node:fs";
+     * import { promisify } from "node:util";
+     * const fd = openSync("note.txt", "r+");
+     * try { await promisify(write)(fd, "41", 0, "hex"); } finally { close(fd); }
+     * ```
+     */
+    (fd: number, text: string, position?: number | null, encoding?: TextEncoding | null): Promise<{ bytesWritten: number; buffer: string }>;
   }
 
   /**
@@ -2565,6 +2667,311 @@ declare module "node:fs" {
    * @since 0.0.0-alpha.16
    */
   export function open(path: PathInput, callback: (err: Error | null, fd: number) => void): void;
+
+  /**
+   * Read at most `length` bytes into `buffer`, starting at the given byte `offset`.
+   * An explicit non-negative file position leaves the descriptor cursor unchanged.
+   * The callback receives the original view and the byte count (zero at EOF).
+   * Invalid arguments throw synchronously; I/O errors are reported asynchronously.
+   * `util.promisify(read)` resolves to `{ bytesRead, buffer }`.
+   * @example
+   * ```ts
+   * import { close, openSync, read } from "node:fs";
+   * const fd = openSync("note.txt", "r");
+   * read(fd, new Uint8Array(16), 0, 16, null, (error, count) => {
+   *   close(fd);
+   *   if (error) throw error;
+   *   console.log(count);
+   * });
+   * ```
+   */
+  export function read<T extends ArrayBufferView>(fd: number, buffer: T, offset: number, length: number, position: number | bigint | null | undefined, callback: TransferCallback<T>): void;
+  /**
+   * Read into the supplied view from the current file cursor.
+   * @example
+   * ```ts
+   * import { close, openSync, read } from "node:fs";
+   * const fd = openSync("note.txt", "r");
+   * read(fd, new Uint8Array(8), () => close(fd));
+   * ```
+   */
+  export function read<T extends ArrayBufferView>(fd: number, buffer: T, callback: TransferCallback<T>): void;
+  /**
+   * Read into the supplied view with optional byte range and file position.
+   * @example
+   * ```ts
+   * import { close, openSync, read } from "node:fs";
+   * const fd = openSync("note.txt", "r");
+   * read(fd, new Uint8Array(8), { position: 4n }, () => close(fd));
+   * ```
+   */
+  export function read<T extends ArrayBufferView>(fd: number, buffer: T, options: ReadOptions | null | undefined, callback: TransferCallback<T>): void;
+  /**
+   * Read into the view specified by the options. Inherited options are ignored.
+   * @example
+   * ```ts
+   * import { close, openSync, read } from "node:fs";
+   * const fd = openSync("note.txt", "r");
+   * read(fd, { buffer: new Uint8Array(8), length: 2 }, () => close(fd));
+   * ```
+   */
+  export function read<T extends ArrayBufferView>(fd: number, options: ReadOptions & { buffer: T }, callback: TransferCallback<T>): void;
+  /**
+   * Read into a newly allocated 16 KiB `Buffer`.
+   * @example
+   * ```ts
+   * import { close, openSync, read } from "node:fs";
+   * const fd = openSync("note.txt", "r");
+   * read(fd, { length: 2, position: 0 }, () => close(fd));
+   * ```
+   */
+  export function read(fd: number, options: (ReadOptions & { buffer?: undefined }) | null | undefined, callback: TransferCallback<Buffer>): void;
+  /**
+   * Read from the current cursor into a newly allocated 16 KiB `Buffer`.
+   * @example
+   * ```ts
+   * import { close, openSync, read } from "node:fs";
+   * const fd = openSync("note.txt", "r");
+   * read(fd, () => close(fd));
+   * ```
+   */
+  export function read(fd: number, callback: TransferCallback<Buffer>): void;
+
+  /**
+   * Write bytes from a view. The callback receives the count and the original view.
+   * A non-negative file position leaves the descriptor cursor unchanged except
+   * in append mode. `util.promisify(write)` resolves to `{ bytesWritten, buffer }`.
+   * @example
+   * ```ts
+   * import { close, openSync, write } from "node:fs";
+   * const fd = openSync("note.txt", "r+");
+   * write(fd, Uint8Array.of(65, 66), 0, 1, 0, () => close(fd));
+   * ```
+   */
+  export function write<T extends ArrayBufferView>(fd: number, buffer: T, offset: number | undefined, length: number | undefined, position: number | null | undefined, callback: TransferCallback<T>): void;
+  /**
+   * Write from a byte range in a view at the current file cursor.
+   * @example
+   * ```ts
+   * import { close, openSync, write } from "node:fs";
+   * const fd = openSync("note.txt", "r+");
+   * write(fd, Uint8Array.of(65, 66), 1, 1, () => close(fd));
+   * ```
+   */
+  export function write<T extends ArrayBufferView>(fd: number, buffer: T, offset: number | undefined, length: number | undefined, callback: TransferCallback<T>): void;
+  /**
+   * Write from a byte offset in a view to the current file cursor.
+   * @example
+   * ```ts
+   * import { close, openSync, write } from "node:fs";
+   * const fd = openSync("note.txt", "r+");
+   * write(fd, Uint8Array.of(65, 66), 1, () => close(fd));
+   * ```
+   */
+  export function write<T extends ArrayBufferView>(fd: number, buffer: T, offset: number | undefined, callback: TransferCallback<T>): void;
+  /**
+   * Write from a view with optional byte range and file position.
+   * @example
+   * ```ts
+   * import { close, openSync, write } from "node:fs";
+   * const fd = openSync("note.txt", "r+");
+   * write(fd, Uint8Array.of(65), { position: 0 }, () => close(fd));
+   * ```
+   */
+  export function write<T extends ArrayBufferView>(fd: number, buffer: T, options: WriteOptions | null, callback: TransferCallback<T>): void;
+  /**
+   * Write the entire view at the current file cursor.
+   * @example
+   * ```ts
+   * import { close, openSync, write } from "node:fs";
+   * const fd = openSync("note.txt", "r+");
+   * write(fd, Uint8Array.of(65), () => close(fd));
+   * ```
+   */
+  export function write<T extends ArrayBufferView>(fd: number, buffer: T, callback: TransferCallback<T>): void;
+  /**
+   * Encode and write a string. The callback receives the count and the original string.
+   * @example
+   * ```ts
+   * import { close, openSync, write } from "node:fs";
+   * const fd = openSync("note.txt", "r+");
+   * write(fd, "41", 0, "hex", () => close(fd));
+   * ```
+   */
+  export function write(fd: number, text: string, position: number | null | undefined, encoding: TextEncoding | null | undefined, callback: TransferCallback<string>): void;
+  /**
+   * Write a UTF-8 string at the specified file position.
+   * @example
+   * ```ts
+   * import { close, openSync, write } from "node:fs";
+   * const fd = openSync("note.txt", "r+");
+   * write(fd, "A", 0, () => close(fd));
+   * ```
+   */
+  export function write(fd: number, text: string, position: number | null | undefined, callback: TransferCallback<string>): void;
+  /**
+   * Write a UTF-8 string at the current file cursor.
+   * @example
+   * ```ts
+   * import { close, openSync, write } from "node:fs";
+   * const fd = openSync("note.txt", "r+");
+   * write(fd, "A", () => close(fd));
+   * ```
+   */
+  export function write(fd: number, text: string, callback: TransferCallback<string>): void;
+
+  /**
+   * Close an open descriptor. Do not reuse the descriptor after requesting close.
+   * Without a callback, an I/O error is thrown asynchronously.
+   * @example
+   * ```ts
+   * import { close, openSync } from "node:fs";
+   * close(openSync("note.txt", "r"), (error) => { if (error) throw error; });
+   * ```
+   */
+  export function close(fd: number, callback?: FsCallback): void;
+  /**
+   * Report metadata for an open descriptor.
+   * @example
+   * ```ts
+   * import { close, fstat, openSync } from "node:fs";
+   * const fd = openSync("note.txt", "r");
+   * fstat(fd, (error, info) => { close(fd); if (!error) console.log(info?.size); });
+   * ```
+   */
+  export function fstat(fd: number, callback: FsCallback<Stats>): void;
+  /**
+   * Report numeric metadata for an open descriptor; options are reserved.
+   * @example
+   * ```ts
+   * import { close, fstat, openSync } from "node:fs";
+   * const fd = openSync("note.txt", "r");
+   * fstat(fd, {}, (error, info) => { close(fd); if (!error) console.log(info?.size); });
+   * ```
+   */
+  export function fstat(fd: number, options: object | null | undefined, callback: FsCallback<Stats>): void;
+  /**
+   * Flush a descriptor's pending writes to storage.
+   * @example
+   * ```ts
+   * import { close, fsync, openSync } from "node:fs";
+   * const fd = openSync("note.txt", "r+");
+   * fsync(fd, (error) => { close(fd); if (error) throw error; });
+   * ```
+   */
+  export function fsync(fd: number, callback: FsCallback): void;
+  /**
+   * Resize an open writable file, defaulting to zero bytes.
+   * @example
+   * ```ts
+   * import { close, ftruncate, openSync } from "node:fs";
+   * const fd = openSync("note.txt", "r+");
+   * ftruncate(fd, (error) => { close(fd); if (error) throw error; });
+   * ```
+   */
+  export function ftruncate(fd: number, callback: FsCallback): void;
+  /**
+   * Resize an open writable file. Negative lengths are treated as zero.
+   * @example
+   * ```ts
+   * import { close, ftruncate, openSync } from "node:fs";
+   * const fd = openSync("note.txt", "r+");
+   * ftruncate(fd, 12, (error) => { close(fd); if (error) throw error; });
+   * ```
+   */
+  export function ftruncate(fd: number, length: number | undefined, callback: FsCallback): void;
+  /**
+   * Truncate a file to zero bytes.
+   * @example
+   * ```ts
+   * import { truncate } from "node:fs";
+   * truncate("note.txt", (error) => { if (error) throw error; });
+   * ```
+   */
+  export function truncate(path: PathInput, callback: FsCallback): void;
+  /**
+   * Resize a file. Negative lengths are treated as zero.
+   * @example
+   * ```ts
+   * import { truncate } from "node:fs";
+   * truncate("note.txt", 12, (error) => { if (error) throw error; });
+   * ```
+   */
+  export function truncate(path: PathInput, length: number | undefined, callback: FsCallback): void;
+  /**
+   * Create a symbolic link at `path`.
+   * @example
+   * ```ts
+   * import { symlink } from "node:fs";
+   * symlink("note.txt", "note-link", (error) => { if (error) throw error; });
+   * ```
+   */
+  export function symlink(target: PathInput, path: PathInput, callback: FsCallback): void;
+  /**
+   * Create a symbolic link with a platform-specific link type.
+   * @example
+   * ```ts
+   * import { symlink } from "node:fs";
+   * symlink("note.txt", "note-link", "file", (error) => { if (error) throw error; });
+   * ```
+   */
+  export function symlink(target: PathInput, path: PathInput, type: "dir" | "file" | "junction" | null | undefined, callback: FsCallback): void;
+  /**
+   * Read a symbolic link target as a UTF-8 string.
+   * @example
+   * ```ts
+   * import { readlink } from "node:fs";
+   * readlink("note-link", (error, target) => { if (!error) console.log(target); });
+   * ```
+   */
+  export function readlink(path: PathInput, callback: FsCallback<string>): void;
+  /**
+   * Read a symbolic link target as a string using the requested encoding.
+   * @example
+   * ```ts
+   * import { readlink } from "node:fs";
+   * readlink("note-link", "utf8", (error, target) => { if (!error) console.log(target); });
+   * ```
+   */
+  export function readlink(path: PathInput, options: TextEncoding | { encoding?: TextEncoding | null } | null | undefined, callback: FsCallback<string>): void;
+  /**
+   * Read a symbolic link target into a `Buffer`.
+   * @example
+   * ```ts
+   * import { readlink } from "node:fs";
+   * readlink("note-link", "buffer", (error, target) => { if (!error) console.log(target?.length); });
+   * ```
+   */
+  export function readlink(path: PathInput, options: "buffer" | { encoding: "buffer" }, callback: FsCallback<Buffer>): void;
+  /**
+   * Change file permissions using a number or octal string.
+   * @example
+   * ```ts
+   * import { chmod } from "node:fs";
+   * chmod("note.txt", 0o600, (error) => { if (error) throw error; });
+   * ```
+   */
+  export function chmod(path: PathInput, mode: number | string, callback: FsCallback): void;
+  /**
+   * Copy a file, replacing an existing destination by default.
+   * @example
+   * ```ts
+   * import { cp } from "node:fs";
+   * cp("note.txt", "copy.txt", (error) => { if (error) throw error; });
+   * ```
+   */
+  export function cp(src: PathInput, dest: PathInput, callback: FsCallback): void;
+  /**
+   * Copy with options, including recursive copying and an optional asynchronous filter.
+   * @example
+   * ```ts
+   * import { cp } from "node:fs";
+   * cp("notes", "archive", { recursive: true, force: false },
+   *   (error) => { if (error) throw error; });
+   * ```
+   */
+  export function cp(src: PathInput, dest: PathInput, options: CpOptions | null | undefined, callback: FsCallback): void;
+
   /**
    * Asynchronously read a directory and invoke `callback(err, names)`.
    *
@@ -2973,28 +3380,50 @@ declare module "node:fs" {
     open: typeof open;
     /** Synchronously read from a file descriptor. @since 0.0.0-alpha.2 */
     readSync: typeof readSync;
+    /** Callback-based descriptor read. */
+    read: typeof read;
     /** Synchronously write to a file descriptor. @since 0.0.0-alpha.2 */
     writeSync: typeof writeSync;
+    /** Callback-based descriptor write. */
+    write: typeof write;
     /** Synchronously close a file descriptor. @since 0.0.0-alpha.2 */
     closeSync: typeof closeSync;
+    /** Asynchronously close a descriptor. */
+    close: typeof close;
     /** Synchronously stat an open file descriptor. @since 0.0.0-alpha.2 */
     fstatSync: typeof fstatSync;
+    /** Asynchronously stat a descriptor. */
+    fstat: typeof fstat;
     /** Synchronously flush a file descriptor to disk. @since 0.0.0-alpha.2 */
     fsyncSync: typeof fsyncSync;
+    /** Asynchronously flush a descriptor. */
+    fsync: typeof fsync;
     /** Synchronously truncate an open file descriptor. @since 0.0.0-alpha.2 */
     ftruncateSync: typeof ftruncateSync;
+    /** Asynchronously resize a descriptor's file. */
+    ftruncate: typeof ftruncate;
     /** Synchronously truncate a file path. @since 0.0.0-alpha.2 */
     truncateSync: typeof truncateSync;
+    /** Asynchronously resize a file. */
+    truncate: typeof truncate;
     /** Synchronously test file accessibility. @since 0.0.0-alpha.2 */
     accessSync: typeof accessSync;
     /** Synchronously create a symbolic link. @since 0.0.0-alpha.2 */
     symlinkSync: typeof symlinkSync;
+    /** Asynchronously create a symbolic link. */
+    symlink: typeof symlink;
     /** Synchronously read a symbolic link target. @since 0.0.0-alpha.2 */
     readlinkSync: typeof readlinkSync;
+    /** Asynchronously read a symbolic link target. */
+    readlink: typeof readlink;
     /** Synchronously change file permissions. @since 0.0.0-alpha.2 */
     chmodSync: typeof chmodSync;
+    /** Asynchronously change file permissions. */
+    chmod: typeof chmod;
     /** Synchronously copy files or directories. @since 0.0.0-alpha.2 */
     cpSync: typeof cpSync;
+    /** Asynchronously copy a file or tree. */
+    cp: typeof cp;
     /** Open a readable file stream. @since 0.0.0-alpha.2 */
     createReadStream: typeof createReadStream;
     /** Open a writable file stream. @since 0.0.0-alpha.2 */

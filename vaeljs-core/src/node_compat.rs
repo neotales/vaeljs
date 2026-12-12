@@ -1200,6 +1200,30 @@ impl From<vaeljs_node_core::fs::FileInfo> for StatDto {
 }
 
 #[derive(Serialize)]
+struct AsyncDirEntries<T>(Vec<T>);
+
+impl<'s, T: Serialize> deno_core::ToV8<'s> for AsyncDirEntries<T> {
+    type Error = NodeOpError;
+
+    fn to_v8<'i>(
+        self,
+        scope: &mut v8::PinScope<'s, 'i>,
+    ) -> Result<v8::Local<'s, v8::Value>, Self::Error> {
+        let failure =
+            || NodeOpError::new("Error", Some("EIO"), "cannot transfer directory entries");
+        let value = deno_core::serde_v8::to_v8(scope, self).map_err(|_| failure())?;
+        let object = v8::Local::<v8::Object>::try_from(value).map_err(|_| failure())?;
+        let key = v8::String::new(scope, "then").ok_or_else(failure)?;
+        let undefined = v8::undefined(scope);
+        // A host promise must not assimilate an inherited guest `then`.
+        if object.create_data_property(scope, key.into(), undefined.into()) != Some(true) {
+            return Err(failure());
+        }
+        Ok(value)
+    }
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DirEntryDto {
     name: String,
@@ -2642,17 +2666,19 @@ async fn op_node_fs_stat_async(
 }
 
 #[op2]
-#[serde]
-async fn op_node_fs_readdir_async(#[string] path: String) -> Result<Vec<DirEntryDto>, NodeOpError> {
-    run_blocking(move || map_readdir_entries(&path)).await
+#[scoped]
+async fn op_node_fs_readdir_async(
+    #[string] path: String,
+) -> Result<AsyncDirEntries<DirEntryDto>, NodeOpError> {
+    run_blocking(move || map_readdir_entries(&path).map(AsyncDirEntries)).await
 }
 
 #[op2]
-#[serde]
+#[scoped]
 async fn op_node_fs_readdir_recursive_async(
     #[string] path: String,
-) -> Result<Vec<RecursiveDirEntryDto>, NodeOpError> {
-    run_blocking(move || map_readdir_recursive(&path)).await
+) -> Result<AsyncDirEntries<RecursiveDirEntryDto>, NodeOpError> {
+    run_blocking(move || map_readdir_recursive(&path).map(AsyncDirEntries)).await
 }
 
 #[op2]
@@ -2855,9 +2881,15 @@ async fn op_node_fs_read_async(
     fd: f64,
     #[buffer] mut target: JsBuffer,
     position: Option<f64>,
+    #[string] big_position: Option<String>,
 ) -> Result<usize, NodeOpError> {
     let fd = parse_nonneg_u32(fd, "fd")?;
-    let pos = parse_opt_nonneg_u64(position, "position")?;
+    let pos = match big_position {
+        Some(text) => Some(text.parse::<u64>().map_err(|_| {
+            NodeOpError::range_err(Some("ERR_OUT_OF_RANGE"), "position is out of range")
+        })?),
+        None => parse_opt_nonneg_u64(position, "position")?,
+    };
     let max_len = target.len();
     let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
 
@@ -5675,17 +5707,28 @@ const FS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("openSync"),
     ascii_str!("open"),
     ascii_str!("readSync"),
+    ascii_str!("read"),
     ascii_str!("writeSync"),
+    ascii_str!("write"),
     ascii_str!("closeSync"),
+    ascii_str!("close"),
     ascii_str!("fstatSync"),
+    ascii_str!("fstat"),
     ascii_str!("fsyncSync"),
+    ascii_str!("fsync"),
     ascii_str!("ftruncateSync"),
+    ascii_str!("ftruncate"),
     ascii_str!("truncateSync"),
+    ascii_str!("truncate"),
     ascii_str!("accessSync"),
     ascii_str!("symlinkSync"),
+    ascii_str!("symlink"),
     ascii_str!("readlinkSync"),
+    ascii_str!("readlink"),
     ascii_str!("chmodSync"),
+    ascii_str!("chmod"),
     ascii_str!("cpSync"),
+    ascii_str!("cp"),
     ascii_str!("createReadStream"),
     ascii_str!("createWriteStream"),
     ascii_str!("watch"),
@@ -6893,7 +6936,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
             }}
             throw new TypeError("flags must be a string or non-negative integer");
         }},
-        fsReadAsync: (fd, targetView, pos) => ops.op_node_fs_read_async(fd, rejectSab(targetView), pos),
+        fsReadAsync: (fd, targetView, pos, bigPos) => ops.op_node_fs_read_async(fd, rejectSab(targetView), pos, bigPos),
         fsWriteAsync: (fd, dataView, pos) => ops.op_node_fs_write_async(fd, rejectSab(dataView), pos),
         fsCloseAsync: ops.op_node_fs_close_async,
         fsFstatAsync: ops.op_node_fs_fstat_async,

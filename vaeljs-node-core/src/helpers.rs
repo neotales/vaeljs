@@ -1115,6 +1115,7 @@ pub fn timing_safe_equal(a: &[u8], b: &[u8]) -> Result<bool, NodeCoreError> {
 #[must_use]
 pub const fn fs_error_code_str(err: &FsError) -> &'static str {
     match err.code() {
+        FsErrorCode::BadResource => "EBADF",
         FsErrorCode::NotFound => "ENOENT",
         FsErrorCode::AlreadyExists => "EEXIST",
         FsErrorCode::PermissionDenied => "EACCES",

@@ -208,17 +208,28 @@ const FS_EXPORTS: &[&str] = &[
     "openSync",
     "open",
     "readSync",
+    "read",
     "writeSync",
+    "write",
     "closeSync",
+    "close",
     "fstatSync",
+    "fstat",
     "fsyncSync",
+    "fsync",
     "ftruncateSync",
+    "ftruncate",
     "truncateSync",
+    "truncate",
     "accessSync",
     "symlinkSync",
+    "symlink",
     "readlinkSync",
+    "readlink",
     "chmodSync",
+    "chmod",
     "cpSync",
+    "cp",
     #[cfg(not(target_arch = "wasm32"))]
     "createReadStream",
     #[cfg(not(target_arch = "wasm32"))]
@@ -1248,6 +1259,8 @@ fn set_opt_f64<'js>(
 
 fn stat_to_js<'js>(ctx: &Ctx<'js>, info: FileInfo) -> Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
+    // This record also crosses a promise resolution boundary.
+    obj.set_prototype(None)?;
     obj.set("isFile", info.is_file)?;
     obj.set("isDirectory", info.is_directory)?;
     obj.set("isSymbolicLink", info.is_symlink)?;
@@ -1272,6 +1285,7 @@ fn dir_entries_to_js<'js>(
     let arr = Array::new(ctx.clone())?;
     for (idx, entry) in entries.into_iter().enumerate() {
         let item = Object::new(ctx.clone())?;
+        item.set_prototype(None)?;
         item.set("name", entry.name)?;
         item.set("parentPath", parent_path)?;
         item.set("isFile", entry.is_file)?;
@@ -1975,6 +1989,7 @@ fn recursive_entries_to_js<'js>(
     let arr = Array::new(ctx.clone())?;
     for (idx, entry) in entries.into_iter().enumerate() {
         let item = Object::new(ctx.clone())?;
+        item.set_prototype(None)?;
         item.set("name", entry.name)?;
         item.set("relativePath", entry.relative_path)?;
         item.set("parentPath", entry.parent_path)?;
@@ -3511,12 +3526,23 @@ fn host_fs_readdir_async<'js>(
             Ok::<_, FsError>((entries, path))
         },
         |ctx, res| match res {
-            Ok((entries, path)) => Ok(crate::reactor::JsOutcome::Resolve(
-                dir_entries_to_js(ctx, entries, &path)?.into_value(),
-            )),
+            Ok((entries, path)) => {
+                resolve_dir_entries(ctx, dir_entries_to_js(ctx, entries, &path)?)
+            }
             Err(err) => fs_error_outcome(ctx, err),
         },
     )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_dir_entries<'js>(
+    ctx: &Ctx<'js>,
+    entries: Array<'js>,
+) -> Result<crate::reactor::JsOutcome<'js>> {
+    entries
+        .as_object()
+        .prop("then", Property::from(Value::new_undefined(ctx.clone())))?;
+    Ok(crate::reactor::JsOutcome::Resolve(entries.into_value()))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3530,9 +3556,7 @@ fn host_fs_readdir_recursive_async<'js>(
         reactor,
         move || read_dir_recursive(path),
         |ctx, res| match res {
-            Ok(entries) => Ok(crate::reactor::JsOutcome::Resolve(
-                recursive_entries_to_js(ctx, entries)?.into_value(),
-            )),
+            Ok(entries) => resolve_dir_entries(ctx, recursive_entries_to_js(ctx, entries)?),
             Err(err) => fs_error_outcome(ctx, err),
         },
     )
@@ -3767,12 +3791,21 @@ fn host_fs_read_async<'js>(
     fd: f64,
     target_view: Value<'js>,
     position: Opt<Value<'js>>,
+    big_position: Opt<Option<String>>,
 ) -> Result<Value<'js>> {
     catch_to_rejected_promise(&ctx, |ctx| {
         let fd = parse_fd_arg(ctx, fd)?;
-        let pos = match position.0 {
-            Some(v) => parse_opt_non_neg_u64(ctx, v, "position")?,
-            None => None,
+        let pos = match (position.0, big_position.0.flatten()) {
+            (_, Some(text)) => Some(text.parse::<u64>().map_err(|_| {
+                throw_with_code(
+                    ctx,
+                    Some("RangeError"),
+                    Some("ERR_OUT_OF_RANGE"),
+                    "position is out of range",
+                )
+            })?),
+            (Some(value), None) => parse_opt_non_neg_u64(ctx, value, "position")?,
+            (None, None) => None,
         };
         let max_len =
             with_uint8_array_bytes_non_shared(ctx, &target_view, "expected Uint8Array", |s| {
@@ -7816,8 +7849,13 @@ pub(super) fn install<'js>(
         );
         bind_reactor!(
             "fsReadAsync",
-            |ctx, r, fd: f64, target: Value<'js>, pos: Opt<Value<'js>>| {
-                host_fs_read_async(ctx, r, fd, target, pos)
+            |ctx,
+             r,
+             fd: f64,
+             target: Value<'js>,
+             pos: Opt<Value<'js>>,
+             big_pos: Opt<Option<String>>| {
+                host_fs_read_async(ctx, r, fd, target, pos, big_pos)
             }
         );
         bind_reactor!(
