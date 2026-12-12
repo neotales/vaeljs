@@ -9,7 +9,7 @@ By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0cr
 - **Erasable TypeScript out of the box:** Run `.ts`, `.mts`, `.vts`, `.js`, `.mjs`, and `.vjs` directly without a build step (`enum`, `namespace`, and transforms are rejected; no type-checking).
 - **Explicit `vael:*` standard library:** Canonical specifiers (`vael:http`, `vael:db`, `vael:template`, `vael:fs`, `vael:ssh`, `vael:crypto`, `vael:age`, `vael:cron`, `vael:env`, `vael:dotenv`, `vael:html`, `vael:test`, and platform `vael:os/*`, `vael:win32/*`, `vael:unix/*`, `vael:linux/*`, `vael:darwin/*`, `vael:freebsd/*`).
 - **Zero-`node_modules` `npm:`, remote & `vael.jsonc`:** Content-verified CAS cache, `vael.lock` v2, `.npmrc` scoped auth (`${ENV_VAR}`), `jsr:` / `gh:` / `https:` imports, `vael.jsonc` workspaces, and no automatic lifecycle scripts.
-- **Default Web/WinterCG globals & opt-outable `node:*` compatibility:** Standard Web globals (`fetch`/`Headers`/`Request`/`Response`, `crypto`/`Crypto`/`SubtleCrypto`/`CryptoKey`, Web Streams, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `URL`/`URLSearchParams`, `Blob`/`File`/`FormData`, `Event`/`CustomEvent`/`EventTarget`, `AbortController`/`AbortSignal`, `DOMException`, `structuredClone`, `MessageChannel`/`MessagePort`/`BroadcastChannel`, `queueMicrotask`, `setTimeout`/`clearTimeout`/`setInterval`/`clearInterval`, `performance`/`Performance*`) and core `node:*` modules (`43` in `vjs`, `36` in `vjs-lite`; `34` without the `timers` feature) are enabled by default (`--no-node-compat` omits both layers). Global `fetch()` follows standard WHATWG semantics and permits loopback/private endpoints (unlike SSRF-hardened `vael:fetch`). Node-specific globals (`global`, `process`, `Buffer`, `setImmediate`, `clearImmediate`) stay off unless `--node-globals` or `VAELJS_NODE_GLOBALS` is set; `--no-node-globals` overrides the env var, and `--no-node-compat` suppresses it.
+- **Default Web/WinterCG globals & opt-outable `node:*` compatibility:** Standard Web globals (`fetch`/`Headers`/`Request`/`Response`, `crypto`/`Crypto`/`SubtleCrypto`/`CryptoKey`, Web Streams, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `URL`/`URLSearchParams`, `Blob`/`File`/`FormData`, `Event`/`CustomEvent`/`EventTarget`, `AbortController`/`AbortSignal`, `DOMException`, `structuredClone`, `MessageChannel`/`MessagePort`/`BroadcastChannel`, `queueMicrotask`, `setTimeout`/`clearTimeout`/`setInterval`/`clearInterval`, `performance`/`Performance*`) and core `node:*` modules (`43` in `vjs`, `36` in `vjs-lite`; `34` without the `timers` feature) are enabled by default (`--no-node-compat` omits both layers). Global `fetch()` follows standard WHATWG semantics and permits loopback/private endpoints (unlike SSRF-hardened `vael:fetch`). Node-specific globals (`global`, `process`, `Buffer`, `setImmediate`, `clearImmediate`) are off by default. Enable them with `compat.nodeGlobals` in `vael.jsonc`, `VAELJS_NODE_GLOBALS`, or `--node-globals`; `--no-node-globals` overrides project and environment settings, and `--no-node-compat` disables them.
 - **Go-style frameworkless web apps:** Immutable `(req, ctx) => Response` handlers over `vael:http` `ServeMux`, SQLite via `vael:db`, and XSS-safe `vael:template`.
 
 ## Install
@@ -90,7 +90,9 @@ Signed requests require existing `vael.lock` v2 pins, a detached
 `vael.scripts.lock`, and `--script-key=<64 lowercase hex>` with the reviewer's
 Ed25519 public key.
 
-**Execution is not enabled.** A valid signed request still fails closed.
+**Execution is not enabled.** Signed planning only reads existing pins and
+cached artifacts. Even a verified plan returns unsupported without modifying
+the project or cache.
 Enabling it requires positive isolation tests on provisioned Linux with trusted
 bubblewrap, a minimal read-only shell root, and delegated cgroup v2. There is
 no host-shell fallback, and npm installs do not create `node_modules`.

@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::fs;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -7,8 +8,9 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde_json::json;
 use vaeljs_npm::{
     CasStore, DEFAULT_REGISTRY_ORIGIN, GithubPackageClient, InstallOptions, LifecycleArgs,
-    LifecyclePolicy, Lockfile, NpmRegistry, PackageName, Packument, ResolverError,
-    add_packages_with_clients_and_policy, install_project_with_clients_and_policy, sha256_hex,
+    LifecyclePolicy, Lockfile, NpmRegistry, NpmrcConfig, OfflineNpmRegistry, PackageName,
+    Packument, ResolverError, add_packages_with_clients_and_policy,
+    install_project_with_clients_and_policy, sha256_hex,
 };
 
 use super::{MockRegistry, add_opts};
@@ -40,6 +42,32 @@ impl NpmRegistry for NoTransport {
     fn fetch_tarball(&self, _: &str, _: &str) -> Result<Vec<u8>, ResolverError> {
         panic!("offline/frozen must not request a tarball")
     }
+}
+
+struct OnOriginRead<R, F> {
+    registry: R,
+    change: Cell<Option<F>>,
+}
+
+impl<R: NpmRegistry, F: FnOnce()> NpmRegistry for OnOriginRead<R, F> {
+    fn registry_origin(&self) -> &str {
+        if let Some(change) = self.change.take() {
+            change();
+        }
+        self.registry.registry_origin()
+    }
+
+    fn fetch_packument(&self, name: &PackageName) -> Result<Packument, ResolverError> {
+        self.registry.fetch_packument(name)
+    }
+
+    fn fetch_tarball(&self, url: &str, sri: &str) -> Result<Vec<u8>, ResolverError> {
+        self.registry.fetch_tarball(url, sri)
+    }
+}
+
+fn allow() -> LifecyclePolicy {
+    policy(&["--allow-scripts", &format!("--script-key={REVIEWER}")])
 }
 
 fn signed_entry(
@@ -88,9 +116,13 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_cache(false)
+    }
+
+    fn with_cache(project_cache: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
-        let cache = dir.path().join("cache");
+        let cache = if project_cache { &project } else { dir.path() }.join("cache");
         fs::create_dir(&project).unwrap();
         let manifest = br#"{"name":"@test/app","compat":{"npmCjs":false}}"#.to_vec();
         fs::write(project.join("vael.json"), &manifest).unwrap();
@@ -325,26 +357,6 @@ fn signed_frozen_install_verifies_then_fails_closed_and_deny_does_not_read_sidec
 
 #[test]
 fn sidecar_replacement_after_snapshot_prevents_authorization() {
-    struct ReplacingRegistry(Cell<Option<std::path::PathBuf>>);
-    impl NpmRegistry for ReplacingRegistry {
-        fn registry_origin(&self) -> &str {
-            if let Some(path) = self.0.take() {
-                let mut bytes = fs::read(&path).unwrap();
-                bytes.push(b'\n');
-                fs::write(path, bytes).unwrap();
-            }
-            NoTransport.registry_origin()
-        }
-
-        fn fetch_packument(&self, name: &PackageName) -> Result<Packument, ResolverError> {
-            NoTransport.fetch_packument(name)
-        }
-
-        fn fetch_tarball(&self, url: &str, sri: &str) -> Result<Vec<u8>, ResolverError> {
-            NoTransport.fetch_tarball(url, sri)
-        }
-    }
-
     let mut fixture = Fixture::new();
     let signed = signed_entry(
         &fixture.lock,
@@ -357,9 +369,15 @@ fn sidecar_replacement_after_snapshot_prevents_authorization() {
     );
     fixture.sidecar(&[signed]);
     fixture.options.frozen_lockfile = false;
-    let reg = ReplacingRegistry(Cell::new(Some(
-        fixture.options.cwd.join("vael.scripts.lock"),
-    )));
+    let path = fixture.options.cwd.join("vael.scripts.lock");
+    let reg = OnOriginRead {
+        registry: NoTransport,
+        change: Cell::new(Some(|| {
+            let mut bytes = fs::read(&path).unwrap();
+            bytes.push(b'\n');
+            fs::write(&path, bytes).unwrap();
+        })),
+    };
     let allow = policy(&["--allow-scripts", &format!("--script-key={REVIEWER}")]);
     let error = install_project_with_clients_and_policy(
         &fixture.options,
@@ -466,4 +484,661 @@ fn deny_add_rejects_transitive_prepare_and_refuses_non_npm_before_resolution() {
     );
     assert!(!project.join("vael.lock").exists());
     assert!(!project.join("vael.jsonc").exists());
+}
+
+#[test]
+fn offline_add_preserves_noncanonical_v2_and_v1_lock_bytes() {
+    for version in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let cache = dir.path().join("cache");
+        let manifest = project.join("vael.jsonc");
+        let lock_path = project.join("vael.lock");
+        let mut registry = MockRegistry::new();
+        registry.publish(
+            "plain",
+            "1.0.0",
+            r#"{"name":"plain","version":"1.0.0"}"#,
+            &[],
+        );
+        let mut add = add_opts(&project, &cache, &["npm:plain@1.0.0"]);
+        vaeljs_npm::add_packages(&add, Some(&registry)).unwrap();
+        fs::remove_file(&manifest).unwrap();
+        let mut lock = Lockfile::read_from_path(&lock_path).unwrap();
+        lock.version = version;
+        let bytes = format!(" \n{}\t\n", lock.to_json_pretty().unwrap());
+        fs::write(&lock_path, &bytes).unwrap();
+        add.offline = true;
+        let run = |args| {
+            add_packages_with_clients_and_policy(
+                args,
+                Some(&NoTransport),
+                None,
+                None::<&dyn GithubPackageClient>,
+                &policy(&["--deny-lifecycle-scripts"]),
+            )
+        };
+        let mut missing = add_opts(&project, &cache, &["npm:plain@2.0.0"]);
+        missing.offline = true;
+        let error = run(&missing).unwrap_err().to_string();
+        assert!(error.contains("is not in vael.lock"), "{error}");
+        assert!(!manifest.exists());
+        run(&add).unwrap();
+        assert!(manifest.is_file());
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn mixed_pinned_and_fresh_closures_cannot_disagree_about_one_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let cache = dir.path().join("cache");
+    fs::create_dir(&project).unwrap();
+    let mut registry = MockRegistry::new();
+    for parent in ["pinned", "fresh"] {
+        registry.publish(
+            parent,
+            "1.0.0",
+            &json!({
+                "name": parent, "version": "1.0.0", "dependencies": {"shared":"1.0.0"}
+            })
+            .to_string(),
+            &[],
+        );
+    }
+    registry.publish(
+        "shared",
+        "1.0.0",
+        r#"{"name":"shared","version":"1.0.0"}"#,
+        &[],
+    );
+    let add = add_opts(&project, &cache, &["npm:pinned@1.0.0"]);
+    vaeljs_npm::add_packages(&add, Some(&registry)).unwrap();
+    let lock_path = project.join("vael.lock");
+    let lock = fs::read(&lock_path).unwrap();
+    let manifest_path = project.join("vael.jsonc");
+    let manifest =
+        r#"{"name":"@test/app","imports":{"pinned":"npm:pinned@1.0.0","fresh":"npm:fresh@1.0.0"}}"#;
+    fs::write(&manifest_path, manifest).unwrap();
+    registry.publish(
+        "shared",
+        "1.0.0",
+        r#"{"name":"shared","version":"1.0.0","scripts":{"install":":"}}"#,
+        &[],
+    );
+    let options = InstallOptions {
+        cwd: project,
+        cache_root: cache,
+        config: None,
+        offline: false,
+        frozen_lockfile: false,
+    };
+    let error = install_project_with_clients_and_policy(
+        &options,
+        Some(&registry),
+        None,
+        None::<&dyn GithubPackageClient>,
+        &policy(&["--deny-lifecycle-scripts"]),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("conflicting locked and fresh npm bindings for `shared@1.0.0~0`"),
+        "{error}"
+    );
+    assert_eq!(fs::read(lock_path).unwrap(), lock);
+    assert_eq!(fs::read_to_string(manifest_path).unwrap(), manifest);
+}
+
+#[test]
+fn fresh_deny_checks_cached_tree_against_its_archive() {
+    let fixture = Fixture::new();
+    let mut registry = MockRegistry::new();
+    let original = r#"{"name":"scripted","version":"1.2.3","scripts":{"install":":"}}"#;
+    registry.publish("scripted", "1.2.3", original, &[]);
+    let add = add_opts(
+        &fixture.options.cwd,
+        &fixture.options.cache_root,
+        &["npm:scripted@1.2.3"],
+    );
+    let mut add = vaeljs_npm::AddOptions {
+        package_name: None,
+        ..add
+    };
+    add.name = Some("new-key".into());
+    let cas = CasStore::new(&fixture.options.cache_root);
+    let pack = registry
+        .fetch_packument(&PackageName::parse("scripted").unwrap())
+        .unwrap();
+    let dist = &pack.versions["1.2.3"].dist;
+    let sri = dist.integrity.as_deref().unwrap();
+    let archive = registry.fetch_tarball(&dist.tarball, sri).unwrap();
+    let mut tree = vaeljs_npm::TarballIngestor::new(cas.clone(), Default::default())
+        .ingest(DEFAULT_REGISTRY_ORIGIN, sri, &archive)
+        .unwrap();
+    let digest = cas
+        .write_verified(br#"{"name":"scripted","version":"1.2.3"}"#)
+        .unwrap();
+    *tree.files.get_mut("package.json").unwrap() = vaeljs_npm::TreeFileEntry {
+        sha256: digest.sha256,
+        size: digest.size,
+    };
+    let trees = cas.npm_origin_dir(DEFAULT_REGISTRY_ORIGIN).join("trees");
+    let archive_key = vaeljs_npm::tarball::parse_sha512_sri(sri).unwrap();
+    let key: String = archive_key
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let path = trees.join(format!("sha512-{key}.tree"));
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, serde_json::to_vec_pretty(&tree).unwrap()).unwrap();
+    let deny = policy(&["--deny-lifecycle-scripts"]);
+    let error = add_packages_with_clients_and_policy(
+        &add,
+        Some(&registry),
+        None,
+        None::<&dyn GithubPackageClient>,
+        &deny,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("integrity mismatch") || error.contains("size mismatch"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(fixture.options.cwd.join("vael.lock")).unwrap(),
+        fixture.lock
+    );
+    assert_eq!(
+        fs::read(fixture.options.cwd.join("vael.json")).unwrap(),
+        fixture.manifest
+    );
+}
+
+fn directory_contents(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    fn collect(root: &Path, dir: &Path, entries: &mut Vec<(PathBuf, Option<Vec<u8>>)>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let is_dir = path.is_dir();
+            entries.push((
+                path.strip_prefix(root).unwrap().into(),
+                (!is_dir).then(|| fs::read(&path).unwrap()),
+            ));
+            if is_dir {
+                collect(root, &path, entries);
+            }
+        }
+    }
+    let mut entries = Vec::new();
+    collect(root, root, &mut entries);
+    entries.sort_unstable();
+    entries
+}
+
+#[test]
+fn unsupported_allow_does_not_create_even_an_advisory_lock_in_the_project_cache() {
+    let mut fixture = Fixture::with_cache(true);
+    fixture.sidecar(&[signed_entry(
+        &fixture.lock,
+        &fixture.pinned_package(),
+        DEFAULT_REGISTRY_ORIGIN,
+        "scripted@1.2.3~0",
+        "install",
+        COMMAND,
+        EXPIRY,
+    )]);
+    // Drop the advisory-lock directory populated by the unsigned fixture setup.
+    fs::remove_dir_all(fixture.options.cache_root.join("locks")).unwrap();
+    fixture.options.frozen_lockfile = false;
+    let project = &fixture.options.cwd;
+    let before = directory_contents(project);
+    fixture.error(&allow(), "sandbox unsupported");
+    let mut add = add_opts(
+        project,
+        &fixture.options.cache_root,
+        &["npm:scripted@1.2.3"],
+    );
+    add.package_name = None;
+    add.name = Some("another-import".into());
+    let error = add_packages_with_clients_and_policy(
+        &add,
+        Some(&NoTransport),
+        None,
+        None::<&dyn GithubPackageClient>,
+        &allow(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("sandbox unsupported"), "{error}");
+    assert_eq!(directory_contents(project), before);
+}
+
+#[test]
+fn signed_add_never_invalidates_noncanonical_lock_bytes() {
+    let mut fixture = Fixture::new();
+    fixture.lock.extend_from_slice(b" \n\t");
+    let lock_path = fixture.options.cwd.join("vael.lock");
+    fs::write(&lock_path, &fixture.lock).unwrap();
+    fixture.sidecar(&[signed_entry(
+        &fixture.lock,
+        &fixture.pinned_package(),
+        DEFAULT_REGISTRY_ORIGIN,
+        "scripted@1.2.3~0",
+        "install",
+        COMMAND,
+        EXPIRY,
+    )]);
+    let mut add = add_opts(
+        &fixture.options.cwd,
+        &fixture.options.cache_root,
+        &["npm:scripted@1.2.3"],
+    );
+    add.package_name = None;
+    add.name = Some("another-import".into());
+    for (offline, expected) in [
+        (false, "refuses to change vael.lock"),
+        (true, "sandbox unsupported"),
+    ] {
+        add.offline = offline;
+        let error = add_packages_with_clients_and_policy(
+            &add,
+            Some(&NoTransport),
+            None,
+            None::<&dyn GithubPackageClient>,
+            &allow(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(fs::read(&lock_path).unwrap(), fixture.lock);
+        assert_eq!(
+            fs::read(fixture.options.cwd.join("vael.json")).unwrap(),
+            fixture.manifest,
+        );
+    }
+}
+
+#[test]
+fn install_rechecks_manifest_bytes_lock_bytes_and_manifest_selection() {
+    for (path, replacement, diagnostic) in [
+        (
+            "vael.json",
+            r#"{"name":"@test/changed"}"#,
+            "destination changed",
+        ),
+        ("vael.lock", "not the same lock", "destination changed"),
+        (
+            "vael.jsonc",
+            r#"{"name":"@test/preferred"}"#,
+            "manifest selection changed",
+        ),
+        ("package.json", "{}", "destination changed"),
+    ] {
+        let mut fixture = Fixture::new();
+        fixture.options.frozen_lockfile = false;
+        let project = &fixture.options.cwd;
+        let reg = OnOriginRead {
+            registry: NoTransport,
+            change: Cell::new(Some(|| fs::write(project.join(path), replacement).unwrap())),
+        };
+        let error = install_project_with_clients_and_policy(
+            &fixture.options,
+            Some(&reg),
+            None,
+            None::<&dyn GithubPackageClient>,
+            &LifecyclePolicy::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(diagnostic), "{path}: {error}");
+        assert_eq!(fs::read_to_string(project.join(path)).unwrap(), replacement);
+        if path != "vael.lock" {
+            assert_eq!(fs::read(project.join("vael.lock")).unwrap(), fixture.lock);
+        }
+    }
+}
+
+#[test]
+fn signed_install_requires_existing_lock_and_tree_pins() {
+    let fixture = Fixture::new();
+    let path = fixture.options.cwd.join("vael.lock");
+    fs::remove_file(&path).unwrap();
+    let error = fixture.install(&allow()).unwrap_err().to_string();
+    assert!(
+        error.contains("requires existing vael.lock v2 pins"),
+        "{error}"
+    );
+    let mut lock = Lockfile::parse(std::str::from_utf8(&fixture.lock).unwrap()).unwrap();
+    lock.packages.get_mut("scripted@1.2.3").unwrap().tree_sha256 = None;
+    lock.write_atomic(&path).unwrap();
+    fixture.sidecar(&[]);
+    let error = fixture.install(&allow()).unwrap_err().to_string();
+    assert!(error.contains("missing required `treeSha256`"), "{error}");
+}
+
+#[test]
+fn offline_add_and_offline_frozen_install_keep_scoped_origin_without_transport() {
+    struct RoutingOnly(OfflineNpmRegistry);
+    impl NpmRegistry for RoutingOnly {
+        fn registry_origin(&self) -> &str {
+            self.0.registry_origin()
+        }
+        fn registry_origin_for_package(&self, name: &PackageName) -> &str {
+            self.0.registry_origin_for_package(name)
+        }
+        fn fetch_packument(&self, name: &PackageName) -> Result<Packument, ResolverError> {
+            NoTransport.fetch_packument(name)
+        }
+        fn fetch_tarball(&self, url: &str, sri: &str) -> Result<Vec<u8>, ResolverError> {
+            NoTransport.fetch_tarball(url, sri)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let cache = dir.path().join("cache");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join(".npmrc"), "registry=https://default.example.test/npm/\n@fixtures:registry=https://scoped.example.test/npm/\n").unwrap();
+    let npmrc = NpmrcConfig::load_for_project(&project, None, &|_| None).unwrap();
+    let reg = RoutingOnly(OfflineNpmRegistry::new(npmrc));
+    let mut seed = MockRegistry::new();
+    // The cache origin is independent of the archive URL's host.
+    seed.publish(
+        "@fixtures/plain",
+        "1.0.0",
+        r#"{"name":"@fixtures/plain","version":"1.0.0"}"#,
+        &[],
+    );
+    let name = PackageName::parse("@fixtures/plain").unwrap();
+    let pack = seed.fetch_packument(&name).unwrap();
+    let dist = &pack.versions["1.0.0"].dist;
+    let sri = dist.integrity.as_deref().unwrap();
+    let tgz = seed.fetch_tarball(&dist.tarball, sri).unwrap();
+    let origin = reg.registry_origin_for_package(&name);
+    assert_eq!(origin, "https://scoped.example.test/npm");
+    let tree = vaeljs_npm::TarballIngestor::new(CasStore::new(&cache), Default::default())
+        .ingest(origin, sri, &tgz)
+        .unwrap();
+    let key = "@fixtures/plain@1.0.0";
+    let mut lock = Lockfile::new();
+    lock.specifiers.insert(key.into(), key.into());
+    lock.packages.insert(
+        key.into(),
+        vaeljs_npm::LockedPackage {
+            version: "1.0.0".into(),
+            integrity: sri.into(),
+            tree_sha256: Some(tree.tree_sha256),
+            tarball_url: dist.tarball.clone(),
+            dependencies: Default::default(),
+        },
+    );
+    let path = project.join("vael.lock");
+    lock.write_atomic(&path).unwrap();
+    let before = fs::read(&path).unwrap();
+    let mut add = add_opts(&project, &cache, &["npm:@fixtures/plain@1.0.0"]);
+    add.offline = true;
+    let deny = policy(&["--deny-lifecycle-scripts"]);
+    add_packages_with_clients_and_policy(
+        &add,
+        Some(&reg),
+        None,
+        None::<&dyn GithubPackageClient>,
+        &deny,
+    )
+    .unwrap();
+    let install = |offline, frozen_lockfile| {
+        install_project_with_clients_and_policy(
+            &InstallOptions {
+                cwd: project.clone(),
+                config: None,
+                offline,
+                frozen_lockfile,
+                cache_root: cache.clone(),
+            },
+            Some(&reg),
+            None,
+            None::<&dyn GithubPackageClient>,
+            &deny,
+        )
+    };
+    for (offline, frozen) in [(true, false), (false, true)] {
+        install(offline, frozen).unwrap();
+    }
+    let trees = CasStore::new(&cache).npm_origin_dir(origin).join("trees");
+    fs::remove_dir_all(trees).unwrap();
+    for (offline, frozen) in [(true, false), (false, true)] {
+        let error = install(offline, frozen).unwrap_err().to_string();
+        assert!(
+            error.contains("missing from the offline CAS cache"),
+            "{error}"
+        );
+    }
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn fresh_and_cached_ignore_and_deny_cover_workspace_cycles_optional_peers_and_versions() {
+    // Each case has its own scripted target so a deny on another branch cannot
+    // accidentally satisfy the assertion. The hook body counts invocations
+    // without depending on its working directory.
+    for (imports, target, extra) in [
+        ("cycle-a", "cycle-b", None),
+        ("optional-root", "optional-leaf", None),
+        ("peer-root", "peer-provider", None),
+        ("multi-root", "multi", Some("2.0.0")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let member = project.join("members/selected");
+        fs::create_dir_all(&member).unwrap();
+        fs::write(
+            project.join("vael.jsonc"),
+            r#"{"name":"@test/root","workspaces":["members/*"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            member.join("vael.jsonc"),
+            json!({
+                "name":"@test/member", "imports":{imports:format!("npm:{imports}@1.0.0")},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let launches = dir.path().join("launches");
+        fs::write(&launches, []).unwrap();
+        let command = format!("printf x >> '{}'", launches.display());
+        let mut registry = MockRegistry::new();
+        for (name, version, edges) in [
+            (
+                "cycle-a",
+                "1.0.0",
+                json!({"dependencies":{"cycle-b":"1.0.0"}}),
+            ),
+            (
+                "cycle-b",
+                "1.0.0",
+                json!({"dependencies":{"cycle-a":"1.0.0"}}),
+            ),
+            (
+                "optional-root",
+                "1.0.0",
+                json!({"optionalDependencies":{"optional-leaf":"1.0.0"}}),
+            ),
+            ("optional-leaf", "1.0.0", json!({})),
+            (
+                "peer-root",
+                "1.0.0",
+                json!({"dependencies":{"peer-consumer":"1.0.0","peer-provider":"1.0.0"}}),
+            ),
+            (
+                "peer-consumer",
+                "1.0.0",
+                json!({"peerDependencies":{"peer-provider":"1.0.0"}}),
+            ),
+            ("peer-provider", "1.0.0", json!({})),
+            (
+                "multi-root",
+                "1.0.0",
+                json!({"dependencies":{"multi":"1.0.0","branch":"1.0.0"}}),
+            ),
+            ("branch", "1.0.0", json!({"dependencies":{"multi":"2.0.0"}})),
+            ("multi", "1.0.0", json!({})),
+            ("multi", "2.0.0", json!({})),
+        ] {
+            let mut manifest = edges;
+            manifest["name"] = json!(name);
+            manifest["version"] = json!(version);
+            if name == target && version == extra.unwrap_or("1.0.0") {
+                manifest["scripts"] = json!({"install":command});
+            }
+            registry.publish_version(name, version, &manifest.to_string(), &[]);
+        }
+        let mut options = InstallOptions {
+            cwd: project.clone(),
+            cache_root: dir.path().join("cache"),
+            offline: false,
+            frozen_lockfile: false,
+            config: None,
+        };
+        let deny = policy(&["--deny-lifecycle-scripts"]);
+        let ignore = LifecyclePolicy::default();
+        let run = |options, registry, policy| {
+            install_project_with_clients_and_policy(
+                options,
+                Some(registry),
+                None,
+                None::<&dyn GithubPackageClient>,
+                policy,
+            )
+        };
+        let expected = format!("{target}@{}", extra.unwrap_or("1.0.0"));
+        let error = run(&options, &registry, &deny).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("denied lifecycle script install in {expected}")),
+            "{error}"
+        );
+        let path = project.join("vael.lock");
+        assert!(!path.exists(), "{imports}");
+        assert!(fs::read(&launches).unwrap().is_empty(), "{imports}");
+        let report = run(&options, &registry, &ignore).unwrap();
+        assert_eq!(
+            report.stderr,
+            format!("ignored lifecycle scripts in {expected}: install\n")
+        );
+        let mut lock = Lockfile::read_from_path(&path).unwrap();
+        if imports == "peer-root" {
+            // Replay with the peer consumer alone as a root. Its provider is
+            // then reachable solely through the pinned peer edge.
+            let consumer = lock.packages["peer-root@1.0.0"].dependencies["peer-consumer"].clone();
+            assert_eq!(
+                lock.packages[&consumer].dependencies["peer-provider"],
+                "peer-provider@1.0.0"
+            );
+            lock.specifiers
+                .insert("peer-consumer@1.0.0".into(), consumer);
+            lock.write_atomic(&path).unwrap();
+            fs::write(
+                member.join("vael.jsonc"),
+                r#"{"name":"@test/member","imports":{"only":"npm:peer-consumer@1.0.0"}}"#,
+            )
+            .unwrap();
+        }
+        if imports == "multi-root" {
+            assert!(lock.packages.contains_key("multi@1.0.0"));
+            assert!(lock.packages.contains_key("multi@2.0.0"));
+        }
+        let before = directory_contents(&project);
+        for (offline, frozen_lockfile) in [(true, false), (false, true)] {
+            options.offline = offline;
+            options.frozen_lockfile = frozen_lockfile;
+            let install = |policy| {
+                install_project_with_clients_and_policy(
+                    &options,
+                    Some(&NoTransport),
+                    None,
+                    None::<&dyn GithubPackageClient>,
+                    policy,
+                )
+            };
+            let report = install(&ignore).unwrap();
+            assert_eq!(
+                report.stderr,
+                format!("ignored lifecycle scripts in {expected}: install\n")
+            );
+            let error = install(&deny).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("denied lifecycle script install in {expected}")),
+                "{error}"
+            );
+            assert_eq!(directory_contents(&project), before);
+            assert!(fs::read(&launches).unwrap().is_empty(), "{imports}");
+        }
+    }
+}
+
+#[test]
+fn add_and_install_recheck_workspace_membership_and_preferred_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let member = workspace.join("members/first");
+    fs::create_dir_all(&member).unwrap();
+    fs::write(
+        workspace.join("vael.jsonc"),
+        r#"{"name":"@test/root","workspaces":["members/*"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        member.join("vael.json"),
+        r#"{"name":"@test/first","imports":{"fixture":"npm:fixture@1.0.0"}}"#,
+    )
+    .unwrap();
+    let mut registry = MockRegistry::new();
+    registry.publish(
+        "fixture",
+        "1.0.0",
+        r#"{"name":"fixture","version":"1.0.0"}"#,
+        &[],
+    );
+    let cache = dir.path().join("cache");
+    let new_member = workspace.join("members/second");
+    let registry = OnOriginRead {
+        registry,
+        change: Cell::new(Some(|| {
+            fs::create_dir(&new_member).unwrap();
+            fs::write(new_member.join("vael.json"), r#"{"name":"@test/second"}"#).unwrap();
+        })),
+    };
+    let install = InstallOptions {
+        cwd: workspace.clone(),
+        config: None,
+        offline: false,
+        frozen_lockfile: false,
+        cache_root: cache.clone(),
+    };
+    let error = vaeljs_npm::install_project(&install, Some(&registry))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("manifest selection changed"), "{error}");
+    let lock_path = workspace.join("vael.lock");
+    assert!(!lock_path.exists());
+
+    let registry = OnOriginRead {
+        registry: registry.registry,
+        change: Cell::new(Some(|| {
+            fs::write(member.join("vael.jsonc"), r#"{"name":"@test/preferred"}"#).unwrap();
+        })),
+    };
+    let mut add = add_opts(&member, &cache, &["npm:fixture@1.0.0"]);
+    add.package_name = None;
+    add.name = Some("new-key".into());
+    let before = fs::read(member.join("vael.json")).unwrap();
+    let error = vaeljs_npm::add_packages(&add, Some(&registry))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("manifest selection changed"), "{error}");
+    assert!(!lock_path.exists());
+    assert_eq!(fs::read(member.join("vael.json")).unwrap(), before);
 }

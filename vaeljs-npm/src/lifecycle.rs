@@ -167,6 +167,10 @@ fn decode_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
 }
 
 impl LifecyclePolicy {
+    pub(crate) fn audits_scripts(&self) -> bool {
+        self.0 != Policy::Ignore
+    }
+
     pub(crate) fn reject_non_npm(&self, has_other_sources: bool) -> Result<(), InstallFailure> {
         if has_other_sources && self.0 != Policy::Ignore {
             return Err(InstallFailure::Usage(
@@ -233,7 +237,7 @@ impl LifecyclePolicy {
     }
 }
 
-pub(crate) use linux::execute;
+pub(crate) use linux::unsupported;
 
 pub(crate) fn recheck_sidecar(path: &Path, expected: &[u8]) -> Result<(), InstallFailure> {
     match crate::cas::read_bounded_regular_file(

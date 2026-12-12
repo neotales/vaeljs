@@ -1035,6 +1035,7 @@ fn parse_args(args: Vec<OsString>) -> Result<Command, String> {
                 return parse_lsp_args(&rest[1..], config, node_compat, env);
             }
             "db" => {
+                reject_lifecycle_options(&rest[1..])?;
                 reject_node_globals_flag("db", node_globals)?;
                 if allow_remote != AllowRemote::Unspecified {
                     return Err(
@@ -1367,6 +1368,7 @@ fn parse_test_args(
 
 /// Parses `vjs types [--profile <v8|lite>] [--out-dir <dir>]`.
 fn parse_types_args(args: &[OsString]) -> Result<Command, String> {
+    reject_lifecycle_options(args)?;
     if args.len() == 1 && matches!(args[0].to_str(), Some("-h" | "--help")) {
         return Ok(Command::TypesHelp);
     }
@@ -1438,6 +1440,19 @@ fn parse_types_args(args: &[OsString]) -> Result<Command, String> {
     })
 }
 
+// Only for commands without forwarded arguments. Check before an option
+// parser can echo an unknown switch (including as a missing option's value).
+fn reject_lifecycle_options(args: &[OsString]) -> Result<(), String> {
+    if args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| add_install_cli::is_lifecycle_switch(arg))
+    {
+        return Err(add_install_cli::LIFECYCLE_POSITION.to_owned());
+    }
+    Ok(())
+}
+
 /// Parses `vjs lsp [--stdio] [--profile <v8|lite>] [--project <dir>] [--config <path> | --no-config] [--no-node-compat]`.
 fn parse_lsp_args(
     args: &[OsString],
@@ -1445,6 +1460,7 @@ fn parse_lsp_args(
     mut node_compat: bool,
     env: Vec<(String, String)>,
 ) -> Result<Command, String> {
+    reject_lifecycle_options(args)?;
     if args.len() == 1 && matches!(args[0].to_str(), Some("-h" | "--help")) {
         return Ok(Command::LspHelp);
     }
@@ -1752,7 +1768,7 @@ fn create_runtime(
     import_resolver: Option<ImportResolver>,
     npm: NpmFlags,
     compat: EffectiveCompat,
-    discover_project_npmrc: bool,
+    discover_project_config: bool,
 ) -> Result<Runtime, Error> {
     let mut options = RuntimeOptions::new()
         .with_node_compat(compat.node_compat)
@@ -1769,11 +1785,12 @@ fn create_runtime(
             .with_enabled(npm.enabled)
             .with_frozen_lockfile(npm.frozen_lockfile)
             .with_offline(npm.offline)
-            .with_discover_project_npmrc(discover_project_npmrc);
+            .with_discover_project_npmrc(discover_project_config)
+            .with_discover_workspace_lock(discover_project_config);
         options = options.with_npm(npm_options).with_npm_cjs(compat.npm_cjs);
     }
     #[cfg(not(feature = "npm"))]
-    let _ = (npm, discover_project_npmrc);
+    let _ = (npm, discover_project_config);
     Runtime::with_options(options)
 }
 

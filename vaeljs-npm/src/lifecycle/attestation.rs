@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
 
 use super::{Allow, ELIGIBLE, InstallFailure, decode_hex, failure};
@@ -15,22 +16,83 @@ use crate::tarball::{PackageTree, verify_cached_archive};
 pub(super) const MAX_BYTES: usize = 1024 * 1024;
 const INSTANCE_BYTES: usize = 32 * 1024 * 1024;
 const PLAN_BYTES: usize = 128 * 1024 * 1024;
+const MAX_ENTRIES: usize = 1024;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Envelope {
-    version: u32,
-    lock_sha256: String,
-    entries: Vec<Entry>,
+// Decode the named fields with serde's duplicate/unknown-field checks, but
+// only after the wire format has dispatched to visit_map (never visit_seq).
+macro_rules! map_only {
+    ($name:ident { $($(#[$attr:meta])* $field:ident: $ty:ty),+ $(,)? }) => {
+        struct $name { $($field: $ty),+ }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                struct Fields { $($(#[$attr])* $field: $ty),+ }
+
+                struct Object;
+                impl<'de> Visitor<'de> for Object {
+                    type Value = $name;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a lifecycle attestation object")
+                    }
+
+                    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                        let fields = Fields::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                        Ok($name { $($field: fields.$field),+ })
+                    }
+                }
+                input.deserialize_map(Object)
+            }
+        }
+    };
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Entry {
+map_only!(Envelope {
+    version: u32,
+    lock_sha256: String,
+    #[serde(deserialize_with = "decode_entries")]
+    entries: Vec<Entry>,
+});
+
+map_only!(Entry {
     instance: String,
     hook: String,
     expires_at: String,
     signature: String,
+});
+
+fn decode_entries<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<Entry>, D::Error> {
+    struct Entries;
+
+    impl<'de> Visitor<'de> for Entries {
+        type Value = Vec<Entry>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "an array of at most {MAX_ENTRIES} lifecycle attestations"
+            )
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut entries = Vec::new();
+            while entries.len() < MAX_ENTRIES {
+                let Some(entry) = seq.next_element()? else {
+                    return Ok(entries);
+                };
+                entries.push(entry);
+            }
+            // Do not deserialize or allocate another Entry at the limit.
+            if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                return Err(de::Error::custom("too many lifecycle attestations"));
+            }
+            Ok(entries)
+        }
+    }
+
+    input.deserialize_seq(Entries)
 }
 
 struct Authorization {
@@ -51,7 +113,7 @@ impl Attestations {
             return Err(malformed());
         }
         let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| malformed())?;
-        if envelope.version != 1 || envelope.entries.len() > 1024 {
+        if envelope.version != 1 {
             return Err(malformed());
         }
         if decode_hex::<32>(&envelope.lock_sha256).is_none()
@@ -427,3 +489,7 @@ fn stage_files(
     }
     Ok(files)
 }
+
+#[cfg(test)]
+#[path = "attestation_tests.rs"]
+mod tests;

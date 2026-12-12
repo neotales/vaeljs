@@ -1,0 +1,25 @@
+{prog} add
+Add packages to the manifest and pin them in vael.lock.
+
+Usage:
+  {prog} add [options] <specifier>...
+
+Options:
+  --config <path>      edit vael.jsonc, vael.json, or package.json
+  --name <key>         import-map key (vael.jsonc or vael.json)
+  --package-name <n>   package name when creating vael.jsonc
+  --dev, -D            write package.json devDependencies
+  --offline            use only vael.lock and the cache
+  --deny-lifecycle-scripts   reject any dependency declaring lifecycle hooks
+  --allow-scripts[=LIST]    require signed authorization; execution unavailable
+  --script-key=<hex>        Ed25519 public key (required with allow)
+  -h, --help           show this help
+
+A bare name (`is-number`, `pkg@1.2.3`, `@scope/pkg@^2`) is an `npm:` package.
+`jsr:` is pinned in vael.lock. `github:` and `gh:` install public packages.
+Hooks are ignored by default. Bare `add --allow-scripts a` selects all hooks
+in the graph added by `a`. Use `--allow-scripts=a,@org/b@1.2.3` to select packages.
+Nothing creates node_modules.
+Inside a vael.jsonc workspace, a single vael.lock lives beside the workspace root manifest.
+
+Docs: https://vaeljs.com/cli/commands/

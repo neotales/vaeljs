@@ -38,6 +38,7 @@ pub struct NpmOptions {
     registry_origin: String,
     registry_origin_overridden: bool,
     discover_project_npmrc: bool,
+    discover_workspace_lock: bool,
     allow_project_npmrc_auth: bool,
     npmrc_home_dir: Option<PathBuf>,
 }
@@ -52,6 +53,7 @@ impl Default for NpmOptions {
             registry_origin: DEFAULT_REGISTRY_ORIGIN.to_owned(),
             registry_origin_overridden: false,
             discover_project_npmrc: true,
+            discover_workspace_lock: true,
             allow_project_npmrc_auth: false,
             npmrc_home_dir: None,
         }
@@ -128,6 +130,13 @@ impl NpmOptions {
     /// to `true`; CLI `--no-config` sets this to `false`).
     pub fn with_discover_project_npmrc(mut self, discover: bool) -> Self {
         self.discover_project_npmrc = discover;
+        self
+    }
+
+    /// Allow npm and JSR lock lookup to read Vael manifests for workspace
+    /// membership. Disable for `--no-config`; ordinary lock lookup remains.
+    pub fn with_discover_workspace_lock(mut self, discover: bool) -> Self {
+        self.discover_workspace_lock = discover;
         self
     }
 
@@ -605,7 +614,8 @@ impl NpmLoader {
     /// outside that workspace.
     pub(crate) fn lockfile_for_jsr(&self, referrer: &str) -> Result<Option<Lockfile>, String> {
         if let Ok(dir) = file_referrer_dir(referrer)
-            && let Some((found, lockfile)) = jsr_lock_near(&dir)?
+            && let Some((found, lockfile)) =
+                jsr_lock_near(&dir, self.options.discover_workspace_lock)?
         {
             *self.jsr_lock_dir.borrow_mut() = Some(found);
             return Ok(Some(lockfile));
@@ -671,7 +681,8 @@ impl NpmLoader {
         referrer_dir: &Path,
         project_dir: Option<&Path>,
     ) -> Result<PathBuf, String> {
-        let workspace_root = workspace_lock_dir(referrer_dir).map_err(|err| err.to_string())?;
+        let workspace_root =
+            workspace_lock_for(referrer_dir, self.options.discover_workspace_lock)?;
         let (lock_dir, persist_on_change) = if let Some(dir) = workspace_root {
             // A vael.jsonc workspace owns one lockfile at the root, even when a
             // member directory has its own package.json.
@@ -877,10 +888,18 @@ impl NpmLoader {
 
 /// Workspace root lock when `start` is inside a `vael.jsonc` workspace.
 ///
+fn workspace_lock_for(start: &Path, discover: bool) -> Result<Option<PathBuf>, String> {
+    if discover {
+        workspace_lock_dir(start).map_err(|err| err.to_string())
+    } else {
+        Ok(None)
+    }
+}
+
 /// A missing root lock is absence, not a walk into a lock outside the
 /// workspace. Standalone directories keep [`vaeljs_npm::read_lockfile_near`].
-fn jsr_lock_near(start: &Path) -> Result<Option<(PathBuf, Lockfile)>, String> {
-    match workspace_lock_dir(start).map_err(|err| err.to_string())? {
+fn jsr_lock_near(start: &Path, discover: bool) -> Result<Option<(PathBuf, Lockfile)>, String> {
+    match workspace_lock_for(start, discover)? {
         Some(root) => read_regular_lock(&root),
         None => vaeljs_npm::read_lockfile_near(start),
     }

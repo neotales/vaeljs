@@ -538,7 +538,9 @@ pub(crate) fn open_nofollow(path: &Path) -> Result<File, CasError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        // A regular file can be replaced with a FIFO after the lstat check.
+        // Do not wait for a writer before fstat can reject the opened handle.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {

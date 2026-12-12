@@ -101,9 +101,9 @@ pub use package_json::{
 pub use resolver::{
     DEFAULT_REGISTRY_ORIGIN, LoadedNpmModule, MAX_DISCOVERY_DEPTH, NpmCjsTarget, NpmGraphResolver,
     NpmReferrerResolution, NpmRegistry, NpmResolveOutcome, NpmResolvedFile, NpmRootRequest,
-    Packument, PackumentDist, PackumentProvenance, PackumentVersion, ProjectPackageResolver,
-    ProjectResolution, RemoteNpmRegistry, ResolvedNpmGraph, ResolvedNpmPackage, ResolverError,
-    load_locked_npm_package, resolve_requests_with_lockfile,
+    OfflineNpmRegistry, Packument, PackumentDist, PackumentProvenance, PackumentVersion,
+    ProjectPackageResolver, ProjectResolution, RemoteNpmRegistry, ResolvedNpmGraph,
+    ResolvedNpmPackage, ResolverError, load_locked_npm_package, resolve_requests_with_lockfile,
     resolve_requests_with_lockfile_and_npmrc,
 };
 pub use semver::{

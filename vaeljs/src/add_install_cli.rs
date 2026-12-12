@@ -503,11 +503,7 @@ fn execute_add(args: &AddArgs) -> Result<vaeljs_npm::InstallReport, vaeljs_npm::
         vaeljs_npm::InstallFailure::Usage("could not resolve the working directory".to_owned())
     })?;
     let cache_root = package_cache_dir().map_err(vaeljs_npm::InstallFailure::Runtime)?;
-    let built = if args.offline {
-        None
-    } else {
-        Some(build_clients(&cwd).map_err(vaeljs_npm::InstallFailure::Runtime)?)
-    };
+    let built = build_clients(&cwd, args.offline).map_err(vaeljs_npm::InstallFailure::Runtime)?;
     vaeljs_npm::add_packages_with_clients_and_policy(
         &vaeljs_npm::AddOptions {
             cwd,
@@ -522,11 +518,12 @@ fn execute_add(args: &AddArgs) -> Result<vaeljs_npm::InstallReport, vaeljs_npm::
             specifiers: args.specifiers.clone(),
             cache_root,
         },
-        built.as_ref().map(|built| built.npm.as_ref()),
+        Some(built.npm.as_ref()),
         built
+            .jsr
             .as_ref()
-            .map(|built| &built.jsr as &dyn vaeljs_npm::JsrRegistry),
-        built.as_ref().map(|built| &built.github),
+            .map(|jsr| jsr as &dyn vaeljs_npm::JsrRegistry),
+        built.github.as_ref(),
         &args.policy,
     )
 }
@@ -540,11 +537,7 @@ fn execute_install(
     })?;
     let cache_root = package_cache_dir().map_err(vaeljs_npm::InstallFailure::Runtime)?;
     let offline = args.offline || args.frozen_lockfile;
-    let built = if offline {
-        None
-    } else {
-        Some(build_clients(&cwd).map_err(vaeljs_npm::InstallFailure::Runtime)?)
-    };
+    let built = build_clients(&cwd, offline).map_err(vaeljs_npm::InstallFailure::Runtime)?;
     vaeljs_npm::install_project_with_clients_and_policy(
         &vaeljs_npm::InstallOptions {
             cwd,
@@ -556,11 +549,12 @@ fn execute_install(
             offline: args.offline,
             cache_root,
         },
-        built.as_ref().map(|built| built.npm.as_ref()),
+        Some(built.npm.as_ref()),
         built
+            .jsr
             .as_ref()
-            .map(|built| &built.jsr as &dyn vaeljs_npm::JsrRegistry),
-        built.as_ref().map(|built| &built.github),
+            .map(|jsr| jsr as &dyn vaeljs_npm::JsrRegistry),
+        built.github.as_ref(),
         &args.policy,
     )
 }
@@ -587,12 +581,12 @@ fn package_cache_dir() -> Result<PathBuf, String> {
 #[cfg(feature = "npm")]
 struct BuiltClients {
     npm: Box<dyn vaeljs_npm::NpmRegistry>,
-    jsr: vaeljs_npm::RemoteJsrRegistry,
-    github: vaeljs_npm::RemoteGithubClient,
+    jsr: Option<vaeljs_npm::RemoteJsrRegistry>,
+    github: Option<vaeljs_npm::RemoteGithubClient>,
 }
 
 #[cfg(feature = "npm")]
-fn build_clients(project_dir: &std::path::Path) -> Result<BuiltClients, String> {
+fn build_clients(project_dir: &std::path::Path, offline: bool) -> Result<BuiltClients, String> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
@@ -600,16 +594,23 @@ fn build_clients(project_dir: &std::path::Path) -> Result<BuiltClients, String> 
         std::env::var(name).ok()
     })
     .map_err(|err| err.to_string())?;
-    let origin = if npmrc.has_explicit_default_registry() {
-        npmrc.default_registry_origin().to_owned()
-    } else {
-        vaeljs_npm::DEFAULT_REGISTRY_ORIGIN.to_owned()
-    };
+    if offline {
+        return Ok(BuiltClients {
+            npm: Box::new(vaeljs_npm::OfflineNpmRegistry::new(npmrc)),
+            jsr: None,
+            github: None,
+        });
+    }
+    let origin = npmrc.default_registry_origin().to_owned();
     let client = vaeljs_remote::RemoteClient::new(vaeljs_remote::RemoteOptions::new());
     let jsr = vaeljs_npm::RemoteJsrRegistry::with_client(&client);
     let github = vaeljs_npm::RemoteGithubClient::with_client(&client);
     let npm = Box::new(vaeljs_npm::RemoteNpmRegistry::with_client_and_npmrc(
         origin, client, npmrc, false,
     ));
-    Ok(BuiltClients { npm, jsr, github })
+    Ok(BuiltClients {
+        npm,
+        jsr: Some(jsr),
+        github: Some(github),
+    })
 }

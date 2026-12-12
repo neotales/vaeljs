@@ -318,6 +318,22 @@ impl TarballIngestor {
         &self.cas
     }
 
+    /// Re-derive a fresh resolution's unpinned tree from its SRI-bound
+    /// archive. Ingest compares the derived tree to any existing cache row.
+    pub(crate) fn reingest_cached(
+        &self,
+        origin: &str,
+        integrity: &str,
+    ) -> Result<PackageTree, TarballError> {
+        let archive = read_cached_archive(
+            &self.cas,
+            origin,
+            integrity,
+            self.limits.max_tarball_compressed_bytes,
+        )?;
+        self.ingest(origin, integrity, &archive)
+    }
+
     /// Verifies `tgz_bytes` against `integrity` (`sha512-...`), streams and
     /// validates tar entries in memory, stores regular non-native files in
     /// [`CasStore`], and atomically writes `.tgz` and `.tree`.
@@ -451,11 +467,10 @@ pub(crate) fn verify_cached_archive(
     origin: &str,
     integrity: &str,
 ) -> Result<(), TarballError> {
-    let expected = parse_sha512_sri(integrity)?;
-    let path = archive_path(cas.cache_root(), origin, &hex_lower(&expected));
-    let bytes = read_bounded_regular_file(
-        &path,
-        None,
+    let bytes = read_cached_archive(
+        cas,
+        origin,
+        integrity,
         NpmLimits::default().max_tarball_compressed_bytes,
     )?;
     let actual = format!("sha512-{}", BASE64_STANDARD.encode(Sha512::digest(&bytes)));
@@ -466,6 +481,17 @@ pub(crate) fn verify_cached_archive(
         });
     }
     Ok(())
+}
+
+fn read_cached_archive(
+    cas: &CasStore,
+    origin: &str,
+    integrity: &str,
+    limit: usize,
+) -> Result<Vec<u8>, TarballError> {
+    let expected = parse_sha512_sri(integrity)?;
+    let path = archive_path(cas.cache_root(), origin, &hex_lower(&expected));
+    Ok(read_bounded_regular_file(&path, None, limit)?)
 }
 
 fn tree_path(cache_root: &Path, registry_origin: &str, sha512_hex: &str) -> PathBuf {

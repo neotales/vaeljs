@@ -1,0 +1,22 @@
+{prog} install
+Cache the dependencies the manifest already declares.
+
+Usage:
+  {prog} install [options]
+
+Options:
+  --config <path>      read vael.jsonc, vael.json, or package.json
+  --frozen-lockfile    fail if vael.lock does not already pin every dependency
+  --offline            use only vael.lock and the cache
+  --deny-lifecycle-scripts   reject any dependency declaring lifecycle hooks
+  --allow-scripts[=LIST]    require signed authorization; execution unavailable
+  --script-key=<hex>        Ed25519 public key (required with allow)
+  -h, --help           show this help
+
+`install` takes no package arguments. Use `{prog} add` to add one.
+`install` does not prune vael.lock and does not write the manifest.
+Hooks are ignored by default. Signed allow requires an existing vael.lock v2
+and a detached vael.scripts.lock. Nothing creates node_modules.
+Inside a vael.jsonc workspace, a single vael.lock lives beside the workspace root manifest.
+
+Docs: https://vaeljs.com/cli/commands/

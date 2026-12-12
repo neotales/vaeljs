@@ -1170,6 +1170,13 @@ fn parse_test_args(
 
 /// Parses `vjs-lite types [--profile <lite|v8>] [--out-dir <dir>]`.
 fn parse_types_args(args: &[OsString]) -> Result<Command, String> {
+    if args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| add_install_cli::is_lifecycle_switch(arg))
+    {
+        return Err(add_install_cli::LIFECYCLE_POSITION.to_owned());
+    }
     if args.len() == 1 && matches!(args[0].to_str(), Some("-h" | "--help")) {
         return Ok(Command::TypesHelp);
     }
@@ -1334,7 +1341,7 @@ fn create_runtime(
     resolver: Option<ImportResolver>,
     npm: NpmFlags,
     compat: EffectiveCompat,
-    discover_project_npmrc: bool,
+    discover_project_config: bool,
 ) -> Result<Runtime, Error> {
     let mut options = RuntimeOptions::new()
         .with_node_compat(compat.node_compat)
@@ -1358,11 +1365,12 @@ fn create_runtime(
             .with_enabled(npm.enabled)
             .with_frozen_lockfile(npm.frozen_lockfile)
             .with_offline(npm.offline)
-            .with_discover_project_npmrc(discover_project_npmrc);
+            .with_discover_project_npmrc(discover_project_config)
+            .with_discover_workspace_lock(discover_project_config);
         options = options.with_npm(npm_options).with_npm_cjs(compat.npm_cjs);
     }
     #[cfg(not(feature = "npm"))]
-    let _ = (npm, discover_project_npmrc);
+    let _ = (npm, discover_project_config);
     Runtime::with_options(options)
 }
 
