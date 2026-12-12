@@ -860,6 +860,17 @@ pub fn write_file(
     bytes: impl AsRef<[u8]>,
     options: WriteOptions,
 ) -> Result<(), FsError> {
+    write_file_with_creation_mode(path, bytes, options, 0o666)
+}
+
+/// Like [`write_file`], with a Unix creation mode filtered by the process umask.
+/// An existing file's permissions are not changed; Windows ignores the mode.
+pub fn write_file_with_creation_mode(
+    path: impl AsRef<Path>,
+    bytes: impl AsRef<[u8]>,
+    options: WriteOptions,
+    mode: u32,
+) -> Result<(), FsError> {
     let path = path.as_ref();
     validate_path(path)?;
 
@@ -876,6 +887,14 @@ pub fn write_file(
         .create_new(options.create_new)
         .append(options.append)
         .truncate(!options.append && !options.create_new);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(mode & 0o7777);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
 
     let mut file = {
         let _gate = super::creation_gate();

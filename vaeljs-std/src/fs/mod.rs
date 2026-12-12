@@ -92,7 +92,7 @@ pub use ops::{
     access, chmod, copy_file, cp, exists, lstat, mkdir, read_dir, read_dir_recursive,
     read_dir_recursive_with_limits, read_file, read_regular_file, read_text_file, readlink,
     realpath, remove, rename, stat, symlink, truncate, utimes, write_file, write_file_atomic,
-    write_text_file,
+    write_file_with_creation_mode, write_text_file,
 };
 pub use types::{
     AtomicWriteOptions, CopyOptions, CpOptions, DirEntry, FileInfo, FsStat, MkdirOptions,

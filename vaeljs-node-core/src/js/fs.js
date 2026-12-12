@@ -104,10 +104,10 @@
 
     function writeOptions(options, defaultAppend) {
         if (options === undefined || options === null) {
-            return { encoding: "utf8", append: defaultAppend };
+            return { encoding: "utf8", append: defaultAppend, mode: 0o666 };
         }
         if (typeof options === "string") {
-            return { encoding: normalizeEncoding(options), append: defaultAppend };
+            return { encoding: normalizeEncoding(options), append: defaultAppend, mode: 0o666 };
         }
         if (typeof options === "object") {
             const rawEnc = ownOpt(options, "encoding");
@@ -115,7 +115,8 @@
                 ? "utf8"
                 : normalizeEncoding(rawEnc);
             const append = defaultAppend || ownOpt(options, "flag") === "a";
-            return { encoding, append };
+            const mode = parseModeArg(ownOpt(options, "mode"), 0o666);
+            return { encoding, append, mode };
         }
         throw new makeTypeError("options must be a string or an object");
     }
@@ -135,25 +136,41 @@
         throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "flags must be a string or non-negative integer");
     }
 
+    function parseOctalMode(text) {
+        const invalid = () => makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", "mode must be a valid octal string");
+        if (text.length === 0) throw invalid();
+        let mode = 0;
+        for (let index = 0; index < text.length; index++) {
+            const digit = text[index];
+            if (digit < "0" || digit > "7") throw invalid();
+            mode = mode * 8 + (digit - "0");
+        }
+        return mode;
+    }
+
     function parseModeArg(mode, fallback) {
         if (mode === undefined || mode === null) {
             if (fallback !== undefined) return fallback;
             throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "mode must be a number or octal string");
         }
-        if (typeof mode === "number") {
-            if (!numberIsInteger(mode) || mode < 0) {
-                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "mode must be a non-negative integer");
-            }
-            return mode;
+        if (typeof mode === "string") mode = parseOctalMode(mode);
+        if (typeof mode !== "number") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "mode must be a number or octal string");
         }
-        if (typeof mode === "string") {
-            const parsed = Number.parseInt(mode, 8);
-            if (!numberIsInteger(parsed) || parsed < 0) {
-                throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "mode must be a valid octal string");
-            }
-            return parsed;
+        if (!numberIsInteger(mode) || mode < 0 || mode > 0xffffffff) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "mode must be an unsigned 32-bit integer");
         }
-        throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "mode must be a number or octal string");
+        return mode;
+    }
+
+    function mkdirOptions(options) {
+        if (options !== null && typeof options === "object") {
+            return {
+                recursive: Boolean(ownOpt(options, "recursive")),
+                mode: parseModeArg(ownOpt(options, "mode"), 0o777),
+            };
+        }
+        return { recursive: false, mode: parseModeArg(options, 0o777) };
     }
 
     function parsePositionArg(pos) {
@@ -622,11 +639,11 @@
         },
         writeFileSync(path, data, options) {
             const opts = writeOptions(options, false);
-            host.fsWriteFileSync(toFsPath(path), toBytes(data, opts.encoding), opts.append);
+            host.fsWriteFileSync(toFsPath(path), toBytes(data, opts.encoding), opts.append, opts.mode);
         },
         appendFileSync(path, data, options) {
             const opts = writeOptions(options, true);
-            host.fsWriteFileSync(toFsPath(path), toBytes(data, opts.encoding), opts.append);
+            host.fsWriteFileSync(toFsPath(path), toBytes(data, opts.encoding), opts.append, opts.mode);
         },
         existsSync(path) {
             return host.fsExistsSync(toFsPath(path));
@@ -649,8 +666,8 @@
             host.fsUtimesSync(toFsPath(path), parseTimeLike(atime, "atime"), parseTimeLike(mtime, "mtime"));
         },
         mkdirSync(path, options) {
-            const recursive = Boolean(options && typeof options === "object" && ownOpt(options, "recursive"));
-            host.fsMkdirSync(toFsPath(path), recursive);
+            const { recursive, mode } = mkdirOptions(options);
+            host.fsMkdirSync(toFsPath(path), recursive, mode);
         },
         rmSync(path, options) {
             const recursive = Boolean(options && typeof options === "object" && ownOpt(options, "recursive"));
@@ -984,11 +1001,11 @@
             },
             async writeFile(path, data, options) {
                 const opts = writeOptions(options, false);
-                await host.fsWriteFileAsync(toFsPath(path), toBytes(data, opts.encoding), opts.append);
+                await host.fsWriteFileAsync(toFsPath(path), toBytes(data, opts.encoding), opts.append, opts.mode);
             },
             async appendFile(path, data, options) {
                 const opts = writeOptions(options, true);
-                await host.fsWriteFileAsync(toFsPath(path), toBytes(data, opts.encoding), opts.append);
+                await host.fsWriteFileAsync(toFsPath(path), toBytes(data, opts.encoding), opts.append, opts.mode);
             },
             async stat(path) {
                 return new Stats(await host.fsStatAsync(toFsPath(path), true));
@@ -1012,8 +1029,8 @@
                 );
             },
             async mkdir(path, options) {
-                const recursive = Boolean(options && typeof options === "object" && ownOpt(options, "recursive"));
-                await host.fsMkdirAsync(toFsPath(path), recursive);
+                const { recursive, mode } = mkdirOptions(options);
+                await host.fsMkdirAsync(toFsPath(path), recursive, mode);
             },
             async rm(path, options) {
                 const recursive = Boolean(options && typeof options === "object" && ownOpt(options, "recursive"));
@@ -1679,6 +1696,23 @@
             false,
             () => fsSyncFields.mkdirSync(resolved, shifted.middle),
             () => fsPromisesMod.mkdir(resolved, shifted.middle),
+        );
+    };
+    fsSyncFields.open = function open(path, flags, mode, callback) {
+        if (typeof flags === "function") {
+            callback = flags;
+            flags = undefined;
+            mode = undefined;
+        } else if (typeof mode === "function") {
+            callback = mode;
+            mode = undefined;
+        }
+        const resolved = resolveCallbackPath(callback, path);
+        dispatchFsCallback(
+            callback,
+            true,
+            () => fsSyncFields.openSync(resolved, flags, mode),
+            () => host.fsOpenAsync(resolved, parseOpenFlagsArg(flags), parseModeArg(mode, 0o666)),
         );
     };
     fsSyncFields.readdir = function readdir(path, options, callback) {

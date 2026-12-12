@@ -55,10 +55,10 @@ use vaeljs_node_core::crypto::scrypt::{
     ScryptError, ScryptErrorCode, scrypt_derive as core_scrypt_derive,
 };
 use vaeljs_node_core::fs::{
-    CopyOptions, CpOptions, FdTable, FsErrorCode, MkdirOptions, ReadOptions, RemoveOptions,
-    SymlinkKind, WriteOptions, access, chmod, copy_file, cp, exists, lstat, mkdir,
-    parse_open_flags, read_dir, read_dir_recursive, read_file, readlink, realpath, remove, rename,
-    stat, symlink, truncate, utimes, write_file,
+    CopyOptions, CpOptions, FdTable, FsErrorCode, ReadOptions, RemoveOptions, SymlinkKind,
+    WriteOptions, access, chmod, copy_file, cp, exists, lstat, mkdir_with_mode, parse_open_flags,
+    read_dir, read_dir_recursive, read_file, readlink, realpath, remove, rename, stat, symlink,
+    truncate, utimes, write_file_with_creation_mode,
 };
 use vaeljs_node_core::helpers::{
     DEFAULT_MAX_FS_READ_BYTES, fs_error_code_str, mkdtemp, node_error_code_str, random_uuid,
@@ -2100,6 +2100,7 @@ fn op_node_fs_write_file_sync<'s, 'i>(
     #[string] path: String,
     data: v8::Local<'s, v8::Value>,
     append: bool,
+    mode: u32,
 ) -> Result<(), NodeOpError> {
     let bytes = read_v8_bytes(scope, data, "data must be a TypedArray or DataView")?;
     let opts = WriteOptions {
@@ -2107,7 +2108,7 @@ fn op_node_fs_write_file_sync<'s, 'i>(
         create_new: false,
         append,
     };
-    write_file(path, &bytes, opts).map_err(NodeOpError::from_fs)
+    write_file_with_creation_mode(path, &bytes, opts, mode).map_err(NodeOpError::from_fs)
 }
 
 #[op2(fast)]
@@ -2150,8 +2151,12 @@ fn op_node_fs_utimes_sync(
 }
 
 #[op2(fast)]
-fn op_node_fs_mkdir_sync(#[string] path: String, recursive: bool) -> Result<(), NodeOpError> {
-    mkdir(path, MkdirOptions { recursive }).map_err(NodeOpError::from_fs)
+fn op_node_fs_mkdir_sync(
+    #[string] path: String,
+    recursive: bool,
+    mode: u32,
+) -> Result<(), NodeOpError> {
+    mkdir_with_mode(path, recursive, Some(mode & 0o7777)).map_err(NodeOpError::from_fs)
 }
 
 #[op2(fast)]
@@ -2425,6 +2430,7 @@ async fn op_node_fs_write_file_async(
     #[string] path: String,
     #[buffer(copy)] bytes: Vec<u8>,
     append: bool,
+    mode: u32,
 ) -> Result<(), NodeOpError> {
     run_blocking(move || {
         let opts = WriteOptions {
@@ -2432,7 +2438,7 @@ async fn op_node_fs_write_file_async(
             create_new: false,
             append,
         };
-        write_file(path, &bytes, opts).map_err(NodeOpError::from_fs)
+        write_file_with_creation_mode(path, &bytes, opts, mode).map_err(NodeOpError::from_fs)
     })
     .await
 }
@@ -2481,9 +2487,12 @@ async fn op_node_fs_utimes_async(
 async fn op_node_fs_mkdir_async(
     #[string] path: String,
     recursive: bool,
+    mode: u32,
 ) -> Result<(), NodeOpError> {
-    run_blocking(move || mkdir(path, MkdirOptions { recursive }).map_err(NodeOpError::from_fs))
-        .await
+    run_blocking(move || {
+        mkdir_with_mode(path, recursive, Some(mode & 0o7777)).map_err(NodeOpError::from_fs)
+    })
+    .await
 }
 
 #[op2]
@@ -5189,6 +5198,7 @@ const FS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("realpathSync"),
     ascii_str!("mkdtempSync"),
     ascii_str!("openSync"),
+    ascii_str!("open"),
     ascii_str!("readSync"),
     ascii_str!("writeSync"),
     ascii_str!("closeSync"),
@@ -6270,7 +6280,7 @@ fn build_v8_node_bootstrap() -> &'static str {
         fsChmodSync: ops.op_node_fs_chmod_sync,
         fsCpSync: ops.op_node_fs_cp_sync,
         fsReadFileAsync: ops.op_node_fs_read_file_async,
-        fsWriteFileAsync: (path, data, append) => ops.op_node_fs_write_file_async(path, rejectSab(data), append),
+        fsWriteFileAsync: (path, data, append, mode) => ops.op_node_fs_write_file_async(path, rejectSab(data), append, mode),
         fsStatAsync: ops.op_node_fs_stat_async,
         fsReaddirAsync: ops.op_node_fs_readdir_async,
         fsReaddirRecursiveAsync: ops.op_node_fs_readdir_recursive_async,

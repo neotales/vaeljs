@@ -3162,6 +3162,7 @@ const NODE_FS_EXPORTS: ModuleExports = ModuleExports {
         "realpathSync",
         "mkdtempSync",
         "openSync",
+        "open",
         "readSync",
         "writeSync",
         "closeSync",

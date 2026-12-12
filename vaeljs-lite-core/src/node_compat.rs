@@ -57,10 +57,10 @@ use vaeljs_node_core::crypto::scrypt::{
     ScryptError, ScryptErrorCode, scrypt_derive as core_scrypt_derive,
 };
 use vaeljs_node_core::fs::{
-    CopyOptions, CpOptions, DirEntry, FdTable, FileInfo, FsError, FsErrorCode, MkdirOptions,
-    ReadOptions, RemoveOptions, SymlinkKind, WriteOptions, access, chmod, copy_file, cp, exists,
-    lstat, mkdir, parse_open_flags, read_dir, read_dir_recursive, read_file, readlink, realpath,
-    remove, rename, stat, symlink, truncate, utimes, write_file,
+    CopyOptions, CpOptions, DirEntry, FdTable, FileInfo, FsError, FsErrorCode, ReadOptions,
+    RemoveOptions, SymlinkKind, WriteOptions, access, chmod, copy_file, cp, exists, lstat,
+    mkdir_with_mode, parse_open_flags, read_dir, read_dir_recursive, read_file, readlink, realpath,
+    remove, rename, stat, symlink, truncate, utimes, write_file_with_creation_mode,
 };
 use vaeljs_node_core::helpers::{
     DEFAULT_MAX_FS_READ_BYTES, fs_error_code_str, mkdtemp, node_error_code_str, random_uuid,
@@ -205,6 +205,7 @@ const FS_EXPORTS: &[&str] = &[
     "realpathSync",
     "mkdtempSync",
     "openSync",
+    "open",
     "readSync",
     "writeSync",
     "closeSync",
@@ -1676,6 +1677,7 @@ fn host_fs_write_file_sync<'js>(
     path: String,
     data: Value<'js>,
     append: bool,
+    mode: u32,
 ) -> Result<()> {
     let bytes = read_bytes(&ctx, &data, "data must be a Uint8Array")?;
     let opts = WriteOptions {
@@ -1683,7 +1685,7 @@ fn host_fs_write_file_sync<'js>(
         create_new: false,
         append,
     };
-    write_file(path, &bytes, opts).map_err(|e| throw_fs_error(&ctx, e))
+    write_file_with_creation_mode(path, &bytes, opts, mode).map_err(|e| throw_fs_error(&ctx, e))
 }
 
 fn host_fs_exists_sync(ctx: Ctx<'_>, path: String) -> Result<bool> {
@@ -1731,8 +1733,8 @@ fn host_fs_utimes_sync(ctx: Ctx<'_>, path: String, atime: f64, mtime: f64) -> Re
     utimes(path, atime, mtime).map_err(|e| throw_fs_error(&ctx, e))
 }
 
-fn host_fs_mkdir_sync(ctx: Ctx<'_>, path: String, recursive: bool) -> Result<()> {
-    mkdir(path, MkdirOptions { recursive }).map_err(|e| throw_fs_error(&ctx, e))
+fn host_fs_mkdir_sync(ctx: Ctx<'_>, path: String, recursive: bool, mode: u32) -> Result<()> {
+    mkdir_with_mode(path, recursive, Some(mode & 0o7777)).map_err(|e| throw_fs_error(&ctx, e))
 }
 
 fn host_fs_rm_sync(ctx: Ctx<'_>, path: String, recursive: bool, force: bool) -> Result<()> {
@@ -3072,6 +3074,7 @@ fn host_fs_write_file_async<'js>(
     path: String,
     data: Value<'js>,
     append: bool,
+    mode: u32,
 ) -> Result<Value<'js>> {
     catch_to_rejected_promise(&ctx, |ctx| {
         let bytes = read_bytes(ctx, &data, "data must be a Uint8Array")?;
@@ -3079,7 +3082,7 @@ fn host_fs_write_file_async<'js>(
             ctx,
             reactor,
             move || {
-                write_file(
+                write_file_with_creation_mode(
                     path,
                     &bytes,
                     WriteOptions {
@@ -3087,6 +3090,7 @@ fn host_fs_write_file_async<'js>(
                         create_new: false,
                         append,
                     },
+                    mode,
                 )
             },
             |ctx, res| match res {
@@ -3187,11 +3191,12 @@ fn host_fs_mkdir_async<'js>(
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
     path: String,
     recursive: bool,
+    mode: u32,
 ) -> Result<Value<'js>> {
     spawn_node_async(
         &ctx,
         reactor,
-        move || mkdir(path, MkdirOptions { recursive }),
+        move || mkdir_with_mode(path, recursive, Some(mode & 0o7777)),
         |ctx, res| match res {
             Ok(()) => Ok(crate::reactor::JsOutcome::Resolve(Value::new_undefined(
                 ctx.clone(),
@@ -7219,8 +7224,8 @@ pub(super) fn install<'js>(
         });
         bind_reactor!(
             "fsWriteFileAsync",
-            |ctx, r, path: String, data: Value<'js>, append: bool| {
-                host_fs_write_file_async(ctx, r, path, data, append)
+            |ctx, r, path: String, data: Value<'js>, append: bool, mode: u32| {
+                host_fs_write_file_async(ctx, r, path, data, append, mode)
             }
         );
         bind_reactor!("fsStatAsync", |ctx, r, path: String, follow: bool| {
@@ -7238,9 +7243,12 @@ pub(super) fn install<'js>(
                 host_fs_utimes_async(ctx, r, path, atime, mtime)
             }
         );
-        bind_reactor!("fsMkdirAsync", |ctx, r, path: String, recursive: bool| {
-            host_fs_mkdir_async(ctx, r, path, recursive)
-        });
+        bind_reactor!(
+            "fsMkdirAsync",
+            |ctx, r, path: String, recursive: bool, mode: u32| {
+                host_fs_mkdir_async(ctx, r, path, recursive, mode)
+            }
+        );
         bind_reactor!(
             "fsRmAsync",
             |ctx, r, path: String, recursive: bool, force: bool| {
