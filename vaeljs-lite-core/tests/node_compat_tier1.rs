@@ -40,7 +40,7 @@ strictEqual(typeof timersPromisesMod.setTimeout, "function");
     let timers_dyn = if cfg!(feature = "timers") {
         r#"
 all.push("node:timers", "node:timers/promises");
-strictEqual(all.length, 48);
+strictEqual(all.length, 49);
 "#
     } else {
         r#"
@@ -52,7 +52,7 @@ for (const disabledTimer of ["node:timers", "node:timers/promises"]) {
     } catch {}
     strictEqual(loaded, false, `${disabledTimer} must be rejected without timers feature`);
 }
-strictEqual(all.length, 46);
+strictEqual(all.length, 47);
 "#
     };
     let script = format!(
@@ -157,6 +157,7 @@ const all = [
     "node:url",
     "node:util",
     "node:util/types",
+    "node:vm",
     "node:zlib",
 ];
 // Note: node:console also imports cleanly via dynamic import

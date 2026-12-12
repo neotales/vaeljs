@@ -142,6 +142,7 @@ interface VaelBuiltInModuleMap {
   "node:url": typeof import("node:url").default | undefined;
   "node:util": typeof import("node:util").default | undefined;
   "node:util/types": typeof import("node:util/types").default | undefined;
+  "node:vm": typeof import("node:vm").default | undefined;
   "node:v8": typeof import("node:v8").default | undefined;
   "node:worker_threads": typeof import("node:worker_threads").default | undefined;
   "node:zlib": typeof import("node:zlib").default | undefined;
