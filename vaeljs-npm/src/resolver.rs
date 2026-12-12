@@ -4661,13 +4661,18 @@ pub(crate) fn resolve_lock_requests<R: NpmRegistry + ?Sized>(
             // instances. They must agree before either operation runs.
             for (id, fresh) in &sub_graph.instances {
                 if let Some(pinned) = graph.instances.get(id)
-                    && (pinned.registry_origin != fresh.registry_origin
+                    && (pinned.name != fresh.name
+                        || pinned.version != fresh.version
+                        || pinned.registry_origin != fresh.registry_origin
                         || pinned.integrity != fresh.integrity
                         || pinned.tree_sha256 != fresh.tree_sha256
                         || pinned.tarball_url != fresh.tarball_url
                         || pinned.dependencies != fresh.dependencies
-                        || pinned.optional_dependencies != fresh.optional_dependencies
-                        || pinned.peer_dependencies != fresh.peer_dependencies)
+                        // Lockfiles omit unselected optional and peer edges.
+                        || pinned.optional_dependencies.iter().filter(|(_, target)| target.is_some())
+                            .ne(fresh.optional_dependencies.iter().filter(|(_, target)| target.is_some()))
+                        || pinned.peer_dependencies.iter().filter(|(_, target)| target.is_some())
+                            .ne(fresh.peer_dependencies.iter().filter(|(_, target)| target.is_some())))
                 {
                     return Err(ResolverError::ConflictingInstance {
                         instance: id.clone(),

@@ -531,6 +531,66 @@ fn offline_add_preserves_noncanonical_v2_and_v1_lock_bytes() {
 }
 
 #[test]
+fn mixed_pinned_and_fresh_closures_accept_omitted_optional_dependency() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let cache = dir.path().join("cache");
+    fs::create_dir(&project).unwrap();
+    let mut registry = MockRegistry::new();
+    for parent in ["pinned", "fresh"] {
+        registry.publish(
+            parent,
+            "1.0.0",
+            &json!({
+                "name": parent, "version": "1.0.0", "dependencies": {"shared":"1.0.0"}
+            })
+            .to_string(),
+            &[],
+        );
+    }
+    registry.publish(
+        "shared",
+        "1.0.0",
+        r#"{"name":"shared","version":"1.0.0","optionalDependencies":{"incompatible":"1.0.0"}}"#,
+        &[],
+    );
+    registry.publish(
+        "incompatible",
+        "1.0.0",
+        r#"{"name":"incompatible","version":"1.0.0","os":["test-unsupported-os"]}"#,
+        &[],
+    );
+    let add = add_opts(&project, &cache, &["npm:pinned@1.0.0"]);
+    vaeljs_npm::add_packages(&add, Some(&registry)).unwrap();
+    let lock_path = project.join("vael.lock");
+    let lock_before = fs::read_to_string(&lock_path).unwrap();
+    assert!(!lock_before.contains("incompatible@1.0.0"));
+    fs::write(
+        project.join("vael.jsonc"),
+        r#"{"name":"@test/app","imports":{"pinned":"npm:pinned@1.0.0","fresh":"npm:fresh@1.0.0"}}"#,
+    )
+    .unwrap();
+    let options = InstallOptions {
+        cwd: project,
+        cache_root: cache,
+        config: None,
+        offline: false,
+        frozen_lockfile: false,
+    };
+    install_project_with_clients_and_policy(
+        &options,
+        Some(&registry),
+        None,
+        None::<&dyn GithubPackageClient>,
+        &policy(&["--deny-lifecycle-scripts"]),
+    )
+    .unwrap();
+    let lock_after = fs::read_to_string(lock_path).unwrap();
+    assert!(lock_after.contains("fresh@1.0.0"));
+    assert!(!lock_after.contains("incompatible@1.0.0"));
+}
+
+#[test]
 fn mixed_pinned_and_fresh_closures_cannot_disagree_about_one_instance() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("project");
