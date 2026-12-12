@@ -7938,9 +7938,9 @@ fn task_templates_stay_literal_and_cwd_stays_inside_the_manifest() {
     assert!(dir.join("sub/marker.txt").is_file());
     assert!(!dir.join("marker.txt").exists());
 
-    let outside = tempfile::tempdir().expect("outside");
     #[cfg(unix)]
     {
+        let outside = tempfile::tempdir().expect("outside");
         std::os::unix::fs::symlink(outside.path(), dir.join("link")).expect("symlink");
         write_tasks(
             dir,
