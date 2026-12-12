@@ -125,8 +125,27 @@ await Promise.all(listeners.map(s => new Promise(resolve => s.close(resolve))));
 "#);
 }
 
+#[cfg(all(unix, feature = "vael-unix"))]
+fn ensure_nofile_capacity() {
+    use vaeljs_std::unix::rlimit::{self, Resource};
+
+    // Leave room for runtime descriptors above the 512 simultaneous socket slots.
+    const TARGET_NOFILE: u64 = 1024;
+    let current = rlimit::get(Resource::NoFile).expect("read RLIMIT_NOFILE");
+    if current.soft.is_some_and(|soft| soft < TARGET_NOFILE) {
+        let target = current
+            .hard
+            .map_or(TARGET_NOFILE, |hard| hard.min(TARGET_NOFILE));
+        rlimit::set(Resource::NoFile, Some(target), current.hard)
+            .expect("raise soft RLIMIT_NOFILE");
+    }
+}
+
 #[test]
 fn socket_pool_limits_clients_and_accepts_together_and_reuses_slots() {
+    #[cfg(all(unix, feature = "vael-unix"))]
+    ensure_nofile_capacity();
+
     run(r#"
 import net from "node:net";
 import { once } from "node:events";

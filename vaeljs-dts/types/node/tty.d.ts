@@ -277,11 +277,13 @@ declare module "node:tty" {
   }
 
   /**
-   * Writable stream wrapping a TTY file descriptor (`vjs` only).
+   * Writable stream wrapping a TTY file descriptor.
    *
    * @since 0.0.0-alpha.2
    */
   export class WriteStream {
+    /** Numeric file descriptor backing this stream. @since 0.0.0-alpha.15 */
+    readonly fd: number;
     /** Always `true` for a TTY `WriteStream`. @since 0.0.0-alpha.2 */
     readonly isTTY: boolean;
     /** Current terminal column count. @since 0.0.0-alpha.2 */

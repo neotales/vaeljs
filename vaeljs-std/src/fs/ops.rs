@@ -1314,11 +1314,11 @@ pub(crate) fn open_for_utimes(path: &Path) -> Result<File, FsError> {
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
         };
-        return OpenOptions::new()
+        OpenOptions::new()
             .access_mode(FILE_WRITE_ATTRIBUTES)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
-            .map_err(map_io_error);
+            .map_err(map_io_error)
     }
     #[cfg(not(windows))]
     match OpenOptions::new().write(true).open(path) {

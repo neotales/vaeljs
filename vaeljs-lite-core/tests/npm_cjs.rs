@@ -1110,6 +1110,26 @@ export function spoofInvocation() {
     Reflect.apply = savedReflectApply;
   }
 }
+export function spoofStackTraceLimit(limit) {
+  ownRequire();
+  const saved = Error.stackTraceLimit;
+  Error.stackTraceLimit = limit;
+  try {
+    return createRequire(import.meta.url)("./data.json").name;
+  } finally {
+    Error.stackTraceLimit = saved;
+  }
+}
+export function spoofStackTraceLimitGetter() {
+  ownRequire();
+  Object.defineProperty(Error, "stackTraceLimit", {
+    configurable: false,
+    get: function () {
+      return 128;
+    },
+  });
+  return createRequire(import.meta.url)("./data.json").name;
+}
 "#,
             ),
             ("data.json", r#"{"name":"owned"}"#),
@@ -1234,6 +1254,22 @@ function mustUnsupported(label, fn) {
         ),
     )
     .expect("poisoned call/apply intrinsics cannot spoof the caller");
+    run(
+        project.path(),
+        cache.path(),
+        &format!(
+            "{assert_one}for (const limit of [0, 1, Infinity]) {{\n  mustUnsupported(\"stackTraceLimit-\" + limit, () => pkg.spoofStackTraceLimit(limit));\n}}\n"
+        ),
+    )
+    .expect("shrinking or setting non-finite Error.stackTraceLimit fails closed");
+    run(
+        project.path(),
+        cache.path(),
+        &format!(
+            "{assert_one}mustUnsupported(\"stackTraceLimit-getter\", () => pkg.spoofStackTraceLimitGetter());\n"
+        ),
+    )
+    .expect("redefining Error.stackTraceLimit with a getter fails closed");
 }
 
 #[test]
