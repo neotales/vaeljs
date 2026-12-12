@@ -6,6 +6,12 @@ mod script_argv {
     include!("../../tests/cli/script_argv.rs");
 }
 
+mod task_args {
+    const BIN: &str = env!("CARGO_BIN_EXE_vjs-lite");
+    const PROG: &str = "vjs-lite";
+    include!("../../tests/cli/task_args.rs");
+}
+
 use std::fs;
 use std::process::Command;
 

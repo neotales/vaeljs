@@ -171,11 +171,12 @@ fn main() -> ExitCode {
         }
         Command::TasksList { config } => tasks_cli::list_tasks(&prog_name, &config),
         Command::TasksRun {
+            from_subcommand,
             name,
             args,
             config,
             env,
-        } => tasks_cli::run_tasks(&prog_name, &config, &name, &args, &env),
+        } => tasks_cli::run_tasks(&prog_name, &config, &name, &args, &env, from_subcommand),
         Command::AddHelp => {
             print!("{}", add_install_cli::add_help(&prog_name));
             ExitCode::SUCCESS
@@ -375,9 +376,11 @@ enum Command {
     },
     /// A task run, from `tasks <name>` or top-level shorthand.
     TasksRun {
+        /// Whether `tasks run` alias resolution is allowed.
+        from_subcommand: bool,
         /// Task name.
         name: String,
-        /// Arguments forwarded as `$1`, `$2`, ... to the requested task only.
+        /// Arguments forwarded to the requested task only.
         args: Vec<String>,
         /// Manifest selection.
         config: ConfigChoice,
@@ -1109,6 +1112,7 @@ fn tasks_command(parsed: tasks_cli::ParsedTasks) -> Command {
             config,
             env,
         } => Command::TasksRun {
+            from_subcommand: true,
             name,
             args,
             config,
@@ -1167,6 +1171,7 @@ fn finish_positional(
         tasks_cli::reject_task_runtime_flags(allow_remote, npm, node_compat, node_globals)?;
         let args = tasks_cli::forward_task_args(&rest[1..])?;
         return Ok(Command::TasksRun {
+            from_subcommand: false,
             name: text.to_owned(),
             args,
             config,
@@ -3284,6 +3289,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["ENV=prod", "tasks", "build", "--watch"])),
             Ok(Command::TasksRun {
+                from_subcommand: true,
                 name: "build".to_string(),
                 args: vec!["--watch".to_string()],
                 config: ConfigChoice::Auto,
@@ -3300,6 +3306,7 @@ mod tests {
                 "extra",
             ])),
             Ok(Command::TasksRun {
+                from_subcommand: true,
                 name: "build".to_string(),
                 args: vec!["extra".to_string()],
                 config: ConfigChoice::Explicit(PathBuf::from("vael.jsonc")),

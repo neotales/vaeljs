@@ -2,8 +2,8 @@
 //!
 //! `vaeljs-manifest` owns the schema and [`TaskMap::schedule`]. This module
 //! selects the manifest, checks that every task cwd stays inside that
-//! directory, and runs the schedule with [`Runner::run`]. Templates stay off
-//! so a forwarded argument is never parsed as script source.
+//! directory, and runs the schedule with [`Runner::run`]. Templates stay off,
+//! and appended arguments must round-trip through the parser as literal words.
 
 #![forbid(unsafe_code)]
 
@@ -13,7 +13,10 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use neotales_exec_script::Runner;
+use neotales_exec_script::{
+    CommandExpr, Condition, Error as ScriptError, Node, Pipeline, Redirect, Runner, Script, Word,
+    WordPart,
+};
 use vaeljs_manifest::{
     MAX_DISCOVERY_DEPTH, MAX_TASK_COMMAND_BYTES, Manifest, TaskMap, TaskName, discover_manifest,
     read_regular_utf8,
@@ -34,7 +37,7 @@ pub(crate) enum ParsedTasks {
     Run {
         /// Task name. Echoing it is safe: it is an identifier or the user's token.
         name: String,
-        /// Arguments forwarded as `$1`, `$2`, ... to the requested task only.
+        /// Arguments forwarded to the requested task only.
         args: Vec<String>,
         /// Manifest selection already accepted by the top-level parser.
         config: ConfigChoice,
@@ -52,7 +55,7 @@ List or run tasks from vael.jsonc, vael.json, or package.json.
 
 Usage:
   {prog_name} tasks
-  {prog_name} tasks <name> [args...]
+  {prog_name} tasks [run] <name> [args...]
   {prog_name} [KEY=VALUE...] <name> [args...]
 
 Options:
@@ -60,8 +63,16 @@ Options:
   --no-config          disable manifest and script discovery
   -h, --help           show this help
 
-A reserved subcommand name runs only as `{prog_name} tasks <name>`.
-Arguments after the name are `$1`, `$2`, ... on that task only.
+A reserved subcommand name runs only through `{prog_name} tasks`.
+`tasks run <name>` is an alias for `tasks <name>` unless a task named `run` exists.
+Place options before `run` or the task name:
+  {prog_name} tasks --config vael.json run MODE=prod build --watch
+
+Arguments after the name are appended literally to the task's last command.
+If the task references `$1`, `$2`, ... explicitly, arguments are bound instead
+of appended. Tasks ending in an assignment-only statement or compound block
+(`( ... )`, `if`, `try`, `switch`) need explicit positional references to receive
+extra arguments. Dependencies receive no arguments.
 
 Docs: https://vaeljs.com/cli/commands/
 "
@@ -201,7 +212,8 @@ pub(crate) fn task_defined(name: &str, config: &ConfigChoice) -> Result<bool, St
 /// manifest can be loaded. Does not change the process environment.
 pub(crate) fn list_tasks(prog_name: &str, config: &ConfigChoice) -> ExitCode {
     let selected = match load_selected(config) {
-        Ok(selected) => selected,
+        Ok(Some(selected)) => selected,
+        Ok(None) => return startup_failure(prog_name, NO_TASK_MANIFEST),
         Err(message) => return startup_failure(prog_name, &message),
     };
     let mut lines = BTreeMap::new();
@@ -235,14 +247,71 @@ pub(crate) fn run_tasks(
     name: &str,
     args: &[String],
     env: &[(String, String)],
+    from_subcommand: bool,
 ) -> ExitCode {
     let selected = match load_selected(config) {
         Ok(selected) => selected,
         Err(message) => return startup_failure(prog_name, &message),
     };
-    if selected.tasks.get(name).is_none() {
-        return run_package_script(prog_name, &selected, name, args, env);
+    if from_subcommand && name == "run" && selected.as_ref().is_none_or(|tasks| !tasks.has("run")) {
+        if matches!(args, [help] if matches!(help.as_str(), "-h" | "--help")) {
+            return match write_stdout(&tasks_help(prog_name)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(message) => startup_failure(prog_name, &message),
+            };
+        }
+        let mut merged_env = env.to_vec();
+        let (name, args) = match parse_run_alias(args, &mut merged_env) {
+            Ok(target) => target,
+            Err(message) => return startup_failure(prog_name, &message),
+        };
+        return match selected {
+            Some(selected) => run_selected_task(prog_name, &selected, name, args, &merged_env),
+            None => startup_failure(prog_name, &format!("no task '{name}'")),
+        };
     }
+    match selected {
+        Some(selected) => run_selected_task(prog_name, &selected, name, args, env),
+        None => startup_failure(prog_name, NO_TASK_MANIFEST),
+    }
+}
+
+fn parse_run_alias<'a>(
+    args: &'a [String],
+    env: &mut Vec<(String, String)>,
+) -> Result<(&'a str, &'a [String]), String> {
+    if args.is_empty() {
+        return Err("no task 'run'".to_owned());
+    }
+    let mut remaining = args;
+    while let Some((token, rest)) = remaining.split_first() {
+        if token.starts_with('-') {
+            let option = token.split('=').next().unwrap_or(token);
+            return Err(format!("unknown option `{option}`"));
+        }
+        if token.is_empty() {
+            return Err("task name must not be empty".to_owned());
+        }
+        if let Some(assignment) = inline_env_assignment(token)? {
+            env.push(assignment);
+            remaining = rest;
+        } else {
+            return Ok((token, rest));
+        }
+    }
+    Err("KEY=VALUE requires a task name".to_owned())
+}
+
+fn run_selected_task(
+    prog_name: &str,
+    selected: &SelectedTasks,
+    name: &str,
+    args: &[String],
+    env: &[(String, String)],
+) -> ExitCode {
+    let Some(target) = selected.tasks.get(name) else {
+        return run_package_script(prog_name, selected, name, args, env);
+    };
     let schedule = match selected.tasks.schedule(name) {
         Ok(schedule) => schedule,
         Err(error) => return startup_failure(prog_name, &error.to_string()),
@@ -251,24 +320,27 @@ pub(crate) fn run_tasks(
         Ok(cwds) => cwds,
         Err(message) => return startup_failure(prog_name, &message),
     };
+    // Reject invalid target arguments before any dependency can run.
+    let target_command = match prepare_task_command(&target.command, args) {
+        Ok(command) => command,
+        Err(error) => return task_start_failure(prog_name, name, &error),
+    };
     let invocation = invocation_env();
     for (task_name, cwd) in schedule.iter().zip(cwds.iter()) {
         let Some(definition) = selected.tasks.get(task_name.as_str()) else {
             return startup_failure(prog_name, &format!("no task '{task_name}'"));
         };
-        let task_args = if task_name.as_str() == name {
-            args
+        let dependency_command = PreparedTaskCommand::Direct(&definition.command);
+        let command = if task_name.as_str() == name {
+            &target_command
         } else {
-            &[]
+            &dependency_command
         };
-        match run_one(&definition.command, cwd, env, &invocation, task_args) {
+        match run_one(command, cwd, env, &invocation) {
             Ok(0) => {}
             Ok(code) => return map_script_code(prog_name, task_name.as_str(), code),
             Err(error) => {
-                return startup_failure(
-                    prog_name,
-                    &format!("task '{task_name}' failed to start: {error}"),
-                );
+                return task_start_failure(prog_name, task_name.as_str(), &error);
             }
         }
     }
@@ -292,14 +364,15 @@ impl SelectedTasks {
     }
 }
 
-fn load_selected(config: &ConfigChoice) -> Result<SelectedTasks, String> {
+const NO_TASK_MANIFEST: &str = "no vael.jsonc found and no vael.json found";
+
+fn load_selected(config: &ConfigChoice) -> Result<Option<SelectedTasks>, String> {
     match config {
         ConfigChoice::Disabled => {
             Err("`--no-config` disables vael.jsonc and vael.json discovery".to_string())
         }
-        ConfigChoice::Explicit(path) => load_explicit(path),
-        ConfigChoice::Auto => discover_from_cwd()?
-            .ok_or_else(|| "no vael.jsonc found and no vael.json found".to_string()),
+        ConfigChoice::Explicit(path) => load_explicit(path).map(Some),
+        ConfigChoice::Auto => discover_from_cwd(),
     }
 }
 
@@ -447,13 +520,22 @@ fn os_contains_nul(value: &OsStr) -> bool {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PreparedTaskCommand<'a> {
+    Direct(&'a str),
+    Positional {
+        command: &'a str,
+        args: &'a [String],
+    },
+    Appended(String),
+}
+
 fn run_one(
-    command: &str,
+    prepared: &PreparedTaskCommand<'_>,
     cwd: &Path,
     env: &[(String, String)],
     invocation: &InvocationEnv,
-    args: &[String],
-) -> Result<i32, neotales_exec_script::Error> {
+) -> Result<i32, String> {
     let mut runner = Runner::new()
         .current_dir(cwd)
         .templates(false)
@@ -467,11 +549,302 @@ fn run_one(
     if let Some(bin) = &invocation.vael_bin {
         runner = runner.env("VAEL_BIN", bin);
     }
-    if !args.is_empty() {
-        runner = runner.args(args.iter().cloned());
-    }
+    let command = match prepared {
+        PreparedTaskCommand::Direct(command) => *command,
+        PreparedTaskCommand::Positional { command, args } => {
+            runner = runner.args(args.iter().cloned());
+            *command
+        }
+        PreparedTaskCommand::Appended(command) => command,
+    };
     // `run` inherits stdio. `output` would capture and must not be used.
-    runner.run(command).map(|script| script.code)
+    runner
+        .run(command)
+        .map(|script| script.code)
+        .map_err(task_runner_error)
+}
+
+fn task_runner_error(error: ScriptError) -> String {
+    // Keep expanded runtime operands redacted. The parser can also echo the
+    // raw source token for an invalid catch exit code.
+    match error {
+        ScriptError::Parse {
+            line,
+            column,
+            message,
+        } => {
+            let message = if message.starts_with("invalid exit code '") {
+                "invalid exit code after 'catch'"
+            } else {
+                &message
+            };
+            format!("parse error at {line}:{column}: {message}")
+        }
+        ScriptError::Template(_) => "template error".to_owned(),
+        ScriptError::Env(_) => "environment expansion failed".to_owned(),
+        ScriptError::Exec(_) => "external command failed".to_owned(),
+        ScriptError::Io { source, .. } => format!("I/O error: {}", source.kind()),
+        ScriptError::Builtin { name, .. } => format!("{name}: builtin command failed"),
+        _ => "script runner error".to_owned(),
+    }
+}
+
+fn task_start_failure(prog_name: &str, name: &str, error: &str) -> ExitCode {
+    startup_failure(
+        prog_name,
+        &format!("task '{name}' failed to start: {error}"),
+    )
+}
+
+const CANNOT_APPEND_ARGS: &str =
+    "cannot append extra arguments to this task command; reference `$1` or `$2` explicitly";
+
+/// Appends only when the parser confirms that the sole AST change is an exact
+/// suffix of literal words on a final command that already has a program word.
+fn prepare_task_command<'a>(
+    command: &'a str,
+    args: &'a [String],
+) -> Result<PreparedTaskCommand<'a>, String> {
+    if args.is_empty() {
+        return Ok(PreparedTaskCommand::Direct(command));
+    }
+    if args.iter().any(|arg| arg.contains('\0')) {
+        return Err("task arguments must not contain NUL bytes".to_owned());
+    }
+    let mut expected = Script::parse(command).map_err(task_runner_error)?;
+    if script_uses_positionals(&expected) {
+        return Ok(PreparedTaskCommand::Positional { command, args });
+    }
+    let base = without_command_suffix(command, &expected);
+    let final_command =
+        trailing_command(&mut expected).ok_or_else(|| CANNOT_APPEND_ARGS.to_owned())?;
+    if final_command.words.iter().all(is_assignment_word) {
+        return Err(CANNOT_APPEND_ARGS.to_owned());
+    }
+    let mut composed = base.to_owned();
+    for arg in args {
+        composed.push_str(" '");
+        composed.push_str(&arg.replace('\'', "'\\''"));
+        composed.push('\'');
+        final_command.words.push(Word {
+            parts: vec![WordPart::Literal(arg.clone())],
+        });
+    }
+    if Script::parse(&composed).is_ok_and(|actual| actual == expected) {
+        Ok(PreparedTaskCommand::Appended(composed))
+    } else {
+        Err(CANNOT_APPEND_ARGS.to_owned())
+    }
+}
+
+/// Mirrors `neotales-exec-script` alpha.6: leading assignments are classified
+/// before expansion, using only the first expandable part. A literal first
+/// part, or an expansion that merely produces `KEY=VALUE`, is not stripped.
+fn is_assignment_word(word: &Word) -> bool {
+    let Some(WordPart::Expandable(text)) = word.parts.first() else {
+        return false;
+    };
+    let Some((name, _)) = text.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn trailing_command(script: &mut Script) -> Option<&mut CommandExpr> {
+    let list = script.statements.last_mut()?;
+    let pipeline = match list.rest.last_mut() {
+        Some((_, pipeline)) => pipeline,
+        None => &mut list.first,
+    };
+    match pipeline.stages.last_mut()? {
+        Node::Command(command) => Some(command),
+        _ => None,
+    }
+}
+
+fn without_command_suffix<'a>(mut source: &'a str, original: &Script) -> &'a str {
+    let same_script = |prefix: &str| Script::parse(prefix).is_ok_and(|ast| ast == *original);
+    loop {
+        // These are candidates, not a second lexer. AST equality also protects
+        // escaped whitespace, literal hashes, and semicolons inside words.
+        let trim_start = source.trim_end_matches([' ', '\t', '\r', '\n', ';']).len();
+        if let Some(end) = (trim_start..source.len()).find(|&end| same_script(&source[..end])) {
+            source = &source[..end];
+        }
+        let line_start = source.rfind('\n').map_or(0, |end| end + 1);
+        let comment = source[line_start..]
+            .match_indices('#')
+            .map(|(offset, _)| line_start + offset)
+            .find(|&end| same_script(&source[..end]));
+        match comment {
+            Some(end) => source = &source[..end],
+            None => return source,
+        }
+    }
+}
+
+fn script_uses_positionals(script: &Script) -> bool {
+    script.statements.iter().any(|list| {
+        pipeline_uses_positionals(&list.first)
+            || list
+                .rest
+                .iter()
+                .any(|(_, pipeline)| pipeline_uses_positionals(pipeline))
+    })
+}
+
+fn pipeline_uses_positionals(pipeline: &Pipeline) -> bool {
+    pipeline.stages.iter().any(|stage| match stage {
+        Node::Command(command) => {
+            command.words.iter().any(word_uses_positionals)
+                || redirects_use_positionals(&command.redirects)
+        }
+        Node::Group { script, redirects } => {
+            script_uses_positionals(script) || redirects_use_positionals(redirects)
+        }
+        Node::If(expr) => {
+            expr.branches.iter().any(|branch| {
+                condition_uses_positionals(&branch.condition)
+                    || script_uses_positionals(&branch.body)
+            }) || expr
+                .else_branch
+                .as_ref()
+                .is_some_and(script_uses_positionals)
+                || redirects_use_positionals(&expr.redirects)
+        }
+        Node::Try(expr) => {
+            script_uses_positionals(&expr.body)
+                || expr
+                    .catches
+                    .iter()
+                    .any(|arm| script_uses_positionals(&arm.body))
+                || redirects_use_positionals(&expr.redirects)
+        }
+        Node::Switch(expr) => {
+            word_uses_positionals(&expr.subject)
+                || expr.arms.iter().any(|arm| {
+                    arm.labels.iter().any(word_uses_positionals)
+                        || script_uses_positionals(&arm.body)
+                })
+                || redirects_use_positionals(&expr.redirects)
+        }
+        Node::Break => false,
+    })
+}
+
+fn condition_uses_positionals(condition: &Condition) -> bool {
+    match condition {
+        Condition::Bool(_) => false,
+        Condition::Compare { left, right, .. } => {
+            word_uses_positionals(left) || word_uses_positionals(right)
+        }
+        Condition::Test { operand, .. } => word_uses_positionals(operand),
+        Condition::Not(inner) => condition_uses_positionals(inner),
+        Condition::And(left, right) | Condition::Or(left, right) => {
+            condition_uses_positionals(left) || condition_uses_positionals(right)
+        }
+        Condition::Command(pipeline) => pipeline_uses_positionals(pipeline),
+    }
+}
+
+fn redirects_use_positionals(redirects: &[Redirect]) -> bool {
+    redirects.iter().any(|redirect| match redirect {
+        Redirect::StdoutCreate(word)
+        | Redirect::StdoutAppend(word)
+        | Redirect::StderrCreate(word)
+        | Redirect::StderrAppend(word)
+        | Redirect::StdinFile(word) => word_uses_positionals(word),
+        Redirect::StdinCommand(script) => script_uses_positionals(script),
+    })
+}
+
+fn word_uses_positionals(word: &Word) -> bool {
+    word.parts.iter().any(|part| match part {
+        WordPart::Literal(_) => false,
+        WordPart::Expandable(text) => expansion_uses_positionals(text),
+        WordPart::CommandSubst(script) => script_uses_positionals(script),
+    })
+}
+
+/// Mirrors the dollar scanner in `neotales-env` 0.0.0-alpha.2, without expanding
+/// values, accessing the environment, or performing assignments.
+fn expansion_uses_positionals(mut text: &str) -> bool {
+    while let Some(dollar) = text.find('$') {
+        let escaped = text[..dollar].ends_with('\\');
+        text = &text[dollar + 1..];
+        if escaped {
+            continue;
+        }
+        if let Some(rest) = text.strip_prefix('$') {
+            text = rest;
+        } else if let Some(braced) = text.strip_prefix('{') {
+            let mut depth = 0;
+            let end = braced.char_indices().find_map(|(index, ch)| match ch {
+                '}' if depth == 0 => Some(index),
+                '}' => {
+                    depth -= 1;
+                    None
+                }
+                '{' => {
+                    depth += 1;
+                    None
+                }
+                _ => None,
+            });
+            let Some(end) = end else {
+                return false;
+            };
+            if braced_uses_positionals(&braced[..end]) {
+                return true;
+            }
+            text = &braced[end + 1..];
+        } else {
+            let end = text
+                .find(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                .unwrap_or(text.len());
+            if text[..end].parse::<usize>().is_ok_and(|index| index > 0) {
+                return true;
+            }
+            text = &text[end..];
+        }
+    }
+    false
+}
+
+fn braced_uses_positionals(token: &str) -> bool {
+    // Operator priority is significant (not just the first colon).
+    let (name, operand, operator) = [":-", ":=", ":?", ":"]
+        .into_iter()
+        .find_map(|op| {
+            token
+                .split_once(op)
+                .map(|(name, operand)| (name, operand, op))
+        })
+        .map_or((token, "", ""), |(name, operand, op)| {
+            if name.is_empty() {
+                (operand, "", op)
+            } else {
+                (name, operand, op)
+            }
+        });
+    match name.parse::<usize>() {
+        Ok(index) => index > 0, // Numeric references do not expand their fallback.
+        Err(_) => {
+            let mut chars = name.chars();
+            // The runner stores named `:=` operands verbatim and reads them
+            // back. Only the default operators can expand a nonempty operand.
+            matches!(operator, ":-" | ":")
+                && chars
+                    .next()
+                    .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+                && chars.all(|ch| ch.is_alphanumeric() || ch == '_')
+                && expansion_uses_positionals(operand)
+        }
+    }
 }
 
 fn map_script_code(prog_name: &str, name: &str, code: i32) -> ExitCode {
@@ -492,13 +865,14 @@ fn run_package_script(
     let Some(script) = selected.scripts.get(name) else {
         return startup_failure(prog_name, &format!("no task '{name}'"));
     };
-    match run_one(&script.command, &script.dir, env, &invocation_env(), args) {
+    let command = match prepare_task_command(&script.command, args) {
+        Ok(command) => command,
+        Err(error) => return task_start_failure(prog_name, name, &error),
+    };
+    match run_one(&command, &script.dir, env, &invocation_env()) {
         Ok(0) => ExitCode::SUCCESS,
         Ok(code) => map_script_code(prog_name, name, code),
-        Err(error) => startup_failure(
-            prog_name,
-            &format!("task '{name}' failed to start: {error}"),
-        ),
+        Err(error) => task_start_failure(prog_name, name, &error),
     }
 }
 
@@ -671,5 +1045,157 @@ fn write_stdout(text: &str) -> Result<(), String> {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(()),
         Err(error) => Err(format!("cannot write tasks to stdout: {error}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Parser boundary: distinguish positional lookups from other dollar syntax.
+    #[test]
+    fn positional_scanner_matches_expansion_tokens() {
+        for text in [
+            "$1",
+            "$12/path",
+            "$$$2",
+            "${01}",
+            "${+1}",
+            "${2:-default}",
+            "${2:=default}",
+            "${2:?message}",
+            "${MISSING:-$1}",
+            "${MISSING:$1}",
+            "${MISSING:-${MISSING:$1}}",
+        ] {
+            assert!(expansion_uses_positionals(text), "{text}");
+        }
+        for text in [
+            "$0",
+            "${0:-$1}",
+            "$$1",
+            r"\$1",
+            "$1abc",
+            "$1_2",
+            "$1é",
+            "${NAME:?$1}",
+            "${NAME:=$1}",
+            "${NAME:-$$1}",
+            "${NAME:-$1",
+            "$184467440737095516160",
+        ] {
+            assert!(!expansion_uses_positionals(text), "{text}");
+        }
+    }
+
+    // Parser boundary: every AST branch must participate, including branches
+    // not taken at runtime and substitutions that are not command arguments.
+    #[test]
+    fn positional_scanner_walks_nested_ast() {
+        let args = ["arg".into()];
+        for source in [
+            "echo $1; echo last",
+            "echo a | echo $1 && echo last",
+            "(echo $1) | echo last",
+            "(echo ok) > $1",
+            "echo ok 2>> $1",
+            "cat < (echo $1)",
+            "echo \"$(echo $(echo $1))\"",
+            "if ! -z $1 && false || true { echo ok; }",
+            "if x == $1 { echo ok; }",
+            "if echo $1 | cat { echo ok; }",
+            "if false { echo $1; }",
+            "if false { echo a; } elseif false { echo $1; } else { echo b; }",
+            "if true { echo ok; } else { echo $1; }",
+            "try { echo $1; } catch { echo ok; }",
+            "try { echo ok; } catch 2 { echo $1; }",
+            "switch ($1) { case ok: echo a; }",
+            "switch (ok) { case $1: echo a; }",
+            "switch (ok) { default: echo $1; }",
+        ] {
+            let ast = Script::parse(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+            assert!(script_uses_positionals(&ast), "{source}");
+            assert_eq!(
+                prepare_task_command(source, &args),
+                Ok(PreparedTaskCommand::Positional {
+                    command: source,
+                    args: &args
+                }),
+                "{source}"
+            );
+        }
+    }
+
+    // Parser boundary: compare exact source at quote, comment and separator edges.
+    #[test]
+    fn command_composition_preserves_lexical_boundaries() {
+        let args = ["it's".into(), "".into(), "a\nb".into()];
+        for (source, base) in [
+            (
+                "echo a; \t\r\n # comment\n # second # comment\n ;\n",
+                "echo a",
+            ),
+            ("echo a#word # comment $1", "echo a#word"),
+            ("echo '# quoted' # trailing", "echo '# quoted'"),
+            ("echo '#; \n' # trailing", "echo '#; \n'"),
+            (r"echo \$1", r"echo \$1"),
+            ("echo '$1'", "echo '$1'"),
+            ("echo $$1", "echo $$1"),
+            ("echo $0", "echo $0"),
+            ("'MODE=dev'", "'MODE=dev'"),
+            ("MODE'='dev", "MODE'='dev"),
+            ("$PROGRAM", "$PROGRAM"),
+            ("echo a > out.txt;", "echo a > out.txt"),
+            ("echo a | cat && echo b\n", "echo a | cat && echo b"),
+        ] {
+            let expected = format!("{base} 'it'\\''s' '' 'a\nb'");
+            assert_eq!(
+                prepare_task_command(source, &args),
+                Ok(PreparedTaskCommand::Appended(expected)),
+                "{source}"
+            );
+        }
+    }
+
+    // Parser boundary: invalid source, unsupported shapes and argv that
+    // cannot cross the process boundary never get composed.
+    #[test]
+    fn command_composition_refuses_unverifiable_source() {
+        let args = ["arg".into()];
+        for source in [
+            "(echo ok)",
+            "if true { echo ok; }",
+            "MODE=dev",
+            "A=1 B=$MODE",
+            r#"MODE="dev""#,
+            r#""MODE=dev""#,
+            "echo ok | MODE=dev",
+            "# only a comment",
+            "echo a\\",
+        ] {
+            assert_eq!(
+                prepare_task_command(source, &args),
+                Err(CANNOT_APPEND_ARGS.into()),
+                "{source}"
+            );
+        }
+        assert_eq!(
+            prepare_task_command("echo '", &args),
+            Err("parse error at 1:6: unterminated single-quoted string".into())
+        );
+        assert_eq!(
+            prepare_task_command("try { echo ok; } catch redact-me { echo ok; }", &args),
+            Err("parse error at 1:24: invalid exit code after 'catch'".into())
+        );
+        assert_eq!(
+            prepare_task_command("(echo ok)", &[]),
+            Ok(PreparedTaskCommand::Direct("(echo ok)"))
+        );
+        for source in ["echo ok", "echo $1"] {
+            assert_eq!(
+                prepare_task_command(source, &["bad\0arg".into()]),
+                Err("task arguments must not contain NUL bytes".into())
+            );
+        }
     }
 }
