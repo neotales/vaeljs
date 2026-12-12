@@ -1194,6 +1194,37 @@
             ? __vaelGetStreamBindings
             : () => ({ Readable, Writable, kReadableState });
 
+        function defineFsStreamFields(stream, fields) {
+            const keys = objectKeys(fields);
+            for (let i = 0; i < keys.length; i++) {
+                const key = keys[i];
+                objectDefineProperty(stream, key, {
+                    __proto__: null,
+                    value: fields[key],
+                    writable: true,
+                    enumerable: true,
+                    configurable: true,
+                });
+            }
+        }
+
+        function claimFsStreamFd(stream, fd, ctorCompleted) {
+            let claimed = false;
+            try {
+                if (!ctorCompleted) return false;
+                stream.pending = false;
+                if (stream._closed || stream.destroyed) return false;
+                stream._fd = fd;
+                claimed = true;
+                return true;
+            } finally {
+                if (!claimed) {
+                    // No stream owns this fd and it has no pending I/O.
+                    try { host.fsCloseSync(fd); } catch {}
+                }
+            }
+        }
+
         function getReadStreamCtor() {
             if (ReadStreamCtor !== null) return ReadStreamCtor;
             const { Readable, kReadableState } = getStreamBindings();
@@ -1208,35 +1239,36 @@
                         autoDestroy: ownOpt(opts, "autoClose") !== false,
                         emitClose: ownOpt(opts, "emitClose") !== false,
                     });
-                    this.path = path;
-                    this.bytesRead = 0;
-                    this._flags = ownOpt(opts, "flags") ?? "r";
-                    this._mode = ownOpt(opts, "mode") ?? 0o666;
-                    this._autoClose = ownOpt(opts, "autoClose") !== false;
-                    this._emitClose = ownOpt(opts, "emitClose") !== false;
-                    this._start = ownOpt(opts, "start");
-                    this._end = ownOpt(opts, "end") ?? Infinity;
-                    this._pos = this._start !== undefined ? this._start : null;
-                    this._fd = ownOpt(opts, "fd") ?? null;
-                    this._ownsFd = this._fd === null;
-                    this.pending = this._fd === null;
-                    this._closed = false;
-                    this._closeEmitted = false;
-                    this._readInFlight = false;
-                    this._readPending = false;
-                    this._readPendingSize = 0;
-                    this._eof = false;
-                    if (this._fd === null) {
+                    const start = ownOpt(opts, "start");
+                    const fd = ownOpt(opts, "fd") ?? null;
+                    defineFsStreamFields(this, {
+                        path,
+                        bytesRead: 0,
+                        _flags: ownOpt(opts, "flags") ?? "r",
+                        _mode: ownOpt(opts, "mode") ?? 0o666,
+                        _autoClose: ownOpt(opts, "autoClose") !== false,
+                        _emitClose: ownOpt(opts, "emitClose") !== false,
+                        _start: start,
+                        _end: ownOpt(opts, "end") ?? Infinity,
+                        _pos: start !== undefined ? start : null,
+                        _fd: fd,
+                        _ownsFd: fd === null,
+                        pending: fd === null,
+                        _closed: false,
+                        _closeEmitted: false,
+                        _readInFlight: false,
+                        _readPending: false,
+                        _readPendingSize: 0,
+                        _eof: false,
+                        _reading: false,
+                        _readSize: 0,
+                    });
+                    // Keep the base stream's live `destroyed` accessor.
+                    if (fd === null) {
+                        let ctorCompleted = false;
                         const opened = startFsOpen(toFsPath(path), parseOpenFlagsArg(this._flags), parseModeArg(this._mode, 0o666));
                         const ready = thenFsPromise(opened, (fd) => {
-                            if (this._closed || this.destroyed) {
-                                this.pending = false;
-                                // This fd was never exposed and has no pending I/O.
-                                try { host.fsCloseSync(fd); } catch {}
-                                return;
-                            }
-                            this._fd = fd;
-                            this.pending = false;
+                            if (!claimFsStreamFd(this, fd, ctorCompleted)) return;
                             this.emit("open", fd);
                             this.emit("ready");
                             if (this._reading) {
@@ -1245,9 +1277,11 @@
                             }
                         });
                         thenFsPromise(ready, undefined, (err) => {
+                            if (!ctorCompleted) return;
                             this.pending = false;
                             this.destroy(err);
                         });
+                        ctorCompleted = true;
                     } else {
                         scheduleMicrotask(() => {
                             if (!this._closed && !this.destroyed) {
@@ -1370,42 +1404,41 @@
                         autoDestroy: ownOpt(opts, "autoClose") !== false,
                         emitClose: ownOpt(opts, "emitClose") !== false,
                     });
-                    this.path = path;
-                    this.bytesWritten = 0;
-                    this._flags = ownOpt(opts, "flags") ?? "w";
-                    this._mode = ownOpt(opts, "mode") ?? 0o666;
-                    this._autoClose = ownOpt(opts, "autoClose") !== false;
-                    this._emitClose = ownOpt(opts, "emitClose") !== false;
-                    this._flush = Boolean(ownOpt(opts, "flush"));
-                    this._pos = ownOpt(opts, "start") ?? null;
-                    this._fd = ownOpt(opts, "fd") ?? null;
-                    this._ownsFd = this._fd === null;
-                    this.pending = this._fd === null;
-                    this._closed = false;
-                    this._closeEmitted = false;
-                    this._openError = null;
-                    if (this._fd === null) {
+                    const fd = ownOpt(opts, "fd") ?? null;
+                    defineFsStreamFields(this, {
+                        path,
+                        bytesWritten: 0,
+                        _flags: ownOpt(opts, "flags") ?? "w",
+                        _mode: ownOpt(opts, "mode") ?? 0o666,
+                        _autoClose: ownOpt(opts, "autoClose") !== false,
+                        _emitClose: ownOpt(opts, "emitClose") !== false,
+                        _flush: Boolean(ownOpt(opts, "flush")),
+                        _pos: ownOpt(opts, "start") ?? null,
+                        _fd: fd,
+                        _ownsFd: fd === null,
+                        pending: fd === null,
+                        _closed: false,
+                        _closeEmitted: false,
+                        _openError: null,
+                        _openPromise: undefined,
+                    });
+                    if (fd === null) {
+                        let ctorCompleted = false;
                         const opened = startFsOpen(toFsPath(path), parseOpenFlagsArg(this._flags), parseModeArg(this._mode, 0o666));
                         const ready = thenFsPromise(opened, (fd) => {
-                            if (this._closed || this.destroyed) {
-                                this.pending = false;
-                                if (this._ownsFd) {
-                                    try { host.fsCloseSync(fd); } catch {}
-                                }
-                                return null;
-                            }
-                            this._fd = fd;
-                            this.pending = false;
+                            if (!claimFsStreamFd(this, fd, ctorCompleted)) return null;
                             this.emit("open", fd);
                             this.emit("ready");
                             return fd;
                         });
                         this._openPromise = thenFsPromise(ready, undefined, (err) => {
+                            if (!ctorCompleted) return null;
                             this.pending = false;
                             this._openError = err;
                             this.destroy(err);
                             return null;
                         });
+                        ctorCompleted = true;
                     } else {
                         this._openPromise = Promise.resolve(this._fd);
                         scheduleMicrotask(() => {

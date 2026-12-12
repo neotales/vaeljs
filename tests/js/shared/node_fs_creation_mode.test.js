@@ -237,12 +237,7 @@ async function checkOpenOwnership(api, hook) {
         assert.strictEquals(fs.readFileSync(target, "utf8"), "x");
         // Virtual fd numbers increase monotonically, so testing the next
         // number alone cannot detect a leak. Check that all slots are free.
-        const held = [];
-        try {
-            for (let i = 0; i < 256; i++) held.push(fs.openSync(target));
-        } finally {
-            for (const fd of held) fs.closeSync(fd);
-        }
+        assertAllFdSlotsAvailable(target);
     } finally {
         restore();
         fs.rmSync(root, { recursive: true, force: true });
@@ -253,4 +248,107 @@ for (const api of ["open", "promises.open"]) {
     for (const hook of ["then", "constructor", "species", "promise metadata", "object metadata", "object then"]) {
         test(`node:fs ${api} delivers its descriptor with mutated ${hook}`, () => checkOpenOwnership(api, hook));
     }
+}
+
+function assertAllFdSlotsAvailable(target) {
+    const held = [];
+    try {
+        for (let i = 0; i < 256; i++) held.push(fs.openSync(target));
+    } finally {
+        for (const fd of held) fs.closeSync(fd);
+    }
+}
+
+function waitForStreamOpen(stream) {
+    if (!stream?.pending) return;
+    return new Promise((resolve, reject) => {
+        let poll;
+        const watchdog = delay(() => {
+            clearTimeout(poll);
+            reject(new Error("stream open did not settle"));
+        }, 2000);
+        const check = () => {
+            if (stream.pending) poll = delay(check, 1);
+            else {
+                clearTimeout(watchdog);
+                resolve();
+            }
+        };
+        check();
+    });
+}
+
+async function checkStreamOwnership(create, setterKey) {
+    const root = fs.mkdtempSync(join(tmpdir(), "vaeljs-stream-ownership-"));
+    const target = join(root, "file");
+    try {
+        fs.writeFileSync(target, "x");
+        const previous = setterKey && Object.getOwnPropertyDescriptor(Object.prototype, setterKey);
+        let stream;
+        let interrupted;
+        let constructionError;
+        try {
+            if (setterKey) {
+                Object.defineProperty(Object.prototype, setterKey, {
+                    __proto__: null,
+                    configurable: true,
+                    set() {
+                        interrupted = this;
+                        throw new Error(`stream assigned to inherited ${setterKey} setter`);
+                    },
+                });
+            }
+            stream = create(target);
+        } catch (error) {
+            constructionError = error;
+        } finally {
+            if (previous) Object.defineProperty(Object.prototype, setterKey, previous);
+            else if (setterKey) delete Object.prototype[setterKey];
+        }
+
+        try {
+            if (constructionError) {
+                // Check capacity after any open queued by the failed constructor.
+                await waitForStreamOpen(interrupted);
+                assertAllFdSlotsAvailable(target);
+                throw constructionError;
+            }
+            assert.strictEquals(stream.pending, true);
+            assert.strictEquals(Object.hasOwn(stream, "destroyed"), false);
+            for (const key of ["_fd", "pending", "_ownsFd", "_closed"]) {
+                const descriptor = Object.getOwnPropertyDescriptor(stream, key);
+                assert.strictEquals(descriptor.writable && descriptor.enumerable && descriptor.configurable, true);
+            }
+
+            let opens = 0;
+            const closed = new Promise((resolve, reject) => {
+                stream.once("error", reject);
+                stream.once("close", resolve);
+                stream.once("open", () => {
+                    opens++;
+                    if (setterKey) stream.destroy();
+                });
+            });
+            if (!setterKey) stream.destroy();
+            await closed;
+            // Destroy can emit close before the host open has completed.
+            await waitForStreamOpen(stream);
+            assert.strictEquals(stream.destroyed, true);
+            assert.strictEquals(stream.closed, true);
+            assert.strictEquals(opens, setterKey ? 1 : 0);
+            assertAllFdSlotsAvailable(target);
+        } finally {
+            if (stream) stream.destroy();
+            else if (typeof interrupted?._fd === "number") fs.closeSync(interrupted._fd);
+        }
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+}
+
+for (const api of ["createReadStream", "createWriteStream"]) {
+    for (const key of ["_fd", "_openPromise"]) {
+        test(`node:fs ${api} closes with an inherited ${key} setter`, () => checkStreamOwnership(fs[api], key));
+    }
+    test(`node:fs ${api} releases its descriptor when destroyed before open`, () => checkStreamOwnership(fs[api]));
 }
