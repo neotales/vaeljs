@@ -1194,27 +1194,36 @@
             ? __vaelGetStreamBindings
             : () => ({ Readable, Writable, kReadableState });
 
+        function defineFsStreamField(stream, key, value) {
+            objectDefineProperty(stream, key, {
+                __proto__: null,
+                value,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+            });
+        }
+
         function defineFsStreamFields(stream, fields) {
             const keys = objectKeys(fields);
             for (let i = 0; i < keys.length; i++) {
                 const key = keys[i];
-                objectDefineProperty(stream, key, {
-                    __proto__: null,
-                    value: fields[key],
-                    writable: true,
-                    enumerable: true,
-                    configurable: true,
-                });
+                defineFsStreamField(stream, key, fields[key]);
             }
+        }
+
+        function clearFailedFsStreamPending(stream) {
+            // A locked field must not mask the open error or prevent destroy.
+            try { defineFsStreamField(stream, "pending", false); } catch {}
         }
 
         function claimFsStreamFd(stream, fd, ctorCompleted) {
             let claimed = false;
             try {
                 if (!ctorCompleted) return false;
-                stream.pending = false;
+                defineFsStreamField(stream, "pending", false);
                 if (stream._closed || stream.destroyed) return false;
-                stream._fd = fd;
+                defineFsStreamField(stream, "_fd", fd);
                 claimed = true;
                 return true;
             } finally {
@@ -1223,6 +1232,12 @@
                     try { host.fsCloseSync(fd); } catch {}
                 }
             }
+        }
+
+        function getFsStreamFdForClose(stream) {
+            // A failed handoff may leave an accessor in place, not an owned fd.
+            const descriptor = getOwnPropertyDescriptor(stream, "_fd");
+            return descriptor ? ownOpt(descriptor, "value") ?? null : null;
         }
 
         function getReadStreamCtor() {
@@ -1239,17 +1254,22 @@
                         autoDestroy: ownOpt(opts, "autoClose") !== false,
                         emitClose: ownOpt(opts, "emitClose") !== false,
                     });
+                    const flags = ownOpt(opts, "flags") ?? "r";
+                    const mode = ownOpt(opts, "mode") ?? 0o666;
+                    const autoClose = ownOpt(opts, "autoClose") !== false;
+                    const emitClose = ownOpt(opts, "emitClose") !== false;
                     const start = ownOpt(opts, "start");
+                    const end = ownOpt(opts, "end") ?? Infinity;
                     const fd = ownOpt(opts, "fd") ?? null;
                     defineFsStreamFields(this, {
                         path,
                         bytesRead: 0,
-                        _flags: ownOpt(opts, "flags") ?? "r",
-                        _mode: ownOpt(opts, "mode") ?? 0o666,
-                        _autoClose: ownOpt(opts, "autoClose") !== false,
-                        _emitClose: ownOpt(opts, "emitClose") !== false,
+                        _flags: flags,
+                        _mode: mode,
+                        _autoClose: autoClose,
+                        _emitClose: emitClose,
                         _start: start,
-                        _end: ownOpt(opts, "end") ?? Infinity,
+                        _end: end,
                         _pos: start !== undefined ? start : null,
                         _fd: fd,
                         _ownsFd: fd === null,
@@ -1278,7 +1298,7 @@
                         });
                         thenFsPromise(ready, undefined, (err) => {
                             if (!ctorCompleted) return;
-                            this.pending = false;
+                            clearFailedFsStreamPending(this);
                             this.destroy(err);
                         });
                         ctorCompleted = true;
@@ -1371,8 +1391,8 @@
                         }
                         if (typeof cb === "function") cb(err ?? null);
                     };
-                    if (this._fd !== null && this._ownsFd) {
-                        const fd = this._fd;
+                    const fd = this._ownsFd ? getFsStreamFdForClose(this) : null;
+                    if (fd !== null) {
                         this._fd = null;
                         host.fsCloseAsync(fd).then(() => finish(null), (err) => finish(err));
                     } else {
@@ -1404,16 +1424,22 @@
                         autoDestroy: ownOpt(opts, "autoClose") !== false,
                         emitClose: ownOpt(opts, "emitClose") !== false,
                     });
+                    const flags = ownOpt(opts, "flags") ?? "w";
+                    const mode = ownOpt(opts, "mode") ?? 0o666;
+                    const autoClose = ownOpt(opts, "autoClose") !== false;
+                    const emitClose = ownOpt(opts, "emitClose") !== false;
+                    const flush = Boolean(ownOpt(opts, "flush"));
+                    const pos = ownOpt(opts, "start") ?? null;
                     const fd = ownOpt(opts, "fd") ?? null;
                     defineFsStreamFields(this, {
                         path,
                         bytesWritten: 0,
-                        _flags: ownOpt(opts, "flags") ?? "w",
-                        _mode: ownOpt(opts, "mode") ?? 0o666,
-                        _autoClose: ownOpt(opts, "autoClose") !== false,
-                        _emitClose: ownOpt(opts, "emitClose") !== false,
-                        _flush: Boolean(ownOpt(opts, "flush")),
-                        _pos: ownOpt(opts, "start") ?? null,
+                        _flags: flags,
+                        _mode: mode,
+                        _autoClose: autoClose,
+                        _emitClose: emitClose,
+                        _flush: flush,
+                        _pos: pos,
                         _fd: fd,
                         _ownsFd: fd === null,
                         pending: fd === null,
@@ -1433,7 +1459,7 @@
                         });
                         this._openPromise = thenFsPromise(ready, undefined, (err) => {
                             if (!ctorCompleted) return null;
-                            this.pending = false;
+                            clearFailedFsStreamPending(this);
                             this._openError = err;
                             this.destroy(err);
                             return null;
@@ -1495,8 +1521,8 @@
                         }
                         if (typeof cb === "function") cb(err ?? null);
                     };
-                    if (this._fd !== null && this._ownsFd) {
-                        const fd = this._fd;
+                    const fd = this._ownsFd ? getFsStreamFdForClose(this) : null;
+                    if (fd !== null) {
                         this._fd = null;
                         host.fsCloseAsync(fd).then(() => finish(null), (err) => finish(err));
                     } else {

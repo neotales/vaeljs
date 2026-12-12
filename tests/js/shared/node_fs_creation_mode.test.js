@@ -352,3 +352,84 @@ for (const api of ["createReadStream", "createWriteStream"]) {
     }
     test(`node:fs ${api} releases its descriptor when destroyed before open`, () => checkStreamOwnership(fs[api]));
 }
+
+async function checkStreamFdHandoff(create, configurable) {
+    const root = fs.mkdtempSync(join(tmpdir(), "vaeljs-stream-handoff-"));
+    const target = join(root, "file");
+    let watchdog;
+    try {
+        fs.writeFileSync(target, "x");
+        const stream = create(target);
+        assert.strictEquals(stream.pending, true);
+        let setterCalls = 0;
+        let getterCalls = 0;
+        Object.defineProperty(stream, "_fd", {
+            configurable,
+            get() { getterCalls++; return null; },
+            set() { setterCalls++; },
+        });
+
+        const errors = [];
+        const opened = [];
+        stream.on("error", (err) => errors.push(err));
+        stream.on("open", (fd) => {
+            opened.push({ fd, descriptor: Object.getOwnPropertyDescriptor(stream, "_fd") });
+            stream.destroy();
+        });
+        await new Promise((resolve, reject) => {
+            watchdog = delay(() => reject(new Error("stream did not close after open handoff")), 2000);
+            stream.once("close", resolve);
+        });
+        // The stream can emit close before the destroy callback emits error.
+        await new Promise((resolve) => delay(resolve, 0));
+
+        assertAllFdSlotsAvailable(target);
+        assert.strictEquals(stream.pending, false);
+        assert.strictEquals(stream.destroyed, true);
+        assert.strictEquals(stream.closed, true);
+        assert.strictEquals(setterCalls, 0);
+        assert.strictEquals(getterCalls, 0);
+        if (configurable) {
+            assert.strictEquals(errors.length, 0);
+            assert.strictEquals(opened.length, 1);
+            const { fd, descriptor } = opened[0];
+            assert.strictEquals(typeof fd, "number");
+            assert.strictEquals(descriptor.value, fd);
+            assert.strictEquals(descriptor.writable && descriptor.enumerable && descriptor.configurable, true);
+        } else {
+            assert.strictEquals(opened.length, 0);
+            assert.strictEquals(errors.length, 1);
+            assert.strictEquals(errors[0].name, "TypeError");
+        }
+    } finally {
+        clearTimeout(watchdog);
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+}
+
+for (const [api, keys] of [
+    ["createReadStream", ["flags", "mode", "autoClose", "emitClose", "start", "end", "fd"]],
+    ["createWriteStream", ["flags", "mode", "autoClose", "emitClose", "flush", "start", "fd"]],
+]) {
+    for (const configurable of [true, false]) {
+        test(`node:fs ${api} hands off its descriptor with a ${configurable ? "configurable" : "non-configurable"} _fd accessor`,
+            () => checkStreamFdHandoff(fs[api], configurable));
+    }
+    test(`node:fs ${api} reads constructor options in order`, () => {
+        const reads = [];
+        const options = {};
+        const stop = new Error("stop before open");
+        for (const key of ["highWaterMark", "encoding", ...keys]) {
+            Object.defineProperty(options, key, {
+                get() {
+                    reads.push(key);
+                    if (key === "fd") throw stop;
+                },
+            });
+        }
+        let error;
+        try { fs[api]("unused", options); } catch (caught) { error = caught; }
+        assert.strictEquals(error, stop);
+        assert.strictEquals(reads.join(","), ["highWaterMark", "encoding", "autoClose", "emitClose", ...keys].join(","));
+    });
+}
