@@ -33,7 +33,9 @@ hold strong roots until runtime teardown, including contexts allocated by
 `runInNewContext`. The limit is 32 per runtime, not 32 concurrent calls.
 
 Scripts accept up to 1 MiB of UTF-8 source (including `compileFunction`
-parameters), 256 parameter names and 4,096 sandbox keys. Metadata strings are
+parameters), 256 parameter names and 4,096 keys on bridged QuickJS sandboxes.
+Plain guest globals created with `DONT_CONTEXTIFY` have no sandbox bridge and
+are not subject to that key limit. Metadata strings are
 limited to 4,096 UTF-8 bytes. `timeout` is an integer in milliseconds from 1 to
 4,294,967,295. The earliest nested deadline wins; a timeout is not a rollback and
 does not cover blocking host calls or promise work that runs later. QuickJS

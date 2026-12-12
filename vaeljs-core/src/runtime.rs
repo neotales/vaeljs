@@ -598,6 +598,7 @@ type WorkerCancelHook = Arc<dyn Fn() + Send + Sync>;
 #[derive(Clone, Default)]
 pub(crate) struct WorkerTermination {
     terminated: Arc<AtomicBool>,
+    interrupt: Arc<Mutex<()>>,
     notify: Arc<tokio::sync::Notify>,
     cancel_hooks: Arc<Mutex<Vec<WorkerCancelHook>>>,
 }
@@ -630,8 +631,18 @@ impl WorkerTermination {
         hooks.push(hook);
     }
 
-    pub(crate) fn terminate(&self) {
-        self.terminated.store(true, Ordering::Release);
+    /// Serialize V8 interruption with VM deadline cleanup. Do not run JS or
+    /// native cancellation hooks while holding this lock.
+    pub(crate) fn serialize_interrupt<T>(&self, action: impl FnOnce() -> T) -> T {
+        let _guard = self.interrupt.lock().unwrap_or_else(|err| err.into_inner());
+        action()
+    }
+
+    pub(crate) fn terminate(&self, interrupt: impl FnOnce()) {
+        self.serialize_interrupt(|| {
+            self.terminated.store(true, Ordering::Release);
+            interrupt();
+        });
         let hooks: Vec<WorkerCancelHook> = {
             let mut guard = self
                 .cancel_hooks
@@ -2237,10 +2248,10 @@ impl Runtime {
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     fn run_cjs_file_inner(&mut self, path: &Path) -> Result<(), Error> {
         let path_buf = path.to_path_buf();
-        self.validate_local_cjs_entry(&path_buf)?;
+        let (id, dirname) = self.authorize_local_cjs_entry(&path_buf)?;
         self.lifecycle = LifecycleState::SingleShotConsumed;
         let js = self.js.as_mut().expect("the isolate is present until Drop");
-        crate::npm_cjs::call_run_local_cjs_file(js, &path_buf.to_string_lossy()).map_err(|reason| {
+        crate::npm_cjs::call_run_local_cjs_file(js, &id, &dirname).map_err(|reason| {
             Error::UnsupportedEntry {
                 path: path_buf,
                 reason,
@@ -2249,7 +2260,7 @@ impl Runtime {
     }
 
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
-    fn validate_local_cjs_entry(&self, path: &Path) -> Result<(), Error> {
+    fn authorize_local_cjs_entry(&self, path: &Path) -> Result<(String, String), Error> {
         let js = self.js.as_ref().expect("the isolate is present until Drop");
         let state = js.op_state();
         let state = state.borrow();
@@ -2272,7 +2283,10 @@ impl Runtime {
             }
         })?;
         match open.gate(&path.to_string_lossy()) {
-            Ok(Some(_)) => Ok(()),
+            Ok(Some((id, dirname))) => {
+                policy.authorize(&id);
+                Ok((id, dirname))
+            }
             Ok(None) => Err(Error::UnsupportedEntry {
                 path: path.to_path_buf(),
                 reason: "require() path escaped the confined local CommonJS root".to_owned(),

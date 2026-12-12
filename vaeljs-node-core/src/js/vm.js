@@ -101,8 +101,8 @@
             if (sandbox === undefined) sandbox = {};
             if (sandbox !== constants.DONT_CONTEXTIFY && !isObject(sandbox)) throw invalid("sandbox");
             if (typeof host.vmCreate !== "function") throw unsupported("Cross-realm contexts on V8");
-            if (sandbox !== constants.DONT_CONTEXTIFY && isContext(sandbox)) return sandbox;
             const metadata = contextOptions(options, run);
+            if (sandbox !== constants.DONT_CONTEXTIFY && isContext(sandbox)) return sandbox;
             return host.vmCreate(sandbox === constants.DONT_CONTEXTIFY ? null : sandbox,
                 metadata.name, metadata.origin);
         }

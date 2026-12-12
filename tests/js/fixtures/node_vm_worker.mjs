@@ -8,9 +8,10 @@ import { runInThisContext } from "node:vm";
 const worker = new Worker(`
     import { parentPort } from "node:worker_threads";
     import { runInThisContext } from "node:vm";
+    globalThis.runInnerVm = () => runInThisContext("signalEnteredVm(); for (;;) {}", { timeout: 3000 });
     globalThis.signalEnteredVm = () => parentPort.postMessage("entered");
     try {
-        runInThisContext("signalEnteredVm(); for (;;) {}", { timeout: 10000 });
+        runInThisContext("runInnerVm()", { timeout: 10000 });
     } catch (err) {
         parentPort.postMessage(err.code);
     }
@@ -18,6 +19,6 @@ const worker = new Worker(`
 const messages = [];
 worker.on("message", (message) => messages.push(message));
 assert.deepEqual(await once(worker, "message"), ["entered"]);
-await worker.terminate();
+assert.equal(await worker.terminate(), 1);
 assert.deepEqual(messages, ["entered"]);
 assert.equal(runInThisContext("1+1"), 2);

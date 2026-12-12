@@ -32,6 +32,35 @@ try {
     assert.equal(err, marker);
 }
 assert.equal(host.changedBeforeThrow, true);
+vm.runInContext("x = 7; Object.defineProperty(globalThis, 'x', { enumerable: false })", host);
+assert.deepEqual(Object.getOwnPropertyDescriptor(host, "x"), {
+    value: 7, writable: true, enumerable: false, configurable: true,
+});
+host.x = 2;
+assert.throws(() => vm.runInContext(
+    "Object.defineProperty(globalThis, 'x', { enumerable: true }); throw marker", host),
+    error => error === marker);
+assert.deepEqual(Object.getOwnPropertyDescriptor(host, "x"), {
+    value: 2, writable: true, enumerable: true, configurable: true,
+});
+host.lockedByGuest = 5;
+vm.runInContext("Object.defineProperty(globalThis, 'lockedByGuest', { configurable: false })", host);
+assert.deepEqual(Object.getOwnPropertyDescriptor(host, "lockedByGuest"), {
+    value: 5, writable: true, enumerable: true, configurable: false,
+});
+host.lockedByGuest = 6;
+assert.equal(vm.runInContext("++lockedByGuest", host), 7);
+assert.equal(host.lockedByGuest, 7);
+const guestArray = vm.runInContext("Array", host);
+host.Array = 1;
+assert.equal(vm.runInContext("Array", host), 1);
+assert.equal(vm.runInContext("delete globalThis.Array", host), true);
+assert.equal(Object.hasOwn(host, "Array"), false);
+assert.equal(vm.runInContext("Array", host), guestArray);
+host.Array = 2;
+assert.equal(vm.runInContext("Array", host), 2);
+delete host.Array;
+assert.equal(vm.runInContext("Array", host), guestArray);
 assert.equal(vm.runInContext("[]", host) instanceof Array, false);
 assert.equal(vm.runInContext("[] instanceof Array", host), true);
 assert.equal(vm.runInContext("Array", host) === Array, false);
@@ -61,12 +90,30 @@ assert.equal(new Script("typeof Vael").runInNewContext(), "undefined");
 assert.equal(vm.runInNewContext("2 + 3", {}, { contextName: "guest", contextOrigin: "urn:guest" }), 5);
 assert.throws(() => vm.createContext({}, { microtaskMode: "afterEvaluate" }), { code: "ERR_NOT_IMPLEMENTED" });
 assert.throws(() => vm.createContext({}, { codeGeneration: { strings: false } }), { code: "ERR_NOT_IMPLEMENTED" });
+const unsupportedOptions = { code: "ERR_NOT_IMPLEMENTED" };
+const contextEffect = "globalThis.unexpectedContextEffect = true";
+const contextScript = new Script(contextEffect);
+for (const restriction of [{ strings: false }, { wasm: false }]) {
+    assert.throws(() => vm.createContext(host, { codeGeneration: restriction }), unsupportedOptions);
+    assert.throws(() => vm.runInNewContext(contextEffect, host, { contextCodeGeneration: restriction }), unsupportedOptions);
+    assert.throws(() => contextScript.runInNewContext(host, { contextCodeGeneration: restriction }), unsupportedOptions);
+}
+const afterEvaluate = { microtaskMode: "afterEvaluate" };
+assert.throws(() => vm.createContext(host, afterEvaluate), unsupportedOptions);
+assert.throws(() => vm.runInNewContext(contextEffect, host, afterEvaluate), unsupportedOptions);
+assert.throws(() => contextScript.runInNewContext(host, afterEvaluate), unsupportedOptions);
+assert.equal(vm.runInContext("typeof unexpectedContextEffect", host), "undefined");
+assert.equal(vm.createContext(host, { codeGeneration: { strings: true, wasm: true } }), host);
 assert.throws(() => vm.createContext(Object.fromEntries(Array.from({ length: 4097 }, (_, i) => [i, i]))),
     { code: "ERR_OUT_OF_RANGE" });
 host.createRequire = createRequire;
 host.targetFile = import.meta.url;
 assert.throws(vm.runInContext("() => createRequire(targetFile)\n//# sourceURL=npm://pretend/1.0.0/0/index.js", host),
     { code: "ERR_UNSUPPORTED" });
+await assert.rejects(
+    vm.runInContext("Promise.resolve().then(createRequire.bind(undefined, targetFile))", host),
+    { code: "ERR_UNSUPPORTED" },
+);
 for (let i = 4; i < 32; i++) vm.createContext({});
 assert.throws(() => vm.createContext({}), { code: "ERR_VM_CONTEXT_LIMIT" });
 assert.equal(vm.createContext(host), host);

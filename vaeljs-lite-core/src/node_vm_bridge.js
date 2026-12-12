@@ -58,6 +58,11 @@
         if (!erase(object, key)) throw new TypeErrorCtor("Conflicting non-configurable VM property");
     }
 
+    function restore(key) {
+        if (contains(baseline, key)) define(global, key, mapped(lookup(baseline, key), global, global));
+        remove(installed, key);
+    }
+
     function install(key, source) {
         let desc = mapped(source, sandbox, global);
         if (source.configurable) {
@@ -83,7 +88,38 @@
             };
         }
         define(global, key, desc);
-        put(installed, key, { source, guest: desc });
+        put(installed, key, { source, guest: desc, forward: source.configurable ? desc : undefined });
+    }
+
+    function reconcile(key, current, existing) {
+        const source = mapped(current, global, sandbox);
+        const forward = existing?.forward;
+        if (forward === undefined || has(current, "value")) return source;
+        const keepGet = current.get === forward.get;
+        const keepSet = current.set === forward.set;
+        if (!keepGet && !keepSet) return source;
+
+        // Read the live backing descriptor: guest writes through the bridge
+        // may have changed it since before(). Never install a forwarding
+        // function on the very property it forwards to.
+        const backing = get(sandbox, key) ?? existing.source;
+        if (keepGet && keepSet) {
+            const desc = mapped(backing, sandbox, sandbox);
+            desc.enumerable = current.enumerable;
+            desc.configurable = current.configurable;
+            return desc;
+        }
+        if (has(backing, "value")) {
+            // A partial replacement needs detached storage for the retained
+            // half of a data descriptor, not a forwarding call back into it.
+            let value = backing.value;
+            if (keepGet) source.get = forward.get && function () { return value; };
+            if (keepSet) source.set = forward.set && function (next) { value = next; };
+        } else {
+            if (keepGet) source.get = backing.get;
+            if (keepSet) source.set = backing.set;
+        }
+        return source;
     }
 
     function before() {
@@ -93,15 +129,17 @@
             const key = item.value[0];
             if (get(sandbox, key) !== undefined) continue;
             discard(global, key);
-            if (contains(baseline, key)) define(global, key, mapped(lookup(baseline, key), global, global));
-            remove(installed, key);
+            restore(key);
         }
         for (let i = 0; i < own.length; i++) {
             const key = own[i];
             const source = get(sandbox, key);
             if (source === undefined) continue;
             const existing = lookup(installed, key);
-            if (existing === undefined || !equal(source, existing.source)) install(key, source);
+            // A guest may have locked a forwarding descriptor in place. It
+            // already reads the live value; don't try to replace its functions.
+            if (existing === undefined || (!equal(source, existing.source) &&
+                (existing.guest.configurable || existing.forward === undefined))) install(key, source);
         }
     }
 
@@ -112,7 +150,7 @@
             const key = item.value[0];
             if (get(global, key) !== undefined) continue;
             discard(sandbox, key);
-            remove(installed, key);
+            restore(key);
         }
         let total = 0;
         for (let i = 0; i < own.length; i++) {
@@ -122,9 +160,15 @@
             if (existing === undefined && contains(baseline, key)) continue;
             if (++total > limit) tooManyKeys();
             if (existing !== undefined && equal(current, existing.guest)) continue;
-            const source = mapped(current, global, sandbox);
+            const source = reconcile(key, current, existing);
             define(sandbox, key, source);
-            put(installed, key, { source, guest: mapped(current, global, global) });
+            const forward = existing?.forward;
+            const retainsForward = forward !== undefined && !has(current, "value") &&
+                ((forward.get !== undefined && current.get === forward.get) ||
+                    (forward.set !== undefined && current.set === forward.set));
+            put(installed, key, {
+                source, guest: mapped(current, global, global), forward: retainsForward ? forward : undefined,
+            });
         }
         boundedKeys(sandbox, limit);
     }

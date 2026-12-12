@@ -176,7 +176,7 @@ impl NpmCjsPolicy {
         }
     }
 
-    fn authorize(&self, id: &str) {
+    pub(crate) fn authorize(&self, id: &str) {
         self.authorized
             .borrow_mut()
             .insert(strip_verbatim_disk_prefix(id).to_owned());
@@ -649,32 +649,30 @@ pub(crate) fn instantiate<'js>(
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, filename: String, stack: Opt<String>| {
-                // The stack string is produced by the boot-captured intrinsic
-                // getter. The runtime returns no string while
-                // Error.prepareStackTrace or a short stackTraceLimit is
-                // installed. `<input>` / `<eval>` / unknown frames stop here
-                // and are not skipped to an outer ESM caller.
                 use vaeljs_node_core::cjs_caller;
-                let native = (0..128)
-                    .filter_map(|level| ctx.script_or_module_name(level))
-                    .filter_map(|atom| atom.to_string().ok())
-                    .find(|name| !cjs_caller::is_internal_caller_frame(name));
-                let parsed = stack
-                    .0
-                    .as_deref()
-                    .and_then(cjs_caller::first_external_caller);
-                let caller = if crate::node_vm::foreign_context(&ctx)
-                    || native
+                // Native bytecode metadata supplies the identity. The
+                // boot-captured text can only veto it, e.g. when the trace is
+                // truncated before the first caller or records an unknown frame.
+                let native = if !crate::node_vm::foreign_context(&ctx)
+                    && stack
+                        .0
                         .as_deref()
-                        .is_some_and(cjs_caller::is_untrusted_frame)
-                    || stack.0.is_none()
-                    || (native.is_some() && parsed.is_none())
+                        .and_then(cjs_caller::first_external_caller)
+                        .is_some_and(|name| !cjs_caller::is_untrusted_frame(&name))
                 {
-                    Some(cjs_caller::UNTRUSTED_CALLER.to_owned())
+                    (0..128)
+                        .filter_map(|level| ctx.script_or_module_name(level))
+                        .map(|atom| atom.to_string().ok())
+                        .find(|name| {
+                            name.as_deref()
+                                .is_none_or(|name| !cjs_caller::is_internal_caller_frame(name))
+                        })
+                        .flatten()
                 } else {
-                    parsed
+                    None
                 };
-                can_create(&ctx, &policy, &filename, caller.as_deref())
+                let caller = cjs_caller::public_caller(native);
+                can_create(&ctx, &policy, &filename, Some(&caller))
             },
         )?,
     )?;

@@ -66,6 +66,15 @@ impl VmState {
         self.oom.load(Ordering::Acquire) || self.exit.borrow().exited
     }
 
+    fn acknowledge_deadline(&self, acknowledge: impl FnOnce() -> bool) -> bool {
+        let action = || !self.external_termination() && acknowledge();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(worker) = &self.worker {
+            return worker.serialize_interrupt(action);
+        }
+        action()
+    }
+
     fn enter<'s>(&self, scope: &mut v8::PinScope<'s, '_>, timeout: u32) -> Option<Frame> {
         let monitor = &self.monitor;
         let mut timer = monitor.state.lock().unwrap();
@@ -131,10 +140,13 @@ struct Frame {
 }
 
 impl Frame {
-    fn pop(&mut self) -> bool {
+    fn pop(&mut self, acknowledge: impl FnOnce() -> bool) -> bool {
         self.popped = true;
         let mut timer = self.monitor.state.lock().unwrap();
-        let expired = timer.frames.pop(self.index);
+        // Acknowledge this frame's request before pop makes the next
+        // deadline eligible. Never clear an interruption for an outer frame.
+        let timed_out = timer.frames.expired() == Some(self.index) && acknowledge();
+        timer.frames.pop(self.index);
         if self.thread.is_some() {
             timer.running = false;
         }
@@ -143,14 +155,14 @@ impl Frame {
         if let Some(thread) = self.thread.take() {
             thread.join().expect("VM deadline monitor");
         }
-        expired
+        timed_out
     }
 }
 
 impl Drop for Frame {
     fn drop(&mut self) {
         if !self.popped {
-            self.pop();
+            self.pop(|| false);
         }
     }
 }
@@ -370,7 +382,24 @@ pub(crate) fn op_node_vm_run<'s>(
     {
         v8::tc_scope!(let tc, scope);
         let result = v8::Script::compile(tc, code, Some(&origin)).and_then(|script| script.run(tc));
-        if !frame.pop() || state.external_termination() {
+        let timed_out = frame.pop(|| {
+            state.acknowledge_deadline(|| {
+                if tc.has_terminated() {
+                    tc.cancel_terminate_execution();
+                    tc.reset();
+                    true
+                } else {
+                    // Withdraw a pending stack-guard request without
+                    // resetting an ordinary result or exception. If V8 is
+                    // already terminating outside this TryCatch, leave it so.
+                    if !tc.is_execution_terminating() {
+                        tc.cancel_terminate_execution();
+                    }
+                    false
+                }
+            })
+        });
+        if !timed_out {
             if tc.has_caught() {
                 if !tc.has_terminated()
                     && options.enabled
@@ -388,16 +417,6 @@ pub(crate) fn op_node_vm_run<'s>(
                 tc.rethrow();
             }
             return result;
-        }
-        // The joined monitor owns this request, including a request made
-        // just as execution returned but not yet observed by JS.
-        tc.cancel_terminate_execution();
-        tc.reset();
-        // A worker publishes its termination flag before calling V8. If it
-        // raced cancellation, restore the external request before returning.
-        if state.external_termination() {
-            tc.terminate_execution();
-            return None;
         }
     }
     vm_error(

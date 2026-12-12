@@ -8,16 +8,20 @@
 //! `<eval>`, and other unknown frames so a rewritten string cannot be walked
 //! past to an outer ESM caller.
 //!
-//! `None` from [`first_external_caller`] means the stack had only internal
-//! frames. That is the engine-entry signal for local `createRequire`. An eval
-//! or unknown frame must not collapse to `None`; it returns [`UNTRUSTED_CALLER`].
+//! Missing provenance is never authorization for public `createRequire`.
+//! Host entrypoints authorize their local file separately.
 
 /// Caller identity for an eval, `new Function`, or unknown frame.
 ///
-/// Not a script URL. Ownership checks reject it. It is distinct from `None`,
-/// which means "only internal frames" and is the engine-entry allow for a
-/// confined local `createRequire`.
+/// Not a script URL. Ownership checks reject it.
 pub const UNTRUSTED_CALLER: &str = "<eval>";
+
+/// Fail closed when the stack supplies no identifiable external caller.
+#[must_use]
+pub fn public_caller(name: Option<String>) -> String {
+    name.filter(|name| !is_untrusted_frame(name))
+        .unwrap_or_else(|| UNTRUSTED_CALLER.to_owned())
+}
 
 /// Returns whether `name` is a VaelJS bootstrap frame that may be skipped.
 ///
@@ -72,8 +76,8 @@ pub fn is_internal_caller_frame(name: &str) -> bool {
 /// Frames look like `    at name (script:line:col)` or `    at script:line:col`.
 /// Bootstrap and engine-placeholder frames are skipped. `<input>`, `<eval>`,
 /// and other unknown frames stop the walk and return [`UNTRUSTED_CALLER`].
-/// They are never skipped to an outer ESM caller. `None` means every frame was
-/// internal.
+/// They are never skipped to an outer ESM caller. `None` means the trace
+/// did not supply an external caller (including empty or truncated traces).
 #[must_use]
 pub fn first_external_caller(stack: &str) -> Option<String> {
     for line in stack.lines() {
@@ -149,6 +153,18 @@ fn strip_line_col(location: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_caller_rejects_missing_provenance() {
+        // Native capture failure and a textual trace that ends in bootstrap
+        // frames are indistinguishable from an engine-only dispatch.
+        assert_eq!(public_caller(None), UNTRUSTED_CALLER);
+        assert_eq!(public_caller(Some(String::new())), UNTRUSTED_CALLER);
+        assert_eq!(
+            public_caller(first_external_caller("    at gate (eval_script:1:1)\n")),
+            UNTRUSTED_CALLER
+        );
+    }
 
     #[test]
     fn quickjs_stack_skips_internal_frames_and_keeps_npm_caller() {

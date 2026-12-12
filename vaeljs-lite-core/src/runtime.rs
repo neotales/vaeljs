@@ -2541,7 +2541,7 @@ impl Runtime {
         self.check_ready_for_single_shot()?;
         self.check_not_in_tokio()?;
         let path = path.to_path_buf();
-        self.validate_local_cjs_entry(&path)?;
+        let (id, dirname) = self.authorize_local_cjs_entry(&path)?;
         self.lifecycle = LifecycleState::SingleShotConsumed;
         let context = self.context.as_ref().expect("the context is present");
         let result = context.with(|ctx| -> rquickjs::Result<()> {
@@ -2550,7 +2550,7 @@ impl Runtime {
                 .ok_or(rquickjs::Error::Unknown)?;
             let runtime = state.object.clone().restore(&ctx)?;
             let func: Function = runtime.get("runLocalCjsFile")?;
-            let _: Value = func.call((path.to_string_lossy().into_owned(),))?;
+            let _: Value = func.call((id, dirname))?;
             Ok(())
         });
         result.map_err(|error| Error::UnsupportedEntry {
@@ -2560,9 +2560,9 @@ impl Runtime {
     }
 
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
-    fn validate_local_cjs_entry(&self, path: &Path) -> Result<(), Error> {
+    fn authorize_local_cjs_entry(&self, path: &Path) -> Result<(String, String), Error> {
         let context = self.context.as_ref().expect("the context is present");
-        let gate = context.with(|ctx| -> Result<bool, String> {
+        let gate = context.with(|ctx| -> Result<(String, String), String> {
             let state = ctx
                 .userdata::<crate::npm_cjs::NpmCjsRuntime>()
                 .ok_or_else(|| "local CommonJS is not enabled".to_owned())?;
@@ -2572,24 +2572,20 @@ impl Runtime {
             let open =
                 vaeljs_node_core::cjs_local::LocalCjsRoot::open(root).map_err(|err| err.message)?;
             match open.gate(&path.to_string_lossy()) {
-                Ok(Some(_)) => Ok(true),
+                Ok(Some((id, dirname))) => {
+                    state.policy.authorize(&id);
+                    Ok((id, dirname))
+                }
                 Ok(None) => {
                     Err("require() path escaped the confined local CommonJS root".to_owned())
                 }
                 Err(err) => Err(err.message),
             }
         });
-        match gate {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(Error::UnsupportedEntry {
-                path: path.to_path_buf(),
-                reason: "require() path escaped the confined local CommonJS root".to_owned(),
-            }),
-            Err(reason) => Err(Error::UnsupportedEntry {
-                path: path.to_path_buf(),
-                reason,
-            }),
-        }
+        gate.map_err(|reason| Error::UnsupportedEntry {
+            path: path.to_path_buf(),
+            reason,
+        })
     }
 
     /// Runs one file, awaiting module evaluation and draining ref'd host work

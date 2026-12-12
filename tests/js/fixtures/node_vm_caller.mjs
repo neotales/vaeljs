@@ -7,3 +7,8 @@ const escaped = runInThisContext("() => vmCreateRequire(vmRequireTarget)\n//# so
 assert.throws(escaped, { code: "ERR_UNSUPPORTED" });
 assert.throws(compileFunction("return vmCreateRequire(vmRequireTarget)\n//# sourceURL=" + forged, [], { filename: forged }),
     { code: "ERR_UNSUPPORTED" });
+// The promise job invokes the bound function after the VM frame has returned.
+await assert.rejects(
+    runInThisContext("Promise.resolve().then(vmCreateRequire.bind(undefined, vmRequireTarget))"),
+    { code: "ERR_UNSUPPORTED" },
+);

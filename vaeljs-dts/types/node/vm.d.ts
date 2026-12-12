@@ -79,7 +79,11 @@ declare module "node:vm" {
      * ```
      */
     runInContext(context: object, options?: RunningScriptOptions): any;
-    /** @example
+    /**
+     * Each new QuickJS context uses one of 32 lifetime realm slots per runtime,
+     * even if the script throws. Once exhausted, new contexts throw
+     * `ERR_VM_CONTEXT_LIMIT`. Use `createContext` and `runInContext` to reuse a context.
+     * @example
      * ```ts
      * import { Script } from "node:vm";
      * new Script("n + 1").runInNewContext({ n: 41 }); // QuickJS
@@ -146,7 +150,11 @@ declare module "node:vm" {
     context: object,
     options?: (ScriptOptions & RunningScriptOptions) | string,
   ): any;
-  /** @example
+  /**
+   * Each new QuickJS context uses one of 32 lifetime realm slots per runtime,
+   * even if the script throws. Once exhausted, new contexts throw
+   * `ERR_VM_CONTEXT_LIMIT`. Use `createContext` and `runInContext` to reuse a context.
+   * @example
    * ```ts
    * import { runInNewContext } from "node:vm";
    * runInNewContext("n + 1", { n: 41 }); // QuickJS
