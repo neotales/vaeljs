@@ -493,6 +493,55 @@ test("async pass", async () => {
 }
 
 #[test]
+fn test_command_runs_tests_registered_after_top_level_await() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir,
+        "tla.test.js",
+        r#"
+import test from "vael:test";
+import { sleep } from "vael:concurrency";
+const value = await Promise.resolve(42);
+test("after a microtask", () => { if (value !== 42) throw Error("bad value"); });
+await sleep(10);
+test("after a timer", async () => { await sleep(10); });
+"#,
+    );
+    let entry = dir.path().join("tla.test.js");
+    let output = run(&[std::ffi::OsStr::new("test"), entry.as_os_str()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(out.contains("ok 1 - after a microtask"), "{out}");
+    assert!(out.contains("ok 2 - after a timer"), "{out}");
+    assert!(out.contains("2 test(s): 2 passed"), "{out}");
+}
+
+#[test]
+fn test_command_reports_rejected_top_level_await_as_file_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        &dir,
+        "rejected.test.js",
+        r#"
+import test from "vael:test";
+test("must not run", () => { throw Error("test body was reached"); });
+await Promise.reject(new Error("TLA rejected"));
+"#,
+    );
+    let entry = dir.path().join("rejected.test.js");
+    let output = run(&[std::ffi::OsStr::new("test"), entry.as_os_str()]);
+    assert_eq!(output.status.code(), Some(1));
+    let out = stdout(&output);
+    let err = stderr(&output);
+    assert!(
+        format!("{out}\n{err}").contains("TLA rejected"),
+        "{out}\n{err}"
+    );
+    assert!(out.contains("1 file(s) failed"), "{out}");
+    assert!(!out.contains("must not run"), "{out}");
+}
+
+#[test]
 fn test_subcommand_continues_after_failure_and_isolates_files() {
     let dir = tempfile::tempdir().expect("temp dir");
     write(
@@ -2906,6 +2955,7 @@ fn add_and_install_offline_edit_manifests_and_run_from_cas_without_allow_remote(
     fs::create_dir_all(&work).expect("work");
     lock.write_atomic(&work.join("vael.lock"))
         .expect("seed lock");
+    let original_lock = fs::read(work.join("vael.lock")).unwrap();
 
     let spawn = |dir: &std::path::Path, args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_vjs-lite"))
@@ -2936,8 +2986,7 @@ fn add_and_install_offline_edit_manifests_and_run_from_cas_without_allow_remote(
     assert!(!stderr(&added).contains("touch proof"));
     let manifest = fs::read_to_string(work.join("vael.jsonc")).unwrap();
     assert!(manifest.contains("\"hello-vael\": \"npm:hello-vael@1.0.0\""));
-    let written = fs::read_to_string(work.join("vael.lock")).unwrap();
-    assert!(written.contains("\"version\": 2"), "{written}");
+    assert_eq!(fs::read(work.join("vael.lock")).unwrap(), original_lock);
     assert!(!work.join("node_modules").exists());
 
     let lock_after_add = fs::read(work.join("vael.lock")).unwrap();
@@ -2975,6 +3024,7 @@ fn add_and_install_offline_edit_manifests_and_run_from_cas_without_allow_remote(
     assert!(package_json.contains("\"hello-vael\": \"1.0.0\""));
     assert!(package_json.contains("\"license\": \"MIT\""));
     assert!(!pkg_dir.join("vael.jsonc").exists());
+    assert_eq!(fs::read(pkg_dir.join("vael.lock")).unwrap(), original_lock);
 
     let both = root.path().join("both");
     fs::create_dir_all(&both).unwrap();
@@ -3151,6 +3201,7 @@ fn workspace_member_install_add_and_run_use_the_root_lockfile_offline() {
     };
 
     let member_a = work.join("packages/a");
+    let original_lock = fs::read(work.join("vael.lock")).unwrap();
     let installed = spawn(&member_a, &["install", "--offline"]);
     assert_eq!(installed.status.code(), Some(0), "{}", stderr(&installed));
     assert!(work.join("vael.lock").is_file());
@@ -3181,8 +3232,7 @@ fn workspace_member_install_add_and_run_use_the_root_lockfile_offline() {
         "{member_manifest}"
     );
     assert!(!member_b.join("vael.lock").exists());
-    let after_add = fs::read_to_string(work.join("vael.lock")).unwrap();
-    assert!(after_add.contains("\"version\": 2"), "{after_add}");
+    assert_eq!(fs::read(work.join("vael.lock")).unwrap(), original_lock);
     fs::write(
         member_b.join("package.json"),
         "{\"name\":\"b\",\"private\":true}\n",
@@ -3633,3 +3683,6 @@ fn node_globals_flag_env_eval_test_and_conflicts() {
         stderr(&types)
     );
 }
+const B2_BIN: &str = env!("CARGO_BIN_EXE_vjs-lite");
+#[path = "../../tests/compat_and_scripts.rs"]
+mod compat_and_scripts;

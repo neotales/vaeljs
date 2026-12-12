@@ -169,6 +169,51 @@ async function runSuite() {
   console.log("1. multi-file TypeScript (.ts/.vts/.vjs) import ok");
 }
 
+// 1a. Microtask TLA in a typed module graph and test registration after await.
+{
+  const res = await runIsolated({
+    entry: "/main.vts",
+    mode: "test",
+    files: {
+      "/main.vts": `
+        import test from "vael:test";
+        import { answer, bump } from "./middle.ts";
+        const initial: number = await Promise.resolve(answer);
+        test("registered after TLA", async () => {
+          await bump();
+          if (initial !== 41 || answer !== 42) throw Error("live binding");
+        });`,
+      "/middle.ts": `export { answer, bump } from "./leaf.vts";`,
+      "/leaf.vts": `
+        export let answer: number = 0;
+        answer = await Promise.resolve(41);
+        export async function bump() { await 0; answer++; }`,
+    },
+  });
+  assert.notEqual(res.trapped, true);
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.testReport.total, 1);
+  assert.equal(res.testReport.passed, 1);
+
+  for (const [leaf, message] of [
+    [`await Promise.reject(new Error("playground TLA rejected"));`, /playground TLA rejected/],
+    [`await new Promise(() => {});`, /top-level await could not settle/],
+  ]) {
+    const failed = await runIsolated({
+      entry: "/main.vts",
+      files: {
+        "/main.vts": `import "./leaf.ts"; console.log("must not run");`,
+        "/leaf.ts": leaf,
+      },
+    });
+    assert.notEqual(failed.trapped, true);
+    assert.equal(failed.ok, false);
+    assert.match(failed.error, message);
+    assert.equal(failed.stdout, "");
+  }
+  console.log("1a. module-graph TLA, test registration and clean failures ok");
+}
+
 // 2. vael:fmt + vael:ansi styled ANSI output (color: true)
 {
   const res = await runIsolated({

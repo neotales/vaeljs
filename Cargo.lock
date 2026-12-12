@@ -5295,6 +5295,7 @@ name = "vaeljs-npm"
 version = "0.0.0-alpha.15"
 dependencies = [
  "base64 0.23.1",
+ "ed25519-dalek",
  "flate2",
  "indexmap",
  "libc",
@@ -5303,6 +5304,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+ "time",
  "url",
  "vaeljs-manifest",
  "vaeljs-module-policy",

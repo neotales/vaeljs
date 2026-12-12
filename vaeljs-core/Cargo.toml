@@ -170,6 +170,7 @@ zeroize.workspace = true
 ed25519-dalek = { version = "3.0.0", features = ["pkcs8"] }
 flate2.workspace = true
 vaeljs-dts.workspace = true
+vaeljs-npm = { workspace = true, features = ["test-support"] }
 neotales-resilience.workspace = true
 neotales-retry.workspace = true
 neotales-ssh.workspace = true

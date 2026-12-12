@@ -903,6 +903,18 @@ impl RuntimeOptions {
         self
     }
 
+    /// Uses a fixed 64-entry npm package metadata cache for saturation tests.
+    #[cfg(all(
+        test,
+        feature = "npm",
+        feature = "node-compat",
+        not(target_arch = "wasm32")
+    ))]
+    pub(crate) fn with_small_package_meta_cache_for_tests(mut self) -> Self {
+        self.npm = self.npm.with_small_package_meta_cache_for_tests();
+        self
+    }
+
     /// Enables or disables canonical `node:*` compatibility modules at runtime.
     ///
     /// Has no effect when compiled without the `node-compat` Cargo feature.

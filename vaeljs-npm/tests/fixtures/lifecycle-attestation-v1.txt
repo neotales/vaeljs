@@ -1,0 +1,13 @@
+vaeljs-script-attestation-v1
+lock-sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+instance=scripted@1.2.3~0
+package=scripted
+version=1.2.3
+registry=https://registry.example.test
+tarball-sri=sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg==
+tree-sha256=0000000000000000000000000000000000000000000000000000000000000000
+hook=install
+executor=sh
+script-sha256=e7ac0786668e0ff0f02b62bd04f45ff636fd82db63b1104601c975dc005f3a67
+key-id=21fe31dfa154a261626bf854046fd2271b7bed4b6abe45aa58877ef47f9721b9
+expires-at=2099-01-01T00:00:00Z

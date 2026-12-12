@@ -161,6 +161,10 @@ pub enum ResolverError {
     /// Resolution refused because offline/non-remote mode cannot fetch missing packages.
     #[error("offline npm resolution failed: {reason}")]
     Offline { reason: String },
+
+    /// Two reachable graphs bind one instance to different artifacts or edges.
+    #[error("conflicting locked and fresh npm bindings for `{instance}`")]
+    ConflictingInstance { instance: String },
 }
 
 impl From<CasPackageJsonError> for ResolverError {
@@ -405,6 +409,41 @@ pub trait NpmRegistry {
 
     /// Fetches raw `.tgz` bytes for `tarball_url` (expected to match `integrity`).
     fn fetch_tarball(&self, tarball_url: &str, integrity: &str) -> Result<Vec<u8>, ResolverError>;
+}
+
+/// Registry origin routing from `.npmrc`, without HTTP transport or auth use.
+///
+/// Pass this to installers in offline/frozen mode when the cache was populated
+/// from a custom default registry or scoped registries.
+pub struct OfflineNpmRegistry(NpmrcConfig);
+
+impl OfflineNpmRegistry {
+    /// Retains canonical registry routes without constructing a network client.
+    pub fn new(npmrc: NpmrcConfig) -> Self {
+        Self(npmrc)
+    }
+}
+
+impl NpmRegistry for OfflineNpmRegistry {
+    fn registry_origin(&self) -> &str {
+        self.0.default_registry_origin()
+    }
+
+    fn registry_origin_for_package(&self, package: &PackageName) -> &str {
+        self.0.registry_origin_for_package(package.as_str())
+    }
+
+    fn fetch_packument(&self, _: &PackageName) -> Result<Packument, ResolverError> {
+        Err(ResolverError::Offline {
+            reason: "registry routing has no network transport".to_owned(),
+        })
+    }
+
+    fn fetch_tarball(&self, _: &str, _: &str) -> Result<Vec<u8>, ResolverError> {
+        Err(ResolverError::Offline {
+            reason: "registry routing has no network transport".to_owned(),
+        })
+    }
 }
 
 /// [`NpmRegistry`] implementation backed by [`vaeljs_remote::RemoteClient`]
@@ -1033,6 +1072,18 @@ pub struct ResolvedNpmGraph {
     instances: BTreeMap<String, ResolvedNpmPackage>,
     /// Quick lookup `(registry_host, name, version, ctx)` -> `instance_id`.
     by_url_identity: BTreeMap<(String, PackageName, String, String), String>,
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) mod test_support {
+    use super::{PackageMetaCache, ResolvedNpmGraph};
+
+    /// Discards cached package metadata and installs an empty 64-entry cache for saturation tests.
+    #[must_use]
+    pub fn with_small_package_meta_cache(mut graph: ResolvedNpmGraph) -> ResolvedNpmGraph {
+        graph.meta_cache = PackageMetaCache::with_entry_limit(64);
+        graph
+    }
 }
 
 impl ResolvedNpmGraph {
@@ -2382,6 +2433,7 @@ pub struct NpmGraphResolver<'a, R: NpmRegistry + ?Sized> {
     ingestor: TarballIngestor,
     limits: NpmLimits,
     platform: TargetPlatform,
+    authenticate_cached_trees: bool,
 }
 
 impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
@@ -2394,6 +2446,7 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
             ingestor: TarballIngestor::new(cas, limits),
             limits,
             platform: TargetPlatform::current(),
+            authenticate_cached_trees: false,
         }
     }
 
@@ -2407,6 +2460,11 @@ impl<'a, R: NpmRegistry + ?Sized> NpmGraphResolver<'a, R> {
     /// Overrides the target platform used for `os`/`cpu`/`libc` checks.
     pub fn with_platform(mut self, platform: TargetPlatform) -> Self {
         self.platform = platform;
+        self
+    }
+
+    pub(crate) fn with_authenticated_cached_trees(mut self, enabled: bool) -> Self {
+        self.authenticate_cached_trees = enabled;
         self
     }
 
@@ -3151,7 +3209,13 @@ impl<'a, R: NpmRegistry + ?Sized> ResolutionState<'a, R> {
         let tree = if let Some(cached_tree) =
             PackageTree::load_verified(cas.cache_root(), &pkg_origin, integrity, None)?
         {
-            cached_tree
+            if self.resolver.authenticate_cached_trees {
+                self.resolver
+                    .ingestor
+                    .reingest_cached(&pkg_origin, integrity)?
+            } else {
+                cached_tree
+            }
         } else {
             let tgz = self
                 .resolver
@@ -4380,8 +4444,8 @@ impl ProjectPackageResolver {
     }
 }
 
-/// Resolves `requests` against `lockfile` and `cas`, consulting `registry` only
-/// when permitted (`!offline` and `registry.is_some()`).
+/// Resolves `requests` against `lockfile` and `cas`. The registry can supply
+/// origin routing offline, but its fetch methods are only used online.
 ///
 /// Returns `(graph, lockfile_modified)`:
 /// - In `frozen_lockfile` mode, any specifier or dependency missing from
@@ -4432,6 +4496,52 @@ pub fn resolve_requests_with_lockfile_and_npmrc<R: NpmRegistry + ?Sized>(
     npmrc: Option<&NpmrcConfig>,
     registry_origin_overridden: bool,
 ) -> Result<(ResolvedNpmGraph, bool), ResolverError> {
+    resolve_lock_requests(
+        requests,
+        lockfile,
+        cas,
+        registry,
+        LockRequestOptions {
+            registry_origin,
+            frozen_lockfile,
+            offline,
+            limits,
+            platform,
+            npmrc,
+            registry_origin_overridden,
+            audit: false,
+        },
+    )
+}
+
+pub(crate) struct LockRequestOptions<'a> {
+    pub registry_origin: &'a str,
+    pub frozen_lockfile: bool,
+    pub offline: bool,
+    pub limits: NpmLimits,
+    pub platform: &'a TargetPlatform,
+    pub npmrc: Option<&'a NpmrcConfig>,
+    pub registry_origin_overridden: bool,
+    pub audit: bool,
+}
+
+pub(crate) fn resolve_lock_requests<R: NpmRegistry + ?Sized>(
+    requests: &[NpmRootRequest],
+    lockfile: &mut Lockfile,
+    cas: &CasStore,
+    registry: Option<&R>,
+    options: LockRequestOptions<'_>,
+) -> Result<(ResolvedNpmGraph, bool), ResolverError> {
+    let LockRequestOptions {
+        registry_origin,
+        frozen_lockfile,
+        offline,
+        limits,
+        platform,
+        npmrc,
+        registry_origin_overridden,
+        audit,
+    } = options;
     let origin = registry_origin.trim_end_matches('/').to_owned();
     let mut graph = ResolvedNpmGraph::new(&origin, cas.clone())?;
     let registry_host = graph.registry_host.clone();
@@ -4465,7 +4575,8 @@ pub fn resolve_requests_with_lockfile_and_npmrc<R: NpmRegistry + ?Sized>(
                 lockfile,
                 cas,
                 ingestor: &ingestor,
-                registry: if offline { None } else { registry },
+                routing: registry,
+                transport: if offline { None } else { registry },
                 registry_origin: &origin,
                 registry_host: &registry_host,
                 npmrc,
@@ -4513,7 +4624,8 @@ pub fn resolve_requests_with_lockfile_and_npmrc<R: NpmRegistry + ?Sized>(
         })?;
         let resolver = NpmGraphResolver::new(reg, cas.clone())
             .with_limits(limits)
-            .with_platform(platform.clone());
+            .with_platform(platform.clone())
+            .with_authenticated_cached_trees(audit);
 
         let mut combined_reqs = unlocked_reqs.clone();
         let mut synthetic_roots: Vec<(PackageName, String)> = Vec::new();
@@ -4556,6 +4668,30 @@ pub fn resolve_requests_with_lockfile_and_npmrc<R: NpmRegistry + ?Sized>(
         for root_key in &synthetic_roots {
             sub_graph.roots.remove(root_key);
         }
+        if audit {
+            // `record_graph` replaces rows while `merge` keeps existing
+            // instances. They must agree before either operation runs.
+            for (id, fresh) in &sub_graph.instances {
+                if let Some(pinned) = graph.instances.get(id)
+                    && (pinned.name != fresh.name
+                        || pinned.version != fresh.version
+                        || pinned.registry_origin != fresh.registry_origin
+                        || pinned.integrity != fresh.integrity
+                        || pinned.tree_sha256 != fresh.tree_sha256
+                        || pinned.tarball_url != fresh.tarball_url
+                        || pinned.dependencies != fresh.dependencies
+                        // Lockfiles omit unselected optional and peer edges.
+                        || pinned.optional_dependencies.iter().filter(|(_, target)| target.is_some())
+                            .ne(fresh.optional_dependencies.iter().filter(|(_, target)| target.is_some()))
+                        || pinned.peer_dependencies.iter().filter(|(_, target)| target.is_some())
+                            .ne(fresh.peer_dependencies.iter().filter(|(_, target)| target.is_some())))
+                {
+                    return Err(ResolverError::ConflictingInstance {
+                        instance: id.clone(),
+                    });
+                }
+            }
+        }
         if lockfile.record_graph(&sub_graph) {
             lockfile_modified = true;
         }
@@ -4569,7 +4705,8 @@ struct LockedContext<'a, R: NpmRegistry + ?Sized> {
     lockfile: &'a Lockfile,
     cas: &'a CasStore,
     ingestor: &'a TarballIngestor,
-    registry: Option<&'a R>,
+    routing: Option<&'a R>,
+    transport: Option<&'a R>,
     registry_origin: &'a str,
     registry_host: &'a str,
     npmrc: Option<&'a NpmrcConfig>,
@@ -4585,7 +4722,7 @@ fn locked_package_origin_and_host<R: NpmRegistry + ?Sized>(
     expected_name: &PackageName,
     ctx: &LockedContext<'_, R>,
 ) -> Result<(String, String), ResolverError> {
-    let pkg_origin = if let Some(reg) = ctx.registry {
+    let pkg_origin = if let Some(reg) = ctx.routing {
         reg.registry_origin_for_package(expected_name)
             .trim_end_matches('/')
             .to_owned()
@@ -4686,7 +4823,7 @@ fn load_locked_package<R: NpmRegistry + ?Sized>(
                     ),
                 });
             }
-            let Some(reg) = ctx.registry else {
+            let Some(reg) = ctx.transport else {
                 return Err(ResolverError::Offline {
                     reason: format!(
                         "package `{pkg_key}` is pinned in vael.lock but missing from the CAS cache and remote loading is disabled (--allow-remote required)"
@@ -4936,7 +5073,8 @@ pub fn load_locked_npm_package(
         lockfile,
         cas,
         ingestor: &ingestor,
-        registry,
+        routing: registry,
+        transport: None,
         registry_origin,
         registry_host: &registry_host,
         npmrc: None,

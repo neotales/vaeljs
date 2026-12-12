@@ -1984,9 +1984,13 @@ fn cross_package_require_esm_target() {
         &[
             (
                 "package.json",
-                r#"{"name":"app","version":"1.0.0","main":"index.cjs","dependencies":{"dep":"1.0.0"}}"#,
+                r#"{"name":"app","version":"1.0.0","main":"index.cjs","dependencies":{"@fixture/dep":"1.0.0"}}"#,
             ),
-            ("index.cjs", "module.exports = require('dep/entry.js');"),
+            (
+                "index.cjs",
+                include_str!("../../tests/js/fixtures/npm_cross_package_require_esm.js"),
+            ),
+            ("entry.js", "throw Error('wrong caller package');"),
         ],
     );
     let (b_sri, b_tree) = seed(
@@ -1994,13 +1998,18 @@ fn cross_package_require_esm_target() {
         &[
             (
                 "package.json",
-                r#"{"name":"dep","version":"1.0.0","type":"module","exports":{"./entry.js":{"import":"./wrong.js","require":"./entry.js"}}}"#,
+                r#"{"name":"@fixture/dep","version":"1.0.0","type":"module","exports":{"./entry.js":{"import":"./wrong.js","require":"./entry.js"},"./async.js":"./async.js"}}"#,
             ),
             (
                 "entry.js",
-                "import { value } from './inner.js'; export { value };",
+                "import { value } from './inner.js'; export { value }; export const url = import.meta.url;",
             ),
             ("inner.js", "export const value = 42;"),
+            (
+                "async.js",
+                "import './async-leaf.js'; globalThis.asyncEntryRan = true;",
+            ),
+            ("async-leaf.js", "globalThis.asyncLeafRan = true; await 0;"),
         ],
     );
     let mut lock = Lockfile::new();
@@ -2013,16 +2022,18 @@ fn cross_package_require_esm_target() {
             integrity: a_sri,
             tree_sha256: Some(a_tree),
             tarball_url: "https://registry.npmjs.org/app/-/app.tgz".into(),
-            dependencies: [("dep".into(), "dep@1.0.0".into())].into_iter().collect(),
+            dependencies: [("@fixture/dep".into(), "@fixture/dep@1.0.0".into())]
+                .into_iter()
+                .collect(),
         },
     );
     lock.packages.insert(
-        "dep@1.0.0".into(),
+        "@fixture/dep@1.0.0".into(),
         LockedPackage {
             version: "1.0.0".into(),
             integrity: b_sri,
             tree_sha256: Some(b_tree),
-            tarball_url: "https://registry.npmjs.org/dep/-/dep.tgz".into(),
+            tarball_url: format!("{DEFAULT_REGISTRY_ORIGIN}/@fixture/dep/-/dep.tgz"),
             dependencies: Default::default(),
         },
     );
@@ -2033,7 +2044,7 @@ fn cross_package_require_esm_target() {
         cache.path(),
         "import x from 'npm:app@1.0.0'; if(x.value !== 42) throw Error('wrong value');",
     )
-    .expect("cross package esm");
+    .expect("cross-package require(esm) succeeds only for a synchronous graph");
 }
 
 #[test]
@@ -3017,124 +3028,6 @@ if (ok !== 1 || esmOk !== 2) {
 "#,
     )
     .expect("regex after ternary ? must pass CJS and ESM guards");
-}
-
-#[test]
-fn reexport_discovery_budget_holds_end_to_end_when_package_meta_cache_is_saturated() {
-    let project = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
-    let cas = CasStore::new(cache.path());
-
-    let pad = " ".repeat(1000 * 1024);
-    let d_pkgs: Vec<String> = (1..=5)
-        .map(|k| format!(r#"{{"_id":"d{k}","type":"commonjs","_pad":"{pad}"}}"#))
-        .collect();
-
-    let (t_sri, t_tree) = seed(
-        &cas,
-        &[
-            (
-                "package.json",
-                r#"{"name":"budget-sat","version":"1.0.0","main":"index.js"}"#,
-            ),
-            (
-                "index.js",
-                r#"
-Object.assign(exports, require("./d1/mod.js"));
-Object.assign(exports, require("./d2/mod.js"));
-Object.assign(exports, require("./d3/mod.js"));
-Object.assign(exports, require("./d4/mod.js"));
-Object.assign(exports, require("./d5/mod.js"));
-"#,
-            ),
-            ("d1/package.json", &d_pkgs[0]),
-            ("d1/mod.js", "exports.fromD1 = 1;\n"),
-            ("d2/package.json", &d_pkgs[1]),
-            ("d2/mod.js", "exports.fromD2 = 2;\n"),
-            ("d3/package.json", &d_pkgs[2]),
-            ("d3/mod.js", "exports.fromD3 = 3;\n"),
-            ("d4/package.json", &d_pkgs[3]),
-            ("d4/mod.js", "exports.fromD4 = 4;\n"),
-            ("d5/package.json", &d_pkgs[4]),
-            ("d5/mod.js", "exports.fromD5 = 5;\n"),
-        ],
-    );
-
-    // Two pure-ESM packages statically importing 2,100 subdirs each (= 4,200 distinct
-    // package.json SHA-256 entries > 4,096) fill PackageMetaCache fast without runtime loops.
-    let build_sat = |prefix: &str, count: usize| -> Vec<(String, String)> {
-        let mut out = Vec::with_capacity(count * 2 + 2);
-        out.push((
-            "package.json".to_owned(),
-            format!(
-                r#"{{"name":"{prefix}","version":"1.0.0","type":"module","exports":"./entry.mjs"}}"#
-            ),
-        ));
-        let mut entry = String::new();
-        for i in 0..count {
-            entry.push_str(&format!("import \"./g{i}/m.mjs\";\n"));
-            out.push((
-                format!("g{i}/package.json"),
-                format!(r#"{{"name":"{prefix}-g{i}","type":"module"}}"#),
-            ));
-            out.push((format!("g{i}/m.mjs"), "export const x = 1;\n".to_owned()));
-        }
-        entry.push_str("export const ok = 1;\n");
-        out.push(("entry.mjs".to_owned(), entry));
-        out
-    };
-    let sat_a_owned = build_sat("sat-e2e-a", 2100);
-    let sat_b_owned = build_sat("sat-e2e-b", 2100);
-    let sat_a_refs: Vec<(&str, &str)> = sat_a_owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    let sat_b_refs: Vec<(&str, &str)> = sat_b_owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    let (a_sri, a_tree) = seed(&cas, &sat_a_refs);
-    let (b_sri, b_tree) = seed(&cas, &sat_b_refs);
-
-    let mut lock = vaeljs_npm::Lockfile::new();
-    for (name, sri, tree) in [
-        ("budget-sat", t_sri, t_tree),
-        ("sat-e2e-a", a_sri, a_tree),
-        ("sat-e2e-b", b_sri, b_tree),
-    ] {
-        lock.specifiers
-            .insert(format!("{name}@1.0.0"), format!("{name}@1.0.0"));
-        lock.packages.insert(
-            format!("{name}@1.0.0"),
-            vaeljs_npm::LockedPackage {
-                version: "1.0.0".to_owned(),
-                integrity: sri,
-                tree_sha256: Some(tree),
-                tarball_url: format!("https://registry.npmjs.org/{name}/-/1.0.0.tgz"),
-                dependencies: Default::default(),
-            },
-        );
-    }
-    lock.write_atomic(&project.path().join("vael.lock"))
-        .unwrap();
-
-    run(
-        project.path(),
-        cache.path(),
-        r#"
-// Saturate PackageMetaCache (>4,096 distinct entries) before resolving budget-sat.
-import "npm:sat-e2e-a@1.0.0";
-import "npm:sat-e2e-b@1.0.0";
-const mod = await import("npm:budget-sat@1.0.0");
-if (mod.fromD1 !== 1 || mod.fromD2 !== 2 || mod.fromD3 !== 3 || mod.fromD4 !== 4) {
-  throw new Error("expected first 4 subdirs within discovery metadata budget");
-}
-if ("fromD5" in mod) {
-  throw new Error("expected d5 skipped after discovery metadata budget cap");
-}
-"#,
-    )
-    .expect("first 4 subdirs must pass and d5 must be skipped after discovery budget even with cache saturated");
 }
 
 #[cfg(feature = "node-compat")]

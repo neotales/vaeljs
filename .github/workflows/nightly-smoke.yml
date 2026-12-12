@@ -125,10 +125,22 @@ jobs:
           EOF
 
           for bin in target/debug/vjs target/debug/vjs-lite; do
+            bin="${PWD}/${bin}"
             cache_dir="${tmp_dir}/cache-$(basename "${bin}")"
-            mkdir -p "${cache_dir}"
+            replay_dir="${tmp_dir}/replay-$(basename "${bin}")"
+            mkdir -p "${cache_dir}" "${replay_dir}"
             run_with_retry env XDG_CACHE_HOME="${cache_dir}" "${bin}" --allow-remote --no-config "${tmp_dir}/npm_smoke.mjs"
-            XDG_CACHE_HOME="${cache_dir}" "${bin}" --offline --no-config "${tmp_dir}/npm_offline_replay.mjs"
+
+            # A config-free live import warms CAS but does not create vael.lock.
+            # Pin explicitly, then replay with this engine's own cache and lockfile.
+            cp "${tmp_dir}/npm_offline_replay.mjs" "${replay_dir}/"
+            (
+              cd "${replay_dir}"
+              export XDG_CACHE_HOME="${cache_dir}"
+              run_with_retry "${bin}" add npm:escape-string-regexp@5.0.0
+              test -s vael.lock
+              "${bin}" --offline --frozen-lockfile npm_offline_replay.mjs
+            )
           done
 
       - name: Smoke test jsr.io (jsr:)

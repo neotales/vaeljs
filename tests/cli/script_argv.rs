@@ -15,6 +15,16 @@ fn forwards_script_arguments_without_reparsing() {
     for (args, expected) in [
         (vec!["script.vts", "--help", "foo"], r#"["--help","foo"]"#),
         (
+            vec![
+                "script.vts",
+                "--no-config",
+                "--allow-scripts",
+                "--deny-lifecycle-scripts",
+                "--script-key=literal",
+            ],
+            r#"["--no-config","--allow-scripts","--deny-lifecycle-scripts","--script-key=literal"]"#,
+        ),
+        (
             vec!["script.vts", "--", "--help", "foo"],
             r#"["--","--help","foo"]"#,
         ),

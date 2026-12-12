@@ -24,10 +24,22 @@ use crate::NpmFlags;
 #[cfg(feature = "npm")]
 use crate::startup_failure;
 
+pub(crate) fn is_lifecycle_switch(arg: &std::ffi::OsStr) -> bool {
+    let name = arg.as_encoded_bytes().split(|byte| *byte == b'=').next();
+    matches!(
+        name,
+        Some(b"--allow-scripts" | b"--deny-lifecycle-scripts" | b"--script-key")
+    )
+}
+
+pub(crate) const LIFECYCLE_POSITION: &str =
+    "lifecycle policy options are only accepted after `add` or `install` and before `--`";
+
 /// Parsed `add` arguments.
 #[cfg(feature = "npm")]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct AddArgs {
+    pub policy: vaeljs_npm::LifecyclePolicy,
     /// Manifest selection. `--no-config` is rejected.
     pub config: ConfigChoice,
     /// Resolve only from `vael.lock` and the CAS.
@@ -46,6 +58,7 @@ pub(crate) struct AddArgs {
 #[cfg(feature = "npm")]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct InstallArgs {
+    pub policy: vaeljs_npm::LifecyclePolicy,
     /// Manifest selection.
     pub config: ConfigChoice,
     /// Do not use the network and do not write `vael.lock`.
@@ -87,11 +100,16 @@ Options:
   --package-name <n>   package name when creating vael.jsonc
   --dev, -D            write package.json devDependencies
   --offline            use only vael.lock and the cache
+  --deny-lifecycle-scripts   reject any dependency declaring lifecycle hooks
+  --allow-scripts[=LIST]    require signed authorization; execution unavailable
+  --script-key=<hex>        Ed25519 public key (required with allow)
   -h, --help           show this help
 
 A bare name (`is-number`, `pkg@1.2.3`, `@scope/pkg@^2`) is an `npm:` package.
 `jsr:` is pinned in vael.lock. `github:` and `gh:` install public packages.
-Lifecycle scripts are never executed. Nothing creates node_modules.
+Hooks are ignored by default. Bare `add --allow-scripts a` selects all hooks
+in the graph added by `a`. Use `--allow-scripts=a,@org/b@1.2.3` to select packages.
+Nothing creates node_modules.
 Inside a vael.jsonc workspace, a single vael.lock lives beside the workspace root manifest.
 
 Docs: https://vaeljs.com/cli/commands/
@@ -113,11 +131,15 @@ Options:
   --config <path>      read vael.jsonc, vael.json, or package.json
   --frozen-lockfile    fail if vael.lock does not already pin every dependency
   --offline            use only vael.lock and the cache
+  --deny-lifecycle-scripts   reject any dependency declaring lifecycle hooks
+  --allow-scripts[=LIST]    require signed authorization; execution unavailable
+  --script-key=<hex>        Ed25519 public key (required with allow)
   -h, --help           show this help
 
 `install` takes no package arguments. Use `{prog_name} add` to add one.
 `install` does not prune vael.lock and does not write the manifest.
-Lifecycle scripts are never executed. Nothing creates node_modules.
+Hooks are ignored by default. Signed allow requires an existing vael.lock v2
+and a detached vael.scripts.lock. Nothing creates node_modules.
 Inside a vael.jsonc workspace, a single vael.lock lives beside the workspace root manifest.
 
 Docs: https://vaeljs.com/cli/commands/
@@ -146,6 +168,7 @@ pub(crate) fn parse_add_args(
     let mut package_name = prefix.package_name;
     let mut offline = npm.offline;
     let mut specifiers = Vec::new();
+    let mut lifecycle = vaeljs_npm::LifecycleArgs::default();
     let mut after_double_dash = false;
     let mut index = 0;
     while let Some(arg) = args.get(index) {
@@ -154,6 +177,10 @@ pub(crate) fn parse_add_args(
         };
         if !after_double_dash && value == "--" {
             after_double_dash = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && lifecycle.push(value)? {
             index += 1;
             continue;
         }
@@ -248,6 +275,7 @@ pub(crate) fn parse_add_args(
         return Err("`add` requires at least one package specifier".to_owned());
     }
     Ok(AddArgs {
+        policy: lifecycle.finish()?,
         config,
         offline,
         dev,
@@ -267,6 +295,7 @@ pub(crate) fn parse_install_args(
     mut offline: bool,
     mut frozen_lockfile: bool,
 ) -> Result<InstallArgs, String> {
+    let mut lifecycle = vaeljs_npm::LifecycleArgs::default();
     let mut after_double_dash = false;
     let mut index = 0;
     while let Some(arg) = args.get(index) {
@@ -275,6 +304,10 @@ pub(crate) fn parse_install_args(
         };
         if !after_double_dash && value == "--" {
             after_double_dash = true;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash && lifecycle.push(value)? {
             index += 1;
             continue;
         }
@@ -322,6 +355,7 @@ pub(crate) fn parse_install_args(
         return Err(install_positionals());
     }
     Ok(InstallArgs {
+        policy: lifecycle.finish()?,
         config,
         offline,
         frozen_lockfile,
@@ -469,12 +503,8 @@ fn execute_add(args: &AddArgs) -> Result<vaeljs_npm::InstallReport, vaeljs_npm::
         vaeljs_npm::InstallFailure::Usage("could not resolve the working directory".to_owned())
     })?;
     let cache_root = package_cache_dir().map_err(vaeljs_npm::InstallFailure::Runtime)?;
-    let built = if args.offline {
-        None
-    } else {
-        Some(build_clients(&cwd).map_err(vaeljs_npm::InstallFailure::Runtime)?)
-    };
-    vaeljs_npm::add_packages_with_clients(
+    let built = build_clients(&cwd, args.offline).map_err(vaeljs_npm::InstallFailure::Runtime)?;
+    vaeljs_npm::add_packages_with_clients_and_policy(
         &vaeljs_npm::AddOptions {
             cwd,
             config: match &args.config {
@@ -488,11 +518,13 @@ fn execute_add(args: &AddArgs) -> Result<vaeljs_npm::InstallReport, vaeljs_npm::
             specifiers: args.specifiers.clone(),
             cache_root,
         },
-        built.as_ref().map(|built| built.npm.as_ref()),
+        Some(built.npm.as_ref()),
         built
+            .jsr
             .as_ref()
-            .map(|built| &built.jsr as &dyn vaeljs_npm::JsrRegistry),
-        built.as_ref().map(|built| &built.github),
+            .map(|jsr| jsr as &dyn vaeljs_npm::JsrRegistry),
+        built.github.as_ref(),
+        &args.policy,
     )
 }
 
@@ -505,12 +537,8 @@ fn execute_install(
     })?;
     let cache_root = package_cache_dir().map_err(vaeljs_npm::InstallFailure::Runtime)?;
     let offline = args.offline || args.frozen_lockfile;
-    let built = if offline {
-        None
-    } else {
-        Some(build_clients(&cwd).map_err(vaeljs_npm::InstallFailure::Runtime)?)
-    };
-    vaeljs_npm::install_project_with_clients(
+    let built = build_clients(&cwd, offline).map_err(vaeljs_npm::InstallFailure::Runtime)?;
+    vaeljs_npm::install_project_with_clients_and_policy(
         &vaeljs_npm::InstallOptions {
             cwd,
             config: match &args.config {
@@ -521,11 +549,13 @@ fn execute_install(
             offline: args.offline,
             cache_root,
         },
-        built.as_ref().map(|built| built.npm.as_ref()),
+        Some(built.npm.as_ref()),
         built
+            .jsr
             .as_ref()
-            .map(|built| &built.jsr as &dyn vaeljs_npm::JsrRegistry),
-        built.as_ref().map(|built| &built.github),
+            .map(|jsr| jsr as &dyn vaeljs_npm::JsrRegistry),
+        built.github.as_ref(),
+        &args.policy,
     )
 }
 
@@ -551,12 +581,12 @@ fn package_cache_dir() -> Result<PathBuf, String> {
 #[cfg(feature = "npm")]
 struct BuiltClients {
     npm: Box<dyn vaeljs_npm::NpmRegistry>,
-    jsr: vaeljs_npm::RemoteJsrRegistry,
-    github: vaeljs_npm::RemoteGithubClient,
+    jsr: Option<vaeljs_npm::RemoteJsrRegistry>,
+    github: Option<vaeljs_npm::RemoteGithubClient>,
 }
 
 #[cfg(feature = "npm")]
-fn build_clients(project_dir: &std::path::Path) -> Result<BuiltClients, String> {
+fn build_clients(project_dir: &std::path::Path, offline: bool) -> Result<BuiltClients, String> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
@@ -564,16 +594,23 @@ fn build_clients(project_dir: &std::path::Path) -> Result<BuiltClients, String> 
         std::env::var(name).ok()
     })
     .map_err(|err| err.to_string())?;
-    let origin = if npmrc.has_explicit_default_registry() {
-        npmrc.default_registry_origin().to_owned()
-    } else {
-        vaeljs_npm::DEFAULT_REGISTRY_ORIGIN.to_owned()
-    };
+    if offline {
+        return Ok(BuiltClients {
+            npm: Box::new(vaeljs_npm::OfflineNpmRegistry::new(npmrc)),
+            jsr: None,
+            github: None,
+        });
+    }
+    let origin = npmrc.default_registry_origin().to_owned();
     let client = vaeljs_remote::RemoteClient::new(vaeljs_remote::RemoteOptions::new());
     let jsr = vaeljs_npm::RemoteJsrRegistry::with_client(&client);
     let github = vaeljs_npm::RemoteGithubClient::with_client(&client);
     let npm = Box::new(vaeljs_npm::RemoteNpmRegistry::with_client_and_npmrc(
         origin, client, npmrc, false,
     ));
-    Ok(BuiltClients { npm, jsr, github })
+    Ok(BuiltClients {
+        npm,
+        jsr: Some(jsr),
+        github: Some(github),
+    })
 }

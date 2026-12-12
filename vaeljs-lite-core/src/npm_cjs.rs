@@ -721,10 +721,16 @@ fn prepare_require_esm_graph(
     npm: &NpmLoader,
     id: &str,
 ) -> Result<(), HostError> {
+    // The root was resolved under require conditions. Keep its full package
+    // instance URL, just like URLs resolved from each ESM referrer below.
+    let root = url::Url::parse(id).map_err(|err| HostError {
+        code: "ERR_INVALID_ARG_VALUE",
+        message: err.to_string(),
+    })?;
     let mut seen = HashSet::new();
-    let mut stack = vec![id.to_owned()];
-    while let Some(current) = stack.pop() {
-        if !seen.insert(current.clone()) {
+    let mut stack = vec![root.clone()];
+    while let Some(url) = stack.pop() {
+        if !seen.insert(url.clone()) {
             continue;
         }
         if seen.len() > REQUIRE_ESM_MAX_FILES {
@@ -733,17 +739,14 @@ fn prepare_require_esm_graph(
                 message: "require(esm) exceeded the confined module graph cap".to_owned(),
             });
         }
-        let url = url::Url::parse(&current).map_err(|err| HostError {
-            code: "ERR_INVALID_ARG_VALUE",
-            message: err.to_string(),
-        })?;
+        let current = url.as_str();
         let (file, bytes) = npm.load_classified(&url).map_err(|message| HostError {
             code: "ERR_MODULE_NOT_FOUND",
             message,
         })?;
-        policy.require_esm.note(&current);
+        policy.require_esm.note(current);
         if !matches!(file.load_kind, NpmLoadKind::Esm(_)) {
-            if current == id {
+            if url == root {
                 return Err(HostError {
                     code: "ERR_REQUIRE_ESM",
                     message: format!("cannot require() `{id}`: ERR_REQUIRE_ESM"),
@@ -755,14 +758,14 @@ fn prepare_require_esm_graph(
             code: "ERR_UNSUPPORTED",
             message: "npm: ECMAScript file is not valid UTF-8".to_owned(),
         })?;
-        let scan = vaeljs_module_policy::scan_esm_static(&current, &source).map_err(|message| {
+        let scan = vaeljs_module_policy::scan_esm_static(current, &source).map_err(|message| {
             HostError {
                 code: "ERR_REQUIRE_ESM",
                 message,
             }
         })?;
         if scan.top_level_await {
-            return Err(async_module_error(&current));
+            return Err(async_module_error(current));
         }
         for edge in scan.edges {
             if let Err(err) = vaeljs_module_policy::import_attr::validate_attributes(
@@ -784,7 +787,7 @@ fn prepare_require_esm_graph(
             match resolved {
                 crate::npm_loader::NpmReferrerAction::ResolvedUrl(next) => {
                     policy.require_esm.note(next.as_str());
-                    stack.push(next.to_string());
+                    stack.push(next);
                 }
                 crate::npm_loader::NpmReferrerAction::DelegateNodeBuiltin(_) => {}
                 crate::npm_loader::NpmReferrerAction::DelegateVaelBuiltin(builtin) => {
@@ -1051,6 +1054,7 @@ mod tests {
 
     use super::*;
     use crate::npm_loader::NpmOptions;
+    use crate::{Runtime, RuntimeOptions};
 
     fn tar_header(name: &str, size: usize) -> [u8; 512] {
         let mut header = [0u8; 512];
@@ -1109,11 +1113,97 @@ mod tests {
         );
     }
 
+    // Run the full runtime path here so the small-cache fixture can stay private.
+    #[test]
+    fn reexport_discovery_budget_holds_end_to_end_when_package_meta_cache_is_saturated() {
+        const SUBDIRS_PER_SATURATOR: usize = 40;
+        let project = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let cas = CasStore::new(cache.path());
+        let mut lock = Lockfile::new();
+
+        let pad = " ".repeat(1000 * 1024);
+        let mut index = String::new();
+        let mut files = vec![(
+            "package.json".to_owned(),
+            r#"{"name":"budget-sat","version":"1.0.0","main":"index.js"}"#.to_owned(),
+        )];
+        for k in 1..=5 {
+            index.push_str(&format!(
+                "Object.assign(exports, require(\"./d{k}/mod.js\"));\n"
+            ));
+            files.push((
+                format!("d{k}/package.json"),
+                format!(r#"{{"_id":"d{k}","type":"commonjs","_pad":"{pad}"}}"#),
+            ));
+            files.push((format!("d{k}/mod.js"), format!("exports.fromD{k} = {k};\n")));
+        }
+        files.push(("index.js".to_owned(), index));
+        files.push(("d1/warm.mjs".to_owned(), "export {};\n".to_owned()));
+        let (sri, tree) = seed_pkg(&cas, files);
+        lock_entry(&mut lock, "budget-sat", "1.0.0", &sri, &tree);
+
+        // Two pure-ESM packages import 80 distinct subdir manifests, more
+        // than the test cache can hold.
+        for name in ["sat-e2e-a", "sat-e2e-b"] {
+            let mut files = vec![(
+                "package.json".to_owned(),
+                format!(
+                    r#"{{"name":"{name}","version":"1.0.0","type":"module","exports":"./entry.mjs"}}"#
+                ),
+            )];
+            let mut entry = String::new();
+            for i in 0..SUBDIRS_PER_SATURATOR {
+                entry.push_str(&format!("import \"./g{i}/m.mjs\";\n"));
+                files.push((
+                    format!("g{i}/package.json"),
+                    format!(r#"{{"name":"{name}-g{i}","type":"module"}}"#),
+                ));
+                files.push((format!("g{i}/m.mjs"), "export const x = 1;\n".to_owned()));
+            }
+            files.push(("entry.mjs".to_owned(), entry));
+            let (sri, tree) = seed_pkg(&cas, files);
+            lock_entry(&mut lock, name, "1.0.0", &sri, &tree);
+        }
+        lock.write_atomic(&project.path().join("vael.lock"))
+            .unwrap();
+
+        let main = project.path().join("main.mjs");
+        std::fs::write(
+            &main,
+            r#"
+// Saturate PackageMetaCache before attempting to prime the d1 manifest.
+import "npm:sat-e2e-a@1.0.0";
+import "npm:sat-e2e-b@1.0.0";
+// If d1 could still enter the cache, discovery would get it for free and
+// have room in the byte budget for d5. This must be a miss on a full cache.
+await import("npm:budget-sat@1.0.0/d1/warm.mjs");
+const mod = await import("npm:budget-sat@1.0.0");
+if (mod.fromD1 !== 1 || mod.fromD2 !== 2 || mod.fromD3 !== 3 || mod.fromD4 !== 4) {
+  throw new Error("expected first 4 subdirs within discovery metadata budget");
+}
+if ("fromD5" in mod) {
+  throw new Error("expected d5 skipped after discovery metadata budget cap");
+}
+"#,
+        )
+        .unwrap();
+        Runtime::with_options(
+            RuntimeOptions::new()
+                .with_npm_cache_dir(cache.path())
+                .with_small_package_meta_cache_for_tests(),
+        )
+        .unwrap()
+        .run_file(&main)
+        .expect("first 4 subdirs must pass and d5 must be skipped after discovery budget even with cache saturated");
+    }
+
     // Unit test justified by code-ergonomics.md § Testing Cases 1 & 2: observes internal
     // `cas().verified_read_count()` directly on `cjs_reexport_read` after saturating
-    // the 4,096-entry `PackageMetaCache`.
+    // a small `PackageMetaCache`.
     #[test]
     fn cjs_reexport_read_performs_zero_extra_manifest_reads_when_cache_saturated() {
+        const SUBDIRS_PER_SATURATOR: usize = 40;
         let project = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
         let cas = CasStore::new(cache.path());
@@ -1155,8 +1245,8 @@ mod tests {
             }
             files
         };
-        let (a_sri, a_tree) = seed_pkg(&cas, build_sat_files("sat-a", 2100));
-        let (b_sri, b_tree) = seed_pkg(&cas, build_sat_files("sat-b", 2100));
+        let (a_sri, a_tree) = seed_pkg(&cas, build_sat_files("sat-a", SUBDIRS_PER_SATURATOR));
+        let (b_sri, b_tree) = seed_pkg(&cas, build_sat_files("sat-b", SUBDIRS_PER_SATURATOR));
 
         let mut lock = Lockfile::new();
         lock_entry(&mut lock, "target-pkg", "1.0.0", &t_sri, &t_tree);
@@ -1168,7 +1258,8 @@ mod tests {
         let npm = NpmLoader::new(
             NpmOptions::new()
                 .with_cache_dir(cache.path())
-                .with_offline(true),
+                .with_offline(true)
+                .with_small_package_meta_cache_for_tests(),
             None,
             None,
             Some(project.path().to_path_buf()),
@@ -1176,11 +1267,11 @@ mod tests {
         let referrer = url::Url::from_file_path(project.path().join("main.mjs"))
             .unwrap()
             .to_string();
-        // Saturate PackageMetaCache (>4,096 distinct package.json SHA-256 entries)
+        // Saturate PackageMetaCache (80 distinct subdir package.json entries)
         // BEFORE resolving target-pkg so target-pkg/package.json and
         // target-pkg/sub/package.json cannot enter the cache and remain misses.
         for pkg in ["sat-a", "sat-b"] {
-            for i in 0..2100 {
+            for i in 0..SUBDIRS_PER_SATURATOR {
                 npm.resolve_npm_specifier(&format!("npm:{pkg}@1.0.0/p{i}/index.js"), &referrer)
                     .expect("saturate cache");
             }
