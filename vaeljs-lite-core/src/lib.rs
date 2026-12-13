@@ -64,7 +64,7 @@
 //!   opted out).
 //! * A minimal `Vael` global reports `engine` `"vael-lite"`. With default
 //!   features enabled, native Lite ships 64 `vael:*` modules, including
-//!   synchronous byte streams (`vael:stdio`), and 49 `node:*` compatibility
+//!   synchronous byte streams (`vael:stdio`), and 51 `node:*` compatibility
 //!   modules, with both sync and `HostReactor`-backed async surfaces. Opt-in
 //!   `tokio-reactor` and `vael-db`..`vael-db-all` add `vael:db` and
 //!   `vael:db/migrate` on non-`wasm32` targets without putting Tokio in default
@@ -223,12 +223,50 @@ pub mod host {
 #[cfg(feature = "npm")]
 pub use npm_loader::NpmOptions;
 pub use runtime::{Error, LoadedModule, Runtime, RuntimeOptions, TestReport};
+
+/// Canonical `node:*` specifiers that resolve on native Lite but are excluded on
+/// `wasm32-unknown-unknown`.
+///
+/// `node:sea` is intentionally absent: it is the only `node:*` module that
+/// remains available in a `node-compat` `wasm32` build. `node:repl` is excluded
+/// together with its `node:vm` dependency.
+pub const WASM_EXCLUDED_NODE_MODULES: &[&str] = &[
+    "node:fs/promises",
+    "node:dgram",
+    "node:vm",
+    "node:repl",
+    "node:net",
+    "node:tls",
+    "node:dns",
+    "node:dns/promises",
+    "node:http",
+    "node:https",
+    "node:http2",
+];
+
+/// Returns whether `specifier` is excluded on `wasm32` regardless of the
+/// current compilation target.
+///
+/// # Example
+///
+/// ```
+/// use vaeljs_lite_core::is_node_module_wasm_excluded;
+///
+/// assert!(!is_node_module_wasm_excluded("node:sea"));
+/// assert!(is_node_module_wasm_excluded("node:repl"));
+/// ```
+#[must_use]
+pub fn is_node_module_wasm_excluded(specifier: &str) -> bool {
+    WASM_EXCLUDED_NODE_MODULES.contains(&specifier)
+}
 #[cfg(feature = "manifest")]
 pub use vaeljs_manifest::ImportResolver;
 pub use vaeljs_module_policy::host::{
     HostAsyncFn, HostAsyncFuture, HostBigInt, HostCallContext, HostError, HostMarshalLimits,
     HostModule, HostModuleValidationError, HostSyncFn, HostValue, JsFunctionHandle,
 };
+#[cfg(feature = "node-compat")]
+pub use vaeljs_node_core::sea::{SeaAssetError, SeaAssets};
 #[cfg(feature = "remote")]
 pub use vaeljs_remote::RemoteOptions;
 

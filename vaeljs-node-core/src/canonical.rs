@@ -55,6 +55,8 @@ pub const SUPPORTED_NODE_MODULES: &[&str] = &[
     "node:test",
     "node:test/reporters",
     "node:sqlite",
+    "node:sea",
+    "node:repl",
     "node:worker_threads",
 ];
 
@@ -114,6 +116,8 @@ pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = &[
     "node:punycode",
     "node:test",
     "node:test/reporters",
+    "node:sea",
+    "node:repl",
     "node:worker_threads",
 ];
 
@@ -158,7 +162,6 @@ const KNOWN_BARE_NODE_MODULES: &[&str] = &[
     "readline",
     "readline/promises",
     "repl",
-    "sea",
     "stream",
     "stream/consumers",
     "stream/promises",
@@ -185,7 +188,7 @@ const KNOWN_BARE_NODE_MODULES: &[&str] = &[
 pub fn is_prefix_only_node_module(specifier: &str) -> bool {
     matches!(
         specifier,
-        "node:sqlite" | "node:test" | "node:test/reporters"
+        "node:sqlite" | "node:sea" | "node:test" | "node:test/reporters"
     )
 }
 
@@ -280,9 +283,16 @@ mod tests {
     }
 
     #[test]
-    fn recognizes_sea_as_known_bare_node_module() {
-        assert!(is_known_bare_node_module("sea"));
-        assert!(!is_known_bare_node_module("node:sea"));
+    fn sea_is_prefix_only_and_repl_allows_bare_specifiers() {
+        assert!(!is_known_bare_node_module("sea"));
+        assert!(is_prefix_only_node_module("node:sea"));
+        assert!(is_supported_node_module("node:sea"));
+        assert!(is_supported_lite_node_module("node:sea"));
+
+        assert!(is_known_bare_node_module("repl"));
+        assert!(!is_prefix_only_node_module("node:repl"));
+        assert!(is_supported_node_module("node:repl"));
+        assert!(is_supported_lite_node_module("node:repl"));
     }
 
     #[test]

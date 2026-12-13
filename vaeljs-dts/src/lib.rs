@@ -11,12 +11,13 @@
 //!
 //! * [`Profile::V8`] targets the full `vjs` (`vaeljs`) binary (`Vael.engine === "vael"`,
 //!   `console.{log,debug,info,warn,error}`, 72 `vael:*` built-in modules — 69 default
-//!   plus 3 opt-in messaging modules — and 50 `node:*` compatibility modules — 122
+//!   plus 3 opt-in messaging modules — and 52 `node:*` compatibility modules — 124
 //!   modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   64 `vael:*` built-in modules, and 49 `node:*` compatibility modules —
-//!   113 default native modules. `node:http2` has no wire transport on Lite).
+//!   64 `vael:*` built-in modules, and 51 `node:*` compatibility modules —
+//!   115 default native modules. `node:http2` has no wire transport on Lite and
+//!   `node:repl` is native-only, excluded with `node:vm` on `wasm32`).
 
 //!
 //! # Example
@@ -48,11 +49,11 @@ use std::path::{Component, Path, PathBuf};
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
     /// methods, 72 `vael:*` built-ins — 69 default + 3 opt-in messaging — and
-    /// 50 `node:*` compatibility modules — 122 modules total).
+    /// 52 `node:*` compatibility modules — 124 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 64 `vael:*` built-ins, and 49
-    /// `node:*` compatibility modules — 113 default native modules).
+    /// `console.{log,debug,info,warn,error}`, 64 `vael:*` built-ins, and 51
+    /// `node:*` compatibility modules — 115 default native modules).
     Lite,
 }
 
@@ -315,6 +316,8 @@ const NODE_VM_DTS: &str = include_str!("../types/node/vm.d.ts");
 const NODE_SYS_DTS: &str = include_str!("../types/node/sys.d.ts");
 const NODE_PUNYCODE_DTS: &str = include_str!("../types/node/punycode.d.ts");
 const NODE_SQLITE_DTS: &str = include_str!("../types/node/sqlite.d.ts");
+const NODE_SEA_DTS: &str = include_str!("../types/node/sea.d.ts");
+const NODE_REPL_DTS: &str = include_str!("../types/node/repl.d.ts");
 const NODE_TEST_DTS: &str = include_str!("../types/node/test.d.ts");
 const NODE_TEST_REPORTERS_DTS: &str = include_str!("../types/node/test/reporters.d.ts");
 const NODE_WORKER_THREADS_DTS: &str = include_str!("../types/node/worker_threads.d.ts");
@@ -932,6 +935,16 @@ const V8_FILES: &[DtsFile] = &[
         content: NODE_SQLITE_DTS,
     },
     DtsFile {
+        path: "node/sea.d.ts",
+        specifier: Some("node:sea"),
+        content: NODE_SEA_DTS,
+    },
+    DtsFile {
+        path: "node/repl.d.ts",
+        specifier: Some("node:repl"),
+        content: NODE_REPL_DTS,
+    },
+    DtsFile {
         path: "node/worker_threads.d.ts",
         specifier: Some("node:worker_threads"),
         content: NODE_WORKER_THREADS_DTS,
@@ -1508,6 +1521,16 @@ const LITE_FILES: &[DtsFile] = &[
         path: "node/test/reporters.d.ts",
         specifier: Some("node:test/reporters"),
         content: NODE_TEST_REPORTERS_DTS,
+    },
+    DtsFile {
+        path: "node/sea.d.ts",
+        specifier: Some("node:sea"),
+        content: NODE_SEA_DTS,
+    },
+    DtsFile {
+        path: "node/repl.d.ts",
+        specifier: Some("node:repl"),
+        content: NODE_REPL_DTS,
     },
     DtsFile {
         path: "node/worker_threads.d.ts",
@@ -3950,6 +3973,32 @@ const NODE_SQLITE_EXPORTS: ModuleExports = ModuleExports {
     has_default: true,
 };
 
+const NODE_SEA_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:sea",
+    exports: &[
+        "isSea",
+        "getAsset",
+        "getRawAsset",
+        "getAssetAsBlob",
+        "getAssetKeys",
+    ],
+    has_default: true,
+};
+
+const NODE_REPL_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:repl",
+    exports: &[
+        "start",
+        "writer",
+        "REPLServer",
+        "REPL_MODE_SLOPPY",
+        "REPL_MODE_STRICT",
+        "Recoverable",
+        "isValidSyntax",
+    ],
+    has_default: true,
+};
+
 const NODE_WORKER_THREADS_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:worker_threads",
     exports: &[
@@ -4154,6 +4203,8 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_TEST_EXPORTS,
     NODE_TEST_REPORTERS_EXPORTS,
     NODE_SQLITE_EXPORTS,
+    NODE_SEA_EXPORTS,
+    NODE_REPL_EXPORTS,
     NODE_WORKER_THREADS_EXPORTS,
     NODE_ZLIB_EXPORTS,
 ];
@@ -4270,6 +4321,8 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_PUNYCODE_EXPORTS,
     NODE_TEST_EXPORTS,
     NODE_TEST_REPORTERS_EXPORTS,
+    NODE_SEA_EXPORTS,
+    NODE_REPL_EXPORTS,
     NODE_WORKER_THREADS_EXPORTS,
     NODE_ZLIB_EXPORTS,
 ];

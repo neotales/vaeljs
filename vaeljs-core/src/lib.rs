@@ -507,6 +507,8 @@ pub use vaeljs_module_policy::host::{
     HostAsyncFn, HostAsyncFuture, HostBigInt, HostCallContext, HostError, HostMarshalLimits,
     HostModule, HostModuleValidationError, HostSyncFn, HostValue, JsFunctionHandle,
 };
+#[cfg(feature = "node-compat")]
+pub use vaeljs_node_core::sea::{SeaAssetError, SeaAssets};
 pub use vaeljs_remote::RemoteOptions;
 
 /// Test-only hooks. Compiled only with the off-by-default `test-support`

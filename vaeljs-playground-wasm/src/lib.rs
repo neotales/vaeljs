@@ -439,6 +439,29 @@ mod tests {
     }
 
     #[test]
+    fn node_sea_is_wasm_available_and_node_repl_is_excluded_with_node_vm() {
+        use vaeljs_lite_core::is_node_module_wasm_excluded;
+
+        assert!(
+            !is_node_module_wasm_excluded("node:sea"),
+            "node:sea must remain available on wasm32"
+        );
+        assert!(
+            is_node_module_wasm_excluded("node:repl"),
+            "node:repl must be excluded on wasm32"
+        );
+        assert!(
+            is_node_module_wasm_excluded("node:vm"),
+            "node:repl exclusion must follow node:vm"
+        );
+        assert!(
+            vaeljs_lite_core::WASM_EXCLUDED_NODE_MODULES
+                .iter()
+                .all(|specifier| *specifier != "node:sea")
+        );
+    }
+
+    #[test]
     fn error_results_concurrency_and_resilience_work_without_timers() {
         let resp = run_req(serde_json::json!({
             "entry": "/main.ts",

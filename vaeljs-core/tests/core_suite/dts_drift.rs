@@ -189,6 +189,8 @@ const nodeList = [
     "node:test",
     "node:test/reporters",
     ...(processForDrift.getBuiltinModule("node:sqlite") ? ["node:sqlite"] : []),
+    "node:sea",
+    "node:repl",
     "node:worker_threads",
     "node:zlib",
 ];

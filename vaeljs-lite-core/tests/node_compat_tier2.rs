@@ -352,9 +352,9 @@ fn node_module_exports_and_find_package_json() {
     let expected_builtin_count = vaeljs_node_core::canonical::SUPPORTED_LITE_NODE_MODULES.len()
         - 2 * usize::from(!cfg!(feature = "timers"));
     let expected_builtins = if cfg!(feature = "timers") {
-        r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "async_hooks", "readline", "readline/promises", "timers", "timers/promises", "tty", "module", "v8", "worker_threads"]"#
+        r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "async_hooks", "readline", "readline/promises", "repl", "timers", "timers/promises", "tty", "module", "v8", "worker_threads"]"#
     } else {
-        r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "async_hooks", "readline", "readline/promises", "tty", "module", "v8", "worker_threads"]"#
+        r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "async_hooks", "readline", "readline/promises", "repl", "tty", "module", "v8", "worker_threads"]"#
     };
     let rejected_timers = if cfg!(feature = "timers") {
         ""
@@ -402,4 +402,139 @@ strictEqual(found, "{expected_pkg}");
     );
 
     run(&script).expect("node:module tests on Lite");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sea_assets_and_repl_work_on_lite() {
+    use vaeljs_lite_core::{RuntimeOptions, SeaAssets};
+
+    let mut assets = SeaAssets::new();
+    assets
+        .try_insert("config.json", br#"{"enabled":true}"#.to_vec())
+        .unwrap();
+    assets.try_insert("raw.bin", vec![1, 2, 3, 4]).unwrap();
+    let source = r#"
+import assert from "node:assert/strict";
+import { isSea, getAsset, getAssetAsBlob, getRawAsset, getAssetKeys } from "node:sea";
+import { PassThrough } from "node:stream";
+import { Interface } from "node:readline";
+import { start, REPLServer, isValidSyntax, Recoverable } from "node:repl";
+
+assert.equal(isSea(), true);
+assert.deepEqual(getAssetKeys(), ["config.json", "raw.bin"]);
+const first = getRawAsset("raw.bin");
+assert.deepEqual(new Uint8Array(first), new Uint8Array([1, 2, 3, 4]));
+new Uint8Array(first)[0] = 9;
+assert.deepEqual(new Uint8Array(getRawAsset("raw.bin")), new Uint8Array([1, 2, 3, 4]));
+assert.equal(getAsset("config.json", "utf-8"), '{"enabled":true}');
+const copy = getAsset("raw.bin");
+new Uint8Array(copy)[1] = 8;
+assert.deepEqual(new Uint8Array(getAsset("raw.bin")), new Uint8Array([1, 2, 3, 4]));
+const blob = getAssetAsBlob("config.json", { type: "application/json" });
+assert.equal(blob.type, "application/json");
+assert.throws(() => getAsset("missing"), (error) =>
+    error.code === "ERR_SINGLE_EXECUTABLE_APPLICATION_ASSET_NOT_FOUND");
+
+assert.equal(isValidSyntax("1 + 1"), true);
+assert.equal(isValidSyntax("if ("), false);
+assert.equal(new Recoverable(new SyntaxError("x")) instanceof SyntaxError, true);
+
+const input = new PassThrough();
+const output = new PassThrough();
+const server = start({ input, output, terminal: false, useGlobal: false });
+assert.equal(server instanceof REPLServer, true);
+assert.equal(server instanceof Interface, true);
+let text = "";
+output.on("data", (chunk) => { text += chunk.toString(); });
+input.write("x = 41\n");
+input.write("x + 1\n");
+for (let attempt = 0; attempt < 200 && !text.includes("42\n"); attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+}
+assert.ok(text.includes("41\n"), text);
+assert.ok(text.includes("42\n"), text);
+server.close();
+await new Promise((resolve) => server.once("exit", resolve));
+"#;
+    let mut runtime = Runtime::with_options(RuntimeOptions::new().with_sea_assets(assets)).unwrap();
+    runtime
+        .run_source("node_sea_repl_lite_test.mjs", source)
+        .expect("node:sea and node:repl on Lite");
+
+    let source = r#"
+import assert from "node:assert/strict";
+import { isSea, getAsset, getRawAsset, getAssetAsBlob, getAssetKeys } from "node:sea";
+assert.equal(isSea(), false);
+for (const getter of [
+    () => getAsset("x"),
+    () => getRawAsset("x"),
+    () => getAssetAsBlob("x"),
+    () => getAssetKeys(),
+]) {
+    assert.throws(getter, (error) => error.code === "ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION");
+}
+"#;
+    Runtime::new()
+        .unwrap()
+        .run_source("node_sea_standard_lite_test.mjs", source)
+        .expect("node:sea standard mode on Lite");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sea_accessors_ignore_prototype_pollution_on_lite() {
+    use vaeljs_lite_core::{RuntimeOptions, SeaAssets};
+
+    let mut assets = SeaAssets::new();
+    assets
+        .try_insert("config.json", br#"{"enabled":true}"#.to_vec())
+        .unwrap();
+    assets.try_insert("raw.bin", vec![1, 2, 3, 4]).unwrap();
+    let source = r#"
+import assert from "node:assert/strict";
+import { getAsset, getAssetAsBlob, getAssetKeys, getRawAsset } from "node:sea";
+
+const savedIterator = Array.prototype[Symbol.iterator];
+const savedFatal = Object.prototype.fatal;
+const savedType = Object.prototype.type;
+const savedSpecies = Object.getOwnPropertyDescriptor(ArrayBuffer, Symbol.species);
+try {
+    Array.prototype[Symbol.iterator] = function* polluted() {
+        throw new Error("polluted Array.prototype iterator");
+    };
+    Object.prototype.fatal = true;
+    Object.prototype.type = "text/polluted";
+    Object.defineProperty(ArrayBuffer, Symbol.species, {
+        configurable: true,
+        get() { throw new Error("polluted ArrayBuffer species"); },
+    });
+
+    const raw = getRawAsset("raw.bin");
+    assert.equal(new Uint8Array(raw)[2], 3);
+
+    assert.equal(getAsset("config.json", "utf-8"), '{"enabled":true}');
+
+    const keys = getAssetKeys();
+    assert.equal(keys.length, 2);
+    assert.equal(keys[0], "config.json");
+    assert.equal(keys[1], "raw.bin");
+
+    const blob = getAssetAsBlob("config.json", { type: "application/json" });
+    assert.equal(blob.type, "application/json");
+    assert.equal(await blob.text(), '{"enabled":true}');
+} finally {
+    Array.prototype[Symbol.iterator] = savedIterator;
+    if (savedFatal === undefined) delete Object.prototype.fatal;
+    else Object.prototype.fatal = savedFatal;
+    if (savedType === undefined) delete Object.prototype.type;
+    else Object.prototype.type = savedType;
+    if (savedSpecies === undefined) delete ArrayBuffer[Symbol.species];
+    else Object.defineProperty(ArrayBuffer, Symbol.species, savedSpecies);
+}
+"#;
+    let mut runtime = Runtime::with_options(RuntimeOptions::new().with_sea_assets(assets)).unwrap();
+    runtime
+        .run_source("node_sea_repl_pollution_lite_test.mjs", source)
+        .expect("node:sea pollution immunity on Lite");
 }
