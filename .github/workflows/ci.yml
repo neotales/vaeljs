@@ -835,22 +835,75 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $existingCl = Get-Command cl.exe -CommandType Application -ErrorAction SilentlyContinue
+          if ($existingCl -and -not [string]::IsNullOrWhiteSpace($env:INCLUDE) -and -not [string]::IsNullOrWhiteSpace($env:LIB)) {
+            Write-Host "MSVC developer environment already loaded: $($existingCl.Source)"
+            return
+          }
+
           $pf86 = [System.Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
           if ([string]::IsNullOrWhiteSpace($pf86)) {
             $pf86 = 'C:\Program Files (x86)'
           }
           $vswhere = Join-Path $pf86 'Microsoft Visual Studio\Installer\vswhere.exe'
-          if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
-            throw "vswhere.exe not found at $vswhere"
+          $vcvars = $null
+
+          if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+            $queries = @(
+              @('-all', '-prerelease', '-products', '*', '-sort', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'),
+              @('-all', '-prerelease', '-products', '*', '-sort', '-property', 'installationPath')
+            )
+            foreach ($queryArgs in $queries) {
+              $candidates = @(& $vswhere @queryArgs)
+              if ($LASTEXITCODE -eq 0) {
+                foreach ($installPath in $candidates) {
+                  if ([string]::IsNullOrWhiteSpace($installPath)) { continue }
+                  $candidate = Join-Path $installPath.Trim() 'VC\Auxiliary\Build\vcvars64.bat'
+                  if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                    $vcvars = $candidate
+                    break
+                  }
+                }
+              }
+              if ($vcvars) { break }
+            }
           }
-          $installPath = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
-          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($installPath)) {
-            throw 'Visual Studio installation with Microsoft.VisualStudio.Component.VC.Tools.x86.x64 not found via vswhere.exe'
+
+          if (-not $vcvars) {
+            $roots = @($env:ProgramFiles, $pf86) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+            $patterns = foreach ($root in $roots) {
+              Join-Path $root 'Microsoft Visual Studio\*\*\VC\Auxiliary\Build\vcvars64.bat'
+            }
+            $found = @(Get-ChildItem -Path $patterns -File -ErrorAction SilentlyContinue | Sort-Object -Property { $_.FullName -replace '^.*?Microsoft Visual Studio[\\/]', '' } -Descending)
+            if ($found.Count -gt 0) {
+              $vcvars = $found[0].FullName
+            }
           }
-          $vcvars = Join-Path $installPath.Trim() 'VC\Auxiliary\Build\vcvars64.bat'
-          if (-not (Test-Path -LiteralPath $vcvars -PathType Leaf)) {
-            throw "vcvars64.bat not found at $vcvars"
+
+          if (-not $vcvars) {
+            Write-Host '=== MSVC discovery diagnostics ==='
+            if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+              Write-Host "--- vswhere ($vswhere) ---"
+              (& $vswhere -all -prerelease -products '*' -format json 2>&1) | ForEach-Object { Write-Host $_ }
+            } else {
+              Write-Host "vswhere.exe not found at $vswhere"
+            }
+            $diagRoots = @($env:ProgramFiles, $pf86) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+            foreach ($root in $diagRoots) {
+              $vsRoot = Join-Path $root 'Microsoft Visual Studio'
+              Write-Host "--- Directory listing: $vsRoot ---"
+              if (Test-Path -LiteralPath $vsRoot -PathType Container) {
+                Get-ChildItem -LiteralPath $vsRoot -Force -ErrorAction SilentlyContinue |
+                  ForEach-Object { Write-Host $_.FullName }
+                Get-ChildItem -Path (Join-Path $vsRoot '*\*') -Directory -ErrorAction SilentlyContinue |
+                  ForEach-Object { Write-Host "  $($_.FullName)" }
+              } else {
+                Write-Host '  (not present)'
+              }
+            }
+            throw 'MSVC vcvars64.bat not found via vswhere.exe or standard Visual Studio installation roots.'
           }
+          Write-Host "Using vcvars64.bat: $vcvars"
 
           $tempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
           $cmdFile = Join-Path $tempRoot "vaeljs-vcvars64-$([guid]::NewGuid().ToString('N')).cmd"
@@ -897,13 +950,15 @@ jobs:
 
           $beforePaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
           if ($before.ContainsKey('PATH')) {
-            foreach ($entry in ($before['PATH'] -split ';')) {
+            foreach ($rawEntry in ($before['PATH'] -split ';')) {
+              $entry = $rawEntry.Trim().Trim('"')
               if (-not [string]::IsNullOrWhiteSpace($entry)) { [void]$beforePaths.Add($entry) }
             }
           }
           $addedPaths = [System.Collections.Generic.List[string]]::new()
           if ($after.ContainsKey('PATH')) {
-            foreach ($entry in ($after['PATH'] -split ';')) {
+            foreach ($rawEntry in ($after['PATH'] -split ';')) {
+              $entry = $rawEntry.Trim().Trim('"')
               if (-not [string]::IsNullOrWhiteSpace($entry) -and $beforePaths.Add($entry)) {
                 $addedPaths.Add($entry)
               }
