@@ -1251,7 +1251,9 @@ impl RuntimeOptions {
     ///
     /// This replaces any previously configured blocked list rather than
     /// extending it; pass an empty vector to clear the list. Blocking
-    /// `node:util` also blocks its legacy `node:sys` alias.
+    /// `node:util` also blocks its legacy `node:sys` alias. Loader imports,
+    /// `process.getBuiltinModule`, and lazy internal lookups fail closed
+    /// instead of bypassing the block.
     #[must_use]
     pub fn with_blocked_builtins(mut self, blocked: Vec<String>) -> Self {
         self.blocked_builtins = blocked;

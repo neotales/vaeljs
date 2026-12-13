@@ -7195,9 +7195,9 @@ pub(super) fn install<'js>(
     force_tty: Option<bool>,
     memory_limit: Option<usize>,
     allow_web_crypto: bool,
+    blocked_builtins: &[String],
     sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
     ffi_allowed: bool,
-    blocked_builtins: &[String],
     sqlite_memory_only: bool,
     enable_cjs: bool,
     #[cfg(not(target_arch = "wasm32"))] worker_install: Option<
@@ -7251,6 +7251,8 @@ pub(super) fn install<'js>(
         crate::node_vm::install(ctx, &host, vm)?;
         crate::node_dgram::install(ctx, &host, reactor)?;
         crate::node_net_tls_dns::install(ctx, &host, reactor, memory_limit)?;
+        #[cfg(feature = "node-http2")]
+        crate::node_http2::install(ctx, &host, reactor, memory_limit)?;
     }
     #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
     let ffi_enabled = !blocked_builtins.iter().any(|name| name == "node:ffi");

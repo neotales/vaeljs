@@ -28,7 +28,7 @@ categories = ["compilers", "web-programming"]
 # what the command advertises. Cargo features are additive and unify across the
 # dependency graph: a feature is present whenever any dependent enables it.
 # Selection is compile-time surface selection, not a sandbox.
-default = ["timers", "intl-segmenter", "vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-concurrency", "vael-console", "vael-crypto", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-fs", "vael-html", "vael-keepass", "vael-linux", "vael-os", "vael-os-facades", "vael-path", "vael-resilience", "vael-results", "vael-slices", "vael-ssh", "vael-stdio", "vael-strings", "vael-template", "vael-test", "vael-unix", "vael-uuid", "vael-win32", "node-compat", "node-ffi", "node-sqlite", "typescript", "remote", "npm"]
+default = ["timers", "intl-segmenter", "vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-concurrency", "vael-console", "vael-crypto", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-fs", "vael-html", "vael-keepass", "vael-linux", "vael-os", "vael-os-facades", "vael-path", "vael-resilience", "vael-results", "vael-slices", "vael-ssh", "vael-stdio", "vael-strings", "vael-template", "vael-test", "vael-unix", "vael-uuid", "vael-win32", "node-compat", "node-ffi", "node-http2", "node-sqlite", "typescript", "remote", "npm"]
 # Pure-Rust `Intl.Segmenter` (UAX #29 grapheme/word/sentence boundaries) on
 # `globalThis.Intl`. No ICU/CLDR data and no C dependency; works on `wasm32`.
 # `--no-default-features` leaves `Intl` untouched (QuickJS has no built-in
@@ -166,12 +166,16 @@ vael-win32 = ["vael-win32-pe", "dep:vaeljs-std", "vaeljs-std/win32", "dep:zeroiz
 # `node:timers/promises`, async `node:zlib`, async `node:crypto`,
 # `node:child_process.execFile`, `node:readline`, `node:readline/promises`, and
 # `node:async_hooks`, and native TCP, TLS, DNS, HTTP and HTTPS.
-# `node:http2` provides the API surface but not the transport on native Lite.
 # Enables `vaeljs-node-core` (`--no-default-features` keeps it out).
 node-compat = ["dep:vaeljs-node-core", "dep:rustls", "dep:webpki-roots", "dep:serde_json", "dep:vaeljs-std", "vaeljs-std/crypto", "dep:zeroize"]
 # Native `node:ffi` backed by `vaeljs-ffi` (libloading + libffi). Enabled by
 # default on native targets; absent on wasm32 and under `--no-default-features`.
 node-ffi = ["node-compat", "dep:vaeljs-ffi"]
+# Real zero-Tokio `node:http2` client and server transport over the sans-io
+# `simoom-h2` engine. Native only (no `wasm32`). Without this feature the
+# `node:http2` module still exports its API surface but every transport entry
+# point throws `ERR_NOT_IMPLEMENTED`.
+node-http2 = ["node-compat", "dep:simoom-h2"]
 # Standalone synchronous `node:sqlite` (zero Tokio/hyper) backed by the shared
 # `vaeljs-sqlite` native helper. Absent on wasm32 and under `--no-default-features`.
 node-sqlite = ["node-compat", "dep:vaeljs-sqlite", "dep:base64", "dep:serde", "dep:serde_json"]
@@ -239,6 +243,7 @@ zeroize = { workspace = true, optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 vaeljs-ffi = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
+simoom-h2 = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"], optional = true }
 vaeljs-dbapi = { workspace = true, default-features = false, features = ["sqlite"], optional = true }

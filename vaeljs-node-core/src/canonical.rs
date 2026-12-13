@@ -70,7 +70,8 @@ pub const SUPPORTED_NODE_MODULES: &[&str] = &[
 /// (both excluded on `wasm32`), plus `node:sea` and the native `node:repl`.
 /// Networking
 /// entries are native-only on Lite;
-/// `node:http2` exposes settings and classes without wire transport.
+/// `node:http2` exposes settings, classes, and the native zero-Tokio wire
+/// transport when the `node-http2` feature is enabled.
 pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = &[
     "node:net",
     "node:tls",

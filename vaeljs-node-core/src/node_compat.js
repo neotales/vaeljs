@@ -55,6 +55,7 @@
     const blockedBuiltinSet = new makeSet();
     const bootSetAdd = fnCallBind(makeSet.prototype.add);
     const bootSetHas = fnCallBind(makeSet.prototype.has);
+    const bootSetForEach = fnCallBind(makeSet.prototype.forEach);
     {
         const blocked = host.blockedBuiltins;
         if (arrayIsArray(blocked)) {
@@ -62,6 +63,10 @@
                 const specifier = blocked[i];
                 if (typeof specifier === "string") bootSetAdd(blockedBuiltinSet, specifier);
             }
+        } else if (blocked instanceof makeSet) {
+            bootSetForEach(blocked, (specifier) => {
+                if (typeof specifier === "string") bootSetAdd(blockedBuiltinSet, specifier);
+            });
         }
     }
     const isBlockedBuiltin = (key) =>
@@ -69,6 +74,13 @@
         (key === "node:sys" && bootSetHas(blockedBuiltinSet, "node:util"));
     // Alias for call sites that spell the policy check with the longer name.
     const isBlockedNodeBuiltin = isBlockedBuiltin;
+    function isBuiltinBlocked(specifier) {
+        if (typeof specifier !== "string") return false;
+        const prefixedInput = reflectApplyIntrinsic(stringStartsWith, specifier, ["node:"]);
+        const prefixed = prefixedInput ? specifier : "node:" + specifier;
+        const bare = prefixedInput ? specifier.slice(5) : specifier;
+        return isBlockedNodeBuiltin(prefixed) || isBlockedNodeBuiltin(bare);
+    }
     const vmIdentifier = /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u;
     const vmRegexExec = fnCallBind(RegExp.prototype.exec);
     const vmSimpleIdentifier = (name) => {
@@ -207,6 +219,7 @@
             setHas: NativeSetCtor.prototype.has,
             setDelete: NativeSetCtor.prototype.delete,
             setValues: NativeSetCtor.prototype.values,
+            regExpTest: fnCallBind(RegExp.prototype.test),
             setSizeGet: fnCallBind(getOwnPropertyDescriptor(NativeSetCtor.prototype, "size").get),
             setAddIntrinsic: fnCallBind(NativeSetCtor.prototype.add),
             setHasIntrinsic: fnCallBind(NativeSetCtor.prototype.has),

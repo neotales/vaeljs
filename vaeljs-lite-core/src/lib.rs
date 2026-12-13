@@ -155,6 +155,8 @@ mod node_compat;
 mod node_dgram;
 #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
 mod node_ffi;
+#[cfg(all(feature = "node-http2", not(target_arch = "wasm32")))]
+mod node_http2;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
 mod node_net_tls_dns;
 #[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]

@@ -7,7 +7,7 @@ const MAX_PEM: usize = 1024 * 1024;
 const MAX_CERTS: usize = 128;
 const MAX_ALPN: usize = 65535;
 // Includes rustls's bounded handshake reassembly, records, and plaintext.
-pub(super) const CONNECTION_BYTES: usize = 512 * 1024;
+pub(crate) const CONNECTION_BYTES: usize = 512 * 1024;
 
 const BAD_CERT: NetError = NetError("ERR_TLS_CERT_INVALID", "Invalid TLS certificate PEM");
 const BAD_KEY: NetError = NetError("ERR_OSSL_EVP_BAD_DECRYPT", "Invalid or encrypted TLS key");
@@ -54,24 +54,24 @@ fn pem_shape(bytes: &[u8], labels: &[&[u8]]) -> bool {
     found
 }
 
-pub(super) struct Client {
+pub(crate) struct Client {
     config: Arc<rustls::ClientConfig>,
     name: Option<ServerName<'static>>,
     bytes: Arc<Vec<ByteReservation>>,
 }
 
-pub(super) struct Server {
+pub(crate) struct Server {
     config: Arc<rustls::ServerConfig>,
     bytes: Arc<Vec<ByteReservation>>,
 }
 
-pub(super) enum Side<'a> {
+pub(crate) enum Side<'a> {
     Client(&'a Client, Option<&'a str>),
     Server(&'a Server),
 }
 
 impl Side<'_> {
-    pub(super) fn connection(
+    pub(crate) fn connection(
         self,
         tcp: &TcpStream,
     ) -> NetResult<(rustls::Connection, Arc<Vec<ByteReservation>>)> {
@@ -335,7 +335,17 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 impl Client {
-    pub(super) fn parse(opts: &Options<'_>, control: &Control) -> Result<Self> {
+    pub(crate) fn parse(opts: &Options<'_>, control: &Control) -> Result<Self> {
+        Self::parse_with_alpn(opts, control, None)
+    }
+
+    /// Parses client TLS options. `alpn` overrides the caller's
+    /// `ALPNProtocols`; the HTTP/2 transport forces `h2`.
+    pub(crate) fn parse_with_alpn(
+        opts: &Options<'_>,
+        control: &Control,
+        alpn: Option<Vec<Vec<u8>>>,
+    ) -> Result<Self> {
         let ctx = &opts.0;
         if opts.get::<bool>("rejectUnauthorized")? == Some(false)
             || !absent(&opts.value("ciphers")?)
@@ -361,7 +371,10 @@ impl Client {
         } else {
             builder.with_no_client_auth()
         };
-        config.alpn_protocols = material.alpn(opts)?;
+        config.alpn_protocols = match alpn {
+            Some(alpn) => alpn,
+            None => material.alpn(opts)?,
+        };
         config.enable_sni = sni.as_deref() != Some("");
         config.resumption = rustls::client::Resumption::disabled();
         Ok(Self {
@@ -373,7 +386,18 @@ impl Client {
 }
 
 impl Server {
-    pub(super) fn parse(opts: &Options<'_>, control: &Control) -> Result<Self> {
+    pub(crate) fn parse(opts: &Options<'_>, control: &Control) -> Result<Self> {
+        Self::parse_with_alpn(opts, control, None)
+    }
+
+    /// Parses server TLS options. `alpn` overrides the caller's
+    /// `ALPNProtocols`; the HTTP/2 transport offers `h2` and, when
+    /// `allowHTTP1` is set, `http/1.1`.
+    pub(crate) fn parse_with_alpn(
+        opts: &Options<'_>,
+        control: &Control,
+        alpn: Option<Vec<Vec<u8>>>,
+    ) -> Result<Self> {
         let ctx = &opts.0;
         if !absent(&opts.value("passphrase")?) {
             return Err(BAD_KEY.throw(ctx));
@@ -409,7 +433,10 @@ impl Server {
         let mut config = builder
             .with_single_cert(certs, key)
             .map_err(|_| BAD_KEY.throw(ctx))?;
-        config.alpn_protocols = material.alpn(opts)?;
+        config.alpn_protocols = match alpn {
+            Some(alpn) => alpn,
+            None => material.alpn(opts)?,
+        };
         config.send_tls13_tickets = 0;
         Ok(Self {
             config: Arc::new(config),
