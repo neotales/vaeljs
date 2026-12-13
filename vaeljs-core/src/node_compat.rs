@@ -1098,8 +1098,21 @@ struct OsInfoDto {
     cpus_count: usize,
 }
 
+/// Whether this runtime was started with native addons authorized. Kept as a
+/// separate op state marker so `process.versions.napi` follows the runtime
+/// grant, not merely the compile-time feature.
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(
+    not(feature = "native-addons"),
+    allow(dead_code, reason = "read only by the native-addons process info path")
+)]
+struct NativeAddonsAllowed(bool);
+
 #[derive(Serialize)]
 struct ProcessVersionsDto {
+    #[cfg(feature = "native-addons")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    napi: Option<&'static str>,
     node: &'static str,
     vjs: &'static str,
     v8: &'static str,
@@ -1575,6 +1588,11 @@ fn op_node_process_info(state: &mut OpState) -> ProcessInfoDto {
                 std::io::stderr().is_terminal(),
             )
         };
+    #[cfg(feature = "native-addons")]
+    let napi = state
+        .try_borrow::<NativeAddonsAllowed>()
+        .is_some_and(|allowed| allowed.0)
+        .then_some(vaeljs_napi::ABI_VERSION_STR);
     ProcessInfoDto {
         argv,
         argv0,
@@ -1585,6 +1603,8 @@ fn op_node_process_info(state: &mut OpState) -> ProcessInfoDto {
         arch: os_arch(),
         version: "v22.0.0",
         versions: ProcessVersionsDto {
+            #[cfg(feature = "native-addons")]
+            napi,
             node: "22.0.0",
             vjs: env!("CARGO_PKG_VERSION"),
             v8: v8::VERSION_STRING,
@@ -5478,7 +5498,9 @@ deno_core::extension!(
         crate::npm_cjs::op_npm_cjs_prepare_require_esm,
         crate::npm_cjs::op_npm_cjs_finish_require_esm,
     ],
-    state = |state| {
+    options = { allow_native: bool },
+    state = |state, options| {
+        state.put(NativeAddonsAllowed(options.allow_native));
         state.put(NodeFdTable::default());
         state.put(PendingFsOpens::default());
         state.put(NodeCipherTable::default());
@@ -5549,6 +5571,7 @@ const OS_EXPORTS: &[FastStaticString] = &[
 const PROCESS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("argv"),
     ascii_str!("cwd"),
+    ascii_str!("dlopen"),
     ascii_str!("chdir"),
     ascii_str!("env"),
     ascii_str!("exit"),
@@ -6755,6 +6778,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         osUserInfo: ops.op_node_os_user_info,
         osNetworkInterfaces: ops.op_node_os_network_interfaces,
         processInfo: ops.op_node_process_info,
+        nativeOpen: ops.op_vael_native_open,
         processExecPath: ops.op_node_process_exec_path,
         processWriteStdout: ops.op_node_process_write_stdout,
         processWriteStderr: ops.op_node_process_write_stderr,

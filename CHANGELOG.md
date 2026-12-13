@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Opt-in Node-API native addons (`vaeljs-napi`, `native-addons` feature, off by default):** Experimental V8-only loading of trusted local `.node` addons via `vjs --allow-native` / `process.dlopen` / confined CommonJS `require()`. `vjs-lite` rejects `--allow-native` fail-closed and remains free of `vaeljs-napi`/`libloading`. Native code has full process authority; never enable for untrusted scripts.
+
 ### Changed
 
 - **Native `URL` and `URLSearchParams` across all builds (`vaeljs-builtins`, `vaeljs-core`, `vaeljs-lite-core`):** Moved WHATWG `URL` and `URLSearchParams` from `node-compat` into the standalone native Web platform layer (`web-url` feature in `vaeljs-builtins`), making them available on `globalThis` under `--no-node-compat`, `--no-default-features`, workers, and `wasm32` (`virtual-fs`), while `node:url` re-exports the exact same realm-local constructors (`globalThis.URL === url.URL` and `globalThis.URLSearchParams === url.URLSearchParams`) and `vaeljs_node_core::url` delegates its public Rust API (`MAX_URL_BYTES`, `ParsedUrl`, `UrlComponent`, `parse_url`, `update_url`) to `vaeljs_builtins::web_url`.

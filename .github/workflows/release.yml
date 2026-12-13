@@ -101,8 +101,8 @@ jobs:
           metadata=$(cargo metadata --no-deps --locked --format-version 1)
 
           pkg_count=$(jq '.packages | length' <<<"${metadata}")
-          if [ "${pkg_count}" -ne 15 ]; then
-            echo "ERROR: expected 15 workspace packages, cargo metadata returned ${pkg_count}" >&2
+          if [ "${pkg_count}" -ne 16 ]; then
+            echo "ERROR: expected 16 workspace packages, cargo metadata returned ${pkg_count}" >&2
             exit 1
           fi
 
@@ -726,7 +726,7 @@ jobs:
             and (.specVersion | type == "string" and length > 0)
             and (.serialNumber | type == "string" and test("^urn:uuid:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"))
             and ((.components // []) | length > 0)
-            and ([(.components // [])[].name | select(test("^(sqlx|rquickjs|vaeljs-quickjs-sys|vaeljs-rquickjs-core)(-|$)"))] | length == 0)
+            and ([(.components // [])[].name | select(test("^(sqlx|rquickjs|vaeljs-quickjs-sys|vaeljs-rquickjs-core|vaeljs-napi|libloading)(-|$)"))] | length == 0)
           ' "sbom/vjs-${tag}.cdx.json" >/dev/null
 
           jq -e '
@@ -734,7 +734,7 @@ jobs:
             and (.specVersion | type == "string" and length > 0)
             and (.serialNumber | type == "string" and test("^urn:uuid:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"))
             and ((.components // []) | length > 0)
-            and ([(.components // [])[].name | select(test("^(tokio|tokio-macros|v8|deno_v8|deno_core|sqlx|neotales-dbapi|neotales-migration|vaeljs-dbapi)(-|$)"))] | length == 0)
+            and ([(.components // [])[].name | select(test("^(tokio|tokio-macros|v8|deno_v8|deno_core|sqlx|neotales-dbapi|neotales-migration|vaeljs-dbapi|vaeljs-napi|libloading)(-|$)"))] | length == 0)
             and ([(.components // [])[].name] | (index("rquickjs-sys") == null or index("vaeljs-quickjs-sys") == null))
           ' "sbom/vjs-lite-${tag}.cdx.json" >/dev/null
 

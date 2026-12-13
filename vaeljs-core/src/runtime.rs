@@ -833,6 +833,7 @@ pub struct RuntimeOptions {
     #[cfg(feature = "npm")]
     npm: NpmOptions,
     node_compat: bool,
+    allow_native: bool,
     node_globals: bool,
     #[cfg(feature = "npm")]
     npm_cjs: bool,
@@ -863,6 +864,7 @@ impl Default for RuntimeOptions {
             #[cfg(feature = "npm")]
             npm: NpmOptions::default(),
             node_compat: true,
+            allow_native: false,
             node_globals: false,
             script_argv: None,
             #[cfg(feature = "npm")]
@@ -888,7 +890,32 @@ impl Default for RuntimeOptions {
     }
 }
 
+/// Native addon access is a local-only grant. Remote `https:`, `jsr:`, `gh:`,
+/// and `npm:` code must never reach `process.dlopen`, so the library API
+/// enforces the same rule the CLI does.
+fn validate_allow_native_remote(options: &RuntimeOptions) -> Result<(), Error> {
+    if options.allow_native && options.remote.is_some() {
+        return Err(Error::NativeBuiltins(
+            "ERR_NATIVE_DENIED: --allow-native requires local-only loading".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 impl RuntimeOptions {
+    /// Authorize trusted local native addons with full process privileges.
+    /// Off by default. Has no effect on workers or a build without the
+    /// `native-addons` feature (which reports `ERR_NATIVE_NOT_BUILT`).
+    ///
+    /// Native access cannot be combined with [`Self::with_remote`]: remote
+    /// modules must never reach `process.dlopen`. [`Runtime::with_options`]
+    /// rejects that combination with `ERR_NATIVE_DENIED`.
+    #[must_use = "RuntimeOptions is a builder; use the returned value"]
+    pub fn with_allow_native(mut self, allowed: bool) -> Self {
+        self.allow_native = allowed;
+        self
+    }
+
     /// Creates default options: local-only loading with no import resolver and
     /// `node:*` compatibility modules enabled (when compiled with `node-compat`).
     pub fn new() -> Self {
@@ -1026,6 +1053,17 @@ impl RuntimeOptions {
     #[must_use]
     pub fn with_local_cjs_root(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
         self.local_cjs_root = Some(dir.into());
+        self
+    }
+
+    /// Like [`Self::with_local_cjs_root`], but keeps an explicitly configured
+    /// root when one is already set.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn with_local_cjs_root_if_unset(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        if self.local_cjs_root.is_none() {
+            self.local_cjs_root = Some(dir.into());
+        }
         self
     }
 
@@ -1200,6 +1238,12 @@ pub(crate) struct ScriptArgv(pub Vec<String>);
     derive(Default)
 )]
 struct HostRuntimeConfig {
+    #[cfg(feature = "native-addons")]
+    allow_native: bool,
+    /// Directory that confines `process.dlopen`, mirroring the confined
+    /// CommonJS root. Only consumed by the native-addons extension.
+    #[cfg(feature = "native-addons")]
+    local_cjs_root: Option<std::path::PathBuf>,
     script_argv: Option<Vec<String>>,
     host_modules: Vec<HostModule>,
     marshal_limits: HostMarshalLimits,
@@ -1219,6 +1263,10 @@ struct HostRuntimeConfig {
 impl Default for HostRuntimeConfig {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "native-addons")]
+            allow_native: false,
+            #[cfg(feature = "native-addons")]
+            local_cjs_root: None,
             host_modules: Vec::new(),
             script_argv: None,
             marshal_limits: HostMarshalLimits::default(),
@@ -1441,12 +1489,26 @@ impl Runtime {
     /// [`ImportResolver`], and npm options without implicit `vael.jsonc` discovery.
     pub fn with_options(options: RuntimeOptions) -> Result<Self, Error> {
         validate_host_modules(&options.host_modules, builtins::active_specifiers())?;
+        validate_allow_native_remote(&options)?;
         let remote_cache_dir = options
             .remote
             .as_ref()
             .and_then(|r| r.cache_dir().map(Path::to_path_buf));
         let remote = options.remote.map(RemoteClient::new);
         let host_config = HostRuntimeConfig {
+            #[cfg(feature = "native-addons")]
+            allow_native: options.allow_native,
+            #[cfg(feature = "native-addons")]
+            local_cjs_root: {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    options.local_cjs_root.clone()
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    None
+                }
+            },
             script_argv: options.script_argv,
             host_modules: options.host_modules,
             marshal_limits: options.marshal_limits,
@@ -1588,6 +1650,7 @@ impl Runtime {
         transport: std::sync::Arc<dyn vaeljs_remote::RemoteTransport>,
     ) -> Result<Self, Error> {
         validate_host_modules(&options.host_modules, builtins::active_specifiers())?;
+        validate_allow_native_remote(&options)?;
         let remote_cache_dir = options
             .remote
             .as_ref()
@@ -1596,6 +1659,19 @@ impl Runtime {
             .remote
             .map(|opts| RemoteClient::with_transport(opts, transport));
         let host_config = HostRuntimeConfig {
+            #[cfg(feature = "native-addons")]
+            allow_native: options.allow_native,
+            #[cfg(feature = "native-addons")]
+            local_cjs_root: {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    options.local_cjs_root.clone()
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    None
+                }
+            },
             script_argv: options.script_argv,
             host_modules: options.host_modules,
             marshal_limits: options.marshal_limits,
@@ -1914,7 +1990,23 @@ impl Runtime {
         extensions.push(crate::win32::vaeljs_win32::init());
         #[cfg(feature = "node-compat")]
         if node_compat {
-            extensions.push(crate::node_compat::vaeljs_node_compat::init());
+            // `process.versions.napi` is advertised only while native addons
+            // are actually authorized for this runtime.
+            extensions.push(crate::node_compat::vaeljs_node_compat::init({
+                #[cfg(feature = "native-addons")]
+                {
+                    host_config.allow_native
+                }
+                #[cfg(not(feature = "native-addons"))]
+                {
+                    false
+                }
+            }));
+            #[cfg(feature = "native-addons")]
+            extensions.push(vaeljs_napi::extension(
+                host_config.allow_native,
+                host_config.local_cjs_root.clone(),
+            ));
             #[cfg(feature = "vael-db")]
             extensions.push(crate::node_compat::sqlite::vaeljs_node_sqlite::init());
             #[cfg(feature = "npm")]
@@ -3035,6 +3127,8 @@ impl Drop for Runtime {
                 #[cfg(feature = "node-compat")]
                 crate::node_compat::cancel_web_fetches(js);
                 js.v8_isolate().cancel_terminate_execution();
+                #[cfg(feature = "native-addons")]
+                vaeljs_napi::shutdown(js);
                 js.remove_near_heap_limit_callback(0);
                 js.v8_isolate().remove_slot::<SharedHostCallbackRegistry>();
             }

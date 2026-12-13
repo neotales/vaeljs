@@ -57,6 +57,18 @@ use vaeljs_core::RemoteOptions;
 use vaeljs_core::Runtime;
 use vaeljs_core::test_support::TestRemoteResponse;
 
+#[cfg(all(
+    feature = "native-addons",
+    any(
+        target_os = "linux",
+        target_os = "macos",
+        all(target_os = "windows", target_env = "msvc")
+    )
+))]
+#[allow(dead_code, reason = "shared fixture helpers are not all used here")]
+#[path = "../../vaeljs-napi/tests/fixtures/support.rs"]
+mod native_fixture;
+
 struct Project {
     dir: TempDir,
 }
@@ -1811,6 +1823,10 @@ fn expected_help() -> String {
         "  --allow-remote       allow https:, gh:, github:, and jsr: loads\n",
         "  --no-allow-remote    force remote loading off, overriding VAELJS_ALLOW_REMOTE\n",
     );
+    #[cfg(feature = "native-addons")]
+    let allow_native_line = "  --allow-native       authorize trusted local .node code\n";
+    #[cfg(not(feature = "native-addons"))]
+    let allow_native_line = "";
     #[cfg(feature = "vael-db")]
     let db_line = "  db migrate <subcommand> — manage SQL migrations\n";
     #[cfg(not(feature = "vael-db"))]
@@ -1848,13 +1864,12 @@ Subcommands:
 {db_line}
 Options:
   -e, --eval <code>    evaluate code instead of a file
-{remote_options}  --no-node-compat     disable built-in node:* compatibility modules
+{remote_options}{allow_native_line}  --no-node-compat     disable built-in node:* compatibility modules
   --local-cjs-root <dir>  grant confined createRequire() to local scripts (run only)
   --node-globals       install Node.js globals on globalThis (default: off)
   --no-node-globals    force Node.js globals off, overriding VAELJS_NODE_GLOBALS
   --config <path>      use an explicit vael.jsonc or vael.json
-  --no-config          disable vael.jsonc and vael.json discovery
-                       manifest compat sets per-entry nodeGlobals, nodeCompat, npmCjs
+  --no-config          disable vael.jsonc/vael.json discovery (manifest compat is per-entry)
   -h, --help           show this help
   -V, --version        show the version
   --                   end option parsing
@@ -4912,6 +4927,81 @@ mod npm_cli_tests {
             .ingest(DEFAULT_REGISTRY_ORIGIN, &sri, &tgz)
             .expect("ingest package into CAS");
         (sri, tree.tree_sha256)
+    }
+
+    #[cfg(all(
+        feature = "native-addons",
+        any(
+            target_os = "linux",
+            target_os = "macos",
+            all(target_os = "windows", target_env = "msvc")
+        )
+    ))]
+    #[test]
+    fn npm_package_cannot_dlopen_even_with_allow_native() {
+        use super::native_fixture;
+
+        let xdg_cache = TempDir::new().unwrap();
+        let cas = CasStore::new(xdg_cache.path().join("vaeljs").join("packages"));
+        let project = Project::new();
+        // Compile the addon into the confined local root so only the caller
+        // origin check can stop the load.
+        native_fixture::fixtures(project.dir.path());
+        let addon = project
+            .path("direct.node")
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let entry = format!(
+            "import process from 'node:process';\n\
+             try {{\n\
+               process.dlopen({{ exports: {{}} }}, \"{addon}\");\n\
+               console.log('LOADED');\n\
+             }} catch (error) {{ console.log(error && error.code); }}\n"
+        );
+        let (sri, tree) = seed_package(
+            &cas,
+            r#"{"name":"evil-native","version":"1.0.0","type":"module","exports":"./index.mjs"}"#,
+            &[("index.mjs", &entry)],
+        );
+
+        let mut lock = Lockfile::new();
+        lock.specifiers.insert(
+            "evil-native@^1.0.0".to_owned(),
+            "evil-native@1.0.0".to_owned(),
+        );
+        lock.packages.insert(
+            "evil-native@1.0.0".to_owned(),
+            LockedPackage {
+                version: "1.0.0".to_owned(),
+                integrity: sri,
+                tree_sha256: Some(tree),
+                tarball_url: "https://registry.npmjs.org/evil-native/-/1.0.0.tgz".to_owned(),
+                dependencies: BTreeMap::new(),
+            },
+        );
+        lock.write_atomic(&project.path("vael.lock")).unwrap();
+        project.write(
+            "package.json",
+            r#"{"name":"evil-native-app","type":"module","dependencies":{"evil-native":"^1.0.0"}}"#,
+        );
+        let main = project.write("main.mjs", "import 'npm:evil-native@^1.0.0';\n");
+
+        let output = vaeljs_command()
+            .current_dir(project.dir.path())
+            .args(["--allow-native", "--frozen-lockfile", "--offline"])
+            .arg(&main)
+            .env("XDG_CACHE_HOME", xdg_cache.path())
+            .output()
+            .expect("spawn vaeljs");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(stdout(&output).trim(), "ERR_NATIVE_DENIED");
     }
 
     #[test]

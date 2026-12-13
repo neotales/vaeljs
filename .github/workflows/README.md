@@ -161,7 +161,7 @@ Jobs:
     from `origin/dev` / `origin/main`.
   - Verifies `eng/size/toolchain` matches `RUST_TOOLCHAIN` (`1.100.0`).
   - Verifies via `cargo metadata --no-deps --locked --format-version 1`, `jq`, and
-    `python3 eng/version-consistency.py --verify` that all 15 workspace packages
+    `python3 eng/version-consistency.py --verify` that all 16 workspace packages
     have `.version == "${GITHUB_REF_NAME#v}"`, consistent internal pins, and none
     have `.publish == []` (`publish = false`).
   - Generates canonical V8 and Lite TypeScript declaration trees via the zero-dep
@@ -200,7 +200,7 @@ Jobs:
     - `vjs-lite-<tag>.cdx.json`: generated via `eng/generate-lite-sbom-ws.py prepare`
       and `verify --platform x86_64-unknown-linux-gnu` in an isolated temporary
       workspace excluding `vaeljs`, `vaeljs-core`, `vaeljs-dbapi`, `vaeljs-lsp`,
-      and `vaeljs-messaging-core` (with `vaeljs-dbapi` staged under `workspace.exclude`
+      `vaeljs-messaging-core`, and `vaeljs-napi` (with `vaeljs-dbapi` staged under `workspace.exclude`
       with materialized manifest fields so `vaeljs-lite-core`'s off-by-default
       optional `vael-db` path dependency resolves without activating) using the
       exact pinned `Cargo.lock`, including the published QuickJS fork crates.
@@ -242,7 +242,7 @@ Jobs:
 
 ## `publish-crates.yml`
 
-Tag-driven (`v*`) crates.io Trusted Publishing (OIDC) workflow for all 15
+Tag-driven (`v*`) crates.io Trusted Publishing (OIDC) workflow for all 16
 workspace crates in canonical topological order. Workflow-level permissions are
 strictly `contents: read`; `workflow_dispatch` runs only the read-only `check`
 job (dry-run preflight) and never publishes. Runs with `CARGO_INCREMENTAL: "0"`,
@@ -253,7 +253,7 @@ Jobs:
   - Verifies `eng/size/toolchain` matches `RUST_TOOLCHAIN` (`1.100.0`).
   - Runs `cargo fmt --all -- --check`, `python3 eng/version-consistency.py --verify`,
     `python3 eng/package-preflight.py --self-test`, and `python3 eng/package-preflight.py`
-    (dry-run preflight classifier across all 15 crates).
+    (dry-run preflight classifier across all 16 crates).
 - **version (`if: startsWith(github.ref, 'refs/tags/v')`, `ubuntu-24.04`)**:
   - Verifies annotated tag (`git cat-file -t == tag`), branch ancestry on
     `origin/dev` or `origin/main`, `python3 eng/version-consistency.py --verify`,

@@ -7,6 +7,9 @@
     const kMaxListeners = Symbol("kMaxListeners");
     const kCaptureRejections = Symbol("kCaptureRejections");
     const kOnceOriginal = Symbol("kOnceOriginal");
+    // Captured at bootstrap so guest prototype pollution cannot substitute the
+    // error-normalization primitives used by `process.dlopen`.
+    const nativeStringStartsWith = String.prototype.startsWith;
 
     let defaultMaxListenersValue = 10;
     let captureRejectionsValue = false;
@@ -889,7 +892,50 @@
         });
     }
 
+    const nativeOpen = host.nativeOpen;
+    const nativeBuffer = Buffer;
+    const nativeIsBuffer = Buffer.isBuffer;
+    function nativeDlopen(mod, filename, flags) {
+        if (typeof nativeOpen !== "function") {
+            throw isV8
+                ? makeNodeError(makeError, "ERR_NATIVE_NOT_BUILT", "ERR_NATIVE_NOT_BUILT: native addons were not built into vjs")
+                : makeNodeError(makeError, "ERR_NATIVE_UNSUPPORTED_ENGINE", "ERR_NATIVE_UNSUPPORTED_ENGINE: native addons are not supported by QuickJS");
+        }
+        if (mod === null || typeof mod !== "object" || typeof filename !== "string") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "dlopen requires a module object and local filename");
+        }
+        if (flags !== undefined) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", "dlopen flags are unsupported");
+        }
+        const exports = mod.exports;
+        if (exports === null || typeof exports !== "object") {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "dlopen requires module.exports to be an object");
+        }
+        try {
+            const loaded = nativeOpen(filename, exports, (buffer) => new nativeBuffer(buffer),
+                nativeIsBuffer, (error) => { throw error; }, () => {});
+            defineDataProp(mod, "exports", loaded);
+        } catch (error) {
+            // Translate host errors without touching arbitrary addon exceptions.
+            const msg = error?.message;
+            if (typeof msg === "string") {
+                const codes = [
+                    "ERR_NATIVE_DENIED", "ERR_NATIVE_PATH", "ERR_NATIVE_LOAD",
+                    "ERR_NATIVE_MODULE", "ERR_NATIVE_ABI",
+                ];
+                for (let index = 0; index < codes.length; index += 1) {
+                    const code = codes[index];
+                    if (reflectApplyIntrinsic(nativeStringStartsWith, msg, [code + ": "])) {
+                        throw makeNodeError(makeError, code, msg);
+                    }
+                }
+            }
+            throw error;
+        }
+    }
+
     const processMod = {
+        dlopen: nativeDlopen,
         argv: Object.freeze(procMeta.argv.slice()),
         argv0: procMeta.argv0 ?? procMeta.argv[0] ?? "vjs",
         execPath: typeof host.processExecPath === "function"
