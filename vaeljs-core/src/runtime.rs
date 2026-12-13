@@ -836,6 +836,7 @@ pub struct RuntimeOptions {
     #[cfg(feature = "node-compat")]
     sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
     allow_native: bool,
+    allow_ffi: Option<bool>,
     node_globals: bool,
     #[cfg(feature = "npm")]
     npm_cjs: bool,
@@ -869,6 +870,7 @@ impl Default for RuntimeOptions {
             #[cfg(feature = "node-compat")]
             sea_assets: None,
             allow_native: false,
+            allow_ffi: None,
             node_globals: false,
             script_argv: None,
             #[cfg(feature = "npm")]
@@ -917,6 +919,20 @@ impl RuntimeOptions {
     #[must_use = "RuntimeOptions is a builder; use the returned value"]
     pub fn with_allow_native(mut self, allowed: bool) -> Self {
         self.allow_native = allowed;
+        self
+    }
+
+    /// Authorizes native `node:ffi` calls.
+    ///
+    /// Native FFI is enabled by default for local-only runtimes and denied when
+    /// remote module loading is configured (remote code must not receive a
+    /// native C ABI capability without an explicit grant). Passing `false`
+    /// makes every `node:ffi` entry point throw `ERR_ACCESS_DENIED`; passing
+    /// `true` restores the capability for a runtime that also loads remote
+    /// modules. This is a runtime capability decision, not a sandbox.
+    #[must_use = "RuntimeOptions is a builder; use the returned value"]
+    pub fn with_allow_ffi(mut self, allowed: bool) -> Self {
+        self.allow_ffi = Some(allowed);
         self
     }
 
@@ -1229,11 +1245,16 @@ impl RuntimeOptions {
         self
     }
 
-    /// Disables the listed `node:*`/`vael:*` built-ins for this isolate.
+    /// Blocks the given canonical built-in specifiers (for example
+    /// `node:ffi`, `node:fs`, or `vael:crypto`) for ESM import, CommonJS
+    /// `require`, `process.getBuiltinModule`, and `Vael.getBuiltInModule`.
     ///
-    /// Loader imports, `process.getBuiltinModule`, and lazy internal lookups
-    /// fail closed instead of bypassing the block.
-    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    /// This replaces any previously configured blocked list rather than
+    /// extending it; pass an empty vector to clear the list. Blocking
+    /// `node:util` also blocks its legacy `node:sys` alias. Loader imports,
+    /// `process.getBuiltinModule`, and lazy internal lookups fail closed
+    /// instead of bypassing the block.
+    #[must_use]
     pub fn with_blocked_builtins(mut self, blocked: Vec<String>) -> Self {
         self.blocked_builtins = blocked;
         self
@@ -1266,6 +1287,8 @@ pub(crate) struct ScriptArgv(pub Vec<String>);
 struct HostRuntimeConfig {
     #[cfg(feature = "native-addons")]
     allow_native: bool,
+    #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+    ffi_allowed: bool,
     /// Directory that confines `process.dlopen`, mirroring the confined
     /// CommonJS root. Only consumed by the native-addons extension.
     #[cfg(feature = "native-addons")]
@@ -1293,6 +1316,8 @@ impl Default for HostRuntimeConfig {
         Self {
             #[cfg(feature = "native-addons")]
             allow_native: false,
+            #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+            ffi_allowed: true,
             #[cfg(feature = "native-addons")]
             local_cjs_root: None,
             host_modules: Vec::new(),
@@ -1524,10 +1549,15 @@ impl Runtime {
             .remote
             .as_ref()
             .and_then(|r| r.cache_dir().map(Path::to_path_buf));
+        let ffi_allowed = options.allow_ffi.unwrap_or(options.remote.is_none());
+        #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
+        let _ = ffi_allowed;
         let remote = options.remote.map(RemoteClient::new);
         let host_config = HostRuntimeConfig {
             #[cfg(feature = "native-addons")]
             allow_native: options.allow_native,
+            #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+            ffi_allowed,
             #[cfg(feature = "native-addons")]
             local_cjs_root: {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1687,12 +1717,17 @@ impl Runtime {
             .remote
             .as_ref()
             .and_then(|r| r.cache_dir().map(Path::to_path_buf));
+        let ffi_allowed = options.allow_ffi.unwrap_or(options.remote.is_none());
+        #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
+        let _ = ffi_allowed;
         let remote = options
             .remote
             .map(|opts| RemoteClient::with_transport(opts, transport));
         let host_config = HostRuntimeConfig {
             #[cfg(feature = "native-addons")]
             allow_native: options.allow_native,
+            #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+            ffi_allowed,
             #[cfg(feature = "native-addons")]
             local_cjs_root: {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -2043,6 +2078,8 @@ impl Runtime {
             extensions.push(crate::node_compat::sqlite::vaeljs_node_sqlite::init());
             #[cfg(feature = "npm")]
             extensions.push(crate::node_compat::vaeljs_node_npm_fs::init());
+            #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+            extensions.push(crate::node_compat::vaeljs_node_ffi::init());
         }
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         if node_compat {
@@ -2303,6 +2340,16 @@ impl Runtime {
                         }
                         child_blocked
                     },
+                    {
+                        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+                        {
+                            host_config.ffi_allowed
+                        }
+                        #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
+                        {
+                            true
+                        }
+                    },
                 );
                 crate::node_compat::install(
                     js,
@@ -2314,6 +2361,8 @@ impl Runtime {
                     host_config.sea_assets.clone(),
                 )
                 .map_err(Error::NativeBuiltins)?;
+                #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+                crate::node_ffi::configure(js, host_config.ffi_allowed);
                 #[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
                 crate::node_compat::configure_sqlite(
                     js,

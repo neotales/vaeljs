@@ -99,13 +99,17 @@ Jobs:
   1. Default workspace and `vaeljs` graphs exclude stock and forked QuickJS crates
      (`rquickjs`, `rquickjs-core`, `rquickjs-sys`, `vaeljs-quickjs-sys`, `vaeljs-rquickjs-core`).
   2. `vaeljs-lite` and `vaeljs-lite-core` exclude `deno_core`, `deno_v8`, `v8`, `tokio`,
-     `hyper`, `tar`, `vaeljs-messaging-core`, and `vaeljs-lsp`, and reject graphs with
-     both `rquickjs-sys` and `vaeljs-quickjs-sys` (both emit `libquickjs.a`).
+     `hyper`, `tar`, `vaeljs-messaging-core`, `vaeljs-lsp`, and `vaeljs-napi`, and reject
+     graphs with both `rquickjs-sys` and `vaeljs-quickjs-sys` (both emit `libquickjs.a`).
+     The default native graph intentionally includes `vaeljs-ffi`/`libloading`/`libffi`
+     and `vaeljs-sqlite`/`rusqlite`/`libsqlite3-sys`;
+     `--no-default-features` and `--no-default-features --features node-compat` exclude all
+     of them, and the `wasm32` playground graph excludes them too.
   3. `vaeljs-dts` has zero normal dependencies.
   4. `vaeljs-module-policy --no-default-features` has zero normal dependencies.
-  5. `vaeljs-builtins`, `vaeljs-sqlite`, `vaeljs-lsp`, `vaeljs-node-core`, and `vaeljs-std --all-features` normal graphs exclude JS engines, `tokio`, and `hyper` (`vaeljs-dbapi` and `vaeljs-messaging-core` exclude JS engines), and `vaeljs-std --no-default-features --features crypto,os,template` excludes `neotales-ssh`.
+  5. `vaeljs-builtins`, `vaeljs-sqlite`, `vaeljs-lsp`, `vaeljs-node-core`, `vaeljs-ffi`, and `vaeljs-std --all-features` normal graphs exclude JS engines, `tokio`, and `hyper` (`vaeljs-dbapi` and `vaeljs-messaging-core` exclude JS engines), and `vaeljs-std --no-default-features --features crypto,os,template` excludes `neotales-ssh`. The workspace resolves exactly one `libloading 0.8.9`, one `libffi`, and one `libffi-sys`.
   6. `vaeljs-remote --no-default-features` and `vaeljs-npm` normal graphs exclude `ureq` and JS engines.
-  7. `vaeljs-lite-core --no-default-features` normal graph excludes `deno_ast`, `deno_core`, `deno_v8`, `v8`, `vaeljs-builtins`, `vaeljs-dts`, `vaeljs-manifest`, `vaeljs-node-core`, `vaeljs-npm`, `vaeljs-remote`, `vaeljs-sqlite`, `vaeljs-std`, `rusqlite`, and `libsqlite3-sys`.
+  7. `vaeljs-lite-core --no-default-features` normal graph excludes `deno_ast`, `deno_core`, `deno_v8`, `v8`, `vaeljs-builtins`, `vaeljs-dts`, `vaeljs-manifest`, `vaeljs-node-core`, `vaeljs-npm`, `vaeljs-remote`, `vaeljs-sqlite`, `vaeljs-std`, `vaeljs-ffi`, `libloading`, `libffi`, `rusqlite`, and `libsqlite3-sys`.
   8. Every `Cargo.lock` pins exactly one `rusqlite` and one `libsqlite3-sys`, and no stock QuickJS package or `0.15.1` residue remains.
 - **size-gate (`ubuntu-24.04`)**: Caches `~/.cargo/registry/cache` and `~/.cargo/git/db`
   (without `Swatinem/rust-cache` or `RUSTFLAGS`), populates metadata via
@@ -170,7 +174,7 @@ Jobs:
     from `origin/dev` / `origin/main`.
   - Verifies `eng/size/toolchain` matches `RUST_TOOLCHAIN` (`1.100.0`).
   - Verifies via `cargo metadata --no-deps --locked --format-version 1`, `jq`, and
-    `python3 eng/version-consistency.py --verify` that all 17 workspace packages
+    `python3 eng/version-consistency.py --verify` that all 18 workspace packages
     have `.version == "${GITHUB_REF_NAME#v}"`, consistent internal pins, and none
     have `.publish == []` (`publish = false`).
   - Generates canonical V8 and Lite TypeScript declaration trees via the zero-dep
@@ -251,7 +255,7 @@ Jobs:
 
 ## `publish-crates.yml`
 
-Tag-driven (`v*`) crates.io Trusted Publishing (OIDC) workflow for all 17
+Tag-driven (`v*`) crates.io Trusted Publishing (OIDC) workflow for all 18
 workspace crates in canonical topological order. Workflow-level permissions are
 strictly `contents: read`; `workflow_dispatch` runs only the read-only `check`
 job (dry-run preflight) and never publishes. Runs with `CARGO_INCREMENTAL: "0"`,
@@ -262,7 +266,7 @@ Jobs:
   - Verifies `eng/size/toolchain` matches `RUST_TOOLCHAIN` (`1.100.0`).
   - Runs `cargo fmt --all -- --check`, `python3 eng/version-consistency.py --verify`,
     `python3 eng/package-preflight.py --self-test`, and `python3 eng/package-preflight.py`
-    (dry-run preflight classifier across all 17 crates).
+    (dry-run preflight classifier across all 18 crates).
 - **version (`if: startsWith(github.ref, 'refs/tags/v')`, `ubuntu-24.04`)**:
   - Verifies annotated tag (`git cat-file -t == tag`), branch ancestry on
     `origin/dev` or `origin/main`, `python3 eng/version-consistency.py --verify`,

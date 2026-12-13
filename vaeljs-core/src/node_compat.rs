@@ -19,6 +19,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use std::time::{Duration, SystemTime};
 
+#[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+use crate::node_ffi::{
+    op_node_ffi_call, op_node_ffi_callback_check, op_node_ffi_callback_ref,
+    op_node_ffi_callback_unref, op_node_ffi_check_access, op_node_ffi_close,
+    op_node_ffi_export_bytes, op_node_ffi_get_raw_pointer, op_node_ffi_open, op_node_ffi_read,
+    op_node_ffi_register_callback, op_node_ffi_suffix, op_node_ffi_symbol,
+    op_node_ffi_to_array_buffer, op_node_ffi_to_string, op_node_ffi_unregister_callback,
+    op_node_ffi_write,
+};
 use crate::node_vm::{op_node_vm_check, op_node_vm_compile_function, op_node_vm_run};
 use deno_core::ExternalOpsTracker;
 use deno_core::FastStaticString;
@@ -5621,6 +5630,37 @@ deno_core::extension!(
     docs = "Private host ops for the read-only npm mount in node:fs."
 );
 
+// Native `node:ffi` host ops.
+//
+// This is a separate extension so `--no-default-features --features
+// node-compat` (without `node-ffi`) keeps a stable op set: the
+// `deno_core::extension!` macro cannot mix feature-gated ops with the main
+// `vaeljs_node_compat` list without an `E0308` signature mismatch.
+#[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+deno_core::extension!(
+    vaeljs_node_ffi,
+    ops = [
+        op_node_ffi_suffix,
+        op_node_ffi_check_access,
+        op_node_ffi_open,
+        op_node_ffi_close,
+        op_node_ffi_symbol,
+        op_node_ffi_call,
+        op_node_ffi_read,
+        op_node_ffi_write,
+        op_node_ffi_export_bytes,
+        op_node_ffi_to_string,
+        op_node_ffi_to_array_buffer,
+        op_node_ffi_get_raw_pointer,
+        op_node_ffi_register_callback,
+        op_node_ffi_unregister_callback,
+        op_node_ffi_callback_check,
+        op_node_ffi_callback_ref,
+        op_node_ffi_callback_unref,
+    ],
+    docs = "Private host ops for native FFI behind node:ffi."
+);
+
 const PATH_EXPORTS: &[FastStaticString] = &[
     ascii_str!("sep"),
     ascii_str!("delimiter"),
@@ -6486,6 +6526,45 @@ const REPL_EXPORTS: &[FastStaticString] = &[
     ascii_str!("isValidSyntax"),
 ];
 
+#[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+const FFI_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("DynamicLibrary"),
+    ascii_str!("dlopen"),
+    ascii_str!("dlclose"),
+    ascii_str!("dlsym"),
+    ascii_str!("exportArrayBuffer"),
+    ascii_str!("exportArrayBufferView"),
+    ascii_str!("exportString"),
+    ascii_str!("exportBuffer"),
+    ascii_str!("getInt8"),
+    ascii_str!("getUint8"),
+    ascii_str!("getInt16"),
+    ascii_str!("getUint16"),
+    ascii_str!("getInt32"),
+    ascii_str!("getUint32"),
+    ascii_str!("getInt64"),
+    ascii_str!("getUint64"),
+    ascii_str!("getFloat32"),
+    ascii_str!("getFloat64"),
+    ascii_str!("getCurrentEventLoop"),
+    ascii_str!("getRawPointer"),
+    ascii_str!("setInt8"),
+    ascii_str!("setUint8"),
+    ascii_str!("setInt16"),
+    ascii_str!("setUint16"),
+    ascii_str!("setInt32"),
+    ascii_str!("setUint32"),
+    ascii_str!("setInt64"),
+    ascii_str!("setUint64"),
+    ascii_str!("setFloat32"),
+    ascii_str!("setFloat64"),
+    ascii_str!("suffix"),
+    ascii_str!("toString"),
+    ascii_str!("toArrayBuffer"),
+    ascii_str!("toBuffer"),
+    ascii_str!("types"),
+];
+
 const WORKER_THREADS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("BroadcastChannel"),
     ascii_str!("MessageChannel"),
@@ -6563,6 +6642,8 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     #[cfg(feature = "node-sqlite")]
     ("node:sqlite", SQLITE_EXPORTS),
     ("node:sea", SEA_EXPORTS),
+    #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+    ("node:ffi", FFI_EXPORTS),
     ("node:worker_threads", WORKER_THREADS_EXPORTS),
 ];
 
@@ -6575,6 +6656,10 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
             format!(
                 r#"(() => {{
     const ops = Deno.core.ops;
+    const blockedBuiltins = globalThis.__vaelBlockedBuiltins || [];
+    const ffiEnabled = globalThis.__vaelFfiEnabled === true;
+    delete globalThis.__vaelBlockedBuiltins;
+    delete globalThis.__vaelFfiEnabled;
     const refOpPromise = Deno.core.refOpPromise;
     const unrefOpPromise = Deno.core.unrefOpPromise;
     const isSab = Deno.core.isSharedArrayBuffer;
@@ -6851,7 +6936,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
 
     const host = {{
         isV8: true,
-        blockedBuiltins: globalThis.__vaelBlockedBuiltins ?? null,
+        blockedBuiltins: blockedBuiltins,
         nodeTestManaged: ops.op_node_test_managed,
         nodeTestOnEntryDone: ops.op_node_test_on_entry_done,
         nodeTestRegister: ((vael, options) => (name, fn) =>
@@ -7258,6 +7343,25 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         webFetchCancel: (requestId) => ops.op_node_web_fetch_cancel(requestId),
         {cjs_hook}
     }};
+    if (ffiEnabled && typeof ops.op_node_ffi_open === "function") {{
+        host.ffiCheckAccess = ops.op_node_ffi_check_access;
+        host.ffiSuffix = ops.op_node_ffi_suffix;
+        host.ffiOpen = ops.op_node_ffi_open;
+        host.ffiClose = ops.op_node_ffi_close;
+        host.ffiSymbol = ops.op_node_ffi_symbol;
+        host.ffiCall = ops.op_node_ffi_call;
+        host.ffiRead = ops.op_node_ffi_read;
+        host.ffiWrite = ops.op_node_ffi_write;
+        host.ffiExportBytes = ops.op_node_ffi_export_bytes;
+        host.ffiToString = ops.op_node_ffi_to_string;
+        host.ffiToArrayBuffer = ops.op_node_ffi_to_array_buffer;
+        host.ffiGetRawPointer = ops.op_node_ffi_get_raw_pointer;
+        host.ffiRegisterCallback = ops.op_node_ffi_register_callback;
+        host.ffiUnregisterCallback = ops.op_node_ffi_unregister_callback;
+        host.ffiRefCallbackCheck = ops.op_node_ffi_callback_check;
+        host.ffiRefCallback = ops.op_node_ffi_callback_ref;
+        host.ffiUnrefCallback = ops.op_node_ffi_callback_unref;
+    }}
     Object.setPrototypeOf(host, null);
     // Keep optional extension points own and inert; consumers capture these
     // values during factory initialization rather than probing the record later.
@@ -7414,13 +7518,16 @@ pub(crate) fn install(
         .borrow_mut()
         .put(SeaRuntimeState::new(sea_assets));
     let allow_web_crypto = !blocked_builtins.iter().any(|name| name == "vael:crypto");
+    let ffi_enabled = !blocked_builtins.iter().any(|name| name == "node:ffi");
     let blocked_json =
         serde_json::to_string(blocked_builtins).map_err(|error| error.to_string())?;
     js.execute_script(
-        "<vaeljs:blocked-builtins>",
-        format!("globalThis.__vaelBlockedBuiltins = {blocked_json};"),
+        "<vaeljs:node-policy>",
+        format!(
+            "globalThis.__vaelFfiEnabled = {ffi_enabled}; globalThis.__vaelBlockedBuiltins = {blocked_json};"
+        ),
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|err| err.to_string())?;
     let modules_val = js
         .execute_script("<vaeljs:node>", build_v8_node_bootstrap(allow_web_crypto))
         .map_err(|err| err.to_string())?;
@@ -7658,6 +7765,10 @@ pub(crate) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
     }
     #[cfg(not(feature = "node-http2"))]
     if specifier == "node:http2" {
+        return None;
+    }
+    #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
+    if specifier == "node:ffi" {
         return None;
     }
     vaeljs_node_core::canonical::SUPPORTED_NODE_MODULES

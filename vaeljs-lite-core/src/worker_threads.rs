@@ -1981,6 +1981,8 @@ pub(crate) struct WorkerPolicy {
     entry_policy: WorkerEntryPolicy,
     /// Shipped built-in specifiers overridden in an ancestor runtime.
     blocked_builtins: Vec<String>,
+    /// Native FFI capability inherited by this worker's runtime.
+    ffi_allowed: bool,
 }
 
 impl WorkerPolicy {
@@ -2005,7 +2007,15 @@ impl WorkerPolicy {
             node_globals,
             entry_policy,
             blocked_builtins,
+            ffi_allowed: true,
         }
+    }
+
+    /// Sets the inherited native FFI capability.
+    #[must_use]
+    pub(crate) fn with_ffi_allowed(mut self, allowed: bool) -> Self {
+        self.ffi_allowed = allowed;
+        self
     }
 
     /// Derives this spawn's policy from the immediate parent.
@@ -2027,6 +2037,7 @@ impl WorkerPolicy {
             node_globals: self.node_globals,
             entry_policy: self.entry_policy,
             blocked_builtins: self.blocked_builtins.clone(),
+            ffi_allowed: self.ffi_allowed,
         }
     }
 }
@@ -3622,7 +3633,8 @@ fn run_worker_thread(record: &Arc<WorkerRecord>, role: Arc<WorkerRuntimeRole>, e
         .with_worker_entry_policy(policy.entry_policy)
         .with_blocked_builtins(policy.blocked_builtins.clone())
         .with_worker_role(Arc::clone(&role))
-        .with_worker_termination(Arc::clone(&record.terminate));
+        .with_worker_termination(Arc::clone(&record.terminate))
+        .with_allow_ffi(policy.ffi_allowed);
     if let Some(bytes) = policy.max_stack_size {
         options = options.with_max_stack_size(bytes);
     }

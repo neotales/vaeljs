@@ -33,6 +33,7 @@
     feature = "vael-uuid",
     feature = "vael-win32",
     feature = "node-compat",
+    feature = "node-ffi",
     feature = "node-sqlite"
 ))]
 
@@ -249,6 +250,7 @@ const nodeList = [
     "node:test/reporters",
     "node:sqlite",
     "node:sea",
+    ...(process.getBuiltinModule("node:ffi") ? ["node:ffi"] : []),
     "node:repl",
     "node:worker_threads",
     "node:zlib",

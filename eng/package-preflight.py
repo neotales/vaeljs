@@ -20,7 +20,7 @@ import time
 import tomllib
 from typing import Any
 
-# Canonical 17-crate topological publish order (normal, build, and versioned dev deps).
+# Canonical 18-crate topological publish order (normal, build, and versioned dev deps).
 PACKAGES: tuple[str, ...] = (
     "vaeljs-module-policy",
     "vaeljs-dts",
@@ -34,6 +34,7 @@ PACKAGES: tuple[str, ...] = (
     "vaeljs-remote",
     "vaeljs-lsp",
     "vaeljs-npm",
+    "vaeljs-ffi",
     "vaeljs-lite-core",
     "vaeljs-lite",
     "vaeljs-napi",
@@ -480,7 +481,7 @@ def check_crate_include_paths(crate_dir: pathlib.Path) -> list[str]:
 
 
 def publishable_crate_dirs(root: pathlib.Path) -> tuple[dict[str, pathlib.Path], list[str]]:
-    """Map each of the 17 publishable crates to its package directory."""
+    """Map each of the 18 publishable crates to its package directory."""
     cmd = [
         "cargo",
         "metadata",
@@ -530,7 +531,7 @@ def check_workspace_include_paths(root: pathlib.Path) -> list[str]:
 
 
 def run_include_path_preflight(root: pathlib.Path) -> int:
-    """Static include-path check for all 17 crates. Runs before `cargo publish --dry-run`."""
+    """Static include-path check for all 18 crates. Runs before `cargo publish --dry-run`."""
     dirs, lookup_errors = publishable_crate_dirs(root)
     if lookup_errors:
         print("ERROR: include path check could not locate crates:", file=sys.stderr)
@@ -1016,7 +1017,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Canonical publish order, preflight dry-run, and error classifier for vaeljs crates."
     )
-    parser.add_argument("--list-packages", action="store_true", help="Print the 17 crates in topological order.")
+    parser.add_argument("--list-packages", action="store_true", help="Print the 18 crates in topological order.")
     parser.add_argument("--check-order", action="store_true", help="Verify PACKAGES matches topological order.")
     parser.add_argument("--classify", metavar="FILE", type=pathlib.Path, help="Classify captured cargo publish log.")
     parser.add_argument("--package", help="Package name (required with --classify).")

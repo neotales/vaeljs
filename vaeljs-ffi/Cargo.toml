@@ -1,0 +1,19 @@
+[package]
+name = "vaeljs-ffi"
+description = "Safe native FFI backend for node:ffi on VaelJS native runtimes"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["ffi", "libffi", "nodejs", "native", "bindings"]
+categories = ["api-bindings", "development-tools::ffi"]
+include = ["src/**/*", "tests/**/*", "README.md", "LICENSE.md", "Cargo.toml"]
+
+[dependencies]
+libloading = "=0.8.9"
+libffi = "=5.3.0"

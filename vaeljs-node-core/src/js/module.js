@@ -65,6 +65,7 @@
     const builtinModuleSet = new Set(builtinModuleList);
     const prefixOnlyBuiltins = new Set(["node:sea", "node:test", "node:test/reporters"]);
     if (typeof host.sqlite === "function") prefixOnlyBuiltins.add("node:sqlite");
+    if (typeof host.ffiOpen === "function") prefixOnlyBuiltins.add("node:ffi");
     const builtinModulesFrozen = Object.freeze(builtinModuleList.concat([...prefixOnlyBuiltins]).sort());
 
     function isBuiltinFn(id) {

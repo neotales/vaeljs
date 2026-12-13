@@ -2148,6 +2148,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libffi"
+version = "5.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35c640a983039b35eb10c3123f10c3747f644118421102bb7eedf7366e941034"
+dependencies = [
+ "libc",
+ "libffi-sys",
+]
+
+[[package]]
+name = "libffi-sys"
+version = "4.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "319a4103987f73e2c7416271ccd709713b59725e32e4c5fef6acdfa3a4bc733c"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "libloading"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5119,6 +5138,7 @@ dependencies = [
  "vaeljs-builtins",
  "vaeljs-dbapi",
  "vaeljs-dts",
+ "vaeljs-ffi",
  "vaeljs-manifest",
  "vaeljs-messaging-core",
  "vaeljs-module-policy",
@@ -5158,6 +5178,14 @@ dependencies = [
 [[package]]
 name = "vaeljs-dts"
 version = "0.0.0-alpha.16"
+
+[[package]]
+name = "vaeljs-ffi"
+version = "0.0.0-alpha.16"
+dependencies = [
+ "libffi",
+ "libloading",
+]
 
 [[package]]
 name = "vaeljs-lite"
@@ -5201,6 +5229,7 @@ dependencies = [
  "vaeljs-builtins",
  "vaeljs-dbapi",
  "vaeljs-dts",
+ "vaeljs-ffi",
  "vaeljs-manifest",
  "vaeljs-module-policy",
  "vaeljs-node-core",

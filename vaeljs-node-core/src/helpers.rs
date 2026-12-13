@@ -108,6 +108,8 @@ macro_rules! build_node_compat_factory {
             "\n",
             include_str!("js/sqlite.js"),
             "\n",
+            include_str!("js/ffi.js"),
+            "\n",
             include_str!("js/web_fetch.js"),
             "\n",
             "const dgramSubscribeAbort = webFetchExports.subscribeSocketAbort;\n",
@@ -156,6 +158,7 @@ macro_rules! build_node_compat_factory {
         "node:sea": seaMod,
     };
     if (sqliteMod !== undefined) result["node:sqlite"] = sqliteMod;
+    if (ffiMod !== null) result["node:ffi"] = ffiMod;
     if (vmMod !== undefined) result["node:vm"] = vmMod;
     if (dgramMod !== undefined) result["node:dgram"] = dgramMod;
     if (hasFsPromises) {
@@ -353,7 +356,8 @@ macro_rules! lazy_group_factory {
         scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
         stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
         stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim,
-        stringReplace, stringReplaceAll, bootStringCharCodeAt, bootDecodeURIComponent, reflectOwnKeys,
+        stringToLowerCase, stringReplace, stringReplaceAll, bootStringCharCodeAt,
+        bootDecodeURIComponent, reflectOwnKeys,
         NativeWeakRef, weakRefDeref, NativeFinalizationRegistry,
         finalizationRegister, finalizationUnregister,
         timersMod, toBuffer, toBytes, typedArrayProto, typedArraySet, typedArraySubarray,
@@ -478,6 +482,9 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     lazySpecToGroup["node:sea"] = "sea";
     if (typeof host.vmCheck === "function") lazySpecToGroup["node:repl"] = "repl";
     if (typeof host.sqlite === "function") lazySpecToGroup["node:sqlite"] = "sqlite";
+    if (typeof host.ffiOpen === "function" && !isBlockedBuiltin("node:ffi")) {
+        lazySpecToGroup["node:ffi"] = "ffi";
+    }
     lazySpecToGroup["node:readline"] = "readline";
     lazySpecToGroup["node:readline/promises"] = "readline";
     lazySpecToGroup["node:zlib"] = "zlib";
@@ -569,7 +576,8 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
         stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
         stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim,
-        stringReplace, stringReplaceAll, bootStringCharCodeAt, bootDecodeURIComponent, reflectOwnKeys,
+        stringToLowerCase, stringReplace, stringReplaceAll, bootStringCharCodeAt,
+        bootDecodeURIComponent, reflectOwnKeys,
         NativeWeakRef, weakRefDeref, NativeFinalizationRegistry,
         finalizationRegister, finalizationUnregister,
         timersMod, toBuffer, toBytes, typedArrayProto, typedArraySet, typedArraySubarray,
@@ -650,6 +658,9 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         const prefixed = reflectApplyIntrinsic(startsWithIntrinsic, specifier, ["node:"]);
         if (!prefixed && nodeBuiltinNeedsPrefix(specifier)) return undefined;
         const key = prefixed ? specifier : "node:" + specifier;
+        // `blocked_builtins` applies to this surface too, not just ESM import,
+        // CJS require, and `Vael.getBuiltInModule`.
+        if (isBlockedBuiltin(key)) return undefined;
         if (isBlockedNodeBuiltin(key)) return undefined;
         if (isBuiltinBlocked(key)) return undefined;
         if (key === "node:sys" && isBlockedNodeBuiltin("node:util")) return undefined;
@@ -857,6 +868,12 @@ const LAZY_GROUP_SQLITE_SOURCE: &str = lazy_group_factory!(
     r#"{ modules: { "node:sqlite": sqliteMod } }"#
 );
 
+const LAZY_GROUP_FFI_SOURCE: &str = lazy_group_factory!(
+    "",
+    include_str!("js/ffi.js"),
+    r#"{ modules: (() => { const m = {}; if (ffiMod !== null) m["node:ffi"] = ffiMod; return m; })() }"#
+);
+
 const LAZY_GROUP_SEA_SOURCE: &str = lazy_group_factory!(
     "",
     include_str!("js/sea.js"),
@@ -975,6 +992,7 @@ pub fn lazy_node_group_source(group: &str, is_v8: bool) -> Option<&'static str> 
         "sea" => Some(LAZY_GROUP_SEA_SOURCE),
         "repl" if is_v8 || cfg!(not(target_arch = "wasm32")) => Some(LAZY_GROUP_REPL_SOURCE),
         "sqlite" => Some(LAZY_GROUP_SQLITE_SOURCE),
+        "ffi" => Some(LAZY_GROUP_FFI_SOURCE),
         "readline" => Some(LAZY_GROUP_READLINE_SOURCE),
         "zlib" => Some(LAZY_GROUP_ZLIB_SOURCE),
         "tty" => Some(LAZY_GROUP_TTY_SOURCE),

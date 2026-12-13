@@ -37,21 +37,39 @@ strictEqual(typeof timersPromisesMod.setTimeout, "function");
     } else {
         ""
     };
-    let timers_dyn = if cfg!(feature = "timers") {
-        r#"
-all.push("node:timers", "node:timers/promises");
-"#
+    let ffi_import = if cfg!(all(feature = "node-ffi", not(target_arch = "wasm32"))) {
+        r#"all.push("node:ffi");"#
     } else {
-        r#"
-for (const disabledTimer of ["node:timers", "node:timers/promises"]) {
+        ""
+    };
+    let ffi_count = usize::from(cfg!(all(feature = "node-ffi", not(target_arch = "wasm32"))));
+    let sqlite_count = usize::from(cfg!(feature = "node-sqlite"));
+    // Base list below (49 modules), plus two `timers` modules, one
+    // `node:sqlite` module, and one `node:ffi` module when those features
+    // are enabled. `node:sea`/`node:repl` are already in the base pushes.
+    let expected_len = 49 + 2 * usize::from(cfg!(feature = "timers")) + sqlite_count + ffi_count;
+    let pre_ffi_len = expected_len - ffi_count;
+    let timers_dyn = if cfg!(feature = "timers") {
+        format!(
+            r#"
+all.push("node:timers", "node:timers/promises");
+strictEqual(all.length, {pre_ffi_len});
+"#
+        )
+    } else {
+        format!(
+            r#"
+for (const disabledTimer of ["node:timers", "node:timers/promises"]) {{
     let loaded = false;
-    try {
+    try {{
         await import(disabledTimer);
         loaded = true;
-    } catch {}
-    strictEqual(loaded, false, `${disabledTimer} must be rejected without timers feature`);
-}
+    }} catch {{}}
+    strictEqual(loaded, false, `${{disabledTimer}} must be rejected without timers feature`);
+}}
+strictEqual(all.length, {pre_ffi_len});
 "#
+        )
     };
     let sqlite_dyn = if cfg!(feature = "node-sqlite") {
         r#"
@@ -69,10 +87,6 @@ all.push("node:sqlite");
 }
 "#
     };
-    // Base list below, plus two `timers` modules, one `node:sqlite` module,
-    // and `node:sea`/`node:repl`.
-    let expected_len =
-        49 + 2 * usize::from(cfg!(feature = "timers")) + usize::from(cfg!(feature = "node-sqlite"));
     let script = format!(
         r#"
 import assertDefault, {{ strictEqual }} from "node:assert";
@@ -187,6 +201,7 @@ all.push("node:sea", "node:repl");
 all.push("node:worker_threads", "node:dgram");
 all.push("node:net", "node:tls", "node:dns", "node:dns/promises", "node:http", "node:https", "node:http2");
 {timers_dyn}
+{ffi_import}
 strictEqual(all.length, {expected_len});
 for (const spec of all) {{
     const ns = await import(spec);
