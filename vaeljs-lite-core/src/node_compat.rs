@@ -781,6 +781,17 @@ const READLINE_EXPORTS: &[&str] = &[
     "promises",
 ];
 const READLINE_PROMISES_EXPORTS: &[&str] = &["Interface", "Readline", "createInterface"];
+#[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+const QUIC_EXPORTS: &[&str] = &[
+    "connect",
+    "listen",
+    "listEndpoints",
+    "QuicEndpoint",
+    "QuicSession",
+    "QuicStream",
+    "QuicError",
+    "constants",
+];
 const SEA_EXPORTS: &[&str] = &[
     "isSea",
     "getAsset",
@@ -1031,6 +1042,8 @@ pub(super) struct NodeCompatState {
     pub(super) readline: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) readline_promises: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) sea: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+    pub(super) quic: RefCell<Option<Persistent<Object<'static>>>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) repl: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) async_hooks: Persistent<Object<'static>>,
@@ -7119,6 +7132,7 @@ pub(super) fn install<'js>(
     force_tty: Option<bool>,
     memory_limit: Option<usize>,
     allow_web_crypto: bool,
+    blocked_builtins: &[String],
     sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
     enable_cjs: bool,
     #[cfg(not(target_arch = "wasm32"))] worker_install: Option<
@@ -7165,6 +7179,8 @@ pub(super) fn install<'js>(
         crate::node_vm::install(ctx, &host, vm)?;
         crate::node_dgram::install(ctx, &host, reactor)?;
         crate::node_net_tls_dns::install(ctx, &host, reactor, memory_limit)?;
+        #[cfg(feature = "node-quic")]
+        crate::node_quic::install(ctx, &host, reactor)?;
     }
     host.set(
         "nodeTestRegister",
@@ -8256,6 +8272,14 @@ pub(super) fn install<'js>(
         let web = crate::web_platform::install(ctx, allow_web_crypto)?;
         factory.call((host, load_group, web))?
     };
+    if !blocked_builtins.is_empty() {
+        let setter: Function<'js> = root.get("__vaelSetBlockedBuiltins")?;
+        let list = rquickjs::Array::new(ctx.clone())?;
+        for (index, specifier) in blocked_builtins.iter().enumerate() {
+            list.set(index, rquickjs::String::from_str(ctx.clone(), specifier)?)?;
+        }
+        setter.call::<_, ()>((list,))?;
+    }
 
     let get_mod = |key: &str| -> Result<Persistent<Object<'static>>> {
         let obj: Object<'js> = root.get(key)?;
@@ -8330,6 +8354,8 @@ pub(super) fn install<'js>(
         readline: RefCell::new(None),
         readline_promises: RefCell::new(None),
         sea: RefCell::new(None),
+        #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+        quic: RefCell::new(None),
         #[cfg(not(target_arch = "wasm32"))]
         repl: RefCell::new(None),
         async_hooks: get_mod("node:async_hooks")?,
@@ -8712,6 +8738,8 @@ lazy_node_module_def!(
     readline_promises
 );
 lazy_node_module_def!(NodeSeaModule, "node:sea", SEA_EXPORTS, sea);
+#[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+lazy_node_module_def!(NodeQuicModule, "node:quic", QUIC_EXPORTS, quic);
 #[cfg(not(target_arch = "wasm32"))]
 lazy_node_module_def!(NodeReplModule, "node:repl", REPL_EXPORTS, repl);
 node_module_def!(NodeAsyncHooksModule, ASYNC_HOOKS_EXPORTS, async_hooks);
@@ -8824,6 +8852,8 @@ pub(super) fn declare_module<'js>(
             Module::declare_def::<NodeReadlinePromisesModule, _>(ctx.clone(), canonical)
         }
         "node:sea" => Module::declare_def::<NodeSeaModule, _>(ctx.clone(), canonical),
+        #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+        "node:quic" => Module::declare_def::<NodeQuicModule, _>(ctx.clone(), canonical),
         #[cfg(not(target_arch = "wasm32"))]
         "node:repl" => Module::declare_def::<NodeReplModule, _>(ctx.clone(), canonical),
         "node:async_hooks" => {

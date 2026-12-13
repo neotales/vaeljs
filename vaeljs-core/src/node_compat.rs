@@ -6213,6 +6213,18 @@ const MODULE_EXPORTS: &[FastStaticString] = &[
 
 const DGRAM_EXPORTS: &[FastStaticString] = &[ascii_str!("createSocket"), ascii_str!("Socket")];
 
+#[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+const QUIC_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("connect"),
+    ascii_str!("listen"),
+    ascii_str!("listEndpoints"),
+    ascii_str!("QuicEndpoint"),
+    ascii_str!("QuicSession"),
+    ascii_str!("QuicStream"),
+    ascii_str!("QuicError"),
+    ascii_str!("constants"),
+];
+
 const NET_EXPORTS: &[FastStaticString] = &[
     ascii_str!("SocketAddress"),
     ascii_str!("BlockList"),
@@ -6529,6 +6541,8 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     #[cfg(feature = "vael-db")]
     ("node:sqlite", SQLITE_EXPORTS),
     ("node:sea", SEA_EXPORTS),
+    #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+    ("node:quic", QUIC_EXPORTS),
     ("node:worker_threads", WORKER_THREADS_EXPORTS),
 ];
 
@@ -6829,6 +6843,24 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
             const asset = ops.op_node_sea_get_raw_asset(key);
             return asset.found ? asset.bytes : null;
         }},
+        hasQuic: {quic_enabled},
+        quicListen: {quic_enabled} ? (options) => ops.op_node_quic_listen(options) : undefined,
+        quicListenOn: {quic_enabled} ? (id, options) => ops.op_node_quic_listen_on(id, options) : undefined,
+        quicConnect: {quic_enabled} ? (address, options) => ops.op_node_quic_connect(address, options) : undefined,
+        quicConnectOn: {quic_enabled} ? (id, address, options) => ops.op_node_quic_connect_on(id, address, options) : undefined,
+        quicEvent: {quic_enabled} ? (id) => ops.op_node_quic_event(id) : undefined,
+        quicOpenStream: {quic_enabled} ? (id, bidi) => ops.op_node_quic_open_stream(id, bidi) : undefined,
+        quicWrite: {quic_enabled} ? (id, stream, data) => ops.op_node_quic_write(id, stream, data) : undefined,
+        quicEnd: {quic_enabled} ? (id, stream) => ops.op_node_quic_end(id, stream) : undefined,
+        quicRead: {quic_enabled} ? (id, stream, max) => ops.op_node_quic_read(id, stream, max) : undefined,
+        quicReset: {quic_enabled} ? (id, stream, code) => ops.op_node_quic_reset(id, stream, code) : undefined,
+        quicStopSending: {quic_enabled} ? (id, stream, code) => ops.op_node_quic_stop_sending(id, stream, code) : undefined,
+        quicSendDatagram: {quic_enabled} ? (id, data) => ops.op_node_quic_send_datagram(id, data) : undefined,
+        quicSessionClose: {quic_enabled} ? (id, code, reason) => ops.op_node_quic_session_close(id, code, reason) : undefined,
+        quicSessionDestroy: {quic_enabled} ? (id) => ops.op_node_quic_session_destroy(id) : undefined,
+        quicEndpointClose: {quic_enabled} ? (id) => ops.op_node_quic_endpoint_close(id) : undefined,
+        quicEndpointDestroy: {quic_enabled} ? (id) => ops.op_node_quic_endpoint_destroy(id) : undefined,
+        quicStats: {quic_enabled} ? (id, session) => ops.op_node_quic_stats(id, session) : undefined,
         v8Spaces: ops.op_node_v8_spaces,
         v8Code: ops.op_node_v8_code,
         v8Writer: ops.op_node_v8_writer,
@@ -7284,7 +7316,11 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
 "#,
                 factory = vaeljs_node_core::NODE_COMPAT_CORE_FACTORY_SOURCE,
                 web_platform = crate::web_platform::bootstrap(allow_web_crypto),
-                cjs_hook = ""
+                cjs_hook = "",
+                quic_enabled = cfg!(all(
+                    feature = "node-quic",
+                    not(target_arch = "wasm32")
+                ))
             )
             .into_boxed_str(),
         )
@@ -7387,6 +7423,15 @@ pub(crate) fn install(
         global
             .set(scope, bootstrap_key.into(), root_val)
             .ok_or_else(|| "cannot install node compat bootstrap global".to_owned())?;
+    }
+    if !blocked_builtins.is_empty() {
+        let list = serde_json::to_string(blocked_builtins)
+            .map_err(|error| format!("cannot encode blocked builtins: {error}"))?;
+        js.execute_script(
+            "<vaeljs:node-blocked>",
+            format!("globalThis.{NODE_BOOTSTRAP_GLOBAL}.__vaelSetBlockedBuiltins({list});"),
+        )
+        .map_err(|error| error.to_string())?;
     }
 
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]

@@ -24,7 +24,7 @@ native-addons = ["node-compat", "dep:vaeljs-napi"]
 # under `vael-slices`, so it is not embedded in a disabled binary. Features are
 # additive and unify across the dependency graph; this is surface selection,
 # not a sandbox.
-default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-keepass", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-slices", "vael-strings", "vael-template", "vael-unix", "vael-win32", "node-compat", "node-http2", "npm"]
+default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-keepass", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-slices", "vael-strings", "vael-template", "vael-unix", "vael-win32", "node-compat", "node-http2", "node-quic", "npm"]
 # The shared `vael:ansi` module backed by `vaeljs-builtins/ansi`.
 vael-ansi = ["vaeljs-builtins/ansi"]
 # The `vael:archive` hardened archive module (`tar`, `tar.gz`, `tar.zst`, `zip`)
@@ -122,6 +122,10 @@ node-compat = [
 # `node-compat` (the JS module is registered only there) and is absent from
 # wasm builds. Default builds enable it; `--no-default-features` omits it.
 node-http2 = ["node-compat", "dep:bytes", "dep:h2", "dep:http", "dep:url"]
+# Transport-only Phase 1 `node:quic` on the shared sans-I/O engine. Native
+# V8 builds enable it by default; `wasm32` and `--no-default-features` omit
+# `quinn-proto` entirely. The engine keeps zero Tokio and zero `quinn-udp`.
+node-quic = ["node-compat", "vaeljs-node-core?/node-quic"]
 # Opt-outable `npm:` and `package.json` CAS-backed module resolution.
 npm = ["dep:vaeljs-npm", "cjs-exports"]
 # Static CommonJS named-export walk. Facade rendering does not need it, so

@@ -301,8 +301,12 @@ fn canonical_supported_and_bare_node_modules() {
     assert!(!is_known_bare_node_module("./fs"));
     assert!(!is_known_bare_node_module("lodash"));
 
-    assert_eq!(SUPPORTED_NODE_MODULES.len(), 52);
-    assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 51);
+    let quic = usize::from(cfg!(all(
+        feature = "node-quic",
+        not(target_arch = "wasm32")
+    )));
+    assert_eq!(SUPPORTED_NODE_MODULES.len(), 52 + quic);
+    assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 51 + quic);
     for spec in ["node:sea", "node:repl"] {
         assert!(is_supported_node_module(spec));
         assert!(is_supported_lite_node_module(spec));

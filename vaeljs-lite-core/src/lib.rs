@@ -154,6 +154,8 @@ mod node_compat;
 mod node_dgram;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
 mod node_net_tls_dns;
+#[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+mod node_quic;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
 mod node_vm;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]

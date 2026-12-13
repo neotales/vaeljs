@@ -4,122 +4,143 @@
 //! and [`is_known_bare_node_module`] to guarantee that bare Node module names
 //! (such as `"fs"` or `"path"`) are never silently aliased to `vael:*` modules.
 
+macro_rules! node_module_list {
+    ($($extra:expr),* $(,)?) => {
+        &[
+            "node:path",
+            "node:path/posix",
+            "node:path/win32",
+            "node:os",
+            "node:fs",
+            "node:fs/promises",
+            "node:process",
+            "node:child_process",
+            "node:url",
+            "node:buffer",
+            "node:crypto",
+            "node:events",
+            "node:util",
+            "node:sys",
+            "node:util/types",
+            "node:assert",
+            "node:assert/strict",
+            "node:timers",
+            "node:timers/promises",
+            "node:stream",
+            "node:stream/promises",
+            "node:stream/web",
+            "node:stream/consumers",
+            "node:string_decoder",
+            "node:querystring",
+            "node:zlib",
+            "node:diagnostics_channel",
+            "node:perf_hooks",
+            "node:tty",
+            "node:module",
+            "node:console",
+            "node:dgram",
+            "node:net",
+            "node:tls",
+            "node:http",
+            "node:https",
+            "node:http2",
+            "node:dns",
+            "node:dns/promises",
+            "node:readline",
+            "node:readline/promises",
+            "node:async_hooks",
+            "node:constants",
+            "node:v8",
+            "node:vm",
+            "node:punycode",
+            "node:test",
+            "node:test/reporters",
+            "node:sqlite",
+            "node:sea",
+            "node:repl",
+            "node:worker_threads",
+            $($extra,)*
+        ]
+    };
+}
+
+macro_rules! lite_node_module_list {
+    ($($extra:expr),* $(,)?) => {
+        &[
+            "node:net",
+            "node:tls",
+            "node:http",
+            "node:https",
+            "node:http2",
+            "node:dns",
+            "node:dns/promises",
+            "node:path",
+            "node:path/posix",
+            "node:path/win32",
+            "node:os",
+            "node:fs",
+            "node:fs/promises",
+            "node:process",
+            "node:child_process",
+            "node:url",
+            "node:buffer",
+            "node:crypto",
+            "node:events",
+            "node:util",
+            "node:sys",
+            "node:util/types",
+            "node:assert",
+            "node:assert/strict",
+            "node:timers",
+            "node:timers/promises",
+            "node:stream",
+            "node:stream/promises",
+            "node:stream/web",
+            "node:stream/consumers",
+            "node:string_decoder",
+            "node:querystring",
+            "node:zlib",
+            "node:diagnostics_channel",
+            "node:perf_hooks",
+            "node:tty",
+            "node:module",
+            "node:console",
+            "node:dgram",
+            "node:readline",
+            "node:readline/promises",
+            "node:async_hooks",
+            "node:constants",
+            "node:v8",
+            "node:vm",
+            "node:punycode",
+            "node:test",
+            "node:test/reporters",
+            "node:sea",
+            "node:repl",
+            "node:worker_threads",
+            $($extra,)*
+        ]
+    };
+}
+
 /// Canonical `node:*` module specifiers backed by `vaeljs-node-core` in the V8 runtime.
-pub const SUPPORTED_NODE_MODULES: &[&str] = &[
-    "node:path",
-    "node:path/posix",
-    "node:path/win32",
-    "node:os",
-    "node:fs",
-    "node:fs/promises",
-    "node:process",
-    "node:child_process",
-    "node:url",
-    "node:buffer",
-    "node:crypto",
-    "node:events",
-    "node:util",
-    "node:sys",
-    "node:util/types",
-    "node:assert",
-    "node:assert/strict",
-    "node:timers",
-    "node:timers/promises",
-    "node:stream",
-    "node:stream/promises",
-    "node:stream/web",
-    "node:stream/consumers",
-    "node:string_decoder",
-    "node:querystring",
-    "node:zlib",
-    "node:diagnostics_channel",
-    "node:perf_hooks",
-    "node:tty",
-    "node:module",
-    "node:console",
-    "node:dgram",
-    "node:net",
-    "node:tls",
-    "node:http",
-    "node:https",
-    "node:http2",
-    "node:dns",
-    "node:dns/promises",
-    "node:readline",
-    "node:readline/promises",
-    "node:async_hooks",
-    "node:constants",
-    "node:v8",
-    "node:vm",
-    "node:punycode",
-    "node:test",
-    "node:test/reporters",
-    "node:sqlite",
-    "node:sea",
-    "node:repl",
-    "node:worker_threads",
-];
+///
+/// `node:quic` is present only when the opt-in `node-quic` feature is compiled
+/// on a non-`wasm32` target.
+#[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+pub const SUPPORTED_NODE_MODULES: &[&str] = node_module_list!("node:quic");
+
+/// Canonical `node:*` module specifiers backed by `vaeljs-node-core` in the V8 runtime.
+#[cfg(not(all(feature = "node-quic", not(target_arch = "wasm32"))))]
+pub const SUPPORTED_NODE_MODULES: &[&str] = node_module_list!();
 
 /// Canonical `node:*` module specifiers supported in the QuickJS (`vaeljs-lite`) runtime.
-///
-/// Includes all Tier 1 synchronous, Web-compatible, and worker-offloaded async
-/// entries from [`SUPPORTED_NODE_MODULES`], plus the pure-JavaScript
-/// `"node:readline"`, `"node:readline/promises"`, and `"node:async_hooks"`,
-/// excluding `node:sqlite`. Networking entries are native-only on Lite;
-/// `node:http2` exposes settings and classes without wire transport.
-pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = &[
-    "node:net",
-    "node:tls",
-    "node:http",
-    "node:https",
-    "node:http2",
-    "node:dns",
-    "node:dns/promises",
-    "node:path",
-    "node:path/posix",
-    "node:path/win32",
-    "node:os",
-    "node:fs",
-    "node:fs/promises",
-    "node:process",
-    "node:child_process",
-    "node:url",
-    "node:buffer",
-    "node:crypto",
-    "node:events",
-    "node:util",
-    "node:sys",
-    "node:util/types",
-    "node:assert",
-    "node:assert/strict",
-    "node:timers",
-    "node:timers/promises",
-    "node:stream",
-    "node:stream/promises",
-    "node:stream/web",
-    "node:stream/consumers",
-    "node:string_decoder",
-    "node:querystring",
-    "node:zlib",
-    "node:diagnostics_channel",
-    "node:perf_hooks",
-    "node:tty",
-    "node:module",
-    "node:console",
-    "node:dgram",
-    "node:readline",
-    "node:readline/promises",
-    "node:async_hooks",
-    "node:constants",
-    "node:v8",
-    "node:vm",
-    "node:punycode",
-    "node:test",
-    "node:test/reporters",
-    "node:sea",
-    "node:repl",
-    "node:worker_threads",
-];
+#[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = lite_node_module_list!("node:quic");
+
+/// Canonical `node:*` module specifiers supported in the QuickJS (`vaeljs-lite`) runtime.
+#[cfg(not(all(feature = "node-quic", not(target_arch = "wasm32"))))]
+pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = lite_node_module_list!();
 
 /// Bare Node.js built-in module names (sorted for binary search).
 ///
@@ -188,7 +209,7 @@ const KNOWN_BARE_NODE_MODULES: &[&str] = &[
 pub fn is_prefix_only_node_module(specifier: &str) -> bool {
     matches!(
         specifier,
-        "node:sqlite" | "node:sea" | "node:test" | "node:test/reporters"
+        "node:sqlite" | "node:sea" | "node:test" | "node:test/reporters" | "node:quic"
     )
 }
 
@@ -280,6 +301,15 @@ mod tests {
             assert!(is_supported_node_module(spec));
             assert!(!is_known_bare_node_module(spec));
         }
+    }
+
+    #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+    #[test]
+    fn quic_is_prefix_only() {
+        assert!(is_prefix_only_node_module("node:quic"));
+        assert!(is_supported_node_module("node:quic"));
+        assert!(is_supported_lite_node_module("node:quic"));
+        assert!(!is_known_bare_node_module("quic"));
     }
 
     #[test]

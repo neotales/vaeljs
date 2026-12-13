@@ -131,6 +131,7 @@ interface VaelBuiltInModuleMap {
   "node:readline": typeof import("node:readline").default | undefined;
   "node:readline/promises": typeof import("node:readline/promises").default | undefined;
   "node:sea": typeof import("node:sea").default | undefined;
+  "node:quic": typeof import("node:quic").default | undefined;
   "node:repl": typeof import("node:repl").default | undefined;
   "node:stream": typeof import("node:stream").default | undefined;
   "node:stream/consumers": typeof import("node:stream/consumers").default | undefined;

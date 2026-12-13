@@ -120,6 +120,7 @@
 /// <reference path="./node/test/reporters.d.ts" />
 /// <reference path="./node/sqlite.d.ts" />
 /// <reference path="./node/sea.d.ts" />
+/// <reference path="./node/quic.d.ts" />
 /// <reference path="./node/repl.d.ts" />
 /// <reference path="./node/worker_threads.d.ts" />
 /// <reference path="./node/zlib.d.ts" />

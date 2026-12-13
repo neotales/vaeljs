@@ -970,7 +970,7 @@
             cached_builtins: false,
             require_module: true,
             dtls: false,
-            quic: false,
+            quic: host.hasQuic === true,
             typescript: "strip",
         }),
         hrtime,

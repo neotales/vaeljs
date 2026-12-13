@@ -190,6 +190,7 @@ const nodeList = [
     "node:test/reporters",
     ...(processForDrift.getBuiltinModule("node:sqlite") ? ["node:sqlite"] : []),
     "node:sea",
+    ...(processForDrift.features.quic ? ["node:quic"] : []),
     "node:repl",
     "node:worker_threads",
     "node:zlib",

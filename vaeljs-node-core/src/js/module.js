@@ -65,11 +65,19 @@
     const builtinModuleSet = new Set(builtinModuleList);
     const prefixOnlyBuiltins = new Set(["node:sea", "node:test", "node:test/reporters"]);
     if (typeof host.sqlite === "function") prefixOnlyBuiltins.add("node:sqlite");
-    const builtinModulesFrozen = Object.freeze(builtinModuleList.concat([...prefixOnlyBuiltins]).sort());
+    if (typeof host.quicConnect === "function") prefixOnlyBuiltins.add("node:quic");
+    const blockedBuiltin = (name) => isBuiltinBlockedFn !== null
+        && isBuiltinBlockedFn(name.startsWith("node:") ? name : "node:" + name);
+    const builtinModulesFrozen = Object.freeze(
+        builtinModuleList.concat([...prefixOnlyBuiltins])
+            .filter((name) => !blockedBuiltin(name))
+            .sort(),
+    );
 
     function isBuiltinFn(id) {
         if (typeof id !== "string" || id.length === 0) return false;
         const bare = id.startsWith("node:") ? id.slice(5) : id;
+        if (blockedBuiltin(id)) return false;
         return builtinModuleSet.has(bare) || prefixOnlyBuiltins.has(id);
     }
 

@@ -13,6 +13,19 @@ readme = "README.md"
 keywords = ["nodejs", "compatibility", "stdlib", "encoding", "filesystem"]
 categories = ["encoding", "filesystem", "os"]
 
+[features]
+# Sans-I/O QUIC transport engine backing `node:quic` (RFC 9000/9001/9221) on
+# native V8 and Lite builds. The engine has zero Tokio, zero `quinn-udp`, and
+# zero JavaScript-engine dependencies; engines supply UDP I/O and timers.
+# `--no-default-features` and all `wasm32` builds omit `quinn-proto` entirely.
+node-quic = [
+    "dep:bytes",
+    "dep:quinn-proto",
+    "dep:rustls",
+    "dep:rustls-pki-types",
+    "dep:webpki-roots",
+]
+
 [dependencies]
 base64.workspace = true
 brotli.workspace = true
@@ -44,11 +57,20 @@ subtle = "=2.6.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 socket2 = { version = "0.6.5", features = ["all"] }
+# Sans-I/O QUIC state machine. `rustls-ring` replaces the default
+# `aws-lc-rs` backend, so the graph stays on the workspace's existing rustls
+# 0.23 `ring` provider with no `aws-lc-sys` C build and no `quinn-udp`.
+bytes = { workspace = true, optional = true }
+quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-ring", "log"], optional = true }
+rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", features = ["net"] }
 
 [dev-dependencies]
+rcgen = "0.14"
 tempfile.workspace = true
 
 [[test]]

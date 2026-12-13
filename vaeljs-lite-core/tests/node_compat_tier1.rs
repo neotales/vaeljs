@@ -40,7 +40,6 @@ strictEqual(typeof timersPromisesMod.setTimeout, "function");
     let timers_dyn = if cfg!(feature = "timers") {
         r#"
 all.push("node:timers", "node:timers/promises");
-strictEqual(all.length, 51);
 "#
     } else {
         r#"
@@ -52,8 +51,19 @@ for (const disabledTimer of ["node:timers", "node:timers/promises"]) {
     } catch {}
     strictEqual(loaded, false, `${disabledTimer} must be rejected without timers feature`);
 }
-strictEqual(all.length, 49);
 "#
+    };
+    let quic_import = if cfg!(feature = "node-quic") {
+        "import quicMod from \"node:quic\";\nstrictEqual(typeof quicMod.connect, \"function\");"
+    } else {
+        ""
+    };
+    let quic_dyn = if cfg!(feature = "node-quic") {
+        let expected = if cfg!(feature = "timers") { 52 } else { 50 };
+        format!("all.push(\"node:quic\");\nstrictEqual(all.length, {expected});")
+    } else {
+        let expected = if cfg!(feature = "timers") { 51 } else { 49 };
+        format!("strictEqual(all.length, {expected});")
     };
     let script = format!(
         r#"
@@ -85,6 +95,7 @@ import utilMod from "node:util";
 import utilTypesMod from "node:util/types";
 import workerThreadsMod, {{ MessageChannel as WorkerMessageChannel }} from "node:worker_threads";
 import zlibMod from "node:zlib";
+{quic_import}
 
 strictEqual(typeof assertDefault, "function");
 strictEqual(typeof assertStrictDefault, "function");
@@ -168,6 +179,7 @@ all.push("node:sea", "node:repl");
 all.push("node:worker_threads", "node:dgram");
 all.push("node:net", "node:tls", "node:dns", "node:dns/promises", "node:http", "node:https", "node:http2");
 {timers_dyn}
+{quic_dyn}
 for (const spec of all) {{
     const ns = await import(spec);
     const value = Vael.getBuiltInModule(spec);
@@ -191,7 +203,9 @@ for (const v8Only of ["node:sqlite"]) {{
     }}
     strictEqual(loaded, false, `${{v8Only}} must be rejected on Lite`);
 }}
-"#
+"#,
+        quic_import = quic_import,
+        quic_dyn = quic_dyn,
     );
     run(&script).expect("all supported modules and rejections");
 
@@ -1260,3 +1274,125 @@ try {
 
 #[path = "support/node_globals.rs"]
 mod node_globals;
+
+#[cfg(feature = "node-quic")]
+fn quic_material() -> (String, String, String) {
+    (
+        serde_json::to_string(include_str!(
+            "../../tests/js/shared/fixtures/quic/server.pem"
+        ))
+        .unwrap(),
+        serde_json::to_string(include_str!(
+            "../../tests/js/shared/fixtures/quic/server.key"
+        ))
+        .unwrap(),
+        serde_json::to_string(include_str!("../../tests/js/shared/fixtures/quic/ca.pem")).unwrap(),
+    )
+}
+
+#[cfg(feature = "node-quic")]
+#[test]
+fn lite_node_quic_transport_roundtrip() {
+    let (cert, key, ca) = quic_material();
+    let source = format!(
+        r#"
+import assert from "node:assert/strict";
+import process from "node:process";
+import * as moduleMod from "node:module";
+import {{ listen, connect }} from "node:quic";
+
+assert.equal(process.features.quic, true);
+assert.equal(moduleMod.isBuiltin("node:quic"), true);
+assert.equal(moduleMod.isBuiltin("quic"), false);
+assert.ok(moduleMod.builtinModules.includes("node:quic"));
+assert.ok(!moduleMod.builtinModules.includes("quic"));
+assert.equal(process.getBuiltinModule("quic"), undefined);
+let bareError = null;
+try {{ await import("quic"); }} catch (error) {{ bareError = error; }}
+assert.ok(bareError);
+
+const decoder = new TextDecoder();
+let resolveSession;
+const sessionPromise = new Promise((resolve) => {{ resolveSession = resolve; }});
+const endpoint = await listen((session) => {{
+    session.on("error", () => {{}});
+    session.on("stream", (stream) => {{
+        stream.on("error", () => {{}});
+        void (async () => {{
+            for await (const chunk of stream) {{
+                if (stream.direction === "uni") continue;
+                await stream.write(chunk);
+            }}
+            if (stream.direction !== "uni") await stream.end();
+        }})().catch(() => {{}});
+    }});
+    resolveSession(session);
+}}, {{
+    address: "127.0.0.1:0",
+    alpn: "vael-lite-quic",
+    certs: [{cert}],
+    keys: [{key}],
+}});
+const session = await connect(endpoint.address, {{
+    alpn: "vael-lite-quic",
+    ca: [{ca}],
+    servername: "localhost",
+    cc: "reno",
+}});
+session.on("error", () => {{}});
+await session.opened;
+assert.equal(session.protocol, "vael-lite-quic");
+const serverSession = await sessionPromise;
+await serverSession.opened;
+const stream = await session.createBidirectionalStream();
+await stream.write("hello lite");
+await stream.end();
+let echoed = "";
+for await (const chunk of stream) echoed += decoder.decode(chunk);
+assert.equal(echoed, "hello lite");
+const datagram = new Promise((resolve) => serverSession.once("datagram", resolve));
+await session.sendDatagram(new TextEncoder().encode("datagram"));
+assert.equal(decoder.decode(await datagram), "datagram");
+const stats = await session.refreshStats();
+assert.ok(stats.bytesSent > 0n);
+await session.close();
+await endpoint.close();
+"#
+    );
+    run(&source).expect("node:quic Lite roundtrip");
+}
+
+#[cfg(not(feature = "node-quic"))]
+#[test]
+fn lite_node_quic_is_absent_without_the_feature() {
+    let source = r#"
+import assert from "node:assert/strict";
+import process from "node:process";
+import * as moduleMod from "node:module";
+assert.equal(process.features.quic, false);
+assert.equal(moduleMod.isBuiltin("node:quic"), false);
+assert.equal(process.getBuiltinModule("node:quic"), undefined);
+let error = null;
+try { await import("node:quic"); } catch (caught) { error = caught; }
+assert.ok(error);
+"#;
+    run(source).expect("node:quic absent on Lite without the feature");
+}
+
+#[cfg(feature = "virtual-fs")]
+#[test]
+fn lite_node_quic_is_denied_in_virtual_fs() {
+    let source = r#"
+let error = null;
+try { await import("node:quic"); } catch (caught) { error = caught; }
+if (error === null) throw new Error("node:quic must be denied in virtual-fs");
+"#;
+    let files =
+        std::collections::BTreeMap::from([("/main.mjs".to_owned(), source.as_bytes().to_vec())]);
+    let mut runtime =
+        Runtime::with_options(vaeljs_lite_core::RuntimeOptions::new().with_virtual_fs(files))
+            .expect("virtual-fs runtime");
+    runtime
+        .run_source("/main.mjs", source)
+        .expect("node:quic denied in virtual-fs");
+}
