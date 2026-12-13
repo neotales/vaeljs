@@ -37,6 +37,12 @@ typedef struct napi_threadsafe_function__ *napi_threadsafe_function;
 typedef struct napi_handle_scope__ *napi_handle_scope;
 typedef struct napi_escapable_handle_scope__ *napi_escapable_handle_scope;
 typedef struct napi_ref__ *napi_ref;
+typedef struct {
+    const char *error_message;
+    void *engine_reserved;
+    uint32_t engine_error_code;
+    int32_t error_code;
+} napi_extended_error_info;
 typedef napi_value (*napi_callback)(napi_env, napi_callback_info);
 typedef void (*napi_finalize)(napi_env, void *, void *);
 typedef void (*napi_async_execute_callback)(napi_env, void *);
@@ -70,6 +76,9 @@ VAEL_NAPI_STATUS(napi_set_instance_data, (napi_env env, void *data, napi_finaliz
                 (env, data, finalize, hint))
 VAEL_NAPI_STATUS(napi_create_int32, (napi_env env, int32_t number, napi_value *out), (env, number, out))
 VAEL_NAPI_STATUS(napi_get_value_int32, (napi_env env, napi_value value, int32_t *out), (env, value, out))
+VAEL_NAPI_STATUS(napi_get_value_int64, (napi_env env, napi_value value, int64_t *out), (env, value, out))
+VAEL_NAPI_STATUS(napi_get_last_error_info,
+                (napi_env env, const napi_extended_error_info **out), (env, out))
 VAEL_NAPI_STATUS(napi_get_version, (napi_env env, uint32_t *out), (env, out))
 VAEL_NAPI_STATUS(napi_create_string_utf8,
                 (napi_env env, const char *text, size_t len, napi_value *out), (env, text, len, out))

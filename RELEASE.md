@@ -1,7 +1,7 @@
 # Releasing `vaeljs`
 
 This repository releases prebuilt multi-target CLI archives (via
-[`.github/workflows/release.yml`](.github/workflows/release.yml)) and 15 workspace
+[`.github/workflows/release.yml`](.github/workflows/release.yml)) and 16 workspace
 crates to crates.io (via [`.github/workflows/publish-crates.yml`](.github/workflows/publish-crates.yml)
 and [`eng/publish-crates.sh`](eng/publish-crates.sh)). The
 `@neotales/types-vaeljs` TypeScript declaration package is staged locally with
@@ -12,7 +12,7 @@ is paused while npm setup is finalised.
 
 ## 1. Version Consistency Rule
 
-All 15 workspace crates share a single version `X` defined in root
+All 16 workspace crates share a single version `X` defined in root
 [`Cargo.toml`](Cargo.toml) under `[workspace.package].version`:
 
 - Every workspace member manifest (`<crate>/Cargo.toml`) must inherit
@@ -40,7 +40,7 @@ python3 eng/version-consistency.py --verify
 
 ---
 
-## 2. Canonical 15-Crate Topological Publish Order
+## 2. Canonical 16-Crate Topological Publish Order
 
 All scripts, workflows, and preflight checks share the exact dependency order in
 [`eng/package-preflight.py`](eng/package-preflight.py) (respecting normal,
@@ -62,7 +62,8 @@ build, and versioned dev-dependencies):
 | 12 | `vaeljs-lite-core` | `vaeljs-lite-core/` | `vaeljs-builtins`, `vaeljs-manifest`, `vaeljs-module-policy`, `vaeljs-node-core`, `vaeljs-npm`, `vaeljs-remote`, `vaeljs-std` | `vaeljs-dts` |
 | 13 | `vaeljs-lite` | `vaeljs-lite/` | `vaeljs-dts`, `vaeljs-lite-core`, `vaeljs-manifest`, `vaeljs-module-policy` | `vaeljs-lite-core`, `vaeljs-npm` |
 | 14 | `vaeljs-core` | `vaeljs-core/` | `vaeljs-builtins`, `vaeljs-dbapi`, `vaeljs-manifest`, `vaeljs-messaging-core`, `vaeljs-module-policy`, `vaeljs-node-core`, `vaeljs-npm`, `vaeljs-remote`, `vaeljs-std` | `vaeljs-dts` |
-| 15 | `vaeljs` | `vaeljs/` | `vaeljs-core`, `vaeljs-dbapi`, `vaeljs-dts`, `vaeljs-lsp`, `vaeljs-manifest`, `vaeljs-module-policy` | `vaeljs-core`, `vaeljs-npm` |
+| 15 | `vaeljs-napi` | `vaeljs-napi/` | — | — |
+| 16 | `vaeljs` | `vaeljs/` | `vaeljs-core`, `vaeljs-dbapi`, `vaeljs-dts`, `vaeljs-lsp`, `vaeljs-manifest`, `vaeljs-module-policy` | `vaeljs-core`, `vaeljs-npm` |
 
 Verify topological order and dry-run packaging before any release:
 
@@ -108,7 +109,7 @@ tagged checkout:
    - crates.io enforces two distinct rate-limit tiers:
      1. **Brand-new crates** (first-time publish, `HTTP 404` on
         `GET /api/v1/crates/<crate>`): burst of **5** new crates, then **1 new
-        crate every 10 minutes (600s)** (~100 minutes total for all 15
+        crate every 10 minutes (600s)** (~110 minutes total for all 16
         brand-new crates).
      2. **Existing crate versions** (`HTTP 200` on
         `GET /api/v1/crates/<crate>`): burst of **30** versions, then **1
@@ -299,7 +300,7 @@ until both pointers move.
   `https://crates.io/api/v1/crates/<crate>/<version>`; HTTP `200` skips the crate.
 - If a race or retry hits `"already uploaded"`, it treats that crate as done and
   continues to the next crate.
-- To resume manually from a specific crate in the 15-crate list (add
+- To resume manually from a specific crate in the 16-crate list (add
   `--new-crate-burst 0` if continuing immediately after a prior brand-new crate
   burst was exhausted, or `--max-crates <n>` to cap the batch):
   ```bash

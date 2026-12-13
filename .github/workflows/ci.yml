@@ -614,8 +614,9 @@ jobs:
           done
           native_tree=$(cargo tree --locked -p vaeljs --features native-addons --prefix none)
           grep -q '^vaeljs-napi v' <<<"${native_tree}"
-          if grep -Eq '^rquickjs(-core|-sys)? v' <<<"${native_tree}"; then
+          if grep -Eq "^(${QUICKJS_PACKAGES}) v" <<<"${native_tree}"; then
             echo "ERROR: native-addons pulled QuickJS into the V8 graph" >&2
+            grep -E "^(${QUICKJS_PACKAGES}) v" <<<"${native_tree}" >&2
             exit 1
           fi
           test "$(grep -E '^v8 v' <<<"${native_tree}" | awk '{print $2}' | sort -u | wc -l)" -eq 1
@@ -628,11 +629,13 @@ jobs:
       - name: Verify default Lite graphs exclude forbidden crates and do not mix QuickJS sys crates
         run: |
           set -euo pipefail
-          forbidden="^(deno_core|deno_v8|v8|tokio|hyper|tar|vaeljs-messaging-core|vaeljs-lsp|vaeljs-napi|libloading|${QUICKJS_PACKAGES}) v"
+          # Lite links the forked QuickJS crates by design; the separate check
+          # below only rejects mixing stock and forked QuickJS sys crates.
+          forbidden="^(deno_core|deno_v8|v8|tokio|hyper|tar|vaeljs-messaging-core|vaeljs-lsp|vaeljs-napi|libloading) v"
           for pkg in vaeljs-lite vaeljs-lite-core; do
             lite_tree=$(cargo tree --locked -p "${pkg}" --prefix none)
             if grep -Eq "${forbidden}" <<<"${lite_tree}"; then
-              echo "ERROR: ${pkg} graph unexpectedly contains V8, deno_core, tokio, hyper, tar, vaeljs-messaging-core, or vaeljs-lsp" >&2
+              echo "ERROR: ${pkg} graph unexpectedly contains V8, deno_core, tokio, hyper, tar, vaeljs-messaging-core, vaeljs-lsp, vaeljs-napi, or libloading" >&2
               grep -E "${forbidden}" <<<"${lite_tree}" >&2
               exit 1
             fi

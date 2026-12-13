@@ -22,3 +22,6 @@ libloading = "=0.8.9"
 log = "0.4"
 thiserror.workspace = true
 tokio.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

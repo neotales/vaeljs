@@ -91,6 +91,75 @@ fn native_exports() -> BTreeSet<String> {
         .collect()
 }
 
+#[cfg(all(feature = "native-addons", unix))]
+#[test]
+fn final_component_symlink_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture::fixtures(dir.path());
+    std::os::unix::fs::symlink(dir.path().join("direct.node"), dir.path().join("link.node"))
+        .unwrap();
+    let output = Command::new(VJS)
+        .current_dir(dir.path())
+        .args([
+            "--allow-native",
+            "-e",
+            "import p from 'node:process'; try { p.dlopen({ exports: {} }, './link.node') } catch (e) { console.log(e.code) }",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "ERR_NATIVE_PATH"
+    );
+}
+
+#[cfg(feature = "native-addons")]
+#[test]
+fn vm_frames_cannot_dlopen_even_when_allowed() {
+    let dir = tempfile::Builder::new()
+        .prefix("napi vm ")
+        .tempdir()
+        .unwrap();
+    fixture::fixtures(dir.path());
+    let addon = dir.path().join("direct.node");
+    assert!(addon.is_file());
+    let addon = addon
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let code = format!(
+        "import vm from 'node:vm';\n\
+         import process from 'node:process';\n\
+         globalThis.__vaelDlopen = process.dlopen;\n\
+         try {{\n\
+           vm.runInThisContext(\"__vaelDlopen({{ exports: {{}} }}, '{addon}')\", {{ filename: 'evil.cjs' }});\n\
+           console.log('LOADED');\n\
+         }} catch (error) {{ console.log(error && error.code); }}\n"
+    );
+    let output = Command::new(VJS)
+        .current_dir(dir.path())
+        .args(["--allow-native", "-e", &code])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "ERR_NATIVE_DENIED"
+    );
+}
+
 #[cfg(feature = "native-addons")]
 #[test]
 fn denied_before_dlopen_and_invalid_modules_get_specific_errors() {

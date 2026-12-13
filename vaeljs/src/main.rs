@@ -2379,15 +2379,15 @@ Subcommands:
   types [--profile <v8|lite>] [--out-dir <dir>] — emit .d.ts declarations
   tasks [name] [args...] — list or run project tasks
   lsp [--stdio] — start the Language Server Protocol server
-{db_line}Options:
+{db_line}
+Options:
   -e, --eval <code>    evaluate code instead of a file
 {remote_options}{allow_native_line}  --no-node-compat     disable built-in node:* compatibility modules
   --local-cjs-root <dir>  grant confined createRequire() to local scripts (run only)
   --node-globals       install Node.js globals on globalThis (default: off)
   --no-node-globals    force Node.js globals off, overriding VAELJS_NODE_GLOBALS
   --config <path>      use an explicit vael.jsonc or vael.json
-  --no-config          disable vael.jsonc and vael.json discovery
-                       manifest compat sets per-entry nodeGlobals, nodeCompat, npmCjs
+  --no-config          disable vael.jsonc/vael.json discovery (manifest compat is per-entry)
   -h, --help           show this help
   -V, --version        show the version
   --                   end option parsing

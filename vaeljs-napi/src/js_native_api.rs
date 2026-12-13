@@ -2460,9 +2460,6 @@ fn napi_wrap(
 
   if !result.is_null() {
     check_arg!(env, finalize_cb);
-    unsafe {
-      *result = reference;
-    }
   }
 
   let external = v8::External::new(scope, reference);
@@ -2475,6 +2472,14 @@ fn napi_wrap(
     let reference = unsafe { &mut *(reference as *mut Reference) };
     unsafe { Reference::remove(reference) };
     return napi_generic_failure;
+  }
+
+  // Publish the handle only once the private slot owns it; a failed wrap must
+  // not hand the caller a reference that no longer exists.
+  if !result.is_null() {
+    unsafe {
+      *result = reference;
+    }
   }
 
   napi_ok
@@ -3786,8 +3791,11 @@ fn napi_set_instance_data(
     && let Some(callback) = previous.finalize_cb
   {
     // SAFETY: the callback receives its own previously registered data on the
-    // owner thread, matching the shutdown dispatch path.
+    // owner thread, matching the shutdown dispatch path. The scope guard keeps
+    // any handle scope the foreign callback opens from leaking past it.
+    let guard = unsafe { scopes::CallbackScopes::begin(env_ptr) };
     unsafe { callback(env_ptr.cast(), previous.data, previous.finalize_hint) };
+    drop(guard);
   }
 
   napi_clear_last_error(env_ptr)

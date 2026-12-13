@@ -766,57 +766,225 @@ enum LoadError {
     Initialization,
 }
 
-type Image = OnceLock<Result<napi_addon_register_func, LoadError>>;
-static IMAGES: LazyLock<deno_core::parking_lot::Mutex<HashMap<PathBuf, std::sync::Arc<Image>>>> =
-    LazyLock::new(Default::default);
+/// Cache key: the canonical path plus its inode identity. A path swapped to a
+/// different file must not reuse a previously opened image.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ImageKey {
+    path: PathBuf,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
 
-fn image(path: &Path) -> Result<napi_addon_register_func, LoadError> {
+/// A verified addon file. On Linux the descriptor stays open so the loader can
+/// open `/proc/self/fd/<fd>` instead of re-resolving the path.
+struct VerifiedAddon {
+    key: ImageKey,
+    load_path: PathBuf,
+    #[cfg(target_os = "linux")]
+    file: Option<std::fs::File>,
+}
+
+/// A cached image. On Linux the verified descriptor is retained for the
+/// process lifetime: the loader name is `/proc/self/fd/<fd>`, and letting the
+/// number be reused for a different addon would make `dlopen` return the
+/// previously loaded library by name.
+struct LoadedImage {
+    init: Result<napi_addon_register_func, LoadError>,
+    #[cfg(target_os = "linux")]
+    _file: Option<std::fs::File>,
+}
+
+static IMAGES: LazyLock<
+    deno_core::parking_lot::Mutex<HashMap<ImageKey, std::sync::Arc<OnceLock<LoadedImage>>>>,
+> = LazyLock::new(Default::default);
+
+fn is_symlink_or_reparse(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    metadata.file_type().is_symlink()
+}
+
+/// Script-name schemes that must never load a native addon, even under
+/// `--allow-native`. Local entrypoints use `file:` URLs or VaelJS bootstrap
+/// names; remote packages and `node:vm` scripts do not.
+fn is_external_script_name(name: &str) -> bool {
+    const SCHEMES: [&str; 9] = [
+        "npm:",
+        "jsr:",
+        "github-pkg:",
+        "https:",
+        "http:",
+        "gh:",
+        "github:",
+        "vael-vm:",
+        "data:",
+    ];
+    let name = name.trim_start();
+    SCHEMES.iter().any(|scheme| name.starts_with(scheme))
+}
+
+/// Verifies `requested` is a local `.node` regular file inside the optional
+/// confined root and returns a loader-ready descriptor.
+///
+/// A final-component symlink is refused even when its target is a valid
+/// `.node` inside the root, matching confined `require()`
+/// (`vaeljs-node-core/src/cjs_local.rs`). On Linux the file is opened with
+/// `O_NOFOLLOW | O_CLOEXEC`, checked through the descriptor, and loaded through
+/// `/proc/self/fd/<fd>` so a path swap between the check and `dlopen` cannot
+/// substitute another file.
+fn open_verified_addon(
+    requested: &Path,
+    local_cjs_root: Option<&Path>,
+) -> Result<VerifiedAddon, LoadError> {
+    if !is_addon_path(requested) {
+        return Err(LoadError::InvalidPath);
+    }
+    let link_metadata = std::fs::symlink_metadata(requested).map_err(|_| LoadError::InvalidPath)?;
+    if is_symlink_or_reparse(&link_metadata) {
+        return Err(LoadError::InvalidPath);
+    }
+    // Resolve symlinked parent components, then re-check the final component.
+    let canonical = requested
+        .canonicalize()
+        .map_err(|_| LoadError::InvalidPath)?;
+    if !is_addon_path(&canonical) {
+        return Err(LoadError::InvalidPath);
+    }
+    let canonical_metadata =
+        std::fs::symlink_metadata(&canonical).map_err(|_| LoadError::InvalidPath)?;
+    if is_symlink_or_reparse(&canonical_metadata) || !canonical_metadata.is_file() {
+        return Err(LoadError::InvalidPath);
+    }
+    if let Some(root) = local_cjs_root {
+        let root = root.canonicalize().map_err(|_| LoadError::InvalidPath)?;
+        if !root.is_dir() || !canonical.starts_with(&root) {
+            return Err(LoadError::InvalidPath);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&canonical)
+            .map_err(|_| LoadError::InvalidPath)?;
+        let metadata = file.metadata().map_err(|_| LoadError::InvalidPath)?;
+        if !metadata.is_file() || is_symlink_or_reparse(&metadata) {
+            return Err(LoadError::InvalidPath);
+        }
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        let fd_path = format!("/proc/self/fd/{fd}");
+        // Bind the descriptor to the path that was checked: a parent directory
+        // swapped after `canonicalize` shows up here as a different dentry.
+        let walked = std::fs::read_link(&fd_path).map_err(|_| LoadError::InvalidPath)?;
+        if walked != canonical {
+            return Err(LoadError::InvalidPath);
+        }
+        Ok(VerifiedAddon {
+            key: ImageKey {
+                path: canonical,
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            },
+            load_path: PathBuf::from(fd_path),
+            file: Some(file),
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+
+        Ok(VerifiedAddon {
+            key: ImageKey {
+                path: canonical.clone(),
+                #[cfg(unix)]
+                dev: canonical_metadata.dev(),
+                #[cfg(unix)]
+                ino: canonical_metadata.ino(),
+            },
+            load_path: canonical,
+        })
+    }
+}
+
+fn image(addon: VerifiedAddon) -> Result<napi_addon_register_func, LoadError> {
     // Don't recurse into OnceLock from a constructor. The map lock itself is
     // never held during dlopen or while calling addon code.
     if !matches!(REGISTRATION.get(), Registration::Inactive) {
         return Err(LoadError::Registration);
     }
-    let entry = IMAGES.lock().entry(path.to_owned()).or_default().clone();
-    *entry.get_or_init(|| {
-        REGISTRATION.set(Registration::Empty);
-        // SAFETY: the opt-in trusts this local image and its constructors with
-        // full process authority. The primary path has been canonicalized.
-        #[cfg(unix)]
-        let library = unsafe {
-            libloading::os::unix::Library::open(
-                Some(path),
-                libloading::os::unix::RTLD_NOW | libloading::os::unix::RTLD_LOCAL,
-            )
-        };
-        #[cfg(windows)]
-        let library = unsafe {
-            // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
-            libloading::os::windows::Library::load_with_flags(path, 0x1100)
-        };
-        let registration = REGISTRATION.replace(Registration::Inactive);
-        let library = library.map_err(|_| LoadError::Open)?;
-        // Constructors have already run. Do not unload even on later rejection:
-        // a constructor may have started threads or retained function pointers.
-        let library = Box::leak(Box::new(library));
-        // SAFETY: these exact symbols are part of the trusted addon C ABI; the
-        // library has process lifetime, including subsequent isolate loads.
-        unsafe {
-            if let Ok(version) =
-                library.get::<unsafe extern "C" fn() -> i32>(b"node_api_module_get_api_version_v1")
-                && !(1..=ABI_VERSION as i32).contains(&version())
-            {
-                return Err(LoadError::Version);
-            }
-            match registration {
-                Registration::Addon(init) => Ok(init),
-                Registration::Empty => library
-                    .get::<napi_addon_register_func>(b"napi_register_module_v1")
-                    .map(|init| *init)
-                    .map_err(|_| LoadError::Registration),
-                _ => Err(LoadError::Registration),
-            }
+    let VerifiedAddon {
+        key,
+        load_path,
+        #[cfg(target_os = "linux")]
+        file,
+    } = addon;
+    let entry = IMAGES.lock().entry(key).or_default().clone();
+    let loaded = entry.get_or_init(|| {
+        let init = load_image(&load_path);
+        LoadedImage {
+            init,
+            #[cfg(target_os = "linux")]
+            _file: file,
         }
-    })
+    });
+    loaded.init
+}
+
+fn load_image(load_path: &Path) -> Result<napi_addon_register_func, LoadError> {
+    REGISTRATION.set(Registration::Empty);
+    // SAFETY: the opt-in trusts this local image and its constructors with
+    // full process authority. The descriptor was verified with O_NOFOLLOW
+    // (or canonical confinement off Linux) before this call.
+    #[cfg(unix)]
+    let library = unsafe {
+        libloading::os::unix::Library::open(
+            Some(load_path),
+            libloading::os::unix::RTLD_NOW | libloading::os::unix::RTLD_LOCAL,
+        )
+    };
+    #[cfg(windows)]
+    let library = unsafe {
+        // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+        libloading::os::windows::Library::load_with_flags(load_path, 0x1100)
+    };
+    let registration = REGISTRATION.replace(Registration::Inactive);
+    let library = library.map_err(|_| LoadError::Open)?;
+    // Constructors have already run. Do not unload even on later rejection:
+    // a constructor may have started threads or retained function pointers.
+    let library = Box::leak(Box::new(library));
+    // SAFETY: these exact symbols are part of the trusted addon C ABI; the
+    // library has process lifetime, including subsequent isolate loads.
+    unsafe {
+        if let Ok(version) =
+            library.get::<unsafe extern "C" fn() -> i32>(b"node_api_module_get_api_version_v1")
+            && !(1..=ABI_VERSION as i32).contains(&version())
+        {
+            return Err(LoadError::Version);
+        }
+        match registration {
+            Registration::Addon(init) => Ok(init),
+            Registration::Empty => library
+                .get::<napi_addon_register_func>(b"napi_register_module_v1")
+                .map(|init| *init)
+                .map_err(|_| LoadError::Registration),
+            _ => Err(LoadError::Registration),
+        }
+    }
 }
 
 #[op2(reentrant)]
@@ -845,31 +1013,27 @@ fn op_vael_native_open<'s>(
             napi.local_cjs_root.clone(),
         )
     };
-    let path = Path::new(filename);
-    if !is_addon_path(path) {
-        return Err(LoadError::InvalidPath);
-    }
-    // Resolve symlinks and relative components, then require a real regular
-    // `.node` file. `canonicalize` failures (missing file, permission) are the
-    // same invalid path.
-    let path = path.canonicalize().map_err(|_| LoadError::InvalidPath)?;
-    if !is_addon_path(&path) {
-        return Err(LoadError::InvalidPath);
-    }
-    let metadata = std::fs::metadata(&path).map_err(|_| LoadError::InvalidPath)?;
-    if !metadata.is_file() {
-        return Err(LoadError::InvalidPath);
-    }
-    // `process.dlopen` must obey the same directory confinement as confined
-    // CommonJS `require()`. Both sides are canonical here, so a symlink that
-    // escapes `local_cjs_root` is rejected rather than resolved outside it.
-    if let Some(root) = local_cjs_root {
-        let root = root.canonicalize().map_err(|_| LoadError::InvalidPath)?;
-        if !root.is_dir() || !path.starts_with(&root) {
-            return Err(LoadError::InvalidPath);
+    // Native loading is a local-file grant. Remote package (`npm:`, `jsr:`,
+    // `https:`) and `node:vm` frames execute in this same process, so refuse
+    // the load when any caller frame is external. `get_script_name` reads
+    // native frame metadata and does not honor `//# sourceURL=`.
+    let Some(trace) = v8::StackTrace::current_stack_trace(scope, 64) else {
+        return Err(LoadError::Denied);
+    };
+    let frame_count = trace.get_frame_count().min(64);
+    for index in 0..frame_count {
+        let Some(frame) = trace.get_frame(scope, index) else {
+            continue;
+        };
+        let Some(script) = frame.get_script_name(scope) else {
+            continue;
+        };
+        if is_external_script_name(&script.to_rust_string_lossy(scope)) {
+            return Err(LoadError::Denied);
         }
     }
-    let init = image(&path)?;
+    let addon = open_verified_addon(Path::new(filename), local_cjs_root.as_deref())?;
+    let init = image(addon)?;
 
     let context = scope.get_current_context();
     let global = context.global(scope);

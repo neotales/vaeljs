@@ -10,7 +10,6 @@
     // Captured at bootstrap so guest prototype pollution cannot substitute the
     // error-normalization primitives used by `process.dlopen`.
     const nativeStringStartsWith = String.prototype.startsWith;
-    const nativeArrayIterator = Array.prototype[Symbol.iterator];
 
     let defaultMaxListenersValue = 10;
     let captureRejectionsValue = false;
@@ -913,8 +912,9 @@
             throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "dlopen requires module.exports to be an object");
         }
         try {
-            mod.exports = nativeOpen(filename, exports, (buffer) => new nativeBuffer(buffer),
+            const loaded = nativeOpen(filename, exports, (buffer) => new nativeBuffer(buffer),
                 nativeIsBuffer, (error) => { throw error; }, () => {});
+            defineDataProp(mod, "exports", loaded);
         } catch (error) {
             // Translate host errors without touching arbitrary addon exceptions.
             const msg = error?.message;
@@ -923,9 +923,8 @@
                     "ERR_NATIVE_DENIED", "ERR_NATIVE_PATH", "ERR_NATIVE_LOAD",
                     "ERR_NATIVE_MODULE", "ERR_NATIVE_ABI",
                 ];
-                const iterator = reflectApplyIntrinsic(nativeArrayIterator, codes, []);
-                for (let step = iterator.next(); step.done !== true; step = iterator.next()) {
-                    const code = step.value;
+                for (let index = 0; index < codes.length; index += 1) {
+                    const code = codes[index];
                     if (reflectApplyIntrinsic(nativeStringStartsWith, msg, [code + ": "])) {
                         throw makeNodeError(makeError, code, msg);
                     }

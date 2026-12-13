@@ -5256,6 +5256,7 @@ version = "0.0.0-alpha.16"
 dependencies = [
  "deno_core",
  "deno_error",
+ "libc",
  "libloading",
  "log",
  "thiserror",

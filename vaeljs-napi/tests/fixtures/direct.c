@@ -170,6 +170,22 @@ static napi_value fail(napi_env env, napi_callback_info info) {
     return NULL;
 }
 
+static napi_value last_error(napi_env env, napi_callback_info info) {
+    (void)info;
+    napi_value text;
+    int64_t number;
+    OK(napi_create_string_utf8(env, "not a number", (size_t)-1, &text));
+    // A failing call stores its exact status. Reading it back immediately must
+    // not clear `last_error` on entry.
+    int status = napi_get_value_int64(env, text, &number);
+    assert(status == 6); // napi_number_expected
+    const napi_extended_error_info *error = NULL;
+    OK(napi_get_last_error_info(env, &error));
+    assert(error != NULL && error->error_code == status);
+    assert(error->error_message != NULL);
+    return integer(env, error->error_code);
+}
+
 static napi_value catch_callback(napi_env env, napi_callback_info info) {
     napi_value cb, receiver, result;
     size_t argc = 1;
@@ -341,7 +357,7 @@ VAEL_NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exp
         METHOD("fail", fail), METHOD("catchCallback", catch_callback), METHOD("resolve", resolve),
         METHOD("reject", reject), METHOD("work", work), METHOD("threadsafe", threadsafe),
         METHOD("counts", counts), METHOD("saturate", saturate),
-        METHOD("cbInfo", cb_info),
+        METHOD("cbInfo", cb_info), METHOD("lastError", last_error),
     };
     OK(napi_define_properties(env, exports, sizeof(methods)/sizeof(*methods), methods));
     return exports;

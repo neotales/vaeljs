@@ -267,6 +267,34 @@ pub(crate) fn napi_set_last_error(env: *const Env, error_code: napi_status) -> n
     error_code
 }
 
+/// Entry points that must still run while `env.last_exception` is set.
+///
+/// These inspect, replace, throw, or tear down pending-exception state. All
+/// other `*mut Env` wrappers fail fast with `napi_pending_exception` instead of
+/// running JS coercion or hooks that could overwrite the recorded exception.
+pub(crate) fn napi_allows_pending_exception(name: &str) -> bool {
+    matches!(
+        name,
+        "napi_get_last_error_info"
+            | "napi_is_exception_pending"
+            | "napi_get_and_clear_last_exception"
+            | "napi_throw"
+            | "napi_throw_error"
+            | "napi_throw_type_error"
+            | "napi_throw_range_error"
+            | "napi_close_handle_scope"
+            | "napi_close_escapable_handle_scope"
+            | "napi_close_callback_scope"
+            | "napi_async_destroy"
+    )
+}
+
+/// `napi_get_last_error_info` reports the previous status, so its entry must
+/// not reset the stored error before the body reads it.
+pub(crate) fn napi_preserves_last_error(name: &str) -> bool {
+    name == "napi_get_last_error_info"
+}
+
 macro_rules! status_call {
     ($call: expr) => {
         let status = $call;
@@ -375,10 +403,19 @@ macro_rules! napi_wrap {
       if unsafe { (*env_ptr).owner_thread } != std::thread::current().id() {
         return napi_cannot_run_js;
       }
-      // Do not reject an already-pending exception here: the exception
-      // inspection/clear entry points must still run, and the `TryCatch` below
-      // records any exception a coercion or hook throws.
-      $crate::util::napi_clear_last_error(env_ptr);
+      // JS-coercing entry points must not run (and overwrite the recorded
+      // exception) while an exception is pending. Exception inspection,
+      // throwing, and teardown functions stay callable.
+      if !$crate::util::napi_allows_pending_exception(stringify!($name))
+        && unsafe { (*env_ptr).last_exception.is_some() }
+      {
+        return $crate::util::napi_set_last_error(env_ptr, napi_pending_exception);
+      }
+      // Do not reset the status that `napi_get_last_error_info` is about to
+      // report; every other entry point clears it before running.
+      if !$crate::util::napi_preserves_last_error(stringify!($name)) {
+        $crate::util::napi_clear_last_error(env_ptr);
+      }
 
       let scope_env = unsafe { &mut *env_ptr };
       deno_core::v8::callback_scope!(unsafe scope, scope_env.context());

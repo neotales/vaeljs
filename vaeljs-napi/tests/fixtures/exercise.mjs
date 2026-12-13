@@ -24,6 +24,7 @@ mod.saturate();
 assert.equal(await new Promise(mod.threadsafe), 99);
 assert.equal(mod.counts()[4] > 0, true);
 assert.equal(mod.cbInfo(1, 2, 3), 6);
+assert.equal(mod.lastError(), 6);
 const ctor = require("./constructor.node");
 assert.equal(ctor.constructorValue, 17);
 const viaExtension = { exports: {} };

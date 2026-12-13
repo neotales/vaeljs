@@ -479,7 +479,7 @@ def check_crate_include_paths(crate_dir: pathlib.Path) -> list[str]:
 
 
 def publishable_crate_dirs(root: pathlib.Path) -> tuple[dict[str, pathlib.Path], list[str]]:
-    """Map each of the 15 publishable crates to its package directory."""
+    """Map each of the 16 publishable crates to its package directory."""
     cmd = [
         "cargo",
         "metadata",
