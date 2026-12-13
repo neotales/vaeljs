@@ -145,15 +145,14 @@ impl LocalCjsRoot {
 
     /// Whether `caller` may `createRequire` a file inside this root.
     ///
-    /// A missing caller is the engine entry (`run_cjs_file`), whose stack has
-    /// only internal frames. A present caller must be a local script inside
-    /// this root. `npm://`, `http(s)://`, `gh://`, and `jsr://` callers are
+    /// The caller must be a local script inside this root. Missing identities
+    /// and `npm://`, `http(s)://`, `gh://`, and `jsr://` callers are
     /// rejected even when `filename` is inside the root.
     pub fn caller_may_create_local(&self, caller: Option<&str>) -> bool {
         let Some(caller) = caller.map(str::trim).filter(|caller| !caller.is_empty()) else {
-            return true;
+            return false;
         };
-        if is_cross_boundary_caller(caller) {
+        if crate::cjs_caller::is_untrusted_frame(caller) || is_cross_boundary_caller(caller) {
             return false;
         }
         matches!(self.gate(caller), Ok(Some(_)))
@@ -722,6 +721,7 @@ fn is_unc_specifier(specifier: &str) -> bool {
     specifier.starts_with("\\\\") || specifier.starts_with("//") || specifier.starts_with('\\')
 }
 
+#[cfg(not(windows))]
 fn has_windows_drive_prefix(specifier: &str) -> bool {
     let bytes = specifier.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
@@ -1344,7 +1344,9 @@ mod tests {
         let (_dir, root) = root_with(&[("helper.cjs", "module.exports = 1;\n")]);
         let file = root.path().join("helper.cjs");
         let file_s = file.to_string_lossy();
-        assert!(root.caller_may_create_local(None));
+        assert!(!root.caller_may_create_local(None));
+        assert!(!root.caller_may_create_local(Some("")));
+        assert!(!root.caller_may_create_local(Some(crate::cjs_caller::UNTRUSTED_CALLER)));
         assert!(root.caller_may_create_local(Some(file_s.as_ref())));
         assert!(
             !root.caller_may_create_local(Some("npm://registry.npmjs.org/pkg/1.0.0/0/index.mjs"))

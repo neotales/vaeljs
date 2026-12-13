@@ -280,7 +280,7 @@ pub struct PendingNapiFinalizer {
     /// removing an arbitrary entry with a matching `data` leaves the entry whose
     /// callback already ran behind, which then runs a second time at shutdown.
     ///
-    /// `None` for entries in [`RefTracker::gc_ready`]: those were already
+    /// `None` for entries in `RefTracker::gc_ready`: those were already
     /// deregistered by id when the GC handed them over, and are only waiting for
     /// a JS-safe point to run, so nothing can look them up again.
     pub id: Option<NapiFinalizerId>,
@@ -575,7 +575,7 @@ impl Env {
     }
 
     /// Deregisters a shutdown finalizer entry, returning `true` if it was still
-    /// pending (see [`RefTracker::remove`]).
+    /// pending (see `RefTracker::remove`).
     #[must_use = "the return value decides whether the finalizer may still \
                 be run"]
     pub fn remove_ref_finalizer(&self, id: NapiFinalizerId) -> bool {

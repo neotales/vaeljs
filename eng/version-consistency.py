@@ -28,6 +28,7 @@ EXPECTED_PACKAGES: tuple[str, ...] = (
     "vaeljs-npm",
     "vaeljs-lite-core",
     "vaeljs-lite",
+    "vaeljs-napi",
     "vaeljs-core",
     "vaeljs",
 )

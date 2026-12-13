@@ -421,24 +421,33 @@ for (const handle of handles) handle.close();
     }
 }
 
-#[cfg(feature = "node-compat")]
 #[test]
 fn fs_url_intrinsics_survive_global_and_prototype_mutation() {
-    fixture(
-        r#"
+    for node_compat in [true, false] {
+        if node_compat && !cfg!(feature = "node-compat") {
+            continue;
+        }
+        fixture_options(
+            r#"
 const url = new URL("file://" + root + "/file");
 const intrinsic = URL;
-globalThis.URL = undefined;
+globalThis.URL = class FakeUrl {};
 Object.defineProperty(intrinsic.prototype, "pathname", {get() { throw 1; }});
 await fs.writeTextFile(url, "url");
 check(fs.readTextFileSync(url) === "url");
-throws(() => fs.statSync({href: "file:///" }), TypeError);
+throws(() => fs.statSync({href: "file:///", protocol: "file:", pathname: root}), TypeError);
+let proxyTraps = 0;
+const proxied = new Proxy(url, { get() { proxyTraps++; throw Error("trap"); } });
+throws(() => fs.statSync(proxied), TypeError);
+check(proxyTraps === 0, "proxy fake URL fired traps");
 for (const value of ["https://example.com/", "file://remote/file", "file:///a%2fb", "file:///a?x"]) {
     throws(() => fs.statSync(new intrinsic(value)), "VAEL_FS_INVALID_PATH");
 }
 check(!("Deno" in globalThis) && !("__bootstrap" in globalThis));
 "#,
-    );
+            RuntimeOptions::new().with_node_compat(node_compat),
+        );
+    }
 }
 
 #[cfg(feature = "node-compat")]
@@ -726,7 +735,8 @@ fn fs_minimal_runtime_keeps_facade_and_hides_bootstrap() {
     fixture_options(
         r#"
 check(!("Deno" in globalThis) && !("__bootstrap" in globalThis));
-for (const name of ["URL", "AbortSignal", "ReadableStream", "WritableStream"]) {
+check(typeof globalThis.URL === "function" && typeof globalThis.URLSearchParams === "function");
+for (const name of ["AbortSignal", "ReadableStream", "WritableStream"]) {
     check(globalThis[name] === undefined, name + " leaked globally");
 }
 await fs.writeTextFile(root + "/file", "minimal");

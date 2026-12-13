@@ -14,6 +14,7 @@ function installWebGlobals(nodeModules) {
     const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
     const objectKeys = Object.keys;
     const reflectOwnKeys = Reflect.ownKeys;
+    const stringCoerce = String;
     const makeWeakMap = WeakMap;
     const makeMap = Map;
     const makeSet = Set;
@@ -74,23 +75,6 @@ function installWebGlobals(nodeModules) {
             },
             set: function setValue(next) {
                 current = next;
-            },
-        });
-    }
-
-    function defineGetter(name, value, enumerable) {
-        if (value === undefined || value === null) {
-            return;
-        }
-        const existing = Object.getOwnPropertyDescriptor(globalThis, name);
-        if (existing && existing.configurable === false) {
-            return;
-        }
-        Object.defineProperty(globalThis, name, {
-            configurable: true,
-            enumerable: enumerable,
-            get: function getValue() {
-                return value;
             },
         });
     }
@@ -169,21 +153,6 @@ function installWebGlobals(nodeModules) {
     installExport(timersMod, "clearTimeout", true);
     installExport(timersMod, "setInterval", true);
     installExport(timersMod, "clearInterval", true);
-
-    const urlMod = readModule("node:url");
-    installExport(urlMod, "URL", false);
-    installExport(urlMod, "URLSearchParams", false);
-
-    const utilMod = readModule("node:util");
-    installExport(utilMod, "TextEncoder", false);
-    installExport(utilMod, "TextDecoder", false);
-
-    const cryptoMod = readModule("node:crypto");
-    const webcrypto = readExport(cryptoMod, "webcrypto");
-    defineGetter("crypto", webcrypto, true);
-    defineGlobal("Crypto", readExport(webBag, "Crypto"), false);
-    defineGlobal("SubtleCrypto", readExport(webBag, "SubtleCrypto"), false);
-    defineGlobal("CryptoKey", readExport(webBag, "CryptoKey"), false);
 
     const perfMod = readModule("node:perf_hooks");
     defineReplaceable("performance", readExport(perfMod, "performance"), true);
@@ -306,12 +275,11 @@ function installWebGlobals(nodeModules) {
     if (typeof DomExceptionCtor !== "function") {
         class DOMException extends Error {
             constructor(message = "", name = "Error") {
-                const msg = message === undefined ? "" : String(message);
-                const errName = name === undefined || name === "" ? "Error" : String(name);
+                const msg = message === undefined ? "" : stringCoerce(message);
+                const errName = name === undefined || name === "" ? "Error" : stringCoerce(name);
                 super(msg);
-                this.name = errName;
-                this.message = msg;
-                Object.defineProperty(this, "code", {
+                defineData(this, "name", errName);
+                defineProperty(this, "code", {
                     value: domExceptionCode(errName),
                     writable: true,
                     configurable: true,
@@ -323,6 +291,8 @@ function installWebGlobals(nodeModules) {
         DomExceptionCtor = DOMException;
         defineGlobal("DOMException", DOMException, false);
     }
+    const bindDOMException = readExport(webBag, "bindDOMException");
+    if (typeof bindDOMException === "function") bindDOMException(DomExceptionCtor);
 
     function nowMs() {
         const perf = globalThis.performance;
@@ -1038,7 +1008,6 @@ function installWebGlobals(nodeModules) {
     const makeDate = Date;
     const makeRegExp = RegExp;
     const makeArray = Array;
-    const stringCoerce = String;
     const objectCreate = Object.create;
     const arrayIsArray = Array.isArray;
     const numberIsInteger = Number.isInteger;

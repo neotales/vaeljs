@@ -17,8 +17,9 @@ fn run(source: &str) -> Result<Option<i32>, vaeljs_core::Error> {
 }
 
 #[test]
-fn v8_all_25_node_modules_load_without_global_or_vael_leakage() {
+fn v8_node_modules_share_the_vael_registry_without_global_leakage() {
     run(r#"
+import process from "node:process";
 const ALL_25 = [
     "node:assert",
     "node:assert/strict",
@@ -91,22 +92,23 @@ for (const name of [
     }
 }
 
-// 2. Vael.getBuiltInModulesList() and Vael.getBuiltInModule() must never expose node:*.
+// 2. The Vael registry shares the canonical Node singletons, but never bare names.
 const vaelList = Vael.getBuiltInModulesList();
-if (vaelList.some((s) => s.startsWith("node:"))) {
-    throw new Error(`node:* leaked into Vael.getBuiltInModulesList(): ${JSON.stringify(vaelList)}`);
+if (Vael.getBuiltInModule("fs") !== undefined || vaelList.includes("fs")) {
+    throw new Error("Vael accepted a bare name");
 }
 for (const spec of ALL_25) {
-    if (Vael.getBuiltInModule(spec) !== undefined) {
-        throw new Error(`Vael.getBuiltInModule(${spec}) must return undefined`);
-    }
+    if (!vaelList.includes(spec)) throw new Error(`missing registry entry ${spec}`);
+}
+for (const spec of vaelList.filter((s) => s.startsWith("node:"))) {
+    const module = Vael.getBuiltInModule(spec);
     const ns = await import(spec);
-    if (ns === null || typeof ns !== "object" || ns.default === undefined) {
-        throw new Error(`dynamic import(${spec}) failed or missing default export`);
+    if (module === undefined || module !== process.getBuiltinModule(spec) || module !== ns.default) {
+        throw new Error(`registry singleton mismatch for ${spec}`);
     }
 }
 "#)
-    .expect("all 25 node:* modules load cleanly with zero leakage");
+    .expect("all listed node:* modules share identity");
 }
 
 #[test]
@@ -644,6 +646,14 @@ try {
         "fs watch test took too long ({:?})",
         start.elapsed()
     );
+}
+
+#[test]
+fn v8_asymmetric_crypto() {
+    run(include_str!(
+        "../../../tests/js/shared/node_asymmetric_crypto.mjs"
+    ))
+    .unwrap();
 }
 
 #[test]
@@ -1197,7 +1207,7 @@ import { join } from "node:path";
 
 if (getBuiltinModule("fs") === undefined) throw new Error("fs missing");
 if (getBuiltinModule("node:fs") !== getBuiltinModule("fs")) throw new Error("prefix mismatch");
-if (getBuiltinModule("vm") !== undefined) throw new Error("vm should miss");
+if (getBuiltinModule("vm") !== (await import("node:vm")).default) throw new Error("vm should be a singleton");
 if (getBuiltinModule("toString") !== undefined) throw new Error("toString leaked");
 if (getBuiltinModule("node:async_hooks") === undefined) throw new Error("async_hooks missing on v8");
 

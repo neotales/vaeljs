@@ -3477,35 +3477,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rquickjs"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a4dcc7db1e888829a16605ecec1c3a9a77aced8f768f2edd8206aabfeeef5eb"
-dependencies = [
- "rquickjs-core",
-]
-
-[[package]]
-name = "rquickjs-core"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e1d41096cc0f517c0549e590c4aeca7ddde905b5e8db4a30b184210378f5bc5"
-dependencies = [
- "hashbrown 0.17.2",
- "relative-path",
- "rquickjs-sys",
-]
-
-[[package]]
-name = "rquickjs-sys"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0204d8d85764c3e52c58764a91cfcd962d4f3eeb7cba6f37f570e86d4c3a940"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "rsa"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5062,7 +5033,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -5090,17 +5061,18 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-builtins"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
  "getrandom 0.4.4",
  "sha2",
  "unicode-general-category",
+ "url",
  "uuid",
 ]
 
 [[package]]
 name = "vaeljs-core"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -5119,6 +5091,7 @@ dependencies = [
  "neotales-retry",
  "neotales-ssh",
  "rcgen",
+ "rusqlite",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -5146,7 +5119,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-dbapi"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-mariadb",
@@ -5169,11 +5142,11 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-dts"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 
 [[package]]
 name = "vaeljs-lite"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -5194,13 +5167,13 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-lite-core"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
  "base64 0.23.1",
  "flate2",
  "getrandom 0.4.4",
  "neotales-ssh",
- "rquickjs",
+ "rustls",
  "serde_json",
  "sha2",
  "tempfile",
@@ -5216,13 +5189,15 @@ dependencies = [
  "vaeljs-node-core",
  "vaeljs-npm",
  "vaeljs-remote",
+ "vaeljs-rquickjs-core",
  "vaeljs-std",
+ "webpki-roots 1.0.12",
  "zeroize",
 ]
 
 [[package]]
 name = "vaeljs-lsp"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
  "deno_ast",
  "serde",
@@ -5238,7 +5213,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-manifest"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
  "glob",
  "semver",
@@ -5251,7 +5226,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-messaging-core"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
  "getrandom 0.4.4",
  "rustls",
@@ -5267,7 +5242,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-module-policy"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
  "deno_ast",
  "glob",
@@ -5277,7 +5252,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-napi"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -5289,24 +5264,43 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-node-core"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
+ "aes",
  "base64 0.23.1",
  "brotli",
  "crc32fast",
+ "ed25519-dalek",
  "flate2",
+ "getrandom 0.4.4",
  "idna",
+ "p256",
+ "p384",
+ "p521",
+ "pkcs8",
+ "rsa",
+ "rustix 1.1.6",
+ "sec1",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "sha2",
+ "signature",
+ "socket2",
+ "subtle",
  "tempfile",
  "thiserror",
  "url",
  "vaeljs-builtins",
  "vaeljs-std",
+ "x25519-dalek",
+ "zeroize",
  "zstd",
 ]
 
 [[package]]
 name = "vaeljs-npm"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -5327,8 +5321,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "vaeljs-quickjs-sys"
+version = "0.0.0-alpha.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d39eb8500968cf7f948bd6275cc3b07822081b8dab231f6103fdb27f25e2ad4"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "vaeljs-remote"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
  "httpdate",
  "rcgen",
@@ -5346,8 +5349,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "vaeljs-rquickjs-core"
+version = "0.0.0-alpha.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3cd957de0b547bc69619708c2390bbca28ec69f06989423f6b4fb8aad262fbb"
+dependencies = [
+ "hashbrown 0.17.2",
+ "relative-path",
+ "vaeljs-quickjs-sys",
+]
+
+[[package]]
 name = "vaeljs-std"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -5376,6 +5390,7 @@ dependencies = [
  "scrypt",
  "serde",
  "serde_json",
+ "sha1 0.11.0",
  "sha2",
  "tempfile",
  "thiserror",

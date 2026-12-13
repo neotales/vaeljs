@@ -25,31 +25,25 @@ declare module "node:module" {
      * Resolve a module specifier relative to the base path of `createRequire()`.
      *
      * @param request Module specifier or relative path.
-     * @param options Optional search path overrides.
+     * @param options Omit `paths` or pass an empty array. Nonempty `paths` overrides throw `ERR_UNSUPPORTED`.
      * @returns Resolved filesystem path or built-in specifier.
      * @example
      * ```ts
      * import { createRequire } from "node:module";
      *
-     * const req = createRequire("npm://registry.npmjs.org/left-pad/1.3.0/0/index.js");
-     * console.log(req.resolve("./index.js"));
-     *
-     * try {
-     *   createRequire(import.meta.url);
-     * } catch (err) {
-     *   console.error((err as { code?: string }).code); // "ERR_UNSUPPORTED"
-     * }
+     * // Run with: vjs --local-cjs-root . main.mjs
+     * const req = createRequire(import.meta.url);
+     * console.log(req.resolve("node:path", { paths: [] }));
      * ```
      * @since 0.0.0-alpha.2
      */
     (request: string, options?: { paths?: string[] }): string;
 
     /**
-     * Return candidate search directories for resolving `request`, or `null`
-     * when `request` is a core module.
+     * Confined loaders do not expose search directories.
      *
      * @param request Module specifier.
-     * @returns Array of lookup paths, or `null`.
+     * @returns Always `[]` on VaelJS, including for built-ins.
      * @example
      * ```ts
      * import type { RequireResolve } from "node:module";
@@ -66,10 +60,10 @@ declare module "node:module" {
   /**
    * Confined CommonJS loader returned by `createRequire()`.
    *
-   * On `vjs` and `vjs-lite` the function resolves only inside the `npm://`
-   * package or opted-in `local_cjs_root` that `createRequire` was anchored to.
-   * A user script never receives this object: `createRequire` throws first.
-   * `wasm32` does not return it.
+   * On `vjs` and `vjs-lite`, the loader uses the resolved `npm://` graph or
+   * the local directory granted by `--local-cjs-root <dir>` (or the embedder's
+   * `local_cjs_root`). Local scripts without that opt-in and `wasm32` do not
+   * receive this loader.
    *
    * @since 0.0.0-alpha.2
    */
@@ -350,11 +344,13 @@ declare module "node:module" {
    *
    * User scripts stay strict ESM. `createRequire(filename)` returns a confined
    * loader only when `filename` is an `npm://` URL already in the resolved
-   * npm graph (unless `--no-npm-cjs`) or a `file://` URL / path inside an
-   * embedder's opted-in `local_cjs_root`. Every other filename throws.
+   * npm graph (unless `--no-npm-cjs`) or when both the local caller and the
+   * `file://` URL or path are inside the opted-in root. Every other filename
+   * throws.
    *
-   * - `vjs` and `vjs-lite`: works for in-graph `npm://` URLs and opted-in local
-   *   roots. A normal user `file:` script throws `ERR_UNSUPPORTED`.
+   * - `vjs` and `vjs-lite`: pass `--local-cjs-root <dir>` before the entry
+   *   script to opt in, or set `local_cjs_root` when embedding. Local files
+   *   are denied by default.
    * - `wasm32`: throws `ERR_UNSUPPORTED`. Wasm does not enable `node-compat`
    *   or CommonJS.
    * - `--no-npm-cjs` with no `local_cjs_root`: throws `ERR_UNSUPPORTED`.
@@ -365,11 +361,20 @@ declare module "node:module" {
    *
    * @param filename `npm://` URL, `file://` URL, or path used as the resolution anchor.
    * @returns A confined CommonJS loader.
-   * @throws {Error} `ERR_UNSUPPORTED` when `filename` is a normal user script, a path outside `local_cjs_root`, an unshipped builtin, or CommonJS is unavailable (`wasm32`, `--no-npm-cjs`, or no `node-compat`).
+   * @throws {Error} `ERR_UNSUPPORTED` for ungranted local files, paths outside the grant, or unavailable CommonJS support.
    * @throws {Error} `ERR_REQUIRE_ESM` when the confined loader targets an ECMAScript module.
    * @throws {Error} `ERR_INVALID_ARG_TYPE` when `filename` is not a string or URL.
    * @example
    * ```ts
+   * // main.mjs: run with `vjs --local-cjs-root . main.mjs` (also works with vjs-lite).
+   * import { createRequire } from "node:module";
+   *
+   * const load = createRequire(import.meta.url);
+   * console.log(load("node:path").join("dir", "file"));
+   * ```
+   * @example
+   * ```ts
+   * // The same local entry without --local-cjs-root is denied.
    * import { createRequire } from "node:module";
    *
    * try {

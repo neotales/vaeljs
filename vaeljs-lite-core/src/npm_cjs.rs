@@ -176,7 +176,7 @@ impl NpmCjsPolicy {
         }
     }
 
-    fn authorize(&self, id: &str) {
+    pub(crate) fn authorize(&self, id: &str) {
         self.authorized
             .borrow_mut()
             .insert(strip_verbatim_disk_prefix(id).to_owned());
@@ -624,6 +624,14 @@ pub(crate) fn instantiate<'js>(
     )?;
     let policy_facade = Rc::clone(&policy);
     host.set(
+        "npmFilePath",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, id: String| {
+            vaeljs_node_core::url::npm_url_to_virtual_path(&id)
+                .map(|path| path.to_string_lossy().into_owned())
+                .map_err(|err| throw_coded(&ctx, "ERR_INVALID_URL", &err.to_string()))
+        })?,
+    )?;
+    host.set(
         "allowFacade",
         Function::new(ctx.clone(), move |ctx, url: String| {
             allow_facade_object(&ctx, &policy_facade, &url)
@@ -641,17 +649,31 @@ pub(crate) fn instantiate<'js>(
         "canCreateRequire",
         Function::new(
             ctx.clone(),
-            move |ctx, filename: String, stack: Opt<String>| {
-                // The stack string is produced by the boot-captured intrinsic
-                // getter. The runtime returns no string while
-                // Error.prepareStackTrace or a short stackTraceLimit is
-                // installed. `<input>` / `<eval>` / unknown frames stop here
-                // and are not skipped to an outer ESM caller.
-                let caller = stack
-                    .0
-                    .as_deref()
-                    .and_then(vaeljs_node_core::cjs_caller::first_external_caller);
-                can_create(&ctx, &policy, &filename, caller.as_deref())
+            move |ctx: Ctx<'js>, filename: String, stack: Opt<String>| {
+                use vaeljs_node_core::cjs_caller;
+                // Native bytecode metadata supplies the identity. The
+                // boot-captured text can only veto it, e.g. when the trace is
+                // truncated before the first caller or records an unknown frame.
+                let native = if !crate::node_vm::foreign_context(&ctx)
+                    && stack
+                        .0
+                        .as_deref()
+                        .and_then(cjs_caller::first_external_caller)
+                        .is_some_and(|name| !cjs_caller::is_untrusted_frame(&name))
+                {
+                    (0..128)
+                        .filter_map(|level| ctx.script_or_module_name(level))
+                        .map(|atom| atom.to_string().ok())
+                        .find(|name| {
+                            name.as_deref()
+                                .is_none_or(|name| !cjs_caller::is_internal_caller_frame(name))
+                        })
+                        .flatten()
+                } else {
+                    None
+                };
+                let caller = cjs_caller::public_caller(native);
+                can_create(&ctx, &policy, &filename, Some(&caller))
             },
         )?,
     )?;

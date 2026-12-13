@@ -103,6 +103,8 @@ declare module "vael:test" {
     failed: number;
     /** Count of pending tests (registered without a callback). @since 0.0.0-alpha.0 */
     pending: number;
+    /** Count of skipped, filtered, or todo tests from the managed `node:test` adapter. */
+    skipped: number;
     /** Count of unhandled Promise rejections observed during the run. @since 0.0.0-alpha.0 */
     unhandled: number;
     /** Count of unsettled async test promises. @since 0.0.0-alpha.0 */

@@ -32,22 +32,7 @@ fn private_web<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let modules = crate::native::new_null_proto_object(ctx)?;
     modules.set("node:stream/web", streams)?;
     let bridge: Function = ctx.eval(
-        r#"(function(modules, parseUrl) {
-        const parts = new WeakMap();
-        const NativeTypeError = TypeError;
-        const get = Function.prototype.call.bind(WeakMap.prototype.get);
-        const set = Function.prototype.call.bind(WeakMap.prototype.set);
-        class URL {
-            constructor(input) { set(parts, this, parseUrl(input)); }
-        }
-        for (const name of ["protocol", "username", "password", "hostname", "port", "pathname", "search", "hash"]) {
-            Object.defineProperty(URL.prototype, name, {get() {
-                const fields = get(parts, this);
-                if (!fields) throw new NativeTypeError("Expected URL");
-                return fields[name];
-            }});
-        }
-        modules["node:url"] = { URL };
+        r#"(function(modules) {
         const hooks = Object.create(null), bag = Object.create(null);
         bag.bindAbort = (_Signal, _Controller, add, remove) => {
             const noop = () => {};
@@ -66,40 +51,12 @@ fn private_web<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         return hooks;
     })"#,
     )?;
-    let hooks: Object = bridge.call((modules.clone(), Function::new(ctx.clone(), url_parts)?))?;
+    let hooks: Object = bridge.call((modules.clone(),))?;
     let private_globals: Object = ctx.eval("Object.create(globalThis)")?;
     let factory: Function = factory.call((private_globals.clone(),))?;
     factory.call::<_, ()>((modules,))?;
     hooks.set("constructors", private_globals)?;
     Ok(hooks)
-}
-
-fn url_parts<'js>(ctx: Ctx<'js>, input: String) -> Result<Object<'js>> {
-    let url = url::Url::parse(&input)
-        .map_err(|_| rquickjs::Exception::throw_type(&ctx, "Invalid URL"))?;
-    let parts = crate::native::new_null_proto_object(&ctx)?;
-    parts.set("protocol", format!("{}:", url.scheme()))?;
-    parts.set("username", url.username())?;
-    parts.set("password", url.password().unwrap_or_default())?;
-    parts.set("hostname", url.host_str().unwrap_or_default())?;
-    parts.set(
-        "port",
-        url.port().map_or_else(String::new, |n| n.to_string()),
-    )?;
-    parts.set("pathname", url.path())?;
-    parts.set(
-        "search",
-        url.query()
-            .filter(|s| !s.is_empty())
-            .map_or_else(String::new, |s| format!("?{s}")),
-    )?;
-    parts.set(
-        "hash",
-        url.fragment()
-            .filter(|s| !s.is_empty())
-            .map_or_else(String::new, |s| format!("#{s}")),
-    )?;
-    Ok(parts)
 }
 
 /// Install while the realm is pristine, never on first user access.

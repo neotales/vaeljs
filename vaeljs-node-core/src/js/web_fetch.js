@@ -450,6 +450,19 @@
         return webAbortSignalCtor !== null && value instanceof webAbortSignalCtor;
     }
 
+    function subscribeSocketAbort(signal, onAbort) {
+        if (getSignalAborted !== null && getSignalAborted(signal)) {
+            scheduleMicrotask(onAbort);
+            return null;
+        }
+        // The Web installer returns false for unbranded values. Its aborted
+        // getter alone cannot distinguish those from non-aborted signals.
+        if (addAbortAlgo === null || !addAbortAlgo(signal, onAbort)) {
+            throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "signal must be an AbortSignal");
+        }
+        return () => removeAbortAlgo(signal, onAbort);
+    }
+
     function createDefaultAbortSignal() {
         if (webAbortControllerCtor === null) {
             return undefined;
@@ -2696,5 +2709,7 @@
         Response,
         fetch,
         bindAbort: bindWebAbort,
+        subscribeSocketAbort,
+        newAbortController: () => new webAbortControllerCtor(),
     });
     })();

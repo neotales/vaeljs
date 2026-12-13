@@ -25,11 +25,12 @@ EXCLUDED_MEMBERS: frozenset[str] = frozenset(
         "vaeljs-dbapi",
         "vaeljs-lsp",
         "vaeljs-messaging-core",
+        "vaeljs-napi",
     }
 )
 
 FORBIDDEN_CRATE_RE = re.compile(
-    r"^(?:tokio|tokio-macros|v8|deno_v8|deno_core|sqlx|neotales-dbapi|neotales-migration|vaeljs-dbapi)(?:-|$)"
+    r"^(?:tokio|tokio-macros|v8|deno_v8|deno_core|sqlx|neotales-dbapi|neotales-migration|vaeljs-dbapi|vaeljs-napi|libloading)(?:-|$)"
 )
 TOKIO_DEP_RE = re.compile(r"^(?:tokio|tokio-macros)(?:-|$)")
 

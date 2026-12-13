@@ -5,10 +5,443 @@
 //! malformed inputs, compression-pointer cycles, and oversized record counts
 //! without panicking.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr as _;
 
 use crate::error::NodeCoreError;
+
+use serde::Serialize;
+use sha2::{Digest as _, Sha256};
+
+/// Snapshot of the local and peer endpoints of a TCP socket.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SocketAddressInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_family: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote_address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote_family: Option<&'static str>,
+}
+
+impl SocketAddressInfo {
+    /// Missing endpoints are omitted from the serialized snapshot.
+    pub fn new(local: Option<SocketAddr>, peer: Option<SocketAddr>) -> Self {
+        Self {
+            local_address: local.map(|a| a.ip().to_string()),
+            local_port: local.map(|a| a.port()),
+            local_family: local.map(family_name),
+            remote_address: peer.map(|a| a.ip().to_string()),
+            remote_port: peer.map(|a| a.port()),
+            remote_family: peer.map(family_name),
+        }
+    }
+
+    /// Takes the numeric peer IP, when the socket had a peer endpoint.
+    pub fn into_remote_address(self) -> Option<String> {
+        self.remote_address
+    }
+}
+
+/// Address and actual bound port of a TCP server.
+#[derive(Clone, Debug, Serialize)]
+pub struct ServerAddressInfo {
+    address: String,
+    family: &'static str,
+    port: u16,
+}
+
+impl From<SocketAddr> for ServerAddressInfo {
+    fn from(addr: SocketAddr) -> Self {
+        Self {
+            address: addr.ip().to_string(),
+            family: family_name(addr),
+            port: addr.port(),
+        }
+    }
+}
+
+fn family_name(addr: SocketAddr) -> &'static str {
+    if addr.is_ipv4() { "IPv4" } else { "IPv6" }
+}
+
+/// One system-resolver DNS lookup result in Node's shape.
+#[derive(Serialize)]
+pub struct DnsLookupEntry {
+    address: String,
+    family: u8,
+}
+
+/// Filters and deduplicates system-resolver results, preserving their order.
+/// A family of zero requests both families.
+pub fn dns_lookup_rows(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    family: u8,
+) -> Vec<DnsLookupEntry> {
+    let mut rows = Vec::<DnsLookupEntry>::new();
+    for addr in addrs {
+        let fam = if addr.is_ipv4() { 4 } else { 6 };
+        if family == 0 || family == fam {
+            let address = addr.ip().to_string();
+            if !rows.iter().any(|row| row.address == address) {
+                rows.push(DnsLookupEntry {
+                    address,
+                    family: fam,
+                });
+            }
+        }
+    }
+    rows
+}
+
+fn read_der_tlv(slice: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let &tag = slice.first()?;
+    let &len_b = slice.get(1)?;
+    let (len, hdr_len) = if len_b < 0x80 {
+        (usize::from(len_b), 2usize)
+    } else {
+        let count = usize::from(len_b & 0x7f);
+        if count == 0 || count > 4 || slice.len() < 2 + count {
+            return None;
+        }
+        let mut len = 0usize;
+        for &b in &slice[2..2 + count] {
+            len = (len << 8) | usize::from(b);
+        }
+        (len, 2 + count)
+    };
+    let end = hdr_len.checked_add(len)?;
+    if end > slice.len() {
+        return None;
+    }
+    Some((tag, &slice[hdr_len..end], &slice[end..]))
+}
+
+fn extract_cn_from_name(name_der: &[u8]) -> Option<String> {
+    // OID 2.5.4.3 (CN) = [0x55, 0x04, 0x03]
+    let mut cur = name_der;
+    while !cur.is_empty() {
+        let (tag, rdn_body, rest) = read_der_tlv(cur)?;
+        cur = rest;
+        if tag != 0x31 {
+            continue;
+        }
+        let mut inner = rdn_body;
+        while !inner.is_empty() {
+            let (t2, attr_body, r2) = read_der_tlv(inner)?;
+            inner = r2;
+            if t2 != 0x30 {
+                continue;
+            }
+            let (oid_tag, oid_val, after_oid) = read_der_tlv(attr_body)?;
+            if oid_tag == 0x06 && oid_val == [0x55, 0x04, 0x03] {
+                let (_, val_bytes, _) = read_der_tlv(after_oid)?;
+                if let Ok(s) = std::str::from_utf8(val_bytes)
+                    && !s.contains('\0')
+                {
+                    return Some(s.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_san_from_extensions(ext_seq: &[u8]) -> Vec<String> {
+    // OID 2.5.29.17 (subjectAltName) = [0x55, 0x1d, 0x11]
+    let mut out = Vec::new();
+    let mut cur = ext_seq;
+    while let Some((tag, ext_body, rest)) = read_der_tlv(cur) {
+        cur = rest;
+        if tag != 0x30 {
+            continue;
+        }
+        let Some((oid_tag, oid_val, mut after_oid)) = read_der_tlv(ext_body) else {
+            continue;
+        };
+        if oid_tag != 0x06 || oid_val != [0x55, 0x1d, 0x11] {
+            continue;
+        }
+        // Optional BOOLEAN critical flag before OCTET STRING
+        if let Some((t, _, r)) = read_der_tlv(after_oid)
+            && t == 0x01
+        {
+            after_oid = r;
+        }
+        let Some((oct_tag, oct_body, _)) = read_der_tlv(after_oid) else {
+            continue;
+        };
+        if oct_tag != 0x04 {
+            continue;
+        }
+        let Some((seq_tag, mut san_seq, _)) = read_der_tlv(oct_body) else {
+            continue;
+        };
+        if seq_tag != 0x30 {
+            continue;
+        }
+        while let Some((gtag, gval, grest)) = read_der_tlv(san_seq) {
+            san_seq = grest;
+            if gtag == 0x82 {
+                if let Ok(dns) = std::str::from_utf8(gval)
+                    && !dns.contains('\0')
+                    && !dns.contains(',')
+                {
+                    out.push(format!("DNS:{dns}"));
+                }
+            } else if gtag == 0x87 {
+                if gval.len() == 4 {
+                    let ip = std::net::Ipv4Addr::new(gval[0], gval[1], gval[2], gval[3]);
+                    out.push(format!("IP Address:{ip}"));
+                } else if gval.len() == 16 {
+                    let mut octs = [0u8; 16];
+                    octs.copy_from_slice(gval);
+                    let ip = std::net::Ipv6Addr::from(octs);
+                    out.push(format!("IP Address:{ip}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extracts display metadata; certificate verification is the caller's responsibility.
+pub fn extract_peer_cert_metadata(der: &[u8]) -> serde_json::Value {
+    if der.len() > 1024 * 1024 {
+        return serde_json::Value::Null;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(der);
+    let digest = hasher.finalize();
+    let fp256 = digest
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":");
+
+    let mut issuer_cn = None;
+    let mut subject_cn = None;
+    let mut san_list = Vec::new();
+
+    if let Some((0x30, cert_body, _)) = read_der_tlv(der)
+        && let Some((0x30, mut tbs, _)) = read_der_tlv(cert_body)
+    {
+        // Optional [0] version
+        if let Some((0xa0, _, r)) = read_der_tlv(tbs) {
+            tbs = r;
+        }
+        // serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo, ...
+        if let Some((_, _, r1)) = read_der_tlv(tbs)
+            && let Some((_, _, r2)) = read_der_tlv(r1)
+            && let Some((0x30, iss_body, r3)) = read_der_tlv(r2)
+        {
+            issuer_cn = extract_cn_from_name(iss_body);
+            if let Some((_, _, r4)) = read_der_tlv(r3)
+                && let Some((0x30, subj_body, mut tail)) = read_der_tlv(r4)
+            {
+                subject_cn = extract_cn_from_name(subj_body);
+                while let Some((t, body, r)) = read_der_tlv(tail) {
+                    tail = r;
+                    if t == 0xa3
+                        && let Some((0x30, ext_seq, _)) = read_der_tlv(body)
+                    {
+                        san_list = extract_san_from_extensions(ext_seq);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut obj = serde_json::Map::new();
+    if let Some(cn) = subject_cn {
+        obj.insert("subject".to_owned(), serde_json::json!({ "CN": cn }));
+    }
+    if let Some(cn) = issuer_cn {
+        obj.insert("issuer".to_owned(), serde_json::json!({ "CN": cn }));
+    }
+    if !san_list.is_empty() {
+        obj.insert(
+            "subjectaltname".to_owned(),
+            serde_json::Value::String(san_list.join(", ")),
+        );
+    }
+    obj.insert(
+        "fingerprint256".to_owned(),
+        serde_json::Value::String(fp256),
+    );
+    serde_json::Value::Object(obj)
+}
+
+/// Converts one decoded DNS record to the Node DNS result shape.
+pub fn dns_data_to_json(
+    data: DnsRecordData,
+    ttl: u32,
+    include_type: bool,
+) -> Option<serde_json::Value> {
+    match data {
+        DnsRecordData::A(ip) => {
+            if include_type {
+                Some(serde_json::json!({ "type": "A", "address": ip.to_string(), "ttl": ttl }))
+            } else {
+                Some(serde_json::json!({ "address": ip.to_string(), "ttl": ttl }))
+            }
+        }
+        DnsRecordData::Aaaa(ip) => {
+            if include_type {
+                Some(serde_json::json!({ "type": "AAAA", "address": ip.to_string(), "ttl": ttl }))
+            } else {
+                Some(serde_json::json!({ "address": ip.to_string(), "ttl": ttl }))
+            }
+        }
+        DnsRecordData::Cname(v) => {
+            if include_type {
+                Some(serde_json::json!({ "type": "CNAME", "value": v }))
+            } else {
+                Some(serde_json::Value::String(v))
+            }
+        }
+        DnsRecordData::Ns(v) => {
+            if include_type {
+                Some(serde_json::json!({ "type": "NS", "value": v }))
+            } else {
+                Some(serde_json::Value::String(v))
+            }
+        }
+        DnsRecordData::Ptr(v) => {
+            if include_type {
+                Some(serde_json::json!({ "type": "PTR", "value": v }))
+            } else {
+                Some(serde_json::Value::String(v))
+            }
+        }
+        DnsRecordData::Mx {
+            preference,
+            exchange,
+        } => {
+            if include_type {
+                Some(
+                    serde_json::json!({ "type": "MX", "priority": preference, "exchange": exchange }),
+                )
+            } else {
+                Some(serde_json::json!({ "priority": preference, "exchange": exchange }))
+            }
+        }
+        DnsRecordData::Txt(chunks) => {
+            let entries: Vec<String> = chunks
+                .into_iter()
+                .map(|c| String::from_utf8_lossy(&c).into_owned())
+                .collect();
+            if include_type {
+                Some(serde_json::json!({ "type": "TXT", "entries": entries }))
+            } else {
+                Some(serde_json::Value::Array(
+                    entries.into_iter().map(serde_json::Value::String).collect(),
+                ))
+            }
+        }
+        DnsRecordData::Soa {
+            mname,
+            rname,
+            serial,
+            refresh,
+            retry,
+            expire,
+            minimum,
+        } => {
+            let mut obj = serde_json::json!({
+                "nsname": mname,
+                "hostmaster": rname,
+                "serial": serial,
+                "refresh": refresh,
+                "retry": retry,
+                "expire": expire,
+                "minttl": minimum,
+            });
+            if include_type && let Some(m) = obj.as_object_mut() {
+                m.insert("type".to_owned(), serde_json::json!("SOA"));
+            }
+            Some(obj)
+        }
+        DnsRecordData::Srv {
+            priority,
+            weight,
+            port,
+            target,
+        } => {
+            if include_type {
+                Some(
+                    serde_json::json!({ "type": "SRV", "priority": priority, "weight": weight, "port": port, "name": target }),
+                )
+            } else {
+                Some(
+                    serde_json::json!({ "priority": priority, "weight": weight, "port": port, "name": target }),
+                )
+            }
+        }
+        DnsRecordData::Naptr {
+            order,
+            preference,
+            flags,
+            service,
+            regexp,
+            replacement,
+        } => {
+            let mut obj = serde_json::json!({
+                "order": order,
+                "preference": preference,
+                "flags": flags,
+                "service": service,
+                "regexp": regexp,
+                "replacement": replacement,
+            });
+            if include_type && let Some(m) = obj.as_object_mut() {
+                m.insert("type".to_owned(), serde_json::json!("NAPTR"));
+            }
+            Some(obj)
+        }
+        DnsRecordData::Other { .. } => None,
+    }
+}
+
+/// Portable hostname and service lookup result for `node:dns`.
+#[derive(Serialize)]
+pub struct DnsServiceEntry {
+    hostname: String,
+    service: String,
+}
+
+/// Maps loopback to `localhost`, other IPs to their numeric spelling, and
+/// known ports to service names. This portable mapping does not perform PTR
+/// lookups or consult the operating system's service database.
+pub fn dns_service(ip: IpAddr, port: u16) -> DnsServiceEntry {
+    let service = match port {
+        21 => "ftp".to_owned(),
+        22 => "ssh".to_owned(),
+        25 => "smtp".to_owned(),
+        53 => "domain".to_owned(),
+        80 => "http".to_owned(),
+        110 => "pop3".to_owned(),
+        143 => "imap".to_owned(),
+        443 => "https".to_owned(),
+        3306 => "mysql".to_owned(),
+        5432 => "postgresql".to_owned(),
+        6379 => "redis".to_owned(),
+        _ => port.to_string(),
+    };
+    let hostname = if ip.is_loopback() {
+        "localhost".to_owned()
+    } else {
+        ip.to_string()
+    };
+    DnsServiceEntry { hostname, service }
+}
 
 /// Maximum length in bytes of a single DNS label per RFC 1035.
 pub const DNS_MAX_LABEL_LEN: usize = 63;
@@ -857,7 +1290,9 @@ fn decode_dns_name(packet: &[u8], start_offset: usize) -> Result<(String, usize)
                 let label_bytes = &packet[label_start..label_end];
                 if !label_bytes
                     .iter()
-                    .all(|&b| b.is_ascii() && b >= 0x21 && b != 0x7f)
+                    // Presentation names use dots as separators. A literal
+                    // dot inside a wire label cannot be represented losslessly.
+                    .all(|&b| b.is_ascii() && b >= 0x21 && b != 0x7f && b != b'.')
                 {
                     return Err(NodeCoreError::InvalidInput {
                         reason: "DNS response label contains invalid bytes",
@@ -1228,6 +1663,20 @@ mod tests {
         assert_eq!(
             parsed.answers[9].data,
             DnsRecordData::Ptr("host.example.com".to_owned())
+        );
+    }
+
+    #[test]
+    fn dns_rejects_a_literal_dot_inside_a_question_label() {
+        let mut packet = build_dns_query(7, "a.b", DnsRecordType::A.as_u16()).unwrap();
+        packet[2] = 0x81; // response, recursion desired
+        assert!(parse_dns_response_checked(&packet, 7, "A.B.", 1).is_ok());
+        packet.splice(12..17, [3, b'a', b'.', b'b', 0]);
+        assert_eq!(
+            parse_dns_response_checked(&packet, 7, "a.b", 1)
+                .unwrap_err()
+                .code(),
+            NodeCoreErrorCode::InvalidInput
         );
     }
 

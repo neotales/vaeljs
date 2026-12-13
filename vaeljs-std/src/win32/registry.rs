@@ -982,8 +982,7 @@ mod win_impl {
             .clamp(256, 32_768);
         let data_cap = usize::try_from(stat.max_value_len)
             .unwrap_or(256)
-            .max(256)
-            .min(MAX_REG_VALUE_BYTES);
+            .clamp(256, MAX_REG_VALUE_BYTES);
         let mut name_buf = vec![0u16; name_cap];
         let mut data_buf = vec![0u8; data_cap];
         let mut out = Vec::with_capacity(cap);

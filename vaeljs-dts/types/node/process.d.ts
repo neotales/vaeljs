@@ -112,7 +112,7 @@ declare module "node:process" {
    *
    * `specifier` is normalized with a `node:` prefix when missing. Non-string
    * arguments, prototype keys (`"toString"`, `"__proto__"`, `"constructor"`),
-   * and unshipped names (`"vm"`, `"node:vm"`) return `undefined` and never throw.
+   * and unshipped names (`"inspector"`, `"node:inspector"`) return `undefined` and never throw.
    * `node:async_hooks` is the module on `vjs` and `undefined` on `vjs-lite`.
    * `wasm32` does not install `node:process`.
    *
@@ -123,7 +123,7 @@ declare module "node:process" {
    * import { getBuiltinModule } from "node:process";
    *
    * const fs = getBuiltinModule("fs");
-   * const missing = getBuiltinModule("vm");
+   * const missing = getBuiltinModule("inspector");
    * console.log(typeof fs, missing);
    * ```
    * @since 0.0.0-alpha.12
@@ -360,6 +360,36 @@ declare module "node:process" {
     readonly fd: number;
     /** Whether the stream is connected to an interactive terminal (TTY). @since 0.0.0-alpha.2 */
     readonly isTTY?: boolean;
+    /**
+     * Color depth in bits; available when connected to a TTY.
+     *
+     * @example
+     * ```ts
+     * import { stdout } from "node:process";
+     * console.log(stdout.getColorDepth?.());
+     * ```
+     */
+    getColorDepth?(env?: Record<string, string | undefined>): number;
+    /**
+     * Whether at least `count` colors are supported; available on a TTY.
+     *
+     * @example
+     * ```ts
+     * import { stdout } from "node:process";
+     * console.log(stdout.hasColors?.(256));
+     * ```
+     */
+    hasColors?(count?: number, env?: Record<string, string | undefined>): boolean;
+    /**
+     * Whether at least 16 colors are supported with the given environment.
+     *
+     * @example
+     * ```ts
+     * import { stdout } from "node:process";
+     * console.log(stdout.hasColors?.({ TERM: "dumb" }));
+     * ```
+     */
+    hasColors?(env?: Record<string, string | undefined>): boolean;
     /** Terminal column width when `isTTY` is `true`. @since 0.0.0-alpha.2 */
     readonly columns?: number;
     /** Terminal row height when `isTTY` is `true`. @since 0.0.0-alpha.2 */
@@ -447,6 +477,8 @@ declare module "node:process" {
    * @since 0.0.0-alpha.2
    */
   export interface ProcessObject {
+    /** The Node process brand (`Object.prototype.toString.call(process)`). */
+    readonly [Symbol.toStringTag]: "process";
     /** Command-line arguments passed to the runtime. @since 0.0.0-alpha.0 */
     readonly argv: typeof argv;
     /** Original value of `argv[0]` passed at startup. @since 0.0.0-alpha.2 */
@@ -515,6 +547,8 @@ declare module "node:process" {
     setSourceMapsEnabled: typeof setSourceMapsEnabled;
     /** Emit a process warning event and write formatted warning output to `stderr`. @since 0.0.0-alpha.14 */
     emitWarning: typeof emitWarning;
+    /** Load a trusted native addon into `module.exports`. Only available on V8 builds compiled with the opt-in `native-addons` feature and `--allow-native`; otherwise throws `ERR_NATIVE_NOT_BUILT` (V8) or `ERR_NATIVE_UNSUPPORTED_ENGINE` (Lite). @since 0.0.0-alpha.16 */
+    dlopen: typeof dlopen;
   }
 
   /**
@@ -829,6 +863,33 @@ declare module "node:process" {
     typeOrOptions?: string | ProcessWarningOptions,
     code?: string | ((...args: any[]) => any),
     ctor?: (...args: any[]) => any,
+  ): void;
+
+  /**
+   * Load a trusted native `.node` addon into `module.exports`.
+   *
+   * Only available on V8 builds compiled with the opt-in `native-addons`
+   * Cargo feature and run with `--allow-native`; a build without the feature
+   * throws `ERR_NATIVE_NOT_BUILT`, and `vjs-lite` throws
+   * `ERR_NATIVE_UNSUPPORTED_ENGINE`. Native addons run with full process
+   * authority and must never be loaded from untrusted code.
+   *
+   * @param module Module object whose `exports` the addon initializes.
+   * @param filename Local addon filename.
+   * @param flags Unsupported; passing flags throws `ERR_INVALID_ARG_VALUE`.
+   * @throws {Error} `ERR_NATIVE_NOT_BUILT` without the `native-addons` feature, `ERR_NATIVE_DENIED` without `--allow-native`, or `ERR_NATIVE_UNSUPPORTED_ENGINE` on Lite.
+   * @example
+   * ```ts
+   * import process from "node:process";
+   *
+   * const mod = { exports: {} };
+   * process.dlopen(mod, "./addon.node");
+   * ```
+   */
+  export function dlopen(
+    module: { exports: Record<string, unknown> },
+    filename: string,
+    flags?: number,
   ): void;
 
   /**

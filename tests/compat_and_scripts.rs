@@ -460,13 +460,13 @@ fn member_and_eval_select_imports_and_compat_together() {
         &member,
         &[
             "-e",
-            "console.log(typeof URL, typeof Buffer, typeof process);",
+            "console.log(typeof URL, typeof fetch, typeof Buffer, typeof process);",
         ],
     );
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        "undefined undefined undefined"
+        "function undefined undefined undefined"
     );
     let conflict = run(&member, &["--node-globals", "-e", "0"]);
     assert_eq!(conflict.status.code(), Some(2), "{conflict:?}");

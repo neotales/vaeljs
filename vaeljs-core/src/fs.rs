@@ -198,23 +198,6 @@ fn op_vael_fs_is_ordinary_object(value: v8::Local<v8::Value>) -> bool {
 }
 
 #[op2]
-#[serde]
-fn op_vael_fs_parse_url(#[string] input: &str) -> Result<deno_core::serde_json::Value, JsErrorBox> {
-    let url =
-        deno_core::url::Url::parse(input).map_err(|_| JsErrorBox::type_error("Invalid URL"))?;
-    Ok(deno_core::serde_json::json!({
-        "protocol": format!("{}:", url.scheme()),
-        "username": url.username(),
-        "password": url.password().unwrap_or(""),
-        "hostname": url.host_str().unwrap_or(""),
-        "port": url.port().map_or_else(String::new, |port| port.to_string()),
-        "pathname": url.path(),
-        "search": url.query().filter(|query| !query.is_empty()).map_or_else(String::new, |query| format!("?{query}")),
-        "hash": url.fragment().filter(|hash| !hash.is_empty()).map_or_else(String::new, |hash| format!("#{hash}")),
-    }))
-}
-
-#[op2]
 fn op_vael_fs_bytes<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     state: &mut OpState,
@@ -571,7 +554,6 @@ deno_core::extension!(
     ops = [
         op_vael_fs_is_proxy,
         op_vael_fs_is_ordinary_object,
-        op_vael_fs_parse_url,
         op_vael_fs_bytes,
         op_vael_fs_encode,
         op_vael_fs_decode,

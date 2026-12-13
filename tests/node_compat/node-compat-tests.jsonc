@@ -14,9 +14,9 @@
       "verifiedBy": "policy_divergences.test.js"
     },
     {
-      "id": "sha2-only-crypto",
+      "id": "sha2-digests-and-kdfs",
       "module": "node:crypto",
-      "policy": "Reject MD5, SHA-1, SHA-224, and RIPEMD digests; allow SHA-2 family (sha256, sha384, sha512)",
+      "policy": "Use SHA-256, SHA-384, and SHA-512 for unkeyed digests and KDFs; permit SHA-1 only for HMAC interoperability",
       "verifiedBy": "policy_divergences.test.js"
     },
     {
@@ -65,7 +65,7 @@
       "vjs": "pass",
       "vjsLite": "pass",
       "category": "policy-divergence",
-      "reason": "Enforces intentional VaelJS security policies (shell: true rejected, MD5/SHA-1 rejected, strict hex fail-closed)"
+      "reason": "Enforces shell isolation, the SHA-1 exception for HMAC only, and fail-closed hex decoding"
     },
     "parallel/test-assert-typedarray-deepequal.mjs": {
       "module": "node:assert",
@@ -294,10 +294,10 @@
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
-      "vjsExpectedError": "cannot resolve `node:vm`",
-      "vjsLiteExpectedError": "Error resolving module 'node:vm'",
-      "category": "unsupported-module",
-      "reason": "Imports node:vm (Not Planned)"
+      "vjsExpectedError": "Cross-realm contexts on V8 is not supported by node:vm",
+      "vjsLiteExpectedError": "a=%21-._~%27%28%29%2A",
+      "category": "policy-divergence",
+      "reason": "V8 does not create guest realms; Lite passes the guest object case but encodes punctuation differently"
     },
     "parallel/test-stream-pipeline-queued-end-in-destroy.mjs": {
       "module": "node:stream",
@@ -417,20 +417,20 @@
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
-      "vjsExpectedError": "cannot resolve `node:vm`",
-      "vjsLiteExpectedError": "Error resolving module 'node:vm'",
+      "vjsExpectedError": "cannot resolve `internal/util`",
+      "vjsLiteExpectedError": "Error resolving module 'internal/util'",
       "category": "unsupported-module",
-      "reason": "Requires --expose-internals (internal/util) and node:vm (Not Planned)"
+      "reason": "Requires --expose-internals (internal/util)"
     },
     "parallel/test-util-types.mjs": {
       "module": "node:util/types",
       "mode": "adapted-esm",
       "vjs": "skip",
       "vjsLite": "skip",
-      "vjsExpectedError": "cannot resolve `node:vm`",
-      "vjsLiteExpectedError": "Error resolving module 'node:vm'",
+      "vjsExpectedError": "cannot resolve `internal/test/binding`",
+      "vjsLiteExpectedError": "Error resolving module 'internal/test/binding'",
       "category": "unsupported-module",
-      "reason": "Requires --expose-internals (internal/test/binding) and node:vm (Not Planned)"
+      "reason": "Requires --expose-internals (internal/test/binding)"
     },
     "parallel/test-zlib-brotli-from-string.mjs": {
       "module": "node:zlib",

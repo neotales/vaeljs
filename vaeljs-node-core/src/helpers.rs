@@ -40,7 +40,7 @@ macro_rules! concat_sources {
 macro_rules! build_node_compat_factory {
     ($v8_net_section:expr) => {
         concat_sources!(
-            "(host) => {\n",
+            "(host, web) => {\n",
             include_str!("node_compat.js"),
             "\n",
             include_str!("js/fs.js"),
@@ -91,9 +91,29 @@ macro_rules! build_node_compat_factory {
             "\n",
             include_str!("js/constants.js"),
             "\n",
+            include_str!("js/v8_clone.js"),
+            "\n",
             include_str!("js/v8.js"),
             "\n",
+            include_str!("js/vm.js"),
+            "\n",
+            include_str!("js/punycode.js"),
+            "\n",
+            include_str!("js/test_reporters.js"),
+            "\n",
+            "const nodeTestNewController = () => webFetchExports.newAbortController();\n",
+            include_str!("js/test.js"),
+            "\n",
+            include_str!("js/sqlite.js"),
+            "\n",
             include_str!("js/web_fetch.js"),
+            "\n",
+            "const dgramSubscribeAbort = webFetchExports.subscribeSocketAbort;\n",
+            "const dgramEmit = fnCallBind(EventEmitter.prototype.emit);\n",
+            "const dgramOn = fnCallBind(EventEmitter.prototype.on);\n",
+            "const dgramOnce = addTrackedOnce;\n",
+            "const dgramRemove = fnCallBind(EventEmitter.prototype.removeListener);\n",
+            include_str!("js/dgram.js"),
             "\n",
             r#"
     const result = {
@@ -109,6 +129,7 @@ macro_rules! build_node_compat_factory {
         "node:crypto": cryptoMod,
         "node:events": eventsMod,
         "node:util": utilMod,
+        "node:sys": utilMod,
         "node:util/types": utilTypesMod,
         "node:assert": assertCallable,
         "node:assert/strict": assertStrictCallable,
@@ -126,8 +147,14 @@ macro_rules! build_node_compat_factory {
         "node:console": consoleMod,
         "node:constants": constantsMod,
         "node:v8": v8Mod,
+        "node:punycode": punycodeMod,
+        "node:test": nodeTestMod,
+        "node:test/reporters": testReportersMod,
         "node:worker_threads": workerThreadsMod,
     };
+    if (sqliteMod !== undefined) result["node:sqlite"] = sqliteMod;
+    if (vmMod !== undefined) result["node:vm"] = vmMod;
+    if (dgramMod !== undefined) result["node:dgram"] = dgramMod;
     if (hasFsPromises) {
         result["node:fs/promises"] = fsPromisesMod;
     }
@@ -138,12 +165,12 @@ macro_rules! build_node_compat_factory {
     result["node:readline"] = readlineMod;
     result["node:readline/promises"] = readlinePromisesMod;
     result["node:async_hooks"] = asyncHooksMod;
-    if (isV8) {
+    if (typeof host.netTcpConnect === "function") {
         result["node:net"] = netMod;
         result["node:tls"] = tlsMod;
         result["node:http"] = httpMod;
         result["node:https"] = httpsMod;
-        if (http2Mod !== null) {
+        if (host.hasHttp2Surface === true || typeof host.http2Connect === "function") {
             result["node:http2"] = http2Mod;
         }
         result["node:dns"] = dnsMod;
@@ -160,18 +187,15 @@ macro_rules! build_node_compat_factory {
         const reflectApplyIntrinsic = Reflect.apply;
         processMod.getBuiltinModule = function getBuiltinModule(specifier) {
             if (typeof specifier !== "string") return undefined;
-            const key = reflectApplyIntrinsic(startsWithIntrinsic, specifier, ["node:"])
-                ? specifier
-                : "node:" + specifier;
+            const prefixed = reflectApplyIntrinsic(startsWithIntrinsic, specifier, ["node:"]);
+            if (!prefixed && nodeBuiltinNeedsPrefix(specifier)) return undefined;
+            const key = prefixed ? specifier : "node:" + specifier;
             if (!reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [result, key])) return undefined;
             return result[key];
         };
     }
     {
         const webGlobalsBag = Object.freeze({
-            Crypto,
-            SubtleCrypto,
-            CryptoKey,
             File: webFetchExports.File,
             FormData: webFetchExports.FormData,
             Headers: webFetchExports.Headers,
@@ -179,6 +203,7 @@ macro_rules! build_node_compat_factory {
             Response: webFetchExports.Response,
             fetch: webFetchExports.fetch,
             bindAbort: webFetchExports.bindAbort,
+            bindDOMException: webCrypto?.bindWebDomException,
             getBlobState,
             getFileState,
             createBlobFromPrivateBytes,
@@ -202,11 +227,12 @@ macro_rules! build_node_compat_factory {
 }
 
 /// Shared ECMAScript factory source constructing all `node:*` built-in module
-/// objects from engine-supplied host primitives (`host`).
+/// objects from engine-supplied host primitives (`host`) and the private
+/// realm-local Web platform installer result (`web`).
 ///
 /// Evaluated once per runtime context in both `vaeljs-core` (V8) and
-/// `vaeljs-lite-core` (QuickJS) when `node-compat` is enabled. Installs nothing
-/// onto the global object.
+/// `vaeljs-lite-core` (QuickJS) when `node-compat` is enabled. Supplies the
+/// extended crypto adapters to `web`, but does not install Node globals.
 ///
 /// # Tier 2 Host Callbacks
 ///
@@ -273,6 +299,7 @@ macro_rules! build_node_compat_factory {
 /// - `host.http2SessionClose(sessionId: number) -> Promise<void>` / `host.http2SessionDestroy(sessionId: number) -> Promise<void>`: Gracefully drain or immediately tear down a session.
 /// - `host.http2Request(sessionId: number, headers: [string, string][], sensitive: string[], endStream: boolean) -> Promise<number>`: Sends validated request headers and resolves the HTTP/2 stream id.
 /// - `host.http2StreamNext(sessionId: number, streamId: number) -> Promise<object>`: Yields `headers`, `response`, `data`, `trailers`, `end`, `reset`, or `error`; a discarded stream rejects with `ERR_HTTP2_STREAM_CANCEL` instead of looking like clean EOF.
+/// - `host.http2ServerStreamTerminal(sessionId: number, streamId: number) -> Promise<object | null>`: Observes a server stream reset/error independently of queued DATA, or `null` when both native drivers finish normally.
 /// - `host.http2StreamWrite(sessionId: number, streamId: number, data: Uint8Array) -> Promise<number>` / `host.http2StreamEnd` / `host.http2StreamClose(sessionId, streamId, code)`: Bounded request-body and RST_STREAM controls. Write budget is reserved before the native copy.
 /// - `host.http2StreamConsume(sessionId: number, streamId: number, bytes: number) -> Promise<void>`: Releases HTTP/2 receive credit only after JS consumes data.
 /// - `host.http2StreamRelease(sessionId: number, streamId: number) -> Promise<void>`: Drops consume/finished bookkeeping for a terminal stream.
@@ -290,13 +317,8 @@ pub const NODE_COMPAT_FACTORY_SOURCE: &str = build_node_compat_factory!(concat!(
     include_str!("js/dns.js"),
 ));
 
-/// QuickJS / Lite variant of [`NODE_COMPAT_FACTORY_SOURCE`] omitting V8-only
-/// networking modules (`node:net`, `node:tls`, `node:http`, `node:https`,
-/// `node:http2`, `node:dns`, `node:dns/promises`) so low-memory QuickJS
-/// runtimes do not parse or retain dead V8 networking code (~260 KiB).
-pub const NODE_COMPAT_LITE_FACTORY_SOURCE: &str = build_node_compat_factory!(
-    "const netMod = null, tlsMod = null, httpMod = null, httpsMod = null, http2Mod = null, dnsMod = null, dnsPromisesMod = null;"
-);
+/// Shared eager factory. The Lite runtime itself loads groups on demand.
+pub const NODE_COMPAT_LITE_FACTORY_SOURCE: &str = NODE_COMPAT_FACTORY_SOURCE;
 
 macro_rules! lazy_group_factory {
     ($bindings:expr, $body:expr, $return_expr:expr) => {
@@ -313,10 +335,10 @@ macro_rules! lazy_group_factory {
         hasOwn, inspectFn, installLegacyCallable, isDeepLooseEqual, isDeepStrictEqual,
         isRealArrayBuffer, isSharedArrayBuffer, makeArrayBuffer,
         makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap,
-        mathTrunc, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate,
+        mathTrunc, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth, ttyHasColors,
         objectDefineProperty, objectFreeze, objectKeys, osMeta, osMod, ownOpt, pathMod,
         processMod, promiseThen, bootPromiseThen, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
-        scheduleMicrotask, setAdd, setHas, snapshotProcessEnv,
+        scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
         stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
         stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim,
         stringReplace, stringReplaceAll, bootStringCharCodeAt, bootDecodeURIComponent, reflectOwnKeys,
@@ -326,7 +348,7 @@ macro_rules! lazy_group_factory {
         validateNonNegInt, weakMapGet, weakMapSet,
         bootPromiseResolve, bootPromiseReject, bootArrayFrom, bootArrayBufferIsView,
         bootNumberIsNaN, bootNumberIsSafeInteger, bootNumberParseInt,
-        bootErrorCaptureStackTrace, bootProtos, bootErrorStackInfo, __vaelBootEeProtos,
+        bootErrorCaptureStackTrace, bootProtos, bootErrorStackInfo, __vaelBootEeProtos, vmSimpleIdentifier,
         Object, Math, JSON, Reflect, Symbol,
         WeakMap, WeakSet, Map, Set, Promise, Array, Number, String, Boolean, Date, RegExp,
         Error, TypeError, RangeError, ArrayBuffer, Uint8Array, DataView, SharedArrayBuffer,
@@ -350,7 +372,7 @@ macro_rules! lazy_group_factory {
 /// `tls`, `dns`, `zlib`, `readline`, `worker_threads`, etc.) are constructed on
 /// first access through the host-supplied `loadGroup(group)` callback.
 pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
-    "(host, loadGroup) => {\n",
+    "(host, loadGroup, web) => {\n",
     include_str!("node_compat.js"),
     "\n",
     r#"
@@ -393,6 +415,9 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
 
     const __vaelBootEeProtos = objectFreeze({
         emit: fnCallBind(EventEmitter.prototype.emit),
+        on: fnCallBind(EventEmitter.prototype.on),
+        trackedOnce: addTrackedOnce,
+        removeListener: fnCallBind(EventEmitter.prototype.removeListener),
     });
 
     const coreModules = objectCreate(null);
@@ -406,6 +431,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     coreModules["node:crypto"] = cryptoMod;
     coreModules["node:events"] = eventsMod;
     coreModules["node:util"] = utilMod;
+    coreModules["node:sys"] = utilMod;
     coreModules["node:util/types"] = utilTypesMod;
     coreModules["node:stream/web"] = streamWebMod;
     coreModules["node:perf_hooks"] = perfHooksMod;
@@ -433,19 +459,25 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     lazySpecToGroup["node:constants"] = "constants";
     lazySpecToGroup["node:module"] = "module";
     lazySpecToGroup["node:v8"] = "v8";
+    if (typeof host.vmCheck === "function") lazySpecToGroup["node:vm"] = "vm";
+    lazySpecToGroup["node:punycode"] = "punycode";
+    lazySpecToGroup["node:test"] = "test";
+    lazySpecToGroup["node:test/reporters"] = "test_reporters";
+    if (typeof host.sqlite === "function") lazySpecToGroup["node:sqlite"] = "sqlite";
     lazySpecToGroup["node:readline"] = "readline";
     lazySpecToGroup["node:readline/promises"] = "readline";
     lazySpecToGroup["node:zlib"] = "zlib";
     lazySpecToGroup["node:tty"] = "tty";
     lazySpecToGroup["node:worker_threads"] = "worker_threads";
-    if (isV8) {
+    if (typeof host.dgramCreate === "function") lazySpecToGroup["node:dgram"] = "dgram";
+    if (typeof host.netTcpConnect === "function") {
         lazySpecToGroup["node:net"] = "net";
         lazySpecToGroup["node:tls"] = "tls";
         lazySpecToGroup["node:http"] = "http";
         lazySpecToGroup["node:https"] = "http";
         lazySpecToGroup["node:dns"] = "dns";
         lazySpecToGroup["node:dns/promises"] = "dns";
-        if (typeof host.http2Connect === "function") {
+        if (host.hasHttp2Surface === true || typeof host.http2Connect === "function") {
             lazySpecToGroup["node:http2"] = "http2";
         }
     }
@@ -514,10 +546,10 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         hasOwn, inspectFn, installLegacyCallable, isDeepLooseEqual, isDeepStrictEqual,
         isRealArrayBuffer, isSharedArrayBuffer, makeArrayBuffer,
         makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap,
-        mathTrunc, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate,
+        mathTrunc, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth, ttyHasColors,
         objectDefineProperty, objectFreeze, objectKeys, osMeta, osMod, ownOpt, pathMod,
         processMod, nativeDlopen, promiseThen, bootPromiseThen, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
-        scheduleMicrotask, setAdd, setHas, snapshotProcessEnv,
+        scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
         stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
         stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim,
         stringReplace, stringReplaceAll, bootStringCharCodeAt, bootDecodeURIComponent, reflectOwnKeys,
@@ -527,7 +559,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         validateNonNegInt, weakMapGet, weakMapSet,
         bootPromiseResolve, bootPromiseReject, bootArrayFrom, bootArrayBufferIsView,
         bootNumberIsNaN, bootNumberIsSafeInteger, bootNumberParseInt,
-        bootErrorCaptureStackTrace, bootProtos, bootErrorStackInfo, __vaelBootEeProtos,
+        bootErrorCaptureStackTrace, bootProtos, bootErrorStackInfo, __vaelBootEeProtos, vmSimpleIdentifier,
         Object: bootObjectFacade,
         Math: bootMathFacade,
         JSON: bootJsonFacade,
@@ -555,6 +587,8 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         queueMicrotask: bootQueueMicrotask,
         _channels,
         _getBuiltin: (spec) => getBuiltinModuleFn(spec),
+        _newAbortController: webFetchExports.newAbortController,
+        _dgramSubscribeAbort: webFetchExports.subscribeSocketAbort,
         _getInternal: (groupName) => {
             ensureGroup(groupName);
             return loadedInternals[groupName];
@@ -596,9 +630,9 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
 
     function getBuiltinModuleFn(specifier) {
         if (typeof specifier !== "string") return undefined;
-        const key = reflectApplyIntrinsic(startsWithIntrinsic, specifier, ["node:"])
-            ? specifier
-            : "node:" + specifier;
+        const prefixed = reflectApplyIntrinsic(startsWithIntrinsic, specifier, ["node:"]);
+        if (!prefixed && nodeBuiltinNeedsPrefix(specifier)) return undefined;
+        const key = prefixed ? specifier : "node:" + specifier;
         if (reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [coreModules, key])) {
             return coreModules[key];
         }
@@ -625,6 +659,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         "node:crypto": cryptoMod,
         "node:events": eventsMod,
         "node:util": utilMod,
+        "node:sys": utilMod,
         "node:util/types": utilTypesMod,
         "node:stream/web": streamWebMod,
         "node:perf_hooks": perfHooksMod,
@@ -635,9 +670,6 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         result["node:timers/promises"] = timersPromisesMod;
     }
     const webGlobalsBag = Object.freeze({
-        Crypto,
-        SubtleCrypto,
-        CryptoKey,
         File: webFetchExports.File,
         FormData: webFetchExports.FormData,
         Headers: webFetchExports.Headers,
@@ -645,6 +677,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         Response: webFetchExports.Response,
         fetch: webFetchExports.fetch,
         bindAbort: webFetchExports.bindAbort,
+        bindDOMException: webCrypto?.bindWebDomException,
         getBlobState,
         getFileState,
         createBlobFromPrivateBytes,
@@ -764,8 +797,44 @@ const LAZY_GROUP_MODULE_SOURCE: &str = lazy_group_factory!(
 
 const LAZY_GROUP_V8_SOURCE: &str = lazy_group_factory!(
     "",
-    include_str!("js/v8.js"),
+    concat!(
+        include_str!("js/v8_clone.js"),
+        "\n",
+        include_str!("js/v8.js")
+    ),
     r#"{ modules: { "node:v8": v8Mod } }"#
+);
+
+const LAZY_GROUP_VM_SOURCE: &str = lazy_group_factory!(
+    "",
+    include_str!("js/vm.js"),
+    r#"{ modules: { "node:vm": vmMod } }"#
+);
+
+const LAZY_GROUP_PUNYCODE_SOURCE: &str = lazy_group_factory!(
+    "",
+    include_str!("js/punycode.js"),
+    r#"{ modules: { "node:punycode": punycodeMod } }"#
+);
+
+const LAZY_GROUP_TEST_REPORTERS_SOURCE: &str = lazy_group_factory!(
+    "",
+    include_str!("js/test_reporters.js"),
+    r#"{ modules: { "node:test/reporters": testReportersMod } }"#
+);
+
+const LAZY_GROUP_TEST_SOURCE: &str = lazy_group_factory!(
+    r#"const assertStrictCallable = deps._getBuiltin("node:assert/strict");
+       const nodeTestNewController = deps._newAbortController;
+       const testReportersMod = deps._getBuiltin("node:test/reporters");"#,
+    include_str!("js/test.js"),
+    r#"{ modules: { "node:test": nodeTestMod } }"#
+);
+
+const LAZY_GROUP_SQLITE_SOURCE: &str = lazy_group_factory!(
+    "",
+    include_str!("js/sqlite.js"),
+    r#"{ modules: { "node:sqlite": sqliteMod } }"#
 );
 
 const LAZY_GROUP_READLINE_SOURCE: &str = lazy_group_factory!(
@@ -782,7 +851,8 @@ const LAZY_GROUP_ZLIB_SOURCE: &str = lazy_group_factory!(
 );
 
 const LAZY_GROUP_TTY_SOURCE: &str = lazy_group_factory!(
-    r#"    const netMod = isV8 ? deps._getBuiltin("node:net") : null;"#,
+    r#"    const netMod = isV8 && typeof host.netTcpConnect === "function" ? deps._getBuiltin("node:net") : null;
+    const Writable = netMod === null ? deps._getBuiltin("node:stream").Writable : undefined;"#,
     include_str!("js/tty.js"),
     r#"{ modules: { "node:tty": ttyMod } }"#
 );
@@ -802,11 +872,21 @@ const LAZY_GROUP_NET_SOURCE: &str = lazy_group_factory!(
     r#"{ modules: { "node:net": netMod } }"#
 );
 
+const LAZY_GROUP_DGRAM_SOURCE: &str = lazy_group_factory!(
+    r#"    const dgramSubscribeAbort = deps._dgramSubscribeAbort;
+    const dgramEmit = __vaelBootEeProtos.emit;
+    const dgramOn = __vaelBootEeProtos.on;
+    const dgramOnce = __vaelBootEeProtos.trackedOnce;
+    const dgramRemove = __vaelBootEeProtos.removeListener;"#,
+    include_str!("js/dgram.js"),
+    r#"{ modules: { "node:dgram": dgramMod } }"#
+);
+
 const LAZY_GROUP_TLS_SOURCE: &str = lazy_group_factory!(
     r#"    const netMod = deps._getBuiltin("node:net");
     const { Duplex } = deps._getBuiltin("node:stream");"#,
     include_str!("js/tls.js"),
-    r#"{ modules: { "node:tls": tlsMod } }"#
+    r#"{ modules: { "node:tls": tlsMod }, internal: { tlsHttp1Only } }"#
 );
 
 const LAZY_GROUP_DNS_SOURCE: &str = lazy_group_factory!(
@@ -818,13 +898,14 @@ const LAZY_GROUP_DNS_SOURCE: &str = lazy_group_factory!(
 const LAZY_GROUP_HTTP_SOURCE: &str = lazy_group_factory!(
     r#"    const netMod = deps._getBuiltin("node:net");
     const tlsMod = deps._getBuiltin("node:tls");
+    const { tlsHttp1Only } = deps._getInternal("tls");
     const { Readable, Writable } = deps._getBuiltin("node:stream");"#,
     concat!(
         include_str!("js/http.js"),
         "\n",
         include_str!("js/https.js"),
     ),
-    r#"{ modules: { "node:http": httpMod, "node:https": httpsMod } }"#
+    r#"{ modules: { "node:http": httpMod, "node:https": httpsMod }, internal: { attachHttpConnection } }"#
 );
 
 const LAZY_GROUP_HTTP2_SOURCE: &str = lazy_group_factory!(
@@ -832,6 +913,7 @@ const LAZY_GROUP_HTTP2_SOURCE: &str = lazy_group_factory!(
     const tlsMod = deps._getBuiltin("node:tls");
     const { Readable, Writable, Duplex } = deps._getBuiltin("node:stream");
     const { kReadableState } = deps._getInternal("stream");
+    const attachHttpConnection = (server, socket) => deps._getInternal("http").attachHttpConnection(server, socket);
     const refOpPromise = host.refOpPromise;
     const unrefOpPromise = host.unrefOpPromise;"#,
     include_str!("js/http2.js"),
@@ -853,15 +935,21 @@ pub fn lazy_node_group_source(group: &str, is_v8: bool) -> Option<&'static str> 
         "constants" => Some(LAZY_GROUP_CONSTANTS_SOURCE),
         "module" => Some(LAZY_GROUP_MODULE_SOURCE),
         "v8" => Some(LAZY_GROUP_V8_SOURCE),
+        "vm" => Some(LAZY_GROUP_VM_SOURCE),
+        "punycode" => Some(LAZY_GROUP_PUNYCODE_SOURCE),
+        "test" => Some(LAZY_GROUP_TEST_SOURCE),
+        "test_reporters" => Some(LAZY_GROUP_TEST_REPORTERS_SOURCE),
+        "sqlite" if is_v8 => Some(LAZY_GROUP_SQLITE_SOURCE),
         "readline" => Some(LAZY_GROUP_READLINE_SOURCE),
         "zlib" => Some(LAZY_GROUP_ZLIB_SOURCE),
         "tty" => Some(LAZY_GROUP_TTY_SOURCE),
         "worker_threads" => Some(LAZY_GROUP_WORKER_THREADS_SOURCE),
-        "net" if is_v8 => Some(LAZY_GROUP_NET_SOURCE),
-        "tls" if is_v8 => Some(LAZY_GROUP_TLS_SOURCE),
-        "dns" if is_v8 => Some(LAZY_GROUP_DNS_SOURCE),
-        "http" if is_v8 => Some(LAZY_GROUP_HTTP_SOURCE),
-        "http2" if is_v8 => Some(LAZY_GROUP_HTTP2_SOURCE),
+        "dgram" => Some(LAZY_GROUP_DGRAM_SOURCE),
+        "net" => Some(LAZY_GROUP_NET_SOURCE),
+        "tls" => Some(LAZY_GROUP_TLS_SOURCE),
+        "dns" => Some(LAZY_GROUP_DNS_SOURCE),
+        "http" => Some(LAZY_GROUP_HTTP_SOURCE),
+        "http2" => Some(LAZY_GROUP_HTTP2_SOURCE),
         _ => None,
     }
 }
@@ -1029,6 +1117,7 @@ pub fn timing_safe_equal(a: &[u8], b: &[u8]) -> Result<bool, NodeCoreError> {
 #[must_use]
 pub const fn fs_error_code_str(err: &FsError) -> &'static str {
     match err.code() {
+        FsErrorCode::BadResource => "EBADF",
         FsErrorCode::NotFound => "ENOENT",
         FsErrorCode::AlreadyExists => "EEXIST",
         FsErrorCode::PermissionDenied => "EACCES",
@@ -1114,7 +1203,7 @@ mod tests {
     #[test]
     fn node_compat_factory_source_registers_all_modules_without_globals() {
         let src = NODE_COMPAT_FACTORY_SOURCE.trim();
-        assert!(src.starts_with("(host) =>"));
+        assert!(src.starts_with("(host, web) =>"));
         assert!(src.ends_with('}'));
         assert!(!src.contains("globalThis"));
         assert!(!NPM_CJS_RUNTIME_SOURCE.trim().is_empty());
@@ -1177,7 +1266,7 @@ mod tests {
             );
         }
         let lite_src = NODE_COMPAT_LITE_FACTORY_SOURCE.trim();
-        assert!(lite_src.starts_with("(host) =>"));
+        assert!(lite_src.starts_with("(host, web) =>"));
         assert!(lite_src.ends_with('}'));
         assert!(!lite_src.contains("globalThis"));
     }
@@ -1433,15 +1522,6 @@ mod tests {
             "clearTimeout",
             "setInterval",
             "clearInterval",
-            "URL",
-            "URLSearchParams",
-            "TextEncoder",
-            "TextDecoder",
-            "crypto",
-            "webcrypto",
-            "Crypto",
-            "SubtleCrypto",
-            "CryptoKey",
             "performance",
             "PerformanceEntry",
             "PerformanceMark",
@@ -1482,11 +1562,27 @@ mod tests {
             "clearImmediate",
             "defineGlobal(\"global\"",
             "defineReplaceable(\"process\"",
+            "URLSearchParams",
+            "installExport(urlMod",
         ] {
             assert!(
                 !src.contains(node_only),
                 "web globals must not install {node_only}"
             );
+        }
+    }
+
+    #[test]
+    fn asymmetric_crypto_is_in_both_factories() {
+        for source in [NODE_COMPAT_FACTORY_SOURCE, NODE_COMPAT_LITE_FACTORY_SOURCE] {
+            for name in [
+                "generateKeyPairSync",
+                "generateKeyPair",
+                "diffieHellman",
+                "toCryptoKey",
+            ] {
+                assert!(source.contains(name), "factory missing {name}");
+            }
         }
     }
 
@@ -1527,7 +1623,7 @@ mod tests {
     #[test]
     fn lazy_core_and_group_sources_have_no_globals_and_cover_all_specifiers() {
         let core = NODE_COMPAT_CORE_FACTORY_SOURCE.trim();
-        assert!(core.starts_with("(host, loadGroup) =>"));
+        assert!(core.starts_with("(host, loadGroup, web) =>"));
         assert!(core.ends_with('}'));
         assert!(!core.contains("globalThis"));
 
@@ -1543,12 +1639,18 @@ mod tests {
             "constants",
             "module",
             "v8",
+            "vm",
             "readline",
             "zlib",
             "tty",
             "worker_threads",
+            "net",
+            "tls",
+            "dns",
+            "http",
+            "http2",
         ];
-        let v8_only_groups = ["net", "tls", "dns", "http", "http2"];
+        let v8_only_groups = ["sqlite"];
         let mut combined_lite = core.to_owned();
         let mut combined_v8 = core.to_owned();
         for group in shared_groups {

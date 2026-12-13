@@ -191,7 +191,7 @@ test("node:tty isatty returns boolean for stdio and false for invalid fds", () =
 
     if (Vael.engine === "vael-lite") {
         vaelAssert.strictEquals(ttyDefault.ReadStream, undefined);
-        vaelAssert.strictEquals(ttyDefault.WriteStream, undefined);
+        vaelAssert.strictEquals(typeof ttyDefault.WriteStream, "function");
     } else {
         vaelAssert.strictEquals(typeof ttyDefault.ReadStream, "function");
         vaelAssert.strictEquals(typeof ttyDefault.WriteStream, "function");
@@ -221,18 +221,23 @@ test("node:module builtinModules, isBuiltin, findPackageJSON, and createRequire"
     }
 
     if (Vael.engine === "vael-lite") {
-        vaelAssert.strictEquals(builtinModules.length, 36);
-        vaelAssert.strictEquals(isBuiltin("node:http"), false);
-        vaelAssert.strictEquals(isBuiltin("node:net"), false);
+        vaelAssert.strictEquals(builtinModules.length, 49);
+        vaelAssert.strictEquals(isBuiltin("node:http"), true);
+        vaelAssert.strictEquals(isBuiltin("node:http2"), true);
+        vaelAssert.strictEquals(isBuiltin("node:net"), true);
+        vaelAssert.strictEquals(isBuiltin("node:sqlite"), false);
         vaelAssert.strictEquals(isBuiltin("node:async_hooks"), true);
         vaelAssert.strictEquals(isBuiltin("node:readline"), true);
         vaelAssert.strictEquals(isBuiltin("node:readline/promises"), true);
     } else {
-        vaelAssert.strictEquals(builtinModules.length, 43);
+        vaelAssert.strictEquals(builtinModules.length, 50);
         vaelAssert.strictEquals(isBuiltin("node:http"), true);
         vaelAssert.strictEquals(isBuiltin("node:http2"), true);
         vaelAssert.strictEquals(isBuiltin("node:net"), true);
+        vaelAssert.strictEquals(isBuiltin("node:sqlite"), true);
     }
+    vaelAssert.strictEquals(isBuiltin("node:inspector"), false);
+    vaelAssert.strictEquals(isBuiltin("inspector"), false);
 
     const createReqErr = vaelAssert.throws(
         () => createRequire(import.meta.url),

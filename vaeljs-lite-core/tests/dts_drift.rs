@@ -145,6 +145,7 @@ fn lite_runtime_exports_match_vaeljs_dts_one_to_one() {
 
     let js = format!(
         r#"
+import process from "node:process";
 const {{ writeTextFileSync: writeTextFile }} = Vael.getBuiltInModule("vael:fs");
 const list = Vael.getBuiltInModulesList();
 const lines = [
@@ -159,7 +160,7 @@ for (const name of Object.keys(globalThis.console)) {{
     }}
 }}
 
-for (const specifier of list) {{
+for (const specifier of list.filter((s) => s.startsWith("vael:"))) {{
     const reg = Vael.getBuiltInModule(specifier);
     if (reg === undefined) {{
         throw new Error(`Vael.getBuiltInModule(${{specifier}}) returned undefined`);
@@ -206,11 +207,18 @@ const nodeList = [
     "node:console",
     "node:constants",
     "node:crypto",
+    "node:dgram",
     "node:diagnostics_channel",
+    "node:dns",
+    "node:dns/promises",
     "node:events",
     "node:fs",
     "node:fs/promises",
+    "node:http",
+    "node:http2",
+    "node:https",
     "node:module",
+    "node:net",
     "node:os",
     "node:path",
     "node:path/posix",
@@ -227,19 +235,26 @@ const nodeList = [
     "node:string_decoder",
     "node:timers",
     "node:timers/promises",
+    "node:tls",
     "node:tty",
     "node:url",
     "node:util",
     "node:util/types",
     "node:v8",
+    "node:vm",
+    "node:sys",
+    "node:punycode",
+    "node:test",
+    "node:test/reporters",
     "node:worker_threads",
     "node:zlib",
 ];
 for (const specifier of nodeList) {{
-    if (Vael.getBuiltInModule(specifier) !== undefined) {{
-        throw new Error(`Vael.getBuiltInModule(${{specifier}}) must return undefined`);
-    }}
     const ns = await import(specifier);
+    const reg = Vael.getBuiltInModule(specifier);
+    if (reg === undefined || reg !== ns.default || reg !== process.getBuiltinModule(specifier)) {{
+        throw new Error(`Node registry identity mismatch for ${{specifier}}`);
+    }}
     const nsKeys = Object.keys(ns).sort();
     const hasDefault = Object.prototype.hasOwnProperty.call(ns, "default");
     lines.push(`NODE\t${{specifier}}\t${{hasDefault}}\t${{nsKeys.join(",")}}`);
@@ -299,6 +314,7 @@ writeTextFile("{escaped_path}", lines.join("\n"));
     let observed_lite_specs: Vec<&str> = observed_specs
         .iter()
         .copied()
+        .filter(|s| s.starts_with("vael:"))
         .filter(|s| !(cfg!(feature = "vael-db") && (*s == "vael:db" || *s == "vael:db/migrate")))
         .collect();
     if cfg!(feature = "vael-db") {
@@ -315,15 +331,25 @@ writeTextFile("{escaped_path}", lines.join("\n"));
         "parse_declared_exports(render_bundle(Profile::Lite)) drifted from expected_exports"
     );
 
-    for spec in &observed_lite_specs {
+    for spec in observed_lite_specs.iter().copied().chain(
+        observed_specs
+            .iter()
+            .copied()
+            .filter(|s| s.starts_with("node:")),
+    ) {
         assert!(
             globals.contains(&format!("\"{spec}\":")),
             "Lite globals.d.ts VaelBuiltInModuleMap missing `{spec}`"
         );
     }
-    assert!(
-        !globals.contains("\"node:"),
-        "Lite globals.d.ts VaelBuiltInModuleMap must remain vael:*-only"
+    assert_eq!(
+        observed_specs
+            .iter()
+            .copied()
+            .filter(|s| s.starts_with("node:"))
+            .collect::<BTreeSet<_>>(),
+        expected_node.iter().map(|(exp, _)| exp.specifier).collect(),
+        "Lite Node registry specifiers drifted from declarations"
     );
 
     // 3. Per-module 1:1 export parity across live ESM namespace, registry,

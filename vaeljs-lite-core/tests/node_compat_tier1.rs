@@ -18,7 +18,15 @@ fn escape_js_str(path: &Path) -> String {
 }
 
 #[test]
-fn all_36_lite_modules_import_and_rejects_v8_only_and_globals() {
+fn lite_asymmetric_crypto() {
+    run(include_str!(
+        "../../tests/js/shared/node_asymmetric_crypto.mjs"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn all_lite_modules_import_and_rejects_v8_only_and_globals() {
     let timers_imports = if cfg!(feature = "timers") {
         r#"
 import timersMod from "node:timers";
@@ -32,7 +40,7 @@ strictEqual(typeof timersPromisesMod.setTimeout, "function");
     let timers_dyn = if cfg!(feature = "timers") {
         r#"
 all.push("node:timers", "node:timers/promises");
-strictEqual(all.length, 36);
+strictEqual(all.length, 49);
 "#
     } else {
         r#"
@@ -44,7 +52,7 @@ for (const disabledTimer of ["node:timers", "node:timers/promises"]) {
     } catch {}
     strictEqual(loaded, false, `${disabledTimer} must be rejected without timers feature`);
 }
-strictEqual(all.length, 34);
+strictEqual(all.length, 47);
 "#
     };
     let script = format!(
@@ -149,23 +157,30 @@ const all = [
     "node:url",
     "node:util",
     "node:util/types",
+    "node:vm",
     "node:zlib",
 ];
 // Note: node:console also imports cleanly via dynamic import
 all.push("node:console");
 all.push("node:constants");
-all.push("node:v8");
-all.push("node:worker_threads");
+all.push("node:v8", "node:sys", "node:punycode", "node:test", "node:test/reporters");
+all.push("node:worker_threads", "node:dgram");
+all.push("node:net", "node:tls", "node:dns", "node:dns/promises", "node:http", "node:https", "node:http2");
 {timers_dyn}
 for (const spec of all) {{
     const ns = await import(spec);
-    if (!ns || ns.default === undefined) {{
-        throw new Error(`dynamic import(${{spec}}) missing default export`);
+    const value = Vael.getBuiltInModule(spec);
+    if (value === undefined || value !== ns.default || value !== procMod.getBuiltinModule(spec)) {{
+        throw new Error(`registry singleton mismatch for ${{spec}}`);
     }}
 }}
+const listed = Vael.getBuiltInModulesList().filter((s) => s.startsWith("node:"));
+strictEqual([...listed].sort().join(), [...all].sort().join());
+strictEqual(Vael.getBuiltInModule("fs"), undefined);
 
 // V8-only modules must be rejected on Lite
-for (const v8Only of ["node:net", "node:http", "node:http2", "node:https"]) {{
+for (const v8Only of ["node:sqlite"]) {{
+    strictEqual(Vael.getBuiltInModule(v8Only), undefined);
     let loaded = false;
     try {{
         await import(v8Only);
@@ -179,13 +194,29 @@ for (const v8Only of ["node:net", "node:http", "node:http2", "node:https"]) {{
     );
     run(&script).expect("all supported modules and rejections");
 
-    for v8_only in ["node:net", "node:http", "node:http2", "node:https"] {
-        let mut rt = Runtime::new().expect("runtime");
-        let err = rt
-            .run_source("v8_only_static.js", &format!("import '{v8_only}';\n"))
-            .expect_err(&format!("static import '{v8_only}' must fail on Lite"));
-        assert!(err.to_string().contains("node:"), "{err}");
-    }
+    let err = Runtime::new()
+        .expect("runtime")
+        .run_source("v8_only_static.js", "import 'node:sqlite';")
+        .expect_err("static import of V8-only SQLite");
+    assert!(err.to_string().contains("node:"), "{err}");
+}
+
+#[test]
+fn node_registry_respects_runtime_opt_out() {
+    let mut runtime =
+        Runtime::with_options(vaeljs_lite_core::RuntimeOptions::new().with_node_compat(false))
+            .unwrap();
+    runtime
+        .run_source(
+            "node-registry-disabled.mjs",
+            r#"
+            if (Vael.getBuiltInModulesList().some((s) => s.startsWith("node:"))
+                || Vael.getBuiltInModule("node:fs") !== undefined) {
+                throw new Error("disabled Node built-ins appeared in the registry");
+            }
+            "#,
+        )
+        .unwrap();
 }
 
 #[test]
@@ -1196,8 +1227,8 @@ import { join } from "node:path";
 
 if (getBuiltinModule("fs") === undefined) throw new Error("fs missing");
 if (getBuiltinModule("node:fs") !== getBuiltinModule("fs")) throw new Error("prefix mismatch");
-if (getBuiltinModule("vm") !== undefined) throw new Error("vm should miss");
-if (getBuiltinModule("node:vm") !== undefined) throw new Error("node:vm should miss");
+if (getBuiltinModule("vm") !== (await import("node:vm")).default) throw new Error("vm should be a singleton");
+if (getBuiltinModule("node:vm") !== getBuiltinModule("vm")) throw new Error("vm aliases should agree");
 if (getBuiltinModule("toString") !== undefined) throw new Error("toString leaked");
 if (getBuiltinModule("__proto__") !== undefined) throw new Error("proto leaked");
 if (getBuiltinModule("node:async_hooks") === undefined) throw new Error("async_hooks missing on lite");

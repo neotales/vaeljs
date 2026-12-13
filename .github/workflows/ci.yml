@@ -139,6 +139,9 @@ jobs:
       - name: Clippy vaeljs-npm (all features)
         run: cargo clippy --locked -p vaeljs-npm --all-features --all-targets -- -D warnings
 
+      - name: Clippy vaeljs-napi (native-addons, V8 only)
+        run: cargo clippy --locked -p vaeljs-napi -p vaeljs-core -p vaeljs --features native-addons --all-targets -- -D warnings
+
       - name: Clippy vaeljs-lite (default features)
         run: cargo clippy --locked -p vaeljs-lite-core -p vaeljs-lite --all-targets -- -D warnings
 
@@ -167,6 +170,7 @@ jobs:
             -p vaeljs-module-policy \
             -p vaeljs-remote \
             -p vaeljs-lite-core \
+            -p vaeljs-napi \
             -p vaeljs-lite
           RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps \
             -p vaeljs-std --all-features
@@ -553,6 +557,8 @@ jobs:
     name: Engine Graph Isolation
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    env:
+      QUICKJS_PACKAGES: 'rquickjs(-core|-sys)?|vaeljs-quickjs-sys|vaeljs-rquickjs-core'
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -571,17 +577,18 @@ jobs:
       - name: Verify V8 graph excludes QuickJS and default vaeljs excludes vaeljs-messaging-core
         run: |
           set -euo pipefail
+          quickjs="^(${QUICKJS_PACKAGES}) v"
           v8_default_tree=$(cargo tree --locked --prefix none)
-          if grep -Eq '^rquickjs(-core|-sys)? v' <<<"${v8_default_tree}"; then
-            echo "ERROR: default workspace graph unexpectedly contains rquickjs" >&2
-            grep -E '^rquickjs(-core|-sys)? v' <<<"${v8_default_tree}" >&2
+          if grep -Eq "${quickjs}" <<<"${v8_default_tree}"; then
+            echo "ERROR: default workspace graph unexpectedly contains QuickJS" >&2
+            grep -E "${quickjs}" <<<"${v8_default_tree}" >&2
             exit 1
           fi
 
           vaeljs_tree=$(cargo tree --locked -p vaeljs --prefix none)
-          if grep -Eq '^rquickjs(-core|-sys)? v' <<<"${vaeljs_tree}"; then
-            echo "ERROR: vaeljs graph unexpectedly contains rquickjs" >&2
-            grep -E '^rquickjs(-core|-sys)? v' <<<"${vaeljs_tree}" >&2
+          if grep -Eq "${quickjs}" <<<"${vaeljs_tree}"; then
+            echo "ERROR: vaeljs graph unexpectedly contains QuickJS" >&2
+            grep -E "${quickjs}" <<<"${vaeljs_tree}" >&2
             exit 1
           fi
           if grep -Eq '^vaeljs-messaging-core v' <<<"${vaeljs_tree}"; then
@@ -599,6 +606,11 @@ jobs:
               echo "ERROR: ${pkg} links Node-API code by default" >&2
               exit 1
             fi
+            normal_tree=$(cargo tree --locked -e normal -p "${pkg}" --prefix none)
+            if grep -Eq '^(vaeljs-napi|libloading) v' <<<"${normal_tree}"; then
+              echo "ERROR: ${pkg} normal graph contains vaeljs-napi/libloading by default" >&2
+              exit 1
+            fi
           done
           native_tree=$(cargo tree --locked -p vaeljs --features native-addons --prefix none)
           grep -q '^vaeljs-napi v' <<<"${native_tree}"
@@ -613,15 +625,22 @@ jobs:
             exit 1
           fi
 
-      - name: Verify QuickJS graph excludes V8, deno_core, tokio, hyper, tar, vaeljs-messaging-core, and vaeljs-lsp
+      - name: Verify default Lite graphs exclude forbidden crates and do not mix QuickJS sys crates
         run: |
           set -euo pipefail
-          forbidden='^(deno_core|deno_v8|v8|tokio|hyper|tar|vaeljs-messaging-core|vaeljs-lsp|vaeljs-napi) v'
+          forbidden='^(deno_core|deno_v8|v8|tokio|hyper|tar|vaeljs-messaging-core|vaeljs-lsp|vaeljs-napi|libloading) v'
           for pkg in vaeljs-lite vaeljs-lite-core; do
             lite_tree=$(cargo tree --locked -p "${pkg}" --prefix none)
             if grep -Eq "${forbidden}" <<<"${lite_tree}"; then
               echo "ERROR: ${pkg} graph unexpectedly contains V8, deno_core, tokio, hyper, tar, vaeljs-messaging-core, or vaeljs-lsp" >&2
               grep -E "${forbidden}" <<<"${lite_tree}" >&2
+              exit 1
+            fi
+            # Both sys crates build libquickjs.a with the same native symbols.
+            if grep -Eq '^rquickjs-sys v' <<<"${lite_tree}" \
+              && grep -Eq '^vaeljs-quickjs-sys v' <<<"${lite_tree}"; then
+              echo "ERROR: ${pkg} graph mixes stock and forked QuickJS sys crates" >&2
+              grep -E '^(rquickjs-sys|vaeljs-quickjs-sys) v' <<<"${lite_tree}" >&2
               exit 1
             fi
           done
@@ -646,7 +665,7 @@ jobs:
       - name: Verify engine-neutral shared crates exclude engines (and tokio/hyper where sync)
         run: |
           set -euo pipefail
-          js_engines='deno_core|deno_v8|v8|rquickjs|rquickjs-core|rquickjs-sys|vaeljs-napi'
+          js_engines="deno_core|deno_v8|v8|vaeljs-napi|${QUICKJS_PACKAGES}"
           for pkg in \
             vaeljs-builtins \
             vaeljs-lsp \
@@ -694,17 +713,18 @@ jobs:
       - name: Verify offline vaeljs-remote and vaeljs-npm exclude ureq and engines
         run: |
           set -euo pipefail
+          forbidden="^(ureq|deno_core|deno_v8|v8|${QUICKJS_PACKAGES}) v"
           remote_offline_tree=$(cargo tree --locked -e normal -p vaeljs-remote --no-default-features --prefix none)
-          if grep -Eq '^(ureq|deno_core|deno_v8|v8|rquickjs|rquickjs-core|rquickjs-sys) v' <<<"${remote_offline_tree}"; then
+          if grep -Eq "${forbidden}" <<<"${remote_offline_tree}"; then
             echo "ERROR: vaeljs-remote --no-default-features normal graph unexpectedly contains ureq or a JS engine" >&2
-            grep -E '^(ureq|deno_core|deno_v8|v8|rquickjs|rquickjs-core|rquickjs-sys) v' <<<"${remote_offline_tree}" >&2
+            grep -E "${forbidden}" <<<"${remote_offline_tree}" >&2
             exit 1
           fi
 
           npm_default_tree=$(cargo tree --locked -e normal -p vaeljs-npm --prefix none)
-          if grep -Eq '^(ureq|deno_core|deno_v8|v8|rquickjs|rquickjs-core|rquickjs-sys) v' <<<"${npm_default_tree}"; then
+          if grep -Eq "${forbidden}" <<<"${npm_default_tree}"; then
             echo "ERROR: vaeljs-npm normal graph unexpectedly contains ureq or a JS engine" >&2
-            grep -E '^(ureq|deno_core|deno_v8|v8|rquickjs|rquickjs-core|rquickjs-sys) v' <<<"${npm_default_tree}" >&2
+            grep -E "${forbidden}" <<<"${npm_default_tree}" >&2
             exit 1
           fi
 
@@ -712,7 +732,8 @@ jobs:
         run: |
           set -euo pipefail
           lite_core_minimal_tree=$(cargo tree --locked -e normal -p vaeljs-lite-core --no-default-features --prefix none)
-          forbidden='^(deno_ast|deno_core|deno_v8|v8|vaeljs-builtins|vaeljs-dts|vaeljs-manifest|vaeljs-node-core|vaeljs-npm|vaeljs-remote|vaeljs-std) v'
+          # Native text codecs use the dependency-free web-intrinsics feature of vaeljs-builtins.
+          forbidden='^(deno_ast|deno_core|deno_v8|getrandom|rustls|uuid|v8|vaeljs-dts|vaeljs-manifest|vaeljs-node-core|vaeljs-npm|vaeljs-remote|vaeljs-std|webpki-roots) v'
           if grep -Eq "${forbidden}" <<<"${lite_core_minimal_tree}"; then
             echo "ERROR: vaeljs-lite-core --no-default-features normal graph unexpectedly contains excluded crates" >&2
             grep -E "${forbidden}" <<<"${lite_core_minimal_tree}" >&2
@@ -806,6 +827,12 @@ jobs:
       - name: Test V8 vaeljs-core and vaeljs
         run: cargo nextest run --locked --retries 1 -p vaeljs-core -p vaeljs
 
+      - name: Execute real Node-API shared objects (native-addons)
+        run: |
+          set -euo pipefail
+          cargo test --locked -p vaeljs-napi
+          cargo test --locked -p vaeljs-core -p vaeljs --features native-addons --test napi --test napi_cli
+
       - name: Build vjs binary and run shared JS/TS and WPT URL tests
         run: |
           set -euo pipefail
@@ -880,6 +907,9 @@ jobs:
 
       - name: Test vaeljs-lite-core and vaeljs-lite
         run: cargo nextest run --locked --retries 1 -p vaeljs-lite-core -p vaeljs-lite
+
+      - name: Verify vjs-lite rejects --allow-native fail-closed (napi_cli)
+        run: cargo test --locked -p vaeljs-lite --test napi_cli
 
       - name: Build vjs-lite binary and run shared JS/TS and WPT URL tests
         run: |

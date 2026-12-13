@@ -56,6 +56,7 @@ pub mod resolver;
 pub mod semver;
 pub mod specifier;
 pub mod tarball;
+pub mod virtual_fs;
 pub(crate) mod workspace_install;
 
 /// Fixtures for workspace tests; not part of the supported resolver API.

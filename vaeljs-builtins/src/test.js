@@ -73,6 +73,9 @@ function createVaelTest(host) {
     const OBSERVE_FULFILLED = NativeSymbol("test.fulfilled");
     const OBSERVE_REJECTED = NativeSymbol("test.rejected");
     const OBSERVE_FAILED = NativeSymbol("test.inspection-failed");
+    // Only host adapters opt into interpreting the callback's return value as
+    // a node:test verdict; ordinary vael:test callbacks keep their semantics.
+    const nodeTestResult = NativeSymbol.for("vael.internal.nodeTestResult");
 
     const TEST_MAX = 10000;
     const TEST_DEFAULT_TIMEOUT_MS = 30000;
@@ -89,6 +92,7 @@ function createVaelTest(host) {
     let testPassed = 0;
     let testFailed = 0;
     let testPending = 0;
+    let testSkipped = 0;
     let testUnhandled = 0;
     let testUnsettled = 0;
     let testUnsettledRecorded = false;
@@ -652,6 +656,7 @@ function createVaelTest(host) {
         defineField(summary, "passed", testPassed);
         defineField(summary, "failed", testFailed);
         defineField(summary, "pending", testPending);
+        defineField(summary, "skipped", testSkipped);
         defineField(summary, "unhandled", testUnhandled);
         defineField(summary, "unsettled", testUnsettled);
         const failures = [];
@@ -667,6 +672,7 @@ function createVaelTest(host) {
         append(parts, `${testPassed} passed`);
         append(parts, `${testFailed} failed`);
         if (testPending > 0) append(parts, `${testPending} pending`);
+        if (testSkipped > 0) append(parts, `${testSkipped} skipped`);
         if (testUnhandled > 0) append(parts, `${testUnhandled} unhandled`);
         if (testUnsettled > 0) append(parts, `${testUnsettled} unsettled`);
         testPrintLine(`# ${arrayJoin(parts, ", ")}`);
@@ -764,6 +770,7 @@ function createVaelTest(host) {
             fn: pending ? undefined : fn,
             pending,
             timeout,
+            nodeResult: options?.[nodeTestResult] === true,
         });
         testQueueLength += 1;
     }
@@ -799,7 +806,7 @@ function createVaelTest(host) {
             let runIndex = 0;
             for (let index = start; index < testQueueLength; index += 1) {
                 const entry = testQueue[index];
-                const name = testLabel(entry.name);
+                let name = testLabel(entry.name);
                 runIndex += 1;
                 testTotal += 1;
                 if (entry.pending) {
@@ -819,7 +826,27 @@ function createVaelTest(host) {
                             "TypeError",
                         );
                     }
-                    await testWithTimeout(testResolveValue(result, [], 0, name), entry.timeout, name);
+                    const settled = await testWithTimeout(testResolveValue(result, [], 0, name), entry.timeout, name);
+                    if (entry.nodeResult) {
+                        const verdict = settled.value;
+                        switch (verdict.status) {
+                            case "skip":
+                            case "filtered":
+                            case "todo":
+                                testSkipped += 1;
+                                testPrintLine(`ok ${runIndex} - ${name} # ${
+                                    verdict.status === "todo" ? "TODO" :
+                                        verdict.status === "filtered" ? "SKIP only filter" : "SKIP"}`);
+                                continue;
+                            case "fail":
+                                name = testLabel(verdict.failure.path);
+                                throw verdict.failure.reason;
+                            case "pass":
+                                break;
+                            default:
+                                throw new NativeError("Invalid managed node:test verdict");
+                        }
+                    }
                     testPassed += 1;
                     testPrintLine(`ok ${runIndex} - ${name}`);
                 } catch (error) {

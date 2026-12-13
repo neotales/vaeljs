@@ -763,9 +763,10 @@ fn js_to_host_inner<'js>(
         // Check `Uint8Array` and `ArrayBuffer` (plus reject `SharedArrayBuffer`)
         // using pure C-API predicates so non-buffer objects never arm a pending
         // `TypeError` on `rt->current_exception`.
-        if unsafe { qjs::JS_GetTypedArrayType(raw_val) }
-            == qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 as i32
-        {
+        // Windows MSVC bindgen emits `i32` for this enum while Unix emits `u32`.
+        #[allow(clippy::unnecessary_cast)]
+        const UINT8_TYPED_ARRAY: i32 = qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8 as i32;
+        if unsafe { qjs::JS_GetTypedArrayType(raw_val) } == UINT8_TYPED_ARRAY {
             let mut byte_offset: qjs::size_t = 0;
             let mut byte_len: qjs::size_t = 0;
             let buf_raw = unsafe {

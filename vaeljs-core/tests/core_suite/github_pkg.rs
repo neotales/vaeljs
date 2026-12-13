@@ -149,10 +149,10 @@ fn tampered_cas_blob_fails_closed() {
         .get("mod.ts")
         .unwrap();
     let blob = cas.blob_path(&file.sha256).unwrap();
-    let mut perms = fs::metadata(&blob).unwrap().permissions();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&blob).unwrap().permissions();
         perms.set_mode(0o644);
         fs::set_permissions(&blob, perms).unwrap();
     }

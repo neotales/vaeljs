@@ -47,8 +47,12 @@ const ANSI_SEQUENCE_ONE_HEX: &str =
 const FMT_SEQUENCE_ONE_HEX: &str =
     "7661656c3a666d7420686f73742e77726974655374646f7574206d75737420626520612066756e6374696f6e";
 
-/// `create_new and append cannot both be enabled` from `vaeljs-std/src/fs/ops.rs`.
-const FS_SEQUENCE_ONE_HEX: &str =
+/// `resource operation` from the host `vael:fs` resource dispatcher in `src/fs.rs`.
+const FS_RESOURCE_SEQUENCE_ONE_HEX: &str = "7265736f75726365206f7065726174696f6e";
+
+/// `create_new and append cannot both be enabled` from the Node write backend
+/// `write_file_with_creation_mode` in `vaeljs-std/src/fs/ops.rs`.
+const NODE_FS_SEQUENCE_ONE_HEX: &str =
     "6372656174655f6e657720616e6420617070656e642063616e6e6f7420626f746820626520656e61626c6564";
 
 /// `node:child_process` from `vaeljs-node-core`.
@@ -143,20 +147,17 @@ fn shared_source_bytes_follow_the_features() {
         "vael-crypto and node-compat are disabled",
     );
 
-    let fs_seqs = [FS_SEQUENCE_ONE_HEX];
-    #[cfg(any(feature = "vael-fs", feature = "node-compat"))]
     assert_sequences(
         &artifact,
-        &fs_seqs,
-        true,
-        "vael-fs or node-compat is enabled",
+        &[FS_RESOURCE_SEQUENCE_ONE_HEX],
+        cfg!(feature = "vael-fs"),
+        "host resource dispatcher selected by vael-fs",
     );
-    #[cfg(not(any(feature = "vael-fs", feature = "node-compat")))]
     assert_sequences(
         &artifact,
-        &fs_seqs,
-        false,
-        "vael-fs and node-compat are disabled",
+        &[NODE_FS_SEQUENCE_ONE_HEX],
+        cfg!(feature = "node-compat"),
+        "Node creation-mode write backend selected by node-compat",
     );
 
     let node_compat_seqs = [NODE_COMPAT_SEQUENCE_ONE_HEX];
@@ -183,10 +184,18 @@ fn shared_source_bytes_follow_the_features() {
     assert_sequences(&artifact, &console_seqs, false, "vael-console is disabled");
 
     let path_seqs = [PATH_SEQUENCE_ONE_HEX];
-    #[cfg(feature = "vael-path")]
-    assert_sequences(&artifact, &path_seqs, true, "vael-path is enabled");
-    #[cfg(not(feature = "vael-path"))]
-    assert_sequences(&artifact, &path_seqs, false, "vael-path is disabled");
+    // Both filesystem implementations embed the lexical path factory
+    // privately, independently of exposing the public vael:path module.
+    assert_sequences(
+        &artifact,
+        &path_seqs,
+        cfg!(any(
+            feature = "vael-path",
+            feature = "vael-fs",
+            feature = "virtual-fs"
+        )),
+        "path factory selected by vael-path, vael-fs or virtual-fs",
+    );
 
     let slices_seqs = [SLICES_SEQUENCE_ONE_HEX];
     #[cfg(feature = "vael-slices")]

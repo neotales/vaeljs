@@ -20,7 +20,7 @@ import time
 import tomllib
 from typing import Any
 
-# Canonical 15-crate topological publish order (normal, build, and versioned dev deps).
+# Canonical 16-crate topological publish order (normal, build, and versioned dev deps).
 PACKAGES: tuple[str, ...] = (
     "vaeljs-module-policy",
     "vaeljs-dts",
@@ -35,6 +35,7 @@ PACKAGES: tuple[str, ...] = (
     "vaeljs-npm",
     "vaeljs-lite-core",
     "vaeljs-lite",
+    "vaeljs-napi",
     "vaeljs-core",
     "vaeljs",
 )

@@ -1,6 +1,20 @@
 //! End-to-end tests for the `vaeljs-lite` executable.
 
 #[cfg(feature = "node-compat")]
+mod node_atlas {
+    const BIN: &str = env!("CARGO_BIN_EXE_vjs-lite");
+    const PROG: &str = "vjs-lite";
+    include!("../../tests/cli/node_atlas.rs");
+}
+
+#[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+mod stdio {
+    const BIN: &str = env!("CARGO_BIN_EXE_vjs-lite");
+    const PROG: &str = "vjs-lite";
+    include!("../../tests/cli/stdio.rs");
+}
+
+#[cfg(feature = "node-compat")]
 mod script_argv {
     const BIN: &str = env!("CARGO_BIN_EXE_vjs-lite");
     include!("../../tests/cli/script_argv.rs");
@@ -60,7 +74,7 @@ fn exposes_the_lite_engine_and_the_shared_builtin() {
         "main.js",
         r#"
 console.log(Vael.engine);
-console.log(Vael.getBuiltInModulesList().length);
+console.log(Vael.getBuiltInModulesList().filter((name) => name.startsWith("vael:")).length);
 console.log(Object.isFrozen(Vael.getBuiltInModulesList()));
 console.log(typeof Vael.getBuiltInModule("vael:age"));
 console.log(typeof Vael.getBuiltInModule("age"));
@@ -124,7 +138,12 @@ console.log(typeof Vael.getBuiltInModule("vael:win32/shortcut"));
 
     let output = run(&[file.as_os_str()]);
     assert!(output.status.success(), "{}", stderr(&output));
+    let stdio_count = usize::from(cfg!(all(
+        feature = "vael-stdio",
+        not(target_arch = "wasm32")
+    )));
     let expected_count = 26
+        + stdio_count
         + usize::from(cfg!(feature = "vael-ansi"))
         + usize::from(cfg!(feature = "vael-archive"))
         + usize::from(cfg!(feature = "vael-dotenv"))
@@ -3537,13 +3556,13 @@ fn node_globals_flag_env_eval_test_and_conflicts() {
     write(
         &dir,
         "main.js",
-        "console.log([typeof Buffer, typeof process, typeof TextEncoder].join(\":\"));\n",
+        "console.log([typeof Buffer, typeof process, typeof TextEncoder, typeof URL, typeof fetch].join(\":\"));\n",
     );
     let path = dir.path().join("main.js");
     let path_str = path.to_str().expect("utf-8 path");
-    let default_layer = "undefined:undefined:function\n";
-    let no_compat = "undefined:undefined:undefined\n";
-    let present = "function:object:function\n";
+    let default_layer = "undefined:undefined:function:function:function\n";
+    let no_compat = "undefined:undefined:function:function:undefined\n";
+    let present = "function:object:function:function:function\n";
 
     let off = run(&[std::ffi::OsStr::new(path_str)]);
     assert_eq!(off.status.code(), Some(0), "{}", stderr(&off));

@@ -1,8 +1,7 @@
 /**
  * Node-compatible TTY detection and terminal stream classes (`node:tty`).
  *
- * Available in `vjs` (`vjs-lite` exports `isatty` and `default` only, omitting
- * `ReadStream` and `WriteStream`). Enabled by default unless `--no-node-compat`
+ * Available in `vjs` (`vjs-lite` omits `ReadStream`). Enabled by default unless `--no-node-compat`
  * is passed.
  *
  * @example
@@ -278,11 +277,13 @@ declare module "node:tty" {
   }
 
   /**
-   * Writable stream wrapping a TTY file descriptor (`vjs` only).
+   * Writable stream wrapping a TTY file descriptor.
    *
    * @since 0.0.0-alpha.2
    */
   export class WriteStream {
+    /** Numeric file descriptor backing this stream. @since 0.0.0-alpha.15 */
+    readonly fd: number;
     /** Always `true` for a TTY `WriteStream`. @since 0.0.0-alpha.2 */
     readonly isTTY: boolean;
     /** Current terminal column count. @since 0.0.0-alpha.2 */

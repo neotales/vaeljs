@@ -1,9 +1,8 @@
 /**
- * Bounded synchronous byte readers, writers, and standard output streams.
+ * Bounded synchronous byte readers, writers, and standard streams.
  *
- * Available in the `vjs` (`vaeljs`) runtime only; absent in `vjs-lite`.
- * Provides memory-backed `Readable` / `Writable` byte streams bounded by
- * `MAX_BYTES` (`8 MiB`) and synchronous host `stdout` / `stderr` writers.
+ * Available in native `vjs` and native `vjs-lite` (default `vael-stdio` feature).
+ * Host stream calls can block indefinitely. This is not a Node or Web stream API.
  *
  * @example
  * ```ts
@@ -41,6 +40,8 @@ declare module "vael:stdio" {
     | "VAEL_STDIO_DETACHED"
     | "VAEL_STDIO_LIMIT"
     | "VAEL_STDIO_ARGUMENT"
+    | "VAEL_STDIO_UNAVAILABLE"
+    | "VAEL_STDIO_READ"
     | "VAEL_STDIO_WRITE"
     | "VAEL_STDIO_CLOSED"
     | "VAEL_STDIO_ENDED"
@@ -155,7 +156,8 @@ declare module "vael:stdio" {
 
     /**
      * Synchronously append `chunk` (or write it to the host stream), returning
-     * the number of bytes accepted.
+     * the number of bytes accepted. Host writes flush before returning and
+     * may have written part or all of the chunk before reporting an I/O error.
      *
      * @param chunk `Uint8Array` or UTF-8 string (total memory capacity max `MAX_BYTES`).
      * @returns Number of bytes written.
@@ -228,6 +230,48 @@ declare module "vael:stdio" {
      */
     close(): void;
   }
+
+  /**
+   * Shared host input. Native file runs grant standard input to the whole realm;
+   * embeds and workers have no reader by default.
+   */
+  export const stdin: {
+    /** Whether the shared wrapper has been closed, regardless of EOF. */
+    readonly closed: boolean;
+
+    /**
+     * Read into an attached, nonempty view of at most `MAX_BYTES`. Returns
+     * the number of bytes read (possibly short), or `0` only at EOF. Leaves
+     * the unfilled tail untouched. Can block indefinitely.
+     *
+     * @throws {TypeError} for bad arity or a non-`Uint8Array` target.
+     * @throws {Error} (`name = "StdioError"`) with code `VAEL_STDIO_UNAVAILABLE`
+     * if no reader was supplied, or `VAEL_STDIO_READ` on lock or I/O failure.
+     * Closed, detached, empty, and over-limit targets fail before any read.
+     *
+     * @example
+     * ```ts
+     * import { stdin, stdout } from "vael:stdio";
+     * const target = new Uint8Array(4096);
+     * for (let count; (count = stdin.readSync(target)) !== 0;) {
+     *   stdout.writeSync(target.subarray(0, count));
+     * }
+     * ```
+     */
+    readSync(target: Uint8Array): number;
+
+    /**
+     * Retire this wrapper for all importers without closing the host reader. Idempotent.
+     *
+     * @example
+     * ```ts
+     * import { stdin } from "vael:stdio";
+     * stdin.close();
+     * console.log(stdin.closed); // true
+     * ```
+     */
+    close(): void;
+  };
 
   /**
    * Shared host writer targeting the current runtime's standard output.

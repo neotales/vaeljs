@@ -4392,16 +4392,17 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-builtins"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
  "getrandom 0.4.4",
  "unicode-general-category",
+ "url",
  "uuid",
 ]
 
 [[package]]
 name = "vaeljs-core"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -4414,6 +4415,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "neotales-age",
+ "rusqlite",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -4437,7 +4439,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-dbapi"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-sqlite",
@@ -4457,7 +4459,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-manifest"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
  "glob",
  "semver",
@@ -4469,7 +4471,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-module-policy"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
  "deno_ast",
  "swc_ecma_visit",
@@ -4478,23 +4480,42 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-node-core"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
+ "aes",
  "base64 0.23.1",
  "brotli",
  "crc32fast",
+ "ed25519-dalek",
  "flate2",
+ "getrandom 0.4.4",
  "idna",
+ "p256",
+ "p384",
+ "p521",
+ "pkcs8",
+ "rsa",
+ "rustix 1.1.6",
+ "sec1",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "sha2",
+ "signature",
+ "socket2",
+ "subtle",
  "thiserror",
  "url",
  "vaeljs-builtins",
  "vaeljs-std",
+ "x25519-dalek",
+ "zeroize",
  "zstd",
 ]
 
 [[package]]
 name = "vaeljs-npm"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -4515,7 +4536,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-remote"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
  "httpdate",
  "semver",
@@ -4530,7 +4551,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-std"
-version = "0.0.0-alpha.15"
+version = "0.0.0-alpha.16"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -4558,6 +4579,7 @@ dependencies = [
  "scrypt",
  "serde",
  "serde_json",
+ "sha1 0.11.0",
  "sha2",
  "thiserror",
  "ureq",

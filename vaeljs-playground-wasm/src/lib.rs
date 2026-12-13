@@ -1220,4 +1220,48 @@ console.log(greet("wasm"));
             "{decl_resp}"
         );
     }
+
+    #[test]
+    fn native_web_platform_url_text_and_crypto_work_in_playground() {
+        let resp = run_req(serde_json::json!({
+            "entry": "/main.ts",
+            "files": {
+                "/main.ts": r#"
+import assert from "vael:assert";
+import * as fs from "vael:fs";
+
+const bytes = new TextEncoder().encode("héllo");
+assert(new TextDecoder().decode(bytes) === "héllo");
+
+const u = new URL("https://example.com/dir/page?b=2&a=1#frag");
+u.searchParams.set("a", "9");
+u.searchParams.sort();
+assert(u.search === "?a=9&b=2", `unexpected search: ${u.search}`);
+assert(URL.canParse("https://example.com/ok") === true);
+assert(URL.parse("not valid") === null);
+
+let errCode = "";
+try { new URL("https://example.com/\0"); } catch (e: any) { errCode = e.code; }
+assert(errCode === "ERR_INVALID_URL");
+
+fs.mkdirSync("/data");
+fs.writeTextFileSync("/data/note.txt", "vfs-url-ok");
+const fileUrl = new URL("file:///data/note.txt");
+const OrigURL = URL;
+delete (globalThis as any).URL;
+assert(fs.readTextFileSync(fileUrl) === "vfs-url-ok");
+let traps = 0;
+const proxied = new Proxy(fileUrl, { get() { traps++; throw new Error("trap"); } });
+let rejectedProxy = false;
+try { fs.readTextFileSync(proxied as any); } catch (e) { rejectedProxy = e instanceof TypeError; }
+assert(rejectedProxy && traps === 0);
+assert(typeof OrigURL === "function");
+assert(typeof (globalThis as any).fetch === "undefined");
+console.log("wasm-web-platform-ok");
+"#
+            }
+        }));
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert_eq!(resp["stdout"], "wasm-web-platform-ok\n");
+    }
 }

@@ -4,9 +4,8 @@
 //! and `HostReactor`-backed asynchronous QuickJS host functions into
 //! [`vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE`], stores the resulting
 //! module objects in context-local [`NodeCompatState`] userdata, and serves the
-//! 36 Lite-supported `node:*` modules via `Module::declare_def`. V8-only
-//! networking modules (`node:net`, `node:tls`, `node:http`, `node:https`,
-//! `node:http2`, `node:dns`, and `node:dns/promises`) are excluded here;
+//! Lite-supported `node:*` modules via `Module::declare_def`. Networking
+//! groups are available on native targets only;
 //! `node:readline`, `node:readline/promises`, and `node:async_hooks` are pure
 //! JavaScript and shared with the V8 runtime.
 
@@ -50,7 +49,9 @@ use vaeljs_node_core::crypto::cipher::{
     MAX_OPEN_CIPHER_BYTES, SymmetricAlgorithm,
 };
 use vaeljs_node_core::crypto::envelope::{EnvelopeErrorCode, random_bytes, random_int};
-use vaeljs_node_core::crypto::hash::{DigestTable, HashAlgorithm, HashErrorCode, OutputEncoding};
+use vaeljs_node_core::crypto::hash::{
+    DigestTable, HashAlgorithm, HashErrorCode, HmacAlgorithm, OutputEncoding,
+};
 use vaeljs_node_core::crypto::hkdf::{HkdfError, HkdfErrorCode, hkdf as core_hkdf};
 use vaeljs_node_core::crypto::password::pbkdf2_zeroizing as core_pbkdf2_zeroizing;
 use vaeljs_node_core::crypto::scrypt::{
@@ -80,8 +81,7 @@ use vaeljs_node_core::process::{
 };
 use vaeljs_node_core::tty::isatty as tty_isatty;
 use vaeljs_node_core::url::{
-    ParsedUrl, UrlComponent, domain_to_ascii, domain_to_unicode, file_url_to_path, parse_url,
-    path_to_file_url, update_url,
+    domain_to_ascii, domain_to_unicode, file_url_to_path, path_to_file_url,
 };
 use vaeljs_node_core::zlib::{
     ZlibStreamKind, ZlibStreamOptions, ZlibStreamTable, brotli_compress as zlib_brotli_compress,
@@ -101,7 +101,7 @@ use vaeljs_std::fetch::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::native::{freeze_native, make_coded_error, set_null_proto};
 use crate::native::{
-    own_array_element, throw_coded_error, with_uint8_array_bytes_mut,
+    own_array_element, throw_coded_error, throw_coded_type_error, with_uint8_array_bytes_mut,
     with_uint8_array_bytes_non_shared,
 };
 use crate::runtime::ProcessExitState;
@@ -208,17 +208,28 @@ const FS_EXPORTS: &[&str] = &[
     "openSync",
     "open",
     "readSync",
+    "read",
     "writeSync",
+    "write",
     "closeSync",
+    "close",
     "fstatSync",
+    "fstat",
     "fsyncSync",
+    "fsync",
     "ftruncateSync",
+    "ftruncate",
     "truncateSync",
+    "truncate",
     "accessSync",
     "symlinkSync",
+    "symlink",
     "readlinkSync",
+    "readlink",
     "chmodSync",
+    "chmod",
     "cpSync",
+    "cp",
     #[cfg(not(target_arch = "wasm32"))]
     "createReadStream",
     #[cfg(not(target_arch = "wasm32"))]
@@ -341,6 +352,9 @@ const CRYPTO_EXPORTS: &[&str] = &[
     "createPublicKey",
     "createSign",
     "createVerify",
+    "generateKeyPairSync",
+    "generateKeyPair",
+    "diffieHellman",
     "sign",
     "verify",
     "publicEncrypt",
@@ -639,6 +653,9 @@ const CONSTANTS_EXPORTS: &[&str] = &[
     "RSA_PKCS1_PADDING",
     "RSA_PKCS1_OAEP_PADDING",
     "RSA_PKCS1_PSS_PADDING",
+    "RSA_PSS_SALTLEN_DIGEST",
+    "RSA_PSS_SALTLEN_MAX_SIGN",
+    "RSA_PSS_SALTLEN_AUTO",
     "POINT_CONVERSION_COMPRESSED",
     "POINT_CONVERSION_UNCOMPRESSED",
     "defaultCoreCipherList",
@@ -648,6 +665,8 @@ const V8_NODE_EXPORTS: &[&str] = &[
     "startupSnapshot",
     "Serializer",
     "Deserializer",
+    "DefaultSerializer",
+    "DefaultDeserializer",
     "cachedDataVersionTag",
     "getHeapStatistics",
     "getHeapSpaceStatistics",
@@ -659,6 +678,38 @@ const V8_NODE_EXPORTS: &[&str] = &[
     "serialize",
     "deserialize",
 ];
+#[cfg(not(target_arch = "wasm32"))]
+const VM_EXPORTS: &[&str] = &[
+    "Script",
+    "createScript",
+    "createContext",
+    "isContext",
+    "runInContext",
+    "runInNewContext",
+    "runInThisContext",
+    "compileFunction",
+    "constants",
+];
+const PUNYCODE_EXPORTS: &[&str] = &[
+    "version",
+    "ucs2",
+    "encode",
+    "decode",
+    "toASCII",
+    "toUnicode",
+];
+const TEST_EXPORTS: &[&str] = &[
+    "test",
+    "it",
+    "describe",
+    "suite",
+    "before",
+    "after",
+    "beforeEach",
+    "afterEach",
+    "mock",
+];
+const TEST_REPORTERS_EXPORTS: &[&str] = &["tap", "spec", "dot", "junit", "lcov"];
 const WORKER_THREADS_EXPORTS: &[&str] = &[
     "BroadcastChannel",
     "MessageChannel",
@@ -730,7 +781,145 @@ const READLINE_EXPORTS: &[&str] = &[
     "promises",
 ];
 const READLINE_PROMISES_EXPORTS: &[&str] = &["Interface", "Readline", "createInterface"];
-const TTY_EXPORTS: &[&str] = &["isatty"];
+#[cfg(not(target_arch = "wasm32"))]
+const NET_EXPORTS: &[&str] = &[
+    "SocketAddress",
+    "BlockList",
+    "Socket",
+    "Server",
+    "createServer",
+    "createConnection",
+    "connect",
+    "isIP",
+    "isIPv4",
+    "isIPv6",
+    "getDefaultAutoSelectFamily",
+    "setDefaultAutoSelectFamily",
+    "getDefaultAutoSelectFamilyAttemptTimeout",
+    "setDefaultAutoSelectFamilyAttemptTimeout",
+];
+
+#[cfg(not(target_arch = "wasm32"))]
+const TLS_EXPORTS: &[&str] = &[
+    "TLSSocket",
+    "Server",
+    "DEFAULT_CIPHERS",
+    "DEFAULT_ECDH_CURVE",
+    "DEFAULT_MAX_VERSION",
+    "DEFAULT_MIN_VERSION",
+    "rootCertificates",
+    "checkServerIdentity",
+    "connect",
+    "createSecureContext",
+    "createServer",
+    "getCiphers",
+];
+
+#[cfg(not(target_arch = "wasm32"))]
+const DNS_EXPORTS: &[&str] = &[
+    "Resolver",
+    "ADDRCONFIG",
+    "ALL",
+    "V4MAPPED",
+    "BADFAMILY",
+    "BADFLAGS",
+    "BADHINTS",
+    "BADNAME",
+    "BADQUERY",
+    "BADRESP",
+    "BADSTR",
+    "CANCELLED",
+    "CONNREFUSED",
+    "DESTRUCTION",
+    "EOF",
+    "FILE",
+    "FORMERR",
+    "LOADIPHLPAPI",
+    "NODATA",
+    "NOMEM",
+    "NONAME",
+    "NOTFOUND",
+    "NOTIMP",
+    "NOTINITIALIZED",
+    "REFUSED",
+    "SERVFAIL",
+    "TIMEOUT",
+    "ADDRGETNETWORKPARAMS",
+    "getDefaultResultOrder",
+    "setDefaultResultOrder",
+    "getServers",
+    "setServers",
+    "lookup",
+    "lookupService",
+    "resolve",
+    "resolve4",
+    "resolve6",
+    "resolveAny",
+    "resolveCname",
+    "resolveMx",
+    "resolveNaptr",
+    "resolveNs",
+    "resolvePtr",
+    "resolveSoa",
+    "resolveSrv",
+    "resolveTxt",
+    "reverse",
+    "promises",
+];
+
+#[cfg(not(target_arch = "wasm32"))]
+const HTTP_EXPORTS: &[&str] = &[
+    "Agent",
+    "IncomingMessage",
+    "OutgoingMessage",
+    "ServerResponse",
+    "ClientRequest",
+    "Server",
+    "METHODS",
+    "STATUS_CODES",
+    "globalAgent",
+    "maxHeaderSize",
+    "createServer",
+    "request",
+    "get",
+    "validateHeaderName",
+    "validateHeaderValue",
+];
+
+#[cfg(not(target_arch = "wasm32"))]
+const HTTPS_EXPORTS: &[&str] = &[
+    "Agent",
+    "Server",
+    "globalAgent",
+    "createServer",
+    "request",
+    "get",
+];
+
+#[cfg(not(target_arch = "wasm32"))]
+const HTTP2_EXPORTS: &[&str] = &[
+    "connect",
+    "constants",
+    "createServer",
+    "createSecureServer",
+    "getDefaultSettings",
+    "getPackedSettings",
+    "getUnpackedSettings",
+    "performServerHandshake",
+    "sensitiveHeaders",
+    "Http2Session",
+    "ClientHttp2Session",
+    "ServerHttp2Session",
+    "Http2Stream",
+    "ClientHttp2Stream",
+    "ServerHttp2Stream",
+    "Http2Server",
+    "Http2SecureServer",
+    "Http2ServerRequest",
+    "Http2ServerResponse",
+];
+
+const TTY_EXPORTS: &[&str] = &["WriteStream", "isatty"];
 const MODULE_EXPORTS: &[&str] = &[
     "Module",
     "_cache",
@@ -803,7 +992,23 @@ pub(super) struct NodeCompatState {
     pub(super) zlib: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) diagnostics_channel: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) perf_hooks: Persistent<Object<'static>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) net: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) tls: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) dns: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) dns_promises: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) http: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) https: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) http2: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) tty: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    dgram: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) module: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) console: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) readline: RefCell<Option<Persistent<Object<'static>>>>,
@@ -811,6 +1016,11 @@ pub(super) struct NodeCompatState {
     pub(super) async_hooks: Persistent<Object<'static>>,
     pub(super) constants: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) v8: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) vm: RefCell<Option<Persistent<Object<'static>>>>,
+    punycode: RefCell<Option<Persistent<Object<'static>>>>,
+    node_test: RefCell<Option<Persistent<Object<'static>>>>,
+    test_reporters: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) worker_threads: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) web_globals: Persistent<Value<'static>>,
     pub(super) get_builtin: Persistent<Function<'static>>,
@@ -845,14 +1055,29 @@ unsafe impl<'js> JsLifetime<'js> for NodeCompatState {
 }
 
 /// Resolves an exact canonical `node:*` specifier supported by QuickJS
-/// (lowercase `node:` prefix only, excluding V8-only Tier 2 modules).
+/// (lowercase `node:` prefix only).
 pub(super) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
+    if specifier == "node:sys" {
+        return Some("node:util");
+    }
     #[cfg(not(all(feature = "timers", not(target_arch = "wasm32"))))]
     if matches!(specifier, "node:timers" | "node:timers/promises") {
         return None;
     }
     #[cfg(target_arch = "wasm32")]
-    if specifier == "node:fs/promises" {
+    if matches!(
+        specifier,
+        "node:fs/promises"
+            | "node:dgram"
+            | "node:vm"
+            | "node:net"
+            | "node:tls"
+            | "node:dns"
+            | "node:dns/promises"
+            | "node:http"
+            | "node:https"
+            | "node:http2"
+    ) {
         return None;
     }
     vaeljs_node_core::canonical::SUPPORTED_LITE_NODE_MODULES
@@ -886,23 +1111,7 @@ pub(super) fn throw_with_code<'js>(
             Exception::throw_range(ctx, message)
         }
         (Some("RangeError"), None) => Exception::throw_range(ctx, message),
-        (Some("TypeError"), Some(code_str)) => {
-            let _ = Exception::throw_type(ctx, message);
-            if ctx.has_exception() {
-                let exc = ctx.catch();
-                if let Some(obj) = exc.as_object() {
-                    let _ = obj.prop(
-                        "code",
-                        Property::from(code_str)
-                            .writable()
-                            .enumerable()
-                            .configurable(),
-                    );
-                }
-                return ctx.throw(exc);
-            }
-            Exception::throw_type(ctx, message)
-        }
+        (Some("TypeError"), Some(code_str)) => throw_coded_type_error(ctx, code_str, message),
         (Some("TypeError"), None) => Exception::throw_type(ctx, message),
         (_, Some(code_str)) => throw_coded_error(ctx, None, code_str, message),
         (_, None) => Exception::throw_message(ctx, message),
@@ -937,6 +1146,19 @@ fn current_cwd_lossy_safe() -> String {
         .ok()
         .and_then(|p| p.into_os_string().into_string().ok())
         .unwrap_or_default()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn network_string_length(ctx: &Ctx<'_>, text: &JsString<'_>) -> Result<usize> {
+    let mut len: i64 = 0;
+    // SAFETY: both arguments are live in this context; the length of a
+    // rooted string primitive is intrinsic and cannot call guest code.
+    let rc =
+        unsafe { qjs::JS_GetLength(ctx.as_raw().as_ptr(), text.as_value().as_raw(), &mut len) };
+    if rc < 0 {
+        return Err(rquickjs::Error::Exception);
+    }
+    usize::try_from(len).map_err(|_| Exception::throw_range(ctx, "string length out of range"))
 }
 
 fn array_length(ctx: &Ctx<'_>, array: &Array<'_>) -> Result<usize> {
@@ -991,22 +1213,6 @@ fn parsed_path_to_js<'js>(ctx: &Ctx<'js>, p: ParsedPath) -> Result<Object<'js>> 
     Ok(obj)
 }
 
-fn parsed_url_to_js<'js>(ctx: &Ctx<'js>, u: ParsedUrl) -> Result<Object<'js>> {
-    let obj = Object::new(ctx.clone())?;
-    obj.set("href", u.href)?;
-    obj.set("origin", u.origin)?;
-    obj.set("protocol", u.protocol)?;
-    obj.set("username", u.username)?;
-    obj.set("password", u.password)?;
-    obj.set("host", u.host)?;
-    obj.set("hostname", u.hostname)?;
-    obj.set("port", u.port)?;
-    obj.set("pathname", u.pathname)?;
-    obj.set("search", u.search)?;
-    obj.set("hash", u.hash)?;
-    Ok(obj)
-}
-
 fn set_opt_f64<'js>(
     ctx: &Ctx<'js>,
     obj: &Object<'js>,
@@ -1021,6 +1227,8 @@ fn set_opt_f64<'js>(
 
 fn stat_to_js<'js>(ctx: &Ctx<'js>, info: FileInfo) -> Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
+    // This record also crosses a promise resolution boundary.
+    obj.set_prototype(None)?;
     obj.set("isFile", info.is_file)?;
     obj.set("isDirectory", info.is_directory)?;
     obj.set("isSymbolicLink", info.is_symlink)?;
@@ -1045,6 +1253,7 @@ fn dir_entries_to_js<'js>(
     let arr = Array::new(ctx.clone())?;
     for (idx, entry) in entries.into_iter().enumerate() {
         let item = Object::new(ctx.clone())?;
+        item.set_prototype(None)?;
         item.set("name", entry.name)?;
         item.set("parentPath", parent_path)?;
         item.set("isFile", entry.is_file)?;
@@ -1118,6 +1327,21 @@ fn parse_opt_non_neg_u64<'js>(
         ));
     };
     parse_non_neg_u64(ctx, num, name).map(Some)
+}
+
+fn validate_read_position(ctx: &Ctx<'_>, position: Option<u64>, len: usize) -> Result<()> {
+    if position.is_some_and(|pos| {
+        pos.checked_add(len as u64)
+            .is_none_or(|end| end > i64::MAX as u64)
+    }) {
+        return Err(throw_with_code(
+            ctx,
+            Some("RangeError"),
+            Some("ERR_OUT_OF_RANGE"),
+            "position is out of range",
+        ));
+    }
+    Ok(())
 }
 
 fn parse_fd_arg(ctx: &Ctx<'_>, fd: f64) -> Result<u32> {
@@ -1504,43 +1728,20 @@ fn lite_bounded_url_string<'js>(
     value: &Value<'js>,
     field_name: &str,
     max_bytes: usize,
-    use_input_too_large_error: bool,
 ) -> Result<String> {
     match crate::native::js_string_to_bounded_utf8(ctx, value, max_bytes) {
         Ok(s) => Ok(s),
-        Err(crate::native::BoundedStringError::NotString) => {
-            if use_input_too_large_error {
-                Err(Exception::throw_type(
-                    ctx,
-                    &format!("{field_name} must be a string"),
-                ))
-            } else {
-                Err(throw_with_code(
-                    ctx,
-                    Some("TypeError"),
-                    Some("ERR_INVALID_URL"),
-                    &format!("{field_name} must be a string"),
-                ))
-            }
-        }
-        Err(crate::native::BoundedStringError::TooLarge) => {
-            if use_input_too_large_error {
-                Err(throw_core_error(
-                    ctx,
-                    NodeCoreError::InputTooLarge {
-                        limit: max_bytes,
-                        actual: None,
-                    },
-                ))
-            } else {
-                Err(throw_with_code(
-                    ctx,
-                    Some("TypeError"),
-                    Some("ERR_INVALID_URL"),
-                    &format!("URL input exceeds maximum length of {max_bytes} bytes"),
-                ))
-            }
-        }
+        Err(crate::native::BoundedStringError::NotString) => Err(Exception::throw_type(
+            ctx,
+            &format!("{field_name} must be a string"),
+        )),
+        Err(crate::native::BoundedStringError::TooLarge) => Err(throw_core_error(
+            ctx,
+            NodeCoreError::InputTooLarge {
+                limit: max_bytes,
+                actual: None,
+            },
+        )),
         Err(crate::native::BoundedStringError::Engine) => Err(Exception::throw_type(
             ctx,
             &format!("failed to read {field_name} string"),
@@ -1549,13 +1750,8 @@ fn lite_bounded_url_string<'js>(
 }
 
 fn host_url_file_to_path<'js>(ctx: Ctx<'js>, url_val: Value<'js>) -> Result<String> {
-    let url_str = lite_bounded_url_string(
-        &ctx,
-        &url_val,
-        "url",
-        vaeljs_node_core::url::MAX_URL_BYTES,
-        true,
-    )?;
+    let url_str =
+        lite_bounded_url_string(&ctx, &url_val, "url", vaeljs_node_core::url::MAX_URL_BYTES)?;
     file_url_to_path(&url_str)
         .map_err(|e| throw_core_error(&ctx, e))
         .and_then(|p| path_to_string(&ctx, p))
@@ -1567,77 +1763,8 @@ fn host_url_path_to_file<'js>(ctx: Ctx<'js>, path_val: Value<'js>) -> Result<Str
         &path_val,
         "path",
         vaeljs_node_core::url::MAX_URL_BYTES,
-        true,
     )?;
     path_to_file_url(&path_str).map_err(|e| throw_core_error(&ctx, e))
-}
-
-fn host_url_parse<'js>(
-    ctx: Ctx<'js>,
-    input_val: Value<'js>,
-    base_val: Opt<Value<'js>>,
-) -> Result<Object<'js>> {
-    let input = lite_bounded_url_string(
-        &ctx,
-        &input_val,
-        "input",
-        vaeljs_node_core::url::MAX_URL_BYTES,
-        false,
-    )?;
-    let base = match base_val.0 {
-        None => None,
-        Some(v) if v.is_null() || v.is_undefined() => None,
-        Some(v) => Some(lite_bounded_url_string(
-            &ctx,
-            &v,
-            "base",
-            vaeljs_node_core::url::MAX_URL_BYTES,
-            false,
-        )?),
-    };
-    let parsed = parse_url(&input, base.as_deref()).map_err(|e| {
-        throw_with_code(
-            &ctx,
-            Some("TypeError"),
-            Some("ERR_INVALID_URL"),
-            &e.to_string(),
-        )
-    })?;
-    parsed_url_to_js(&ctx, parsed)
-}
-
-fn host_url_update<'js>(
-    ctx: Ctx<'js>,
-    href_val: Value<'js>,
-    component_val: Value<'js>,
-    value_val: Value<'js>,
-) -> Result<Object<'js>> {
-    let href = lite_bounded_url_string(
-        &ctx,
-        &href_val,
-        "href",
-        vaeljs_node_core::url::MAX_URL_BYTES,
-        false,
-    )?;
-    let component = lite_bounded_url_string(&ctx, &component_val, "component", 64, false)?;
-    let value = lite_bounded_url_string(
-        &ctx,
-        &value_val,
-        "value",
-        vaeljs_node_core::url::MAX_URL_BYTES,
-        false,
-    )?;
-    let comp = UrlComponent::parse(&component)
-        .ok_or_else(|| Exception::throw_type(&ctx, "invalid URL component"))?;
-    let parsed = update_url(&href, comp, &value).map_err(|e| {
-        throw_with_code(
-            &ctx,
-            Some("TypeError"),
-            Some("ERR_INVALID_URL"),
-            &e.to_string(),
-        )
-    })?;
-    parsed_url_to_js(&ctx, parsed)
 }
 
 fn host_url_domain_to_ascii<'js>(ctx: Ctx<'js>, domain_val: Value<'js>) -> Result<String> {
@@ -1646,7 +1773,6 @@ fn host_url_domain_to_ascii<'js>(ctx: Ctx<'js>, domain_val: Value<'js>) -> Resul
         &domain_val,
         "domain",
         vaeljs_node_core::url::MAX_URL_BYTES,
-        true,
     )?;
     domain_to_ascii(&domain).map_err(|e| throw_core_error(&ctx, e))
 }
@@ -1657,9 +1783,42 @@ fn host_url_domain_to_unicode<'js>(ctx: Ctx<'js>, domain_val: Value<'js>) -> Res
         &domain_val,
         "domain",
         vaeljs_node_core::url::MAX_URL_BYTES,
-        true,
     )?;
     domain_to_unicode(&domain).map_err(|e| throw_core_error(&ctx, e))
+}
+
+#[cfg(feature = "npm")]
+pub(super) struct NpmFsLoader(pub Rc<crate::npm_loader::NpmLoader>);
+
+// SAFETY: the loader has no QuickJS-lifetime-bound fields.
+#[cfg(feature = "npm")]
+unsafe impl<'js> JsLifetime<'js> for NpmFsLoader {
+    type Changed<'to> = Self;
+}
+
+#[cfg(feature = "npm")]
+fn with_npm_fs_entry<T>(
+    ctx: &Ctx<'_>,
+    path: &str,
+    operation: impl FnOnce(
+        vaeljs_npm::virtual_fs::VirtualEntry<'_>,
+    ) -> std::result::Result<T, vaeljs_npm::virtual_fs::VirtualFsError>,
+) -> Result<T> {
+    let result = ctx
+        .userdata::<NpmFsLoader>()
+        .ok_or(vaeljs_npm::virtual_fs::VirtualFsError::NotFound)
+        .and_then(|loader| loader.0.with_virtual_entry(path, operation));
+    result.map_err(|error| throw_with_code(ctx, None, Some(error.code()), &error.to_string()))
+}
+
+#[cfg(feature = "npm")]
+fn npm_fs_json<'js>(
+    ctx: &Ctx<'js>,
+    json: std::result::Result<String, serde_json::Error>,
+) -> Result<Value<'js>> {
+    let text = json
+        .map_err(|_| Exception::throw_internal(ctx, "cannot serialize npm filesystem metadata"))?;
+    ctx.json_parse(text)
 }
 
 fn host_fs_read_file_sync<'js>(ctx: Ctx<'js>, path: String) -> Result<TypedArray<'js, u8>> {
@@ -1714,6 +1873,7 @@ fn recursive_entries_to_js<'js>(
     let arr = Array::new(ctx.clone())?;
     for (idx, entry) in entries.into_iter().enumerate() {
         let item = Object::new(ctx.clone())?;
+        item.set_prototype(None)?;
         item.set("name", entry.name)?;
         item.set("relativePath", entry.relative_path)?;
         item.set("parentPath", entry.parent_path)?;
@@ -1853,6 +2013,7 @@ fn host_fs_read_sync<'js>(
         None => None,
     };
     with_uint8_array_bytes_mut(&ctx, &target_view, "expected Uint8Array", |slice| {
+        validate_read_position(&ctx, pos, slice.len())?;
         let state = ctx
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
@@ -2234,6 +2395,60 @@ fn host_crypto_random_bytes<'js>(ctx: Ctx<'js>, size: usize) -> Result<TypedArra
     TypedArray::<u8>::new(ctx, bytes)
 }
 
+fn host_crypto_asymmetric<'js>(
+    ctx: Ctx<'js>,
+    operation: String,
+    options: String,
+    key: Value<'js>,
+    data: Value<'js>,
+    extra: Value<'js>,
+) -> Result<TypedArray<'js, u8>> {
+    use vaeljs_node_core::crypto_asymmetric::run;
+    asymmetric_input_size(&ctx, &operation, &options, &key, &data, &extra)?;
+    let key = copy_asymmetric_input(&ctx, &key)?;
+    let data = copy_asymmetric_input(&ctx, &data)?;
+    let extra = copy_asymmetric_input(&ctx, &extra)?;
+    let output = run(&operation, &options, &key, &data, &extra)
+        .map_err(|err| throw_asymmetric_error(&ctx, err))?;
+    TypedArray::<u8>::new_copy(ctx, &output)
+}
+
+fn throw_asymmetric_error(
+    ctx: &Ctx<'_>,
+    err: vaeljs_node_core::crypto_asymmetric::AsymmetricError,
+) -> rquickjs::Error {
+    throw_with_code(ctx, None, Some(err.code()), &err.to_string())
+}
+
+const ASYMMETRIC_BYTES_TYPE: &str = "asymmetric input must be a Uint8Array";
+
+fn asymmetric_input_size<'js>(
+    ctx: &Ctx<'js>,
+    operation: &str,
+    options: &str,
+    key: &Value<'js>,
+    data: &Value<'js>,
+    extra: &Value<'js>,
+) -> Result<usize> {
+    use vaeljs_node_core::crypto_asymmetric::validate_input_sizes;
+    let size =
+        |value| {
+            with_uint8_array_bytes_non_shared(ctx, value, ASYMMETRIC_BYTES_TYPE, |bytes| {
+                Ok(bytes.len())
+            })
+        };
+    let (key, data, extra) = (size(key)?, size(data)?, size(extra)?);
+    validate_input_sizes(operation, options.len(), key, data, extra)
+        .map_err(|err| throw_asymmetric_error(ctx, err))?;
+    Ok(key + data + extra)
+}
+
+fn copy_asymmetric_input<'js>(ctx: &Ctx<'js>, input: &Value<'js>) -> Result<Zeroizing<Vec<u8>>> {
+    with_uint8_array_bytes_non_shared(ctx, input, ASYMMETRIC_BYTES_TYPE, |bytes| {
+        Ok(Zeroizing::new(bytes.to_vec()))
+    })
+}
+
 fn host_crypto_random_uuid(ctx: Ctx<'_>) -> Result<String> {
     random_uuid().map_err(|e| throw_core_error(&ctx, e))
 }
@@ -2270,7 +2485,7 @@ fn host_crypto_hash_create(ctx: Ctx<'_>, algorithm: String) -> Result<u32> {
 }
 
 fn host_crypto_hmac_create<'js>(ctx: Ctx<'js>, algorithm: String, key: Value<'js>) -> Result<u32> {
-    let alg = HashAlgorithm::parse(&algorithm).ok_or_else(|| {
+    let alg = HmacAlgorithm::parse(&algorithm).ok_or_else(|| {
         throw_with_code(
             &ctx,
             None,
@@ -2512,6 +2727,8 @@ fn host_crypto_cipher_final<'js>(ctx: Ctx<'js>, handle: u32) -> Result<Object<'j
     drop(state);
     let (data, auth_tag) = res?;
     let obj = Object::new(ctx.clone())?;
+    // Cipher output can contain private key material; never run inherited setters.
+    obj.set_prototype(None)?;
     obj.set("data", TypedArray::<u8>::new_copy(ctx.clone(), &data)?)?;
     if let Some(tag) = auth_tag {
         obj.set("authTag", TypedArray::<u8>::new_copy(ctx, &tag[..])?)?;
@@ -3068,6 +3285,62 @@ fn host_fs_read_file_async<'js>(
     )
 }
 
+#[cfg(all(feature = "npm", not(target_arch = "wasm32")))]
+fn host_fs_npm_read_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    path: String,
+) -> Result<Value<'js>> {
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let file = with_npm_fs_entry(ctx, &path, |entry| entry.file())?;
+        if file.size() > DEFAULT_MAX_FS_READ_BYTES {
+            return Err(throw_with_code(
+                ctx,
+                None,
+                Some("ERR_FS_FILE_TOO_LARGE"),
+                "npm virtual file exceeds the read limit",
+            ));
+        }
+        // Include a minimum charge for the job and its queued completion so
+        // even empty files cannot build up an unbounded queue.
+        let completions = reactor.borrow().completions_handle();
+        let reservation = completions
+            .reserve_bytes_with_cap(
+                file.size().max(4096) as usize,
+                DEFAULT_MAX_FS_READ_BYTES as usize,
+            )
+            .map_err(|_| {
+                throw_with_code(
+                    ctx,
+                    None,
+                    Some("EAGAIN"),
+                    "npm virtual read budget exceeded",
+                )
+            })?;
+        spawn_node_async(
+            ctx,
+            reactor,
+            // The completion converter owns the reservation until delivery,
+            // or until the pending job/completion is dropped.
+            move || (file.read(DEFAULT_MAX_FS_READ_BYTES as usize), reservation),
+            |ctx, (result, _reservation)| match result {
+                Ok(bytes) => {
+                    let snapshot = Object::new(ctx.clone())?;
+                    snapshot.set_prototype(None)?;
+                    snapshot.set("bytes", TypedArray::<u8>::new(ctx.clone(), bytes)?)?;
+                    Ok(crate::reactor::JsOutcome::Resolve(snapshot.into_value()))
+                }
+                Err(error) => Ok(crate::reactor::JsOutcome::Reject(make_error_value(
+                    ctx,
+                    None,
+                    Some(error.code()),
+                    &error.to_string(),
+                )?)),
+            },
+        )
+    })
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn host_fs_write_file_async<'js>(
     ctx: Ctx<'js>,
@@ -3138,12 +3411,23 @@ fn host_fs_readdir_async<'js>(
             Ok::<_, FsError>((entries, path))
         },
         |ctx, res| match res {
-            Ok((entries, path)) => Ok(crate::reactor::JsOutcome::Resolve(
-                dir_entries_to_js(ctx, entries, &path)?.into_value(),
-            )),
+            Ok((entries, path)) => {
+                resolve_dir_entries(ctx, dir_entries_to_js(ctx, entries, &path)?)
+            }
             Err(err) => fs_error_outcome(ctx, err),
         },
     )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_dir_entries<'js>(
+    ctx: &Ctx<'js>,
+    entries: Array<'js>,
+) -> Result<crate::reactor::JsOutcome<'js>> {
+    entries
+        .as_object()
+        .prop("then", Property::from(Value::new_undefined(ctx.clone())))?;
+    Ok(crate::reactor::JsOutcome::Resolve(entries.into_value()))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3157,9 +3441,7 @@ fn host_fs_readdir_recursive_async<'js>(
         reactor,
         move || read_dir_recursive(path),
         |ctx, res| match res {
-            Ok(entries) => Ok(crate::reactor::JsOutcome::Resolve(
-                recursive_entries_to_js(ctx, entries)?.into_value(),
-            )),
+            Ok(entries) => resolve_dir_entries(ctx, recursive_entries_to_js(ctx, entries)?),
             Err(err) => fs_error_outcome(ctx, err),
         },
     )
@@ -3394,17 +3676,27 @@ fn host_fs_read_async<'js>(
     fd: f64,
     target_view: Value<'js>,
     position: Opt<Value<'js>>,
+    big_position: Opt<Option<String>>,
 ) -> Result<Value<'js>> {
     catch_to_rejected_promise(&ctx, |ctx| {
         let fd = parse_fd_arg(ctx, fd)?;
-        let pos = match position.0 {
-            Some(v) => parse_opt_non_neg_u64(ctx, v, "position")?,
-            None => None,
+        let pos = match (position.0, big_position.0.flatten()) {
+            (_, Some(text)) => Some(text.parse::<u64>().map_err(|_| {
+                throw_with_code(
+                    ctx,
+                    Some("RangeError"),
+                    Some("ERR_OUT_OF_RANGE"),
+                    "position is out of range",
+                )
+            })?),
+            (Some(value), None) => parse_opt_non_neg_u64(ctx, value, "position")?,
+            (None, None) => None,
         };
         let max_len =
             with_uint8_array_bytes_non_shared(ctx, &target_view, "expected Uint8Array", |s| {
                 Ok(s.len())
             })?;
+        validate_read_position(ctx, pos, max_len)?;
         let state = ctx
             .userdata::<NodeCompatState>()
             .ok_or(rquickjs::Error::Unknown)?;
@@ -4571,6 +4863,60 @@ fn host_child_exec_file_async<'js>(
 // ---------------------------------------------------------------------------
 // node:crypto async host bindings
 // ---------------------------------------------------------------------------
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_crypto_asymmetric_async<'js>(
+    ctx: Ctx<'js>,
+    reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
+    operation: String,
+    options: String,
+    key: Value<'js>,
+    data: Value<'js>,
+    extra: Value<'js>,
+) -> Result<Value<'js>> {
+    use vaeljs_node_core::crypto_asymmetric::run;
+    catch_to_rejected_promise(&ctx, |ctx| {
+        let pending_bytes = asymmetric_input_size(ctx, &operation, &options, &key, &data, &extra)?;
+        let reservation = ctx
+            .userdata::<NodeCompatState>()
+            .ok_or(rquickjs::Error::Unknown)?
+            .crypto_async_budget
+            .reserve(pending_bytes)
+            .ok_or_else(|| {
+                throw_with_code(
+                    ctx,
+                    Some("RangeError"),
+                    Some("ERR_CRYPTO_BUSY"),
+                    "too much asynchronous crypto work is pending",
+                )
+            })?;
+        let key = copy_asymmetric_input(ctx, &key)?;
+        let data = copy_asymmetric_input(ctx, &data)?;
+        let extra = copy_asymmetric_input(ctx, &extra)?;
+        spawn_node_async(
+            ctx,
+            reactor,
+            move || {
+                let _reservation = reservation;
+                run(&operation, &options, &key, &data, &extra)
+            },
+            |ctx, result| match result {
+                Ok(out) => {
+                    let envelope = Object::new(ctx.clone())?;
+                    envelope.set_prototype(None)?;
+                    envelope.set("bytes", TypedArray::<u8>::new_copy(ctx.clone(), &out)?)?;
+                    Ok(crate::reactor::JsOutcome::Resolve(envelope.into_value()))
+                }
+                Err(err) => Ok(crate::reactor::JsOutcome::Reject(make_error_value(
+                    ctx,
+                    None,
+                    Some(err.code()),
+                    &err.to_string(),
+                )?)),
+            },
+        )
+    })
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn host_crypto_pbkdf2_async<'js>(
@@ -6764,10 +7110,12 @@ pub(super) fn install<'js>(
     stderr: Option<crate::runtime::StdoutSink>,
     force_tty: Option<bool>,
     memory_limit: Option<usize>,
+    allow_web_crypto: bool,
     enable_cjs: bool,
     #[cfg(not(target_arch = "wasm32"))] worker_install: Option<
         &crate::worker_threads::WorkerInstall,
     >,
+    #[cfg(not(target_arch = "wasm32"))] vm: &Rc<crate::node_vm::VmState>,
 ) -> Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
     let child_table = Arc::new(Mutex::new(
@@ -6777,6 +7125,63 @@ pub(super) fn install<'js>(
     set_null_proto(ctx, &host)?;
     host.set("createRequire", Value::new_undefined(ctx.clone()))?;
     host.set("isV8", false)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::node_vm::install(ctx, &host, vm)?;
+        crate::node_dgram::install(ctx, &host, reactor)?;
+        crate::node_net_tls_dns::install(ctx, &host, reactor, memory_limit)?;
+    }
+    host.set(
+        "nodeTestRegister",
+        ctx.eval::<Function<'_>, _>(
+            r#"((vael, options) => (name, fn) =>
+                vael.getBuiltInModule("vael:test").test(name, fn, options))(
+                    Vael, { __proto__: null, [Symbol.for("vael.internal.nodeTestResult")]: true })"#,
+        )?,
+    )?;
+    let test_state = Rc::clone(&exit_state);
+    host.set(
+        "nodeTestManaged",
+        Function::new(ctx.clone(), move || test_state.borrow().node_test_managed)?,
+    )?;
+    let test_state = Rc::clone(&exit_state);
+    host.set(
+        "nodeTestOnEntryDone",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, done: Function<'js>| {
+            let mut state = test_state.borrow_mut();
+            if !state.node_test_entry_active {
+                return false;
+            }
+            state.node_test_entry_done = Some(Persistent::save(&ctx, done));
+            true
+        })?,
+    )?;
+    host.set(
+        "v8Heap",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+            // SAFETY: the context is live and exclusively entered by this native callback.
+            let mut usage = std::mem::MaybeUninit::uninit();
+            let usage = unsafe {
+                rquickjs::qjs::JS_ComputeMemoryUsage(
+                    rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()),
+                    usage.as_mut_ptr(),
+                );
+                usage.assume_init()
+            };
+            let result = Object::new(ctx)?;
+            let limit = memory_limit.map_or(0, crate::runtime::effective_lite_memory_limit);
+            result.set("total_heap_size", usage.malloc_size as f64)?;
+            result.set("used_heap_size", usage.memory_used_size as f64)?;
+            result.set("heap_size_limit", limit as f64)?;
+            if limit != 0 {
+                result.set(
+                    "total_available_size",
+                    limit.saturating_sub(usage.malloc_size as usize) as f64,
+                )?;
+            }
+            Ok::<_, rquickjs::Error>(result)
+        })?,
+    )?;
     host.set(
         "hasTimers",
         cfg!(all(feature = "timers", not(target_arch = "wasm32"))),
@@ -6965,8 +7370,6 @@ pub(super) fn install<'js>(
         "urlPathToFile",
         Function::new(ctx.clone(), host_url_path_to_file)?,
     )?;
-    host.set("urlParse", Function::new(ctx.clone(), host_url_parse)?)?;
-    host.set("urlUpdate", Function::new(ctx.clone(), host_url_update)?)?;
     host.set(
         "urlDomainToAscii",
         Function::new(ctx.clone(), host_url_domain_to_ascii)?,
@@ -6975,6 +7378,43 @@ pub(super) fn install<'js>(
         "urlDomainToUnicode",
         Function::new(ctx.clone(), host_url_domain_to_unicode)?,
     )?;
+
+    #[cfg(feature = "npm")]
+    {
+        host.set(
+            "fsIsNpmPath",
+            Function::new(ctx.clone(), |path: String| {
+                vaeljs_node_core::url::npm_fs_path(&path).is_some()
+            })?,
+        )?;
+        host.set(
+            "fsNpmRead",
+            Function::new(ctx.clone(), |ctx: Ctx<'js>, path: String| {
+                let bytes = with_npm_fs_entry(&ctx, &path, |entry| {
+                    entry.file()?.read(DEFAULT_MAX_FS_READ_BYTES as usize)
+                })?;
+                TypedArray::<u8>::new(ctx, bytes)
+            })?,
+        )?;
+        host.set(
+            "fsNpmStat",
+            Function::new(ctx.clone(), |ctx: Ctx<'js>, path: String| {
+                let metadata = with_npm_fs_entry(&ctx, &path, |entry| Ok(entry.metadata()))?;
+                npm_fs_json(&ctx, serde_json::to_string(&metadata))
+            })?,
+        )?;
+        host.set(
+            "fsNpmReaddir",
+            Function::new(
+                ctx.clone(),
+                |ctx: Ctx<'js>, path: String, recursive: bool| {
+                    let entries =
+                        with_npm_fs_entry(&ctx, &path, |entry| entry.read_dir(recursive))?;
+                    npm_fs_json(&ctx, serde_json::to_string(&entries))
+                },
+            )?,
+        )?;
+    }
 
     host.set(
         "fsReadFileSync",
@@ -7078,6 +7518,10 @@ pub(super) fn install<'js>(
     host.set(
         "cryptoRandomBytes",
         Function::new(ctx.clone(), host_crypto_random_bytes)?,
+    )?;
+    host.set(
+        "cryptoAsymmetric",
+        Function::new(ctx.clone(), host_crypto_asymmetric)?,
     )?;
     host.set(
         "cryptoRandomUUID",
@@ -7223,6 +7667,10 @@ pub(super) fn install<'js>(
         bind_reactor!("fsReadFileAsync", |ctx, r, path: String| {
             host_fs_read_file_async(ctx, r, path)
         });
+        #[cfg(feature = "npm")]
+        bind_reactor!("fsNpmReadAsync", |ctx, r, path: String| {
+            host_fs_npm_read_async(ctx, r, path)
+        });
         bind_reactor!(
             "fsWriteFileAsync",
             |ctx, r, path: String, data: Value<'js>, append: bool, mode: u32| {
@@ -7285,8 +7733,13 @@ pub(super) fn install<'js>(
         );
         bind_reactor!(
             "fsReadAsync",
-            |ctx, r, fd: f64, target: Value<'js>, pos: Opt<Value<'js>>| {
-                host_fs_read_async(ctx, r, fd, target, pos)
+            |ctx,
+             r,
+             fd: f64,
+             target: Value<'js>,
+             pos: Opt<Value<'js>>,
+             big_pos: Opt<Option<String>>| {
+                host_fs_read_async(ctx, r, fd, target, pos, big_pos)
             }
         );
         bind_reactor!(
@@ -7447,6 +7900,18 @@ pub(super) fn install<'js>(
             )?;
         }
 
+        bind_reactor!(
+            "cryptoAsymmetricAsync",
+            |ctx,
+             r,
+             op: String,
+             opts: String,
+             key: Value<'js>,
+             data: Value<'js>,
+             extra: Value<'js>| {
+                host_crypto_asymmetric_async(ctx, r, op, opts, key, data, extra)
+            }
+        );
         bind_reactor!(
             "cryptoPbkdf2Async",
             |ctx,
@@ -7753,7 +8218,8 @@ pub(super) fn install<'js>(
     )?;
     let root: Object<'js> = {
         let factory: Function<'js> = ctx.eval(vaeljs_node_core::NODE_COMPAT_CORE_FACTORY_SOURCE)?;
-        factory.call((host, load_group))?
+        let web = crate::web_platform::install(ctx, allow_web_crypto)?;
+        factory.call((host, load_group, web))?
     };
 
     let get_mod = |key: &str| -> Result<Persistent<Object<'static>>> {
@@ -7807,7 +8273,23 @@ pub(super) fn install<'js>(
         zlib: RefCell::new(None),
         diagnostics_channel: RefCell::new(None),
         perf_hooks: get_mod("node:perf_hooks")?,
+        #[cfg(not(target_arch = "wasm32"))]
+        net: RefCell::new(None),
+        #[cfg(not(target_arch = "wasm32"))]
+        tls: RefCell::new(None),
+        #[cfg(not(target_arch = "wasm32"))]
+        dns: RefCell::new(None),
+        #[cfg(not(target_arch = "wasm32"))]
+        dns_promises: RefCell::new(None),
+        #[cfg(not(target_arch = "wasm32"))]
+        http: RefCell::new(None),
+        #[cfg(not(target_arch = "wasm32"))]
+        https: RefCell::new(None),
+        #[cfg(not(target_arch = "wasm32"))]
+        http2: RefCell::new(None),
         tty: RefCell::new(None),
+        #[cfg(not(target_arch = "wasm32"))]
+        dgram: RefCell::new(None),
         module: RefCell::new(None),
         console: RefCell::new(None),
         readline: RefCell::new(None),
@@ -7815,6 +8297,11 @@ pub(super) fn install<'js>(
         async_hooks: get_mod("node:async_hooks")?,
         constants: RefCell::new(None),
         v8: RefCell::new(None),
+        #[cfg(not(target_arch = "wasm32"))]
+        vm: RefCell::new(None),
+        punycode: RefCell::new(None),
+        node_test: RefCell::new(None),
+        test_reporters: RefCell::new(None),
         worker_threads: RefCell::new(None),
         web_globals: Persistent::save(ctx, root.get::<_, Value<'js>>("__vaelWebGlobals")?),
         get_builtin,
@@ -7927,8 +8414,6 @@ pub(super) fn install_web_globals<'js>(ctx: &Ctx<'js>) -> Result<()> {
     }
     root.set("node:buffer", state.buffer.clone().restore(ctx)?)?;
     root.set("node:url", state.url.clone().restore(ctx)?)?;
-    root.set("node:util", state.util.clone().restore(ctx)?)?;
-    root.set("node:crypto", state.crypto.clone().restore(ctx)?)?;
     root.set("node:perf_hooks", state.perf_hooks.clone().restore(ctx)?)?;
     root.set("node:stream/web", state.stream_web.clone().restore(ctx)?)?;
     #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
@@ -7977,7 +8462,6 @@ fn cjs_create_require<'js>(ctx: Ctx<'js>, filename: Value<'js>) -> Result<Value<
 }
 
 /// Returns the boot-captured `process.getBuiltinModule` function after [`install`].
-#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn process_get_builtin<'js>(ctx: &Ctx<'js>) -> Result<Function<'js>> {
     let state = ctx
         .userdata::<NodeCompatState>()
@@ -8023,30 +8507,17 @@ fn resolve_lazy_module<'js>(
     Ok(obj)
 }
 
-fn export_module_obj<'js>(
-    exports: &Exports<'js>,
-    names: &[&str],
-    default_prop: Option<&str>,
-    obj: Object<'js>,
-) -> Result<()> {
+fn export_module_obj<'js>(exports: &Exports<'js>, names: &[&str], obj: Object<'js>) -> Result<()> {
     for name in names {
         let value: Value<'js> = obj.get(*name)?;
         exports.export(*name, value)?;
     }
-    if let Some(prop_name) = default_prop {
-        let default_val: Value<'js> = obj.get(prop_name)?;
-        exports.export("default", default_val)?;
-    } else {
-        exports.export("default", obj)?;
-    }
+    exports.export("default", obj)?;
     Ok(())
 }
 
 macro_rules! node_module_def {
     ($struct_name:ident, $exports:expr, $field:ident) => {
-        node_module_def!($struct_name, $exports, $field, None);
-    };
-    ($struct_name:ident, $exports:expr, $field:ident, $default_prop:expr) => {
         pub(super) struct $struct_name;
 
         impl ModuleDef for $struct_name {
@@ -8060,7 +8531,7 @@ macro_rules! node_module_def {
 
             fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
                 let obj = resolve_module(ctx, "", |s| &s.$field)?;
-                export_module_obj(exports, $exports, $default_prop, obj)
+                export_module_obj(exports, $exports, obj)
             }
         }
     };
@@ -8068,9 +8539,6 @@ macro_rules! node_module_def {
 
 macro_rules! lazy_node_module_def {
     ($struct_name:ident, $specifier:expr, $exports:expr, $field:ident) => {
-        lazy_node_module_def!($struct_name, $specifier, $exports, $field, None);
-    };
-    ($struct_name:ident, $specifier:expr, $exports:expr, $field:ident, $default_prop:expr) => {
         pub(super) struct $struct_name;
 
         impl ModuleDef for $struct_name {
@@ -8084,7 +8552,7 @@ macro_rules! lazy_node_module_def {
 
             fn evaluate<'js>(ctx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
                 let obj = resolve_lazy_module(ctx, $specifier, |s| &s.$field)?;
-                export_module_obj(exports, $exports, $default_prop, obj)
+                export_module_obj(exports, $exports, obj)
             }
         }
     };
@@ -8112,12 +8580,7 @@ lazy_node_module_def!(
 node_module_def!(NodeBufferModule, BUFFER_EXPORTS, buffer);
 node_module_def!(NodeUrlModule, URL_EXPORTS, url);
 node_module_def!(NodeCryptoModule, CRYPTO_EXPORTS, crypto);
-node_module_def!(
-    NodeEventsModule,
-    EVENTS_EXPORTS,
-    events,
-    Some("EventEmitter")
-);
+node_module_def!(NodeEventsModule, EVENTS_EXPORTS, events);
 node_module_def!(NodeUtilModule, UTIL_EXPORTS, util);
 node_module_def!(NodeUtilTypesModule, UTIL_TYPES_EXPORTS, util_types);
 lazy_node_module_def!(NodeAssertModule, "node:assert", ASSERT_EXPORTS, assert);
@@ -8135,13 +8598,7 @@ node_module_def!(
     TIMERS_PROMISES_EXPORTS,
     timers_promises
 );
-lazy_node_module_def!(
-    NodeStreamModule,
-    "node:stream",
-    STREAM_EXPORTS,
-    stream,
-    Some("Stream")
-);
+lazy_node_module_def!(NodeStreamModule, "node:stream", STREAM_EXPORTS, stream);
 lazy_node_module_def!(
     NodeStreamPromisesModule,
     "node:stream/promises",
@@ -8175,14 +8632,34 @@ lazy_node_module_def!(
     diagnostics_channel
 );
 node_module_def!(NodePerfHooksModule, PERF_HOOKS_EXPORTS, perf_hooks);
-lazy_node_module_def!(NodeTtyModule, "node:tty", TTY_EXPORTS, tty);
+#[cfg(not(target_arch = "wasm32"))]
+lazy_node_module_def!(NodeNetModule, "node:net", NET_EXPORTS, net);
+#[cfg(not(target_arch = "wasm32"))]
+lazy_node_module_def!(NodeTlsModule, "node:tls", TLS_EXPORTS, tls);
+#[cfg(not(target_arch = "wasm32"))]
+lazy_node_module_def!(NodeDnsModule, "node:dns", DNS_EXPORTS, dns);
+#[cfg(not(target_arch = "wasm32"))]
 lazy_node_module_def!(
-    NodeModuleModule,
-    "node:module",
-    MODULE_EXPORTS,
-    module,
-    Some("Module")
+    NodeDnsPromisesModule,
+    "node:dns/promises",
+    DNS_EXPORTS,
+    dns_promises
 );
+#[cfg(not(target_arch = "wasm32"))]
+lazy_node_module_def!(NodeHttpModule, "node:http", HTTP_EXPORTS, http);
+#[cfg(not(target_arch = "wasm32"))]
+lazy_node_module_def!(NodeHttpsModule, "node:https", HTTPS_EXPORTS, https);
+#[cfg(not(target_arch = "wasm32"))]
+lazy_node_module_def!(NodeHttp2Module, "node:http2", HTTP2_EXPORTS, http2);
+lazy_node_module_def!(NodeTtyModule, "node:tty", TTY_EXPORTS, tty);
+#[cfg(not(target_arch = "wasm32"))]
+lazy_node_module_def!(
+    NodeDgramModule,
+    "node:dgram",
+    &["createSocket", "Socket"],
+    dgram
+);
+lazy_node_module_def!(NodeModuleModule, "node:module", MODULE_EXPORTS, module);
 lazy_node_module_def!(NodeConsoleModule, "node:console", CONSOLE_EXPORTS, console);
 lazy_node_module_def!(
     NodeReadlineModule,
@@ -8204,6 +8681,21 @@ lazy_node_module_def!(
     constants
 );
 lazy_node_module_def!(NodeV8Module, "node:v8", V8_NODE_EXPORTS, v8);
+#[cfg(not(target_arch = "wasm32"))]
+lazy_node_module_def!(NodeVmModule, "node:vm", VM_EXPORTS, vm);
+lazy_node_module_def!(
+    NodePunycodeModule,
+    "node:punycode",
+    PUNYCODE_EXPORTS,
+    punycode
+);
+lazy_node_module_def!(NodeTestModule, "node:test", TEST_EXPORTS, node_test);
+lazy_node_module_def!(
+    NodeTestReportersModule,
+    "node:test/reporters",
+    TEST_REPORTERS_EXPORTS,
+    test_reporters
+);
 lazy_node_module_def!(
     NodeWorkerThreadsModule,
     "node:worker_threads",
@@ -8265,7 +8757,25 @@ pub(super) fn declare_module<'js>(
             Module::declare_def::<NodeDiagnosticsChannelModule, _>(ctx.clone(), canonical)
         }
         "node:perf_hooks" => Module::declare_def::<NodePerfHooksModule, _>(ctx.clone(), canonical),
+        #[cfg(not(target_arch = "wasm32"))]
+        "node:net" => Module::declare_def::<NodeNetModule, _>(ctx.clone(), canonical),
+        #[cfg(not(target_arch = "wasm32"))]
+        "node:tls" => Module::declare_def::<NodeTlsModule, _>(ctx.clone(), canonical),
+        #[cfg(not(target_arch = "wasm32"))]
+        "node:dns" => Module::declare_def::<NodeDnsModule, _>(ctx.clone(), canonical),
+        #[cfg(not(target_arch = "wasm32"))]
+        "node:dns/promises" => {
+            Module::declare_def::<NodeDnsPromisesModule, _>(ctx.clone(), canonical)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        "node:http" => Module::declare_def::<NodeHttpModule, _>(ctx.clone(), canonical),
+        #[cfg(not(target_arch = "wasm32"))]
+        "node:https" => Module::declare_def::<NodeHttpsModule, _>(ctx.clone(), canonical),
+        #[cfg(not(target_arch = "wasm32"))]
+        "node:http2" => Module::declare_def::<NodeHttp2Module, _>(ctx.clone(), canonical),
         "node:tty" => Module::declare_def::<NodeTtyModule, _>(ctx.clone(), canonical),
+        #[cfg(not(target_arch = "wasm32"))]
+        "node:dgram" => Module::declare_def::<NodeDgramModule, _>(ctx.clone(), canonical),
         "node:module" => Module::declare_def::<NodeModuleModule, _>(ctx.clone(), canonical),
         "node:console" => Module::declare_def::<NodeConsoleModule, _>(ctx.clone(), canonical),
         "node:readline" => Module::declare_def::<NodeReadlineModule, _>(ctx.clone(), canonical),
@@ -8277,6 +8787,13 @@ pub(super) fn declare_module<'js>(
         }
         "node:constants" => Module::declare_def::<NodeConstantsModule, _>(ctx.clone(), canonical),
         "node:v8" => Module::declare_def::<NodeV8Module, _>(ctx.clone(), canonical),
+        #[cfg(not(target_arch = "wasm32"))]
+        "node:vm" => Module::declare_def::<NodeVmModule, _>(ctx.clone(), canonical),
+        "node:punycode" => Module::declare_def::<NodePunycodeModule, _>(ctx.clone(), canonical),
+        "node:test" => Module::declare_def::<NodeTestModule, _>(ctx.clone(), canonical),
+        "node:test/reporters" => {
+            Module::declare_def::<NodeTestReportersModule, _>(ctx.clone(), canonical)
+        }
         "node:worker_threads" => {
             Module::declare_def::<NodeWorkerThreadsModule, _>(ctx.clone(), canonical)
         }

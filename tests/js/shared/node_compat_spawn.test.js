@@ -21,12 +21,25 @@ test("process.getBuiltinModule returns shipped modules and soft-misses the rest"
     assert.strictEquals(typeof fsMod, "object");
     assert.strictEquals(fsMod, fsPrefixed);
     assert.strictEquals(typeof fsMod.readFileSync, "function");
-    assert.strictEquals(getBuiltinModule("vm"), undefined);
-    assert.strictEquals(getBuiltinModule("node:vm"), undefined);
-    assert.strictEquals(getBuiltinModule("toString"), undefined);
-    assert.strictEquals(getBuiltinModule("__proto__"), undefined);
-    assert.strictEquals(getBuiltinModule("constructor"), undefined);
-    assert.strictEquals(getBuiltinModule(1), undefined);
+    const vmMod = getBuiltinModule("vm");
+    const vmPrefixed = getBuiltinModule("node:vm");
+    assert.strictEquals(typeof vmMod, "object");
+    assert.strictEquals(vmMod, vmPrefixed);
+    assert.strictEquals(typeof vmMod.Script, "function");
+    for (const missing of [
+        "inspector",
+        "node:inspector",
+        "cluster",
+        "node:cluster",
+        "wasi",
+        "node:wasi",
+        "toString",
+        "__proto__",
+        "constructor",
+        1,
+    ]) {
+        assert.strictEquals(getBuiltinModule(missing), undefined);
+    }
     const hooks = getBuiltinModule("node:async_hooks");
     assert.strictEquals(typeof hooks, "object");
     assert.strictEquals(typeof hooks.createHook, "function");

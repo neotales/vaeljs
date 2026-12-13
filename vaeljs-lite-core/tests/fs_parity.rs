@@ -288,10 +288,23 @@ fn no_node_compat_keeps_native_fs_and_refuses_fake_intrinsics() {
                 r#"
             import * as fs from "vael:fs";
             const p = {path};
-            for (const name of ["URL", "ReadableStream", "WritableStream", "AbortSignal"]) {{
+            if (typeof globalThis.URL !== "function" || typeof globalThis.URLSearchParams !== "function") {{
+                throw Error("missing native URL globals");
+            }}
+            for (const name of ["ReadableStream", "WritableStream", "AbortSignal"]) {{
                 if (globalThis[name] !== undefined) throw Error("unexpected global: " + name);
             }}
             await fs.writeTextFile(p, "no-node");
+            const fileUrl = new URL("file://" + p);
+            const OrigURL = globalThis.URL;
+            delete globalThis.URL;
+            Object.defineProperty(OrigURL.prototype, "pathname", {{get(){{throw Error("polluted");}}}});
+            if (fs.readTextFileSync(fileUrl) !== "no-node") throw Error("file URL read after URL mutation");
+            let traps = 0;
+            const proxied = new Proxy(fileUrl, {{get(){{traps++;throw Error("trap");}}}});
+            try {{ fs.readFileSync(proxied); throw Error("accepted proxy URL"); }} catch (e) {{
+                if (!(e instanceof TypeError) || traps !== 0) throw e;
+            }}
             const input = fs.openSync(p);
             const reader = input.readable.getReader();
             const {{value}} = await reader.read();

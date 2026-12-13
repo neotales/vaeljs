@@ -7,7 +7,7 @@ import { join } from "node:path";
 import constants from "node:constants";
 import v8 from "node:v8";
 import { Buffer } from "node:buffer";
-import { createHmac, createPrivateKey, createPublicKey, createSecretKey, KeyObject } from "node:crypto";
+import { createHmac, createPrivateKey, createPublicKey, createSecretKey, generateKeyPairSync, KeyObject } from "node:crypto";
 import {
     constants as zlibConstants,
     createZstdDecompress,
@@ -63,19 +63,15 @@ test("node:constants merges errno, signals, fs, and crypto", () => {
     assert.strictEquals(typeof constants.SSL_OP_NO_TLSv1_2, "number");
 });
 
-test("node:v8 snapshot flag is false and heap stats are numeric", () => {
+test("node:v8 snapshot flag is false, heap stats are numeric, and serialize round-trips", () => {
     assert.strictEquals(v8.startupSnapshot.isBuildingSnapshot(), false);
     const stats = v8.getHeapStatistics();
     assert.strictEquals(typeof stats.used_heap_size, "number");
     assert.strictEquals(typeof stats.heap_size_limit, "number");
     v8.setFlagsFromString("--no-turbo");
-    let notImplemented = false;
-    try {
-        v8.serialize({ a: 1 });
-    } catch (err) {
-        notImplemented = err && err.code === "ERR_NOT_IMPLEMENTED";
-    }
-    assert.strictEquals(notImplemented, true);
+    const serialized = v8.serialize({ a: 1, nested: [2, "three"] });
+    assert.strictEquals(Buffer.isBuffer(serialized), true);
+    assert.equals(v8.deserialize(serialized), { a: 1, nested: [2, "three"] });
 });
 
 test("createSecretKey works with createHmac", () => {
@@ -102,28 +98,25 @@ test("async_hooks.createHook is chainable on both engines", async () => {
     assert.strictEquals(bad, true);
 });
 
-test("createPublicKey rejects private material without echoing it", () => {
+test("createPublicKey derives public material and rejects invalid PEM without echoing it", () => {
     const privatePem = "-----BEGIN PRIVATE KEY-----\nSECRET-PEM-BYTES-DO-NOT-LEAK\n-----END PRIVATE KEY-----\n";
-    const publicPem = "-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----\n";
-    const privateKey = createPrivateKey(privatePem);
-    assert.strictEquals(privateKey.type, "private");
-    for (const input of [privatePem, privateKey]) {
+    for (const importKey of [createPrivateKey, createPublicKey]) {
         let threw = false;
         try {
-            createPublicKey(input);
+            importKey(privatePem);
         } catch (err) {
-            threw = err && err.code === "ERR_NOT_IMPLEMENTED";
+            threw = err && err.code === "ERR_CRYPTO_INVALID_KEY_OBJECT";
             const message = err && typeof err.message === "string" ? err.message : "";
             assert.strictEquals(message.includes("SECRET-PEM-BYTES-DO-NOT-LEAK"), false);
             assert.strictEquals(message.includes("BEGIN PRIVATE KEY"), false);
         }
         assert.strictEquals(threw, true);
     }
-    const publicKey = createPublicKey(publicPem);
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    assert.strictEquals(createPublicKey(privateKey).equals(publicKey), true);
+    assert.strictEquals(createPublicKey(privateKey.export({ format: "pem", type: "pkcs8" })).equals(publicKey), true);
     assert.strictEquals(publicKey.type, "public");
-    assert.strictEquals(publicKey.asymmetricKeyType, undefined);
-    const rsaPem = "-----BEGIN RSA PUBLIC KEY-----\nMIIB\n-----END RSA PUBLIC KEY-----\n";
-    assert.strictEquals(createPublicKey(rsaPem).asymmetricKeyType, "rsa");
+    assert.strictEquals(publicKey.asymmetricKeyType, "ed25519");
     assert.strictEquals(Object.getOwnPropertyDescriptor(Object.getPrototypeOf(publicKey), "type").set, undefined);
     let mutated = false;
     try {

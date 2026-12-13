@@ -2,13 +2,122 @@
 //!
 //! The default feature set includes `vael-chars` and `vael-strings`. The
 //! `--no-default-features` matrix run must show an empty registry/list and
-//! unimportable specifiers, and must not compile the shared dependency.
+//! unimportable specifiers. The shared text globals do not register a module.
 
 use vaeljs_lite_core::Runtime;
+
+#[cfg(not(target_arch = "wasm32"))]
+use vaeljs_lite_core::RuntimeOptions;
+
+#[cfg(not(all(feature = "vael-stdio", not(target_arch = "wasm32"))))]
+#[test]
+fn stdio_absent_when_disabled() {
+    run(r#"
+        if (Vael.getBuiltInModulesList().includes("vael:stdio")) throw new Error("listed");
+        if (Vael.getBuiltInModule("vael:stdio") !== undefined) throw new Error("registered");
+        for (const spec of ["vael:stdio", "VAEL:stdio"]) {
+            let loaded = false;
+            try { await import(spec); loaded = true; } catch {}
+            if (loaded) throw new Error("importable");
+        }
+        "#)
+    .unwrap();
+}
 
 fn run(source: &str) -> Result<(), vaeljs_lite_core::Error> {
     let mut runtime = Runtime::new().expect("runtime");
     runtime.run_source("memory.js", source)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_web_platform_probe(options: RuntimeOptions, check: &str) {
+    let probe = include_str!("../../tests/js/shared/native_web_platform.mjs");
+    let mut runtime = Runtime::with_options(options).unwrap();
+    runtime
+        .run_source("native-web-platform.mjs", &format!("{probe}\n{check}"))
+        .unwrap();
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(all(feature = "node-compat", feature = "vael-crypto"))
+))]
+#[test]
+fn native_web_platform_without_node_obeys_compile_time_crypto_availability() {
+    let check = if cfg!(any(feature = "vael-crypto", feature = "node-compat")) {
+        "testTextEncoding(); testUrlAndSearchParams(); await testWebCrypto();"
+    } else {
+        r#"testTextEncoding(); testUrlAndSearchParams();
+        for (const name of ["crypto", "Crypto", "CryptoKey", "SubtleCrypto"]) {
+            if (name in globalThis) throw new Error(`${name} present in a text-only build`);
+        }"#
+    };
+    run_web_platform_probe(RuntimeOptions::new().with_node_compat(false), check);
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "node-compat",
+    feature = "vael-crypto"
+))]
+#[test]
+fn native_web_platform_without_node() {
+    run_web_platform_probe(
+        RuntimeOptions::new()
+            .with_node_compat(false)
+            .with_node_globals(false),
+        "await run('N');",
+    );
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "node-compat",
+    feature = "vael-crypto"
+))]
+#[test]
+fn native_web_platform_with_node_modules_only() {
+    run_web_platform_probe(
+        RuntimeOptions::new()
+            .with_node_compat(true)
+            .with_node_globals(false),
+        "await run('C');",
+    );
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "node-compat",
+    feature = "vael-crypto"
+))]
+#[test]
+fn native_web_platform_with_node_globals() {
+    run_web_platform_probe(
+        RuntimeOptions::new()
+            .with_node_compat(true)
+            .with_node_globals(true),
+        "await run('G');",
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_web_platform_text_decode_byte_limit() {
+    run_web_platform_probe(
+        RuntimeOptions::new().with_node_compat(false),
+        "await testTextDecodeByteLimit();",
+    );
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "node-compat"))]
+#[test]
+fn native_web_platform_aes_unwrap_ignores_inherited_setters() {
+    run_web_platform_probe(
+        RuntimeOptions::new()
+            .with_node_compat(true)
+            .with_node_globals(false),
+        "await testAesUnwrapHostResult();",
+    );
 }
 
 /// The canonical list this build selected, in registration order.
@@ -133,6 +242,9 @@ fn expected_list() -> String {
     if cfg!(feature = "vael-ssh") {
         entries.push(r#""vael:ssh""#);
     }
+    if cfg!(all(feature = "vael-stdio", not(target_arch = "wasm32"))) {
+        entries.push(r#""vael:stdio""#);
+    }
     if cfg!(feature = "vael-strings") {
         entries.push(r#""vael:strings""#);
     }
@@ -174,7 +286,7 @@ fn the_module_list_matches_the_selected_features() {
     let source = format!(
         r#"
 const list = Vael.getBuiltInModulesList();
-if (JSON.stringify(list) !== JSON.stringify({})) {{
+if (JSON.stringify(list.filter((s) => !s.startsWith("node:"))) !== JSON.stringify({})) {{
     throw new Error(`unexpected list: ${{JSON.stringify(list)}}`);
 }}
 if (!Object.isFrozen(list)) throw new Error("the list is not frozen");
@@ -1249,16 +1361,13 @@ if (imported) throw new Error("vael:slices was importable while disabled");
 
 #[test]
 #[cfg(feature = "node-compat")]
-fn node_compat_is_present_on_lite_respects_runtime_opt_out_and_excludes_fs_promises() {
+fn node_compat_is_present_on_lite_and_respects_runtime_opt_out() {
     run(r#"
 const list = Vael.getBuiltInModulesList();
-if (list.some((spec) => spec.startsWith("node:"))) {
-    throw new Error(`node:* leaked into Vael.getBuiltInModulesList(): ${JSON.stringify(list)}`);
-}
-if (Vael.getBuiltInModule("node:path") !== undefined) {
-    throw new Error("Vael.getBuiltInModule(\"node:path\") must return undefined");
-}
 const nodePath = await import("node:path");
+if (!list.includes("node:path") || Vael.getBuiltInModule("node:path") !== nodePath.default) {
+    throw new Error("Vael must list and return the enabled node:path singleton");
+}
 if (nodePath.posix.join("a", "b") !== "a/b") {
     throw new Error("node:path failed");
 }
@@ -1266,14 +1375,8 @@ let promisesMod = await import("node:fs/promises");
 if (typeof promisesMod.readFile !== "function") {
     throw new Error("node:fs/promises.readFile must be available in vaeljs-lite");
 }
-let netImported = false;
-try {
-    await import("node:net");
-    netImported = true;
-} catch {
-    // Expected: node:net is V8-only Tier 2.
-}
-if (netImported) throw new Error("node:net must not be available in vaeljs-lite");
+const net = await import("node:net");
+if (net.isIP("127.0.0.1") !== 4) throw new Error("missing Lite native networking");
 let bareImported = false;
 try {
     await import("fs");
@@ -1316,6 +1419,7 @@ if (bareImported) throw new Error("bare \"fs\" was importable");
 #[cfg(not(feature = "node-compat"))]
 fn node_compat_is_absent_on_lite_when_feature_is_disabled() {
     run(r#"
+if (Vael.getBuiltInModulesList().some((s) => s.startsWith("node:"))) throw new Error("node: leaked");
 if (Vael.getBuiltInModule("node:path") !== undefined) {
     throw new Error("Vael.getBuiltInModule(\"node:path\") returned a module");
 }

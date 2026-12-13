@@ -188,9 +188,7 @@ pub(crate) const HOST_JS: &str = r#"(() => {
         const publicStreams = typeof globalThis.ReadableStream === "function" &&
             typeof globalThis.ReadableStreamDefaultReader === "function" &&
             typeof globalThis.WritableStream === "function";
-        const publicUrl = typeof globalThis.URL === "function";
-        const fallback = publicStreams && publicUrl && signalState ? null : privateWeb(ops.op_vael_fs_parse_url, urlFields);
-        const URLCtor = publicUrl ? globalThis.URL : fallback.URL;
+        const URLCtor = globalThis.URL;
         const getters = create(null);
         for (let i = 0; i < urlFields.length; i++) getters[urlFields[i]] = descriptor(URLCtor.prototype, urlFields[i]).get;
         urlParts = value => {
@@ -201,6 +199,7 @@ pub(crate) const HOST_JS: &str = r#"(() => {
                 return result;
             } catch { return null; }
         };
+        const fallback = publicStreams && signalState ? null : privateWeb();
         if (!signalState) {
             signalState = fallback.signalState;
             subscribe = fallback.subscribe;
@@ -228,7 +227,7 @@ pub(crate) fn configure_js() -> String {
     use vaeljs_builtins::web_intrinsics::{STREAM_WEB_JS, WEB_GLOBALS_JS};
     [
         r#"(() => {
-    globalThis.__vaelFsConfigure((parseUrl, urlFields) => {
+    globalThis.__vaelFsConfigure(() => {
         // The shared installer writes only into this lexical namespace.
         const globalThis = Object.create(null);
         const fnCallBind = fn => Function.prototype.call.bind(fn);
@@ -248,23 +247,10 @@ pub(crate) fn configure_js() -> String {
         "#,
         STREAM_WEB_JS,
         r#"
-        // Only the URL accessors used by fs are needed in this private profile.
-        const urlState = new WeakMap();
-        class URL {
-            constructor(input) { weakMapSet(urlState, this, parseUrl(String(input))); }
-        }
-        for (const key of urlFields) {
-            Object.defineProperty(URL.prototype, key, { __proto__: null, get() {
-                const fields = weakMapGet(urlState, this);
-                if (fields === undefined) throw new TypeError("Expected URL");
-                return fields[key];
-            } });
-        }
         let signalState, subscribe;
         const modules = {
             __proto__: null,
             "node:stream/web": streamWebMod,
-            "node:url": { __proto__: null, URL },
             __vaelWebGlobals: { __proto__: null, bindAbort(Signal, _Controller, add, remove) {
                 const aborted = fnCallBind(Object.getOwnPropertyDescriptor(Signal.prototype, "aborted").get);
                 const reason = fnCallBind(Object.getOwnPropertyDescriptor(Signal.prototype, "reason").get);

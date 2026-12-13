@@ -27,6 +27,55 @@ fn generate_localhost_cert() -> (String, String) {
     (certified.cert.pem(), certified.signing_key.serialize_pem())
 }
 
+#[test]
+fn http_upgrade_hands_off_the_raw_socket() {
+    run_js(include_str!(
+        "../../../tests/js/shared/node_http_upgrade.mjs"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn http_upgrade_preserves_pipelined_bytes_and_socket_ownership() {
+    run_js(include_str!(
+        "../../../tests/js/shared/node_http_upgrade_ownership.mjs"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn tty_supports_color_and_process_brand() {
+    for force_tty in [false, true] {
+        let mut runtime =
+            Runtime::with_options(RuntimeOptions::new().with_force_tty(force_tty)).unwrap();
+        let source = include_str!("../../../tests/js/shared/node_tty_supports_color.mjs");
+        runtime
+            .run_source(
+                "node-tty-supports-color.mjs",
+                &format!("{source}\ncheckTty({force_tty});"),
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn tty_supports_color_unicode_sets_on_v8() {
+    // supports-color v11 uses a literal with a hyphen outside a class.
+    // Lite checks the same pattern in its runtime integration tests.
+    run_js(
+        r#"
+        import assert from "node:assert/strict";
+        assert.ok(/-256(?:color)?$/iv.test("XTERM-256COLOR"));
+        assert.ok(new RegExp("-256(?:color)?$", "iv").test("xterm-256"));
+        assert.ok(/&&/v.test("&&"));
+        assert.throws(() => new RegExp("[-]", "v"), SyntaxError);
+        assert.throws(() => new RegExp("[!!]", "v"), SyntaxError);
+        assert.ok(/[\-]/v.test("-"));
+        "#,
+    )
+    .unwrap();
+}
+
 fn encode_dns_name(name: &str) -> Vec<u8> {
     let mut out = Vec::new();
     for label in name.trim_end_matches('.').split('.') {
@@ -1103,7 +1152,9 @@ await new Promise((resolve, reject) => {
 
 #[test]
 fn v8_node_tier2_remaining_modules_and_zero_global_leakage() {
-    let expected_builtin_modules = if cfg!(feature = "node-http2") { 43 } else { 42 };
+    let expected_builtin_modules = vaeljs_node_core::canonical::SUPPORTED_NODE_MODULES.len()
+        - usize::from(!cfg!(feature = "node-http2"))
+        - usize::from(!cfg!(feature = "vael-db"));
     let script = r#"
 import assert from "node:assert/strict";
 import {
@@ -1775,6 +1826,29 @@ assert.deepEqual(addrs, ["127.0.0.99"]);
     assert_eq!(res.expect("mtls & dns spoof test"), None);
 }
 
+fn tls_loopback_fixture(source: &str) -> String {
+    let (cert, key) = generate_localhost_cert();
+    format!(
+        "const cert = {}; const key = {};\n{source}",
+        serde_json::to_string(&cert).unwrap(),
+        serde_json::to_string(&key).unwrap(),
+    )
+}
+
+#[test]
+fn tls_upgrade_publishes_explicit_ref_before_starting_idle_reads() {
+    let script = tls_loopback_fixture(include_str!(
+        "../../../tests/fixtures/node-tls-upgrade-ref.mjs"
+    ));
+    assert_eq!(run_js(&script).expect("TLS upgrade ref"), None);
+}
+
+#[test]
+fn https_keep_alive_does_not_reuse_a_different_tls_policy() {
+    let script = tls_loopback_fixture(include_str!("../../../tests/fixtures/node-https-pool.mjs"));
+    assert_eq!(run_js(&script).expect("HTTPS policy isolation"), None);
+}
+
 #[test]
 fn https_agent_false_and_pem_collision_and_concurrent_tls_and_pipelining() {
     let (cert_pem, key_pem) = generate_localhost_cert();
@@ -1923,6 +1997,132 @@ await new Promise((r) => pipeServer.close(r));
     );
 
     assert_eq!(run_js(&script).expect("final tier2 regression test"), None);
+}
+
+#[test]
+fn http_and_https_server_handle_peer_resets_and_client_errors() {
+    let (cert_pem, key_pem) = generate_localhost_cert();
+    let cert_js = serde_json::to_string(&cert_pem).expect("cert json");
+    let key_js = serde_json::to_string(&key_pem).expect("key json");
+
+    let script = format!(
+        r#"
+import assert from "node:assert/strict";
+import {{ once }} from "node:events";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import tls from "node:tls";
+
+const certPem = {cert_js};
+const keyPem = {key_js};
+const payload = "x".repeat(64 * 1024);
+
+// 1. http.Server without a clientError listener handles ECONNRESET (both unread-response destroy
+//    and explicit socket error) and responds 400 to non-reset socket errors before response.
+{{
+    const server = http.createServer((_req, res) => {{
+        res.end(payload);
+    }});
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const port = server.address().port;
+
+    for (let i = 0; i < 4; i++) {{
+        const reqPromise = once(server, "request");
+        const cli = net.connect(port, "127.0.0.1");
+        cli.on("error", () => {{}});
+        await once(cli, "connect");
+        cli.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        await reqPromise;
+        cli.destroy();
+    }}
+
+    // Direct ECONNRESET on server socket must destroy without throwing.
+    const conn1 = once(server, "connection");
+    const c1 = net.connect(port, "127.0.0.1");
+    c1.on("error", () => {{}});
+    const [srvSock1] = await conn1;
+    srvSock1.emit("error", Object.assign(new Error("read ECONNRESET"), {{ code: "ECONNRESET" }}));
+    assert.equal(srvSock1.destroyed, true);
+    c1.destroy();
+
+    // Non-reset error before response sends 400 Bad Request and closes socket.
+    const conn2 = once(server, "connection");
+    const c2 = net.connect(port, "127.0.0.1");
+    let badResp = "";
+    c2.on("data", (d) => {{ badResp += d.toString("latin1"); }});
+    c2.on("error", () => {{}});
+    const c2Closed = once(c2, "close");
+    const [srvSock2] = await conn2;
+    srvSock2.emit("error", Object.assign(new Error("bad socket"), {{ code: "EBADF" }}));
+    await c2Closed;
+    assert.match(badResp, /^HTTP\/1\.1 400 Bad Request\r\n/);
+
+    // Server remains healthy for normal requests.
+    const okBody = await new Promise((resolve, reject) => {{
+        const req = http.get({{ host: "127.0.0.1", port, path: "/ok", agent: false }}, (res) => {{
+            let chunks = "";
+            res.on("data", (d) => {{ chunks += d.toString("latin1"); }});
+            res.on("end", () => resolve(chunks));
+        }});
+        req.on("error", reject);
+    }});
+    assert.equal(okBody.length, payload.length);
+    await new Promise((r) => server.close(r));
+}}
+
+// 2. http.Server with a clientError listener emits clientError exactly once.
+{{
+    const seen = [];
+    const server = http.createServer((_req, res) => res.end("ok"));
+    server.on("clientError", (err, sock) => {{
+        seen.push(err.code);
+        sock.destroy();
+    }});
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const conn = once(server, "connection");
+    const cli = net.connect(server.address().port, "127.0.0.1");
+    cli.on("error", () => {{}});
+    const [srvSock] = await conn;
+    srvSock.emit("error", Object.assign(new Error("read ECONNRESET"), {{ code: "ECONNRESET" }}));
+    assert.deepEqual(seen, ["ECONNRESET"]);
+    cli.destroy();
+    await new Promise((r) => server.close(r));
+}}
+
+// 3. https.Server without a clientError listener handles unread-response client destroy cleanly.
+{{
+    const server = https.createServer({{ key: keyPem, cert: certPem }}, (_req, res) => {{
+        res.end(payload);
+    }});
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const port = server.address().port;
+
+    for (let i = 0; i < 3; i++) {{
+        const reqPromise = once(server, "request");
+        const cli = tls.connect({{ host: "127.0.0.1", port, servername: "localhost", ca: certPem }});
+        cli.on("error", () => {{}});
+        await once(cli, "secureConnect");
+        cli.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        await reqPromise;
+        cli.destroy();
+    }}
+
+    const okBody = await new Promise((resolve, reject) => {{
+        const req = https.get({{ host: "127.0.0.1", port, servername: "localhost", ca: certPem, agent: false }}, (res) => {{
+            let chunks = "";
+            res.on("data", (d) => {{ chunks += d.toString("latin1"); }});
+            res.on("end", () => resolve(chunks));
+        }});
+        req.on("error", reject);
+    }});
+    assert.equal(okBody.length, payload.length);
+    await new Promise((r) => server.close(r));
+}}
+"#
+    );
+
+    assert_eq!(run_js(&script).expect("http/https peer reset test"), None);
 }
 
 // ---------------------------------------------------------------------------
@@ -2701,7 +2901,7 @@ mod http2_tier2 {
         }
     }
 
-    fn h2_constants_and_fail_closed_script() -> &'static str {
+    fn h2_constants_and_listen_script() -> &'static str {
         r#"
 import assert from "node:assert/strict";
 import http2 from "node:http2";
@@ -2765,10 +2965,14 @@ assert.throws(() => http2.getUnpackedSettings(Buffer.from([0, 1])), /multiple of
 
 const httpServer = http2.createServer();
 assert.ok(httpServer instanceof http2.Http2Server);
-assert.throws(() => httpServer.listen(0), /not implemented/i);
+await new Promise((resolve, reject) => {
+    httpServer.once("error", reject);
+    httpServer.listen(0, "127.0.0.1", resolve);
+});
+assert.ok(httpServer.address().port > 0);
+await new Promise((resolve, reject) => httpServer.close(error => error ? reject(error) : resolve()));
 const secureServer = http2.createSecureServer({});
 assert.ok(secureServer instanceof http2.Http2SecureServer);
-assert.throws(() => secureServer.listen(0), /not implemented/i);
 assert.throws(() => http2.performServerHandshake(), /not implemented/i);
 
 assert.equal(typeof http2.Http2ServerRequest, "function");
@@ -2805,9 +3009,67 @@ headerSession.destroy();
     }
 
     #[test]
-    fn v8_node_http2_constants_settings_and_server_fail_closed() {
+    fn v8_node_http2_constants_settings_and_server_listen() {
         assert_eq!(
-            run_js(h2_constants_and_fail_closed_script()).expect("http2 constants test"),
+            run_js(h2_constants_and_listen_script()).expect("http2 constants test"),
+            None
+        );
+    }
+
+    const SERVER_SCRIPT: &str = include_str!("../../../tests/js/fixtures/node_http2_server.js");
+
+    #[test]
+    fn v8_node_http2_server_multiplexes_and_streams_h2c() {
+        assert_eq!(
+            run_js(&format!("{SERVER_SCRIPT}\nawait withDeadline(plaintext);"))
+                .expect("h2c server"),
+            None
+        );
+    }
+
+    #[test]
+    fn v8_node_http2_server_negotiates_h2_and_optional_http1() {
+        let (cert, key) = generate_localhost_cert();
+        let key = serde_json::to_string(&key).expect("key JSON");
+        let cert = serde_json::to_string(&cert).expect("cert JSON");
+        assert_eq!(
+            run_js(&format!(
+                "{SERVER_SCRIPT}\nawait withDeadline(phase => secure({key}, {cert}, phase));"
+            ))
+            .expect("TLS h2 server"),
+            None
+        );
+    }
+
+    #[test]
+    fn v8_node_http2_server_bounds_listeners_and_cancels_handshakes() {
+        assert_eq!(
+            run_js(&format!(
+                "{SERVER_SCRIPT}\nawait withDeadline(listenerLifecycle);"
+            ))
+            .expect("HTTP/2 server lifecycle"),
+            None
+        );
+    }
+
+    #[test]
+    fn v8_node_http2_server_stream_lifecycle_and_backpressure() {
+        assert_eq!(
+            run_js(&format!(
+                "{SERVER_SCRIPT}\nawait withDeadline(streamLifecycle);"
+            ))
+            .expect("HTTP/2 stream lifecycle"),
+            None
+        );
+    }
+
+    #[test]
+    fn v8_node_http1_server_bounds_and_aborts_request_bodies() {
+        assert_eq!(
+            run_js(&format!(
+                "{SERVER_SCRIPT}\nawait withDeadline(plaintextHttp1);"
+            ))
+            .expect("HTTP/1 request lifecycle"),
             None
         );
     }

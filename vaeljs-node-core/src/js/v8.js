@@ -1,12 +1,7 @@
     // -------------------------------------------------------------------------
     // node:v8
     // -------------------------------------------------------------------------
-    // Named factory so the declaration is not a discarded expression (CodeQL
-    // js/useless-expression). Heap counters are honest zeros: this runtime does
-    // not expose a V8 heap sampler. Raw V8 wire serialize/deserialize throws
-    // `ERR_NOT_IMPLEMENTED`. `startupSnapshot.isBuildingSnapshot()` is false and
-    // `setFlagsFromString()` is a no-op so snapshot-gated packages take the
-    // normal path.
+    // V8 uses its native wire format. Lite uses a bounded, engine-local codec.
     function createV8Module() {
         function notImplemented(name) {
             throw makeNodeError(makeError, "ERR_NOT_IMPLEMENTED", name + " is not implemented");
@@ -52,58 +47,73 @@
             },
         });
 
-        class Serializer {
-            writeHeader() {}
-            writeValue(_value) {
-                notImplemented("v8.Serializer.writeValue");
+        function viewBytes(value) {
+            const bytes = readViewSlice(value);
+            if (bytes === null || isSharedArrayBuffer(taBufferOf(bytes))) {
+                throw new TypeError("Expected a non-shared ArrayBuffer view");
             }
-            releaseBuffer() {
-                return new Uint8Array(0);
-            }
-            transferArrayBuffer(_id, _arrayBuffer) {}
-            writeUint32(_value) {}
-            writeUint64(_hi, _lo) {}
-            writeDouble(_value) {}
-            writeRawBytes(_bytes) {}
+            return bytes;
         }
 
-        class Deserializer {
-            readHeader() {
-                return true;
+        function nativeClasses() {
+            const bufferPrototype = Buffer.prototype;
+            const defaultViews = Symbol();
+            class Serializer {
+                #handle;
+                constructor(mode) { this.#handle = host.v8Writer(bufferPrototype, mode === defaultViews); }
+                #op(action, value, first = 0, second = 0) {
+                    return host.v8Clone(this.#handle, action, value, first, second);
+                }
+                writeHeader() { this.#op("header"); }
+                writeValue(value) { return this.#op("value", value); }
+                releaseBuffer() { return Buffer.from(this.#op("release")); }
+                transferArrayBuffer(id, arrayBuffer) { this.#op("transfer", arrayBuffer, id >>> 0); }
+                writeUint32(value) { this.#op("uint32", undefined, value >>> 0); }
+                writeUint64(hi, lo) { this.#op("uint64", undefined, hi >>> 0, lo >>> 0); }
+                writeDouble(value) { this.#op("double", undefined, Number(value)); }
+                writeRawBytes(bytes) { this.#op("bytes", viewBytes(bytes)); }
             }
-            readValue() {
-                notImplemented("v8.Deserializer.readValue");
+            class DefaultSerializer extends Serializer {
+                constructor() { super(defaultViews); }
             }
-            transferArrayBuffer(_id, _arrayBuffer) {}
-            getWireFormatVersion() {
-                return 0;
+            class Deserializer {
+                #handle;
+                constructor(buffer) { this.#handle = host.v8Reader(viewBytes(buffer), bufferPrototype); }
+                #op(action, value, first = 0) { return host.v8Clone(this.#handle, action, value, first, 0); }
+                readHeader() { return this.#op("header"); }
+                readValue() { return this.#op("value"); }
+                transferArrayBuffer(id, arrayBuffer) { this.#op("transfer", arrayBuffer, id >>> 0); }
+                getWireFormatVersion() { return this.#op("version"); }
+                readUint32() { return this.#op("uint32"); }
+                readUint64() { return this.#op("uint64"); }
+                readDouble() { return this.#op("double"); }
+                readRawBytes(length) {
+                    if (!bootNumberIsSafeInteger(length) || length < 0) throw new RangeError("Invalid byte length");
+                    return Buffer.from(this.#op("bytes", undefined, length));
+                }
             }
-            readUint32() {
-                return 0;
-            }
-            readUint64() {
-                return [0, 0];
-            }
-            readDouble() {
-                return 0;
-            }
-            readRawBytes(_length) {
-                return new Uint8Array(0);
-            }
+            class DefaultDeserializer extends Deserializer {}
+            return { Serializer, Deserializer, DefaultSerializer, DefaultDeserializer };
         }
+        const classes = typeof host.v8Writer === "function" ? nativeClasses() : createLiteCloneClasses();
+        const { Serializer, Deserializer } = classes;
+        const DefaultSerializer = classes.DefaultSerializer ?? Serializer;
+        const DefaultDeserializer = classes.DefaultDeserializer ?? Deserializer;
 
         return Object.freeze({
             startupSnapshot,
             Serializer,
             Deserializer,
+            DefaultSerializer,
+            DefaultDeserializer,
             cachedDataVersionTag() {
                 return 0;
             },
             getHeapStatistics() {
-                return emptyHeapStatistics();
+                return { ...emptyHeapStatistics(), ...host.v8Heap?.() };
             },
             getHeapSpaceStatistics() {
-                return [];
+                return host.v8Spaces?.() ?? [];
             },
             getHeapCodeStatistics() {
                 return {
@@ -111,6 +121,7 @@
                     bytecode_and_metadata_size: 0,
                     external_script_source_size: 0,
                     cpu_profiler_metadata_size: 0,
+                    ...host.v8Code?.(),
                 };
             },
             getHeapSnapshot() {
@@ -123,11 +134,16 @@
             },
             takeCoverage() {},
             stopCoverage() {},
-            serialize(_value) {
-                notImplemented("v8.serialize");
+            serialize(value) {
+                const writer = new DefaultSerializer();
+                writer.writeHeader();
+                writer.writeValue(value);
+                return writer.releaseBuffer();
             },
-            deserialize(_buffer) {
-                notImplemented("v8.deserialize");
+            deserialize(buffer) {
+                const reader = new DefaultDeserializer(buffer);
+                reader.readHeader();
+                return reader.readValue();
             },
         });
     }

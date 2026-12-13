@@ -9,7 +9,7 @@ By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0cr
 - **Erasable TypeScript out of the box:** Run `.ts`, `.mts`, `.vts`, `.js`, `.mjs`, and `.vjs` directly without a build step (`enum`, `namespace`, and transforms are rejected; no type-checking).
 - **Explicit `vael:*` standard library:** Canonical specifiers (`vael:http`, `vael:db`, `vael:template`, `vael:fs`, `vael:ssh`, `vael:crypto`, `vael:age`, `vael:cron`, `vael:env`, `vael:dotenv`, `vael:html`, `vael:test`, and platform `vael:os/*`, `vael:win32/*`, `vael:unix/*`, `vael:linux/*`, `vael:darwin/*`, `vael:freebsd/*`).
 - **Zero-`node_modules` `npm:`, remote & `vael.jsonc`:** Content-verified CAS cache, `vael.lock` v2, `.npmrc` scoped auth (`${ENV_VAR}`), `jsr:` / `gh:` / `https:` imports, `vael.jsonc` workspaces, and no automatic lifecycle scripts.
-- **Default Web/WinterCG globals & opt-outable `node:*` compatibility:** Standard Web globals (`fetch`/`Headers`/`Request`/`Response`, `crypto`/`Crypto`/`SubtleCrypto`/`CryptoKey`, Web Streams, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `URL`/`URLSearchParams`, `Blob`/`File`/`FormData`, `Event`/`CustomEvent`/`EventTarget`, `AbortController`/`AbortSignal`, `DOMException`, `structuredClone`, `MessageChannel`/`MessagePort`/`BroadcastChannel`, `queueMicrotask`, `setTimeout`/`clearTimeout`/`setInterval`/`clearInterval`, `performance`/`Performance*`) and core `node:*` modules (`43` in `vjs`, `36` in `vjs-lite`; `34` without the `timers` feature) are enabled by default (`--no-node-compat` omits both layers). Global `fetch()` follows standard WHATWG semantics and permits loopback/private endpoints (unlike SSRF-hardened `vael:fetch`). Node-specific globals (`global`, `process`, `Buffer`, `setImmediate`, `clearImmediate`) are off by default. Enable them with `compat.nodeGlobals` in `vael.jsonc`, `VAELJS_NODE_GLOBALS`, or `--node-globals`; `--no-node-globals` overrides project and environment settings, and `--no-node-compat` disables them.
+- **Default Web/WinterCG globals & opt-outable `node:*` compatibility:** Native `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, and a WebCrypto subset work without Node compatibility (including on `wasm32`). The default Node-compatibility profile adds 50 `node:*` modules in `vjs` and 49 in `vjs-lite` (47 without Lite's `timers` Cargo feature), extended WebCrypto, Web Streams, `fetch`, timers, and other WinterCG globals. Global `fetch()` permits loopback/private endpoints (unlike SSRF-hardened `vael:fetch`). Node-specific globals (`global`, `process`, `Buffer`, `setImmediate`, `clearImmediate`) are off by default. Enable them with `compat.nodeGlobals` in `vael.jsonc`, `VAELJS_NODE_GLOBALS`, or `--node-globals`; `--no-node-globals` overrides project and environment settings, and `--no-node-compat` disables them.
 - **Go-style frameworkless web apps:** Immutable `(req, ctx) => Response` handlers over `vael:http` `ServeMux`, SQLite via `vael:db`, and XSS-safe `vael:template`.
 
 ## Install
@@ -19,7 +19,7 @@ Linux, macOS, and Windows Git Bash, MSYS2, and Cygwin (`install.sh`; HTTPS, TLS 
 ```sh
 curl -fsSL https://vaeljs.com/install.sh | bash
 curl -fsSL https://vaeljs.com/install.sh | bash -s -- --lite
-curl -fsSL https://vaeljs.com/install.sh | bash -s -- --all --version v0.0.0-alpha.15
+curl -fsSL https://vaeljs.com/install.sh | bash -s -- --all --version v0.0.0-alpha.16
 ```
 
 Windows PowerShell 5.1 or PowerShell 7+, and PowerShell 7+ on Linux or macOS (`install.ps1`). On Windows, `Unblock-File` runs only after the checksum matches. On Linux and macOS, `install.ps1` does not edit shell profiles.
@@ -54,19 +54,25 @@ vjs test examples/webapp/app.test.ts
 
 Remote loading (`https:`, `gh:`, `github:`, `jsr:`, and network `npm:` fetches) is disabled by default in both `vjs` and `vjs-lite`; pass `--allow-remote` or set `VAELJS_ALLOW_REMOTE=1` to opt in.
 
+Publishing a library to JSR? See [JSR publishing for VaelJS](docs/jsr-publishing.md)
+for optional built-in lookups that work across runtimes.
+
 ## `vjs` vs `vjs-lite`
 
 | Feature | `vjs` (`vaeljs`) | `vjs-lite` (`vaeljs-lite`) |
 | --- | --- | --- |
-| **JS Engine** | V8 (`deno_core 0.413.0`) | QuickJS-NG (`rquickjs 0.15.0`) |
+| **JS Engine** | V8 (`deno_core 0.413.0`) | QuickJS-NG (`vaeljs-rquickjs-core 0.0.0-alpha.0`) |
 | **Rust `Vael.engine`** | `"vael"` | `"vael-lite"` |
 | **Erasable `.ts` / `.mts` / `.vts`** | Yes (`deno_ast`) | Yes (`deno_ast`, opt-outable) |
 | **Async I/O, Timers & Server** | Yes (Tokio + Hyper + `vael:http` / `vael:db` / `vael:cron`) | Zero-Tokio `HostReactor` + `WorkerPool` + native timers (`vael:{fetch,ssh,archive,crypto,exec}`, `vael:test { timeout }`, `node:{timers*,fs/promises,zlib,crypto,child_process}`; no `vael:http`/`cron` or default `vael:db`) |
-| **Built-in Modules** | 112 default (`69 vael:*` + `43 node:*`; +3 opt-in `vael:{redis,nats,amqp}`; 115 total) | 99 default (`63 vael:*` + `36 node:*`, opt-outable; `97` without `timers`; +opt-in `vael:db` / `vael:db/migrate`) |
+| **Built-in Modules** | 119 default (69 `vael:*` + 50 `node:*`; +3 opt-in `vael:{redis,nats,amqp}`) | 113 default (64 `vael:*` + 49 `node:*`; 111 without `timers`; +opt-in `vael:db` / `vael:db/migrate`) |
+| **Native Node networking** | `node:dgram`, `node:net`, `node:tls`, `node:dns`, `node:dns/promises`, `node:http`, `node:https`, `node:http2` wire transport | UDP (`node:dgram`), TCP, TLS, DNS, and HTTP/1.1 via the same module specifiers; `node:http2` settings and exports only, no wire transport |
 | **`npm:`, Remote & `vael.jsonc`** | Yes (`npm:`, `jsr:`, `gh:`/`github:`, `https:`, `vael.jsonc`; remote opt-in) | Yes (`npm:`, `jsr:`, `gh:`/`github:`, `https:`, `vael.jsonc`; blocking `ureq` + `rustls`, opt-outable) |
 | **Embedding Footprint** | Full V8 + Tokio + Hyper (`vaeljs-core`, native-only) | Small, zero-V8 / zero-Tokio / zero-Hyper default (`vaeljs-lite-core`), opt-in `tokio-reactor` / `vael-db*`, and `wasm32` support (`32 vael:*` modules) |
 
-`node:http2` is compiled only with the `node-http2` feature, which implies `node-compat` and is on by default. A `--no-default-features --features node-compat` build keeps the other `node:*` modules but omits `node:http2`; select `node-http2` explicitly to include it.
+On V8, `node:http2` requires the default `node-http2` feature, which implies `node-compat`. On native Lite, `node-compat` makes `node:http2` importable, but transport entry points fail with `ERR_NOT_IMPLEMENTED`. Lite Node networking is unavailable on Wasm and denied in virtual-filesystem mode.
+
+[`node:vm`](docs/node-vm.md) supports main-realm compilation on both native engines and guest realms on QuickJS. V8 rejects guest creation; neither engine offers `node:vm` as a hostile-code security boundary.
 
 See [vjs vs vjs-lite](https://vaeljs.com/getting-started/vjs-vs-vjs-lite/) for the complete module and flag matrix, and [`EMBEDDING.md`](EMBEDDING.md#5-explicit-wasm-wasm32-unknown-unknown-compatibility-matrix) for the Rust embedding and Wasm (`wasm32`) compatibility matrix.
 
@@ -77,9 +83,23 @@ For example, `"compat": {"nodeGlobals": true, "npmCjs": false}` enables Node
 globals and disables npm CommonJS for that project. Workspace members override
 individual keys, including `nodeCompat`. CLI flags such as `--no-npm-cjs` take
 precedence; `VAELJS_NODE_GLOBALS` also overrides the manifest's `nodeGlobals`.
-`--no-config` skips project defaults. Disabling Node compatibility disables Web
-globals, Node globals and npm CommonJS; disabling only Node globals keeps Web
-globals.
+`--no-config` skips project defaults. Disabling Node compatibility disables
+`node:*` modules, Node globals, npm CommonJS, and the additional WinterCG
+globals. The native text codecs, WHATWG `URL`/`URLSearchParams`, and WebCrypto subset stay available. The subset
+provides random values, UUIDs, SHA-2 digests, and raw HMAC import, sign, and
+verify. HMAC accepts SHA-1 for legacy interoperability only, not for plain
+digests or HMAC JWK keys. Native Lite needs either the `vael-crypto` or
+`node-compat` Cargo feature for WebCrypto.
+
+For local ESM scripts that need `createRequire()`, opt in with
+`vjs --local-cjs-root <dir> script.mjs` (or `vjs-lite`). The flag comes before
+the script; after a script or task name it is forwarded as an argument. The
+`run` alias is optional and does not override a file or task named `run`. The
+directory is resolved relative to the invocation directory. Both the real
+caller and the parent supplied to `createRequire()` must be inside it. This
+confines CommonJS file resolution, not what allowed built-ins can do. Choose a
+trusted, stable directory. The flag requires Node compatibility but not npm or Node globals;
+there is no automatic root, global `require`, or inheritance by workers.
 
 `add` and `install` ignore dependency hooks by default and warn by name.
 Use `--deny-lifecycle-scripts` to reject any reachable declaration, including
@@ -101,6 +121,12 @@ no host-shell fallback, and npm installs do not create `node_modules`.
 
 Built-ins are imported strictly by canonical `vael:*` or `node:*` specifiers (bare names never shadow built-ins).
 
+Native file runs make process stdin available through `vael:stdio` to the
+whole realm, including imported code. Reads and writes can block indefinitely.
+Closing `stdin` retires the shared wrapper, not the OS descriptor. There is no
+arbitrary file or descriptor API. On Lite, `vael-stdio` is enabled by default
+and does not require Node, npm, or Tokio; Wasm does not expose it.
+
 | Module(s) | Summary | Engine | Reference |
 | --- | --- | --- | --- |
 | `vael:http` | Go 1.22+ `ServeMux`, middleware, `.static()`, `serve()`, zero-socket `.fetch()` | `vjs` | [vael:http](https://vaeljs.com/modules/vael-http/) |
@@ -121,8 +147,8 @@ Built-ins are imported strictly by canonical `vael:*` or `node:*` specifiers (ba
 | `vael:error`, `vael:results` | Tagged errors, cause chains, `Panic`, anti-Thenable `Result` (`Ok`/`Fail`), `gen`/`step`, `tryCatch` | Both | [all modules](https://vaeljs.com/modules/overview/) |
 | `vael:concurrency` | Structured scopes (`Scope`/`scoped`), `CancellationSource`, `all`/`map`/`race`, `Semaphore`/`Mutex`/`Queue`, `sleep`/`timeout` | Both | [all modules](https://vaeljs.com/modules/overview/) |
 | `vael:resilience`, `vael:resilience/http` | `Pipeline`, `Policy`, `CircuitBreaker`, `Bulkhead`, `RateLimiter`, `retry`, `ManualClock`, HTTP retry helpers | Both | [all modules](https://vaeljs.com/modules/overview/) |
-| `vael:cron`, `vael:console`, `vael:stdio`, `vael:uuid` | UTC cron (`vjs`), formatted console, stdio (`vjs`), UUID v4/v7 | Both / `vjs` | [vael:cron](https://vaeljs.com/modules/vael-cron/), [vael:console](https://vaeljs.com/modules/vael-console/), [vael:stdio](https://vaeljs.com/modules/vael-stdio/), [vael:uuid](https://vaeljs.com/modules/vael-uuid/) |
-| `node:*` | `assert` (`strict`), `async_hooks`, `buffer`, `child_process`, `console`, `constants`, `crypto`, `diagnostics_channel`, `dns` (`promises`, `vjs`), `events`, `fs`, `fs/promises`, `http` (`vjs`), `http2` (`vjs`), `https` (`vjs`), `module`, `net` (`vjs`), `os`, `path` (`posix`, `win32`), `perf_hooks`, `process`, `querystring`, `readline` (`promises`), `stream` (`promises`, `web`, `consumers`), `string_decoder`, `timers` (`promises`), `tls` (`vjs`), `tty`, `url`, `util` (`types`), `v8`, `worker_threads`, `zlib` | Both | [all modules](https://vaeljs.com/modules/overview/) |
+| `vael:cron`, `vael:console`, `vael:stdio`, `vael:uuid` | UTC cron (`vjs`), formatted console, synchronous byte streams, UUID v4/v7 | Both native engines except cron | [vael:cron](https://vaeljs.com/modules/vael-cron/), [vael:console](https://vaeljs.com/modules/vael-console/), [vael:stdio](https://vaeljs.com/modules/vael-stdio/), [vael:uuid](https://vaeljs.com/modules/vael-uuid/) |
+| `node:*` | `assert` (`strict`), `async_hooks`, `buffer`, `child_process`, `console`, `constants`, `crypto`, `dgram`, `diagnostics_channel`, `dns` (`promises`), `events`, `fs`, `fs/promises`, `http`, `http2` (`vjs` wire transport; exports-only on `vjs-lite`), `https`, `module`, `net`, `os`, `path` (`posix`, `win32`), `perf_hooks`, `process`, `punycode`, `querystring`, `readline` (`promises`), `sqlite` (`vjs`), `stream` (`promises`, `web`, `consumers`), `string_decoder`, `sys`, `test` (`reporters`), `timers` (`promises`), `tls`, `tty`, `url`, `util` (`types`), `v8`, `vm`, `worker_threads`, `zlib` | Both (`http2` transport & `sqlite` `vjs`-only) | [all modules](https://vaeljs.com/modules/overview/) |
 
 ### Workers (`node:worker_threads`)
 
@@ -174,7 +200,7 @@ fn main() -> Result<(), vaeljs_lite_core::Error> {
 }
 ```
 
-Default `vaeljs-lite-core` features include zero-Tokio `HostReactor` + `timers`, `intl-segmenter` (`Intl.Segmenter`), `remote` (`ureq` + `rustls`), `npm`, `node-compat`, `typescript`, and `63` `vael:*` modules (`99` total with `36` `node:*`; `34` without the `timers` feature); opt out with `--no-default-features` or opt in to `tokio-reactor` / `vael-db`..`vael-db-all`. `vaeljs-playground-wasm` exposes `32` `vael:*` modules on `wasm32-unknown-unknown`. Unshipped standalone embedding examples live in [`examples/embed-v8/`](examples/embed-v8/README.md) (`vaeljs-core`) and `examples/embed-lite-tokio/` (`vaeljs-lite-core` + `tokio-reactor`/`vael-db-all`). See also the [VaelJS Lite Embedding Guide](https://vaeljs.com/guides/embedding-vaeljs-lite/).
+Default `vaeljs-lite-core` features include zero-Tokio `HostReactor` + `timers`, `intl-segmenter` (`Intl.Segmenter`), `remote` (`ureq` + `rustls`), `npm`, `node-compat`, `typescript`, and 64 `vael:*` modules (113 total with 49 `node:*` modules on native Lite); opt out with `--no-default-features` or opt in to `tokio-reactor` / `vael-db`..`vael-db-all`. `vaeljs-playground-wasm` exposes `32` `vael:*` modules on `wasm32-unknown-unknown`. Unshipped standalone embedding examples live in [`examples/embed-v8/`](examples/embed-v8/README.md) (`vaeljs-core`) and `examples/embed-lite-tokio/` (`vaeljs-lite-core` + `tokio-reactor`/`vael-db-all`). See also the [VaelJS Lite Embedding Guide](https://vaeljs.com/guides/embedding-vaeljs-lite/).
 
 ## Building & Testing from Source
 

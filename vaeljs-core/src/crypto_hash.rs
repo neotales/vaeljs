@@ -29,14 +29,15 @@ use deno_core::Resource;
 use deno_core::ResourceId;
 use deno_core::op2;
 use deno_core::v8;
+use deno_error::JsErrorBox;
 use tokio::runtime::Handle;
 use tokio::runtime::RuntimeFlavor;
 use tokio::task::AbortHandle;
 use tokio::task::JoinHandle;
 use vaeljs_std::crypto::hash::{
-    DigestState as CoreDigestState, HashAlgorithm as Algorithm, HashError as CoreHashError,
-    HashErrorCode as CoreHashErrorCode, MAX_HASH_INPUT_BYTES, MAX_HMAC_KEY_BYTES, MAX_OPEN_DIGESTS,
-    OutputEncoding, encode_digest,
+    DigestAlgorithm, DigestState as CoreDigestState, HashAlgorithm as Algorithm,
+    HashError as CoreHashError, HashErrorCode as CoreHashErrorCode, HmacAlgorithm,
+    MAX_HASH_INPUT_BYTES, MAX_HMAC_KEY_BYTES, MAX_OPEN_DIGESTS, OutputEncoding, encode_digest,
 };
 
 use crate::crypto::CryptoError;
@@ -172,7 +173,7 @@ impl DigestState {
         Self(CoreDigestState::hash(algorithm))
     }
 
-    fn hmac(algorithm: Algorithm, key: &[u8]) -> Result<Self, HashError> {
+    fn hmac(algorithm: HmacAlgorithm, key: &[u8]) -> Result<Self, HashError> {
         #[cfg(feature = "test-support")]
         record_hmac_key_placement();
         Ok(Self(CoreDigestState::hmac(algorithm, key)?))
@@ -213,8 +214,10 @@ impl Resource for DigestResource {
     }
 }
 
+type DigestOutcome = Result<Vec<u8>, HashError>;
+
 struct AsyncDigestJob {
-    handle: RefCell<Option<JoinHandle<Vec<u8>>>>,
+    handle: RefCell<Option<JoinHandle<DigestOutcome>>>,
 }
 
 impl Drop for AsyncDigestJob {
@@ -246,19 +249,13 @@ struct WorkerOwned {
 }
 
 impl WorkerOwned {
-    fn run(&self, algorithm: Algorithm, kind: u32, encoding: OutputEncoding) -> Vec<u8> {
-        let mut digest = if kind == 0 {
-            DigestState::hash(algorithm)
-        } else {
-            match DigestState::hmac(algorithm, &self.key) {
-                Ok(digest) => digest,
-                Err(_) => return Vec::new(),
-            }
+    fn run(&self, algorithm: DigestAlgorithm, encoding: OutputEncoding) -> DigestOutcome {
+        let mut digest = match algorithm {
+            DigestAlgorithm::Hash(hash) => DigestState::hash(hash),
+            DigestAlgorithm::Hmac(mac) => DigestState::hmac(mac, &self.key)?,
         };
-        if digest.update(&self.data).is_err() {
-            return Vec::new();
-        }
-        encode_digest(&digest.finalize(), encoding)
+        digest.update(&self.data)?;
+        Ok(encode_digest(&digest.finalize(), encoding))
     }
 }
 
@@ -807,12 +804,20 @@ fn algorithm_from(
     scope: &v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
 ) -> Result<Algorithm, HashError> {
+    parse_algorithm(scope, value, Algorithm::parse)
+}
+
+fn parse_algorithm<A>(
+    scope: &v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+    parse: impl FnOnce(&str) -> Option<A>,
+) -> Result<A, HashError> {
     let string = checked_string(value)?;
     if string.length() > 16 {
         return Err(HashError::new(HashErrorCode::Algorithm));
     }
     let name = string.to_rust_string_lossy(scope);
-    Algorithm::parse(&name).ok_or_else(|| HashError::new(HashErrorCode::Algorithm))
+    parse(&name).ok_or_else(|| HashError::new(HashErrorCode::Algorithm))
 }
 
 fn number_code(
@@ -968,7 +973,7 @@ fn op_vael_crypto_hmac_create<'s, 'i>(
     let result = (|| {
         let budget = state.borrow::<CryptoExecutor>().budget();
         let open = budget.reserve_open()?;
-        let algorithm = algorithm_from(scope, algorithm)?;
+        let algorithm = parse_algorithm(scope, algorithm, HmacAlgorithm::parse)?;
         let key = input_bytes(scope, key, MAX_HMAC_KEY_BYTES)?;
         let digest = DigestState::hmac(algorithm, &key)?;
         Ok(state.resource_table.add(DigestResource::new(digest, open)))
@@ -1061,8 +1066,11 @@ fn op_vael_crypto_async_submit<'s, 'i>(
         ) {
             return Err(HashError::new(HashErrorCode::NoExecutor));
         }
-        let algorithm = algorithm_from(scope, algorithm)?;
-        let kind = number_code(scope, kind, 1)?;
+        let algorithm = match number_code(scope, kind, 1)? {
+            0 => DigestAlgorithm::Hash(algorithm_from(scope, algorithm)?),
+            1 => DigestAlgorithm::Hmac(parse_algorithm(scope, algorithm, HmacAlgorithm::parse)?),
+            _ => return Err(HashError::new(HashErrorCode::Range)),
+        };
         let encoding_code = number_code(scope, encoding, 4)?;
         let encoding = OutputEncoding::from_code(encoding_code)
             .ok_or_else(|| HashError::new(HashErrorCode::Range))?;
@@ -1077,7 +1085,8 @@ fn op_vael_crypto_async_submit<'s, 'i>(
         let _isolate_probe = ProbeGuard::install(Some(state.borrow::<CryptoExecutor>().probe()));
 
         let data_length = input_length(scope, data, MAX_HASH_INPUT_BYTES)?;
-        let key_length = if kind == 1 {
+        let has_key = matches!(algorithm, DigestAlgorithm::Hmac(_));
+        let key_length = if has_key {
             input_length(scope, key, MAX_HMAC_KEY_BYTES)?
         } else {
             0
@@ -1087,7 +1096,7 @@ fn op_vael_crypto_async_submit<'s, 'i>(
             .ok_or_else(|| HashError::new(HashErrorCode::Busy))?;
         let reservation = budget.reserve_pending(pending_bytes)?;
         let data = input_bytes(scope, data, MAX_HASH_INPUT_BYTES)?;
-        let key = if kind == 1 {
+        let key = if has_key {
             input_bytes(scope, key, MAX_HMAC_KEY_BYTES)?
         } else {
             Vec::new()
@@ -1102,7 +1111,7 @@ fn op_vael_crypto_async_submit<'s, 'i>(
         };
         let join = state.borrow::<CryptoExecutor>().spawn_blocking(move || {
             let job = job;
-            let result = job.run(algorithm, kind, encoding);
+            let result = job.run(algorithm, encoding);
             drop(job);
             result
         });
@@ -1118,16 +1127,17 @@ fn op_vael_crypto_async_submit<'s, 'i>(
 pub(crate) async fn op_vael_crypto_async_join(
     state: Rc<RefCell<OpState>>,
     #[smi] id: ResourceId,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, JsErrorBox> {
+    let internal = || JsErrorBox::generic("the hash worker failed");
     let handle = {
         let mut state = state.borrow_mut();
         let Ok(job) = state.resource_table.take::<AsyncDigestJob>(id) else {
-            return Vec::new();
+            return Err(internal());
         };
         job.handle.borrow_mut().take()
     };
     let Some(handle) = handle else {
-        return Vec::new();
+        return Err(internal());
     };
     #[cfg(feature = "test-support")]
     if let Some(gate) = state
@@ -1139,7 +1149,10 @@ pub(crate) async fn op_vael_crypto_async_join(
         gate.join_started();
     }
     let _abort = AbortOnDrop(handle.abort_handle());
-    handle.await.unwrap_or_default()
+    handle
+        .await
+        .map_err(|_| internal())?
+        .map_err(|err| JsErrorBox::generic(err.message()))
 }
 
 deno_core::extension!(
@@ -1348,7 +1361,12 @@ mod tests {
         };
         assert_eq!(budget.lock().pending_jobs, 1);
         assert_eq!(budget.lock().pending_bytes, 8);
-        let result = job.run(Algorithm::Sha256, 0, OutputEncoding::Hex);
+        let result = job
+            .run(
+                DigestAlgorithm::Hash(Algorithm::Sha256),
+                OutputEncoding::Hex,
+            )
+            .unwrap();
         assert_eq!(result.len(), 64);
         assert_eq!(budget.lock().pending_jobs, 1);
         assert_eq!(budget.lock().pending_bytes, 8);

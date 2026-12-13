@@ -228,6 +228,10 @@ pub(super) fn resolve_vael_builtin(name: &str) -> Option<&'static str> {
 }
 
 fn exact_vael_builtin(name: &str) -> Option<&'static str> {
+    #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+    if name == vaeljs_builtins::stdio::SPECIFIER {
+        return Some(vaeljs_builtins::stdio::SPECIFIER);
+    }
     #[cfg(feature = "vael-archive")]
     if name == crate::archive::SPECIFIER {
         return Some(crate::archive::SPECIFIER);
@@ -1113,6 +1117,13 @@ impl Resolver for FileResolver {
         name: &str,
         attributes: Option<ImportAttributes<'js>>,
     ) -> Result<String> {
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        if crate::node_vm::foreign_context(ctx)
+            || base.starts_with(vaeljs_node_core::vm::ORIGIN_PREFIX)
+            || base == "<input>"
+        {
+            return Err(crate::node_vm::import_denied(ctx));
+        }
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         if let Some(state) = ctx.userdata::<crate::npm_cjs::NpmCjsRuntime>() {
             let scope = &state.policy.require_esm;
@@ -2045,6 +2056,16 @@ impl FileLoader {
         name: &str,
         url: &Url,
     ) -> Result<Module<'js, Declared>> {
+        if url.query() == Some(vaeljs_npm::resolver::JSON_ROOT_FACADE_QUERY) {
+            let mut file_url = url.clone();
+            file_url.set_query(None);
+            if let Some(state) = ctx.userdata::<crate::npm_cjs::NpmCjsRuntime>() {
+                state.policy.mint_facade(name);
+                state.policy.mint_facade(file_url.as_str());
+            }
+            let source = vaeljs_module_policy::render_cjs_facade(file_url.as_str(), &[]);
+            return Module::declare(ctx.clone(), name, source);
+        }
         let (file, bytes) = self
             .npm
             .load_classified(url)
@@ -2213,9 +2234,12 @@ impl FileLoader {
     fn read_attribute_bytes(&self, canonical: &str) -> Result<(Vec<u8>, Option<String>, String)> {
         #[cfg(feature = "npm")]
         if canonical.starts_with("npm://") {
-            let url = Url::parse(canonical).map_err(|error| {
+            let mut url = Url::parse(canonical).map_err(|error| {
                 Error::new_loading_message(display_specifier(canonical), error.to_string())
             })?;
+            if url.query() == Some(vaeljs_npm::resolver::JSON_ROOT_FACADE_QUERY) {
+                url.set_query(None);
+            }
             let bytes = self.npm.read_pinned_bytes(&url).map_err(|reason| {
                 Error::new_loading_message(display_specifier(canonical), reason)
             })?;
@@ -2296,6 +2320,12 @@ impl Loader for FileLoader {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> Result<Module<'js, Declared>> {
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        if crate::node_vm::foreign_context(ctx)
+            || name.starts_with(vaeljs_node_core::vm::ORIGIN_PREFIX)
+        {
+            return Err(crate::node_vm::import_denied(ctx));
+        }
         if let Some((kind, canonical)) =
             vaeljs_module_policy::import_attr::split_typed_module_name(name)
         {
@@ -2309,6 +2339,10 @@ impl Loader for FileLoader {
         }
         if let Some(entry) = self.host_modules.find_by_specifier(name, Some(true)) {
             return Module::declare(ctx.clone(), name, entry.wrapper_source.as_str());
+        }
+        #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+        if name == vaeljs_builtins::stdio::SPECIFIER {
+            return Module::declare_def::<crate::stdio::StdioModule, _>(ctx.clone(), name);
         }
         #[cfg(feature = "node-compat")]
         if self.node_compat
