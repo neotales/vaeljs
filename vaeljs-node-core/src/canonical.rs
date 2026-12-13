@@ -57,6 +57,7 @@ pub const SUPPORTED_NODE_MODULES: &[&str] = &[
     "node:sqlite",
     "node:sea",
     "node:repl",
+    "node:ffi",
     "node:worker_threads",
 ];
 
@@ -65,8 +66,9 @@ pub const SUPPORTED_NODE_MODULES: &[&str] = &[
 /// Includes all Tier 1 synchronous, Web-compatible, and worker-offloaded async
 /// entries from [`SUPPORTED_NODE_MODULES`], plus the pure-JavaScript
 /// `"node:readline"`, `"node:readline/promises"`, and `"node:async_hooks"`,
-/// including `node:sqlite` on native builds (excluded on `wasm32`), plus
-/// `node:sea` and the native `node:repl`. Networking
+/// including `node:sqlite` and the native-only `node:ffi` on native builds
+/// (both excluded on `wasm32`), plus `node:sea` and the native `node:repl`.
+/// Networking
 /// entries are native-only on Lite;
 /// `node:http2` exposes settings and classes without wire transport.
 pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = &[
@@ -121,6 +123,7 @@ pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = &[
     "node:repl",
     "node:sea",
     "node:sqlite",
+    "node:ffi",
     "node:worker_threads",
 ];
 
@@ -191,7 +194,7 @@ const KNOWN_BARE_NODE_MODULES: &[&str] = &[
 pub fn is_prefix_only_node_module(specifier: &str) -> bool {
     matches!(
         specifier,
-        "node:sqlite" | "node:sea" | "node:test" | "node:test/reporters"
+        "node:sqlite" | "node:sea" | "node:ffi" | "node:test" | "node:test/reporters"
     )
 }
 
@@ -286,6 +289,14 @@ mod tests {
     }
 
     #[test]
+    fn ffi_is_prefix_only_and_supported_on_both_engines() {
+        assert!(!is_known_bare_node_module("ffi"));
+        assert!(is_prefix_only_node_module("node:ffi"));
+        assert!(is_supported_node_module("node:ffi"));
+        assert!(is_supported_lite_node_module("node:ffi"));
+    }
+
+    #[test]
     fn sea_is_prefix_only_and_repl_allows_bare_specifiers() {
         assert!(!is_known_bare_node_module("sea"));
         assert!(is_prefix_only_node_module("node:sea"));
@@ -304,7 +315,7 @@ mod tests {
             SUPPORTED_NODE_MODULES.len(),
             SUPPORTED_LITE_NODE_MODULES.len()
         );
-        assert_eq!(SUPPORTED_NODE_MODULES.len(), 52);
+        assert_eq!(SUPPORTED_NODE_MODULES.len(), 53);
         for spec in SUPPORTED_LITE_NODE_MODULES {
             assert!(is_supported_node_module(spec));
             assert!(is_supported_lite_node_module(spec));

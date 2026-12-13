@@ -190,6 +190,7 @@ const nodeList = [
     "node:test/reporters",
     ...(processForDrift.getBuiltinModule("node:sqlite") ? ["node:sqlite"] : []),
     "node:sea",
+    ...(processForDrift.getBuiltinModule("node:ffi") ? ["node:ffi"] : []),
     "node:repl",
     "node:worker_threads",
     "node:zlib",
@@ -278,6 +279,8 @@ writeTextFile(reportPath, JSON.stringify(report));
         .filter(|(exp, _)| {
             exp.specifier.starts_with("node:")
                 && (exp.specifier != "node:sqlite" || cfg!(feature = "node-sqlite"))
+                && (exp.specifier != "node:ffi"
+                    || cfg!(all(feature = "node-ffi", not(target_arch = "wasm32"))))
         })
         .collect();
     let expected_vael_specs: Vec<&str> = expected_vael.iter().map(|(m, _)| m.specifier).collect();

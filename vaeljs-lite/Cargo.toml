@@ -19,7 +19,7 @@ name = "vjs-lite"
 path = "src/main.rs"
 
 [features]
-default = ["intl-segmenter", "vael-ansi", "vael-archive", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-keepass", "vael-linux", "vael-os-facades", "vael-stdio", "vael-template", "vael-unix", "vael-win32", "node-compat", "node-sqlite", "remote", "npm"]
+default = ["intl-segmenter", "vael-ansi", "vael-archive", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-keepass", "vael-linux", "vael-os-facades", "vael-stdio", "vael-template", "vael-unix", "vael-win32", "node-compat", "node-ffi", "node-sqlite", "remote", "npm"]
 # Enables pure-Rust `Intl.Segmenter` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 intl-segmenter = ["vaeljs-lite-core/intl-segmenter"]
 # Enables `vael:ansi` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
@@ -62,6 +62,8 @@ vael-win32-pe = ["vaeljs-lite-core/vael-win32-pe"]
 vael-win32 = ["vaeljs-lite-core/vael-win32"]
 # Enables `node:*` compatibility modules in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 node-compat = ["vaeljs-lite-core/node-compat"]
+# Enables native `node:ffi` in `vaeljs-lite-core`. Enabled by default on native targets.
+node-ffi = ["node-compat", "vaeljs-lite-core/node-ffi"]
 # Enables standalone synchronous `node:sqlite` in `vaeljs-lite-core`.
 node-sqlite = ["vaeljs-lite-core/node-sqlite"]
 # Enables `https:`, `gh:`/`github:`, and `jsr:` remote module loading in `vaeljs-lite-core`.

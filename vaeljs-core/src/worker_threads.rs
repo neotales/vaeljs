@@ -86,6 +86,7 @@ struct InstallConfig {
     memory_limit: Option<usize>,
     entry_policy: WorkerEntryPolicy,
     blocked_builtins: Vec<String>,
+    ffi_allowed: bool,
 }
 
 thread_local! {
@@ -110,6 +111,7 @@ pub(crate) fn install_context(
     memory_limit: Option<usize>,
     entry_policy: WorkerEntryPolicy,
     blocked_builtins: Vec<String>,
+    ffi_allowed: bool,
 ) -> InstallContextGuard {
     let config = InstallConfig {
         host_enabled,
@@ -117,6 +119,7 @@ pub(crate) fn install_context(
         memory_limit,
         entry_policy,
         blocked_builtins,
+        ffi_allowed,
     };
     let previous = INSTALL_CONFIG.with(|slot| slot.replace(Some(config)));
     InstallContextGuard { previous }
@@ -263,6 +266,9 @@ struct WorkerRuntimeRole {
     pending: Mutex<VecDeque<WorkerValue>>,
     entry_policy: WorkerEntryPolicy,
     blocked_builtins: Vec<String>,
+    /// Native FFI policy inherited from the spawning runtime. Workers must
+    /// never widen it back to the default-allow value.
+    ffi_allowed: bool,
 }
 
 /// One worker's lifecycle/message event queue.
@@ -638,6 +644,7 @@ pub fn spawn_worker(
         HashMap::new(),
         Vec::new(),
         crate::node_compat::WebFetchTreeBudget::new(crate::node_compat::MAX_WEB_FETCH_NATIVE_BYTES),
+        true,
     )
 }
 
@@ -668,6 +675,7 @@ pub fn spawn_worker_with_policy(
         HashMap::new(),
         Vec::new(),
         crate::node_compat::WebFetchTreeBudget::new(crate::node_compat::MAX_WEB_FETCH_NATIVE_BYTES),
+        true,
     )
 }
 
@@ -681,6 +689,7 @@ fn spawn_worker_inner(
     process_env: HashMap<String, String>,
     blocked_builtins: Vec<String>,
     web_fetch_tree_budget: Arc<crate::node_compat::WebFetchTreeBudget>,
+    ffi_allowed: bool,
 ) -> Result<V8Worker, WorkerSpawnError> {
     if options.depth == 0 || options.depth > MAX_WORKER_DEPTH {
         return Err(WorkerSpawnError::DepthExceeded);
@@ -721,6 +730,7 @@ fn spawn_worker_inner(
                 pending: Mutex::new(VecDeque::new()),
                 entry_policy,
                 blocked_builtins,
+                ffi_allowed,
             });
             run_worker_thread(role, options);
         }
@@ -879,6 +889,11 @@ fn run_worker_inner(role: &WorkerRuntimeRole, options: &V8WorkerSpawn) -> Result
         .with_worker_host(role.host_enabled)
         .with_worker_entry_policy(role.entry_policy)
         .with_blocked_builtins(role.blocked_builtins.clone());
+    // Inherit, never widen, the parent's native FFI capability.
+    #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+    {
+        runtime_options = runtime_options.with_allow_ffi(role.ffi_allowed);
+    }
     // A worker inherits the parent's authority and never widens it. The
     // parent's npm/remote/local-CJS policy is not carried across the thread
     // boundary in this phase, so npm stays unavailable inside a worker rather
@@ -1045,6 +1060,7 @@ pub(crate) struct WorkerHostState {
     entry_policy: WorkerEntryPolicy,
     environment: WorkerEnvironmentData,
     blocked_builtins: Vec<String>,
+    ffi_allowed: bool,
 }
 
 pub(crate) fn web_fetch_limits(
@@ -1076,6 +1092,7 @@ pub(crate) fn install(js: &mut deno_core::JsRuntime) -> Result<(), String> {
             memory_limit: None,
             entry_policy: WorkerEntryPolicy::deny_all(),
             blocked_builtins: Vec::new(),
+            ffi_allowed: false,
         });
     let role = current_role();
     {
@@ -1107,6 +1124,7 @@ pub(crate) fn install(js: &mut deno_core::JsRuntime) -> Result<(), String> {
                     || config.blocked_builtins.clone(),
                     |r| r.blocked_builtins.clone(),
                 ),
+                ffi_allowed: role.as_ref().map_or(config.ffi_allowed, |r| r.ffi_allowed),
             });
         }
     }
@@ -1590,6 +1608,7 @@ fn op_vael_worker_spawn<'s, 'i>(
         environment,
         entry_policy,
         blocked_builtins,
+        ffi_allowed,
     ) = {
         let host = match state.try_borrow::<WorkerHostState>() {
             Some(host) => host,
@@ -1628,6 +1647,7 @@ fn op_vael_worker_spawn<'s, 'i>(
             environment,
             host.entry_policy,
             host.blocked_builtins.clone(),
+            host.ffi_allowed,
         )
     };
     if blocked_builtins
@@ -1672,6 +1692,7 @@ fn op_vael_worker_spawn<'s, 'i>(
         descriptor.env,
         blocked_builtins,
         web_fetch_tree_budget,
+        ffi_allowed,
     ) {
         Ok(mut worker) => {
             let thread_id = worker.thread_id();
@@ -3985,6 +4006,7 @@ mod worker_host_regression_tests {
             entry_policy: WorkerEntryPolicy::local(),
             environment: WorkerEnvironmentData::default(),
             blocked_builtins: Vec::new(),
+            ffi_allowed: true,
         };
         host.workers.borrow_mut().insert(id, worker);
         let id_u32 = u32::try_from(id).expect("thread id fits u32");
