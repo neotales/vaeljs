@@ -138,6 +138,7 @@ interface VaelBuiltInModuleMap {
   "node:sys": typeof import("node:sys").default | undefined;
   "node:test": typeof import("node:test").default | undefined;
   "node:test/reporters": typeof import("node:test/reporters").default | undefined;
+  "node:sqlite": typeof import("node:sqlite").default | undefined;
   "node:timers": typeof import("node:timers").default | undefined;
   "node:timers/promises": typeof import("node:timers/promises").default | undefined;
   "node:tls": typeof import("node:tls").default | undefined;

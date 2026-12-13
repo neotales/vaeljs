@@ -149,6 +149,18 @@ const OS_EXPORTS: &[&str] = &[
     "networkInterfaces",
 ];
 
+#[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
+const SQLITE_EXPORTS: &[&str] = &[
+    "Database",
+    "DatabaseSync",
+    "Session",
+    "SQLTagStore",
+    "Statement",
+    "StatementSync",
+    "backup",
+    "constants",
+];
+
 const PROCESS_EXPORTS: &[&str] = &[
     "argv",
     "cwd",
@@ -1021,6 +1033,8 @@ pub(super) struct NodeCompatState {
     node_test: RefCell<Option<Persistent<Object<'static>>>>,
     test_reporters: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) worker_threads: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
+    pub(super) sqlite: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) web_globals: Persistent<Value<'static>>,
     pub(super) get_builtin: Persistent<Function<'static>>,
     /// Worker-owned environment store shared with `vael:env`; `None` on the main
@@ -1061,6 +1075,10 @@ pub(super) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
     }
     #[cfg(not(all(feature = "timers", not(target_arch = "wasm32"))))]
     if matches!(specifier, "node:timers" | "node:timers/promises") {
+        return None;
+    }
+    #[cfg(not(all(feature = "node-sqlite", not(target_arch = "wasm32"))))]
+    if specifier == "node:sqlite" {
         return None;
     }
     #[cfg(target_arch = "wasm32")]
@@ -7130,6 +7148,8 @@ pub(super) fn install<'js>(
         crate::node_dgram::install(ctx, &host, reactor)?;
         crate::node_net_tls_dns::install(ctx, &host, reactor, memory_limit)?;
     }
+    #[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
+    crate::node_sqlite::install(ctx, &host)?;
     host.set(
         "nodeTestRegister",
         ctx.eval::<Function<'_>, _>(
@@ -8302,6 +8322,8 @@ pub(super) fn install<'js>(
         node_test: RefCell::new(None),
         test_reporters: RefCell::new(None),
         worker_threads: RefCell::new(None),
+        #[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
+        sqlite: RefCell::new(None),
         web_globals: Persistent::save(ctx, root.get::<_, Value<'js>>("__vaelWebGlobals")?),
         get_builtin,
         worker_env: if is_worker {
@@ -8701,6 +8723,8 @@ lazy_node_module_def!(
     WORKER_THREADS_EXPORTS,
     worker_threads
 );
+#[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
+lazy_node_module_def!(NodeSqliteModule, "node:sqlite", SQLITE_EXPORTS, sqlite);
 
 pub(super) fn declare_module<'js>(
     ctx: &Ctx<'js>,
@@ -8796,6 +8820,8 @@ pub(super) fn declare_module<'js>(
         "node:worker_threads" => {
             Module::declare_def::<NodeWorkerThreadsModule, _>(ctx.clone(), canonical)
         }
+        #[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
+        "node:sqlite" => Module::declare_def::<NodeSqliteModule, _>(ctx.clone(), canonical),
         _ => Err(rquickjs::Error::new_loading_message(
             canonical,
             "Node.js built-in module is not implemented",

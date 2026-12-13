@@ -1,0 +1,896 @@
+//! Synchronous, zero-Tokio `node:sqlite` for QuickJS.
+//!
+//! The safe SQLite work lives in [`vaeljs_sqlite`]; this module translates
+//! QuickJS values, installs the host functions consumed by the shared
+//! JavaScript module, and keeps one engine per JavaScript database handle.
+
+use std::collections::HashMap;
+use std::ptr::NonNull;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use std::cell::RefCell;
+
+use rquickjs::{Array, Ctx, Exception, Function, Object, Result, TypedArray, Value, qjs};
+use serde::{Deserialize, Serialize};
+use vaeljs_sqlite::{
+    AggregateCallback, AuthEvent, Binding, Bindings, Connection, ErrorKind, FunctionOptions,
+    Limits, OpenOptions, QueryKind, ScalarCallback, SqlValue,
+};
+
+thread_local! {
+    static CURRENT_DISPATCH: RefCell<Option<qjs::JSValue>> = const { RefCell::new(None) };
+}
+
+struct DispatchGuard;
+
+impl Drop for DispatchGuard {
+    fn drop(&mut self) {
+        CURRENT_DISPATCH.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn with_dispatch<T>(dispatch: &Function<'_>, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    CURRENT_DISPATCH.with(|slot| *slot.borrow_mut() = Some(dispatch.as_raw()));
+    let _guard = DispatchGuard;
+    f()
+}
+
+struct JsCallbacks {
+    ctx: NonNull<qjs::JSContext>,
+}
+
+// SAFETY: the QuickJS context pointer and persistent handle are only used
+// synchronously on the single runtime thread while an op is executing.
+unsafe impl Send for JsCallbacks {}
+unsafe impl Sync for JsCallbacks {}
+
+impl JsCallbacks {
+    fn call(&self, kind: &str, id: u32, payload: &str) -> std::result::Result<String, String> {
+        // SAFETY: the context is live and entered; callbacks only run
+        // synchronously from the engine during this op.
+        let ctx = unsafe { Ctx::from_raw(self.ctx) };
+        let raw = CURRENT_DISPATCH
+            .with(|slot| *slot.borrow())
+            .ok_or_else(|| "SQLite callback dispatch is unavailable".to_owned())?;
+        // SAFETY: duplicate the dispatcher reference because `Value::from_raw`
+        // takes ownership of the reference it wraps. The argument stays alive
+        // on the JavaScript stack for the duration of this synchronous call.
+        let raw = unsafe { qjs::JS_DupValue(ctx.as_raw().as_ptr(), raw) };
+        let value = unsafe { Value::from_raw(ctx.clone(), raw) };
+        let function = value
+            .into_function()
+            .ok_or_else(|| "SQLite callback dispatch is not a function".to_owned())?;
+        match function.call::<_, Value>((kind.to_owned(), id, payload.to_owned())) {
+            Ok(value) => value
+                .get::<String>()
+                .map_err(|_| "SQLite callback must return a string".to_owned()),
+            Err(_) => {
+                let exception = ctx.catch();
+                Err(exception
+                    .as_exception()
+                    .and_then(|exception| exception.message())
+                    .unwrap_or_else(|| "SQLite callback threw".to_owned()))
+            }
+        }
+    }
+
+    fn authorize(&self, id: u32, event: AuthEvent) -> std::result::Result<i32, String> {
+        let payload = serde_json::to_string(&(
+            event.action,
+            event.arg1,
+            event.arg2,
+            event.database,
+            event.accessor,
+        ))
+        .map_err(|error| error.to_string())?;
+        self.call("authorize", id, &payload)?
+            .trim()
+            .parse::<i32>()
+            .map_err(|_| "Authorizer callback returned an invalid authorization code".to_owned())
+    }
+
+    fn value_call(
+        &self,
+        kind: &str,
+        id: u32,
+        values: &[SqlValue],
+    ) -> std::result::Result<SqlValue, String> {
+        let payload =
+            serde_json::to_string(&JsonValue::list(values)).map_err(|error| error.to_string())?;
+        let response = self.call(kind, id, &payload)?;
+        serde_json::from_str::<JsonValue>(&response)
+            .map(JsonValue::into_sql)
+            .map_err(|_| "SQLite callback returned an invalid value".to_owned())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "k", rename_all = "camelCase")]
+enum JsonValue {
+    Null,
+    Integer { v: String },
+    Real { v: f64 },
+    Text { v: String },
+    Blob { v: String },
+}
+
+impl JsonValue {
+    fn list(values: &[SqlValue]) -> Vec<Self> {
+        values.iter().map(Self::from_sql).collect()
+    }
+
+    fn from_sql(value: &SqlValue) -> Self {
+        match value {
+            SqlValue::Null => Self::Null,
+            SqlValue::Integer(value) => Self::Integer {
+                v: value.to_string(),
+            },
+            SqlValue::Real(value) => Self::Real { v: *value },
+            SqlValue::Text(value) => Self::Text { v: value.clone() },
+            SqlValue::Blob(value) => Self::Blob {
+                v: base64::engine::general_purpose::STANDARD.encode(value),
+            },
+        }
+    }
+
+    fn into_sql(self) -> SqlValue {
+        match self {
+            Self::Null => SqlValue::Null,
+            Self::Integer { v } => v.parse::<i64>().map_or(SqlValue::Null, SqlValue::Integer),
+            Self::Real { v } => SqlValue::Real(v),
+            Self::Text { v } => SqlValue::Text(v),
+            Self::Blob { v } => base64::engine::general_purpose::STANDARD
+                .decode(v)
+                .map_or(SqlValue::Null, SqlValue::Blob),
+        }
+    }
+}
+
+struct JsonScalar {
+    js: Arc<JsCallbacks>,
+    id: u32,
+}
+
+impl ScalarCallback for JsonScalar {
+    fn call(&self, args: &[SqlValue]) -> std::result::Result<SqlValue, String> {
+        self.js.value_call("scalar", self.id, args)
+    }
+}
+
+struct JsonAggregate {
+    js: Arc<JsCallbacks>,
+    id: u32,
+}
+
+impl AggregateCallback for JsonAggregate {
+    fn start(&self) -> std::result::Result<SqlValue, String> {
+        self.js.value_call("aggregateStart", self.id, &[])
+    }
+
+    fn step(&self, acc: SqlValue, args: &[SqlValue]) -> std::result::Result<SqlValue, String> {
+        let mut values = Vec::with_capacity(args.len() + 1);
+        values.push(acc);
+        values.extend_from_slice(args);
+        self.js.value_call("aggregateStep", self.id, &values)
+    }
+
+    fn inverse(&self, acc: SqlValue, args: &[SqlValue]) -> std::result::Result<SqlValue, String> {
+        let mut values = Vec::with_capacity(args.len() + 1);
+        values.push(acc);
+        values.extend_from_slice(args);
+        self.js.value_call("aggregateInverse", self.id, &values)
+    }
+
+    fn result(&self, acc: SqlValue) -> std::result::Result<SqlValue, String> {
+        self.js.value_call("aggregateResult", self.id, &[acc])
+    }
+}
+
+struct Handle {
+    engine: Connection,
+    js: Arc<JsCallbacks>,
+}
+
+#[derive(Default)]
+struct Table {
+    next_id: u32,
+    handles: HashMap<u32, Handle>,
+}
+
+/// Installs the SQLite host functions on the shared Node comptime host object.
+pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>) -> Result<()> {
+    let table: Rc<std::cell::RefCell<Table>> = Rc::new(std::cell::RefCell::new(Table {
+        next_id: 1,
+        handles: HashMap::new(),
+    }));
+
+    {
+        let table = Rc::clone(&table);
+        host.set(
+            "sqliteOpen",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, path: String, options: Object<'js>| -> Result<u32> {
+                    let open = parse_open_options(&ctx, &options)?;
+                    let engine = Connection::open(&path, &open)
+                        .map_err(|error| throw_engine_error(&ctx, &error))?;
+                    let js = Arc::new(JsCallbacks { ctx: ctx.as_raw() });
+                    let mut table = table.borrow_mut();
+                    if table.handles.len() >= vaeljs_sqlite::MAX_OPEN_DBS {
+                        return Err(crate::node_compat::throw_with_code(
+                            &ctx,
+                            Some("RangeError"),
+                            Some("ERR_OUT_OF_RANGE"),
+                            "SQLite resource limit exceeded",
+                        ));
+                    }
+                    let id = table.next_id;
+                    table.next_id = table.next_id.wrapping_add(1).max(1);
+                    table.handles.insert(id, Handle { engine, js });
+                    Ok(id)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let table = Rc::clone(&table);
+        host.set(
+            "sqlite",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id: u32,
+                      action: String,
+                      sql: String,
+                      bindings: Value<'js>,
+                      extra: Value<'js>,
+                      dispatch: Function<'js>|
+                      -> Result<Value<'js>> {
+                    with_dispatch(&dispatch, || {
+                        call(&ctx, &table, id, &action, &sql, &bindings, &extra)
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let table = Rc::clone(&table);
+        host.set(
+            "sqliteFunction",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id: u32,
+                      name: String,
+                      options: Object<'js>,
+                      function_id: u32|
+                      -> Result<()> {
+                    let mut handle = borrow_handle(&ctx, &table, id)?;
+                    let flags = parse_callback_options(&ctx, &options)?;
+                    let callback = JsonScalar {
+                        js: Arc::clone(&handle.js),
+                        id: function_id,
+                    };
+                    handle
+                        .engine
+                        .create_function(&name, flags, Arc::new(callback))
+                        .map_err(|error| throw_engine_error(&ctx, &error))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let table = Rc::clone(&table);
+        host.set(
+            "sqliteAggregate",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id: u32,
+                      name: String,
+                      options: Object<'js>,
+                      function_id: u32|
+                      -> Result<()> {
+                    let mut handle = borrow_handle(&ctx, &table, id)?;
+                    let flags = parse_callback_options(&ctx, &options)?;
+                    let window = options.get::<_, bool>("window").unwrap_or(false);
+                    let callback = JsonAggregate {
+                        js: Arc::clone(&handle.js),
+                        id: function_id,
+                    };
+                    handle
+                        .engine
+                        .create_aggregate(&name, flags, window, Arc::new(callback))
+                        .map_err(|error| throw_engine_error(&ctx, &error))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let table = Rc::clone(&table);
+        host.set(
+            "sqliteAuthorizer",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, id: u32, callback_id: i32| -> Result<()> {
+                    let handle = borrow_handle(&ctx, &table, id)?;
+                    if callback_id < 0 {
+                        handle.engine.set_user_authorizer(None);
+                        return Ok(());
+                    }
+                    let js = Arc::clone(&handle.js);
+                    let callback_id = callback_id as u32;
+                    handle
+                        .engine
+                        .set_user_authorizer(Some(Arc::new(move |event| {
+                            js.authorize(callback_id, event)
+                        })));
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let table = Rc::clone(&table);
+        host.set(
+            "sqliteBackup",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id: u32,
+                      path: String,
+                      options: Object<'js>,
+                      progress_id: i32,
+                      dispatch: Function<'js>|
+                      -> Result<u32> {
+                    let handle = borrow_handle(&ctx, &table, id)?;
+                    let rate = options.get::<_, i64>("rate").unwrap_or(100);
+                    if rate <= 0 || rate > i64::from(i32::MAX) {
+                        return Err(crate::node_compat::throw_with_code(
+                            &ctx,
+                            Some("RangeError"),
+                            Some("ERR_OUT_OF_RANGE"),
+                            "The \"options.rate\" argument must be a positive integer.",
+                        ));
+                    }
+                    let source: String = options.get("source").unwrap_or_else(|_| "main".into());
+                    let target: String = options.get("target").unwrap_or_else(|_| "main".into());
+                    let js = Arc::clone(&handle.js);
+                    with_dispatch(&dispatch, || {
+                        handle
+                            .engine
+                            .backup(&path, &source, &target, rate as i32, |total, remaining| {
+                                if progress_id >= 0 {
+                                    let payload = format!("[{total},{remaining}]");
+                                    let _ = js.call("progress", progress_id as u32, &payload);
+                                }
+                            })
+                            .map_err(|error| throw_engine_error(&ctx, &error))
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    Ok(())
+}
+
+fn borrow_handle<'a>(
+    ctx: &Ctx<'_>,
+    table: &'a Rc<std::cell::RefCell<Table>>,
+    id: u32,
+) -> Result<std::cell::RefMut<'a, Handle>> {
+    let table = table.borrow_mut();
+    if !table.handles.contains_key(&id) {
+        return Err(crate::node_compat::throw_with_code(
+            ctx,
+            None,
+            Some("ERR_INVALID_STATE"),
+            "database is not open",
+        ));
+    }
+    Ok(std::cell::RefMut::map(table, |table| {
+        table.handles.get_mut(&id).expect("handle checked")
+    }))
+}
+
+fn parse_open_options(ctx: &Ctx<'_>, options: &Object<'_>) -> Result<OpenOptions> {
+    let mut limits = Limits::secure_defaults();
+    if let Ok(Some(limit_options)) = options.get::<_, Option<Object>>("limits") {
+        for name in [
+            "length",
+            "sqlLength",
+            "column",
+            "exprDepth",
+            "compoundSelect",
+            "vdbeOp",
+            "functionArg",
+            "attach",
+            "likePatternLength",
+            "variableNumber",
+            "triggerDepth",
+        ] {
+            let Ok(value) = limit_options.get::<_, Option<f64>>(name) else {
+                continue;
+            };
+            let Some(value) = value else { continue };
+            if value == f64::INFINITY {
+                continue;
+            }
+            if !value.is_finite() || value < 0.0 || value > i32::MAX as f64 {
+                return Err(crate::node_compat::throw_with_code(
+                    ctx,
+                    Some("TypeError"),
+                    Some("ERR_INVALID_ARG_TYPE"),
+                    "Limit value must be a non-negative integer or Infinity.",
+                ));
+            }
+            let value = value as u64;
+            match name {
+                "length" => limits.length = value,
+                "sqlLength" => limits.sql_length = value,
+                "column" => limits.column = value,
+                "exprDepth" => limits.expr_depth = value,
+                "compoundSelect" => limits.compound_select = value,
+                "vdbeOp" => limits.vdbe_op = value,
+                "functionArg" => limits.function_arg = value,
+                "attach" => limits.attach = value,
+                "likePatternLength" => limits.like_pattern_length = value,
+                "variableNumber" => limits.variable_number = value,
+                "triggerDepth" => limits.trigger_depth = value,
+                _ => {}
+            }
+        }
+    }
+    Ok(OpenOptions {
+        read_only: options.get::<_, Option<bool>>("readOnly")?.unwrap_or(false),
+        foreign_keys: options
+            .get::<_, Option<bool>>("foreignKeys")?
+            .unwrap_or(true),
+        double_quotes: options
+            .get::<_, Option<bool>>("doubleQuotes")?
+            .unwrap_or(false),
+        timeout_ms: options.get::<_, Option<u32>>("timeout")?.unwrap_or(0),
+        defensive: options.get::<_, Option<bool>>("defensive")?.unwrap_or(true),
+        memory_only: false,
+        limits,
+    })
+}
+
+fn parse_callback_options(ctx: &Ctx<'_>, options: &Object<'_>) -> Result<FunctionOptions> {
+    let _ = ctx;
+    Ok(FunctionOptions {
+        deterministic: options.get("deterministic").unwrap_or(false),
+        direct_only: options.get("directOnly").unwrap_or(false),
+        varargs: options.get("varargs").unwrap_or(false),
+        n_arg: options.get::<_, i32>("nArg").unwrap_or(0),
+    })
+}
+
+fn parse_wire_value<'js>(
+    ctx: &Ctx<'js>,
+    value: Value<'js>,
+    budget: &mut usize,
+) -> Result<SqlValue> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| Exception::throw_type(ctx, "Invalid SQLite binding"))?;
+    let kind: String = object.get("k")?;
+    let sql = match kind.as_str() {
+        "null" => SqlValue::Null,
+        "integer" => {
+            let text: String = object.get("v")?;
+            SqlValue::Integer(text.parse().map_err(|_| {
+                crate::node_compat::throw_with_code(
+                    ctx,
+                    Some("RangeError"),
+                    Some("ERR_OUT_OF_RANGE"),
+                    "SQLite integer is outside the signed 64-bit range",
+                )
+            })?)
+        }
+        "real" => SqlValue::Real(object.get("v")?),
+        "text" => SqlValue::Text(object.get("v")?),
+        "blob" => {
+            let text: String = object.get("v")?;
+            SqlValue::Blob(
+                base64::engine::general_purpose::STANDARD
+                    .decode(text)
+                    .map_err(|_| Exception::throw_type(ctx, "Invalid SQLite blob binding"))?,
+            )
+        }
+        _ => return Err(Exception::throw_type(ctx, "Invalid SQLite binding")),
+    };
+    let size = match &sql {
+        SqlValue::Text(text) => text.len(),
+        SqlValue::Blob(bytes) => bytes.len(),
+        _ => 0,
+    };
+    *budget = budget.checked_sub(24 + size).ok_or_else(|| {
+        crate::node_compat::throw_with_code(
+            ctx,
+            Some("RangeError"),
+            Some("ERR_OUT_OF_RANGE"),
+            "SQLite binding data exceeds 32 MiB",
+        )
+    })?;
+    Ok(sql)
+}
+
+fn parse_bindings<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<Bindings> {
+    let Some(object) = value.as_object() else {
+        return Ok(Bindings::default());
+    };
+    let mut budget = vaeljs_sqlite::MAX_BYTES;
+    let mut named = Vec::new();
+    if let Some(array) = object.get::<_, Option<Array<'js>>>("named")? {
+        for entry in array.iter::<Array<'js>>() {
+            let entry = entry?;
+            let name: String = entry.get(0)?;
+            let value: Value<'js> = entry.get(1)?;
+            budget = budget.checked_sub(name.len()).ok_or_else(|| {
+                crate::node_compat::throw_with_code(
+                    ctx,
+                    Some("RangeError"),
+                    Some("ERR_OUT_OF_RANGE"),
+                    "SQLite binding data exceeds 32 MiB",
+                )
+            })?;
+            named.push(Binding {
+                name,
+                value: parse_wire_value(ctx, value, &mut budget)?,
+            });
+        }
+    }
+    let mut positional = Vec::new();
+    if let Some(array) = object.get::<_, Option<Array<'js>>>("positional")? {
+        for entry in array.iter::<Value<'js>>() {
+            positional.push(parse_wire_value(ctx, entry?, &mut budget)?);
+        }
+    }
+    Ok(Bindings {
+        named,
+        positional,
+        bare: object.get("bare").unwrap_or(true),
+        big_ints: object.get("bigInts").unwrap_or(false),
+        allow_unknown: object.get("allowUnknown").unwrap_or(false),
+    })
+}
+
+fn call<'js>(
+    ctx: &Ctx<'js>,
+    table: &Rc<std::cell::RefCell<Table>>,
+    id: u32,
+    action: &str,
+    sql: &str,
+    bindings: &Value<'js>,
+    extra: &Value<'js>,
+) -> Result<Value<'js>> {
+    if action == "close" {
+        let mut table = table.borrow_mut();
+        if let Some(handle) = table.handles.remove(&id) {
+            handle.engine.close();
+        }
+        return Ok(Value::new_undefined(ctx.clone()));
+    }
+    let mut handle = borrow_handle(ctx, table, id)?;
+    let engine = &mut handle.engine;
+    let extra = extra.as_object();
+    let field = |name: &str| -> Option<Value<'js>> {
+        extra.as_ref().and_then(|object| object.get(name).ok())
+    };
+    let mut output = OutputBuilder::default();
+    match action {
+        "transaction" => output.transaction = engine.is_transaction(),
+        "location" => output.location = engine.location(sql),
+        "exec" => engine
+            .exec(sql)
+            .map_err(|error| throw_engine_error(ctx, &error))?,
+        "prepare" => {
+            let result = engine
+                .query(QueryKind::Prepare, sql, &Bindings::default(), false)
+                .map_err(|error| throw_engine_error(ctx, &error))?;
+            output.copy_output(&result);
+        }
+        "all" | "iterate" => {
+            let bindings = parse_bindings(ctx, bindings)?;
+            let result = engine
+                .query(QueryKind::All, sql, &bindings, false)
+                .map_err(|error| throw_engine_error(ctx, &error))?;
+            output.copy_output(&result);
+        }
+        "get" => {
+            let bindings = parse_bindings(ctx, bindings)?;
+            let result = engine
+                .query(QueryKind::Get, sql, &bindings, false)
+                .map_err(|error| throw_engine_error(ctx, &error))?;
+            output.copy_output(&result);
+        }
+        "run" => {
+            let bindings = parse_bindings(ctx, bindings)?;
+            let result = engine
+                .query(QueryKind::Run, sql, &bindings, false)
+                .map_err(|error| throw_engine_error(ctx, &error))?;
+            output.copy_output(&result);
+        }
+        "columns" => {
+            let bindings = parse_bindings(ctx, bindings)?;
+            let result = engine
+                .query(QueryKind::Columns, sql, &bindings, false)
+                .map_err(|error| throw_engine_error(ctx, &error))?;
+            output.copy_output(&result);
+        }
+        "stat" => {
+            let counter = field("counter")
+                .and_then(|value| value.get::<String>().ok())
+                .ok_or_else(|| Exception::throw_type(ctx, "Expected a string counter"))?;
+            let reset = field("resetStats")
+                .and_then(|value| value.get::<bool>().ok())
+                .unwrap_or(false);
+            output.stat = Some(
+                engine
+                    .stat(sql, &counter, reset)
+                    .map_err(|error| throw_engine_error(ctx, &error))?,
+            );
+        }
+        "resetStats" => engine
+            .reset_stats(sql)
+            .map_err(|error| throw_engine_error(ctx, &error))?,
+        "limitGet" => {
+            let name = field("name")
+                .and_then(|value| value.get::<String>().ok())
+                .ok_or_else(|| Exception::throw_type(ctx, "Expected a limit name"))?;
+            output.limit = Some(
+                engine
+                    .limit(&name)
+                    .map_err(|error| throw_engine_error(ctx, &error))?,
+            );
+        }
+        "limitSet" => {
+            let name = field("name")
+                .and_then(|value| value.get::<String>().ok())
+                .ok_or_else(|| Exception::throw_type(ctx, "Expected a limit name"))?;
+            let reset = field("reset")
+                .and_then(|value| value.get::<bool>().ok())
+                .unwrap_or(false);
+            let value = if reset {
+                None
+            } else {
+                let value = field("value")
+                    .and_then(|value| value.get::<f64>().ok())
+                    .ok_or_else(|| Exception::throw_type(ctx, "Expected a limit value"))?;
+                if !value.is_finite() || value < 0.0 {
+                    return Err(Exception::throw_type(
+                        ctx,
+                        "Limit value must be a non-negative integer or Infinity.",
+                    ));
+                }
+                Some(value as u64)
+            };
+            output.limit = Some(
+                engine
+                    .set_limit(&name, value)
+                    .map_err(|error| throw_engine_error(ctx, &error))?,
+            );
+        }
+        "defensive" => {
+            let active = field("active")
+                .and_then(|value| value.get::<bool>().ok())
+                .unwrap_or(true);
+            engine
+                .set_defensive(active)
+                .map_err(|error| throw_engine_error(ctx, &error))?;
+        }
+        "serialize" => {
+            let data = engine
+                .serialize(sql)
+                .map_err(|error| throw_engine_error(ctx, &error))?;
+            output.data = Some(data);
+        }
+        "deserialize" => {
+            let buffer = field("buffer")
+                .and_then(|value| value.get::<String>().ok())
+                .ok_or_else(|| Exception::throw_type(ctx, "Expected a buffer"))?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(buffer)
+                .map_err(|_| Exception::throw_type(ctx, "Expected a buffer"))?;
+            engine
+                .deserialize(&bytes, sql)
+                .map_err(|error| throw_engine_error(ctx, &error))?;
+        }
+        _ => {
+            return Err(crate::node_compat::throw_with_code(
+                ctx,
+                None,
+                Some("ERR_INVALID_STATE"),
+                "Unknown SQLite operation",
+            ));
+        }
+    }
+    output.into_js(ctx)
+}
+
+#[derive(Default)]
+struct OutputBuilder {
+    transaction: bool,
+    location: Option<String>,
+    source: Option<String>,
+    expanded: Option<String>,
+    columns: Vec<vaeljs_sqlite::Column>,
+    names: Vec<String>,
+    rows: Vec<Vec<SqlValue>>,
+    changes: Option<SqlValue>,
+    last_insert_rowid: Option<SqlValue>,
+    stat: Option<i64>,
+    limit: Option<u64>,
+    data: Option<Vec<u8>>,
+}
+
+impl OutputBuilder {
+    fn copy_output(&mut self, output: &vaeljs_sqlite::Output) {
+        self.transaction = output.transaction;
+        self.location = output.location.clone();
+        self.source = output.source.clone();
+        self.expanded = output.expanded.clone();
+        self.columns = output.columns.clone();
+        self.names = output.names.clone();
+        self.rows = output.rows.clone();
+        self.changes = output.changes.clone();
+        self.last_insert_rowid = output.last_insert_rowid.clone();
+    }
+
+    fn into_js<'js>(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+        let object = Object::new(ctx.clone())?;
+        object.set("transaction", self.transaction)?;
+        set_optional_string(ctx, &object, "location", self.location.as_deref())?;
+        set_optional_string(ctx, &object, "source", self.source.as_deref())?;
+        set_optional_string(ctx, &object, "expanded", self.expanded.as_deref())?;
+
+        let columns = Array::new(ctx.clone())?;
+        for (index, column) in self.columns.iter().enumerate() {
+            let item = Object::new(ctx.clone())?;
+            item.set("name", column.name.clone())?;
+            set_optional_string_inner(ctx, &item, "column", column.column.as_deref())?;
+            set_optional_string_inner(ctx, &item, "database", column.database.as_deref())?;
+            set_optional_string_inner(ctx, &item, "table", column.table.as_deref())?;
+            set_optional_string_inner(ctx, &item, "type", column.type_name.as_deref())?;
+            columns.set(index, item)?;
+        }
+        object.set("columns", columns)?;
+
+        let names = Array::new(ctx.clone())?;
+        for (index, name) in self.names.iter().enumerate() {
+            names.set(index, name.clone())?;
+        }
+        object.set("names", names)?;
+
+        let rows = Array::new(ctx.clone())?;
+        for (row_index, row) in self.rows.iter().enumerate() {
+            let values = Array::new(ctx.clone())?;
+            for (index, value) in row.iter().enumerate() {
+                values.set(index, sql_value_to_js(ctx, value)?)?;
+            }
+            rows.set(row_index, values)?;
+        }
+        object.set("rows", rows)?;
+
+        set_optional_value(ctx, &object, "changes", self.changes.as_ref())?;
+        set_optional_value(
+            ctx,
+            &object,
+            "lastInsertRowid",
+            self.last_insert_rowid.as_ref(),
+        )?;
+        object.set(
+            "stat",
+            match self.stat {
+                Some(value) => Value::new_float(ctx.clone(), value as f64),
+                None => Value::new_undefined(ctx.clone()),
+            },
+        )?;
+        object.set(
+            "limit",
+            match self.limit {
+                Some(value) => Value::new_float(ctx.clone(), value as f64),
+                None => Value::new_undefined(ctx.clone()),
+            },
+        )?;
+        object.set(
+            "data",
+            match self.data {
+                Some(bytes) => TypedArray::<u8>::new(ctx.clone(), bytes)?.into_value(),
+                None => Value::new_undefined(ctx.clone()),
+            },
+        )?;
+        Ok(object.into_value())
+    }
+}
+
+fn set_optional_string<'js>(
+    ctx: &Ctx<'js>,
+    object: &Object<'js>,
+    name: &str,
+    value: Option<&str>,
+) -> Result<()> {
+    set_optional_string_inner(ctx, object, name, value)
+}
+
+fn set_optional_string_inner<'js>(
+    ctx: &Ctx<'js>,
+    object: &Object<'js>,
+    name: &str,
+    value: Option<&str>,
+) -> Result<()> {
+    match value {
+        Some(value) => object.set(
+            name,
+            rquickjs::String::from_str(ctx.clone(), value)?.into_value(),
+        ),
+        None => object.set(name, Value::new_null(ctx.clone())),
+    }
+}
+
+fn set_optional_value<'js>(
+    ctx: &Ctx<'js>,
+    object: &Object<'js>,
+    name: &str,
+    value: Option<&SqlValue>,
+) -> Result<()> {
+    match value {
+        Some(value) => object.set(name, sql_value_to_js(ctx, value)?),
+        None => object.set(name, Value::new_null(ctx.clone())),
+    }
+}
+
+fn sql_value_to_js<'js>(ctx: &Ctx<'js>, value: &SqlValue) -> Result<Value<'js>> {
+    let object = Object::new(ctx.clone())?;
+    match value {
+        SqlValue::Null => {
+            object.set("k", "null")?;
+        }
+        SqlValue::Integer(value) => {
+            object.set("k", "integer")?;
+            object.set("v", value.to_string())?;
+        }
+        SqlValue::Real(value) => {
+            object.set("k", "real")?;
+            object.set("v", *value)?;
+        }
+        SqlValue::Text(value) => {
+            object.set("k", "text")?;
+            object.set("v", value.clone())?;
+        }
+        SqlValue::Blob(value) => {
+            object.set("k", "blob")?;
+            object.set("v", TypedArray::<u8>::new(ctx.clone(), value.clone())?)?;
+        }
+    }
+    Ok(object.into_value())
+}
+
+fn throw_engine_error(ctx: &Ctx<'_>, error: &vaeljs_sqlite::Error) -> rquickjs::Error {
+    let kind = match error.kind() {
+        ErrorKind::InvalidArgType => Some("TypeError"),
+        ErrorKind::InvalidArgValue => Some("TypeError"),
+        ErrorKind::OutOfRange => Some("RangeError"),
+        ErrorKind::InvalidState => None,
+        ErrorKind::Callback => None,
+        ErrorKind::Sqlite => None,
+    };
+    let code = match error.kind() {
+        ErrorKind::InvalidArgType => Some("ERR_INVALID_ARG_TYPE"),
+        ErrorKind::InvalidArgValue => Some("ERR_INVALID_ARG_VALUE"),
+        ErrorKind::OutOfRange => Some("ERR_OUT_OF_RANGE"),
+        ErrorKind::InvalidState => Some("ERR_INVALID_STATE"),
+        ErrorKind::Callback => None,
+        ErrorKind::Sqlite => Some("ERR_SQLITE_ERROR"),
+    };
+    crate::node_compat::throw_with_code(ctx, kind, code, error.message())
+}

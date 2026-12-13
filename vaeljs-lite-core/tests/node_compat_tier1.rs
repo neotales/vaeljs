@@ -40,7 +40,6 @@ strictEqual(typeof timersPromisesMod.setTimeout, "function");
     let timers_dyn = if cfg!(feature = "timers") {
         r#"
 all.push("node:timers", "node:timers/promises");
-strictEqual(all.length, 49);
 "#
     } else {
         r#"
@@ -52,9 +51,27 @@ for (const disabledTimer of ["node:timers", "node:timers/promises"]) {
     } catch {}
     strictEqual(loaded, false, `${disabledTimer} must be rejected without timers feature`);
 }
-strictEqual(all.length, 47);
 "#
     };
+    let sqlite_dyn = if cfg!(feature = "node-sqlite") {
+        r#"
+all.push("node:sqlite");
+"#
+    } else {
+        r#"
+{
+    let loaded = false;
+    try {
+        await import("node:sqlite");
+        loaded = true;
+    } catch {}
+    strictEqual(loaded, false, "node:sqlite must be rejected without node-sqlite feature");
+}
+"#
+    };
+    // Base list below, plus two `timers` modules and one `node:sqlite` module.
+    let expected_len =
+        47 + 2 * usize::from(cfg!(feature = "timers")) + usize::from(cfg!(feature = "node-sqlite"));
     let script = format!(
         r#"
 import assertDefault, {{ strictEqual }} from "node:assert";
@@ -164,9 +181,11 @@ const all = [
 all.push("node:console");
 all.push("node:constants");
 all.push("node:v8", "node:sys", "node:punycode", "node:test", "node:test/reporters");
+{sqlite_dyn}
 all.push("node:worker_threads", "node:dgram");
 all.push("node:net", "node:tls", "node:dns", "node:dns/promises", "node:http", "node:https", "node:http2");
 {timers_dyn}
+strictEqual(all.length, {expected_len});
 for (const spec of all) {{
     const ns = await import(spec);
     const value = Vael.getBuiltInModule(spec);
@@ -178,27 +197,9 @@ const listed = Vael.getBuiltInModulesList().filter((s) => s.startsWith("node:"))
 strictEqual([...listed].sort().join(), [...all].sort().join());
 strictEqual(Vael.getBuiltInModule("fs"), undefined);
 
-// V8-only modules must be rejected on Lite
-for (const v8Only of ["node:sqlite"]) {{
-    strictEqual(Vael.getBuiltInModule(v8Only), undefined);
-    let loaded = false;
-    try {{
-        await import(v8Only);
-        loaded = true;
-    }} catch {{
-        // expected
-    }}
-    strictEqual(loaded, false, `${{v8Only}} must be rejected on Lite`);
-}}
 "#
     );
     run(&script).expect("all supported modules and rejections");
-
-    let err = Runtime::new()
-        .expect("runtime")
-        .run_source("v8_only_static.js", "import 'node:sqlite';")
-        .expect_err("static import of V8-only SQLite");
-    assert!(err.to_string().contains("node:"), "{err}");
 }
 
 #[test]

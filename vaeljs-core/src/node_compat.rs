@@ -124,7 +124,7 @@ use crate::runtime::ProcessExitState;
 
 mod clone;
 mod heap;
-#[cfg(feature = "vael-db")]
+#[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
 pub(crate) mod sqlite;
 use clone::{op_node_v8_clone, op_node_v8_reader, op_node_v8_writer};
 use heap::{op_node_v8_code, op_node_v8_heap, op_node_v8_spaces};
@@ -6342,12 +6342,16 @@ const TEST_REPORTERS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("junit"),
     ascii_str!("lcov"),
 ];
-#[cfg(feature = "vael-db")]
+#[cfg(feature = "node-sqlite")]
 const SQLITE_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("Database"),
     ascii_str!("DatabaseSync"),
+    ascii_str!("Session"),
+    ascii_str!("SQLTagStore"),
+    ascii_str!("Statement"),
     ascii_str!("StatementSync"),
-    ascii_str!("constants"),
     ascii_str!("backup"),
+    ascii_str!("constants"),
 ];
 
 const WORKER_THREADS_EXPORTS: &[FastStaticString] = &[
@@ -6423,7 +6427,7 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     ("node:punycode", PUNYCODE_EXPORTS),
     ("node:test", TEST_EXPORTS),
     ("node:test/reporters", TEST_REPORTERS_EXPORTS),
-    #[cfg(feature = "vael-db")]
+    #[cfg(feature = "node-sqlite")]
     ("node:sqlite", SQLITE_EXPORTS),
     ("node:worker_threads", WORKER_THREADS_EXPORTS),
 ];
@@ -6726,6 +6730,10 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         v8Clone: ops.op_node_v8_clone,
         sqlite: ops.op_node_sqlite,
         sqliteOpen: ops.op_node_sqlite_open,
+        sqliteFunction: ops.op_node_sqlite_function,
+        sqliteAggregate: ops.op_node_sqlite_aggregate,
+        sqliteAuthorizer: ops.op_node_sqlite_authorizer,
+        sqliteBackup: ops.op_node_sqlite_backup,
         hasTimers: true,
         hasFsPromises: true,
         hasAsyncZlib: true,
@@ -7482,7 +7490,7 @@ pub(crate) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
     if specifier == "node:sys" {
         return Some("node:util");
     }
-    #[cfg(not(feature = "vael-db"))]
+    #[cfg(not(feature = "node-sqlite"))]
     if specifier == "node:sqlite" {
         return None;
     }
@@ -7496,9 +7504,13 @@ pub(crate) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
         .find(|&canonical| canonical == specifier)
 }
 
-#[cfg(feature = "vael-db")]
+#[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
 pub(crate) fn configure_sqlite(js: &mut JsRuntime, memory_only: bool) {
     let mut sqlite = sqlite::SqliteState::default();
     sqlite.memory_only = memory_only;
+    let isolate: &mut deno_core::v8::Isolate = js.v8_isolate();
+    // SAFETY: the runtime owns the isolate for its whole lifetime.
+    sqlite.isolate = Some(unsafe { isolate.as_raw_isolate_ptr() });
+    sqlite.context = Some(js.main_context());
     js.op_state().borrow_mut().put(sqlite);
 }

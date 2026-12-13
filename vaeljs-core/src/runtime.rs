@@ -1915,7 +1915,7 @@ impl Runtime {
         #[cfg(feature = "node-compat")]
         if node_compat {
             extensions.push(crate::node_compat::vaeljs_node_compat::init());
-            #[cfg(feature = "vael-db")]
+            #[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
             extensions.push(crate::node_compat::sqlite::vaeljs_node_sqlite::init());
             #[cfg(feature = "npm")]
             extensions.push(crate::node_compat::vaeljs_node_npm_fs::init());
@@ -2189,7 +2189,7 @@ impl Runtime {
                     &host_config.blocked_builtins,
                 )
                 .map_err(Error::NativeBuiltins)?;
-                #[cfg(feature = "vael-db")]
+                #[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
                 crate::node_compat::configure_sqlite(
                     js,
                     host_config.blocked_builtins.iter().any(|name| {

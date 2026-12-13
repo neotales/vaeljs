@@ -13,6 +13,7 @@ members = [
     "vaeljs-node-core",
     "vaeljs-remote",
     "vaeljs-npm",
+    "vaeljs-sqlite",
     "vaeljs-std",
     "vaeljs-lite-core",
     "vaeljs-lite",
@@ -106,6 +107,8 @@ vaeljs-npm = { version = "=0.0.0-alpha.16", path = "vaeljs-npm" }
 # Engine-neutral HTTPS transport, global cache, GitHub normalization, and JSR
 # resolution. Has no JS engine dependency; `network` enables `ureq` + `rustls`.
 vaeljs-remote = { version = "=0.0.0-alpha.16", path = "vaeljs-remote" }
+# Engine-neutral synchronous SQLite backend for `node:sqlite`.
+vaeljs-sqlite = { version = "=0.0.0-alpha.16", path = "vaeljs-sqlite" }
 # Engine-neutral synchronous standard library cores for `vael:*` modules
 # (`archive`, `crypto`, `exec`, `fetch`, `fs`, `http`, `os`, `ssh`, `template`).
 vaeljs-std = { version = "=0.0.0-alpha.16", path = "vaeljs-std", default-features = false }
@@ -118,6 +121,23 @@ brotli = { version = "9.1.5", default-features = false, features = ["std"] }
 # (`bytes` + `http` + `tokio`), no nghttp2 C FFI.
 bytes = "1"
 h2 = "0.4.21"
+# Synchronous SQLite for `node:sqlite`, used by both engines. `session` is
+# deliberately absent: it enables `libsqlite3-sys/buildtime_bindgen`, which
+# requires libclang and is unavailable in CI. All features below use the
+# pre-generated bundled bindings.
+rusqlite = { version = "0.43.0", default-features = false, features = [
+  "bundled",
+  "cache",
+  "column_metadata",
+  "column_decltype",
+  "hooks",
+  "limits",
+  "functions",
+  "window",
+  "vtab",
+  "backup",
+  "serialize",
+] }
 indexmap = { version = "2.14.2", features = ["serde"] }
 libc = "0.2.191"
 # Shell-style test-file expansion for `vjs test`. The crate is already in the

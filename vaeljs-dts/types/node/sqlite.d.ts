@@ -1,25 +1,95 @@
 /**
- * Synchronous SQLite on the V8 runtime with the `vael-db` feature.
- * Extension loading is disabled. Close databases explicitly or use `using`.
- * Only approved connection-local and read-only PRAGMAs are allowed.
- * SQL execution is bounded to approximately 10 million SQLite VM steps
- * per call; statements that return rows may step at most 100,000 rows.
+ * Synchronous SQLite shared by the V8 and QuickJS runtimes. Native builds
+ * provide this module on both engines; `wasm32` builds exclude it.
+ * Extension loading is disabled by policy, the VaelJS sandbox authorizer
+ * cannot be relaxed by `setAuthorizer`, and the SQLite session extension is
+ * not compiled in this build (`createSession`/`applyChangeset` throw
+ * `ERR_NOT_IMPLEMENTED`).
  * @since Unreleased
  */
 declare module "node:sqlite" {
+  export type SQLInputValue =
+    | null
+    | undefined
+    | boolean
+    | number
+    | bigint
+    | string
+    | Uint8Array
+    | ArrayBufferView
+    | ArrayBuffer;
+  export type SQLOutputValue = null | number | bigint | string | Uint8Array;
+  export type Row = Record<string, SQLOutputValue>;
+  export type Bindings = SQLInputValue[] | [Record<string, SQLInputValue>, ...SQLInputValue[]];
+
   export interface DatabaseOptions {
     open?: boolean;
     readOnly?: boolean;
     enableForeignKeyConstraints?: boolean;
     enableDoubleQuotedStringLiterals?: boolean;
-    allowExtension?: false;
+    /** Ignored; VaelJS rejects `true` because extensions are disabled. */
+    allowExtension?: boolean;
+    /** VaelJS rejects `true`; extension loading is disabled by policy. */
+    enableLoadExtension?: boolean;
+    defensive?: boolean;
+    readBigInts?: boolean;
+    returnArrays?: boolean;
+    allowBareNamedParameters?: boolean;
+    allowUnknownNamedParameters?: boolean;
     /** Busy timeout in milliseconds, from 0 to 60,000. Defaults to zero. */
     timeout?: number;
+    limits?: SqliteLimits;
   }
-  export type SQLInputValue = null | number | bigint | string | Uint8Array;
-  export type SQLOutputValue = SQLInputValue;
-  export type Row = Record<string, SQLOutputValue>;
-  export type Bindings = SQLInputValue[] | [Record<string, SQLInputValue>, ...SQLInputValue[]];
+
+  export interface SqliteLimits {
+    length: number;
+    sqlLength: number;
+    column: number;
+    exprDepth: number;
+    compoundSelect: number;
+    vdbeOp: number;
+    functionArg: number;
+    attach: number;
+    likePatternLength: number;
+    variableNumber: number;
+    triggerDepth: number;
+  }
+
+  export type LimitName = keyof SqliteLimits;
+
+  export type AuthorizerAction =
+    | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17
+    | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 | 32 | 33;
+
+  export interface StatementOptions {
+    readBigInts?: boolean;
+    returnArrays?: boolean;
+    allowBareNamedParameters?: boolean;
+    allowUnknownNamedParameters?: boolean;
+    persistent?: boolean;
+  }
+
+  export interface FunctionOptions {
+    deterministic?: boolean;
+    directOnly?: boolean;
+    useBigIntArguments?: boolean;
+    varargs?: boolean;
+  }
+
+  export interface AggregateOptions extends FunctionOptions {
+    start: SQLInputValue | (() => SQLInputValue);
+    step: (accumulator: SQLInputValue, ...args: SQLInputValue[]) => SQLInputValue;
+    result?: (accumulator: SQLInputValue) => SQLInputValue;
+    inverse?: (accumulator: SQLInputValue, ...args: SQLInputValue[]) => SQLInputValue;
+  }
+
+  export interface BackupOptions {
+    rate?: number;
+    source?: string;
+    target?: string;
+    progress?: (info: { totalPages: number; remainingPages: number }) => void;
+  }
+
   export interface Column {
     name: string;
     column: string | null;
@@ -27,6 +97,12 @@ declare module "node:sqlite" {
     table: string | null;
     type: string | null;
   }
+
+  export interface StatementRunResult {
+    changes: number | bigint;
+    lastInsertRowid: number | bigint;
+  }
+
   export class DatabaseSync {
     /** @example
      * ```ts
@@ -37,6 +113,7 @@ declare module "node:sqlite" {
     constructor(location: string, options?: DatabaseOptions);
     readonly isOpen: boolean;
     readonly isTransaction: boolean;
+    readonly limits: SqliteLimits;
     /** @example
      * ```ts
      * import { DatabaseSync } from "node:sqlite";
@@ -69,7 +146,7 @@ declare module "node:sqlite" {
      * const query = db.prepare("SELECT ?1 AS value");
      * ```
      */
-    prepare(sql: string): StatementSync;
+    prepare(sql: string, options?: StatementOptions): StatementSync;
     /** Returns null for an in-memory database or an unknown database name.
      * @example
      * ```ts
@@ -79,37 +156,130 @@ declare module "node:sqlite" {
      * ```
      */
     location(dbName?: string): string | null;
+    /** @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
+     * ```
+     */
+    enableDefensive(active: boolean): void;
+    /** @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
+     * db.function("double", { deterministic: true }, (value) => Number(value) * 2);
+     * console.log(db.prepare("SELECT double(21) AS value").get());
+     * ```
+     */
+    function(name: string, fn: (...args: SQLInputValue[]) => SQLInputValue): void;
+    /** @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
+     * ```
+     */
+    function(name: string, options: FunctionOptions, fn: (...args: SQLInputValue[]) => SQLInputValue): void;
+    /** @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
+     * db.aggregate("sum", { start: 0, step: (acc, value) => Number(acc) + Number(value) });
+     * ```
+     */
+    aggregate(name: string, options: AggregateOptions): void;
+    /** Installs a user authorizer inside the mandatory VaelJS policy. It can
+     * only deny or ignore actions; it can never allow ATTACH, extension
+     * loading, or unsafe PRAGMAs that the baseline already denies.
+     * @example
+     * ```ts
+     * import { DatabaseSync, constants } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
+     * db.setAuthorizer((action) => action === constants.SQLITE_READ ? constants.SQLITE_DENY : constants.SQLITE_OK);
+     * ```
+     */
+    setAuthorizer(callback: ((action: number, arg1: string | null, arg2: string | null, database: string | null, accessor: string | null) => number) | null): void;
+    /** @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
+     * const image = db.serialize();
+     * console.log(image.byteLength);
+     * ```
+     */
+    serialize(dbName?: string): Uint8Array;
+    /** @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * const db = new DatabaseSync(":memory:");
+     * const target = new DatabaseSync(":memory:");
+     * target.deserialize(db.serialize(), { db: "main" });
+     * ```
+     */
+    deserialize(buffer: Uint8Array | ArrayBufferView | ArrayBuffer, options?: { db?: string }): void;
+    /** @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
+     * ```
+     */
+    createTagStore(maxSize?: number): SQLTagStore;
     /** Throws `ERR_NOT_IMPLEMENTED`.
      * @example
      * ```ts
      * import { DatabaseSync } from "node:sqlite";
      * using db = new DatabaseSync(":memory:");
-     * try { db.function("one", () => 1); } catch (error) { console.log(String(error)); }
+     * db.createModule("eponymous", {});
      * ```
      */
-    function(name: string, fn: (...args: SQLOutputValue[]) => SQLInputValue): never;
-    /** Throws `ERR_NOT_IMPLEMENTED`.
+    createModule(name: string, options: object): never;
+    /** Throws `ERR_NOT_IMPLEMENTED`; the session extension is not compiled.
      * @example
      * ```ts
      * import { DatabaseSync } from "node:sqlite";
      * using db = new DatabaseSync(":memory:");
-     * try { db.function("one", { deterministic: true }, () => 1); } catch (error) {}
+     * try { db.createSession(); } catch (error) { console.log(error.code); }
      * ```
      */
-    function(name: string, options: object, fn: (...args: SQLOutputValue[]) => SQLInputValue): never;
-    /** Closes the database if it is still open.
+    createSession(): never;
+    /** Throws `ERR_NOT_IMPLEMENTED`; the session extension is not compiled.
      * @example
      * ```ts
      * import { DatabaseSync } from "node:sqlite";
      * using db = new DatabaseSync(":memory:");
-     * db.exec("CREATE TABLE items (id)");
+     * try { db.applyChangeset(new Uint8Array()); } catch (error) { console.log(error.code); }
+     * ```
+     */
+    applyChangeset(...args: unknown[]): never;
+    /** Throws `ERR_INVALID_STATE`; extension loading is disabled.
+     * @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
+     * try { db.enableLoadExtension(true); } catch (error) { console.log(error.code); }
+     * ```
+     */
+    enableLoadExtension(active: boolean): never;
+    /** Throws `ERR_INVALID_STATE`; extension loading is disabled.
+     * @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
+     * try { db.loadExtension("/tmp/x"); } catch (error) { console.log(error.code); }
+     * ```
+     */
+    loadExtension(path: string): never;
+    /** @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
      * ```
      */
     [Symbol.dispose](): void;
   }
+
   export class StatementSync {
     private constructor();
-    /** Releases the statement slot immediately. Repeated calls are safe; other operations throw `ERR_INVALID_STATE` after close.
+    /** Releases the statement slot. A second close throws `ERR_INVALID_STATE`.
      * @example
      * ```ts
      * import { DatabaseSync } from "node:sqlite";
@@ -119,13 +289,10 @@ declare module "node:sqlite" {
      * ```
      */
     close(): void;
-    /** Releases the statement slot, like `close()`.
-     * @example
+    /** @example
      * ```ts
      * import { DatabaseSync } from "node:sqlite";
      * using db = new DatabaseSync(":memory:");
-     * using stmt = db.prepare("SELECT 1");
-     * console.log(stmt.get());
      * ```
      */
     [Symbol.dispose](): void;
@@ -133,85 +300,172 @@ declare module "node:sqlite" {
      * ```ts
      * import { DatabaseSync } from "node:sqlite";
      * using db = new DatabaseSync(":memory:");
-     * console.log(db.prepare("SELECT 1 AS value UNION ALL SELECT 2").all());
      * ```
      */
-    all(...params: Bindings): Row[];
-    /** Returns undefined when no row matches.
-     * @example
-     * ```ts
-     * import { DatabaseSync } from "node:sqlite";
-     * using db = new DatabaseSync(":memory:");
-     * console.log(db.prepare("SELECT :value AS item").get({ value: "first" }));
-     * ```
-     */
-    get(...params: Bindings): Row | undefined;
+    all(...params: Bindings): Row[] | SQLOutputValue[][];
     /** @example
      * ```ts
      * import { DatabaseSync } from "node:sqlite";
      * using db = new DatabaseSync(":memory:");
-     * db.exec("CREATE TABLE items (value TEXT)");
-     * console.log(db.prepare("INSERT INTO items VALUES (?)").run("first").changes);
      * ```
      */
-    run(...params: Bindings): { changes: number | bigint; lastInsertRowid: number | bigint };
-    /** Materializes the bounded result before returning an iterator.
-     * @example
-     * ```ts
-     * import { DatabaseSync } from "node:sqlite";
-     * using db = new DatabaseSync(":memory:");
-     * for (const row of db.prepare("SELECT 1 AS value").iterate()) console.log(row.value);
-     * ```
-     */
-    iterate(...params: Bindings): IterableIterator<Row>;
+    get(...params: Bindings): Row | SQLOutputValue[] | undefined;
     /** @example
      * ```ts
      * import { DatabaseSync } from "node:sqlite";
      * using db = new DatabaseSync(":memory:");
-     * console.log(db.prepare("SELECT 1 AS value").columns()[0].name);
+     * ```
+     */
+    run(...params: Bindings): StatementRunResult;
+    /** @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
+     * ```
+     */
+    iterate(...params: Bindings): IterableIterator<Row | SQLOutputValue[]>;
+    /** @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
      * ```
      */
     columns(): Column[];
     readonly expandedSQL: string | null;
     readonly sourceSQL: string;
-    /** Defaults to true. Ambiguous bare names always throw.
-     * @example
+    /** @example
      * ```ts
      * import { DatabaseSync } from "node:sqlite";
      * using db = new DatabaseSync(":memory:");
-     * const statement = db.prepare("SELECT :id AS id");
-     * statement.setAllowBareNamedParameters(false);
-     * console.log(statement.get({ ":id": 1 }));
+     * ```
+     */
+    stat(counter: "fullscanStep" | "sort" | "autoindex" | "vmStep" | "reprepare" | "run" | "filterMiss" | "filterHit" | "memused"): number;
+    /** @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
+     * ```
+     */
+    resetStats(): void;
+    /** @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
      * ```
      */
     setAllowBareNamedParameters(enabled: boolean): void;
-    /** When false, an integer outside the safe Number range causes a RangeError.
-     * @example
+    /** @example
      * ```ts
      * import { DatabaseSync } from "node:sqlite";
      * using db = new DatabaseSync(":memory:");
-     * const statement = db.prepare("SELECT 9007199254740993 AS id");
-     * statement.setReadBigInts(true);
-     * console.log(statement.get()?.id);
+     * ```
+     */
+    setAllowUnknownNamedParameters(enabled: boolean): void;
+    /** @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
      * ```
      */
     setReadBigInts(enabled: boolean): void;
+    /** @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
+     * ```
+     */
+    setReturnArrays(enabled: boolean): void;
   }
+
+  export class SQLTagStore {
+    private constructor();
+    readonly capacity: number;
+    readonly size: number;
+    readonly db: DatabaseSync;
+    /** @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
+     * ```
+     */
+    all(strings: TemplateStringsArray, ...values: SQLInputValue[]): Row[];
+    /** @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
+     * ```
+     */
+    get(strings: TemplateStringsArray, ...values: SQLInputValue[]): Row | undefined;
+    /** @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
+     * ```
+     */
+    run(strings: TemplateStringsArray, ...values: SQLInputValue[]): StatementRunResult;
+    /** @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
+     * ```
+     */
+    iterate(strings: TemplateStringsArray, ...values: SQLInputValue[]): IterableIterator<Row>;
+    /** @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
+     * ```
+     */
+    clear(): void;
+  }
+
+  /** Declared for API parity. The session extension is not compiled in this
+   * build, so constructing this class throws `ERR_ILLEGAL_CONSTRUCTOR`. */
+  export class Session {
+    private constructor();
+    /** @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
+     * ```
+     */
+    changeset(): never;
+    /** @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
+     * ```
+     */
+    patchset(): never;
+    /** @example
+     * ```ts
+     * import { DatabaseSync } from "node:sqlite";
+     * using db = new DatabaseSync(":memory:");
+     * ```
+     */
+    close(): never;
+  }
+
   export const constants: Readonly<Record<string, number>>;
-  /** Rejects with `ERR_NOT_IMPLEMENTED`.
+  /** Copies a database image into a destination path.
    * @example
    * ```ts
    * import { backup, DatabaseSync } from "node:sqlite";
    * using db = new DatabaseSync(":memory:");
-   * await backup(db, "backup.sqlite").catch((error) => console.log(String(error)));
+   * await backup(db, "backup.sqlite");
    * ```
    */
-  export function backup(source: DatabaseSync, path: string, options?: object): Promise<never>;
+  export function backup(sourceDb: DatabaseSync, path: string, options?: BackupOptions): Promise<number>;
+  export { DatabaseSync as Database, StatementSync as Statement };
   const sqlite: {
+    Database: typeof DatabaseSync;
     DatabaseSync: typeof DatabaseSync;
+    Session: typeof Session;
+    SQLTagStore: typeof SQLTagStore;
+    Statement: typeof StatementSync;
     StatementSync: typeof StatementSync;
-    constants: typeof constants;
     backup: typeof backup;
+    constants: typeof constants;
   };
   export default sqlite;
 }

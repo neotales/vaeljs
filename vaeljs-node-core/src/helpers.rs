@@ -921,7 +921,7 @@ const LAZY_GROUP_HTTP2_SOURCE: &str = lazy_group_factory!(
 
 /// Returns the static factory source for a lazy `node:*` module group, or
 /// `None` if `group` is unknown or disabled for the requested engine.
-pub fn lazy_node_group_source(group: &str, is_v8: bool) -> Option<&'static str> {
+pub fn lazy_node_group_source(group: &str, _is_v8: bool) -> Option<&'static str> {
     match group {
         "stream" => Some(LAZY_GROUP_STREAM_SOURCE),
         "fs" => Some(LAZY_GROUP_FS_SOURCE),
@@ -938,7 +938,7 @@ pub fn lazy_node_group_source(group: &str, is_v8: bool) -> Option<&'static str> 
         "punycode" => Some(LAZY_GROUP_PUNYCODE_SOURCE),
         "test" => Some(LAZY_GROUP_TEST_SOURCE),
         "test_reporters" => Some(LAZY_GROUP_TEST_REPORTERS_SOURCE),
-        "sqlite" if is_v8 => Some(LAZY_GROUP_SQLITE_SOURCE),
+        "sqlite" => Some(LAZY_GROUP_SQLITE_SOURCE),
         "readline" => Some(LAZY_GROUP_READLINE_SOURCE),
         "zlib" => Some(LAZY_GROUP_ZLIB_SOURCE),
         "tty" => Some(LAZY_GROUP_TTY_SOURCE),
@@ -1649,7 +1649,7 @@ mod tests {
             "http",
             "http2",
         ];
-        let v8_only_groups = ["sqlite"];
+        let v8_only_groups: [&str; 0] = [];
         let mut combined_lite = core.to_owned();
         let mut combined_v8 = core.to_owned();
         for group in shared_groups {

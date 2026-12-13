@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Complete synchronous `node:sqlite` on V8 and QuickJS (`vaeljs-sqlite`, `vaeljs-core`, `vaeljs-lite-core`):** Added a standalone zero-Tokio `node-sqlite` default feature backed by `rusqlite 0.43.0` (`bundled`, no `session`/`libclang`) and a shared engine-neutral Rust helper. Both engines now expose `DatabaseSync`/`Database`, `StatementSync`/`Statement`, `Session`, `SQLTagStore`, `backup`, and all 45 SQLite constants, with `limits`, `enableDefensive`, `location(dbName)`, scalar functions and aggregates, authorizer composition, `serialize`/`deserialize`, online backup progress, `stat`/`resetStats`, bounded LRU tag stores, full parameter binding (`undefined`, booleans, BigInt, every `ArrayBufferView` and `ArrayBuffer`), and `returnArrays`/`allowUnknownNamedParameters`/`readBigInts`. Extension loading fails closed with `ERR_INVALID_STATE`; SQLite session APIs throw `ERR_NOT_IMPLEMENTED`; the mandatory sandbox authorizer cannot be relaxed by user callbacks. `SUPPORTED_LITE_NODE_MODULES` now matches V8 (50 modules), excluding `node:sqlite` on `wasm32`.
+
 ### Changed
 
 - **Native `URL` and `URLSearchParams` across all builds (`vaeljs-builtins`, `vaeljs-core`, `vaeljs-lite-core`):** Moved WHATWG `URL` and `URLSearchParams` from `node-compat` into the standalone native Web platform layer (`web-url` feature in `vaeljs-builtins`), making them available on `globalThis` under `--no-node-compat`, `--no-default-features`, workers, and `wasm32` (`virtual-fs`), while `node:url` re-exports the exact same realm-local constructors (`globalThis.URL === url.URL` and `globalThis.URLSearchParams === url.URLSearchParams`) and `vaeljs_node_core::url` delegates its public Rust API (`MAX_URL_BYTES`, `ParsedUrl`, `UrlComponent`, `parse_url`, `update_url`) to `vaeljs_builtins::web_url`.

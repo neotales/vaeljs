@@ -71,7 +71,7 @@ Jobs:
   crates in parallel with Lite and V8: `vaeljs-builtins` (all + no-default),
   `vaeljs-std` (all + no-default + solo-feature `clippy`), `vaeljs-remote` (no-default),
   `vaeljs-npm` (all), `vaeljs-module-policy` (no-default + all), `vaeljs-dts`,
-  `vaeljs-manifest`, `vaeljs-node-core`, `vaeljs-lsp`, `vaeljs-dbapi` (all + no-default +
+  `vaeljs-manifest`, `vaeljs-node-core`, `vaeljs-lsp`, `vaeljs-sqlite`, `vaeljs-dbapi` (all + no-default +
   solo-feature `check` + `clippy`), and `vaeljs-messaging-core` (all + no-default +
   solo-feature `check` + `clippy`). Also executes all 9 deterministic parser fuzz
   harnesses (`fuzz_jsonc`, `fuzz_semver_exports`, `fuzz_npmrc`, `fuzz_jsr_url`,
@@ -103,9 +103,10 @@ Jobs:
      both `rquickjs-sys` and `vaeljs-quickjs-sys` (both emit `libquickjs.a`).
   3. `vaeljs-dts` has zero normal dependencies.
   4. `vaeljs-module-policy --no-default-features` has zero normal dependencies.
-  5. `vaeljs-builtins`, `vaeljs-lsp`, `vaeljs-node-core`, and `vaeljs-std --all-features` normal graphs exclude JS engines, `tokio`, and `hyper` (`vaeljs-dbapi` and `vaeljs-messaging-core` exclude JS engines), and `vaeljs-std --no-default-features --features crypto,os,template` excludes `neotales-ssh`.
+  5. `vaeljs-builtins`, `vaeljs-sqlite`, `vaeljs-lsp`, `vaeljs-node-core`, and `vaeljs-std --all-features` normal graphs exclude JS engines, `tokio`, and `hyper` (`vaeljs-dbapi` and `vaeljs-messaging-core` exclude JS engines), and `vaeljs-std --no-default-features --features crypto,os,template` excludes `neotales-ssh`.
   6. `vaeljs-remote --no-default-features` and `vaeljs-npm` normal graphs exclude `ureq` and JS engines.
-  7. `vaeljs-lite-core --no-default-features` normal graph excludes `deno_ast`, `deno_core`, `deno_v8`, `v8`, `vaeljs-builtins`, `vaeljs-dts`, `vaeljs-manifest`, `vaeljs-node-core`, `vaeljs-npm`, `vaeljs-remote`, and `vaeljs-std`.
+  7. `vaeljs-lite-core --no-default-features` normal graph excludes `deno_ast`, `deno_core`, `deno_v8`, `v8`, `vaeljs-builtins`, `vaeljs-dts`, `vaeljs-manifest`, `vaeljs-node-core`, `vaeljs-npm`, `vaeljs-remote`, `vaeljs-sqlite`, `vaeljs-std`, `rusqlite`, and `libsqlite3-sys`.
+  8. Every `Cargo.lock` pins exactly one `rusqlite` and one `libsqlite3-sys`, and no stock QuickJS package or `0.15.1` residue remains.
 - **size-gate (`ubuntu-24.04`)**: Caches `~/.cargo/registry/cache` and `~/.cargo/git/db`
   (without `Swatinem/rust-cache` or `RUSTFLAGS`), populates metadata via
   `cargo fetch --locked`, and runs `bash eng/size/check.sh`.
@@ -161,7 +162,7 @@ Jobs:
     from `origin/dev` / `origin/main`.
   - Verifies `eng/size/toolchain` matches `RUST_TOOLCHAIN` (`1.100.0`).
   - Verifies via `cargo metadata --no-deps --locked --format-version 1`, `jq`, and
-    `python3 eng/version-consistency.py --verify` that all 15 workspace packages
+    `python3 eng/version-consistency.py --verify` that all 16 workspace packages
     have `.version == "${GITHUB_REF_NAME#v}"`, consistent internal pins, and none
     have `.publish == []` (`publish = false`).
   - Generates canonical V8 and Lite TypeScript declaration trees via the zero-dep
@@ -242,7 +243,7 @@ Jobs:
 
 ## `publish-crates.yml`
 
-Tag-driven (`v*`) crates.io Trusted Publishing (OIDC) workflow for all 15
+Tag-driven (`v*`) crates.io Trusted Publishing (OIDC) workflow for all 16
 workspace crates in canonical topological order. Workflow-level permissions are
 strictly `contents: read`; `workflow_dispatch` runs only the read-only `check`
 job (dry-run preflight) and never publishes. Runs with `CARGO_INCREMENTAL: "0"`,
@@ -253,7 +254,7 @@ Jobs:
   - Verifies `eng/size/toolchain` matches `RUST_TOOLCHAIN` (`1.100.0`).
   - Runs `cargo fmt --all -- --check`, `python3 eng/version-consistency.py --verify`,
     `python3 eng/package-preflight.py --self-test`, and `python3 eng/package-preflight.py`
-    (dry-run preflight classifier across all 15 crates).
+    (dry-run preflight classifier across all 16 crates).
 - **version (`if: startsWith(github.ref, 'refs/tags/v')`, `ubuntu-24.04`)**:
   - Verifies annotated tag (`git cat-file -t == tag`), branch ancestry on
     `origin/dev` or `origin/main`, `python3 eng/version-consistency.py --verify`,
