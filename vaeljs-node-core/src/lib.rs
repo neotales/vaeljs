@@ -64,6 +64,7 @@ pub mod net;
 pub mod os;
 pub mod path;
 pub mod process;
+pub mod sea;
 pub mod tty;
 pub mod url;
 pub mod vm;

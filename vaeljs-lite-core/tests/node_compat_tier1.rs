@@ -40,7 +40,7 @@ strictEqual(typeof timersPromisesMod.setTimeout, "function");
     let timers_dyn = if cfg!(feature = "timers") {
         r#"
 all.push("node:timers", "node:timers/promises");
-strictEqual(all.length, 49);
+strictEqual(all.length, 51);
 "#
     } else {
         r#"
@@ -52,7 +52,7 @@ for (const disabledTimer of ["node:timers", "node:timers/promises"]) {
     } catch {}
     strictEqual(loaded, false, `${disabledTimer} must be rejected without timers feature`);
 }
-strictEqual(all.length, 47);
+strictEqual(all.length, 49);
 "#
     };
     let script = format!(
@@ -164,6 +164,7 @@ const all = [
 all.push("node:console");
 all.push("node:constants");
 all.push("node:v8", "node:sys", "node:punycode", "node:test", "node:test/reporters");
+all.push("node:sea", "node:repl");
 all.push("node:worker_threads", "node:dgram");
 all.push("node:net", "node:tls", "node:dns", "node:dns/promises", "node:http", "node:https", "node:http2");
 {timers_dyn}

@@ -781,6 +781,23 @@ const READLINE_EXPORTS: &[&str] = &[
     "promises",
 ];
 const READLINE_PROMISES_EXPORTS: &[&str] = &["Interface", "Readline", "createInterface"];
+const SEA_EXPORTS: &[&str] = &[
+    "isSea",
+    "getAsset",
+    "getAssetAsBlob",
+    "getRawAsset",
+    "getAssetKeys",
+];
+#[cfg(not(target_arch = "wasm32"))]
+const REPL_EXPORTS: &[&str] = &[
+    "start",
+    "writer",
+    "REPLServer",
+    "REPL_MODE_SLOPPY",
+    "REPL_MODE_STRICT",
+    "Recoverable",
+    "isValidSyntax",
+];
 #[cfg(not(target_arch = "wasm32"))]
 const NET_EXPORTS: &[&str] = &[
     "SocketAddress",
@@ -1013,6 +1030,9 @@ pub(super) struct NodeCompatState {
     pub(super) console: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) readline: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) readline_promises: RefCell<Option<Persistent<Object<'static>>>>,
+    pub(super) sea: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) repl: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) async_hooks: Persistent<Object<'static>>,
     pub(super) constants: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) v8: RefCell<Option<Persistent<Object<'static>>>>,
@@ -1065,19 +1085,7 @@ pub(super) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
         return None;
     }
     #[cfg(target_arch = "wasm32")]
-    if matches!(
-        specifier,
-        "node:fs/promises"
-            | "node:dgram"
-            | "node:vm"
-            | "node:net"
-            | "node:tls"
-            | "node:dns"
-            | "node:dns/promises"
-            | "node:http"
-            | "node:https"
-            | "node:http2"
-    ) {
+    if crate::is_node_module_wasm_excluded(specifier) {
         return None;
     }
     vaeljs_node_core::canonical::SUPPORTED_LITE_NODE_MODULES
@@ -7111,6 +7119,7 @@ pub(super) fn install<'js>(
     force_tty: Option<bool>,
     memory_limit: Option<usize>,
     allow_web_crypto: bool,
+    sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
     enable_cjs: bool,
     #[cfg(not(target_arch = "wasm32"))] worker_install: Option<
         &crate::worker_threads::WorkerInstall,
@@ -7125,6 +7134,32 @@ pub(super) fn install<'js>(
     set_null_proto(ctx, &host)?;
     host.set("createRequire", Value::new_undefined(ctx.clone()))?;
     host.set("isV8", false)?;
+    if let Some(assets) = sea_assets {
+        host.set("seaIsSea", Function::new(ctx.clone(), || true)?)?;
+        let keys_assets = Arc::clone(&assets);
+        host.set(
+            "seaGetAssetKeys",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Array<'js>> {
+                let out = Array::new(ctx.clone())?;
+                for (index, key) in keys_assets.keys().enumerate() {
+                    out.set(index, JsString::from_str(ctx.clone(), key)?)?;
+                }
+                Ok(out)
+            })?,
+        )?;
+        host.set(
+            "seaGetRawAsset",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, key: String| -> Result<Value<'js>> {
+                    match assets.get(&key) {
+                        Some(bytes) => Ok(TypedArray::<u8>::new(ctx, bytes.to_vec())?.into_value()),
+                        None => Ok(Value::new_null(ctx)),
+                    }
+                },
+            )?,
+        )?;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         crate::node_vm::install(ctx, &host, vm)?;
@@ -8296,6 +8331,9 @@ pub(super) fn install<'js>(
         console: RefCell::new(None),
         readline: RefCell::new(None),
         readline_promises: RefCell::new(None),
+        sea: RefCell::new(None),
+        #[cfg(not(target_arch = "wasm32"))]
+        repl: RefCell::new(None),
         async_hooks: get_mod("node:async_hooks")?,
         constants: RefCell::new(None),
         v8: RefCell::new(None),
@@ -8675,6 +8713,9 @@ lazy_node_module_def!(
     READLINE_PROMISES_EXPORTS,
     readline_promises
 );
+lazy_node_module_def!(NodeSeaModule, "node:sea", SEA_EXPORTS, sea);
+#[cfg(not(target_arch = "wasm32"))]
+lazy_node_module_def!(NodeReplModule, "node:repl", REPL_EXPORTS, repl);
 node_module_def!(NodeAsyncHooksModule, ASYNC_HOOKS_EXPORTS, async_hooks);
 lazy_node_module_def!(
     NodeConstantsModule,
@@ -8784,6 +8825,9 @@ pub(super) fn declare_module<'js>(
         "node:readline/promises" => {
             Module::declare_def::<NodeReadlinePromisesModule, _>(ctx.clone(), canonical)
         }
+        "node:sea" => Module::declare_def::<NodeSeaModule, _>(ctx.clone(), canonical),
+        #[cfg(not(target_arch = "wasm32"))]
+        "node:repl" => Module::declare_def::<NodeReplModule, _>(ctx.clone(), canonical),
         "node:async_hooks" => {
             Module::declare_def::<NodeAsyncHooksModule, _>(ctx.clone(), canonical)
         }

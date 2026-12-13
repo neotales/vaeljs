@@ -203,7 +203,8 @@ async function plaintext(phase) {
     const abandoned = abort.request({ ":method": "POST", ":path": "/disconnect" });
     abandoned.on("error", () => {});
     await attached;
-    const peerClosed = once(abortedPeer, "close");
+    abortedPeer.on("error", () => {}); // Abrupt client RST surfaces as ECONNRESET on Windows.
+    const peerClosed = new Promise(resolve => abortedPeer.once("close", resolve));
     abort.destroy();
     await peerClosed;
     assert.equal(captured.destroyed, true);

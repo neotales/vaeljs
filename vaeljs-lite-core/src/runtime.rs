@@ -697,6 +697,8 @@ pub struct RuntimeOptions {
     #[cfg(feature = "npm")]
     npm: NpmOptions,
     node_compat: bool,
+    #[cfg(feature = "node-compat")]
+    sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
     node_globals: bool,
     #[cfg(feature = "npm")]
     npm_cjs: bool,
@@ -778,6 +780,8 @@ impl RuntimeOptions {
             #[cfg(feature = "npm")]
             npm: NpmOptions::default(),
             node_compat: true,
+            #[cfg(feature = "node-compat")]
+            sea_assets: None,
             node_globals: false,
             script_argv: None,
             #[cfg(feature = "npm")]
@@ -852,6 +856,23 @@ impl RuntimeOptions {
         reader: std::sync::Arc<std::sync::Mutex<R>>,
     ) -> Self {
         self.stdin = Some(vaeljs_builtins::stdio::Stdin::new(reader));
+        self
+    }
+
+    /// Injects a bounded, read-only single-executable application asset
+    /// bundle exposed through `node:sea`.
+    ///
+    /// The bundle is built with [`vaeljs_node_core::sea::SeaAssets`], which
+    /// validates key and byte caps at insertion time. When unset, `node:sea`
+    /// reports `isSea() === false` and the asset getters throw
+    /// `ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION`. Asset bytes are copied into
+    /// fresh `ArrayBuffer`/`Blob` values on every read, so guest mutation never
+    /// changes the injected bundle. Works on `wasm32`; `node:repl` stays
+    /// excluded together with `node:vm`.
+    #[cfg(feature = "node-compat")]
+    #[must_use]
+    pub fn with_sea_assets(mut self, assets: vaeljs_node_core::sea::SeaAssets) -> Self {
+        self.sea_assets = Some(Arc::new(assets));
         self
     }
 
@@ -1504,6 +1525,8 @@ impl Runtime {
             #[cfg(feature = "npm")]
             options.npm,
             options.node_compat,
+            #[cfg(feature = "node-compat")]
+            options.sea_assets,
             options.node_globals,
             options.script_argv,
             #[cfg(feature = "npm")]
@@ -1660,6 +1683,8 @@ impl Runtime {
             #[cfg(feature = "npm")]
             options.npm,
             options.node_compat,
+            #[cfg(feature = "node-compat")]
+            options.sea_assets,
             options.node_globals,
             options.script_argv,
             #[cfg(feature = "npm")]
@@ -1721,6 +1746,7 @@ impl Runtime {
         #[cfg(feature = "remote")] remote_cache_dir: Option<PathBuf>,
         #[cfg(feature = "npm")] npm_options: NpmOptions,
         node_compat: bool,
+        #[cfg(feature = "node-compat")] sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
         node_globals: bool,
         script_argv: Option<Vec<String>>,
         #[cfg(feature = "npm")] npm_cjs: bool,
@@ -2123,6 +2149,7 @@ impl Runtime {
                         force_tty,
                         memory_limit,
                         allow_web_crypto,
+                        sea_assets.clone(),
                         {
                             #[cfg(not(target_arch = "wasm32"))]
                             {

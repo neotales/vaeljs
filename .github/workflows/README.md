@@ -112,6 +112,8 @@ Jobs:
 - **test-cross-os-v8 (`macos-15` & `windows-latest`, `fail-fast: false`, `shell: bash`)**:
   Uses `Swatinem/rust-cache` (`key: cross-os-v8`), `librusty_v8` archive cache,
   `eng/prune-stale-v8-cache.sh`, and `cargo nextest run --locked --retries 1 -p vaeljs-core -p vaeljs`,
+  loads the MSVC x64 developer environment on Windows via built-in `vswhere.exe` + `vcvars64.bat`
+  before compiling/executing `vaeljs-napi` and `native-addons` tests,
   then builds `vjs` once and runs `tests/js/shared/*.test.{js,ts}` plus `tests/node_compat/wpt_url.test.js`.
 - **test-cross-os-lite (`macos-15` & `windows-latest`, `fail-fast: false`, `shell: bash`)**:
   Uses `Swatinem/rust-cache` (`key: cross-os-lite`) and `cargo nextest run --locked --retries 1`
@@ -142,6 +144,12 @@ Jobs:
   `RUSTFLAGS: "-C link-arg=-fuse-ld=lld"` scoped strictly to the 5 Linux Rust jobs
   (`fmt-and-lint`, `test-v8`, `test-shared-crates`, `test-lite`, `test-lite-tokio-db`),
   never on `test-playground-wasm`, `size-gate`, macOS, or Windows.
+- **Windows `native-addons` missing `cl.exe` / Windows SDK**: `test-cross-os-v8`
+  runs under `shell: bash`, which does not inherit `vcvars64.bat` (`PATH`, `INCLUDE`,
+  `LIB`, `LIBPATH`, `WindowsSdkDir`, `VCToolsInstallDir`). The `pwsh` step
+  `Load MSVC developer environment (Windows)` locates `vcvars64.bat` via
+  `vswhere.exe`, exports the captured environment diff into `GITHUB_PATH`/`GITHUB_ENV`,
+  and verifies `cl.exe` before `Execute real Node-API shared objects (native-addons)` runs.
 
 ## `release.yml`
 
