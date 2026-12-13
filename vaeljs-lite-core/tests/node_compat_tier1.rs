@@ -37,23 +37,35 @@ strictEqual(typeof timersPromisesMod.setTimeout, "function");
     } else {
         ""
     };
-    let timers_dyn = if cfg!(feature = "timers") {
-        r#"
-all.push("node:timers", "node:timers/promises");
-strictEqual(all.length, 51);
-"#
+    let ffi_import = if cfg!(all(feature = "node-ffi", not(target_arch = "wasm32"))) {
+        r#"all.push("node:ffi");"#
     } else {
-        r#"
-for (const disabledTimer of ["node:timers", "node:timers/promises"]) {
+        ""
+    };
+    let ffi_count = usize::from(cfg!(all(feature = "node-ffi", not(target_arch = "wasm32"))));
+    let timers_len = if cfg!(feature = "timers") { 51 } else { 49 };
+    let final_len = timers_len + ffi_count;
+    let timers_dyn = if cfg!(feature = "timers") {
+        format!(
+            r#"
+all.push("node:timers", "node:timers/promises");
+strictEqual(all.length, {timers_len});
+"#
+        )
+    } else {
+        format!(
+            r#"
+for (const disabledTimer of ["node:timers", "node:timers/promises"]) {{
     let loaded = false;
-    try {
+    try {{
         await import(disabledTimer);
         loaded = true;
-    } catch {}
-    strictEqual(loaded, false, `${disabledTimer} must be rejected without timers feature`);
-}
-strictEqual(all.length, 49);
+    }} catch {{}}
+    strictEqual(loaded, false, `${{disabledTimer}} must be rejected without timers feature`);
+}}
+strictEqual(all.length, {timers_len});
 "#
+        )
     };
     let script = format!(
         r#"
@@ -168,6 +180,8 @@ all.push("node:sea", "node:repl");
 all.push("node:worker_threads", "node:dgram");
 all.push("node:net", "node:tls", "node:dns", "node:dns/promises", "node:http", "node:https", "node:http2");
 {timers_dyn}
+{ffi_import}
+strictEqual(all.length, {final_len});
 for (const spec of all) {{
     const ns = await import(spec);
     const value = Vael.getBuiltInModule(spec);

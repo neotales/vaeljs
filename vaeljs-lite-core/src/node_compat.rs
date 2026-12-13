@@ -781,6 +781,45 @@ const READLINE_EXPORTS: &[&str] = &[
     "promises",
 ];
 const READLINE_PROMISES_EXPORTS: &[&str] = &["Interface", "Readline", "createInterface"];
+#[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+const FFI_EXPORTS: &[&str] = &[
+    "DynamicLibrary",
+    "dlopen",
+    "dlclose",
+    "dlsym",
+    "exportArrayBuffer",
+    "exportArrayBufferView",
+    "exportString",
+    "exportBuffer",
+    "getInt8",
+    "getUint8",
+    "getInt16",
+    "getUint16",
+    "getInt32",
+    "getUint32",
+    "getInt64",
+    "getUint64",
+    "getFloat32",
+    "getFloat64",
+    "getCurrentEventLoop",
+    "getRawPointer",
+    "setInt8",
+    "setUint8",
+    "setInt16",
+    "setUint16",
+    "setInt32",
+    "setUint32",
+    "setInt64",
+    "setUint64",
+    "setFloat32",
+    "setFloat64",
+    "suffix",
+    "toString",
+    "toArrayBuffer",
+    "toBuffer",
+    "types",
+];
+
 const SEA_EXPORTS: &[&str] = &[
     "isSea",
     "getAsset",
@@ -1031,6 +1070,10 @@ pub(super) struct NodeCompatState {
     pub(super) readline: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) readline_promises: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) sea: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+    pub(super) ffi: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+    pub(super) ffi_runtime: Option<Rc<vaeljs_ffi::FfiRuntime>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) repl: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) async_hooks: Persistent<Object<'static>>,
@@ -1074,6 +1117,17 @@ unsafe impl<'js> JsLifetime<'js> for NodeCompatState {
     type Changed<'to> = NodeCompatState;
 }
 
+impl Drop for NodeCompatState {
+    fn drop(&mut self) {
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        if let Some(runtime) = self.ffi_runtime.take() {
+            // Drop QuickJS `Persistent` callback roots before the context and
+            // runtime are freed.
+            runtime.shutdown();
+        }
+    }
+}
+
 /// Resolves an exact canonical `node:*` specifier supported by QuickJS
 /// (lowercase `node:` prefix only).
 pub(super) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
@@ -1086,6 +1140,10 @@ pub(super) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
     }
     #[cfg(target_arch = "wasm32")]
     if crate::is_node_module_wasm_excluded(specifier) {
+        return None;
+    }
+    #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
+    if specifier == "node:ffi" {
         return None;
     }
     vaeljs_node_core::canonical::SUPPORTED_LITE_NODE_MODULES
@@ -7120,6 +7178,7 @@ pub(super) fn install<'js>(
     memory_limit: Option<usize>,
     allow_web_crypto: bool,
     sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
+    ffi_allowed: bool,
     enable_cjs: bool,
     #[cfg(not(target_arch = "wasm32"))] worker_install: Option<
         &crate::worker_threads::WorkerInstall,
@@ -7166,6 +7225,12 @@ pub(super) fn install<'js>(
         crate::node_dgram::install(ctx, &host, reactor)?;
         crate::node_net_tls_dns::install(ctx, &host, reactor, memory_limit)?;
     }
+    #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+    let ffi_runtime = Rc::new(vaeljs_ffi::FfiRuntime::new(ffi_allowed));
+    #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+    crate::node_ffi::install(ctx, &host, reactor, &ffi_runtime)?;
+    #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
+    let _ = ffi_allowed;
     host.set(
         "nodeTestRegister",
         ctx.eval::<Function<'_>, _>(
@@ -8330,6 +8395,10 @@ pub(super) fn install<'js>(
         readline: RefCell::new(None),
         readline_promises: RefCell::new(None),
         sea: RefCell::new(None),
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        ffi: RefCell::new(None),
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        ffi_runtime: Some(ffi_runtime),
         #[cfg(not(target_arch = "wasm32"))]
         repl: RefCell::new(None),
         async_hooks: get_mod("node:async_hooks")?,
@@ -8712,6 +8781,8 @@ lazy_node_module_def!(
     readline_promises
 );
 lazy_node_module_def!(NodeSeaModule, "node:sea", SEA_EXPORTS, sea);
+#[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+lazy_node_module_def!(NodeFfiModule, "node:ffi", FFI_EXPORTS, ffi);
 #[cfg(not(target_arch = "wasm32"))]
 lazy_node_module_def!(NodeReplModule, "node:repl", REPL_EXPORTS, repl);
 node_module_def!(NodeAsyncHooksModule, ASYNC_HOOKS_EXPORTS, async_hooks);
@@ -8824,6 +8895,8 @@ pub(super) fn declare_module<'js>(
             Module::declare_def::<NodeReadlinePromisesModule, _>(ctx.clone(), canonical)
         }
         "node:sea" => Module::declare_def::<NodeSeaModule, _>(ctx.clone(), canonical),
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        "node:ffi" => Module::declare_def::<NodeFfiModule, _>(ctx.clone(), canonical),
         #[cfg(not(target_arch = "wasm32"))]
         "node:repl" => Module::declare_def::<NodeReplModule, _>(ctx.clone(), canonical),
         "node:async_hooks" => {

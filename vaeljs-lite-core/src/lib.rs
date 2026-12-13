@@ -152,6 +152,8 @@ mod node_child_spawn;
 mod node_compat;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
 mod node_dgram;
+#[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+mod node_ffi;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
 mod node_net_tls_dns;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -229,12 +231,13 @@ pub use runtime::{Error, LoadedModule, Runtime, RuntimeOptions, TestReport};
 ///
 /// `node:sea` is intentionally absent: it is the only `node:*` module that
 /// remains available in a `node-compat` `wasm32` build. `node:repl` is excluded
-/// together with its `node:vm` dependency.
+/// together with its `node:vm` dependency, and `node:ffi` is native-only.
 pub const WASM_EXCLUDED_NODE_MODULES: &[&str] = &[
     "node:fs/promises",
     "node:dgram",
     "node:vm",
     "node:repl",
+    "node:ffi",
     "node:net",
     "node:tls",
     "node:dns",
@@ -254,6 +257,7 @@ pub const WASM_EXCLUDED_NODE_MODULES: &[&str] = &[
 ///
 /// assert!(!is_node_module_wasm_excluded("node:sea"));
 /// assert!(is_node_module_wasm_excluded("node:repl"));
+/// assert!(is_node_module_wasm_excluded("node:ffi"));
 /// ```
 #[must_use]
 pub fn is_node_module_wasm_excluded(specifier: &str) -> bool {

@@ -19,6 +19,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use std::time::{Duration, SystemTime};
 
+#[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+use crate::node_ffi::{
+    op_node_ffi_call, op_node_ffi_callback_check, op_node_ffi_callback_ref,
+    op_node_ffi_callback_unref, op_node_ffi_check_access, op_node_ffi_close,
+    op_node_ffi_export_bytes, op_node_ffi_get_raw_pointer, op_node_ffi_open, op_node_ffi_read,
+    op_node_ffi_register_callback, op_node_ffi_suffix, op_node_ffi_symbol,
+    op_node_ffi_to_array_buffer, op_node_ffi_to_string, op_node_ffi_unregister_callback,
+    op_node_ffi_write,
+};
 use crate::node_vm::{op_node_vm_check, op_node_vm_compile_function, op_node_vm_run};
 use deno_core::ExternalOpsTracker;
 use deno_core::FastStaticString;
@@ -5316,6 +5325,40 @@ deno_core::extension!(
         op_node_sea_is_sea,
         op_node_sea_get_asset_keys,
         op_node_sea_get_raw_asset,
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        op_node_ffi_suffix,
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        op_node_ffi_check_access,
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        op_node_ffi_open,
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        op_node_ffi_close,
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        op_node_ffi_symbol,
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        op_node_ffi_call,
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        op_node_ffi_read,
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        op_node_ffi_write,
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        op_node_ffi_export_bytes,
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        op_node_ffi_to_string,
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        op_node_ffi_to_array_buffer,
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        op_node_ffi_get_raw_pointer,
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        op_node_ffi_register_callback,
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        op_node_ffi_unregister_callback,
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        op_node_ffi_callback_check,
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        op_node_ffi_callback_ref,
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        op_node_ffi_callback_unref,
         op_node_test_managed,
         op_node_test_on_entry_done,
         op_node_v8_heap,
@@ -6452,6 +6495,44 @@ const REPL_EXPORTS: &[FastStaticString] = &[
     ascii_str!("isValidSyntax"),
 ];
 
+const FFI_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("DynamicLibrary"),
+    ascii_str!("dlopen"),
+    ascii_str!("dlclose"),
+    ascii_str!("dlsym"),
+    ascii_str!("exportArrayBuffer"),
+    ascii_str!("exportArrayBufferView"),
+    ascii_str!("exportString"),
+    ascii_str!("exportBuffer"),
+    ascii_str!("getInt8"),
+    ascii_str!("getUint8"),
+    ascii_str!("getInt16"),
+    ascii_str!("getUint16"),
+    ascii_str!("getInt32"),
+    ascii_str!("getUint32"),
+    ascii_str!("getInt64"),
+    ascii_str!("getUint64"),
+    ascii_str!("getFloat32"),
+    ascii_str!("getFloat64"),
+    ascii_str!("getCurrentEventLoop"),
+    ascii_str!("getRawPointer"),
+    ascii_str!("setInt8"),
+    ascii_str!("setUint8"),
+    ascii_str!("setInt16"),
+    ascii_str!("setUint16"),
+    ascii_str!("setInt32"),
+    ascii_str!("setUint32"),
+    ascii_str!("setInt64"),
+    ascii_str!("setUint64"),
+    ascii_str!("setFloat32"),
+    ascii_str!("setFloat64"),
+    ascii_str!("suffix"),
+    ascii_str!("toString"),
+    ascii_str!("toArrayBuffer"),
+    ascii_str!("toBuffer"),
+    ascii_str!("types"),
+];
+
 const WORKER_THREADS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("BroadcastChannel"),
     ascii_str!("MessageChannel"),
@@ -6529,6 +6610,8 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     #[cfg(feature = "vael-db")]
     ("node:sqlite", SQLITE_EXPORTS),
     ("node:sea", SEA_EXPORTS),
+    #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+    ("node:ffi", FFI_EXPORTS),
     ("node:worker_threads", WORKER_THREADS_EXPORTS),
 ];
 
@@ -7215,6 +7298,25 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         webFetchCancel: (requestId) => ops.op_node_web_fetch_cancel(requestId),
         {cjs_hook}
     }};
+    if (typeof ops.op_node_ffi_open === "function") {{
+        host.ffiCheckAccess = ops.op_node_ffi_check_access;
+        host.ffiSuffix = ops.op_node_ffi_suffix;
+        host.ffiOpen = ops.op_node_ffi_open;
+        host.ffiClose = ops.op_node_ffi_close;
+        host.ffiSymbol = ops.op_node_ffi_symbol;
+        host.ffiCall = ops.op_node_ffi_call;
+        host.ffiRead = ops.op_node_ffi_read;
+        host.ffiWrite = ops.op_node_ffi_write;
+        host.ffiExportBytes = ops.op_node_ffi_export_bytes;
+        host.ffiToString = ops.op_node_ffi_to_string;
+        host.ffiToArrayBuffer = ops.op_node_ffi_to_array_buffer;
+        host.ffiGetRawPointer = ops.op_node_ffi_get_raw_pointer;
+        host.ffiRegisterCallback = ops.op_node_ffi_register_callback;
+        host.ffiUnregisterCallback = ops.op_node_ffi_unregister_callback;
+        host.ffiRefCallbackCheck = ops.op_node_ffi_callback_check;
+        host.ffiRefCallback = ops.op_node_ffi_callback_ref;
+        host.ffiUnrefCallback = ops.op_node_ffi_callback_unref;
+    }}
     Object.setPrototypeOf(host, null);
     // Keep optional extension points own and inert; consumers capture these
     // values during factory initialization rather than probing the record later.
@@ -7603,6 +7705,10 @@ pub(crate) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
     }
     #[cfg(not(feature = "node-http2"))]
     if specifier == "node:http2" {
+        return None;
+    }
+    #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
+    if specifier == "node:ffi" {
         return None;
     }
     vaeljs_node_core::canonical::SUPPORTED_NODE_MODULES

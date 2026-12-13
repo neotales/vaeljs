@@ -114,7 +114,8 @@
         : null;
     const bootQueueMicrotask = typeof queueMicrotask === "function" ? queueMicrotask : null;
     function nodeBuiltinNeedsPrefix(bare) {
-        return bare === "sea" || bare === "sqlite" || bare === "test" || bare === "test/reporters";
+        return bare === "sea" || bare === "sqlite" || bare === "test" ||
+            bare === "test/reporters" || bare === "ffi";
     }
     const bootProtos = (() => {
         const NativeWeakMapCtor = WeakMap;

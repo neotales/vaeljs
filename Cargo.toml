@@ -15,6 +15,7 @@ members = [
     "vaeljs-remote",
     "vaeljs-npm",
     "vaeljs-std",
+    "vaeljs-ffi",
     "vaeljs-lite-core",
     "vaeljs-lite",
 ]
@@ -102,6 +103,9 @@ vaeljs-messaging-core = { version = "=0.0.0-alpha.16", path = "vaeljs-messaging-
 vaeljs-module-policy = { version = "=0.0.0-alpha.16", path = "vaeljs-module-policy" }
 # Engine-neutral shared Rust backend for `node:*` built-in modules.
 vaeljs-node-core = { version = "=0.0.0-alpha.16", path = "vaeljs-node-core" }
+# Native FFI backend (`node:ffi`) for V8 and QuickJS runtimes. Native-only;
+# depends on `libloading` and `libffi` and has no engine, tokio, or hyper.
+vaeljs-ffi = { version = "=0.0.0-alpha.16", path = "vaeljs-ffi" }
 # Engine-neutral npm specifier, SemVer, package.json, exports, CAS tarball, lockfile,
 # and virtual graph resolver.
 vaeljs-npm = { version = "=0.0.0-alpha.16", path = "vaeljs-npm" }

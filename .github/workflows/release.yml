@@ -726,7 +726,7 @@ jobs:
             and (.specVersion | type == "string" and length > 0)
             and (.serialNumber | type == "string" and test("^urn:uuid:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"))
             and ((.components // []) | length > 0)
-            and ([(.components // [])[].name | select(test("^(sqlx|rquickjs|vaeljs-quickjs-sys|vaeljs-rquickjs-core|vaeljs-napi|libloading)(-|$)"))] | length == 0)
+            and ([(.components // [])[].name | select(test("^(sqlx|rquickjs|vaeljs-quickjs-sys|vaeljs-rquickjs-core|vaeljs-napi)(-|$)"))] | length == 0)
           ' "sbom/vjs-${tag}.cdx.json" >/dev/null
 
           jq -e '
@@ -734,7 +734,7 @@ jobs:
             and (.specVersion | type == "string" and length > 0)
             and (.serialNumber | type == "string" and test("^urn:uuid:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"))
             and ((.components // []) | length > 0)
-            and ([(.components // [])[].name | select(test("^(tokio|tokio-macros|v8|deno_v8|deno_core|sqlx|neotales-dbapi|neotales-migration|vaeljs-dbapi|vaeljs-napi|libloading)(-|$)"))] | length == 0)
+            and ([(.components // [])[].name | select(test("^(tokio|tokio-macros|v8|deno_v8|deno_core|sqlx|neotales-dbapi|neotales-migration|vaeljs-dbapi|vaeljs-napi)(-|$)"))] | length == 0)
             and ([(.components // [])[].name] | (index("rquickjs-sys") == null or index("vaeljs-quickjs-sys") == null))
           ' "sbom/vjs-lite-${tag}.cdx.json" >/dev/null
 

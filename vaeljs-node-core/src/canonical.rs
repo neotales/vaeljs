@@ -57,6 +57,7 @@ pub const SUPPORTED_NODE_MODULES: &[&str] = &[
     "node:sqlite",
     "node:sea",
     "node:repl",
+    "node:ffi",
     "node:worker_threads",
 ];
 
@@ -118,6 +119,7 @@ pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = &[
     "node:test/reporters",
     "node:sea",
     "node:repl",
+    "node:ffi",
     "node:worker_threads",
 ];
 
@@ -188,7 +190,7 @@ const KNOWN_BARE_NODE_MODULES: &[&str] = &[
 pub fn is_prefix_only_node_module(specifier: &str) -> bool {
     matches!(
         specifier,
-        "node:sqlite" | "node:sea" | "node:test" | "node:test/reporters"
+        "node:sqlite" | "node:sea" | "node:ffi" | "node:test" | "node:test/reporters"
     )
 }
 
@@ -280,6 +282,14 @@ mod tests {
             assert!(is_supported_node_module(spec));
             assert!(!is_known_bare_node_module(spec));
         }
+    }
+
+    #[test]
+    fn ffi_is_prefix_only_and_supported_on_both_engines() {
+        assert!(!is_known_bare_node_module("ffi"));
+        assert!(is_prefix_only_node_module("node:ffi"));
+        assert!(is_supported_node_module("node:ffi"));
+        assert!(is_supported_lite_node_module("node:ffi"));
     }
 
     #[test]

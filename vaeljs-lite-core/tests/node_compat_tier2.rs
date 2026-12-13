@@ -7,6 +7,9 @@ use vaeljs_lite_core::Runtime;
 
 #[path = "node_compat_tier2/node_builtins.rs"]
 mod node_builtins;
+#[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+#[path = "node_compat_tier2/node_ffi.rs"]
+mod node_ffi;
 
 fn run(source: &str) -> Result<(), vaeljs_lite_core::Error> {
     let mut rt = Runtime::new()?;
@@ -350,7 +353,11 @@ fn node_module_exports_and_find_package_json() {
     let entry_str = escape_js_str(&entry_file);
 
     let expected_builtin_count = vaeljs_node_core::canonical::SUPPORTED_LITE_NODE_MODULES.len()
-        - 2 * usize::from(!cfg!(feature = "timers"));
+        - 2 * usize::from(!cfg!(feature = "timers"))
+        - usize::from(!cfg!(all(
+            feature = "node-ffi",
+            not(target_arch = "wasm32")
+        )));
     let expected_builtins = if cfg!(feature = "timers") {
         r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "async_hooks", "readline", "readline/promises", "repl", "timers", "timers/promises", "tty", "module", "v8", "worker_threads"]"#
     } else {
@@ -541,4 +548,20 @@ try {
     runtime
         .run_source("node_sea_repl_pollution_lite_test.mjs", source)
         .expect("node:sea pollution immunity on Lite");
+}
+
+#[cfg(all(feature = "node-compat", not(feature = "node-ffi")))]
+#[test]
+fn lite_without_node_ffi_rejects_the_module() {
+    run(r#"
+import assert from "node:assert/strict";
+assert.equal(Vael.getBuiltInModule("node:ffi"), undefined);
+let loaded = false;
+try {
+    await import("node:ffi");
+    loaded = true;
+} catch {}
+assert.equal(loaded, false);
+"#)
+    .unwrap();
 }

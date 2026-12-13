@@ -597,7 +597,7 @@ jobs:
             exit 1
           fi
 
-      - name: Verify Node-API stays opt-in and V8-only
+      - name: Verify Node-API stays opt-in and node:ffi stays native-only
         run: |
           set -euo pipefail
           for pkg in vaeljs vaeljs-core vaeljs-lite vaeljs-lite-core vaeljs-node-core vaeljs-npm vaeljs-manifest vaeljs-module-policy; do
@@ -606,12 +606,36 @@ jobs:
               echo "ERROR: ${pkg} links Node-API code by default" >&2
               exit 1
             fi
-            normal_tree=$(cargo tree --locked -e normal -p "${pkg}" --prefix none)
-            if grep -Eq '^(vaeljs-napi|libloading) v' <<<"${normal_tree}"; then
-              echo "ERROR: ${pkg} normal graph contains vaeljs-napi/libloading by default" >&2
-              exit 1
-            fi
           done
+
+          # vaeljs-node-core stays engine-neutral and must not link native FFI.
+          node_core_tree=$(cargo tree --locked -e normal -p vaeljs-node-core --prefix none)
+          if grep -Eq '^(vaeljs-ffi|libloading|libffi|v8|deno_core|tokio|hyper|vaeljs-napi) v' <<<"${node_core_tree}"; then
+            echo "ERROR: vaeljs-node-core normal graph contains an engine or native FFI crate" >&2
+            grep -E '^(vaeljs-ffi|libloading|libffi|v8|deno_core|tokio|hyper|vaeljs-napi) v' <<<"${node_core_tree}" >&2
+            exit 1
+          fi
+
+          # vaeljs-ffi is the only crate that links libloading/libffi; it must
+          # stay free of JS engines, tokio, hyper, and vaeljs-napi.
+          ffi_tree=$(cargo tree --locked -e normal -p vaeljs-ffi --prefix none)
+          if grep -Eq "^(v8|deno_core|deno_v8|vaeljs-napi|tokio|hyper|${QUICKJS_PACKAGES}) v" <<<"${ffi_tree}"; then
+            echo "ERROR: vaeljs-ffi normal graph contains a JS engine, tokio, hyper, or vaeljs-napi" >&2
+            grep -E "^(v8|deno_core|deno_v8|vaeljs-napi|tokio|hyper|${QUICKJS_PACKAGES}) v" <<<"${ffi_tree}" >&2
+            exit 1
+          fi
+
+          # Exactly one libloading and one libffi version across the workspace.
+          workspace_tree=$(cargo tree --locked --prefix none)
+          test "$(grep -E '^libloading v' <<<"${workspace_tree}" | awk '{print $2}' | sort -u | wc -l)" -eq 1
+          test "$(grep -E '^libffi v' <<<"${workspace_tree}" | awk '{print $2}' | sort -u | wc -l)" -eq 1
+          test "$(grep -E '^libffi-sys v' <<<"${workspace_tree}" | awk '{print $2}' | sort -u | wc -l)" -eq 1
+          grep -q '^libloading v0.8.9$' <<<"${workspace_tree}"
+
+          # Native binaries have node:ffi enabled by default.
+          grep -q '^vaeljs-ffi v' <<<"$(cargo tree --locked -p vaeljs --prefix none)"
+          grep -q '^vaeljs-ffi v' <<<"$(cargo tree --locked -p vaeljs-lite --prefix none)"
+
           native_tree=$(cargo tree --locked -p vaeljs --features native-addons --prefix none)
           grep -q '^vaeljs-napi v' <<<"${native_tree}"
           if grep -Eq "^(${QUICKJS_PACKAGES}) v" <<<"${native_tree}"; then
@@ -620,9 +644,12 @@ jobs:
             exit 1
           fi
           test "$(grep -E '^v8 v' <<<"${native_tree}" | awk '{print $2}' | sort -u | wc -l)" -eq 1
+
+          # wasm32 excludes Node-API and native FFI entirely.
           wasm_tree=$(cargo tree --locked --manifest-path vaeljs-playground-wasm/Cargo.toml -e normal --target wasm32-unknown-unknown --prefix none)
-          if grep -q '^vaeljs-napi v' <<<"${wasm_tree}"; then
-            echo "ERROR: playground Wasm graph contains Node-API code" >&2
+          if grep -Eq '^(vaeljs-napi|vaeljs-ffi|libloading|libffi|libffi-sys) v' <<<"${wasm_tree}"; then
+            echo "ERROR: playground Wasm graph contains Node-API or native FFI" >&2
+            grep -E '^(vaeljs-napi|vaeljs-ffi|libloading|libffi|libffi-sys) v' <<<"${wasm_tree}" >&2
             exit 1
           fi
 
@@ -631,11 +658,14 @@ jobs:
           set -euo pipefail
           # Lite links the forked QuickJS crates by design; the separate check
           # below only rejects mixing stock and forked QuickJS sys crates.
-          forbidden="^(deno_core|deno_v8|v8|tokio|hyper|tar|vaeljs-messaging-core|vaeljs-lsp|vaeljs-napi|libloading) v"
+          # `libloading`/`libffi` are allowed in the default native graph via
+          # `vaeljs-ffi`; they must disappear without the node-ffi feature.
+          forbidden="^(deno_core|deno_v8|v8|tokio|hyper|tar|vaeljs-messaging-core|vaeljs-lsp|vaeljs-napi) v"
+          ffi_forbidden="^(vaeljs-ffi|libloading|libffi|libffi-sys) v"
           for pkg in vaeljs-lite vaeljs-lite-core; do
             lite_tree=$(cargo tree --locked -p "${pkg}" --prefix none)
             if grep -Eq "${forbidden}" <<<"${lite_tree}"; then
-              echo "ERROR: ${pkg} graph unexpectedly contains V8, deno_core, tokio, hyper, tar, vaeljs-messaging-core, vaeljs-lsp, vaeljs-napi, or libloading" >&2
+              echo "ERROR: ${pkg} graph unexpectedly contains V8, deno_core, tokio, hyper, tar, vaeljs-messaging-core, vaeljs-lsp, or vaeljs-napi" >&2
               grep -E "${forbidden}" <<<"${lite_tree}" >&2
               exit 1
             fi
@@ -644,6 +674,16 @@ jobs:
               && grep -Eq '^vaeljs-quickjs-sys v' <<<"${lite_tree}"; then
               echo "ERROR: ${pkg} graph mixes stock and forked QuickJS sys crates" >&2
               grep -E '^(rquickjs-sys|vaeljs-quickjs-sys) v' <<<"${lite_tree}" >&2
+              exit 1
+            fi
+          done
+
+          for features in "--no-default-features" "--no-default-features --features node-compat"; do
+            # shellcheck disable=SC2086
+            lite_tree=$(cargo tree --locked -e normal -p vaeljs-lite-core ${features} --prefix none)
+            if grep -Eq "${ffi_forbidden}" <<<"${lite_tree}"; then
+              echo "ERROR: vaeljs-lite-core ${features} graph contains native FFI" >&2
+              grep -E "${ffi_forbidden}" <<<"${lite_tree}" >&2
               exit 1
             fi
           done

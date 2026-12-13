@@ -247,6 +247,7 @@ const nodeList = [
     "node:test",
     "node:test/reporters",
     "node:sea",
+    ...(process.getBuiltinModule("node:ffi") ? ["node:ffi"] : []),
     "node:repl",
     "node:worker_threads",
     "node:zlib",

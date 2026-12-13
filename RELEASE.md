@@ -59,11 +59,12 @@ build, and versioned dev-dependencies):
 | 9 | `vaeljs-remote` | `vaeljs-remote/` | `vaeljs-manifest` | — |
 | 10 | `vaeljs-lsp` | `vaeljs-lsp/` | `vaeljs-dts`, `vaeljs-manifest`, `vaeljs-module-policy`, `vaeljs-node-core` | — |
 | 11 | `vaeljs-npm` | `vaeljs-npm/` | `vaeljs-manifest`, `vaeljs-module-policy`, `vaeljs-remote` | — |
-| 12 | `vaeljs-lite-core` | `vaeljs-lite-core/` | `vaeljs-builtins`, `vaeljs-manifest`, `vaeljs-module-policy`, `vaeljs-node-core`, `vaeljs-npm`, `vaeljs-remote`, `vaeljs-std` | `vaeljs-dts` |
-| 13 | `vaeljs-lite` | `vaeljs-lite/` | `vaeljs-dts`, `vaeljs-lite-core`, `vaeljs-manifest`, `vaeljs-module-policy` | `vaeljs-lite-core`, `vaeljs-npm` |
-| 14 | `vaeljs-napi` | `vaeljs-napi/` | — | — |
-| 15 | `vaeljs-core` | `vaeljs-core/` | `vaeljs-builtins`, `vaeljs-dbapi`, `vaeljs-manifest`, `vaeljs-messaging-core`, `vaeljs-module-policy`, `vaeljs-napi` (optional), `vaeljs-node-core`, `vaeljs-npm`, `vaeljs-remote`, `vaeljs-std` | `vaeljs-dts` |
-| 16 | `vaeljs` | `vaeljs/` | `vaeljs-core`, `vaeljs-dbapi`, `vaeljs-dts`, `vaeljs-lsp`, `vaeljs-manifest`, `vaeljs-module-policy`, `vaeljs-napi` (optional) | `vaeljs-core`, `vaeljs-npm` |
+| 12 | `vaeljs-ffi` | `vaeljs-ffi/` | — | — |
+| 13 | `vaeljs-lite-core` | `vaeljs-lite-core/` | `vaeljs-builtins`, `vaeljs-ffi` (optional), `vaeljs-manifest`, `vaeljs-module-policy`, `vaeljs-node-core`, `vaeljs-npm`, `vaeljs-remote`, `vaeljs-std` | `vaeljs-dts` |
+| 14 | `vaeljs-lite` | `vaeljs-lite/` | `vaeljs-dts`, `vaeljs-lite-core`, `vaeljs-manifest`, `vaeljs-module-policy` | `vaeljs-lite-core`, `vaeljs-npm` |
+| 15 | `vaeljs-napi` | `vaeljs-napi/` | — | — |
+| 16 | `vaeljs-core` | `vaeljs-core/` | `vaeljs-builtins`, `vaeljs-dbapi`, `vaeljs-ffi` (optional), `vaeljs-manifest`, `vaeljs-messaging-core`, `vaeljs-module-policy`, `vaeljs-napi` (optional), `vaeljs-node-core`, `vaeljs-npm`, `vaeljs-remote`, `vaeljs-std` | `vaeljs-dts` |
+| 17 | `vaeljs` | `vaeljs/` | `vaeljs-core`, `vaeljs-dbapi`, `vaeljs-dts`, `vaeljs-lsp`, `vaeljs-manifest`, `vaeljs-module-policy`, `vaeljs-napi` (optional) | `vaeljs-core`, `vaeljs-npm` |
 
 Verify topological order and dry-run packaging before any release:
 
@@ -109,11 +110,11 @@ tagged checkout:
    - crates.io enforces two distinct rate-limit tiers:
      1. **Brand-new crates** (first-time publish, `HTTP 404` on
         `GET /api/v1/crates/<crate>`): burst of **5** new crates, then **1 new
-        crate every 10 minutes (600s)** (~110 minutes total for all 16
+        crate every 10 minutes (600s)** (~110 minutes total for all 17
         brand-new crates).
      2. **Existing crate versions** (`HTTP 200` on
         `GET /api/v1/crates/<crate>`): burst of **30** versions, then **1
-        version every 1 minute (60s)**, so all 16 crates in subsequent
+        version every 1 minute (60s)**, so all 17 crates in subsequent
         releases fit within the 30-crate burst and publish without the
         10-minute cooldown.
    - After confirming `<crate>/<version>` is not already published (`HTTP 200`),
@@ -151,8 +152,8 @@ tagged checkout:
 
 ## 4. Configuring Trusted Publishing (OIDC)
 
-Once all 16 crates exist on crates.io, configure Trusted Publishing for **every
-one of the 16 crates** under *Settings -> Trusted Publishing -> GitHub*:
+Once all 17 crates exist on crates.io, configure Trusted Publishing for **every
+one of the 17 crates** under *Settings -> Trusted Publishing -> GitHub*:
 
 - **Repository owner:** `neotales`
 - **Repository name:** `vaeljs`
@@ -164,9 +165,9 @@ one of the 16 crates** under *Settings -> Trusted Publishing -> GitHub*:
 > `.github/workflows/publish-crates.yml` intentionally omits `environment:` on the
 > `publish` job so both sides have an empty environment.
 
-After verifying Trusted Publishing across all 16 crates:
+After verifying Trusted Publishing across all 17 crates:
 
-1. Switch all 16 crates on crates.io to **Trusted Publishing Only** mode (disables
+1. Switch all 17 crates on crates.io to **Trusted Publishing Only** mode (disables
    long-lived API tokens).
 2. Revoke and delete the temporary `CARGO_REGISTRY_TOKEN` used for the initial
    manual bootstrap.
@@ -242,8 +243,8 @@ Pushing `vX.Y.Z` triggers **both**:
   the immutable GitHub Release.
 - [`.github/workflows/publish-crates.yml`](.github/workflows/publish-crates.yml) —
   runs preflight checks, verifies `github.ref_name == "vX.Y.Z"`, exchanges an
-  OIDC token via `rust-lang/crates-io-auth-action`, and publishes all 16 crates
-  in topological order. Because all 16 crates already exist after initial
+  OIDC token via `rust-lang/crates-io-auth-action`, and publishes all 17 crates
+  in topological order. Because all 17 crates already exist after initial
   bootstrap, `eng/publish-crates.sh` automatically skips the 10-minute
   brand-new crate cooldown on subsequent tag-driven releases.
 
@@ -300,7 +301,7 @@ until both pointers move.
   `https://crates.io/api/v1/crates/<crate>/<version>`; HTTP `200` skips the crate.
 - If a race or retry hits `"already uploaded"`, it treats that crate as done and
   continues to the next crate.
-- To resume manually from a specific crate in the 16-crate list (add
+- To resume manually from a specific crate in the 17-crate list (add
   `--new-crate-burst 0` if continuing immediately after a prior brand-new crate
   burst was exhausted, or `--max-crates <n>` to cap the batch):
   ```bash
@@ -319,7 +320,7 @@ until both pointers move.
   scripts, or logs, and never pass `--token` on the CLI (`CARGO_REGISTRY_TOKEN`
   is read from the environment only).
 - **Never add an `environment:` key** to `publish-crates.yml`'s `publish` job
-  unless all 16 crates on crates.io are updated to require that exact environment.
+  unless all 17 crates on crates.io are updated to require that exact environment.
 - **Never grant `contents: write`** to `publish-crates.yml` (`publish` requires
   only `id-token: write` and `contents: read`).
 - **When the npm types publish workflow is restored, keep its `publish` job locked

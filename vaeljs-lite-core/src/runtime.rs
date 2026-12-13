@@ -697,6 +697,7 @@ pub struct RuntimeOptions {
     #[cfg(feature = "npm")]
     npm: NpmOptions,
     node_compat: bool,
+    allow_ffi: Option<bool>,
     #[cfg(feature = "node-compat")]
     sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
     node_globals: bool,
@@ -780,6 +781,7 @@ impl RuntimeOptions {
             #[cfg(feature = "npm")]
             npm: NpmOptions::default(),
             node_compat: true,
+            allow_ffi: None,
             #[cfg(feature = "node-compat")]
             sea_assets: None,
             node_globals: false,
@@ -1044,6 +1046,18 @@ impl RuntimeOptions {
     /// the `node-compat` Cargo feature is compiled in.
     pub fn with_node_compat(mut self, enabled: bool) -> Self {
         self.node_compat = enabled;
+        self
+    }
+
+    /// Authorizes native `node:ffi` calls.
+    ///
+    /// Native FFI is enabled by default for local-only runtimes and denied when
+    /// remote module loading is configured. Passing `false` makes every
+    /// `node:ffi` entry point throw `ERR_ACCESS_DENIED`. This is a runtime
+    /// capability decision, not a sandbox.
+    #[must_use = "RuntimeOptions is a builder; use the returned value"]
+    pub fn with_allow_ffi(mut self, allowed: bool) -> Self {
+        self.allow_ffi = Some(allowed);
         self
     }
 
@@ -1497,6 +1511,16 @@ impl Runtime {
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         let worker_termination =
             Rc::new(std::cell::RefCell::new(options.worker_termination.clone()));
+        let ffi_allowed = {
+            #[cfg(feature = "remote")]
+            {
+                options.allow_ffi.unwrap_or(options.remote.is_none())
+            }
+            #[cfg(not(feature = "remote"))]
+            {
+                options.allow_ffi.unwrap_or(true)
+            }
+        };
         #[cfg(feature = "remote")]
         let (remote_state, remote_cache_dir) = {
             let cache_dir = options
@@ -1525,6 +1549,7 @@ impl Runtime {
             #[cfg(feature = "npm")]
             options.npm,
             options.node_compat,
+            ffi_allowed,
             #[cfg(feature = "node-compat")]
             options.sea_assets,
             options.node_globals,
@@ -1661,6 +1686,16 @@ impl Runtime {
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         let worker_termination =
             Rc::new(std::cell::RefCell::new(options.worker_termination.clone()));
+        let ffi_allowed = {
+            #[cfg(feature = "remote")]
+            {
+                options.allow_ffi.unwrap_or(options.remote.is_none())
+            }
+            #[cfg(not(feature = "remote"))]
+            {
+                options.allow_ffi.unwrap_or(true)
+            }
+        };
         let remote_cache_dir = options
             .remote
             .as_ref()
@@ -1683,6 +1718,7 @@ impl Runtime {
             #[cfg(feature = "npm")]
             options.npm,
             options.node_compat,
+            ffi_allowed,
             #[cfg(feature = "node-compat")]
             options.sea_assets,
             options.node_globals,
@@ -1746,6 +1782,7 @@ impl Runtime {
         #[cfg(feature = "remote")] remote_cache_dir: Option<PathBuf>,
         #[cfg(feature = "npm")] npm_options: NpmOptions,
         node_compat: bool,
+        ffi_allowed: bool,
         #[cfg(feature = "node-compat")] sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
         node_globals: bool,
         script_argv: Option<Vec<String>>,
@@ -1800,6 +1837,8 @@ impl Runtime {
         validate_host_modules(&host_modules, crate::vael::active_specifiers(in_virtual_fs))?;
         let host_table = crate::loader::HostModuleTable::from_modules(&host_modules);
         let node_compat = node_compat && !in_virtual_fs;
+        #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
+        let _ = ffi_allowed;
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         let allow_web_crypto = !blocked_builtins.iter().any(|name| name == "vael:crypto");
         #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
@@ -2150,6 +2189,7 @@ impl Runtime {
                         memory_limit,
                         allow_web_crypto,
                         sea_assets.clone(),
+                        ffi_allowed,
                         {
                             #[cfg(not(target_arch = "wasm32"))]
                             {
