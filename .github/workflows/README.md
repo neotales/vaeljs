@@ -200,7 +200,7 @@ Jobs:
     - `vjs-lite-<tag>.cdx.json`: generated via `eng/generate-lite-sbom-ws.py prepare`
       and `verify --platform x86_64-unknown-linux-gnu` in an isolated temporary
       workspace excluding `vaeljs`, `vaeljs-core`, `vaeljs-dbapi`, `vaeljs-lsp`,
-      and `vaeljs-messaging-core` (with `vaeljs-dbapi` staged under `workspace.exclude`
+      `vaeljs-messaging-core`, and `vaeljs-napi` (with `vaeljs-dbapi` staged under `workspace.exclude`
       with materialized manifest fields so `vaeljs-lite-core`'s off-by-default
       optional `vael-db` path dependency resolves without activating) using the
       exact pinned `Cargo.lock`, including the published QuickJS fork crates.

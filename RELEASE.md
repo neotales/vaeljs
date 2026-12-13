@@ -61,9 +61,9 @@ build, and versioned dev-dependencies):
 | 11 | `vaeljs-npm` | `vaeljs-npm/` | `vaeljs-manifest`, `vaeljs-module-policy`, `vaeljs-remote` | — |
 | 12 | `vaeljs-lite-core` | `vaeljs-lite-core/` | `vaeljs-builtins`, `vaeljs-manifest`, `vaeljs-module-policy`, `vaeljs-node-core`, `vaeljs-npm`, `vaeljs-remote`, `vaeljs-std` | `vaeljs-dts` |
 | 13 | `vaeljs-lite` | `vaeljs-lite/` | `vaeljs-dts`, `vaeljs-lite-core`, `vaeljs-manifest`, `vaeljs-module-policy` | `vaeljs-lite-core`, `vaeljs-npm` |
-| 14 | `vaeljs-core` | `vaeljs-core/` | `vaeljs-builtins`, `vaeljs-dbapi`, `vaeljs-manifest`, `vaeljs-messaging-core`, `vaeljs-module-policy`, `vaeljs-node-core`, `vaeljs-npm`, `vaeljs-remote`, `vaeljs-std` | `vaeljs-dts` |
-| 15 | `vaeljs-napi` | `vaeljs-napi/` | — | — |
-| 16 | `vaeljs` | `vaeljs/` | `vaeljs-core`, `vaeljs-dbapi`, `vaeljs-dts`, `vaeljs-lsp`, `vaeljs-manifest`, `vaeljs-module-policy` | `vaeljs-core`, `vaeljs-npm` |
+| 14 | `vaeljs-napi` | `vaeljs-napi/` | — | — |
+| 15 | `vaeljs-core` | `vaeljs-core/` | `vaeljs-builtins`, `vaeljs-dbapi`, `vaeljs-manifest`, `vaeljs-messaging-core`, `vaeljs-module-policy`, `vaeljs-napi` (optional), `vaeljs-node-core`, `vaeljs-npm`, `vaeljs-remote`, `vaeljs-std` | `vaeljs-dts` |
+| 16 | `vaeljs` | `vaeljs/` | `vaeljs-core`, `vaeljs-dbapi`, `vaeljs-dts`, `vaeljs-lsp`, `vaeljs-manifest`, `vaeljs-module-policy`, `vaeljs-napi` (optional) | `vaeljs-core`, `vaeljs-npm` |
 
 Verify topological order and dry-run packaging before any release:
 

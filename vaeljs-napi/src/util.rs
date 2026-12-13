@@ -286,6 +286,9 @@ pub(crate) fn napi_allows_pending_exception(name: &str) -> bool {
             | "napi_close_escapable_handle_scope"
             | "napi_close_callback_scope"
             | "napi_async_destroy"
+            | "napi_delete_reference"
+            | "napi_reference_unref"
+            | "napi_remove_env_cleanup_hook"
     )
 }
 

@@ -812,23 +812,66 @@ fn is_symlink_or_reparse(metadata: &std::fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
-/// Script-name schemes that must never load a native addon, even under
-/// `--allow-native`. Local entrypoints use `file:` URLs or VaelJS bootstrap
-/// names; remote packages and `node:vm` scripts do not.
-fn is_external_script_name(name: &str) -> bool {
-    const SCHEMES: [&str; 9] = [
-        "npm:",
-        "jsr:",
-        "github-pkg:",
-        "https:",
-        "http:",
-        "gh:",
-        "github:",
-        "vael-vm:",
-        "data:",
-    ];
-    let name = name.trim_start();
-    SCHEMES.iter().any(|scheme| name.starts_with(scheme))
+/// Script-name prefixes of internal runtime frames.
+///
+/// These frames are skipped while walking the stack, but they never count as
+/// the trusted local caller that authorizes a native load.
+fn is_internal_script_name(name: &str) -> bool {
+    name.starts_with("<vaeljs:") || name.starts_with("ext:") || name.starts_with("node:")
+}
+
+/// Returns whether a trusted local script frame called into the native loader.
+///
+/// This is a strict positive allowlist, not a scheme blocklist. Every frame
+/// must be a known internal runtime frame, a nameless V8 API callback from an
+/// internal bootstrap (skipped, never counted), or a `file://` script, and at
+/// least one `file://` frame must be present. Wasm, eval (`eval`, `new
+/// Function`, and CJS module bodies), remote packages, `node:vm` scripts, and
+/// unknown origins all fail closed. A truncated stack cannot prove the caller,
+/// so a full 64-frame capture is denied too.
+///
+/// Requiring a local frame closes deferred dispatch: `queueMicrotask`,
+/// `setTimeout`, and `process.nextTick` callbacks created in `npm://` or
+/// `node:vm` run with no `file://` frame in the stack.
+fn native_call_is_local(scope: &mut v8::PinScope<'_, '_>) -> bool {
+    const MAX_FRAMES: usize = 64;
+    let Some(trace) = v8::StackTrace::current_stack_trace(scope, MAX_FRAMES) else {
+        return false;
+    };
+    // A full capture may have been truncated, so the omitted frames are
+    // unknown and the walk cannot prove provenance.
+    if trace.get_frame_count() >= MAX_FRAMES {
+        return false;
+    }
+    let mut saw_trusted_local = false;
+    for index in 0..trace.get_frame_count() {
+        let Some(frame) = trace.get_frame(scope, index) else {
+            return false;
+        };
+        if frame.is_wasm() || frame.is_eval() {
+            return false;
+        }
+        // `get_script_name` reads native frame metadata; it does not honor
+        // `//# sourceURL=`. Frames without a script name are V8 API callbacks
+        // from internal bootstraps (for example `Module._extensions[".node"]`):
+        // they are skipped but never counted as the trusted local caller.
+        let Some(script) = frame.get_script_name(scope) else {
+            continue;
+        };
+        let name = script.to_rust_string_lossy(scope);
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if is_internal_script_name(name) {
+            continue;
+        }
+        if !name.starts_with("file://") {
+            return false;
+        }
+        saw_trusted_local = true;
+    }
+    saw_trusted_local
 }
 
 /// Verifies `requested` is a local `.node` regular file inside the optional
@@ -1013,24 +1056,11 @@ fn op_vael_native_open<'s>(
             napi.local_cjs_root.clone(),
         )
     };
-    // Native loading is a local-file grant. Remote package (`npm:`, `jsr:`,
-    // `https:`) and `node:vm` frames execute in this same process, so refuse
-    // the load when any caller frame is external. `get_script_name` reads
-    // native frame metadata and does not honor `//# sourceURL=`.
-    let Some(trace) = v8::StackTrace::current_stack_trace(scope, 64) else {
+    // Native loading is a local-file grant. Only a trusted local `file://`
+    // frame may reach it: remote packages, `node:vm` scripts, eval, and
+    // deferred callbacks that lost their local frame all fail closed.
+    if !native_call_is_local(scope) {
         return Err(LoadError::Denied);
-    };
-    let frame_count = trace.get_frame_count().min(64);
-    for index in 0..frame_count {
-        let Some(frame) = trace.get_frame(scope, index) else {
-            continue;
-        };
-        let Some(script) = frame.get_script_name(scope) else {
-            continue;
-        };
-        if is_external_script_name(&script.to_rust_string_lossy(scope)) {
-            return Err(LoadError::Denied);
-        }
     }
     let addon = open_verified_addon(Path::new(filename), local_cjs_root.as_deref())?;
     let init = image(addon)?;
