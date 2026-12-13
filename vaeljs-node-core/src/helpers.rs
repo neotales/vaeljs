@@ -194,6 +194,7 @@ macro_rules! build_node_compat_factory {
             if (!prefixed && nodeBuiltinNeedsPrefix(specifier)) return undefined;
             const key = prefixed ? specifier : "node:" + specifier;
             if (!reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [result, key])) return undefined;
+            if (isBlockedNodeBuiltin(key)) return undefined;
             return result[key];
         };
     }
@@ -639,6 +640,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         const prefixed = reflectApplyIntrinsic(startsWithIntrinsic, specifier, ["node:"]);
         if (!prefixed && nodeBuiltinNeedsPrefix(specifier)) return undefined;
         const key = prefixed ? specifier : "node:" + specifier;
+        if (isBlockedNodeBuiltin(key)) return undefined;
         if (reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [coreModules, key])) {
             return coreModules[key];
         }
@@ -940,7 +942,7 @@ const LAZY_GROUP_HTTP2_SOURCE: &str = lazy_group_factory!(
 
 /// Returns the static factory source for a lazy `node:*` module group, or
 /// `None` if `group` is unknown or disabled for the requested engine.
-pub fn lazy_node_group_source(group: &str, _is_v8: bool) -> Option<&'static str> {
+pub fn lazy_node_group_source(group: &str, is_v8: bool) -> Option<&'static str> {
     match group {
         "stream" => Some(LAZY_GROUP_STREAM_SOURCE),
         "fs" => Some(LAZY_GROUP_FS_SOURCE),

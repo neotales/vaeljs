@@ -158,6 +158,8 @@ pub(crate) struct NodeOpError {
     class: &'static str,
     code: Option<&'static str>,
     message: String,
+    errcode: Option<i32>,
+    errstr: Option<String>,
 }
 
 impl NodeOpError {
@@ -170,7 +172,15 @@ impl NodeOpError {
             class,
             code,
             message: message.into(),
+            errcode: None,
+            errstr: None,
         }
+    }
+
+    pub(crate) fn with_sqlite(mut self, errcode: Option<i32>, errstr: Option<String>) -> Self {
+        self.errcode = errcode;
+        self.errstr = errstr;
+        self
     }
 
     fn type_err(message: impl Into<String>) -> Self {
@@ -243,13 +253,26 @@ impl JsErrorClass for NodeOpError {
     }
 
     fn get_additional_properties(&self) -> AdditionalProperties {
-        match self.code {
-            Some(code) => Box::new(std::iter::once((
+        let mut properties: Vec<(Cow<'static, str>, PropertyValue)> = Vec::new();
+        if let Some(code) = self.code {
+            properties.push((
                 Cow::Borrowed("code"),
                 PropertyValue::String(Cow::Borrowed(code)),
-            ))),
-            None => Box::new(std::iter::empty()),
+            ));
         }
+        if let Some(errcode) = self.errcode {
+            properties.push((
+                Cow::Borrowed("errcode"),
+                PropertyValue::Number(f64::from(errcode)),
+            ));
+        }
+        if let Some(errstr) = &self.errstr {
+            properties.push((
+                Cow::Borrowed("errstr"),
+                PropertyValue::String(Cow::Owned(errstr.clone())),
+            ));
+        }
+        Box::new(properties.into_iter())
     }
 
     fn get_ref(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
@@ -6818,6 +6841,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
 
     const host = {{
         isV8: true,
+        blockedBuiltins: globalThis.__vaelBlockedBuiltins ?? null,
         nodeTestManaged: ops.op_node_test_managed,
         nodeTestOnEntryDone: ops.op_node_test_on_entry_done,
         nodeTestRegister: ((vael, options) => (name, fn) =>
@@ -7379,9 +7403,21 @@ pub(crate) fn install(
         .borrow_mut()
         .put(SeaRuntimeState::new(sea_assets));
     let allow_web_crypto = !blocked_builtins.iter().any(|name| name == "vael:crypto");
+    let blocked_json =
+        serde_json::to_string(blocked_builtins).map_err(|error| error.to_string())?;
+    js.execute_script(
+        "<vaeljs:blocked-builtins>",
+        format!("globalThis.__vaelBlockedBuiltins = {blocked_json};"),
+    )
+    .map_err(|error| error.to_string())?;
     let modules_val = js
         .execute_script("<vaeljs:node>", build_v8_node_bootstrap(allow_web_crypto))
         .map_err(|err| err.to_string())?;
+    js.execute_script(
+        "<vaeljs:blocked-builtins-cleanup>",
+        "delete globalThis.__vaelBlockedBuiltins;",
+    )
+    .map_err(|error| error.to_string())?;
 
     {
         let context = js.main_context();

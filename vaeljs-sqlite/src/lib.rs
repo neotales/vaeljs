@@ -82,6 +82,9 @@ pub enum ErrorKind {
     OutOfRange,
     /// The database or statement is in the wrong state (`ERR_INVALID_STATE`).
     InvalidState,
+    /// The operation is not permitted by the connection's security policy
+    /// (`ERR_ACCESS_DENIED`).
+    AccessDenied,
     /// A JavaScript callback raised or returned an invalid value.
     Callback,
 }
@@ -91,6 +94,8 @@ pub enum ErrorKind {
 pub struct Error {
     kind: ErrorKind,
     message: String,
+    errcode: Option<i32>,
+    errstr: Option<String>,
 }
 
 impl Error {
@@ -100,7 +105,17 @@ impl Error {
         Self {
             kind,
             message: message.into(),
+            errcode: None,
+            errstr: None,
         }
+    }
+
+    /// Attaches the SQLite primary/extended result code and its description.
+    #[must_use]
+    pub fn with_sqlite_code(mut self, code: i32, description: impl Into<String>) -> Self {
+        self.errcode = Some(code);
+        self.errstr = Some(description.into());
+        self
     }
 
     /// Returns the error category.
@@ -114,6 +129,18 @@ impl Error {
     pub fn message(&self) -> &str {
         &self.message
     }
+
+    /// Returns the SQLite extended result code, when this is a SQLite failure.
+    #[must_use]
+    pub fn errcode(&self) -> Option<i32> {
+        self.errcode
+    }
+
+    /// Returns the SQLite result-code description, when available.
+    #[must_use]
+    pub fn errstr(&self) -> Option<&str> {
+        self.errstr.as_deref()
+    }
 }
 
 impl std::fmt::Display for Error {
@@ -126,12 +153,19 @@ impl std::error::Error for Error {}
 
 impl From<rusqlite::Error> for Error {
     fn from(error: rusqlite::Error) -> Self {
+        let mut sqlite_code = None;
         let message = match &error {
             rusqlite::Error::SqliteFailure(code, Some(message)) if !message.is_empty() => {
+                sqlite_code = Some(code.extended_code);
                 message.clone()
             }
             rusqlite::Error::SqliteFailure(code, _) if code.extended_code == ffi::SQLITE_AUTH => {
+                sqlite_code = Some(code.extended_code);
                 "not authorized".to_owned()
+            }
+            rusqlite::Error::SqliteFailure(code, _) => {
+                sqlite_code = Some(code.extended_code);
+                sqlite_errstr(code.extended_code)
             }
             rusqlite::Error::InvalidParameterName(name) => {
                 format!("Unknown named parameter '{name}'")
@@ -141,7 +175,27 @@ impl From<rusqlite::Error> for Error {
             }
             other => other.to_string(),
         };
-        Self::new(ErrorKind::Sqlite, message)
+        let mut converted = Self::new(ErrorKind::Sqlite, message);
+        if let Some(code) = sqlite_code {
+            converted.errcode = Some(code);
+            converted.errstr = Some(sqlite_errstr(code));
+        }
+        converted
+    }
+}
+
+/// Returns SQLite's English description for a result code.
+fn sqlite_errstr(code: i32) -> String {
+    // SAFETY: `sqlite3_errstr` returns a pointer to a static NUL-terminated
+    // string for any result code.
+    unsafe {
+        let pointer = ffi::sqlite3_errstr(code);
+        if pointer.is_null() {
+            return String::new();
+        }
+        std::ffi::CStr::from_ptr(pointer)
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -283,6 +337,10 @@ pub struct Bindings {
     pub big_ints: bool,
     /// Ignore named parameters that the statement does not use.
     pub allow_unknown: bool,
+    /// Statement-owner identifier. Distinct `StatementSync` instances with
+    /// identical SQL use distinct prepared-statement cache entries so their
+    /// statistics never alias. Zero means "no owner".
+    pub instance: u64,
 }
 
 /// Statement operation requested by JavaScript.
@@ -413,6 +471,7 @@ fn set_callback_error(slot: &CallbackError, message: String) {
 pub struct Connection {
     conn: SqliteConnection,
     path: String,
+    read_only: bool,
     memory_only: bool,
     ceilings: Limits,
     progress: Arc<AtomicUsize>,
@@ -428,14 +487,27 @@ struct ScalarAdapter {
 
 fn read_function_args(context: &FunctionContext<'_>) -> rusqlite::Result<Vec<SqlValue>> {
     let mut args = Vec::with_capacity(context.len());
+    let mut budget = MAX_BYTES;
     for index in 0..context.len() {
-        args.push(match context.get_raw(index) {
+        let value = match context.get_raw(index) {
             ValueRef::Null => SqlValue::Null,
             ValueRef::Integer(value) => SqlValue::Integer(value),
             ValueRef::Real(value) => SqlValue::Real(value),
             ValueRef::Text(bytes) => SqlValue::Text(String::from_utf8_lossy(bytes).into_owned()),
             ValueRef::Blob(bytes) => SqlValue::Blob(bytes.to_vec()),
-        });
+        };
+        let size = match &value {
+            SqlValue::Text(text) => text.len(),
+            SqlValue::Blob(bytes) => bytes.len(),
+            _ => 0,
+        };
+        budget = budget.checked_sub(24 + size).ok_or_else(|| {
+            rusqlite::Error::SqliteFailure(
+                ffi::Error::new(ffi::SQLITE_TOOBIG),
+                Some("SQLite function arguments exceed 32 MiB".to_owned()),
+            )
+        })?;
+        args.push(value);
     }
     Ok(args)
 }
@@ -494,16 +566,30 @@ impl Aggregate<SqlValue, SqlValue> for AggregateAdapter {
         _: &mut FunctionContext<'_>,
         accumulator: Option<SqlValue>,
     ) -> rusqlite::Result<SqlValue> {
+        let accumulator = match accumulator {
+            Some(value) => value,
+            None => self
+                .callback
+                .start()
+                .map_err(|message| user_function_error(Arc::clone(&self.error), message))?,
+        };
         self.callback
-            .result(accumulator.unwrap_or(SqlValue::Null))
+            .result(accumulator)
             .map_err(|message| user_function_error(Arc::clone(&self.error), message))
     }
 }
 
 impl WindowAggregate<SqlValue, SqlValue> for AggregateAdapter {
     fn value(&self, accumulator: Option<&mut SqlValue>) -> rusqlite::Result<SqlValue> {
+        let value = match accumulator {
+            Some(value) => value.clone(),
+            None => self
+                .callback
+                .start()
+                .map_err(|message| user_function_error(Arc::clone(&self.error), message))?,
+        };
         self.callback
-            .result(accumulator.cloned().unwrap_or(SqlValue::Null))
+            .result(value)
             .map_err(|message| user_function_error(Arc::clone(&self.error), message))
     }
 
@@ -545,6 +631,12 @@ impl Connection {
                 "SQLite resource limit exceeded",
             ));
         }
+        if options.memory_only && !options.defensive {
+            return Err(Error::new(
+                ErrorKind::AccessDenied,
+                "defensive mode cannot be disabled while SQLite filesystem access is disabled",
+            ));
+        }
         let access = if options.read_only {
             OpenFlags::SQLITE_OPEN_READ_ONLY
         } else {
@@ -552,12 +644,29 @@ impl Connection {
         };
         let mut conn = SqliteConnection::open_with_flags(path, access)?;
         conn.busy_timeout(Duration::from_millis(u64::from(options.timeout_ms)))?;
+        // Extension loading is never permitted, regardless of the SQLite
+        // compile-time `SQLITE_ENABLE_LOAD_EXTENSION` default.
+        // SAFETY: the handle is live; `sqlite3_enable_load_extension` only
+        // flips the connection's load-extension flags.
+        unsafe {
+            ffi::sqlite3_enable_load_extension(conn.handle(), 0);
+        }
         for (flag, enabled) in [
             (DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, options.foreign_keys),
             (DbConfig::SQLITE_DBCONFIG_DQS_DDL, options.double_quotes),
             (DbConfig::SQLITE_DBCONFIG_DQS_DML, options.double_quotes),
             (DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false),
             (DbConfig::SQLITE_DBCONFIG_DEFENSIVE, options.defensive),
+            (DbConfig::SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER, false),
+        ] {
+            conn.set_db_config(flag, enabled)?;
+        }
+        // ATTACH cannot create or write database files. SQLite temporarily
+        // restores these flags inside `VACUUM`, whose transient attach of the
+        // empty filename remains allowed by the baseline authorizer.
+        for (flag, enabled) in [
+            (DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE, false),
+            (DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE, false),
         ] {
             conn.set_db_config(flag, enabled)?;
         }
@@ -569,12 +678,17 @@ impl Connection {
         let callback_error = callback_error_slot();
         install_limits(&conn, &options.limits, &ceilings)?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
+        // Detect malformed database pages early. This is connection-local
+        // hardening against corrupt images passed to `deserialize()`.
+        conn.pragma_update(None, "cell_size_check", "ON")?;
+        enforce_size_limit(&conn)?;
         conn.set_prepared_statement_cache_capacity(MAX_STATEMENTS);
 
+        let deny_attach = options.memory_only || options.read_only;
         let hook_slot = Arc::clone(&authorizer);
         let hook_error = Arc::clone(&callback_error);
         conn.authorizer(Some(move |context: AuthContext<'_>| {
-            authorize(&context, &hook_slot, &hook_error)
+            authorize(&context, &hook_slot, &hook_error, deny_attach)
         }))?;
 
         let progress = Arc::new(AtomicUsize::new(PROGRESS_BUDGET));
@@ -591,6 +705,7 @@ impl Connection {
         Ok(Self {
             conn,
             path: path.to_owned(),
+            read_only: options.read_only,
             memory_only: options.memory_only,
             ceilings,
             progress,
@@ -688,12 +803,24 @@ impl Connection {
 
         let mut cached;
         let mut uncached;
-        let statement = if source.len() <= 16 * 1024 {
+        let mut marker = String::new();
+        let statement = if kind == QueryKind::Prepare {
+            uncached = self.conn.prepare(source)?;
+            &mut uncached
+        } else if bindings.instance == 0 {
             cached = self.conn.prepare_cached(source)?;
             &mut cached
         } else {
-            uncached = self.conn.prepare(source)?;
-            &mut uncached
+            // A per-instance marker keeps identical SQL owned by distinct
+            // `StatementSync` objects in separate prepared-statement cache
+            // slots, so `stat()` counters never alias. The trailing comment is
+            // semantically inert to SQLite.
+            marker.push_str(source);
+            marker.push_str("\n/*vael-instance:");
+            marker.push_str(&bindings.instance.to_string());
+            marker.push_str("*/");
+            cached = self.conn.prepare_cached(&marker)?;
+            &mut cached
         };
         bind(statement, bindings)?;
         output.expanded = statement.expanded_sql();
@@ -762,7 +889,8 @@ impl Connection {
     }
 
     /// Returns a statement status counter, optionally resetting it.
-    pub fn stat(&mut self, sql: &str, counter: &str, reset: bool) -> Result<i64> {
+    pub fn stat(&mut self, sql: &str, counter: &str, reset: bool, instance: u64) -> Result<i64> {
+        self.prepare_reset(sql)?;
         let status = match counter {
             "fullscanStep" => StatementStatus::FullscanStep,
             "sort" => StatementStatus::Sort,
@@ -774,37 +902,56 @@ impl Connection {
             "filterHit" => StatementStatus::FilterHit,
             "memused" => StatementStatus::MemUsed,
             _ => {
+                self.finish_operation()?;
                 return Err(Error::new(
                     ErrorKind::InvalidArgValue,
                     "The \"counter\" argument is not a valid statistic name.",
                 ));
             }
         };
-        let statement = self.conn.prepare_cached(sql)?;
-        let value = if reset {
-            statement.reset_status(status)
-        } else {
-            statement.get_status(status)
-        };
-        Ok(i64::from(value))
+        let marker = statement_marker(sql, instance);
+        let result = (|| {
+            let statement = if marker.is_empty() {
+                self.conn.prepare_cached(sql)?
+            } else {
+                self.conn.prepare_cached(&marker)?
+            };
+            Ok::<_, Error>(i64::from(if reset {
+                statement.reset_status(status)
+            } else {
+                statement.get_status(status)
+            }))
+        })();
+        self.finish_operation()?;
+        result
     }
 
     /// Resets all resettable statement counters.
-    pub fn reset_stats(&mut self, sql: &str) -> Result<()> {
-        let statement = self.conn.prepare_cached(sql)?;
-        for status in [
-            StatementStatus::FullscanStep,
-            StatementStatus::Sort,
-            StatementStatus::AutoIndex,
-            StatementStatus::VmStep,
-            StatementStatus::RePrepare,
-            StatementStatus::Run,
-            StatementStatus::FilterMiss,
-            StatementStatus::FilterHit,
-        ] {
-            statement.reset_status(status);
-        }
-        Ok(())
+    pub fn reset_stats(&mut self, sql: &str, instance: u64) -> Result<()> {
+        self.prepare_reset(sql)?;
+        let marker = statement_marker(sql, instance);
+        let result = (|| {
+            let statement = if marker.is_empty() {
+                self.conn.prepare_cached(sql)?
+            } else {
+                self.conn.prepare_cached(&marker)?
+            };
+            for status in [
+                StatementStatus::FullscanStep,
+                StatementStatus::Sort,
+                StatementStatus::AutoIndex,
+                StatementStatus::VmStep,
+                StatementStatus::RePrepare,
+                StatementStatus::Run,
+                StatementStatus::FilterMiss,
+                StatementStatus::FilterHit,
+            ] {
+                statement.reset_status(status);
+            }
+            Ok::<_, Error>(())
+        })();
+        self.finish_operation()?;
+        result
     }
 
     /// Reads one connection limit.
@@ -824,7 +971,7 @@ impl Connection {
         let requested = value.unwrap_or(ceiling);
         if requested > i32::MAX as u64 {
             return Err(Error::new(
-                ErrorKind::InvalidArgType,
+                ErrorKind::OutOfRange,
                 "Limit value must be a non-negative integer or Infinity.",
             ));
         }
@@ -834,7 +981,17 @@ impl Connection {
     }
 
     /// Enables or disables the defensive configuration.
+    ///
+    /// Disabling defensive mode is rejected while the connection is limited to
+    /// memory-only access: without a filesystem sandbox the defensive
+    /// protections against schema and shadow-table corruption are mandatory.
     pub fn set_defensive(&mut self, active: bool) -> Result<()> {
+        if !active && self.memory_only {
+            return Err(Error::new(
+                ErrorKind::AccessDenied,
+                "defensive mode cannot be disabled while SQLite filesystem access is disabled",
+            ));
+        }
         self.conn
             .set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, active)?;
         Ok(())
@@ -842,6 +999,14 @@ impl Connection {
 
     /// Serializes a schema to a byte image.
     pub fn serialize(&mut self, database: &str) -> Result<Vec<u8>> {
+        if let Ok(mut slot) = self.authorizer.lock() {
+            slot.bypass = true;
+        }
+        let size_check = self.ensure_serialized_size(database);
+        if let Ok(mut slot) = self.authorizer.lock() {
+            slot.bypass = false;
+        }
+        size_check?;
         let data = self.conn.serialize(database)?;
         let bytes: &[u8] = &data;
         if bytes.len() > MAX_BYTES {
@@ -851,6 +1016,26 @@ impl Connection {
             ));
         }
         Ok(bytes.to_vec())
+    }
+
+    /// Returns the serialized byte size of a schema without allocating a copy.
+    fn ensure_serialized_size(&self, database: &str) -> Result<()> {
+        let pragma = format!(
+            "SELECT page_count * page_size FROM pragma_page_count({}), pragma_page_size({})",
+            sql_string_literal(database),
+            sql_string_literal(database)
+        );
+        let size: i64 = self
+            .conn
+            .query_row(&pragma, [], |row| row.get(0))
+            .unwrap_or(0);
+        if size > MAX_BYTES as i64 {
+            return Err(Error::new(
+                ErrorKind::OutOfRange,
+                "SQLite serialized image exceeds 32 MiB",
+            ));
+        }
+        Ok(())
     }
 
     /// Replaces a schema with a serialized byte image.
@@ -867,13 +1052,17 @@ impl Connection {
         if let Ok(mut slot) = self.authorizer.lock() {
             slot.bypass = true;
         }
-        let result =
-            self.conn
-                .deserialize_read_exact(database, Cursor::new(bytes), bytes.len(), false);
+        let result = self.conn.deserialize_read_exact(
+            database,
+            Cursor::new(bytes),
+            bytes.len(),
+            self.read_only,
+        );
         if let Ok(mut slot) = self.authorizer.lock() {
             slot.bypass = false;
         }
         result?;
+        enforce_size_limit(&self.conn)?;
         Ok(())
     }
 
@@ -959,13 +1148,19 @@ impl Connection {
         source_name: &str,
         target_name: &str,
         rate: i32,
-        mut progress: impl FnMut(u32, u32),
+        mut progress: impl FnMut(u32, u32) -> Result<()>,
     ) -> Result<u32> {
         if destination.is_empty() || destination.contains('\0') || destination.starts_with("file:")
         {
             return Err(Error::new(
                 ErrorKind::InvalidArgType,
                 "Expected a SQLite filesystem path or :memory:",
+            ));
+        }
+        if rate <= 0 {
+            return Err(Error::new(
+                ErrorKind::OutOfRange,
+                "The \"options.rate\" argument must be a positive integer.",
             ));
         }
         if self.memory_only && destination != ":memory:" {
@@ -981,6 +1176,8 @@ impl Connection {
         target.set_prepared_statement_cache_capacity(0);
         let backup = Backup::new_with_names(&self.conn, source_name, &mut target, target_name)?;
         let mut steps = 0usize;
+        let mut busy = 0usize;
+        let mut backoff = 0u32;
         loop {
             steps += 1;
             if steps > MAX_BACKUP_STEPS {
@@ -994,10 +1191,24 @@ impl Connection {
             progress(
                 u32::try_from(progress_state.pagecount).unwrap_or_default(),
                 u32::try_from(progress_state.remaining).unwrap_or_default(),
-            );
+            )?;
             match result {
                 StepResult::Done => break,
-                StepResult::More | StepResult::Busy | StepResult::Locked => {}
+                StepResult::More => {
+                    busy = 0;
+                    backoff = 0;
+                }
+                StepResult::Busy | StepResult::Locked => {
+                    busy += 1;
+                    if busy > 2_000 {
+                        return Err(Error::new(ErrorKind::Sqlite, "SQLite backup is busy"));
+                    }
+                    // Yield instead of spinning. Capped exponential backoff
+                    // keeps the total wait bounded while another connection
+                    // finishes its write.
+                    backoff = backoff.saturating_add(1).min(64);
+                    std::thread::sleep(Duration::from_micros(u64::from(500 + backoff * 250)));
+                }
                 _ => {}
             }
         }
@@ -1093,9 +1304,63 @@ fn install_limits(conn: &SqliteConnection, requested: &Limits, ceilings: &Limits
     ] {
         let ceiling = ceilings.ceiling(name).unwrap_or(0);
         let value = requested.ceiling(name).unwrap_or(ceiling).min(ceiling);
+        if value > i32::MAX as u64 {
+            return Err(Error::new(
+                ErrorKind::OutOfRange,
+                "Limit value must be a non-negative integer or Infinity.",
+            ));
+        }
         conn.set_limit(limit, value as i32)?;
     }
     Ok(())
+}
+
+/// Applies the per-connection maximum database size. In-memory and virtual
+/// databases may not support `SQLITE_FCNTL_SIZE_LIMIT`; that is not an error.
+fn enforce_size_limit(conn: &SqliteConnection) -> Result<()> {
+    let main = CString::new("main").expect("fixed schema name");
+    let mut limit: ffi::sqlite3_int64 = MAX_BYTES as ffi::sqlite3_int64;
+    // SAFETY: the handle is live and `main` is NUL-terminated. SQLite reads the
+    // 64-bit size limit from `limit` for the duration of the call.
+    let code = unsafe {
+        ffi::sqlite3_file_control(
+            conn.handle(),
+            main.as_ptr(),
+            ffi::SQLITE_FCNTL_SIZE_LIMIT,
+            (&raw mut limit).cast(),
+        )
+    };
+    if code == ffi::SQLITE_OK || code == ffi::SQLITE_NOTFOUND {
+        Ok(())
+    } else {
+        Err(Error::from(rusqlite::Error::SqliteFailure(
+            ffi::Error::new(code),
+            Some("SQLite size limit is unavailable".to_owned()),
+        )))
+    }
+}
+
+/// Returns the per-instance prepared-statement cache key suffix, or an empty
+/// string for the shared (instance-less) entry.
+fn statement_marker(sql: &str, instance: u64) -> String {
+    if instance == 0 {
+        return String::new();
+    }
+    format!("{sql}\n/*vael-instance:{instance}*/")
+}
+
+/// Escapes a string as a single-quoted SQL string literal.
+fn sql_string_literal(value: &str) -> String {
+    let mut literal = String::with_capacity(value.len() + 2);
+    literal.push('\'');
+    for character in value.chars() {
+        if character == '\'' {
+            literal.push('\'');
+        }
+        literal.push(character);
+    }
+    literal.push('\'');
+    literal
 }
 
 fn limit_by_name(name: &str) -> Option<SqliteLimit> {
@@ -1274,6 +1539,7 @@ fn authorize(
     context: &AuthContext<'_>,
     slot: &Arc<Mutex<AuthorizerSlot>>,
     error: &CallbackError,
+    deny_attach: bool,
 ) -> Authorization {
     let event = auth_event(context);
     let (bypass, user) = match slot.lock() {
@@ -1283,7 +1549,7 @@ fn authorize(
     if bypass {
         return Authorization::Allow;
     }
-    if baseline_denies(&event) {
+    if baseline_denies(&event, deny_attach) {
         return Authorization::Deny;
     }
     let Some(user) = user else {
@@ -1307,9 +1573,14 @@ fn authorize(
     }
 }
 
-fn baseline_denies(event: &AuthEvent) -> bool {
+fn baseline_denies(event: &AuthEvent, deny_attach: bool) -> bool {
     match event.action {
-        ffi::SQLITE_ATTACH => event.arg1.as_deref().is_some_and(|value| !value.is_empty()),
+        // SQLite passes no filename for non-literal `ATTACH` targets (expressions,
+        // bound parameters, function calls), so any `ATTACH` that is not the
+        // empty-filename transient attach used internally by `VACUUM` is
+        // rejected. Memory-only and read-only connections reject every
+        // `ATTACH`, including `VACUUM`'s transient attach.
+        ffi::SQLITE_ATTACH => deny_attach || event.arg1.as_deref() != Some(""),
         ffi::SQLITE_DETACH => true,
         ffi::SQLITE_PRAGMA => {
             let name = event.arg1.as_deref().unwrap_or_default();
@@ -1343,6 +1614,7 @@ fn allowed_pragma(name: &str, has_argument: bool) -> bool {
     ]) || (!has_argument
         && in_list(&[
             "busy_timeout",
+            "cell_size_check",
             "collation_list",
             "compile_options",
             "database_list",
@@ -1358,6 +1630,15 @@ fn allowed_pragma(name: &str, has_argument: bool) -> bool {
             "temp_store",
             "trusted_schema",
         ]))
+}
+
+fn transaction_operation_name(operation: rusqlite::hooks::TransactionOperation) -> &'static str {
+    match operation {
+        rusqlite::hooks::TransactionOperation::Begin => "BEGIN",
+        rusqlite::hooks::TransactionOperation::Release => "RELEASE",
+        rusqlite::hooks::TransactionOperation::Rollback => "ROLLBACK",
+        _ => "UNKNOWN",
+    }
 }
 
 fn auth_event(context: &AuthContext<'_>) -> AuthEvent {
@@ -1391,7 +1672,8 @@ fn auth_event(context: &AuthContext<'_>) -> AuthEvent {
         Pragma { .. } => ffi::SQLITE_PRAGMA,
         Read { .. } => ffi::SQLITE_READ,
         Select => ffi::SQLITE_SELECT,
-        Transaction { .. } | Savepoint { .. } => ffi::SQLITE_SAVEPOINT,
+        Transaction { .. } => ffi::SQLITE_TRANSACTION,
+        Savepoint { .. } => ffi::SQLITE_SAVEPOINT,
         Update { .. } => ffi::SQLITE_UPDATE,
         Attach { .. } => ffi::SQLITE_ATTACH,
         Detach { .. } => ffi::SQLITE_DETACH,
@@ -1478,16 +1760,14 @@ fn auth_event(context: &AuthContext<'_>) -> AuthEvent {
             savepoint_name,
         } => (
             Some(savepoint_name),
-            Some(match operation {
-                rusqlite::hooks::TransactionOperation::Begin => "BEGIN",
-                rusqlite::hooks::TransactionOperation::Release => "RELEASE",
-                rusqlite::hooks::TransactionOperation::Rollback => "ROLLBACK",
-                rusqlite::hooks::TransactionOperation::Unknown => "UNKNOWN",
-                _ => "UNKNOWN",
-            }),
+            Some(transaction_operation_name(operation)),
         ),
-        AlterTable { table_name, .. } => (None, Some(table_name)),
-        Select | Transaction { .. } | Recursive => (None, None),
+        Transaction { operation } => (Some(transaction_operation_name(operation)), None),
+        AlterTable {
+            database_name,
+            table_name,
+        } => (Some(database_name), Some(table_name)),
+        Select | Recursive => (None, None),
         _ => (None, None),
     };
     AuthEvent {
@@ -1496,5 +1776,260 @@ fn auth_event(context: &AuthContext<'_>) -> AuthEvent {
         arg2: arg2.map(str::to_owned),
         database: context.database_name.map(str::to_owned),
         accessor: context.accessor.map(str::to_owned),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn memory() -> Connection {
+        Connection::open(":memory:", &OpenOptions::default()).expect("open in-memory database")
+    }
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        let unique = format!(
+            "vaeljs-sqlite-{}-{}-{name}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        );
+        std::env::temp_dir().join(unique)
+    }
+
+    #[test]
+    fn attach_is_denied_for_expressions_empty_names_and_parameters() {
+        let mut conn = Connection::open(
+            ":memory:",
+            &OpenOptions {
+                memory_only: true,
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap();
+        for sql in [
+            "ATTACH '' AS attached",
+            "ATTACH ('/tmp/vaeljs-attach.db' || '') AS attached",
+        ] {
+            assert!(conn.exec(sql).is_err(), "{sql} must be denied");
+        }
+        let bindings = Bindings {
+            positional: vec![SqlValue::Text("/tmp/vaeljs-attach.db".to_owned())],
+            ..Bindings::default()
+        };
+        assert!(
+            conn.query(QueryKind::Run, "ATTACH ? AS attached", &bindings, false)
+                .is_err()
+        );
+
+        let mut read_only = Connection::open(
+            ":memory:",
+            &OpenOptions {
+                read_only: true,
+                ..OpenOptions::default()
+            },
+        )
+        .expect("open read-only in-memory database");
+        assert!(read_only.exec("ATTACH '' AS attached").is_err());
+    }
+
+    #[test]
+    fn vacuum_transient_attach_still_works_on_writable_connections() {
+        let mut conn = memory();
+        conn.exec("CREATE TABLE items (id INTEGER)").unwrap();
+        conn.exec("INSERT INTO items VALUES (1)").unwrap();
+        conn.exec("VACUUM")
+            .expect("VACUUM uses the empty-name transient attach");
+    }
+
+    #[test]
+    fn c_layer_hardening_is_applied() {
+        let conn = memory();
+        let mut out = 0i32;
+        // SAFETY: the handle is live and the out-pointer is valid for the call.
+        let load = unsafe {
+            ffi::sqlite3_db_config(conn.conn.handle(), 1005, -1, (&raw mut out).cast::<i32>())
+        };
+        assert_eq!(load & 0xff, ffi::SQLITE_OK);
+        assert_eq!(out, 0, "load extension must be disabled");
+
+        let mut attach_create = 1i32;
+        let mut attach_write = 1i32;
+        // SAFETY: the handle is live and each out-pointer is valid.
+        unsafe {
+            ffi::sqlite3_db_config(
+                conn.conn.handle(),
+                ffi::SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE,
+                -1,
+                (&raw mut attach_create).cast::<i32>(),
+            );
+            ffi::sqlite3_db_config(
+                conn.conn.handle(),
+                ffi::SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE,
+                -1,
+                (&raw mut attach_write).cast::<i32>(),
+            );
+        }
+        assert_eq!(attach_create, 0);
+        assert_eq!(attach_write, 0);
+
+        let check: i64 = conn
+            .conn
+            .query_row("PRAGMA cell_size_check", [], |row| row.get(0))
+            .expect("cell_size_check is readable");
+        assert_eq!(check, 1);
+        assert!(
+            conn.conn
+                .query_row("SELECT load_extension('x')", [], |row| row.get::<_, i64>(0))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn empty_table_aggregates_start_before_result() {
+        struct Sum;
+        impl AggregateCallback for Sum {
+            fn start(&self) -> std::result::Result<SqlValue, String> {
+                Ok(SqlValue::Integer(0))
+            }
+            fn step(
+                &self,
+                acc: SqlValue,
+                args: &[SqlValue],
+            ) -> std::result::Result<SqlValue, String> {
+                let SqlValue::Integer(total) = acc else {
+                    return Err("bad accumulator".to_owned());
+                };
+                let SqlValue::Integer(value) = args[0] else {
+                    return Err("bad value".to_owned());
+                };
+                Ok(SqlValue::Integer(total + value))
+            }
+            fn inverse(
+                &self,
+                acc: SqlValue,
+                args: &[SqlValue],
+            ) -> std::result::Result<SqlValue, String> {
+                self.step(acc, args)
+            }
+            fn result(&self, acc: SqlValue) -> std::result::Result<SqlValue, String> {
+                Ok(acc)
+            }
+        }
+
+        let mut conn = memory();
+        conn.create_aggregate(
+            "vael_sum",
+            FunctionOptions {
+                n_arg: 1,
+                ..FunctionOptions::default()
+            },
+            false,
+            Arc::new(Sum),
+        )
+        .unwrap();
+        conn.exec("CREATE TABLE items (id INTEGER)").unwrap();
+        let output = conn
+            .query(
+                QueryKind::Get,
+                "SELECT vael_sum(id) AS total FROM items",
+                &Bindings::default(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(output.rows[0][0], SqlValue::Real(0.0));
+    }
+
+    #[test]
+    fn authorizer_distinguishes_transactions_and_alter_table_arguments() {
+        let mut conn = memory();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        conn.set_user_authorizer(Some(Arc::new(move |event| {
+            captured.lock().unwrap().push(event);
+            Ok(0)
+        })));
+        conn.exec("CREATE TABLE items (id INTEGER)").unwrap();
+        conn.exec("BEGIN").unwrap();
+        conn.exec("COMMIT").unwrap();
+        conn.exec("SAVEPOINT sp").unwrap();
+        conn.exec("RELEASE sp").unwrap();
+        conn.exec("ALTER TABLE items RENAME TO entries").unwrap();
+
+        let events = events.lock().unwrap();
+        let transaction = events
+            .iter()
+            .find(|event| event.action == ffi::SQLITE_TRANSACTION)
+            .expect("transaction authorizer event");
+        assert_eq!(transaction.arg1.as_deref(), Some("BEGIN"));
+        let savepoint = events
+            .iter()
+            .find(|event| event.action == ffi::SQLITE_SAVEPOINT)
+            .expect("savepoint authorizer event");
+        assert_eq!(savepoint.arg1.as_deref(), Some("sp"));
+        let alter = events
+            .iter()
+            .find(|event| event.action == ffi::SQLITE_ALTER_TABLE)
+            .expect("alter-table authorizer event");
+        assert_eq!(alter.arg1.as_deref(), Some("main"));
+        assert_eq!(alter.arg2.as_deref(), Some("items"));
+    }
+
+    #[test]
+    fn deserialize_honors_read_only_connections() {
+        let mut source = memory();
+        source
+            .exec("CREATE TABLE items (id INTEGER); INSERT INTO items VALUES (1)")
+            .unwrap();
+        let image = source.serialize("main").unwrap();
+
+        let path = temp_path("readonly");
+        {
+            let mut writer =
+                Connection::open(path.to_str().expect("utf-8 path"), &OpenOptions::default())
+                    .unwrap();
+            writer.exec("CREATE TABLE seeded (id INTEGER)").unwrap();
+        }
+        let mut reader = Connection::open(
+            path.to_str().expect("utf-8 path"),
+            &OpenOptions {
+                read_only: true,
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap();
+        reader.deserialize(&image, "main").unwrap();
+        assert!(
+            reader.exec("INSERT INTO items VALUES (2)").is_err(),
+            "read-only deserialized image must reject writes"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn limit_above_i32_max_is_rejected() {
+        let mut conn = memory();
+        let error = conn
+            .set_limit("length", Some(i32::MAX as u64 + 1))
+            .expect_err("limit above i32::MAX");
+        assert_eq!(error.kind(), ErrorKind::OutOfRange);
+    }
+
+    #[test]
+    fn defensive_cannot_be_disabled_in_memory_only_mode() {
+        let mut conn = Connection::open(
+            ":memory:",
+            &OpenOptions {
+                memory_only: true,
+                ..OpenOptions::default()
+            },
+        )
+        .unwrap();
+        let error = conn
+            .set_defensive(false)
+            .expect_err("defensive disable is refused");
+        assert_eq!(error.kind(), ErrorKind::AccessDenied);
     }
 }

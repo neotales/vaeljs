@@ -3976,6 +3976,47 @@ if ({node_compat}) {{
         .unwrap();
     }
 
+    #[cfg(all(
+        feature = "node-compat",
+        feature = "node-sqlite",
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn sqlite_confinement_follows_blocked_filesystem_builtins() {
+        use super::{Runtime, RuntimeOptions};
+        Runtime::with_options(RuntimeOptions::new().with_blocked_builtins(vec!["node:fs".into()]))
+            .unwrap()
+            .run_source(
+                "sqlite-confined.mjs",
+                r#"
+            import { DatabaseSync } from "node:sqlite";
+            import process from "node:process";
+            if (process.getBuiltinModule("node:fs") !== undefined) {
+                throw new Error("blocked node:fs leaked through process.getBuiltinModule");
+            }
+            if (process.getBuiltinModule("node:sqlite") === undefined) {
+                throw new Error("node:sqlite should remain available");
+            }
+            const db = new DatabaseSync(":memory:");
+            db.exec("CREATE TABLE items (id INTEGER)");
+            db.close();
+            let denied = false;
+            try { new DatabaseSync("/tmp/vaeljs-blocked-sqlite.db"); } catch (error) {
+                denied = error.code === "ERR_INVALID_STATE";
+            }
+            if (!denied) throw new Error("filesystem access was not confined");
+            const defensive = new DatabaseSync(":memory:");
+            let defensiveDenied = false;
+            try { defensive.enableDefensive(false); } catch (error) {
+                defensiveDenied = error.code === "ERR_ACCESS_DENIED";
+            }
+            if (!defensiveDenied) throw new Error("defensive disable was not denied");
+            defensive.close();
+            "#,
+            )
+            .unwrap();
+    }
+
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     #[test]
     fn stdio_respects_builtin_blocklist() {

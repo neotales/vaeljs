@@ -304,7 +304,7 @@ mod tests {
             SUPPORTED_NODE_MODULES.len(),
             SUPPORTED_LITE_NODE_MODULES.len()
         );
-        assert_eq!(SUPPORTED_NODE_MODULES.len(), 50);
+        assert_eq!(SUPPORTED_NODE_MODULES.len(), 52);
         for spec in SUPPORTED_LITE_NODE_MODULES {
             assert!(is_supported_node_module(spec));
             assert!(is_supported_lite_node_module(spec));

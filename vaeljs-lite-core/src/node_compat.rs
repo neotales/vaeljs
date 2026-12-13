@@ -7138,6 +7138,8 @@ pub(super) fn install<'js>(
     memory_limit: Option<usize>,
     allow_web_crypto: bool,
     sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
+    blocked_builtins: &[String],
+    sqlite_memory_only: bool,
     enable_cjs: bool,
     #[cfg(not(target_arch = "wasm32"))] worker_install: Option<
         &crate::worker_threads::WorkerInstall,
@@ -7152,6 +7154,13 @@ pub(super) fn install<'js>(
     set_null_proto(ctx, &host)?;
     host.set("createRequire", Value::new_undefined(ctx.clone()))?;
     host.set("isV8", false)?;
+    if !blocked_builtins.is_empty() {
+        let blocked = Array::new(ctx.clone())?;
+        for (index, name) in blocked_builtins.iter().enumerate() {
+            blocked.set(index, JsString::from_str(ctx.clone(), name)?)?;
+        }
+        host.set("blockedBuiltins", blocked)?;
+    }
     if let Some(assets) = sea_assets {
         host.set("seaIsSea", Function::new(ctx.clone(), || true)?)?;
         let keys_assets = Arc::clone(&assets);
@@ -7185,7 +7194,9 @@ pub(super) fn install<'js>(
         crate::node_net_tls_dns::install(ctx, &host, reactor, memory_limit)?;
     }
     #[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
-    crate::node_sqlite::install(ctx, &host)?;
+    crate::node_sqlite::install(ctx, &host, sqlite_memory_only)?;
+    #[cfg(not(all(feature = "node-sqlite", not(target_arch = "wasm32"))))]
+    let _ = sqlite_memory_only;
     host.set(
         "nodeTestRegister",
         ctx.eval::<Function<'_>, _>(

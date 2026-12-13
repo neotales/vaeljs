@@ -1,8 +1,18 @@
     const sqliteMod = typeof host.sqlite !== "function" ? undefined : (() => {
+        // The module body is evaluated both inside the core Node factory and as
+        // a standalone lazy group, so resolve bootstrap-captured intrinsics
+        // when present and fall back to the lazy group's captured bindings.
+        const sqliteMap = typeof makeMap === "undefined" ? Map : makeMap;
+        const sqliteSet = typeof makeSet === "undefined" ? Set : makeSet;
+        const sqliteJsonParse = typeof jsonParse === "undefined" ? JSON.parse : jsonParse;
+        const sqliteJsonStringify = typeof jsonStringify === "undefined" ? JSON.stringify : jsonStringify;
+        const sqliteNumber = typeof numberCoerce === "undefined" ? Number : numberCoerce;
+        const sqliteBigInt = typeof BigIntCtor === "undefined" ? BigInt : BigIntCtor;
         const token = Symbol();
         const kLimits = Symbol("limits");
         const kBackup = Symbol("backup");
         const kCall = Symbol("call");
+        const kGeneration = Symbol("generation");
         const maxBytes = 32 * 1024 * 1024;
         const maxStatements = 256;
         const maxRows = 100_000;
@@ -10,10 +20,10 @@
             "length", "sqlLength", "column", "exprDepth", "compoundSelect", "vdbeOp",
             "functionArg", "attach", "likePatternLength", "variableNumber", "triggerDepth",
         ];
-        const limitNameSet = new Set(limitNames);
-        const typeError = (message) => makeNodeError(TypeError, "ERR_INVALID_ARG_TYPE", message);
-        const valueError = (message) => makeNodeError(TypeError, "ERR_INVALID_ARG_VALUE", message);
-        const rangeError = (message) => makeNodeError(RangeError, "ERR_OUT_OF_RANGE", message);
+        const limitNameSet = new sqliteSet(limitNames);
+        const typeError = (message) => makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", message);
+        const valueError = (message) => makeNodeError(makeTypeError, "ERR_INVALID_ARG_VALUE", message);
+        const rangeError = (message) => makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", message);
         const stateError = (message) => makeNodeError(makeError, "ERR_INVALID_STATE", message);
         const notImplemented = (message) => makeNodeError(makeError, "ERR_NOT_IMPLEMENTED", message);
         const checkString = (value, name) => {
@@ -31,22 +41,30 @@
         };
         const checkObject = (value, name) => {
             if (value === null || typeof value !== "object" || bootArrayBufferIsView(value)
-                || value instanceof makeArrayBuffer || isSharedArrayBuffer(value)) {
+                || isRealArrayBuffer(value) || isSharedArrayBuffer(value)) {
                 throw typeError(`The "${name}" argument must be an object.`);
             }
             return value;
         };
         const statementFinalizer = NativeFinalizationRegistry === undefined ? null
             : new NativeFinalizationRegistry((state) => { state.statements--; });
+        const databaseFinalizer = NativeFinalizationRegistry === undefined || typeof host.sqliteRelease !== "function"
+            ? null
+            : new NativeFinalizationRegistry((handle) => {
+                try { host.sqliteRelease(handle); } catch {}
+            });
 
         // Callback wire format shared with the Rust backend. Blobs are base64 so
-        // both engines can use the same dispatcher contract.
+        // both engines can use the same dispatcher contract. Non-finite reals
+        // use explicit tags because JSON cannot represent them.
         function encodeCallback(value) {
             if (value === undefined || value === null) return { k: "null" };
             if (typeof value === "boolean") return { k: "integer", v: value ? "1" : "0" };
             if (typeof value === "number") {
-                if (!Number.isFinite(value)) return { k: "real", v: value };
-                if (Number.isSafeInteger(value)) return { k: "integer", v: String(value) };
+                if (value !== value) return { k: "nan" };
+                if (value === Infinity) return { k: "infinity" };
+                if (value === -Infinity) return { k: "negativeInfinity" };
+                if (bootNumberIsSafeInteger(value)) return { k: "integer", v: String(value) };
                 return { k: "real", v: value };
             }
             if (typeof value === "bigint") {
@@ -62,8 +80,18 @@
         }
         function decodeCallback(value, useBigInt) {
             if (value.k === "null") return null;
-            if (value.k === "integer") return useBigInt ? BigInt(value.v) : Number(value.v);
+            if (value.k === "integer") {
+                if (useBigInt) return sqliteBigInt(value.v);
+                const number = sqliteNumber(value.v);
+                if (!bootNumberIsSafeInteger(number)) {
+                    throw rangeError("SQLite integer is outside the safe JavaScript integer range");
+                }
+                return number;
+            }
             if (value.k === "real") return value.v;
+            if (value.k === "infinity") return Infinity;
+            if (value.k === "negativeInfinity") return -Infinity;
+            if (value.k === "nan") return NaN;
             if (value.k === "text") return value.v;
             if (value.k === "blob") return host.bufferDecode(value.v, "base64");
             throw typeError("SQLite callback returned an invalid value.");
@@ -73,11 +101,14 @@
             for (let i = 0; i < list.length; i++) out[i] = decodeCallback(list[i], useBigInt);
             return out;
         }
-        function encodeBindingsValue(value) {
+        function encodeBindingsValue(value, charge) {
             if (value === undefined || value === null) return { k: "null" };
             if (typeof value === "boolean") return { k: "integer", v: value ? "1" : "0" };
             if (typeof value === "number") {
-                if (Number.isSafeInteger(value)) return { k: "integer", v: String(value) };
+                if (value !== value) return { k: "nan" };
+                if (value === Infinity) return { k: "infinity" };
+                if (value === -Infinity) return { k: "negativeInfinity" };
+                if (bootNumberIsSafeInteger(value)) return { k: "integer", v: String(value) };
                 return { k: "real", v: value };
             }
             if (typeof value === "bigint") {
@@ -86,16 +117,23 @@
                 }
                 return { k: "integer", v: String(value) };
             }
-            if (typeof value === "string") return { k: "text", v: value };
+            if (typeof value === "string") {
+                charge(value.length * 3);
+                return { k: "text", v: value };
+            }
             const bytes = copyBindBytes(value);
-            if (bytes !== null) return { k: "blob", v: host.bufferEncode(bytes, "base64") };
+            if (bytes !== null) {
+                // Charge the original byte length before base64 expands it.
+                charge(bytes.byteLength);
+                return { k: "blob", v: host.bufferEncode(bytes, "base64") };
+            }
             throw typeError("SQLite values must be null, Number, BigInt, string, boolean, or binary data.");
         }
         function copyBindBytes(value) {
             let view = null;
             if (bootArrayBufferIsView(value)) {
                 view = readViewSlice(value);
-            } else if (value instanceof makeArrayBuffer || isSharedArrayBuffer(value)) {
+            } else if (isRealArrayBuffer(value) || isSharedArrayBuffer(value)) {
                 view = new makeUint8Array(value);
             }
             if (view === null) return null;
@@ -112,28 +150,25 @@
             }
             function encode(value) {
                 charge(24);
-                const wire = encodeBindingsValue(value);
-                if (wire.k === "text") charge(wire.v.length * 3);
-                if (wire.k === "blob") charge(wire.v.byteLength);
-                return wire;
+                return encodeBindingsValue(value, charge);
             }
             let named = [];
             if (args.length > 0) {
                 const first = args[0];
                 if (first !== null && typeof first === "object" && !bootArrayBufferIsView(first)
-                    && !(first instanceof makeArrayBuffer) && !isSharedArrayBuffer(first)) {
+                    && !isRealArrayBuffer(first) && !isSharedArrayBuffer(first)) {
                     named = objectKeys(first).map((key) => {
                         charge(key.length * 3);
-                        return [checkString(key, "parameter name"), encode(first[key])];
+                        return [checkString(key, "parameter name"), encode(ownOpt(first, key))];
                     });
                     args = args.slice(1);
                 }
             }
-            return { named, positional: args.map(encode), bare: true, bigInts: false, allowUnknown: false };
+            return { named, positional: args.map(encode), bare: true, bigInts: false, allowUnknown: false, instance: 0 };
         }
         function decodeValue(value) {
             if (value.k === "null") return null;
-            if (value.k === "integer") return BigInt(value.v);
+            if (value.k === "integer") return sqliteBigInt(value.v);
             if (value.k === "real") return value.v;
             if (value.k === "text") return value.v;
             return value.v;
@@ -153,11 +188,14 @@
         }
 
         function checkLimitValue(value) {
-            if (typeof value !== "number" || Number.isNaN(value) || value < 0) {
+            if (typeof value !== "number" || bootNumberIsNaN(value) || value < 0) {
                 throw typeError("Limit value must be a non-negative integer or Infinity.");
             }
-            if (value !== Infinity && !Number.isSafeInteger(value)) {
+            if (value !== Infinity && !bootNumberIsSafeInteger(value)) {
                 throw typeError("Limit value must be a non-negative integer or Infinity.");
+            }
+            if (value !== Infinity && value > 0x7fffffff) {
+                throw rangeError("Limit value must be a non-negative integer or Infinity.");
             }
             return value;
         }
@@ -167,7 +205,8 @@
             #options;
             #state;
             #nextId = 1;
-            #functions = new Map();
+            #generation = 0;
+            #functions = new sqliteMap();
             #authorizer = null;
             #limits = null;
             #dispatch;
@@ -177,64 +216,68 @@
                 for (const key of [
                     "open", "readOnly", "enableForeignKeyConstraints",
                     "enableDoubleQuotedStringLiterals", "enableLoadExtension",
-                    "defensive", "readBigInts", "returnArrays",
+                    "allowExtension", "defensive", "readBigInts", "returnArrays",
                     "allowBareNamedParameters", "allowUnknownNamedParameters",
                 ]) {
-                    if (options[key] !== undefined) checkBoolean(options[key], `options.${key}`);
+                    const value = ownOpt(options, key);
+                    if (value !== undefined) checkBoolean(value, `options.${key}`);
                 }
-                if (options.enableLoadExtension === true) {
+                if (ownOpt(options, "enableLoadExtension") === true) {
                     throw stateError("Cannot enable extension loading because it was disabled at database creation.");
                 }
-                if (options.allowExtension === true) {
+                if (ownOpt(options, "allowExtension") === true) {
                     throw makeNodeError(makeError, "ERR_SQLITE_EXTENSION_DISABLED", "SQLite extensions are disabled");
                 }
-                const timeout = options.timeout ?? 0;
+                const timeout = ownOpt(options, "timeout") ?? 0;
                 if (!bootNumberIsSafeInteger(timeout) || timeout < 0 || timeout > 60_000) {
                     throw rangeError("Invalid SQLite timeout");
                 }
-                const limits = {};
-                if (options.limits !== undefined) {
-                    checkObject(options.limits, "options.limits");
+                const limits = objectCreate(null);
+                const requestedLimits = ownOpt(options, "limits");
+                if (requestedLimits !== undefined) {
+                    checkObject(requestedLimits, "options.limits");
                     for (const name of limitNames) {
-                        const value = options.limits[name];
+                        const value = ownOpt(requestedLimits, name);
                         if (value === undefined) continue;
                         limits[name] = checkLimitValue(value);
                     }
                 }
                 this.#options = {
-                    readOnly: options.readOnly ?? false,
-                    foreignKeys: options.enableForeignKeyConstraints ?? true,
-                    doubleQuotes: options.enableDoubleQuotedStringLiterals ?? false,
+                    __proto__: null,
+                    readOnly: ownOpt(options, "readOnly") ?? false,
+                    foreignKeys: ownOpt(options, "enableForeignKeyConstraints") ?? true,
+                    doubleQuotes: ownOpt(options, "enableDoubleQuotedStringLiterals") ?? false,
                     timeout,
-                    defensive: options.defensive ?? true,
+                    defensive: ownOpt(options, "defensive") ?? true,
                     limits,
-                    open: options.open ?? true,
-                    readBigInts: options.readBigInts ?? false,
-                    returnArrays: options.returnArrays ?? false,
-                    allowBareNamedParameters: options.allowBareNamedParameters ?? true,
-                    allowUnknownNamedParameters: options.allowUnknownNamedParameters ?? false,
+                    open: ownOpt(options, "open") ?? true,
+                    readBigInts: ownOpt(options, "readBigInts") ?? false,
+                    returnArrays: ownOpt(options, "returnArrays") ?? false,
+                    allowBareNamedParameters: ownOpt(options, "allowBareNamedParameters") ?? true,
+                    allowUnknownNamedParameters: ownOpt(options, "allowUnknownNamedParameters") ?? false,
                 };
                 this.#state = { handle: null, statements: 0 };
                 this.#dispatch = (kind, id, payload) => this.#dispatchCall(kind, id, payload);
                 if (this.#options.open) this.open();
             }
-            [kCall](action, sql = "", bindings = { named: [], positional: [], bare: true, bigInts: false, allowUnknown: false }, extra = {}) {
+            [kCall](action, sql = "", bindings = { named: [], positional: [], bare: true, bigInts: false, allowUnknown: false, instance: 0 }, extra = {}) {
                 if (!this.isOpen) throw stateError("database is not open");
                 return host.sqlite(this.#state.handle, action, sql, bindings, extra, this.#dispatch);
             }
+            [kGeneration]() { return this.#generation; }
             #dispatchCall(kind, id, payload) {
-                const args = JSON.parse(payload);
+                const args = sqliteJsonParse(payload);
                 if (kind === "scalar") {
                     const entry = this.#functions.get(id);
                     if (entry === undefined || entry.type !== "scalar") throw typeError("Unknown SQLite function");
                     const result = entry.fn(...decodeCallbackList(args, entry.useBigIntArguments));
-                    return JSON.stringify(encodeCallback(result));
+                    return sqliteJsonStringify(encodeCallback(result));
                 }
                 if (kind === "aggregateStart") {
                     const entry = this.#functions.get(id);
                     if (entry === undefined || entry.type !== "aggregate") throw typeError("Unknown SQLite aggregate");
                     const value = typeof entry.start === "function" ? entry.start() : entry.start;
-                    return JSON.stringify(encodeCallback(value));
+                    return sqliteJsonStringify(encodeCallback(value));
                 }
                 if (kind === "aggregateStep" || kind === "aggregateInverse") {
                     const entry = this.#functions.get(id);
@@ -242,13 +285,13 @@
                     const values = decodeCallbackList(args, entry.useBigIntArguments);
                     const acc = values.shift();
                     const fn = kind === "aggregateStep" ? entry.step : entry.inverse;
-                    return JSON.stringify(encodeCallback(fn(acc, ...values)));
+                    return sqliteJsonStringify(encodeCallback(fn(acc, ...values)));
                 }
                 if (kind === "aggregateResult") {
                     const entry = this.#functions.get(id);
                     if (entry === undefined || entry.type !== "aggregate") throw typeError("Unknown SQLite aggregate");
-                    const acc = decodeCallback(JSON.parse(payload)[0] ?? { k: "null" }, entry.useBigIntArguments);
-                    return JSON.stringify(encodeCallback(entry.result === undefined ? acc : entry.result(acc)));
+                    const acc = decodeCallback(sqliteJsonParse(payload)[0] ?? { k: "null" }, entry.useBigIntArguments);
+                    return sqliteJsonStringify(encodeCallback(entry.result === undefined ? acc : entry.result(acc)));
                 }
                 if (kind === "authorize") {
                     const cb = this.#authorizer;
@@ -269,18 +312,22 @@
             }
             open() {
                 if (this.isOpen) throw stateError("database is already open");
+                const opened = host.sqliteOpen(this.#path, {
+                    readOnly: this.#options.readOnly,
+                    foreignKeys: this.#options.foreignKeys,
+                    doubleQuotes: this.#options.doubleQuotes,
+                    timeout: this.#options.timeout,
+                    defensive: this.#options.defensive,
+                    limits: this.#options.limits,
+                }, this.#dispatch);
+                const native = host.isV8 === true;
                 this.#state = {
-                    handle: host.sqliteOpen(this.#path, {
-                        open: this.#options.open,
-                        readOnly: this.#options.readOnly,
-                        foreignKeys: this.#options.foreignKeys,
-                        doubleQuotes: this.#options.doubleQuotes,
-                        timeout: this.#options.timeout,
-                        defensive: this.#options.defensive,
-                        limits: this.#options.limits,
-                    }, this.#dispatch),
+                    handle: native ? opened : opened.id,
+                    token: native ? null : opened.token,
                     statements: 0,
                 };
+                this.#generation++;
+                if (databaseFinalizer) finalizationRegister(databaseFinalizer, this.#state, this.#state.handle);
             }
             close() {
                 if (!this.isOpen) throw stateError("database is not open");
@@ -288,6 +335,7 @@
                 this.#state.handle = null;
                 this.#functions.clear();
                 this.#authorizer = null;
+                this.#generation++;
             }
             get isOpen() { return this.#state.handle !== null; }
             get isTransaction() {
@@ -306,7 +354,7 @@
                     this[kCall]("limitSet", "", undefined,
                         checked === Infinity ? { name, reset: true } : { name, value: checked });
                 };
-                const target = {};
+                const target = objectCreate(null);
                 return new Proxy(target, {
                     get(_target, property) {
                         if (typeof property !== "string" || !limitNameSet.has(property)) return undefined;
@@ -333,22 +381,27 @@
             [kBackup](path, options) {
                 checkString(path, "path");
                 checkObject(options, "options");
-                const rate = options.rate ?? 100;
-                if (!bootNumberIsSafeInteger(rate) || rate <= 0) {
+                const rate = ownOpt(options, "rate") ?? 100;
+                if (!bootNumberIsSafeInteger(rate) || rate <= 0 || rate > 0x7fffffff) {
                     throw rangeError('The "options.rate" argument must be a positive integer.');
                 }
-                const source = options.source ?? "main";
-                const target = options.target ?? "main";
+                const source = ownOpt(options, "source") ?? "main";
+                const target = ownOpt(options, "target") ?? "main";
                 checkString(source, "options.source");
                 checkString(target, "options.target");
-                if (options.progress !== undefined) checkFunction(options.progress, "options.progress");
+                const progress = ownOpt(options, "progress");
+                if (progress !== undefined) checkFunction(progress, "options.progress");
                 if (!this.isOpen) throw stateError("database is not open");
                 let progressId = -1;
-                if (options.progress !== undefined) {
+                if (progress !== undefined) {
                     progressId = this.#nextId++;
-                    this.#functions.set(progressId, { type: "progress", fn: options.progress });
+                    this.#functions.set(progressId, { type: "progress", fn: progress });
                 }
-                return host.sqliteBackup(this.#state.handle, path, { rate, source, target }, progressId, this.#dispatch);
+                try {
+                    return host.sqliteBackup(this.#state.handle, path, { rate, source, target }, progressId, this.#dispatch);
+                } finally {
+                    if (progressId >= 0) this.#functions.delete(progressId);
+                }
             }
             exec(sql) {
                 checkString(sql, "sql");
@@ -359,16 +412,18 @@
                 checkString(sql, "sql");
                 checkObject(options, "options");
                 for (const key of ["readBigInts", "returnArrays", "allowBareNamedParameters", "allowUnknownNamedParameters", "persistent"]) {
-                    if (options[key] !== undefined) checkBoolean(options[key], `options.${key}`);
+                    const value = ownOpt(options, key);
+                    if (value !== undefined) checkBoolean(value, `options.${key}`);
                 }
                 if (!this.isOpen) throw stateError("database is not open");
                 if (this.#state.statements >= maxStatements) throw rangeError("SQLite statement limit exceeded");
                 const out = this[kCall]("prepare", sql);
                 const statement = new StatementSync(token, this, this.#state, out.source ?? sql, out.expanded ?? null, {
-                    bigInts: options.readBigInts ?? this.#options.readBigInts,
-                    returnArrays: options.returnArrays ?? this.#options.returnArrays,
-                    bare: options.allowBareNamedParameters ?? this.#options.allowBareNamedParameters,
-                    allowUnknown: options.allowUnknownNamedParameters ?? this.#options.allowUnknownNamedParameters,
+                    bigInts: ownOpt(options, "readBigInts") ?? this.#options.readBigInts,
+                    returnArrays: ownOpt(options, "returnArrays") ?? this.#options.returnArrays,
+                    bare: ownOpt(options, "allowBareNamedParameters") ?? this.#options.allowBareNamedParameters,
+                    allowUnknown: ownOpt(options, "allowUnknownNamedParameters") ?? this.#options.allowUnknownNamedParameters,
+                    instance: this.#nextId++,
                 });
                 if (statementFinalizer) finalizationRegister(statementFinalizer, statement, this.#state, statement);
                 return statement;
@@ -379,11 +434,15 @@
                 this[kCall]("defensive", "", undefined, { active });
             }
             function(name, optionsOrFunction, maybeFunction) {
+                if (!this.isOpen) throw stateError("database is not open");
                 let options = {};
                 let fn;
                 if (typeof optionsOrFunction === "function") {
                     fn = optionsOrFunction;
                 } else {
+                    if (optionsOrFunction === null) {
+                        throw typeError('The "options" argument must be an object or a function.');
+                    }
                     options = optionsOrFunction ?? {};
                     checkObject(options, "options");
                     fn = maybeFunction;
@@ -391,45 +450,58 @@
                 checkString(name, "name");
                 checkFunction(fn, "function");
                 for (const key of ["deterministic", "directOnly", "useBigIntArguments", "varargs"]) {
-                    if (options[key] !== undefined) checkBoolean(options[key], `options.${key}`);
+                    const value = ownOpt(options, key);
+                    if (value !== undefined) checkBoolean(value, `options.${key}`);
                 }
                 const id = this.#nextId++;
-                this.#functions.set(id, { type: "scalar", fn, useBigIntArguments: options.useBigIntArguments === true });
-                host.sqliteFunction(this.#state.handle, name, {
-                    deterministic: options.deterministic === true,
-                    directOnly: options.directOnly === true,
-                    varargs: options.varargs === true,
-                    nArg: options.varargs === true ? -1 : fn.length,
-                    window: false,
-                }, id);
+                this.#functions.set(id, { type: "scalar", fn, useBigIntArguments: ownOpt(options, "useBigIntArguments") === true });
+                try {
+                    host.sqliteFunction(this.#state.handle, name, {
+                        deterministic: ownOpt(options, "deterministic") === true,
+                        directOnly: ownOpt(options, "directOnly") === true,
+                        varargs: ownOpt(options, "varargs") === true,
+                        nArg: ownOpt(options, "varargs") === true ? -1 : fn.length,
+                        window: false,
+                    }, id);
+                } catch (error) {
+                    this.#functions.delete(id);
+                    throw error;
+                }
             }
             aggregate(name, options) {
+                if (!this.isOpen) throw stateError("database is not open");
                 checkString(name, "name");
                 checkObject(options, "options");
-                if (!("start" in options)) throw typeError('The "options.start" argument must be a function or a primitive value.');
-                if (options.step === undefined) throw typeError('The "options.step" argument must be a function.');
-                checkFunction(options.step, "options.step");
-                if (options.result !== undefined) checkFunction(options.result, "options.result");
-                if (options.inverse !== undefined) checkFunction(options.inverse, "options.inverse");
+                if (!hasOwn(options, "start")) throw typeError('The "options.start" argument must be a function or a primitive value.');
+                if (ownOpt(options, "step") === undefined) throw typeError('The "options.step" argument must be a function.');
+                checkFunction(ownOpt(options, "step"), "options.step");
+                if (ownOpt(options, "result") !== undefined) checkFunction(ownOpt(options, "result"), "options.result");
+                if (ownOpt(options, "inverse") !== undefined) checkFunction(ownOpt(options, "inverse"), "options.inverse");
                 for (const key of ["deterministic", "directOnly", "useBigIntArguments", "varargs"]) {
-                    if (options[key] !== undefined) checkBoolean(options[key], `options.${key}`);
+                    const value = ownOpt(options, key);
+                    if (value !== undefined) checkBoolean(value, `options.${key}`);
                 }
                 const id = this.#nextId++;
                 this.#functions.set(id, {
                     type: "aggregate",
-                    start: options.start,
-                    step: options.step,
-                    useBigIntArguments: options.useBigIntArguments === true,
-                    result: options.result,
-                    inverse: options.inverse ?? (() => { throw typeError("SQLite aggregate has no inverse"); }),
+                    start: ownOpt(options, "start"),
+                    step: ownOpt(options, "step"),
+                    useBigIntArguments: ownOpt(options, "useBigIntArguments") === true,
+                    result: ownOpt(options, "result"),
+                    inverse: ownOpt(options, "inverse") ?? (() => { throw typeError("SQLite aggregate has no inverse"); }),
                 });
-                host.sqliteAggregate(this.#state.handle, name, {
-                    deterministic: options.deterministic === true,
-                    directOnly: options.directOnly === true,
-                    varargs: options.varargs === true,
-                    nArg: options.varargs === true ? -1 : Math.max(options.step.length - 1, 0),
-                    window: options.inverse !== undefined,
-                }, id);
+                try {
+                    host.sqliteAggregate(this.#state.handle, name, {
+                        deterministic: ownOpt(options, "deterministic") === true,
+                        directOnly: ownOpt(options, "directOnly") === true,
+                        varargs: ownOpt(options, "varargs") === true,
+                        nArg: ownOpt(options, "varargs") === true ? -1 : Math.max(ownOpt(options, "step").length - 1, 0),
+                        window: ownOpt(options, "inverse") !== undefined,
+                    }, id);
+                } catch (error) {
+                    this.#functions.delete(id);
+                    throw error;
+                }
             }
             setAuthorizer(callback) {
                 if (!this.isOpen) throw stateError("database is not open");
@@ -448,7 +520,7 @@
             }
             deserialize(buffer, options = {}) {
                 checkObject(options, "options");
-                const dbName = options.db ?? "main";
+                const dbName = ownOpt(options, "db") ?? "main";
                 checkString(dbName, "options.db");
                 const bytes = copyBindBytes(buffer);
                 if (bytes === null) throw typeError('The "buffer" argument must be an ArrayBuffer or ArrayBufferView.');
@@ -489,6 +561,7 @@
             #returnArrays;
             #bare;
             #allowUnknown;
+            #instance;
             constructor(secret, database, databaseState, source, expanded, options) {
                 if (secret !== token) throw typeError("Illegal constructor");
                 this.#database = database;
@@ -500,6 +573,7 @@
                 this.#returnArrays = options.returnArrays;
                 this.#bare = options.bare;
                 this.#allowUnknown = options.allowUnknown;
+                this.#instance = options.instance;
                 databaseState.statements++;
             }
             #require() {
@@ -520,6 +594,7 @@
                 bindings.bare = this.#bare;
                 bindings.bigInts = this.#bigInts;
                 bindings.allowUnknown = this.#allowUnknown;
+                bindings.instance = this.#instance;
                 const out = this.#database[kCall](action, this.#source, bindings);
                 if (action !== "columns" && typeof out.expanded === "string") this.#expanded = out.expanded;
                 return out;
@@ -539,14 +614,16 @@
                 });
             }
             stat(counter) {
+                this.#require();
                 if (typeof counter !== "string") throw typeError('The "counter" argument must be a string.');
                 const out = this.#database[kCall]("stat", this.#source, undefined,
-                    { counter, resetStats: false });
+                    { counter, resetStats: false, instance: this.#instance });
                 return out.stat;
             }
             resetStats() {
                 this.#require();
-                this.#database[kCall]("resetStats", this.#source);
+                this.#database[kCall]("resetStats", this.#source, undefined,
+                    { instance: this.#instance });
             }
             get sourceSQL() { this.#require(); return this.#source; }
             get expandedSQL() { this.#require(); return this.#expanded; }
@@ -574,33 +651,55 @@
 
         class SQLTagStore {
             #database;
-            #cache = new Map();
+            #cache = new sqliteMap();
             #capacity;
+            #generation;
             constructor(database, capacity, secret) {
                 if (secret !== token) throw typeError("Illegal constructor");
                 this.#database = database;
                 this.#capacity = capacity;
+                this.#generation = database[kGeneration]();
             }
             get capacity() { return this.#capacity; }
             get size() { return this.#cache.size; }
             get db() { return this.#database; }
+            #checkGeneration() {
+                const generation = this.#database[kGeneration]();
+                if (generation !== this.#generation) {
+                    // Statements prepared before close/open belong to the old
+                    // database generation and must never be reused.
+                    this.#cache.clear();
+                    this.#generation = generation;
+                }
+            }
             #prepare(strings, values) {
-                if (!Array.isArray(strings) || !Array.isArray(strings.raw)) {
+                this.#checkGeneration();
+                if (!arrayIsArray(strings) || !hasOwn(strings, "raw")) {
                     throw typeError("First argument must be an array of strings (template literal).");
                 }
+                if (strings.length !== values.length + 1) {
+                    throw typeError("Not enough arguments provided for the SQL template.");
+                }
                 let sql = strings[0];
-                for (let i = 0; i < values.length; i++) sql += "?" + strings[i + 1];
+                if (typeof sql !== "string") throw typeError("SQL template segments must be strings.");
+                for (let i = 0; i < values.length; i++) {
+                    const segment = strings[i + 1];
+                    if (typeof segment !== "string") throw typeError("SQL template segments must be strings.");
+                    sql += "?" + segment;
+                }
                 let statement = this.#cache.get(sql);
                 if (statement !== undefined) {
                     this.#cache.delete(sql);
                 } else {
-                    statement = this.#database.prepare(sql);
                     if (this.#cache.size >= this.#capacity) {
                         const oldest = this.#cache.keys().next().value;
                         const evicted = this.#cache.get(oldest);
                         this.#cache.delete(oldest);
-                        if (evicted !== undefined) evicted.close();
+                        if (evicted !== undefined) {
+                            try { evicted.close(); } catch {}
+                        }
                     }
+                    statement = this.#database.prepare(sql);
                 }
                 this.#cache.set(sql, statement);
                 return statement;
@@ -610,7 +709,9 @@
             run(strings, ...values) { return this.#prepare(strings, values).run(...values); }
             iterate(strings, ...values) { return this.#prepare(strings, values).iterate(...values); }
             clear() {
-                for (const statement of this.#cache.values()) statement.close();
+                for (const statement of this.#cache.values()) {
+                    try { statement.close(); } catch {}
+                }
                 this.#cache.clear();
             }
         }
@@ -638,6 +739,7 @@
             SQLITE_ANALYZE: 28, SQLITE_CREATE_VTABLE: 29, SQLITE_DROP_VTABLE: 30,
             SQLITE_FUNCTION: 31, SQLITE_SAVEPOINT: 32, SQLITE_COPY: 0, SQLITE_RECURSIVE: 33,
         };
+        objectFreeze(constants);
 
 
         async function backup(sourceDb, path, options = {}) {

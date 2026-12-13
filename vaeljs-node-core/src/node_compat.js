@@ -16,6 +16,8 @@
     const objectCreate = Object.create;
     const objectKeys = Object.keys;
     const objectFreeze = Object.freeze;
+    const jsonParse = JSON.parse;
+    const jsonStringify = JSON.stringify;
     const objectDefineProperty = Object.defineProperty;
     const getPrototypeOf = Object.getPrototypeOf;
     const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
@@ -25,6 +27,11 @@
     const makeWeakMap = WeakMap;
     const makeMap = Map;
     const makeSet = Set;
+    const blockedBuiltinNames = host.blockedBuiltins;
+    const blockedBuiltinSet = arrayIsArray(blockedBuiltinNames) ? new makeSet(blockedBuiltinNames) : null;
+    function isBlockedNodeBuiltin(key) {
+        return blockedBuiltinSet !== null && blockedBuiltinSet.has(key);
+    }
     const numberIsInteger = Number.isInteger;
     const numberIsFinite = Number.isFinite;
     const numberCoerce = Number;

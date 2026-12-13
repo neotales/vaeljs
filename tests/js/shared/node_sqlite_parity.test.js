@@ -349,3 +349,210 @@ test("SQLTagStore bounds its LRU cache and validates template tags", () => {
     throwsMatch(() => new SQLTagStore(db, 2), (error) => error.code === "ERR_INVALID_ARG_TYPE");
     ok(`engine=${ENGINE}`);
 });
+
+test("re-entrant callbacks allow a second database and reject same-database contention", () => {
+    const first = new DatabaseSync(":memory:");
+    const second = new DatabaseSync(":memory:");
+    second.exec("CREATE TABLE other (value INTEGER)");
+    second.exec("INSERT INTO other VALUES (7)");
+    first.function("reenter", () => {
+        let busy = false;
+        try {
+            first.prepare("SELECT 1").get();
+        } catch (error) {
+            busy = error.code === "ERR_INVALID_STATE";
+        }
+        strictEquals(busy, true);
+        return second.prepare("SELECT value FROM other").get().value;
+    });
+    strictEquals(first.prepare("SELECT reenter() AS value").get().value, 7);
+    // The outer dispatcher must be restored after the nested connection ran.
+    first.function("again", () => 9);
+    strictEquals(first.prepare("SELECT again() AS value").get().value, 9);
+    first.close();
+    second.close();
+});
+
+test("callback marshalling preserves Infinity, -Infinity, NaN, and safe integers", () => {
+    const db = new DatabaseSync(":memory:");
+    db.function("infinity", () => Infinity);
+    db.function("negative_infinity", () => -Infinity);
+    db.function("passthrough", (value) => value);
+    strictEquals(db.prepare("SELECT infinity() AS value").get().value, Infinity);
+    strictEquals(db.prepare("SELECT negative_infinity() AS value").get().value, -Infinity);
+    const argument = db.prepare("SELECT passthrough(9e999) AS value").get().value;
+    strictEquals(argument, Infinity);
+    strictEquals(db.prepare("SELECT infinity() + 1 AS value").get().value, Infinity);
+    db.aggregate("nan_accumulator", {
+        start: NaN,
+        step: (accumulator, value) => {
+            ok(Number.isNaN(accumulator), "NaN accumulator must survive JS to Rust");
+            ok(value === 1);
+            return NaN;
+        },
+        result: (accumulator) => (Number.isNaN(accumulator) ? 1 : 0),
+    });
+    strictEquals(db.prepare("SELECT nan_accumulator(value) AS value FROM (SELECT 1 AS value WHERE 0)").get().value, 1);
+    db.close();
+});
+
+test("empty-table aggregates initialize the accumulator", () => {
+    const db = new DatabaseSync(":memory:");
+    db.aggregate("total", {
+        start: 0,
+        step: (accumulator, value) => accumulator + value,
+        result: (accumulator) => accumulator,
+    });
+    db.exec("CREATE TABLE empty (value INTEGER)");
+    strictEquals(db.prepare("SELECT total(value) AS value FROM empty").get().value, 0);
+    db.aggregate("running_total", {
+        start: () => 5,
+        step: (accumulator, value) => accumulator + value,
+        inverse: (accumulator, value) => accumulator - value,
+    });
+    strictEquals(db.prepare("SELECT running_total(value) AS value FROM empty").get().value, 5);
+    db.close();
+});
+
+test("authorizer reports SQLITE_TRANSACTION and SAVEPOINT separately", () => {
+    const db = new DatabaseSync(":memory:");
+    const actions = [];
+    db.setAuthorizer((action) => {
+        actions.push(action);
+        return constants.SQLITE_OK;
+    });
+    db.exec("BEGIN");
+    db.exec("COMMIT");
+    db.exec("SAVEPOINT sp");
+    db.exec("RELEASE sp");
+    strictEquals(actions.includes(constants.SQLITE_TRANSACTION), true);
+    strictEquals(actions.includes(constants.SQLITE_SAVEPOINT), true);
+    db.setAuthorizer(null);
+    db.close();
+});
+
+test("backup propagates progress errors and validates the rate", async () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec("CREATE TABLE items (id INTEGER)");
+    let progressError;
+    try {
+        await backup(db, ":memory:", {
+            rate: 1,
+            progress: () => {
+                throw new Error("progress boom");
+            },
+        });
+    } catch (error) {
+        progressError = error;
+    }
+    ok(progressError !== undefined, "progress exception must reject the backup");
+    strictEquals(progressError.message, "progress boom");
+    let rateError;
+    try {
+        await backup(db, ":memory:", { rate: 0x80000000 });
+    } catch (error) {
+        rateError = error;
+    }
+    strictEquals(rateError.code, "ERR_OUT_OF_RANGE");
+    db.close();
+});
+
+test("StatementSync stats survive large SQL and never alias across instances", () => {
+    const db = new DatabaseSync(":memory:");
+    const padded = "SELECT 1 AS value " + " ".repeat(20 * 1024);
+    const large = db.prepare(padded);
+    strictEquals(large.get().value, 1);
+    ok(typeof large.stat("run") === "number");
+
+    const sql = "SELECT 1 AS value";
+    const first = db.prepare(sql);
+    const second = db.prepare(sql);
+    first.get();
+    strictEquals(first.stat("run") >= 1, true);
+    strictEquals(second.stat("run"), 0);
+
+    first.close();
+    throwsMatch(() => first.stat("vmStep"), (error) => error.code === "ERR_INVALID_STATE");
+    throwsMatch(() => first.resetStats(), (error) => error.code === "ERR_INVALID_STATE");
+    db.close();
+});
+
+test("SQLTagStore validates templates, tracks reopen, clears after close, and evicts first", () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec("CREATE TABLE items (value INTEGER)");
+    const store = db.createTagStore(1);
+    const good = Object.assign(["SELECT ", " AS value"], { raw: ["SELECT ", " AS value"] });
+    strictEquals(store.get(good, 1).value, 1);
+    const missing = Object.assign(["SELECT ", " + ?", " + ?"], { raw: ["SELECT ", " + ?", " + ?"] });
+    throwsMatch(() => store.all(missing, 1), (error) => error.code === "ERR_INVALID_ARG_TYPE");
+    const nonString = Object.assign(["SELECT ", 42, " AS value"], { raw: ["SELECT ", 42, " AS value"] });
+    throwsMatch(() => store.all(nonString, 1, 2), (error) => error.code === "ERR_INVALID_ARG_TYPE");
+    strictEquals(store.size, 1);
+    store.get`SELECT 2 AS value`;
+    strictEquals(store.size, 1);
+    store.get`SELECT 3 AS value`;
+    strictEquals(store.size, 1);
+
+    db.close();
+    store.clear();
+    strictEquals(store.size, 0);
+    db.open();
+    db.exec("CREATE TABLE items (value INTEGER)");
+    db.exec("INSERT INTO items VALUES (5)");
+    strictEquals(store.get`SELECT value FROM items`.value, 5);
+    store.clear();
+    db.close();
+});
+
+test("blob bindings enforce a 32 MiB cumulative budget", () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec("CREATE TABLE blobs (value BLOB)");
+    const statement = db.prepare("INSERT INTO blobs VALUES (?)");
+    const chunk = new Uint8Array(1024 * 1024);
+    const blobs = new Array(33).fill(chunk);
+    throwsMatch(() => statement.run(...blobs), (error) => error.code === "ERR_OUT_OF_RANGE");
+    strictEquals(statement.run(chunk).changes, 1);
+    db.close();
+});
+
+test("option bags ignore prototype pollution and constants are frozen", () => {
+    Object.prototype.defensive = false;
+    Object.prototype.readOnly = true;
+    Object.prototype.limits = { vdbeOp: 1 };
+    try {
+        const db = new DatabaseSync(":memory:");
+        db.exec("CREATE TABLE items (value INTEGER)");
+        db.exec("INSERT INTO items VALUES (1)");
+        strictEquals(db.prepare("SELECT value FROM items").get().value, 1);
+        db.enableDefensive(true);
+        db.close();
+    } finally {
+        delete Object.prototype.defensive;
+        delete Object.prototype.readOnly;
+        delete Object.prototype.limits;
+    }
+    strictEquals(Object.isFrozen(constants), true);
+});
+
+test("unclosed databases release MAX_OPEN_DBS slots under GC pressure", () => {
+    for (let index = 0; index < 40; index++) {
+        new DatabaseSync(":memory:");
+        // Allocate garbage so the collector observes and reclaims the
+        // unreferenced DatabaseSync/Database pairs.
+        const garbage = new Array(2048).fill(index);
+        ok(garbage.length === 2048);
+    }
+});
+
+test("SQLITE errors expose errcode and errstr", () => {
+    const db = new DatabaseSync(":memory:");
+    const error = throwsMatch(
+        () => db.exec("SELECT * FROM missing_table"),
+        (caught) => caught.code === "ERR_SQLITE_ERROR",
+    );
+    strictEquals(typeof error.errcode, "number");
+    strictEquals(error.errcode, 1);
+    strictEquals(typeof error.errstr, "string");
+    ok(error.errstr.length > 0);
+    db.close();
+});
