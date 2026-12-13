@@ -208,10 +208,41 @@
             return pathMod.join(osMod.homedir(), ".node_repl_history");
         }
 
+        // Count the UTF-8 bytes `str` encodes to, bailing out once `limit` is
+        // exceeded. History accounting must match what `writeFileSync` puts on
+        // disk, so a multi-byte line can never smuggle more than its UTF-16
+        // length past the file budget. `bootStringCharCodeAt` keeps the count
+        // immune to `String.prototype` or prototype pollution.
+        function utf8ByteLength(str, limit) {
+            let bytes = 0;
+            const length = str.length;
+            for (let index = 0; index < length; index++) {
+                const unit = bootStringCharCodeAt(str, index);
+                if (unit < 0x80) {
+                    bytes += 1;
+                } else if (unit < 0x800) {
+                    bytes += 2;
+                } else if (unit >= 0xd800 && unit <= 0xdbff && index + 1 < length) {
+                    const next = bootStringCharCodeAt(str, index + 1);
+                    if (next >= 0xdc00 && next <= 0xdfff) {
+                        bytes += 4;
+                        index++;
+                    } else {
+                        // A lone high surrogate is encoded as U+FFFD (3 bytes).
+                        bytes += 3;
+                    }
+                } else {
+                    bytes += 3;
+                }
+                if (bytes > limit) return bytes;
+            }
+            return bytes;
+        }
+
         // The history file is written newest-first, matching `readline`'s
-        // history layout. Keep newest lines until the byte budget is spent so
-        // an oversized session can never clobber the file with more than
-        // `MAX_HISTORY_FILE_BYTES` bytes; the oldest entries are dropped.
+        // history layout. Keep newest lines until the UTF-8 byte budget is
+        // spent so an oversized session can never clobber the file with more
+        // than `MAX_HISTORY_FILE_BYTES` bytes; the oldest entries are dropped.
         function selectHistoryLines(history, size) {
             const selected = [];
             let bytes = 0;
@@ -219,7 +250,8 @@
             for (let index = 0; index < max; index++) {
                 const line = history[index];
                 if (typeof line !== "string") continue;
-                const cost = line.length + 1;
+                const remaining = MAX_HISTORY_FILE_BYTES - bytes;
+                const cost = utf8ByteLength(line, remaining) + 1;
                 if (bytes + cost > MAX_HISTORY_FILE_BYTES) break;
                 bytes += cost;
                 selected.push(line);
@@ -337,6 +369,7 @@
                 this.lastError = undefined;
                 this.breakEvalOnSigint = Boolean(ownOpt(options, "breakEvalOnSigint"));
                 this.editorMode = false;
+                this._loadingFile = false;
                 this._userErrorHandler = ownOpt(options, "handleError");
                 this.lines = [];
                 this.lines.level = [];
@@ -530,6 +563,13 @@
                     : null;
                 const filePath = resolveHistoryPath(options.filePath);
                 if (filePath === "") {
+                    // `setupHistory("")` disables persistence from any earlier
+                    // call instead of leaving the previous listener attached.
+                    if (this._historyListener !== null) {
+                        this.removeListener("line", this._historyListener);
+                        this._historyListener = null;
+                    }
+                    this._historyOptions = null;
                     if (onLoaded) scheduleMicrotask(() => onLoaded(null, this));
                     return;
                 }
@@ -667,6 +707,15 @@
             // Ctrl+C (`\x03`) cancels. `.finish` is accepted as a portable
             // alternative to Ctrl+D for non-TTY input.
             _onEditorLine(cmd) {
+                // `.load` feeds whole files through editor mode. While a load
+                // is in flight every line is source: `.finish`, Ctrl+C, and
+                // Ctrl+D inside the file must never end the load early or run
+                // dot commands before the whole file has been buffered.
+                if (this._loadingFile) {
+                    this._bufferedCommand += cmd + "\n";
+                    if (cmd.length > 0) rememberLine(this, cmd);
+                    return;
+                }
                 if (stringIndexOf(cmd, "\x03") !== -1) {
                     this.editorMode = false;
                     this.clearBufferedCommand();
@@ -971,15 +1020,20 @@
                                 const data = fsMod.readFileSync(file, { encoding: "utf8" });
                                 // Feed the whole file, including an added
                                 // trailing newline, while editor mode is on so
-                                // the final line can never be parsed as a dot
-                                // command. The empty write after the finally
-                                // block flushes the buffered source for
-                                // evaluation, and editorMode is guaranteed
-                                // false even if a write throws.
+                                // `_onEditorLine` buffers it verbatim instead
+                                // of parsing dot commands. `_loadingFile`
+                                // keeps `.finish`/Ctrl+C/Ctrl+D inside the
+                                // file from ending the load early. The empty
+                                // write after the finally block flushes the
+                                // buffered source for evaluation, and both
+                                // flags are guaranteed false even if a write
+                                // throws.
                                 try {
                                     this.editorMode = true;
+                                    this._loadingFile = true;
                                     this.write(data + "\n");
                                 } finally {
+                                    this._loadingFile = false;
                                     this.editorMode = false;
                                 }
                                 this.write("\n");

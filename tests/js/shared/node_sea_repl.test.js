@@ -23,7 +23,7 @@ import sea, {
     getRawAsset,
     isSea,
 } from "node:sea";
-import { mkdirSync, readTextFileSync, rmSync, symlinkSync, writeTextFileSync } from "vael:fs";
+import { mkdirSync, readTextFileSync, rmSync, statSync, symlinkSync, writeTextFileSync } from "vael:fs";
 import { join } from "vael:path";
 import { tempDir } from "vael:os/dirs";
 import { v4 } from "vael:uuid";
@@ -602,6 +602,104 @@ test("node:repl setupHistory honors removeHistoryDuplicates", async () => {
     }
 });
 
+test("node:repl setupHistory caps multi-byte UTF-8 history at 8 MiB", async () => {
+    const dir = tempRoot("repl-history-utf8");
+    try {
+        const historyPath = join(dir, "utf8-history");
+        // `useGlobal` keeps the file assertions independent of a VM context,
+        // which vjs-lite caps per process.
+        const { input, text, server } = createReplHarness({ useGlobal: true });
+        let setupError = "unset";
+        let setupLoaded = false;
+        server.setupHistory({ filePath: historyPath, size: 100 }, (error) => {
+            setupError = error;
+            setupLoaded = true;
+        });
+        await waitFor(() => setupLoaded, "utf8 history setup");
+        vaelAssert.strictEquals(setupError, null);
+
+        // 50 lines of 60000 `€` are ~3.0M UTF-16 code units but ~9.0M UTF-8
+        // bytes: the flush must cap the file by encoded size, not char count.
+        const bytesPerLine = 3 * 60000;
+        const line = "€".repeat(60000);
+        const seeded = [];
+        for (let index = 0; index < 50; index++) seeded.push(line);
+        server.history = seeded;
+
+        input.write("utf8HistoryValue = 11\n");
+        await waitFor(() => text().includes("11\n"), "utf8 history eval");
+        await waitFor(() => {
+            try {
+                return readTextFileSync(historyPath).includes("utf8HistoryValue = 11");
+            } catch (_) {
+                return false;
+            }
+        }, "utf8 history flush");
+        const size = statSync(historyPath).size;
+        vaelAssert.ok(
+            size <= 8 * 1024 * 1024,
+            `history file grew to ${size} bytes for ${bytesPerLine}-byte lines`,
+        );
+        await closeServer(server);
+
+        // The capped file must still be a valid, reloadable history file.
+        const reload = createReplHarness({ useGlobal: true });
+        let reloadError = "unset";
+        let reloaded = false;
+        reload.server.setupHistory({ filePath: historyPath, size: 100 }, (error) => {
+            reloadError = error;
+            reloaded = true;
+        });
+        await waitFor(() => reloaded, "utf8 history reload");
+        vaelAssert.strictEquals(reloadError, null);
+        vaelAssert.ok(reload.server.history.length > 0);
+        await closeServer(reload.server);
+    } finally {
+        rmSync(dir, { recursive: true });
+    }
+});
+
+test("node:repl setupHistory(\"\") disables a previous history file", async () => {
+    const dir = tempRoot("repl-history-disable");
+    try {
+        const historyPath = join(dir, "disable-history");
+        const { input, text, server } = createReplHarness({ useGlobal: true });
+        let setupLoaded = false;
+        server.setupHistory({ filePath: historyPath, size: 10 }, () => {
+            setupLoaded = true;
+        });
+        await waitFor(() => setupLoaded, "history setup before disable");
+        input.write("beforeDisable = 1\n");
+        await waitFor(() => text().includes("1\n"), "history eval before disable");
+        await waitFor(() => {
+            try {
+                return readTextFileSync(historyPath).includes("beforeDisable = 1");
+            } catch (_) {
+                return false;
+            }
+        }, "history flush before disable");
+
+        let disableLoaded = false;
+        server.setupHistory("", (error, repl) => {
+            vaelAssert.strictEquals(error, null);
+            disableLoaded = repl === server;
+        });
+        await waitFor(() => disableLoaded, "setupHistory(\"\") callback");
+        vaelAssert.strictEquals(server._historyListener, null);
+        vaelAssert.strictEquals(server._historyOptions, null);
+        const frozen = readTextFileSync(historyPath);
+
+        input.write("afterDisable = 2\n");
+        await waitFor(() => text().includes("2\n"), "history eval after disable");
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        vaelAssert.strictEquals(readTextFileSync(historyPath), frozen);
+        vaelAssert.strictEquals(frozen.includes("afterDisable = 2"), false);
+        await closeServer(server);
+    } finally {
+        rmSync(dir, { recursive: true });
+    }
+});
+
 test("node:repl reports '{ } + *' as a SyntaxError instead of continuing", async () => {
     const { input, text, server } = createReplHarness();
     input.write("{ } + *\n");
@@ -760,6 +858,33 @@ test("node:repl .load never executes a trailing dot command without a newline", 
         exit.input.write("1 + 2\n");
         await waitFor(() => exit.text().includes("3\n"), "REPL still usable after rejected .exit");
         await closeServer(exit.server);
+    } finally {
+        rmSync(dir, { recursive: true });
+    }
+});
+
+test("node:repl .load buffers editor escapes and dot commands in file source", async () => {
+    const dir = tempRoot("repl-load-editor-tokens");
+    try {
+        const loadPath = join(dir, "tokens.js");
+        writeTextFileSync(
+            loadPath,
+            "loadedTemplate = `alpha\n.finish\n\x03\n\x04\n.exit\nomega`;\n" +
+                "loadedTemplateLength = loadedTemplate.split(\"\\n\").length;\n",
+        );
+        const { input, text, server } = createReplHarness({ useGlobal: true });
+        input.write(`.load ${loadPath}\n`);
+        input.write("loadedTemplateLength\n");
+        await waitFor(
+            () => text().includes("6\n"),
+            ".load evaluates source containing .finish and editor escapes",
+        );
+        vaelAssert.strictEquals(server.closed, false);
+        vaelAssert.strictEquals(server.editorMode, false);
+        vaelAssert.strictEquals(text().includes("| "), false);
+        input.write("loadedTemplateLength + 1\n");
+        await waitFor(() => text().includes("7\n"), "REPL usable after .load with dot commands");
+        await closeServer(server);
     } finally {
         rmSync(dir, { recursive: true });
     }
