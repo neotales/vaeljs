@@ -186,6 +186,7 @@ Workers provide isolate-level JS execution threads (not an OS/filesystem sandbox
 | [`vaeljs-module-policy`](vaeljs-module-policy/README.md) | Engine-independent module format, path policy, and erasable TypeScript stripping shared by runtimes. |
 | [`vaeljs-remote`](vaeljs-remote/README.md) | Engine-independent HTTPS transport, global cache, GitHub normalization, and JSR resolver. |
 | [`vaeljs-npm`](vaeljs-npm/README.md) | Engine-independent `npm:` specifier, SemVer, `package.json`, `exports`, CAS tarball, and `vael.lock` resolver. |
+| [`vaeljs-napi`](vaeljs-napi/README.md) | Opt-in (`native-addons`) V8 Node-API bridge for trusted local `.node` addons; absent from default and Lite graphs. |
 
 ## Embedding in Rust (`vaeljs-core` & `vaeljs-lite-core`)
 

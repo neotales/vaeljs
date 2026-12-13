@@ -152,6 +152,7 @@ const OS_EXPORTS: &[&str] = &[
 const PROCESS_EXPORTS: &[&str] = &[
     "argv",
     "cwd",
+    "dlopen",
     "chdir",
     "env",
     "exit",

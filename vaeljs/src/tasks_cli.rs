@@ -171,7 +171,7 @@ pub(crate) fn reject_task_runtime_flags(
         || node_globals != crate::NodeGlobals::Unspecified
     {
         return Err(
-            "`tasks` does not accept `--allow-remote`, `--no-allow-remote`, `--no-node-compat`, `--node-globals`, `--no-node-globals`, `--no-npm`, `--no-npm-cjs`, `--frozen-lockfile`, or `--offline`"
+            "`tasks` does not accept `--allow-remote`, `--no-allow-remote`, `--no-node-compat`, `--node-globals`, `--no-node-globals`, `--no-npm`, `--no-npm-cjs`, `--frozen-lockfile`, `--offline`, or `--allow-native`"
                 .to_string(),
         );
     }

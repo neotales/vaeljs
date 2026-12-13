@@ -656,6 +656,9 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
             if (resolved.kind === "cjs") {
                 return loadCjs(resolved.id, resolved.dirname, parentModule, parentScope);
             }
+            if (resolved.kind === "native") {
+                return loadCjs(resolved.id, resolved.dirname, parentModule, parentScope, true);
+            }
             if (resolved.kind === "esm") {
                 return loadEsm(resolved.id);
             }
@@ -769,7 +772,9 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         }
     }
 
-    function loadCjs(id, dirname, parentModule, parentScope) {
+    const nativeDlopen = builtinModule("node:process")?.dlopen;
+
+    function loadCjs(id, dirname, parentModule, parentScope, native = false) {
         const filename = publicFilename(id);
         const targetScope = instanceScope(id);
         const store = cacheStoreFor(targetScope);
@@ -819,6 +824,23 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         }
         depth += 1;
         try {
+            if (native) {
+                if (typeof nativeDlopen !== "function") {
+                    throw makeError("ERR_NATIVE_DENIED", "native addons are unavailable in this runtime");
+                }
+                // `process.dlopen` is a local-root grant. An `npm://` package
+                // must never receive a native loader for `require('*.node')`,
+                // even when the host enabled `--allow-native`.
+                if (startsWith(id, "npm:")) {
+                    throw makeError(
+                        "ERR_NATIVE_DENIED",
+                        "native addons are not available to npm packages",
+                    );
+                }
+                nativeDlopen(entry, id);
+                entry.loaded = true;
+                return entry.exports;
+            }
             const source = cjsHost.loadCjsSource(id);
             if (typeof source !== "string") {
                 throw makeError("ERR_INVALID_ARG_TYPE", "cjsHost.loadCjsSource must return a string");

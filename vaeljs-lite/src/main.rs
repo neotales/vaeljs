@@ -594,6 +594,11 @@ fn parse_args_with_local_root(
             return Err(add_install_cli::LIFECYCLE_POSITION.to_owned());
         }
         match argument.to_str() {
+            Some(flag) if flag == "--allow-native" || flag.starts_with("--allow-native=") => {
+                return Err(
+                    "ERR_NATIVE_UNSUPPORTED_ENGINE: vjs-lite cannot load native addons".to_owned(),
+                );
+            }
             Some("run")
                 if !explicit_run
                     && eval.is_none()
@@ -1125,6 +1130,15 @@ fn parse_test_args(
     let mut after_double_dash = false;
     let mut index = 0;
     while let Some(arg) = args.get(index) {
+        if !after_double_dash
+            && arg
+                .to_str()
+                .is_some_and(|flag| flag == "--allow-native" || flag.starts_with("--allow-native="))
+        {
+            return Err(
+                "ERR_NATIVE_UNSUPPORTED_ENGINE: vjs-lite cannot load native addons".to_owned(),
+            );
+        }
         if !after_double_dash && add_install_cli::is_lifecycle_switch(arg) {
             return Err(add_install_cli::LIFECYCLE_POSITION.to_owned());
         }
@@ -1502,6 +1516,13 @@ fn run(
     compat: CompatInputs,
     local_cjs_root: Option<PathBuf>,
 ) -> ExitCode {
+    if matches!(&input, Input::Path(path) if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("node")))
+    {
+        return startup_failure(
+            prog_name,
+            "ERR_NATIVE_UNSUPPORTED_ENGINE: vjs-lite cannot load native addons",
+        );
+    }
     let loaded = match load_config(config) {
         Ok(loaded) => loaded,
         Err(message) => {

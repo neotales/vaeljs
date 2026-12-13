@@ -3656,6 +3656,7 @@ const NODE_PROCESS_EXPORTS: ModuleExports = ModuleExports {
         "sourceMapsEnabled",
         "setSourceMapsEnabled",
         "emitWarning",
+        "dlopen",
     ],
     has_default: true,
 };

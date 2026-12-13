@@ -265,6 +265,10 @@ pub(crate) fn parse_add_args(
             index += 1;
             continue;
         }
+        if !after_double_dash && (value == "--allow-native" || value.starts_with("--allow-native="))
+        {
+            return Err("`add` does not accept `--allow-native`".to_owned());
+        }
         if !after_double_dash && value.starts_with('-') {
             return Err(format!("unknown option `{value}`"));
         }
@@ -348,6 +352,10 @@ pub(crate) fn parse_install_args(
         }
         if !after_double_dash && value == "--no-npm" {
             return Err("`install` cannot be combined with `--no-npm`".to_owned());
+        }
+        if !after_double_dash && (value == "--allow-native" || value.starts_with("--allow-native="))
+        {
+            return Err("`install` does not accept `--allow-native`".to_owned());
         }
         if !after_double_dash && value.starts_with('-') {
             return Err(format!("unknown option `{value}`"));

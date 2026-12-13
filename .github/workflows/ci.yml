@@ -139,6 +139,9 @@ jobs:
       - name: Clippy vaeljs-npm (all features)
         run: cargo clippy --locked -p vaeljs-npm --all-features --all-targets -- -D warnings
 
+      - name: Clippy vaeljs-napi (native-addons, V8 only)
+        run: cargo clippy --locked -p vaeljs-napi -p vaeljs-core -p vaeljs --features native-addons --all-targets -- -D warnings
+
       - name: Clippy vaeljs-lite (default features)
         run: cargo clippy --locked -p vaeljs-lite-core -p vaeljs-lite --all-targets -- -D warnings
 
@@ -167,6 +170,7 @@ jobs:
             -p vaeljs-module-policy \
             -p vaeljs-remote \
             -p vaeljs-lite-core \
+            -p vaeljs-napi \
             -p vaeljs-lite
           RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps \
             -p vaeljs-std --all-features
@@ -241,6 +245,12 @@ jobs:
 
       - name: Test vaeljs-core and vaeljs (--no-default-features)
         run: cargo nextest run --locked -p vaeljs-core -p vaeljs --no-default-features
+
+      - name: Execute real Node-API shared objects on Linux
+        run: |
+          set -euo pipefail
+          cargo test --locked -p vaeljs-napi
+          cargo test --locked -p vaeljs-core -p vaeljs --features native-addons --test napi --test napi_cli
 
       - name: Test vaeljs-core db integration (vael-db-all) and check vaeljs CLI
         run: |
@@ -587,14 +597,45 @@ jobs:
             exit 1
           fi
 
+      - name: Verify Node-API stays opt-in and V8-only
+        run: |
+          set -euo pipefail
+          for pkg in vaeljs vaeljs-core vaeljs-lite vaeljs-lite-core vaeljs-node-core vaeljs-npm vaeljs-manifest vaeljs-module-policy; do
+            tree=$(cargo tree --locked -p "${pkg}" --prefix none)
+            if grep -q '^vaeljs-napi v' <<<"${tree}"; then
+              echo "ERROR: ${pkg} links Node-API code by default" >&2
+              exit 1
+            fi
+            normal_tree=$(cargo tree --locked -e normal -p "${pkg}" --prefix none)
+            if grep -Eq '^(vaeljs-napi|libloading) v' <<<"${normal_tree}"; then
+              echo "ERROR: ${pkg} normal graph contains vaeljs-napi/libloading by default" >&2
+              exit 1
+            fi
+          done
+          native_tree=$(cargo tree --locked -p vaeljs --features native-addons --prefix none)
+          grep -q '^vaeljs-napi v' <<<"${native_tree}"
+          if grep -Eq "^(${QUICKJS_PACKAGES}) v" <<<"${native_tree}"; then
+            echo "ERROR: native-addons pulled QuickJS into the V8 graph" >&2
+            grep -E "^(${QUICKJS_PACKAGES}) v" <<<"${native_tree}" >&2
+            exit 1
+          fi
+          test "$(grep -E '^v8 v' <<<"${native_tree}" | awk '{print $2}' | sort -u | wc -l)" -eq 1
+          wasm_tree=$(cargo tree --locked --manifest-path vaeljs-playground-wasm/Cargo.toml -e normal --target wasm32-unknown-unknown --prefix none)
+          if grep -q '^vaeljs-napi v' <<<"${wasm_tree}"; then
+            echo "ERROR: playground Wasm graph contains Node-API code" >&2
+            exit 1
+          fi
+
       - name: Verify default Lite graphs exclude forbidden crates and do not mix QuickJS sys crates
         run: |
           set -euo pipefail
-          forbidden='^(deno_core|deno_v8|v8|tokio|hyper|tar|vaeljs-messaging-core|vaeljs-lsp) v'
+          # Lite links the forked QuickJS crates by design; the separate check
+          # below only rejects mixing stock and forked QuickJS sys crates.
+          forbidden="^(deno_core|deno_v8|v8|tokio|hyper|tar|vaeljs-messaging-core|vaeljs-lsp|vaeljs-napi|libloading) v"
           for pkg in vaeljs-lite vaeljs-lite-core; do
             lite_tree=$(cargo tree --locked -p "${pkg}" --prefix none)
             if grep -Eq "${forbidden}" <<<"${lite_tree}"; then
-              echo "ERROR: ${pkg} graph unexpectedly contains V8, deno_core, tokio, hyper, tar, vaeljs-messaging-core, or vaeljs-lsp" >&2
+              echo "ERROR: ${pkg} graph unexpectedly contains V8, deno_core, tokio, hyper, tar, vaeljs-messaging-core, vaeljs-lsp, vaeljs-napi, or libloading" >&2
               grep -E "${forbidden}" <<<"${lite_tree}" >&2
               exit 1
             fi
@@ -627,7 +668,7 @@ jobs:
       - name: Verify engine-neutral shared crates exclude engines (and tokio/hyper where sync)
         run: |
           set -euo pipefail
-          js_engines="deno_core|deno_v8|v8|${QUICKJS_PACKAGES}"
+          js_engines="deno_core|deno_v8|v8|vaeljs-napi|libloading|${QUICKJS_PACKAGES}"
           for pkg in \
             vaeljs-builtins \
             vaeljs-lsp \
@@ -675,7 +716,7 @@ jobs:
       - name: Verify offline vaeljs-remote and vaeljs-npm exclude ureq and engines
         run: |
           set -euo pipefail
-          forbidden="^(ureq|deno_core|deno_v8|v8|${QUICKJS_PACKAGES}) v"
+          forbidden="^(ureq|deno_core|deno_v8|v8|vaeljs-napi|libloading|${QUICKJS_PACKAGES}) v"
           remote_offline_tree=$(cargo tree --locked -e normal -p vaeljs-remote --no-default-features --prefix none)
           if grep -Eq "${forbidden}" <<<"${remote_offline_tree}"; then
             echo "ERROR: vaeljs-remote --no-default-features normal graph unexpectedly contains ureq or a JS engine" >&2
@@ -789,6 +830,126 @@ jobs:
       - name: Test V8 vaeljs-core and vaeljs
         run: cargo nextest run --locked --retries 1 -p vaeljs-core -p vaeljs
 
+      - name: Load MSVC developer environment (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pf86 = [System.Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+          if ([string]::IsNullOrWhiteSpace($pf86)) {
+            $pf86 = 'C:\Program Files (x86)'
+          }
+          $vswhere = Join-Path $pf86 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
+            throw "vswhere.exe not found at $vswhere"
+          }
+          $installPath = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($installPath)) {
+            throw 'Visual Studio installation with Microsoft.VisualStudio.Component.VC.Tools.x86.x64 not found via vswhere.exe'
+          }
+          $vcvars = Join-Path $installPath.Trim() 'VC\Auxiliary\Build\vcvars64.bat'
+          if (-not (Test-Path -LiteralPath $vcvars -PathType Leaf)) {
+            throw "vcvars64.bat not found at $vcvars"
+          }
+
+          $tempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
+          $cmdFile = Join-Path $tempRoot "vaeljs-vcvars64-$([guid]::NewGuid().ToString('N')).cmd"
+          $env:VAELJS_VCVARS_BAT = $vcvars
+          try {
+            $cmdLines = @(
+              '@echo off'
+              'echo __VAELJS_ENV_BEFORE__'
+              'set'
+              'echo __VAELJS_ENV_AFTER__'
+              'call "%VAELJS_VCVARS_BAT%"'
+              'if errorlevel 1 exit /b %errorlevel%'
+              'echo __VAELJS_ENV_VALUES__'
+              'set'
+            )
+            [System.IO.File]::WriteAllLines($cmdFile, [string[]]$cmdLines, [System.Text.Encoding]::ASCII)
+            $output = & cmd.exe /d /c $cmdFile
+            if ($LASTEXITCODE -ne 0) {
+              $output | ForEach-Object { Write-Host $_ }
+              throw "vcvars64.bat failed with exit code $LASTEXITCODE"
+            }
+          } finally {
+            Remove-Item Env:VAELJS_VCVARS_BAT -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $cmdFile -Force -ErrorAction SilentlyContinue
+          }
+
+          $before = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          $after = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          $section = ''
+          foreach ($line in $output) {
+            if ($line -eq '__VAELJS_ENV_BEFORE__') { $section = 'before'; continue }
+            if ($line -eq '__VAELJS_ENV_AFTER__') { $section = 'ignore'; continue }
+            if ($line -eq '__VAELJS_ENV_VALUES__') { $section = 'after'; continue }
+            if ($section -ne 'before' -and $section -ne 'after') { continue }
+            $eq = $line.IndexOf('=')
+            if ($eq -le 0) { continue }
+            $key = $line.Substring(0, $eq)
+            $val = $line.Substring($eq + 1)
+            if ($section -eq 'before') { $before[$key] = $val } else { $after[$key] = $val }
+          }
+          if ($after.Count -eq 0) {
+            throw 'Failed to capture post-vcvars64.bat environment'
+          }
+
+          $beforePaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          if ($before.ContainsKey('PATH')) {
+            foreach ($entry in ($before['PATH'] -split ';')) {
+              if (-not [string]::IsNullOrWhiteSpace($entry)) { [void]$beforePaths.Add($entry) }
+            }
+          }
+          $addedPaths = [System.Collections.Generic.List[string]]::new()
+          if ($after.ContainsKey('PATH')) {
+            foreach ($entry in ($after['PATH'] -split ';')) {
+              if (-not [string]::IsNullOrWhiteSpace($entry) -and $beforePaths.Add($entry)) {
+                $addedPaths.Add($entry)
+              }
+            }
+          }
+          if ($addedPaths.Count -gt 0) {
+            # GITHUB_PATH prepends each line sequentially, so reverse to preserve vcvars64 precedence.
+            $toWrite = [string[]]$addedPaths.ToArray()
+            [array]::Reverse($toWrite)
+            [System.IO.File]::AppendAllLines($env:GITHUB_PATH, $toWrite, [System.Text.UTF8Encoding]::new($false))
+          }
+
+          $envUpdates = [System.Collections.Generic.List[string]]::new()
+          foreach ($kv in $after.GetEnumerator()) {
+            if ($kv.Key -ieq 'PATH') { continue }
+            if ($before.ContainsKey($kv.Key) -and $before[$kv.Key] -ceq $kv.Value) { continue }
+            if ($kv.Value.IndexOfAny([char[]]@("`r", "`n")) -ge 0) {
+              $delimiter = "VAELJS_EOF_$([guid]::NewGuid().ToString('N'))"
+              $envUpdates.Add("$($kv.Key)<<$delimiter")
+              $envUpdates.Add($kv.Value)
+              $envUpdates.Add($delimiter)
+            } else {
+              $envUpdates.Add("$($kv.Key)=$($kv.Value)")
+            }
+          }
+          if ($envUpdates.Count -gt 0) {
+            [System.IO.File]::AppendAllLines($env:GITHUB_ENV, [string[]]$envUpdates.ToArray(), [System.Text.UTF8Encoding]::new($false))
+          }
+
+          foreach ($requiredVar in @('INCLUDE', 'LIB', 'WindowsSdkDir', 'VCToolsInstallDir')) {
+            if (-not $after.ContainsKey($requiredVar) -or [string]::IsNullOrWhiteSpace($after[$requiredVar])) {
+              throw "Expected $requiredVar to be populated by vcvars64.bat"
+            }
+          }
+          if ($after.ContainsKey('PATH')) {
+            $env:PATH = $after['PATH']
+          }
+          $cl = Get-Command cl.exe -CommandType Application -ErrorAction Stop
+          Write-Host "MSVC developer environment loaded: $($cl.Source)"
+
+      - name: Execute real Node-API shared objects (native-addons)
+        run: |
+          set -euo pipefail
+          cargo test --locked -p vaeljs-napi
+          cargo test --locked -p vaeljs-core -p vaeljs --features native-addons --test napi --test napi_cli
+
       - name: Build vjs binary and run shared JS/TS and WPT URL tests
         run: |
           set -euo pipefail
@@ -863,6 +1024,9 @@ jobs:
 
       - name: Test vaeljs-lite-core and vaeljs-lite
         run: cargo nextest run --locked --retries 1 -p vaeljs-lite-core -p vaeljs-lite
+
+      - name: Verify vjs-lite rejects --allow-native fail-closed (napi_cli)
+        run: cargo test --locked -p vaeljs-lite --test napi_cli
 
       - name: Build vjs-lite binary and run shared JS/TS and WPT URL tests
         run: |

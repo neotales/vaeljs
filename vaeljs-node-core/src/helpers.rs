@@ -554,7 +554,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap,
         mathTrunc, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth, ttyHasColors,
         objectDefineProperty, objectFreeze, objectKeys, osMeta, osMod, ownOpt, pathMod,
-        processMod, promiseThen, bootPromiseThen, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
+        processMod, nativeDlopen, promiseThen, bootPromiseThen, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
         scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
         stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
         stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim,
@@ -789,7 +789,8 @@ const LAZY_GROUP_CONSTANTS_SOURCE: &str = lazy_group_factory!(
 );
 
 const LAZY_GROUP_MODULE_SOURCE: &str = lazy_group_factory!(
-    r#"    const fsMod = {
+    r#"    const nativeDlopen = deps.nativeDlopen;
+    const fsMod = {
         existsSync: (...a) => deps._getBuiltin("node:fs").existsSync(...a),
         statSync: (...a) => deps._getBuiltin("node:fs").statSync(...a),
     };"#,

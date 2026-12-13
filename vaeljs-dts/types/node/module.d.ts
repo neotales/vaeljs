@@ -72,7 +72,8 @@ declare module "node:module" {
      * Load a confined CommonJS or JSON module.
      *
      * @param id Relative specifier, `node:` builtin, or path inside the anchor.
-     * @throws {Error} `ERR_UNSUPPORTED` for host paths, undeclared packages, `.node` addons, and unshipped builtins.
+     * @throws {Error} `ERR_UNSUPPORTED` for host paths, undeclared packages, and unshipped builtins.
+     * @throws {Error} `ERR_NATIVE_NOT_BUILT`, `ERR_NATIVE_DENIED`, or `ERR_NATIVE_UNSUPPORTED_ENGINE` for a `.node` addon.
      * @throws {Error} `ERR_REQUIRE_ESM` for ECMAScript targets.
      * @throws {Error} `ERR_INVALID_ARG_TYPE` when `id` is not a string.
      * @example
@@ -97,8 +98,11 @@ declare module "node:module" {
     /**
      * Inert compatibility extension table shared with `Module._extensions`.
      *
-     * Contains built-in `.js`, `.json`, and `.node` stubs that throw `ERR_UNSUPPORTED`;
-     * writes to this table do not affect confined CommonJS loading.
+     * Contains built-in `.js` and `.json` stubs that throw `ERR_UNSUPPORTED`;
+     * the `.node` handler delegates to `process.dlopen` and throws the engine's
+     * native error (`ERR_NATIVE_NOT_BUILT`, `ERR_NATIVE_DENIED`, or
+     * `ERR_NATIVE_UNSUPPORTED_ENGINE`). Writes to this table do not affect
+     * confined CommonJS loading.
      *
      * @since 0.0.0-alpha.2
      */
@@ -110,8 +114,9 @@ declare module "node:module" {
   /**
    * Stub extension handler signature in `Module._extensions` and `NodeRequire.extensions`.
    *
-   * Confined CommonJS loading never consults `Module._extensions`, and calling the
-   * built-in `.js`, `.json`, or `.node` handlers throws `ERR_UNSUPPORTED`.
+   * Confined CommonJS loading never consults `Module._extensions`. The built-in
+   * `.js` and `.json` handlers throw `ERR_UNSUPPORTED`; the `.node` handler
+   * delegates to `process.dlopen` and throws the engine's native error.
    *
    * @since 0.0.0-alpha.14
    */
@@ -121,8 +126,8 @@ declare module "node:module" {
    * Inert compatibility extension table (`Module._extensions` and CommonJS `.extensions`).
    *
    * Mutations to this object are retained as plain properties but do not affect
-   * CommonJS module loading; built-in `.js`, `.json`, and `.node` handlers throw
-   * `ERR_UNSUPPORTED`.
+   * CommonJS module loading; built-in `.js` and `.json` handlers throw
+   * `ERR_UNSUPPORTED`, and the `.node` handler delegates to `process.dlopen`.
    *
    * @since 0.0.0-alpha.14
    */
