@@ -83,7 +83,9 @@ const EXPECTED_EXPORTS = [
 
 function openLibc() {
     if (suffix !== "dll") return new DynamicLibrary(null);
-    for (const candidate of ["msvcrt.dll", "ucrtbase.dll", null]) {
+    // `new DynamicLibrary(null)` opens the executable on Windows, which does
+    // not export the CRT. Use the Universal CRT first, then the legacy CRT.
+    for (const candidate of ["ucrtbase.dll", "msvcrt.dll", null]) {
         try {
             const lib = new DynamicLibrary(candidate);
             try {
@@ -145,42 +147,47 @@ test("node:ffi exposes the exact Node v26 36-key surface and frozen type map", (
 });
 
 test("DynamicLibrary opens the process namespace and exposes the documented shape", () => {
-    const lib = new DynamicLibrary(null);
+    const nullLib = new DynamicLibrary(null);
     try {
-        nodeAssertStrict.equal(lib.path, null);
-        nodeAssertStrict.deepEqual(Object.getOwnPropertyNames(lib), ["path", "symbols"]);
-        nodeAssertStrict.equal(typeof lib[Symbol.dispose], "function");
-        nodeAssertStrict.deepEqual(
-            Object.getOwnPropertyNames(DynamicLibrary.prototype).sort(),
-            [
-                "close",
-                "constructor",
-                "functions",
-                "getFunction",
-                "getFunctions",
-                "getSymbol",
-                "getSymbols",
-                "refCallback",
-                "registerCallback",
-                "toFunction",
-                "unregisterCallback",
-                "unrefCallback",
-            ].sort(),
-        );
+        nodeAssertStrict.equal(nullLib.path, null);
+        nodeAssertStrict.deepEqual(Object.getOwnPropertyNames(nullLib), ["path", "symbols"]);
+        nodeAssertStrict.equal(typeof nullLib[Symbol.dispose], "function");
+    } finally {
+        nullLib.close();
+    }
+    nodeAssertStrict.deepEqual(
+        Object.getOwnPropertyNames(DynamicLibrary.prototype).sort(),
+        [
+            "close",
+            "constructor",
+            "functions",
+            "getFunction",
+            "getFunctions",
+            "getSymbol",
+            "getSymbols",
+            "refCallback",
+            "registerCallback",
+            "toFunction",
+            "unregisterCallback",
+            "unrefCallback",
+        ].sort(),
+    );
 
-        nodeAssertStrict.throws(
-            () => DynamicLibrary(null),
-            (error) => error.code === "ERR_CONSTRUCT_CALL_REQUIRED" && error instanceof TypeError,
-        );
-        nodeAssertStrict.throws(
-            () => new DynamicLibrary(1),
-            (error) => error.code === "ERR_INVALID_ARG_TYPE",
-        );
-        nodeAssertStrict.throws(
-            () => new DynamicLibrary("/definitely/missing/vaeljs-ffi.so"),
-            (error) => error.code === "ERR_FFI_CALL_FAILED",
-        );
+    nodeAssertStrict.throws(
+        () => DynamicLibrary(null),
+        (error) => error.code === "ERR_CONSTRUCT_CALL_REQUIRED" && error instanceof TypeError,
+    );
+    nodeAssertStrict.throws(
+        () => new DynamicLibrary(1),
+        (error) => error.code === "ERR_INVALID_ARG_TYPE",
+    );
+    nodeAssertStrict.throws(
+        () => new DynamicLibrary("/definitely/missing/vaeljs-ffi.so"),
+        (error) => error.code === "ERR_FFI_CALL_FAILED",
+    );
 
+    const lib = openLibc();
+    try {
         const strlen = lib.getFunction("strlen", { arguments: ["string"], return: "int32" });
         nodeAssertStrict.equal(strlen("vaeljs"), 6);
         nodeAssertStrict.equal(strlen.length, 1);
@@ -378,7 +385,13 @@ test("pointer reads, writes, exports, and copies cover every primitive type", ()
 });
 
 test("dlopen, dlsym, dlclose, and Symbol.dispose follow Node semantics", () => {
-    const opened = dlopen(null, {
+    // `null` opens the executable itself; it is a valid handle even where it
+    // exports no CRT symbols.
+    const selfHandle = dlopen(null).lib;
+    selfHandle.close();
+
+    const crt = suffix === "dll" ? "ucrtbase.dll" : null;
+    const opened = dlopen(crt, {
         strlen: { arguments: ["string"], return: "int32" },
     });
     try {
@@ -393,7 +406,7 @@ test("dlopen, dlsym, dlclose, and Symbol.dispose follow Node semantics", () => {
         (error) => error.code === "ERR_FFI_LIBRARY_CLOSED",
     );
 
-    const handle = dlopen(null).lib;
+    const handle = dlopen(crt).lib;
     nodeAssertStrict.equal(typeof dlsym(handle, "strlen"), "bigint");
     dlclose(handle);
     nodeAssertStrict.throws(
@@ -522,6 +535,187 @@ test("a closed library invalidates wrappers and callbacks", () => {
         () => lib.functions,
         (error) => error.code === "ERR_FFI_LIBRARY_CLOSED",
     );
+});
+
+test("zero-length exports and transfers do not dereference null backing stores", () => {
+    const lib = openLibc();
+    try {
+        const target = Buffer.alloc(4, 0xaa);
+        const pointer = getRawPointer(target);
+        exportBuffer(Buffer.alloc(0), pointer, 0);
+        exportArrayBuffer(new ArrayBuffer(0), pointer, 0);
+        exportArrayBufferView(new Uint8Array(0), pointer, 0);
+        // Node v26 also accepts a null destination for an empty export.
+        exportBuffer(Buffer.alloc(0), 0n, 0);
+        exportArrayBuffer(new ArrayBuffer(0), 0n, 0);
+        exportArrayBufferView(new Uint8Array(0), 0n, 0);
+        exportString("", pointer, 1);
+        nodeAssertStrict.deepEqual([...target], [0, 0xaa, 0xaa, 0xaa]);
+
+        nodeAssertStrict.equal(getRawPointer(new ArrayBuffer(0)), 0n);
+        nodeAssertStrict.equal(getRawPointer(new Uint8Array(0)), 0n);
+
+        const emptyArrayBuffer = toArrayBuffer(0n, 0);
+        nodeAssertStrict.equal(emptyArrayBuffer.byteLength, 0);
+        nodeAssertStrict.equal(emptyArrayBuffer instanceof ArrayBuffer, true);
+        const emptyBuffer = toBuffer(0n, 0);
+        nodeAssertStrict.equal(emptyBuffer.length, 0);
+        nodeAssertStrict.equal(Buffer.isBuffer(emptyBuffer), true);
+    } finally {
+        lib.close();
+    }
+});
+
+test("exportBuffer checks the internal byteLength and a captured Buffer brand", () => {
+    const lib = openLibc();
+    try {
+        const target = Buffer.alloc(4);
+        const pointer = getRawPointer(target);
+        const source = Buffer.alloc(64, 0x41);
+        Object.defineProperty(source, "length", { value: 0, configurable: true });
+        nodeAssertStrict.throws(
+            () => exportBuffer(source, pointer, 4),
+            (error) => error.code === "ERR_OUT_OF_RANGE",
+        );
+        nodeAssertStrict.deepEqual([...target], [0, 0, 0, 0]);
+
+        const original = Buffer.isBuffer;
+        Buffer.isBuffer = () => true;
+        try {
+            nodeAssertStrict.throws(
+                () => exportBuffer(new Uint8Array(8), pointer, 4),
+                (error) => error.code === "ERR_INVALID_ARG_TYPE",
+            );
+        } finally {
+            Buffer.isBuffer = original;
+        }
+    } finally {
+        lib.close();
+    }
+});
+
+test("callbacks can unregister themselves and close their library safely", () => {
+    const lib = openLibc();
+    try {
+        const qsort = lib.getFunction("qsort", {
+            arguments: ["buffer", "uint64", "uint64", "pointer"],
+            return: "void",
+        });
+        let calls = 0;
+        let self;
+        self = lib.registerCallback(
+            { arguments: ["pointer", "pointer"], return: "int32" },
+            () => {
+                calls++;
+                lib.unregisterCallback(self);
+                return 0;
+            },
+        );
+        qsort(new Int32Array([2, 1]), 2n, 4n, self);
+        nodeAssertStrict.ok(calls >= 1);
+
+        let closedCalls = 0;
+        let closer;
+        closer = lib.registerCallback(
+            { arguments: ["pointer", "pointer"], return: "int32" },
+            () => {
+                closedCalls++;
+                lib.close();
+                return 0;
+            },
+        );
+        qsort(new Int32Array([3, 1]), 2n, 4n, closer);
+        nodeAssertStrict.ok(closedCalls >= 1);
+        nodeAssertStrict.throws(
+            () => lib.getSymbol("strlen"),
+            (error) => error.code === "ERR_FFI_LIBRARY_CLOSED",
+        );
+    } finally {
+        try {
+            lib.close();
+        } catch {
+            // already closed by the callback
+        }
+    }
+});
+
+test("Node v26 argument contracts and callback ownership are enforced", () => {
+    const lib = openLibc();
+    const other = openLibc();
+    try {
+        const pointer = getRawPointer(Buffer.alloc(8));
+        nodeAssertStrict.throws(
+            () => setInt32(pointer, undefined, 9),
+            (error) => error.code === "ERR_INVALID_ARG_VALUE",
+        );
+        nodeAssertStrict.throws(
+            () => lib.getFunction("strlen", undefined),
+            (error) => error.code === "ERR_INVALID_ARG_TYPE",
+        );
+        nodeAssertStrict.throws(
+            () => lib.getFunction("strlen", null),
+            (error) => error.code === "ERR_INVALID_ARG_TYPE",
+        );
+        nodeAssertStrict.throws(
+            () => lib.toFunction(lib.getSymbol("strlen"), undefined),
+            (error) => error.code === "ERR_INVALID_ARG_TYPE",
+        );
+        nodeAssertStrict.throws(
+            () => lib.getFunction("strlen", { arguments: [, "int32"], return: "int32" }),
+            (error) => error.code === "ERR_INVALID_ARG_VALUE",
+        );
+
+        const callback = lib.registerCallback({ arguments: [], return: "int32" }, () => 7);
+        nodeAssertStrict.throws(
+            () => other.unregisterCallback(callback),
+            (error) => error.code === "ERR_INVALID_ARG_VALUE" && /Callback not found/.test(error.message),
+        );
+        nodeAssertStrict.throws(
+            () => other.refCallback(callback),
+            (error) => error.code === "ERR_INVALID_ARG_VALUE",
+        );
+        nodeAssertStrict.throws(
+            () => other.unrefCallback(callback),
+            (error) => error.code === "ERR_INVALID_ARG_VALUE",
+        );
+        lib.unregisterCallback(callback);
+    } finally {
+        lib.close();
+        other.close();
+    }
+
+    const closed = openLibc();
+    closed.close();
+    nodeAssertStrict.throws(
+        () => closed.symbols,
+        (error) => error.code === "ERR_FFI_LIBRARY_CLOSED",
+    );
+});
+
+test("argument preparation ignores Object.prototype indexed accessors", () => {
+    const lib = openLibc();
+    try {
+        Object.defineProperty(Object.prototype, "0", {
+            configurable: true,
+            get() {
+                return "int32";
+            },
+            set() {},
+        });
+        try {
+            const abs = lib.getFunction("abs", { arguments: ["int32"], return: "int32" });
+            nodeAssertStrict.equal(abs(-5), 5);
+            const strlen = lib.getFunction("strlen", {
+                arguments: ["string"],
+                return: "int32",
+            });
+            nodeAssertStrict.equal(strlen("abc"), 3);
+        } finally {
+            delete Object.prototype[0];
+        }
+    } finally {
+        lib.close();
+    }
 });
 
 // Keep one exported helper referenced so the test file stays a valid module

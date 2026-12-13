@@ -347,7 +347,8 @@ macro_rules! lazy_group_factory {
         scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
         stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
         stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim,
-        stringReplace, stringReplaceAll, bootStringCharCodeAt, bootDecodeURIComponent, reflectOwnKeys,
+        stringToLowerCase, stringReplace, stringReplaceAll, bootStringCharCodeAt,
+        bootDecodeURIComponent, reflectOwnKeys,
         NativeWeakRef, weakRefDeref, NativeFinalizationRegistry,
         finalizationRegister, finalizationUnregister,
         timersMod, toBuffer, toBytes, typedArrayProto, typedArraySet, typedArraySubarray,
@@ -415,8 +416,6 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     "\n",
     include_str!("js/channels.js"),
     "\n",
-    include_str!("js/ffi.js"),
-    "\n",
     r#"
     const hasOwnIntrinsic = Object.hasOwn;
     const startsWithIntrinsic = String.prototype.startsWith;
@@ -474,7 +473,9 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     lazySpecToGroup["node:sea"] = "sea";
     if (typeof host.vmCheck === "function") lazySpecToGroup["node:repl"] = "repl";
     if (typeof host.sqlite === "function") lazySpecToGroup["node:sqlite"] = "sqlite";
-    if (typeof host.ffiOpen === "function") lazySpecToGroup["node:ffi"] = "ffi";
+    if (typeof host.ffiOpen === "function" && !isBlockedBuiltin("node:ffi")) {
+        lazySpecToGroup["node:ffi"] = "ffi";
+    }
     lazySpecToGroup["node:readline"] = "readline";
     lazySpecToGroup["node:readline/promises"] = "readline";
     lazySpecToGroup["node:zlib"] = "zlib";
@@ -564,7 +565,8 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
         stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
         stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim,
-        stringReplace, stringReplaceAll, bootStringCharCodeAt, bootDecodeURIComponent, reflectOwnKeys,
+        stringToLowerCase, stringReplace, stringReplaceAll, bootStringCharCodeAt,
+        bootDecodeURIComponent, reflectOwnKeys,
         NativeWeakRef, weakRefDeref, NativeFinalizationRegistry,
         finalizationRegister, finalizationUnregister,
         timersMod, toBuffer, toBytes, typedArrayProto, typedArraySet, typedArraySubarray,
@@ -645,6 +647,9 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         const prefixed = reflectApplyIntrinsic(startsWithIntrinsic, specifier, ["node:"]);
         if (!prefixed && nodeBuiltinNeedsPrefix(specifier)) return undefined;
         const key = prefixed ? specifier : "node:" + specifier;
+        // `blocked_builtins` applies to this surface too, not just ESM import,
+        // CJS require, and `Vael.getBuiltInModule`.
+        if (isBlockedBuiltin(key)) return undefined;
         if (reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [coreModules, key])) {
             return coreModules[key];
         }
@@ -681,7 +686,6 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         result["node:timers"] = timersMod;
         result["node:timers/promises"] = timersPromisesMod;
     }
-    if (ffiMod !== null) result["node:ffi"] = ffiMod;
     const webGlobalsBag = Object.freeze({
         File: webFetchExports.File,
         FormData: webFetchExports.FormData,

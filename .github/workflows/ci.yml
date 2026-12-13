@@ -1134,7 +1134,10 @@ jobs:
           cargo test --locked -p vaeljs-node-core
 
       - name: Test vaeljs-lite-core and vaeljs-lite
-        run: cargo nextest run --locked --retries 1 -p vaeljs-lite-core -p vaeljs-lite
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked --retries 1 -p vaeljs-lite-core -p vaeljs-lite
+          cargo test --locked -p vaeljs-ffi
 
       - name: Verify vjs-lite rejects --allow-native fail-closed (napi_cli)
         run: cargo test --locked -p vaeljs-lite --test napi_cli

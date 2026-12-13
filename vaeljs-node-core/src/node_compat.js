@@ -46,6 +46,25 @@
     const hasOwn = fnCallBind(Object.prototype.hasOwnProperty);
     const weakMapGet = fnCallBind(WeakMap.prototype.get);
     const weakMapSet = fnCallBind(WeakMap.prototype.set);
+
+    // Embedder-blocked builtins. Captured before any user code runs so later
+    // mutation of `Set.prototype.has` cannot bypass the policy. `node:sys` is
+    // the legacy alias of `node:util`, so blocking one blocks both.
+    const blockedBuiltinSet = new makeSet();
+    const bootSetAdd = fnCallBind(makeSet.prototype.add);
+    const bootSetHas = fnCallBind(makeSet.prototype.has);
+    {
+        const blocked = host.blockedBuiltins;
+        if (arrayIsArray(blocked)) {
+            for (let i = 0; i < blocked.length; i++) {
+                const specifier = blocked[i];
+                if (typeof specifier === "string") bootSetAdd(blockedBuiltinSet, specifier);
+            }
+        }
+    }
+    const isBlockedBuiltin = (key) =>
+        bootSetHas(blockedBuiltinSet, key) ||
+        (key === "node:sys" && bootSetHas(blockedBuiltinSet, "node:util"));
     const vmIdentifier = /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u;
     const vmRegexExec = fnCallBind(RegExp.prototype.exec);
     const vmSimpleIdentifier = (name) => {

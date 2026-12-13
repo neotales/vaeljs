@@ -25,6 +25,12 @@
             const hostFfiRefCallback = host.ffiRefCallback;
             const hostFfiUnrefCallback = host.ffiUnrefCallback;
 
+            // Captured at bootstrap so later prototype mutation cannot change
+            // validation behaviour.
+            const bootBufferIsBuffer = Buffer.isBuffer;
+            const bootArrayJoin = fnCallBind(Array.prototype.join);
+            const bootArraySplice = fnCallBind(Array.prototype.splice);
+
             // A WeakMap keeps `Object.getOwnPropertyNames(library)` limited to
             // the two documented properties (`path` and `symbols`).
             const libraryState = new makeWeakMap();
@@ -146,18 +152,32 @@
                         `The ${name} exceeds the ${bound} byte FFI transfer limit`,
                     );
                 }
-                if (!numberIsFinite(value)) {
-                    throw invalidArgValue(`The ${name} must be a non-negative integer`);
+                if (!numberIsFinite(value) || !bootNumberIsSafeInteger(value)) {
+                    throw invalidArgValue(`The ${name} must be a non-negative safe integer`);
                 }
                 return value;
             }
 
             function validateOffset(value) {
                 if (value === undefined) return 0;
-                if (typeof value !== "number" || !numberIsInteger(value) || value < 0) {
-                    throw invalidArgValue("The offset must be a non-negative integer");
+                if (
+                    typeof value !== "number" ||
+                    !numberIsInteger(value) ||
+                    value < 0 ||
+                    !bootNumberIsSafeInteger(value)
+                ) {
+                    throw invalidArgValue("The offset must be a non-negative safe integer");
                 }
                 return value;
+            }
+
+            function validateOffsetRequired(name, value) {
+                if (value === undefined) {
+                    throw invalidArgValue(
+                        `The "${name}" argument is required and must be a non-negative integer`,
+                    );
+                }
+                return validateOffset(value);
             }
 
             function readType(name) {
@@ -170,35 +190,41 @@
             }
 
             function parseSignature(signature) {
-                const source = signature === undefined || signature === null ? {} : signature;
-                if (typeof source !== "object") {
-                    throw invalidArgType("signature", "object", source);
+                if (signature === undefined || signature === null || typeof signature !== "object") {
+                    throw invalidArgType("signature", "an object", signature);
                 }
-                const rawArguments = ownOpt(source, "arguments");
+                const rawArguments = ownOpt(signature, "arguments");
                 let argumentsList;
                 if (rawArguments === undefined) {
                     argumentsList = [];
                 } else if (arrayIsArray(rawArguments)) {
                     argumentsList = new Array(rawArguments.length);
                     for (let i = 0; i < rawArguments.length; i++) {
+                        if (!hasOwn(rawArguments, i)) {
+                            throw invalidArgValue(
+                                `The "arguments" array must not be sparse (missing index ${i})`,
+                            );
+                        }
                         const type = readType(rawArguments[i]);
                         if (type === "void") {
                             throw invalidArgValue(
                                 "A function argument must not be 'void'; use an empty array for no-argument functions",
                             );
                         }
-                        argumentsList[i] = type;
+                        // Define an own data property so an
+                        // `Object.prototype[0]` setter cannot intercept it.
+                        defineDataProp(argumentsList, i, type);
                     }
                 } else {
                     throw invalidArgType("arguments", "an array", rawArguments);
                 }
-                const rawReturn = ownOpt(source, "return");
+                const rawReturn = ownOpt(signature, "return");
                 const returnType = rawReturn === undefined ? "void" : readType(rawReturn);
                 return { arguments: argumentsList, return: returnType };
             }
 
             function signatureKey(parsed) {
-                return `${parsed.arguments.join(",")}->${parsed.return}`;
+                return `${bootArrayJoin(parsed.arguments, ",")}->${parsed.return}`;
             }
 
             function validateIntegerValue(value, minimum, maximum, label) {
@@ -236,6 +262,7 @@
             }
 
             function getRawPointer(source) {
+                checkAccess();
                 if (!isMemorySource(source)) {
                     throw invalidArgType(
                         "source",
@@ -354,7 +381,11 @@
                         }
                         const prepared = new Array(argumentCount);
                         for (let i = 0; i < argumentCount; i++) {
-                            prepared[i] = convertArgument(parsed.arguments[i], args[i], i);
+                            defineDataProp(
+                                prepared,
+                                i,
+                                convertArgument(parsed.arguments[i], args[i], i),
+                            );
                         }
                         return hostFfiCall(
                             pointer,
@@ -417,7 +448,16 @@
                     callbacks: [],
                 };
                 defineDataProp(this, "path", path);
-                defineDataProp(this, "symbols", state.symbols);
+                // `symbols` is an accessor: reading it after `close()` must
+                // throw ERR_FFI_LIBRARY_CLOSED instead of exposing a stale
+                // object.
+                const symbolsDescriptor = objectCreate(null);
+                symbolsDescriptor.enumerable = true;
+                symbolsDescriptor.configurable = true;
+                symbolsDescriptor.get = function symbols() {
+                    return copyNullProto(requireState(this).symbols);
+                };
+                objectDefineProperty(this, "symbols", symbolsDescriptor);
                 weakMapSet(libraryState, this, state);
             }
 
@@ -468,7 +508,7 @@
                     for (let i = 0; i < names.length; i++) {
                         const parsed = parseSignature(ownOpt(definitions, names[i]));
                         state.signatures[names[i]] = signatureKey(parsed);
-                        getSymbol.call(this, names[i]);
+                        reflectApplyIntrinsic(getSymbol, this, [names[i]]);
                     }
                 }
                 return copyNullProto(state.symbols);
@@ -489,7 +529,7 @@
                     }
                     return state.functions[name];
                 }
-                const pointer = getSymbol.call(this, name);
+                const pointer = reflectApplyIntrinsic(getSymbol, this, [name]);
                 const fn = createCallable(pointer, parsed, name, state);
                 state.functions[name] = fn;
                 state.signatures[name] = key;
@@ -514,7 +554,10 @@
                     }
                     const names = objectKeys(definitions);
                     for (let i = 0; i < names.length; i++) {
-                        getFunction.call(this, names[i], ownOpt(definitions, names[i]));
+                        reflectApplyIntrinsic(getFunction, this, [
+                            names[i],
+                            ownOpt(definitions, names[i]),
+                        ]);
                     }
                 }
                 return copyNullProto(state.functions);
@@ -533,7 +576,21 @@
                     parsed.return,
                     fn,
                 );
-                state.callbacks[state.callbacks.length] = pointer;
+                defineDataProp(state.callbacks, state.callbacks.length, pointer);
+                return pointer;
+            }
+
+            function ownsCallback(state, pointer) {
+                for (let i = 0; i < state.callbacks.length; i++) {
+                    if (state.callbacks[i] === pointer) return true;
+                }
+                return false;
+            }
+
+            function requireOwnedCallback(state, pointer) {
+                if (!ownsCallback(state, pointer)) {
+                    throw invalidArgValue("Callback not found");
+                }
                 return pointer;
             }
 
@@ -548,11 +605,14 @@
             function unregisterCallback(pointer) {
                 const state = requireState(this);
                 checkAccess();
-                const value = validateCallbackPointer(pointer);
+                const value = requireOwnedCallback(
+                    state,
+                    validateCallbackPointer(pointer),
+                );
                 hostFfiUnregisterCallback(value);
                 for (let i = 0; i < state.callbacks.length; i++) {
                     if (state.callbacks[i] === value) {
-                        state.callbacks.splice(i, 1);
+                        bootArraySplice(state.callbacks, i, 1);
                         break;
                     }
                 }
@@ -560,18 +620,24 @@
             }
 
             function refCallback(pointer) {
-                requireState(this);
+                const state = requireState(this);
                 checkAccess();
-                const value = validateCallbackPointer(pointer);
+                const value = requireOwnedCallback(
+                    state,
+                    validateCallbackPointer(pointer),
+                );
                 hostFfiRefCallbackCheck(value);
                 hostFfiRefCallback(value);
                 return undefined;
             }
 
             function unrefCallback(pointer) {
-                requireState(this);
+                const state = requireState(this);
                 checkAccess();
-                const value = validateCallbackPointer(pointer);
+                const value = requireOwnedCallback(
+                    state,
+                    validateCallbackPointer(pointer),
+                );
                 hostFfiUnrefCallback(value);
                 return undefined;
             }
@@ -620,48 +686,78 @@
             const getFloat64 = (pointer, offset) => readPrimitive("float64", pointer, validateOffset(offset));
 
             const setInt8 = (pointer, offset, value) =>
-                writePrimitive("int8", pointer, validateOffset(offset), validateIntegerValue(value, -128, 127, "an int8"));
+                writePrimitive(
+                    "int8",
+                    pointer,
+                    validateOffsetRequired("offset", offset),
+                    validateIntegerValue(value, -128, 127, "an int8"),
+                );
             const setUint8 = (pointer, offset, value) =>
-                writePrimitive("uint8", pointer, validateOffset(offset), validateIntegerValue(value, 0, 255, "a uint8"));
+                writePrimitive(
+                    "uint8",
+                    pointer,
+                    validateOffsetRequired("offset", offset),
+                    validateIntegerValue(value, 0, 255, "a uint8"),
+                );
             const setInt16 = (pointer, offset, value) =>
-                writePrimitive("int16", pointer, validateOffset(offset), validateIntegerValue(value, -32768, 32767, "an int16"));
+                writePrimitive(
+                    "int16",
+                    pointer,
+                    validateOffsetRequired("offset", offset),
+                    validateIntegerValue(value, -32768, 32767, "an int16"),
+                );
             const setUint16 = (pointer, offset, value) =>
-                writePrimitive("uint16", pointer, validateOffset(offset), validateIntegerValue(value, 0, 65535, "a uint16"));
+                writePrimitive(
+                    "uint16",
+                    pointer,
+                    validateOffsetRequired("offset", offset),
+                    validateIntegerValue(value, 0, 65535, "a uint16"),
+                );
             const setInt32 = (pointer, offset, value) =>
                 writePrimitive(
                     "int32",
                     pointer,
-                    validateOffset(offset),
+                    validateOffsetRequired("offset", offset),
                     validateIntegerValue(value, -2147483648, 2147483647, "an int32"),
                 );
             const setUint32 = (pointer, offset, value) =>
                 writePrimitive(
                     "uint32",
                     pointer,
-                    validateOffset(offset),
+                    validateOffsetRequired("offset", offset),
                     validateIntegerValue(value, 0, 4294967295, "a uint32"),
                 );
             const setInt64 = (pointer, offset, value) =>
                 writePrimitive(
                     "int64",
                     pointer,
-                    validateOffset(offset),
+                    validateOffsetRequired("offset", offset),
                     validateBigIntValue(value, -9223372036854775808n, 9223372036854775807n, "an int64"),
                 );
             const setUint64 = (pointer, offset, value) =>
                 writePrimitive(
                     "uint64",
                     pointer,
-                    validateOffset(offset),
+                    validateOffsetRequired("offset", offset),
                     validateBigIntValue(value, 0n, 18446744073709551615n, "a uint64"),
                 );
             const setFloat32 = (pointer, offset, value) => {
                 if (typeof value !== "number") throw invalidArgValue("Value must be a number");
-                return writePrimitive("float32", pointer, validateOffset(offset), value);
+                return writePrimitive(
+                    "float32",
+                    pointer,
+                    validateOffsetRequired("offset", offset),
+                    value,
+                );
             };
             const setFloat64 = (pointer, offset, value) => {
                 if (typeof value !== "number") throw invalidArgValue("Value must be a number");
-                return writePrimitive("float64", pointer, validateOffset(offset), value);
+                return writePrimitive(
+                    "float64",
+                    pointer,
+                    validateOffsetRequired("offset", offset),
+                    value,
+                );
             };
 
             function exportString(str, data, len, encoding) {
@@ -676,7 +772,7 @@
                 validateLength("len", len);
                 const bytes = toBytes(str, encodingName);
                 let terminatorSize = 1;
-                const lower = encodingName.toLowerCase();
+                const lower = stringToLowerCase(encodingName);
                 if (
                     lower === "ucs2" ||
                     lower === "ucs-2" ||
@@ -693,22 +789,31 @@
                 }
                 const terminated = new makeUint8Array(required);
                 typedArraySet(terminated, bytes);
-                hostFfiExportBytes(data, terminated);
+                hostFfiExportBytes(data, len, terminated);
             }
 
             function exportBuffer(source, data, len) {
                 checkAccess();
-                if (!Buffer.isBuffer(source)) {
+                // Brand-check through the bootstrap-captured Buffer predicate
+                // and derive the byte length from the engine's internal
+                // `byteLength` getter, never from mutable `source.length` or a
+                // user-overridable `Buffer.isBuffer`.
+                if (!reflectApplyIntrinsic(bootBufferIsBuffer, Buffer, [source])) {
                     throw invalidArgType("buffer", "a Buffer", source);
                 }
                 validatePointerArgument("data", data);
                 validateLength("len", len);
-                if (len < source.length) {
+                const view = readViewSlice(source);
+                if (view === null) {
+                    throw invalidArgType("buffer", "a Buffer", source);
+                }
+                const byteLength = taByteLengthOf(view);
+                if (len < byteLength) {
                     throw outOfRange(
-                        `The value of "len" is out of range. It must be >= ${source.length}. Received ${len}`,
+                        `The value of "len" is out of range. It must be >= ${byteLength}. Received ${len}`,
                     );
                 }
-                hostFfiExportBytes(data, source);
+                hostFfiExportBytes(data, len, view);
             }
 
             function exportArrayBuffer(source, data, len) {
@@ -724,7 +829,7 @@
                         `The value of "len" is out of range. It must be >= ${byteLength}. Received ${len}`,
                     );
                 }
-                hostFfiExportBytes(data, new makeUint8Array(source));
+                hostFfiExportBytes(data, len, new makeUint8Array(source));
             }
 
             function exportArrayBufferView(source, data, len) {
@@ -738,12 +843,13 @@
                 if (view === null) {
                     throw invalidArgType("arrayBufferView", "an ArrayBufferView", source);
                 }
-                if (len < taByteLengthOf(view)) {
+                const byteLength = taByteLengthOf(view);
+                if (len < byteLength) {
                     throw outOfRange(
-                        `The value of "len" is out of range. It must be >= ${taByteLengthOf(view)}. Received ${len}`,
+                        `The value of "len" is out of range. It must be >= ${byteLength}. Received ${len}`,
                     );
                 }
-                hostFfiExportBytes(data, view);
+                hostFfiExportBytes(data, len, view);
             }
 
             function toStringImpl(pointer) {

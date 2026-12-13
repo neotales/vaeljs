@@ -40,7 +40,7 @@ python3 eng/version-consistency.py --verify
 
 ---
 
-## 2. Canonical 16-Crate Topological Publish Order
+## 2. Canonical 17-Crate Topological Publish Order
 
 All scripts, workflows, and preflight checks share the exact dependency order in
 [`eng/package-preflight.py`](eng/package-preflight.py) (respecting normal,

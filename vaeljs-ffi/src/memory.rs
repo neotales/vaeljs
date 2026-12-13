@@ -224,15 +224,25 @@ pub fn read_cstring(pointer: u64, max_len: usize) -> Result<Option<String>> {
             "The maximum string length must be greater than zero".to_owned(),
         ));
     }
-    let address = checked_address(pointer, 0, limit)?;
-    // SAFETY: the caller supplied a readable range up to `limit`.
-    let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, limit) };
-    let end = bytes.iter().position(|&byte| byte == 0).ok_or_else(|| {
-        FfiError::OutOfRange(format!(
-            "C string exceeds the {limit} byte scan limit or is not NUL-terminated"
-        ))
-    })?;
-    Ok(Some(String::from_utf8_lossy(&bytes[..end]).into_owned()))
+    // Scan one byte at a time. Never claim a 64 MiB contiguous slice before the
+    // NUL is found: that would assert a live allocation that may not exist and
+    // can spuriously fail near the top of the address space.
+    let mut bytes = Vec::new();
+    for offset in 0..limit {
+        let offset = u64::try_from(offset)
+            .map_err(|_| FfiError::OutOfRange("Pointer arithmetic overflowed".to_owned()))?;
+        let address = checked_address(pointer, offset, 1)?;
+        // SAFETY: the caller supplied a readable native range up to `limit`;
+        // each step is bounds-checked for overflow.
+        let byte = unsafe { ptr::read(address as *const u8) };
+        if byte == 0 {
+            return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+        }
+        bytes.push(byte);
+    }
+    Err(FfiError::OutOfRange(format!(
+        "C string exceeds the {limit} byte scan limit or is not NUL-terminated"
+    )))
 }
 
 /// Reads a NUL-terminated string without a caller-supplied cap.

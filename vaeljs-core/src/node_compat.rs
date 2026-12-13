@@ -5325,40 +5325,6 @@ deno_core::extension!(
         op_node_sea_is_sea,
         op_node_sea_get_asset_keys,
         op_node_sea_get_raw_asset,
-        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
-        op_node_ffi_suffix,
-        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
-        op_node_ffi_check_access,
-        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
-        op_node_ffi_open,
-        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
-        op_node_ffi_close,
-        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
-        op_node_ffi_symbol,
-        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
-        op_node_ffi_call,
-        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
-        op_node_ffi_read,
-        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
-        op_node_ffi_write,
-        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
-        op_node_ffi_export_bytes,
-        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
-        op_node_ffi_to_string,
-        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
-        op_node_ffi_to_array_buffer,
-        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
-        op_node_ffi_get_raw_pointer,
-        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
-        op_node_ffi_register_callback,
-        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
-        op_node_ffi_unregister_callback,
-        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
-        op_node_ffi_callback_check,
-        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
-        op_node_ffi_callback_ref,
-        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
-        op_node_ffi_callback_unref,
         op_node_test_managed,
         op_node_test_on_entry_done,
         op_node_v8_heap,
@@ -5632,6 +5598,37 @@ deno_core::extension!(
     ],
     state = |state| state.put(NpmReadBudget::default()),
     docs = "Private host ops for the read-only npm mount in node:fs."
+);
+
+// Native `node:ffi` host ops.
+//
+// This is a separate extension so `--no-default-features --features
+// node-compat` (without `node-ffi`) keeps a stable op set: the
+// `deno_core::extension!` macro cannot mix feature-gated ops with the main
+// `vaeljs_node_compat` list without an `E0308` signature mismatch.
+#[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+deno_core::extension!(
+    vaeljs_node_ffi,
+    ops = [
+        op_node_ffi_suffix,
+        op_node_ffi_check_access,
+        op_node_ffi_open,
+        op_node_ffi_close,
+        op_node_ffi_symbol,
+        op_node_ffi_call,
+        op_node_ffi_read,
+        op_node_ffi_write,
+        op_node_ffi_export_bytes,
+        op_node_ffi_to_string,
+        op_node_ffi_to_array_buffer,
+        op_node_ffi_get_raw_pointer,
+        op_node_ffi_register_callback,
+        op_node_ffi_unregister_callback,
+        op_node_ffi_callback_check,
+        op_node_ffi_callback_ref,
+        op_node_ffi_callback_unref,
+    ],
+    docs = "Private host ops for native FFI behind node:ffi."
 );
 
 const PATH_EXPORTS: &[FastStaticString] = &[
@@ -6495,6 +6492,7 @@ const REPL_EXPORTS: &[FastStaticString] = &[
     ascii_str!("isValidSyntax"),
 ];
 
+#[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
 const FFI_EXPORTS: &[FastStaticString] = &[
     ascii_str!("DynamicLibrary"),
     ascii_str!("dlopen"),
@@ -6624,6 +6622,10 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
             format!(
                 r#"(() => {{
     const ops = Deno.core.ops;
+    const blockedBuiltins = globalThis.__vaelBlockedBuiltins || [];
+    const ffiEnabled = globalThis.__vaelFfiEnabled === true;
+    delete globalThis.__vaelBlockedBuiltins;
+    delete globalThis.__vaelFfiEnabled;
     const refOpPromise = Deno.core.refOpPromise;
     const unrefOpPromise = Deno.core.unrefOpPromise;
     const isSab = Deno.core.isSharedArrayBuffer;
@@ -6897,6 +6899,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
 
     const host = {{
         isV8: true,
+        blockedBuiltins: blockedBuiltins,
         nodeTestManaged: ops.op_node_test_managed,
         nodeTestOnEntryDone: ops.op_node_test_on_entry_done,
         nodeTestRegister: ((vael, options) => (name, fn) =>
@@ -7298,7 +7301,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         webFetchCancel: (requestId) => ops.op_node_web_fetch_cancel(requestId),
         {cjs_hook}
     }};
-    if (typeof ops.op_node_ffi_open === "function") {{
+    if (ffiEnabled && typeof ops.op_node_ffi_open === "function") {{
         host.ffiCheckAccess = ops.op_node_ffi_check_access;
         host.ffiSuffix = ops.op_node_ffi_suffix;
         host.ffiOpen = ops.op_node_ffi_open;
@@ -7473,6 +7476,19 @@ pub(crate) fn install(
         .borrow_mut()
         .put(SeaRuntimeState::new(sea_assets));
     let allow_web_crypto = !blocked_builtins.iter().any(|name| name == "vael:crypto");
+    let ffi_enabled = !blocked_builtins.iter().any(|name| name == "node:ffi");
+    let blocked_literal = blocked_builtins
+        .iter()
+        .map(|specifier| crate::builtins::js_string(specifier))
+        .collect::<Vec<_>>()
+        .join(",");
+    js.execute_script(
+        "<vaeljs:node-policy>",
+        format!(
+            "globalThis.__vaelFfiEnabled = {ffi_enabled}; globalThis.__vaelBlockedBuiltins = [{blocked_literal}];"
+        ),
+    )
+    .map_err(|err| err.to_string())?;
     let modules_val = js
         .execute_script("<vaeljs:node>", build_v8_node_bootstrap(allow_web_crypto))
         .map_err(|err| err.to_string())?;

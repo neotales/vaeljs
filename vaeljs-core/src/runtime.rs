@@ -1245,8 +1245,11 @@ impl RuntimeOptions {
         self
     }
 
-    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
-    pub(crate) fn with_blocked_builtins(mut self, blocked: Vec<String>) -> Self {
+    /// Blocks canonical built-in specifiers (for example `node:ffi`,
+    /// `node:fs`, `vael:crypto`) for ESM import, CommonJS `require`,
+    /// `process.getBuiltinModule`, and `Vael.getBuiltInModule`.
+    #[must_use]
+    pub fn with_blocked_builtins(mut self, blocked: Vec<String>) -> Self {
         self.blocked_builtins = blocked;
         self
     }
@@ -2071,6 +2074,8 @@ impl Runtime {
             extensions.push(crate::node_compat::sqlite::vaeljs_node_sqlite::init());
             #[cfg(feature = "npm")]
             extensions.push(crate::node_compat::vaeljs_node_npm_fs::init());
+            #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+            extensions.push(crate::node_compat::vaeljs_node_ffi::init());
         }
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         if node_compat {
@@ -2330,6 +2335,16 @@ impl Runtime {
                             }
                         }
                         child_blocked
+                    },
+                    {
+                        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+                        {
+                            host_config.ffi_allowed
+                        }
+                        #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
+                        {
+                            true
+                        }
                     },
                 );
                 crate::node_compat::install(

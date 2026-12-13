@@ -7179,6 +7179,7 @@ pub(super) fn install<'js>(
     allow_web_crypto: bool,
     sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
     ffi_allowed: bool,
+    blocked_builtins: &[String],
     enable_cjs: bool,
     #[cfg(not(target_arch = "wasm32"))] worker_install: Option<
         &crate::worker_threads::WorkerInstall,
@@ -7226,11 +7227,24 @@ pub(super) fn install<'js>(
         crate::node_net_tls_dns::install(ctx, &host, reactor, memory_limit)?;
     }
     #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+    let ffi_enabled = !blocked_builtins.iter().any(|name| name == "node:ffi");
+    #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
+    let ffi_enabled = false;
+    {
+        let blocked = Array::new(ctx.clone())?;
+        for (index, specifier) in blocked_builtins.iter().enumerate() {
+            blocked.set(index, JsString::from_str(ctx.clone(), specifier)?)?;
+        }
+        host.set("blockedBuiltins", blocked)?;
+    }
+    #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
     let ffi_runtime = Rc::new(vaeljs_ffi::FfiRuntime::new(ffi_allowed));
     #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
-    crate::node_ffi::install(ctx, &host, reactor, &ffi_runtime)?;
+    if ffi_enabled {
+        crate::node_ffi::install(ctx, &host, reactor, &ffi_runtime)?;
+    }
     #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
-    let _ = ffi_allowed;
+    let _ = (ffi_allowed, ffi_enabled);
     host.set(
         "nodeTestRegister",
         ctx.eval::<Function<'_>, _>(

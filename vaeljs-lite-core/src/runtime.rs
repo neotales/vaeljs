@@ -952,9 +952,12 @@ impl RuntimeOptions {
 
     /// Blocks resolved built-in specifiers in this runtime (propagated from
     /// parent `HostModule` overrides into child worker isolates).
+    ///
+    /// Applies to ESM import, CommonJS `require`, `process.getBuiltinModule`,
+    /// and `Vael.getBuiltInModule`.
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     #[must_use]
-    pub(crate) fn with_blocked_builtins(mut self, blocked: Vec<String>) -> Self {
+    pub fn with_blocked_builtins(mut self, blocked: Vec<String>) -> Self {
         self.blocked_builtins = blocked;
         self
     }
@@ -1858,16 +1861,19 @@ impl Runtime {
             Some(crate::worker_threads::WorkerInstall::Worker(role))
         } else if worker_host_enabled && node_compat {
             Some(crate::worker_threads::WorkerInstall::Main(Arc::new(
-                crate::worker_threads::WorkerHost::new(crate::worker_threads::WorkerPolicy::root(
-                    memory_limit,
-                    max_stack_size,
-                    interrupt_budget,
-                    max_ts_file_bytes,
-                    node_compat,
-                    node_globals,
-                    worker_entry_policy,
-                    worker_blocked_builtins,
-                )),
+                crate::worker_threads::WorkerHost::new(
+                    crate::worker_threads::WorkerPolicy::root(
+                        memory_limit,
+                        max_stack_size,
+                        interrupt_budget,
+                        max_ts_file_bytes,
+                        node_compat,
+                        node_globals,
+                        worker_entry_policy,
+                        worker_blocked_builtins,
+                    )
+                    .with_ffi_allowed(ffi_allowed),
+                ),
             )))
         } else {
             None
@@ -2190,6 +2196,7 @@ impl Runtime {
                         allow_web_crypto,
                         sea_assets.clone(),
                         ffi_allowed,
+                        &blocked_builtins,
                         {
                             #[cfg(not(target_arch = "wasm32"))]
                             {

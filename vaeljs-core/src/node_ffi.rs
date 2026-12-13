@@ -127,11 +127,17 @@ pub(crate) fn op_node_ffi_open<'s, 'i>(
 
 #[op2(fast)]
 pub(crate) fn op_node_ffi_close(state: &OpState, #[bigint] handle: u64) -> Result<(), NodeOpError> {
-    let state = state
-        .try_borrow::<FfiState>()
-        .ok_or_else(|| NodeOpError::new("Error", None, "node:ffi is not initialized"))?;
-    let removed = state.runtime.close(handle).map_err(op_error)?;
-    state.refs.borrow_mut().release_all(&removed);
+    // Clone the `Rc`s and release the `OpState` borrow before `close()` can
+    // `dlclose` a library: destructors and `DT_FINI` code must not run while
+    // the op-state borrow is live.
+    let (runtime, refs) = {
+        let state = state
+            .try_borrow::<FfiState>()
+            .ok_or_else(|| NodeOpError::new("Error", None, "node:ffi is not initialized"))?;
+        (Rc::clone(&state.runtime), Rc::clone(&state.refs))
+    };
+    let removed = runtime.close(handle).map_err(op_error)?;
+    refs.borrow_mut().release_all(&removed);
     Ok(())
 }
 
@@ -276,7 +282,9 @@ fn convert_argument<'s>(
                 }
                 Ok(FfiArg::U64(number))
             } else if let Some(number) = value.integer_value(scope) {
-                Ok(FfiArg::U64(number as u64))
+                u64::try_from(number).map(FfiArg::U64).map_err(|_| {
+                    argument_type_error(index, "is outside the unsigned integer range")
+                })
             } else {
                 Err(argument_type_error(index, "must be an unsigned integer"))
             }
@@ -422,7 +430,8 @@ fn convert_write_value<'s>(
             } else {
                 value
                     .integer_value(scope)
-                    .map(|number| FfiValue::U64(number as u64))
+                    .and_then(|number| u64::try_from(number).ok())
+                    .map(FfiValue::U64)
                     .ok_or_else(|| argument_type_error(0, "must be an unsigned integer"))
             }
         }
@@ -441,8 +450,12 @@ fn convert_write_value<'s>(
 pub(crate) fn op_node_ffi_export_bytes(
     state: &OpState,
     #[bigint] pointer: u64,
+    len: f64,
     bytes: v8::Local<'_, v8::Value>,
 ) -> Result<(), NodeOpError> {
+    let len = checked_usize(len, "len")?;
+    let runtime = runtime(state)?;
+    runtime.check_access().map_err(op_error)?;
     if !bytes.is_array_buffer_view() {
         return Err(NodeOpError::new(
             "TypeError",
@@ -452,12 +465,24 @@ pub(crate) fn op_node_ffi_export_bytes(
     }
     let view = bytes.cast::<v8::ArrayBufferView>();
     let length = view.byte_length();
+    if length == 0 {
+        // `data()` is null for empty and detached backing stores;
+        // `from_raw_parts(null, 0)` is undefined behaviour, and Node v26
+        // accepts an empty export as a no-op.
+        return Ok(());
+    }
+    if length > len {
+        return Err(op_error(FfiError::OutOfRange(format!(
+            "The value of \"len\" is out of range. It must be >= {length}. Received {len}"
+        ))));
+    }
     let data = view.data() as *const u8;
+    if data.is_null() {
+        return Err(op_error(FfiError::InvalidPointer));
+    }
     // SAFETY: `data`/`length` describe the live V8 backing store for this view.
     let slice = unsafe { std::slice::from_raw_parts(data, length) };
-    runtime(state)?
-        .export_bytes(pointer, slice)
-        .map_err(op_error)
+    runtime.export_bytes(pointer, slice).map_err(op_error)
 }
 
 #[op2]
@@ -497,6 +522,11 @@ pub(crate) fn op_node_ffi_to_array_buffer<'s, 'i>(
 ) -> Result<v8::Local<'s, v8::ArrayBuffer>, NodeOpError> {
     let length = checked_usize(length, "length")?;
     let runtime = runtime(state)?;
+    if length == 0 {
+        // Match Node v26: an empty transfer produces an empty ArrayBuffer even
+        // for the null pointer.
+        return Ok(v8::ArrayBuffer::new(scope, 0));
+    }
     if copy {
         let bytes = runtime.read_bytes(pointer, length).map_err(op_error)?;
         let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
@@ -529,9 +559,12 @@ pub(crate) fn op_node_ffi_to_array_buffer<'s, 'i>(
 #[op2]
 pub(crate) fn op_node_ffi_get_raw_pointer<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
-    _state: &OpState,
+    state: &OpState,
     source: v8::Local<'s, v8::Value>,
 ) -> Result<v8::Local<'s, v8::BigInt>, NodeOpError> {
+    // Raw heap addresses must never leak to code paths that `--allow-remote`
+    // and `with_allow_ffi(false)` are supposed to confine.
+    runtime(state)?.check_access().map_err(op_error)?;
     let pointer = if source.is_array_buffer() {
         source
             .cast::<v8::ArrayBuffer>()
@@ -666,20 +699,32 @@ fn v8_return_to_ffi(
             }
         }
         FfiType::Bool => Ok(FfiValue::Bool(value.boolean_value(scope))),
-        FfiType::Char | FfiType::Int8 | FfiType::Int16 | FfiType::Int32 | FfiType::Int64 => value
-            .integer_value(scope)
-            .map(FfiValue::I64)
-            .ok_or_else(invalid),
-        FfiType::Uint8 | FfiType::Uint16 | FfiType::Uint32 | FfiType::Uint64 => {
+        FfiType::Char | FfiType::Int8 | FfiType::Int16 | FfiType::Int32 | FfiType::Int64 => {
             if value.is_big_int() {
-                value
-                    .to_big_int(scope)
-                    .map(|value| FfiValue::U64(value.u64_value().0))
-                    .ok_or_else(invalid)
+                let (number, lossless) = value.to_big_int(scope).ok_or_else(invalid)?.i64_value();
+                if !lossless {
+                    return Err(invalid());
+                }
+                Ok(FfiValue::I64(number))
             } else {
                 value
                     .integer_value(scope)
-                    .map(|value| FfiValue::U64(value as u64))
+                    .map(FfiValue::I64)
+                    .ok_or_else(invalid)
+            }
+        }
+        FfiType::Uint8 | FfiType::Uint16 | FfiType::Uint32 | FfiType::Uint64 => {
+            if value.is_big_int() {
+                let (number, lossless) = value.to_big_int(scope).ok_or_else(invalid)?.u64_value();
+                if !lossless {
+                    return Err(invalid());
+                }
+                Ok(FfiValue::U64(number))
+            } else {
+                value
+                    .integer_value(scope)
+                    .and_then(|number| u64::try_from(number).ok())
+                    .map(FfiValue::U64)
                     .ok_or_else(invalid)
             }
         }
@@ -776,6 +821,15 @@ fn checked_u64(value: f64, name: &str) -> Result<u64, NodeOpError> {
             "RangeError",
             Some("ERR_OUT_OF_RANGE"),
             format!("The {name} must be a non-negative integer"),
+        ));
+    }
+    // Reject integers outside the range JavaScript can represent exactly
+    // instead of silently saturating (for example `1e30`).
+    if value > 9_007_199_254_740_991.0 {
+        return Err(NodeOpError::new(
+            "RangeError",
+            Some("ERR_OUT_OF_RANGE"),
+            format!("The {name} must be a safe integer"),
         ));
     }
     Ok(value as u64)

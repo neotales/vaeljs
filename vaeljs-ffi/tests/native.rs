@@ -16,10 +16,36 @@ fn signature(arguments: &[FfiType], return_type: FfiType) -> FfiSignature {
     }
 }
 
+/// Opens a C runtime handle portably.
+///
+/// `open(None)` opens the current process (executable) on every platform, but
+/// on Windows the executable does not export CRT symbols such as `strlen`.
+/// Fall back to the Universal CRT, then the legacy CRT, validating `strlen`
+/// before accepting a handle.
+fn open_libc(runtime: &FfiRuntime) -> u64 {
+    #[cfg(windows)]
+    {
+        for candidate in ["ucrtbase.dll", "msvcrt.dll"] {
+            if let Ok(handle) = runtime.open(Some(candidate)) {
+                if runtime.symbol(handle, "strlen").is_ok() {
+                    return handle;
+                }
+                let _ = runtime.close(handle);
+            }
+        }
+    }
+    runtime.open(None).expect("current process namespace")
+}
+
 #[test]
 fn process_namespace_strlen_abs_and_time() {
     let runtime = FfiRuntime::new(true);
-    let library = runtime.open(None).expect("current process namespace");
+    // `open(None)` must still open the executable itself and return a usable
+    // handle on every platform (even where it exports no CRT symbols).
+    let self_handle = runtime.open(None).expect("current process namespace");
+    runtime.close(self_handle).expect("close self");
+
+    let library = open_libc(&runtime);
 
     let strlen = runtime.symbol(library, "strlen").expect("strlen");
     let value = runtime
@@ -173,7 +199,7 @@ fn export_bytes_copies_and_rejects_null() {
 #[test]
 fn qsort_callback_sorts_with_an_owner_thread_closure() {
     let runtime = FfiRuntime::new(true);
-    let library = runtime.open(None).unwrap();
+    let library = open_libc(&runtime);
     let qsort = runtime.symbol(library, "qsort").unwrap();
 
     let values = Arc::new(AtomicUsize::new(0));
@@ -379,4 +405,122 @@ fn access_denied_is_reported_by_every_native_entry_point() {
 fn ret_buffer_is_aligned_for_libffi() {
     assert_eq!(std::mem::align_of::<RetBuf>(), 16);
     assert_eq!(std::mem::size_of::<RetBuf>(), 16);
+}
+
+#[test]
+fn callback_can_unregister_itself_without_a_borrow_panic() {
+    use std::cell::Cell;
+
+    let runtime = FfiRuntime::new(true);
+    let runtime_pointer = &runtime as *const FfiRuntime;
+    let code_cell = std::rc::Rc::new(Cell::new(0u64));
+    let code_for_handler = std::rc::Rc::clone(&code_cell);
+    let code = runtime
+        .register_callback(
+            None,
+            signature(&[], FfiType::Int32),
+            Box::new(move |_| {
+                // Mirrors JS calling `lib.unregisterCallback(self)` from inside
+                // the callback: the trampoline must not hold the slot borrow.
+                let runtime = unsafe { &*runtime_pointer };
+                runtime.unregister_callback(code_for_handler.get()).unwrap();
+                Ok(FfiValue::I64(7))
+            }),
+        )
+        .expect("register callback");
+    code_cell.set(code);
+
+    // SAFETY: the test registered this exact `() -> int32` signature.
+    let callback: extern "C" fn() -> i32 =
+        unsafe { std::mem::transmute(code as usize as *const ()) };
+    assert_eq!(callback(), 7);
+    assert_eq!(runtime.active_callbacks(), 0);
+    assert_eq!(callback(), 0);
+}
+
+#[test]
+fn callback_can_close_its_library_without_unloading_running_code() {
+    use std::cell::Cell;
+
+    let runtime = FfiRuntime::new(true);
+    let library = open_libc(&runtime);
+    let qsort = runtime.symbol(library, "qsort").unwrap();
+    let runtime_pointer = &runtime as *const FfiRuntime;
+    let calls = std::rc::Rc::new(Cell::new(0usize));
+    let calls_for_handler = std::rc::Rc::clone(&calls);
+    let callback = runtime
+        .register_callback(
+            Some(library),
+            signature(&[FfiType::Pointer, FfiType::Pointer], FfiType::Int32),
+            Box::new(move |_| {
+                let runtime = unsafe { &*runtime_pointer };
+                if calls_for_handler.get() == 0 {
+                    // Closing the library that is currently executing qsort
+                    // must only mark it closed; `dlclose` is deferred until the
+                    // outermost call returns.
+                    runtime.close(library).expect("deferred close");
+                }
+                calls_for_handler.set(calls_for_handler.get() + 1);
+                Ok(FfiValue::I64(0))
+            }),
+        )
+        .unwrap();
+
+    let mut data = [3i64, 1, 2];
+    let pointer = data.as_mut_ptr() as usize as u64;
+    runtime
+        .call(
+            &signature(
+                &[
+                    FfiType::Buffer,
+                    FfiType::Uint64,
+                    FfiType::Uint64,
+                    FfiType::Pointer,
+                ],
+                FfiType::Void,
+            ),
+            qsort,
+            &[
+                FfiArg::Pointer(pointer),
+                FfiArg::U64(3),
+                FfiArg::U64(8),
+                FfiArg::Pointer(callback),
+            ],
+        )
+        .expect("qsort with close inside callback");
+    assert!(calls.get() > 0);
+    assert_eq!(runtime.active_callbacks(), 0);
+    assert!(matches!(
+        runtime.symbol(library, "qsort"),
+        Err(FfiError::LibraryClosed)
+    ));
+}
+
+#[test]
+fn cstring_scan_of_a_zero_cap_is_rejected() {
+    let runtime = FfiRuntime::new(true);
+    let bytes = b"x\0";
+    let pointer = bytes.as_ptr() as usize as u64;
+    assert!(runtime.to_string(pointer, 0).is_err());
+    assert!(runtime.to_string(pointer, 1).is_err());
+    assert_eq!(runtime.to_string(pointer, 2).unwrap(), Some("x".to_owned()));
+}
+
+#[test]
+fn uint64_scalar_writes_use_the_full_width() {
+    let runtime = FfiRuntime::new(true);
+    let mut bytes = [0u8; 8];
+    let pointer = bytes.as_mut_ptr() as usize as u64;
+    runtime
+        .write_scalar(
+            pointer,
+            0,
+            FfiType::Uint64,
+            FfiValue::U64(0x1122_3344_5566_7788),
+        )
+        .unwrap();
+    assert_eq!(
+        runtime.read_scalar(pointer, 0, FfiType::Uint64).unwrap(),
+        FfiValue::U64(0x1122_3344_5566_7788)
+    );
 }

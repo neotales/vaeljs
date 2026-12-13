@@ -221,7 +221,7 @@ declare module "node:ffi" {
      * ```
      * @since 0.0.0-alpha.17
      */
-    getFunction(name: string, signature?: FfiSignature): (...args: unknown[]) => unknown;
+    getFunction(name: string, signature: FfiSignature): (...args: unknown[]) => unknown;
 
     /**
      * Wrap an arbitrary function pointer.
@@ -236,7 +236,7 @@ declare module "node:ffi" {
      * ```
      * @since 0.0.0-alpha.17
      */
-    toFunction(pointer: bigint, signature?: FfiSignature): (...args: unknown[]) => unknown;
+    toFunction(pointer: bigint, signature: FfiSignature): (...args: unknown[]) => unknown;
 
     /**
      * Resolve and wrap several functions.

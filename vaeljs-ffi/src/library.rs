@@ -21,6 +21,10 @@ pub const MAX_SYMBOL_NAME_BYTES: usize = 4096;
 pub struct LibraryRegistry {
     next: u64,
     libraries: HashMap<u64, Library>,
+    /// Libraries closed while a call was still on the stack. They stay loaded
+    /// (but unreachable by handle) until the outermost call returns, so
+    /// `dlclose` never unloads code that is currently executing.
+    retired: Vec<Library>,
 }
 
 impl std::fmt::Debug for LibraryRegistry {
@@ -44,6 +48,7 @@ impl LibraryRegistry {
         Self {
             next: 1,
             libraries: HashMap::new(),
+            retired: Vec::new(),
         }
     }
 
@@ -102,15 +107,32 @@ impl LibraryRegistry {
 
     /// Closes a library by handle.
     ///
+    /// When `deferred` is true the library is removed from the handle table
+    /// immediately (so descendants and callbacks see it as closed) but its
+    /// `dlclose` is postponed until [`Self::flush_retired`] runs, which the
+    /// runtime calls after the outermost native call returns. Closing a library
+    /// from inside one of its own callbacks must never unload the code that is
+    /// still executing.
+    ///
     /// # Errors
     ///
     /// Returns [`FfiError::LibraryClosed`] for an unknown or already-closed
     /// handle.
-    pub fn close(&mut self, handle: u64) -> Result<()> {
-        self.libraries
+    pub fn close(&mut self, handle: u64, deferred: bool) -> Result<()> {
+        let library = self
+            .libraries
             .remove(&handle)
-            .map(|_| ())
-            .ok_or(FfiError::LibraryClosed)
+            .ok_or(FfiError::LibraryClosed)?;
+        if deferred {
+            self.retired.push(library);
+        }
+        Ok(())
+    }
+
+    /// Drops the handles freed by deferred closes. Safe to call at any time;
+    /// dropping a `Library` triggers `dlclose`.
+    pub fn flush_retired(&mut self) {
+        self.retired.clear();
     }
 
     /// Resolves a symbol to a native address.

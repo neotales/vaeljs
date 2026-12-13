@@ -6,7 +6,8 @@ use std::rc::Rc;
 
 use rquickjs::function::Args;
 use rquickjs::{
-    Array, ArrayBuffer, Ctx, Function, IntoJs, Object, Persistent, Result, TypedArray, Value, qjs,
+    Array, ArrayBuffer, Coerced, Ctx, FromJs, Function, IntoJs, Object, Persistent, Result,
+    TypedArray, Value, qjs,
 };
 use vaeljs_ffi::{
     FfiArg, FfiError, FfiRuntime, FfiSignature, FfiType, FfiValue, MAX_TRANSFER_BYTES,
@@ -202,17 +203,37 @@ pub(super) fn install<'js>(
         "ffiExportBytes",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, pointer: Value<'js>, bytes: TypedArray<'js, u8>| -> Result<()> {
+            move |ctx: Ctx<'js>,
+                  pointer: Value<'js>,
+                  len: f64,
+                  bytes: TypedArray<'js, u8>|
+                  -> Result<()> {
                 let pointer = value_to_u64(&ctx, &pointer, "pointer")?;
-                // SAFETY: the typed array owns a live backing store for this call.
-                let bytes = unsafe { bytes.as_bytes() }.ok_or_else(|| {
-                    throw_with_code(
+                let len = checked_usize(&ctx, len, "len")?;
+                export_runtime
+                    .check_access()
+                    .map_err(|error| throw_ffi(&ctx, error))?;
+                // `as_raw` reports the engine's internal byte length (never a
+                // mutable JS `length` property) and returns `None` for an
+                // empty or detached backing store, where the pointer is null.
+                let Some(raw) = bytes.as_raw() else {
+                    return Ok(());
+                };
+                let actual = raw.len();
+                if actual == 0 {
+                    // Empty exports are a no-op even with a null destination.
+                    return Ok(());
+                }
+                if actual > len {
+                    return Err(throw_ffi(
                         &ctx,
-                        Some("TypeError"),
-                        Some("ERR_INVALID_ARG_TYPE"),
-                        "bytes must be an ArrayBufferView",
-                    )
-                })?;
+                        FfiError::OutOfRange(format!(
+                            "The value of \"len\" is out of range. It must be >= {actual}. Received {len}"
+                        )),
+                    ));
+                }
+                // SAFETY: the typed array owns a live backing store for this call.
+                let bytes = unsafe { raw.as_ref() };
                 export_runtime
                     .export_bytes(pointer, bytes)
                     .map_err(|error| throw_ffi(&ctx, error))
@@ -251,6 +272,11 @@ pub(super) fn install<'js>(
                   -> Result<ArrayBuffer<'js>> {
                 let pointer = value_to_u64(&ctx, &pointer, "pointer")?;
                 let length = checked_usize(&ctx, length, "length")?;
+                if length == 0 {
+                    // Match Node v26: an empty transfer is a valid empty
+                    // ArrayBuffer even when the pointer is null.
+                    return ArrayBuffer::new(ctx, Vec::<u8>::new());
+                }
                 if copy {
                     let bytes = array_buffer_runtime
                         .read_bytes(pointer, length)
@@ -305,20 +331,31 @@ pub(super) fn install<'js>(
         )?,
     )?;
 
+    let raw_pointer_runtime = Rc::clone(&runtime);
     host.set(
         "ffiGetRawPointer",
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, source: Value<'js>| -> Result<Value<'js>> {
+                raw_pointer_runtime
+                    .check_access()
+                    .map_err(|error| throw_ffi(&ctx, error))?;
                 // `Object::is_array_buffer` uses `JS_GetArrayBuffer` and leaves a
                 // pending QuickJS exception for non-ArrayBuffer objects, so check
                 // typed arrays first and clear the probe exception on failure.
                 if let Some(object) = source.as_object()
                     && let Some(view) = object.as_typed_array::<u8>()
                 {
-                    let pointer = view
-                        .as_raw()
-                        .map_or(0, |raw| raw.as_ptr() as *mut u8 as usize as u64);
+                    // QuickJS allocates one byte for a zero-length buffer, so
+                    // report `0n` for empty views like V8 does instead of
+                    // leaking that placeholder address.
+                    let pointer = match view.as_raw() {
+                        Some(raw) => match raw.len() {
+                            0 => 0,
+                            _ => raw.as_ptr() as *mut u8 as usize as u64,
+                        },
+                        None => 0,
+                    };
                     return bigint_from_u64(&ctx, pointer);
                 }
                 let mut length = 0u64;
@@ -326,7 +363,15 @@ pub(super) fn install<'js>(
                     qjs::JS_GetArrayBuffer(ctx.as_raw().as_ptr(), &mut length, source.as_raw())
                 };
                 if !pointer.is_null() {
+                    if length == 0 {
+                        return bigint_from_u64(&ctx, 0);
+                    }
                     return bigint_from_u64(&ctx, pointer as usize as u64);
+                }
+                // A valid zero-length ArrayBuffer has a null data pointer but
+                // raises no exception; report `0n` like V8 does.
+                if !ctx.has_exception() {
+                    return bigint_from_u64(&ctx, 0);
                 }
                 let _ = ctx.catch();
                 Err(throw_with_code(
@@ -420,13 +465,15 @@ pub(super) fn install<'js>(
             ctx.clone(),
             move |ctx: Ctx<'js>, pointer: Value<'js>| -> Result<()> {
                 let pointer = value_to_u64(&ctx, &pointer, "pointer")?;
+                let mut refs = ref_refs.borrow_mut();
+                if refs.contains_key(&pointer) {
+                    // refCallback is idempotent: a second call must not bump
+                    // the native refcount (Node v26 behaviour).
+                    return Ok(());
+                }
                 ref_runtime
                     .set_callback_ref(pointer, true)
                     .map_err(|error| throw_ffi(&ctx, error))?;
-                let mut refs = ref_refs.borrow_mut();
-                if refs.contains_key(&pointer) {
-                    return Ok(());
-                }
                 let (op_id, _promise) =
                     ref_reactor.borrow_mut().create_promise(&ctx, false, None)?;
                 refs.insert(pointer, op_id);
@@ -514,25 +561,35 @@ fn bigint_from_i64<'js>(ctx: &Ctx<'js>, value: i64) -> Result<Value<'js>> {
     Ok(unsafe { Value::from_raw(ctx.clone(), raw) })
 }
 
-fn value_to_u64(ctx: &Ctx<'_>, value: &Value<'_>, name: &str) -> Result<u64> {
+/// Converts a BigInt to its decimal text. QuickJS's `JS_ToBigUint64` /
+/// `JS_ToBigInt64` silently wrap modulo 2^64, so the decimal form is parsed
+/// with explicit range checks instead.
+fn bigint_decimal<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Option<String> {
+    Coerced::<String>::from_js(ctx, value.clone())
+        .ok()
+        .map(|text| text.0)
+}
+
+fn value_to_u64<'js>(ctx: &Ctx<'js>, value: &Value<'js>, name: &str) -> Result<u64> {
     if value.is_big_int() {
-        let mut out = 0u64;
-        let rc = unsafe { qjs::JS_ToBigUint64(ctx.as_raw().as_ptr(), &mut out, value.as_raw()) };
-        if rc < 0 {
-            let _ = ctx.catch();
-            return Err(throw_with_code(
-                ctx,
-                Some("TypeError"),
-                Some("ERR_INVALID_ARG_VALUE"),
-                &format!("The {name} must be a non-negative bigint"),
-            ));
+        let parsed = bigint_decimal(ctx, value)
+            .and_then(|text| text.parse::<u128>().ok())
+            .and_then(|number| u64::try_from(number).ok());
+        if let Some(number) = parsed {
+            return Ok(number);
         }
-        return Ok(out);
+        return Err(throw_with_code(
+            ctx,
+            Some("RangeError"),
+            Some("ERR_OUT_OF_RANGE"),
+            &format!("The {name} must be a non-negative uint64 bigint"),
+        ));
     }
     if let Some(number) = value.as_number()
         && number.is_finite()
         && number >= 0.0
         && number.fract() == 0.0
+        && number <= 9_007_199_254_740_991.0
     {
         return Ok(number as u64);
     }
@@ -544,24 +601,25 @@ fn value_to_u64(ctx: &Ctx<'_>, value: &Value<'_>, name: &str) -> Result<u64> {
     ))
 }
 
-fn value_to_i64(ctx: &Ctx<'_>, value: &Value<'_>) -> Result<i64> {
+fn value_to_i64<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<i64> {
     if value.is_big_int() {
-        let mut out = 0i64;
-        let rc = unsafe { qjs::JS_ToBigInt64(ctx.as_raw().as_ptr(), &mut out, value.as_raw()) };
-        if rc < 0 {
-            let _ = ctx.catch();
-            return Err(throw_with_code(
-                ctx,
-                Some("TypeError"),
-                Some("ERR_INVALID_ARG_VALUE"),
-                "Value must be an int64",
-            ));
+        let parsed = bigint_decimal(ctx, value)
+            .and_then(|text| text.parse::<i128>().ok())
+            .and_then(|number| i64::try_from(number).ok());
+        if let Some(number) = parsed {
+            return Ok(number);
         }
-        return Ok(out);
+        return Err(throw_with_code(
+            ctx,
+            Some("RangeError"),
+            Some("ERR_OUT_OF_RANGE"),
+            "Value must be an int64",
+        ));
     }
     if let Some(number) = value.as_number()
         && number.is_finite()
         && number.fract() == 0.0
+        && number.abs() <= 9_007_199_254_740_991.0
     {
         return Ok(number as i64);
     }
@@ -699,10 +757,10 @@ fn ffi_value_to_js<'js>(ctx: &Ctx<'js>, ty: FfiType, value: FfiValue) -> Result<
     }
 }
 
-fn js_return_to_ffi(
-    ctx: &Ctx<'_>,
+fn js_return_to_ffi<'js>(
+    ctx: &Ctx<'js>,
     ty: FfiType,
-    value: Value<'_>,
+    value: Value<'js>,
 ) -> std::result::Result<FfiValue, FfiError> {
     let invalid = || {
         FfiError::CallFailed(format!(
@@ -762,6 +820,14 @@ fn checked_u64(ctx: &Ctx<'_>, value: f64, name: &str) -> Result<u64> {
             Some("RangeError"),
             Some("ERR_OUT_OF_RANGE"),
             &format!("The {name} must be a non-negative integer"),
+        ));
+    }
+    if value > 9_007_199_254_740_991.0 {
+        return Err(throw_with_code(
+            ctx,
+            Some("RangeError"),
+            Some("ERR_OUT_OF_RANGE"),
+            &format!("The {name} must be a safe integer"),
         ));
     }
     Ok(value as u64)

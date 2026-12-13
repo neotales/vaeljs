@@ -17,6 +17,9 @@ use crate::types::{FfiArg, FfiSignature, FfiType, FfiValue};
 pub struct FfiRuntime {
     libraries: RefCell<LibraryRegistry>,
     callbacks: RefCell<CallbackRegistry>,
+    /// Number of native calls currently on the stack. Libraries closed while
+    /// nonzero are unloaded only after the outermost call returns.
+    call_depth: std::cell::Cell<usize>,
     allow: bool,
 }
 
@@ -38,6 +41,7 @@ impl FfiRuntime {
         Self {
             libraries: RefCell::new(LibraryRegistry::new()),
             callbacks: RefCell::new(CallbackRegistry::new()),
+            call_depth: std::cell::Cell::new(0),
             allow,
         }
     }
@@ -72,9 +76,15 @@ impl FfiRuntime {
     /// Closes a library and invalidates every callback owned by it. Returns
     /// the code pointers that were unregistered so the engine can release its
     /// event-loop keepalive.
+    ///
+    /// A close issued from inside a native call (for example from a callback
+    /// running in a library being closed) is deferred: the handle becomes
+    /// invalid immediately, but `dlclose` runs only after the outermost call
+    /// unwinds.
     pub fn close(&self, handle: u64) -> Result<Vec<u64>> {
         self.check_access()?;
-        self.libraries.borrow_mut().close(handle)?;
+        let deferred = self.call_depth.get() > 0;
+        self.libraries.borrow_mut().close(handle, deferred)?;
         Ok(self.callbacks.borrow_mut().remove_by_owner(handle))
     }
 
@@ -95,6 +105,22 @@ impl FfiRuntime {
     /// Returns a coded [`FfiError`] for a null target, an argument count/type
     /// mismatch, an out-of-range integer, or a libffi setup failure.
     pub fn call(
+        &self,
+        signature: &FfiSignature,
+        target: u64,
+        arguments: &[FfiArg],
+    ) -> Result<FfiValue> {
+        self.call_depth.set(self.call_depth.get().saturating_add(1));
+        let outcome = self.call_inner(signature, target, arguments);
+        self.call_depth.set(self.call_depth.get().saturating_sub(1));
+        if self.call_depth.get() == 0 {
+            // Drop libraries whose `close()` was deferred by a callback.
+            self.libraries.borrow_mut().flush_retired();
+        }
+        outcome
+    }
+
+    fn call_inner(
         &self,
         signature: &FfiSignature,
         target: u64,
@@ -377,7 +403,7 @@ impl FfiRuntime {
             }
             FfiType::Uint64 => {
                 let value = expect_value_u64(value, ty)?;
-                memory::write_pointer(pointer, offset, value)
+                memory::write_u64(pointer, offset, value)
             }
             FfiType::Float | FfiType::Float32 => {
                 let value = expect_value_f64(value, ty)? as f32;
@@ -475,6 +501,9 @@ impl FfiRuntime {
 #[derive(Clone, Copy, Default)]
 struct ArgStorage([u8; 16]);
 
+/// Largest integer exactly representable as a JavaScript `number` (2^53 - 1).
+const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
+
 fn invalid_argument_type(index: usize, ty: FfiType) -> FfiError {
     FfiError::InvalidArgValue(format!("Argument {index} must be a {} value", ty.as_str()))
 }
@@ -538,7 +567,11 @@ fn expect_value_i64(value: FfiValue, ty: FfiType) -> Result<i64> {
         FfiValue::I64(value) => Ok(value),
         FfiValue::U64(value) => i64::try_from(value).map_err(|_| write_out_of_range(ty)),
         FfiValue::Bool(value) => Ok(i64::from(value)),
-        FfiValue::F64(value) if value.is_finite() => Ok(value as i64),
+        FfiValue::F64(value)
+            if value.is_finite() && value.fract() == 0.0 && value.abs() <= MAX_SAFE_INTEGER_F64 =>
+        {
+            Ok(value as i64)
+        }
         _ => Err(write_type_error(ty)),
     }
 }
@@ -548,7 +581,13 @@ fn expect_value_u64(value: FfiValue, ty: FfiType) -> Result<u64> {
         FfiValue::U64(value) => Ok(value),
         FfiValue::I64(value) => u64::try_from(value).map_err(|_| write_out_of_range(ty)),
         FfiValue::Bool(value) => Ok(u64::from(value)),
-        FfiValue::F64(value) if value.is_finite() && value >= 0.0 => Ok(value as u64),
+        FfiValue::F64(value)
+            if value.is_finite()
+                && value.fract() == 0.0
+                && (0.0..=MAX_SAFE_INTEGER_F64).contains(&value) =>
+        {
+            Ok(value as u64)
+        }
         _ => Err(write_type_error(ty)),
     }
 }

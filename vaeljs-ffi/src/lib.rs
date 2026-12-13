@@ -26,7 +26,12 @@
 //!
 //! # Example
 //!
-//! ```
+//! The example resolves `strlen` from the current process namespace, which is
+//! available on Unix. On Windows the CRT lives in `ucrtbase.dll`/`msvcrt.dll`
+//! and the executable does not export those symbols, so the example is not run
+//! there.
+//!
+//! ```no_run
 //! use vaeljs_ffi::{FfiArg, FfiSignature, FfiType, FfiValue, FfiRuntime};
 //!
 //! let runtime = FfiRuntime::new(true);

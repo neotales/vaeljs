@@ -15,10 +15,11 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, ThreadId};
 
-use libffi::low::ffi_cif;
+use libffi::low::{ffi_arg, ffi_cif, ffi_sarg};
 use libffi::middle::{Cif, Closure};
 
 use crate::error::{FfiError, Result};
@@ -41,11 +42,17 @@ pub type CallbackHandler = Box<dyn Fn(&[FfiValue]) -> Result<FfiValue>>;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RetBuf(pub [u8; 16]);
 
+/// Engine-level handler shared with the trampoline for the duration of one
+/// call. Cloning it out of the slot keeps `RefCell` borrows from spanning
+/// engine call frames, so a handler may unregister itself or close its
+/// library without a `BorrowMutError` unwinding through C/C++.
+type SharedCallbackHandler = Arc<dyn Fn(&[FfiValue]) -> Result<FfiValue>>;
+
 /// The JavaScript-side callback plus its thread and signature metadata.
 pub struct CallbackSlot {
     owner_thread: ThreadId,
     signature: FfiSignature,
-    handler: RefCell<Option<CallbackHandler>>,
+    handler: RefCell<Option<SharedCallbackHandler>>,
     active: AtomicBool,
     owner_lib: Option<u64>,
     refs: AtomicUsize,
@@ -133,7 +140,7 @@ impl CallbackRegistry {
         let slot = Box::new(CallbackSlot {
             owner_thread: thread::current().id(),
             signature,
-            handler: RefCell::new(Some(handler)),
+            handler: RefCell::new(Some(Arc::from(handler))),
             active: AtomicBool::new(true),
             owner_lib,
             refs: AtomicUsize::new(0),
@@ -268,13 +275,23 @@ impl CallbackRegistry {
 
 /// The libffi trampoline. It returns zeroed storage unless the call arrives on
 /// the thread that registered the callback.
+///
+/// `result` is deliberately typed as `&mut u8` (alignment 1). libffi's closure
+/// stubs do not guarantee 16-byte alignment for the return slot on Win64
+/// (`rvalue` is 8-byte aligned) or 32-bit x86 (`rettemp` is 4-byte aligned), so
+/// forming a `&mut RetBuf` there would be immediate UB. Every write below goes
+/// through unaligned pointer operations.
 unsafe extern "C" fn trampoline(
     _cif: &ffi_cif,
-    result: &mut RetBuf,
+    result: &mut u8,
     args: *const *const c_void,
     userdata: &CallbackSlot,
 ) {
-    result.0 = [0; 16];
+    let dest = result as *mut u8;
+    // SAFETY: libffi's closure stubs provide at least a full `ffi_arg` (and on
+    // the supported ABIs 16 bytes of return scratch); byte writes need no
+    // alignment.
+    unsafe { ptr::write_bytes(dest, 0, 16) };
 
     if !userdata.active.load(Ordering::Acquire) {
         return;
@@ -289,17 +306,23 @@ unsafe extern "C" fn trampoline(
         return;
     };
 
-    let Ok(handler) = userdata.handler.try_borrow() else {
-        return;
-    };
-    let Some(handler) = handler.as_ref() else {
-        return;
+    // Clone the handler out of the slot and release the `RefCell` borrow before
+    // entering V8/QuickJS. The JS callback may call `unregisterCallback(self)`
+    // or `lib.close()`, both of which take the handler out of this same slot.
+    let handler = {
+        let Ok(handler) = userdata.handler.try_borrow() else {
+            return;
+        };
+        match handler.as_ref() {
+            Some(handler) => Arc::clone(handler),
+            None => return,
+        }
     };
     let outcome = catch_unwind(AssertUnwindSafe(|| handler(&values)));
     if let Ok(Ok(value)) = outcome {
-        // SAFETY: `result` is 16-byte aligned storage large enough for every
-        // supported scalar return type.
-        unsafe { write_return(result.0.as_mut_ptr(), userdata.signature.return_type, value) };
+        // SAFETY: `dest` points at libffi's return scratch; `write_return` only
+        // performs unaligned writes within a full `ffi_arg`/scalar slot.
+        unsafe { write_return(dest, userdata.signature.return_type, value) };
     }
 }
 
@@ -310,7 +333,7 @@ unsafe fn marshal_arguments(
     let mut values = Vec::with_capacity(signature.arguments.len());
     for (index, ty) in signature.arguments.iter().copied().enumerate() {
         // SAFETY: libffi supplies one pointer per CIF argument.
-        let arg = unsafe { *args.add(index) };
+        let arg = unsafe { ptr::read_unaligned(args.add(index)) };
         if arg.is_null() {
             return None;
         }
@@ -322,52 +345,52 @@ unsafe fn marshal_arguments(
             | FfiType::Function
             | FfiType::String => {
                 // SAFETY: a pointer argument's storage holds one pointer.
-                let pointer = unsafe { *(arg as *const *const c_void) };
+                let pointer = unsafe { ptr::read_unaligned(arg as *const *const c_void) };
                 FfiValue::Pointer(pointer as usize as u64)
             }
             FfiType::Bool => {
                 // SAFETY: C `_Bool` is one byte.
-                FfiValue::Bool(unsafe { *(arg as *const u8) } != 0)
+                FfiValue::Bool(unsafe { ptr::read_unaligned(arg as *const u8) } != 0)
             }
             FfiType::Char | FfiType::Int8 => {
                 // SAFETY: see the CIF declaration.
-                FfiValue::I64(i64::from(unsafe { *(arg as *const i8) }))
+                FfiValue::I64(i64::from(unsafe { ptr::read_unaligned(arg as *const i8) }))
             }
             FfiType::Uint8 => {
                 // SAFETY: see the CIF declaration.
-                FfiValue::U64(u64::from(unsafe { *(arg as *const u8) }))
+                FfiValue::U64(u64::from(unsafe { ptr::read_unaligned(arg as *const u8) }))
             }
             FfiType::Int16 => {
                 // SAFETY: see the CIF declaration.
-                FfiValue::I64(i64::from(unsafe { *(arg as *const i16) }))
+                FfiValue::I64(i64::from(unsafe { ptr::read_unaligned(arg as *const i16) }))
             }
             FfiType::Uint16 => {
                 // SAFETY: see the CIF declaration.
-                FfiValue::U64(u64::from(unsafe { *(arg as *const u16) }))
+                FfiValue::U64(u64::from(unsafe { ptr::read_unaligned(arg as *const u16) }))
             }
             FfiType::Int32 => {
                 // SAFETY: see the CIF declaration.
-                FfiValue::I64(i64::from(unsafe { *(arg as *const i32) }))
+                FfiValue::I64(i64::from(unsafe { ptr::read_unaligned(arg as *const i32) }))
             }
             FfiType::Uint32 => {
                 // SAFETY: see the CIF declaration.
-                FfiValue::U64(u64::from(unsafe { *(arg as *const u32) }))
+                FfiValue::U64(u64::from(unsafe { ptr::read_unaligned(arg as *const u32) }))
             }
             FfiType::Int64 => {
                 // SAFETY: see the CIF declaration.
-                FfiValue::I64(unsafe { *(arg as *const i64) })
+                FfiValue::I64(unsafe { ptr::read_unaligned(arg as *const i64) })
             }
             FfiType::Uint64 => {
                 // SAFETY: see the CIF declaration.
-                FfiValue::U64(unsafe { *(arg as *const u64) })
+                FfiValue::U64(unsafe { ptr::read_unaligned(arg as *const u64) })
             }
             FfiType::Float | FfiType::Float32 => {
                 // SAFETY: see the CIF declaration.
-                FfiValue::F64(f64::from(unsafe { *(arg as *const f32) }))
+                FfiValue::F64(f64::from(unsafe { ptr::read_unaligned(arg as *const f32) }))
             }
             FfiType::Double | FfiType::Float64 => {
                 // SAFETY: see the CIF declaration.
-                FfiValue::F64(unsafe { *(arg as *const f64) })
+                FfiValue::F64(unsafe { ptr::read_unaligned(arg as *const f64) })
             }
         };
         values.push(value);
@@ -405,6 +428,10 @@ unsafe fn write_return(dest: *mut u8, ty: FfiType, value: FfiValue) {
         _ => 0,
     };
 
+    // libffi's closure stubs read an integer return narrower than `ffi_arg`
+    // from the low bytes of a full `ffi_arg`/`ffi_sarg` slot (with a
+    // big-endian offset). Extend into the full slot and write that, instead of
+    // writing a narrow value at offset 0.
     match ty {
         FfiType::Void => {}
         FfiType::Pointer
@@ -412,7 +439,7 @@ unsafe fn write_return(dest: *mut u8, ty: FfiType, value: FfiValue) {
         | FfiType::ArrayBuffer
         | FfiType::Function
         | FfiType::String => {
-            // SAFETY: the destination is aligned and large enough.
+            // SAFETY: `dest` provides at least pointer-sized return storage.
             unsafe {
                 ptr::write_unaligned(dest as *mut *mut c_void, pointer() as usize as *mut c_void)
             };
@@ -421,47 +448,48 @@ unsafe fn write_return(dest: *mut u8, ty: FfiType, value: FfiValue) {
             let value = matches!(value, FfiValue::Bool(true))
                 || matches!(value, FfiValue::I64(v) if v != 0)
                 || matches!(value, FfiValue::U64(v) if v != 0);
-            // SAFETY: one byte is available.
-            unsafe { ptr::write_unaligned(dest, u8::from(value)) };
+            // SAFETY: `dest` provides a full `ffi_arg` of return storage.
+            unsafe { ptr::write_unaligned(dest as *mut ffi_arg, ffi_arg::from(value)) };
         }
         FfiType::Char | FfiType::Int8 => {
-            // SAFETY: one byte is available.
-            unsafe { ptr::write_unaligned(dest as *mut i8, signed() as i8) };
+            // SAFETY: sign-extending into `ffi_sarg` preserves the low byte and
+            // places it correctly for big-endian closure stubs.
+            unsafe { ptr::write_unaligned(dest as *mut ffi_sarg, signed() as ffi_sarg) };
         }
         FfiType::Uint8 => {
-            // SAFETY: one byte is available.
-            unsafe { ptr::write_unaligned(dest, unsigned() as u8) };
+            // SAFETY: see `Int8`.
+            unsafe { ptr::write_unaligned(dest as *mut ffi_arg, unsigned() as ffi_arg) };
         }
         FfiType::Int16 => {
-            // SAFETY: two bytes are available.
-            unsafe { ptr::write_unaligned(dest as *mut i16, signed() as i16) };
+            // SAFETY: see `Int8`.
+            unsafe { ptr::write_unaligned(dest as *mut ffi_sarg, signed() as ffi_sarg) };
         }
         FfiType::Uint16 => {
-            // SAFETY: two bytes are available.
-            unsafe { ptr::write_unaligned(dest as *mut u16, unsigned() as u16) };
+            // SAFETY: see `Int8`.
+            unsafe { ptr::write_unaligned(dest as *mut ffi_arg, unsigned() as ffi_arg) };
         }
         FfiType::Int32 => {
-            // SAFETY: four bytes are available.
-            unsafe { ptr::write_unaligned(dest as *mut i32, signed() as i32) };
+            // SAFETY: see `Int8`.
+            unsafe { ptr::write_unaligned(dest as *mut ffi_sarg, signed() as ffi_sarg) };
         }
         FfiType::Uint32 => {
-            // SAFETY: four bytes are available.
-            unsafe { ptr::write_unaligned(dest as *mut u32, unsigned() as u32) };
+            // SAFETY: see `Int8`.
+            unsafe { ptr::write_unaligned(dest as *mut ffi_arg, unsigned() as ffi_arg) };
         }
         FfiType::Int64 => {
-            // SAFETY: eight bytes are available.
+            // SAFETY: `dest` provides eight bytes of return storage.
             unsafe { ptr::write_unaligned(dest as *mut i64, signed()) };
         }
         FfiType::Uint64 => {
-            // SAFETY: eight bytes are available.
+            // SAFETY: `dest` provides eight bytes of return storage.
             unsafe { ptr::write_unaligned(dest as *mut u64, unsigned()) };
         }
         FfiType::Float | FfiType::Float32 => {
-            // SAFETY: four bytes are available.
+            // SAFETY: `dest` provides four bytes of return storage.
             unsafe { ptr::write_unaligned(dest as *mut f32, float() as f32) };
         }
         FfiType::Double | FfiType::Float64 => {
-            // SAFETY: eight bytes are available.
+            // SAFETY: `dest` provides eight bytes of return storage.
             unsafe { ptr::write_unaligned(dest as *mut f64, float()) };
         }
     }

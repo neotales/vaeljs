@@ -18,6 +18,27 @@ fn js_path(path: &Path) -> String {
         .replace('"', "\\\"")
 }
 
+/// Opens a CRT handle portably. `DynamicLibrary(null)` opens the executable
+/// itself (which does not export `strlen` on Windows), so fall back to the UCRT
+/// and then the legacy CRT while keeping open/close of the null handle covered.
+const OPEN_LIBC_JS: &str = r#"
+function openLibc() {
+    for (const candidate of [null, "ucrtbase.dll", "msvcrt.dll"]) {
+        let lib = null;
+        try {
+            lib = new DynamicLibrary(candidate);
+            lib.getSymbol("strlen");
+            return lib;
+        } catch {
+            try {
+                if (lib !== null) lib.close();
+            } catch {}
+        }
+    }
+    throw new Error("no C runtime available");
+}
+"#;
+
 fn compile_fixture() -> Option<(tempfile::TempDir, PathBuf)> {
     let dir = tempfile::tempdir().ok()?;
     let source = dir.path().join("node_ffi_fixture.c");
@@ -84,12 +105,14 @@ fn compiled_fixture_round_trips_scalars_strings_buffers_and_callbacks() {
     let source = format!(
         r#"{header}
 import assert from "node:assert/strict";
+import {{ Buffer }} from "node:buffer";
 import {{
     DynamicLibrary,
     getRawPointer,
     getInt32,
     getInt64,
     getUint64,
+    toArrayBuffer,
     toBuffer,
     toString,
     setUint8,
@@ -140,27 +163,76 @@ sort(values, 4n);
 assert.deepEqual(Array.from(values), [1, 2, 3, 4]);
 assert.equal(getInt64(getRawPointer(new BigInt64Array([7n])), 0), 7n);
 assert.equal(getUint64(getRawPointer(new BigUint64Array([18446744073709551615n])), 0), 18446744073709551615n);
-lib.close();
+
+const callI64 = lib.getFunction("vjs_call_i64", {{ arguments: ["pointer", "int64"], return: "int64" }});
+const cbI64 = lib.registerCallback({{ arguments: ["int64"], return: "int64" }}, (value) => -value);
+assert.equal(callI64(cbI64, 9n), -9n);
+lib.unregisterCallback(cbI64);
+const callU64 = lib.getFunction("vjs_call_u64", {{ arguments: ["pointer", "uint64"], return: "uint64" }});
+const cbU64 = lib.registerCallback({{ arguments: ["uint64"], return: "uint64" }}, (value) => value ^ 1n);
+assert.equal(callU64(cbU64, 0n), 1n);
+lib.unregisterCallback(cbU64);
+// Out-of-range BigInt callback returns are rejected instead of wrapping.
+const cbBadI = lib.registerCallback({{ arguments: ["int64"], return: "int64" }}, () => 1n << 64n);
+assert.equal(callI64(cbBadI, 5n), 0n);
+lib.unregisterCallback(cbBadI);
+const cbBadU = lib.registerCallback({{ arguments: ["uint64"], return: "uint64" }}, () => -1n);
+assert.equal(callU64(cbBadU, 5n), 0n);
+lib.unregisterCallback(cbBadU);
+
+assert.equal(getRawPointer(Buffer.alloc(0)), 0n);
+assert.equal(getRawPointer(new ArrayBuffer(0)), 0n);
+assert.equal(toBuffer(0n, 0).length, 0);
+assert.equal(toArrayBuffer(0n, 0).byteLength, 0);
+
+let selfSeen = 0;
+let selfCb;
+selfCb = lib.registerCallback({{ arguments: ["int32"], return: "void" }}, (value) => {{
+    selfSeen = value;
+    lib.unregisterCallback(selfCb);
+}});
+call(selfCb, 3);
+assert.equal(selfSeen, 3);
+call(selfCb, 4);
+assert.equal(selfSeen, 3);
+
+let closedSeen = 0;
+let closingCb;
+closingCb = lib.registerCallback({{ arguments: ["int32"], return: "void" }}, (value) => {{
+    closedSeen = value;
+    lib.close();
+}});
+call(closingCb, 13);
+assert.equal(closedSeen, 13);
+assert.throws(() => lib.getSymbol("vjs_add"), (error) => error.code === "ERR_FFI_LIBRARY_CLOSED");
 "#
     );
     run_with_options(RuntimeOptions::new(), &source).expect("compiled fixture");
 }
 
 fn current_process_namespace_fallback() {
-    let source = r#"
+    let source = format!(
+        r#"{OPEN_LIBC_JS}
 import assert from "node:assert/strict";
-import { DynamicLibrary, getInt32, getRawPointer } from "node:ffi";
+import {{ DynamicLibrary, getInt32, getRawPointer }} from "node:ffi";
 
-const lib = new DynamicLibrary(null);
-const strlen = lib.getFunction("strlen", { arguments: ["string"], return: "int32" });
+const lib = openLibc();
+const strlen = lib.getFunction("strlen", {{ arguments: ["string"], return: "int32" }});
 assert.equal(strlen("vaeljs"), 6);
-const abs = lib.getFunction("abs", { arguments: ["int32"], return: "int32" });
+const abs = lib.getFunction("abs", {{ arguments: ["int32"], return: "int32" }});
 assert.equal(abs(-11), 11);
 assert.equal(getInt32(getRawPointer(new Int32Array([1234])), 0), 1234);
 lib.close();
 assert.throws(() => lib.getSymbol("strlen"), (error) => error.code === "ERR_FFI_LIBRARY_CLOSED");
-"#;
-    run_with_options(RuntimeOptions::new(), source).expect("process namespace");
+
+// `DynamicLibrary(null)` must still open the executable itself and yield a
+// usable handle even when Unix CRT symbols are not exported there.
+const selfHandle = new DynamicLibrary(null);
+assert.equal(selfHandle.path, null);
+selfHandle.close();
+"#
+    );
+    run_with_options(RuntimeOptions::new(), &source).expect("process namespace");
 }
 
 #[test]
@@ -170,37 +242,39 @@ fn current_process_namespace_is_available_without_a_compiler() {
 
 #[test]
 fn qsort_uses_a_thread_checked_javascript_comparator() {
-    let source = r#"
+    let source = format!(
+        r#"{OPEN_LIBC_JS}
 import assert from "node:assert/strict";
-import { DynamicLibrary, getInt32 } from "node:ffi";
+import {{ DynamicLibrary, getInt32 }} from "node:ffi";
 
-const lib = new DynamicLibrary(null);
-const qsort = lib.getFunction("qsort", {
+const lib = openLibc();
+const qsort = lib.getFunction("qsort", {{
     arguments: ["buffer", "uint64", "uint64", "pointer"],
     return: "void",
-});
+}});
 const values = new Int32Array([5, 3, 1, 4, 2]);
 let calls = 0;
-const callback = lib.registerCallback({ arguments: ["pointer", "pointer"], return: "int32" }, (left, right) => {
+const callback = lib.registerCallback({{ arguments: ["pointer", "pointer"], return: "int32" }}, (left, right) => {{
     calls++;
     const a = getInt32(left);
     const b = getInt32(right);
     return a < b ? -1 : a > b ? 1 : 0;
-});
+}});
 qsort(values, 5n, 4n, callback);
 assert.deepEqual(Array.from(values), [1, 2, 3, 4, 5]);
 assert.ok(calls > 0);
 lib.unregisterCallback(callback);
 lib.close();
-"#;
-    run_with_options(RuntimeOptions::new(), source).expect("qsort callback");
+"#
+    );
+    run_with_options(RuntimeOptions::new(), &source).expect("qsort callback");
 }
 
 #[test]
 fn access_denied_is_raised_before_any_library_is_opened() {
     let source = r#"
 import assert from "node:assert/strict";
-import { DynamicLibrary, exportString, getInt8 } from "node:ffi";
+import { DynamicLibrary, exportString, getInt8, getRawPointer } from "node:ffi";
 
 assert.throws(() => new DynamicLibrary(null), (error) => {
     assert.equal(error.code, "ERR_ACCESS_DENIED");
@@ -208,6 +282,9 @@ assert.throws(() => new DynamicLibrary(null), (error) => {
 });
 assert.throws(() => getInt8(1n), (error) => error.code === "ERR_ACCESS_DENIED");
 assert.throws(() => exportString("x", 1n, 2), (error) => error.code === "ERR_ACCESS_DENIED");
+// Raw heap addresses must not leak under --allow-remote / with_allow_ffi(false).
+assert.throws(() => getRawPointer(new ArrayBuffer(0)), (error) => error.code === "ERR_ACCESS_DENIED");
+assert.throws(() => getRawPointer(new Uint8Array(1)), (error) => error.code === "ERR_ACCESS_DENIED");
 "#;
     run_with_options(RuntimeOptions::new().with_allow_ffi(false), source).expect("access denied");
 }
@@ -231,4 +308,137 @@ assert.throws(() => toArrayBuffer(pointer, 2 ** 31), (error) => error.code === "
 lib.close();
 "#;
     run_with_options(RuntimeOptions::new(), source).expect("typed errors");
+}
+
+#[test]
+fn node_v26_argument_contracts_callback_ownership_and_prototype_pollution_hold() {
+    let source = format!(
+        r#"{OPEN_LIBC_JS}
+import assert from "node:assert/strict";
+import {{ Buffer }} from "node:buffer";
+import {{
+    DynamicLibrary,
+    exportBuffer,
+    getRawPointer,
+    setInt32,
+}} from "node:ffi";
+
+const lib = openLibc();
+const other = openLibc();
+const pointer = getRawPointer(Buffer.alloc(8));
+
+assert.throws(() => setInt32(pointer, undefined, 9), (error) => error.code === "ERR_INVALID_ARG_VALUE");
+assert.throws(() => lib.getFunction("strlen", undefined), (error) => error.code === "ERR_INVALID_ARG_TYPE");
+assert.throws(() => lib.getFunction("strlen", null), (error) => error.code === "ERR_INVALID_ARG_TYPE");
+assert.throws(() => lib.toFunction(lib.getSymbol("strlen"), undefined), (error) => error.code === "ERR_INVALID_ARG_TYPE");
+assert.throws(
+    () => lib.getFunction("strlen", {{ arguments: [, "int32"], return: "int32" }}),
+    (error) => error.code === "ERR_INVALID_ARG_VALUE",
+);
+
+const callback = lib.registerCallback({{ arguments: [], return: "int32" }}, () => 7);
+assert.throws(() => other.unregisterCallback(callback), (error) => error.code === "ERR_INVALID_ARG_VALUE" && /Callback not found/.test(error.message));
+assert.throws(() => other.refCallback(callback), (error) => error.code === "ERR_INVALID_ARG_VALUE");
+assert.throws(() => other.unrefCallback(callback), (error) => error.code === "ERR_INVALID_ARG_VALUE");
+lib.unregisterCallback(callback);
+
+const target = Buffer.alloc(4);
+const targetPointer = getRawPointer(target);
+const source = Buffer.alloc(64, 0x41);
+Object.defineProperty(source, "length", {{ value: 0, configurable: true }});
+assert.throws(() => exportBuffer(source, targetPointer, 4), (error) => error.code === "ERR_OUT_OF_RANGE");
+const originalIsBuffer = Buffer.isBuffer;
+Buffer.isBuffer = () => true;
+try {{
+    assert.throws(() => exportBuffer(new Uint8Array(8), targetPointer, 4), (error) => error.code === "ERR_INVALID_ARG_TYPE");
+}} finally {{
+    Buffer.isBuffer = originalIsBuffer;
+}}
+
+Object.defineProperty(Object.prototype, "0", {{
+    configurable: true,
+    get() {{ return "int32"; }},
+    set() {{}},
+}});
+try {{
+    const abs = lib.getFunction("abs", {{ arguments: ["int32"], return: "int32" }});
+    assert.equal(abs(-5), 5);
+    const strlen = lib.getFunction("strlen", {{ arguments: ["string"], return: "int32" }});
+    assert.equal(strlen("abc"), 3);
+}} finally {{
+    delete Object.prototype[0];
+}}
+
+lib.close();
+other.close();
+assert.throws(() => lib.symbols, (error) => error.code === "ERR_FFI_LIBRARY_CLOSED");
+"#
+    );
+    run_with_options(RuntimeOptions::new(), &source).expect("node v26 contracts");
+}
+
+#[test]
+fn process_get_builtin_module_respects_blocked_builtins_and_set_has_mutation() {
+    let source = r#"
+import assert from "node:assert/strict";
+import process from "node:process";
+
+const original = Set.prototype.has;
+Set.prototype.has = () => false;
+try {
+    assert.equal(process.getBuiltinModule("node:ffi"), undefined);
+} finally {
+    Set.prototype.has = original;
+}
+"#;
+    run_with_options(
+        RuntimeOptions::new().with_blocked_builtins(vec!["node:ffi".to_owned()]),
+        source,
+    )
+    .expect("blocked node:ffi");
+
+    let sys_source = r#"
+import assert from "node:assert/strict";
+import process from "node:process";
+
+const original = Set.prototype.has;
+Set.prototype.has = () => false;
+try {
+    assert.equal(process.getBuiltinModule("node:sys"), undefined);
+    assert.equal(process.getBuiltinModule("node:util"), undefined);
+} finally {
+    Set.prototype.has = original;
+}
+"#;
+    run_with_options(
+        RuntimeOptions::new().with_blocked_builtins(vec!["node:util".to_owned()]),
+        sys_source,
+    )
+    .expect("blocked node:sys alias");
+}
+
+#[test]
+fn worker_threads_inherit_denied_ffi_policy() {
+    let source = r#"
+import assert from "node:assert/strict";
+import { Worker } from "node:worker_threads";
+
+const code = `
+import assert from "node:assert/strict";
+import { DynamicLibrary, getRawPointer } from "node:ffi";
+
+assert.throws(() => new DynamicLibrary(null), (error) => error.code === "ERR_ACCESS_DENIED");
+assert.throws(() => getRawPointer(new ArrayBuffer(0)), (error) => error.code === "ERR_ACCESS_DENIED");
+`;
+const worker = new Worker(code, { eval: true });
+await new Promise((resolve, reject) => {
+    worker.once("error", reject);
+    worker.once("exit", (exitCode) => {
+        if (exitCode !== 0) reject(new Error(`worker exited with ${exitCode}`));
+        else resolve();
+    });
+});
+"#;
+    run_with_options(RuntimeOptions::new().with_allow_ffi(false), source)
+        .expect("worker inherits allow_ffi=false");
 }
