@@ -182,6 +182,7 @@ All module features are opt-in (`default = []`):
 | `strings` | No | `vael:strings` Rust UTF-16 simple case-folding and trimming (`unicode-general-category`) |
 | `test` | No | `vael:test` ECMAScript test runner and descriptor |
 | `uuid` | No | `vael:uuid`, `vael:uuid/v4`, `vael:uuid/v7` via `getrandom` + `uuid::Builder` |
+| `web-url` | No | Shared Rust WHATWG URL parser/updater (`url`) and `web_url.js` factory (`web-intrinsics`) |
 
 ## Limitations
 

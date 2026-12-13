@@ -12,8 +12,6 @@ const WPT_URL_DIR = join(HERE, "vendor", "wpt", "url");
 
 const REASON_NUL_POLICY =
     "Intentional VaelJS policy: validate_url_input rejects embedded/leading NUL bytes upfront";
-const REASON_STRICT_QUERY_PERCENT =
-    "VaelJS URLSearchParams decodeFormComponent uses decodeURIComponent and rejects malformed % escapes";
 const REASON_RUST_URL_EDGE =
     "Upstream rust-url 2.5.9 WHATWG edge-case divergence (file: hosts/paths, non-special opaque spaces, IDNA xn--, or /// relative base)";
 const REASON_SETTER_UPDATE_URL =
@@ -71,14 +69,11 @@ const KNOWN_URL_DIVERGENCES = new Map([
     ["#643:\"file:///.//\"@\"file:////\"", REASON_RUST_URL_EDGE],
     ["#644:\"file:.//p\"@null", REASON_RUST_URL_EDGE],
     ["#645:\"file:/.//p\"@null", REASON_RUST_URL_EDGE],
-    ["#726:\"http://example.org/test?%GH\"@null", REASON_STRICT_QUERY_PERCENT],
     ["#738:\"http://example.org/test?a#b\\u0000c\"@null", REASON_NUL_POLICY],
     ["#739:\"non-spec://example.org/test?a#b\\u0000c\"@null", REASON_NUL_POLICY],
     ["#740:\"non-spec:/test?a#b\\u0000c\"@null", REASON_NUL_POLICY],
     ["#749:\"file://xn--/p\"@null", REASON_RUST_URL_EDGE],
     ["#751:\"non-special:cannot-be-a-base-url-\\u0000\\u0001\\u001f\\u001e~\u007f\u0080\"@null", REASON_NUL_POLICY],
-    ["#763:\"foo://host/dir/? !\\\"$%&'()*+,-./:;<=>?@[\\\\]^_`{|}~\"@null", REASON_STRICT_QUERY_PERCENT],
-    ["#764:\"wss://host/dir/? !\\\"$%&'()*+,-./:;<=>?@[\\\\]^_`{|}~\"@null", REASON_STRICT_QUERY_PERCENT],
     ["#804:\"https://x/\\u0000y\"@null", REASON_NUL_POLICY],
     ["#805:\"https://x/?\\u0000y\"@null", REASON_NUL_POLICY],
     ["#806:\"https://x/?#\\u0000y\"@null", REASON_NUL_POLICY],

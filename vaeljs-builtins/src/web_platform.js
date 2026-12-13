@@ -23,7 +23,6 @@
     const hasOwn = fnCallBind(Object.prototype.hasOwnProperty);
     const weakMapGet = fnCallBind(WeakMap.prototype.get);
     const weakMapSet = fnCallBind(WeakMap.prototype.set);
-    const numberToString = fnCallBind(Number.prototype.toString);
     const stringCoerce = String;
     const stringToUpperCase = fnCallBind(String.prototype.toUpperCase);
     const stringToLowerCase = fnCallBind(String.prototype.toLowerCase);
@@ -35,8 +34,6 @@
     const stringCharCodeAt = fnCallBind(String.prototype.charCodeAt);
     const stringCodePointAt = fnCallBind(String.prototype.codePointAt);
     const stringFromCharCode = String.fromCharCode;
-    const bootEncodeURIComponent = encodeURIComponent;
-    const bootDecodeURIComponent = decodeURIComponent;
     const stringifyCryptoJson = JSON.stringify;
 
     const typedArrayProto = Object.getPrototypeOf(makeUint8Array.prototype);

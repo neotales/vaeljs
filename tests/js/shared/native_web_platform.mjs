@@ -340,8 +340,70 @@ export function testUrlAndSearchParams() {
     expectInvalidUrl(() => { parsed.pathname = "/bad\0path"; }, "NUL setter");
     expectInvalidUrl(() => { parsed.search = "?" + "a".repeat(65_536); }, "64 KiB setter");
 
-    equal(URL.canParse(), false, "URL.canParse() with 0 args");
-    equal(URL.parse(), null, "URL.parse() with 0 args");
+    // Atomic state updates on invalid owner sync & malformed percent sequences.
+    const atomicUrl = new URL("https://example.com/?a=1");
+    expectInvalidUrl(() => {
+        atomicUrl.searchParams.append("b", "x".repeat(70_000));
+    }, "oversized searchParams.append");
+    equal(atomicUrl.search, "?a=1", "oversized searchParams.append keeps URL.search intact");
+    equal(atomicUrl.searchParams.toString(), "a=1", "oversized searchParams.append keeps searchParams atomic");
+    expectInvalidUrl(() => {
+        atomicUrl.searchParams.set("a", "x".repeat(70_000));
+    }, "oversized searchParams.set");
+    equal(atomicUrl.search, "?a=1", "oversized searchParams.set keeps URL.search intact");
+    equal(atomicUrl.searchParams.toString(), "a=1", "oversized searchParams.set keeps searchParams atomic");
+    atomicUrl.search = "?a=%ZZ";
+    equal(atomicUrl.search, "?a=%ZZ", "malformed percent preserves query string");
+    equal(atomicUrl.searchParams.get("a"), "%ZZ", "malformed percent decodes per WHATWG");
+    equal(atomicUrl.searchParams.toString(), "a=%25ZZ", "malformed percent re-encodes percent sign");
+
+    // WebIDL USVString, constructor edge cases, lone surrogates, and URL.canParse/URL.parse validation.
+    equal(new URLSearchParams(null).toString(), "null=", "new URLSearchParams(null) coerces null");
+    equal(new URLSearchParams([new Set(["k", "v"])]).toString(), "k=v", "sequence accepts inner non-Array iterables");
+    equal(new URLSearchParams({ a: "\uD800" }).toString(), "a=%EF%BF%BD", "lone high surrogate becomes U+FFFD");
+    equal(new URLSearchParams({ a: "\uDC00" }).toString(), "a=%EF%BF%BD", "lone low surrogate becomes U+FFFD");
+    equal(new URL("https://example.com/\uD800").pathname, "/%EF%BF%BD", "URL lone surrogate becomes U+FFFD");
+    equal(new URLSearchParams({ a: "!-._~'()*" }).toString(), "a=%21-._%7E%27%28%29*", "x-www-form-urlencoded special chars match WHATWG");
+
+    const expectThrows = (fn, Ctor, msgContains, label) => {
+        let caught;
+        try { fn(); } catch (err) { caught = err; }
+        if (!(caught instanceof Ctor)) {
+            throw new Error(`expected ${Ctor.name} for ${label}, got ${caught}`);
+        }
+        if (msgContains && !String(caught.message).includes(msgContains)) {
+            throw new Error(`expected message containing ${JSON.stringify(msgContains)} for ${label}, got ${caught.message}`);
+        }
+    };
+    const throwingToString = { toString() { throw new RangeError("boom"); } };
+    const sym = Symbol("x");
+
+    expectThrows(() => URL.canParse(), TypeError, null, "URL.canParse() with 0 args");
+    expectThrows(() => URL.parse(), TypeError, null, "URL.parse() with 0 args");
+    expectThrows(() => URL.canParse(throwingToString), RangeError, "boom", "URL.canParse coercion error");
+    expectThrows(() => URL.parse(throwingToString), RangeError, "boom", "URL.parse coercion error");
+    expectThrows(() => URL.canParse("https://example.com/", throwingToString), RangeError, "boom", "URL.canParse base coercion error");
+    expectThrows(() => URL.parse("https://example.com/", throwingToString), RangeError, "boom", "URL.parse base coercion error");
+    expectThrows(() => new URL(throwingToString), RangeError, "boom", "new URL coercion error");
+    expectThrows(() => new URLSearchParams({ a: throwingToString }), RangeError, "boom", "new URLSearchParams record value coercion error");
+    expectThrows(() => parsed.searchParams.get(throwingToString), RangeError, "boom", "URLSearchParams.get coercion error");
+    for (const [label, fn] of [
+        ["new URL(Symbol)", () => new URL(sym)],
+        ["new URL(valid, Symbol)", () => new URL("https://example.com/", sym)],
+        ["URL setter Symbol", () => { parsed.pathname = sym; }],
+        ["URL.canParse(Symbol)", () => URL.canParse(sym)],
+        ["URL.parse(Symbol)", () => URL.parse(sym)],
+        ["new URLSearchParams(Symbol)", () => new URLSearchParams(sym)],
+        ["URLSearchParams record Symbol value", () => new URLSearchParams({ a: sym })],
+        ["URLSearchParams append Symbol", () => parsed.searchParams.append("k", sym)],
+        ["URLSearchParams set Symbol", () => parsed.searchParams.set("k", sym)],
+        ["URLSearchParams get Symbol", () => parsed.searchParams.get(sym)],
+        ["URLSearchParams getAll Symbol", () => parsed.searchParams.getAll(sym)],
+        ["URLSearchParams has Symbol", () => parsed.searchParams.has(sym)],
+        ["URLSearchParams delete Symbol", () => parsed.searchParams.delete(sym)],
+    ]) {
+        expectThrows(fn, TypeError, null, label);
+    }
     equal(URL.parse("https://example.com/ok")?.pathname, "/ok", "URL.parse valid");
 
     // Prototype pollution resilience after bootstrap.
@@ -360,6 +422,7 @@ export function testUrlAndSearchParams() {
     const savedWmSet = WeakMap.prototype.set;
     const savedSpToString = URLSearchParams.prototype.toString;
     const savedSpEntries = URLSearchParams.prototype.entries;
+    const savedRegExpReplace = Object.getOwnPropertyDescriptor(RegExp.prototype, Symbol.replace);
     try {
         for (const key of ["entries", "owner", "parsed", "href"]) {
             Object.defineProperty(Object.prototype, key, {
@@ -375,6 +438,11 @@ export function testUrlAndSearchParams() {
         Object.defineProperty(Array.prototype, "0", {
             configurable: true,
             set() { throw new Error("Array.prototype[0] setter invoked"); },
+        });
+        Object.defineProperty(RegExp.prototype, Symbol.replace, {
+            configurable: true,
+            writable: true,
+            value() { return "HIJACKED"; },
         });
         Array.prototype.sort = () => { throw new Error("Array.prototype.sort invoked"); };
         Array.prototype.filter = () => { throw new Error("Array.prototype.filter invoked"); };
@@ -407,6 +475,7 @@ export function testUrlAndSearchParams() {
         equal(u.searchParams.get("z"), "1", "search setter resists prototype pollution");
         const seqParams = new URLSearchParams([["x", "1"], ["y", "2"]]);
         equal(savedSpToString.call(seqParams), "x=1&y=2", "sequence init resists Array[Symbol.iterator] pollution");
+        equal(savedSpToString.call(new URLSearchParams("a=1+2")), "a=1+2", "RegExp.prototype[Symbol.replace] cannot hijack URLSearchParams");
         equal(URL.parse("https://example.com/p")?.pathname, "/p", "URL.parse resists prototype pollution");
     } finally {
         const restoreProp = (target, key, desc) => {
@@ -419,6 +488,7 @@ export function testUrlAndSearchParams() {
         restoreProp(Object.prototype, "href", savedObjHref);
         restoreProp(Array.prototype, Symbol.iterator, savedArrIter);
         restoreProp(Array.prototype, "0", savedArr0);
+        restoreProp(RegExp.prototype, Symbol.replace, savedRegExpReplace);
         Array.prototype.sort = savedArrSort;
         Array.prototype.filter = savedArrFilter;
         Array.prototype.map = savedArrMap;

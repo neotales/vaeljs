@@ -1,9 +1,32 @@
     function createUrl(urlParse, urlUpdate) {
         const urlState = new makeWeakMap();
         const searchParamsState = new makeWeakMap();
+        const hexUpper = "0123456789ABCDEF";
 
         function urlError(message) {
             return encodingError(makeTypeError, "ERR_INVALID_URL", message);
+        }
+
+        function toUsvString(val) {
+            const str = typeof val === "string" ? val : `${val}`;
+            const len = str.length;
+            let out = "";
+            let chunkStart = 0;
+            for (let i = 0; i < len; i += 1) {
+                const code = stringCharCodeAt(str, i);
+                if (code < 0xd800 || code > 0xdfff) continue;
+                if (code <= 0xdbff && i + 1 < len) {
+                    const next = stringCharCodeAt(str, i + 1);
+                    if (next >= 0xdc00 && next <= 0xdfff) {
+                        i += 1;
+                        continue;
+                    }
+                }
+                out += stringSlice(str, chunkStart, i) + "\ufffd";
+                chunkStart = i + 1;
+            }
+            if (chunkStart === 0) return str;
+            return out + stringSlice(str, chunkStart);
         }
 
         function getUrlState(url) {
@@ -54,16 +77,189 @@
             return src;
         }
 
+        function encodeByteHex(byte) {
+            return `%${hexUpper[byte >> 4]}${hexUpper[byte & 0x0f]}`;
+        }
+
+        function isUrlencodedUnescaped(ch) {
+            return ch === 0x2a || ch === 0x2d || ch === 0x2e || ch === 0x5f
+                || (ch >= 0x30 && ch <= 0x39)
+                || (ch >= 0x41 && ch <= 0x5a)
+                || (ch >= 0x61 && ch <= 0x7a);
+        }
+
         function encodeFormComponent(str) {
-            return stringReplace(
-                stringReplace(bootEncodeURIComponent(str), /%20/g, "+"),
-                /[!'()~*]/g,
-                (c) => `%${stringToUpperCase(numberToString(stringCharCodeAt(c, 0), 16))}`
-            );
+            const len = str.length;
+            let out = "";
+            let chunkStart = 0;
+            for (let i = 0; i < len; i += 1) {
+                const ch = stringCharCodeAt(str, i);
+                if (isUrlencodedUnescaped(ch)) continue;
+                if (chunkStart < i) out += stringSlice(str, chunkStart, i);
+                if (ch === 0x20) {
+                    out += "+";
+                } else if (ch <= 0x7f) {
+                    out += encodeByteHex(ch);
+                } else if (ch >= 0xd800 && ch <= 0xdbff && i + 1 < len) {
+                    const lo = stringCharCodeAt(str, i + 1);
+                    if (lo >= 0xdc00 && lo <= 0xdfff) {
+                        const cp = 0x10000 + (((ch - 0xd800) << 10) | (lo - 0xdc00));
+                        out += encodeByteHex(0xf0 | (cp >> 18))
+                            + encodeByteHex(0x80 | ((cp >> 12) & 0x3f))
+                            + encodeByteHex(0x80 | ((cp >> 6) & 0x3f))
+                            + encodeByteHex(0x80 | (cp & 0x3f));
+                        i += 1;
+                    } else {
+                        out += "%EF%BF%BD";
+                    }
+                } else if (ch >= 0xd800 && ch <= 0xdfff) {
+                    out += "%EF%BF%BD";
+                } else if (ch <= 0x7ff) {
+                    out += encodeByteHex(0xc0 | (ch >> 6))
+                        + encodeByteHex(0x80 | (ch & 0x3f));
+                } else {
+                    out += encodeByteHex(0xe0 | (ch >> 12))
+                        + encodeByteHex(0x80 | ((ch >> 6) & 0x3f))
+                        + encodeByteHex(0x80 | (ch & 0x3f));
+                }
+                chunkStart = i + 1;
+            }
+            if (chunkStart === 0) return str;
+            if (chunkStart < len) out += stringSlice(str, chunkStart);
+            return out;
+        }
+
+        function hexDigit(ch) {
+            if (ch >= 0x30 && ch <= 0x39) return ch - 0x30;
+            if (ch >= 0x41 && ch <= 0x46) return ch - 0x41 + 10;
+            if (ch >= 0x61 && ch <= 0x66) return ch - 0x61 + 10;
+            return -1;
         }
 
         function decodeFormComponent(str) {
-            return bootDecodeURIComponent(stringReplace(str, /\+/g, " "));
+            if (stringIndexOf(str, "%") === -1) {
+                if (stringIndexOf(str, "+") === -1) return str;
+                let out = "";
+                let start = 0;
+                while (start <= str.length) {
+                    const plus = stringIndexOf(str, "+", start);
+                    if (plus === -1) {
+                        out += stringSlice(str, start);
+                        break;
+                    }
+                    out += stringSlice(str, start, plus) + " ";
+                    start = plus + 1;
+                }
+                return out;
+            }
+
+            let out = "";
+            let codePoint = 0;
+            let bytesSeen = 0;
+            let bytesNeeded = 0;
+            let lowerBoundary = 0x80;
+            let upperBoundary = 0xbf;
+
+            function pushByte(byte) {
+                while (true) {
+                    if (bytesNeeded === 0) {
+                        if (byte <= 0x7f) {
+                            out += stringFromCharCode(byte);
+                            return;
+                        }
+                        if (byte >= 0xc2 && byte <= 0xdf) {
+                            bytesNeeded = 1;
+                            codePoint = byte & 0x1f;
+                        } else if (byte >= 0xe0 && byte <= 0xef) {
+                            if (byte === 0xe0) lowerBoundary = 0xa0;
+                            else if (byte === 0xed) upperBoundary = 0x9f;
+                            bytesNeeded = 2;
+                            codePoint = byte & 0x0f;
+                        } else if (byte >= 0xf0 && byte <= 0xf4) {
+                            if (byte === 0xf0) lowerBoundary = 0x90;
+                            else if (byte === 0xf4) upperBoundary = 0x8f;
+                            bytesNeeded = 3;
+                            codePoint = byte & 0x07;
+                        } else {
+                            out += "\ufffd";
+                        }
+                        return;
+                    }
+                    if (byte < lowerBoundary || byte > upperBoundary) {
+                        codePoint = 0;
+                        bytesNeeded = 0;
+                        bytesSeen = 0;
+                        lowerBoundary = 0x80;
+                        upperBoundary = 0xbf;
+                        out += "\ufffd";
+                        continue;
+                    }
+                    lowerBoundary = 0x80;
+                    upperBoundary = 0xbf;
+                    codePoint = (codePoint << 6) | (byte & 0x3f);
+                    bytesSeen += 1;
+                    if (bytesSeen !== bytesNeeded) return;
+                    const cp = codePoint;
+                    codePoint = 0;
+                    bytesNeeded = 0;
+                    bytesSeen = 0;
+                    if (cp <= 0xffff) {
+                        out += stringFromCharCode(cp);
+                    } else {
+                        const shifted = cp - 0x10000;
+                        out += stringFromCharCode(0xd800 | (shifted >> 10), 0xdc00 | (shifted & 0x3ff));
+                    }
+                    return;
+                }
+            }
+
+            const len = str.length;
+            for (let i = 0; i < len; i += 1) {
+                const ch = stringCharCodeAt(str, i);
+                if (ch === 0x2b) {
+                    pushByte(0x20);
+                } else if (ch === 0x25 && i + 2 < len) {
+                    const h1 = hexDigit(stringCharCodeAt(str, i + 1));
+                    const h2 = hexDigit(stringCharCodeAt(str, i + 2));
+                    if (h1 !== -1 && h2 !== -1) {
+                        pushByte((h1 << 4) | h2);
+                        i += 2;
+                    } else {
+                        pushByte(0x25);
+                    }
+                } else if (ch <= 0x7f) {
+                    pushByte(ch);
+                } else if (ch >= 0xd800 && ch <= 0xdbff && i + 1 < len) {
+                    const lo = stringCharCodeAt(str, i + 1);
+                    if (lo >= 0xdc00 && lo <= 0xdfff) {
+                        const cp = 0x10000 + (((ch - 0xd800) << 10) | (lo - 0xdc00));
+                        pushByte(0xf0 | (cp >> 18));
+                        pushByte(0x80 | ((cp >> 12) & 0x3f));
+                        pushByte(0x80 | ((cp >> 6) & 0x3f));
+                        pushByte(0x80 | (cp & 0x3f));
+                        i += 1;
+                    } else {
+                        pushByte(0xef);
+                        pushByte(0xbf);
+                        pushByte(0xbd);
+                    }
+                } else if (ch >= 0xd800 && ch <= 0xdfff) {
+                    pushByte(0xef);
+                    pushByte(0xbf);
+                    pushByte(0xbd);
+                } else if (ch <= 0x7ff) {
+                    pushByte(0xc0 | (ch >> 6));
+                    pushByte(0x80 | (ch & 0x3f));
+                } else {
+                    pushByte(0xe0 | (ch >> 12));
+                    pushByte(0x80 | ((ch >> 6) & 0x3f));
+                    pushByte(0x80 | (ch & 0x3f));
+                }
+            }
+            if (bytesNeeded !== 0) {
+                out += "\ufffd";
+            }
+            return out;
         }
 
         function parseQueryPairs(query) {
@@ -104,26 +300,25 @@
 
         function updateUrlState(url, component, value) {
             const st = getUrlState(url);
-            const next = urlUpdate(st.parsed.href, component, stringCoerce(value));
-            st.parsed = next;
+            const raw = toUsvString(value);
+            const next = urlUpdate(st.parsed.href, component, raw);
             if (component === "search" || component === "href") {
+                const nextPairs = parseQueryPairs(next.search);
+                st.parsed = next;
                 const pState = getSearchParamsState(st.searchParams);
-                if (pState) pState.entries = parseQueryPairs(next.search);
+                if (pState) pState.entries = nextPairs;
+            } else {
+                st.parsed = next;
             }
         }
 
-        function syncUrlFromParams(url) {
-            const st = getUrlState(url);
-            const pState = getSearchParamsState(st.searchParams);
-            const serialized = pState ? serializeEntries(pState.entries) : "";
-            const next = urlUpdate(st.parsed.href, "search", serialized ? `?${serialized}` : "");
-            st.parsed = next;
-        }
-
-        function notifyOwner(state) {
+        function syncAndCommitEntries(state, nextEntries) {
             if (state.owner !== null) {
-                syncUrlFromParams(state.owner);
+                const owner = getUrlState(state.owner);
+                const serialized = serializeEntries(nextEntries);
+                owner.parsed = urlUpdate(owner.parsed.href, "search", serialized ? `?${serialized}` : "");
             }
+            state.entries = nextEntries;
         }
 
         function readPairTuple(pair) {
@@ -134,7 +329,7 @@
                 if (pair.length !== 2) {
                     throw new makeTypeError("URLSearchParams iterable elements must have length 2");
                 }
-                return [stringCoerce(pair[0]), stringCoerce(pair[1])];
+                return [toUsvString(pair[0]), toUsvString(pair[1])];
             }
             const pairIter = pair[symbolIterator];
             if (typeof pairIter !== "function") {
@@ -149,18 +344,18 @@
             if (arr.length !== 2) {
                 throw new makeTypeError("URLSearchParams iterable elements must have length 2");
             }
-            return [stringCoerce(arr[0]), stringCoerce(arr[1])];
+            return [toUsvString(arr[0]), toUsvString(arr[1])];
         }
 
         class URLSearchParams {
             constructor(init = "") {
                 const state = { __proto__: null, entries: [], owner: null };
                 weakMapSet(searchParamsState, this, state);
-                if (init === undefined || init === null || init === "") {
+                if (init === undefined || init === "") {
                     return;
                 }
                 if (typeof init === "string") {
-                    state.entries = parseQueryPairs(init);
+                    state.entries = parseQueryPairs(toUsvString(init));
                     return;
                 }
                 const otherEntries = getSearchParamsEntries(init);
@@ -173,15 +368,12 @@
                 }
                 if (arrayIsArray(init) && !hasOwn(init, symbolIterator)) {
                     for (let i = 0; i < init.length; i += 1) {
-                        const pair = init[i];
-                        if (!arrayIsArray(pair) || pair.length !== 2) {
-                            throw new makeTypeError("URLSearchParams sequence initializer elements must be [name, value] pairs");
-                        }
-                        pushEntry(state.entries, stringCoerce(pair[0]), stringCoerce(pair[1]));
+                        const tuple = readPairTuple(init[i]);
+                        pushEntry(state.entries, tuple[0], tuple[1]);
                     }
                     return;
                 }
-                if (typeof init === "object") {
+                if (typeof init === "object" && init !== null) {
                     const iter = init[symbolIterator];
                     if (iter !== undefined && iter !== null) {
                         if (typeof iter !== "function") {
@@ -196,12 +388,12 @@
                         const keys = objectKeys(init);
                         for (let i = 0; i < keys.length; i += 1) {
                             const key = keys[i];
-                            pushEntry(state.entries, stringCoerce(key), stringCoerce(init[key]));
+                            pushEntry(state.entries, toUsvString(key), toUsvString(init[key]));
                         }
                     }
                     return;
                 }
-                state.entries = parseQueryPairs(stringCoerce(init));
+                state.entries = parseQueryPairs(toUsvString(init));
             }
 
             get size() {
@@ -213,14 +405,28 @@
             append(name, value) {
                 const state = getSearchParamsState(this);
                 if (!state) throw new makeTypeError("Illegal invocation");
-                pushEntry(state.entries, stringCoerce(name), stringCoerce(value));
-                notifyOwner(state);
+                if (arguments.length < 2) {
+                    throw new makeTypeError("URLSearchParams.append requires 2 arguments");
+                }
+                const key = toUsvString(name);
+                const val = toUsvString(value);
+                if (state.owner !== null) {
+                    const owner = getUrlState(state.owner);
+                    const cur = serializeEntries(state.entries);
+                    const pairStr = `${encodeFormComponent(key)}=${encodeFormComponent(val)}`;
+                    const serialized = cur ? `${cur}&${pairStr}` : pairStr;
+                    owner.parsed = urlUpdate(owner.parsed.href, "search", `?${serialized}`);
+                }
+                pushEntry(state.entries, key, val);
             }
 
             delete(name, value) {
                 const state = getSearchParamsState(this);
                 if (!state) throw new makeTypeError("Illegal invocation");
-                const key = stringCoerce(name);
+                if (arguments.length < 1) {
+                    throw new makeTypeError("URLSearchParams.delete requires at least 1 argument");
+                }
+                const key = toUsvString(name);
                 const next = [];
                 if (value === undefined) {
                     for (let i = 0; i < state.entries.length; i += 1) {
@@ -228,20 +434,22 @@
                         if (pair[0] !== key) defineDataProp(next, next.length, pair);
                     }
                 } else {
-                    const val = stringCoerce(value);
+                    const val = toUsvString(value);
                     for (let i = 0; i < state.entries.length; i += 1) {
                         const pair = state.entries[i];
                         if (!(pair[0] === key && pair[1] === val)) defineDataProp(next, next.length, pair);
                     }
                 }
-                state.entries = next;
-                notifyOwner(state);
+                syncAndCommitEntries(state, next);
             }
 
             get(name) {
                 const state = getSearchParamsState(this);
                 if (!state) throw new makeTypeError("Illegal invocation");
-                const key = stringCoerce(name);
+                if (arguments.length < 1) {
+                    throw new makeTypeError("URLSearchParams.get requires 1 argument");
+                }
+                const key = toUsvString(name);
                 for (let i = 0; i < state.entries.length; i += 1) {
                     const pair = state.entries[i];
                     if (pair[0] === key) return pair[1];
@@ -252,7 +460,10 @@
             getAll(name) {
                 const state = getSearchParamsState(this);
                 if (!state) throw new makeTypeError("Illegal invocation");
-                const key = stringCoerce(name);
+                if (arguments.length < 1) {
+                    throw new makeTypeError("URLSearchParams.getAll requires 1 argument");
+                }
+                const key = toUsvString(name);
                 const out = [];
                 for (let i = 0; i < state.entries.length; i += 1) {
                     const pair = state.entries[i];
@@ -264,14 +475,17 @@
             has(name, value) {
                 const state = getSearchParamsState(this);
                 if (!state) throw new makeTypeError("Illegal invocation");
-                const key = stringCoerce(name);
+                if (arguments.length < 1) {
+                    throw new makeTypeError("URLSearchParams.has requires at least 1 argument");
+                }
+                const key = toUsvString(name);
                 if (value === undefined) {
                     for (let i = 0; i < state.entries.length; i += 1) {
                         if (state.entries[i][0] === key) return true;
                     }
                     return false;
                 }
-                const val = stringCoerce(value);
+                const val = toUsvString(value);
                 for (let i = 0; i < state.entries.length; i += 1) {
                     const pair = state.entries[i];
                     if (pair[0] === key && pair[1] === val) return true;
@@ -282,8 +496,11 @@
             set(name, value) {
                 const state = getSearchParamsState(this);
                 if (!state) throw new makeTypeError("Illegal invocation");
-                const key = stringCoerce(name);
-                const val = stringCoerce(value);
+                if (arguments.length < 2) {
+                    throw new makeTypeError("URLSearchParams.set requires 2 arguments");
+                }
+                const key = toUsvString(name);
+                const val = toUsvString(value);
                 let replaced = false;
                 const next = [];
                 for (let i = 0; i < state.entries.length; i += 1) {
@@ -298,15 +515,14 @@
                     }
                 }
                 if (!replaced) pushEntry(next, key, val);
-                state.entries = next;
-                notifyOwner(state);
+                syncAndCommitEntries(state, next);
             }
 
             sort() {
                 const state = getSearchParamsState(this);
                 if (!state) throw new makeTypeError("Illegal invocation");
-                state.entries = stableSortPairs(state.entries);
-                notifyOwner(state);
+                const sorted = stableSortPairs(state.entries);
+                syncAndCommitEntries(state, sorted);
             }
 
             *keys() {
@@ -362,8 +578,8 @@
                 if (arguments.length < 1) {
                     throw urlError("URL constructor requires at least 1 argument");
                 }
-                const rawInput = stringCoerce(input);
-                const rawBase = base === undefined ? undefined : stringCoerce(base);
+                const rawInput = toUsvString(input);
+                const rawBase = base === undefined ? undefined : toUsvString(base);
                 const parsed = urlParse(rawInput, rawBase);
                 const params = new URLSearchParams(parsed.search);
                 const pState = getSearchParamsState(params);
@@ -409,9 +625,13 @@
             toJSON() { return getUrlState(this).parsed.href; }
 
             static canParse(input, base) {
-                if (arguments.length < 1) return false;
+                if (arguments.length < 1) {
+                    throw new makeTypeError("URL.canParse requires at least 1 argument");
+                }
+                const rawInput = toUsvString(input);
+                const rawBase = base === undefined ? undefined : toUsvString(base);
                 try {
-                    urlParse(stringCoerce(input), base === undefined ? undefined : stringCoerce(base));
+                    urlParse(rawInput, rawBase);
                     return true;
                 } catch {
                     return false;
@@ -419,9 +639,13 @@
             }
 
             static parse(input, base) {
-                if (arguments.length < 1) return null;
+                if (arguments.length < 1) {
+                    throw new makeTypeError("URL.parse requires at least 1 argument");
+                }
+                const rawInput = toUsvString(input);
+                const rawBase = base === undefined ? undefined : toUsvString(base);
                 try {
-                    return new URL(input, base);
+                    return new URL(rawInput, rawBase);
                 } catch {
                     return null;
                 }
