@@ -158,7 +158,9 @@ pub(crate) struct NodeOpError {
     class: &'static str,
     code: Option<&'static str>,
     message: String,
+    #[cfg(feature = "node-sqlite")]
     errcode: Option<i32>,
+    #[cfg(feature = "node-sqlite")]
     errstr: Option<String>,
 }
 
@@ -172,11 +174,14 @@ impl NodeOpError {
             class,
             code,
             message: message.into(),
+            #[cfg(feature = "node-sqlite")]
             errcode: None,
+            #[cfg(feature = "node-sqlite")]
             errstr: None,
         }
     }
 
+    #[cfg(feature = "node-sqlite")]
     pub(crate) fn with_sqlite(mut self, errcode: Option<i32>, errstr: Option<String>) -> Self {
         self.errcode = errcode;
         self.errstr = errstr;
@@ -260,12 +265,14 @@ impl JsErrorClass for NodeOpError {
                 PropertyValue::String(Cow::Borrowed(code)),
             ));
         }
+        #[cfg(feature = "node-sqlite")]
         if let Some(errcode) = self.errcode {
             properties.push((
                 Cow::Borrowed("errcode"),
                 PropertyValue::Number(f64::from(errcode)),
             ));
         }
+        #[cfg(feature = "node-sqlite")]
         if let Some(errstr) = &self.errstr {
             properties.push((
                 Cow::Borrowed("errstr"),

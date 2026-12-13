@@ -705,6 +705,7 @@ pub(super) fn op_node_sqlite(
         "resetStats" => connection
             .reset_stats(sql, extra.instance)
             .map_err(engine_error)?,
+        "closeStatement" => connection.close_statement(extra.instance),
         "limitGet" => {
             let name = extra
                 .name

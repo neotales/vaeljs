@@ -477,6 +477,33 @@ test("StatementSync stats survive large SQL and never alias across instances", (
     db.close();
 });
 
+test("expandedSQL stays clean and stats survive prepared-statement cache churn", () => {
+    const db = new DatabaseSync(":memory:");
+    const statement = db.prepare("SELECT 42 AS v");
+    strictEquals(statement.expandedSQL, "SELECT 42 AS v");
+    strictEquals(statement.get().v, 42);
+    strictEquals(statement.expandedSQL, "SELECT 42 AS v");
+    statement.close();
+
+    // Keep one statement open across more distinct queries than the 256-entry
+    // prepared-statement cache holds, then confirm its counters still report
+    // the executions it actually performed.
+    const keep = db.prepare("SELECT 100 AS v");
+    strictEquals(keep.get().v, 100);
+    strictEquals(keep.stat("run"), 1);
+    for (let index = 0; index < 270; index++) {
+        const other = db.prepare(`SELECT ${index} AS v`);
+        strictEquals(other.get().v, index);
+        other.close();
+    }
+    strictEquals(keep.expandedSQL, "SELECT 100 AS v");
+    strictEquals(keep.stat("run"), 1);
+    strictEquals(keep.get().v, 100);
+    strictEquals(keep.stat("run"), 2);
+    keep.close();
+    db.close();
+});
+
 test("SQLTagStore validates templates, tracks reopen, clears after close, and evicts first", () => {
     const db = new DatabaseSync(":memory:");
     db.exec("CREATE TABLE items (value INTEGER)");

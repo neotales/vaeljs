@@ -195,6 +195,7 @@ macro_rules! build_node_compat_factory {
             const key = prefixed ? specifier : "node:" + specifier;
             if (!reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [result, key])) return undefined;
             if (isBlockedNodeBuiltin(key)) return undefined;
+            if (key === "node:sys" && isBlockedNodeBuiltin("node:util")) return undefined;
             return result[key];
         };
     }
@@ -641,6 +642,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         if (!prefixed && nodeBuiltinNeedsPrefix(specifier)) return undefined;
         const key = prefixed ? specifier : "node:" + specifier;
         if (isBlockedNodeBuiltin(key)) return undefined;
+        if (key === "node:sys" && isBlockedNodeBuiltin("node:util")) return undefined;
         if (reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [coreModules, key])) {
             return coreModules[key];
         }

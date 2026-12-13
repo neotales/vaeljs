@@ -72,6 +72,11 @@ impl JsCallbacks {
                 .map_err(|_| "SQLite callback must return a string".to_owned()),
             Err(_) => {
                 let exception = ctx.catch();
+                // Uncatchable errors (interrupt handler, stack overflow) must
+                // not be flattened into a catchable callback message.
+                if exception.is_uncatchable_error() {
+                    return Err(ctx.throw(exception).to_string());
+                }
                 Err(exception
                     .as_exception()
                     .and_then(|exception| exception.message())
@@ -104,9 +109,9 @@ impl JsCallbacks {
         let payload =
             serde_json::to_string(&JsonValue::list(values)).map_err(|error| error.to_string())?;
         let response = self.call(kind, id, &payload)?;
-        serde_json::from_str::<JsonValue>(&response)
-            .map(JsonValue::into_sql)
-            .map_err(|_| "SQLite callback returned an invalid value".to_owned())
+        let parsed = serde_json::from_str::<JsonValue>(&response)
+            .map_err(|_| "SQLite callback returned an invalid value".to_owned())?;
+        parsed.into_sql()
     }
 }
 
@@ -154,19 +159,23 @@ impl JsonValue {
         }
     }
 
-    fn into_sql(self) -> SqlValue {
-        match self {
+    fn into_sql(self) -> std::result::Result<SqlValue, String> {
+        Ok(match self {
             Self::Null => SqlValue::Null,
-            Self::Integer { v } => v.parse::<i64>().map_or(SqlValue::Null, SqlValue::Integer),
+            Self::Integer { v } => v.parse::<i64>().map(SqlValue::Integer).map_err(|_| {
+                "SQLite callback returned an integer outside the signed 64-bit range".to_owned()
+            })?,
             Self::Real { v } => SqlValue::Real(v),
             Self::Infinity => SqlValue::Real(f64::INFINITY),
             Self::NegativeInfinity => SqlValue::Real(f64::NEG_INFINITY),
             Self::NaN => SqlValue::Real(f64::NAN),
             Self::Text { v } => SqlValue::Text(v),
-            Self::Blob { v } => base64::engine::general_purpose::STANDARD
-                .decode(v)
-                .map_or(SqlValue::Null, SqlValue::Blob),
-        }
+            Self::Blob { v } => SqlValue::Blob(
+                base64::engine::general_purpose::STANDARD
+                    .decode(v)
+                    .map_err(|_| "SQLite callback returned an invalid base64 blob".to_owned())?,
+            ),
+        })
     }
 }
 
@@ -830,6 +839,12 @@ fn call<'js>(
                 .reset_stats(sql, instance)
                 .map_err(|error| throw_engine_error(ctx, &error))?;
         }
+        "closeStatement" => {
+            let instance = field("instance")
+                .and_then(|value| value.get::<f64>().ok())
+                .map_or(0, |value| value as u64);
+            engine.close_statement(instance);
+        }
         "limitGet" => {
             let name = field("name")
                 .and_then(|value| value.get::<String>().ok())
@@ -946,7 +961,7 @@ impl OutputBuilder {
 
     fn into_js<'js>(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
         let object = Object::new(ctx.clone())?;
-        object.set("transaction", self.transaction)?;
+        define_own(ctx, &object, "transaction", self.transaction)?;
         set_optional_string(ctx, &object, "location", self.location.as_deref())?;
         set_optional_string(ctx, &object, "source", self.source.as_deref())?;
         set_optional_string(ctx, &object, "expanded", self.expanded.as_deref())?;
@@ -954,30 +969,30 @@ impl OutputBuilder {
         let columns = Array::new(ctx.clone())?;
         for (index, column) in self.columns.iter().enumerate() {
             let item = Object::new(ctx.clone())?;
-            item.set("name", column.name.clone())?;
+            define_own(ctx, &item, "name", column.name.clone())?;
             set_optional_string_inner(ctx, &item, "column", column.column.as_deref())?;
             set_optional_string_inner(ctx, &item, "database", column.database.as_deref())?;
             set_optional_string_inner(ctx, &item, "table", column.table.as_deref())?;
             set_optional_string_inner(ctx, &item, "type", column.type_name.as_deref())?;
-            columns.set(index, item)?;
+            define_array_item(ctx, &columns, index, item)?;
         }
-        object.set("columns", columns)?;
+        define_own(ctx, &object, "columns", columns)?;
 
         let names = Array::new(ctx.clone())?;
         for (index, name) in self.names.iter().enumerate() {
-            names.set(index, name.clone())?;
+            define_array_item(ctx, &names, index, name.clone())?;
         }
-        object.set("names", names)?;
+        define_own(ctx, &object, "names", names)?;
 
         let rows = Array::new(ctx.clone())?;
         for (row_index, row) in self.rows.iter().enumerate() {
             let values = Array::new(ctx.clone())?;
             for (index, value) in row.iter().enumerate() {
-                values.set(index, sql_value_to_js(ctx, value)?)?;
+                define_array_item(ctx, &values, index, sql_value_to_js(ctx, value)?)?;
             }
-            rows.set(row_index, values)?;
+            define_array_item(ctx, &rows, row_index, values)?;
         }
-        object.set("rows", rows)?;
+        define_own(ctx, &object, "rows", rows)?;
 
         set_optional_value(ctx, &object, "changes", self.changes.as_ref())?;
         set_optional_value(
@@ -986,21 +1001,27 @@ impl OutputBuilder {
             "lastInsertRowid",
             self.last_insert_rowid.as_ref(),
         )?;
-        object.set(
+        define_own(
+            ctx,
+            &object,
             "stat",
             match self.stat {
                 Some(value) => Value::new_float(ctx.clone(), value as f64),
                 None => Value::new_undefined(ctx.clone()),
             },
         )?;
-        object.set(
+        define_own(
+            ctx,
+            &object,
             "limit",
             match self.limit {
                 Some(value) => Value::new_float(ctx.clone(), value as f64),
                 None => Value::new_undefined(ctx.clone()),
             },
         )?;
-        object.set(
+        define_own(
+            ctx,
+            &object,
             "data",
             match self.data {
                 Some(bytes) => TypedArray::<u8>::new(ctx.clone(), bytes)?.into_value(),
@@ -1009,6 +1030,27 @@ impl OutputBuilder {
         )?;
         Ok(object.into_value())
     }
+}
+
+/// Defines an own data property, never running a prototype setter.
+fn define_own<'js>(
+    ctx: &Ctx<'js>,
+    object: &Object<'js>,
+    name: &str,
+    value: impl rquickjs::IntoJs<'js>,
+) -> Result<()> {
+    crate::native::define_own_prop(ctx, object, name, value)
+}
+
+/// Defines an array element as an own data property, never running a
+/// prototype setter installed on `Object.prototype`.
+fn define_array_item<'js>(
+    ctx: &Ctx<'js>,
+    array: &Array<'js>,
+    index: usize,
+    value: impl rquickjs::IntoJs<'js>,
+) -> Result<()> {
+    crate::native::define_own_prop(ctx, array.as_object(), &index.to_string(), value)
 }
 
 fn set_optional_string<'js>(
@@ -1027,11 +1069,13 @@ fn set_optional_string_inner<'js>(
     value: Option<&str>,
 ) -> Result<()> {
     match value {
-        Some(value) => object.set(
+        Some(value) => define_own(
+            ctx,
+            object,
             name,
             rquickjs::String::from_str(ctx.clone(), value)?.into_value(),
         ),
-        None => object.set(name, Value::new_null(ctx.clone())),
+        None => define_own(ctx, object, name, Value::new_null(ctx.clone())),
     }
 }
 
@@ -1042,8 +1086,8 @@ fn set_optional_value<'js>(
     value: Option<&SqlValue>,
 ) -> Result<()> {
     match value {
-        Some(value) => object.set(name, sql_value_to_js(ctx, value)?),
-        None => object.set(name, Value::new_null(ctx.clone())),
+        Some(value) => define_own(ctx, object, name, sql_value_to_js(ctx, value)?),
+        None => define_own(ctx, object, name, Value::new_null(ctx.clone())),
     }
 }
 
@@ -1051,29 +1095,41 @@ fn sql_value_to_js<'js>(ctx: &Ctx<'js>, value: &SqlValue) -> Result<Value<'js>> 
     let object = Object::new(ctx.clone())?;
     match value {
         SqlValue::Null => {
-            object.set("k", "null")?;
+            define_own(ctx, &object, "k", "null")?;
         }
         SqlValue::Integer(value) => {
-            object.set("k", "integer")?;
-            object.set("v", value.to_string())?;
+            define_own(ctx, &object, "k", "integer")?;
+            define_own(ctx, &object, "v", value.to_string())?;
         }
         SqlValue::Real(value) => {
-            object.set("k", "real")?;
-            object.set("v", *value)?;
+            define_own(ctx, &object, "k", "real")?;
+            define_own(ctx, &object, "v", *value)?;
         }
         SqlValue::Text(value) => {
-            object.set("k", "text")?;
-            object.set("v", value.clone())?;
+            define_own(ctx, &object, "k", "text")?;
+            define_own(ctx, &object, "v", value.clone())?;
         }
         SqlValue::Blob(value) => {
-            object.set("k", "blob")?;
-            object.set("v", TypedArray::<u8>::new(ctx.clone(), value.clone())?)?;
+            define_own(ctx, &object, "k", "blob")?;
+            define_own(
+                ctx,
+                &object,
+                "v",
+                TypedArray::<u8>::new(ctx.clone(), value.clone())?,
+            )?;
         }
     }
     Ok(object.into_value())
 }
 
 fn throw_engine_error(ctx: &Ctx<'_>, error: &vaeljs_sqlite::Error) -> rquickjs::Error {
+    // A callback that raised an uncatchable exception (interrupt, stack
+    // overflow) leaves it pending. Wrapping the SQLite error would mask the
+    // runtime-level failure, so rethrow the original exception unchanged.
+    if ctx.has_exception() {
+        let pending = ctx.catch();
+        return ctx.throw(pending);
+    }
     if error.kind() == ErrorKind::Sqlite
         && let Some(errcode) = error.errcode()
     {

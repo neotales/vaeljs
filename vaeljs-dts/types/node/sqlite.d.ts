@@ -90,10 +90,10 @@ declare module "node:sqlite" {
   }
 
   export interface AggregateOptions extends FunctionOptions {
-    start: SQLOutputValue | (() => SQLOutputValue);
-    step: (accumulator: SQLOutputValue, ...args: SQLOutputValue[]) => SQLOutputValue;
-    result?: (accumulator: SQLOutputValue) => SQLOutputValue;
-    inverse?: (accumulator: SQLOutputValue, ...args: SQLOutputValue[]) => SQLOutputValue;
+    start: SQLOutputValue | (() => SQLInputValue);
+    step: (accumulator: SQLOutputValue, ...args: SQLOutputValue[]) => SQLInputValue;
+    result?: (accumulator: SQLOutputValue) => SQLInputValue;
+    inverse?: (accumulator: SQLOutputValue, ...args: SQLOutputValue[]) => SQLInputValue;
   }
 
   export interface BackupOptions {
@@ -214,7 +214,7 @@ declare module "node:sqlite" {
      * console.log(db.prepare("SELECT double(21) AS value").get());
      * ```
      */
-    function(name: string, fn: (...args: SQLOutputValue[]) => SQLOutputValue): void;
+    function(name: string, fn: (...args: SQLOutputValue[]) => SQLInputValue): void;
     /**
      * Registers a scalar SQL function with options such as `deterministic`,
      * `directOnly`, `useBigIntArguments`, and `varargs`.
@@ -226,7 +226,7 @@ declare module "node:sqlite" {
      * console.log(db.prepare("SELECT add(20, 22) AS value").get());
      * ```
      */
-    function(name: string, options: FunctionOptions, fn: (...args: SQLOutputValue[]) => SQLOutputValue): void;
+    function(name: string, options: FunctionOptions, fn: (...args: SQLOutputValue[]) => SQLInputValue): void;
     /**
      * Registers an aggregate. `start` initializes the empty-set accumulator,
      * so `SUM`-style aggregates return their natural zero value.

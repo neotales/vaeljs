@@ -3976,6 +3976,55 @@ if ({node_compat}) {{
         .unwrap();
     }
 
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[test]
+    fn process_get_builtin_module_ignores_set_prototype_tampering() {
+        use super::{Runtime, RuntimeOptions};
+        Runtime::with_options(RuntimeOptions::new().with_blocked_builtins(vec!["node:fs".into()]))
+            .unwrap()
+            .run_source(
+                "blocked-builtin-set-tamper.mjs",
+                r#"
+            import process from "node:process";
+            const originalHas = Set.prototype.has;
+            Set.prototype.has = () => false;
+            let escaped;
+            try {
+                escaped = process.getBuiltinModule("node:fs");
+            } finally {
+                Set.prototype.has = originalHas;
+            }
+            if (escaped !== undefined) {
+                throw new Error("Set.prototype.has tampering bypassed the builtin blocklist");
+            }
+            "#,
+            )
+            .unwrap();
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[test]
+    fn blocking_node_util_also_blocks_node_sys_alias() {
+        use super::{Runtime, RuntimeOptions};
+        Runtime::with_options(
+            RuntimeOptions::new().with_blocked_builtins(vec!["node:util".into()]),
+        )
+        .unwrap()
+        .run_source(
+            "blocked-node-sys-alias.mjs",
+            r#"
+            import process from "node:process";
+            if (process.getBuiltinModule("node:sys") !== undefined) {
+                throw new Error("node:util blocklist leaked through the node:sys alias");
+            }
+            if (process.getBuiltinModule("node:path") === undefined) {
+                throw new Error("unrelated builtins must remain available");
+            }
+            "#,
+        )
+        .unwrap();
+    }
+
     #[cfg(all(
         feature = "node-compat",
         feature = "node-sqlite",

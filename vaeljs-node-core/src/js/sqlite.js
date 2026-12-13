@@ -47,7 +47,19 @@
             return value;
         };
         const statementFinalizer = NativeFinalizationRegistry === undefined ? null
-            : new NativeFinalizationRegistry((state) => { state.statements--; });
+            : new NativeFinalizationRegistry((held) => {
+                held.state.statements--;
+                // Drop the per-statement statistics entry even when the owner
+                // was collected without an explicit `close()`.
+                if (held.state.handle !== null) {
+                    try {
+                        host.sqlite(held.state.handle, "closeStatement", "", {
+                            named: [], positional: [], bare: true, bigInts: false,
+                            allowUnknown: false, instance: 0,
+                        }, { instance: held.instance }, held.dispatch);
+                    } catch {}
+                }
+            });
         const databaseFinalizer = NativeFinalizationRegistry === undefined || typeof host.sqliteRelease !== "function"
             ? null
             : new NativeFinalizationRegistry((handle) => {
@@ -418,14 +430,21 @@
                 if (!this.isOpen) throw stateError("database is not open");
                 if (this.#state.statements >= maxStatements) throw rangeError("SQLite statement limit exceeded");
                 const out = this[kCall]("prepare", sql);
+                const instance = this.#nextId++;
                 const statement = new StatementSync(token, this, this.#state, out.source ?? sql, out.expanded ?? null, {
                     bigInts: ownOpt(options, "readBigInts") ?? this.#options.readBigInts,
                     returnArrays: ownOpt(options, "returnArrays") ?? this.#options.returnArrays,
                     bare: ownOpt(options, "allowBareNamedParameters") ?? this.#options.allowBareNamedParameters,
                     allowUnknown: ownOpt(options, "allowUnknownNamedParameters") ?? this.#options.allowUnknownNamedParameters,
-                    instance: this.#nextId++,
+                    instance,
                 });
-                if (statementFinalizer) finalizationRegister(statementFinalizer, statement, this.#state, statement);
+                if (statementFinalizer) {
+                    finalizationRegister(statementFinalizer, statement, {
+                        state: this.#state,
+                        instance,
+                        dispatch: this.#dispatch,
+                    }, statement);
+                }
                 return statement;
             }
             location(dbName = "main") { return this[kCall]("location", checkString(dbName, "dbName")).location; }
@@ -585,7 +604,11 @@
                 this.#require();
                 this.#state = null;
                 if (statementFinalizer) finalizationUnregister(statementFinalizer, this);
-                this.#databaseState.statements--;
+                try {
+                    this.#database[kCall]("closeStatement", "", undefined, { instance: this.#instance });
+                } finally {
+                    this.#databaseState.statements--;
+                }
             }
             [Symbol.dispose]() { this.close(); }
             #call(action, args) {

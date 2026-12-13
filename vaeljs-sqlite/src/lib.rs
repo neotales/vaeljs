@@ -9,6 +9,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,6 +30,13 @@ pub const MAX_ROWS: usize = 100_000;
 pub const MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum SQL text length in bytes.
 pub const MAX_SQL_BYTES: usize = 1024 * 1024;
+/// Maximum database file (or `:memory:` image) size in bytes.
+pub const MAX_DB_FILE_BYTES: u64 = 128 * 1024 * 1024;
+/// SQLite's default page size, used to translate [`MAX_DB_FILE_BYTES`] into
+/// `PRAGMA max_page_count` pages.
+const SQLITE_PAGE_SIZE: u64 = 4096;
+/// Hard upper bound on the number of pages a database may allocate.
+const MAX_DB_PAGES: u64 = MAX_DB_FILE_BYTES / SQLITE_PAGE_SIZE;
 /// Maximum open databases per JavaScript runtime.
 pub const MAX_OPEN_DBS: usize = 32;
 /// Maximum live statements per database.
@@ -478,7 +486,88 @@ pub struct Connection {
     authorizer: Arc<Mutex<AuthorizerSlot>>,
     callback_error: CallbackError,
     functions: usize,
+    /// Per-`StatementSync` execution counters. SQLite's own `stmt_status`
+    /// values are per prepared statement, and the prepared-statement cache may
+    /// share one statement between several JavaScript owners (or evict it), so
+    /// counters are harvested per execution and accumulated here by owner.
+    statement_stats: HashMap<u64, StatementCounters>,
 }
+
+/// Cumulative execution counters for one `StatementSync` owner.
+#[derive(Clone, Copy, Debug, Default)]
+struct StatementCounters {
+    fullscan_steps: i64,
+    sort: i64,
+    autoindex: i64,
+    vm_steps: i64,
+    reprepare: i64,
+    run: i64,
+    filter_hit: i64,
+    filter_miss: i64,
+    memused: i64,
+}
+
+impl StatementCounters {
+    fn slot(&mut self, counter: &str) -> Option<&mut i64> {
+        Some(match counter {
+            "fullscanStep" => &mut self.fullscan_steps,
+            "sort" => &mut self.sort,
+            "autoindex" => &mut self.autoindex,
+            "vmStep" => &mut self.vm_steps,
+            "reprepare" => &mut self.reprepare,
+            "run" => &mut self.run,
+            "filterHit" => &mut self.filter_hit,
+            "filterMiss" => &mut self.filter_miss,
+            "memused" => &mut self.memused,
+            _ => return None,
+        })
+    }
+
+    fn get(&self, counter: &str) -> Option<i64> {
+        Some(match counter {
+            "fullscanStep" => self.fullscan_steps,
+            "sort" => self.sort,
+            "autoindex" => self.autoindex,
+            "vmStep" => self.vm_steps,
+            "reprepare" => self.reprepare,
+            "run" => self.run,
+            "filterHit" => self.filter_hit,
+            "filterMiss" => self.filter_miss,
+            "memused" => self.memused,
+            _ => return None,
+        })
+    }
+
+    fn accumulate(&mut self, deltas: &Self) {
+        self.fullscan_steps += deltas.fullscan_steps;
+        self.sort += deltas.sort;
+        self.autoindex += deltas.autoindex;
+        self.vm_steps += deltas.vm_steps;
+        self.reprepare += deltas.reprepare;
+        self.run += deltas.run;
+        self.filter_hit += deltas.filter_hit;
+        self.filter_miss += deltas.filter_miss;
+        // `memused` is a gauge, not a counter: keep the latest observation.
+        self.memused = deltas.memused;
+    }
+
+    fn zero(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// SQLite statement status counters tracked per owner, in `stat()` order.
+const STATEMENT_COUNTERS: [(&str, StatementStatus); 9] = [
+    ("fullscanStep", StatementStatus::FullscanStep),
+    ("sort", StatementStatus::Sort),
+    ("autoindex", StatementStatus::AutoIndex),
+    ("vmStep", StatementStatus::VmStep),
+    ("reprepare", StatementStatus::RePrepare),
+    ("run", StatementStatus::Run),
+    ("filterMiss", StatementStatus::FilterMiss),
+    ("filterHit", StatementStatus::FilterHit),
+    ("memused", StatementStatus::MemUsed),
+];
 
 struct ScalarAdapter {
     callback: Arc<dyn ScalarCallback>,
@@ -681,7 +770,7 @@ impl Connection {
         // Detect malformed database pages early. This is connection-local
         // hardening against corrupt images passed to `deserialize()`.
         conn.pragma_update(None, "cell_size_check", "ON")?;
-        enforce_size_limit(&conn)?;
+        apply_size_limits(&conn)?;
         conn.set_prepared_statement_cache_capacity(MAX_STATEMENTS);
 
         let deny_attach = options.memory_only || options.read_only;
@@ -712,6 +801,7 @@ impl Connection {
             authorizer,
             callback_error,
             functions: 0,
+            statement_stats: HashMap::new(),
         })
     }
 
@@ -803,23 +893,12 @@ impl Connection {
 
         let mut cached;
         let mut uncached;
-        let mut marker = String::new();
+        let instance = bindings.instance;
         let statement = if kind == QueryKind::Prepare {
             uncached = self.conn.prepare(source)?;
             &mut uncached
-        } else if bindings.instance == 0 {
-            cached = self.conn.prepare_cached(source)?;
-            &mut cached
         } else {
-            // A per-instance marker keeps identical SQL owned by distinct
-            // `StatementSync` objects in separate prepared-statement cache
-            // slots, so `stat()` counters never alias. The trailing comment is
-            // semantically inert to SQLite.
-            marker.push_str(source);
-            marker.push_str("\n/*vael-instance:");
-            marker.push_str(&bindings.instance.to_string());
-            marker.push_str("*/");
-            cached = self.conn.prepare_cached(&marker)?;
+            cached = self.conn.prepare_cached(source)?;
             &mut cached
         };
         bind(statement, bindings)?;
@@ -842,36 +921,61 @@ impl Connection {
             return self.finish_output(output);
         }
 
+        // SQLite's `stmt_status` values live on the prepared statement, which
+        // the cache may share between JavaScript owners or evict. Reset before
+        // the execution and harvest the deltas afterwards so each owner's
+        // counters are accurate without rewriting the SQL.
+        if instance != 0 {
+            for (_, status) in STATEMENT_COUNTERS {
+                statement.reset_status(status);
+            }
+        }
+
         let mut budget = MAX_BYTES;
-        let mut rows = statement.raw_query();
-        let mut stepped = 0usize;
-        while let Some(row) = rows.next()? {
-            stepped += 1;
-            if stepped > MAX_ROWS {
-                return Err(Error::new(
-                    ErrorKind::OutOfRange,
-                    "SQLite row limit exceeded",
-                ));
+        {
+            let mut rows = statement.raw_query();
+            let mut stepped = 0usize;
+            while let Some(row) = rows.next()? {
+                stepped += 1;
+                if stepped > MAX_ROWS {
+                    return Err(Error::new(
+                        ErrorKind::OutOfRange,
+                        "SQLite row limit exceeded",
+                    ));
+                }
+                if kind == QueryKind::Run {
+                    continue;
+                }
+                let current = row.as_ref();
+                if stepped == 1 {
+                    output.names = current.column_names().map(str::to_owned).collect();
+                }
+                let mut values = Vec::with_capacity(current.column_count());
+                for index in 0..current.column_count() {
+                    values.push(read_value(
+                        row.get_ref(index)?,
+                        &mut budget,
+                        bindings.big_ints,
+                    )?);
+                }
+                output.rows.push(values);
+                if kind == QueryKind::Get {
+                    break;
+                }
             }
-            if kind == QueryKind::Run {
-                continue;
+        }
+        if instance != 0 {
+            let mut deltas = StatementCounters::default();
+            for (name, status) in STATEMENT_COUNTERS {
+                let value = i64::from(statement.get_status(status));
+                if let Some(slot) = deltas.slot(name) {
+                    *slot = value;
+                }
             }
-            let current = row.as_ref();
-            if stepped == 1 {
-                output.names = current.column_names().map(str::to_owned).collect();
-            }
-            let mut values = Vec::with_capacity(current.column_count());
-            for index in 0..current.column_count() {
-                values.push(read_value(
-                    row.get_ref(index)?,
-                    &mut budget,
-                    bindings.big_ints,
-                )?);
-            }
-            output.rows.push(values);
-            if kind == QueryKind::Get {
-                break;
-            }
+            self.statement_stats
+                .entry(instance)
+                .or_default()
+                .accumulate(&deltas);
         }
         if kind == QueryKind::Run {
             output.changes = Some(read_value(
@@ -909,13 +1013,23 @@ impl Connection {
                 ));
             }
         };
-        let marker = statement_marker(sql, instance);
-        let result = (|| {
-            let statement = if marker.is_empty() {
-                self.conn.prepare_cached(sql)?
-            } else {
-                self.conn.prepare_cached(&marker)?
+        if instance != 0 {
+            let value = {
+                let counters = self.statement_stats.entry(instance).or_default();
+                let value = counters.get(counter).unwrap_or_default();
+                if reset
+                    && counter != "memused"
+                    && let Some(slot) = counters.slot(counter)
+                {
+                    *slot = 0;
+                }
+                value
             };
+            self.finish_operation()?;
+            return Ok(value);
+        }
+        let result = (|| {
+            let statement = self.conn.prepare_cached(sql)?;
             Ok::<_, Error>(i64::from(if reset {
                 statement.reset_status(status)
             } else {
@@ -929,13 +1043,15 @@ impl Connection {
     /// Resets all resettable statement counters.
     pub fn reset_stats(&mut self, sql: &str, instance: u64) -> Result<()> {
         self.prepare_reset(sql)?;
-        let marker = statement_marker(sql, instance);
+        if instance != 0 {
+            if let Some(counters) = self.statement_stats.get_mut(&instance) {
+                counters.zero();
+            }
+            self.finish_operation()?;
+            return Ok(());
+        }
         let result = (|| {
-            let statement = if marker.is_empty() {
-                self.conn.prepare_cached(sql)?
-            } else {
-                self.conn.prepare_cached(&marker)?
-            };
+            let statement = self.conn.prepare_cached(sql)?;
             for status in [
                 StatementStatus::FullscanStep,
                 StatementStatus::Sort,
@@ -952,6 +1068,13 @@ impl Connection {
         })();
         self.finish_operation()?;
         result
+    }
+
+    /// Drops the statistics accumulated for a finalized `StatementSync`.
+    pub fn close_statement(&mut self, instance: u64) {
+        if instance != 0 {
+            self.statement_stats.remove(&instance);
+        }
     }
 
     /// Reads one connection limit.
@@ -1173,6 +1296,7 @@ impl Connection {
             destination,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )?;
+        target.pragma_update(None, "max_page_count", MAX_DB_PAGES as i64)?;
         target.set_prepared_statement_cache_capacity(0);
         let backup = Backup::new_with_names(&self.conn, source_name, &mut target, target_name)?;
         let mut steps = 0usize;
@@ -1303,13 +1427,16 @@ fn install_limits(conn: &SqliteConnection, requested: &Limits, ceilings: &Limits
         ("triggerDepth", SqliteLimit::SQLITE_LIMIT_TRIGGER_DEPTH),
     ] {
         let ceiling = ceilings.ceiling(name).unwrap_or(0);
-        let value = requested.ceiling(name).unwrap_or(ceiling).min(ceiling);
-        if value > i32::MAX as u64 {
+        let raw = requested.ceiling(name).unwrap_or(ceiling);
+        // Validate the caller's request before clamping, otherwise an
+        // out-of-range value silently becomes the ceiling.
+        if raw > i32::MAX as u64 {
             return Err(Error::new(
                 ErrorKind::OutOfRange,
                 "Limit value must be a non-negative integer or Infinity.",
             ));
         }
+        let value = raw.min(ceiling);
         conn.set_limit(limit, value as i32)?;
     }
     Ok(())
@@ -1340,13 +1467,15 @@ fn enforce_size_limit(conn: &SqliteConnection) -> Result<()> {
     }
 }
 
-/// Returns the per-instance prepared-statement cache key suffix, or an empty
-/// string for the shared (instance-less) entry.
-fn statement_marker(sql: &str, instance: u64) -> String {
-    if instance == 0 {
-        return String::new();
-    }
-    format!("{sql}\n/*vael-instance:{instance}*/")
+/// Applies every available SQLite database-size bound to `conn`.
+///
+/// `SQLITE_FCNTL_SIZE_LIMIT` only bounds memdb `:memory:` databases, so
+/// `PRAGMA max_page_count` is also set as a connection-level hard cap that
+/// covers file-backed databases and btree-layered in-memory databases.
+fn apply_size_limits(conn: &SqliteConnection) -> Result<()> {
+    enforce_size_limit(conn)?;
+    conn.pragma_update(None, "max_page_count", MAX_DB_PAGES as i64)?;
+    Ok(())
 }
 
 /// Escapes a string as a single-quoted SQL string literal.
@@ -2015,6 +2144,53 @@ mod tests {
             .set_limit("length", Some(i32::MAX as u64 + 1))
             .expect_err("limit above i32::MAX");
         assert_eq!(error.kind(), ErrorKind::OutOfRange);
+    }
+
+    #[test]
+    fn open_rejects_out_of_range_limit_before_clamping() {
+        let options = OpenOptions {
+            limits: Limits {
+                length: i32::MAX as u64 + 1,
+                ..Limits::secure_defaults()
+            },
+            ..OpenOptions::default()
+        };
+        let error = Connection::open(":memory:", &options)
+            .err()
+            .expect("out-of-range initial limit must be rejected");
+        assert_eq!(error.kind(), ErrorKind::OutOfRange);
+    }
+
+    #[test]
+    fn max_page_count_caps_database_growth() {
+        let mut conn = memory();
+        // The sandbox authorizer deliberately hides `max_page_count` from
+        // guest SQL, so the test reads it the way the connection itself does.
+        if let Ok(mut slot) = conn.authorizer.lock() {
+            slot.bypass = true;
+        }
+        let pages: i64 = conn
+            .conn
+            .query_row("PRAGMA max_page_count", [], |row| row.get(0))
+            .expect("max_page_count is readable");
+        assert_eq!(pages, MAX_DB_PAGES as i64);
+        // Tighten the connection cap; an insert beyond it must fail rather
+        // than grow the database without bound.
+        conn.conn
+            .pragma_update(None, "max_page_count", 8)
+            .expect("lower max_page_count");
+        if let Ok(mut slot) = conn.authorizer.lock() {
+            slot.bypass = false;
+        }
+        conn.exec("CREATE TABLE payload (data BLOB)").unwrap();
+        let error = conn
+            .exec("INSERT INTO payload VALUES (zeroblob(65536))")
+            .expect_err("growth past max_page_count must fail");
+        let message = error.message().to_ascii_lowercase();
+        assert!(
+            message.contains("full") || message.contains("too big"),
+            "{message}"
+        );
     }
 
     #[test]

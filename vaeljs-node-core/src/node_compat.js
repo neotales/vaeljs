@@ -30,7 +30,7 @@
     const blockedBuiltinNames = host.blockedBuiltins;
     const blockedBuiltinSet = arrayIsArray(blockedBuiltinNames) ? new makeSet(blockedBuiltinNames) : null;
     function isBlockedNodeBuiltin(key) {
-        return blockedBuiltinSet !== null && blockedBuiltinSet.has(key);
+        return blockedBuiltinSet !== null && bootSetHas(blockedBuiltinSet, key);
     }
     const numberIsInteger = Number.isInteger;
     const numberIsFinite = Number.isFinite;
@@ -49,6 +49,7 @@
     const fnCall = Function.prototype.call;
     const fnBind = Function.prototype.bind;
     const fnCallBind = (fn) => reflectApplyIntrinsic(fnBind, fnCall, [fn]);
+    const bootSetHas = fnCallBind(makeSet.prototype.has);
     const bootPromiseThen = fnCallBind(Promise.prototype.then);
     const hasOwn = fnCallBind(Object.prototype.hasOwnProperty);
     const weakMapGet = fnCallBind(WeakMap.prototype.get);
