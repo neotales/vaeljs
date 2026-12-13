@@ -94,10 +94,10 @@ fn fs_parity_inventory_and_types() {
         "chmodSync",
         "chown",
         "chownSync",
-        "copy",
         "copyFile",
         "copyFileSync",
-        "copySync",
+        "cp",
+        "cpSync",
         "create",
         "createSync",
         "cwd",
@@ -115,12 +115,12 @@ fn fs_parity_inventory_and_types() {
         "expandGlobSync",
         "gid",
         "isAlreadyExistsError",
+        "isDir",
+        "isDirSync",
+        "isFile",
+        "isFileSync",
         "isNotFoundError",
         "isPermissionDeniedError",
-        "isdir",
-        "isdirSync",
-        "isfile",
-        "isfileSync",
         "link",
         "linkSync",
         "lstat",
@@ -157,8 +157,8 @@ fn fs_parity_inventory_and_types() {
         "truncateSync",
         "uid",
         "umask",
-        "utime",
-        "utimeSync",
+        "utimes",
+        "utimesSync",
         "walk",
         "walkSync",
         "writeFile",
@@ -172,6 +172,7 @@ fn fs_parity_inventory_and_types() {
         "AtomicWriteOptions",
         "CopyFileOptions",
         "CopyOptions",
+        "CpOptions",
         "DirEntry",
         "ExpandGlobOptions",
         "FileInfo",
@@ -185,6 +186,7 @@ fn fs_parity_inventory_and_types() {
         "ReadFileOptions",
         "ReadOptions",
         "RemoveOptions",
+        "RmOptions",
         "SetRawOptions",
         "SymlinkOptions",
         "WalkEntry",
@@ -194,7 +196,7 @@ fn fs_parity_inventory_and_types() {
     ];
     assert_eq!(runtime.len(), 81);
     assert!(runtime.windows(2).all(|pair| pair[0] < pair[1]));
-    assert_eq!(types.len(), 22);
+    assert_eq!(types.len(), 24);
     for profile in [Profile::V8, Profile::Lite] {
         let metadata = expected_exports(profile)
             .iter()
@@ -213,7 +215,20 @@ fn fs_parity_inventory_and_types() {
             );
         }
         assert!(!source.contains("export class FsFile"));
-        for removed in ["exists", "existsSync", "remove", "readDir"] {
+        for removed in [
+            "exists",
+            "existsSync",
+            "remove",
+            "readDir",
+            "copy",
+            "copySync",
+            "utime",
+            "utimeSync",
+            "isdir",
+            "isdirSync",
+            "isfile",
+            "isfileSync",
+        ] {
             assert!(!metadata.exports.contains(&removed));
         }
         for (name, signature) in [

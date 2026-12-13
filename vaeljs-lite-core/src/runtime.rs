@@ -5402,7 +5402,7 @@ async function expectAbort(writing, reason) {
 const pre = new AbortController();
 pre.abort("pre");
 await expectAbort(fs.writeTextFile("/pre", "bad", {signal: pre.signal}), "pre");
-check(!fs.isfileSync("/pre"), "pre-abort mutated");
+check(!fs.isFileSync("/pre"), "pre-abort mutated");
 fs.createSync("/seed").close();
 const seed = fs.openSync("/seed");
 const ReadableStream = seed.readable.constructor;
@@ -5415,7 +5415,7 @@ const pending = new ReadableStream({
     cancel() { cancelled = true; },
 });
 const writing = fs.writeFile("/partial", pending, {signal: controller.signal});
-for (let i = 0; i < 100 && (!fs.isfileSync("/partial") || fs.statSync("/partial").size === 0); i++) await Promise.resolve();
+for (let i = 0; i < 100 && (!fs.isFileSync("/partial") || fs.statSync("/partial").size === 0); i++) await Promise.resolve();
 check(fs.statSync("/partial").size === 1, "first chunk never committed");
 controller.abort("mid");
 await expectAbort(writing, "mid");

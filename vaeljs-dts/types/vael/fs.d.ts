@@ -61,12 +61,14 @@ declare module "vael:fs" {
   /** Single-file copy policy; overwrite defaults to false, unlike upstream. @since 0.0.0-alpha.15 */
   export interface CopyFileOptions { overwrite?: boolean; }
   /** Recursive copy policy; overwrite and preserveTimestamps both default to false. @since 0.0.0-alpha.0 */
-  export interface CopyOptions {
+  export interface CpOptions {
     /** Replace conflicts/merge directories without traversing destination links; default false. @since 0.0.0-alpha.0 */
     overwrite?: boolean;
     /** Preserve access/modification instants; default false, unsupported preservation fails. @since 0.0.0-alpha.15 */
     preserveTimestamps?: boolean;
   }
+  /** Compatibility name for recursive copy options. @since 0.0.0-alpha.0 */
+  export type CopyOptions = CpOptions;
   /** Move policy; overwrite defaults to false. @since 0.0.0-alpha.15 */
   export interface MoveOptions { overwrite?: boolean; }
   /** Creation-only mode (default 0o777 on Unix before umask); recursive defaults false. @since 0.0.0-alpha.0 */
@@ -77,7 +79,9 @@ declare module "vael:fs" {
     mode?: number;
   }
   /** Recursive defaults false; terminal links are never traversed. @since 0.0.0-alpha.0 */
-  export interface RemoveOptions { recursive?: boolean; }
+  export interface RmOptions { recursive?: boolean; }
+  /** Compatibility name for recursive removal options. @since 0.0.0-alpha.0 */
+  export type RemoveOptions = RmOptions;
   /**
    * Persistent temporary path creation. Dir defaults to the OS temp directory
    * (virtual /tmp on VFS); explicit dir must exist. Prefix/suffix default empty
@@ -495,12 +499,12 @@ declare module "vael:fs" {
    * ```ts
    * import { mktemp, open, rm } from "vael:fs";
    * const path = await mktemp();
-   * try { using file = await open(path, { write: true }); await file.utime(0, 0); }
+   * try { using file = await open(path, { write: true }); await file.utimes(0, 0); }
    * finally { await rm(path); }
    * ```
    * @since 0.0.0-alpha.15
    */
-    utime(atime: number | Date, mtime: number | Date): Promise<void>;
+    utimes(atime: number | Date, mtime: number | Date): Promise<void>;
   /**
    * Synchronously set this inode's timestamps, including virtual files.
    * @param atime Access instant: epoch seconds or a valid Date.
@@ -514,12 +518,12 @@ declare module "vael:fs" {
    * ```ts
    * import { mktempSync, openSync, rmSync } from "vael:fs";
    * const path = mktempSync();
-   * try { using file = openSync(path, { write: true }); file.utimeSync(0, 0); }
+   * try { using file = openSync(path, { write: true }); file.utimesSync(0, 0); }
    * finally { rmSync(path); }
    * ```
    * @since 0.0.0-alpha.15
    */
-    utimeSync(atime: number | Date, mtime: number | Date): void;
+    utimesSync(atime: number | Date, mtime: number | Date): void;
   /**
    * Acquire a native advisory lock; nonparticipating writers need not obey it.
    * Lock state belongs to this handle and is released on close.
@@ -815,17 +819,17 @@ declare module "vael:fs" {
    * for special files or unavailable timestamp/link support; VAEL_FS_IO otherwise.
    * @example
    * ```ts
-   * import { copy, mkdtemp, mkdir, rm } from "vael:fs";
+   * import { cp, mkdtemp, mkdir, rm } from "vael:fs";
    * import { join } from "vael:path";
    * const dir = await mkdtemp();
    * try {
    *   await mkdir(join(dir, "source"));
-   *   await copy(join(dir, "source"), join(dir, "backup"));
+   *   await cp(join(dir, "source"), join(dir, "backup"));
    * } finally { await rm(dir, { recursive: true }); }
    * ```
    * @since 0.0.0-alpha.15
    */
-  export function copy(src: string | URL, dest: string | URL, options?: CopyOptions): Promise<void>;
+  export function cp(src: string | URL, dest: string | URL, options?: CpOptions): Promise<void>;
   /**
    * Copy a regular file, following the source link but rejecting destination links.
    * Unlike upstream, overwrite defaults false; source/destination identity is checked
@@ -899,17 +903,17 @@ declare module "vael:fs" {
    * for special files or unavailable timestamp/link support; VAEL_FS_IO otherwise.
    * @example
    * ```ts
-   * import { copySync, mkdtempSync, mkdirSync, rmSync } from "vael:fs";
+   * import { cpSync, mkdtempSync, mkdirSync, rmSync } from "vael:fs";
    * import { join } from "vael:path";
    * const dir = mkdtempSync();
    * try {
    *   mkdirSync(join(dir, "source"));
-   *   copySync(join(dir, "source"), join(dir, "backup"));
+   *   cpSync(join(dir, "source"), join(dir, "backup"));
    * } finally { rmSync(dir, { recursive: true }); }
    * ```
    * @since 0.0.0-alpha.15
    */
-  export function copySync(src: string | URL, dest: string | URL, options?: CopyOptions): void;
+  export function cpSync(src: string | URL, dest: string | URL, options?: CpOptions): void;
   /**
    * Open for writing, creating or truncating the file; read access is disabled.
    * @param path File path or local file URL; parent must exist.
@@ -1304,13 +1308,13 @@ declare module "vael:fs" {
    * VAEL_FS_TOO_LARGE or VAEL_FS_IO; only NOT_FOUND/NOT_A_DIRECTORY are suppressed.
    * @example
    * ```ts
-   * import { isdir, mkdtemp, rm } from "vael:fs";
+   * import { isDir, mkdtemp, rm } from "vael:fs";
    * const path = await mkdtemp();
-   * try { const directory = await isdir(path); } finally { await rm(path); }
+   * try { const directory = await isDir(path); } finally { await rm(path); }
    * ```
    * @since 0.0.0-alpha.15
    */
-  export function isdir(path: string | URL): Promise<boolean>;
+  export function isDir(path: string | URL): Promise<boolean>;
   /**
    * Synchronously test for a directory, following terminal symlinks.
    * @param path Path or local file URL to inspect.
@@ -1320,13 +1324,13 @@ declare module "vael:fs" {
    * VAEL_FS_TOO_LARGE or VAEL_FS_IO; only NOT_FOUND/NOT_A_DIRECTORY are suppressed.
    * @example
    * ```ts
-   * import { isdirSync, mkdtempSync, rmSync } from "vael:fs";
+   * import { isDirSync, mkdtempSync, rmSync } from "vael:fs";
    * const path = mkdtempSync();
-   * try { const directory = isdirSync(path); } finally { rmSync(path); }
+   * try { const directory = isDirSync(path); } finally { rmSync(path); }
    * ```
    * @since 0.0.0-alpha.15
    */
-  export function isdirSync(path: string | URL): boolean;
+  export function isDirSync(path: string | URL): boolean;
   /**
    * Test for a regular file, following terminal links; access/path errors propagate.
    * @param path Path or local file URL to inspect.
@@ -1336,13 +1340,13 @@ declare module "vael:fs" {
    * VAEL_FS_TOO_LARGE or VAEL_FS_IO; only NOT_FOUND/NOT_A_DIRECTORY are suppressed.
    * @example
    * ```ts
-   * import { isfile, mktemp, rm } from "vael:fs";
+   * import { isFile, mktemp, rm } from "vael:fs";
    * const path = await mktemp();
-   * try { const regular = await isfile(path); } finally { await rm(path); }
+   * try { const regular = await isFile(path); } finally { await rm(path); }
    * ```
    * @since 0.0.0-alpha.15
    */
-  export function isfile(path: string | URL): Promise<boolean>;
+  export function isFile(path: string | URL): Promise<boolean>;
   /**
    * Synchronously test for a regular file, following terminal links.
    * @param path Path or local file URL to inspect.
@@ -1352,13 +1356,13 @@ declare module "vael:fs" {
    * VAEL_FS_TOO_LARGE or VAEL_FS_IO; only NOT_FOUND/NOT_A_DIRECTORY are suppressed.
    * @example
    * ```ts
-   * import { isfileSync, mktempSync, rmSync } from "vael:fs";
+   * import { isFileSync, mktempSync, rmSync } from "vael:fs";
    * const path = mktempSync();
-   * try { const regular = isfileSync(path); } finally { rmSync(path); }
+   * try { const regular = isFileSync(path); } finally { rmSync(path); }
    * ```
    * @since 0.0.0-alpha.15
    */
-  export function isfileSync(path: string | URL): boolean;
+  export function isFileSync(path: string | URL): boolean;
   /**
    * Create a new hard-link name, never replacing an occupied destination.
    * @param oldpath Existing source path or local file URL.
@@ -1978,7 +1982,7 @@ declare module "vael:fs" {
    * ```
    * @since 0.0.0-alpha.15
    */
-  export function rm(path: string | URL, options?: RemoveOptions): Promise<void>;
+  export function rm(path: string | URL, options?: RmOptions): Promise<void>;
   /**
    * Synchronously remove an entry, never recursing through terminal links/reparse entries.
    * Strip non-root trailing separators; reject trailing "/.". Missing is an error.
@@ -1998,7 +2002,7 @@ declare module "vael:fs" {
    * ```
    * @since 0.0.0-alpha.15
    */
-  export function rmSync(path: string | URL, options?: RemoveOptions): void;
+  export function rmSync(path: string | URL, options?: RmOptions): void;
   /**
    * Snapshot metadata for a path, following terminal links; use lstat for the link itself.
    * @param path Existing path or local file URL.
@@ -2173,13 +2177,13 @@ declare module "vael:fs" {
    * VAEL_FS_PERMISSION_DENIED, VAEL_FS_UNSUPPORTED or VAEL_FS_IO if timestamps cannot be set.
    * @example
    * ```ts
-   * import { utime, mktemp, rm } from "vael:fs";
+   * import { utimes, mktemp, rm } from "vael:fs";
    * const path = await mktemp();
-   * try { await utime(path, 0, 0); } finally { await rm(path); }
+   * try { await utimes(path, 0, 0); } finally { await rm(path); }
    * ```
    * @since 0.0.0-alpha.15
    */
-  export function utime(path: string | URL, atime: number | Date, mtime: number | Date): Promise<void>;
+  export function utimes(path: string | URL, atime: number | Date, mtime: number | Date): Promise<void>;
   /**
    * Synchronously set access/modification instants, following terminal links.
    * VFS updates virtual timestamps; numeric units are epoch seconds.
@@ -2194,13 +2198,13 @@ declare module "vael:fs" {
    * VAEL_FS_PERMISSION_DENIED, VAEL_FS_UNSUPPORTED or VAEL_FS_IO if timestamps cannot be set.
    * @example
    * ```ts
-   * import { utimeSync, mktempSync, rmSync } from "vael:fs";
+   * import { utimesSync, mktempSync, rmSync } from "vael:fs";
    * const path = mktempSync();
-   * try { utimeSync(path, 0, 0); } finally { rmSync(path); }
+   * try { utimesSync(path, 0, 0); } finally { rmSync(path); }
    * ```
    * @since 0.0.0-alpha.15
    */
-  export function utimeSync(path: string | URL, atime: number | Date, mtime: number | Date): void;
+  export function utimesSync(path: string | URL, atime: number | Date, mtime: number | Date): void;
   /**
    * Traverse preorder depth-first with sorted siblings, root depth 0 eligible for emission.
    * Cycle-safe and bounded to depth 64/65,536 inspected entries, including filtered ones.

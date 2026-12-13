@@ -19,10 +19,10 @@ import * as fs from "vael:fs";
 function check(ok) { if (!ok) throw new Error("VFS contract"); }
 const registry = Vael.getBuiltInModule("vael:fs");
 check(Object.keys(fs).length === 81 && Object.isFrozen(registry));
-const expected = "AlreadyExistsError NotFoundError SubdirectoryMoveError WalkError chmod chmodSync chown chownSync copy copyFile copyFileSync copySync create createSync cwd emptyDir emptyDirSync ensureDir ensureDirSync ensureFile ensureFileSync ensureLink ensureLinkSync ensureSymlink ensureSymlinkSync expandGlob expandGlobSync gid isAlreadyExistsError isNotFoundError isPermissionDeniedError isdir isdirSync isfile isfileSync link linkSync lstat lstatSync mkdir mkdirSync mkdtemp mkdtempSync mktemp mktempSync move moveSync open openSync readFile readFileSync readTextFile readTextFileSync readdir readdirSync readlink readlinkSync realpath realpathSync rename renameSync rm rmSync stat statSync symlink symlinkSync truncate truncateSync uid umask utime utimeSync walk walkSync writeFile writeFileAtomic writeFileAtomicSync writeFileSync writeTextFile writeTextFileSync".split(" ").sort();
+const expected = "AlreadyExistsError NotFoundError SubdirectoryMoveError WalkError chmod chmodSync chown chownSync copyFile copyFileSync cp cpSync create createSync cwd emptyDir emptyDirSync ensureDir ensureDirSync ensureFile ensureFileSync ensureLink ensureLinkSync ensureSymlink ensureSymlinkSync expandGlob expandGlobSync gid isAlreadyExistsError isNotFoundError isPermissionDeniedError isDir isDirSync isFile isFileSync link linkSync lstat lstatSync mkdir mkdirSync mkdtemp mkdtempSync mktemp mktempSync move moveSync open openSync readFile readFileSync readTextFile readTextFileSync readdir readdirSync readlink readlinkSync realpath realpathSync rename renameSync rm rmSync stat statSync symlink symlinkSync truncate truncateSync uid umask utimes utimesSync walk walkSync writeFile writeFileAtomic writeFileAtomicSync writeFileSync writeTextFile writeTextFileSync".split(" ").sort();
 check(JSON.stringify(Object.keys(fs).sort()) === JSON.stringify(expected));
 for (const name of Object.keys(fs)) check(fs[name] === registry[name]);
-for (const name of ["exists", "remove", "readDir"]) check(!(name in fs));
+for (const name of ["exists", "remove", "readDir", "copy", "copySync", "utime", "utimeSync", "isdir", "isdirSync", "isfile", "isfileSync"]) check(!(name in fs));
 fs.writeTextFileSync("/file", "old");
 const handle = fs.openSync("/file", { read: true, write: true });
 fs.renameSync("/file", "/renamed");
@@ -75,12 +75,12 @@ fs.writeTextFileSync("/new", "");
 const handles = Array.from({length: 256}, () => fs.openSync("/f1"));
 fs.rmSync("/new");
 limited(() => fs.createSync("/not-created"));
-check(!fs.isfileSync("/not-created"), "failed open mutated namespace");
+check(!fs.isFileSync("/not-created"), "failed open mutated namespace");
 limited(() => fs.readdirSync("/").next());
 try { await fs.readdir("/").next(); throw new Error("async cursor quota bypass"); }
 catch (e) { check(e.code === "VAEL_FS_TOO_LARGE", e.code); }
 limited(() => fs.mktempSync());
-check(!fs.isdirSync("/tmp"), "failed mktemp mutated namespace");
+check(!fs.isDirSync("/tmp"), "failed mktemp mutated namespace");
 handles[0].close();
 limited(() => fs.copyFileSync("/f1", "/copy"));
 check([...fs.readdirSync("/")].length > 0, "cursor quota did not recover");
@@ -141,7 +141,7 @@ function expect(code, fn) { try { fn(); } catch(e) { if (e.code === code) return
 for (let i = 0; i < 127; i++) fs.mkdirSync("/d" + i);
 expect("VAEL_FS_TOO_LARGE", () => fs.mkdirSync("/extra/sub", {recursive: true}));
 expect("VAEL_FS_TOO_LARGE", () => fs.mkdtempSync());
-if (fs.isdirSync("/extra") || fs.isdirSync("/tmp")) throw new Error("directory quota partially committed");
+if (fs.isDirSync("/extra") || fs.isDirSync("/tmp")) throw new Error("directory quota partially committed");
 fs.rmSync("/d0");
 fs.mkdirSync("/extra");
 fs.rmSync("/extra");
@@ -162,8 +162,8 @@ const inode = fs.statSync("/src/sub").ino;
 const long = "/" + "x".repeat(1019);
 expect("VAEL_FS_INVALID_PATH", () => fs.renameSync("/src", long));
 expect("VAEL_FS_INVALID_PATH", () => fs.renameSync("/src", depth + "/dest"));
-if (!fs.isfileSync("/src/sub/file") || fs.isdirSync(long)) throw new Error("rename partially committed");
-fs.utimeSync("/src/sub", 3, 4);
+if (!fs.isFileSync("/src/sub/file") || fs.isDirSync(long)) throw new Error("rename partially committed");
+fs.utimesSync("/src/sub", 3, 4);
 fs.renameSync("/src", "/dest");
 if (fs.statSync("/dest/sub").ino !== inode || fs.statSync("/dest/sub").mtime.getTime() !== 4000) throw new Error("directory inode lost on rename");
 const max = "/" + "é".repeat(511) + "x";
@@ -186,7 +186,7 @@ fs.ensureFileSync("/occupied/old");
 fs.writeTextFileSync("/file", "old");
 function noOverwrite(destination) {
     const before = fs.statSync(destination);
-    try { fs.copySync("/src", destination); }
+    try { fs.cpSync("/src", destination); }
     catch (e) {
         if (!(e instanceof fs.AlreadyExistsError)) throw e;
         const after = fs.statSync(destination);
@@ -202,8 +202,8 @@ fs.writeTextFileSync("/src/new", "new");
 for (const destination of ["/empty", "/occupied", "/file"]) noOverwrite(destination);
 if ([...fs.readdirSync("/empty")].length || [...fs.readdirSync("/occupied")].length !== 1 ||
     fs.readTextFileSync("/file") !== "old") throw new Error("copy changed destination contents");
-fs.copySync("/src", "/occupied", {overwrite: true});
-if (!fs.isfileSync("/occupied/old") || fs.readTextFileSync("/occupied/new") !== "new") {
+fs.cpSync("/src", "/occupied", {overwrite: true});
+if (!fs.isFileSync("/occupied/old") || fs.readTextFileSync("/occupied/new") !== "new") {
     throw new Error("explicit overwrite did not merge directories");
 }
 "#,
@@ -262,11 +262,11 @@ fs.copyFileSync("/tree/sub/a.txt", "/other/copy");
 let collision = false;
 try { await fs.copyFile("/tree/sub/a.txt", "/other/copy"); } catch(e) { collision = e instanceof fs.AlreadyExistsError && fs.isAlreadyExistsError(e); }
 check(collision, "copy overwrote by default");
-await fs.copy("/tree", "/clone", {preserveTimestamps: true});
+await fs.cp("/tree", "/clone", {preserveTimestamps: true});
 await fs.move("/clone", "/moved");
 let descendant = false;
 try { await fs.move("/moved", "/moved/child"); } catch(e) { descendant = e instanceof fs.SubdirectoryMoveError; }
-check(descendant && fs.isdirSync("/moved"), "descendant move");
+check(descendant && fs.isDirSync("/moved"), "descendant move");
 const sync = [...fs.walkSync("/tree")].map(e => e.path);
 const asyncEntries = [];
 for await (const entry of fs.walk("/tree")) asyncEntries.push(entry.path);
@@ -288,11 +288,11 @@ check(asyncGlob.length === 1, "async glob");
 let walkedError = false;
 try { [...fs.walkSync("/missing")]; } catch(e) { walkedError = e instanceof fs.WalkError; }
 check(walkedError, "WalkError");
-fs.utimeSync("/tree/sub/a.txt", 10, 20);
+fs.utimesSync("/tree/sub/a.txt", 10, 20);
 const file = await fs.open("/tree/sub/a.txt", {read: true, write: true, mode: 0o600});
 check(file.statSync().atime.getTime() === 10000 && file.statSync().mtime.getTime() === 20000, "timestamps");
 await file.truncate(2);
-await file.utime(30, 40);
+await file.utimes(30, 40);
 await file.sync(); await file.syncData();
 check(file.statSync().size === 2 && file.statSync().birthtime instanceof Date && !file.isTerminal(), "metadata");
 const calls = [
@@ -332,7 +332,7 @@ check([...fs.readdirSync("/moved")].length === 0, "emptyDir");
 const tmp = await fs.mktemp({prefix: "p-", suffix: ".txt"});
 const dir = fs.mkdtempSync();
 check(tmp.startsWith("/tmp/p-") && tmp.endsWith(".txt") && dir.startsWith("/tmp/"), "virtual temp");
-check(fs.isfileSync(tmp) && fs.isdirSync(dir), "temp type");
+check(fs.isFileSync(tmp) && fs.isDirSync(dir), "temp type");
 let invalid = false;
 try { fs.writeTextFileSync("/tree/../no", "no"); } catch(e) { invalid = e.code === "VAEL_FS_INVALID_PATH"; }
 check(invalid, "VFS traversal accepted");
@@ -567,7 +567,7 @@ assert(fs.realpathSync("./a/b/moved.txt") === "/a/b/moved.txt");
 assert([...fs.readdirSync("/a/b")].map((e) => e.name).join(",") === "moved.txt,one.txt,two.bin");
 
 fs.rmSync("/a/b/two.bin");
-assert(!fs.isfileSync("/a/b/two.bin"));
+assert(!fs.isFileSync("/a/b/two.bin"));
 
 // Reject trailing '/' and '/.' on file targets.
 for (const badFileTarget of ["/a/b/moved.txt/", "/a/b/moved.txt/.", "/a/b/moved.txt/./"]) {

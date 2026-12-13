@@ -234,7 +234,7 @@ impl Backend {
                 | "writeFileAtomic"
                 | "mktemp"
                 | "mkdtemp"
-                | "copy"
+                | "cp"
                 | "copyFile"
                 | "move"
         ) {
@@ -282,8 +282,8 @@ impl Backend {
             )?,
             "stat" => return metadata(stat_rich(path)?),
             "lstat" => return metadata(lstat_rich(path)?),
-            "isdir" => return Ok(Output::Json(isdir(path)?.into())),
-            "isfile" => return Ok(Output::Json(isfile(path)?.into())),
+            "isDir" => return Ok(Output::Json(isdir(path)?.into())),
+            "isFile" => return Ok(Output::Json(isfile(path)?.into())),
             "realpath" => return path_output(realpath(path)?),
             "readlink" => return Ok(Output::Json(readlink(path)?.into())),
             "open" | "create" => {
@@ -306,7 +306,7 @@ impl Backend {
             }
             "chmod" => chmod(path, r.mode)?,
             "chown" => chown(path, r.uid, r.gid)?,
-            "utime" => utime(path, r.atime, r.mtime)?,
+            "utimes" => utime(path, r.atime, r.mtime)?,
             "truncate" => truncate(path, r.len)?,
             "mkdir" => mkdir_with_mode(path, r.boolean("recursive", false), r.mode())?,
             "rm" => rm(
@@ -340,7 +340,7 @@ impl Backend {
                     overwrite: r.boolean("overwrite", false),
                 },
             )?,
-            "copy" => copy_entry(
+            "cp" => copy_entry(
                 path,
                 to,
                 CopyTreeOptions {
@@ -499,7 +499,7 @@ pub(super) fn resource(
         "sync" => lease.sync()?,
         "syncData" => lease.sync_data()?,
         "truncate" => lease.truncate(request.len)?,
-        "utime" => lease.utime(request.atime, request.mtime)?,
+        "utimes" => lease.utime(request.atime, request.mtime)?,
         "lock" if asynchronous => {
             lease.lock_cancellable(request.exclusive.unwrap_or(true), cancel)?
         }

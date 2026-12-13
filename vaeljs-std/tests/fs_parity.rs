@@ -133,7 +133,7 @@ fn rich_metadata_and_legacy_struct_literals() {
     };
     assert_eq!(EXPORTS, JS_EXPORTS);
     assert_eq!(JS_EXPORTS.len(), 81);
-    assert_eq!(TYPE_EXPORTS.len(), 22);
+    assert_eq!(TYPE_EXPORTS.len(), 24);
 }
 #[test]
 fn error_codes_causes_and_redaction() {
