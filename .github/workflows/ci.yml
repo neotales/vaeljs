@@ -837,7 +837,15 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $existingCl = Get-Command cl.exe -CommandType Application -ErrorAction SilentlyContinue
           if ($existingCl -and -not [string]::IsNullOrWhiteSpace($env:INCLUDE) -and -not [string]::IsNullOrWhiteSpace($env:LIB)) {
-            Write-Host "MSVC developer environment already loaded: $($existingCl.Source)"
+            $msvcBin = Split-Path -Path $existingCl.Source -Parent
+            $msvcLink = Join-Path $msvcBin 'link.exe'
+            if (-not (Test-Path -LiteralPath $msvcLink -PathType Leaf)) {
+              throw "Expected MSVC linker at $msvcLink"
+            }
+            if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER)) {
+              [System.IO.File]::AppendAllLines($env:GITHUB_ENV, [string[]]@("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLink"), [System.Text.UTF8Encoding]::new($false))
+            }
+            Write-Host "MSVC developer environment already loaded: cl=$($existingCl.Source) link=$msvcLink"
             return
           }
 
@@ -948,32 +956,50 @@ jobs:
             throw 'Failed to capture post-vcvars64.bat environment'
           }
 
-          $beforePaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          foreach ($requiredVar in @('INCLUDE', 'LIB', 'WindowsSdkDir', 'VCToolsInstallDir')) {
+            if (-not $after.ContainsKey($requiredVar) -or [string]::IsNullOrWhiteSpace($after[$requiredVar])) {
+              throw "Expected $requiredVar to be populated by vcvars64.bat"
+            }
+          }
+          if ($after.ContainsKey('PATH')) {
+            $env:PATH = $after['PATH']
+          }
+          $cl = Get-Command cl.exe -CommandType Application -ErrorAction Stop
+          $msvcBin = Split-Path -Path $cl.Source -Parent
+          $msvcLink = Join-Path $msvcBin 'link.exe'
+          if (-not (Test-Path -LiteralPath $msvcLink -PathType Leaf)) {
+            throw "Expected MSVC linker at $msvcLink"
+          }
+
+          $seenPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
           if ($before.ContainsKey('PATH')) {
             foreach ($rawEntry in ($before['PATH'] -split ';')) {
               $entry = $rawEntry.Trim().Trim('"')
-              if (-not [string]::IsNullOrWhiteSpace($entry)) { [void]$beforePaths.Add($entry) }
+              if (-not [string]::IsNullOrWhiteSpace($entry)) { [void]$seenPaths.Add($entry) }
             }
           }
-          $addedPaths = [System.Collections.Generic.List[string]]::new()
+          $pathUpdates = [System.Collections.Generic.List[string]]::new()
+          if (-not [string]::IsNullOrWhiteSpace($msvcBin) -and $msvcBin -notmatch '(?i)\\Git\\usr\\bin(\\|$)') {
+            $pathUpdates.Add($msvcBin)
+            [void]$seenPaths.Add($msvcBin)
+          }
           if ($after.ContainsKey('PATH')) {
             foreach ($rawEntry in ($after['PATH'] -split ';')) {
               $entry = $rawEntry.Trim().Trim('"')
-              if (-not [string]::IsNullOrWhiteSpace($entry) -and $beforePaths.Add($entry)) {
-                $addedPaths.Add($entry)
+              if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+              if ($entry -match '(?i)\\Git\\usr\\bin(\\|$)') { continue }
+              if ($seenPaths.Add($entry)) {
+                $pathUpdates.Add($entry)
               }
             }
           }
-          if ($addedPaths.Count -gt 0) {
-            # GITHUB_PATH prepends each line sequentially, so reverse to preserve vcvars64 precedence.
-            $toWrite = [string[]]$addedPaths.ToArray()
-            [array]::Reverse($toWrite)
-            [System.IO.File]::AppendAllLines($env:GITHUB_PATH, $toWrite, [System.Text.UTF8Encoding]::new($false))
+          if ($pathUpdates.Count -gt 0) {
+            [System.IO.File]::AppendAllLines($env:GITHUB_PATH, [string[]]$pathUpdates.ToArray(), [System.Text.UTF8Encoding]::new($false))
           }
 
           $envUpdates = [System.Collections.Generic.List[string]]::new()
           foreach ($kv in $after.GetEnumerator()) {
-            if ($kv.Key -ieq 'PATH') { continue }
+            if ($kv.Key -ieq 'PATH' -or $kv.Key -ieq 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER') { continue }
             if ($before.ContainsKey($kv.Key) -and $before[$kv.Key] -ceq $kv.Value) { continue }
             if ($kv.Value.IndexOfAny([char[]]@("`r", "`n")) -ge 0) {
               $delimiter = "VAELJS_EOF_$([guid]::NewGuid().ToString('N'))"
@@ -984,20 +1010,10 @@ jobs:
               $envUpdates.Add("$($kv.Key)=$($kv.Value)")
             }
           }
-          if ($envUpdates.Count -gt 0) {
-            [System.IO.File]::AppendAllLines($env:GITHUB_ENV, [string[]]$envUpdates.ToArray(), [System.Text.UTF8Encoding]::new($false))
-          }
+          $envUpdates.Add("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLink")
+          [System.IO.File]::AppendAllLines($env:GITHUB_ENV, [string[]]$envUpdates.ToArray(), [System.Text.UTF8Encoding]::new($false))
 
-          foreach ($requiredVar in @('INCLUDE', 'LIB', 'WindowsSdkDir', 'VCToolsInstallDir')) {
-            if (-not $after.ContainsKey($requiredVar) -or [string]::IsNullOrWhiteSpace($after[$requiredVar])) {
-              throw "Expected $requiredVar to be populated by vcvars64.bat"
-            }
-          }
-          if ($after.ContainsKey('PATH')) {
-            $env:PATH = $after['PATH']
-          }
-          $cl = Get-Command cl.exe -CommandType Application -ErrorAction Stop
-          Write-Host "MSVC developer environment loaded: $($cl.Source)"
+          Write-Host "MSVC developer environment loaded: cl=$($cl.Source) link=$msvcLink"
 
       - name: Execute real Node-API shared objects (native-addons)
         run: |
