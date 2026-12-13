@@ -12,8 +12,17 @@ fn forwards_script_arguments_without_reparsing() {
     "#;
     std::fs::write(dir.path().join("script.vts"), source).unwrap();
     std::fs::write(dir.path().join("--script.vts"), source).unwrap();
+    std::fs::write(dir.path().join("run"), source).unwrap();
     for (args, expected) in [
         (vec!["script.vts", "--help", "foo"], r#"["--help","foo"]"#),
+        (
+            vec!["run", "--local-cjs-root", ".", "script.vts"],
+            r#"["--local-cjs-root",".","script.vts"]"#,
+        ),
+        (
+            vec!["script.vts", "--local-cjs-root", ".", "run"],
+            r#"["--local-cjs-root",".","run"]"#,
+        ),
         (
             vec![
                 "script.vts",

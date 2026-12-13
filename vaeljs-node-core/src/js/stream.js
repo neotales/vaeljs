@@ -172,6 +172,7 @@
             destroyed: false,
             closed: false,
             errored: null,
+            consume: null,
             pipes: [],
         };
         if (typeof opts.read === "function") {
@@ -189,7 +190,10 @@
         // Own properties only: tests pollute Object.prototype._writableState.
         const ws = ownOpt(stream, "_writableState");
         if (!ws || rs.destroyed || ws.destroyed) return !ws && rs.endEmitted && rs.autoDestroy;
-        if (ownOpt(stream, "allowHalfOpen") === false) return rs.ended && ws.finished;
+        // EOF receipt is not end delivery. If the write side finished first,
+        // destroying on `ended` suppresses a queued `end` or discards buffered
+        // bytes on a paused socket.
+        if (ownOpt(stream, "allowHalfOpen") === false) return rs.endEmitted && ws.finished;
         return rs.endEmitted && ws.finished && (rs.autoDestroy || ws.autoDestroy);
     }
 
@@ -210,6 +214,14 @@
         maybeDestroyAfterShutdown(stream, rs);
     }
 
+    function consumeReadableChunk(rs, chunk, deliver = true) {
+        if (rs.consume === null || chunk === null) return chunk;
+        rs.consume(chunk);
+        return deliver && rs.encoding !== null && chunk instanceof Buffer
+            ? chunk.toString(rs.encoding)
+            : chunk;
+    }
+
     function drainReadable(stream, rs) {
         if (rs.destroyed || rs.endEmitted) return;
         while (rs.flowing === true && rs.buffer.length > 0 && (stream.listenerCount("data") > 0 || rs.resumed)) {
@@ -219,7 +231,9 @@
                 return;
             }
             if (stream.listenerCount("data") > 0) {
-                stream.emit("data", chunk);
+                stream.emit("data", consumeReadableChunk(rs, chunk));
+            } else {
+                consumeReadableChunk(rs, chunk, false);
             }
         }
         if (rs.flowing === true && rs.ended && rs.buffer.length === 0 && !rs.endEmitted) {
@@ -321,9 +335,6 @@
                                 }
                             });
                         }
-                        // Destroy only if the writable side is already finished. This does
-                        // not end() the writable side, and it does not destroy before that.
-                        maybeDestroyAfterShutdown(this, rs);
                     } else if (rs.flowing === true) {
                         scheduleMicrotask(() => drainReadable(this, rs));
                     } else {
@@ -339,13 +350,15 @@
                 } else if (item instanceof makeUint8Array) {
                     item = toBuffer(item);
                 }
-                if (rs.encoding !== null && item instanceof Buffer) {
+                if (rs.consume === null && rs.encoding !== null && item instanceof Buffer) {
                     item = item.toString(rs.encoding);
                 }
             }
             if (rs.flowing === true && rs.buffer.length === 0 && (this.listenerCount("data") > 0 || rs.resumed)) {
                 if (this.listenerCount("data") > 0) {
-                    this.emit("data", item);
+                    this.emit("data", consumeReadableChunk(rs, item));
+                } else {
+                    consumeReadableChunk(rs, item, false);
                 }
                 const canMore = this.readableLength < rs.highWaterMark;
                 if (canMore && rs.flowing === true && !rs.reading && !rs.ended && !rs.destroyed && !rs.pullScheduled) {
@@ -392,12 +405,12 @@
                 }
                 return null;
             }
-            if (rs.objectMode || size === undefined) {
+            if (rs.objectMode || size === undefined || (rs.consume !== null && rs.encoding !== null)) {
                 const out = rs.buffer.shift();
                 if (rs.buffer.length === 0 && rs.ended && !rs.endEmitted) {
                     scheduleMicrotask(() => emitReadableEnd(this, rs));
                 }
-                return out === undefined ? null : out;
+                return out === undefined ? null : consumeReadableChunk(rs, out);
             }
             const first = rs.buffer[0];
             if (typeof first === "string" || !(first instanceof makeUint8Array) || first.length <= size) {
@@ -405,11 +418,11 @@
                 if (rs.buffer.length === 0 && rs.ended && !rs.endEmitted) {
                     scheduleMicrotask(() => emitReadableEnd(this, rs));
                 }
-                return first;
+                return consumeReadableChunk(rs, first);
             }
             const part = first.subarray(0, size);
             rs.buffer[0] = first.subarray(size);
-            return part;
+            return consumeReadableChunk(rs, part);
         }
 
         pause() {
@@ -1491,22 +1504,4 @@
     Stream.promises = streamPromisesMod;
     Stream.consumers = streamConsumersMod;
 
-    const streamMod = Object.freeze({
-        Stream,
-        Readable,
-        Writable,
-        Duplex,
-        Transform,
-        PassThrough,
-        pipeline: pipelineFn,
-        finished: finishedFn,
-        compose: composeFn,
-        addAbortSignal,
-        isErrored: isErroredFn,
-        isReadable: isReadableFn,
-        isWritable: isWritableFn,
-        getDefaultHighWaterMark,
-        setDefaultHighWaterMark,
-        promises: streamPromisesMod,
-        consumers: streamConsumersMod,
-    });
+    const streamMod = Stream;

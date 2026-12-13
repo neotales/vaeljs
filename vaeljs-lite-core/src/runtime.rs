@@ -64,7 +64,10 @@ const FALLBACK_CONSOLE_SHIM: &str = r#"
 pub(super) struct StdoutSink(std::sync::Arc<std::sync::Mutex<dyn io::Write + Send>>);
 
 impl StdoutSink {
-    #[cfg(feature = "node-compat")]
+    #[cfg(any(
+        feature = "node-compat",
+        all(feature = "vael-stdio", not(target_arch = "wasm32"))
+    ))]
     pub(super) fn write_bytes(&self, bytes: &[u8]) -> io::Result<usize> {
         let mut writer = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
         writer.write_all(bytes)?;
@@ -617,7 +620,7 @@ pub enum Error {
 /// Cumulative counts from the `vael:test` built-in in one runtime.
 ///
 /// `total` counts executed tests, including pending ones. `passed`, `failed`,
-/// and `pending` partition it. `unhandled` is separate: it counts unhandled
+/// `pending`, and `skipped` partition it. `unhandled` is separate: it counts unhandled
 /// Promise rejections observed while the test module was active. A run is
 /// successful only when [`TestReport::all_passed`] is true, which requires no
 /// failure, no pending test, no unhandled rejection, and no unsettled work.
@@ -634,6 +637,8 @@ pub struct TestReport {
     pub failed: u32,
     /// Tests registered without a callback.
     pub pending: u32,
+    /// Managed Node tests that were skipped, filtered, or marked todo.
+    pub skipped: u32,
     /// Unhandled Promise rejections observed while the test module was active.
     pub unhandled: u32,
     /// 1 when the job queue still reported pending work after the bounded
@@ -674,6 +679,11 @@ fn install_test_gc(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
 pub(crate) struct ProcessExitState {
     pub(crate) exited: bool,
     pub(crate) exit_code: Option<i32>,
+    pub(crate) node_test_managed: bool,
+    #[cfg(feature = "node-compat")]
+    pub(crate) node_test_entry_active: bool,
+    #[cfg(feature = "node-compat")]
+    pub(crate) node_test_entry_done: Option<Persistent<Function<'static>>>,
 }
 
 /// Configuration options for constructing a [`Runtime`].
@@ -694,6 +704,8 @@ pub struct RuntimeOptions {
     #[cfg(not(target_arch = "wasm32"))]
     local_cjs_root: Option<PathBuf>,
     stdout: Option<StdoutSink>,
+    #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+    stdin: Option<vaeljs_builtins::stdio::Stdin>,
     stderr: Option<StdoutSink>,
     memory_limit: Option<usize>,
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -774,6 +786,8 @@ impl RuntimeOptions {
             #[cfg(not(target_arch = "wasm32"))]
             local_cjs_root: None,
             stdout: None,
+            #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+            stdin: None,
             stderr: None,
             memory_limit: None,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -799,8 +813,8 @@ impl RuntimeOptions {
         }
     }
 
-    /// Redirects stdout writes from `console`, `vael:test`, `vael:fmt`, and
-    /// `node:process` to `writer`.
+    /// Redirects stdout writes from `console`, `vael:test`, `vael:fmt`,
+    /// `vael:stdio`, and `node:process` to `writer`.
     ///
     /// By default stdout writes go to the process standard output. When a
     /// custom sink is configured, `node:process` (`process.stdout.isTTY`) and
@@ -814,8 +828,8 @@ impl RuntimeOptions {
         self
     }
 
-    /// Redirects stderr writes from `console`, `vael:test`, fallback console
-    /// error output, and `node:process` to `writer`.
+    /// Redirects stderr writes from `console`, `vael:test`, `vael:stdio`,
+    /// and `node:process` to `writer`.
     ///
     /// By default stderr writes go to the process standard error. When a
     /// custom sink is configured, `node:process` (`process.stderr.isTTY`) and
@@ -826,6 +840,18 @@ impl RuntimeOptions {
         writer: std::sync::Arc<std::sync::Mutex<W>>,
     ) -> Self {
         self.stderr = Some(StdoutSink(writer));
+        self
+    }
+
+    /// Supplies a blocking reader to `vael:stdio`. Defaults to unavailable.
+    /// Closing the JS wrapper does not close the reader or propagate it to workers.
+    #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn with_stdin<R: io::Read + Send + 'static>(
+        mut self,
+        reader: std::sync::Arc<std::sync::Mutex<R>>,
+    ) -> Self {
+        self.stdin = Some(vaeljs_builtins::stdio::Stdin::new(reader));
         self
     }
 
@@ -1320,6 +1346,8 @@ unsafe impl Allocator for MemoryLimitedAllocator {
 pub struct Runtime {
     context: Option<Context>,
     _runtime: Option<rquickjs::Runtime>,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    vm: Option<Rc<crate::node_vm::VmState>>,
     runtime_id: usize,
     next_module_id: usize,
     loaded_namespaces: HashMap<usize, Persistent<Object<'static>>>,
@@ -1483,6 +1511,8 @@ impl Runtime {
             options.bare_node_specifiers,
             #[cfg(not(target_arch = "wasm32"))]
             options.local_cjs_root,
+            #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+            options.stdin,
             options.stdout,
             options.stderr,
             options.memory_limit,
@@ -1637,6 +1667,8 @@ impl Runtime {
             options.bare_node_specifiers,
             #[cfg(not(target_arch = "wasm32"))]
             options.local_cjs_root,
+            #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+            options.stdin,
             options.stdout,
             options.stderr,
             options.memory_limit,
@@ -1669,6 +1701,12 @@ impl Runtime {
         self.exit_state.borrow().exit_code
     }
 
+    /// Report `node:test` through `run_tests()` instead of standalone TAP.
+    /// Call before evaluating the test entry module.
+    pub fn use_node_test_harness(&mut self) {
+        self.exit_state.borrow_mut().node_test_managed = true;
+    }
+
     /// Returns a cloned snapshot of all files in the configured virtual filesystem,
     /// or `None` if this runtime was not configured with [`RuntimeOptions::with_virtual_fs`].
     #[cfg(feature = "virtual-fs")]
@@ -1688,6 +1726,9 @@ impl Runtime {
         #[cfg(feature = "npm")] npm_cjs: bool,
         bare_node_specifiers: bool,
         #[cfg(not(target_arch = "wasm32"))] local_cjs_root: Option<PathBuf>,
+        #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))] stdin: Option<
+            vaeljs_builtins::stdio::Stdin,
+        >,
         stdout: Option<StdoutSink>,
         stderr: Option<StdoutSink>,
         memory_limit: Option<usize>,
@@ -1733,6 +1774,12 @@ impl Runtime {
         validate_host_modules(&host_modules, crate::vael::active_specifiers(in_virtual_fs))?;
         let host_table = crate::loader::HostModuleTable::from_modules(&host_modules);
         let node_compat = node_compat && !in_virtual_fs;
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let allow_web_crypto = !blocked_builtins.iter().any(|name| name == "vael:crypto");
+        // This is only used where the native Web or Node compatibility installer is built.
+        #[cfg(any(not(target_arch = "wasm32"), feature = "node-compat"))]
+        #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
+        let allow_web_crypto = true;
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         let worker_blocked_builtins = {
             let mut blocked = blocked_builtins.clone();
@@ -1789,8 +1836,8 @@ impl Runtime {
         #[cfg(all(feature = "remote", not(feature = "npm")))]
         let _ = remote_cache_dir;
 
-        #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
-        let npm_for_cjs = Rc::clone(&npm);
+        #[cfg(all(feature = "npm", feature = "node-compat"))]
+        let npm_for_node = Rc::clone(&npm);
         // `local_cjs_root` does not exist on wasm32. When `node-compat` is on
         // and the target is not wasm32, the closure below reads it.
         #[cfg(all(not(feature = "node-compat"), not(target_arch = "wasm32")))]
@@ -1918,6 +1965,10 @@ impl Runtime {
         let interrupted = Rc::new(Cell::new(false));
         let interrupted_cb = Rc::clone(&interrupted);
         let mut interrupt_ticks = 0u64;
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let vm_deadlines = Rc::new(RefCell::new(vaeljs_node_core::vm::Deadlines::default()));
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let interrupt_vm = Rc::clone(&vm_deadlines);
         runtime.set_interrupt_handler(Some(Box::new(move || {
             if interrupt_exit.borrow().exited {
                 return true;
@@ -1939,6 +1990,11 @@ impl Runtime {
                     return true;
                 }
             }
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            {
+                interrupt_vm.borrow_mut().interrupt()
+            }
+            #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
             false
         })));
         runtime.set_loader(resolver, loader);
@@ -1951,6 +2007,27 @@ impl Runtime {
                 }
             }
         })?;
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let vm = node_compat.then(|| {
+            let oom = Arc::clone(&oom_flag);
+            let exit = Rc::clone(&exit_state);
+            let budget = Rc::clone(&interrupted);
+            let worker = Rc::clone(&worker_termination);
+            Rc::new(crate::node_vm::VmState::new(
+                &runtime,
+                &context,
+                vm_deadlines,
+                Box::new(move || {
+                    oom.load(Ordering::Acquire)
+                        || exit.borrow().exited
+                        || budget.get()
+                        || worker
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|signal| signal.is_terminated())
+                }),
+            ))
+        });
         context
             .with(|ctx| -> rquickjs::Result<()> {
                 // QuickJS-NG's `Context::full` installs `globalThis.performance`
@@ -2021,6 +2098,8 @@ impl Runtime {
                     &ctx,
                     stdout.as_ref(),
                     stderr.as_ref(),
+                    #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
+                    stdin,
                     force_tty,
                     #[cfg(feature = "virtual-fs")]
                     virtual_fs.as_ref(),
@@ -2029,8 +2108,15 @@ impl Runtime {
                     &reactor,
                     worker_env,
                 )?;
+                #[cfg(not(target_arch = "wasm32"))]
+                if !cfg!(feature = "node-compat") || !node_compat {
+                    crate::web_platform::install_native(&ctx, allow_web_crypto)?;
+                }
                 #[cfg(feature = "node-compat")]
                 if node_compat {
+                    #[cfg(feature = "npm")]
+                    ctx.store_userdata(crate::node_compat::NpmFsLoader(Rc::clone(&npm_for_node)))
+                        .map_err(|_| rquickjs::Error::Unknown)?;
                     crate::node_compat::install(
                         &ctx,
                         Rc::clone(&exit_state),
@@ -2039,13 +2125,14 @@ impl Runtime {
                         stderr.clone(),
                         force_tty,
                         memory_limit,
+                        allow_web_crypto,
                         {
                             #[cfg(not(target_arch = "wasm32"))]
                             {
                                 local_cjs_root.is_some() || {
                                     #[cfg(feature = "npm")]
                                     {
-                                        npm_for_cjs.npm_cjs()
+                                        npm_for_node.npm_cjs()
                                     }
                                     #[cfg(not(feature = "npm"))]
                                     {
@@ -2060,7 +2147,10 @@ impl Runtime {
                         },
                         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
                         worker_install.as_ref(),
+                        #[cfg(not(target_arch = "wasm32"))]
+                        vm.as_ref().expect("node compatibility is enabled"),
                     )?;
+                    crate::vael::register_node_builtins(&ctx)?;
                 }
                 Ok(())
             })
@@ -2093,7 +2183,7 @@ impl Runtime {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         #[cfg(feature = "npm")]
-                        let npm_handle = Some(Rc::clone(&npm_for_cjs));
+                        let npm_handle = Some(Rc::clone(&npm_for_node));
                         #[cfg(not(feature = "npm"))]
                         let npm_handle: Option<Rc<()>> = None;
                         let _ = &npm_handle;
@@ -2105,7 +2195,7 @@ impl Runtime {
                         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
                         policy.set_blocked_builtins(blocked_builtins.clone());
                         #[cfg(feature = "npm")]
-                        let enable_cjs = local_cjs_root.is_some() || npm_for_cjs.npm_cjs();
+                        let enable_cjs = local_cjs_root.is_some() || npm_for_node.npm_cjs();
                         #[cfg(not(feature = "npm"))]
                         let enable_cjs = local_cjs_root.is_some();
                         if enable_cjs {
@@ -2165,6 +2255,8 @@ impl Runtime {
         let built = Self {
             context: Some(context),
             _runtime: Some(runtime),
+            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+            vm,
             runtime_id,
             next_module_id: 1,
             loaded_namespaces: HashMap::new(),
@@ -2489,7 +2581,7 @@ impl Runtime {
         self.check_ready_for_single_shot()?;
         self.check_not_in_tokio()?;
         let path = path.to_path_buf();
-        self.validate_local_cjs_entry(&path)?;
+        let (id, dirname) = self.authorize_local_cjs_entry(&path)?;
         self.lifecycle = LifecycleState::SingleShotConsumed;
         let context = self.context.as_ref().expect("the context is present");
         let result = context.with(|ctx| -> rquickjs::Result<()> {
@@ -2498,7 +2590,7 @@ impl Runtime {
                 .ok_or(rquickjs::Error::Unknown)?;
             let runtime = state.object.clone().restore(&ctx)?;
             let func: Function = runtime.get("runLocalCjsFile")?;
-            let _: Value = func.call((path.to_string_lossy().into_owned(),))?;
+            let _: Value = func.call((id, dirname))?;
             Ok(())
         });
         result.map_err(|error| Error::UnsupportedEntry {
@@ -2508,9 +2600,9 @@ impl Runtime {
     }
 
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
-    fn validate_local_cjs_entry(&self, path: &Path) -> Result<(), Error> {
+    fn authorize_local_cjs_entry(&self, path: &Path) -> Result<(String, String), Error> {
         let context = self.context.as_ref().expect("the context is present");
-        let gate = context.with(|ctx| -> Result<bool, String> {
+        let gate = context.with(|ctx| -> Result<(String, String), String> {
             let state = ctx
                 .userdata::<crate::npm_cjs::NpmCjsRuntime>()
                 .ok_or_else(|| "local CommonJS is not enabled".to_owned())?;
@@ -2520,24 +2612,20 @@ impl Runtime {
             let open =
                 vaeljs_node_core::cjs_local::LocalCjsRoot::open(root).map_err(|err| err.message)?;
             match open.gate(&path.to_string_lossy()) {
-                Ok(Some(_)) => Ok(true),
+                Ok(Some((id, dirname))) => {
+                    state.policy.authorize(&id);
+                    Ok((id, dirname))
+                }
                 Ok(None) => {
                     Err("require() path escaped the confined local CommonJS root".to_owned())
                 }
                 Err(err) => Err(err.message),
             }
         });
-        match gate {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(Error::UnsupportedEntry {
-                path: path.to_path_buf(),
-                reason: "require() path escaped the confined local CommonJS root".to_owned(),
-            }),
-            Err(reason) => Err(Error::UnsupportedEntry {
-                path: path.to_path_buf(),
-                reason,
-            }),
-        }
+        gate.map_err(|reason| Error::UnsupportedEntry {
+            path: path.to_path_buf(),
+            reason,
+        })
     }
 
     /// Runs one file, awaiting module evaluation and draining ref'd host work
@@ -2986,6 +3074,12 @@ impl Runtime {
         display_name: String,
         result: Result<(), Error>,
     ) -> Result<(), Error> {
+        #[cfg(feature = "node-compat")]
+        {
+            let mut state = self.exit_state.borrow_mut();
+            state.node_test_entry_active = false;
+            state.node_test_entry_done = None;
+        }
         #[cfg(feature = "remote")]
         let redactions = self.redactions.as_ref();
         #[cfg(feature = "vael-test")]
@@ -3044,6 +3138,10 @@ impl Runtime {
     /// Declares and evaluates one module, drives its top-level `await`, drains
     /// the remaining job queue, and reports unhandled rejections.
     fn evaluate(&self, name: String, source: Vec<u8>) -> Result<(), Error> {
+        #[cfg(feature = "node-compat")]
+        {
+            self.exit_state.borrow_mut().node_test_entry_active = true;
+        }
         let display_name = entry_display_name(&name);
         let drive_res = self
             .declare_and_eval(
@@ -3067,6 +3165,10 @@ impl Runtime {
     }
 
     async fn evaluate_async(&self, name: String, source: Vec<u8>) -> Result<(), Error> {
+        #[cfg(feature = "node-compat")]
+        {
+            self.exit_state.borrow_mut().node_test_entry_active = true;
+        }
         let display_name = entry_display_name(&name);
         let drive_res = match self.declare_and_eval(
             &name,
@@ -3726,8 +3828,18 @@ impl Runtime {
     /// Releases every retained timer, promise, stream, and worker root while
     /// the context is alive.
     fn clear_timer_roots(&self) {
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        self.stop_node_network();
         self.ctx()
             .with(|_ctx| self.reactor.borrow_mut().clear_roots_between_runs());
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    fn stop_node_network(&self) {
+        let network = self.reactor.borrow_mut().net.take();
+        if let Some(network) = network {
+            network.shutdown();
+        }
     }
 
     /// Turns rejections still unhandled after the drain into one error.
@@ -3779,6 +3891,8 @@ impl Drop for Runtime {
         if let Some(host) = &self.worker_host {
             host.shutdown();
         }
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        self.stop_node_network();
         // Clear all Persistent roots and cancel/abort background work while the
         // QuickJS Context and Runtime are still alive.
         self.reactor.borrow_mut().shutdown_and_clear();
@@ -3793,6 +3907,10 @@ impl Drop for Runtime {
         self.callbacks.clear();
         self.loaded_namespaces.clear();
         self.rejections.borrow_mut().clear();
+        #[cfg(feature = "node-compat")]
+        {
+            self.exit_state.borrow_mut().node_test_entry_done = None;
+        }
 
         #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
         let _tokio_handle = self.reactor.borrow().existing_tokio_handle();
@@ -3801,6 +3919,10 @@ impl Drop for Runtime {
 
         if let Some(ctx) = &self.context {
             ctx.with(|ctx| {
+                #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+                if let Some(vm) = self.vm.as_ref() {
+                    vm.clear();
+                }
                 #[cfg(all(feature = "vael-os", not(target_arch = "wasm32")))]
                 if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
                     state.os_signal_listeners.borrow_mut().clear();
@@ -3822,6 +3944,8 @@ impl Drop for Runtime {
             });
         }
 
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        drop(self.vm.take());
         drop(self.context.take());
         drop(self._runtime.take());
 
@@ -3912,11 +4036,13 @@ fn read_test_report(ctx: &Ctx<'_>, value: Value<'_>) -> Result<TestReport, Error
     let passed = read_u32("passed")?;
     let failed = read_u32("failed")?;
     let pending = read_u32("pending")?;
+    let skipped = read_u32("skipped")?;
     let unhandled = read_u32("unhandled")?;
     let unsettled = read_u32("unsettled")?;
     if passed
         .checked_add(failed)
         .and_then(|count| count.checked_add(pending))
+        .and_then(|count| count.checked_add(skipped))
         != Some(total)
     {
         return Err(Error::TestRunner(
@@ -3971,6 +4097,7 @@ fn read_test_report(ctx: &Ctx<'_>, value: Value<'_>) -> Result<TestReport, Error
         passed,
         failed,
         pending,
+        skipped,
         unhandled,
         unsettled,
         failures: lines,
@@ -4135,8 +4262,8 @@ const PREPARE_STACK_TRACE_SHIM: &str = r#"(function (prepDesc) {
       throw new TypeError("The target object must be an object or function");
     }
     // QuickJS already consumes its native accessor's limit. Confined CommonJS
-    // removes that accessor to protect the private caller walk; honor a public
-    // numeric data property here, without writing the private slot.
+    // replaces the accessor with a data property to protect the private caller
+    // walk. Honor that public limit here without writing the private slot.
     var limitDesc = getOwnPropertyDescriptor(errorConstructor, "stackTraceLimit");
     var limit = limitDesc && hasOwn(limitDesc, "value") ? limitDesc.value : undefined;
     var helper = create(null);
@@ -4468,6 +4595,29 @@ fn step_drive_promise<'js>(
             let saved = Persistent::save(ctx, output);
             if !drain_trailing {
                 return Ok(DriveStep::Ready(saved));
+            }
+            #[cfg(feature = "node-compat")]
+            {
+                let done = {
+                    let mut state = exit_state.borrow_mut();
+                    state.node_test_entry_active = false;
+                    state.node_test_entry_done.take().filter(|_| !state.exited)
+                };
+                if let Some(done) = done {
+                    done.restore(ctx)
+                        .and_then(|done| done.call::<_, ()>(()))
+                        .map_err(|error| {
+                            map_module_error(
+                                ctx,
+                                module,
+                                error,
+                                memory_limited,
+                                oom_flag,
+                                #[cfg(feature = "remote")]
+                                redactions,
+                            )
+                        })?;
+                }
             }
             *settled_output = Some(saved);
         }
@@ -4852,6 +5002,157 @@ fn caught_message(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[test]
+    fn local_cjs_respects_builtin_blocklist() {
+        use super::{Runtime, RuntimeOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main.mjs");
+        std::fs::write(
+            &main,
+            r#"
+            import { createRequire } from "node:module";
+            const load = createRequire(import.meta.url);
+            if (typeof load("node:path").join !== "function") throw new Error("allowed builtin");
+            for (const call of [() => load("node:fs"), () => load.resolve("node:fs")]) {
+                let denied = false;
+                try { call(); } catch (err) { denied = err.code === "ERR_ACCESS_DENIED"; }
+                if (!denied) throw new Error("blocked builtin was not rejected");
+            }
+        "#,
+        )
+        .unwrap();
+        Runtime::with_options(
+            RuntimeOptions::new()
+                .with_local_cjs_root(dir.path())
+                .with_blocked_builtins(vec!["node:fs".into()]),
+        )
+        .unwrap()
+        .run_file(&main)
+        .unwrap();
+    }
+
+    #[cfg(all(
+        feature = "node-compat",
+        feature = "vael-stdio",
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn stdio_respects_builtin_blocklist() {
+        use super::{Runtime, RuntimeOptions};
+        Runtime::with_options(
+            RuntimeOptions::new().with_blocked_builtins(vec!["vael:stdio".into()]),
+        )
+        .unwrap()
+        .run_source(
+            "stdio-blocked.mjs",
+            r#"
+            const specifier = "vael:stdio";
+            if (Vael.getBuiltInModulesList().includes(specifier)
+                || Vael.getBuiltInModule(specifier) !== undefined) {
+                throw new Error("blocked stdio is visible in the registry");
+            }
+            for (const name of [specifier, "VAEL:stdio"]) {
+                let imported = false;
+                try { await import(name); imported = true; } catch {}
+                if (imported) throw new Error("blocked stdio is importable");
+            }
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[test]
+    fn web_platform_respects_crypto_blocklist() {
+        for node_compat in [false, true] {
+            let mut runtime = super::Runtime::with_options(
+                super::RuntimeOptions::new()
+                    .with_node_compat(node_compat)
+                    .with_blocked_builtins(vec!["vael:crypto".into()]),
+            )
+            .unwrap();
+            runtime
+                .run_source(
+                    "blocked-web-platform.mjs",
+                    &format!(
+                        r#"
+for (const name of ["crypto", "Crypto", "CryptoKey", "SubtleCrypto"]) {{
+    if (name in globalThis) throw new Error(`${{name}} escaped the blocklist`);
+}}
+if (typeof TextDecoder !== "function") throw new Error("text was blocked too");
+if (Vael.getBuiltInModule("vael:crypto") !== undefined)
+    throw new Error("crypto registry escaped the blocklist");
+if (await import("vael:crypto").then(() => true, () => false))
+    throw new Error("crypto import escaped the blocklist");
+if ({node_compat}) {{
+    const node = await import("node:crypto");
+    if (node.webcrypto !== undefined) throw new Error("Node alias escaped the blocklist");
+    const key = node.createSecretKey(new Uint8Array(20));
+    let denied = false;
+    try {{ key.toCryptoKey({{ name: "HMAC", hash: "SHA-1" }}, false, ["sign"]); }}
+    catch (error) {{ denied = error.code === "ERR_CRYPTO_UNSUPPORTED_OPERATION"; }}
+    if (!denied) throw new Error("KeyObject escaped the blocklist");
+}}
+"#,
+                    ),
+                )
+                .unwrap();
+        }
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[test]
+    fn node_registry_respects_worker_builtin_policy() {
+        let mut runtime = super::Runtime::with_options(
+            super::RuntimeOptions::new()
+                .with_worker_host(true)
+                .with_blocked_builtins(vec!["node:fs".into(), "node:util".into()]),
+        )
+        .unwrap();
+        runtime
+            .run_source(
+                "node-registry-blocked-worker.mjs",
+                r#"
+                import assert from "node:assert/strict";
+                import process from "node:process";
+                import path from "node:path";
+                import { Worker } from "node:worker_threads";
+
+                assert.equal(Vael.getBuiltInModule("node:path"), path);
+                assert.equal(Vael.getBuiltInModule("node:path"), process.getBuiltinModule("node:path"));
+                for (const spec of ["node:fs", "node:util", "node:sys"]) {
+                    assert.equal(Vael.getBuiltInModule(spec), undefined);
+                    assert.ok(!Vael.getBuiltInModulesList().includes(spec));
+                    await assert.rejects(import(spec));
+                }
+
+                const child = new Worker(`
+                    import path from "node:path";
+                    import process from "node:process";
+                    import { parentPort } from "node:worker_threads";
+                    const list = Vael.getBuiltInModulesList();
+                    parentPort.postMessage(
+                        list.includes("node:path") &&
+                        Vael.getBuiltInModule("node:path") === path &&
+                        path === process.getBuiltinModule("node:path") &&
+                        ["node:fs", "node:util", "node:sys", "fs"].every(
+                            (s) => !list.includes(s) && Vael.getBuiltInModule(s) === undefined
+                        )
+                    );
+                    parentPort.close();
+                `, { eval: true });
+                const exited = new Promise((resolve) => child.once("exit", resolve));
+                assert.equal(await new Promise((resolve, reject) => {
+                    child.once("message", resolve);
+                    child.once("error", reject);
+                }), true);
+                assert.equal(await exited, 0);
+                "#,
+            )
+            .unwrap();
+    }
+
     use super::*;
 
     #[test]

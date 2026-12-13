@@ -371,6 +371,7 @@ const V8_SPECIFIERS: &[&str] = &[
     "node:console",
     "node:constants",
     "node:crypto",
+    "node:dgram",
     "node:diagnostics_channel",
     "node:dns",
     "node:dns/promises",
@@ -404,6 +405,12 @@ const V8_SPECIFIERS: &[&str] = &[
     "node:util",
     "node:util/types",
     "node:v8",
+    "node:vm",
+    "node:sys",
+    "node:punycode",
+    "node:test",
+    "node:test/reporters",
+    "node:sqlite",
     "node:worker_threads",
     "node:zlib",
 ];
@@ -455,6 +462,7 @@ const LITE_SPECIFIERS: &[&str] = &[
     "vael:results",
     "vael:slices",
     "vael:ssh",
+    "vael:stdio",
     "vael:strings",
     "vael:template",
     "vael:test",
@@ -480,11 +488,18 @@ const LITE_SPECIFIERS: &[&str] = &[
     "node:console",
     "node:constants",
     "node:crypto",
+    "node:dgram",
     "node:diagnostics_channel",
+    "node:dns",
+    "node:dns/promises",
     "node:events",
     "node:fs",
     "node:fs/promises",
+    "node:http",
+    "node:http2",
+    "node:https",
     "node:module",
+    "node:net",
     "node:os",
     "node:path",
     "node:path/posix",
@@ -501,11 +516,17 @@ const LITE_SPECIFIERS: &[&str] = &[
     "node:string_decoder",
     "node:timers",
     "node:timers/promises",
+    "node:tls",
     "node:tty",
     "node:url",
     "node:util",
     "node:util/types",
     "node:v8",
+    "node:vm",
+    "node:sys",
+    "node:punycode",
+    "node:test",
+    "node:test/reporters",
     "node:worker_threads",
     "node:zlib",
 ];
@@ -519,14 +540,7 @@ const V8_ONLY_SPECIFIERS: &[&str] = &[
     "vael:http",
     "vael:nats",
     "vael:redis",
-    "vael:stdio",
-    "node:dns",
-    "node:dns/promises",
-    "node:http",
-    "node:http2",
-    "node:https",
-    "node:net",
-    "node:tls",
+    "node:sqlite",
 ];
 
 /// Validates balanced delimiters `{}` / `()` / `[]` and closed comments/strings
@@ -649,6 +663,14 @@ fn strip_node_timers_module_exports(source: &str) -> String {
     source.replace("setTimeout", "")
 }
 
+fn strip_node_process_registry_entry(source: &str) -> String {
+    // The registry's typed ESM module entry is not an ambient process global.
+    source.replace(
+        r#""node:process": typeof import("node:process").default | undefined;"#,
+        "",
+    )
+}
+
 fn assert_no_forbidden_globals(label: &str, source: &str, is_node_module: bool) {
     // `ServeMux.fetch` is an instance method on `ServeMux` inside `vael:http`,
     // not a global `fetch` function. Strip those exact member occurrences
@@ -727,6 +749,7 @@ fn assert_no_forbidden_globals(label: &str, source: &str, is_node_module: bool) 
 
     let is_globals_dts = label.ends_with("::globals.d.ts");
     let list = if is_globals_dts {
+        sanitized = strip_node_process_registry_entry(&sanitized);
         GLOBALS_DTS_FORBIDDEN
     } else if is_node_module {
         ALWAYS_FORBIDDEN_GLOBALS
@@ -811,14 +834,14 @@ fn profile_specifiers_and_metadata_match_expectations() {
             .iter()
             .filter(|s| s.starts_with("node:"))
             .count(),
-        43
+        50
     );
     assert_eq!(
         lite_expected
             .iter()
             .filter(|s| s.starts_with("node:"))
             .count(),
-        36
+        49
     );
 }
 
@@ -984,9 +1007,10 @@ fn globals_and_index_match_profile_surfaces() {
             "V8 globals.d.ts missing default Web global `{expected}`"
         );
     }
+    let v8_global_identifiers = strip_node_process_registry_entry(v8_globals);
     for forbidden_node_global in forbidden_node_only_globals {
         assert!(
-            !contains_identifier_word(v8_globals, forbidden_node_global),
+            !contains_identifier_word(&v8_global_identifiers, forbidden_node_global),
             "V8 globals.d.ts must never declare opt-in Node global `{forbidden_node_global}`"
         );
     }
@@ -999,17 +1023,10 @@ fn globals_and_index_match_profile_surfaces() {
     }
     for spec in V8_SPECIFIERS {
         let key = format!("\"{spec}\":");
-        if spec.starts_with("vael:") {
-            assert!(
-                v8_globals.contains(&key),
-                "V8 VaelBuiltInModuleMap must include {spec}"
-            );
-        } else {
-            assert!(
-                !v8_globals.contains(&key),
-                "V8 VaelBuiltInModuleMap must NOT include {spec}"
-            );
-        }
+        assert!(
+            v8_globals.contains(&key),
+            "V8 VaelBuiltInModuleMap must include {spec}"
+        );
     }
 
     let lite_globals = globals_dts(Profile::Lite);
@@ -1030,9 +1047,10 @@ fn globals_and_index_match_profile_surfaces() {
             "Lite globals.d.ts missing default Web global `{expected}`"
         );
     }
+    let lite_global_identifiers = strip_node_process_registry_entry(lite_globals);
     for forbidden_node_global in forbidden_node_only_globals {
         assert!(
-            !contains_identifier_word(lite_globals, forbidden_node_global),
+            !contains_identifier_word(&lite_global_identifiers, forbidden_node_global),
             "Lite globals.d.ts must never declare opt-in Node global `{forbidden_node_global}`"
         );
     }
@@ -1062,17 +1080,10 @@ fn globals_and_index_match_profile_surfaces() {
     }
     for spec in LITE_SPECIFIERS {
         let key = format!("\"{spec}\":");
-        if spec.starts_with("vael:") {
-            assert!(
-                lite_globals.contains(&key),
-                "Lite VaelBuiltInModuleMap must include {spec}"
-            );
-        } else {
-            assert!(
-                !lite_globals.contains(&key),
-                "Lite VaelBuiltInModuleMap must NOT include {spec}"
-            );
-        }
+        assert!(
+            lite_globals.contains(&key),
+            "Lite VaelBuiltInModuleMap must include {spec}"
+        );
     }
     for spec in V8_ONLY_SPECIFIERS {
         let key = format!("\"{spec}\":");
@@ -1130,6 +1141,13 @@ fn globals_and_index_match_profile_surfaces() {
     let v8_ssh = module_dts(Profile::V8, "vael:ssh").expect("V8 vael:ssh dts");
     assert_eq!(lite_ssh, v8_ssh, "vael:ssh shares canonical V8/Lite dts");
 
+    let lite_stdio = module_dts(Profile::Lite, "vael:stdio").expect("Lite vael:stdio dts");
+    let v8_stdio = module_dts(Profile::V8, "vael:stdio").expect("V8 vael:stdio dts");
+    assert_eq!(
+        lite_stdio, v8_stdio,
+        "vael:stdio shares canonical V8/Lite dts"
+    );
+
     let lite_node_child =
         module_dts(Profile::Lite, "node:child_process").expect("Lite node:child_process dts");
     let v8_node_child =
@@ -1170,8 +1188,8 @@ fn globals_and_index_match_profile_surfaces() {
 
     let lite_tty = module_dts(Profile::Lite, "node:tty").expect("Lite node:tty dts");
     let v8_tty = module_dts(Profile::V8, "node:tty").expect("V8 node:tty dts");
-    assert!(!lite_tty.contains("ReadStream"));
-    assert!(!lite_tty.contains("WriteStream"));
+    assert!(!lite_tty.contains("export class ReadStream"));
+    assert!(lite_tty.contains("export class WriteStream"));
     assert!(v8_tty.contains("export class ReadStream"));
     assert!(v8_tty.contains("export class WriteStream"));
 

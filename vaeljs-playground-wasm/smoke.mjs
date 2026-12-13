@@ -214,6 +214,69 @@ async function runSuite() {
   console.log("1a. module-graph TLA, test registration and clean failures ok");
 }
 
+// 1b. QuickJS patches behave the same way in the Worker and native Lite.
+{
+  const lateImport = await runIsolated({
+    entry: "/main.js",
+    files: {
+      "/main.js": `
+        import * as parent from "./parent.js";
+        const { read } = await import("./outer.js");
+        if (read() !== parent.value) throw Error("late import lost the binding");
+        console.log(read());`,
+      "/outer.js": `import { value } from "./parent.js"; export const read = () => value;`,
+      "/parent.js": `export { value } from "./leaf.js";`,
+      "/leaf.js": `export const value = await Promise.resolve(42);`,
+    },
+  });
+  assert.notEqual(lateImport.trapped, true);
+  assert.equal(lateImport.ok, true, lateImport.error);
+  assert.equal(lateImport.stdout, "42\n");
+
+  const rejectionOrder = await runIsolated({
+    entry: "/main.js",
+    files: {
+      "/main.js": `
+        globalThis.gate = Promise.withResolvers();
+        globalThis.aStarted = Promise.withResolvers();
+        const trace = [];
+        function observe(promise, label) {
+          return promise.then(() => { throw Error(label + " fulfilled"); }, () => trace.push(label));
+        }
+        const b = observe(import("./b.js"), "B");
+        const a = observe(import("./a.js"), "A");
+        await aStarted.promise;
+        gate.reject("expected");
+        await Promise.all([a, b]);
+        console.log(trace.join(", "));`,
+      "/a.js": `import "./started.js"; import "./b.js";`,
+      "/started.js": `globalThis.aStarted.resolve();`,
+      "/b.js": `await globalThis.gate.promise;`,
+    },
+  });
+  assert.notEqual(rejectionOrder.trapped, true);
+  assert.equal(rejectionOrder.ok, true, rejectionOrder.error);
+  assert.equal(rejectionOrder.stdout, "B, A\n");
+  console.log("1b. late import and dependency-first rejection ok");
+}
+
+// 1c. Unicode sets and case folding are handled by QuickJS inside the Worker.
+{
+  const regexp = await runIsolated({
+    entry: "/main.js",
+    files: {
+      "/main.js": `
+        console.log(/-256(?:color)?$/iv.test("x-256color"));
+        console.log(/[\\p{ASCII}&&\\p{Letter}]/v.test("a"));
+        console.log(/[\\p{ASCII}&&\\p{Letter}]/v.test("1"));`,
+    },
+  });
+  assert.notEqual(regexp.trapped, true);
+  assert.equal(regexp.ok, true, regexp.error);
+  assert.equal(regexp.stdout, "true\ntrue\nfalse\n");
+  console.log("1c. RegExp /v case folding and set intersection ok");
+}
+
 // 2. vael:fmt + vael:ansi styled ANSI output (color: true)
 {
   const res = await runIsolated({

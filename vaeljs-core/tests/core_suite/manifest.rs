@@ -214,6 +214,7 @@ fn builtins_are_never_intercepted_and_format_and_npm_checks_hold() {
                 "VAEL:os": "./fake-os.js",
                 "node:fs": "./fake-fs.js",
                 "NODE:fs": "./fake-fs.js",
+                "node:inspector": "./fake-fs.js",
                 "bad-cjs": "./legacy.cjs",
                 "npm-dep": "npm:lodash@4.17.21"
             }
@@ -290,14 +291,16 @@ if (platform === "fake" || upperPlatform === "fake" || platform !== upperPlatfor
     }
 
     for (file, spec) in [
-        ("node_unsupported_check.ts", "node:test"),
+        ("node_unsupported_check.ts", "node:inspector"),
         ("node_upper_check.ts", "NODE:fs"),
     ] {
         let node_main = write(dir.path(), file, &format!("import \"{spec}\";\n"));
         let err = Runtime::with_import_resolver(resolver.clone())
             .expect("runtime")
             .run_file(&node_main)
-            .expect_err("unsupported node: and NODE:fs must be rejected");
+            .expect_err(
+                "unsupported or noncanonical Node specifier must not fall through to imports",
+            );
         assert!(err.to_string().contains("Node.js built-in"), "{err}");
     }
 

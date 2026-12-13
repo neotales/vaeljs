@@ -7,7 +7,7 @@ Includes both ambient profile entry points and per-module ECMAScript Module (ESM
 - **`vjs`** (V8 runtime): globals (`Vael`, `console`, and default Web / WinterCG globals such as `fetch`, `Request`, `Response`, `Headers`, `AbortController`, `EventTarget`, `crypto`, `URL`, `ReadableStream`, `Blob`, `File`, `FormData`, `TextEncoder`/`TextDecoder`, `structuredClone`, timers, `queueMicrotask`; opt-in Node-specific globals like `Buffer`/`process`/`global`/`setImmediate` require `--node-globals`) plus **80** built-in modules (**41** `vael:*` + **39** `node:*`)
 - **`vjs-lite`** (QuickJS runtime): globals (`Vael`, `console`, and default Web / WinterCG globals; opt-in Node-specific globals require `--node-globals`) plus **62** built-in modules (**32** `vael:*` + **30** `node:*`)
 
-By default, runtime Web / WinterCG globals are active whenever node compatibility is enabled (`--no-node-compat` disables both `node:*` modules and these Web globals), while Node-specific globals (`Buffer`, `process`, `global`, `setImmediate`, `clearImmediate`) remain opt-in behind `--node-globals`; core runtime APIs are also exposed via `vael:*` and `node:*` built-in modules.
+By default, Node compatibility adds Web/WinterCG globals and extended WebCrypto. With `--no-node-compat`, the native text codecs and the native WebCrypto subset remain available in both CLI builds. Node-specific globals (`Buffer`, `process`, `global`, `setImmediate`, `clearImmediate`) remain opt-in behind `--node-globals`; core runtime APIs are also exposed via `vael:*` and `node:*` built-in modules.
 
 ## Install
 

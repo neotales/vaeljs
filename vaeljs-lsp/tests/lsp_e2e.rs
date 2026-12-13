@@ -200,7 +200,11 @@ fn diagnostics_cover_syntax_builtins_bare_node_extensions_and_relative_files() {
         "import defFs from \"vael:fs\";\n",
         "import { x } from \"vael:fso\";\n",
         "import { DatabaseSync } from \"node:sqlite\";\n",
+        "import { createSocket } from \"node:dgram\";\n",
         "import { test as nTest } from \"node:test\";\n",
+        "import { tap } from \"node:test/reporters\";\n",
+        "import { encode } from \"node:punycode\";\n",
+        "import { inspect } from \"node:sys\";\n",
         "import { runInNewContext } from \"node:vm\";\n",
         "import * as bareFs from \"fs\";\n",
         "import { nope } from \"node:path\";\n",
@@ -290,9 +294,19 @@ fn diagnostics_cover_syntax_builtins_bare_node_extensions_and_relative_files() {
         msgs.iter().any(|m| m.contains("did you mean \"vael:fs\"")),
         "{msgs:?}"
     );
-    assert!(msgs.iter().any(|m| m.contains("vael:db")), "{msgs:?}");
-    assert!(msgs.iter().any(|m| m.contains("vael:test")), "{msgs:?}");
-    assert!(msgs.iter().any(|m| m.contains("node:vm")), "{msgs:?}");
+    for supported in [
+        "node:sqlite",
+        "node:dgram",
+        "node:test",
+        "node:punycode",
+        "node:sys",
+        "node:vm",
+    ] {
+        assert!(
+            !msgs.iter().any(|message| message.contains(supported)),
+            "{msgs:?}"
+        );
+    }
     assert!(
         msgs.iter()
             .any(|m| m.contains("use \"node:fs\" or \"vael:fs\"")),

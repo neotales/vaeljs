@@ -38,7 +38,7 @@ vael-chars = ["vaeljs-builtins/chars"]
 vael-concurrency = ["vael-error", "vael-results", "vaeljs-builtins/concurrency"]
 # The `vael:db` built-in module backed by `vaeljs-dbapi` (SQLite by default)
 # and `vaeljs-builtins/db`.
-vael-db = ["dep:vaeljs-dbapi", "dep:serde_json", "vaeljs-builtins/db"]
+vael-db = ["dep:vaeljs-dbapi", "dep:serde_json", "dep:rusqlite", "vaeljs-builtins/db"]
 # Opt-in network SQL drivers for `vael:db`.
 vael-db-postgres = ["vael-db", "vaeljs-dbapi/postgres"]
 vael-db-mysql = ["vael-db", "vaeljs-dbapi/mysql"]
@@ -144,8 +144,9 @@ http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
-vaeljs-builtins = { workspace = true, features = ["assert", "console", "fs", "os", "path", "test", "uuid"] }
+vaeljs-builtins = { workspace = true, features = ["assert", "console", "fs", "os", "path", "stdio", "test", "uuid", "web-intrinsics"] }
 vaeljs-dbapi = { workspace = true, optional = true }
+rusqlite = { version = "0.43.0", default-features = false, features = ["cache", "column_metadata", "column_decltype", "hooks", "limits"], optional = true }
 vaeljs-manifest.workspace = true
 vaeljs-messaging-core = { workspace = true, optional = true }
 vaeljs-module-policy = { workspace = true, features = ["typescript"] }

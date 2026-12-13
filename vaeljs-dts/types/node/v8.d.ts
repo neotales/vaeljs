@@ -1,22 +1,18 @@
 /**
- * Node-compatible `node:v8` surface.
+ * Heap statistics and structured serialization for the current engine.
  *
- * `startupSnapshot.isBuildingSnapshot()` is always `false`. Heap helpers return
- * numeric fields. Raw V8 wire `serialize` / `deserialize` throw
- * `ERR_NOT_IMPLEMENTED`. `setFlagsFromString()` is a no-op.
+ * V8 uses its native serialization format, including Node's default
+ * ArrayBuffer view encoding. Lite uses VaelJS wire format version 1;
+ * its buffers are not interchangeable with Node or V8.
  *
  * @example
  * ```ts
- * import v8 from "node:v8";
- *
- * console.log(v8.startupSnapshot.isBuildingSnapshot());
- * console.log(v8.getHeapStatistics().used_heap_size);
+ * import { deserialize, serialize } from "node:v8";
+ * console.log(deserialize(serialize({ count: 42n })));
  * ```
- *
  * @since 0.0.0-alpha.13
  */
 declare module "node:v8" {
-  /** Heap counters returned by `getHeapStatistics()`. */
   export interface HeapStatistics {
     total_heap_size: number;
     total_heap_size_executable: number;
@@ -33,429 +29,283 @@ declare module "node:v8" {
     used_global_handles_size: number;
     external_memory: number;
   }
-
-  /** Code-space counters returned by `getHeapCodeStatistics()`. */
+  export interface HeapSpaceStatistics {
+    space_name: string;
+    space_size: number;
+    space_used_size: number;
+    space_available_size: number;
+    physical_space_size: number;
+  }
   export interface HeapCodeStatistics {
     code_and_metadata_size: number;
     bytecode_and_metadata_size: number;
     external_script_source_size: number;
     cpu_profiler_metadata_size: number;
   }
-
-  /**
-   * Snapshot hooks. This runtime is never building a startup snapshot.
-   *
-   */
   export interface StartupSnapshot {
-    /**
-     * Return whether a startup snapshot is being built.
-     *
-     * @returns Always `false`.
-     * @example
+    /** @example
      * ```ts
      * import { startupSnapshot } from "node:v8";
-     *
-     * if (!startupSnapshot.isBuildingSnapshot()) {
-     *   console.log("runtime");
-     * }
+     * console.log(startupSnapshot.isBuildingSnapshot());
      * ```
      */
-    isBuildingSnapshot(): boolean;
-    /**
-     * Register a callback invoked while serializing a snapshot.
-     *
-     * @param callback Function stored by Node; ignored here after validation.
+    isBuildingSnapshot(): false;
+    /** Validates the callback without registering snapshot work in VaelJS.
      * @example
      * ```ts
-     * import { startupSnapshot } from "node:v8";
-     *
-     * startupSnapshot.addSerializeCallback(() => undefined);
+     * import { startupSnapshot as snapshot } from "node:v8";
+     * if (snapshot.isBuildingSnapshot()) snapshot.addSerializeCallback(() => {});
      * ```
      */
-    addSerializeCallback(callback: () => void): void;
-    /**
-     * Register a callback invoked while deserializing a snapshot.
-     *
-     * @param callback Function stored by Node; ignored here after validation.
-     * @example
+    addSerializeCallback(callback: (...args: any[]) => unknown, data?: unknown): void;
+    /** @example
      * ```ts
-     * import { startupSnapshot } from "node:v8";
-     *
-     * startupSnapshot.addDeserializeCallback(() => undefined);
+     * import { startupSnapshot as snapshot } from "node:v8";
+     * if (snapshot.isBuildingSnapshot()) snapshot.addDeserializeCallback(() => {});
      * ```
      */
-    addDeserializeCallback(callback: () => void): void;
-    /**
-     * Set the function used as the snapshot deserialize entrypoint.
-     *
-     * @param callback Function stored by Node; ignored here after validation.
-     * @example
+    addDeserializeCallback(callback: (...args: any[]) => unknown, data?: unknown): void;
+    /** @example
      * ```ts
-     * import { startupSnapshot } from "node:v8";
-     *
-     * startupSnapshot.setDeserializeMainFunction(() => undefined);
+     * import { startupSnapshot as snapshot } from "node:v8";
+     * if (snapshot.isBuildingSnapshot()) snapshot.setDeserializeMainFunction(() => {});
      * ```
      */
-    setDeserializeMainFunction(callback: () => void): void;
+    setDeserializeMainFunction(callback: (...args: any[]) => unknown, data?: unknown): void;
   }
-
-  /**
-   * Serializer for the V8 value wire format.
-   *
-   * `writeValue` throws `ERR_NOT_IMPLEMENTED`.
-   *
+  /** Writes at most 32 MiB of cumulative output before each `releaseBuffer()`.
+   * An over-budget write throws a RangeError. Discard the serializer after a failed `writeValue()`.
    */
   export class Serializer {
-    /**
-     * Write the V8 serializer header. This runtime accepts the call and writes nothing.
-     *
-     * @example
+    /** @example
      * ```ts
      * import { Serializer } from "node:v8";
-     *
-     * const serializer = new Serializer();
-     * serializer.writeHeader();
+     * new Serializer().writeHeader();
      * ```
      */
     writeHeader(): void;
-    /**
-     * Serialize `value`. Not implemented.
-     *
-     * @param value Value Node would write.
-     * @example
+    /** @example
      * ```ts
      * import { Serializer } from "node:v8";
-     *
-     * const serializer = new Serializer();
-     * serializer.writeHeader();
+     * new Serializer().writeValue({ count: 42 });
      * ```
      */
-    writeValue(value: unknown): void;
-    /**
-     * Return bytes written so far.
-     *
-     * @returns An empty byte view.
+    writeValue(value: unknown): boolean;
+    /** Returns the bytes written so far and clears the writer's output buffer.
      * @example
      * ```ts
      * import { Serializer } from "node:v8";
-     *
-     * console.log(new Serializer().releaseBuffer().byteLength);
+     * const writer = new Serializer();
+     * writer.writeHeader();
+     * console.log(writer.releaseBuffer().length);
      * ```
      */
-    releaseBuffer(): Uint8Array;
-    /**
-     * Mark an `ArrayBuffer` for transfer. No-op.
-     *
-     * @param id Transfer id.
-     * @param arrayBuffer Buffer Node would transfer.
+    releaseBuffer(): import("node:buffer").Buffer;
+    /** Registers a buffer supplied separately to the reader; does not detach it.
      * @example
      * ```ts
      * import { Serializer } from "node:v8";
-     *
      * new Serializer().transferArrayBuffer(1, new ArrayBuffer(8));
      * ```
      */
     transferArrayBuffer(id: number, arrayBuffer: ArrayBuffer): void;
-    /**
-     * Write a uint32. No-op.
-     *
-     * @param value Unsigned 32-bit value.
-     * @example
+    /** @example
      * ```ts
      * import { Serializer } from "node:v8";
-     *
      * new Serializer().writeUint32(1);
      * ```
      */
     writeUint32(value: number): void;
-    /**
-     * Write a uint64. No-op.
-     *
-     * @param hi High 32 bits.
-     * @param lo Low 32 bits.
-     * @example
+    /** @example
      * ```ts
      * import { Serializer } from "node:v8";
-     *
      * new Serializer().writeUint64(0, 1);
      * ```
      */
     writeUint64(hi: number, lo: number): void;
-    /**
-     * Write a float64. No-op.
-     *
-     * @param value Number to write.
-     * @example
+    /** @example
      * ```ts
      * import { Serializer } from "node:v8";
-     *
      * new Serializer().writeDouble(1.5);
      * ```
      */
     writeDouble(value: number): void;
-    /**
-     * Write raw bytes. No-op.
-     *
-     * @param bytes Bytes Node would append.
-     * @example
+    /** @example
      * ```ts
      * import { Serializer } from "node:v8";
-     *
      * new Serializer().writeRawBytes(new Uint8Array([1, 2]));
      * ```
      */
-    writeRawBytes(bytes: Uint8Array): void;
+    writeRawBytes(bytes: ArrayBufferView): void;
   }
-
-  /**
-   * Deserializer for the V8 value wire format.
-   *
-   * `readValue` throws `ERR_NOT_IMPLEMENTED`.
-   *
-   */
   export class Deserializer {
-    /**
-     * Read the serializer header.
-     *
-     * @returns `true`.
-     * @example
+    /** @example
      * ```ts
-     * import { Deserializer } from "node:v8";
-     *
-     * console.log(new Deserializer().readHeader());
+     * import { Deserializer, serialize } from "node:v8";
+     * const reader = new Deserializer(serialize(42));
+     * ```
+     */
+    constructor(buffer: ArrayBufferView);
+    /** @example
+     * ```ts
+     * import { Deserializer, serialize } from "node:v8";
+     * console.log(new Deserializer(serialize(42)).readHeader());
      * ```
      */
     readHeader(): boolean;
-    /**
-     * Read a serialized value. Not implemented.
-     *
-     * @returns Never returns; throws `ERR_NOT_IMPLEMENTED`.
-     * @example
+    /** @example
      * ```ts
-     * import { Deserializer } from "node:v8";
-     *
-     * const decoder = new Deserializer();
-     * decoder.readHeader();
+     * import { Deserializer, serialize } from "node:v8";
+     * const reader = new Deserializer(serialize(42));
+     * reader.readHeader();
+     * console.log(reader.readValue());
      * ```
      */
     readValue(): unknown;
-    /**
-     * Accept a transferred `ArrayBuffer`. No-op.
-     *
-     * @param id Transfer id.
-     * @param arrayBuffer Buffer Node would attach.
-     * @example
+    /** @example
      * ```ts
-     * import { Deserializer } from "node:v8";
-     *
-     * new Deserializer().transferArrayBuffer(1, new ArrayBuffer(8));
+     * import { Deserializer, serialize } from "node:v8";
+     * new Deserializer(serialize(null)).transferArrayBuffer(1, new ArrayBuffer(8));
      * ```
      */
     transferArrayBuffer(id: number, arrayBuffer: ArrayBuffer): void;
-    /**
-     * Return the wire format version.
-     *
-     * @returns `0`.
+    /** Zero before reading a header; Lite reports 1 after a successful header read.
      * @example
      * ```ts
-     * import { Deserializer } from "node:v8";
-     *
-     * console.log(new Deserializer().getWireFormatVersion());
+     * import { Deserializer, serialize } from "node:v8";
+     * const reader = new Deserializer(serialize(42));
+     * reader.readHeader();
+     * console.log(reader.getWireFormatVersion());
      * ```
      */
     getWireFormatVersion(): number;
-    /**
-     * Read a uint32.
-     *
-     * @returns `0`.
-     * @example
+    /** @example
      * ```ts
-     * import { Deserializer } from "node:v8";
-     *
-     * console.log(new Deserializer().readUint32());
+     * import { Deserializer, Serializer } from "node:v8";
+     * const writer = new Serializer();
+     * writer.writeUint32(42);
+     * console.log(new Deserializer(writer.releaseBuffer()).readUint32());
      * ```
      */
     readUint32(): number;
-    /**
-     * Read a uint64 as `[hi, lo]`.
-     *
-     * @returns `[0, 0]`.
-     * @example
+    /** @example
      * ```ts
-     * import { Deserializer } from "node:v8";
-     *
-     * console.log(new Deserializer().readUint64()[1]);
+     * import { Deserializer, Serializer } from "node:v8";
+     * const writer = new Serializer();
+     * writer.writeUint64(0, 42);
+     * console.log(new Deserializer(writer.releaseBuffer()).readUint64());
      * ```
      */
     readUint64(): [number, number];
-    /**
-     * Read a float64.
-     *
-     * @returns `0`.
-     * @example
+    /** @example
      * ```ts
-     * import { Deserializer } from "node:v8";
-     *
-     * console.log(new Deserializer().readDouble());
+     * import { Deserializer, Serializer } from "node:v8";
+     * const writer = new Serializer();
+     * writer.writeDouble(1.5);
+     * console.log(new Deserializer(writer.releaseBuffer()).readDouble());
      * ```
      */
     readDouble(): number;
-    /**
-     * Read raw bytes.
-     *
-     * @param length Requested length.
-     * @returns An empty byte view.
-     * @example
+    /** @example
      * ```ts
-     * import { Deserializer } from "node:v8";
-     *
-     * console.log(new Deserializer().readRawBytes(4).byteLength);
+     * import { Deserializer, Serializer } from "node:v8";
+     * const writer = new Serializer();
+     * writer.writeRawBytes(new Uint8Array([1]));
+     * console.log(new Deserializer(writer.releaseBuffer()).readRawBytes(1));
      * ```
      */
-    readRawBytes(length: number): Uint8Array;
+    readRawBytes(length: number): import("node:buffer").Buffer;
   }
-
-  /** Snapshot API. Always reports that no snapshot is being built. */
+  /** V8 encodes view bytes without unrelated bytes from their backing buffer. */
+  export class DefaultSerializer extends Serializer {}
+  export class DefaultDeserializer extends Deserializer {}
   export const startupSnapshot: StartupSnapshot;
-
-  /**
-   * Return a cached-data version tag.
-   *
-   * @returns `0`.
+  /** Returns zero; code-cache version tagging is not implemented.
    * @example
    * ```ts
    * import { cachedDataVersionTag } from "node:v8";
-   *
    * console.log(cachedDataVersionTag());
    * ```
    */
   export function cachedDataVersionTag(): number;
-
-  /**
-   * Return heap statistics with numeric fields.
-   *
-   * @returns Heap counters. Values are `0` because this runtime has no V8 heap sampler.
+  /** Byte counters; Lite reports zero for unavailable V8-only counters.
    * @example
    * ```ts
    * import { getHeapStatistics } from "node:v8";
-   *
-   * console.log(getHeapStatistics().heap_size_limit);
+   * console.log(getHeapStatistics().used_heap_size);
    * ```
    */
   export function getHeapStatistics(): HeapStatistics;
-
-  /**
-   * Return per-space heap statistics.
-   *
-   * @returns An empty array.
+  /** Returns an empty list on Lite.
    * @example
    * ```ts
    * import { getHeapSpaceStatistics } from "node:v8";
-   *
-   * console.log(getHeapSpaceStatistics().length);
+   * console.log(getHeapSpaceStatistics().map((space) => space.space_name));
    * ```
    */
-  export function getHeapSpaceStatistics(): unknown[];
-
-  /**
-   * Return code-space heap statistics.
-   *
-   * @returns Zeroed code counters.
+  export function getHeapSpaceStatistics(): HeapSpaceStatistics[];
+  /** V8 code and metadata counters, or zero counters on Lite.
    * @example
    * ```ts
    * import { getHeapCodeStatistics } from "node:v8";
-   *
-   * console.log(getHeapCodeStatistics().code_and_metadata_size);
+   * console.log(getHeapCodeStatistics().bytecode_and_metadata_size);
    * ```
    */
   export function getHeapCodeStatistics(): HeapCodeStatistics;
-
-  /**
-   * Capture a heap snapshot. Not implemented.
-   *
-   * @returns Never returns; throws `ERR_NOT_IMPLEMENTED`.
+  /** Throws `ERR_NOT_IMPLEMENTED`.
    * @example
    * ```ts
-   * import { getHeapStatistics } from "node:v8";
-   *
-   * console.log(typeof getHeapStatistics());
+   * import { getHeapSnapshot } from "node:v8";
+   * try { getHeapSnapshot(); } catch (error) { console.log(String(error)); }
    * ```
    */
-  export function getHeapSnapshot(): unknown;
-
-  /**
-   * Apply V8 flags. Safe no-op after validating that `flags` is a string.
-   *
-   * @param flags Flag string Node would pass to V8.
+  export function getHeapSnapshot(): never;
+  /** No-op. Runtime flags cannot be changed through this API.
    * @example
    * ```ts
    * import { setFlagsFromString } from "node:v8";
-   *
-   * setFlagsFromString("--no-turbo");
+   * setFlagsFromString("");
    * ```
    */
   export function setFlagsFromString(flags: string): void;
-
-  /**
-   * Start coverage collection. No-op.
-   *
+  /** No-op.
    * @example
    * ```ts
    * import { takeCoverage } from "node:v8";
-   *
    * takeCoverage();
    * ```
    */
   export function takeCoverage(): void;
-
-  /**
-   * Stop coverage collection. No-op.
-   *
+  /** No-op.
    * @example
    * ```ts
    * import { stopCoverage } from "node:v8";
-   *
    * stopCoverage();
    * ```
    */
   export function stopCoverage(): void;
-
-  /**
-   * Serialize a value with the V8 wire format. Not implemented.
-   *
-   * @param value Value Node would serialize.
-   * @returns Never returns; throws `ERR_NOT_IMPLEMENTED`.
+  /** Encode a structured value into at most 32 MiB of wire data.
    * @example
    * ```ts
-   * import { getHeapStatistics } from "node:v8";
-   *
-   * console.log(getHeapStatistics().used_heap_size >= 0);
+   * import { serialize } from "node:v8";
+   * const bytes = serialize({ count: 42n });
    * ```
    */
-  export function serialize(value: unknown): Uint8Array;
-
-  /**
-   * Deserialize a V8 wire buffer. Not implemented.
-   *
-   * @param buffer Bytes produced by `serialize`.
-   * @returns Never returns; throws `ERR_NOT_IMPLEMENTED`.
+  export function serialize(value: unknown): import("node:buffer").Buffer;
+  /** Decode bytes written by the engine's corresponding serializer.
    * @example
    * ```ts
-   * import { cachedDataVersionTag } from "node:v8";
-   *
-   * console.log(cachedDataVersionTag() === 0);
+   * import { deserialize, serialize } from "node:v8";
+   * console.log(deserialize(serialize({ count: 42n })));
    * ```
    */
-  export function deserialize(buffer: Uint8Array): unknown;
-
-  /**
-   * Default export of the `node:v8` module.
-   *
-   */
-  const _default: {
-    startupSnapshot: StartupSnapshot;
+  export function deserialize(buffer: ArrayBufferView): unknown;
+  const v8: {
+    startupSnapshot: typeof startupSnapshot;
     Serializer: typeof Serializer;
     Deserializer: typeof Deserializer;
+    DefaultSerializer: typeof DefaultSerializer;
+    DefaultDeserializer: typeof DefaultDeserializer;
     cachedDataVersionTag: typeof cachedDataVersionTag;
     getHeapStatistics: typeof getHeapStatistics;
     getHeapSpaceStatistics: typeof getHeapSpaceStatistics;
@@ -467,5 +317,5 @@ declare module "node:v8" {
     serialize: typeof serialize;
     deserialize: typeof deserialize;
   };
-  export default _default;
+  export default v8;
 }

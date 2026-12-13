@@ -11,12 +11,13 @@
 //!
 //! * [`Profile::V8`] targets the full `vjs` (`vaeljs`) binary (`Vael.engine === "vael"`,
 //!   `console.{log,debug,info,warn,error}`, 72 `vael:*` built-in modules — 69 default
-//!   plus 3 opt-in messaging modules — and 43 `node:*` compatibility modules — 115
+//!   plus 3 opt-in messaging modules — and 50 `node:*` compatibility modules — 122
 //!   modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   63 `vael:*` built-in modules, and 36 `node:*` compatibility modules —
-//!   99 modules total).
+//!   64 `vael:*` built-in modules, and 49 `node:*` compatibility modules —
+//!   113 default native modules. `node:http2` has no wire transport on Lite).
+
 //!
 //! # Example
 //!
@@ -47,11 +48,11 @@ use std::path::{Component, Path, PathBuf};
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
     /// methods, 72 `vael:*` built-ins — 69 default + 3 opt-in messaging — and
-    /// 43 `node:*` compatibility modules — 115 modules total).
+    /// 50 `node:*` compatibility modules — 122 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 63 `vael:*` built-ins, and 36
-    /// `node:*` compatibility modules — 99 modules total).
+    /// `console.{log,debug,info,warn,error}`, 64 `vael:*` built-ins, and 49
+    /// `node:*` compatibility modules — 113 default native modules).
     Lite,
 }
 
@@ -274,6 +275,7 @@ const NODE_CHILD_PROCESS_DTS: &str = include_str!("../types/node/child_process.d
 const NODE_CONSOLE_DTS: &str = include_str!("../types/node/console.d.ts");
 const NODE_CONSTANTS_DTS: &str = include_str!("../types/node/constants.d.ts");
 const NODE_CRYPTO_DTS: &str = include_str!("../types/node/crypto.d.ts");
+const NODE_DGRAM_DTS: &str = include_str!("../types/node/dgram.d.ts");
 const NODE_DIAGNOSTICS_CHANNEL_DTS: &str = include_str!("../types/node/diagnostics_channel.d.ts");
 const NODE_DNS_DTS: &str = include_str!("../types/node/dns.d.ts");
 const NODE_DNS_PROMISES_DTS: &str = include_str!("../types/node/dns/promises.d.ts");
@@ -309,6 +311,12 @@ const NODE_URL_DTS: &str = include_str!("../types/node/url.d.ts");
 const NODE_UTIL_DTS: &str = include_str!("../types/node/util.d.ts");
 const NODE_UTIL_TYPES_DTS: &str = include_str!("../types/node/util/types.d.ts");
 const NODE_V8_DTS: &str = include_str!("../types/node/v8.d.ts");
+const NODE_VM_DTS: &str = include_str!("../types/node/vm.d.ts");
+const NODE_SYS_DTS: &str = include_str!("../types/node/sys.d.ts");
+const NODE_PUNYCODE_DTS: &str = include_str!("../types/node/punycode.d.ts");
+const NODE_SQLITE_DTS: &str = include_str!("../types/node/sqlite.d.ts");
+const NODE_TEST_DTS: &str = include_str!("../types/node/test.d.ts");
+const NODE_TEST_REPORTERS_DTS: &str = include_str!("../types/node/test/reporters.d.ts");
 const NODE_WORKER_THREADS_DTS: &str = include_str!("../types/node/worker_threads.d.ts");
 const NODE_ZLIB_DTS: &str = include_str!("../types/node/zlib.d.ts");
 
@@ -724,6 +732,11 @@ const V8_FILES: &[DtsFile] = &[
         content: NODE_CRYPTO_DTS,
     },
     DtsFile {
+        path: "node/dgram.d.ts",
+        specifier: Some("node:dgram"),
+        content: NODE_DGRAM_DTS,
+    },
+    DtsFile {
         path: "node/diagnostics_channel.d.ts",
         specifier: Some("node:diagnostics_channel"),
         content: NODE_DIAGNOSTICS_CHANNEL_DTS,
@@ -887,6 +900,36 @@ const V8_FILES: &[DtsFile] = &[
         path: "node/v8.d.ts",
         specifier: Some("node:v8"),
         content: NODE_V8_DTS,
+    },
+    DtsFile {
+        path: "node/vm.d.ts",
+        specifier: Some("node:vm"),
+        content: NODE_VM_DTS,
+    },
+    DtsFile {
+        path: "node/sys.d.ts",
+        specifier: Some("node:sys"),
+        content: NODE_SYS_DTS,
+    },
+    DtsFile {
+        path: "node/punycode.d.ts",
+        specifier: Some("node:punycode"),
+        content: NODE_PUNYCODE_DTS,
+    },
+    DtsFile {
+        path: "node/test.d.ts",
+        specifier: Some("node:test"),
+        content: NODE_TEST_DTS,
+    },
+    DtsFile {
+        path: "node/test/reporters.d.ts",
+        specifier: Some("node:test/reporters"),
+        content: NODE_TEST_REPORTERS_DTS,
+    },
+    DtsFile {
+        path: "node/sqlite.d.ts",
+        specifier: Some("node:sqlite"),
+        content: NODE_SQLITE_DTS,
     },
     DtsFile {
         path: "node/worker_threads.d.ts",
@@ -1142,6 +1185,11 @@ const LITE_FILES: &[DtsFile] = &[
         content: VAEL_SSH_DTS,
     },
     DtsFile {
+        path: "vael/stdio.d.ts",
+        specifier: Some("vael:stdio"),
+        content: VAEL_STDIO_DTS,
+    },
+    DtsFile {
         path: "vael/strings.d.ts",
         specifier: Some("vael:strings"),
         content: VAEL_STRINGS_DTS,
@@ -1267,9 +1315,24 @@ const LITE_FILES: &[DtsFile] = &[
         content: NODE_CRYPTO_DTS,
     },
     DtsFile {
+        path: "node/dgram.d.ts",
+        specifier: Some("node:dgram"),
+        content: NODE_DGRAM_DTS,
+    },
+    DtsFile {
         path: "node/diagnostics_channel.d.ts",
         specifier: Some("node:diagnostics_channel"),
         content: NODE_DIAGNOSTICS_CHANNEL_DTS,
+    },
+    DtsFile {
+        path: "node/dns.d.ts",
+        specifier: Some("node:dns"),
+        content: NODE_DNS_DTS,
+    },
+    DtsFile {
+        path: "node/dns/promises.d.ts",
+        specifier: Some("node:dns/promises"),
+        content: NODE_DNS_PROMISES_DTS,
     },
     DtsFile {
         path: "node/events.d.ts",
@@ -1287,9 +1350,29 @@ const LITE_FILES: &[DtsFile] = &[
         content: NODE_FS_PROMISES_DTS,
     },
     DtsFile {
+        path: "node/http.d.ts",
+        specifier: Some("node:http"),
+        content: NODE_HTTP_DTS,
+    },
+    DtsFile {
+        path: "node/http2.d.ts",
+        specifier: Some("node:http2"),
+        content: NODE_HTTP2_DTS,
+    },
+    DtsFile {
+        path: "node/https.d.ts",
+        specifier: Some("node:https"),
+        content: NODE_HTTPS_DTS,
+    },
+    DtsFile {
         path: "node/module.d.ts",
         specifier: Some("node:module"),
         content: NODE_MODULE_DTS,
+    },
+    DtsFile {
+        path: "node/net.d.ts",
+        specifier: Some("node:net"),
+        content: NODE_NET_DTS,
     },
     DtsFile {
         path: "node/os.d.ts",
@@ -1372,6 +1455,11 @@ const LITE_FILES: &[DtsFile] = &[
         content: NODE_TIMERS_PROMISES_DTS,
     },
     DtsFile {
+        path: "node/tls.d.ts",
+        specifier: Some("node:tls"),
+        content: NODE_TLS_DTS,
+    },
+    DtsFile {
         path: "node/tty.d.ts",
         specifier: Some("node:tty"),
         content: NODE_TTY_LITE_DTS,
@@ -1395,6 +1483,31 @@ const LITE_FILES: &[DtsFile] = &[
         path: "node/v8.d.ts",
         specifier: Some("node:v8"),
         content: NODE_V8_DTS,
+    },
+    DtsFile {
+        path: "node/vm.d.ts",
+        specifier: Some("node:vm"),
+        content: NODE_VM_DTS,
+    },
+    DtsFile {
+        path: "node/sys.d.ts",
+        specifier: Some("node:sys"),
+        content: NODE_SYS_DTS,
+    },
+    DtsFile {
+        path: "node/punycode.d.ts",
+        specifier: Some("node:punycode"),
+        content: NODE_PUNYCODE_DTS,
+    },
+    DtsFile {
+        path: "node/test.d.ts",
+        specifier: Some("node:test"),
+        content: NODE_TEST_DTS,
+    },
+    DtsFile {
+        path: "node/test/reporters.d.ts",
+        specifier: Some("node:test/reporters"),
+        content: NODE_TEST_REPORTERS_DTS,
     },
     DtsFile {
         path: "node/worker_threads.d.ts",
@@ -2222,7 +2335,14 @@ const SSH_EXPORTS: ModuleExports = ModuleExports {
 
 const STDIO_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:stdio",
-    exports: &["MAX_BYTES", "Readable", "Writable", "stdout", "stderr"],
+    exports: &[
+        "MAX_BYTES",
+        "Readable",
+        "Writable",
+        "stdin",
+        "stdout",
+        "stderr",
+    ],
     has_default: false,
 };
 
@@ -2954,6 +3074,9 @@ const NODE_CONSTANTS_EXPORTS: ModuleExports = ModuleExports {
         "RSA_PKCS1_PADDING",
         "RSA_PKCS1_OAEP_PADDING",
         "RSA_PKCS1_PSS_PADDING",
+        "RSA_PSS_SALTLEN_DIGEST",
+        "RSA_PSS_SALTLEN_MAX_SIGN",
+        "RSA_PSS_SALTLEN_AUTO",
         "POINT_CONVERSION_COMPRESSED",
         "POINT_CONVERSION_UNCOMPRESSED",
         "defaultCoreCipherList",
@@ -2991,6 +3114,9 @@ const NODE_CRYPTO_EXPORTS: ModuleExports = ModuleExports {
         "createPublicKey",
         "createSign",
         "createVerify",
+        "generateKeyPairSync",
+        "generateKeyPair",
+        "diffieHellman",
         "sign",
         "verify",
         "publicEncrypt",
@@ -3164,17 +3290,28 @@ const NODE_FS_EXPORTS: ModuleExports = ModuleExports {
         "openSync",
         "open",
         "readSync",
+        "read",
         "writeSync",
+        "write",
         "closeSync",
+        "close",
         "fstatSync",
+        "fstat",
         "fsyncSync",
+        "fsync",
         "ftruncateSync",
+        "ftruncate",
         "truncateSync",
+        "truncate",
         "accessSync",
         "symlinkSync",
+        "symlink",
         "readlinkSync",
+        "readlink",
         "chmodSync",
+        "chmod",
         "cpSync",
+        "cp",
         "createReadStream",
         "createWriteStream",
         "watch",
@@ -3310,6 +3447,12 @@ const NODE_MODULE_EXPORTS: ModuleExports = ModuleExports {
         "wrap",
         "wrapper",
     ],
+    has_default: true,
+};
+
+const NODE_DGRAM_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:dgram",
+    exports: &["Socket", "createSocket"],
     has_default: true,
 };
 
@@ -3634,7 +3777,7 @@ const NODE_TTY_EXPORTS: ModuleExports = ModuleExports {
 
 const NODE_TTY_LITE_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:tty",
-    exports: &["isatty"],
+    exports: &["WriteStream", "isatty"],
     has_default: true,
 };
 
@@ -3732,6 +3875,8 @@ const NODE_V8_EXPORTS: ModuleExports = ModuleExports {
         "startupSnapshot",
         "Serializer",
         "Deserializer",
+        "DefaultSerializer",
+        "DefaultDeserializer",
         "cachedDataVersionTag",
         "getHeapStatistics",
         "getHeapSpaceStatistics",
@@ -3743,6 +3888,64 @@ const NODE_V8_EXPORTS: ModuleExports = ModuleExports {
         "serialize",
         "deserialize",
     ],
+    has_default: true,
+};
+
+const NODE_VM_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:vm",
+    exports: &[
+        "Script",
+        "createScript",
+        "createContext",
+        "isContext",
+        "runInContext",
+        "runInNewContext",
+        "runInThisContext",
+        "compileFunction",
+        "constants",
+    ],
+    has_default: true,
+};
+
+const NODE_SYS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:sys",
+    ..NODE_UTIL_EXPORTS
+};
+const NODE_PUNYCODE_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:punycode",
+    exports: &[
+        "version",
+        "ucs2",
+        "encode",
+        "decode",
+        "toASCII",
+        "toUnicode",
+    ],
+    has_default: true,
+};
+const NODE_TEST_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:test",
+    exports: &[
+        "test",
+        "it",
+        "describe",
+        "suite",
+        "before",
+        "after",
+        "beforeEach",
+        "afterEach",
+        "mock",
+    ],
+    has_default: true,
+};
+const NODE_TEST_REPORTERS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:test/reporters",
+    exports: &["tap", "spec", "dot", "junit", "lcov"],
+    has_default: true,
+};
+const NODE_SQLITE_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:sqlite",
+    exports: &["DatabaseSync", "StatementSync", "constants", "backup"],
     has_default: true,
 };
 
@@ -3910,6 +4113,7 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_CONSOLE_EXPORTS,
     NODE_CONSTANTS_EXPORTS,
     NODE_CRYPTO_EXPORTS,
+    NODE_DGRAM_EXPORTS,
     NODE_DIAGNOSTICS_CHANNEL_EXPORTS,
     NODE_DNS_EXPORTS,
     NODE_DNS_PROMISES_EXPORTS,
@@ -3943,6 +4147,12 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_UTIL_EXPORTS,
     NODE_UTIL_TYPES_EXPORTS,
     NODE_V8_EXPORTS,
+    NODE_VM_EXPORTS,
+    NODE_SYS_EXPORTS,
+    NODE_PUNYCODE_EXPORTS,
+    NODE_TEST_EXPORTS,
+    NODE_TEST_REPORTERS_EXPORTS,
+    NODE_SQLITE_EXPORTS,
     NODE_WORKER_THREADS_EXPORTS,
     NODE_ZLIB_EXPORTS,
 ];
@@ -3994,6 +4204,7 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     RESULTS_EXPORTS,
     SLICES_EXPORTS,
     SSH_EXPORTS,
+    STDIO_EXPORTS,
     STRINGS_EXPORTS,
     TEMPLATE_EXPORTS,
     TEST_EXPORTS,
@@ -4019,11 +4230,18 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_CONSOLE_EXPORTS,
     NODE_CONSTANTS_EXPORTS,
     NODE_CRYPTO_EXPORTS,
+    NODE_DGRAM_EXPORTS,
     NODE_DIAGNOSTICS_CHANNEL_EXPORTS,
+    NODE_DNS_EXPORTS,
+    NODE_DNS_PROMISES_EXPORTS,
     NODE_EVENTS_EXPORTS,
     NODE_FS_EXPORTS,
     NODE_FS_PROMISES_EXPORTS,
+    NODE_HTTP_EXPORTS,
+    NODE_HTTP2_EXPORTS,
+    NODE_HTTPS_EXPORTS,
     NODE_MODULE_EXPORTS,
+    NODE_NET_EXPORTS,
     NODE_OS_EXPORTS,
     NODE_PATH_EXPORTS,
     NODE_PATH_POSIX_EXPORTS,
@@ -4040,11 +4258,17 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_STRING_DECODER_EXPORTS,
     NODE_TIMERS_EXPORTS,
     NODE_TIMERS_PROMISES_EXPORTS,
+    NODE_TLS_EXPORTS,
     NODE_TTY_LITE_EXPORTS,
     NODE_URL_EXPORTS,
     NODE_UTIL_EXPORTS,
     NODE_UTIL_TYPES_EXPORTS,
     NODE_V8_EXPORTS,
+    NODE_VM_EXPORTS,
+    NODE_SYS_EXPORTS,
+    NODE_PUNYCODE_EXPORTS,
+    NODE_TEST_EXPORTS,
+    NODE_TEST_REPORTERS_EXPORTS,
     NODE_WORKER_THREADS_EXPORTS,
     NODE_ZLIB_EXPORTS,
 ];

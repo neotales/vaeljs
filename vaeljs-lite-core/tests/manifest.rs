@@ -198,7 +198,7 @@ fn resolves_manifest_targets_rejects_remote_and_preserves_builtins() {
         .expect("vael:os and VAEL:os succeed");
 
     // `node:fs` must use the built-in (never `./fake-fs.js`), `node:fs/promises`
-    // must succeed under `node-compat`, while V8-only `node:net` and disabled
+    // must succeed under `node-compat`, while V8-only `node:sqlite` and disabled
     // `node-compat` stay rejected.
     #[cfg(feature = "node-compat")]
     {
@@ -246,11 +246,11 @@ fn resolves_manifest_targets_rejects_remote_and_preserves_builtins() {
         assert!(node_err.to_string().contains("node:"), "{node_err}");
     }
 
-    let unsupported_entry = write(dir.path(), "node_net.js", "import 'node:net';\n");
+    let unsupported_entry = write(dir.path(), "node_sqlite.js", "import 'node:sqlite';\n");
     let node_err = Runtime::with_import_resolver(resolver.clone())
         .expect("runtime")
         .run_file(&unsupported_entry)
-        .expect_err("node:net must fail on lite");
+        .expect_err("node:sqlite must fail on Lite");
     assert!(node_err.to_string().contains("node:"), "{node_err}");
 
     // Remote `https:`, `gh:`, `jsr:` targets fail closed without `Runtime::with_remote`,

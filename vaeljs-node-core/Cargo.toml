@@ -24,6 +24,29 @@ vaeljs-std = { workspace = true, features = ["crypto", "fs", "os"] }
 thiserror.workspace = true
 idna.workspace = true
 url.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+getrandom = { workspace = true, features = ["sys_rng"] }
+zeroize.workspace = true
+rsa = { version = "=0.10.0", features = ["pkcs1v15"] }
+p256 = { version = "=0.14.0", features = ["ecdh"] }
+p384 = { version = "=0.14.0", features = ["ecdh"] }
+p521 = { version = "=0.14.1", features = ["ecdh"] }
+ed25519-dalek = { version = "=3.0.0", features = ["pkcs8", "alloc"] }
+x25519-dalek = { version = "=3.0.0", features = ["static_secrets"] }
+pkcs8 = { version = "=0.11.0", features = ["pem"] }
+sec1 = { version = "=0.8.1", features = ["der"] }
+sha1 = { version = "=0.11.0", features = ["oid"] }
+sha2 = { workspace = true, features = ["oid"] }
+signature = "=3.0.0"
+aes = { version = "=0.9.4", features = ["zeroize"] }
+subtle = "=2.6.1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+socket2 = { version = "0.6.5", features = ["all"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["net"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -9,6 +9,11 @@ use std::fs;
 
 use vaeljs_core::Runtime;
 
+mod stdin_tests {
+    use vaeljs_core::{Runtime, RuntimeOptions};
+    include!("../../../tests/support/stdio.rs");
+}
+
 /// Runs a JavaScript module whose own assertions throw on failure.
 fn run_js(source: &str) {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -650,12 +655,29 @@ if (reader.remaining !== 0) throw new Error("remaining after the roundtrip");
 fn importing_an_unknown_name_from_stdio_fails_to_link() {
     let message = run_js_error(
         r#"
-import { stdin } from "vael:stdio";
-console.log(stdin);
+import { stdinp } from "vael:stdio";
+console.log(stdinp);
 "#,
     );
     assert!(
-        message.contains("stdin"),
+        message.contains("stdinp"),
         "the link error must name the missing export: {message}"
     );
+}
+
+#[test]
+fn stdio_exports_match_the_shared_inventory() {
+    let mut exports = vaeljs_builtins::stdio::EXPORTS.to_vec();
+    exports.sort_unstable();
+    run_js(&format!(
+        r#"
+import * as streams from "vael:stdio";
+const registry = Vael.getBuiltInModule("vael:stdio");
+const expected = "{}";
+for (const module of [streams, registry]) {{
+    if (Object.keys(module).sort().join(",") !== expected) throw new Error("stdio export drift");
+}}
+"#,
+        exports.join(","),
+    ));
 }

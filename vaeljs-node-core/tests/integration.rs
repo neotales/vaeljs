@@ -285,6 +285,7 @@ fn canonical_supported_and_bare_node_modules() {
         "node:url",
         "node:buffer",
         "node:crypto",
+        "node:dgram",
     ];
     for spec in expected {
         assert!(SUPPORTED_NODE_MODULES.contains(&spec));
@@ -300,8 +301,9 @@ fn canonical_supported_and_bare_node_modules() {
     assert!(!is_known_bare_node_module("./fs"));
     assert!(!is_known_bare_node_module("lodash"));
 
-    assert_eq!(SUPPORTED_NODE_MODULES.len(), 43);
-    assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 36);
+    assert_eq!(SUPPORTED_NODE_MODULES.len(), 50);
+    assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 49);
+
     for spec in [
         "node:diagnostics_channel",
         "node:perf_hooks",
@@ -311,6 +313,11 @@ fn canonical_supported_and_bare_node_modules() {
         "node:timers",
         "node:timers/promises",
         "node:fs/promises",
+        "node:dgram",
+        "node:punycode",
+        "node:sys",
+        "node:test",
+        "node:test/reporters",
     ] {
         assert!(is_supported_node_module(spec));
         assert!(is_supported_lite_node_module(spec));
@@ -325,8 +332,10 @@ fn canonical_supported_and_bare_node_modules() {
         "node:dns/promises",
     ] {
         assert!(is_supported_node_module(spec));
-        assert!(!is_supported_lite_node_module(spec));
+        assert!(is_supported_lite_node_module(spec));
     }
+    assert!(is_supported_node_module("node:sqlite"));
+    assert!(!is_supported_lite_node_module("node:sqlite"));
 }
 
 #[test]

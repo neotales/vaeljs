@@ -77,6 +77,14 @@
         return wrapper;
     }
 
+    // Return the exact registration so an async operation can undo its own
+    // listener on failure, even if the same callback was registered elsewhere.
+    function addTrackedOnce(emitter, eventName, listener) {
+        const wrapper = makeOnceWrapper(emitter, eventName, listener);
+        addListenerInternal(emitter, eventName, wrapper, false);
+        return wrapper;
+    }
+
     function handleRejectedListenerPromise(emitter, eventName, args, ret) {
         if (ret !== null && (typeof ret === "object" || typeof ret === "function") && typeof ret.then === "function") {
             ret.then(undefined, (err) => {
@@ -549,29 +557,7 @@
     EventEmitter.addAbortListener = addAbortListener;
     EventEmitter.listenerCount = listenerCountFn;
 
-    const eventsMod = {
-        EventEmitter,
-        errorMonitor,
-        captureRejectionSymbol,
-        once: onceEvent,
-        on: onEvent,
-        getEventListeners,
-        setMaxListeners,
-        addAbortListener,
-        listenerCount: listenerCountFn,
-    };
-    objectDefineProperty(eventsMod, "defaultMaxListeners", {
-        enumerable: true,
-        configurable: true,
-        get() { return defaultMaxListenersValue; },
-        set(val) { EventEmitter.defaultMaxListeners = val; },
-    });
-    objectDefineProperty(eventsMod, "captureRejections", {
-        enumerable: true,
-        configurable: true,
-        get() { return captureRejectionsValue; },
-        set(val) { EventEmitter.captureRejections = val; },
-    });
+    const eventsMod = EventEmitter;
 
     // -------------------------------------------------------------------------
     // node:process
@@ -702,10 +688,47 @@
         return n | 0;
     }
 
+    function computeTtyColorDepth(isTty, envArg) {
+        const env = envArg && typeof envArg === "object" ? envArg : processMod.env;
+        if (env.NO_COLOR !== undefined && env.NO_COLOR !== "") return 1;
+        if (env.FORCE_COLOR !== undefined) {
+            const fc = String(env.FORCE_COLOR).trim();
+            if (fc === "0" || fc === "false") return 1;
+            if (fc === "2") return 8;
+            if (fc === "3") return 24;
+            if (fc === "1" || fc === "true" || fc === "") return 4;
+        }
+        if (!isTty) return 1;
+        const colorterm = String(env.COLORTERM || "").toLowerCase();
+        if (colorterm === "truecolor" || colorterm === "24bit") return 24;
+        const term = String(env.TERM || "").toLowerCase();
+        if (term.includes("256color")) return 8;
+        if (term === "dumb") return 1;
+        return 4;
+    }
+
+    function ttyHasColors(countOrEnv, maybeEnv) {
+        let count = 16;
+        let env = maybeEnv;
+        if (typeof countOrEnv === "object" && countOrEnv !== null) {
+            env = countOrEnv;
+        } else if (countOrEnv !== undefined) {
+            count = Number(countOrEnv);
+        }
+        if (!numberIsFinite(count) || count < 2) {
+            throw makeNodeError(makeRangeError, "ERR_OUT_OF_RANGE", "count must be >= 2");
+        }
+        return 2 ** this.getColorDepth(env) >= count;
+    }
+
     function makeProcessWritableStream(fd, writeHostFn, isTTY) {
         const stream = new EventEmitter();
         stream.fd = fd;
         stream.isTTY = Boolean(isTTY);
+        if (isTTY) {
+            stream.getColorDepth = (env) => computeTtyColorDepth(true, env);
+            stream.hasColors = ttyHasColors;
+        }
         stream.writable = true;
         stream.write = (chunk, encodingOrCb, maybeCb) => {
             let enc = "utf8";
@@ -893,10 +916,10 @@
             debug: false,
             uv: false,
             ipv6: true,
-            tls_alpn: Boolean(isV8),
-            tls_sni: Boolean(isV8),
+            tls_alpn: typeof host.netTcpConnect === "function",
+            tls_sni: typeof host.netTcpConnect === "function",
             tls_ocsp: false,
-            tls: Boolean(isV8),
+            tls: typeof host.netTcpConnect === "function",
             openssl_is_boringssl: false,
             cached_builtins: false,
             require_module: true,
@@ -955,6 +978,7 @@
             return processEmitter.listenerCount(eventName, listener);
         },
     };
+    Object.defineProperty(processMod, Symbol.toStringTag, { value: "process", configurable: true });
     Object.defineProperty(processMod, "exitCode", {
         enumerable: true,
         configurable: false,

@@ -15,6 +15,8 @@
 //   ERR_REQUIRE_ASYNC_MODULE if that graph has top-level await. For "builtin",
 //   id is "node:...".
 // cjsHost.loadCjsSource(id) -> string   (UTF-8, capped at 16 MiB on the Rust side)
+// cjsHost.npmFilePath?(id) -> canonical virtual filename for npm CJS bindings.
+// Hosts without a virtual filesystem continue exposing the canonical URL.
 // cjsHost.canCreateRequire(filename, engineStack) ->
 //   { allowed: boolean, parentId?: string, dirname?: string }
 //   engineStack is the boot-captured Error stack getter's string, or null when
@@ -63,6 +65,8 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
     const NativeString = String;
     const NativeFunction = Function;
     const NativeSyntaxErrorProto = SyntaxError.prototype;
+    const jsonParse = JSON.parse;
+    const npmFilePath = objectHasOwn(cjsHost, "npmFilePath") ? cjsHost.npmFilePath : null;
     const NativeError = Error;
     const NativeProxy = Proxy;
     const NativeURL = typeof URL === "function" ? URL : undefined;
@@ -176,10 +180,10 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
 
     // Raise the engine slot before user code can shrink it. QuickJS defaults
     // the slot to 10, which can drop the caller under the internal prefix.
-    // QuickJS accessors write hidden slots that build_backtrace reads, so
-    // those setters are removed: a later assignment is an own property the
-    // walk rejects, and it cannot write the slot. V8 has no stack getter at
-    // boot and keeps its data property so the raised limit stays visible.
+    // QuickJS accessors write hidden slots that build_backtrace reads. Keep
+    // the raised limit visible as a data property: depd reads it before
+    // capturing its stack, but assignments must not change the engine slot
+    // used by the caller walk. V8 already exposes a data property.
     if (typeof bootLimitSet === "function") {
         try {
             applyIntrinsic(bootLimitSet, NativeError, [128]);
@@ -193,9 +197,14 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         try {
             delete NativeError.prepareStackTrace;
         } catch (_err) {}
-        try {
-            delete NativeError.stackTraceLimit;
-        } catch (_err) {}
+        if (typeof bootLimitGet === "function" && bootLimit.configurable) {
+            objectDefineProperty(NativeError, "stackTraceLimit", {
+                __proto__: null,
+                value: applyIntrinsic(bootLimitGet, NativeError, []),
+                writable: true,
+                configurable: true,
+            });
+        }
     }
 
     function readBoot(getter, target) {
@@ -312,6 +321,12 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         return slash <= 0 ? id : slice(id, 0, slash);
     }
 
+    function publicFilename(id) {
+        return npmFilePath !== null && startsWith(id, "npm://")
+            ? applyIntrinsic(npmFilePath, cjsHost, [id])
+            : id;
+    }
+
     // Cache scope for a module id. Every canonical npm id is
     // `npm://<host>/<name>/<version>/<ctx>/<rel>`; the scope is everything up
     // to and including `<ctx>`. Non-npm ids (the local CommonJS root) share a
@@ -323,9 +338,9 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
     // `Symbol.split` and `Array.prototype.slice` would run species
     // construction; a guest that replaces either one must not be able to change
     // which scope a record is filed under, nor make one hook observe the ids.
-    function instanceScope(id) {
-        if (typeof id !== "string" || !startsWith(id, "npm://")) return "local";
-        const rest = slice(id, "npm://".length);
+    function instanceScope(id, prefix = "npm://") {
+        if (typeof id !== "string" || !startsWith(id, prefix)) return "local";
+        const rest = slice(id, prefix.length);
         // The host is the first segment and must be non-empty.
         const hostEnd = indexOf(rest, "/");
         if (hostEnd <= 0) return null;
@@ -349,14 +364,21 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         );
     }
 
+    function cacheKeyScope(key) {
+        if (npmFilePath === null) return instanceScope(key);
+        if (typeof key === "string" && startsWith(key, "npm://")) return null;
+        return instanceScope(key, "/__vael_npm__/");
+    }
+
+    function stripBom(source) {
+        return charCodeAt(source, 0) === 0xfeff ? slice(source, 1) : source;
+    }
+
     function stripBomAndShebang(source) {
-        let text = source;
-        if (charCodeAt(text, 0) === 0xfeff) {
-            text = slice(text, 1);
-        }
+        const text = stripBom(source);
         if (startsWith(text, "#!")) {
             const nl = indexOf(text, "\n");
-            text = nl === -1 ? "" : slice(text, nl + 1);
+            return nl === -1 ? "" : slice(text, nl + 1);
         }
         return text;
     }
@@ -478,9 +500,9 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         );
     }
 
-    // Scope-isolated cache storage. Each record lives in the store for its own
-    // package instance, so even a caller that knows a foreign id can neither
-    // read another instance's record nor add one to its own view. An id that
+    // Scope-isolated cache storage, keyed by public filenames. Each record
+    // lives in the store for its own package instance, so even a caller that
+    // knows a foreign filename cannot access another instance's record. An id that
     // cannot be decomposed gets an uncached throwaway store and fails closed
     // for cycles.
     function cacheStoreFor(scope) {
@@ -508,27 +530,27 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         // reached, and the target's prototype cannot be replaced.
         const handler = objectCreate(null);
         handler.get = function get(target, prop) {
-            if (typeof prop !== "string" || instanceScope(prop) !== scope) return undefined;
+            if (typeof prop !== "string" || cacheKeyScope(prop) !== scope) return undefined;
             const stored = objectGetOwnPropertyDescriptor(target, prop);
             return stored === undefined ? undefined : stored.value;
         };
         handler.set = function set(target, prop, value) {
-            if (typeof prop !== "string" || instanceScope(prop) !== scope) return false;
+            if (typeof prop !== "string" || cacheKeyScope(prop) !== scope) return false;
             const stored = objectGetOwnPropertyDescriptor(target, prop);
             if (stored === undefined) return reflectDefineProperty(target, prop, dataDescriptor(value, true, true, true));
             if (!stored.writable) return false;
             return reflectDefineProperty(target, prop, dataDescriptor(value, stored.writable, stored.enumerable, stored.configurable));
         };
         handler.has = function has(target, prop) {
-            return typeof prop === "string" && instanceScope(prop) === scope && hasOwn(target, prop);
+            return typeof prop === "string" && cacheKeyScope(prop) === scope && hasOwn(target, prop);
         };
         handler.deleteProperty = function deleteProperty(target, prop) {
-            if (typeof prop !== "string" || instanceScope(prop) !== scope) return true;
+            if (typeof prop !== "string" || cacheKeyScope(prop) !== scope) return true;
             if (hasOwn(target, prop)) delete target[prop];
             return true;
         };
         handler.defineProperty = function defineProperty(target, prop, descriptor) {
-            if (typeof prop !== "string" || instanceScope(prop) !== scope) return false;
+            if (typeof prop !== "string" || cacheKeyScope(prop) !== scope) return false;
             if (descriptor === null || typeof descriptor !== "object"
                 || hasOwn(descriptor, "get") || hasOwn(descriptor, "set")) return false;
             const clean = objectCreate(null);
@@ -542,7 +564,7 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
             const keys = applyIntrinsic(reflectOwnKeys, undefined, [target]);
             const scoped = [];
             for (let i = 0; i < keys.length; i += 1) {
-                if (instanceScope(keys[i]) === scope) {
+                if (cacheKeyScope(keys[i]) === scope) {
                     // Define the element instead of assigning at the index: an
                     // inherited numeric setter on `Array.prototype` would
                     // otherwise intercept the key and leave this list empty.
@@ -552,7 +574,7 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
             return scoped;
         };
         handler.getOwnPropertyDescriptor = function getOwnPropertyDescriptor(target, prop) {
-            if (typeof prop !== "string" || instanceScope(prop) !== scope || !hasOwn(target, prop)) {
+            if (typeof prop !== "string" || cacheKeyScope(prop) !== scope || !hasOwn(target, prop)) {
                 return undefined;
             }
             const stored = objectGetOwnPropertyDescriptor(target, prop);
@@ -593,7 +615,11 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         const parentScope = isRoot ? null : instanceScope(parentId);
         function resolveTarget(specifier) {
             if (isRoot) {
-                const id = startsWith(specifier, "node:") ? specifier : "node:" + specifier;
+                const prefixed = startsWith(specifier, "node:");
+                if (!prefixed && (specifier === "sqlite" || specifier === "test" || specifier === "test/reporters")) {
+                    throw makeError("ERR_MODULE_NOT_FOUND", "built-in module requires the node: prefix");
+                }
+                const id = prefixed ? specifier : "node:" + specifier;
                 // Resolve the authorized builtin exactly once. The value travels
                 // with the result so require() does not look it up a second time.
                 const value = builtinModule(id);
@@ -650,7 +676,7 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
             if (!resolved || typeof resolved.id !== "string") {
                 throw makeError("ERR_INVALID_ARG_VALUE", "cjsHost.resolveCjs returned an invalid result");
             }
-            return resolved.id;
+            return publicFilename(resolved.id);
         };
         defineDataProp(require, "resolve", resolve);
         defineDataProp(resolve, "paths", function paths() { return []; });
@@ -672,22 +698,23 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
     }
 
     function loadJson(id, dirname) {
+        const filename = publicFilename(id);
         const store = cacheStoreFor(instanceScope(id));
-        if (hasOwn(store, id)) return store[id].exports;
+        if (hasOwn(store, filename)) return store[filename].exports;
         const source = cjsHost.loadCjsSource(id);
         if (typeof source !== "string") {
             throw makeError("ERR_INVALID_ARG_TYPE", "cjsHost.loadCjsSource must return a string");
         }
-        const parsed = JSON.parse(stripBomAndShebang(source));
+        const parsed = jsonParse(stripBom(source));
         const entry = objectCreate(null);
         defineDataProp(entry, "exports", parsed);
-        defineDataProp(entry, "id", id);
-        defineDataProp(entry, "filename", id);
-        defineDataProp(entry, "path", dirname || dirnameOf(id));
+        defineDataProp(entry, "id", filename);
+        defineDataProp(entry, "filename", filename);
+        defineDataProp(entry, "path", (filename === id && dirname) || dirnameOf(filename));
         defineDataProp(entry, "loaded", true);
         defineDataProp(entry, "children", []);
         defineDataProp(entry, "paths", []);
-        defineDataProp(store, id, entry);
+        defineDataProp(store, filename, entry);
         return parsed;
     }
 
@@ -699,8 +726,9 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
     }
 
     function loadEsm(id) {
+        const filename = publicFilename(id);
         const store = cacheStoreFor(instanceScope(id));
-        const cached = hasOwn(store, id) ? store[id] : undefined;
+        const cached = hasOwn(store, filename) ? store[filename] : undefined;
         if (cached) {
             if (cached.evaluating) {
                 throw makeError(
@@ -720,13 +748,13 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         defineDataProp(entry, "exports", undefined);
         defineDataProp(entry, "ns", null);
         defineDataProp(entry, "evaluating", true);
-        defineDataProp(entry, "id", id);
-        defineDataProp(entry, "filename", id);
-        defineDataProp(entry, "path", dirnameOf(id));
+        defineDataProp(entry, "id", filename);
+        defineDataProp(entry, "filename", filename);
+        defineDataProp(entry, "path", dirnameOf(filename));
         defineDataProp(entry, "loaded", false);
         defineDataProp(entry, "children", []);
         defineDataProp(entry, "paths", []);
-        defineDataProp(store, id, entry);
+        defineDataProp(store, filename, entry);
         try {
             const ns = cjsHost.requireEsm(id);
             entry.ns = ns;
@@ -736,31 +764,32 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
             entry.exports = value;
             return value;
         } catch (err) {
-            delete store[id];
+            delete store[filename];
             throw err;
         }
     }
 
     function loadCjs(id, dirname, parentModule, parentScope) {
-        const store = cacheStoreFor(instanceScope(id));
+        const filename = publicFilename(id);
+        const targetScope = instanceScope(id);
+        const store = cacheStoreFor(targetScope);
         // Node cycle rule: a re-entrant require returns the partial exports
         // and does not consume another depth slot.
-        if (hasOwn(store, id)) return store[id].exports;
+        if (hasOwn(store, filename)) return store[filename].exports;
         if (depth >= MAX_REQUIRE_DEPTH) {
             throw makeError(
                 "ERR_REQUIRE_DEPTH",
                 "require() exceeded maximum depth of " + MAX_REQUIRE_DEPTH,
             );
         }
-        const dir = dirname || dirnameOf(id);
-        const targetScope = instanceScope(id);
+        const dir = (filename === id && dirname) || dirnameOf(filename);
         const sameParent = parentModule && parentScope !== null && parentScope === targetScope ? parentModule : null;
         const nodeModule = builtinModule("node:module");
         const entryProto = typeof nodeModule === "function" && nodeModule.prototype ? nodeModule.prototype : null;
         const entry = objectCreate(entryProto);
         defineDataProp(entry, "exports", objectCreate(null));
-        defineDataProp(entry, "id", id);
-        defineDataProp(entry, "filename", id);
+        defineDataProp(entry, "id", filename);
+        defineDataProp(entry, "filename", filename);
         defineDataProp(entry, "path", dir);
         defineDataProp(entry, "loaded", false);
         defineDataProp(entry, "children", []);
@@ -769,7 +798,7 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         defineDataProp(entry, "require", null);
         const childRequire = makeRequire(id, entry);
         defineDataProp(entry, "require", childRequire);
-        defineDataProp(store, id, entry);
+        defineDataProp(store, filename, entry);
         const parentChildren = sameParent && hasOwn(sameParent, "children") ? sameParent.children : undefined;
         if (parentChildren) {
             // Do not hand a package a foreign instance's module record: it
@@ -804,7 +833,7 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
                 entry.exports,
                 childRequire,
                 entry,
-                id,
+                filename,
                 dir,
             ];
             if (compiled.strict) {
@@ -821,7 +850,7 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
             entry.loaded = true;
             return entry.exports;
         } catch (err) {
-            delete store[id];
+            delete store[filename];
             throw err;
         } finally {
             depth -= 1;
@@ -864,7 +893,9 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
                 "requireNpm URL was not minted by this loader",
             );
         }
-        return loadCjs(url, gate.dirname || dirnameOf(url), null, null);
+        const dirname = gate.dirname || dirnameOf(url);
+        if (slice(url, -5) === ".json") return loadJson(url, dirname);
+        return loadCjs(url, dirname, null, null);
     }
 
     function createRequireForParent(filename) {
@@ -872,9 +903,10 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
         return makeRequire(gate.parentId, null);
     }
 
-    function runLocalCjsFile(absPath) {
-        const gate = gateOrThrow(absPath);
-        return loadCjs(gate.parentId, gate.dirname, null, null);
+    // Called only through the private runtime handle, with a canonical
+    // entry already authorized by the host's confined-root check.
+    function runLocalCjsFile(id, dirname) {
+        return loadCjs(id, dirname, null, null);
     }
 
     return {

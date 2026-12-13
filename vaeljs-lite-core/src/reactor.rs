@@ -11,6 +11,8 @@
 use std::cmp::Reverse;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::{BinaryHeap, HashMap, VecDeque};
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+use std::rc::Rc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
@@ -1089,6 +1091,13 @@ pub(crate) struct HostReactor {
     streams: HashMap<OpId, StreamEntry>,
     #[cfg(not(target_arch = "wasm32"))]
     workers: Option<WorkerPool>,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    pub(crate) dgram: crate::node_dgram::DgramState,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    pub(super) net: Option<Rc<crate::node_net_tls_dns::NetRuntime>>,
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    pub(super) net_ids: Arc<std::sync::atomic::AtomicU32>,
+
     #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
     embedder_tokio: Option<tokio::runtime::Handle>,
     #[cfg(all(feature = "tokio-reactor", not(target_arch = "wasm32")))]
@@ -1134,6 +1143,13 @@ impl HostReactor {
             in_flight_cancels: HashMap::new(),
             streams: HashMap::new(),
             workers: None,
+            #[cfg(feature = "node-compat")]
+            dgram: crate::node_dgram::DgramState::default(),
+            #[cfg(feature = "node-compat")]
+            net: None,
+            #[cfg(feature = "node-compat")]
+            net_ids: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+
             #[cfg(feature = "tokio-reactor")]
             embedder_tokio: None,
             #[cfg(feature = "tokio-reactor")]
@@ -1608,7 +1624,7 @@ impl HostReactor {
     }
 
     /// Returns the number of currently pending async JS promises.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(all(any(test, feature = "node-compat"), not(target_arch = "wasm32")))]
     #[allow(dead_code)]
     pub(crate) fn pending_promises_len(&self) -> usize {
         self.pending_promises.len()
@@ -1620,7 +1636,13 @@ impl HostReactor {
     pub(crate) fn shutdown_and_clear(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            #[cfg(feature = "node-compat")]
+            self.dgram.clear();
             self.cancel_all();
+            #[cfg(feature = "node-compat")]
+            if let Some(net) = self.net.take() {
+                net.shutdown();
+            }
             self.completions.close_and_clear();
             if let Some(mut pool) = self.workers.take() {
                 pool.shutdown();
@@ -1638,7 +1660,13 @@ impl HostReactor {
     pub(crate) fn clear_roots_between_runs(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            #[cfg(feature = "node-compat")]
+            self.dgram.clear();
             self.cancel_all();
+            #[cfg(feature = "node-compat")]
+            if let Some(net) = self.net.take() {
+                net.shutdown();
+            }
             self.completions.clear_deadline_callbacks();
             let _ = self.completions.pop_all();
             self.pending_promises.clear();
@@ -1653,6 +1681,10 @@ impl HostReactor {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for HostReactor {
     fn drop(&mut self) {
+        #[cfg(feature = "node-compat")]
+        if let Some(net) = self.net.take() {
+            net.shutdown();
+        }
         self.completions.close_and_clear();
     }
 }

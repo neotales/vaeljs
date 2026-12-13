@@ -18,6 +18,11 @@ All module features are opt-in (`default = []`). Enable only the `vael:*` built-
 
 ## What you can do 🔧
 
+**Share native Web encoders and WebCrypto across engines (`web-intrinsics`).**
+The private realm installer accepts text conversion and cryptography operations
+from the engine. Node-compatible hosts can inject extended cryptography without
+changing the `crypto` singleton or the text constructors in that realm.
+
 **Run pure-Rust built-in logic (`chars`, `os`, `strings`, `uuid` features).** Classify Unicode 16.0 scalars, fold and trim UTF-16 code units, read normalized target metadata, and generate CSPRNG-backed RFC 9562 UUIDs without JS engine or I/O dependencies.
 
 ```rust
@@ -95,7 +100,7 @@ In both engines, the registry entry and the ES module exports share function and
 ### Runtime selection & cross-engine surface
 
 * `vaeljs-core` enables `assert`, `console`, `os`, `path`, `test`, and `uuid` unconditionally and `ansi`, `chars`, `concurrency`, `db`, `error`, `fmt`, `resilience`, `results`, `slices`, and `strings` in its default feature set.
-* `vaeljs-lite-core` enables `vael-ansi`, `vael-assert`, `vael-chars`, `vael-concurrency`, `vael-console`, `vael-error`, `vael-fmt`, `vael-os`, `vael-path`, `vael-resilience`, `vael-results`, `vael-slices`, `vael-strings`, `vael-test`, and `vael-uuid` in its default feature set (`vaeljs-builtins/db` is opt-in via `vael-db`..`vael-db-all` on non-`wasm32` targets); `--no-default-features` removes the `vaeljs-builtins` dependency (and transitive `getrandom`/`uuid`), registry entries, loader entries, and introspection entries. `vaeljs-playground-wasm` enables all 15 non-DB `vaeljs-builtins` features alongside Wasm-compatible `vaeljs-std` features (`32 vael:*` modules total).
+* `vaeljs-lite-core` enables `vael-ansi`, `vael-assert`, `vael-chars`, `vael-concurrency`, `vael-console`, `vael-error`, `vael-fmt`, `vael-os`, `vael-path`, `vael-resilience`, `vael-results`, `vael-slices`, `vael-stdio`, `vael-strings`, `vael-test`, and `vael-uuid` in its default native feature set (`vaeljs-builtins/db` is opt-in via `vael-db`..`vael-db-all`); `--no-default-features` removes those modules and transitive dependencies such as `getrandom` and `uuid` but keeps the dependency-free `web-intrinsics` feature for text codecs. `vaeljs-playground-wasm` enables 15 module features alongside Wasm-compatible `vaeljs-std` features (`32 vael:*` modules total).
 * `vaeljs-builtins` itself has no default module features.
 
 ### Module contracts

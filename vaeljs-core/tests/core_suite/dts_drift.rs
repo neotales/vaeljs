@@ -116,12 +116,13 @@ fn v8_runtime_exports_match_vaeljs_dts_one_to_one() {
     let js = format!(
         r#"
 import {{ writeTextFileSync as writeTextFile }} from "vael:fs";
+import processForDrift from "node:process";
 
 const reportPath = {report_path};
 const list = Vael.getBuiltInModulesList();
 const modules = [];
 
-for (const specifier of list) {{
+for (const specifier of list.filter((s) => s.startsWith("vael:"))) {{
     const reg = Vael.getBuiltInModule(specifier);
     if (reg === undefined) {{
         throw new Error(`Vael.getBuiltInModule(${{specifier}}) returned undefined`);
@@ -148,6 +149,7 @@ const nodeList = [
     "node:console",
     "node:constants",
     "node:crypto",
+    "node:dgram",
     "node:diagnostics_channel",
     "node:dns",
     "node:dns/promises",
@@ -181,15 +183,22 @@ const nodeList = [
     "node:util",
     "node:util/types",
     "node:v8",
+    "node:vm",
+    "node:sys",
+    "node:punycode",
+    "node:test",
+    "node:test/reporters",
+    ...(processForDrift.getBuiltinModule("node:sqlite") ? ["node:sqlite"] : []),
     "node:worker_threads",
     "node:zlib",
 ];
 const nodeModules = [];
 for (const specifier of nodeList) {{
-    if (Vael.getBuiltInModule(specifier) !== undefined) {{
-        throw new Error(`Vael.getBuiltInModule(${{specifier}}) must return undefined`);
-    }}
     const ns = await import(specifier);
+    const reg = Vael.getBuiltInModule(specifier);
+    if (reg === undefined || reg !== ns.default || reg !== processForDrift.getBuiltinModule(specifier)) {{
+        throw new Error(`Node registry identity mismatch for ${{specifier}}`);
+    }}
     const nsKeys = Object.keys(ns).sort();
     const hasDefault = Object.prototype.hasOwnProperty.call(ns, "default");
     nodeModules.push({{ specifier, nsKeys, hasDefault }});
@@ -264,14 +273,22 @@ writeTextFile(reportPath, JSON.stringify(report));
     let expected_node: Vec<_> = expected
         .iter()
         .zip(declared.iter())
-        .filter(|(exp, _)| exp.specifier.starts_with("node:"))
+        .filter(|(exp, _)| {
+            exp.specifier.starts_with("node:")
+                && (exp.specifier != "node:sqlite" || cfg!(feature = "vael-db"))
+        })
         .collect();
     let expected_vael_specs: Vec<&str> = expected_vael.iter().map(|(m, _)| m.specifier).collect();
     let declared_specs: Vec<&str> = declared.iter().map(|m| m.specifier.as_str()).collect();
     let observed_specs: Vec<&str> = observed.list.iter().map(String::as_str).collect();
+    let observed_vael_specs: Vec<_> = observed_specs
+        .iter()
+        .copied()
+        .filter(|s| s.starts_with("vael:"))
+        .collect();
 
     assert_eq!(
-        observed_specs, expected_vael_specs,
+        observed_vael_specs, expected_vael_specs,
         "Vael.getBuiltInModulesList() drifted from vaeljs_dts vael:* expected_exports(Profile::V8)"
     );
     assert_eq!(
@@ -285,9 +302,14 @@ writeTextFile(reportPath, JSON.stringify(report));
             "V8 globals.d.ts VaelBuiltInModuleMap missing `{spec}`"
         );
     }
-    assert!(
-        !globals.contains("\"node:"),
-        "V8 globals.d.ts VaelBuiltInModuleMap must remain vael:*-only"
+    assert_eq!(
+        observed_specs
+            .iter()
+            .copied()
+            .filter(|s| s.starts_with("node:"))
+            .collect::<BTreeSet<_>>(),
+        expected_node.iter().map(|(exp, _)| exp.specifier).collect(),
+        "V8 Node registry specifiers drifted from declarations"
     );
 
     // 3. Per-module 1:1 export parity across live ESM namespace, expected_exports,

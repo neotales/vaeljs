@@ -11,8 +11,8 @@ use rquickjs::{
 };
 use vaeljs_std::crypto::Zeroizing;
 use vaeljs_std::crypto::hash::{
-    DigestState, HashAlgorithm, HashError, HashErrorCode, MAX_HASH_INPUT_BYTES, MAX_HMAC_KEY_BYTES,
-    OutputEncoding, encode_digest,
+    DigestAlgorithm, HashAlgorithm, HashError, HashErrorCode, HmacAlgorithm, MAX_HASH_INPUT_BYTES,
+    MAX_HMAC_KEY_BYTES, OutputEncoding, encode_digest,
 };
 
 use super::{
@@ -100,10 +100,30 @@ pub(in crate::crypto) fn parse_hash_algorithm<'js>(
     code: &str,
     msg: &str,
 ) -> Result<HashAlgorithm> {
+    parse_algorithm(ctx, value, code, msg, HashAlgorithm::parse)
+}
+
+fn parse_algorithm<'js, A>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    code: &str,
+    msg: &str,
+    parse: impl FnOnce(&str) -> Option<A>,
+) -> Result<A> {
     let name = read_ascii_or_utf8_string(ctx, value, "algorithm must be a string", 16, |ctx| {
         throw_crypto_error(ctx, code, msg)
     })?;
-    HashAlgorithm::parse(&name).ok_or_else(|| throw_crypto_error(ctx, code, msg))
+    parse(&name).ok_or_else(|| throw_crypto_error(ctx, code, msg))
+}
+
+fn parse_hmac_algorithm<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> Result<HmacAlgorithm> {
+    parse_algorithm(
+        ctx,
+        value,
+        "VAEL_CRYPTO_ALGORITHM",
+        "unsupported hash algorithm",
+        HmacAlgorithm::parse,
+    )
 }
 
 fn parse_input_encoding<'js>(ctx: &Ctx<'js>, value: Option<&Value<'js>>) -> Result<()> {
@@ -172,12 +192,7 @@ pub(super) fn create_hmac<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<
             "createHmac takes exactly two arguments",
         ));
     }
-    let algorithm = parse_hash_algorithm(
-        &ctx,
-        &args.0[0],
-        "VAEL_CRYPTO_ALGORITHM",
-        "unsupported hash algorithm",
-    )?;
+    let algorithm = parse_hmac_algorithm(&ctx, &args.0[0])?;
     let key_val = &args.0[1];
     let key = if key_val.is_string() {
         read_utf8_bytes(
@@ -502,7 +517,7 @@ pub(super) fn hash_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<V
             ctx,
             reservation,
             move || -> std::result::Result<Zeroizing<Vec<u8>>, HashError> {
-                let mut state = DigestState::hash(algorithm);
+                let mut state = DigestAlgorithm::Hash(algorithm).start(&[])?;
                 state.update(&data)?;
                 let digest = Zeroizing::new(state.finalize());
                 Ok(Zeroizing::new(encode_digest(&digest, encoding)))
@@ -535,12 +550,7 @@ pub(super) fn hmac_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<V
             ));
         }
         let encoding = parse_output_encoding(ctx, args.0.get(3))?;
-        let algorithm = parse_hash_algorithm(
-            ctx,
-            &args.0[0],
-            "VAEL_CRYPTO_ALGORITHM",
-            "unsupported hash algorithm",
-        )?;
+        let algorithm = parse_hmac_algorithm(ctx, &args.0[0])?;
         let key_len = measure_hash_input_len(ctx, &args.0[1], MAX_HMAC_KEY_BYTES)?;
         let data_len = measure_hash_input_len(ctx, &args.0[2], MAX_HASH_INPUT_BYTES)?;
         let pending_bytes = key_len
@@ -557,7 +567,7 @@ pub(super) fn hmac_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<V
             ctx,
             reservation,
             move || -> std::result::Result<Zeroizing<Vec<u8>>, HashError> {
-                let mut state = DigestState::hmac(algorithm, &key)?;
+                let mut state = DigestAlgorithm::Hmac(algorithm).start(&key)?;
                 state.update(&data)?;
                 let digest = Zeroizing::new(state.finalize());
                 Ok(Zeroizing::new(encode_digest(&digest, encoding)))

@@ -1,9 +1,9 @@
     // -------------------------------------------------------------------------
-    // node:net (V8 only)
+    // node:net
     // -------------------------------------------------------------------------
     let netMod = null;
 
-    if (isV8) {
+    if (typeof host.netTcpConnect === "function") {
         let defaultAutoSelectFamily = true;
         let defaultAutoSelectFamilyAttemptTimeout = 250;
 
@@ -322,6 +322,7 @@
                         return;
                     }
                     this._socketId = socketId;
+                    if (this._unrefed) host.netSocketUnref?.(socketId);
                     this.connecting = false;
                     this._refreshAddresses();
                     if (this._noDelay !== undefined) {
@@ -370,11 +371,11 @@
             }
 
             _startReadLoop() {
-                if (this._readingLoopActive || this._socketId === null || this.destroyed) return;
+                if (this._tlsTransferring || this._readingLoopActive || this._socketId === null || this.destroyed) return;
                 this._readingLoopActive = true;
                 this._readingPaused = false;
                 const pump = () => {
-                    if (this.destroyed || this._socketId === null || this._readingPaused) {
+                    if (this.destroyed || this._tlsTransferring || this._socketId === null || this._readingPaused) {
                         this._readingLoopActive = false;
                         return;
                     }
@@ -387,21 +388,7 @@
                             }
                             if (chunk === null) {
                                 this._readingLoopActive = false;
-                                this.push(null);
-                                // Empty EOF on an unpaused socket (flowing === null, nothing
-                                // buffered) must end the readable side. Defer read() so
-                                // listeners attached in this turn — including from the
-                                // `readable` microtask push(null) just queued — still observe
-                                // `end`/`finish`/`close`. An explicit pause or buffered bytes
-                                // wait for read()/resume(). Re-check so a pause in between
-                                // does not force `end`, and so `end` cannot fire twice.
-                                if (this.readableFlowing === null && this.readableLength === 0) {
-                                    scheduleMicrotask(() => {
-                                        if (!this.destroyed && this.readableFlowing === null && this.readableLength === 0) {
-                                            this.read();
-                                        }
-                                    });
-                                }
+                                socketReadableEof(this);
                                 return;
                             }
                             if (chunk.length > 0) {
@@ -545,6 +532,7 @@
             }
 
             ref() {
+                this._unrefed = false;
                 if (this._socketId !== null && typeof host.netSocketRef === "function") {
                     host.netSocketRef(this._socketId);
                 }
@@ -552,6 +540,7 @@
             }
 
             unref() {
+                this._unrefed = true;
                 if (this._socketId !== null && typeof host.netSocketUnref === "function") {
                     host.netSocketUnref(this._socketId);
                 }
@@ -626,6 +615,7 @@
                 this._serverId = null;
                 this._listening = false;
                 this._closing = false;
+                this._listenToken = {};
                 this._connections = new Set();
                 this.maxConnections = undefined;
             }
@@ -638,16 +628,26 @@
                 const parsed = normalizeServerListenArgs(portOrOpts, hostOrCb, backlogOrCb, maybeCb);
                 if (parsed.cb) this.once("listening", parsed.cb);
                 this._closing = false;
+                const listenToken = this._listenToken = { callback: parsed.cb };
 
                 const onListening = (serverId) => {
+                    if (this._listenToken !== listenToken || this._closing) {
+                        host.netServerClose(serverId);
+                        return;
+                    }
                     this._serverId = serverId;
+                    if (this._unrefed) host.netServerUnref?.(serverId);
                     this._listening = true;
+                    listenToken.callback = null;
                     this.emit("listening");
-                    this._acceptLoop();
+                    this._acceptLoop(listenToken);
                 };
 
                 const onError = (err) => {
+                    if (this._listenToken !== listenToken || this._closing) return;
                     this._listening = false;
+                    if (listenToken.callback) this.removeListener("listening", listenToken.callback);
+                    listenToken.callback = null;
                     this.emit("error", err);
                 };
 
@@ -661,17 +661,19 @@
                 return this;
             }
 
-            _acceptLoop() {
-                if (this._serverId === null || this._closing) return;
-                host.netServerAccept(this._serverId).then(
+            _acceptLoop(listenToken) {
+                if (this._listenToken !== listenToken || this._serverId === null || this._closing) return;
+                const serverId = this._serverId;
+                host.netServerAccept(serverId).then(
                     bindAsyncContinuation((socketId) => {
-                        if (socketId === null || this._closing) {
-                            this._maybeEmitClose();
+                        if (socketId === null || this._closing || this._listenToken !== listenToken) {
+                            if (socketId !== null) host.netSocketDestroy(socketId);
+                            this._maybeEmitClose(listenToken);
                             return;
                         }
                         if (this.maxConnections !== undefined && this._connections.size >= this.maxConnections) {
                             host.netSocketDestroy(socketId);
-                            this._acceptLoop();
+                            this._acceptLoop(listenToken);
                             return;
                         }
                         const sock = new Socket({
@@ -692,7 +694,7 @@
                         // unwrapped connection listener that calls als.enterWith() must
                         // not stain the promise created for the following connection.
                         const continueAccept = bindAsyncContinuation(() => {
-                            this._acceptLoop();
+                            this._acceptLoop(listenToken);
                         });
                         continueAccept();
                         this.emit("connection", sock);
@@ -701,16 +703,18 @@
                         }
                     }),
                     bindAsyncContinuation((err) => {
-                        if (!this._closing) {
+                        if (!this._closing && this._listenToken === listenToken) {
                             this.emit("error", err);
                         }
-                        this._maybeEmitClose();
+                        this._maybeEmitClose(listenToken);
                     }),
                 );
             }
 
-            _maybeEmitClose() {
-                if (this._closing && this._connections.size === 0 && this._serverId === null) {
+            _maybeEmitClose(token = this._listenToken) {
+                if (token === this._listenToken && !token.closed && this._closing
+                    && this._connections.size === 0 && this._serverId === null) {
+                    token.closed = true;
                     this.emit("close");
                 }
             }
@@ -728,12 +732,21 @@
             }
 
             close(cb) {
+                const token = this._listenToken;
+                if (token.closed) {
+                    if (typeof cb === "function") scheduleMicrotask(() => {
+                        cb(makeNodeError(makeError, "ERR_SERVER_NOT_RUNNING", "Server is not running"));
+                    });
+                    return this;
+                }
                 if (typeof cb === "function") {
                     this.once("close", cb);
                 }
                 if (this._closing) return this;
                 this._closing = true;
                 this._listening = false;
+                if (token.callback) this.removeListener("listening", token.callback);
+                token.callback = null;
                 const id = this._serverId;
                 this._serverId = null;
                 if (id !== null) {
@@ -760,6 +773,7 @@
             }
 
             ref() {
+                this._unrefed = false;
                 if (this._serverId !== null && typeof host.netServerRef === "function") {
                     host.netServerRef(this._serverId);
                 }
@@ -767,6 +781,7 @@
             }
 
             unref() {
+                this._unrefed = true;
                 if (this._serverId !== null && typeof host.netServerUnref === "function") {
                     host.netServerUnref(this._serverId);
                 }

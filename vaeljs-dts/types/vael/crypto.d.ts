@@ -21,11 +21,14 @@
  */
 declare module "vael:crypto" {
   /**
-   * Supported SHA-2 hash and HMAC algorithms (case-insensitive).
+   * Supported SHA-2 hash algorithms (case-insensitive).
    *
    * @since 0.0.0-alpha.0
    */
   export type HashAlgorithm = "sha256" | "sha384" | "sha512" | (string & {});
+
+  /** HMAC algorithms. SHA-1 is available only for legacy MAC interoperability. */
+  export type HmacAlgorithm = "sha1" | HashAlgorithm;
 
   /**
    * Supported symmetric cipher algorithms (case-insensitive).
@@ -641,9 +644,9 @@ declare module "vael:crypto" {
   export function createHash(algorithm: HashAlgorithm): Hash;
 
   /**
-   * Create a synchronous incremental HMAC (`"sha256"`, `"sha384"`, or `"sha512"`).
+   * Create a synchronous incremental HMAC.
    *
-   * @param algorithm SHA-2 algorithm name (`"sha256"`, `"sha384"`, or `"sha512"`).
+   * @param algorithm HMAC algorithm (`"sha1"`, `"sha256"`, `"sha384"`, or `"sha512"`).
    * @param key Key bytes or UTF-8 string (max 1 MiB).
    * @returns Incremental `Hash` HMAC instance.
    * @throws {TypeError} on wrong argument types or arity.
@@ -657,7 +660,7 @@ declare module "vael:crypto" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function createHmac(algorithm: HashAlgorithm, key: Uint8Array | string): Hash;
+  export function createHmac(algorithm: HmacAlgorithm, key: Uint8Array | string): Hash;
 
   /**
    * Compute a one-shot SHA-2 digest on the bounded worker pool (max 64 pending
@@ -709,7 +712,7 @@ declare module "vael:crypto" {
    * Compute a one-shot HMAC digest on the bounded worker pool (max 64 pending
    * jobs / 64 MiB total).
    *
-   * @param algorithm SHA-2 algorithm name (`"sha256"`, `"sha384"`, or `"sha512"`).
+   * @param algorithm HMAC algorithm (`"sha1"`, `"sha256"`, `"sha384"`, or `"sha512"`).
    * @param key Key bytes or UTF-8 string (max 1 MiB).
    * @param data Input bytes or UTF-8 string (max 16 MiB).
    * @returns Promise resolving to raw HMAC digest bytes.
@@ -732,7 +735,7 @@ declare module "vael:crypto" {
    * @since 0.0.0-alpha.0
    */
   export function hmacAsync(
-    algorithm: HashAlgorithm,
+    algorithm: HmacAlgorithm,
     key: Uint8Array | string,
     data: Uint8Array | string,
   ): Promise<Uint8Array>;
@@ -740,7 +743,7 @@ declare module "vael:crypto" {
   /**
    * Compute a one-shot encoded HMAC digest string on the bounded worker pool.
    *
-   * @param algorithm SHA-2 algorithm name (`"sha256"`, `"sha384"`, or `"sha512"`).
+   * @param algorithm HMAC algorithm (`"sha1"`, `"sha256"`, `"sha384"`, or `"sha512"`).
    * @param key Key bytes or UTF-8 string (max 1 MiB).
    * @param data Input bytes or UTF-8 string (max 16 MiB).
    * @param encoding Output digest encoding.
@@ -750,7 +753,7 @@ declare module "vael:crypto" {
    * @since 0.0.0-alpha.0
    */
   export function hmacAsync(
-    algorithm: HashAlgorithm,
+    algorithm: HmacAlgorithm,
     key: Uint8Array | string,
     data: Uint8Array | string,
     encoding: DigestEncoding,

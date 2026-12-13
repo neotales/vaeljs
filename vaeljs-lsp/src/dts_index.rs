@@ -1,6 +1,6 @@
 //! Embedded TypeScript declaration index built from `vaeljs-dts`.
 //!
-//! Parses all V8 profile `.d.ts` files (`72` `vael:*` and `43` `node:*`
+//! Parses all V8 profile `.d.ts` files (`72` `vael:*` and `48` `node:*`
 //! modules) using `deno_ast` so hover, completions, diagnostics, and
 //! go-to-definition resolve 1:1 against the runtime declaration bundles.
 
@@ -645,8 +645,11 @@ mod tests {
         let vael_count = index.vael_specifiers().count();
         let node_count = index.node_specifiers().count();
         assert_eq!(vael_count, 72, "expected 72 V8 vael:* modules");
-        assert_eq!(node_count, 43, "expected 43 V8 node:* modules");
-        assert_eq!(index.modules().len(), 115);
+        assert_eq!(
+            node_count,
+            vaeljs_node_core::canonical::SUPPORTED_NODE_MODULES.len()
+        );
+        assert_eq!(index.modules().len(), vael_count + node_count);
 
         for expected in expected_exports(Profile::V8) {
             let mod_doc = index
@@ -683,6 +686,7 @@ mod tests {
         }
         assert!(index.module("node:constants").is_some());
         assert!(index.module("node:v8").is_some());
+        assert!(index.module("node:vm").is_some());
     }
 
     #[test]
@@ -701,8 +705,17 @@ mod tests {
     #[test]
     fn indexes_lite_profile_modules() {
         let index = DtsIndex::build(Profile::Lite);
-        assert_eq!(index.vael_specifiers().count(), 63);
-        assert_eq!(index.node_specifiers().count(), 36);
+        assert_eq!(index.vael_specifiers().count(), 64);
+        let supported = vaeljs_node_core::canonical::SUPPORTED_LITE_NODE_MODULES;
+        let node_set: BTreeSet<&str> = index.node_specifiers().collect();
+        assert_eq!(node_set, supported.iter().copied().collect());
+        let dgram = index
+            .module("node:dgram")
+            .expect("node:dgram indexed for Lite");
+        assert!(dgram.has_default);
+        assert!(dgram.symbols.contains_key("createSocket"));
+        assert!(dgram.symbols.contains_key("Socket"));
+        assert!(index.module("node:sqlite").is_none());
         assert!(index.module("vael:fs").is_some());
         assert!(index.module("vael:keepass").is_some());
         assert!(index.module("vael:html").is_some());
@@ -718,6 +731,7 @@ mod tests {
         assert!(index.module("node:timers/promises").is_some());
         assert!(index.module("node:constants").is_some());
         assert!(index.module("node:v8").is_some());
+        assert!(index.module("node:vm").is_some());
     }
 
     #[test]

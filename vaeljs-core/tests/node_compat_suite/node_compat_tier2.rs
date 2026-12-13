@@ -27,6 +27,55 @@ fn generate_localhost_cert() -> (String, String) {
     (certified.cert.pem(), certified.signing_key.serialize_pem())
 }
 
+#[test]
+fn http_upgrade_hands_off_the_raw_socket() {
+    run_js(include_str!(
+        "../../../tests/js/shared/node_http_upgrade.mjs"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn http_upgrade_preserves_pipelined_bytes_and_socket_ownership() {
+    run_js(include_str!(
+        "../../../tests/js/shared/node_http_upgrade_ownership.mjs"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn tty_supports_color_and_process_brand() {
+    for force_tty in [false, true] {
+        let mut runtime =
+            Runtime::with_options(RuntimeOptions::new().with_force_tty(force_tty)).unwrap();
+        let source = include_str!("../../../tests/js/shared/node_tty_supports_color.mjs");
+        runtime
+            .run_source(
+                "node-tty-supports-color.mjs",
+                &format!("{source}\ncheckTty({force_tty});"),
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn tty_supports_color_unicode_sets_on_v8() {
+    // supports-color v11 uses a literal with a hyphen outside a class.
+    // Lite checks the same pattern in its runtime integration tests.
+    run_js(
+        r#"
+        import assert from "node:assert/strict";
+        assert.ok(/-256(?:color)?$/iv.test("XTERM-256COLOR"));
+        assert.ok(new RegExp("-256(?:color)?$", "iv").test("xterm-256"));
+        assert.ok(/&&/v.test("&&"));
+        assert.throws(() => new RegExp("[-]", "v"), SyntaxError);
+        assert.throws(() => new RegExp("[!!]", "v"), SyntaxError);
+        assert.ok(/[\-]/v.test("-"));
+        "#,
+    )
+    .unwrap();
+}
+
 fn encode_dns_name(name: &str) -> Vec<u8> {
     let mut out = Vec::new();
     for label in name.trim_end_matches('.').split('.') {
@@ -1103,7 +1152,9 @@ await new Promise((resolve, reject) => {
 
 #[test]
 fn v8_node_tier2_remaining_modules_and_zero_global_leakage() {
-    let expected_builtin_modules = if cfg!(feature = "node-http2") { 43 } else { 42 };
+    let expected_builtin_modules = vaeljs_node_core::canonical::SUPPORTED_NODE_MODULES.len()
+        - usize::from(!cfg!(feature = "node-http2"))
+        - usize::from(!cfg!(feature = "vael-db"));
     let script = r#"
 import assert from "node:assert/strict";
 import {
@@ -1773,6 +1824,29 @@ assert.deepEqual(addrs, ["127.0.0.99"]);
     stop.store(true, Ordering::Relaxed);
     let _ = dns_handle.join();
     assert_eq!(res.expect("mtls & dns spoof test"), None);
+}
+
+fn tls_loopback_fixture(source: &str) -> String {
+    let (cert, key) = generate_localhost_cert();
+    format!(
+        "const cert = {}; const key = {};\n{source}",
+        serde_json::to_string(&cert).unwrap(),
+        serde_json::to_string(&key).unwrap(),
+    )
+}
+
+#[test]
+fn tls_upgrade_publishes_explicit_ref_before_starting_idle_reads() {
+    let script = tls_loopback_fixture(include_str!(
+        "../../../tests/fixtures/node-tls-upgrade-ref.mjs"
+    ));
+    assert_eq!(run_js(&script).expect("TLS upgrade ref"), None);
+}
+
+#[test]
+fn https_keep_alive_does_not_reuse_a_different_tls_policy() {
+    let script = tls_loopback_fixture(include_str!("../../../tests/fixtures/node-https-pool.mjs"));
+    assert_eq!(run_js(&script).expect("HTTPS policy isolation"), None);
 }
 
 #[test]
@@ -2701,7 +2775,7 @@ mod http2_tier2 {
         }
     }
 
-    fn h2_constants_and_fail_closed_script() -> &'static str {
+    fn h2_constants_and_listen_script() -> &'static str {
         r#"
 import assert from "node:assert/strict";
 import http2 from "node:http2";
@@ -2765,10 +2839,14 @@ assert.throws(() => http2.getUnpackedSettings(Buffer.from([0, 1])), /multiple of
 
 const httpServer = http2.createServer();
 assert.ok(httpServer instanceof http2.Http2Server);
-assert.throws(() => httpServer.listen(0), /not implemented/i);
+await new Promise((resolve, reject) => {
+    httpServer.once("error", reject);
+    httpServer.listen(0, "127.0.0.1", resolve);
+});
+assert.ok(httpServer.address().port > 0);
+await new Promise((resolve, reject) => httpServer.close(error => error ? reject(error) : resolve()));
 const secureServer = http2.createSecureServer({});
 assert.ok(secureServer instanceof http2.Http2SecureServer);
-assert.throws(() => secureServer.listen(0), /not implemented/i);
 assert.throws(() => http2.performServerHandshake(), /not implemented/i);
 
 assert.equal(typeof http2.Http2ServerRequest, "function");
@@ -2805,9 +2883,67 @@ headerSession.destroy();
     }
 
     #[test]
-    fn v8_node_http2_constants_settings_and_server_fail_closed() {
+    fn v8_node_http2_constants_settings_and_server_listen() {
         assert_eq!(
-            run_js(h2_constants_and_fail_closed_script()).expect("http2 constants test"),
+            run_js(h2_constants_and_listen_script()).expect("http2 constants test"),
+            None
+        );
+    }
+
+    const SERVER_SCRIPT: &str = include_str!("../../../tests/js/fixtures/node_http2_server.js");
+
+    #[test]
+    fn v8_node_http2_server_multiplexes_and_streams_h2c() {
+        assert_eq!(
+            run_js(&format!("{SERVER_SCRIPT}\nawait withDeadline(plaintext);"))
+                .expect("h2c server"),
+            None
+        );
+    }
+
+    #[test]
+    fn v8_node_http2_server_negotiates_h2_and_optional_http1() {
+        let (cert, key) = generate_localhost_cert();
+        let key = serde_json::to_string(&key).expect("key JSON");
+        let cert = serde_json::to_string(&cert).expect("cert JSON");
+        assert_eq!(
+            run_js(&format!(
+                "{SERVER_SCRIPT}\nawait withDeadline(phase => secure({key}, {cert}, phase));"
+            ))
+            .expect("TLS h2 server"),
+            None
+        );
+    }
+
+    #[test]
+    fn v8_node_http2_server_bounds_listeners_and_cancels_handshakes() {
+        assert_eq!(
+            run_js(&format!(
+                "{SERVER_SCRIPT}\nawait withDeadline(listenerLifecycle);"
+            ))
+            .expect("HTTP/2 server lifecycle"),
+            None
+        );
+    }
+
+    #[test]
+    fn v8_node_http2_server_stream_lifecycle_and_backpressure() {
+        assert_eq!(
+            run_js(&format!(
+                "{SERVER_SCRIPT}\nawait withDeadline(streamLifecycle);"
+            ))
+            .expect("HTTP/2 stream lifecycle"),
+            None
+        );
+    }
+
+    #[test]
+    fn v8_node_http1_server_bounds_and_aborts_request_bodies() {
+        assert_eq!(
+            run_js(&format!(
+                "{SERVER_SCRIPT}\nawait withDeadline(plaintextHttp1);"
+            ))
+            .expect("HTTP/1 request lifecycle"),
             None
         );
     }

@@ -5,9 +5,27 @@ use std::path::Path;
 
 use vaeljs_lite_core::Runtime;
 
+#[path = "node_compat_tier2/node_builtins.rs"]
+mod node_builtins;
+
 fn run(source: &str) -> Result<(), vaeljs_lite_core::Error> {
     let mut rt = Runtime::new()?;
     rt.run_source("node_compat_tier2_test.js", source)
+}
+
+#[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+#[test]
+fn http_upgrade_hands_off_the_raw_socket() {
+    run(include_str!("../../tests/js/shared/node_http_upgrade.mjs")).unwrap();
+}
+
+#[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+#[test]
+fn http_upgrade_preserves_pipelined_bytes_and_socket_ownership() {
+    run(include_str!(
+        "../../tests/js/shared/node_http_upgrade_ownership.mjs"
+    ))
+    .unwrap();
 }
 
 fn escape_js_str(path: &Path) -> String {
@@ -18,7 +36,7 @@ fn escape_js_str(path: &Path) -> String {
 }
 
 #[test]
-fn all_36_lite_modules_import_and_rejects_v8_only_tier2_and_globals() {
+fn all_lite_modules_import_and_rejects_v8_only_tier2_and_globals() {
     let timers_supported = if cfg!(feature = "timers") {
         r#"    "node:timers",
     "node:timers/promises","#
@@ -49,7 +67,7 @@ import perfDefault, {
     constants as perfConstants,
     performance,
 } from "node:perf_hooks";
-import ttyDefault, { isatty } from "node:tty";
+import ttyDefault, { isatty, WriteStream } from "node:tty";
 import modDefault, {
     builtinModules,
     createRequire,
@@ -88,7 +106,8 @@ strictEqual(perfDefault.monitorEventLoopDelay, undefined);
 strictEqual(typeof isatty, "function");
 strictEqual(ttyDefault.isatty, isatty);
 strictEqual(ttyDefault.ReadStream, undefined);
-strictEqual(ttyDefault.WriteStream, undefined);
+strictEqual(typeof WriteStream, "function");
+strictEqual(ttyDefault.WriteStream, WriteStream);
 
 ok(Array.isArray(builtinModules));
 strictEqual(Object.isFrozen(builtinModules), true);
@@ -127,7 +146,7 @@ strictEqual(typeof globalThis.ReadableStream, "function");
 strictEqual(typeof globalThis.TextEncoder, "function");
 strictEqual(typeof globalThis.crypto, "object");
 
-// Dynamic import of all Lite-supported node:* modules (36 with `timers`, 34 without)
+// Dynamic import of all Lite-supported node:* modules.
 const supported = [
     "node:assert",
     "node:assert/strict",
@@ -137,6 +156,10 @@ const supported = [
     "node:console",
     "node:constants",
     "node:v8",
+    "node:sys",
+    "node:punycode",
+    "node:test",
+    "node:test/reporters",
     "node:crypto",
     "node:diagnostics_channel",
     "node:events",
@@ -164,6 +187,14 @@ __TIMERS_SUPPORTED__
     "node:util/types",
     "node:worker_threads",
     "node:zlib",
+    "node:net",
+    "node:tls",
+    "node:http",
+    "node:http2",
+    "node:https",
+    "node:dgram",
+    "node:dns",
+    "node:dns/promises",
 ];
 for (const spec of supported) {
     const ns = await import(spec);
@@ -174,13 +205,7 @@ for (const spec of supported) {
 
 // V8-only Tier 2 modules (and feature-disabled timers) must be rejected on Lite
 for (const v8Only of [
-    "node:net",
-    "node:tls",
-    "node:http",
-    "node:http2",
-    "node:https",
-    "node:dns",
-    "node:dns/promises",
+    "node:sqlite",
 __TIMERS_REJECTED__
 ]) {
     let loaded = false;
@@ -324,7 +349,8 @@ fn node_module_exports_and_find_package_json() {
     let expected_pkg = escape_js_str(&pkg_json);
     let entry_str = escape_js_str(&entry_file);
 
-    let expected_builtin_count = if cfg!(feature = "timers") { 36 } else { 34 };
+    let expected_builtin_count = vaeljs_node_core::canonical::SUPPORTED_LITE_NODE_MODULES.len()
+        - 2 * usize::from(!cfg!(feature = "timers"));
     let expected_builtins = if cfg!(feature = "timers") {
         r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "async_hooks", "readline", "readline/promises", "timers", "timers/promises", "tty", "module", "v8", "worker_threads"]"#
     } else {
@@ -351,7 +377,7 @@ strictEqual(builtinModules.length, {expected_builtin_count});
 for (const expected of {expected_builtins}) {{
     ok(builtinModules.includes(expected), `missing ${{expected}}`);
 }}
-for (const v8Only of ["http", "https", "net", "tls", "dns"{rejected_timers}]) {{
+for (const v8Only of ["node:sqlite"{rejected_timers}]) {{
     strictEqual(builtinModules.includes(v8Only), false, `Lite must not list ${{v8Only}}`);
 }}
 
@@ -360,8 +386,11 @@ strictEqual(isBuiltin("diagnostics_channel"), true);
 strictEqual(isBuiltin("perf_hooks"), true);
 strictEqual(isBuiltin("tty"), true);
 strictEqual(isBuiltin("module"), true);
-strictEqual(isBuiltin("node:http"), false);
-strictEqual(isBuiltin("http"), false);
+for (const name of ["net", "tls", "dns", "dns/promises", "http", "https", "http2"]) {{
+    ok(builtinModules.includes(name));
+    strictEqual(isBuiltin(name), true);
+    strictEqual(isBuiltin("node:" + name), true);
+}}
 strictEqual(isBuiltin("not-a-module"), false);
 
 throws(() => createRequire("{entry_str}"), (err) => err && err.code === "ERR_UNSUPPORTED");

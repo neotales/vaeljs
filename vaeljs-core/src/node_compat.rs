@@ -3,8 +3,7 @@
 //! All pure logic resides in [`vaeljs_node_core`]; this module provides the
 //! `deno_core` ops (synchronous and Tokio `spawn_blocking` / `time::sleep` async
 //! ops), evaluates [`vaeljs_node_core::NODE_COMPAT_FACTORY_SOURCE`], and eagerly
-//! registers and evaluates all 39 canonical `node:*` ESM facades in the V8
-//! module map.
+//! registers the canonical `node:*` ESM facades in the V8 module map.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -20,6 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use std::time::{Duration, SystemTime};
 
+use crate::node_vm::{op_node_vm_check, op_node_vm_compile_function, op_node_vm_run};
 use deno_core::ExternalOpsTracker;
 use deno_core::FastStaticString;
 use deno_core::JsBuffer;
@@ -35,9 +35,12 @@ use deno_error::AdditionalProperties;
 use deno_error::JsErrorClass;
 use deno_error::PropertyValue;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
-#[cfg(all(feature = "vael-fetch", not(target_arch = "wasm32")))]
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+#[cfg(any(
+    feature = "npm",
+    all(feature = "vael-fetch", not(target_arch = "wasm32"))
+))]
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{Notify, Semaphore};
 use vaeljs_node_core::buffer::{
     Encoding, byte_length as buf_byte_length, decode as buf_decode, is_ascii as buf_is_ascii,
     is_utf8 as buf_is_utf8, try_encode as buf_try_encode,
@@ -50,7 +53,7 @@ use vaeljs_node_core::crypto::cipher::{
     MAX_OPEN_CIPHER_BYTES, SymmetricAlgorithm,
 };
 use vaeljs_node_core::crypto::envelope::{EnvelopeErrorCode, random_bytes, random_int};
-use vaeljs_node_core::crypto::hash::{DigestState, HashAlgorithm, MAX_OPEN_DIGESTS};
+use vaeljs_node_core::crypto::hash::{DigestState, HashAlgorithm, HmacAlgorithm, MAX_OPEN_DIGESTS};
 use vaeljs_node_core::crypto::hkdf::{HkdfError, HkdfErrorCode, hkdf as core_hkdf};
 use vaeljs_node_core::crypto::password::pbkdf2_zeroizing as core_pbkdf2_zeroizing;
 use vaeljs_node_core::crypto::scrypt::{
@@ -98,6 +101,12 @@ use vaeljs_std::fetch::{
 };
 use zeroize::Zeroizing;
 
+use crate::node_dgram::{
+    NodeDgramState, op_node_dgram_address, op_node_dgram_bind, op_node_dgram_close,
+    op_node_dgram_connect, op_node_dgram_create, op_node_dgram_disconnect, op_node_dgram_ip_family,
+    op_node_dgram_lookup, op_node_dgram_membership, op_node_dgram_option, op_node_dgram_recv,
+    op_node_dgram_send, op_node_dgram_try_send,
+};
 use crate::node_net_tls_dns::{
     NodeNetState, op_node_dns_get_servers, op_node_dns_lookup, op_node_dns_lookup_service,
     op_node_dns_udp_query, op_node_net_ip_in_range, op_node_net_ip_in_subnet, op_node_net_is_ip,
@@ -107,12 +116,19 @@ use crate::node_net_tls_dns::{
     op_node_net_socket_write, op_node_net_tcp_connect, op_node_net_tcp_listen,
     op_node_net_unix_connect, op_node_net_unix_listen, op_node_tls_accept, op_node_tls_close,
     op_node_tls_connect, op_node_tls_end, op_node_tls_get_alpn_protocol,
-    op_node_tls_get_peer_certificate, op_node_tls_get_protocol, op_node_tls_listen,
-    op_node_tls_read, op_node_tls_root_certificates, op_node_tls_server_address,
-    op_node_tls_server_close, op_node_tls_socket_address, op_node_tls_upgrade, op_node_tls_write,
-    op_node_tty_isatty,
+    op_node_tls_get_authorized, op_node_tls_get_peer_certificate, op_node_tls_get_protocol,
+    op_node_tls_listen, op_node_tls_read, op_node_tls_root_certificates,
+    op_node_tls_server_address, op_node_tls_server_close, op_node_tls_socket_address,
+    op_node_tls_upgrade, op_node_tls_write, op_node_tty_isatty,
 };
 use crate::runtime::ProcessExitState;
+
+mod clone;
+mod heap;
+#[cfg(feature = "vael-db")]
+pub(crate) mod sqlite;
+use clone::{op_node_v8_clone, op_node_v8_reader, op_node_v8_writer};
+use heap::{op_node_v8_code, op_node_v8_heap, op_node_v8_spaces};
 
 const MAX_CHILD_ARGS: usize = 4096;
 const MAX_CHILD_ENV: usize = 4096;
@@ -137,14 +153,18 @@ struct NodeProcessState {
 }
 
 #[derive(Debug)]
-struct NodeOpError {
+pub(crate) struct NodeOpError {
     class: &'static str,
     code: Option<&'static str>,
     message: String,
 }
 
 impl NodeOpError {
-    fn new(class: &'static str, code: Option<&'static str>, message: impl Into<String>) -> Self {
+    pub(crate) fn new(
+        class: &'static str,
+        code: Option<&'static str>,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             class,
             code,
@@ -1180,6 +1200,30 @@ impl From<vaeljs_node_core::fs::FileInfo> for StatDto {
 }
 
 #[derive(Serialize)]
+struct AsyncFsResult<T>(T);
+
+impl<'s, T: Serialize> deno_core::ToV8<'s> for AsyncFsResult<T> {
+    type Error = NodeOpError;
+
+    fn to_v8<'i>(
+        self,
+        scope: &mut v8::PinScope<'s, 'i>,
+    ) -> Result<v8::Local<'s, v8::Value>, Self::Error> {
+        let failure =
+            || NodeOpError::new("Error", Some("EIO"), "cannot transfer filesystem result");
+        let value = deno_core::serde_v8::to_v8(scope, self).map_err(|_| failure())?;
+        let object = v8::Local::<v8::Object>::try_from(value).map_err(|_| failure())?;
+        let key = v8::String::new(scope, "then").ok_or_else(failure)?;
+        let undefined = v8::undefined(scope);
+        // A host promise must not assimilate an inherited guest `then`.
+        if object.create_data_property(scope, key.into(), undefined.into()) != Some(true) {
+            return Err(failure());
+        }
+        Ok(value)
+    }
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DirEntryDto {
     name: String,
@@ -2015,6 +2059,138 @@ fn op_node_url_domain_to_unicode<'s, 'i>(
 
 // ---------------------------------------------------------------------------
 // fs sync ops
+
+#[cfg(feature = "npm")]
+fn npm_fs_loader(state: &OpState) -> Result<&crate::npm_loader::NpmLoader, NodeOpError> {
+    state
+        .try_borrow::<Rc<crate::npm_loader::NpmLoader>>()
+        .map(Rc::as_ref)
+        .ok_or_else(|| npm_fs_error(vaeljs_npm::virtual_fs::VirtualFsError::NotFound))
+}
+
+#[cfg(feature = "npm")]
+fn npm_fs_error(error: vaeljs_npm::virtual_fs::VirtualFsError) -> NodeOpError {
+    NodeOpError::new("Error", Some(error.code()), error.to_string())
+}
+
+#[cfg(feature = "npm")]
+struct NpmReadBudget {
+    jobs: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+}
+
+#[cfg(feature = "npm")]
+impl Default for NpmReadBudget {
+    fn default() -> Self {
+        Self {
+            jobs: Arc::new(Semaphore::new(64)),
+            bytes: Arc::new(Semaphore::new(DEFAULT_MAX_FS_READ_BYTES as usize)),
+        }
+    }
+}
+
+#[cfg(feature = "npm")]
+impl NpmReadBudget {
+    fn reserve(&self, size: u64) -> Result<NpmReadReservation, NodeOpError> {
+        if size > DEFAULT_MAX_FS_READ_BYTES {
+            return Err(NodeOpError::new(
+                "Error",
+                Some("ERR_FS_FILE_TOO_LARGE"),
+                "npm virtual file exceeds the read limit",
+            ));
+        }
+        let exhausted =
+            |_| NodeOpError::new("Error", Some("EAGAIN"), "npm virtual read budget exceeded");
+        Ok(NpmReadReservation {
+            _job: Arc::clone(&self.jobs)
+                .try_acquire_owned()
+                .map_err(exhausted)?,
+            _bytes: Arc::clone(&self.bytes)
+                .try_acquire_many_owned(size as u32)
+                .map_err(exhausted)?,
+        })
+    }
+}
+
+#[cfg(feature = "npm")]
+struct NpmReadReservation {
+    _job: OwnedSemaphorePermit,
+    _bytes: OwnedSemaphorePermit,
+}
+
+#[cfg(feature = "npm")]
+struct NpmReadSnapshot {
+    bytes: Vec<u8>,
+    _reservation: NpmReadReservation,
+}
+
+#[cfg(feature = "npm")]
+impl<'s> deno_core::ToV8<'s> for NpmReadSnapshot {
+    type Error = NodeOpError;
+
+    fn to_v8<'i>(
+        self,
+        scope: &mut v8::PinScope<'s, 'i>,
+    ) -> Result<v8::Local<'s, v8::Value>, Self::Error> {
+        let len = self.bytes.len();
+        let store = v8::ArrayBuffer::new_backing_store_from_vec(self.bytes).make_shared();
+        let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+        let failure =
+            || NodeOpError::new("Error", Some("EIO"), "cannot transfer npm read snapshot");
+        let bytes = v8::Uint8Array::new(scope, buffer, 0, len).ok_or_else(failure)?;
+        let null = v8::null(scope);
+        let key = v8::String::new(scope, "bytes").ok_or_else(failure)?;
+        let object = v8::Object::with_prototype_and_properties(
+            scope,
+            null.into(),
+            &[key.into()],
+            &[bytes.into()],
+        );
+        Ok(object.into())
+    }
+}
+
+#[cfg(feature = "npm")]
+#[op2(fast)]
+fn op_node_fs_is_npm_path(#[string] path: &str) -> bool {
+    vaeljs_node_core::url::npm_fs_path(path).is_some()
+}
+
+#[cfg(feature = "npm")]
+#[op2]
+#[buffer]
+fn op_node_fs_npm_read(state: &OpState, #[string] path: &str) -> Result<Vec<u8>, NodeOpError> {
+    npm_fs_loader(state)?
+        .with_virtual_entry(path, |entry| {
+            entry.file()?.read(DEFAULT_MAX_FS_READ_BYTES as usize)
+        })
+        .map_err(npm_fs_error)
+}
+
+#[cfg(feature = "npm")]
+#[op2]
+#[serde]
+fn op_node_fs_npm_stat(
+    state: &OpState,
+    #[string] path: &str,
+) -> Result<vaeljs_npm::virtual_fs::VirtualMetadata, NodeOpError> {
+    npm_fs_loader(state)?
+        .with_virtual_entry(path, |entry| Ok(entry.metadata()))
+        .map_err(npm_fs_error)
+}
+
+#[cfg(feature = "npm")]
+#[op2]
+#[serde]
+fn op_node_fs_npm_readdir(
+    state: &OpState,
+    #[string] path: &str,
+    recursive: bool,
+) -> Result<Vec<vaeljs_npm::virtual_fs::VirtualDirEntry>, NodeOpError> {
+    npm_fs_loader(state)?
+        .with_virtual_entry(path, |entry| entry.read_dir(recursive))
+        .map_err(npm_fs_error)
+}
 // ---------------------------------------------------------------------------
 
 fn unlink_impl(path: &str) -> Result<(), NodeOpError> {
@@ -2265,6 +2441,7 @@ fn op_node_fs_read_sync<'s, 'i>(
         ));
     }
     let length = view.byte_length();
+    validate_read_position(pos, length)?;
     let offset = view.byte_offset();
     let mut buf = Vec::new();
     buf.try_reserve_exact(length).map_err(|_| {
@@ -2427,6 +2604,33 @@ async fn op_node_fs_read_file_async(#[string] path: String) -> Result<Vec<u8>, N
     .await
 }
 
+#[cfg(feature = "npm")]
+#[op2]
+#[scoped]
+async fn op_node_fs_npm_read_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+) -> Result<NpmReadSnapshot, NodeOpError> {
+    let (file, reservation) = {
+        let state = state.borrow();
+        let file = npm_fs_loader(&state)?
+            .with_virtual_entry(&path, |entry| entry.file())
+            .map_err(npm_fs_error)?;
+        let reservation = state.borrow::<NpmReadBudget>().reserve(file.size())?;
+        (file, reservation)
+    };
+    run_blocking(move || {
+        let bytes = file
+            .read(DEFAULT_MAX_FS_READ_BYTES as usize)
+            .map_err(npm_fs_error)?;
+        Ok(NpmReadSnapshot {
+            bytes,
+            _reservation: reservation,
+        })
+    })
+    .await
+}
+
 #[op2]
 async fn op_node_fs_write_file_async(
     #[string] path: String,
@@ -2446,34 +2650,36 @@ async fn op_node_fs_write_file_async(
 }
 
 #[op2]
-#[serde]
+#[scoped]
 async fn op_node_fs_stat_async(
     #[string] path: String,
     follow: bool,
-) -> Result<StatDto, NodeOpError> {
+) -> Result<AsyncFsResult<StatDto>, NodeOpError> {
     run_blocking(move || {
         let info = if follow {
             stat(path).map_err(NodeOpError::from_fs)?
         } else {
             lstat(path).map_err(NodeOpError::from_fs)?
         };
-        Ok(StatDto::from(info))
+        Ok(AsyncFsResult(StatDto::from(info)))
     })
     .await
 }
 
 #[op2]
-#[serde]
-async fn op_node_fs_readdir_async(#[string] path: String) -> Result<Vec<DirEntryDto>, NodeOpError> {
-    run_blocking(move || map_readdir_entries(&path)).await
+#[scoped]
+async fn op_node_fs_readdir_async(
+    #[string] path: String,
+) -> Result<AsyncFsResult<Vec<DirEntryDto>>, NodeOpError> {
+    run_blocking(move || map_readdir_entries(&path).map(AsyncFsResult)).await
 }
 
 #[op2]
-#[serde]
+#[scoped]
 async fn op_node_fs_readdir_recursive_async(
     #[string] path: String,
-) -> Result<Vec<RecursiveDirEntryDto>, NodeOpError> {
-    run_blocking(move || map_readdir_recursive(&path)).await
+) -> Result<AsyncFsResult<Vec<RecursiveDirEntryDto>>, NodeOpError> {
+    run_blocking(move || map_readdir_recursive(&path).map(AsyncFsResult)).await
 }
 
 #[op2]
@@ -2669,6 +2875,19 @@ fn op_node_fs_open_async<'s, 'i>(
     Ok(promise.into())
 }
 
+fn validate_read_position(position: Option<u64>, len: usize) -> Result<(), NodeOpError> {
+    if position.is_some_and(|pos| {
+        pos.checked_add(len as u64)
+            .is_none_or(|end| end > i64::MAX as u64)
+    }) {
+        return Err(NodeOpError::range_err(
+            Some("ERR_OUT_OF_RANGE"),
+            "position is out of range",
+        ));
+    }
+    Ok(())
+}
+
 #[op2]
 #[number]
 async fn op_node_fs_read_async(
@@ -2676,10 +2895,17 @@ async fn op_node_fs_read_async(
     fd: f64,
     #[buffer] mut target: JsBuffer,
     position: Option<f64>,
+    #[string] big_position: Option<String>,
 ) -> Result<usize, NodeOpError> {
     let fd = parse_nonneg_u32(fd, "fd")?;
-    let pos = parse_opt_nonneg_u64(position, "position")?;
+    let pos = match big_position {
+        Some(text) => Some(text.parse::<u64>().map_err(|_| {
+            NodeOpError::range_err(Some("ERR_OUT_OF_RANGE"), "position is out of range")
+        })?),
+        None => parse_opt_nonneg_u64(position, "position")?,
+    };
     let max_len = target.len();
+    validate_read_position(pos, max_len)?;
     let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
 
     let data = run_blocking(move || {
@@ -2736,11 +2962,11 @@ async fn op_node_fs_close_async(state: Rc<RefCell<OpState>>, fd: f64) -> Result<
 }
 
 #[op2]
-#[serde]
+#[scoped]
 async fn op_node_fs_fstat_async(
     state: Rc<RefCell<OpState>>,
     fd: f64,
-) -> Result<StatDto, NodeOpError> {
+) -> Result<AsyncFsResult<StatDto>, NodeOpError> {
     let fd = parse_nonneg_u32(fd, "fd")?;
     let fd_table = state.borrow().borrow::<NodeFdTable>().0.clone();
     run_blocking(move || {
@@ -2749,6 +2975,7 @@ async fn op_node_fs_fstat_async(
             .table
             .fstat(fd)
             .map(StatDto::from)
+            .map(AsyncFsResult)
             .map_err(NodeOpError::from_fs)
     })
     .await
@@ -3416,6 +3643,142 @@ fn op_node_crypto_random_bytes(size: f64) -> Result<Vec<u8>, NodeOpError> {
     random_bytes(size).map_err(map_random_bytes_err)
 }
 
+const ASYMMETRIC_BYTES_TYPE: &str = "asymmetric input must be a Uint8Array";
+
+fn map_asymmetric_error(
+    error: vaeljs_node_core::crypto_asymmetric::AsymmetricError,
+) -> NodeOpError {
+    NodeOpError::new("Error", Some(error.code()), error.to_string())
+}
+
+#[op2]
+#[buffer]
+fn op_node_crypto_asymmetric<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    #[string] operation: &str,
+    #[string] options: &str,
+    key: v8::Local<'s, v8::Value>,
+    data: v8::Local<'s, v8::Value>,
+    extra: v8::Local<'s, v8::Value>,
+) -> Result<Vec<u8>, NodeOpError> {
+    use vaeljs_node_core::crypto_asymmetric::{run, validate_input_sizes};
+    let size = |value| {
+        v8::Local::<v8::Uint8Array>::try_from(value)
+            .map(|view| view.byte_length())
+            .map_err(|_| NodeOpError::type_err(ASYMMETRIC_BYTES_TYPE))
+    };
+    validate_input_sizes(
+        operation,
+        options.len(),
+        size(key)?,
+        size(data)?,
+        size(extra)?,
+    )
+    .map_err(map_asymmetric_error)?;
+    let mut read = |value| read_v8_bytes(scope, value, ASYMMETRIC_BYTES_TYPE).map(Zeroizing::new);
+    let key = read(key)?;
+    let data = read(data)?;
+    let extra = read(extra)?;
+    Ok(run(operation, options, &key, &data, &extra)
+        .map_err(map_asymmetric_error)?
+        .to_vec())
+}
+
+struct AsymmetricBudget {
+    jobs: Arc<Semaphore>,
+    bytes: Arc<Semaphore>,
+}
+
+impl Default for AsymmetricBudget {
+    fn default() -> Self {
+        Self {
+            jobs: Arc::new(Semaphore::new(64)),
+            bytes: Arc::new(Semaphore::new(
+                vaeljs_node_core::crypto_asymmetric::MAX_DATA,
+            )),
+        }
+    }
+}
+
+struct AsymmetricOutput(Zeroizing<Vec<u8>>);
+
+impl<'s> deno_core::ToV8<'s> for AsymmetricOutput {
+    type Error = NodeOpError;
+
+    fn to_v8<'i>(
+        self,
+        scope: &mut v8::PinScope<'s, 'i>,
+    ) -> Result<v8::Local<'s, v8::Value>, Self::Error> {
+        // Only hand off the bytes after allocating the property name. The
+        // promise resolves the null-prototype envelope, never the byte view.
+        let failure = || NodeOpError::type_err("cannot transfer asymmetric result");
+        let key = v8::String::new(scope, "bytes").ok_or_else(failure)?;
+        let len = self.0.len();
+        let store = v8::ArrayBuffer::new_backing_store_from_vec(self.0.to_vec()).make_shared();
+        let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+        let bytes = v8::Uint8Array::new(scope, buffer, 0, len).ok_or_else(failure)?;
+        let null = v8::null(scope);
+        Ok(v8::Object::with_prototype_and_properties(
+            scope,
+            null.into(),
+            &[key.into()],
+            &[bytes.into()],
+        )
+        .into())
+    }
+}
+
+#[op2]
+#[scoped]
+async fn op_node_crypto_asymmetric_async(
+    state: Rc<RefCell<OpState>>,
+    #[string] operation: String,
+    #[string] options: String,
+    #[buffer] key: JsBuffer,
+    #[buffer] data: JsBuffer,
+    #[buffer] extra: JsBuffer,
+) -> Result<AsymmetricOutput, NodeOpError> {
+    use vaeljs_node_core::crypto_asymmetric::{run, validate_input_sizes};
+    validate_input_sizes(
+        &operation,
+        options.len(),
+        key.len(),
+        data.len(),
+        extra.len(),
+    )
+    .map_err(map_asymmetric_error)?;
+    let pending_bytes = (key.len() + data.len() + extra.len()) as u32;
+    let busy = || {
+        NodeOpError::new(
+            "RangeError",
+            Some("ERR_CRYPTO_BUSY"),
+            "too much asynchronous crypto work is pending",
+        )
+    };
+    let (job, memory) = {
+        let state = state.borrow();
+        let budget = state.borrow::<AsymmetricBudget>();
+        (
+            Arc::clone(&budget.jobs)
+                .try_acquire_owned()
+                .map_err(|_| busy())?,
+            Arc::clone(&budget.bytes)
+                .try_acquire_many_owned(pending_bytes)
+                .map_err(|_| busy())?,
+        )
+    };
+    let key = Zeroizing::new(key.to_vec());
+    let data = Zeroizing::new(data.to_vec());
+    let extra = Zeroizing::new(extra.to_vec());
+    run_blocking(move || {
+        let _reservation = (job, memory);
+        run(&operation, &options, &key, &data, &extra)
+            .map(AsymmetricOutput)
+            .map_err(map_asymmetric_error)
+    })
+    .await
+}
+
 #[op2]
 #[buffer]
 async fn op_node_crypto_random_bytes_async(size: f64) -> Result<Vec<u8>, NodeOpError> {
@@ -3453,14 +3816,12 @@ fn ensure_digest_capacity(state: &OpState) -> Result<(), NodeOpError> {
     Ok(())
 }
 
-fn parse_hash_alg_for_digest(name: &str) -> Result<HashAlgorithm, NodeOpError> {
-    HashAlgorithm::parse(name).ok_or_else(|| {
-        NodeOpError::new(
-            "Error",
-            Some("ERR_CRYPTO_HASH_UNKNOWN"),
-            "Digest method not supported",
-        )
-    })
+fn unsupported_digest() -> NodeOpError {
+    NodeOpError::new(
+        "Error",
+        Some("ERR_CRYPTO_HASH_UNKNOWN"),
+        "Digest method not supported",
+    )
 }
 
 fn parse_hash_alg_for_kdf(name: &str) -> Result<HashAlgorithm, NodeOpError> {
@@ -3480,7 +3841,7 @@ fn op_node_crypto_hash_create(
     #[string] algorithm: String,
 ) -> Result<ResourceId, NodeOpError> {
     ensure_digest_capacity(state)?;
-    let alg = parse_hash_alg_for_digest(&algorithm)?;
+    let alg = HashAlgorithm::parse(&algorithm).ok_or_else(unsupported_digest)?;
     let res = NodeDigestResource(RefCell::new(Some(DigestState::hash(alg))));
     Ok(state.resource_table.add(res))
 }
@@ -3494,7 +3855,7 @@ fn op_node_crypto_hmac_create<'s, 'i>(
     key: v8::Local<'s, v8::Value>,
 ) -> Result<ResourceId, NodeOpError> {
     ensure_digest_capacity(state)?;
-    let alg = parse_hash_alg_for_digest(&algorithm)?;
+    let alg = HmacAlgorithm::parse(&algorithm).ok_or_else(unsupported_digest)?;
     let key_bytes = read_v8_bytes(scope, key, "key must be a TypedArray or DataView")?;
     let digest = DigestState::hmac(alg, &key_bytes).map_err(|err| {
         let class = if err.code() == vaeljs_node_core::crypto::hash::HashErrorCode::Limit {
@@ -4965,10 +5326,43 @@ fn op_node_load_worker_host<'s, 'i>(
     .map_err(|msg| NodeOpError::new("Error", None, msg))
 }
 
+#[op2(fast)]
+fn op_node_test_managed(state: &OpState) -> bool {
+    state
+        .borrow::<Rc<RefCell<ProcessExitState>>>()
+        .borrow()
+        .node_test_managed
+}
+
+#[op2(fast)]
+fn op_node_test_on_entry_done(
+    scope: &mut v8::PinScope<'_, '_>,
+    state: &OpState,
+    done: v8::Local<v8::Function>,
+) -> bool {
+    let mut exit = state.borrow::<Rc<RefCell<ProcessExitState>>>().borrow_mut();
+    if !exit.node_test_entry_active {
+        return false;
+    }
+    exit.node_test_entry_done = Some(v8::Global::new(scope, done));
+    true
+}
+
 deno_core::extension!(
     vaeljs_node_compat,
     ops = [
         op_node_load_lazy_group,
+        op_node_test_managed,
+        op_node_test_on_entry_done,
+        op_node_v8_heap,
+        op_node_vm_check,
+        op_node_vm_run,
+        op_node_vm_compile_function,
+        op_node_v8_spaces,
+        op_node_v8_code,
+        op_node_v8_clone,
+        op_node_v8_reader,
+        op_node_v8_writer,
         #[cfg(not(target_arch = "wasm32"))]
         op_node_load_worker_host,
         op_node_path_info,
@@ -5088,6 +5482,8 @@ deno_core::extension!(
         op_node_child_release,
         op_node_crypto_random_bytes,
         op_node_crypto_random_bytes_async,
+        op_node_crypto_asymmetric,
+        op_node_crypto_asymmetric_async,
         op_node_crypto_random_uuid,
         op_node_crypto_random_int,
         op_node_crypto_hash_create,
@@ -5144,6 +5540,19 @@ deno_core::extension!(
         op_node_web_fetch_read,
         op_node_web_fetch_cancel,
         op_node_tty_isatty,
+        op_node_dgram_create,
+        op_node_dgram_close,
+        op_node_dgram_ip_family,
+        op_node_dgram_lookup,
+        op_node_dgram_bind,
+        op_node_dgram_address,
+        op_node_dgram_connect,
+        op_node_dgram_disconnect,
+        op_node_dgram_option,
+        op_node_dgram_membership,
+        op_node_dgram_send,
+        op_node_dgram_try_send,
+        op_node_dgram_recv,
         op_node_net_is_ip,
         op_node_net_ip_in_subnet,
         op_node_net_ip_in_range,
@@ -5172,6 +5581,7 @@ deno_core::extension!(
         op_node_tls_close,
         op_node_tls_server_close,
         op_node_tls_get_alpn_protocol,
+        op_node_tls_get_authorized,
         op_node_tls_get_protocol,
         op_node_tls_socket_address,
         op_node_tls_server_address,
@@ -5191,14 +5601,30 @@ deno_core::extension!(
         state.put(NodeFdTable::default());
         state.put(PendingFsOpens::default());
         state.put(NodeCipherTable::default());
+        state.put(AsymmetricBudget::default());
         state.put(NodeTimerTable::default());
         state.put(WebFetchTable::default());
         state.put(NodeWatcherTable::default());
         state.put(NodeNetState::default());
+        state.put(NodeDgramState::default());
         state.put(crate::node_child_spawn::NodeChildTable::default());
         state.put(ZlibStreamTable::default());
     },
     docs = "Private host ops for Node.js compatibility modules (`node:*`)."
+);
+
+#[cfg(feature = "npm")]
+deno_core::extension!(
+    vaeljs_node_npm_fs,
+    ops = [
+        op_node_fs_is_npm_path,
+        op_node_fs_npm_read,
+        op_node_fs_npm_read_async,
+        op_node_fs_npm_stat,
+        op_node_fs_npm_readdir,
+    ],
+    state = |state| state.put(NpmReadBudget::default()),
+    docs = "Private host ops for the read-only npm mount in node:fs."
 );
 
 const PATH_EXPORTS: &[FastStaticString] = &[
@@ -5297,17 +5723,28 @@ const FS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("openSync"),
     ascii_str!("open"),
     ascii_str!("readSync"),
+    ascii_str!("read"),
     ascii_str!("writeSync"),
+    ascii_str!("write"),
     ascii_str!("closeSync"),
+    ascii_str!("close"),
     ascii_str!("fstatSync"),
+    ascii_str!("fstat"),
     ascii_str!("fsyncSync"),
+    ascii_str!("fsync"),
     ascii_str!("ftruncateSync"),
+    ascii_str!("ftruncate"),
     ascii_str!("truncateSync"),
+    ascii_str!("truncate"),
     ascii_str!("accessSync"),
     ascii_str!("symlinkSync"),
+    ascii_str!("symlink"),
     ascii_str!("readlinkSync"),
+    ascii_str!("readlink"),
     ascii_str!("chmodSync"),
+    ascii_str!("chmod"),
     ascii_str!("cpSync"),
+    ascii_str!("cp"),
     ascii_str!("createReadStream"),
     ascii_str!("createWriteStream"),
     ascii_str!("watch"),
@@ -5420,6 +5857,9 @@ const CRYPTO_EXPORTS: &[FastStaticString] = &[
     ascii_str!("createPublicKey"),
     ascii_str!("createSign"),
     ascii_str!("createVerify"),
+    ascii_str!("generateKeyPairSync"),
+    ascii_str!("generateKeyPair"),
+    ascii_str!("diffieHellman"),
     ascii_str!("sign"),
     ascii_str!("verify"),
     ascii_str!("publicEncrypt"),
@@ -5806,6 +6246,8 @@ const MODULE_EXPORTS: &[FastStaticString] = &[
     ascii_str!("wrapper"),
 ];
 
+const DGRAM_EXPORTS: &[FastStaticString] = &[ascii_str!("createSocket"), ascii_str!("Socket")];
+
 const NET_EXPORTS: &[FastStaticString] = &[
     ascii_str!("SocketAddress"),
     ascii_str!("BlockList"),
@@ -5955,6 +6397,9 @@ const CONSTANTS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("RSA_PKCS1_PADDING"),
     ascii_str!("RSA_PKCS1_OAEP_PADDING"),
     ascii_str!("RSA_PKCS1_PSS_PADDING"),
+    ascii_str!("RSA_PSS_SALTLEN_DIGEST"),
+    ascii_str!("RSA_PSS_SALTLEN_MAX_SIGN"),
+    ascii_str!("RSA_PSS_SALTLEN_AUTO"),
     ascii_str!("POINT_CONVERSION_COMPRESSED"),
     ascii_str!("POINT_CONVERSION_UNCOMPRESSED"),
     ascii_str!("defaultCoreCipherList"),
@@ -5965,6 +6410,8 @@ const V8_EXPORTS: &[FastStaticString] = &[
     ascii_str!("startupSnapshot"),
     ascii_str!("Serializer"),
     ascii_str!("Deserializer"),
+    ascii_str!("DefaultSerializer"),
+    ascii_str!("DefaultDeserializer"),
     ascii_str!("cachedDataVersionTag"),
     ascii_str!("getHeapStatistics"),
     ascii_str!("getHeapSpaceStatistics"),
@@ -5975,6 +6422,51 @@ const V8_EXPORTS: &[FastStaticString] = &[
     ascii_str!("stopCoverage"),
     ascii_str!("serialize"),
     ascii_str!("deserialize"),
+];
+const VM_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("Script"),
+    ascii_str!("createScript"),
+    ascii_str!("createContext"),
+    ascii_str!("isContext"),
+    ascii_str!("runInContext"),
+    ascii_str!("runInNewContext"),
+    ascii_str!("runInThisContext"),
+    ascii_str!("compileFunction"),
+    ascii_str!("constants"),
+];
+
+const PUNYCODE_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("version"),
+    ascii_str!("ucs2"),
+    ascii_str!("encode"),
+    ascii_str!("decode"),
+    ascii_str!("toASCII"),
+    ascii_str!("toUnicode"),
+];
+const TEST_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("test"),
+    ascii_str!("it"),
+    ascii_str!("describe"),
+    ascii_str!("suite"),
+    ascii_str!("before"),
+    ascii_str!("after"),
+    ascii_str!("beforeEach"),
+    ascii_str!("afterEach"),
+    ascii_str!("mock"),
+];
+const TEST_REPORTERS_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("tap"),
+    ascii_str!("spec"),
+    ascii_str!("dot"),
+    ascii_str!("junit"),
+    ascii_str!("lcov"),
+];
+#[cfg(feature = "vael-db")]
+const SQLITE_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("DatabaseSync"),
+    ascii_str!("StatementSync"),
+    ascii_str!("constants"),
+    ascii_str!("backup"),
 ];
 
 const WORKER_THREADS_EXPORTS: &[FastStaticString] = &[
@@ -6027,6 +6519,7 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     ("node:string_decoder", STRING_DECODER_EXPORTS),
     ("node:querystring", QUERYSTRING_EXPORTS),
     ("node:zlib", ZLIB_EXPORTS),
+    ("node:dgram", DGRAM_EXPORTS),
     ("node:net", NET_EXPORTS),
     ("node:tls", TLS_EXPORTS),
     ("node:http", HTTP_EXPORTS),
@@ -6045,12 +6538,19 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     ("node:console", CONSOLE_EXPORTS),
     ("node:constants", CONSTANTS_EXPORTS),
     ("node:v8", V8_EXPORTS),
+    ("node:vm", VM_EXPORTS),
+    ("node:punycode", PUNYCODE_EXPORTS),
+    ("node:test", TEST_EXPORTS),
+    ("node:test/reporters", TEST_REPORTERS_EXPORTS),
+    #[cfg(feature = "vael-db")]
+    ("node:sqlite", SQLITE_EXPORTS),
     ("node:worker_threads", WORKER_THREADS_EXPORTS),
 ];
 
-fn build_v8_node_bootstrap() -> &'static str {
+fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
     static BOOTSTRAP: OnceLock<&'static str> = OnceLock::new();
-    BOOTSTRAP.get_or_init(|| {
+    static WITHOUT_WEB_CRYPTO: OnceLock<&'static str> = OnceLock::new();
+    (if allow_web_crypto { &BOOTSTRAP } else { &WITHOUT_WEB_CRYPTO }).get_or_init(|| {
         let web_fetch_available = cfg!(all(feature = "vael-fetch", not(target_arch = "wasm32")));
         Box::leak(
             format!(
@@ -6291,11 +6791,60 @@ fn build_v8_node_bootstrap() -> &'static str {
         promise.then(drop, drop);
         return promise;
     }}
-    let hostNetHelpers;
-    let hostServerHelpers;
+    function refTrackedRead(op) {{
+        const states = new Map();
+        const get = (id) => {{
+            let entry = states.get(id);
+            if (!entry) {{
+                entry = {{ hasRef: true, pending: new Set() }};
+                states.set(id, entry);
+            }}
+            return entry;
+        }};
+        return {{
+            read(id) {{
+                const entry = get(id);
+                const promise = op(id);
+                if (!entry.hasRef) unrefOpPromise(promise);
+                entry.pending.add(promise);
+                const drop = () => entry.pending.delete(promise);
+                promise.then(drop, drop);
+                return promise;
+            }},
+            setRef(id, refed) {{
+                const entry = get(id);
+                entry.hasRef = refed;
+                for (const promise of entry.pending) {{
+                    if (refed) refOpPromise(promise);
+                    else unrefOpPromise(promise);
+                }}
+            }},
+            clear(id) {{ states.delete(id); }},
+        }};
+    }}
+    const tcpReads = refTrackedRead(ops.op_node_net_socket_read);
+    const tcpAccepts = refTrackedRead(ops.op_node_net_server_accept);
+    const tlsReads = refTrackedRead(ops.op_node_tls_read);
+    const tlsAccepts = refTrackedRead(ops.op_node_tls_accept);
 
     const host = {{
         isV8: true,
+        nodeTestManaged: ops.op_node_test_managed,
+        nodeTestOnEntryDone: ops.op_node_test_on_entry_done,
+        nodeTestRegister: ((vael, options) => (name, fn) =>
+            vael.getBuiltInModule("vael:test").test(name, fn, options))(
+                globalThis.Vael, {{ __proto__: null, [Symbol.for("vael.internal.nodeTestResult")]: true }}),
+        v8Heap: ops.op_node_v8_heap,
+        vmCheck: ops.op_node_vm_check,
+        vmRun: ops.op_node_vm_run,
+        vmCompileFunction: ops.op_node_vm_compile_function,
+        v8Spaces: ops.op_node_v8_spaces,
+        v8Code: ops.op_node_v8_code,
+        v8Writer: ops.op_node_v8_writer,
+        v8Reader: (bytes, prototype) => ops.op_node_v8_reader(rejectSab(bytes), prototype),
+        v8Clone: ops.op_node_v8_clone,
+        sqlite: ops.op_node_sqlite,
+        sqliteOpen: ops.op_node_sqlite_open,
         hasTimers: true,
         hasFsPromises: true,
         hasAsyncZlib: true,
@@ -6349,6 +6898,11 @@ fn build_v8_node_bootstrap() -> &'static str {
         urlUpdate: ops.op_node_url_update,
         urlDomainToAscii: ops.op_node_url_domain_to_ascii,
         urlDomainToUnicode: ops.op_node_url_domain_to_unicode,
+        fsIsNpmPath: ops.op_node_fs_is_npm_path,
+        fsNpmRead: ops.op_node_fs_npm_read,
+        fsNpmReadAsync: ops.op_node_fs_npm_read_async,
+        fsNpmStat: ops.op_node_fs_npm_stat,
+        fsNpmReaddir: ops.op_node_fs_npm_readdir,
         fsReadFileSync: ops.op_node_fs_read_file_sync,
         fsWriteFileSync: ops.op_node_fs_write_file_sync,
         fsExistsSync: ops.op_node_fs_exists_sync,
@@ -6398,7 +6952,7 @@ fn build_v8_node_bootstrap() -> &'static str {
             }}
             throw new TypeError("flags must be a string or non-negative integer");
         }},
-        fsReadAsync: (fd, targetView, pos) => ops.op_node_fs_read_async(fd, rejectSab(targetView), pos),
+        fsReadAsync: (fd, targetView, pos, bigPos) => ops.op_node_fs_read_async(fd, rejectSab(targetView), pos, bigPos),
         fsWriteAsync: (fd, dataView, pos) => ops.op_node_fs_write_async(fd, rejectSab(dataView), pos),
         fsCloseAsync: ops.op_node_fs_close_async,
         fsFstatAsync: ops.op_node_fs_fstat_async,
@@ -6452,6 +7006,9 @@ fn build_v8_node_bootstrap() -> &'static str {
                 : ops.op_node_child_exec_file_async(cmd, args, opts, false, new Uint8Array(0));
         }},
         cryptoRandomBytes: ops.op_node_crypto_random_bytes,
+        cryptoAsymmetric: ops.op_node_crypto_asymmetric,
+        cryptoAsymmetricAsync: (op, opts, key, data, extra) =>
+            ops.op_node_crypto_asymmetric_async(op, opts, rejectSab(key), rejectSab(data), rejectSab(extra)),
         cryptoRandomBytesAsync: ops.op_node_crypto_random_bytes_async,
         cryptoRandomUUID: ops.op_node_crypto_random_uuid,
         cryptoRandomInt: ops.op_node_crypto_random_int,
@@ -6511,109 +7068,86 @@ fn build_v8_node_bootstrap() -> &'static str {
         timerUnref,
         utilIsProxy: ops.op_node_util_is_proxy,
         ttyIsatty: ops.op_node_tty_isatty,
+        dgramCreate: ops.op_node_dgram_create,
+        dgramClose: ops.op_node_dgram_close,
+        dgramIpFamily: ops.op_node_dgram_ip_family,
+        dgramLookup: (id, name, ipv6) => {{
+            const p = ops.op_node_dgram_lookup(id, name, ipv6);
+            return [p, p];
+        }},
+        dgramBind: ops.op_node_dgram_bind,
+        dgramAddress: ops.op_node_dgram_address,
+        dgramConnect: ops.op_node_dgram_connect,
+        dgramDisconnect: ops.op_node_dgram_disconnect,
+        dgramOption: ops.op_node_dgram_option,
+        dgramMembership: ops.op_node_dgram_membership,
+        dgramRecv: (id) => {{
+            const p = ops.op_node_dgram_recv(id);
+            return [p, p];
+        }},
+        dgramSend: (id, data, name, port) => {{
+            const bytes = rejectSab(data);
+            const size = ops.op_node_dgram_try_send(id, bytes, name, port);
+            if (size >= 0) return size;
+            const p = ops.op_node_dgram_send(id, bytes, name, port);
+            return [p, p];
+        }},
+        dgramSetRef: (p, refed) => {{
+            if (refed) refOpPromise(p);
+            else unrefOpPromise(p);
+        }},
         netIsIP: ops.op_node_net_is_ip,
         netIpInSubnet: ops.op_node_net_ip_in_subnet,
         netIpInRange: ops.op_node_net_ip_in_range,
         netTcpConnect: ops.op_node_net_tcp_connect,
         netUnixConnect: ops.op_node_net_unix_connect,
-        netSocketRead: (() => {{
-            const socketRefStates = new Map();
-            const getState = (id) => {{
-                let entry = socketRefStates.get(id);
-                if (!entry) {{
-                    entry = {{ hasRef: true, pending: new Set() }};
-                    socketRefStates.set(id, entry);
-                }}
-                return entry;
-            }};
-            hostNetHelpers = {{
-                refSocket(id) {{
-                    const entry = getState(id);
-                    entry.hasRef = true;
-                    for (const p of entry.pending) refOpPromise(p);
-                }},
-                unrefSocket(id) {{
-                    const entry = getState(id);
-                    entry.hasRef = false;
-                    for (const p of entry.pending) unrefOpPromise(p);
-                }},
-                cleanupSocket(id) {{
-                    socketRefStates.delete(id);
-                }},
-            }};
-            return (id) => {{
-                const entry = getState(id);
-                const p = ops.op_node_net_socket_read(id);
-                if (!entry.hasRef) unrefOpPromise(p);
-                entry.pending.add(p);
-                p.then(() => entry.pending.delete(p), () => entry.pending.delete(p));
-                return p;
-            }};
-        }})(),
+        netSocketRead: tcpReads.read,
         netSocketWrite: (id, data) => ops.op_node_net_socket_write(id, rejectSab(data)),
         netSocketEnd: ops.op_node_net_socket_end,
         netSocketDestroy: (id) => {{
-            hostNetHelpers.cleanupSocket(id);
+            tcpReads.clear(id);
             ops.op_node_net_socket_destroy(id);
         }},
         netSocketSetNoDelay: ops.op_node_net_socket_set_nodelay,
         netSocketSetKeepAlive: ops.op_node_net_socket_set_keepalive,
         netSocketAddress: ops.op_node_net_socket_address,
-        netSocketRef: (id) => hostNetHelpers.refSocket(id),
-        netSocketUnref: (id) => hostNetHelpers.unrefSocket(id),
+        netSocketRef: (id) => tcpReads.setRef(id, true),
+        netSocketUnref: (id) => tcpReads.setRef(id, false),
         netTcpListen: ops.op_node_net_tcp_listen,
         netUnixListen: ops.op_node_net_unix_listen,
-        netServerAccept: (() => {{
-            const serverRefStates = new Map();
-            const getState = (id) => {{
-                let entry = serverRefStates.get(id);
-                if (!entry) {{
-                    entry = {{ hasRef: true, pending: new Set() }};
-                    serverRefStates.set(id, entry);
-                }}
-                return entry;
-            }};
-            hostServerHelpers = {{
-                refServer(id) {{
-                    const entry = getState(id);
-                    entry.hasRef = true;
-                    for (const p of entry.pending) refOpPromise(p);
-                }},
-                unrefServer(id) {{
-                    const entry = getState(id);
-                    entry.hasRef = false;
-                    for (const p of entry.pending) unrefOpPromise(p);
-                }},
-                cleanupServer(id) {{
-                    serverRefStates.delete(id);
-                }},
-            }};
-            return (id) => {{
-                const entry = getState(id);
-                const p = ops.op_node_net_server_accept(id);
-                if (!entry.hasRef) unrefOpPromise(p);
-                entry.pending.add(p);
-                p.then(() => entry.pending.delete(p), () => entry.pending.delete(p));
-                return p;
-            }};
-        }})(),
+        netServerAccept: tcpAccepts.read,
         netServerClose: (id) => {{
-            hostServerHelpers.cleanupServer(id);
+            tcpAccepts.clear(id);
             ops.op_node_net_server_close(id);
         }},
         netServerAddress: ops.op_node_net_server_address,
-        netServerRef: (id) => hostServerHelpers.refServer(id),
-        netServerUnref: (id) => hostServerHelpers.unrefServer(id),
+        netServerRef: (id) => tcpAccepts.setRef(id, true),
+        netServerUnref: (id) => tcpAccepts.setRef(id, false),
         tlsRootCertificates: ops.op_node_tls_root_certificates,
         tlsConnect: (hostName, port, tlsOpts) => ops.op_node_tls_connect(hostName, port, normalizeTlsOpts(tlsOpts)),
-        tlsUpgrade: (socketId, tlsOpts) => ops.op_node_tls_upgrade(socketId, normalizeTlsOpts(tlsOpts)),
+        tlsUpgrade: (id, tlsOpts) => {{
+            const promise = ops.op_node_tls_upgrade(id, normalizeTlsOpts(tlsOpts));
+            promise.then(() => tcpReads.clear(id), () => {{
+                if (!ops.op_node_net_socket_address(id)) tcpReads.clear(id);
+            }});
+            return promise;
+        }},
         tlsListen: (bindHost, port, backlog, tlsOpts) => ops.op_node_tls_listen(bindHost, port, backlog, normalizeTlsOpts(tlsOpts)),
-        tlsAccept: ops.op_node_tls_accept,
-        tlsRead: ops.op_node_tls_read,
+        tlsAccept: tlsAccepts.read,
+        tlsRead: tlsReads.read,
+        tlsSocketSetRef: tlsReads.setRef,
+        tlsServerSetRef: tlsAccepts.setRef,
         tlsWrite: (id, data) => ops.op_node_tls_write(id, rejectSab(data)),
         tlsEnd: ops.op_node_tls_end,
-        tlsClose: ops.op_node_tls_close,
-        tlsServerClose: ops.op_node_tls_server_close,
+        tlsClose: (id) => {{
+            tlsReads.clear(id);
+            ops.op_node_tls_close(id);
+        }},
+        tlsServerClose: (id) => {{
+            tlsAccepts.clear(id);
+            ops.op_node_tls_server_close(id);
+        }},
+        tlsGetAuthorized: ops.op_node_tls_get_authorized,
         tlsGetAlpnProtocol: ops.op_node_tls_get_alpn_protocol,
         tlsGetProtocol: ops.op_node_tls_get_protocol,
         tlsSocketAddress: ops.op_node_tls_socket_address,
@@ -6626,6 +7160,7 @@ fn build_v8_node_bootstrap() -> &'static str {
         http2SessionDestroy: ops.op_node_http2_session_destroy,
         http2Request: ops.op_node_http2_request,
         http2StreamNext: ops.op_node_http2_stream_next,
+        http2ServerStreamTerminal: ops.op_node_http2_server_stream_terminal,
         http2StreamWriteReserve: ops.op_node_http2_stream_write_reserve,
         http2StreamWrite: ops.op_node_http2_stream_write,
         http2StreamWriteCancel: ops.op_node_http2_stream_write_cancel,
@@ -6633,6 +7168,16 @@ fn build_v8_node_bootstrap() -> &'static str {
         http2StreamClose: ops.op_node_http2_stream_close,
         http2StreamConsume: ops.op_node_http2_stream_consume,
         http2StreamRelease: ops.op_node_http2_stream_release,
+        http2ServerListen: (hostName, port, settings, tls, allowHTTP1) =>
+            ops.op_node_http2_server_listen(hostName, port, {{
+                settings, tls: tls === null ? null : normalizeTlsOpts(tls), allowHttp1: allowHTTP1,
+            }}),
+        http2ServerNext: ops.op_node_http2_server_next,
+        http2ServerClose: ops.op_node_http2_server_close,
+        http2ServerGoaway: ops.op_node_http2_server_goaway,
+        http2ServerWindow: ops.op_node_http2_server_window,
+        http2ServerRespond: ops.op_node_http2_server_respond,
+        http2ServerTrailers: ops.op_node_http2_server_trailers,
         dnsLookup: ops.op_node_dns_lookup,
         dnsLookupService: ops.op_node_dns_lookup_service,
         dnsGetServers: ops.op_node_dns_get_servers,
@@ -6718,7 +7263,7 @@ fn build_v8_node_bootstrap() -> &'static str {
         numberIsFinite: Number.isFinite,
         numberIsSafeInteger: Number.isSafeInteger,
     }});
-    const root = ({factory})(host, ops.op_node_load_lazy_group);
+    const root = ({factory})(host, ops.op_node_load_lazy_group, {web_platform});
     const eventsMod = root["node:events"];
     const eventEmitterCtor = eventsMod.EventEmitter;
     const wtEnv = Object.freeze({{
@@ -6748,6 +7293,7 @@ fn build_v8_node_bootstrap() -> &'static str {
 }})();
 "#,
                 factory = vaeljs_node_core::NODE_COMPAT_CORE_FACTORY_SOURCE,
+                web_platform = crate::web_platform::bootstrap(allow_web_crypto),
                 cjs_hook = ""
             )
             .into_boxed_str(),
@@ -6771,17 +7317,7 @@ pub(crate) fn facade_source(specifier: &str) -> Option<&'static str> {
         for &(spec, export_names) in MODULE_SPECS {
             let names: Vec<&str> = export_names.iter().map(|s| s.as_str()).collect();
             let get_expr = format!("_get({})", crate::builtins::js_string(spec));
-            let default_prop = match spec {
-                "node:events" => Some("EventEmitter"),
-                "node:stream" => Some("Stream"),
-                "node:module" => Some("Module"),
-                _ => None,
-            };
-            let body = if default_prop.is_some() {
-                crate::runtime::build_esm_facade_with_default(&get_expr, &names, default_prop)
-            } else {
-                crate::runtime::build_esm_facade(&get_expr, &names, true)
-            };
+            let body = crate::runtime::build_esm_facade(&get_expr, &names, true);
             let full =
                 format!("import {{ _get, _getOwn as __vael_get_own }} from \"{NODE_INTERNAL_REGISTRY_SPECIFIER}\";\n{body}");
             out.insert(spec, Box::leak(full.into_boxed_str()) as &'static str);
@@ -6836,11 +7372,13 @@ pub(crate) fn install(
     enable_cjs: bool,
     node_globals: bool,
     memory_limit: Option<usize>,
+    blocked_builtins: &[String],
 ) -> Result<(), String> {
     js.op_state().borrow_mut().put(exit_state);
     js.op_state().borrow_mut().put(NodeProcessState::default());
+    let allow_web_crypto = !blocked_builtins.iter().any(|name| name == "vael:crypto");
     let modules_val = js
-        .execute_script("<vaeljs:node>", build_v8_node_bootstrap())
+        .execute_script("<vaeljs:node>", build_v8_node_bootstrap(allow_web_crypto))
         .map_err(|err| err.to_string())?;
 
     {
@@ -6923,7 +7461,7 @@ pub(crate) fn install(
         }
     }
     let web_globals_result = if register_result.is_ok() {
-        install_web_globals(js)
+        register_vael_node_builtins(js, blocked_builtins).and_then(|()| install_web_globals(js))
     } else {
         Ok(())
     };
@@ -6947,6 +7485,31 @@ pub(crate) fn install(
     web_globals_result?;
     globals_result?;
     cleanup_result?;
+    Ok(())
+}
+
+/// Registers the enabled specifiers without constructing their lazy modules.
+fn register_vael_node_builtins(js: &mut JsRuntime, blocked: &[String]) -> Result<(), String> {
+    let specifiers = vaeljs_node_core::canonical::SUPPORTED_NODE_MODULES
+        .iter()
+        .copied()
+        .filter(|spec| {
+            resolve_specifier(spec).is_some_and(|canonical| {
+                !blocked
+                    .iter()
+                    .any(|entry| entry == spec || entry == canonical)
+            })
+        })
+        .map(crate::builtins::js_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    js.execute_script(
+        "<vaeljs:node-registry>",
+        format!(
+            "__vaelRegisterNodeBuiltIns([{specifiers}], {NODE_BOOTSTRAP_GLOBAL}.__vaelGetBuiltin);"
+        ),
+    )
+    .map_err(|err| err.to_string())?;
     Ok(())
 }
 
@@ -7037,6 +7600,13 @@ pub(crate) fn web_fetch_shared(js: &mut JsRuntime) -> Option<Arc<WebFetchShared>
 
 /// Resolves an exact canonical `node:*` specifier (lowercase `node:` prefix only).
 pub(crate) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
+    if specifier == "node:sys" {
+        return Some("node:util");
+    }
+    #[cfg(not(feature = "vael-db"))]
+    if specifier == "node:sqlite" {
+        return None;
+    }
     #[cfg(not(feature = "node-http2"))]
     if specifier == "node:http2" {
         return None;
@@ -7045,4 +7615,11 @@ pub(crate) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
         .iter()
         .copied()
         .find(|&canonical| canonical == specifier)
+}
+
+#[cfg(feature = "vael-db")]
+pub(crate) fn configure_sqlite(js: &mut JsRuntime, memory_only: bool) {
+    let mut sqlite = sqlite::SqliteState::default();
+    sqlite.memory_only = memory_only;
+    js.op_state().borrow_mut().put(sqlite);
 }

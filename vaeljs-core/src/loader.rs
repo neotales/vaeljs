@@ -1095,6 +1095,14 @@ impl ModuleLoader for FileModuleLoader {
         referrer: &str,
         kind: ResolutionKind,
     ) -> ModuleResolveResponse {
+        #[cfg(feature = "node-compat")]
+        if referrer.starts_with(vaeljs_node_core::vm::ORIGIN_PREFIX) {
+            return Err(JsErrorBox::from_err(crate::node_compat::NodeOpError::new(
+                "TypeError",
+                Some("ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING"),
+                "Dynamic import is not available to VM code",
+            )));
+        }
         // 0. Internal `vael-host-native:*` modules: strictly locked to their
         // owning `HostModule` wrapper referrer.
         #[cfg(feature = "node-compat")]
@@ -1990,7 +1998,11 @@ impl FileModuleLoader {
                 crate::import_with::unsupported_type_reason("unknown")
             ))));
         };
-        let bytes = match self.npm.read_pinned_bytes(module_specifier) {
+        let mut file_url = module_specifier.clone();
+        if file_url.query() == Some(vaeljs_npm::resolver::JSON_ROOT_FACADE_QUERY) {
+            file_url.set_query(None);
+        }
+        let bytes = match self.npm.read_pinned_bytes(&file_url) {
             Ok(bytes) => bytes,
             Err(reason) => {
                 return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
@@ -2095,6 +2107,22 @@ impl FileModuleLoader {
     #[cfg(all(feature = "npm", feature = "node-compat", not(target_arch = "wasm32")))]
     fn load_npm_cjs(&self, module_specifier: &Url) -> ModuleLoadResponse {
         let display = display_url(module_specifier);
+        if module_specifier.query() == Some(vaeljs_npm::resolver::JSON_ROOT_FACADE_QUERY) {
+            let mut file_url = module_specifier.clone();
+            file_url.set_query(None);
+            if let Some(minted) = self.cjs_minted.borrow().as_ref() {
+                let mut minted = minted.borrow_mut();
+                minted.insert(module_specifier.as_str().to_owned());
+                minted.insert(file_url.as_str().to_owned());
+            }
+            let source = vaeljs_module_policy::render_cjs_facade(file_url.as_str(), &[]);
+            return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
+                ModuleType::JavaScript,
+                ModuleSourceCode::String(source.into()),
+                module_specifier,
+                None,
+            )));
+        }
         let (file, bytes) = match self.npm.load_classified(module_specifier) {
             Ok(loaded) => loaded,
             Err(reason) => {

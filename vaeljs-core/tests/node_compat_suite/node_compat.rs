@@ -218,6 +218,7 @@ const list = Vael.getBuiltInModulesList();
 if (list.some((s) => s.startsWith("node:"))) {
     throw new Error("node: leaked into Vael.getBuiltInModulesList()");
 }
+if (Vael.getBuiltInModule("node:fs") !== undefined) throw new Error("node:fs leaked");
 "#,
         RuntimeOptions::new().with_node_compat(false),
     )
@@ -331,37 +332,6 @@ try {
     .expect(
         "RAB-backed Uint8Array works across fs, fs/promises, child_process, buffer, and crypto",
     );
-}
-
-#[test]
-#[cfg(not(feature = "node-compat"))]
-fn v8_node_compat_is_absent_when_feature_is_disabled() {
-    for spec in [
-        "node:path",
-        "node:fs",
-        "node:fs/promises",
-        "node:process",
-        "node:events",
-        "node:timers",
-        "node:zlib",
-        "node:stream",
-    ] {
-        let err = run_with_options(&format!("import \"{spec}\";\n"), RuntimeOptions::new())
-            .expect_err("node:* must fail when node-compat feature is disabled");
-        assert!(
-            err.to_string().contains("Node.js built-in"),
-            "{spec}: {err}"
-        );
-    }
-    run_with_options(
-        r#"
-if (Vael.getBuiltInModule("node:path") !== undefined) {
-    throw new Error("Vael.getBuiltInModule(node:path) must stay undefined");
-}
-"#,
-        RuntimeOptions::new(),
-    )
-    .expect("runtime boots without node-compat");
 }
 
 #[test]

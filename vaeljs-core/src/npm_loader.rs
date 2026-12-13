@@ -218,6 +218,20 @@ pub(crate) struct NpmLoader {
 }
 
 impl NpmLoader {
+    #[cfg(feature = "node-compat")]
+    pub(crate) fn with_virtual_entry<T>(
+        &self,
+        path: &str,
+        operation: impl FnOnce(
+            vaeljs_npm::virtual_fs::VirtualEntry<'_>,
+        ) -> Result<T, vaeljs_npm::virtual_fs::VirtualFsError>,
+    ) -> Result<T, vaeljs_npm::virtual_fs::VirtualFsError> {
+        use vaeljs_npm::virtual_fs::VirtualFsError::NotFound;
+        let tail = vaeljs_node_core::url::npm_fs_path(path).ok_or(NotFound)?;
+        let graph = self.graph.borrow();
+        operation(graph.as_ref().ok_or(NotFound)?.virtual_fs_entry(&tail)?)
+    }
+
     pub(crate) fn new(
         options: NpmOptions,
         remote: Option<RemoteClient>,
@@ -359,9 +373,14 @@ impl NpmLoader {
         let graph = graph_borrow
             .as_ref()
             .ok_or_else(|| "internal error: npm graph not initialized".to_owned())?;
-        graph
+        let url = graph
             .resolve_root_specifier_with_cjs(&spec, self.npm_cjs)
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        Ok(if self.npm_cjs && spec.subpath().is_none() {
+            graph.esm_json_root_facade(url)
+        } else {
+            url
+        })
     }
 
     /// Resolves a bare package specifier or `#...` import against the nearest
@@ -453,7 +472,11 @@ impl NpmLoader {
             .map_err(|err| err.to_string())?
         {
             ProjectResolution::NotIntercepted => Ok(None),
-            ProjectResolution::NpmModule(url) => Ok(Some(url)),
+            ProjectResolution::NpmModule(url) => Ok(Some(if self.npm_cjs {
+                graph.esm_json_root_facade_for_bare(specifier, url)
+            } else {
+                url
+            })),
             ProjectResolution::LocalFile { path, .. } => {
                 Url::from_file_path(&path).map(Some).map_err(|()| {
                     format!(
@@ -484,7 +507,9 @@ impl NpmLoader {
                 .resolve_from_npm_referrer_with_cjs(referrer, specifier, true)
                 .map_err(|err| err.to_string())?
             {
-                NpmResolveOutcome::NpmModule(file) => Ok(NpmReferrerAction::ResolvedUrl(file.url)),
+                NpmResolveOutcome::NpmModule(file) => Ok(NpmReferrerAction::ResolvedUrl(
+                    graph.esm_json_root_facade_for_bare(specifier, file.url),
+                )),
                 NpmResolveOutcome::VaelBuiltin(s) => Ok(NpmReferrerAction::DelegateVaelBuiltin(s)),
                 NpmResolveOutcome::NodeBuiltin(s) => Ok(NpmReferrerAction::DelegateNodeBuiltin(s)),
             };

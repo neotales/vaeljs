@@ -16,6 +16,8 @@ use vaeljs_npm::{
     CasStore, DEFAULT_REGISTRY_ORIGIN, LockedPackage, Lockfile, NpmLimits, TarballIngestor,
 };
 
+include!("../../vaeljs-core/tests/support/npm_fs_json_cases.rs");
+
 fn write_file(root: &Path, relative: &str, content: &str) -> PathBuf {
     let path = root.join(relative);
     if let Some(parent) = path.parent() {
@@ -1108,6 +1110,26 @@ export function spoofInvocation() {
     Reflect.apply = savedReflectApply;
   }
 }
+export function spoofStackTraceLimit(limit) {
+  ownRequire();
+  const saved = Error.stackTraceLimit;
+  Error.stackTraceLimit = limit;
+  try {
+    return createRequire(import.meta.url)("./data.json").name;
+  } finally {
+    Error.stackTraceLimit = saved;
+  }
+}
+export function spoofStackTraceLimitGetter() {
+  ownRequire();
+  Object.defineProperty(Error, "stackTraceLimit", {
+    configurable: false,
+    get: function () {
+      return 128;
+    },
+  });
+  return createRequire(import.meta.url)("./data.json").name;
+}
 "#,
             ),
             ("data.json", r#"{"name":"owned"}"#),
@@ -1232,6 +1254,22 @@ function mustUnsupported(label, fn) {
         ),
     )
     .expect("poisoned call/apply intrinsics cannot spoof the caller");
+    run(
+        project.path(),
+        cache.path(),
+        &format!(
+            "{assert_one}for (const limit of [0, 1, Infinity]) {{\n  mustUnsupported(\"stackTraceLimit-\" + limit, () => pkg.spoofStackTraceLimit(limit));\n}}\n"
+        ),
+    )
+    .expect("shrinking or setting non-finite Error.stackTraceLimit fails closed");
+    run(
+        project.path(),
+        cache.path(),
+        &format!(
+            "{assert_one}mustUnsupported(\"stackTraceLimit-getter\", () => pkg.spoofStackTraceLimitGetter());\n"
+        ),
+    )
+    .expect("redefining Error.stackTraceLimit with a getter fails closed");
 }
 
 #[test]
@@ -1884,16 +1922,12 @@ for (const key of [
   "fnFile",
   "fnHttps",
   "fnNpm",
+  "evalNode",
+  "fnNode",
 ]) {
   const res = await driver.results[key];
   if (!res.startsWith("rejected:")) {
     throw new Error(key + " was not rejected: " + res);
-  }
-}
-for (const key of ["evalNode", "fnNode"]) {
-  const res = await driver.results[key];
-  if (res !== "ok:function") {
-    throw new Error(key + " node builtin failed: " + res);
   }
 }
 "#,
@@ -1918,7 +1952,7 @@ fn require_esm_refuses_host_module_overrides() {
                 r#"
 const mod = require("./mod.mjs");
 function settle(p) {
-  return p.then(() => "accepted", (e) => "rejected:" + String((e && e.message) || e));
+  return p.then(() => "accepted", (e) => "rejected:" + String((e && (e.code || e.message)) || e));
 }
 exports.results = {
   esmVael: mod.results.esmVael,
@@ -1932,7 +1966,7 @@ exports.results = {
                 "mod.mjs",
                 r#"
 function settle(p) {
-  return p.then(() => "accepted", (e) => "rejected:" + String((e && e.message) || e));
+  return p.then(() => "accepted", (e) => "rejected:" + String((e && (e.code || e.message)) || e));
 }
 export const results = {
   esmVael: settle(import("vael:cron")),
@@ -1951,7 +1985,9 @@ export const results = {
 import driver from "npm:host-override-escape@1.0.0";
 for (const key of ["esmVael", "esmCustom", "evalCustom", "cjsCustom"]) {
   const res = await driver.results[key];
-  if (!res.startsWith("rejected:") || !res.includes("require(esm) cannot load")) {
+  const expected = key === "evalCustom" || key === "cjsCustom" ?
+    "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING" : "require(esm) cannot load";
+  if (!res.startsWith("rejected:") || !res.includes(expected)) {
     throw new Error(key + " was not rejected by require(esm) confinement: " + res);
   }
 }
@@ -2588,11 +2624,9 @@ fn create_require_directory_anchor_denies_foreign_instance_directory() {
                 "main.mjs",
                 r#"
 import {createRequire} from 'node:module';
-import {fileURLToPath} from 'node:url';
 import {dirname} from 'node:path';
 const req = createRequire(import.meta.url);
-const foreignUrl = req.resolve("anchor-foreign");
-const foreignDir = dirname(fileURLToPath(foreignUrl));
+const foreignDir = dirname(req.resolve("anchor-foreign"));
 let denied = false;
 try { createRequire(foreignDir + '/'); } catch (err) { denied = err && err.code === 'ERR_UNSUPPORTED'; }
 if (!denied) throw Error('foreign instance directory anchor was accepted');

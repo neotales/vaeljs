@@ -439,7 +439,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1420,35 +1420,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rquickjs"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a4dcc7db1e888829a16605ecec1c3a9a77aced8f768f2edd8206aabfeeef5eb"
-dependencies = [
- "rquickjs-core",
-]
-
-[[package]]
-name = "rquickjs-core"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e1d41096cc0f517c0549e590c4aeca7ddde905b5e8db4a30b184210378f5bc5"
-dependencies = [
- "hashbrown 0.17.2",
- "relative-path",
- "rquickjs-sys",
-]
-
-[[package]]
-name = "rquickjs-sys"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0204d8d85764c3e52c58764a91cfcd962d4f3eeb7cba6f37f570e86d4c3a940"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "rustc-hash"
 version = "2.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1605,6 +1576,17 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
  "digest 0.10.7",
+]
+
+[[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -1933,7 +1915,7 @@ dependencies = [
  "once_cell",
  "rustc-hash",
  "serde",
- "sha1",
+ "sha1 0.10.7",
  "string_enum",
  "swc_atoms",
  "swc_common",
@@ -2296,12 +2278,12 @@ name = "vaeljs-lite-core"
 version = "0.0.0-alpha.15"
 dependencies = [
  "getrandom",
- "rquickjs",
  "serde_json",
  "thiserror",
  "url",
  "vaeljs-builtins",
  "vaeljs-module-policy",
+ "vaeljs-rquickjs-core",
  "vaeljs-std",
 ]
 
@@ -2326,6 +2308,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "vaeljs-quickjs-sys"
+version = "0.0.0-alpha.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d39eb8500968cf7f948bd6275cc3b07822081b8dab231f6103fdb27f25e2ad4"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "vaeljs-rquickjs-core"
+version = "0.0.0-alpha.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3cd957de0b547bc69619708c2390bbca28ec69f06989423f6b4fb8aad262fbb"
+dependencies = [
+ "hashbrown 0.17.2",
+ "relative-path",
+ "vaeljs-quickjs-sys",
+]
+
+[[package]]
 name = "vaeljs-std"
 version = "0.0.0-alpha.15"
 dependencies = [
@@ -2347,6 +2349,7 @@ dependencies = [
  "pbkdf2",
  "scrypt",
  "serde_json",
+ "sha1 0.11.0",
  "sha2",
  "thiserror",
  "url",

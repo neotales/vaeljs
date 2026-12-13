@@ -11,9 +11,6 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const WEB_CRYPTO_DIR = join(HERE, "vendor", "wpt", "webcrypto");
 const subtle = globalThis.crypto.subtle;
 
-const POLICY_SHA1 =
-    "Intentional VaelJS policy: sha2-only crypto rejects SHA-1 digests and SHA-1-based KDF/MAC";
-
 /** Read a vendored WPT script relative to the WebCryptoAPI vector directory. */
 function readScript(relativePath) {
     return readTextFileSync(join(WEB_CRYPTO_DIR, relativePath));
@@ -46,11 +43,6 @@ function startsWithBytes(actual, expected) {
         if (left[i] !== right[i]) return false;
     }
     return true;
-}
-
-/** Match VaelJS's plain `Error` rejection with an exact recorded message. */
-function isPlainErrorWithMessage(error, message) {
-    return error?.name === "Error" && String(error?.message ?? "") === message;
 }
 
 /** Match only a rejection that names the unsupported AES-GCM tag length policy. */
@@ -181,35 +173,6 @@ const GCM_INVALID_TAG_LENGTH_DIVERGENCES = new Set([
     "AES-GCM 256-bit key, 96-bit iv, illegal tag length 129-bits",
 ]);
 
-/**
- * AES-CBC negative vectors currently rejected with a plain `Error` instead of
- * `DOMException("OperationError")`. Keyed by `usage:vector name`; a spec-correct
- * `OperationError` for a recorded entry is a stale divergence and fails.
- */
-const CBC_PLAIN_ERROR_DIVERGENCES = new Set([
-    "encrypt:AES-CBC 128-bit key, 64-bit IV",
-    "encrypt:AES-CBC 128-bit key, 192-bit IV",
-    "encrypt:AES-CBC 192-bit key, 64-bit IV",
-    "encrypt:AES-CBC 192-bit key, 192-bit IV",
-    "encrypt:AES-CBC 256-bit key, 64-bit IV",
-    "encrypt:AES-CBC 256-bit key, 192-bit IV",
-    "decrypt:AES-CBC 128-bit key, zeroPadChar",
-    "decrypt:AES-CBC 128-bit key, bigPadChar",
-    "decrypt:AES-CBC 128-bit key, inconsistentPadChars",
-    "decrypt:AES-CBC 192-bit key, zeroPadChar",
-    "decrypt:AES-CBC 192-bit key, bigPadChar",
-    "decrypt:AES-CBC 192-bit key, inconsistentPadChars",
-    "decrypt:AES-CBC 256-bit key, zeroPadChar",
-    "decrypt:AES-CBC 256-bit key, bigPadChar",
-    "decrypt:AES-CBC 256-bit key, inconsistentPadChars",
-]);
-
-const CBC_RECORDED_MESSAGES = {
-    encrypt: "iv has the wrong length for the cipher algorithm",
-    decrypt: "invalid cipher padding or block length",
-};
-
-
 test("WPT WebCryptoAPI digest vectors (SHA-2)", async () => {
     const vectors = evaluateVectors(
         ["digest/digest_test_data.js", "digest/digest.https.any.js"],
@@ -254,17 +217,12 @@ test("WPT WebCryptoAPI digest vectors (SHA-2)", async () => {
     assert.ok(passed > 0, "expected digest vectors to execute");
 });
 
-test("WPT WebCryptoAPI HMAC vectors (SHA-2)", async () => {
+test("WPT WebCryptoAPI raw HMAC vectors (SHA-1 and SHA-2)", async () => {
     const vectors = evaluateVectors(["sign_verify/hmac_vectors.js"], "getTestVectors()");
     let passed = 0;
-    let policed = 0;
     const failures = [];
 
     for (const vector of vectors) {
-        if (vector.hash === "SHA-1") {
-            policed++;
-            continue;
-        }
         try {
             const algorithm = { name: "HMAC", hash: vector.hash };
             const key = await subtle.importKey("raw", vector.keyBuffer, algorithm, false, ["sign", "verify"]);
@@ -284,9 +242,10 @@ test("WPT WebCryptoAPI HMAC vectors (SHA-2)", async () => {
         }
     }
 
-    console.log(`WPT HMAC: ${passed} passed, ${policed} SHA-1 vectors skipped by policy`);
+    console.log(`WPT HMAC: ${passed} passed`);
     reportFailures("HMAC", failures);
-    assert.ok(passed > 0, "expected HMAC vectors to execute");
+    assert.ok(vectors.some((vector) => vector.hash === "SHA-1"), "expected a SHA-1 HMAC vector");
+    assert.strictEquals(passed, vectors.length);
 });
 
 test("WPT WebCryptoAPI AES-GCM vectors", async () => {
@@ -436,9 +395,6 @@ test("WPT WebCryptoAPI AES-CBC vectors", async () => {
     );
 
     let passed = 0;
-    let known = 0;
-    const observed = new Set();
-    const stale = [];
     const failures = [];
 
     const fail = (label, detail) => failures.push(`${label}: ${detail}`);
@@ -480,11 +436,8 @@ test("WPT WebCryptoAPI AES-CBC vectors", async () => {
         passed++;
     }
 
-    /** Classify one negative CBC operation against the recorded divergence. */
     async function checkNegative(vector, usage, input) {
         const label = vector.name;
-        const recordKey = `${usage}:${label}`;
-        const recorded = CBC_PLAIN_ERROR_DIVERGENCES.has(recordKey);
         let key;
         try {
             key = await subtle.importKey("raw", vector.keyBuffer, { name: "AES-CBC" }, false, [usage]);
@@ -505,28 +458,11 @@ test("WPT WebCryptoAPI AES-CBC vectors", async () => {
             fail(label, `expected OperationError but ${usage} resolved successfully`);
             return;
         }
-        if (rejection?.name === "OperationError") {
-            if (recorded) {
-                observed.add(recordKey);
-                stale.push(`${recordKey}: recorded plain-Error divergence now rejects with OperationError`);
-            } else {
-                passed++;
-            }
+        if (rejection instanceof DOMException && rejection.name === "OperationError") {
+            passed++;
             return;
         }
-        if (!recorded) {
-            fail(label, `unrecorded divergence: expected OperationError, got ${rejection?.name}: ${rejection?.message}`);
-            return;
-        }
-        if (isPlainErrorWithMessage(rejection, CBC_RECORDED_MESSAGES[usage])) {
-            observed.add(recordKey);
-            known++;
-            return;
-        }
-        fail(
-            label,
-            `recorded plain-Error divergence changed to ${rejection?.name}: ${rejection?.message}`,
-        );
+        fail(label, `expected DOMException (OperationError), got ${rejection?.name}: ${rejection?.message}`);
     }
 
     for (const vector of vectors.failing) {
@@ -536,12 +472,7 @@ test("WPT WebCryptoAPI AES-CBC vectors", async () => {
         await checkNegative(vector, "decrypt", vector.result);
     }
 
-    for (const recordKey of CBC_PLAIN_ERROR_DIVERGENCES) {
-        if (!observed.has(recordKey)) failures.push(`${recordKey}: recorded plain-Error divergence was not exercised`);
-    }
-    for (const message of stale) failures.push(`stale divergence: ${message}`);
-
-    console.log(`WPT AES-CBC: ${passed} passed, ${known} known divergences, ${stale.length} stale divergences`);
+    console.log(`WPT AES-CBC: ${passed} passed`);
     reportFailures("AES-CBC", failures);
     assert.ok(passed > 0, "expected AES-CBC vectors to execute");
 });
@@ -650,22 +581,21 @@ test("WPT WebCryptoAPI HKDF vectors (SHA-2)", async () => {
     assert.ok(passed > 0, "expected HKDF vectors to execute");
 });
 
-test("WPT WebCryptoAPI SHA-1 policy rejection", async () => {
-    let rejected = 0;
-    for (const operation of [
-        () => subtle.digest("SHA-1", new Uint8Array([1, 2, 3])),
-        async () => {
-            const key = await subtle.importKey("raw", new Uint8Array(16), { name: "HMAC", hash: "SHA-1" }, false, [
-                "sign",
-            ]);
-            return subtle.sign({ name: "HMAC", hash: "SHA-1" }, key, new Uint8Array([1]));
-        },
+test("WPT WebCryptoAPI SHA-1 is rejected for unkeyed digests and key derivation", async () => {
+    const bytes = new Uint8Array([1, 2, 3]);
+    const pbkdf2 = await subtle.importKey("raw", bytes, "PBKDF2", false, ["deriveBits"]);
+    const hkdf = await subtle.importKey("raw", bytes, "HKDF", false, ["deriveBits"]);
+    for (const [label, operation] of [
+        ["digest", () => subtle.digest("SHA-1", bytes)],
+        ["PBKDF2", () => subtle.deriveBits({ name: "PBKDF2", hash: "SHA-1", salt: bytes, iterations: 1 }, pbkdf2, 128)],
+        ["HKDF", () => subtle.deriveBits({ name: "HKDF", hash: "SHA-1", salt: bytes, info: bytes }, hkdf, 128)],
     ]) {
+        let rejection;
         try {
             await operation();
-        } catch {
-            rejected++;
+        } catch (error) {
+            rejection = error;
         }
+        assert.strictEquals(rejection?.name, "NotSupportedError", `SHA-1 ${label}`);
     }
-    assert.strictEquals(rejected, 2, POLICY_SHA1);
 });

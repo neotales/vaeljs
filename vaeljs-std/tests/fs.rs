@@ -450,6 +450,8 @@ fn exists_stat_lstat_and_symlinks() {
     #[cfg(not(unix))]
     {
         let mut writable = std::fs::metadata(&file).unwrap().permissions();
+        // Strictly non-Unix: Windows/non-Unix targets require clearing the readonly attribute.
+        #[allow(clippy::permissions_set_readonly_false)]
         writable.set_readonly(false);
         std::fs::set_permissions(&file, writable).unwrap();
     }

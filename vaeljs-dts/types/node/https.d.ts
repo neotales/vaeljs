@@ -319,7 +319,7 @@ declare module "node:https" {
      */
     close(callback?: (err?: Error) => void): this;
     /**
-     * Immediately close all connected sockets.
+     * Immediately close all HTTP connections, leaving upgraded sockets open.
      *
      * @example
      * ```ts

@@ -211,9 +211,9 @@
 //! `Readable` reads from an owned snapshot of a `Uint8Array`, `Writable`
 //! appends to an owned bounded buffer, and the shared `stdout` and `stderr`
 //! writers write to the current process's standard output and standard error.
-//! It exposes `Readable`, `Writable`, `stdout`, `stderr`, and `MAX_BYTES`.
-//! There is no stdin, file, process, or environment access, and writing to the
-//! two standard descriptors adds no capability beyond the console. It is not
+//! It exposes `Readable`, `Writable`, `stdin`, `stdout`, `stderr`, and `MAX_BYTES`.
+//! Standard input is unavailable unless explicitly supplied with
+//! [`RuntimeOptions::with_stdin`]. There is no file or arbitrary descriptor access. It is not
 //! Node's `stream` or `process` module and not the WHATWG Streams API, and it
 //! promises no such compatibility. There is no asynchronous or callback form:
 //! `writeSync` on a host stream blocks the isolate until the operating system
@@ -451,10 +451,14 @@ mod messaging;
 mod node_child_spawn;
 #[cfg(feature = "node-compat")]
 mod node_compat;
+#[cfg(feature = "node-compat")]
+mod node_dgram;
 #[cfg(all(feature = "node-http2", not(target_arch = "wasm32")))]
 mod node_http2;
 #[cfg(feature = "node-compat")]
 mod node_net_tls_dns;
+#[cfg(feature = "node-compat")]
+mod node_vm;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
 mod npm_cjs;
 #[cfg(feature = "npm")]
@@ -481,6 +485,7 @@ mod strings;
 mod template;
 mod typescript;
 mod uuid;
+mod web_platform;
 #[cfg(feature = "vael-win32")]
 mod win32;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]

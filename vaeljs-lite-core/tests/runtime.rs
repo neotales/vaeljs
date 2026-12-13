@@ -31,6 +31,65 @@ console.log(value);
 }
 
 #[test]
+fn regexp_v_accepts_hyphen_outside_sets() {
+    Runtime::new()
+        .unwrap()
+        .run_source(
+            "regexp-hyphen.js",
+            r#"
+if (!/-256(?:color)?$/iv.test("x-256color")) throw Error("literal hyphen");
+if (!new RegExp("-256(?:color)?$", "iv").test("x-256COLOR")) {
+    throw Error("constructor hyphen");
+}
+"#,
+        )
+        .unwrap();
+}
+
+#[test]
+fn regexp_v_accepts_doubled_punctuation_outside_sets() {
+    Runtime::new()
+        .unwrap()
+        .run_source(
+            "regexp-punctuation.js",
+            r#"if (!/^!!$/v.test("!!")) throw Error("literal !!");"#,
+        )
+        .unwrap();
+}
+
+#[test]
+fn regexp_v_still_enforces_class_rules_and_leaves_u_unchanged() {
+    Runtime::new()
+        .unwrap()
+        .run_source(
+            "regexp-classes.js",
+            r#"
+for (const source of ["[!!]", "[-]"]) {
+    try {
+        new RegExp(source, "v");
+        throw Error(`accepted invalid /${source}/v`);
+    } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+    }
+}
+const subtraction = /^[\p{ASCII}--[0-9]]$/v;
+const intersection = /^[[a-z]&&[aeiou]]$/v;
+if (!subtraction.test("A") || subtraction.test("5") || subtraction.test("é")) {
+    throw Error("set subtraction");
+}
+if (!intersection.test("a") || intersection.test("b") || intersection.test("A")) {
+    throw Error("set intersection");
+}
+if (!/[\-]/v.test("-")) throw Error("escaped class hyphen");
+if (!/[-!!]/u.test("-") || !/[!!]/u.test("!") || !/^-!!$/u.test("-!!")) {
+    throw Error("changed Unicode-mode parsing");
+}
+"#,
+        )
+        .unwrap();
+}
+
+#[test]
 fn console_handles_lone_surrogates_in_all_feature_builds() {
     let mut runtime = Runtime::new().expect("runtime");
     runtime
@@ -166,6 +225,9 @@ fn expected_list() -> (String, usize) {
     if cfg!(feature = "vael-ssh") {
         entries.push(r#""vael:ssh""#);
     }
+    if cfg!(all(feature = "vael-stdio", not(target_arch = "wasm32"))) {
+        entries.push(r#""vael:stdio""#);
+    }
     if cfg!(feature = "vael-strings") {
         entries.push(r#""vael:strings""#);
     }
@@ -210,7 +272,7 @@ fn vael_reports_the_lite_engine_and_the_canonical_shared_module() {
 const list = Vael.getBuiltInModulesList();
 if (Vael.engine !== "vael-lite") throw new Error(`engine: ${Vael.engine}`);
 if (!Array.isArray(list)) throw new Error("module list is not an array");
-if (JSON.stringify(list) !== JSON.stringify(__EXPECTED_LIST__)) {
+if (JSON.stringify(list.filter((s) => !s.startsWith("node:"))) !== JSON.stringify(__EXPECTED_LIST__)) {
     throw new Error(`unexpected module list: ${JSON.stringify(list)}`);
 }
 if (Vael.getBuiltInModulesList() !== list) {
@@ -234,7 +296,7 @@ for (const name of [
     "fmt/bytes", "fmt/duration", "fmt/inspect", "fmt/printf",
     "fmt/strip-ansi-code", "os", "path", "slices", "ssh", "stdio", "strings",
     "test", "uuid", "uuid/v4", "uuid/v7", "vael:age", "vael:cron",
-    "vael:fmt/unknown", "node:test", "node:fs", "fs", "", "__proto__",
+    "vael:fmt/unknown", "node:unknown", "NODE:fs", "fs", "", "__proto__",
     "constructor", "vael:ansi?x", "vael:ansi#x", "vael:chars?x", "vael:chars#x",
     "vael:fmt?x", "vael:fmt#x",
 ]) {
@@ -267,7 +329,9 @@ try {
     mutationThrew = error instanceof TypeError;
 }
 if (!mutationThrew) throw new Error("a list mutation did not throw TypeError");
-if (list.length !== __EXPECTED_LENGTH__) throw new Error("the module list changed");
+if (list.filter((s) => !s.startsWith("node:")).length !== __EXPECTED_LENGTH__) {
+    throw new Error("the module list changed");
+}
 "#;
     let (list_json, list_len) = expected_list();
     let source = source
@@ -2048,6 +2112,21 @@ test("vjs test", () => {
     assert_eq!(report.passed, 1);
 }
 
+#[cfg(feature = "node-compat")]
+#[test]
+fn tty_supports_color_and_process_brand() {
+    let source = include_str!("../../tests/js/shared/node_tty_supports_color.mjs");
+    for force_tty in [false, true] {
+        Runtime::with_options(vaeljs_lite_core::RuntimeOptions::new().with_force_tty(force_tty))
+            .expect("runtime")
+            .run_source(
+                "node-tty-supports-color.mjs",
+                &format!("{source}\ncheckTty({force_tty});"),
+            )
+            .expect("terminal color methods");
+    }
+}
+
 #[test]
 fn depd_prepare_stack_trace_receives_call_sites() {
     let mut runtime = Runtime::new().expect("runtime");
@@ -2175,6 +2254,72 @@ if (typeof plain.stack !== "string" || plain.stack.indexOf("capture-stack") === 
 "#,
         )
         .expect("Error.captureStackTrace honors prepareStackTrace");
+}
+
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+#[test]
+fn depd_capture_stack_trace_preserves_indexed_cjs_caller() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    write(
+        &dir,
+        "capture.cjs",
+        r#"
+function getStack() {
+  var limit = Error.stackTraceLimit
+  var obj = {}
+  var prep = Error.prepareStackTrace
+
+  Error.prepareStackTrace = prepareObjectStackTrace
+  Error.stackTraceLimit = Math.max(10, limit)
+
+  Error.captureStackTrace(obj)
+  var stack = obj.stack.slice(1)
+
+  Error.prepareStackTrace = prep
+  Error.stackTraceLimit = limit
+  return stack
+}
+
+function prepareObjectStackTrace(obj, stack) {
+  return stack
+}
+
+module.exports = function depd() {
+  const stack = getStack()
+  if (stack[0]?.getFunctionName() !== "depd") throw new Error("wrong capture prefix")
+  const caller = stack[1]
+  return [caller.getFileName(), caller.getLineNumber(), caller.getColumnNumber()]
+}
+"#,
+    );
+    write(
+        &dir,
+        "consumer.cjs",
+        r#"
+const depd = require("./capture.cjs")
+function cjsCaller() { return depd() }
+module.exports = cjsCaller()
+"#,
+    );
+    let entry = write(
+        &dir,
+        "entry.mjs",
+        r#"
+import { createRequire } from "node:module";
+const [file, line, column] = createRequire(import.meta.url)("./consumer.cjs");
+if (typeof file !== "string" || !file || !(line > 0) || !(column > 0)) {
+  throw new Error(`missing CJS location: ${file}:${line}:${column}`);
+}
+const limit = Object.getOwnPropertyDescriptor(Error, "stackTraceLimit");
+if (typeof limit?.value !== "number" || !limit.writable || limit.enumerable) {
+  throw new Error("stackTraceLimit must remain a public data property");
+}
+"#,
+    );
+    Runtime::with_options(vaeljs_lite_core::RuntimeOptions::new().with_local_cjs_root(dir.path()))
+        .expect("runtime with confined CJS")
+        .run_file(&entry)
+        .expect("depd-style capture preserves the CJS caller");
 }
 
 #[test]
@@ -2451,6 +2596,9 @@ fn lazy_native_capability_tables_ignore_object_prototype_setters() {
     }
     if cfg!(feature = "vael-ssh") {
         specs.push("vael:ssh");
+    }
+    if cfg!(all(feature = "vael-stdio", not(target_arch = "wasm32"))) {
+        specs.push("vael:stdio");
     }
     if cfg!(feature = "vael-strings") {
         specs.push("vael:strings");

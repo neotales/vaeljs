@@ -28,6 +28,11 @@ use crate::specifier::{
 };
 use crate::tarball::{NpmLimits, PackageTree, TarballError, TarballIngestor, parse_sha512_sri};
 
+/// Internal module-map discriminator for a JSON package-root CommonJS facade.
+/// Canonical npm file URLs never have queries; direct file imports retain their
+/// own identity and still require JSON import attributes.
+pub const JSON_ROOT_FACADE_QUERY: &str = "vael-npm-json-root";
+
 /// Default public npm registry origin.
 pub const DEFAULT_REGISTRY_ORIGIN: &str = "https://registry.npmjs.org";
 
@@ -477,7 +482,7 @@ impl RemoteNpmRegistry {
         Self {
             origin: trimmed,
             origin_overridden,
-            client,
+            client: client.for_npm_registry(),
             limits: NpmLimits::default(),
             npmrc: NpmrcConfig::default(),
         }
@@ -503,7 +508,7 @@ impl RemoteNpmRegistry {
         Self {
             origin: effective_origin,
             origin_overridden,
-            client,
+            client: client.for_npm_registry(),
             limits: NpmLimits::default(),
             npmrc,
         }
@@ -1196,6 +1201,29 @@ impl ResolvedNpmGraph {
                 reason: format!("root `{}` not present in resolved graph", spec.canonical()),
             })?;
         self.resolve_instance_entry_with_cjs(instance_id, spec.subpath(), true)
+    }
+
+    /// Marks an ESM package-root import that resolves to CommonJS-package JSON.
+    /// The caller must have resolved a package root (not a file or subpath).
+    pub fn esm_json_root_facade(&self, mut url: Url) -> Url {
+        if url.path().ends_with(".json")
+            && parse_virtual_url(&url)
+                .ok()
+                .and_then(|identity| self.package_for_identity(&identity).ok())
+                .is_some_and(|pkg| pkg.package_json.package_type != PackageType::Module)
+        {
+            url.set_query(Some(JSON_ROOT_FACADE_QUERY));
+        }
+        url
+    }
+
+    /// Like [`Self::esm_json_root_facade`], but only for a bare package root.
+    pub fn esm_json_root_facade_for_bare(&self, specifier: &str, url: Url) -> Url {
+        if split_bare_package_specifier(specifier).is_ok_and(|(_, subpath)| subpath.is_none()) {
+            self.esm_json_root_facade(url)
+        } else {
+            url
+        }
     }
 
     /// [`Self::resolve_instance_entry`] when `allow_cjs` is false.
@@ -2184,7 +2212,7 @@ impl ResolvedNpmGraph {
         file_from_target(pkg, target)
     }
 
-    fn package_for_identity(
+    pub(crate) fn package_for_identity(
         &self,
         parsed: &ParsedVirtualUrl,
     ) -> Result<&ResolvedNpmPackage, ResolverError> {

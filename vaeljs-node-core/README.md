@@ -53,12 +53,19 @@ fn main() -> Result<(), vaeljs_node_core::NodeCoreError> {
 
 ## Scope
 
-`vaeljs-node-core` implements the safe (`#![forbid(unsafe_code)]`), synchronous, cross-platform Rust primitives and shared strict-ESM JS factory source (`NODE_COMPAT_FACTORY_SOURCE`) shared by `vaeljs-core` (V8, 43 `node:*` modules) and `vaeljs-lite-core` (QuickJS, 36 `node:*` modules). It has zero JavaScript engine dependencies (`v8`, `deno_core`, `rquickjs`) and zero `tokio` dependencies.
+`vaeljs-node-core` implements the safe (`#![forbid(unsafe_code)]`), synchronous, cross-platform Rust primitives and shared strict-ESM JS factory source (`NODE_COMPAT_FACTORY_SOURCE`) shared by `vaeljs-core` (V8) and `vaeljs-lite-core` (QuickJS). It has zero JavaScript engine dependencies (`v8`, `deno_core`, `rquickjs`) and zero `tokio` dependencies.
 
 * **`buffer`**: Bounded encoding/decoding (`utf8`, `hex`, `base64`, `base64url`, `latin1`, `ascii`, `utf16le`) plus `is_utf8` / `is_ascii`.
 * **`canonical`**: Authoritative specifier lists (`SUPPORTED_NODE_MODULES`, `SUPPORTED_LITE_NODE_MODULES`) and bare-name guard (`is_known_bare_node_module`) so bare names like `"fs"` are never silently aliased to `vael:*`.
 * **`child_process`**: Shell-free `spawn_sync` with concurrent bounded pipe draining and timeout reaping, plus the shared streaming `spawn` factory (`stdio` `"pipe"`, `"ignore"`, and `"inherit"`). Omitting `options.env` forwards a snapshot of `process.env`, including runtime overrides and deletions; providing `env` replaces that snapshot completely.
 * **`crypto` / `fs`**: Direct re-exports of `vaeljs_std::crypto` and `vaeljs_std::fs`.
+* **`dgram`**: Shared UDPv4/UDPv6 socket options, multicast membership, and bounds. Native V8 uses Tokio and native Lite uses a dedicated `HostReactor` driver.
+* **`crypto_asymmetric`**: Shared RustCrypto backend for `crypto.subtle` and
+  `node:crypto`. Supports RSA signatures and OAEP, ECDSA and ECDH on P-256,
+  P-384 and P-521, Ed25519 signatures, X25519 agreement, and AES key wrapping.
+  The engine adapters pass bytes rather than engine-specific key handles. Both
+  runtimes dispatch asynchronous generation and asymmetric operations through
+  bounded worker queues.
 * **`net`**: Strict IPv4/IPv6 parsing, CIDR/`BlockList` containment helpers, and bounded RFC 1035 DNS wire-format query/response codecs.
 * **`os` / `path` / `process` / `tty` / `url` / `zlib`**: Bounded host metadata, POSIX/Win32 lexical paths (`matches_glob`, `to_namespaced_path`), `exec_path`, env snapshot, `getBuiltinModule`, stdio, monotonic clock, `isatty`, hardened `file:` URL handling, and gzip/deflate/unzip/Brotli plus incremental streams and `crc32`.
 * **`worker_threads`**: Engine-neutral structured-clone wire codec IR (`WorkerValue` / `WorkerGraph`), bounded message queues, worker entry policy, and tree-wide `WorkerBudget` / `MAX_WORKER_DEPTH` slot guards.
@@ -66,8 +73,36 @@ fn main() -> Result<(), vaeljs_node_core::NodeCoreError> {
 
 ## Limitations
 
-* **Synchronous Rust primitives:** Async Tier 1 (`node:fs/promises`, `node:timers`, `node:timers/promises`), streaming `spawn` host adapters, and V8-only Tier 2 (`node:net`, `node:tls`, `node:http`, `node:http2`, `node:https`, `node:dns`, `node:dns/promises`) event-loop and Tokio/TLS adapters live in `vaeljs-core` and `vaeljs-lite-core`, not in this crate.
+* **Asymmetric key policy:** RSA generation accepts 2048–4096-bit moduli;
+  import accepts 1024–4096 bits. Public exponents are 3 and 65537. Key input
+  is limited to 16 KiB. PEM and DER import/export are unencrypted; certificates,
+  multiprime RSA, and explicit EC parameters are unsupported. Restricted RSA-PSS
+  keys require matching signature and MGF1 digests and an explicit or key-default
+  salt length. JWK cannot represent RSA-PSS key restrictions; use PKCS#8 or SPKI.
+* **RSA encryption:** Prefer OAEP for new protocols. PKCS#1 v1.5 private decryption
+  uses the RustCrypto backend's implicit rejection, which can return synthetic
+  plaintext. `Ok` does not authenticate the plaintext. See the
+  [RustCrypto RSA timing advisory](https://github.com/RustCrypto/RSA/issues/626)
+  before exposing RSA private operations to untrusted callers.
+* **Node key interop:** `KeyObject.from()` rejects non-extractable WebCrypto
+  keys. When a converted symmetric key is passed back to `toCryptoKey()`,
+  it retains its algorithm binding (including HMAC hash and bit length) and
+  cannot gain new usages. Node operations and export on extractable keys
+  are not confined by WebCrypto usage policies. Incremental
+  `createSign`/`createVerify` accept at most 64 MiB and 65,536 nonempty updates
+  per instance.
+
+* **Synchronous Rust primitives:** The event loops, native socket/TLS adapters, async filesystem and timer adapters, and streaming `spawn` adapters live in `vaeljs-core` and `vaeljs-lite-core`. The Node networking JavaScript facades are shared; HTTP/2 wire transport is V8-only.
 * **Bounded inputs and outputs:** Path lengths (`MAX_SINGLE_PATH_BYTES`, `MAX_AGGREGATE_PATH_BYTES`), buffer encode/decode sizes, and zlib output/expansion ratios enforce hard ceilings and return `NodeCoreError`.
+
+## Built-in compatibility notes
+
+* `node:sys` resolves to the same module as `node:util`; `node:punycode` implements RFC 3492 without URL/IDNA normalization.
+* `node:v8` uses native heap counters and wire serialization on V8. On QuickJS, used and allocated bytes come from the engine and the heap limit is the configured allocator limit (zero means unset). QuickJS has no V8 heap spaces. Its clone wire version 1 is not compatible with Node/V8 bytes and is capped at 32 MiB, 128 levels of nesting, and 262,144 object references.
+* `node:vm` supports main-realm `Script`, `runInThisContext` and `compileFunction` on both native engines. QuickJS also supports separate realms on the same heap; V8 rejects cross-realm operations with `ERR_NOT_IMPLEMENTED` rather than entering a context that lacks the embedder slots required by `deno_core`. See [VM capabilities and limits](../docs/node-vm.md).
+* `node:test` emits TAP when run as a script, or reports roots through `vael:test` under the CLI `test` subcommand. Suites register children synchronously, `.only` selects among siblings in the current batch, and concurrency applies to sibling subtests. Lite needs its `timers` feature for deadlines. Reporter transforms consume supplied test events; the runner does not collect coverage.
+* `node:sqlite` is V8-only and requires `node-compat` plus `vael-db`. Connections are limited to 32 per isolate and 256 live statements per connection; `iterate()` materializes at most 100,000 rows and the result also has a byte budget. Extensions and attached database files are disabled. `backup` and scalar `function` registration report `ERR_NOT_IMPLEMENTED`.
+* `node:dgram` is native-only and requires `node-compat`. Each runtime allows up to 64 open sockets, 65,507 bytes per datagram, and 256 queued sends or 8 MiB of queued send data (whichever is reached first). A bound socket keeps the event loop alive until closed or unrefed. UDP does not guarantee delivery or ordering.
 
 ## Verification
 

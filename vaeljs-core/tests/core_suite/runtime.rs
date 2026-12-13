@@ -44,7 +44,8 @@ try {{
     const module = await import("node:module");
     if (typeof util.parseEnv !== "function" || typeof constants.F_OK !== "number"
         || typeof events.default !== "function") throw new Error("legitimate exports suppressed");
-    if (module.wrap !== undefined || module.default !== undefined || hits !== 0) throw new Error("inherited export leaked");
+    if (module.wrap !== undefined || module.Module !== undefined || hits !== 0) throw new Error("inherited export leaked");
+    if (module.default !== moduleObject) throw new Error("default export lost registry identity");
 }} finally {{
     Object.prototype.hasOwnProperty = originalHasOwn;
     Function.prototype.call = originalCall;
