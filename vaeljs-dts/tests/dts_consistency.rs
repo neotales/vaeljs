@@ -529,6 +529,7 @@ const LITE_SPECIFIERS: &[&str] = &[
     "node:punycode",
     "node:test",
     "node:test/reporters",
+    "node:sqlite",
     "node:sea",
     "node:repl",
     "node:worker_threads",
@@ -544,7 +545,6 @@ const V8_ONLY_SPECIFIERS: &[&str] = &[
     "vael:http",
     "vael:nats",
     "vael:redis",
-    "node:sqlite",
 ];
 
 /// Validates balanced delimiters `{}` / `()` / `[]` and closed comments/strings
@@ -845,7 +845,7 @@ fn profile_specifiers_and_metadata_match_expectations() {
             .iter()
             .filter(|s| s.starts_with("node:"))
             .count(),
-        51
+        52
     );
 }
 

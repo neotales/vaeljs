@@ -24,7 +24,7 @@ native-addons = ["node-compat", "dep:vaeljs-napi"]
 # under `vael-slices`, so it is not embedded in a disabled binary. Features are
 # additive and unify across the dependency graph; this is surface selection,
 # not a sandbox.
-default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-keepass", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-slices", "vael-strings", "vael-template", "vael-unix", "vael-win32", "node-compat", "node-http2", "npm"]
+default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-keepass", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-slices", "vael-strings", "vael-template", "vael-unix", "vael-win32", "node-compat", "node-http2", "node-sqlite", "npm"]
 # The shared `vael:ansi` module backed by `vaeljs-builtins/ansi`.
 vael-ansi = ["vaeljs-builtins/ansi"]
 # The `vael:archive` hardened archive module (`tar`, `tar.gz`, `tar.zst`, `zip`)
@@ -39,7 +39,7 @@ vael-chars = ["vaeljs-builtins/chars"]
 vael-concurrency = ["vael-error", "vael-results", "vaeljs-builtins/concurrency"]
 # The `vael:db` built-in module backed by `vaeljs-dbapi` (SQLite by default)
 # and `vaeljs-builtins/db`.
-vael-db = ["dep:vaeljs-dbapi", "dep:serde_json", "dep:rusqlite", "vaeljs-builtins/db"]
+vael-db = ["dep:vaeljs-dbapi", "dep:serde_json", "vaeljs-builtins/db"]
 # Opt-in network SQL drivers for `vael:db`.
 vael-db-postgres = ["vael-db", "vaeljs-dbapi/postgres"]
 vael-db-mysql = ["vael-db", "vaeljs-dbapi/mysql"]
@@ -122,6 +122,10 @@ node-compat = [
 # `node-compat` (the JS module is registered only there) and is absent from
 # wasm builds. Default builds enable it; `--no-default-features` omits it.
 node-http2 = ["node-compat", "dep:bytes", "dep:h2", "dep:http", "dep:url"]
+# Standalone synchronous `node:sqlite` (zero Tokio/hyper). Backed by the shared
+# `vaeljs-sqlite` native helper; absent on wasm32 and under `--no-default-features`.
+node-sqlite = ["node-compat", "dep:vaeljs-sqlite", "dep:serde", "dep:serde_json"]
+
 # Opt-outable `npm:` and `package.json` CAS-backed module resolution.
 npm = ["dep:vaeljs-npm", "cjs-exports"]
 # Static CommonJS named-export walk. Facade rendering does not need it, so
@@ -148,7 +152,6 @@ hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
 vaeljs-builtins = { workspace = true, features = ["assert", "console", "fs", "os", "path", "stdio", "test", "uuid", "web-intrinsics", "web-url"] }
 vaeljs-dbapi = { workspace = true, optional = true }
-rusqlite = { version = "0.43.0", default-features = false, features = ["cache", "column_metadata", "column_decltype", "hooks", "limits"], optional = true }
 vaeljs-manifest.workspace = true
 vaeljs-messaging-core = { workspace = true, optional = true }
 vaeljs-module-policy = { workspace = true, features = ["typescript"] }
@@ -168,6 +171,9 @@ tokio-rustls = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 zeroize.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+vaeljs-sqlite = { workspace = true, optional = true }
 
 [dev-dependencies]
 ed25519-dalek = { version = "3.0.0", features = ["pkcs8"] }

@@ -277,7 +277,7 @@ writeTextFile(reportPath, JSON.stringify(report));
         .zip(declared.iter())
         .filter(|(exp, _)| {
             exp.specifier.starts_with("node:")
-                && (exp.specifier != "node:sqlite" || cfg!(feature = "vael-db"))
+                && (exp.specifier != "node:sqlite" || cfg!(feature = "node-sqlite"))
         })
         .collect();
     let expected_vael_specs: Vec<&str> = expected_vael.iter().map(|(m, _)| m.specifier).collect();

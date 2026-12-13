@@ -1523,6 +1523,11 @@ const LITE_FILES: &[DtsFile] = &[
         content: NODE_TEST_REPORTERS_DTS,
     },
     DtsFile {
+        path: "node/sqlite.d.ts",
+        specifier: Some("node:sqlite"),
+        content: NODE_SQLITE_DTS,
+    },
+    DtsFile {
         path: "node/sea.d.ts",
         specifier: Some("node:sea"),
         content: NODE_SEA_DTS,
@@ -3969,7 +3974,16 @@ const NODE_TEST_REPORTERS_EXPORTS: ModuleExports = ModuleExports {
 };
 const NODE_SQLITE_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:sqlite",
-    exports: &["DatabaseSync", "StatementSync", "constants", "backup"],
+    exports: &[
+        "Database",
+        "DatabaseSync",
+        "Session",
+        "SQLTagStore",
+        "Statement",
+        "StatementSync",
+        "backup",
+        "constants",
+    ],
     has_default: true,
 };
 
@@ -4321,6 +4335,7 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_PUNYCODE_EXPORTS,
     NODE_TEST_EXPORTS,
     NODE_TEST_REPORTERS_EXPORTS,
+    NODE_SQLITE_EXPORTS,
     NODE_SEA_EXPORTS,
     NODE_REPL_EXPORTS,
     NODE_WORKER_THREADS_EXPORTS,

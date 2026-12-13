@@ -16,6 +16,8 @@
     const objectCreate = Object.create;
     const objectKeys = Object.keys;
     const objectFreeze = Object.freeze;
+    const jsonParse = JSON.parse;
+    const jsonStringify = JSON.stringify;
     const objectDefineProperty = Object.defineProperty;
     const getPrototypeOf = Object.getPrototypeOf;
     const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
@@ -25,6 +27,11 @@
     const makeWeakMap = WeakMap;
     const makeMap = Map;
     const makeSet = Set;
+    const blockedBuiltinNames = host.blockedBuiltins;
+    const blockedBuiltinSet = arrayIsArray(blockedBuiltinNames) ? new makeSet(blockedBuiltinNames) : null;
+    function isBlockedNodeBuiltin(key) {
+        return blockedBuiltinSet !== null && bootSetHas(blockedBuiltinSet, key);
+    }
     const numberIsInteger = Number.isInteger;
     const numberIsFinite = Number.isFinite;
     const numberCoerce = Number;
@@ -42,6 +49,7 @@
     const fnCall = Function.prototype.call;
     const fnBind = Function.prototype.bind;
     const fnCallBind = (fn) => reflectApplyIntrinsic(fnBind, fnCall, [fn]);
+    const bootSetHas = fnCallBind(makeSet.prototype.has);
     const bootPromiseThen = fnCallBind(Promise.prototype.then);
     const hasOwn = fnCallBind(Object.prototype.hasOwnProperty);
     const weakMapGet = fnCallBind(WeakMap.prototype.get);
