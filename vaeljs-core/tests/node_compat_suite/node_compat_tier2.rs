@@ -1165,7 +1165,7 @@ await new Promise((resolve, reject) => {
 fn v8_node_tier2_remaining_modules_and_zero_global_leakage() {
     let expected_builtin_modules = vaeljs_node_core::canonical::SUPPORTED_NODE_MODULES.len()
         - usize::from(!cfg!(feature = "node-http2"))
-        - usize::from(!cfg!(feature = "vael-db"));
+        - usize::from(!cfg!(feature = "node-sqlite"));
     let script = r#"
 import assert from "node:assert/strict";
 import {

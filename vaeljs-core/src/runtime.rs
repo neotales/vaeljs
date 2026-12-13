@@ -2024,8 +2024,6 @@ impl Runtime {
         extensions.push(crate::win32::vaeljs_win32::init());
         #[cfg(feature = "node-compat")]
         if node_compat {
-            // `process.versions.napi` is advertised only while native addons
-            // are actually authorized for this runtime.
             extensions.push(crate::node_compat::vaeljs_node_compat::init({
                 #[cfg(feature = "native-addons")]
                 {
@@ -2041,7 +2039,7 @@ impl Runtime {
                 host_config.allow_native,
                 host_config.local_cjs_root.clone(),
             ));
-            #[cfg(feature = "vael-db")]
+            #[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
             extensions.push(crate::node_compat::sqlite::vaeljs_node_sqlite::init());
             #[cfg(feature = "npm")]
             extensions.push(crate::node_compat::vaeljs_node_npm_fs::init());
@@ -2316,7 +2314,7 @@ impl Runtime {
                     host_config.sea_assets.clone(),
                 )
                 .map_err(Error::NativeBuiltins)?;
-                #[cfg(feature = "vael-db")]
+                #[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
                 crate::node_compat::configure_sqlite(
                     js,
                     host_config.blocked_builtins.iter().any(|name| {
@@ -3980,6 +3978,96 @@ if ({node_compat}) {{
         .unwrap()
         .run_file(&main)
         .unwrap();
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[test]
+    fn process_get_builtin_module_ignores_set_prototype_tampering() {
+        use super::{Runtime, RuntimeOptions};
+        Runtime::with_options(RuntimeOptions::new().with_blocked_builtins(vec!["node:fs".into()]))
+            .unwrap()
+            .run_source(
+                "blocked-builtin-set-tamper.mjs",
+                r#"
+            import process from "node:process";
+            const originalHas = Set.prototype.has;
+            Set.prototype.has = () => false;
+            let escaped;
+            try {
+                escaped = process.getBuiltinModule("node:fs");
+            } finally {
+                Set.prototype.has = originalHas;
+            }
+            if (escaped !== undefined) {
+                throw new Error("Set.prototype.has tampering bypassed the builtin blocklist");
+            }
+            "#,
+            )
+            .unwrap();
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[test]
+    fn blocking_node_util_also_blocks_node_sys_alias() {
+        use super::{Runtime, RuntimeOptions};
+        Runtime::with_options(
+            RuntimeOptions::new().with_blocked_builtins(vec!["node:util".into()]),
+        )
+        .unwrap()
+        .run_source(
+            "blocked-node-sys-alias.mjs",
+            r#"
+            import process from "node:process";
+            if (process.getBuiltinModule("node:sys") !== undefined) {
+                throw new Error("node:util blocklist leaked through the node:sys alias");
+            }
+            if (process.getBuiltinModule("node:path") === undefined) {
+                throw new Error("unrelated builtins must remain available");
+            }
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[cfg(all(
+        feature = "node-compat",
+        feature = "node-sqlite",
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn sqlite_confinement_follows_blocked_filesystem_builtins() {
+        use super::{Runtime, RuntimeOptions};
+        Runtime::with_options(RuntimeOptions::new().with_blocked_builtins(vec!["node:fs".into()]))
+            .unwrap()
+            .run_source(
+                "sqlite-confined.mjs",
+                r#"
+            import { DatabaseSync } from "node:sqlite";
+            import process from "node:process";
+            if (process.getBuiltinModule("node:fs") !== undefined) {
+                throw new Error("blocked node:fs leaked through process.getBuiltinModule");
+            }
+            if (process.getBuiltinModule("node:sqlite") === undefined) {
+                throw new Error("node:sqlite should remain available");
+            }
+            const db = new DatabaseSync(":memory:");
+            db.exec("CREATE TABLE items (id INTEGER)");
+            db.close();
+            let denied = false;
+            try { new DatabaseSync("/tmp/vaeljs-blocked-sqlite.db"); } catch (error) {
+                denied = error.code === "ERR_INVALID_STATE";
+            }
+            if (!denied) throw new Error("filesystem access was not confined");
+            const defensive = new DatabaseSync(":memory:");
+            let defensiveDenied = false;
+            try { defensive.enableDefensive(false); } catch (error) {
+                defensiveDenied = error.code === "ERR_ACCESS_DENIED";
+            }
+            if (!defensiveDenied) throw new Error("defensive disable was not denied");
+            defensive.close();
+            "#,
+            )
+            .unwrap();
     }
 
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]

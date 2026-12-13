@@ -65,7 +65,9 @@ pub const SUPPORTED_NODE_MODULES: &[&str] = &[
 /// Includes all Tier 1 synchronous, Web-compatible, and worker-offloaded async
 /// entries from [`SUPPORTED_NODE_MODULES`], plus the pure-JavaScript
 /// `"node:readline"`, `"node:readline/promises"`, and `"node:async_hooks"`,
-/// excluding `node:sqlite`. Networking entries are native-only on Lite;
+/// including `node:sqlite` on native builds (excluded on `wasm32`), plus
+/// `node:sea` and the native `node:repl`. Networking
+/// entries are native-only on Lite;
 /// `node:http2` exposes settings, classes, and the native zero-Tokio wire
 /// transport when the `node-http2` feature is enabled.
 pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = &[
@@ -117,8 +119,9 @@ pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = &[
     "node:punycode",
     "node:test",
     "node:test/reporters",
-    "node:sea",
     "node:repl",
+    "node:sea",
+    "node:sqlite",
     "node:worker_threads",
 ];
 
@@ -220,7 +223,7 @@ pub fn is_supported_node_module(specifier: &str) -> bool {
 /// assert!(is_supported_lite_node_module("node:zlib"));
 /// assert!(is_supported_lite_node_module("node:fs/promises"));
 /// assert!(is_supported_lite_node_module("node:timers"));
-/// assert!(!is_supported_lite_node_module("node:sqlite"));
+/// assert!(is_supported_lite_node_module("node:sqlite"));
 /// ```
 #[must_use]
 pub fn is_supported_lite_node_module(specifier: &str) -> bool {
@@ -297,20 +300,15 @@ mod tests {
     }
 
     #[test]
-    fn lite_supported_list_matches_v8_minus_v8_only_modules() {
-        let v8_only = ["node:sqlite"];
+    fn lite_supported_list_matches_v8_on_native_builds() {
         assert_eq!(
             SUPPORTED_NODE_MODULES.len(),
-            SUPPORTED_LITE_NODE_MODULES.len() + v8_only.len()
+            SUPPORTED_LITE_NODE_MODULES.len()
         );
+        assert_eq!(SUPPORTED_NODE_MODULES.len(), 52);
         for spec in SUPPORTED_LITE_NODE_MODULES {
             assert!(is_supported_node_module(spec));
             assert!(is_supported_lite_node_module(spec));
-            assert!(!v8_only.contains(spec), "{spec} must not be in Lite list");
-        }
-        for spec in v8_only {
-            assert!(is_supported_node_module(spec));
-            assert!(!is_supported_lite_node_module(spec));
         }
         for spec in [
             "node:diagnostics_channel",

@@ -5106,7 +5106,6 @@ dependencies = [
  "neotales-retry",
  "neotales-ssh",
  "rcgen",
- "rusqlite",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -5127,6 +5126,7 @@ dependencies = [
  "vaeljs-node-core",
  "vaeljs-npm",
  "vaeljs-remote",
+ "vaeljs-sqlite",
  "vaeljs-std",
  "webpki-roots 1.0.12",
  "zeroize",
@@ -5189,6 +5189,7 @@ dependencies = [
  "getrandom 0.4.4",
  "neotales-ssh",
  "rustls",
+ "serde",
  "serde_json",
  "sha2",
  "simoom-h2",
@@ -5206,6 +5207,7 @@ dependencies = [
  "vaeljs-npm",
  "vaeljs-remote",
  "vaeljs-rquickjs-core",
+ "vaeljs-sqlite",
  "vaeljs-std",
  "webpki-roots 1.0.12",
  "zeroize",
@@ -5374,6 +5376,13 @@ dependencies = [
  "hashbrown 0.17.2",
  "relative-path",
  "vaeljs-quickjs-sys",
+]
+
+[[package]]
+name = "vaeljs-sqlite"
+version = "0.0.0-alpha.16"
+dependencies = [
+ "rusqlite",
 ]
 
 [[package]]

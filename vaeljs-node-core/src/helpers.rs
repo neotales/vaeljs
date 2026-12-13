@@ -194,6 +194,8 @@ macro_rules! build_node_compat_factory {
             if (!prefixed && nodeBuiltinNeedsPrefix(specifier)) return undefined;
             const key = prefixed ? specifier : "node:" + specifier;
             if (!reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [result, key])) return undefined;
+            if (isBlockedNodeBuiltin(key)) return undefined;
+            if (key === "node:sys" && isBlockedNodeBuiltin("node:util")) return undefined;
             return result[key];
         };
     }
@@ -335,6 +337,7 @@ macro_rules! lazy_group_factory {
             r#"    const {
         host, isV8, hasTimers, hasFsPromises, hasAsyncZlib, hasAsyncCrypto, hasAsyncChildProcess,
         isBuiltinBlocked,
+        isBlockedNodeBuiltin,
         MAX_CHILD_ARGS, MAX_CHILD_ENV, MAX_MAX_BUFFER, MAX_TO_BYTES, MAX_BLOB_BYTES, BUFFER_CONSTANTS,
         Blob, Buffer, EventEmitter, File, ReadableStream, Request, URL, WritableStream,
         abByteLengthOf, addAbortListener, arrayBufferProto, arrayIsArray, assertString,
@@ -545,6 +548,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         __proto__: null,
         host, isV8, hasTimers, hasFsPromises, hasAsyncZlib, hasAsyncCrypto, hasAsyncChildProcess,
         isBuiltinBlocked,
+        isBlockedNodeBuiltin,
         MAX_CHILD_ARGS, MAX_CHILD_ENV, MAX_MAX_BUFFER, MAX_TO_BYTES, MAX_BLOB_BYTES, BUFFER_CONSTANTS,
         Blob, Buffer, EventEmitter,
         File: webFetchExports.File,
@@ -646,7 +650,9 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         const prefixed = reflectApplyIntrinsic(startsWithIntrinsic, specifier, ["node:"]);
         if (!prefixed && nodeBuiltinNeedsPrefix(specifier)) return undefined;
         const key = prefixed ? specifier : "node:" + specifier;
+        if (isBlockedNodeBuiltin(key)) return undefined;
         if (isBuiltinBlocked(key)) return undefined;
+        if (key === "node:sys" && isBlockedNodeBuiltin("node:util")) return undefined;
         if (reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [coreModules, key])) {
             return coreModules[key];
         }
@@ -968,7 +974,7 @@ pub fn lazy_node_group_source(group: &str, is_v8: bool) -> Option<&'static str> 
         "test_reporters" => Some(LAZY_GROUP_TEST_REPORTERS_SOURCE),
         "sea" => Some(LAZY_GROUP_SEA_SOURCE),
         "repl" if is_v8 || cfg!(not(target_arch = "wasm32")) => Some(LAZY_GROUP_REPL_SOURCE),
-        "sqlite" if is_v8 => Some(LAZY_GROUP_SQLITE_SOURCE),
+        "sqlite" => Some(LAZY_GROUP_SQLITE_SOURCE),
         "readline" => Some(LAZY_GROUP_READLINE_SOURCE),
         "zlib" => Some(LAZY_GROUP_ZLIB_SOURCE),
         "tty" => Some(LAZY_GROUP_TTY_SOURCE),
@@ -1691,7 +1697,7 @@ mod tests {
             "http",
             "http2",
         ];
-        let v8_only_groups = ["sqlite"];
+        let v8_only_groups: [&str; 0] = [];
         let mut combined_lite = core.to_owned();
         let mut combined_v8 = core.to_owned();
         for group in shared_groups {

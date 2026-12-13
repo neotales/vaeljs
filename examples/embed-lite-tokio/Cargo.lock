@@ -3571,7 +3571,9 @@ dependencies = [
 name = "vaeljs-lite-core"
 version = "0.0.0-alpha.16"
 dependencies = [
+ "base64 0.23.1",
  "rustls",
+ "serde",
  "serde_json",
  "simoom-h2",
  "thiserror",
@@ -3586,6 +3588,7 @@ dependencies = [
  "vaeljs-npm",
  "vaeljs-remote",
  "vaeljs-rquickjs-core",
+ "vaeljs-sqlite",
  "vaeljs-std",
  "webpki-roots 1.0.12",
  "zeroize",
@@ -3701,6 +3704,13 @@ dependencies = [
  "hashbrown 0.17.2",
  "relative-path",
  "vaeljs-quickjs-sys",
+]
+
+[[package]]
+name = "vaeljs-sqlite"
+version = "0.0.0-alpha.16"
+dependencies = [
+ "rusqlite",
 ]
 
 [[package]]

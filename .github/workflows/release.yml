@@ -102,7 +102,7 @@ jobs:
 
           pkg_count=$(jq '.packages | length' <<<"${metadata}")
           if [ "${pkg_count}" -ne 16 ]; then
-            echo "ERROR: expected 16 workspace packages, cargo metadata returned ${pkg_count}" >&2
+            echo "ERROR: expected 17 workspace packages, cargo metadata returned ${pkg_count}" >&2
             exit 1
           fi
 
