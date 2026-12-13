@@ -6,17 +6,17 @@ import { pathToFileURL } from "node:url";
 
 const EXPORTS = [
     "AlreadyExistsError", "NotFoundError", "SubdirectoryMoveError", "WalkError",
-    "chmod", "chmodSync", "chown", "chownSync", "copy", "copyFile", "copyFileSync",
-    "copySync", "create", "createSync", "cwd", "emptyDir", "emptyDirSync", "ensureDir",
+    "chmod", "chmodSync", "chown", "chownSync", "copyFile", "copyFileSync", "cp", "cpSync",
+    "create", "createSync", "cwd", "emptyDir", "emptyDirSync", "ensureDir",
     "ensureDirSync", "ensureFile", "ensureFileSync", "ensureLink", "ensureLinkSync",
     "ensureSymlink", "ensureSymlinkSync", "expandGlob", "expandGlobSync", "gid",
-    "isAlreadyExistsError", "isNotFoundError", "isPermissionDeniedError", "isdir",
-    "isdirSync", "isfile", "isfileSync", "link", "linkSync", "lstat", "lstatSync",
+    "isAlreadyExistsError", "isDir", "isDirSync", "isFile", "isFileSync", "isNotFoundError",
+    "isPermissionDeniedError", "link", "linkSync", "lstat", "lstatSync",
     "mkdir", "mkdirSync", "mkdtemp", "mkdtempSync", "mktemp", "mktempSync", "move",
     "moveSync", "open", "openSync", "readFile", "readFileSync", "readTextFile",
     "readTextFileSync", "readdir", "readdirSync", "readlink", "readlinkSync", "realpath",
     "realpathSync", "rename", "renameSync", "rm", "rmSync", "stat", "statSync", "symlink",
-    "symlinkSync", "truncate", "truncateSync", "uid", "umask", "utime", "utimeSync", "walk",
+    "symlinkSync", "truncate", "truncateSync", "uid", "umask", "utimes", "utimesSync", "walk",
     "walkSync", "writeFile", "writeFileAtomic", "writeFileAtomicSync", "writeFileSync",
     "writeTextFile", "writeTextFileSync",
 ];
@@ -46,7 +46,7 @@ test("vael:fs registry and module inventory", async () => {
         assert.strictEquals(fs[name], registry[name]);
         assert.strictEquals(dynamic[name], registry[name]);
     }
-    for (const name of ["default", "exists", "existsSync", "remove", "readDir"]) {
+    for (const name of ["default", "exists", "existsSync", "remove", "readDir", "copy", "copySync", "utime", "utimeSync", "isdir", "isdirSync", "isfile", "isfileSync"]) {
         assert.strictEquals(name in fs, false);
     }
 });
@@ -93,9 +93,9 @@ test("directories, metadata, copies and moves", async () => {
         const entries = [];
         for await (const entry of fs.readdir(sub)) entries.push(entry.name);
         assert.equals(entries, ["a", "b"]);
-        assert.strictEquals(await fs.isfile(a), true);
-        assert.strictEquals(fs.isdirSync(sub), true);
-        assert.strictEquals(fs.isfileSync(join(sub, "missing")), false);
+        assert.strictEquals(await fs.isFile(a), true);
+        assert.strictEquals(fs.isDirSync(sub), true);
+        assert.strictEquals(fs.isFileSync(join(sub, "missing")), false);
         await fs.rename(b, join(sub, "c"));
         fs.rmSync(join(sub, "c"));
         await fs.rm(sub, { recursive: true });
@@ -156,13 +156,13 @@ test("temporary names and aborted writes", async () => {
         const temp = fs.mktempSync({ dir, prefix: "prefix-", suffix: ".txt" });
         assert.ok(temp.includes("prefix-") && temp.endsWith(".txt"));
         const child = await fs.mkdtemp({ dir, prefix: "dir-" });
-        assert.strictEquals(fs.isdirSync(child), true);
+        assert.strictEquals(fs.isDirSync(child), true);
         assert.throws(() => fs.mktempSync({ dir, prefix: "bad/name" }));
         const target = join(dir, "aborted");
         const controller = new AbortController();
         controller.abort();
         await assert.rejects(() => fs.writeTextFile(target, "no", { signal: controller.signal }));
-        assert.strictEquals(fs.isfileSync(target), false);
+        assert.strictEquals(fs.isFileSync(target), false);
         assert.throws(() => fs.writeTextFileSync(target, "no", { signal: controller.signal }));
     });
 });
@@ -215,7 +215,7 @@ for (const suffix of ["Sync", ""]) {
             const file = join(dir, "sentinel");
             fs.writeTextFileSync(file, "keep");
             for (const bad of ["", "bad\0path", "lone\ud800"]) {
-                for (const name of ["readFile", "stat", "isfile", "isdir"]) {
+                for (const name of ["readFile", "stat", "isFile", "isDir"]) {
                     await expectError(() => op(name, bad), "VAEL_FS_INVALID_PATH");
                 }
             }
@@ -279,17 +279,17 @@ for (const suffix of ["Sync", ""]) {
             await op("writeTextFile", url, "URL");
             assert.strictEquals(await op("readTextFile", url), "URL");
             assert.strictEquals((await op("stat", url)).size, 3);
-            assert.strictEquals(await op("isfile", url), true);
-            assert.strictEquals(await op("isdir", pathToFileURL(dir)), true);
+            assert.strictEquals(await op("isFile", url), true);
+            assert.strictEquals(await op("isDir", pathToFileURL(dir)), true);
             assert.strictEquals(await op("realpath", url), fs.realpathSync(file));
-            for (const name of ["isfile", "isdir"]) {
+            for (const name of ["isFile", "isDir"]) {
                 assert.strictEquals(await op(name, join(dir, "missing")), false);
                 assert.strictEquals(await op(name, join(file, "child")), false);
                 await expectError(() => op(name, ""), "VAEL_FS_INVALID_PATH");
             }
             await expectError(() => op("readFile", new URL("https://example.invalid/file")), "VAEL_FS_INVALID_PATH");
             await op("rm", url);
-            assert.strictEquals(fs.isfileSync(file), false);
+            assert.strictEquals(fs.isFileSync(file), false);
         });
     });
 
@@ -375,7 +375,7 @@ for (const suffix of ["Sync", ""]) {
             await op("truncate", file, 4);
             assert.equals(Array.from(fs.readFileSync(file)), [108, 105, 0, 0]);
             for (const value of [1_600_000_000, new Date(1_610_000_000_000)]) {
-                await op("utime", file, value, value);
+                await op("utimes", file, value, value);
                 const ms = typeof value === "number" ? value * 1000 : value.getTime();
                 const info = await op("stat", file);
                 assert.ok(Math.abs(info.mtime.getTime() - ms) < 2000);
@@ -425,7 +425,7 @@ for (const suffix of ["Sync", ""]) {
             fs.mkdirSync(join(empty, "child"));
             fs.writeTextFileSync(join(empty, "child/file"), "x");
             await op("emptyDir", empty);
-            assert.ok(fs.isdirSync(empty));
+            assert.ok(fs.isDirSync(empty));
             assert.equals([...fs.readdirSync(empty)], []);
         });
     });
@@ -436,16 +436,16 @@ for (const suffix of ["Sync", ""]) {
             fs.mkdirSync(source);
             const file = join(source, "file");
             fs.writeTextFileSync(file, "source");
-            fs.utimeSync(file, 1_600_000_000, 1_600_000_000);
+            fs.utimesSync(file, 1_600_000_000, 1_600_000_000);
             const copy = join(dir, "copy");
-            await op("copy", source, copy, { preserveTimestamps: true });
+            await op("cp", source, copy, { preserveTimestamps: true });
             assert.strictEquals(fs.readTextFileSync(join(copy, "file")), "source");
             assert.ok(Math.abs(fs.statSync(join(copy, "file")).mtime.getTime() - 1_600_000_000_000) < 2000);
-            await expectError(() => op("copy", source, copy, { overwrite: false }), "VAEL_FS_ALREADY_EXISTS");
+            await expectError(() => op("cp", source, copy, { overwrite: false }), "VAEL_FS_ALREADY_EXISTS");
             fs.writeTextFileSync(join(copy, "file"), "old");
-            await op("copy", source, copy, { overwrite: true });
+            await op("cp", source, copy, { overwrite: true });
             assert.strictEquals(fs.readTextFileSync(join(copy, "file")), "source");
-            await expectError(() => op("copy", source, join(source, "child")));
+            await expectError(() => op("cp", source, join(source, "child")));
             await expectError(() => op("move", source, join(source, "child")), "VAEL_FS_INVALID_ARGUMENT", fs.SubdirectoryMoveError);
             const destination = join(dir, "destination");
             fs.writeTextFileSync(destination, "old");
@@ -453,12 +453,12 @@ for (const suffix of ["Sync", ""]) {
             assert.strictEquals(fs.readTextFileSync(destination), "old");
             await op("move", join(copy, "file"), destination, { overwrite: true });
             assert.strictEquals(fs.readTextFileSync(destination), "source");
-            assert.strictEquals(fs.isfileSync(join(copy, "file")), false);
+            assert.strictEquals(fs.isFileSync(join(copy, "file")), false);
             // Windows deliberately refuses no-clobber moves when no safe native
             // exclusive-rename primitive is available.
             if (platform !== "windows") {
                 await op("move", source, join(dir, "moved"));
-                assert.strictEquals(fs.isdirSync(source), false);
+                assert.strictEquals(fs.isDirSync(source), false);
                 assert.strictEquals(fs.readTextFileSync(join(dir, "moved/file")), "source");
             }
         });
@@ -476,7 +476,7 @@ for (const suffix of ["Sync", ""]) {
                 assert.strictEquals((await call("stat")).size, 3);
                 await call("truncate", 2);
                 assert.strictEquals((await call("stat")).size, 2);
-                await call("utime", new Date(1_600_000_000_000), 1_600_000_000);
+                await call("utimes", new Date(1_600_000_000_000), 1_600_000_000);
                 assert.ok(Math.abs((await call("stat")).mtime.getTime() - 1_600_000_000_000) < 2000);
                 await call("lock");
                 await call("unlock");
@@ -628,7 +628,7 @@ test("error classes preserve causes and predicates never invoke getters or proxy
 });
 
 test("process filesystem context queries do not change umask", () => {
-    assert.strictEquals(fs.isdirSync(fs.cwd()), true);
+    assert.strictEquals(fs.isDirSync(fs.cwd()), true);
     if (platform !== "windows") {
         assert.ok(Number.isInteger(fs.uid()) && fs.uid() >= 0);
         assert.ok(Number.isInteger(fs.gid()) && fs.gid() >= 0);

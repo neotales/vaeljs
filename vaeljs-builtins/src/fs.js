@@ -384,7 +384,7 @@ function installFs(host) {
         try { return await host.async(op, request, cancel); } catch (error) { throw hostError(error); }
     }
     const schemas = {
-        copy: ["overwrite", "preserveTimestamps"], copyFile: ["overwrite"], move: ["overwrite"],
+        cp: ["overwrite", "preserveTimestamps"], copyFile: ["overwrite"], move: ["overwrite"],
         mkdir: ["recursive", "mode"], rm: ["recursive"], mktemp: ["dir", "prefix", "suffix"],
         mkdtemp: ["dir", "prefix", "suffix"], symlink: ["type"],
         open: ["read", "write", "append", "truncate", "create", "createNew", "mode"],
@@ -394,7 +394,7 @@ function installFs(host) {
         writeFileAtomic: ["sync", "overwrite", "mode", "signal"],
     };
     Object.setPrototypeOf(schemas, null);
-    const twoPaths = new Set(["copy", "copyFile", "move", "link", "ensureLink", "ensureSymlink", "symlink", "rename"]);
+    const twoPaths = new Set(["cp", "copyFile", "move", "link", "ensureLink", "ensureSymlink", "symlink", "rename"]);
     const writeOps = new Set(["writeFile", "writeTextFile", "writeFileAtomic"]);
     function anchorNativePath(raw) {
         if (!host.isWindows) {
@@ -416,7 +416,7 @@ function installFs(host) {
     function prepare(op, args, sync) {
         const request = create(null);
         const schema = schemas[op];
-        let required = setHas(twoPaths, op) || setHas(writeOps, op) || op === "chmod" ? 2 : op === "chown" || op === "utime" ? 3 : 1;
+        let required = setHas(twoPaths, op) || setHas(writeOps, op) || op === "chmod" ? 2 : op === "chown" || op === "utimes" ? 3 : 1;
         if (op === "mktemp" || op === "mkdtemp") required = 0;
         const hasOptional = !!schema || op === "truncate";
         arity(args, required, required + (hasOptional ? 1 : 0));
@@ -439,7 +439,7 @@ function installFs(host) {
             request.uid = args[1] === null ? null : integer(args[1], 0xfffffffe);
             request.gid = args[2] === null ? null : integer(args[2], 0xfffffffe);
         }
-        if (op === "utime") { request.atime = time(args[1]); request.mtime = time(args[2]); }
+        if (op === "utimes") { request.atime = time(args[1]); request.mtime = time(args[2]); }
         if (op === "truncate") request.len = args[1] === undefined ? 0 : integer(args[1]);
         request.options = schema ? options(args[required], schema) : create(null);
         const opts = request.options;
@@ -469,8 +469,8 @@ function installFs(host) {
                 if (opts.overwrite === undefined) opts.overwrite = true;
             }
         }
-        if (includes(["copy", "copyFile", "move"], op) && opts.overwrite === undefined) opts.overwrite = false;
-        if (op === "copy" && opts.preserveTimestamps === undefined) opts.preserveTimestamps = false;
+        if (includes(["cp", "copyFile", "move"], op) && opts.overwrite === undefined) opts.overwrite = false;
+        if (op === "cp" && opts.preserveTimestamps === undefined) opts.preserveTimestamps = false;
         if (op === "mkdir" || op === "rm") { if (opts.recursive === undefined) opts.recursive = false; }
         if (op === "open") {
             if (opts.read === undefined) opts.read = true;
@@ -624,7 +624,7 @@ function installFs(host) {
             return op === "read" ? { data, length: byteLength(data) } : { data };
         }
         if (op === "truncate") { arity(args, 0, 1); return { len: args[0] === undefined ? 0 : integer(args[0]) }; }
-        if (op === "utime") { arity(args, 2); return { atime: time(args[0]), mtime: time(args[1]) }; }
+        if (op === "utimes") { arity(args, 2); return { atime: time(args[0]), mtime: time(args[1]) }; }
         if (op === "lock") { arity(args, 0, 1); return { exclusive: args[0] === undefined ? true : boolean(args[0]) }; }
         arity(args, 0);
         return {};
@@ -663,7 +663,7 @@ function installFs(host) {
         return active;
     }
     const filePrototype = create(null);
-    for (const op of ["read", "write", "stat", "sync", "syncData", "truncate", "utime", "lock", "unlock"]) {
+    for (const op of ["read", "write", "stat", "sync", "syncData", "truncate", "utimes", "lock", "unlock"]) {
         defineProperty(filePrototype, op, { value: async function (...args) {
             return resource(this, op, args, false);
         } });
@@ -1003,10 +1003,10 @@ function installFs(host) {
     }
     const api = { AlreadyExistsError, NotFoundError, SubdirectoryMoveError, WalkError };
     const operations = [
-        "chmod", "chown", "copy", "copyFile", "create", "emptyDir", "ensureDir", "ensureFile",
-        "ensureLink", "ensureSymlink", "isdir", "isfile", "link", "lstat", "mkdir", "mkdtemp",
+        "chmod", "chown", "copyFile", "cp", "create", "emptyDir", "ensureDir", "ensureFile",
+        "ensureLink", "ensureSymlink", "isDir", "isFile", "link", "lstat", "mkdir", "mkdtemp",
         "mktemp", "move", "open", "readFile", "readTextFile", "readlink", "realpath", "rename",
-        "rm", "stat", "symlink", "truncate", "utime", "writeFile", "writeFileAtomic", "writeTextFile",
+        "rm", "stat", "symlink", "truncate", "utimes", "writeFile", "writeFileAtomic", "writeTextFile",
     ];
     for (const op of operations) {
         api[op] = function (...args) { return invokeAsync(op, args); };

@@ -48,9 +48,9 @@
 //! Op names are unsuffixed public operations, plus directoryOpen/Read/Close.
 //! Requests are owned snapshots: `path`, second path `to`, `options` with
 //! canonical public option names; chmod `mode`, chown `uid/gid`, truncate `len`,
-//! utime `atime/mtime` (epoch seconds), writes `data` (owned Uint8Array).
+//! utimes `atime/mtime` (epoch seconds), writes `data` (owned Uint8Array).
 //! Helpers use `{}`; umask mutation uses `{mask}`. `create` carries explicit
-//! open flags. Backend implements ensure/copy/move/temp/isdir/isfile semantics.
+//! open flags. Backend implements ensure/cp/move/temp/isDir/isFile semantics.
 //! Native async path operands are anchored to cwd at invocation without
 //! collapsing `.` or `..`; symlink target text stays literal. Adapters must
 //! not apply lexical `resolve` to these paths (including the `to` operand).
@@ -86,7 +86,7 @@
 //! method names. read request `{length,data}`: data is engine-thread-only root;
 //! workers receive length, return owned Uint8Array prefix or null EOF. Recheck
 //! original backing-store identity/detachment/offset/capacity before copy-back.
-//! write request `{data}` returns partial byte count. truncate `{len}`, utime
+//! write request `{data}` returns partial byte count. truncate `{len}`, utimes
 //! `{atime,mtime}`, lock `{exclusive}`; all others `{}`. Zero-length read returns
 //! empty bytes, never null. Close synchronous/idempotent; backend enforces
 //! generation/runtime/access/busy checks even if called outside this facade.
@@ -116,10 +116,10 @@ pub const JS_EXPORTS: &[&str] = &[
     "chmodSync",
     "chown",
     "chownSync",
-    "copy",
     "copyFile",
     "copyFileSync",
-    "copySync",
+    "cp",
+    "cpSync",
     "create",
     "createSync",
     "cwd",
@@ -137,12 +137,12 @@ pub const JS_EXPORTS: &[&str] = &[
     "expandGlobSync",
     "gid",
     "isAlreadyExistsError",
+    "isDir",
+    "isDirSync",
+    "isFile",
+    "isFileSync",
     "isNotFoundError",
     "isPermissionDeniedError",
-    "isdir",
-    "isdirSync",
-    "isfile",
-    "isfileSync",
     "link",
     "linkSync",
     "lstat",
@@ -179,8 +179,8 @@ pub const JS_EXPORTS: &[&str] = &[
     "truncateSync",
     "uid",
     "umask",
-    "utime",
-    "utimeSync",
+    "utimes",
+    "utimesSync",
     "walk",
     "walkSync",
     "writeFile",
@@ -196,6 +196,7 @@ pub const TYPE_EXPORTS: &[&str] = &[
     "AtomicWriteOptions",
     "CopyFileOptions",
     "CopyOptions",
+    "CpOptions",
     "DirEntry",
     "ExpandGlobOptions",
     "FileInfo",
@@ -209,6 +210,7 @@ pub const TYPE_EXPORTS: &[&str] = &[
     "ReadFileOptions",
     "ReadOptions",
     "RemoveOptions",
+    "RmOptions",
     "SetRawOptions",
     "SymlinkOptions",
     "WalkEntry",
@@ -239,11 +241,24 @@ mod tests {
     #[test]
     fn inventories_are_sorted_disjoint_and_complete() {
         assert_eq!(JS_EXPORTS.len(), 81);
-        assert_eq!(TYPE_EXPORTS.len(), 22);
+        assert_eq!(TYPE_EXPORTS.len(), 24);
         assert!(JS_EXPORTS.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(TYPE_EXPORTS.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(JS_EXPORTS.iter().all(|name| !TYPE_EXPORTS.contains(name)));
-        for name in ["exists", "existsSync", "remove", "readDir"] {
+        for name in [
+            "exists",
+            "existsSync",
+            "remove",
+            "readDir",
+            "copy",
+            "copySync",
+            "utime",
+            "utimeSync",
+            "isdir",
+            "isdirSync",
+            "isfile",
+            "isfileSync",
+        ] {
             assert!(!JS_EXPORTS.contains(&name));
         }
     }

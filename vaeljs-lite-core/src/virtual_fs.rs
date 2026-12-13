@@ -812,8 +812,8 @@ fn dispatch<'js>(ctx: Ctx<'js>, op: String, request: Object<'js>) -> JsResult<Va
             }
             return path.into_js(&ctx);
         }
-        "isdir" | "isfile" => {
-            return (if op == "isdir" {
+        "isDir" | "isFile" => {
+            return (if op == "isDir" {
                 fs.dirs.contains(&path)
             } else {
                 fs.files.contains_key(&path)
@@ -855,7 +855,7 @@ fn dispatch<'js>(ctx: Ctx<'js>, op: String, request: Object<'js>) -> JsResult<Va
                 fs.rename(&path, &to)
             }
         }
-        "copyFile" | "copy" => {
+        "copyFile" | "cp" => {
             if op == "copyFile" {
                 VirtualFs::file_path(&raw).map_err(|e| throw(&ctx, e))?;
                 let raw_to: String = request.get("to")?;
@@ -873,8 +873,8 @@ fn dispatch<'js>(ctx: Ctx<'js>, op: String, request: Object<'js>) -> JsResult<Va
                 now,
             )
         }
-        "truncate" | "utime" => {
-            if op == "utime"
+        "truncate" | "utimes" => {
+            if op == "utimes"
                 && let Some((_, inode)) = fs.directory_inodes.get_mut(&path)
             {
                 inode.atime_ms = request.get::<_, f64>("atime")? * 1000.0;
@@ -1107,7 +1107,7 @@ fn resource_dispatch<'js>(
                 .map_err(|e| throw(&ctx, e))?;
             Ok(Value::new_undefined(ctx))
         }
-        "utime" => {
+        "utimes" => {
             let inode = fs.inodes.get_mut(&id).unwrap();
             inode.atime_ms = request.get::<_, f64>("atime")? * 1000.0;
             inode.mtime_ms = request.get::<_, f64>("mtime")? * 1000.0;
