@@ -480,3 +480,61 @@ for (const getter of [
         .run_source("node_sea_standard_lite_test.mjs", source)
         .expect("node:sea standard mode on Lite");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sea_accessors_ignore_prototype_pollution_on_lite() {
+    use vaeljs_lite_core::{RuntimeOptions, SeaAssets};
+
+    let mut assets = SeaAssets::new();
+    assets
+        .try_insert("config.json", br#"{"enabled":true}"#.to_vec())
+        .unwrap();
+    assets.try_insert("raw.bin", vec![1, 2, 3, 4]).unwrap();
+    let source = r#"
+import assert from "node:assert/strict";
+import { getAsset, getAssetAsBlob, getAssetKeys, getRawAsset } from "node:sea";
+
+const savedIterator = Array.prototype[Symbol.iterator];
+const savedFatal = Object.prototype.fatal;
+const savedType = Object.prototype.type;
+const savedSpecies = Object.getOwnPropertyDescriptor(ArrayBuffer, Symbol.species);
+try {
+    Array.prototype[Symbol.iterator] = function* polluted() {
+        throw new Error("polluted Array.prototype iterator");
+    };
+    Object.prototype.fatal = true;
+    Object.prototype.type = "text/polluted";
+    Object.defineProperty(ArrayBuffer, Symbol.species, {
+        configurable: true,
+        get() { throw new Error("polluted ArrayBuffer species"); },
+    });
+
+    const raw = getRawAsset("raw.bin");
+    assert.equal(new Uint8Array(raw)[2], 3);
+
+    assert.equal(getAsset("config.json", "utf-8"), '{"enabled":true}');
+
+    const keys = getAssetKeys();
+    assert.equal(keys.length, 2);
+    assert.equal(keys[0], "config.json");
+    assert.equal(keys[1], "raw.bin");
+
+    const blob = getAssetAsBlob("config.json", { type: "application/json" });
+    assert.equal(blob.type, "application/json");
+    assert.equal(await blob.text(), '{"enabled":true}');
+} finally {
+    Array.prototype[Symbol.iterator] = savedIterator;
+    if (savedFatal === undefined) delete Object.prototype.fatal;
+    else Object.prototype.fatal = savedFatal;
+    if (savedType === undefined) delete Object.prototype.type;
+    else Object.prototype.type = savedType;
+    if (savedSpecies === undefined) delete ArrayBuffer[Symbol.species];
+    else Object.defineProperty(ArrayBuffer, Symbol.species, savedSpecies);
+}
+"#;
+    let mut runtime = Runtime::with_options(RuntimeOptions::new().with_sea_assets(assets)).unwrap();
+    runtime
+        .run_source("node_sea_repl_pollution_lite_test.mjs", source)
+        .expect("node:sea pollution immunity on Lite");
+}

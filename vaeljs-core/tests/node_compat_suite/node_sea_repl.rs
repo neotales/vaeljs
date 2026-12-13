@@ -148,3 +148,53 @@ await new Promise((resolve) => server.once("exit", resolve));
 "#;
     run_with_options(RuntimeOptions::new(), source).expect("node:repl basic");
 }
+
+#[test]
+fn sea_accessors_are_immune_to_prototype_pollution() {
+    let source = r#"
+import assert from "node:assert/strict";
+import { getAsset, getAssetAsBlob, getAssetKeys, getRawAsset } from "node:sea";
+
+const savedIterator = Array.prototype[Symbol.iterator];
+const savedFatal = Object.prototype.fatal;
+const savedType = Object.prototype.type;
+const savedSpecies = Object.getOwnPropertyDescriptor(ArrayBuffer, Symbol.species);
+try {
+    Array.prototype[Symbol.iterator] = function* polluted() {
+        throw new Error("polluted Array.prototype iterator");
+    };
+    Object.prototype.fatal = true;
+    Object.prototype.type = "text/polluted";
+    Object.defineProperty(ArrayBuffer, Symbol.species, {
+        configurable: true,
+        get() { throw new Error("polluted ArrayBuffer species"); },
+    });
+
+    const raw = getRawAsset("raw.bin");
+    assert.equal(new Uint8Array(raw)[3], 4);
+
+    assert.equal(getAsset("greeting.txt", "utf-8"), "hello sea");
+
+    const keys = getAssetKeys();
+    assert.equal(keys.length, 3);
+    assert.equal(keys[0], "config.json");
+    assert.equal(keys[1], "raw.bin");
+    assert.equal(keys[2], "greeting.txt");
+
+    const blob = getAssetAsBlob("greeting.txt", { type: "text/plain" });
+    assert.equal(blob.type, "text/plain");
+    assert.equal(blob.size, 9);
+    assert.equal(await blob.text(), "hello sea");
+} finally {
+    Array.prototype[Symbol.iterator] = savedIterator;
+    if (savedFatal === undefined) delete Object.prototype.fatal;
+    else Object.prototype.fatal = savedFatal;
+    if (savedType === undefined) delete Object.prototype.type;
+    else Object.prototype.type = savedType;
+    if (savedSpecies === undefined) delete ArrayBuffer[Symbol.species];
+    else Object.defineProperty(ArrayBuffer, Symbol.species, savedSpecies);
+}
+"#;
+    run_with_options(RuntimeOptions::new().with_sea_assets(sea_assets()), source)
+        .expect("node:sea prototype pollution immunity");
+}

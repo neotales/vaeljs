@@ -23,7 +23,7 @@ import sea, {
     getRawAsset,
     isSea,
 } from "node:sea";
-import { mkdirSync, readTextFileSync, rmSync, writeTextFileSync } from "vael:fs";
+import { mkdirSync, readTextFileSync, rmSync, symlinkSync, writeTextFileSync } from "vael:fs";
 import { join } from "vael:path";
 import { tempDir } from "vael:os/dirs";
 import { v4 } from "vael:uuid";
@@ -444,4 +444,360 @@ test("node:repl works over programmatic PassThrough input and output", async () 
     server.pause();
     server.resume();
     await closeServer(server);
+});
+
+test("node:repl setupHistory treats a missing file as empty history", async () => {
+    const dir = tempRoot("repl-history-enoent");
+    try {
+        const historyPath = join(dir, "missing-history");
+        const { input, text, server } = createReplHarness();
+        let callbackError = "unset";
+        let loaded = false;
+        server.setupHistory({ filePath: historyPath, size: 10 }, (error, repl) => {
+            callbackError = error;
+            loaded = repl === server;
+        });
+        await waitFor(() => loaded, "setupHistory ENOENT callback");
+        vaelAssert.strictEquals(callbackError, null);
+        vaelAssert.strictEquals(server.history.length, 0);
+
+        input.write("noEntValue = 5\n");
+        await waitFor(() => text().includes("5\n"), "evaluation after ENOENT");
+        await waitFor(
+            () => {
+                try {
+                    return readTextFileSync(historyPath).includes("noEntValue = 5");
+                } catch (_) {
+                    return false;
+                }
+            },
+            "history file created after ENOENT",
+        );
+        await closeServer(server);
+    } finally {
+        rmSync(dir, { recursive: true });
+    }
+});
+
+test("node:repl setupHistory never clobbers an oversized file", async () => {
+    const dir = tempRoot("repl-history-oversize");
+    try {
+        const historyPath = join(dir, "oversize-history");
+        const oversize = "MARKER\n" + "x".repeat(8 * 1024 * 1024 + 1);
+        writeTextFileSync(historyPath, oversize);
+        const { input, text, server } = createReplHarness();
+        let callbackError = null;
+        let loaded = false;
+        server.setupHistory(historyPath, (error) => {
+            callbackError = error;
+            loaded = true;
+        });
+        await waitFor(() => loaded, "setupHistory oversize callback");
+        vaelAssert.ok(callbackError instanceof Error);
+        vaelAssert.ok(String(callbackError.code || "").length > 0);
+        vaelAssert.strictEquals(server.history.length, 0);
+
+        input.write("oversizeValue = 1\n");
+        await waitFor(() => text().includes("1\n"), "evaluation after oversized history");
+        const after = readTextFileSync(historyPath);
+        vaelAssert.strictEquals(after.length, oversize.length);
+        vaelAssert.strictEquals(after.startsWith("MARKER\n"), true);
+        await closeServer(server);
+    } finally {
+        rmSync(dir, { recursive: true });
+    }
+});
+
+test("node:repl setupHistory refuses symlinks and size 0 without writing", async () => {
+    const dir = tempRoot("repl-history-guards");
+    try {
+        const targetPath = join(dir, "real-history");
+        const linkPath = join(dir, "link-history");
+        writeTextFileSync(targetPath, "real line\n");
+        let canSymlink = true;
+        try {
+            symlinkSync(targetPath, linkPath);
+        } catch (_) {
+            canSymlink = false;
+        }
+        if (canSymlink) {
+            const linked = createReplHarness();
+            let linkError = null;
+            let linkLoaded = false;
+            linked.server.setupHistory({ filePath: linkPath, size: 10 }, (error) => {
+                linkError = error;
+                linkLoaded = true;
+            });
+            await waitFor(() => linkLoaded, "symlink history callback");
+            vaelAssert.ok(linkError instanceof Error);
+            linked.input.write("linkValue = 2\n");
+            await waitFor(() => linked.text().includes("2\n"), "evaluation after symlink history");
+            vaelAssert.strictEquals(readTextFileSync(targetPath), "real line\n");
+            await closeServer(linked.server);
+        }
+
+        const zeroPath = join(dir, "zero-history");
+        writeTextFileSync(zeroPath, "keep me\n");
+        const zero = createReplHarness();
+        let zeroLoaded = false;
+        zero.server.setupHistory({ filePath: zeroPath, size: 0 }, () => {
+            zeroLoaded = true;
+        });
+        await waitFor(() => zeroLoaded, "size 0 history callback");
+        zero.input.write("zeroValue = 3\n");
+        await waitFor(() => zero.text().includes("3\n"), "evaluation with size 0");
+        vaelAssert.strictEquals(readTextFileSync(zeroPath), "keep me\n");
+        await closeServer(zero.server);
+    } finally {
+        rmSync(dir, { recursive: true });
+    }
+});
+
+test("node:repl setupHistory rejects a non-string filePath", () => {
+    const { server } = createReplHarness();
+    nodeAssertStrict.throws(() => server.setupHistory({ filePath: 42 }), (error) => {
+        vaelAssert.strictEquals(error.code, "ERR_INVALID_ARG_TYPE");
+        return true;
+    });
+    nodeAssertStrict.throws(() => server.setupHistory({ filePath: null }), (error) => {
+        vaelAssert.strictEquals(error.code, "ERR_INVALID_ARG_TYPE");
+        return true;
+    });
+});
+
+test("node:repl setupHistory honors removeHistoryDuplicates", async () => {
+    const dir = tempRoot("repl-history-dedupe");
+    try {
+        const historyPath = join(dir, "dedupe-history");
+        writeTextFileSync(historyPath, "loaded line\n");
+        const { input, text, server } = createReplHarness();
+        let loaded = false;
+        server.setupHistory(
+            { filePath: historyPath, size: 10, removeHistoryDuplicates: true },
+            () => {
+                loaded = true;
+            },
+        );
+        await waitFor(() => loaded, "dedupe history callback");
+        vaelAssert.strictEquals(server.removeHistoryDuplicates, true);
+
+        input.write("duplicateLine = 1\n");
+        await waitFor(() => text().includes("1\n"), "first duplicate line");
+        input.write("otherLine = 2\n");
+        await waitFor(() => text().includes("2\n"), "second line");
+        input.write("duplicateLine = 1\n");
+        await waitFor(
+            () => server.history.length >= 1 && server.history[0] === "duplicateLine = 1",
+            "third line recorded",
+        );
+        let duplicates = 0;
+        for (const line of server.history) {
+            if (line === "duplicateLine = 1") duplicates++;
+        }
+        vaelAssert.strictEquals(duplicates, 1);
+        vaelAssert.ok(server.history.includes("otherLine = 2"));
+        await closeServer(server);
+    } finally {
+        rmSync(dir, { recursive: true });
+    }
+});
+
+test("node:repl reports '{ } + *' as a SyntaxError instead of continuing", async () => {
+    const { input, text, server } = createReplHarness();
+    input.write("{ } + *\n");
+    await waitFor(() => text().includes("Uncaught"), "syntax error output");
+    vaelAssert.strictEquals(text().includes("| "), false);
+    vaelAssert.strictEquals(server._bufferedCommand, "");
+    input.write("1 + 1\n");
+    await waitFor(() => text().includes("2\n"), "evaluation after syntax error");
+    await closeServer(server);
+});
+
+test("node:repl ignores Object.prototype option pollution", async () => {
+    const saved = {
+        breakEvalOnSigint: Object.prototype.breakEvalOnSigint,
+        terminal: Object.prototype.terminal,
+        useColors: Object.prototype.useColors,
+        prompt: Object.prototype.prompt,
+        handleError: Object.prototype.handleError,
+        writer: Object.prototype.writer,
+        allowBlockingCompletions: Object.prototype.allowBlockingCompletions,
+    };
+    Object.prototype.breakEvalOnSigint = true;
+    Object.prototype.terminal = true;
+    Object.prototype.useColors = true;
+    Object.prototype.prompt = "POLLUTED> ";
+    Object.prototype.allowBlockingCompletions = true;
+    Object.prototype.handleError = () => "ignore";
+    Object.prototype.writer = () => "polluted writer";
+    try {
+        const input = new PassThrough();
+        const output = new PassThrough();
+        let text = "";
+        output.on("data", (chunk) => {
+            text += chunk.toString();
+        });
+        const server = start({ input, output, useGlobal: false });
+        try {
+            await waitFor(() => text.length > 0, "initial prompt");
+            vaelAssert.strictEquals(server.breakEvalOnSigint, false);
+            vaelAssert.strictEquals(server.terminal, false);
+            vaelAssert.strictEquals(server.useColors, false);
+            vaelAssert.strictEquals(server.allowBlockingCompletions, false);
+            vaelAssert.strictEquals(text.startsWith("> "), true);
+            input.write("pollutionValue = 7\n");
+            await waitFor(() => text.includes("7\n"), "evaluation under option pollution");
+            vaelAssert.strictEquals(text.includes("polluted writer"), false);
+        } finally {
+            await closeServer(server);
+        }
+    } finally {
+        for (const [name, value] of Object.entries(saved)) {
+            if (value === undefined) delete Object.prototype[name];
+            else Object.prototype[name] = value;
+        }
+    }
+});
+
+test("node:sea accessors do not iterate polluted arrays or read polluted options", () => {
+    const savedIterator = Array.prototype[Symbol.iterator];
+    const savedFatal = Object.prototype.fatal;
+    const savedType = Object.prototype.type;
+    Array.prototype[Symbol.iterator] = function pollutedIterator() {
+        throw new Error("polluted Array.prototype iterator");
+    };
+    Object.prototype.fatal = true;
+    Object.prototype.type = "text/polluted";
+    try {
+        let rawError = null;
+        try {
+            getRawAsset("x");
+        } catch (error) {
+            rawError = error;
+        }
+        vaelAssert.strictEquals(rawError && rawError.code, "ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION");
+
+        let blobError = null;
+        try {
+            getAssetAsBlob("x", { type: "text/plain" });
+        } catch (error) {
+            blobError = error;
+        }
+        vaelAssert.strictEquals(blobError && blobError.code, "ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION");
+
+        let assetError = null;
+        try {
+            getAsset("x", "utf-8");
+        } catch (error) {
+            assetError = error;
+        }
+        vaelAssert.strictEquals(assetError && assetError.code, "ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION");
+    } finally {
+        Array.prototype[Symbol.iterator] = savedIterator;
+        if (savedFatal === undefined) delete Object.prototype.fatal;
+        else Object.prototype.fatal = savedFatal;
+        if (savedType === undefined) delete Object.prototype.type;
+        else Object.prototype.type = savedType;
+    }
+});
+
+test("node:repl resolves input and output defaults independently", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let text = "";
+    output.on("data", (chunk) => {
+        text += chunk.toString();
+    });
+    // Only `input` is explicit; `output` comes from the legacy duplex stream.
+    const fromInput = start({ input, stream: { stdout: output }, terminal: false });
+    try {
+        vaelAssert.strictEquals(fromInput.input, input);
+        vaelAssert.strictEquals(fromInput.output, output);
+        input.write("independentInputValue = 11\n");
+        await waitFor(() => text.includes("11\n"), "independent input default");
+    } finally {
+        await closeServer(fromInput);
+    }
+
+    const inputTwo = new PassThrough();
+    const outputTwo = new PassThrough();
+    let textTwo = "";
+    outputTwo.on("data", (chunk) => {
+        textTwo += chunk.toString();
+    });
+    // Only `output` is explicit; `input` comes from the legacy duplex stream.
+    const fromOutput = start({ output: outputTwo, stream: { stdin: inputTwo }, terminal: false });
+    try {
+        vaelAssert.strictEquals(fromOutput.input, inputTwo);
+        vaelAssert.strictEquals(fromOutput.output, outputTwo);
+        inputTwo.write("independentOutputValue = 13\n");
+        await waitFor(() => textTwo.includes("13\n"), "independent output default");
+    } finally {
+        await closeServer(fromOutput);
+    }
+});
+
+test("node:repl .load never executes a trailing dot command without a newline", async () => {
+    const dir = tempRoot("repl-load-newline");
+    try {
+        const plainPath = join(dir, "plain.js");
+        writeTextFileSync(plainPath, "loadedNoNewline = 41");
+        const plain = createReplHarness();
+        plain.input.write(`.load ${plainPath}\n`);
+        await waitFor(() => plain.text().includes("41\n"), "load without trailing newline");
+        vaelAssert.strictEquals(plain.server.closed, false);
+        vaelAssert.strictEquals(plain.server.editorMode, false);
+        await closeServer(plain.server);
+
+        const exitPath = join(dir, "exit.js");
+        writeTextFileSync(exitPath, ".exit");
+        const exit = createReplHarness();
+        exit.input.write(`.load ${exitPath}\n`);
+        await waitFor(() => exit.text().includes("Uncaught"), "trailing dot command rejected");
+        vaelAssert.strictEquals(exit.server.closed, false);
+        vaelAssert.strictEquals(exit.server.editorMode, false);
+        vaelAssert.strictEquals(exit.text().includes("| "), false);
+        exit.input.write("1 + 2\n");
+        await waitFor(() => exit.text().includes("3\n"), "REPL still usable after rejected .exit");
+        await closeServer(exit.server);
+    } finally {
+        rmSync(dir, { recursive: true });
+    }
+});
+
+test("node:repl .editor exits cleanly on Ctrl+D, Ctrl+C, and .finish", async () => {
+    const ctrlD = createReplHarness({ terminal: true });
+    ctrlD.input.write(".editor\n");
+    await waitFor(() => ctrlD.text().includes("Entering editor mode"), "editor prompt");
+    vaelAssert.strictEquals(ctrlD.server.editorMode, true);
+    ctrlD.input.write("editorValue = 21\n");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    vaelAssert.strictEquals(ctrlD.text().includes("21\n"), false);
+    ctrlD.input.write("\x04\n");
+    await waitFor(() => ctrlD.text().includes("21\n"), "Ctrl+D finishes editor");
+    vaelAssert.strictEquals(ctrlD.server.editorMode, false);
+    ctrlD.input.write("editorValue + 1\n");
+    await waitFor(() => ctrlD.text().includes("22\n"), "context usable after Ctrl+D");
+    await closeServer(ctrlD.server);
+
+    const ctrlC = createReplHarness({ terminal: true });
+    ctrlC.input.write(".editor\n");
+    await waitFor(() => ctrlC.text().includes("Entering editor mode"), "editor prompt for Ctrl+C");
+    ctrlC.input.write("cancelValue = 99\n");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    ctrlC.input.write("\x03\n");
+    await waitFor(() => ctrlC.server.editorMode === false, "Ctrl+C cancels editor");
+    vaelAssert.strictEquals(ctrlC.text().includes("99\n"), false);
+    ctrlC.input.write("1 + 1\n");
+    await waitFor(() => ctrlC.text().includes("2\n"), "REPL usable after Ctrl+C");
+    await closeServer(ctrlC.server);
+
+    const finish = createReplHarness({ terminal: true });
+    finish.input.write(".editor\n");
+    await waitFor(() => finish.text().includes("Entering editor mode"), "editor prompt for .finish");
+    finish.input.write("finishValue = 5\n");
+    finish.input.write(".finish\n");
+    await waitFor(() => finish.text().includes("5\n"), ".finish evaluates editor buffer");
+    vaelAssert.strictEquals(finish.server.editorMode, false);
+    await closeServer(finish.server);
 });

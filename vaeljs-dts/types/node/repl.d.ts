@@ -107,9 +107,9 @@ declare module "node:repl" {
   export interface ReplOptions {
     /** Prompt written before each line (default `"> "`). @since 0.0.0-alpha.17 */
     prompt?: string;
-    /** Readable input stream (defaults to `process.stdin`). @since 0.0.0-alpha.17 */
+    /** Readable input stream (defaults independently to `stream.stdin` or `process.stdin`). @since 0.0.0-alpha.17 */
     input?: { on(event: string, listener: (...args: any[]) => void): unknown; pause?: () => void; resume?: () => void; removeListener?: (...args: any[]) => void };
-    /** Writable output stream (defaults to `process.stdout`). @since 0.0.0-alpha.17 */
+    /** Writable output stream (defaults independently to `stream.stdout` or `process.stdout`). @since 0.0.0-alpha.17 */
     output?: { write(text: string): unknown; isTTY?: boolean };
     /** Treat the streams as a TTY (defaults to `output.isTTY`). @since 0.0.0-alpha.17 */
     terminal?: boolean;
@@ -176,10 +176,12 @@ declare module "node:repl" {
    * Interactive REPL server extending `readline.Interface`.
    *
    * With `useGlobal: false` the default evaluator keeps each server's bindings
-   * in its own context. On V8, unqualified assignments such as `x = 1` persist
-   * on the context, while `var`/`let`/`const` declarations are function-scoped
-   * by `vm.compileFunction` and do not persist. On QuickJS the context is a
-   * native `node:vm` realm, so declarations persist there too.
+   * in its own context. On V8 the evaluator uses
+   * `vm.compileFunction` with context extensions over the main global, so
+   * unqualified assignments such as `x = 1` fall through to `globalThis`
+   * instead of persisting on `repl.context`; `var`/`let`/`const` declarations
+   * do not persist either. On QuickJS the context is a native `node:vm` realm,
+   * so declarations and assignments persist on `repl.context`.
    *
    * @example
    * ```ts
@@ -286,7 +288,7 @@ declare module "node:repl" {
      * ```
      * @since 0.0.0-alpha.17
      */
-    _handleError(error: unknown): void;
+    _handleError(error: unknown): "unhandled" | void;
     /**
      * Close the server and emit `"exit"`.
      *
@@ -458,7 +460,7 @@ declare module "node:repl" {
     isValidSyntax: typeof isValidSyntax;
     /**
      * Mutable array of bare built-in module names (no `node:` prefix).
-     * Prefix-only modules such as `sea`, `sqlite`, `ffi`, and `test` are omitted.
+     * Prefix-only modules such as `sea`, `sqlite`, and `test` are omitted.
      * @since 0.0.0-alpha.17
      */
     builtinModules: string[];

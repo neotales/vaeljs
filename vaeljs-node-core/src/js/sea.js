@@ -15,7 +15,11 @@
             ? host.seaGetRawAsset
             : null;
         const TextDecoderCtor = TextDecoder;
-        const BlobCtor = Blob;
+
+        // A TextDecoder takes its options object by property lookup, so
+        // `Object.prototype.fatal`/`ignoreBOM` pollution could change decoding.
+        // A null-prototype options object has no inherited properties at all.
+        const TEXT_DECODER_OPTIONS = { __proto__: null };
 
         function invalidArg(name, value) {
             return makeNodeError(
@@ -50,39 +54,45 @@
             const keys = hostSeaGetAssetKeys === null ? [] : hostSeaGetAssetKeys();
             if (!arrayIsArray(keys)) return [];
             const out = [];
+            let count = 0;
             for (let index = 0; index < keys.length; index++) {
                 const key = keys[index];
-                if (typeof key === "string") out.push(key);
+                if (typeof key === "string") {
+                    defineDataProp(out, count, key);
+                    count++;
+                }
             }
             return out;
         }
 
         // Every hook result is copied into a caller-owned ArrayBuffer. The raw
         // bundle is never shared with guest code: mutating the returned bytes
-        // must not change what the next lookup observes.
+        // must not change what the next lookup observes. The copy uses
+        // `makeArrayBuffer` + `typedArraySet` rather than `ArrayBuffer#slice`
+        // or per-byte assignment, so neither `ArrayBuffer[Symbol.species]` nor
+        // an indexed-property trap can corrupt the copy.
         function getRawAsset(key) {
             if (typeof key !== "string") throw invalidArg("key", key);
             if (!isSea()) throw notInSea();
             if (hostSeaGetRawAsset === null) throw assetNotFound(key);
             const raw = hostSeaGetRawAsset(key);
             if (raw === null || raw === undefined) throw assetNotFound(key);
+            let view;
             if (isRealArrayBuffer(raw)) {
-                return reflectApplyIntrinsic(arrayBufferProto.slice, raw, [0]);
-            }
-            const view = readViewSlice(raw);
-            if (view === null) {
-                throw makeNodeError(
-                    makeTypeError,
-                    "ERR_INVALID_ARG_TYPE",
-                    "Single-executable asset host hook must return an ArrayBuffer, TypedArray, or DataView",
-                );
+                view = new makeUint8Array(raw);
+            } else {
+                view = readViewSlice(raw);
+                if (view === null) {
+                    throw makeNodeError(
+                        makeTypeError,
+                        "ERR_INVALID_ARG_TYPE",
+                        "Single-executable asset host hook must return an ArrayBuffer, TypedArray, or DataView",
+                    );
+                }
             }
             const length = taByteLengthOf(view);
-            const copy = new ArrayBuffer(length);
-            const target = new makeUint8Array(copy);
-            for (let index = 0; index < length; index++) {
-                target[index] = view[index];
-            }
+            const copy = new makeArrayBuffer(length);
+            typedArraySet(new makeUint8Array(copy), view);
             return copy;
         }
 
@@ -92,7 +102,7 @@
             }
             const asset = getRawAsset(key);
             if (encoding === undefined) return asset;
-            return new TextDecoderCtor(encoding).decode(asset);
+            return new TextDecoderCtor(encoding, TEXT_DECODER_OPTIONS).decode(asset);
         }
 
         function getAssetAsBlob(key, options) {
@@ -104,8 +114,12 @@
                     "The \"options\" argument must be of type object.",
                 );
             }
+            const type = options === undefined ? undefined : ownOpt(options, "type");
             const asset = getRawAsset(key);
-            return new BlobCtor([asset], options);
+            // Build the Blob from private bytes so `Array.prototype[Symbol.iterator]`
+            // pollution of the `[asset]` bits array cannot alter the payload, and
+            // so reads stay within the 64 MiB Blob bound.
+            return createBlobFromPrivateBytes(new makeUint8Array(asset), type);
         }
 
         seaMod = Object.freeze({

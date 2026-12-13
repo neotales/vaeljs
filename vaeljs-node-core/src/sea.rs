@@ -10,6 +10,14 @@
 //! [`MAX_SEA_ASSETS`] entries, each key at [`MAX_SEA_ASSET_KEY_BYTES`] bytes,
 //! each asset at [`MAX_SEA_ASSET_BYTES`] bytes, and the whole bundle at
 //! [`MAX_SEA_TOTAL_BYTES`] bytes. Empty keys and duplicate keys are rejected.
+//!
+//! # Read caps
+//!
+//! An embedder may inject assets up to [`MAX_SEA_ASSET_BYTES`] (128 MiB), but
+//! the JavaScript `node:sea` accessors are bounded by the runtime's shared
+//! 64 MiB Blob/`TextDecoder` byte limit (`MAX_BLOB_BYTES`). `getRawAsset()`
+//! still copies assets larger than that, while `getAsset(key, encoding)` and
+//! `getAssetAsBlob()` throw a `RangeError` for an asset above 64 MiB.
 
 use std::sync::Arc;
 
@@ -20,6 +28,10 @@ pub const MAX_SEA_ASSETS: usize = 1024;
 pub const MAX_SEA_ASSET_KEY_BYTES: usize = 512;
 
 /// Maximum size of one asset in bytes (128 MiB).
+///
+/// `node:sea`'s `getAsset(key, encoding)` and `getAssetAsBlob()` read through
+/// the runtime's 64 MiB Blob/`TextDecoder` budget (`MAX_BLOB_BYTES`), so an
+/// asset between 64 MiB and this limit can only be read with `getRawAsset()`.
 pub const MAX_SEA_ASSET_BYTES: usize = 128 * 1024 * 1024;
 
 /// Maximum combined size of every injected asset (256 MiB).

@@ -12,6 +12,7 @@
         const DEFAULT_PROMPT = "> ";
         const MAX_HISTORY_SIZE = 10000;
         const MAX_HISTORY_FILE_BYTES = 8 * 1024 * 1024;
+        const MAX_SCRIPT_BYTES = 1024 * 1024;
         const MAX_LINES = 100000;
 
         const REPL_MODE_SLOPPY = Symbol("repl-sloppy");
@@ -93,9 +94,9 @@
             let quote = 0;
             let blockComment = false;
             for (let index = 0; index < code.length; index++) {
-                const unit = code.charCodeAt(index);
+                const unit = bootStringCharCodeAt(code, index);
                 if (blockComment) {
-                    if (unit === 42 && index + 1 < code.length && code.charCodeAt(index + 1) === 47) {
+                    if (unit === 42 && index + 1 < code.length && bootStringCharCodeAt(code, index + 1) === 47) {
                         blockComment = false;
                         index++;
                     }
@@ -110,9 +111,9 @@
                     continue;
                 }
                 if (unit === 47 && index + 1 < code.length) {
-                    const next = code.charCodeAt(index + 1);
+                    const next = bootStringCharCodeAt(code, index + 1);
                     if (next === 47) {
-                        while (index < code.length && code.charCodeAt(index) !== 10) index++;
+                        while (index < code.length && bootStringCharCodeAt(code, index) !== 10) index++;
                         continue;
                     }
                     if (next === 42) {
@@ -144,14 +145,14 @@
                 }
             }
             // Object literals starting with `{` are ambiguous with block
-            // statements. Retry with an opening parenthesis, like Node does.
-            if (stringStartsWith(stringTrim(code), "{")) {
-                return isRecoverableError(error, "(" + code);
-            }
-            // QuickJS and V8 phrase some end-of-input errors without the
-            // `unexpected end` wording (for example `class A {`). An unclosed
-            // delimiter or block comment at end of input is safe to continue.
-            const balance = sourceBalance(code);
+            // statements. Probe the expression-parenthesized form so the
+            // artificial parenthesis is always balanced; never feed an
+            // artificial unclosed `(` into sourceBalance, or every `{`
+            // statement would look recoverable.
+            const trimmedCode = stringTrim(code);
+            const balance = stringStartsWith(trimmedCode, "{")
+                ? sourceBalance("(" + code + ")")
+                : sourceBalance(code);
             return balance.depth > 0 || balance.blockComment;
         }
 
@@ -172,6 +173,14 @@
             const options = typeof config === "string"
                 ? { __proto__: null, filePath: config }
                 : (config && typeof config === "object" ? config : { __proto__: null });
+            const filePath = ownOpt(options, "filePath");
+            if (filePath !== undefined && typeof filePath !== "string") {
+                throw makeNodeError(
+                    makeTypeError,
+                    "ERR_INVALID_ARG_TYPE",
+                    "The \"filePath\" option must be of type string",
+                );
+            }
             let size = ownOpt(options, "size");
             if (size === undefined) size = 1000;
             if (typeof size !== "number" || !numberIsFinite(size) || size < 0) {
@@ -185,7 +194,7 @@
             if (size > MAX_HISTORY_SIZE) size = MAX_HISTORY_SIZE;
             return {
                 __proto__: null,
-                filePath: ownOpt(options, "filePath"),
+                filePath,
                 size,
                 removeHistoryDuplicates: Boolean(ownOpt(options, "removeHistoryDuplicates")),
                 onHistoryFileLoaded: ownOpt(options, "onHistoryFileLoaded"),
@@ -193,10 +202,29 @@
         }
 
         function resolveHistoryPath(filePath) {
-            if (filePath !== undefined) return typeof filePath === "string" ? filePath : "";
-            const fromEnv = processMod.env.NODE_REPL_HISTORY;
+            if (filePath !== undefined) return filePath;
+            const fromEnv = ownOpt(processMod.env, "NODE_REPL_HISTORY");
             if (typeof fromEnv === "string") return fromEnv;
             return pathMod.join(osMod.homedir(), ".node_repl_history");
+        }
+
+        // The history file is written newest-first, matching `readline`'s
+        // history layout. Keep newest lines until the byte budget is spent so
+        // an oversized session can never clobber the file with more than
+        // `MAX_HISTORY_FILE_BYTES` bytes; the oldest entries are dropped.
+        function selectHistoryLines(history, size) {
+            const selected = [];
+            let bytes = 0;
+            const max = history.length < size ? history.length : size;
+            for (let index = 0; index < max; index++) {
+                const line = history[index];
+                if (typeof line !== "string") continue;
+                const cost = line.length + 1;
+                if (bytes + cost > MAX_HISTORY_FILE_BYTES) break;
+                bytes += cost;
+                selected.push(line);
+            }
+            return selected;
         }
 
         function makeConsole(output) {
@@ -232,7 +260,7 @@
             constructor(prompt, stream, eval_, useGlobal, ignoreUndefined, replMode) {
                 let options;
                 if (prompt !== null && typeof prompt === "object") {
-                    options = { ...prompt };
+                    options = { __proto__: null, ...prompt };
                     stream = ownOpt(options, "stream") ?? ownOpt(options, "socket");
                     eval_ = ownOpt(options, "eval");
                     useGlobal = ownOpt(options, "useGlobal");
@@ -243,11 +271,19 @@
                     options = { __proto__: null };
                     if (prompt !== undefined) options.prompt = prompt;
                 }
-                if (!options.input && !options.output) {
-                    if (stream === undefined || stream === null) stream = processMod;
-                    options.input = stream.stdin || stream;
-                    options.output = stream.stdout || stream;
+                // Resolve each missing stream independently. With no explicit
+                // `input`/`output` the legacy duplex `stream` (or `process`) is
+                // the fallback; its own `stdin`/`stdout` are preferred only
+                // when present, otherwise the duplex itself is used.
+                let input = ownOpt(options, "input");
+                let output = ownOpt(options, "output");
+                if (input === undefined || output === undefined) {
+                    const duplex = stream === undefined || stream === null ? processMod : stream;
+                    if (input === undefined) input = ownOpt(duplex, "stdin") ?? duplex;
+                    if (output === undefined) output = ownOpt(duplex, "stdout") ?? duplex;
                 }
+                options.input = input;
+                options.output = output;
                 if (!options.input || typeof options.input.on !== "function") {
                     throw makeNodeError(
                         makeTypeError,
@@ -262,32 +298,36 @@
                         "The \"output\" option must be a writable stream",
                     );
                 }
-                if (options.terminal === undefined) {
-                    options.terminal = Boolean(options.output.isTTY);
+                let terminal = ownOpt(options, "terminal");
+                if (terminal === undefined) {
+                    terminal = Boolean(options.output.isTTY);
                 }
-                options.terminal = Boolean(options.terminal);
-                if (options.terminal && options.useColors === undefined) {
+                terminal = Boolean(terminal);
+                options.terminal = terminal;
+                if (terminal && ownOpt(options, "useColors") === undefined) {
                     options.useColors = typeof options.output.getColorDepth === "function"
                         ? options.output.getColorDepth(processMod.env) > 1
                         : false;
                 }
+                const optionPrompt = ownOpt(options, "prompt");
                 const initialPrompt = prompt === undefined
-                    ? (options.prompt === undefined ? DEFAULT_PROMPT : String(options.prompt))
+                    ? (optionPrompt === undefined ? DEFAULT_PROMPT : String(optionPrompt))
                     : String(prompt);
                 super({
                     input: options.input,
                     output: options.output,
-                    completer: options.completer,
-                    terminal: options.terminal,
-                    historySize: options.historySize,
+                    completer: ownOpt(options, "completer"),
+                    terminal,
+                    historySize: ownOpt(options, "historySize"),
                     prompt: initialPrompt,
                 });
                 this._initialPrompt = initialPrompt;
-                if (typeof options.completer !== "function") {
+                const completer = ownOpt(options, "completer");
+                if (typeof completer !== "function") {
                     this.completer = (text, callback) => defaultCompleter.call(this, text || this.line, callback);
                 }
-                this.allowBlockingCompletions = Boolean(options.allowBlockingCompletions);
-                this.useColors = Boolean(options.useColors);
+                this.allowBlockingCompletions = Boolean(ownOpt(options, "allowBlockingCompletions"));
+                this.useColors = Boolean(ownOpt(options, "useColors"));
                 this.useGlobal = Boolean(useGlobal);
                 this.ignoreUndefined = Boolean(ignoreUndefined);
                 this.replMode = replMode || REPL_MODE_SLOPPY;
@@ -295,9 +335,9 @@
                 this.last = undefined;
                 this.underscoreErrAssigned = false;
                 this.lastError = undefined;
-                this.breakEvalOnSigint = Boolean(options.breakEvalOnSigint);
+                this.breakEvalOnSigint = Boolean(ownOpt(options, "breakEvalOnSigint"));
                 this.editorMode = false;
-                this._userErrorHandler = options.handleError;
+                this._userErrorHandler = ownOpt(options, "handleError");
                 this.lines = [];
                 this.lines.level = [];
                 this._bufferedCommand = "";
@@ -314,7 +354,7 @@
                 }
 
                 this.commands = objectCreate(null);
-                this.writer = options.writer || writer;
+                this.writer = ownOpt(options, "writer") || writer;
                 normalizeWriterOptions(this);
 
                 const self = this;
@@ -324,6 +364,9 @@
                 this.clearBufferedCommand();
                 this.resetContext();
                 defineDefaultCommands(this);
+                this.on("SIGINT", () => {
+                    if (this.editorMode && !this.closed) this._onEditorLine("\x03");
+                });
 
                 this.on("line", (line) => this._onLine(line));
                 this.on("close", () => {
@@ -490,11 +533,56 @@
                     if (onLoaded) scheduleMicrotask(() => onLoaded(null, this));
                     return;
                 }
-                let lines = [];
+                this.removeHistoryDuplicates = options.removeHistoryDuplicates;
+                this.historySize = options.size;
+                this._historyOptions = options;
+                const lines = [];
                 let error = null;
+                // A history flush rewrites the whole file. Only attach the
+                // listener when the existing file was validated as a bounded
+                // regular file (or is absent): a symlink, directory, oversized
+                // file, read failure, or `size: 0` must never clobber it.
+                let canPersist = options.size > 0;
                 try {
                     const fsMod = deps._getBuiltin("node:fs");
-                    if (typeof fsMod.readFileSync === "function") {
+                    const lstatSync = typeof fsMod.lstatSync === "function" ? fsMod.lstatSync : null;
+                    let stats = null;
+                    if (lstatSync !== null) {
+                        try {
+                            stats = lstatSync(filePath);
+                        } catch (lstatError) {
+                            // A missing history file is the normal first run.
+                            if (ownOpt(lstatError, "code") !== "ENOENT") throw lstatError;
+                        }
+                    }
+                    if (stats !== null) {
+                        const isSymbolicLink = typeof stats.isSymbolicLink === "function"
+                            && stats.isSymbolicLink();
+                        const isFile = typeof stats.isFile === "function" && stats.isFile();
+                        if (isSymbolicLink) {
+                            canPersist = false;
+                            error = makeNodeError(
+                                makeTypeError,
+                                "ERR_INVALID_ARG_VALUE",
+                                "The \"filePath\" option must refer to a regular file, not a symbolic link",
+                            );
+                        } else if (!isFile) {
+                            canPersist = false;
+                            error = makeNodeError(
+                                makeTypeError,
+                                "ERR_INVALID_ARG_VALUE",
+                                "The \"filePath\" option must refer to a regular file",
+                            );
+                        } else if (typeof stats.size === "number" && stats.size > MAX_HISTORY_FILE_BYTES) {
+                            canPersist = false;
+                            error = makeNodeError(
+                                makeRangeError,
+                                "ERR_OUT_OF_RANGE",
+                                "The history file exceeds the maximum allowed size of 8388608 bytes",
+                            );
+                        }
+                    }
+                    if (error === null && typeof fsMod.readFileSync === "function") {
                         const text = fsMod.readFileSync(filePath, { encoding: "utf8" });
                         if (typeof text === "string" && text.length <= MAX_HISTORY_FILE_BYTES) {
                             const split = text.split(/\r?\n/);
@@ -504,30 +592,39 @@
                         }
                     }
                 } catch (readError) {
-                    error = readError;
+                    if (ownOpt(readError, "code") === "ENOENT") {
+                        // Treat a missing file as empty history, not an error.
+                        error = null;
+                    } else {
+                        error = readError;
+                        canPersist = false;
+                    }
                 }
                 if (lines.length > 0) {
                     this.history = this.history.concat(lines).slice(0, options.size);
                 }
-                this.historySize = options.size;
-                this._historyOptions = options;
                 if (this._historyListener !== null) {
                     this.removeListener("line", this._historyListener);
                     this._historyListener = null;
                 }
-                this._historyListener = () => {
-                    if (this._historyOptions === null) return;
-                    try {
-                        const fsMod = deps._getBuiltin("node:fs");
-                        if (typeof fsMod.writeFileSync === "function") {
-                            const recent = this.history.slice(0, this._historyOptions.size);
-                            fsMod.writeFileSync(filePath, recent.join("\n"), { encoding: "utf8" });
+                if (canPersist) {
+                    this._historyListener = () => {
+                        if (this._historyOptions === null) return;
+                        try {
+                            const fsMod = deps._getBuiltin("node:fs");
+                            if (typeof fsMod.writeFileSync === "function") {
+                                const recent = selectHistoryLines(
+                                    this.history,
+                                    this._historyOptions.size,
+                                );
+                                fsMod.writeFileSync(filePath, recent.join("\n"), { encoding: "utf8" });
+                            }
+                        } catch (_) {
+                            // A failed history flush must never break evaluation.
                         }
-                    } catch (_) {
-                        // A failed history flush must never break evaluation.
-                    }
-                };
-                this.on("line", this._historyListener);
+                    };
+                    this.on("line", this._historyListener);
+                }
                 if (onLoaded) scheduleMicrotask(() => onLoaded(error, this));
             }
 
@@ -542,8 +639,7 @@
                 let cmd = raw;
                 if (typeof cmd !== "string") cmd = "";
                 if (this.editorMode) {
-                    this._bufferedCommand += cmd + "\n";
-                    rememberLine(this, cmd);
+                    this._onEditorLine(cmd);
                     return;
                 }
                 const trimmedCmd = stringTrim(cmd);
@@ -564,6 +660,45 @@
                     }
                 }
                 const evalCmd = this._bufferedCommand + cmd + "\n";
+                this._evaluateSource(evalCmd, cmd);
+            }
+
+            // Editor mode buffers every line until Ctrl+D (`\x04`) finishes or
+            // Ctrl+C (`\x03`) cancels. `.finish` is accepted as a portable
+            // alternative to Ctrl+D for non-TTY input.
+            _onEditorLine(cmd) {
+                if (stringIndexOf(cmd, "\x03") !== -1) {
+                    this.editorMode = false;
+                    this.clearBufferedCommand();
+                    Interface.prototype.setPrompt.call(this, this._initialPrompt);
+                    this.displayPrompt();
+                    return;
+                }
+                const ctrlD = stringIndexOf(cmd, "\x04");
+                let finishing = ctrlD !== -1;
+                if (ctrlD !== -1) cmd = stringSlice(cmd, 0, ctrlD);
+                if (stringTrim(cmd) === ".finish") {
+                    finishing = true;
+                    cmd = "";
+                }
+                if (cmd.length > 0) {
+                    this._bufferedCommand += cmd + "\n";
+                    rememberLine(this, cmd);
+                }
+                if (!finishing) return;
+                const code = this._bufferedCommand;
+                this.editorMode = false;
+                Interface.prototype.setPrompt.call(this, this._initialPrompt);
+                writeIfOpen(this.output, "\n");
+                if (stringTrim(code) === "") {
+                    this.clearBufferedCommand();
+                    this.displayPrompt();
+                    return;
+                }
+                this._evaluateSource(code + "\n", null);
+            }
+
+            _evaluateSource(evalCmd, historyLine) {
                 const self = this;
                 let finished = false;
                 const finish = (error, ...rest) => {
@@ -571,15 +706,18 @@
                     finished = true;
                     const hasResult = rest.length > 0;
                     const result = rest.length > 0 ? rest[0] : undefined;
-                    rememberLine(self, cmd);
+                    if (historyLine !== null) rememberLine(self, historyLine);
                     if (error instanceof Recoverable) {
-                        self._bufferedCommand += cmd + "\n";
+                        if (historyLine !== null) self._bufferedCommand += historyLine + "\n";
                         self.displayPrompt();
                         return;
                     }
                     if (error) {
-                        self._handleError(error.err || error);
+                        // Clear before reporting so the error prompt is the
+                        // normal prompt, not a stale continuation prompt.
                         self.clearBufferedCommand();
+                        const wrapped = ownOpt(error, "err");
+                        self._handleError(wrapped === undefined ? error : wrapped);
                         return;
                     }
                     self.clearBufferedCommand();
@@ -627,7 +765,7 @@
             let down = 0;
             let up = 0;
             for (let index = 0; index < cmd.length; index++) {
-                const code = cmd.charCodeAt(index);
+                const code = bootStringCharCodeAt(cmd, index);
                 if (code === 123 || code === 40 || code === 91) down++;
                 else if (code === 125 || code === 41 || code === 93) up++;
             }
@@ -805,7 +943,7 @@
                         fsMod.writeFileSync(file, this.lines.join("\n"), { encoding: "utf8" });
                         writeIfOpen(this.output, "Session saved to: " + file + "\n");
                     } catch (error) {
-                        if (error && error.code === "ERR_MISSING_ARGS") {
+                        if (ownOpt(error, "code") === "ERR_MISSING_ARGS") {
                             writeIfOpen(this.output, error.message + "\n");
                         } else {
                             writeIfOpen(this.output, "Failed to save: " + file + "\n");
@@ -824,16 +962,33 @@
                         const fsMod = deps._getBuiltin("node:fs");
                         const stats = fsMod.statSync(file);
                         if (stats && typeof stats.isFile === "function" && stats.isFile()) {
-                            this.editorMode = true;
-                            const data = fsMod.readFileSync(file, { encoding: "utf8" });
-                            this.write(data);
-                            this.editorMode = false;
-                            this.write("\n");
+                            if (typeof stats.size === "number" && stats.size > MAX_SCRIPT_BYTES) {
+                                writeIfOpen(
+                                    this.output,
+                                    "Failed to load: " + file + " exceeds the maximum size of 1048576 bytes\n",
+                                );
+                            } else {
+                                const data = fsMod.readFileSync(file, { encoding: "utf8" });
+                                // Feed the whole file, including an added
+                                // trailing newline, while editor mode is on so
+                                // the final line can never be parsed as a dot
+                                // command. The empty write after the finally
+                                // block flushes the buffered source for
+                                // evaluation, and editorMode is guaranteed
+                                // false even if a write throws.
+                                try {
+                                    this.editorMode = true;
+                                    this.write(data + "\n");
+                                } finally {
+                                    this.editorMode = false;
+                                }
+                                this.write("\n");
+                            }
                         } else {
                             writeIfOpen(this.output, "Failed to load: " + file + " is not a valid file\n");
                         }
                     } catch (error) {
-                        if (error && error.code === "ERR_MISSING_ARGS") {
+                        if (ownOpt(error, "code") === "ERR_MISSING_ARGS") {
                             writeIfOpen(this.output, error.message + "\n");
                         } else {
                             writeIfOpen(this.output, "Failed to load: " + file + "\n");
@@ -879,14 +1034,6 @@
         }
 
         function start(prompt, stream, eval_, useGlobal, ignoreUndefined, replMode) {
-            if (prompt !== null && typeof prompt === "object") {
-                return new REPLServerImpl(prompt);
-            }
-            if (stream !== undefined && stream !== null &&
-                !(typeof stream.stdin !== "undefined") &&
-                typeof stream.on === "function") {
-                return new REPLServerImpl(prompt, stream, eval_, useGlobal, ignoreUndefined, replMode);
-            }
             return new REPLServerImpl(prompt, stream, eval_, useGlobal, ignoreUndefined, replMode);
         }
 

@@ -6,9 +6,14 @@
  * throws an `Error` with code `ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION`.
  *
  * Embedders may inject a bounded, read-only asset bundle with
- * `RuntimeOptions.withSeaAssets` (Rust). Asset bytes are copied into fresh
+ * `RuntimeOptions::with_sea_assets` (Rust). Asset bytes are copied into fresh
  * `ArrayBuffer` and `Blob` values on every read, so guest mutation never
  * changes the underlying bundle.
+ *
+ * Injected assets are capped at 128 MiB each, but `getAsset(key, encoding)` and
+ * `getAssetAsBlob()` decode through the runtime's shared 64 MiB Blob /
+ * `TextDecoder` budget: those two accessors throw a `RangeError` above 64 MiB,
+ * while `getRawAsset()` still copies the full asset.
  *
  * Available in `vjs`, `vjs-lite`, and the `wasm32` playground.
  *
@@ -63,6 +68,10 @@ declare module "node:sea" {
   /**
    * Decode an asset with the named `TextDecoder` encoding.
    *
+   * Decoding is bounded by the runtime's 64 MiB Blob/`TextDecoder` budget; an
+   * asset above that limit throws `RangeError`. Use `getRawAsset()` to read
+   * larger assets.
+   *
    * @example
    * ```ts
    * import { getAsset } from "node:sea";
@@ -76,6 +85,8 @@ declare module "node:sea" {
    * Return a fresh copy of an asset as an `ArrayBuffer`.
    *
    * Mutating the result never changes the injected bundle or later reads.
+   * This accessor has no 64 MiB decode limit and returns assets up to the
+   * 128 MiB injection cap.
    *
    * @example
    * ```ts
@@ -88,8 +99,11 @@ declare module "node:sea" {
   export function getRawAsset(key: string): ArrayBuffer;
 
   /**
-   * Return an asset as a `Blob`, forwarding `options` to the `Blob`
-   * constructor.
+   * Return an asset as a `Blob`. `options.type` sets the Blob MIME type.
+   *
+   * Building the Blob is bounded by the runtime's 64 MiB Blob budget; an asset
+   * above that limit throws `RangeError` (`ERR_OUT_OF_RANGE`). Use
+   * `getRawAsset()` to read larger assets.
    *
    * @example
    * ```ts
