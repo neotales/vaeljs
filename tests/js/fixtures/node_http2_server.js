@@ -522,6 +522,9 @@ async function streamLifecycle(phase) {
 }
 
 async function http1RequestBodies(server, connect, connectEvent, phase) {
+    const ignoreExpectedReset = (err) => {
+        if (!["ECONNRESET", "EPIPE", "ECONNABORTED"].includes(err?.code)) throw err;
+    };
     for (const chunked of [false, true]) {
         const data = "x".repeat(256 * 1024);
         const framing = chunked ? "Transfer-Encoding: chunked" : `Content-Length: ${data.length}`;
@@ -543,8 +546,12 @@ async function http1RequestBodies(server, connect, connectEvent, phase) {
         await end;
         assert.equal(req.complete, true);
         assert.equal(bytes, data.length);
+        // Destroying the client socket without draining the response triggers
+        // peer reset (ECONNRESET) on BSD/macOS loopback; both sides must settle cleanly.
+        socket.on("error", ignoreExpectedReset);
         res.end();
         socket.destroy();
+        if (!socket.closed) await new Promise(resolve => socket.once("close", resolve));
 
         phase(`HTTP/1 ${chunked ? "chunked" : "fixed"} truncated upload (${connectEvent})`);
         const incomplete = once(server, "request");
@@ -557,6 +564,7 @@ async function http1RequestBodies(server, connect, connectEvent, phase) {
         let ended = false;
         partial.on("end", () => { ended = true; });
         partial.resume();
+        trunc.on("error", ignoreExpectedReset);
         trunc.end();
         await aborted;
         await closed;
@@ -564,6 +572,7 @@ async function http1RequestBodies(server, connect, connectEvent, phase) {
         assert.equal(partial.aborted, true);
         assert.equal(partial.complete, false);
         trunc.destroy();
+        if (!trunc.closed) await new Promise(resolve => trunc.once("close", resolve));
     }
 }
 

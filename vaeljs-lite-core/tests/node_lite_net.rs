@@ -476,6 +476,113 @@ for (const mod of [http, https]) {
 }
 
 #[test]
+fn http_and_https_server_handle_peer_resets_and_client_errors() {
+    run(&tls_script(
+        r#"
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import tls from "node:tls";
+import { once } from "node:events";
+import { deepStrictEqual, match, strictEqual } from "node:assert";
+
+const payload = "x".repeat(64 * 1024);
+
+{
+    const server = http.createServer((_req, res) => res.end(payload));
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const port = server.address().port;
+
+    for (let i = 0; i < 4; i++) {
+        const reqPromise = once(server, "request");
+        const cli = net.connect(port, "127.0.0.1");
+        cli.on("error", () => {});
+        await once(cli, "connect");
+        cli.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        await reqPromise;
+        cli.destroy();
+    }
+
+    const conn1 = once(server, "connection");
+    const c1 = net.connect(port, "127.0.0.1");
+    c1.on("error", () => {});
+    const [srvSock1] = await conn1;
+    srvSock1.emit("error", Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }));
+    strictEqual(srvSock1.destroyed, true);
+    c1.destroy();
+
+    const conn2 = once(server, "connection");
+    const c2 = net.connect(port, "127.0.0.1");
+    let badResp = "";
+    c2.on("data", (d) => { badResp += d.toString("latin1"); });
+    c2.on("error", () => {});
+    const c2Closed = once(c2, "close");
+    const [srvSock2] = await conn2;
+    srvSock2.emit("error", Object.assign(new Error("bad socket"), { code: "EBADF" }));
+    await c2Closed;
+    match(badResp, /^HTTP\/1\.1 400 Bad Request\r\n/);
+
+    const okBody = await new Promise((resolve, reject) => {
+        const req = http.get({ host: "127.0.0.1", port, path: "/ok", agent: false }, (res) => {
+            let chunks = "";
+            res.on("data", (d) => { chunks += d.toString("latin1"); });
+            res.on("end", () => resolve(chunks));
+        });
+        req.on("error", reject);
+    });
+    strictEqual(okBody.length, payload.length);
+    await new Promise((r) => server.close(r));
+}
+
+{
+    const seen = [];
+    const server = http.createServer((_req, res) => res.end("ok"));
+    server.on("clientError", (err, sock) => {
+        seen.push(err.code);
+        sock.destroy();
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const conn = once(server, "connection");
+    const cli = net.connect(server.address().port, "127.0.0.1");
+    cli.on("error", () => {});
+    const [srvSock] = await conn;
+    srvSock.emit("error", Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }));
+    deepStrictEqual(seen, ["ECONNRESET"]);
+    cli.destroy();
+    await new Promise((r) => server.close(r));
+}
+
+{
+    const server = https.createServer({ key, cert }, (_req, res) => res.end(payload));
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const port = server.address().port;
+
+    for (let i = 0; i < 3; i++) {
+        const reqPromise = once(server, "request");
+        const cli = tls.connect({ host: "127.0.0.1", port, servername: "localhost", ca: cert });
+        cli.on("error", () => {});
+        await once(cli, "secureConnect");
+        cli.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        await reqPromise;
+        cli.destroy();
+    }
+
+    const okBody = await new Promise((resolve, reject) => {
+        const req = https.get({ host: "127.0.0.1", port, servername: "localhost", ca: cert, agent: false }, (res) => {
+            let chunks = "";
+            res.on("data", (d) => { chunks += d.toString("latin1"); });
+            res.on("end", () => resolve(chunks));
+        });
+        req.on("error", reject);
+    });
+    strictEqual(okBody.length, payload.length);
+    await new Promise((r) => server.close(r));
+}
+"#,
+    ));
+}
+
+#[test]
 fn dns_ignores_spoofed_answers_and_times_out_without_valid_response() {
     let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
     udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();

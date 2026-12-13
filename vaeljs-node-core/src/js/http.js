@@ -1258,11 +1258,22 @@
                         incoming.push(null);
                     }
                     const connHeader = String((incoming && incoming.headers.connection) || "").toLowerCase();
+                    let pooled = false;
                     if (!hasTrailing && this._agent && this._agent.keepAlive && connHeader !== "close") {
-                        this._agent._releaseSocket(this._agentKey, socket);
-                    } else if (!socket.destroyed) {
-                        if (hasTrailing) socket.destroy();
-                        else socket.end();
+                        pooled = this._agent._releaseSocket(this._agentKey, socket);
+                    }
+                    if (!pooled && !socket.destroyed) {
+                        if (hasTrailing) {
+                            socket.destroy();
+                        } else {
+                            // Ignore late peer reset/close errors after the HTTP response is complete.
+                            const onPostFinishError = () => {
+                                if (!socket.destroyed) socket.destroy();
+                            };
+                            socket.once("error", onPostFinishError);
+                            socket.once("close", () => socket.removeListener("error", onPostFinishError));
+                            socket.end();
+                        }
                     }
                 };
 
@@ -1766,6 +1777,7 @@
                         socket.removeListener("data", onData);
                         socket.removeListener("end", onEnd);
                         socket.removeListener("close", abortActiveRequest);
+                        socket.removeListener("error", onSocketError);
                         if (server.listenerCount("upgrade") === 0) {
                             socket.destroy();
                             return;
@@ -1858,6 +1870,39 @@
                 }
             }
 
+            let errorHandled = false;
+            function onSocketError(err) {
+                const alreadyResponded = parserStopped || (activeRes !== null && activeRes.headersSent);
+                if (!abortActiveRequest()) {
+                    parserStopped = true;
+                    pausedForPipeline = false;
+                    pausedForBody = false;
+                    waitingForResFinish = false;
+                    activeRes = null;
+                    bodyMode = null;
+                    chunkDecoder = null;
+                    bodyPending = null;
+                    header.reset();
+                }
+                if (errorHandled) return;
+                errorHandled = true;
+                if (server.listenerCount("clientError") > 0) {
+                    server.emit("clientError", err, socket);
+                } else if (!socket.destroyed) {
+                    if (
+                        alreadyResponded
+                        || !socket.writable
+                        || (err && (err.code === "ECONNRESET" || err.code === "EPIPE" || err.code === "ECONNABORTED"))
+                    ) {
+                        socket.destroy();
+                    } else {
+                        socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n", () => {
+                            if (!socket.destroyed) socket.destroy();
+                        });
+                    }
+                }
+            }
+
             function onEnd() {
                 if (!abortActiveRequest() && activeRes === null && !socket.destroyed) {
                     if (header.length > 0) socket.destroy();
@@ -1867,6 +1912,7 @@
             socket.on("data", onData);
             socket.on("end", onEnd);
             socket.on("close", abortActiveRequest);
+            socket.on("error", onSocketError);
         };
 
         class HttpServer extends netMod.Server {

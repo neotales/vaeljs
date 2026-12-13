@@ -82,30 +82,36 @@ import cryptoDefault, {
     timingSafeEqual,
 } from "node:crypto";
 
-test("node:* stays isolated from vael:* registry, globals, and bare names", async () => {
+test("Vael registry includes shipped node:* modules while isolating globals and bare names", async () => {
     const list = Vael.getBuiltInModulesList();
+    let hasVael = false;
+    let hasNode = false;
     for (const item of list) {
-        assert.ok(item.startsWith("vael:"), `unexpected non-vael entry in list: ${item}`);
+        assert.ok(
+            item.startsWith("vael:") || item.startsWith("node:"),
+            `unexpected non-prefixed entry in list: ${item}`,
+        );
+        if (item.startsWith("vael:")) hasVael = true;
+        if (item.startsWith("node:")) hasNode = true;
     }
+    assert.ok(hasVael, "Vael.getBuiltInModulesList() must include vael:* entries");
+    assert.ok(hasNode, "Vael.getBuiltInModulesList() must include node:* entries");
 
-    for (const nodeSpec of [
-        "node:path",
-        "node:path/posix",
-        "node:path/win32",
-        "node:os",
-        "node:process",
-        "node:fs",
-        "node:child_process",
-        "node:buffer",
-        "node:url",
-        "node:crypto",
-    ]) {
-        assert.strictEquals(
-            Vael.getBuiltInModule(nodeSpec),
-            undefined,
-            `Vael.getBuiltInModule(${nodeSpec}) must return undefined`,
+    for (const nodeSpec of list.filter((item) => item.startsWith("node:"))) {
+        const mod = Vael.getBuiltInModule(nodeSpec);
+        assert.ok(
+            mod !== null && (typeof mod === "object" || typeof mod === "function"),
+            `Vael.getBuiltInModule(${nodeSpec}) must return the shipped module`,
         );
     }
+    assert.strictEquals(Vael.getBuiltInModule("node:path"), pathDefault);
+    assert.strictEquals(Vael.getBuiltInModule("node:os"), osDefault);
+    assert.strictEquals(Vael.getBuiltInModule("node:process"), processDefault);
+    assert.strictEquals(Vael.getBuiltInModule("node:fs"), fsDefault);
+    assert.strictEquals(Vael.getBuiltInModule("node:child_process"), childDefault);
+    assert.strictEquals(Vael.getBuiltInModule("node:buffer"), bufferDefault);
+    assert.strictEquals(Vael.getBuiltInModule("node:url"), urlDefault);
+    assert.strictEquals(Vael.getBuiltInModule("node:crypto"), cryptoDefault);
 
     assert.strictEquals(globalThis.process, undefined);
     assert.strictEquals(globalThis.Buffer, undefined);
@@ -124,6 +130,11 @@ test("node:* stays isolated from vael:* registry, globals, and bare names", asyn
         "url",
         "buffer",
     ]) {
+        assert.strictEquals(
+            Vael.getBuiltInModule(bare),
+            undefined,
+            `Vael.getBuiltInModule(${bare}) must return undefined`,
+        );
         await assert.rejects(
             () => import(bare),
             undefined,

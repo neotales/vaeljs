@@ -63,19 +63,15 @@ test("node:constants merges errno, signals, fs, and crypto", () => {
     assert.strictEquals(typeof constants.SSL_OP_NO_TLSv1_2, "number");
 });
 
-test("node:v8 snapshot flag is false and heap stats are numeric", () => {
+test("node:v8 snapshot flag is false, heap stats are numeric, and serialize round-trips", () => {
     assert.strictEquals(v8.startupSnapshot.isBuildingSnapshot(), false);
     const stats = v8.getHeapStatistics();
     assert.strictEquals(typeof stats.used_heap_size, "number");
     assert.strictEquals(typeof stats.heap_size_limit, "number");
     v8.setFlagsFromString("--no-turbo");
-    let notImplemented = false;
-    try {
-        v8.serialize({ a: 1 });
-    } catch (err) {
-        notImplemented = err && err.code === "ERR_NOT_IMPLEMENTED";
-    }
-    assert.strictEquals(notImplemented, true);
+    const serialized = v8.serialize({ a: 1, nested: [2, "three"] });
+    assert.strictEquals(Buffer.isBuffer(serialized), true);
+    assert.equals(v8.deserialize(serialized), { a: 1, nested: [2, "three"] });
 });
 
 test("createSecretKey works with createHmac", () => {

@@ -2643,7 +2643,6 @@
                 if (timer !== null) timersMod.clearTimeout(timer);
                 state.sockets.delete(socket);
             });
-            socket.on("error", (error) => server.emit("clientError", error, socket));
             touch();
             try {
                 attachHttpConnection(server, socket);

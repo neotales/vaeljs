@@ -40,6 +40,7 @@ function acceptUpgrade(req, socket, head) {
     assert.ok(Buffer.isBuffer(head));
     assert.equal(socket.listenerCount("data"), 0, "HTTP data listener must be detached");
     assert.equal(socket.listenerCount("end"), 0, "HTTP end listener must be detached");
+    assert.equal(socket.listenerCount("error"), 0, "HTTP error listener must be detached");
     assert.deepEqual(head, expectedHeads.get(socket));
     let received = head;
     socket.on("data", (chunk) => {

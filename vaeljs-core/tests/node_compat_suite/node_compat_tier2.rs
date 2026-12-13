@@ -1999,6 +1999,132 @@ await new Promise((r) => pipeServer.close(r));
     assert_eq!(run_js(&script).expect("final tier2 regression test"), None);
 }
 
+#[test]
+fn http_and_https_server_handle_peer_resets_and_client_errors() {
+    let (cert_pem, key_pem) = generate_localhost_cert();
+    let cert_js = serde_json::to_string(&cert_pem).expect("cert json");
+    let key_js = serde_json::to_string(&key_pem).expect("key json");
+
+    let script = format!(
+        r#"
+import assert from "node:assert/strict";
+import {{ once }} from "node:events";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import tls from "node:tls";
+
+const certPem = {cert_js};
+const keyPem = {key_js};
+const payload = "x".repeat(64 * 1024);
+
+// 1. http.Server without a clientError listener handles ECONNRESET (both unread-response destroy
+//    and explicit socket error) and responds 400 to non-reset socket errors before response.
+{{
+    const server = http.createServer((_req, res) => {{
+        res.end(payload);
+    }});
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const port = server.address().port;
+
+    for (let i = 0; i < 4; i++) {{
+        const reqPromise = once(server, "request");
+        const cli = net.connect(port, "127.0.0.1");
+        cli.on("error", () => {{}});
+        await once(cli, "connect");
+        cli.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        await reqPromise;
+        cli.destroy();
+    }}
+
+    // Direct ECONNRESET on server socket must destroy without throwing.
+    const conn1 = once(server, "connection");
+    const c1 = net.connect(port, "127.0.0.1");
+    c1.on("error", () => {{}});
+    const [srvSock1] = await conn1;
+    srvSock1.emit("error", Object.assign(new Error("read ECONNRESET"), {{ code: "ECONNRESET" }}));
+    assert.equal(srvSock1.destroyed, true);
+    c1.destroy();
+
+    // Non-reset error before response sends 400 Bad Request and closes socket.
+    const conn2 = once(server, "connection");
+    const c2 = net.connect(port, "127.0.0.1");
+    let badResp = "";
+    c2.on("data", (d) => {{ badResp += d.toString("latin1"); }});
+    c2.on("error", () => {{}});
+    const c2Closed = once(c2, "close");
+    const [srvSock2] = await conn2;
+    srvSock2.emit("error", Object.assign(new Error("bad socket"), {{ code: "EBADF" }}));
+    await c2Closed;
+    assert.match(badResp, /^HTTP\/1\.1 400 Bad Request\r\n/);
+
+    // Server remains healthy for normal requests.
+    const okBody = await new Promise((resolve, reject) => {{
+        const req = http.get({{ host: "127.0.0.1", port, path: "/ok", agent: false }}, (res) => {{
+            let chunks = "";
+            res.on("data", (d) => {{ chunks += d.toString("latin1"); }});
+            res.on("end", () => resolve(chunks));
+        }});
+        req.on("error", reject);
+    }});
+    assert.equal(okBody.length, payload.length);
+    await new Promise((r) => server.close(r));
+}}
+
+// 2. http.Server with a clientError listener emits clientError exactly once.
+{{
+    const seen = [];
+    const server = http.createServer((_req, res) => res.end("ok"));
+    server.on("clientError", (err, sock) => {{
+        seen.push(err.code);
+        sock.destroy();
+    }});
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const conn = once(server, "connection");
+    const cli = net.connect(server.address().port, "127.0.0.1");
+    cli.on("error", () => {{}});
+    const [srvSock] = await conn;
+    srvSock.emit("error", Object.assign(new Error("read ECONNRESET"), {{ code: "ECONNRESET" }}));
+    assert.deepEqual(seen, ["ECONNRESET"]);
+    cli.destroy();
+    await new Promise((r) => server.close(r));
+}}
+
+// 3. https.Server without a clientError listener handles unread-response client destroy cleanly.
+{{
+    const server = https.createServer({{ key: keyPem, cert: certPem }}, (_req, res) => {{
+        res.end(payload);
+    }});
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const port = server.address().port;
+
+    for (let i = 0; i < 3; i++) {{
+        const reqPromise = once(server, "request");
+        const cli = tls.connect({{ host: "127.0.0.1", port, servername: "localhost", ca: certPem }});
+        cli.on("error", () => {{}});
+        await once(cli, "secureConnect");
+        cli.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        await reqPromise;
+        cli.destroy();
+    }}
+
+    const okBody = await new Promise((resolve, reject) => {{
+        const req = https.get({{ host: "127.0.0.1", port, servername: "localhost", ca: certPem, agent: false }}, (res) => {{
+            let chunks = "";
+            res.on("data", (d) => {{ chunks += d.toString("latin1"); }});
+            res.on("end", () => resolve(chunks));
+        }});
+        req.on("error", reject);
+    }});
+    assert.equal(okBody.length, payload.length);
+    await new Promise((r) => server.close(r));
+}}
+"#
+    );
+
+    assert_eq!(run_js(&script).expect("http/https peer reset test"), None);
+}
+
 // ---------------------------------------------------------------------------
 // node:http2 (optional `node-http2` feature)
 // ---------------------------------------------------------------------------
