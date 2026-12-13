@@ -454,27 +454,27 @@ unsafe fn write_return(dest: *mut u8, ty: FfiType, value: FfiValue) {
         FfiType::Char | FfiType::Int8 => {
             // SAFETY: sign-extending into `ffi_sarg` preserves the low byte and
             // places it correctly for big-endian closure stubs.
-            unsafe { ptr::write_unaligned(dest as *mut ffi_sarg, signed() as ffi_sarg) };
+            unsafe { ptr::write_unaligned(dest as *mut ffi_sarg, (signed() as i8) as ffi_sarg) };
         }
         FfiType::Uint8 => {
             // SAFETY: see `Int8`.
-            unsafe { ptr::write_unaligned(dest as *mut ffi_arg, unsigned() as ffi_arg) };
+            unsafe { ptr::write_unaligned(dest as *mut ffi_arg, (unsigned() as u8) as ffi_arg) };
         }
         FfiType::Int16 => {
             // SAFETY: see `Int8`.
-            unsafe { ptr::write_unaligned(dest as *mut ffi_sarg, signed() as ffi_sarg) };
+            unsafe { ptr::write_unaligned(dest as *mut ffi_sarg, (signed() as i16) as ffi_sarg) };
         }
         FfiType::Uint16 => {
             // SAFETY: see `Int8`.
-            unsafe { ptr::write_unaligned(dest as *mut ffi_arg, unsigned() as ffi_arg) };
+            unsafe { ptr::write_unaligned(dest as *mut ffi_arg, (unsigned() as u16) as ffi_arg) };
         }
         FfiType::Int32 => {
             // SAFETY: see `Int8`.
-            unsafe { ptr::write_unaligned(dest as *mut ffi_sarg, signed() as ffi_sarg) };
+            unsafe { ptr::write_unaligned(dest as *mut ffi_sarg, (signed() as i32) as ffi_sarg) };
         }
         FfiType::Uint32 => {
             // SAFETY: see `Int8`.
-            unsafe { ptr::write_unaligned(dest as *mut ffi_arg, unsigned() as ffi_arg) };
+            unsafe { ptr::write_unaligned(dest as *mut ffi_arg, (unsigned() as u32) as ffi_arg) };
         }
         FfiType::Int64 => {
             // SAFETY: `dest` provides eight bytes of return storage.

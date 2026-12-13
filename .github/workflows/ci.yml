@@ -133,6 +133,12 @@ jobs:
       - name: Clippy vaeljs-std (all features)
         run: cargo clippy --locked -p vaeljs-std --all-features --all-targets -- -D warnings
 
+      - name: Clippy vaeljs-sqlite (default features)
+        run: cargo clippy --locked -p vaeljs-sqlite --all-targets -- -D warnings
+
+      - name: Clippy vaeljs-ffi (default features)
+        run: cargo clippy --locked -p vaeljs-ffi --all-targets -- -D warnings
+
       - name: Clippy vaeljs-remote (no default features)
         run: cargo clippy --locked -p vaeljs-remote --no-default-features --all-targets -- -D warnings
 
@@ -163,6 +169,8 @@ jobs:
           RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps \
             -p vaeljs-node-core \
             -p vaeljs-dbapi \
+            -p vaeljs-sqlite \
+            -p vaeljs-ffi \
             -p vaeljs-npm \
             -p vaeljs-dts \
             -p vaeljs-lsp \
@@ -367,6 +375,12 @@ jobs:
           cargo nextest run --locked -p vaeljs-dts -p vaeljs-manifest -p vaeljs-lsp
           cargo test --locked --doc -p vaeljs-dts -p vaeljs-manifest -p vaeljs-lsp
           cargo test --locked -p vaeljs-node-core
+
+      - name: Test vaeljs-sqlite (default features and doctests)
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked -p vaeljs-sqlite
+          cargo test --locked --doc -p vaeljs-sqlite
 
       - name: Test vaeljs-dbapi (all features, no default, fuzz_sql_rewriter, solo-feature check, and clippy)
         run: |
@@ -610,9 +624,9 @@ jobs:
 
           # vaeljs-node-core stays engine-neutral and must not link native FFI.
           node_core_tree=$(cargo tree --locked -e normal -p vaeljs-node-core --prefix none)
-          if grep -Eq '^(vaeljs-ffi|libloading|libffi|v8|deno_core|tokio|hyper|vaeljs-napi) v' <<<"${node_core_tree}"; then
-            echo "ERROR: vaeljs-node-core normal graph contains an engine or native FFI crate" >&2
-            grep -E '^(vaeljs-ffi|libloading|libffi|v8|deno_core|tokio|hyper|vaeljs-napi) v' <<<"${node_core_tree}" >&2
+          if grep -Eq '^(vaeljs-ffi|libloading|libffi|v8|deno_core|tokio|hyper|vaeljs-napi|vaeljs-sqlite|rusqlite|libsqlite3-sys) v' <<<"${node_core_tree}"; then
+            echo "ERROR: vaeljs-node-core normal graph contains an engine or native FFI/SQLite crate" >&2
+            grep -E '^(vaeljs-ffi|libloading|libffi|v8|deno_core|tokio|hyper|vaeljs-napi|vaeljs-sqlite|rusqlite|libsqlite3-sys) v' <<<"${node_core_tree}" >&2
             exit 1
           fi
 
@@ -645,11 +659,11 @@ jobs:
           fi
           test "$(grep -E '^v8 v' <<<"${native_tree}" | awk '{print $2}' | sort -u | wc -l)" -eq 1
 
-          # wasm32 excludes Node-API and native FFI entirely.
+          # wasm32 excludes Node-API, native FFI, and SQLite entirely.
           wasm_tree=$(cargo tree --locked --manifest-path vaeljs-playground-wasm/Cargo.toml -e normal --target wasm32-unknown-unknown --prefix none)
-          if grep -Eq '^(vaeljs-napi|vaeljs-ffi|libloading|libffi|libffi-sys) v' <<<"${wasm_tree}"; then
-            echo "ERROR: playground Wasm graph contains Node-API or native FFI" >&2
-            grep -E '^(vaeljs-napi|vaeljs-ffi|libloading|libffi|libffi-sys) v' <<<"${wasm_tree}" >&2
+          if grep -Eq '^(vaeljs-napi|vaeljs-ffi|libloading|libffi|libffi-sys|vaeljs-sqlite|rusqlite|libsqlite3-sys) v' <<<"${wasm_tree}"; then
+            echo "ERROR: playground Wasm graph contains Node-API, native FFI, or SQLite" >&2
+            grep -E '^(vaeljs-napi|vaeljs-ffi|libloading|libffi|libffi-sys|vaeljs-sqlite|rusqlite|libsqlite3-sys) v' <<<"${wasm_tree}" >&2
             exit 1
           fi
 
@@ -659,9 +673,11 @@ jobs:
           # Lite links the forked QuickJS crates by design; the separate check
           # below only rejects mixing stock and forked QuickJS sys crates.
           # `libloading`/`libffi` are allowed in the default native graph via
-          # `vaeljs-ffi`; they must disappear without the node-ffi feature.
+          # `vaeljs-ffi`, as are `rusqlite`/`libsqlite3-sys` via `vaeljs-sqlite`;
+          # they must disappear without the node-ffi/node-sqlite features.
           forbidden="^(deno_core|deno_v8|v8|tokio|hyper|tar|vaeljs-messaging-core|vaeljs-lsp|vaeljs-napi) v"
           ffi_forbidden="^(vaeljs-ffi|libloading|libffi|libffi-sys) v"
+          sqlite_forbidden="^(vaeljs-sqlite|rusqlite|libsqlite3-sys) v"
           for pkg in vaeljs-lite vaeljs-lite-core; do
             lite_tree=$(cargo tree --locked -p "${pkg}" --prefix none)
             if grep -Eq "${forbidden}" <<<"${lite_tree}"; then
@@ -684,6 +700,11 @@ jobs:
             if grep -Eq "${ffi_forbidden}" <<<"${lite_tree}"; then
               echo "ERROR: vaeljs-lite-core ${features} graph contains native FFI" >&2
               grep -E "${ffi_forbidden}" <<<"${lite_tree}" >&2
+              exit 1
+            fi
+            if grep -Eq "${sqlite_forbidden}" <<<"${lite_tree}"; then
+              echo "ERROR: vaeljs-lite-core ${features} graph contains SQLite" >&2
+              grep -E "${sqlite_forbidden}" <<<"${lite_tree}" >&2
               exit 1
             fi
           done
@@ -711,6 +732,7 @@ jobs:
           js_engines="deno_core|deno_v8|v8|vaeljs-napi|libloading|${QUICKJS_PACKAGES}"
           for pkg in \
             vaeljs-builtins \
+            vaeljs-sqlite \
             vaeljs-lsp \
             vaeljs-node-core; do
             tree=$(cargo tree --locked -e normal -p "${pkg}" --prefix none)
@@ -776,12 +798,42 @@ jobs:
           set -euo pipefail
           lite_core_minimal_tree=$(cargo tree --locked -e normal -p vaeljs-lite-core --no-default-features --prefix none)
           # Native text codecs use the dependency-free web-intrinsics feature of vaeljs-builtins.
-          forbidden='^(deno_ast|deno_core|deno_v8|getrandom|rustls|uuid|v8|vaeljs-dts|vaeljs-manifest|vaeljs-node-core|vaeljs-npm|vaeljs-remote|vaeljs-std|webpki-roots) v'
+          forbidden='^(deno_ast|deno_core|deno_v8|getrandom|libffi|libffi-sys|libloading|libsqlite3-sys|rusqlite|rustls|uuid|v8|vaeljs-dts|vaeljs-ffi|vaeljs-manifest|vaeljs-node-core|vaeljs-npm|vaeljs-remote|vaeljs-sqlite|vaeljs-std|webpki-roots) v'
           if grep -Eq "${forbidden}" <<<"${lite_core_minimal_tree}"; then
             echo "ERROR: vaeljs-lite-core --no-default-features normal graph unexpectedly contains excluded crates" >&2
             grep -E "${forbidden}" <<<"${lite_core_minimal_tree}" >&2
             exit 1
           fi
+
+      - name: Verify single rusqlite/libsqlite3-sys and no stock QuickJS residue in Cargo.lock
+        run: |
+          set -euo pipefail
+          for crate in rusqlite libsqlite3-sys; do
+            count=$(grep -c "^name = \"${crate}\"$" Cargo.lock || true)
+            if [ "${count}" -ne 1 ]; then
+              echo "ERROR: Cargo.lock must pin exactly one ${crate}, found ${count}" >&2
+              exit 1
+            fi
+          done
+          if grep -Eq '^name = "(rquickjs|rquickjs-core|rquickjs-sys)"$|^version = "0\.15\.1"$' Cargo.lock; then
+            echo "ERROR: Cargo.lock unexpectedly contains stock QuickJS packages or 0.15.1 residue" >&2
+            grep -En 'rquickjs|0\.15\.1' Cargo.lock >&2
+            exit 1
+          fi
+          for lock in vaeljs-playground-wasm/Cargo.lock examples/embed-v8/Cargo.lock examples/embed-lite-tokio/Cargo.lock; do
+            for crate in rusqlite libsqlite3-sys; do
+              count=$(grep -c "^name = \"${crate}\"$" "${lock}" || true)
+              if [ "${count}" -gt 1 ]; then
+                echo "ERROR: ${lock} pins duplicate ${crate} versions" >&2
+                exit 1
+              fi
+            done
+            if grep -Eq '^name = "(rquickjs|rquickjs-core|rquickjs-sys)"$|^version = "0\.15\.1"$' "${lock}"; then
+              echo "ERROR: ${lock} unexpectedly contains stock QuickJS packages or 0.15.1 residue" >&2
+              grep -En 'rquickjs|0\.15\.1' "${lock}" >&2
+              exit 1
+            fi
+          done
 
   size-gate:
     name: Size Tracker Gate
@@ -1127,6 +1179,7 @@ jobs:
           set -euo pipefail
           cargo nextest run --locked --retries 1 \
             -p vaeljs-dbapi \
+            -p vaeljs-sqlite \
             -p vaeljs-manifest \
             -p vaeljs-remote \
             -p vaeljs-dts \

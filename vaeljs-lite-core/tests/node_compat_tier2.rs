@@ -206,9 +206,8 @@ for (const spec of supported) {
     }
 }
 
-// V8-only Tier 2 modules (and feature-disabled timers) must be rejected on Lite
+// Feature-disabled timers must be rejected on Lite
 for (const v8Only of [
-    "node:sqlite",
 __TIMERS_REJECTED__
 ]) {
     let loaded = false;
@@ -354,19 +353,50 @@ fn node_module_exports_and_find_package_json() {
 
     let expected_builtin_count = vaeljs_node_core::canonical::SUPPORTED_LITE_NODE_MODULES.len()
         - 2 * usize::from(!cfg!(feature = "timers"))
+        - usize::from(!cfg!(feature = "node-sqlite"))
         - usize::from(!cfg!(all(
             feature = "node-ffi",
             not(target_arch = "wasm32")
         )));
-    let expected_builtins = if cfg!(feature = "timers") {
-        r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "async_hooks", "readline", "readline/promises", "repl", "timers", "timers/promises", "tty", "module", "v8", "worker_threads"]"#
-    } else {
-        r#"["fs", "fs/promises", "path", "console", "constants", "diagnostics_channel", "perf_hooks", "async_hooks", "readline", "readline/promises", "repl", "tty", "module", "v8", "worker_threads"]"#
-    };
+    let mut expected_builtins: Vec<&str> = vec![
+        "fs",
+        "fs/promises",
+        "path",
+        "console",
+        "constants",
+        "diagnostics_channel",
+        "perf_hooks",
+        "async_hooks",
+        "readline",
+        "readline/promises",
+        "repl",
+        "tty",
+        "module",
+        "v8",
+        "worker_threads",
+    ];
+    if cfg!(feature = "node-sqlite") {
+        expected_builtins.push("node:sqlite");
+    }
+    if cfg!(all(feature = "node-ffi", not(target_arch = "wasm32"))) {
+        expected_builtins.push("node:ffi");
+    }
+    if cfg!(feature = "timers") {
+        expected_builtins.push("timers");
+        expected_builtins.push("timers/promises");
+    }
+    let expected_builtins = format!(
+        "[{}]",
+        expected_builtins
+            .iter()
+            .map(|name| format!("\"{name}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     let rejected_timers = if cfg!(feature = "timers") {
         ""
     } else {
-        r#", "timers", "timers/promises""#
+        r#""timers", "timers/promises""#
     };
 
     let script = format!(
@@ -384,7 +414,7 @@ strictEqual(builtinModules.length, {expected_builtin_count});
 for (const expected of {expected_builtins}) {{
     ok(builtinModules.includes(expected), `missing ${{expected}}`);
 }}
-for (const v8Only of ["node:sqlite"{rejected_timers}]) {{
+for (const v8Only of [{rejected_timers}]) {{
     strictEqual(builtinModules.includes(v8Only), false, `Lite must not list ${{v8Only}}`);
 }}
 

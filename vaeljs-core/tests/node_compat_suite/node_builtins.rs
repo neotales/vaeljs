@@ -145,7 +145,7 @@ fn node_test_standalone_observes_reporter_failure() {
     );
 }
 
-#[cfg(feature = "vael-db")]
+#[cfg(feature = "node-sqlite")]
 #[test]
 fn sqlite_bindings_statements_and_resource_limits() {
     Runtime::new()
@@ -157,7 +157,7 @@ fn sqlite_bindings_statements_and_resource_limits() {
         .unwrap();
 }
 
-#[cfg(feature = "vael-db")]
+#[cfg(feature = "node-sqlite")]
 #[test]
 fn sqlite_files_read_only_and_foreign_key_options() {
     let directory = tempfile::tempdir().unwrap();

@@ -4434,7 +4434,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "neotales-age",
- "rusqlite",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -4452,6 +4451,7 @@ dependencies = [
  "vaeljs-node-core",
  "vaeljs-npm",
  "vaeljs-remote",
+ "vaeljs-sqlite",
  "vaeljs-std",
  "webpki-roots 1.0.12",
  "zeroize",
@@ -4575,6 +4575,13 @@ dependencies = [
  "ureq",
  "url",
  "vaeljs-manifest",
+]
+
+[[package]]
+name = "vaeljs-sqlite"
+version = "0.0.0-alpha.16"
+dependencies = [
+ "rusqlite",
 ]
 
 [[package]]

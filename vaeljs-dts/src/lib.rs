@@ -15,8 +15,8 @@
 //!   modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   64 `vael:*` built-in modules, and 52 `node:*` compatibility modules —
-//!   116 default native modules. `node:http2` has no wire transport on Lite and
+//!   64 `vael:*` built-in modules, and 53 `node:*` compatibility modules —
+//!   117 default native modules. `node:http2` has no wire transport on Lite and
 //!   `node:repl` is native-only, excluded with `node:vm` on `wasm32`).
 
 //!
@@ -52,8 +52,8 @@ pub enum Profile {
     /// 53 `node:*` compatibility modules — 125 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 64 `vael:*` built-ins, and 52
-    /// `node:*` compatibility modules — 116 default native modules).
+    /// `console.{log,debug,info,warn,error}`, 64 `vael:*` built-ins, and 53
+    /// `node:*` compatibility modules — 117 default native modules).
     Lite,
 }
 
@@ -1527,6 +1527,11 @@ const LITE_FILES: &[DtsFile] = &[
         path: "node/test/reporters.d.ts",
         specifier: Some("node:test/reporters"),
         content: NODE_TEST_REPORTERS_DTS,
+    },
+    DtsFile {
+        path: "node/sqlite.d.ts",
+        specifier: Some("node:sqlite"),
+        content: NODE_SQLITE_DTS,
     },
     DtsFile {
         path: "node/sea.d.ts",
@@ -3980,7 +3985,16 @@ const NODE_TEST_REPORTERS_EXPORTS: ModuleExports = ModuleExports {
 };
 const NODE_SQLITE_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:sqlite",
-    exports: &["DatabaseSync", "StatementSync", "constants", "backup"],
+    exports: &[
+        "Database",
+        "DatabaseSync",
+        "Session",
+        "SQLTagStore",
+        "Statement",
+        "StatementSync",
+        "backup",
+        "constants",
+    ],
     has_default: true,
 };
 
@@ -4375,6 +4389,7 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_PUNYCODE_EXPORTS,
     NODE_TEST_EXPORTS,
     NODE_TEST_REPORTERS_EXPORTS,
+    NODE_SQLITE_EXPORTS,
     NODE_SEA_EXPORTS,
     NODE_FFI_EXPORTS,
     NODE_REPL_EXPORTS,

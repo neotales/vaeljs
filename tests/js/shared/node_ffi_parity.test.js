@@ -81,11 +81,13 @@ const EXPECTED_EXPORTS = [
     "types",
 ];
 
+const CRT_DLL_CANDIDATES = ["ucrtbase.dll", "msvcrt.dll", null];
+
 function openLibc() {
     if (suffix !== "dll") return new DynamicLibrary(null);
     // `new DynamicLibrary(null)` opens the executable on Windows, which does
     // not export the CRT. Use the Universal CRT first, then the legacy CRT.
-    for (const candidate of ["ucrtbase.dll", "msvcrt.dll", null]) {
+    for (const candidate of CRT_DLL_CANDIDATES) {
         try {
             const lib = new DynamicLibrary(candidate);
             try {
@@ -99,6 +101,24 @@ function openLibc() {
         }
     }
     return new DynamicLibrary(null);
+}
+
+function dlopenCrt(spec) {
+    const candidates = suffix === "dll" ? CRT_DLL_CANDIDATES : [null];
+    for (const candidate of candidates) {
+        try {
+            const opened = dlopen(candidate, spec);
+            try {
+                opened.lib.getSymbol("strlen");
+                return opened;
+            } catch {
+                opened.lib.close();
+            }
+        } catch {
+            // try the next candidate
+        }
+    }
+    return dlopen(null, spec);
 }
 
 function squaredDistance(left, right) {
@@ -390,8 +410,7 @@ test("dlopen, dlsym, dlclose, and Symbol.dispose follow Node semantics", () => {
     const selfHandle = dlopen(null).lib;
     selfHandle.close();
 
-    const crt = suffix === "dll" ? "ucrtbase.dll" : null;
-    const opened = dlopen(crt, {
+    const opened = dlopenCrt({
         strlen: { arguments: ["string"], return: "int32" },
     });
     try {
@@ -406,7 +425,7 @@ test("dlopen, dlsym, dlclose, and Symbol.dispose follow Node semantics", () => {
         (error) => error.code === "ERR_FFI_LIBRARY_CLOSED",
     );
 
-    const handle = dlopen(crt).lib;
+    const handle = dlopenCrt().lib;
     nodeAssertStrict.equal(typeof dlsym(handle, "strlen"), "bigint");
     dlclose(handle);
     nodeAssertStrict.throws(

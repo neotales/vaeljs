@@ -101,8 +101,9 @@
 //! * **Networking is native-only.** `node:net`, `node:tls`, `node:dns`,
 //!   `node:dns/promises`, `node:http`, and `node:https` use a zero-Tokio driver.
 //!   `node:http2` exposes settings and classes but does not open connections.
-//! * **V8-only modules are absent.** This includes `vael:age`, `vael:cron`,
-//!   and `node:sqlite`.
+//! * **V8-only modules are absent.** This includes `vael:age` and `vael:cron`.
+//!   Synchronous `node:sqlite` and native `node:ffi` are available on native
+//!   targets (both excluded on `wasm32`).
 //! * **No sandbox.** Permissions, host capabilities, and isolation are not
 //!   implemented (outside opt-in `virtual-fs` path/module confinement).
 //!
@@ -156,6 +157,8 @@ mod node_dgram;
 mod node_ffi;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
 mod node_net_tls_dns;
+#[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
+mod node_sqlite;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
 mod node_vm;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]

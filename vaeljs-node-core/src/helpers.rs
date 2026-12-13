@@ -197,6 +197,8 @@ macro_rules! build_node_compat_factory {
             if (!prefixed && nodeBuiltinNeedsPrefix(specifier)) return undefined;
             const key = prefixed ? specifier : "node:" + specifier;
             if (!reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [result, key])) return undefined;
+            if (isBlockedNodeBuiltin(key)) return undefined;
+            if (key === "node:sys" && isBlockedNodeBuiltin("node:util")) return undefined;
             return result[key];
         };
     }
@@ -976,7 +978,7 @@ pub fn lazy_node_group_source(group: &str, is_v8: bool) -> Option<&'static str> 
         "test_reporters" => Some(LAZY_GROUP_TEST_REPORTERS_SOURCE),
         "sea" => Some(LAZY_GROUP_SEA_SOURCE),
         "repl" if is_v8 || cfg!(not(target_arch = "wasm32")) => Some(LAZY_GROUP_REPL_SOURCE),
-        "sqlite" if is_v8 => Some(LAZY_GROUP_SQLITE_SOURCE),
+        "sqlite" => Some(LAZY_GROUP_SQLITE_SOURCE),
         "ffi" => Some(LAZY_GROUP_FFI_SOURCE),
         "readline" => Some(LAZY_GROUP_READLINE_SOURCE),
         "zlib" => Some(LAZY_GROUP_ZLIB_SOURCE),
@@ -1700,7 +1702,7 @@ mod tests {
             "http",
             "http2",
         ];
-        let v8_only_groups = ["sqlite"];
+        let v8_only_groups: [&str; 0] = [];
         let mut combined_lite = core.to_owned();
         let mut combined_v8 = core.to_owned();
         for group in shared_groups {

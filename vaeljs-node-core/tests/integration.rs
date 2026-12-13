@@ -302,8 +302,8 @@ fn canonical_supported_and_bare_node_modules() {
     assert!(!is_known_bare_node_module("lodash"));
 
     assert_eq!(SUPPORTED_NODE_MODULES.len(), 53);
-    assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 52);
-    for spec in ["node:sea", "node:ffi", "node:repl"] {
+    assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 53);
+    for spec in ["node:sea", "node:ffi", "node:repl", "node:sqlite"] {
         assert!(is_supported_node_module(spec));
         assert!(is_supported_lite_node_module(spec));
     }
@@ -344,7 +344,7 @@ fn canonical_supported_and_bare_node_modules() {
         assert!(is_supported_lite_node_module(spec));
     }
     assert!(is_supported_node_module("node:sqlite"));
-    assert!(!is_supported_lite_node_module("node:sqlite"));
+    assert!(is_supported_lite_node_module("node:sqlite"));
 }
 
 #[test]

@@ -16,6 +16,8 @@
     const objectCreate = Object.create;
     const objectKeys = Object.keys;
     const objectFreeze = Object.freeze;
+    const jsonParse = JSON.parse;
+    const jsonStringify = JSON.stringify;
     const objectDefineProperty = Object.defineProperty;
     const getPrototypeOf = Object.getPrototypeOf;
     const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
@@ -65,6 +67,8 @@
     const isBlockedBuiltin = (key) =>
         bootSetHas(blockedBuiltinSet, key) ||
         (key === "node:sys" && bootSetHas(blockedBuiltinSet, "node:util"));
+    // Alias for call sites that spell the policy check with the longer name.
+    const isBlockedNodeBuiltin = isBlockedBuiltin;
     const vmIdentifier = /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u;
     const vmRegexExec = fnCallBind(RegExp.prototype.exec);
     const vmSimpleIdentifier = (name) => {

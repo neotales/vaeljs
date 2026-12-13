@@ -19,6 +19,7 @@ EXPECTED_PACKAGES: tuple[str, ...] = (
     "vaeljs-dts",
     "vaeljs-builtins",
     "vaeljs-std",
+    "vaeljs-sqlite",
     "vaeljs-dbapi",
     "vaeljs-messaging-core",
     "vaeljs-manifest",

@@ -135,7 +135,7 @@ use crate::runtime::ProcessExitState;
 
 mod clone;
 mod heap;
-#[cfg(feature = "vael-db")]
+#[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
 pub(crate) mod sqlite;
 use clone::{op_node_v8_clone, op_node_v8_reader, op_node_v8_writer};
 use heap::{op_node_v8_code, op_node_v8_heap, op_node_v8_spaces};
@@ -167,6 +167,10 @@ pub(crate) struct NodeOpError {
     class: &'static str,
     code: Option<&'static str>,
     message: String,
+    #[cfg(feature = "node-sqlite")]
+    errcode: Option<i32>,
+    #[cfg(feature = "node-sqlite")]
+    errstr: Option<String>,
 }
 
 impl NodeOpError {
@@ -179,7 +183,18 @@ impl NodeOpError {
             class,
             code,
             message: message.into(),
+            #[cfg(feature = "node-sqlite")]
+            errcode: None,
+            #[cfg(feature = "node-sqlite")]
+            errstr: None,
         }
+    }
+
+    #[cfg(feature = "node-sqlite")]
+    pub(crate) fn with_sqlite(mut self, errcode: Option<i32>, errstr: Option<String>) -> Self {
+        self.errcode = errcode;
+        self.errstr = errstr;
+        self
     }
 
     fn type_err(message: impl Into<String>) -> Self {
@@ -252,13 +267,28 @@ impl JsErrorClass for NodeOpError {
     }
 
     fn get_additional_properties(&self) -> AdditionalProperties {
-        match self.code {
-            Some(code) => Box::new(std::iter::once((
+        let mut properties: Vec<(Cow<'static, str>, PropertyValue)> = Vec::new();
+        if let Some(code) = self.code {
+            properties.push((
                 Cow::Borrowed("code"),
                 PropertyValue::String(Cow::Borrowed(code)),
-            ))),
-            None => Box::new(std::iter::empty()),
+            ));
         }
+        #[cfg(feature = "node-sqlite")]
+        if let Some(errcode) = self.errcode {
+            properties.push((
+                Cow::Borrowed("errcode"),
+                PropertyValue::Number(f64::from(errcode)),
+            ));
+        }
+        #[cfg(feature = "node-sqlite")]
+        if let Some(errstr) = &self.errstr {
+            properties.push((
+                Cow::Borrowed("errstr"),
+                PropertyValue::String(Cow::Owned(errstr.clone())),
+            ));
+        }
+        Box::new(properties.into_iter())
     }
 
     fn get_ref(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
@@ -6466,12 +6496,16 @@ const TEST_REPORTERS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("junit"),
     ascii_str!("lcov"),
 ];
-#[cfg(feature = "vael-db")]
+#[cfg(feature = "node-sqlite")]
 const SQLITE_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("Database"),
     ascii_str!("DatabaseSync"),
+    ascii_str!("Session"),
+    ascii_str!("SQLTagStore"),
+    ascii_str!("Statement"),
     ascii_str!("StatementSync"),
-    ascii_str!("constants"),
     ascii_str!("backup"),
+    ascii_str!("constants"),
 ];
 
 const SEA_EXPORTS: &[FastStaticString] = &[
@@ -6605,7 +6639,7 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     ("node:punycode", PUNYCODE_EXPORTS),
     ("node:test", TEST_EXPORTS),
     ("node:test/reporters", TEST_REPORTERS_EXPORTS),
-    #[cfg(feature = "vael-db")]
+    #[cfg(feature = "node-sqlite")]
     ("node:sqlite", SQLITE_EXPORTS),
     ("node:sea", SEA_EXPORTS),
     #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
@@ -6922,6 +6956,10 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         v8Clone: ops.op_node_v8_clone,
         sqlite: ops.op_node_sqlite,
         sqliteOpen: ops.op_node_sqlite_open,
+        sqliteFunction: ops.op_node_sqlite_function,
+        sqliteAggregate: ops.op_node_sqlite_aggregate,
+        sqliteAuthorizer: ops.op_node_sqlite_authorizer,
+        sqliteBackup: ops.op_node_sqlite_backup,
         hasTimers: true,
         hasFsPromises: true,
         hasAsyncZlib: true,
@@ -7477,21 +7515,23 @@ pub(crate) fn install(
         .put(SeaRuntimeState::new(sea_assets));
     let allow_web_crypto = !blocked_builtins.iter().any(|name| name == "vael:crypto");
     let ffi_enabled = !blocked_builtins.iter().any(|name| name == "node:ffi");
-    let blocked_literal = blocked_builtins
-        .iter()
-        .map(|specifier| crate::builtins::js_string(specifier))
-        .collect::<Vec<_>>()
-        .join(",");
+    let blocked_json =
+        serde_json::to_string(blocked_builtins).map_err(|error| error.to_string())?;
     js.execute_script(
         "<vaeljs:node-policy>",
         format!(
-            "globalThis.__vaelFfiEnabled = {ffi_enabled}; globalThis.__vaelBlockedBuiltins = [{blocked_literal}];"
+            "globalThis.__vaelFfiEnabled = {ffi_enabled}; globalThis.__vaelBlockedBuiltins = {blocked_json};"
         ),
     )
     .map_err(|err| err.to_string())?;
     let modules_val = js
         .execute_script("<vaeljs:node>", build_v8_node_bootstrap(allow_web_crypto))
         .map_err(|err| err.to_string())?;
+    js.execute_script(
+        "<vaeljs:blocked-builtins-cleanup>",
+        "delete globalThis.__vaelBlockedBuiltins;",
+    )
+    .map_err(|error| error.to_string())?;
 
     {
         let context = js.main_context();
@@ -7715,7 +7755,7 @@ pub(crate) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
     if specifier == "node:sys" {
         return Some("node:util");
     }
-    #[cfg(not(feature = "vael-db"))]
+    #[cfg(not(feature = "node-sqlite"))]
     if specifier == "node:sqlite" {
         return None;
     }
@@ -7733,9 +7773,13 @@ pub(crate) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
         .find(|&canonical| canonical == specifier)
 }
 
-#[cfg(feature = "vael-db")]
+#[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
 pub(crate) fn configure_sqlite(js: &mut JsRuntime, memory_only: bool) {
     let mut sqlite = sqlite::SqliteState::default();
     sqlite.memory_only = memory_only;
+    let isolate: &mut deno_core::v8::Isolate = js.v8_isolate();
+    // SAFETY: the runtime owns the isolate for its whole lifetime.
+    sqlite.isolate = Some(unsafe { isolate.as_raw_isolate_ptr() });
+    sqlite.context = Some(js.main_context());
     js.op_state().borrow_mut().put(sqlite);
 }

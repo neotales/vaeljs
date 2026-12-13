@@ -101,8 +101,8 @@ jobs:
           metadata=$(cargo metadata --no-deps --locked --format-version 1)
 
           pkg_count=$(jq '.packages | length' <<<"${metadata}")
-          if [ "${pkg_count}" -ne 16 ]; then
-            echo "ERROR: expected 16 workspace packages, cargo metadata returned ${pkg_count}" >&2
+          if [ "${pkg_count}" -ne 18 ]; then
+            echo "ERROR: expected 18 workspace packages, cargo metadata returned ${pkg_count}" >&2
             exit 1
           fi
 
