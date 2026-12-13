@@ -13,9 +13,13 @@
  *
  * Engine differences are explicit rather than hidden:
  * - Server push is unavailable; `simoom-h2` fixes `SETTINGS_ENABLE_PUSH` to 0.
- * - `h2 0.4.21` cannot emit extended CONNECT, so the V8 client rejects
- *   `:protocol` requests and a client-side `enableConnectProtocol` setting;
- *   Lite supports RFC 8441 when the peer advertises it.
+ * - RFC 8441 extended CONNECT (`:protocol` with `:method: CONNECT`) is
+ *   supported on both engines when the peer advertises
+ *   `SETTINGS_ENABLE_CONNECT_PROTOCOL`; on Lite a request made without that
+ *   advertisement rejects with `ERR_HTTP2_CONNECT_PROTOCOL_DISABLED`.
+ *   Passing `enableConnectProtocol: true` in `connect()` settings is
+ *   rejected with `ERR_NOT_IMPLEMENTED` on both engines (servers advertise
+ *   it via `createServer` settings instead).
  * - `h2 0.4.21` only exposes opaque PINGs, so the V8 client rejects non-zero
  *   custom PING payloads with `ERR_NOT_IMPLEMENTED`; the Lite transport
  *   round-trips any 8-byte payload.
@@ -160,7 +164,8 @@ declare module "node:http2" {
     maxHeaderListSize?: number;
     /**
      * RFC 8441 extended CONNECT. Passing `true` to `connect()` is rejected with
-     * `ERR_NOT_IMPLEMENTED`.
+     * `ERR_NOT_IMPLEMENTED` on both engines; a server advertises support with
+     * `createServer({ settings: { enableConnectProtocol: true } })` instead.
      *
      * @since 0.0.0-alpha.14
      */
@@ -466,10 +471,10 @@ declare module "node:http2" {
      *   or `ERR_INVALID_ARG_TYPE` for request headers that cannot be
      *   represented on the wire.
      * @throws {Error} `ERR_HTTP2_HEADER_LIST_SIZE` when the header list exceeds
-     *   64 KiB. On Lite, `:protocol` requires the peer to advertise
-     *   `SETTINGS_ENABLE_CONNECT_PROTOCOL`; otherwise the request rejects with
-     *   `ERR_HTTP2_CONNECT_PROTOCOL_DISABLED`. `h2 0.4.21` (V8) cannot emit
-     *   extended CONNECT and rejects `:protocol` with `ERR_NOT_IMPLEMENTED`.
+     *   64 KiB. `:protocol` (RFC 8441 extended CONNECT) is supported on both
+     *   engines when the peer advertises `SETTINGS_ENABLE_CONNECT_PROTOCOL`;
+     *   on Lite a request made before or without that advertisement rejects
+     *   with `ERR_HTTP2_CONNECT_PROTOCOL_DISABLED`.
      * @since 0.0.0-alpha.14
      */
     request(headers?: OutgoingHttpHeaders, options?: ClientSessionRequestOptions): ClientHttp2Stream;

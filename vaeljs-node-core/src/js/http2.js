@@ -15,7 +15,7 @@
         const H2_MAX_PACKED_SETTINGS_BYTES = 4096;
         const H2_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
         const H2_HEADER_VALUE_INVALID_RE = /[\u0000-\u0008\u000a-\u001f\u007f]/;
-        const H2_FORBIDDEN_HEADERS = new Set([
+        const H2_FORBIDDEN_HEADERS = new makeSet([
             "connection",
             "keep-alive",
             "proxy-connection",
@@ -28,8 +28,8 @@
         // Private routing state. Session/stream ids, header snapshots and ref
         // state live here rather than in writable own properties, so same-isolate
         // code cannot retarget another object's native operations by editing them.
-        const h2SessionStates = new WeakMap();
-        const h2StreamStates = new WeakMap();
+        const h2SessionStates = new makeWeakMap();
+        const h2StreamStates = new makeWeakMap();
         // Capture the intrinsics themselves and invoke them through
         // `Reflect.apply`, so a guest mutating `WeakMap.prototype` or
         // `Set.prototype` cannot hijack our routing bookkeeping.
@@ -1075,13 +1075,13 @@
                 wmSet(h2SessionStates, this, {
                     id: 0,
                     ref: true,
-                    pending: new Set(),
+                    pending: new makeSet(),
                     closeRequested: false,
                     // True once this object initiated close/destroy, so a native
                     // "terminal state lost" error from the pump is the expected
                     // end of an intentionally torn-down session.
                     closedLocally: false,
-                    streams: new Set(),
+                    streams: new makeSet(),
                     pingPending: false,
                     // Private waiters settled by the direct continuation on the
                     // raw connect op. No derived promise is ever consulted for
@@ -1786,7 +1786,7 @@
                     pairs: Object.freeze([]),
                     sensitive: Object.freeze([]),
                     endStream: false,
-                    writes: new Set(),
+                    writes: new makeSet(),
                     pendingWrites: [],
                     endRequested: false,
                     finalCallback: null,
@@ -2289,7 +2289,7 @@
         }
 
         // ----- servers -------------------------------------------------------
-        const serverStates = new WeakMap();
+        const serverStates = new makeWeakMap();
         const sessionPing = ClientHttp2Session.prototype.ping;
         const startStreamPump = ClientHttp2Stream.prototype._startPump;
         const pumpStream = ClientHttp2Stream.prototype._pumpLoop;
@@ -2467,8 +2467,9 @@
                     throw h2Error("ERR_HTTP2_HEADERS_SENT", "Response headers already sent");
                 }
                 let fd = null;
+                let fs = null;
                 try {
-                    const fs = this._fileSource();
+                    fs = this._fileSource();
                     // Open once and fstat the opened descriptor. statSync() then
                     // createReadStream() was a symlink/FIFO TOCTOU window.
                     fd = fs.openSync(path, "r");
@@ -2540,8 +2541,9 @@
                     throw h2Error("ERR_HTTP2_HEADERS_SENT", "Response headers already sent");
                 }
                 const autoClose = ownOpt(opts, "autoClose") === true;
+                let fs = null;
                 try {
-                    const fs = this._fileSource();
+                    fs = this._fileSource();
                     const stat = fs.fstatSync(fd);
                     if (!stat.isFile()) {
                         throw h2Error(
@@ -2866,7 +2868,7 @@
                 const listener = typeof options === "function" ? options : requestListener;
                 wmSet(serverStates, this, {
                     options: opts, secure: false, phase: "idle", id: 0, address: null,
-                    ref: true, pending: new Set(), sessions: new Set(), sockets: new Map(),
+                    ref: true, pending: new makeSet(), sessions: new makeSet(), sockets: new makeMap(),
                 });
                 this.timeout = 120000;
                 this.keepAliveTimeout = 5000;
@@ -2910,6 +2912,7 @@
                     try {
                         this.emit("listening");
                     } finally {
+                        if (!state.ref) setServerRef(this, false);
                         pumpServer(this, state);
                     }
                 }, (error) => {

@@ -108,6 +108,7 @@ impl H2Err {
             | "ERR_HTTP2_INVALID_HEADER_NAME"
             | "ERR_HTTP2_INVALID_HEADER_VALUE"
             | "ERR_HTTP2_INVALID_PSEUDOHEADER"
+            | "ERR_HTTP2_INVALID_PATH"
             | "ERR_HTTP2_INVALID_SCHEME"
             | "ERR_HTTP2_INVALID_AUTHORITY" => Some("TypeError"),
             "ERR_OUT_OF_RANGE"
@@ -356,9 +357,12 @@ impl Budget {
     }
 
     fn commit(&mut self, session: u32, stream: u32, id: u32) -> H2Result<usize> {
+        // Validate ownership before consuming the reservation: removing the
+        // entry first would leak its budget charge and strand the owner
+        // when a mismatched commit is refused.
         let held = self
             .held
-            .remove(&id)
+            .get(&id)
             .ok_or_else(|| H2Err::new("ERR_HTTP2_INVALID_STREAM", "Unknown write reservation"))?;
         if held.session != session || held.stream != stream {
             return Err(H2Err::new(
@@ -366,13 +370,17 @@ impl Budget {
                 "Write reservation does not belong to this stream",
             ));
         }
-        Ok(held.bytes)
+        let bytes = held.bytes;
+        self.held.remove(&id);
+        Ok(bytes)
     }
 
     fn cancel(&mut self, session: u32, stream: u32, id: u32) -> H2Result<()> {
+        // Same ownership-first order as commit(): a refused cancel must
+        // leave the reservation (and its budget charge) intact for its owner.
         let held = self
             .held
-            .remove(&id)
+            .get(&id)
             .ok_or_else(|| H2Err::new("ERR_HTTP2_INVALID_STREAM", "Unknown write reservation"))?;
         if held.session != session || held.stream != stream {
             return Err(H2Err::new(
@@ -380,7 +388,9 @@ impl Budget {
                 "Write reservation does not belong to this stream",
             ));
         }
-        self.used = self.used.saturating_sub(held.bytes);
+        let bytes = held.bytes;
+        self.held.remove(&id);
+        self.used = self.used.saturating_sub(bytes);
         Ok(())
     }
 
@@ -465,6 +475,7 @@ struct StreamSlot {
     send_done: bool,
     cleaned: bool,
     finished: bool,
+    method: Option<String>,
 }
 
 impl StreamSlot {
@@ -950,10 +961,74 @@ fn has_control_byte(bytes: &[u8]) -> bool {
         .any(|byte| *byte <= 0x08 || (0x0a..=0x1f).contains(byte) || *byte == 0x7f)
 }
 
+/// `:path` must be a valid origin-form target: non-empty and free of
+/// whitespace, tabs, and controls (0x00..=0x20, 0x7F), matching RFC 9113
+/// field-value rules and the `http::Uri` checks applied on V8.
+fn validate_path_value(path: &[u8]) -> H2Result<()> {
+    if path.is_empty() || path.iter().any(|byte| *byte <= 0x20 || *byte == 0x7f) {
+        return Err(H2Err::new(
+            "ERR_HTTP2_INVALID_PATH",
+            "Invalid :path pseudo-header",
+        ));
+    }
+    Ok(())
+}
+
+/// Strict CTL/token validation for regular header fields, shared by
+/// incoming requests, client responses, and trailers.
+fn validate_header_fields(headers: &simoom_h2::Headers) -> H2Result<()> {
+    for (name, value) in headers.iter() {
+        if !is_http_token(name) || has_control_byte(name) {
+            return Err(H2Err::new(
+                "ERR_HTTP2_INVALID_HEADER_NAME",
+                "Invalid HTTP/2 header name",
+            ));
+        }
+        if has_control_byte(value) {
+            return Err(H2Err::new(
+                "ERR_HTTP2_INVALID_HEADER_VALUE",
+                "Invalid control character in HTTP/2 header value",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Trailers carry no pseudo-headers and no framing/routing fields.
+fn validate_trailers(headers: &simoom_h2::Headers) -> H2Result<()> {
+    if headers.method().is_some()
+        || headers.path().is_some()
+        || headers.authority().is_some()
+        || headers.scheme().is_some()
+        || headers.protocol().is_some()
+        || headers.status().is_some()
+    {
+        return Err(H2Err::new(
+            "ERR_HTTP2_INVALID_PSEUDOHEADER",
+            "Pseudo-header in HTTP/2 trailers",
+        ));
+    }
+    validate_header_fields(headers)?;
+    for (name, _) in headers.iter() {
+        if name.eq_ignore_ascii_case(b"content-length")
+            || name.eq_ignore_ascii_case(b"transfer-encoding")
+            || name.eq_ignore_ascii_case(b"host")
+            || name.eq_ignore_ascii_case(b"trailer")
+            || name.eq_ignore_ascii_case(b"te")
+        {
+            return Err(H2Err::new(
+                "ERR_HTTP2_INVALID_HEADER_VALUE",
+                "Framing or routing header in HTTP/2 trailers",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Strict RFC 9113 incoming request validation layered over the more
 /// permissive `simoom-h2` parser: CTLs, non-token `:method`/`:protocol`,
-/// malformed `:authority`, and conflicting duplicate `host` headers are
-/// rejected before they reach JavaScript.
+/// malformed `:path`/`:authority`, and conflicting duplicate `host`
+/// headers are rejected before they reach JavaScript.
 fn validate_incoming_headers(headers: &simoom_h2::Headers) -> H2Result<()> {
     if let Some(method) = headers.method()
         && !is_http_token(method)
@@ -970,6 +1045,9 @@ fn validate_incoming_headers(headers: &simoom_h2::Headers) -> H2Result<()> {
             "ERR_HTTP2_INVALID_PSEUDOHEADER",
             "Invalid :protocol pseudo-header",
         ));
+    }
+    if let Some(path) = headers.path() {
+        validate_path_value(path)?;
     }
     if let Some(scheme) = headers.scheme()
         && (!is_http_token(scheme) || has_control_byte(scheme))
@@ -1023,21 +1101,7 @@ fn validate_incoming_headers(headers: &simoom_h2::Headers) -> H2Result<()> {
             ));
         }
     }
-    for (name, value) in headers.iter() {
-        if !is_http_token(name) || has_control_byte(name) {
-            return Err(H2Err::new(
-                "ERR_HTTP2_INVALID_HEADER_NAME",
-                "Invalid HTTP/2 header name",
-            ));
-        }
-        if has_control_byte(value) {
-            return Err(H2Err::new(
-                "ERR_HTTP2_INVALID_HEADER_VALUE",
-                "Invalid control character in HTTP/2 header value",
-            ));
-        }
-    }
-    Ok(())
+    validate_header_fields(headers)
 }
 
 fn pairs_to_json(pairs: &[(String, String)]) -> Json {
@@ -1467,7 +1531,7 @@ struct Driver {
     ungraceful: bool,
     fatal_overflow: bool,
     settings_received: bool,
-    close_op: Option<OpId>,
+    close_ops: Vec<OpId>,
     close_deadline: Option<Instant>,
     destroyed: bool,
 }
@@ -1498,6 +1562,9 @@ impl Driver {
                     ));
                 }
                 Ok(written) => {
+                    // Forward progress: keep looping inside this turn. The
+                    // next write either accepts more bytes or reports
+                    // WouldBlock/TimedOut, which is the only partial exit.
                     self.out_offset += written;
                     if self.out_offset >= self.out_buffer.len() {
                         self.out_buffer.clear();
@@ -1505,14 +1572,6 @@ impl Driver {
                         // Loop once more so newly generated frames (ACKs,
                         // WINDOW_UPDATE) also leave this turn.
                         continue;
-                    }
-                    // The socket accepted only part of the frame; keep the
-                    // offset and let the run loop retry instead of blocking.
-                    if matches!(
-                        self.transport.tcp().write_timeout(),
-                        Ok(Some(timeout)) if timeout <= IO_TIMEOUT
-                    ) {
-                        return Ok(());
                     }
                 }
                 Err(error)
@@ -1640,12 +1699,21 @@ impl Driver {
                     }
                 }
                 OwnedEvent::Trailers { stream, headers } => {
-                    self.stream_event(
-                        stream,
-                        json!({"type": "trailers", "headers": pairs_to_json(&header_pairs(&headers))}),
-                        false,
-                    );
-                    self.mark_recv_end(stream);
+                    if let Err(error) = validate_trailers(&headers) {
+                        self.stream_event(
+                            stream,
+                            json!({"type": "error", "code": error.code, "message": error.message}),
+                            true,
+                        );
+                        self.cleanup_stream(stream);
+                    } else {
+                        self.stream_event(
+                            stream,
+                            json!({"type": "trailers", "headers": pairs_to_json(&header_pairs(&headers))}),
+                            false,
+                        );
+                        self.mark_recv_end(stream);
+                    }
                 }
                 OwnedEvent::Reset { stream, code, .. } => {
                     {
@@ -1769,6 +1837,9 @@ impl Driver {
         state.peer_max = peer_max;
         let mut slot = StreamSlot {
             recv_done: end_stream,
+            method: headers
+                .method()
+                .map(|method| String::from_utf8_lossy(method).into_owned()),
             ..StreamSlot::default()
         };
         if end_stream {
@@ -1794,6 +1865,26 @@ impl Driver {
     }
 
     fn client_headers(&mut self, stream: u32, headers: simoom_h2::Headers, end_stream: bool) {
+        if let Some(path) = headers.path()
+            && let Err(error) = validate_path_value(path)
+        {
+            self.stream_event(
+                stream,
+                json!({"type": "error", "code": error.code, "message": error.message}),
+                true,
+            );
+            self.cleanup_stream(stream);
+            return;
+        }
+        if let Err(error) = validate_header_fields(&headers) {
+            self.stream_event(
+                stream,
+                json!({"type": "error", "code": error.code, "message": error.message}),
+                true,
+            );
+            self.cleanup_stream(stream);
+            return;
+        }
         let Some(status) = headers.status() else {
             self.stream_event(
                 stream,
@@ -1982,7 +2073,7 @@ impl Driver {
             Command::Close { op } => {
                 self.session.lock().close_requested = true;
                 self.connection.shutdown(self.now());
-                self.close_op = Some(op);
+                self.close_ops.push(op);
                 // Graceful close drains existing streams without an arbitrary
                 // wall-clock cutoff, matching the V8 transport.
                 self.close_deadline = None;
@@ -1990,7 +2081,7 @@ impl Driver {
             Command::Destroy { op } => {
                 self.destroyed = true;
                 self.connection.close(ErrorCode::NO_ERROR, b"");
-                self.close_op = Some(op);
+                self.close_ops.push(op);
                 self.close_deadline = Some(Instant::now());
             }
             Command::Goaway { op, code, debug } => {
@@ -2003,7 +2094,7 @@ impl Driver {
                     self.connection.close(ErrorCode(code), &debug);
                     self.close_deadline = Some(Instant::now());
                 }
-                self.close_op = Some(op);
+                self.close_ops.push(op);
             }
             Command::WriteReserve { op, stream, len } => {
                 let result = self
@@ -2105,6 +2196,12 @@ impl Driver {
                     }
                 }
                 self.cleanup_stream(stream);
+                // Retire the finished slot once its next/terminal waiters
+                // have been settled above (cleanup_stream settled the
+                // terminal waiter). A locally closed/destroyed stream never
+                // takes the Release path in JS, so leaving the slot in the
+                // bounded map permanently consumed one of MAX_STREAMS.
+                self.session.lock().streams.remove(&stream);
                 settle(&queue, op, Ok(Out::Void));
             }
             Command::Consume { op, stream, bytes } => {
@@ -2400,10 +2497,10 @@ impl Driver {
                     "Timed out waiting for the peer to enable the extended CONNECT protocol",
                 ));
             }
-            if let Some(op) = self.close_op.take()
-                && (self.destroyed || self.connection.wants_close())
-            {
-                settle(&self.state.queue, op, Ok(Out::Void));
+            if self.destroyed || self.connection.wants_close() {
+                for op in std::mem::take(&mut self.close_ops) {
+                    settle(&self.state.queue, op, Ok(Out::Void));
+                }
             }
             if let Some(deadline) = self.close_deadline
                 && Instant::now() >= deadline
@@ -2511,9 +2608,34 @@ impl Driver {
         self.finish();
     }
 
+    /// Best-effort drain of the remaining output (GOAWAY/RST frames) within
+    /// a bounded budget before the socket is shut down. A single
+    /// `flush_output` pass can stop at the first WouldBlock with a partial
+    /// frame still buffered, silently discarding the close sequence.
+    fn flush_on_close(&mut self) {
+        const CLOSE_FLUSH_BUDGET: Duration = Duration::from_millis(100);
+        let deadline = Instant::now() + CLOSE_FLUSH_BUDGET;
+        loop {
+            match self.flush_output() {
+                Ok(()) => {
+                    if self.out_offset >= self.out_buffer.len()
+                        && self.connection.output().is_empty()
+                    {
+                        return;
+                    }
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                    thread::sleep(IO_TIMEOUT);
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
     fn finish(&mut self) {
-        let _ = self.flush_output();
-        if let Some(op) = self.close_op.take() {
+        self.flush_on_close();
+        for op in std::mem::take(&mut self.close_ops) {
             settle(&self.state.queue, op, Ok(Out::Void));
         }
         let commands: VecDeque<Command> = {
@@ -2585,7 +2707,13 @@ impl Driver {
             state.finished = true;
             if let Some(op) = state.next_op.take() {
                 next_session = Some(op);
-            } else if state.events.len() < MAX_SESSION_EVENTS {
+            } else {
+                // The terminal close event must never be dropped for a
+                // full backlog: evict the oldest queued event to reserve
+                // its slot so the JS session pump always observes close.
+                if state.events.len() >= MAX_SESSION_EVENTS {
+                    state.events.pop_front();
+                }
                 state.events.push_back(close_event.clone());
             }
             for slot in state.streams.values_mut() {
@@ -2683,7 +2811,8 @@ fn submit<'js>(
     session: &Arc<Session>,
     command: Command,
 ) -> rquickjs::Result<Promise<'js>> {
-    let (op, promise) = reactor.borrow_mut().create_promise(ctx, false, None)?;
+    let unref = !session.refed.load(Ordering::SeqCst);
+    let (op, promise) = reactor.borrow_mut().create_promise(ctx, unref, None)?;
     let command = command.with_op(op);
     {
         let mut state = session.lock();
@@ -2778,7 +2907,7 @@ fn spawn_server_session(
         ungraceful: false,
         fatal_overflow: false,
         settings_received: false,
-        close_op: None,
+        close_ops: Vec::new(),
         close_deadline: None,
         destroyed: false,
     };
@@ -3039,6 +3168,22 @@ fn host_connect<'js>(
     }
     let parsed = parse_authority(&authority, &options).map_err(|error| throw(ctx, error))?;
     let settings = own_object(&options, "settings");
+    if settings
+        .as_ref()
+        .is_some_and(|settings| setting_bool(settings, "enableConnectProtocol") == Some(true))
+    {
+        // Parity with the V8 client (`apply_client_settings` in
+        // vaeljs-core): `connect()` settings cannot advertise RFC 8441
+        // here; servers advertise it via createServer settings instead.
+        // `:protocol` requests themselves work on both engines.
+        return Err(throw(
+            ctx,
+            H2Err::new(
+                "ERR_NOT_IMPLEMENTED",
+                "enableConnectProtocol is not supported by the Phase 1 HTTP/2 client",
+            ),
+        ));
+    }
     let (config, _) = build_config(settings.as_ref());
     let tls = if parsed.secure {
         let client = http2_bridge::client(
@@ -3151,7 +3296,7 @@ fn host_connect<'js>(
                     ungraceful: false,
                     fatal_overflow: false,
                     settings_received: false,
-                    close_op: None,
+                    close_ops: Vec::new(),
                     close_deadline: None,
                     destroyed: false,
                 }
@@ -3270,9 +3415,33 @@ fn host_session_ref<'js>(
     let id = Args(ctx, args).id(0).map_err(|error| throw(ctx, error))?;
     if let Ok(session) = session_of(&runtime.state, id) {
         session.refed.store(refed, Ordering::SeqCst);
-        let next = session.lock().next_op;
-        if let Some(op) = next {
-            runtime.reactor.borrow_mut().set_op_unref(op, !refed);
+        // Toggle every parked op for this session, not just the session
+        // pump: stream next/terminal waiters and queued submit commands
+        // are reactor ops too, and a refed stream op would keep the Lite
+        // event loop alive after session.unref().
+        let mut ops: Vec<OpId> = Vec::new();
+        {
+            let state = session.lock();
+            if let Some(op) = state.next_op {
+                ops.push(op);
+            }
+            for command in &state.commands {
+                if let Some(op) = command.op() {
+                    ops.push(op);
+                }
+            }
+            for slot in state.streams.values() {
+                if let Some(op) = slot.next_op {
+                    ops.push(op);
+                }
+                if let Some(op) = slot.terminal_op {
+                    ops.push(op);
+                }
+            }
+        }
+        let mut reactor = runtime.reactor.borrow_mut();
+        for op in ops {
+            reactor.set_op_unref(op, !refed);
         }
     }
     Ok(Value::new_undefined(ctx.clone()))
@@ -3506,10 +3675,11 @@ fn host_stream_next<'js>(
         // still ask once more for the terminal marker; report a clean end.
         return op_promise(ctx, &runtime.reactor, Ok(Out::Null));
     }
+    let unref = !session.refed.load(Ordering::SeqCst);
     let (op, promise) = runtime
         .reactor
         .borrow_mut()
-        .create_promise(ctx, false, None)?;
+        .create_promise(ctx, unref, None)?;
     let (queued, finished) = {
         let mut state = session.lock();
         let Some(slot) = state.streams.get_mut(&stream_id) else {
@@ -3548,10 +3718,11 @@ fn host_stream_terminal<'js>(
     if !session.lock().streams.contains_key(&stream_id) {
         return op_promise(ctx, &runtime.reactor, Ok(Out::Null));
     }
+    let unref = !session.refed.load(Ordering::SeqCst);
     let (op, promise) = runtime
         .reactor
         .borrow_mut()
-        .create_promise(ctx, false, None)?;
+        .create_promise(ctx, unref, None)?;
     let (terminal, finished) = {
         let mut state = session.lock();
         let Some(slot) = state.streams.get_mut(&stream_id) else {
@@ -3965,7 +4136,12 @@ fn host_server_close<'js>(
     Ok(promise)
 }
 
-fn validate_response_content_length(status: u16, pairs: &[(String, String)]) -> H2Result<()> {
+fn validate_response_content_length(
+    status: u16,
+    pairs: &[(String, String)],
+    end_stream: bool,
+    method: Option<&str>,
+) -> H2Result<()> {
     let mut length: Option<&str> = None;
     for (name, value) in pairs {
         if name.eq_ignore_ascii_case("content-length") {
@@ -3988,6 +4164,19 @@ fn validate_response_content_length(status: u16, pairs: &[(String, String)]) -> 
         return Err(H2Err::new(
             "ERR_HTTP2_INVALID_HEADER_VALUE",
             "content-length is not permitted for a bodyless HTTP/2 response",
+        ));
+    }
+    // Parity with the V8 transport: an ended response must not declare a
+    // nonzero content-length it will never send. HEAD responses (and
+    // successful CONNECT tunnels) are exempt, as on V8.
+    let exempt = method.is_some_and(|method| {
+        method.eq_ignore_ascii_case("HEAD")
+            || (method.eq_ignore_ascii_case("CONNECT") && (200..300).contains(&status))
+    });
+    if end_stream && !exempt && length.is_some_and(|value| value.bytes().any(|byte| byte != b'0')) {
+        return Err(H2Err::new(
+            "ERR_HTTP2_STREAM_ERROR",
+            "An ended response must not declare a nonzero content-length",
         ));
     }
     Ok(())
@@ -4017,11 +4206,23 @@ fn host_server_respond<'js>(
         .get(4)
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
-    validate_response_content_length(status, &pairs).map_err(|error| throw(ctx, error))?;
     let session = match session_of(&runtime.state, session_id) {
         Ok(session) => session,
-        Err(_) => return Ok(Value::new_undefined(ctx.clone())),
+        Err(_) => {
+            validate_response_content_length(status, &pairs, end_stream, None)
+                .map_err(|error| throw(ctx, error))?;
+            return Ok(Value::new_undefined(ctx.clone()));
+        }
     };
+    let method = {
+        let state = session.lock();
+        state
+            .streams
+            .get(&stream_id)
+            .and_then(|slot| slot.method.clone())
+    };
+    validate_response_content_length(status, &pairs, end_stream, method.as_deref())
+        .map_err(|error| throw(ctx, error))?;
     {
         let mut state = session.lock();
         if state.finished {

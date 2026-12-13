@@ -44,7 +44,6 @@
         const bare = prefixedInput ? specifier.slice(5) : specifier;
         return isBlockedNodeBuiltin(prefixed) || isBlockedNodeBuiltin(bare);
     }
-    }
     const numberIsInteger = Number.isInteger;
     const numberIsFinite = Number.isFinite;
     const numberCoerce = Number;

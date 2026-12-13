@@ -6788,9 +6788,12 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
     const normalizeTlsOpts = (opts) => {{
         if (!opts || typeof opts !== "object") return {{}};
         const out = {{ ...opts }};
-        if (out.ca !== undefined) out.ca = toPemOrArray(out.ca);
-        if (out.cert !== undefined) out.cert = toPemOrArray(out.cert);
-        if (out.key !== undefined && out.key !== null) out.key = toPemString(out.key);
+        // Own-property lookups only: a polluted Object.prototype must not
+        // inject TLS material into an options bag that never carried it.
+        const hasOwnTlsKey = (key) => Object.prototype.hasOwnProperty.call(out, key);
+        if (hasOwnTlsKey("ca") && out.ca !== undefined) out.ca = toPemOrArray(out.ca);
+        if (hasOwnTlsKey("cert") && out.cert !== undefined) out.cert = toPemOrArray(out.cert);
+        if (hasOwnTlsKey("key") && out.key !== undefined && out.key !== null) out.key = toPemString(out.key);
         return out;
     }};
     const childRefStates = new Map();

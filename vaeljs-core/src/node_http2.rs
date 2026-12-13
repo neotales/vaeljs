@@ -1744,9 +1744,9 @@ fn apply_settings(
             .min(MAX_LOCAL_HEADER_LIST_SIZE),
     );
     if settings.enable_connect_protocol == Some(true) {
-        // h2 0.4.21 has no client RFC 8441 switch and the request path rejects
-        // `:protocol`; accepting the setting would advertise a capability the
-        // implementation cannot honour.
+        // The h2 client builder has no SETTINGS_ENABLE_CONNECT_PROTOCOL
+        // switch; per-request `:protocol` extended CONNECT works, and
+        // servers advertise the setting through their own builder.
         return Err(http2_err(
             "ERR_NOT_IMPLEMENTED",
             "enableConnectProtocol is not supported by the Phase 1 HTTP/2 client",

@@ -190,8 +190,12 @@ test("node:http2 respondWithFile/respondWithFD statCheck, onError and autoClose"
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vaeljs-h2-file-"));
     const file = path.join(tmp, "payload.txt");
     fs.writeFileSync(file, "file-options-body");
+    const emptyFile = path.join(tmp, "empty.txt");
+    fs.writeFileSync(emptyFile, "");
     const errors = [];
     let closedFd = null;
+    let statThrowFd = null;
+    let respondThrowFd = null;
     const server = http2.createServer();
     server.on("stream", (stream, headers) => {
         const target = headers[":path"];
@@ -226,6 +230,55 @@ test("node:http2 respondWithFile/respondWithFD statCheck, onError and autoClose"
             const fd = fs.openSync(file, "r");
             closedFd = fd;
             stream.respondWithFD(fd, { "x-auto": "1" }, { autoClose: true });
+            return;
+        }
+        if (target === "/fd-statthrow") {
+            const fd = fs.openSync(file, "r");
+            statThrowFd = fd;
+            stream.respondWithFD(fd, {}, {
+                autoClose: true,
+                statCheck: () => {
+                    const error = new Error("statcheck boom");
+                    error.code = "E_STATTHROW";
+                    throw error;
+                },
+                onError: (error) => {
+                    errors.push(error.code);
+                    stream.respond({ ":status": 500, "x-fd-statthrow": error.code });
+                    stream.end("handled");
+                },
+            });
+            return;
+        }
+        if (target === "/fd-respondthrow") {
+            const fd = fs.openSync(emptyFile, "r");
+            respondThrowFd = fd;
+            // Zero-length bodyless path: respond() rejects the bogus
+            // :status before any header is sent, and the catch path must
+            // still close the autoClose descriptor.
+            stream.respondWithFD(fd, { ":status": 999 }, {
+                autoClose: true,
+                onError: (error) => {
+                    errors.push(error.code);
+                    stream.respond({ ":status": 500, "x-fd-respondthrow": error.code });
+                    stream.end("handled");
+                },
+            });
+            return;
+        }
+        if (target === "/file-statthrow") {
+            stream.respondWithFile(file, {}, {
+                statCheck: () => {
+                    const error = new Error("statcheck boom");
+                    error.code = "E_STATTHROW";
+                    throw error;
+                },
+                onError: (error) => {
+                    errors.push(error.code);
+                    stream.respond({ ":status": 500, "x-file-statthrow": error.code });
+                    stream.end("handled");
+                },
+            });
             return;
         }
         if (target === "/fddir") {
@@ -264,6 +317,28 @@ test("node:http2 respondWithFile/respondWithFD statCheck, onError and autoClose"
     const fdDirectory = await request(session, { ":path": "/fddir", ":method": "GET" });
     assert.equal(fdDirectory.headers["x-fddir"], "ERR_HTTP2_INVALID_STREAM");
     assert.equal(fdDirectory.body.toString(), "fd-directory");
+    // Regression: a throwing statCheck must reach onError (not a
+    // ReferenceError from the catch block) and close the descriptor.
+    const fdStatThrow = await request(session, { ":path": "/fd-statthrow", ":method": "GET" });
+    assert.equal(fdStatThrow.headers["x-fd-statthrow"], "E_STATTHROW");
+    assert.equal(fdStatThrow.body.toString(), "handled");
+    assert.throws(
+        () => fs.fstatSync(statThrowFd),
+        (error) => error.code === "EBADF",
+        "respondWithFD closes fd when statCheck throws",
+    );
+    const fileStatThrow = await request(session, { ":path": "/file-statthrow", ":method": "GET" });
+    assert.equal(fileStatThrow.headers["x-file-statthrow"], "E_STATTHROW");
+    assert.equal(fileStatThrow.body.toString(), "handled");
+    // Regression: respond() throwing on the bodyless path must also close.
+    const fdRespondThrow = await request(session, { ":path": "/fd-respondthrow", ":method": "GET" });
+    assert.equal(fdRespondThrow.headers["x-fd-respondthrow"], "ERR_HTTP2_STATUS_INVALID");
+    assert.equal(fdRespondThrow.body.toString(), "handled");
+    assert.throws(
+        () => fs.fstatSync(respondThrowFd),
+        (error) => error.code === "EBADF",
+        "respondWithFD closes fd when respond throws",
+    );
 
     // statCheck() === false aborts the response without sending headers.
     const aborted = await new Promise((resolve) => {
@@ -342,9 +417,20 @@ test("node:http2 packed settings and honest cross-engine limitations", () => {
     );
 });
 
-test("node:http2 lets transport teardown settle", async () => {
-    // Session/listener teardown crosses several reactor turns. Give the
-    // harness a bounded window so the final unsettled-work check observes a
-    // clean loop instead of a transient close notification.
-    await new Promise((resolve) => setTimeout(resolve, 250));
+test("node:http2 transport teardown settles on explicit close", async () => {
+    // Await the session and listener closes explicitly (no sleep) so the
+    // harness's final unsettled-work check observes a clean loop.
+    const server = http2.createServer();
+    server.on("error", () => {});
+    server.on("stream", (stream) => {
+        stream.respond({ ":status": 200 });
+        stream.end("ok");
+    });
+    const port = await listen(server);
+    const session = connect(`http://127.0.0.1:${port}`);
+    await ready(session);
+    const reply = await request(session, { ":path": "/", ":method": "GET" });
+    assert.equal(reply.body.toString(), "ok");
+    await new Promise((resolve) => session.close(resolve));
+    await closeServer(server);
 });
