@@ -830,6 +830,120 @@ jobs:
       - name: Test V8 vaeljs-core and vaeljs
         run: cargo nextest run --locked --retries 1 -p vaeljs-core -p vaeljs
 
+      - name: Load MSVC developer environment (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pf86 = [System.Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+          if ([string]::IsNullOrWhiteSpace($pf86)) {
+            $pf86 = 'C:\Program Files (x86)'
+          }
+          $vswhere = Join-Path $pf86 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
+            throw "vswhere.exe not found at $vswhere"
+          }
+          $installPath = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($installPath)) {
+            throw 'Visual Studio installation with Microsoft.VisualStudio.Component.VC.Tools.x86.x64 not found via vswhere.exe'
+          }
+          $vcvars = Join-Path $installPath.Trim() 'VC\Auxiliary\Build\vcvars64.bat'
+          if (-not (Test-Path -LiteralPath $vcvars -PathType Leaf)) {
+            throw "vcvars64.bat not found at $vcvars"
+          }
+
+          $tempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
+          $cmdFile = Join-Path $tempRoot "vaeljs-vcvars64-$([guid]::NewGuid().ToString('N')).cmd"
+          $env:VAELJS_VCVARS_BAT = $vcvars
+          try {
+            $cmdLines = @(
+              '@echo off'
+              'echo __VAELJS_ENV_BEFORE__'
+              'set'
+              'echo __VAELJS_ENV_AFTER__'
+              'call "%VAELJS_VCVARS_BAT%"'
+              'if errorlevel 1 exit /b %errorlevel%'
+              'echo __VAELJS_ENV_VALUES__'
+              'set'
+            )
+            [System.IO.File]::WriteAllLines($cmdFile, [string[]]$cmdLines, [System.Text.Encoding]::ASCII)
+            $output = & cmd.exe /d /c $cmdFile
+            if ($LASTEXITCODE -ne 0) {
+              $output | ForEach-Object { Write-Host $_ }
+              throw "vcvars64.bat failed with exit code $LASTEXITCODE"
+            }
+          } finally {
+            Remove-Item Env:VAELJS_VCVARS_BAT -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $cmdFile -Force -ErrorAction SilentlyContinue
+          }
+
+          $before = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          $after = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          $section = ''
+          foreach ($line in $output) {
+            if ($line -eq '__VAELJS_ENV_BEFORE__') { $section = 'before'; continue }
+            if ($line -eq '__VAELJS_ENV_AFTER__') { $section = 'ignore'; continue }
+            if ($line -eq '__VAELJS_ENV_VALUES__') { $section = 'after'; continue }
+            if ($section -ne 'before' -and $section -ne 'after') { continue }
+            $eq = $line.IndexOf('=')
+            if ($eq -le 0) { continue }
+            $key = $line.Substring(0, $eq)
+            $val = $line.Substring($eq + 1)
+            if ($section -eq 'before') { $before[$key] = $val } else { $after[$key] = $val }
+          }
+          if ($after.Count -eq 0) {
+            throw 'Failed to capture post-vcvars64.bat environment'
+          }
+
+          $beforePaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          if ($before.ContainsKey('PATH')) {
+            foreach ($entry in ($before['PATH'] -split ';')) {
+              if (-not [string]::IsNullOrWhiteSpace($entry)) { [void]$beforePaths.Add($entry) }
+            }
+          }
+          $addedPaths = [System.Collections.Generic.List[string]]::new()
+          if ($after.ContainsKey('PATH')) {
+            foreach ($entry in ($after['PATH'] -split ';')) {
+              if (-not [string]::IsNullOrWhiteSpace($entry) -and $beforePaths.Add($entry)) {
+                $addedPaths.Add($entry)
+              }
+            }
+          }
+          if ($addedPaths.Count -gt 0) {
+            # GITHUB_PATH prepends each line sequentially, so reverse to preserve vcvars64 precedence.
+            $toWrite = [string[]]$addedPaths.ToArray()
+            [array]::Reverse($toWrite)
+            [System.IO.File]::AppendAllLines($env:GITHUB_PATH, $toWrite, [System.Text.UTF8Encoding]::new($false))
+          }
+
+          $envUpdates = [System.Collections.Generic.List[string]]::new()
+          foreach ($kv in $after.GetEnumerator()) {
+            if ($kv.Key -ieq 'PATH') { continue }
+            if ($before.ContainsKey($kv.Key) -and $before[$kv.Key] -ceq $kv.Value) { continue }
+            if ($kv.Value.IndexOfAny([char[]]@("`r", "`n")) -ge 0) {
+              $delimiter = "VAELJS_EOF_$([guid]::NewGuid().ToString('N'))"
+              $envUpdates.Add("$($kv.Key)<<$delimiter")
+              $envUpdates.Add($kv.Value)
+              $envUpdates.Add($delimiter)
+            } else {
+              $envUpdates.Add("$($kv.Key)=$($kv.Value)")
+            }
+          }
+          if ($envUpdates.Count -gt 0) {
+            [System.IO.File]::AppendAllLines($env:GITHUB_ENV, [string[]]$envUpdates.ToArray(), [System.Text.UTF8Encoding]::new($false))
+          }
+
+          foreach ($requiredVar in @('INCLUDE', 'LIB', 'WindowsSdkDir', 'VCToolsInstallDir')) {
+            if (-not $after.ContainsKey($requiredVar) -or [string]::IsNullOrWhiteSpace($after[$requiredVar])) {
+              throw "Expected $requiredVar to be populated by vcvars64.bat"
+            }
+          }
+          if ($after.ContainsKey('PATH')) {
+            $env:PATH = $after['PATH']
+          }
+          $cl = Get-Command cl.exe -CommandType Application -ErrorAction Stop
+          Write-Host "MSVC developer environment loaded: $($cl.Source)"
+
       - name: Execute real Node-API shared objects (native-addons)
         run: |
           set -euo pipefail
