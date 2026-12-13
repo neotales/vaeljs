@@ -334,6 +334,7 @@ macro_rules! lazy_group_factory {
             "(deps) => {\n    \"use strict\";\n",
             r#"    const {
         host, isV8, hasTimers, hasFsPromises, hasAsyncZlib, hasAsyncCrypto, hasAsyncChildProcess,
+        isBuiltinBlocked,
         MAX_CHILD_ARGS, MAX_CHILD_ENV, MAX_MAX_BUFFER, MAX_TO_BYTES, MAX_BLOB_BYTES, BUFFER_CONSTANTS,
         Blob, Buffer, EventEmitter, File, ReadableStream, Request, URL, WritableStream,
         abByteLengthOf, addAbortListener, arrayBufferProto, arrayIsArray, assertString,
@@ -543,6 +544,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     const coreDeps = objectFreeze({
         __proto__: null,
         host, isV8, hasTimers, hasFsPromises, hasAsyncZlib, hasAsyncCrypto, hasAsyncChildProcess,
+        isBuiltinBlocked,
         MAX_CHILD_ARGS, MAX_CHILD_ENV, MAX_MAX_BUFFER, MAX_TO_BYTES, MAX_BLOB_BYTES, BUFFER_CONSTANTS,
         Blob, Buffer, EventEmitter,
         File: webFetchExports.File,
@@ -644,6 +646,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         const prefixed = reflectApplyIntrinsic(startsWithIntrinsic, specifier, ["node:"]);
         if (!prefixed && nodeBuiltinNeedsPrefix(specifier)) return undefined;
         const key = prefixed ? specifier : "node:" + specifier;
+        if (isBuiltinBlocked(key)) return undefined;
         if (reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [coreModules, key])) {
             return coreModules[key];
         }

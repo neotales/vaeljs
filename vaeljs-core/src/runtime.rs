@@ -1229,8 +1229,12 @@ impl RuntimeOptions {
         self
     }
 
+    /// Disables the listed `node:*`/`vael:*` built-ins for this isolate.
+    ///
+    /// Loader imports, `process.getBuiltinModule`, and lazy internal lookups
+    /// fail closed instead of bypassing the block.
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
-    pub(crate) fn with_blocked_builtins(mut self, blocked: Vec<String>) -> Self {
+    pub fn with_blocked_builtins(mut self, blocked: Vec<String>) -> Self {
         self.blocked_builtins = blocked;
         self
     }

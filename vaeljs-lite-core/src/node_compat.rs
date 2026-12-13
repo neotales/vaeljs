@@ -7119,6 +7119,7 @@ pub(super) fn install<'js>(
     force_tty: Option<bool>,
     memory_limit: Option<usize>,
     allow_web_crypto: bool,
+    blocked_builtins: &[String],
     sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
     enable_cjs: bool,
     #[cfg(not(target_arch = "wasm32"))] worker_install: Option<
@@ -7134,6 +7135,13 @@ pub(super) fn install<'js>(
     set_null_proto(ctx, &host)?;
     host.set("createRequire", Value::new_undefined(ctx.clone()))?;
     host.set("isV8", false)?;
+    {
+        let blocked = Array::new(ctx.clone())?;
+        for (index, name) in blocked_builtins.iter().enumerate() {
+            blocked.set(index, JsString::from_str(ctx.clone(), name)?)?;
+        }
+        host.set("blockedBuiltins", blocked)?;
+    }
     if let Some(assets) = sea_assets {
         host.set("seaIsSea", Function::new(ctx.clone(), || true)?)?;
         let keys_assets = Arc::clone(&assets);

@@ -16,7 +16,7 @@
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
 //!   64 `vael:*` built-in modules, and 51 `node:*` compatibility modules —
-//!   115 default native modules. `node:http2` has no wire transport on Lite and
+//!   115 default native modules. `node:http2` uses the native zero-Tokio `simoom-h2` transport when the default `node-http2` feature is enabled, and
 //!   `node:repl` is native-only, excluded with `node:vm` on `wasm32`).
 
 //!

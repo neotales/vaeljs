@@ -1293,7 +1293,7 @@ fn drive(control: Arc<Control>) {
     };
     let mut scan = 0usize;
     'driver: loop {
-        let (commands, results) = {
+        let (commands, results, adopted) = {
             let mut state = control.lock();
             if state.stopped {
                 break;
@@ -1302,8 +1302,15 @@ fn drive(control: Arc<Control>) {
             (
                 std::mem::take(&mut state.commands),
                 std::mem::take(&mut state.results),
+                std::mem::take(&mut state.adoptions),
             )
         };
+        // Publish adopted HTTP/1.1 fallback sockets before running commands:
+        // the JS TLS socket attaches immediately after `adopt_http1()` and its
+        // first command must find the descriptor, not a closed handle.
+        for (id, socket) in adopted {
+            tables.sockets.insert(id, socket);
+        }
         for (op, command) in commands {
             if control.lock().stopped {
                 break 'driver;
@@ -1312,13 +1319,6 @@ fn drive(control: Arc<Control>) {
         }
         for (op, result) in results {
             tables.job_done(&control, op, result);
-        }
-        let adopted = {
-            let mut state = control.lock();
-            std::mem::take(&mut state.adoptions)
-        };
-        for (id, socket) in adopted {
-            tables.sockets.insert(id, socket);
         }
         let mut active = !tables.jobs.is_empty() || !tables.dns.is_empty();
         for id in rotated(&tables.listeners, scan) {
@@ -1425,10 +1425,26 @@ pub(crate) struct Options<'js>(Ctx<'js>, Option<Object<'js>>);
 
 impl<'js> Options<'js> {
     fn value(&self, name: &str) -> Result<Value<'js>> {
-        self.1.as_ref().map_or_else(
-            || Ok(Value::new_undefined(self.0.clone())),
-            |obj| obj.get(name),
-        )
+        let Some(obj) = self.1.as_ref() else {
+            return Ok(Value::new_undefined(self.0.clone()));
+        };
+        // Read own properties only: `Object::get` walks `Object.prototype`, so
+        // a polluted prototype could inject `host`, `port`, `servername`, or
+        // TLS material into an otherwise empty options bag.
+        let mut present = false;
+        for key in obj.keys::<String>() {
+            match key {
+                Ok(key) if key == name => {
+                    present = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if !present {
+            return Ok(Value::new_undefined(self.0.clone()));
+        }
+        obj.get(name)
     }
 
     fn get<T: FromJs<'js>>(&self, name: &str) -> Result<Option<T>> {

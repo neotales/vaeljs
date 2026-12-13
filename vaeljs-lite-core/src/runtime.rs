@@ -1827,7 +1827,7 @@ impl Runtime {
                     node_compat,
                     node_globals,
                     worker_entry_policy,
-                    worker_blocked_builtins,
+                    worker_blocked_builtins.clone(),
                 )),
             )))
         } else {
@@ -2137,6 +2137,16 @@ impl Runtime {
                 }
                 #[cfg(feature = "node-compat")]
                 if node_compat {
+                    let install_blocked: &[String] = {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            &worker_blocked_builtins
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            &blocked_builtins
+                        }
+                    };
                     #[cfg(feature = "npm")]
                     ctx.store_userdata(crate::node_compat::NpmFsLoader(Rc::clone(&npm_for_node)))
                         .map_err(|_| rquickjs::Error::Unknown)?;
@@ -2149,6 +2159,7 @@ impl Runtime {
                         force_tty,
                         memory_limit,
                         allow_web_crypto,
+                        install_blocked,
                         sea_assets.clone(),
                         {
                             #[cfg(not(target_arch = "wasm32"))]

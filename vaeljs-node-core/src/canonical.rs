@@ -66,7 +66,8 @@ pub const SUPPORTED_NODE_MODULES: &[&str] = &[
 /// entries from [`SUPPORTED_NODE_MODULES`], plus the pure-JavaScript
 /// `"node:readline"`, `"node:readline/promises"`, and `"node:async_hooks"`,
 /// excluding `node:sqlite`. Networking entries are native-only on Lite;
-/// `node:http2` exposes settings and classes without wire transport.
+/// `node:http2` exposes settings, classes, and the native zero-Tokio wire
+/// transport when the `node-http2` feature is enabled.
 pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = &[
     "node:net",
     "node:tls",

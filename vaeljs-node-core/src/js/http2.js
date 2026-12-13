@@ -1,5 +1,5 @@
     // -------------------------------------------------------------------------
-    // node:http2 (optional V8 `node-http2` transport)
+    // node:http2 (optional V8 `h2` and native Lite `simoom-h2` transport)
     // -------------------------------------------------------------------------
     let http2Mod = null;
 
@@ -48,6 +48,9 @@
         // otherwise run its own handler instead of the one that installs a
         // native session/stream handle id.
         const promiseThen = _bp ? _bp.promiseThen : Promise.prototype.then;
+        const regExpTest = _bp && typeof _bp.regExpTest === "function"
+            ? _bp.regExpTest
+            : fnCallBind(RegExp.prototype.test);
 
         function wmGet(map, key) {
             return reflectApply(wmGetFn, map, [key]);
@@ -216,6 +219,12 @@
         function setSessionRef(session, refed) {
             const state = h2SessionStateOf(session);
             state.ref = Boolean(refed);
+            if (state.id !== 0) {
+                if (typeof host.http2SessionSetRef === "function") {
+                    if (state.ref) host.http2SessionSetRef(state.id);
+                    else host.http2SessionSetUnref(state.id);
+                }
+            }
             for (const promise of setValues(state.pending)) {
                 if (state.ref) refOpPromise(promise);
                 else unrefOpPromise(promise);
@@ -374,7 +383,7 @@
             PADDING_STRATEGY_MAX: 2,
             PADDING_STRATEGY_CALLBACK: 1,
         };
-        const h2NumericKeys = Object.keys(H2_NUMERIC_CONSTANTS);
+        const h2NumericKeys = objectKeys(H2_NUMERIC_CONSTANTS);
         for (let i = 0; i < h2NumericKeys.length; i++) {
             const key = h2NumericKeys[i];
             h2Constants[key] = H2_NUMERIC_CONSTANTS[key];
@@ -383,16 +392,32 @@
 
         // ----- settings ------------------------------------------------------
         function getDefaultSettings() {
-            return {
-                headerTableSize: 4096,
-                enablePush: true,
-                initialWindowSize: 65535,
-                maxFrameSize: 16384,
-                maxConcurrentStreams: 4294967295,
-                maxHeaderSize: 65535,
-                maxHeaderListSize: 65535,
-                enableConnectProtocol: false,
-            };
+            const out = objectCreate(null);
+            defineDataProp(out, "headerTableSize", 4096);
+            defineDataProp(out, "enablePush", true);
+            defineDataProp(out, "initialWindowSize", 65535);
+            defineDataProp(out, "maxFrameSize", 16384);
+            defineDataProp(out, "maxConcurrentStreams", 4294967295);
+            defineDataProp(out, "maxHeaderSize", 65535);
+            defineDataProp(out, "maxHeaderListSize", 65535);
+            defineDataProp(out, "enableConnectProtocol", false);
+            return out;
+        }
+
+        function copyNullProto(source) {
+            const out = objectCreate(null);
+            for (const name of objectKeys(source)) defineDataProp(out, name, source[name]);
+            return out;
+        }
+
+        function flattenHeaderPairs(pairs) {
+            const out = [];
+            let index = 0;
+            for (let i = 0; i < pairs.length; i++) {
+                out[index++] = pairs[i][0];
+                out[index++] = pairs[i][1];
+            }
+            return out;
         }
 
         const H2_SETTING_FIELDS = [
@@ -480,7 +505,7 @@
                     makeRangeError,
                 );
             }
-            const out = {};
+            const out = objectCreate(null);
             for (let offset = 0; offset < view.length; offset += 6) {
                 const id = (view[offset] << 8) | view[offset + 1];
                 const value = ((view[offset + 2] << 24) | (view[offset + 3] << 16) |
@@ -496,7 +521,7 @@
                                 makeRangeError,
                             );
                         }
-                        out[field[0]] = value !== 0;
+                        defineDataProp(out, field[0], value !== 0);
                     } else {
                         if (value < field[2] || value > field[3]) {
                             throw h2Error(
@@ -505,7 +530,7 @@
                                 makeRangeError,
                             );
                         }
-                        out[field[0]] = value;
+                        defineDataProp(out, field[0], value);
                     }
                 }
             }
@@ -514,7 +539,7 @@
 
         // ----- header validation --------------------------------------------
         function validateH2HeaderName(name) {
-            if (typeof name !== "string" || name.length === 0 || !H2_HEADER_NAME_RE.test(name)) {
+            if (typeof name !== "string" || name.length === 0 || !regExpTest(H2_HEADER_NAME_RE, name)) {
                 throw h2Error(
                     "ERR_INVALID_HTTP_TOKEN",
                     `Header name must be a valid HTTP token ["${String(name)}"]`,
@@ -532,7 +557,7 @@
                 );
             }
             const text = String(value);
-            if (H2_HEADER_VALUE_INVALID_RE.test(text)) {
+            if (regExpTest(H2_HEADER_VALUE_INVALID_RE, text)) {
                 throw h2Error(
                     "ERR_INVALID_CHAR",
                     `Invalid character in header content ["${name}"]`,
@@ -612,7 +637,7 @@
                 }
             }
             const collector = { pairs: [], total: 0 };
-            const names = Object.keys(input);
+            const names = objectKeys(input);
             if (names.length > H2_MAX_HEADERS) {
                 throw h2Error("ERR_HTTP2_HEADER_LIST_SIZE", "HTTP/2 request exceeds 256 header fields");
             }
@@ -684,7 +709,7 @@
                         );
                     }
                     const text = stringifyH2HeaderValue(name, value);
-                    if (lower === "content-length" && !/^[0-9]+$/.test(text)) {
+                    if (lower === "content-length" && !regExpTest(/^[0-9]+$/, text)) {
                         throw h2Error(
                             "ERR_HTTP2_INVALID_HEADER_VALUE",
                             `Invalid content-length value for "${name}"`,
@@ -1063,6 +1088,7 @@
                     // the routing id.
                     connectWaiters: [],
                     connectError: null,
+                    nextStreamID: 1,
                     localSettings: getDefaultSettings(),
                 });
             }
@@ -1092,6 +1118,9 @@
                     this._timeoutTimer = null;
                 }
                 const state = h2SessionStateOf(this);
+                if (state.id !== 0 && typeof host.http2SessionDestroy === "function") {
+                    ignoreRejection(host.http2SessionDestroy(state.id));
+                }
                 if (destroyStreams && state.streams.size > 0) {
                     const active = bootArrayFrom(state.streams);
                     state.streams.clear();
@@ -1157,9 +1186,7 @@
                 return {
                     effectiveLocalWindowSize: settings.initialWindowSize,
                     effectiveRecvDataLength: 0,
-                    nextStreamID: this instanceof ClientHttp2Session
-                        ? 1 + state.streams.size * 2
-                        : 0,
+                    nextStreamID: this instanceof ClientHttp2Session ? state.nextStreamID : 0,
                     localWindowSize: settings.initialWindowSize,
                     lastProcStreamID: 0,
                     remoteWindowSize: settings.initialWindowSize,
@@ -1206,13 +1233,16 @@
                 this.socket = null;
                 const state = h2SessionStateOf(this);
                 state.authority = String(authority);
-                state.options = options && typeof options === "object" ? options : {};
+                state.options = options && typeof options === "object"
+                    ? copyNullProto(options)
+                    : objectCreate(null);
                 const local = getDefaultSettings();
-                if (state.options.settings && typeof state.options.settings === "object") {
-                    const names = Object.keys(state.options.settings);
+                const suppliedSettings = ownOpt(state.options, "settings");
+                if (suppliedSettings && typeof suppliedSettings === "object") {
+                    const names = objectKeys(suppliedSettings);
                     for (let i = 0; i < names.length; i++) {
                         const name = names[i];
-                        if (hasOwn(local, name)) local[name] = state.options.settings[name];
+                        if (hasOwn(local, name)) defineDataProp(local, name, suppliedSettings[name]);
                     }
                 }
                 state.localSettings = local;
@@ -1238,7 +1268,7 @@
                     });
                     return;
                 }
-                const options = { ...state.options };
+                const options = copyNullProto(state.options);
                 delete options.createConnection;
                 let rawConnect;
                 try {
@@ -1288,6 +1318,7 @@
                             return;
                         }
                         state.id = nativeId;
+                        if (!state.ref) setSessionRef(this, false);
                         this.connecting = false;
                         this.alpnProtocol = info.alpnProtocol ?? false;
                         this.encrypted = Boolean(info.encrypted);
@@ -1365,6 +1396,7 @@
                 const normalized = normalizeH2Headers(headers);
                 const opts = options && typeof options === "object" ? options : {};
                 const stream = new ClientHttp2Stream(this, normalized, opts);
+                state.nextStreamID += 2;
                 setAdd(state.streams, stream);
                 if (state.id !== 0) {
                     issueRequest(this, stream, state.id);
@@ -1403,14 +1435,14 @@
                     throw error;
                 }
                 const names = opts && typeof opts === "object"
-                    ? Object.keys(opts).filter((name) => opts[name] !== undefined)
+                    ? objectKeys(opts).filter((name) => opts[name] !== undefined)
                     : [];
                 if (names.length > 0) {
                     // h2 0.4.21 exposes no general client SETTINGS sender. Applying
                     // only some fields and ACKing the rest would fabricate success.
                     const error = h2Error(
                         "ERR_NOT_IMPLEMENTED",
-                        "session.settings() updates are not supported in Phase 1; pass settings to connect()",
+                        "session.settings() updates are not supported by the current backends; pass settings to connect()",
                     );
                     if (typeof cb === "function") {
                         scheduleMicrotask(() => cb(error));
@@ -1421,7 +1453,7 @@
                 const deliver = () => {
                     this._touch();
                     if (typeof cb === "function") {
-                        scheduleMicrotask(() => cb(null, { ...state.localSettings }, 0));
+                        scheduleMicrotask(() => cb(null, copyNullProto(state.localSettings), 0));
                     }
                 };
                 if (this.destroyed) {
@@ -1589,7 +1621,9 @@
                     // A request created in the same turn as close() may not have
                     // reached the native table yet; let it attach so the graceful
                     // drain sees it.
+                    const deadline = Date.now() + 1000;
                     for (;;) {
+                        if (this.destroyed || state.connectError !== null) return;
                         let pending = false;
                         for (const stream of setValues(state.streams)) {
                             const streamState = h2StreamStateOf(stream);
@@ -1598,7 +1632,7 @@
                                 break;
                             }
                         }
-                        if (!pending) return;
+                        if (!pending || Date.now() >= deadline) return;
                         await yieldSessionTick(state);
                     }
                 };
@@ -1743,6 +1777,7 @@
                 this.aborted = false;
                 this.headers = undefined;
                 this.sentHeaders = undefined;
+                this.rawTrailers = [];
                 this._timeoutTimer = null;
                 wmSet(h2StreamStates, this, {
                     session: null,
@@ -1934,7 +1969,7 @@
                 state.session = session;
                 state.pairs = normalized.pairs;
                 state.sensitive = normalized.sensitive;
-                state.endStream = Boolean(options && options.endStream);
+                state.endStream = ownOpt(options, "endStream") === true;
             }
 
             _write(chunk, encoding, callback) {
@@ -2062,7 +2097,7 @@
                     if (event.type === "headers") {
                         const headers = headersFromPairs(event.headers);
                         defineDataProp(headers, ":status", event.status);
-                        this.emit("headers", headers, event.status);
+                        this.emit("headers", headers, event.flags ?? 0);
                     } else if (event.type === "response") {
                         const headers = headersFromPairs(event.headers);
                         defineDataProp(headers, ":status", event.status);
@@ -2075,7 +2110,7 @@
                             return;
                         }
                     } else if (event.type === "trailers") {
-                        this.rawTrailers = event.headers;
+                        this.rawTrailers = flattenHeaderPairs(event.headers);
                         this.emit("trailers", headersFromPairs(event.headers));
                     } else if (event.type === "end") {
                         state.recvEnded = true;
@@ -2278,7 +2313,7 @@
 
         function responsePairs(headers, trailers = false) {
             const collector = { pairs: [], total: 0 };
-            for (const original of Object.keys(headers)) {
+            for (const original of objectKeys(headers)) {
                 if (!trailers && original === ":status") continue;
                 validateH2HeaderName(original);
                 const name = original.toLowerCase();
@@ -2362,6 +2397,61 @@
                 });
             }
 
+            _fileSource() {
+                if (isBuiltinBlocked("node:fs") || fsMod === null) {
+                    throw h2Error(
+                        "ERR_ACCESS_DENIED",
+                        "node:fs is blocked; HTTP/2 file-backed responses are unavailable",
+                    );
+                }
+                return fsMod;
+            }
+
+            _fileError(opts, error) {
+                const onError = ownOpt(opts, "onError");
+                if (typeof onError === "function") {
+                    try {
+                        onError(error);
+                        return;
+                    } catch (listenerError) {
+                        this.destroy(listenerError);
+                        return;
+                    }
+                }
+                this.destroy(error);
+            }
+
+            _respondWithSource(source, length, head, opts, bodyless) {
+                try {
+                    const state = h2StreamStateOf(this);
+                    if (this.destroyed || !state.session) throw h2DestroyedError();
+                    if (state.responded) {
+                        throw h2Error("ERR_HTTP2_HEADERS_SENT", "Response headers already sent");
+                    }
+                    this.respond(head, { endStream: bodyless });
+                } catch (error) {
+                    source.destroy();
+                    this._fileError(opts, error);
+                    return;
+                }
+                if (bodyless) {
+                    source.destroy();
+                    return this;
+                }
+                const abortSource = () => {
+                    if (!source.destroyed) source.destroy();
+                };
+                this.once("close", abortSource);
+                this.once("aborted", abortSource);
+                const pump = source.pipe(this);
+                source.once("error", (error) => {
+                    abortSource();
+                    this._fileError(opts, error);
+                });
+                pump.once("error", (error) => this.destroy(error));
+                return this;
+            }
+
             respondWithFile(path, headers = {}, options = {}) {
                 if (typeof path !== "string") {
                     throw h2Error(
@@ -2371,22 +2461,68 @@
                     );
                 }
                 const opts = options && typeof options === "object" ? options : {};
-                const stat = fsMod.statSync(path);
-                if (!stat.isFile()) {
-                    throw h2Error(
-                        "ERR_INVALID_ARG_VALUE",
-                        "HTTP/2 respondWithFile requires a regular file",
-                        makeTypeError,
-                    );
+                const state = h2StreamStateOf(this);
+                if (this.destroyed || !state.session) throw h2DestroyedError();
+                if (state.responded) {
+                    throw h2Error("ERR_HTTP2_HEADERS_SENT", "Response headers already sent");
                 }
-                const offset = ownOpt(opts, "offset") ?? 0;
-                const length = ownOpt(opts, "length") ?? (stat.size - offset);
-                validateFileRange(offset, length, stat.size);
-                const source = fsMod.createReadStream(path, {
-                    start: offset,
-                    end: length === 0 ? offset : offset + length - 1,
-                });
-                this._respondWithSource(source, length, headers);
+                let fd = null;
+                try {
+                    const fs = this._fileSource();
+                    // Open once and fstat the opened descriptor. statSync() then
+                    // createReadStream() was a symlink/FIFO TOCTOU window.
+                    fd = fs.openSync(path, "r");
+                    const stat = fs.fstatSync(fd);
+                    if (!stat.isFile()) {
+                        throw h2Error(
+                            "ERR_HTTP2_INVALID_STREAM",
+                            "HTTP/2 respondWithFile requires a regular file",
+                            makeTypeError,
+                        );
+                    }
+                    const offset = ownOpt(opts, "offset") ?? 0;
+                    const length = ownOpt(opts, "length") ?? (stat.size - offset);
+                    validateFileRange(offset, length, stat.size);
+                    const supplied = headers && typeof headers === "object" ? headers : {};
+                    let hasLength = false;
+                    for (const name of objectKeys(supplied)) {
+                        if (name.toLowerCase() === "content-length") hasLength = true;
+                    }
+                    const head = hasLength
+                        ? supplied
+                        : { ...supplied, "content-length": String(length) };
+                    const statCheck = ownOpt(opts, "statCheck");
+                    if (typeof statCheck === "function" && statCheck(stat, head) === false) {
+                        try { fs.closeSync(fd); } catch {}
+                        fd = null;
+                        this.close(8);
+                        return;
+                    }
+                    const bodyless = state.method === "HEAD" || length === 0;
+                    if (bodyless) {
+                        this.respond(head, { endStream: true });
+                        try { fs.closeSync(fd); } catch {}
+                        fd = null;
+                        return;
+                    }
+                    const source = fs.createReadStream(null, {
+                        fd,
+                        start: offset,
+                        end: offset + length - 1,
+                        autoClose: true,
+                    });
+                    fd = null; // ownership moved to the ReadStream
+                    this._respondWithSource(source, length, head, opts, false);
+                } catch (error) {
+                    if (fd !== null) {
+                        try { fs.closeSync(fd); } catch {}
+                    }
+                    if (typeof ownOpt(opts, "onError") === "function") {
+                        this._fileError(opts, error);
+                    } else {
+                        throw error;
+                    }
+                }
             }
 
             respondWithFD(fd, headers = {}, options = {}) {
@@ -2398,41 +2534,66 @@
                     );
                 }
                 const opts = options && typeof options === "object" ? options : {};
-                const stat = fsMod.fstatSync(fd);
-                const offset = ownOpt(opts, "offset") ?? 0;
-                const length = ownOpt(opts, "length") ?? (stat.size - offset);
-                validateFileRange(offset, length, stat.size);
-                const source = fsMod.createReadStream(null, {
-                    fd,
-                    start: offset,
-                    end: length === 0 ? offset : offset + length - 1,
-                    autoClose: ownOpt(opts, "autoClose") === true,
-                });
-                this._respondWithSource(source, length, headers);
-            }
-
-            _respondWithSource(source, length, headers) {
                 const state = h2StreamStateOf(this);
                 if (this.destroyed || !state.session) throw h2DestroyedError();
                 if (state.responded) {
                     throw h2Error("ERR_HTTP2_HEADERS_SENT", "Response headers already sent");
                 }
-                const supplied = headers && typeof headers === "object" ? headers : {};
-                let hasLength = false;
-                for (const name of Object.keys(supplied)) {
-                    if (name.toLowerCase() === "content-length") hasLength = true;
+                const autoClose = ownOpt(opts, "autoClose") === true;
+                try {
+                    const fs = this._fileSource();
+                    const stat = fs.fstatSync(fd);
+                    if (!stat.isFile()) {
+                        throw h2Error(
+                            "ERR_HTTP2_INVALID_STREAM",
+                            "HTTP/2 respondWithFD requires a regular file descriptor",
+                            makeTypeError,
+                        );
+                    }
+                    const offset = ownOpt(opts, "offset") ?? 0;
+                    const length = ownOpt(opts, "length") ?? (stat.size - offset);
+                    validateFileRange(offset, length, stat.size);
+                    const supplied = headers && typeof headers === "object" ? headers : {};
+                    let hasLength = false;
+                    for (const name of objectKeys(supplied)) {
+                        if (name.toLowerCase() === "content-length") hasLength = true;
+                    }
+                    const head = hasLength
+                        ? supplied
+                        : { ...supplied, "content-length": String(length) };
+                    const statCheck = ownOpt(opts, "statCheck");
+                    if (typeof statCheck === "function" && statCheck(stat, head) === false) {
+                        if (autoClose) {
+                            try { fs.closeSync(fd); } catch {}
+                        }
+                        this.close(8);
+                        return;
+                    }
+                    const bodyless = state.method === "HEAD" || length === 0;
+                    if (bodyless) {
+                        this.respond(head, { endStream: true });
+                        if (autoClose) {
+                            try { fs.closeSync(fd); } catch {}
+                        }
+                        return;
+                    }
+                    const source = fs.createReadStream(null, {
+                        fd,
+                        start: offset,
+                        end: offset + length - 1,
+                        autoClose,
+                    });
+                    this._respondWithSource(source, length, head, opts, false);
+                } catch (error) {
+                    if (autoClose) {
+                        try { fs.closeSync(fd); } catch {}
+                    }
+                    if (typeof ownOpt(opts, "onError") === "function") {
+                        this._fileError(opts, error);
+                    } else {
+                        throw error;
+                    }
                 }
-                const head = hasLength ? supplied : { ...supplied, "content-length": String(length) };
-                const bodyless = state.method === "HEAD" || length === 0;
-                this.respond(head, { endStream: bodyless });
-                if (bodyless) {
-                    source.destroy();
-                    return;
-                }
-                const pump = source.pipe(this);
-                source.once("error", (error) => this.destroy(error));
-                pump.once("error", (error) => this.destroy(error));
-                return this;
             }
 
             sendTrailers(headers = {}) {
@@ -2512,8 +2673,8 @@
                 super();
             }
 
-            get localSettings() { return { ...h2SessionStateOf(this).localSettings }; }
-            get remoteSettings() { return { ...h2SessionStateOf(this).remoteSettings }; }
+            get localSettings() { return copyNullProto(h2SessionStateOf(this).localSettings); }
+            get remoteSettings() { return copyNullProto(h2SessionStateOf(this).remoteSettings); }
 
             ping(...args) {
                 requireServerSessionTransport();
@@ -2548,7 +2709,7 @@
                 try {
                     settings = getUnpackedSettings(getPackedSettings(opts));
                     if (this.destroyed || !state.id) throw h2Error("ERR_HTTP2_INVALID_SESSION", "The session has been destroyed");
-                    if (opts && Object.keys(opts).some(name => opts[name] !== undefined && name !== "initialWindowSize")) {
+                    if (opts && objectKeys(opts).some(name => opts[name] !== undefined && name !== "initialWindowSize")) {
                         throw h2Error("ERR_NOT_IMPLEMENTED", "Only initialWindowSize can be changed on a running HTTP/2 server session");
                     }
                     if (state.settingsPending) throw h2Error("ERR_HTTP2_SETTINGS_CANCEL", "A SETTINGS update is pending");
@@ -2817,6 +2978,10 @@
         function setServerRef(server, ref) {
             const state = wmGet(serverStates, server);
             state.ref = ref;
+            if (state.id !== 0 && typeof host.http2ServerSetRef === "function") {
+                if (ref) host.http2ServerSetRef(state.id);
+                else host.http2ServerSetUnref(state.id);
+            }
             for (const promise of setValues(state.pending)) {
                 if (ref) refOpPromise(promise);
                 else unrefOpPromise(promise);
@@ -2945,7 +3110,7 @@
                 this.headers = headers;
                 this.trailers = objectCreate(null);
                 this.rawTrailers = [];
-                this.rawHeaders = pairs.flat();
+                this.rawHeaders = flattenHeaderPairs(pairs);
                 this.method = headers[":method"];
                 this.url = headers[":path"];
                 this.authority = headers[":authority"];
@@ -2953,7 +3118,7 @@
                 if (!stream) return;
                 stream.on("trailers", (value) => {
                     this.trailers = value;
-                    this.rawTrailers = stream.rawTrailers ? stream.rawTrailers.flat() : [];
+                    this.rawTrailers = stream.rawTrailers ? stream.rawTrailers.slice() : [];
                 });
                 stream.once("end", () => {
                     this.complete = true;
@@ -3045,11 +3210,23 @@
             }
 
             setTrailer(name, value) {
-                const headers = { ...this.#trailers };
+                const streamState = this.stream ? h2StreamStateOf(this.stream) : null;
+                if (this.writableEnded || streamState?.trailersSent === true) {
+                    throw h2Error(
+                        "ERR_HTTP2_TRAILERS_ALREADY_SENT",
+                        "HTTP/2 trailers have already been sent",
+                    );
+                }
+                const headers = objectCreate(null);
+                for (const key of objectKeys(this.#trailers)) {
+                    defineDataProp(headers, key, this.#trailers[key]);
+                }
                 if (name && typeof name === "object") {
-                    for (const key of Object.keys(name)) headers[key.toLowerCase()] = name[key];
+                    for (const key of objectKeys(name)) {
+                        defineDataProp(headers, key.toLowerCase(), name[key]);
+                    }
                 } else {
-                    headers[String(name).toLowerCase()] = value;
+                    defineDataProp(headers, String(name).toLowerCase(), value);
                 }
                 responsePairs(headers, true);
                 this.#trailers = headers;
@@ -3095,7 +3272,7 @@
                 if (this.sendDate !== false && ownOpt(head, "date") === undefined) {
                     defineDataProp(head, "date", new Date().toUTCString());
                 }
-                for (const name of Object.keys(extra ?? {})) {
+                for (const name of objectKeys(extra ?? {})) {
                     validateH2HeaderName(name);
                     defineDataProp(head, name.toLowerCase(), extra[name]);
                 }

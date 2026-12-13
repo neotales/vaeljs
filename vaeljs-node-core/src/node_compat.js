@@ -25,6 +25,29 @@
     const makeWeakMap = WeakMap;
     const makeMap = Map;
     const makeSet = Set;
+    const blockedBuiltins = (() => {
+        const raw = host.blockedBuiltins;
+        if (raw === undefined || raw === null) return null;
+        if (arrayIsArray(raw)) return raw;
+        if (raw instanceof makeSet) return raw;
+        return null;
+    })();
+    function isBuiltinBlocked(specifier) {
+        if (blockedBuiltins === null || typeof specifier !== "string") return false;
+        const prefixedInput = reflectApplyIntrinsic(stringStartsWith, specifier, ["node:"]);
+        const prefixed = prefixedInput ? specifier : "node:" + specifier;
+        const bare = prefixedInput ? specifier.slice(5) : specifier;
+        const has = (key) => {
+            if (arrayIsArray(blockedBuiltins)) {
+                for (let i = 0; i < blockedBuiltins.length; i++) {
+                    if (blockedBuiltins[i] === key) return true;
+                }
+                return false;
+            }
+            return reflectApplyIntrinsic(makeSet.prototype.has, blockedBuiltins, [key]);
+        };
+        return has(prefixed) || has(bare);
+    }
     const numberIsInteger = Number.isInteger;
     const numberIsFinite = Number.isFinite;
     const numberCoerce = Number;
@@ -183,6 +206,7 @@
             setHas: NativeSetCtor.prototype.has,
             setDelete: NativeSetCtor.prototype.delete,
             setValues: NativeSetCtor.prototype.values,
+            regExpTest: fnCallBind(RegExp.prototype.test),
             setSizeGet: fnCallBind(getOwnPropertyDescriptor(NativeSetCtor.prototype, "size").get),
             setAddIntrinsic: fnCallBind(NativeSetCtor.prototype.add),
             setHasIntrinsic: fnCallBind(NativeSetCtor.prototype.has),

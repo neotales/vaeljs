@@ -6814,6 +6814,10 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
 
     const host = {{
         isV8: true,
+        blockedBuiltins: (() => {{
+            const value = globalThis.__vaelBlockedBuiltins;
+            return value instanceof Set ? value : new Set();
+        }})(),
         nodeTestManaged: ops.op_node_test_managed,
         nodeTestOnEntryDone: ops.op_node_test_on_entry_done,
         nodeTestRegister: ((vael, options) => (name, fn) =>
@@ -7372,9 +7376,23 @@ pub(crate) fn install(
         .borrow_mut()
         .put(SeaRuntimeState::new(sea_assets));
     let allow_web_crypto = !blocked_builtins.iter().any(|name| name == "vael:crypto");
+    let blocked_literal = blocked_builtins
+        .iter()
+        .map(|name| crate::builtins::js_string(name))
+        .collect::<Vec<_>>()
+        .join(",");
+    js.execute_script(
+        "<vaeljs:blocked-builtins>",
+        format!("globalThis.__vaelBlockedBuiltins = new Set([{blocked_literal}]);"),
+    )
+    .map_err(|err| err.to_string())?;
     let modules_val = js
         .execute_script("<vaeljs:node>", build_v8_node_bootstrap(allow_web_crypto))
         .map_err(|err| err.to_string())?;
+    let _ = js.execute_script(
+        "<vaeljs:blocked-builtins-clear>",
+        "delete globalThis.__vaelBlockedBuiltins;",
+    );
 
     {
         let context = js.main_context();

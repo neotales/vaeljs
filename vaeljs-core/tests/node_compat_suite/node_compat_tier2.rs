@@ -20,6 +20,17 @@ fn run_js(source: &str) -> Result<Option<i32>, vaeljs_core::Error> {
     Ok(runtime.exit_code())
 }
 
+fn run_js_blocked(source: &str, blocked: Vec<String>) -> Result<Option<i32>, vaeljs_core::Error> {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("main.mjs");
+    fs::write(&file, source).expect("write source");
+    let mut runtime =
+        Runtime::with_options(RuntimeOptions::default().with_blocked_builtins(blocked))
+            .expect("runtime");
+    runtime.run_file(&file)?;
+    Ok(runtime.exit_code())
+}
+
 fn generate_localhost_cert() -> (String, String) {
     let certified =
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
@@ -5413,6 +5424,54 @@ await new Promise((r) => server.close(r));
 "#;
     assert_eq!(
         run_js(script).expect("HTTP perf pass 2 framing/pipeline/cap regression test"),
+        None
+    );
+}
+
+#[test]
+fn blocked_node_fs_makes_http2_file_responses_fail_closed() {
+    let script = r#"
+import assert from "node:assert/strict";
+import http2 from "node:http2";
+import { getBuiltinModule } from "node:process";
+
+assert.equal(getBuiltinModule("node:fs"), undefined);
+assert.equal(getBuiltinModule("fs"), undefined);
+
+const server = http2.createServer();
+server.on("stream", (stream) => {
+    stream.respondWithFile("/etc/hostname", {}, {
+        onError: (error) => {
+            stream.respond({ ":status": 500, "x-code": error.code });
+            stream.end("blocked");
+        },
+    });
+});
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+const port = server.address().port;
+const session = http2.connect(`http://127.0.0.1:${port}`);
+session.on("error", () => {});
+await new Promise((resolve, reject) => {
+    session.once("connect", resolve);
+    session.once("error", reject);
+});
+const reply = await new Promise((resolve, reject) => {
+    const stream = session.request({ ":path": "/", ":method": "GET" });
+    const out = { headers: null, body: "" };
+    stream.on("error", reject);
+    stream.on("response", (headers) => { out.headers = headers; });
+    stream.on("data", (chunk) => { out.body += chunk.toString(); });
+    stream.on("end", () => resolve(out));
+    stream.end();
+});
+assert.equal(reply.headers["x-code"], "ERR_ACCESS_DENIED");
+assert.equal(reply.body, "blocked");
+await new Promise((resolve) => session.close(resolve));
+await new Promise((resolve) => server.close(resolve));
+"#;
+    assert_eq!(
+        run_js_blocked(script, vec!["node:fs".to_owned()])
+            .expect("blocked node:fs HTTP/2 file response test"),
         None
     );
 }

@@ -13,6 +13,9 @@
  *
  * Engine differences are explicit rather than hidden:
  * - Server push is unavailable; `simoom-h2` fixes `SETTINGS_ENABLE_PUSH` to 0.
+ * - `h2 0.4.21` cannot emit extended CONNECT, so the V8 client rejects
+ *   `:protocol` requests and a client-side `enableConnectProtocol` setting;
+ *   Lite supports RFC 8441 when the peer advertises it.
  * - `h2 0.4.21` only exposes opaque PINGs, so the V8 client rejects non-zero
  *   custom PING payloads with `ERR_NOT_IMPLEMENTED`; the Lite transport
  *   round-trips any 8-byte payload.
@@ -25,6 +28,11 @@
  *   `ERR_NOT_IMPLEMENTED`.
  * - `performServerHandshake()` on an existing socket remains
  *   `ERR_NOT_IMPLEMENTED`.
+ * - `sensitiveHeaders` is fully honored by the V8 transport. `simoom-hpack
+ *   0.2.0` (Lite) only exposes never-indexed encoding for `authorization`,
+ *   `proxy-authorization`, `cookie`, and `set-cookie`; other names marked
+ *   sensitive are sent as ordinary literals and may enter the peer-visible
+ *   compression context.
  *
  * @example
  * ```ts
@@ -91,8 +99,11 @@ declare module "node:http2" {
   }
 
   /**
-   * Symbol used to mark outgoing request headers as sensitive. Values marked
-   * with it are encoded as never-indexed by HPACK.
+   * Symbol used to mark outgoing request headers as sensitive. V8 encodes every
+   * marked name as never-indexed. Lite (`simoom-hpack 0.2.0`) guarantees
+   * never-indexed encoding only for `authorization`, `proxy-authorization`,
+   * `cookie`, and `set-cookie`; other marked names may be indexed by the HPACK
+   * encoder.
    *
    * @since 0.0.0-alpha.14
    */
@@ -198,8 +209,8 @@ declare module "node:http2" {
     /** Maximum TLS version (`"TLSv1.2"` or `"TLSv1.3"`). @since 0.0.0-alpha.14 */
     maxVersion?: string;
     /**
-     * ALPN protocols. Phase 1 always forces `["h2"]` and requires the peer to
-     * select it; other values are ignored.
+     * ALPN protocols. Both transports force `["h2"]` for the client and
+     * need the peer to select it; other values are ignored.
      *
      * @since 0.0.0-alpha.14
      */
@@ -223,13 +234,13 @@ declare module "node:http2" {
   export interface ClientSessionRequestOptions {
     /** End the request stream immediately after sending the headers. @since 0.0.0-alpha.14 */
     endStream?: boolean;
-    /** Accepted but ignored in Phase 1. @since 0.0.0-alpha.14 */
+    /** Request weight; accepted for parity (HTTP/2 prioritization is not applied). @since 0.0.0-alpha.14 */
     waitForTrailers?: boolean;
-    /** Accepted but ignored in Phase 1. @since 0.0.0-alpha.14 */
+    /** Request weight; accepted for parity (HTTP/2 prioritization is not applied). @since 0.0.0-alpha.14 */
     weight?: number;
-    /** Accepted but ignored in Phase 1. @since 0.0.0-alpha.14 */
+    /** Request weight; accepted for parity (HTTP/2 prioritization is not applied). @since 0.0.0-alpha.14 */
     exclusive?: boolean;
-    /** Accepted but ignored in Phase 1. @since 0.0.0-alpha.14 */
+    /** Request weight; accepted for parity (HTTP/2 prioritization is not applied). @since 0.0.0-alpha.14 */
     parent?: number;
   }
 
@@ -350,9 +361,10 @@ declare module "node:http2" {
     /** Whether a local SETTINGS frame is awaiting its ACK. Always `false`. */
     readonly pendingSettingsAck: boolean;
     /**
-     * Post-handshake flow-control updates are unsupported; throws
-     * `ERR_NOT_IMPLEMENTED`. Pass `initialWindowSize` to `connect()` or
-     * `createServer()` instead.
+     * Post-handshake flow-control updates are limited by the backend. V8 can
+     * change `initialWindowSize`; `simoom-h2 0.2.0` applies settings during the
+     * handshake only and throws `ERR_NOT_IMPLEMENTED` for a live update. Pass
+     * `initialWindowSize` to `connect()` or `createServer()` instead.
      * @example
      * ```ts
      * session.setLocalWindowSize(65535);
@@ -360,8 +372,8 @@ declare module "node:http2" {
      */
     setLocalWindowSize(size: number): void;
     /**
-     * Register an event listener. For `goaway`, the last stream ID and opaque
-     * data are unavailable in Phase 1 and are passed as `null`.
+     * Register an event listener. For `goaway`, a custom last stream ID and
+     * opaque data are reported as `null` when the backend cannot carry them.
      *
      * @example
      * ```ts
@@ -454,15 +466,18 @@ declare module "node:http2" {
      *   or `ERR_INVALID_ARG_TYPE` for request headers that cannot be
      *   represented on the wire.
      * @throws {Error} `ERR_HTTP2_HEADER_LIST_SIZE` when the header list exceeds
-     *   64 KiB, and `ERR_NOT_IMPLEMENTED` for the `:protocol` pseudo-header.
+     *   64 KiB. On Lite, `:protocol` requires the peer to advertise
+     *   `SETTINGS_ENABLE_CONNECT_PROTOCOL`; otherwise the request rejects with
+     *   `ERR_HTTP2_CONNECT_PROTOCOL_DISABLED`. `h2 0.4.21` (V8) cannot emit
+     *   extended CONNECT and rejects `:protocol` with `ERR_NOT_IMPLEMENTED`.
      * @since 0.0.0-alpha.14
      */
     request(headers?: OutgoingHttpHeaders, options?: ClientSessionRequestOptions): ClientHttp2Stream;
     /**
-     * Query the local settings supplied to `connect()`. Phase 1 cannot send a
-     * subsequent SETTINGS frame, so a non-empty update is rejected instead of
-     * emitting a fabricated acknowledgement. The callback receives the supplied
-     * settings and a duration of `0`.
+     * Query the local settings supplied to `connect()`. The current backends
+     * cannot send a subsequent SETTINGS frame, so a non-empty update is rejected
+     * instead of emitting a fabricated acknowledgement. The callback receives
+     * the supplied settings and a duration of `0`.
      *
      * @example
      * ```ts
@@ -554,13 +569,17 @@ declare module "node:http2" {
     settings(callback: (error: Error | null, settings?: Settings, duration?: number) => void): void;
     settings(settings: Pick<Settings, "initialWindowSize">, callback?: (error: Error | null, settings?: Settings, duration?: number) => void): void;
     /**
-     * Sends a PING; custom payloads are unsupported.
+     * Sends a PING. Lite round-trips arbitrary 8-byte payloads; V8 (`h2
+     * 0.4.21`) accepts only the all-zero payload and rejects others with
+     * `ERR_NOT_IMPLEMENTED`.
      * @example
      * ```ts
      * session.ping((error, duration) => console.log(error ?? duration));
+     * session.ping(payload, (error, duration, echoed) => console.log(echoed));
      * ```
      */
-    ping(callback: (error: Error | null, duration?: number, payload?: null) => void): boolean;
+    ping(callback: (error: Error | null, duration?: number, payload?: Uint8Array | null) => void): boolean;
+    ping(payload: Uint8Array, callback: (error: Error | null, duration?: number, payload?: Uint8Array | null) => void): boolean;
     /**
      * Stops admitting streams and sends GOAWAY. Code `0` drains existing streams.
      * @example
@@ -688,8 +707,11 @@ declare module "node:http2" {
     additionalHeaders(headers?: OutgoingHttpHeaders, callback?: (error: Error | null) => void): void;
     /**
      * Streams a regular file as the response body using bounded `node:fs`
-     * reads. `offset`/`length` must stay inside the file; `content-length` is
-     * added unless supplied. Paths are checked by the `node:fs` sandbox.
+     * reads. The file is opened once and `fstat`-checked on that descriptor to
+     * avoid symlink/FIFO TOCTOU races; directories and other non-regular files
+     * are rejected with `ERR_HTTP2_INVALID_STREAM`. `offset`/`length` must stay
+     * inside the file; `content-length` is added unless supplied. Fails closed
+     * with `ERR_ACCESS_DENIED` when `node:fs` is blocked.
      * @example
      * ```ts
      * stream.respondWithFile("index.html", { "content-type": "text/html" });
@@ -697,8 +719,11 @@ declare module "node:http2" {
      */
     respondWithFile(path: string, headers?: OutgoingHttpHeaders, options?: Http2FileOptions): void;
     /**
-     * Streams an existing file descriptor as the response body. The caller
-     * keeps ownership of `fd` unless `autoClose` is set.
+     * Streams an existing regular-file descriptor as the response body. The
+     * caller keeps ownership of `fd` unless `autoClose` is set. Directories,
+     * FIFOs, and device descriptors are rejected with
+     * `ERR_HTTP2_INVALID_STREAM`; `node:fs` being blocked fails closed with
+     * `ERR_ACCESS_DENIED`.
      * @example
      * ```ts
      * stream.respondWithFD(0, { "content-type": "text/plain" });
@@ -713,8 +738,22 @@ declare module "node:http2" {
     offset?: number;
     /** Number of bytes to send (default: from `offset` to EOF). */
     length?: number;
-    /** Close `fd` when the descriptor-backed stream ends (default `false`). */
+    /**
+     * Close `fd` when a descriptor-backed stream ends (default `false`).
+     * `respondWithFile()` always owns and closes the descriptor it opens.
+     */
     autoClose?: boolean;
+    /**
+     * Called with the opened descriptor's `fs.Stats` and the response headers
+     * before the body is streamed. Return `false` to abort the response.
+     * Non-regular files (directories, FIFOs, devices) are rejected first.
+     */
+    statCheck?: (stat: import("node:fs").Stats, headers: OutgoingHttpHeaders) => boolean | void;
+    /**
+     * Receives open/stat/read errors instead of destroying the stream. Without
+     * it the error is forwarded to `stream.destroy(error)`.
+     */
+    onError?: (error: Error) => void;
   }
 
   /**
@@ -1015,10 +1054,10 @@ declare module "node:http2" {
    *
    * @example
    * ```ts
-   * // Throws in the Phase 1 client-only build.
+   * // Throws: the helper is not implemented.
    * performServerHandshake();
    * ```
-   * @throws {Error} `ERR_NOT_IMPLEMENTED` in Phase 1.
+   * @throws {Error} `ERR_NOT_IMPLEMENTED` on every backend.
    * @since 0.0.0-alpha.14
    */
   export function performServerHandshake(...args: any[]): never;

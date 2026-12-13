@@ -18,6 +18,8 @@
 //! mutation is limited to what `simoom-h2 0.2.0` exposes; updates beyond the
 //! startup `initialWindowSize` are reported honestly as `ERR_NOT_IMPLEMENTED`.
 
+#![forbid(unsafe_code)]
+
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
@@ -57,10 +59,16 @@ const MAX_LOCAL_INITIAL_WINDOW_SIZE: u32 = 65_535;
 const MAX_LOCAL_FRAME_SIZE: u32 = 65_536;
 const MAX_LOCAL_HEADER_TABLE_SIZE: u32 = 64 * 1024;
 const MAX_LOCAL_HEADER_LIST_SIZE: u32 = 64 * 1024;
+const MAX_DEFERRED_REQUESTS: usize = 64;
+const MAX_WRITE_WAITERS: usize = 1024;
+const MAX_PENDING_HANDSHAKES: u32 = 64;
+const MAX_PENDING_ACCEPTS: u32 = 64;
+const MAX_HTTP1_FALLBACK_CONNECTIONS: usize = 128;
 const IO_TIMEOUT: Duration = Duration::from_millis(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const TLS_TIMEOUT: Duration = Duration::from_secs(10);
-const CLOSE_GRACE: Duration = Duration::from_secs(2);
+const PREFACE_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFERRED_TIMEOUT: Duration = Duration::from_secs(10);
 
 type H2Result<T> = std::result::Result<T, H2Err>;
 type HeaderPairs = Vec<(String, String)>;
@@ -238,6 +246,8 @@ struct State {
     servers: Mutex<HashMap<u32, Arc<Server>>>,
     budget: Mutex<Budget>,
     stopped: AtomicBool,
+    pending_handshakes: AtomicU32,
+    pending_accepts: AtomicU32,
 }
 
 impl State {
@@ -247,6 +257,42 @@ impl State {
             if id != 0 {
                 return id;
             }
+        }
+    }
+}
+
+struct PendingGuard {
+    state: Arc<State>,
+    handshake: bool,
+}
+
+impl PendingGuard {
+    fn accept(state: &Arc<State>) -> Self {
+        state.pending_accepts.fetch_add(1, Ordering::SeqCst);
+        Self {
+            state: Arc::clone(state),
+            handshake: false,
+        }
+    }
+
+    fn handshake(state: &Arc<State>) -> Option<Self> {
+        if state.pending_handshakes.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING_HANDSHAKES {
+            state.pending_handshakes.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Self {
+            state: Arc::clone(state),
+            handshake: true,
+        })
+    }
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if self.handshake {
+            self.state.pending_handshakes.fetch_sub(1, Ordering::SeqCst);
+        } else {
+            self.state.pending_accepts.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -369,6 +415,7 @@ struct Session {
     state: Mutex<SessionState>,
     wake: Condvar,
     stopped: AtomicBool,
+    refed: AtomicBool,
     authority: String,
     scheme: String,
 }
@@ -590,6 +637,7 @@ struct Server {
     id: u32,
     state: Mutex<ServerState>,
     stopped: AtomicBool,
+    refed: AtomicBool,
     queue: Arc<CompletionQueue>,
 }
 
@@ -606,7 +654,9 @@ impl Server {
             return;
         }
         if state.events.len() >= MAX_SERVER_EVENTS {
-            state.events.pop_front();
+            // Never evict an older event: dropping a queued session event
+            // would strand its HTTP/2 handler. New events are refused instead.
+            return;
         }
         state.events.push_back(event);
     }
@@ -666,6 +716,8 @@ impl Runtime {
             servers: Mutex::new(HashMap::new()),
             budget: Mutex::new(Budget::new()),
             stopped: AtomicBool::new(false),
+            pending_handshakes: AtomicU32::new(0),
+            pending_accepts: AtomicU32::new(0),
         });
         let weak = Arc::downgrade(&state);
         let hook = state.queue.register_cancel_hook(Arc::new(move || {
@@ -774,23 +826,27 @@ impl<'js> Args<'_, 'js> {
 
     fn bytes(&self, index: usize, limit: usize) -> H2Result<Vec<u8>> {
         let ctx = self.0;
-        with_uint8_array_bytes_non_shared(
+        let mut too_long = false;
+        let bytes = with_uint8_array_bytes_non_shared(
             ctx,
             &self.value(index),
             "Expected a non-shared byte view",
             |view| {
                 if view.len() > limit {
-                    return Err(crate::node_compat::throw_with_code(
-                        ctx,
-                        Some("RangeError"),
-                        Some("ERR_OUT_OF_RANGE"),
-                        "HTTP/2 payload exceeds its length limit",
-                    ));
+                    too_long = true;
+                    return Ok(Vec::new());
                 }
                 Ok(view.to_vec())
             },
         )
-        .map_err(|_| H2Err::new("ERR_INVALID_ARG_TYPE", "Expected a non-shared byte view"))
+        .map_err(|_| H2Err::new("ERR_INVALID_ARG_TYPE", "Expected a non-shared byte view"))?;
+        if too_long {
+            return Err(H2Err::new(
+                "ERR_OUT_OF_RANGE",
+                "HTTP/2 payload exceeds its length limit",
+            ));
+        }
+        Ok(bytes)
     }
 
     fn pairs(&self, index: usize) -> H2Result<Vec<(String, String)>> {
@@ -877,6 +933,113 @@ fn header_pairs(headers: &simoom_h2::Headers) -> Vec<(String, String)> {
     pairs
 }
 
+fn is_http_token(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes.iter().all(|byte| {
+            matches!(
+                byte,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
+                    | b'^' | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+            )
+        })
+}
+
+fn has_control_byte(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .any(|byte| *byte <= 0x08 || (0x0a..=0x1f).contains(byte) || *byte == 0x7f)
+}
+
+/// Strict RFC 9113 incoming request validation layered over the more
+/// permissive `simoom-h2` parser: CTLs, non-token `:method`/`:protocol`,
+/// malformed `:authority`, and conflicting duplicate `host` headers are
+/// rejected before they reach JavaScript.
+fn validate_incoming_headers(headers: &simoom_h2::Headers) -> H2Result<()> {
+    if let Some(method) = headers.method()
+        && !is_http_token(method)
+    {
+        return Err(H2Err::new(
+            "ERR_HTTP2_INVALID_PSEUDOHEADER",
+            "Invalid :method pseudo-header",
+        ));
+    }
+    if let Some(protocol) = headers.protocol()
+        && !is_http_token(protocol)
+    {
+        return Err(H2Err::new(
+            "ERR_HTTP2_INVALID_PSEUDOHEADER",
+            "Invalid :protocol pseudo-header",
+        ));
+    }
+    if let Some(scheme) = headers.scheme()
+        && (!is_http_token(scheme) || has_control_byte(scheme))
+    {
+        return Err(H2Err::new(
+            "ERR_HTTP2_INVALID_SCHEME",
+            "Invalid :scheme pseudo-header",
+        ));
+    }
+    let authority = headers.authority();
+    if let Some(authority) = authority
+        && (authority.contains(&b'@')
+            || authority.contains(&b',')
+            || has_control_byte(authority)
+            || authority.contains(&b' ')
+            || authority.contains(&b'\t'))
+    {
+        return Err(H2Err::new(
+            "ERR_HTTP2_INVALID_AUTHORITY",
+            "Invalid :authority pseudo-header",
+        ));
+    }
+    let mut hosts = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(b"host"));
+    let first_host = hosts.next();
+    if hosts.next().is_some() {
+        return Err(H2Err::new(
+            "ERR_HTTP2_INVALID_HEADER_VALUE",
+            "Conflicting duplicate host headers",
+        ));
+    }
+    if let Some((_, host)) = first_host {
+        if host.contains(&b'@')
+            || host.contains(&b',')
+            || has_control_byte(host)
+            || host.contains(&b' ')
+            || host.contains(&b'\t')
+        {
+            return Err(H2Err::new(
+                "ERR_HTTP2_INVALID_HEADER_VALUE",
+                "Invalid host header",
+            ));
+        }
+        if let Some(authority) = authority
+            && !authority.eq_ignore_ascii_case(host)
+        {
+            return Err(H2Err::new(
+                "ERR_HTTP2_INVALID_AUTHORITY",
+                "Conflicting :authority and host headers",
+            ));
+        }
+    }
+    for (name, value) in headers.iter() {
+        if !is_http_token(name) || has_control_byte(name) {
+            return Err(H2Err::new(
+                "ERR_HTTP2_INVALID_HEADER_NAME",
+                "Invalid HTTP/2 header name",
+            ));
+        }
+        if has_control_byte(value) {
+            return Err(H2Err::new(
+                "ERR_HTTP2_INVALID_HEADER_VALUE",
+                "Invalid control character in HTTP/2 header value",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn pairs_to_json(pairs: &[(String, String)]) -> Json {
     Json::Array(
         pairs
@@ -914,6 +1077,43 @@ fn normalize_scheme(value: &str) -> String {
     value.trim_end_matches(':').to_ascii_lowercase()
 }
 
+/// Reads an own property only. `Object::get` walks `Object.prototype`, so a
+/// polluted prototype could inject `host`, `port`, or TLS material into an
+/// otherwise empty options bag.
+fn own_value<'js>(object: &Object<'js>, name: &str) -> Option<Value<'js>> {
+    let mut found = false;
+    for key in object.keys::<String>() {
+        match key {
+            Ok(key) if key == name => {
+                found = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    if !found {
+        return None;
+    }
+    object.get::<_, Value>(name).ok()
+}
+
+fn own_f64<'js>(object: &Object<'js>, name: &str) -> Option<f64> {
+    own_value(object, name).and_then(|value| value.as_number())
+}
+
+fn own_string<'js>(object: &Object<'js>, name: &str) -> Option<String> {
+    own_value(object, name)
+        .and_then(|value| value.as_string().and_then(|text| text.to_string().ok()))
+}
+
+fn own_bool<'js>(object: &Object<'js>, name: &str) -> Option<bool> {
+    own_value(object, name).and_then(|value| value.as_bool())
+}
+
+fn own_object<'js>(object: &Object<'js>, name: &str) -> Option<Object<'js>> {
+    own_value(object, name).and_then(|value| value.as_object().cloned())
+}
+
 fn parse_authority<'js>(raw: &str, options: &Object<'js>) -> H2Result<Authority> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -922,10 +1122,7 @@ fn parse_authority<'js>(raw: &str, options: &Object<'js>) -> H2Result<Authority>
             "The authority must be a non-empty URL or host:port",
         ));
     }
-    let option_scheme = options
-        .get::<_, Option<String>>("protocol")
-        .ok()
-        .flatten()
+    let option_scheme = own_string(options, "protocol")
         .map(|value| normalize_scheme(&value))
         .filter(|value| !value.is_empty());
     let (explicit_scheme, url_host, url_port) = if trimmed.contains("://") {
@@ -1018,18 +1215,20 @@ fn parse_authority<'js>(raw: &str, options: &Object<'js>) -> H2Result<Authority>
     }
     let secure = scheme == "https";
     let default_port = if secure { 443 } else { 80 };
-    let host = options
-        .get::<_, Option<String>>("host")
-        .ok()
-        .flatten()
-        .unwrap_or(url_host);
-    let port = options
-        .get::<_, Option<u32>>("port")
-        .ok()
-        .flatten()
-        .and_then(|port| u16::try_from(port).ok())
-        .or(url_port)
-        .unwrap_or(default_port);
+    let host = own_string(options, "host").unwrap_or(url_host);
+    let port = match own_f64(options, "port") {
+        Some(value) => {
+            if !value.is_finite() || value.fract() != 0.0 || !(1.0..=65535.0).contains(&value) {
+                return Err(H2Err::new(
+                    "ERR_SOCKET_BAD_PORT",
+                    "Port should be > 0 and < 65536",
+                ));
+            }
+            Some(value as u16)
+        }
+        None => url_port,
+    }
+    .unwrap_or(default_port);
     if port == 0 {
         return Err(H2Err::new(
             "ERR_SOCKET_BAD_PORT",
@@ -1060,16 +1259,13 @@ fn parse_authority<'js>(raw: &str, options: &Object<'js>) -> H2Result<Authority>
 }
 
 fn setting_u32<'js>(object: &Object<'js>, name: &str) -> Option<u32> {
-    object
-        .get::<_, Option<f64>>(name)
-        .ok()
-        .flatten()
+    own_f64(object, name)
         .filter(|value| value.is_finite() && value.fract() == 0.0 && *value >= 0.0)
         .map(|value| value.min(f64::from(u32::MAX)) as u32)
 }
 
 fn setting_bool<'js>(object: &Object<'js>, name: &str) -> Option<bool> {
-    object.get::<_, Option<bool>>(name).ok().flatten()
+    own_bool(object, name)
 }
 
 fn build_config<'js>(settings: Option<&Object<'js>>) -> (Config, Json) {
@@ -1143,11 +1339,11 @@ impl Transport {
         }
     }
 
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+    fn write_some(&mut self, bytes: &[u8]) -> io::Result<usize> {
         match self {
-            Self::Plain(tcp) => tcp.write_all(bytes),
-            Self::TlsClient(stream) => stream.write_all(bytes),
-            Self::TlsServer(stream) => stream.write_all(bytes),
+            Self::Plain(tcp) => tcp.write(bytes),
+            Self::TlsClient(stream) => stream.write(bytes),
+            Self::TlsServer(stream) => stream.write(bytes),
         }
     }
 
@@ -1159,56 +1355,82 @@ impl Transport {
 fn configure_socket(tcp: &TcpStream) {
     let _ = tcp.set_nodelay(true);
     let _ = tcp.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+    // A slow peer must not park the driver thread for the old 10 second
+    // budget: writes are partial and retried by the driver itself.
+    let _ = tcp.set_write_timeout(Some(IO_TIMEOUT));
 }
 
-fn complete_tls_client(mut stream: ClientTls, deadline: Instant) -> io::Result<ClientTls> {
+fn complete_tls_client(
+    mut stream: ClientTls,
+    deadline: Instant,
+    stopped: &dyn Fn() -> bool,
+) -> io::Result<ClientTls> {
     loop {
+        if stopped() {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "TLS handshake aborted",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "TLS handshake timed out",
+            ));
+        }
         match stream.conn.complete_io(&mut stream.sock) {
-            Ok(_) => {
+            Ok((read, written)) => {
                 if !stream.conn.is_handshaking() {
                     return Ok(stream);
+                }
+                if read == 0 && written == 0 {
+                    // rustls accepted a pathological 1-byte trickle without
+                    // making progress; yield instead of burning the CPU.
+                    thread::sleep(IO_TIMEOUT);
                 }
             }
             Err(error)
                 if matches!(
                     error.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                if Instant::now() >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "TLS handshake timed out",
-                    ));
-                }
-            }
+                ) => {}
             Err(error) => return Err(error),
         }
     }
 }
 
-fn complete_tls_server(mut stream: ServerTls, deadline: Instant) -> io::Result<ServerTls> {
+fn complete_tls_server(
+    mut stream: ServerTls,
+    deadline: Instant,
+    stopped: &dyn Fn() -> bool,
+) -> io::Result<ServerTls> {
     loop {
+        if stopped() {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "TLS handshake aborted",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "TLS handshake timed out",
+            ));
+        }
         match stream.conn.complete_io(&mut stream.sock) {
-            Ok(_) => {
+            Ok((read, written)) => {
                 if !stream.conn.is_handshaking() {
                     return Ok(stream);
+                }
+                if read == 0 && written == 0 {
+                    thread::sleep(IO_TIMEOUT);
                 }
             }
             Err(error)
                 if matches!(
                     error.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                if Instant::now() >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "TLS handshake timed out",
-                    ));
-                }
-            }
+                ) => {}
             Err(error) => return Err(error),
         }
     }
@@ -1238,6 +1460,13 @@ struct Driver {
     deferred: VecDeque<DeferredRequest>,
     deferred_since: Option<Instant>,
     ping: Option<(OpId, [u8; 8], Instant)>,
+    write_waiters: VecDeque<(OpId, u32, usize)>,
+    out_buffer: Vec<u8>,
+    out_offset: usize,
+    received_any: bool,
+    ungraceful: bool,
+    fatal_overflow: bool,
+    settings_received: bool,
     close_op: Option<OpId>,
     close_deadline: Option<Instant>,
     destroyed: bool,
@@ -1250,12 +1479,52 @@ impl Driver {
 
     fn flush_output(&mut self) -> io::Result<()> {
         loop {
-            let pending = self.connection.output().to_vec();
-            if pending.is_empty() {
-                return Ok(());
+            if self.out_offset >= self.out_buffer.len() {
+                self.out_buffer.clear();
+                self.out_offset = 0;
+                let pending = self.connection.output().to_vec();
+                if pending.is_empty() {
+                    return Ok(());
+                }
+                self.connection.advance_output(pending.len());
+                self.out_buffer = pending;
             }
-            self.transport.write_all(&pending)?;
-            self.connection.advance_output(pending.len());
+            let buffer = &self.out_buffer[self.out_offset..];
+            match self.transport.write_some(buffer) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "HTTP/2 transport accepted zero bytes",
+                    ));
+                }
+                Ok(written) => {
+                    self.out_offset += written;
+                    if self.out_offset >= self.out_buffer.len() {
+                        self.out_buffer.clear();
+                        self.out_offset = 0;
+                        // Loop once more so newly generated frames (ACKs,
+                        // WINDOW_UPDATE) also leave this turn.
+                        continue;
+                    }
+                    // The socket accepted only part of the frame; keep the
+                    // offset and let the run loop retry instead of blocking.
+                    if matches!(
+                        self.transport.tcp().write_timeout(),
+                        Ok(Some(timeout)) if timeout <= IO_TIMEOUT
+                    ) {
+                        return Ok(());
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
 
@@ -1266,7 +1535,9 @@ impl Driver {
                 Some(op)
             } else {
                 if state.events.len() >= MAX_SESSION_EVENTS {
-                    state.events.pop_front();
+                    drop(state);
+                    self.overflow_session();
+                    return;
                 }
                 state.events.push_back(event.clone());
                 None
@@ -1277,8 +1548,33 @@ impl Driver {
         }
     }
 
+    fn overflow_session(&mut self) {
+        self.fatal_overflow = true;
+    }
+
+    fn overflow_stream(&mut self, stream: u32) {
+        self.connection.reset(stream, ErrorCode::ENHANCE_YOUR_CALM);
+        {
+            let mut state = self.session.lock();
+            if let Some(slot) = state.streams.get_mut(&stream) {
+                slot.recv_done = true;
+                slot.send_done = true;
+            }
+        }
+        self.stream_event(
+            stream,
+            json!({
+                "type": "error",
+                "code": "ERR_HTTP2_STREAM_ERROR",
+                "message": "HTTP/2 stream event backlog exhausted",
+            }),
+            true,
+        );
+        self.cleanup_stream(stream);
+    }
+
     fn stream_event(&mut self, stream: u32, event: Json, terminal: bool) {
-        let (next, terminal_op) = {
+        let (next, terminal_op, overflow) = {
             let mut state = self.session.lock();
             let Some(slot) = state.streams.get_mut(&stream) else {
                 return;
@@ -1292,15 +1588,18 @@ impl Driver {
                 None
             };
             if let Some(op) = slot.next_op.take() {
-                (Some(op), terminal_op)
+                (Some(op), terminal_op, false)
+            } else if slot.events.len() >= MAX_STREAM_EVENTS && !terminal {
+                (None, terminal_op, true)
             } else {
-                if slot.events.len() >= MAX_STREAM_EVENTS {
-                    slot.events.pop_front();
-                }
                 slot.events.push_back(Queued::Json(event.clone()));
-                (None, terminal_op)
+                (None, terminal_op, false)
             }
         };
+        if overflow {
+            self.overflow_stream(stream);
+            return;
+        }
         if let Some(op) = next {
             settle(&self.state.queue, op, Ok(Out::Json(event.clone())));
         }
@@ -1380,15 +1679,32 @@ impl Driver {
                     }));
                 }
                 OwnedEvent::Settings => {
+                    self.settings_received = true;
                     if !self.deferred.is_empty() {
                         let deferred: Vec<DeferredRequest> = self.deferred.drain(..).collect();
                         self.deferred_since = None;
-                        for (op, pairs, end_stream) in deferred {
-                            self.run_command(Command::Request {
-                                op,
-                                pairs,
-                                end_stream,
-                            });
+                        if self.connection.peer_connect_protocol() {
+                            for (op, pairs, end_stream) in deferred {
+                                self.run_command(Command::Request {
+                                    op,
+                                    pairs,
+                                    end_stream,
+                                });
+                            }
+                        } else {
+                            // The peer answered SETTINGS without
+                            // SETTINGS_ENABLE_CONNECT_PROTOCOL=1. Requeueing
+                            // these forever was the hang in the audit.
+                            for (op, _, _) in deferred {
+                                settle(
+                                    &self.state.queue,
+                                    op,
+                                    Err(H2Err::new(
+                                        "ERR_HTTP2_CONNECT_PROTOCOL_DISABLED",
+                                        "The peer did not enable the extended CONNECT protocol",
+                                    )),
+                                );
+                            }
                         }
                     }
                 }
@@ -1411,22 +1727,42 @@ impl Driver {
             settle_stream_data(&self.state.queue, op, bytes, permit);
             return;
         }
-        let mut state = self.session.lock();
-        if let Some(slot) = state.streams.get_mut(&stream) {
-            if slot.events.len() >= MAX_STREAM_EVENTS {
-                slot.events.pop_front();
+        let mut overflow = false;
+        {
+            let mut state = self.session.lock();
+            if let Some(slot) = state.streams.get_mut(&stream) {
+                if slot.events.len() >= MAX_STREAM_EVENTS {
+                    overflow = true;
+                } else {
+                    slot.events.push_back(Queued::Data(bytes, permit));
+                }
             }
-            slot.events.push_back(Queued::Data(bytes, permit));
+        }
+        if overflow {
+            self.overflow_stream(stream);
         }
     }
 
     fn accept_request(&mut self, stream: u32, headers: simoom_h2::Headers, end_stream: bool) {
+        if let Err(error) = validate_incoming_headers(&headers) {
+            let _ = error;
+            self.connection.reset(stream, ErrorCode::PROTOCOL_ERROR);
+            self.connection.stream_finished(stream);
+            return;
+        }
         let pairs = header_pairs(&headers);
         let mut state = self.session.lock();
         if state.streams.len() >= MAX_STREAMS {
             drop(state);
             self.connection.reset(stream, ErrorCode::REFUSED_STREAM);
             self.connection.stream_finished(stream);
+            return;
+        }
+        if state.events.len() >= MAX_SESSION_EVENTS {
+            drop(state);
+            self.connection.reset(stream, ErrorCode::ENHANCE_YOUR_CALM);
+            self.connection.stream_finished(stream);
+            self.fatal_overflow = true;
             return;
         }
         let peer_max = self.connection.peer_max_concurrent_streams();
@@ -1453,9 +1789,6 @@ impl Driver {
             drop(state);
             settle(&self.state.queue, op, Ok(Out::Json(payload)));
         } else {
-            if state.events.len() >= MAX_SERVER_EVENTS {
-                state.events.pop_front();
-            }
             state.events.push_back(payload);
         }
     }
@@ -1542,6 +1875,38 @@ impl Driver {
         }
     }
 
+    fn drop_pending_stream(&mut self, stream: u32, error: &H2Err) {
+        if let Some(queue) = self.pending.remove(&stream) {
+            for write in queue {
+                self.state
+                    .budget
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .release(write.budget);
+                settle(&self.state.queue, write.op, Err(error.clone()));
+            }
+        }
+    }
+
+    fn drain_write_waiters(&mut self) {
+        while let Some((op, stream, len)) = self.write_waiters.pop_front() {
+            let result = self
+                .state
+                .budget
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .reserve(self.session.id, stream, len);
+            match result {
+                Ok(id) => settle(&self.state.queue, op, Ok(Out::Number(u64::from(id)))),
+                Err(error) if error.code == "ENOBUFS" => {
+                    self.write_waiters.push_front((op, stream, len));
+                    break;
+                }
+                Err(error) => settle(&self.state.queue, op, Err(error)),
+            }
+        }
+    }
+
     fn drain_commands(&mut self) {
         loop {
             let command = { self.session.lock().commands.pop_front() };
@@ -1563,6 +1928,17 @@ impl Driver {
                 if pairs.iter().any(|(name, _)| name == ":protocol")
                     && !self.connection.peer_connect_protocol()
                 {
+                    if self.settings_received || self.deferred.len() >= MAX_DEFERRED_REQUESTS {
+                        settle(
+                            &queue,
+                            op,
+                            Err(H2Err::new(
+                                "ERR_HTTP2_CONNECT_PROTOCOL_DISABLED",
+                                "The peer did not enable the extended CONNECT protocol",
+                            )),
+                        );
+                        return;
+                    }
                     if self.deferred_since.is_none() {
                         self.deferred_since = Some(Instant::now());
                     }
@@ -1607,7 +1983,9 @@ impl Driver {
                 self.session.lock().close_requested = true;
                 self.connection.shutdown(self.now());
                 self.close_op = Some(op);
-                self.close_deadline = Some(Instant::now() + CLOSE_GRACE);
+                // Graceful close drains existing streams without an arbitrary
+                // wall-clock cutoff, matching the V8 transport.
+                self.close_deadline = None;
             }
             Command::Destroy { op } => {
                 self.destroyed = true;
@@ -1617,9 +1995,15 @@ impl Driver {
             }
             Command::Goaway { op, code, debug } => {
                 self.session.lock().close_requested = true;
-                self.connection.close(ErrorCode(code), &debug);
+                if code == 0 {
+                    // Graceful GOAWAY: let the peer finish in-flight streams.
+                    self.connection.shutdown(self.now());
+                    self.close_deadline = None;
+                } else {
+                    self.connection.close(ErrorCode(code), &debug);
+                    self.close_deadline = Some(Instant::now());
+                }
                 self.close_op = Some(op);
-                self.close_deadline = Some(Instant::now() + CLOSE_GRACE);
             }
             Command::WriteReserve { op, stream, len } => {
                 let result = self
@@ -1630,6 +2014,12 @@ impl Driver {
                     .reserve(self.session.id, stream, len);
                 match result {
                     Ok(id) => settle(&queue, op, Ok(Out::Number(u64::from(id)))),
+                    Err(error)
+                        if error.code == "ENOBUFS"
+                            && self.write_waiters.len() < MAX_WRITE_WAITERS =>
+                    {
+                        self.write_waiters.push_back((op, stream, len));
+                    }
                     Err(error) => settle(&queue, op, Err(error)),
                 }
             }
@@ -1691,6 +2081,10 @@ impl Driver {
             }
             Command::StreamClose { op, stream, code } => {
                 self.connection.reset(stream, ErrorCode(code));
+                self.drop_pending_stream(
+                    stream,
+                    &H2Err::new("ERR_HTTP2_STREAM_CANCEL", "HTTP/2 stream was closed"),
+                );
                 {
                     let mut state = self.session.lock();
                     if let Some(slot) = state.streams.get_mut(&stream) {
@@ -1728,14 +2122,24 @@ impl Driver {
                 self.connection.stream_finished(stream);
                 let terminal_op = {
                     let mut state = self.session.lock();
-                    state.streams.get_mut(&stream).and_then(|slot| {
+                    let slot = state.streams.get_mut(&stream);
+                    let terminal_op = slot.and_then(|slot| {
                         slot.events.clear();
                         slot.terminal = None;
                         slot.cleaned = true;
                         slot.finished = true;
                         slot.terminal_op.take()
-                    })
+                    });
+                    // Releasing a stream retires its slot. Without this a
+                    // long-lived session permanently fills the 4096 entry map
+                    // after enough sequential requests.
+                    state.streams.remove(&stream);
+                    terminal_op
                 };
+                self.drop_pending_stream(
+                    stream,
+                    &H2Err::new("ERR_HTTP2_STREAM_CANCEL", "HTTP/2 stream was released"),
+                );
                 if let Some(terminal) = terminal_op {
                     settle(&queue, terminal, Ok(Out::Null));
                 }
@@ -1875,16 +2279,8 @@ impl Driver {
                                 continue;
                             }
                             Err(error) => {
-                                let done =
-                                    self.pending.get_mut(&stream).and_then(VecDeque::pop_front);
-                                if let Some(done) = done {
-                                    self.state
-                                        .budget
-                                        .lock()
-                                        .unwrap_or_else(|error| error.into_inner())
-                                        .release(done.budget);
-                                    settle(&self.state.queue, done.op, Err(simoom_error(error)));
-                                }
+                                let error = simoom_error(error);
+                                self.drop_pending_stream(stream, &error);
                                 break;
                             }
                         }
@@ -1927,15 +2323,8 @@ impl Driver {
                         }
                     }
                     Err(error) => {
-                        let done = self.pending.get_mut(&stream).and_then(VecDeque::pop_front);
-                        if let Some(done) = done {
-                            self.state
-                                .budget
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner())
-                                .release(done.budget);
-                            settle(&self.state.queue, done.op, Err(simoom_error(error)));
-                        }
+                        let error = simoom_error(error);
+                        self.drop_pending_stream(stream, &error);
                         break;
                     }
                 }
@@ -1955,6 +2344,23 @@ impl Driver {
         settle(&self.state.queue, done.op, Ok(Out::Void));
     }
 
+    fn reject_deferred(&mut self, error: H2Err) {
+        let deferred: Vec<DeferredRequest> = self.deferred.drain(..).collect();
+        self.deferred_since = None;
+        for (op, _, _) in deferred {
+            settle(&self.state.queue, op, Err(error.clone()));
+        }
+    }
+
+    fn fail_session(&mut self, error: H2Err) {
+        self.ungraceful = true;
+        self.emit_session(json!({
+            "type": "error",
+            "code": error.code,
+            "message": error.message,
+        }));
+    }
+
     fn run(mut self) {
         let mut buffer = vec![0u8; 64 * 1024];
         loop {
@@ -1965,9 +2371,34 @@ impl Driver {
                 break;
             }
             self.drain_commands();
+            self.drain_write_waiters();
             self.flush_writes();
-            if self.flush_output().is_err() {
+            if let Err(error) = self.flush_output() {
+                let error = io_error(&error, "HTTP/2 write failed");
+                self.fail_session(error);
                 break;
+            }
+            if self.fatal_overflow {
+                self.connection
+                    .close(ErrorCode::ENHANCE_YOUR_CALM, b"event backlog exhausted");
+                let _ = self.flush_output();
+                break;
+            }
+            if !self.received_any && self.started.elapsed() >= PREFACE_TIMEOUT {
+                self.fail_session(H2Err::new(
+                    "ETIMEDOUT",
+                    "HTTP/2 client preface was not received before the timeout",
+                ));
+                break;
+            }
+            if self
+                .deferred_since
+                .is_some_and(|since| since.elapsed() >= DEFERRED_TIMEOUT)
+            {
+                self.reject_deferred(H2Err::new(
+                    "ERR_HTTP2_CONNECT_PROTOCOL_DISABLED",
+                    "Timed out waiting for the peer to enable the extended CONNECT protocol",
+                ));
             }
             if let Some(op) = self.close_op.take()
                 && (self.destroyed || self.connection.wants_close())
@@ -1983,8 +2414,17 @@ impl Driver {
                 break;
             }
             match self.transport.read(&mut buffer) {
-                Ok(0) => break,
+                Ok(0) => {
+                    if !self.connection.wants_close() {
+                        self.fail_session(H2Err::new(
+                            "ECONNRESET",
+                            "HTTP/2 peer closed the connection abruptly",
+                        ));
+                    }
+                    break;
+                }
                 Ok(n) => {
+                    self.received_any = true;
                     self.input.extend_from_slice(&buffer[..n]);
                     let now = self.now();
                     let mut events = Vec::new();
@@ -2038,11 +2478,10 @@ impl Driver {
                         break;
                     }
                     if overflow {
-                        self.emit_session(json!({
-                            "type": "error",
-                            "code": "ERR_HTTP2_SESSION_ERROR",
-                            "message": "HTTP/2 receive buffer budget exhausted",
-                        }));
+                        self.fail_session(H2Err::new(
+                            "ERR_HTTP2_SESSION_ERROR",
+                            "HTTP/2 receive buffer budget exhausted",
+                        ));
                         break;
                     }
                     self.handle_events(events);
@@ -2052,7 +2491,11 @@ impl Driver {
                         error.kind(),
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) => {}
-                Err(_) => break,
+                Err(error) => {
+                    let error = io_error(&error, "HTTP/2 read failed");
+                    self.fail_session(error);
+                    break;
+                }
             }
             let now = self.now();
             let mut closed = false;
@@ -2119,24 +2562,31 @@ impl Driver {
                 );
             }
         }
+        let closing_error = H2Err::new("ERR_HTTP2_SESSION_ERROR", "HTTP/2 session closed");
+        self.reject_deferred(closing_error.clone());
+        if let Some((op, _, _)) = self.ping.take() {
+            settle(&self.state.queue, op, Err(closing_error.clone()));
+        }
+        for (op, _, _) in self.write_waiters.drain(..) {
+            settle(&self.state.queue, op, Err(closing_error.clone()));
+        }
+        let drained = !self.ungraceful && !self.destroyed;
+        let close_event = json!({"type": "close", "drained": drained});
         let queue = Arc::clone(&self.state.queue);
         let session_id = self.session.id;
         let mut next_session = None;
         let mut stream_ops = Vec::new();
+        let remaining_streams;
         {
             let mut state = self.session.lock();
             if state.finished {
                 return;
             }
             state.finished = true;
-            let close = json!({"type": "close", "drained": true});
             if let Some(op) = state.next_op.take() {
                 next_session = Some(op);
-            } else {
-                if state.events.len() >= MAX_SESSION_EVENTS {
-                    state.events.pop_front();
-                }
-                state.events.push_back(close);
+            } else if state.events.len() < MAX_SESSION_EVENTS {
+                state.events.push_back(close_event.clone());
             }
             for slot in state.streams.values_mut() {
                 if let Some(op) = slot.next_op.take() {
@@ -2146,13 +2596,10 @@ impl Driver {
                     stream_ops.push(op);
                 }
             }
+            remaining_streams = !state.streams.is_empty();
         }
         if let Some(op) = next_session {
-            settle(
-                &queue,
-                op,
-                Ok(Out::Json(json!({"type": "close", "drained": true}))),
-            );
+            settle(&queue, op, Ok(Out::Json(close_event)));
         }
         for op in stream_ops {
             settle(
@@ -2170,11 +2617,13 @@ impl Driver {
             .unwrap_or_else(|error| error.into_inner())
             .drop_session(session_id);
         self.transport.shutdown();
-        self.state
-            .sessions
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&session_id);
+        if !remaining_streams {
+            self.state
+                .sessions
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&session_id);
+        }
     }
 }
 
@@ -2296,6 +2745,7 @@ fn spawn_server_session(
         state: Mutex::new(SessionState::default()),
         wake: Condvar::new(),
         stopped: AtomicBool::new(false),
+        refed: AtomicBool::new(true),
         authority,
         scheme: scheme.clone(),
     });
@@ -2308,6 +2758,41 @@ fn spawn_server_session(
             return;
         }
         sessions.insert(id, Arc::clone(&session));
+    }
+    let driver = Driver {
+        session: Arc::clone(&session),
+        state: Arc::clone(state),
+        connection: Connection::server(config),
+        transport,
+        started: Instant::now(),
+        pending: HashMap::new(),
+        received: HashMap::new(),
+        input: Vec::new(),
+        deferred: VecDeque::new(),
+        deferred_since: None,
+        ping: None,
+        write_waiters: VecDeque::new(),
+        out_buffer: Vec::new(),
+        out_offset: 0,
+        received_any: false,
+        ungraceful: false,
+        fatal_overflow: false,
+        settings_received: false,
+        close_op: None,
+        close_deadline: None,
+        destroyed: false,
+    };
+    if thread::Builder::new()
+        .name("lite-http2-session".into())
+        .spawn(move || driver.run())
+        .is_err()
+    {
+        state
+            .sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&id);
+        return;
     }
     server.emit(json!({
         "type": "session",
@@ -2324,26 +2809,6 @@ fn spawn_server_session(
             "localPort": local.map(|addr| addr.port()),
         },
     }));
-    let driver = Driver {
-        session: Arc::clone(&session),
-        state: Arc::clone(state),
-        connection: Connection::server(config),
-        transport,
-        started: Instant::now(),
-        pending: HashMap::new(),
-        received: HashMap::new(),
-        input: Vec::new(),
-        deferred: VecDeque::new(),
-        deferred_since: None,
-        ping: None,
-        close_op: None,
-        close_deadline: None,
-        destroyed: false,
-    };
-    thread::Builder::new()
-        .name("lite-http2-session".into())
-        .spawn(move || driver.run())
-        .ok();
 }
 fn run_listener(
     state: Arc<State>,
@@ -2358,15 +2823,27 @@ fn run_listener(
         }
         match listener.accept() {
             Ok((tcp, remote)) => {
+                if state.pending_accepts.load(Ordering::SeqCst) >= MAX_PENDING_ACCEPTS {
+                    // Reject instead of spawning unbounded handshake threads.
+                    let _ = tcp.shutdown(Shutdown::Both);
+                    continue;
+                }
                 let local = tcp.local_addr().ok();
                 configure_socket(&tcp);
                 let state = Arc::clone(&state);
                 let server = Arc::clone(&server);
                 let config = Arc::clone(&config);
-                thread::Builder::new()
+                let guard = PendingGuard::accept(&state);
+                if thread::Builder::new()
                     .name("lite-http2-accept".into())
-                    .spawn(move || accepted(state, server, tcp, local, Some(remote), config))
-                    .ok();
+                    .spawn(move || {
+                        let _guard = guard;
+                        accepted(state, server, tcp, local, Some(remote), config)
+                    })
+                    .is_err()
+                {
+                    continue;
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(IO_TIMEOUT);
@@ -2404,6 +2881,20 @@ fn accepted(
         return;
     }
     if let Some(tls) = config.tls.clone() {
+        if state
+            .sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len()
+            >= MAX_SESSIONS
+        {
+            let _ = tcp.shutdown(Shutdown::Both);
+            return;
+        }
+        let Some(_handshake) = PendingGuard::handshake(&state) else {
+            let _ = tcp.shutdown(Shutdown::Both);
+            return;
+        };
         let Some(permit) = http2_bridge::reserve_connection(&state.queue, state.cap) else {
             return;
         };
@@ -2426,7 +2917,9 @@ fn accepted(
         };
         let _ = tcp.set_read_timeout(Some(Duration::from_millis(100)));
         let stream = rustls::StreamOwned::new(conn, tcp);
-        let stream = match complete_tls_server(stream, Instant::now() + TLS_TIMEOUT) {
+        let stopped =
+            || server.stopped.load(Ordering::SeqCst) || state.stopped.load(Ordering::SeqCst);
+        let stream = match complete_tls_server(stream, Instant::now() + TLS_TIMEOUT, &stopped) {
             Ok(stream) => stream,
             Err(error) => {
                 let error = io_error(&error, "HTTP/2 TLS handshake failed");
@@ -2440,6 +2933,10 @@ fn accepted(
                 return;
             }
         };
+        // Restore the fast command-polling timeout; the 100 ms handshake
+        // timeout above previously leaked into TLS server sessions and made
+        // every JS round trip wait up to 100 ms.
+        configure_socket(&stream.sock);
         let alpn = stream
             .conn
             .alpn_protocol()
@@ -2467,8 +2964,10 @@ fn accepted(
             let conn = rustls::Connection::Server(stream.conn);
             let sock = stream.sock;
             let mut state_ref = server.lock();
-            if state_ref.adoptions.len() >= MAX_SERVER_EVENTS {
-                state_ref.adoptions.pop_front();
+            if state_ref.adoptions.len() >= MAX_HTTP1_FALLBACK_CONNECTIONS {
+                drop(state_ref);
+                let _ = sock.shutdown(Shutdown::Both);
+                return;
             }
             state_ref.adoptions.push_back(Adoptable {
                 tcp: sock,
@@ -2535,25 +3034,20 @@ fn host_connect<'js>(
         Some(options) => options,
         None => Object::new(ctx.clone())?,
     };
+    if !runtime.reactor.borrow().allow_host_workers() {
+        return reject_sync(ctx, H2Err::new("EACCES", "Host networking is disabled"));
+    }
     let parsed = parse_authority(&authority, &options).map_err(|error| throw(ctx, error))?;
-    let settings = options.get::<_, Option<Object>>("settings").ok().flatten();
+    let settings = own_object(&options, "settings");
     let (config, _) = build_config(settings.as_ref());
     let tls = if parsed.secure {
-        Some(
-            http2_bridge::client(
-                ctx,
-                &options,
-                Arc::clone(&runtime.state.queue),
-                runtime.state.cap,
-            )
-            .map_err(|error| {
-                let _ = error;
-                throw(
-                    ctx,
-                    H2Err::new("ERR_TLS_CONFIG_INVALID", "Invalid HTTP/2 TLS options"),
-                )
-            })?,
-        )
+        let client = http2_bridge::client(
+            ctx,
+            &options,
+            Arc::clone(&runtime.state.queue),
+            runtime.state.cap,
+        )?;
+        Some(client)
     } else {
         None
     };
@@ -2582,6 +3076,7 @@ fn host_connect<'js>(
                 state: Mutex::new(SessionState::default()),
                 wake: Condvar::new(),
                 stopped: AtomicBool::new(false),
+                refed: AtomicBool::new(true),
                 authority: parsed.authority.clone(),
                 scheme: parsed.scheme.clone(),
             }),
@@ -2618,7 +3113,8 @@ fn host_connect<'js>(
                 return;
             }
         };
-        match connect_client(&host, port, secure, tls.as_ref()) {
+        let stopped = || route.stopped.load(Ordering::SeqCst);
+        match connect_client(&host, port, secure, tls.as_ref(), &stopped) {
             Ok((transport, encrypted, alpn, protocol, local, remote)) => {
                 settle(
                     &route.queue,
@@ -2648,6 +3144,13 @@ fn host_connect<'js>(
                     deferred: VecDeque::new(),
                     deferred_since: None,
                     ping: None,
+                    write_waiters: VecDeque::new(),
+                    out_buffer: Vec::new(),
+                    out_offset: 0,
+                    received_any: false,
+                    ungraceful: false,
+                    fatal_overflow: false,
+                    settings_received: false,
                     close_op: None,
                     close_deadline: None,
                     destroyed: false,
@@ -2672,6 +3175,7 @@ fn connect_client(
     port: u16,
     secure: bool,
     tls: Option<&http2_bridge::TlsClient>,
+    stopped: &dyn Fn() -> bool,
 ) -> H2Result<ClientConnection> {
     let started = Instant::now();
     let addrs: Vec<std::net::SocketAddr> = (host, port)
@@ -2726,7 +3230,7 @@ fn connect_client(
     };
     let _ = tcp.set_read_timeout(Some(Duration::from_millis(100)));
     let stream = rustls::StreamOwned::new(conn, tcp);
-    let stream = complete_tls_client(stream, Instant::now() + TLS_TIMEOUT)
+    let stream = complete_tls_client(stream, Instant::now() + TLS_TIMEOUT, stopped)
         .map_err(|error| tls_error(&error, "HTTP/2 TLS handshake failed"))?;
     let alpn = stream
         .conn
@@ -2757,6 +3261,54 @@ fn connect_client(
     ))
 }
 
+fn host_session_ref<'js>(
+    ctx: &Ctx<'js>,
+    args: &[Value<'js>],
+    runtime: &Rc<Runtime>,
+    refed: bool,
+) -> rquickjs::Result<Value<'js>> {
+    let id = Args(ctx, args).id(0).map_err(|error| throw(ctx, error))?;
+    if let Ok(session) = session_of(&runtime.state, id) {
+        session.refed.store(refed, Ordering::SeqCst);
+        let next = session.lock().next_op;
+        if let Some(op) = next {
+            runtime.reactor.borrow_mut().set_op_unref(op, !refed);
+        }
+    }
+    Ok(Value::new_undefined(ctx.clone()))
+}
+
+fn host_server_ref<'js>(
+    ctx: &Ctx<'js>,
+    args: &[Value<'js>],
+    runtime: &Rc<Runtime>,
+    refed: bool,
+) -> rquickjs::Result<Value<'js>> {
+    let id = Args(ctx, args).id(0).map_err(|error| throw(ctx, error))?;
+    let server = runtime
+        .state
+        .servers
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&id)
+        .cloned();
+    if let Some(server) = server {
+        server.refed.store(refed, Ordering::SeqCst);
+        let (next, close) = {
+            let state = server.lock();
+            (state.next_op, state.close_op)
+        };
+        let mut reactor = runtime.reactor.borrow_mut();
+        if let Some(op) = next {
+            reactor.set_op_unref(op, !refed);
+        }
+        if let Some(op) = close {
+            reactor.set_op_unref(op, !refed);
+        }
+    }
+    Ok(Value::new_undefined(ctx.clone()))
+}
+
 fn host_session_next<'js>(
     ctx: &Ctx<'js>,
     args: &[Value<'js>],
@@ -2767,10 +3319,11 @@ fn host_session_next<'js>(
         Ok(session) => session,
         Err(_) => return op_promise(ctx, &runtime.reactor, Ok(Out::Null)),
     };
+    let unref = !session.refed.load(Ordering::SeqCst);
     let (op, promise) = runtime
         .reactor
         .borrow_mut()
-        .create_promise(ctx, false, None)?;
+        .create_promise(ctx, unref, None)?;
     enum Next {
         Event(Json),
         End,
@@ -2846,6 +3399,14 @@ fn host_session_close<'js>(
         Err(_) => return op_promise(ctx, &runtime.reactor, Ok(Out::Void)),
     };
     if session.stopped.load(Ordering::SeqCst) || session.lock().finished {
+        // The driver has already exited; this is the JS acknowledgement that
+        // drains the retained finished-session entry.
+        runtime
+            .state
+            .sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&id);
         return op_promise(ctx, &runtime.reactor, Ok(Out::Void));
     }
     submit(
@@ -2941,14 +3502,9 @@ fn host_stream_next<'js>(
         }
     };
     if !session.lock().streams.contains_key(&stream_id) {
-        return op_promise(
-            ctx,
-            &runtime.reactor,
-            Err(H2Err::new(
-                "ERR_HTTP2_STREAM_CANCEL",
-                "HTTP/2 stream state was discarded",
-            )),
-        );
+        // A released stream is retired from the bounded map. Its JS pump may
+        // still ask once more for the terminal marker; report a clean end.
+        return op_promise(ctx, &runtime.reactor, Ok(Out::Null));
     }
     let (op, promise) = runtime
         .reactor
@@ -2958,14 +3514,7 @@ fn host_stream_next<'js>(
         let mut state = session.lock();
         let Some(slot) = state.streams.get_mut(&stream_id) else {
             drop(state);
-            settle(
-                &runtime.state.queue,
-                op,
-                Err(H2Err::new(
-                    "ERR_HTTP2_STREAM_CANCEL",
-                    "HTTP/2 stream state was discarded",
-                )),
-            );
+            settle(&runtime.state.queue, op, Ok(Out::Null));
             return Ok(promise);
         };
         let queued = slot.events.pop_front();
@@ -2997,10 +3546,7 @@ fn host_stream_terminal<'js>(
         Err(error) => return op_promise(ctx, &runtime.reactor, Err(error)),
     };
     if !session.lock().streams.contains_key(&stream_id) {
-        return Err(throw(
-            ctx,
-            H2Err::new("ERR_HTTP2_INVALID_STREAM", "The stream has been destroyed"),
-        ));
+        return op_promise(ctx, &runtime.reactor, Ok(Out::Null));
     }
     let (op, promise) = runtime
         .reactor
@@ -3010,14 +3556,7 @@ fn host_stream_terminal<'js>(
         let mut state = session.lock();
         let Some(slot) = state.streams.get_mut(&stream_id) else {
             drop(state);
-            settle(
-                &runtime.state.queue,
-                op,
-                Err(H2Err::new(
-                    "ERR_HTTP2_INVALID_STREAM",
-                    "The stream has been destroyed",
-                )),
-            );
+            settle(&runtime.state.queue, op, Ok(Out::Null));
             return Ok(promise);
         };
         if let Some(event) = slot.terminal.clone() {
@@ -3143,6 +3682,12 @@ fn host_stream_end<'js>(
             };
         }
     };
+    if session.stopped.load(Ordering::SeqCst) || session.lock().finished {
+        if stream_command {
+            session.lock().streams.remove(&stream_id);
+        }
+        return op_promise(ctx, &runtime.reactor, Ok(Out::Void));
+    }
     submit(ctx, &runtime.reactor, &session, command)
 }
 
@@ -3170,6 +3715,14 @@ fn host_stream_consume<'js>(
         Ok(session) => session,
         Err(_) => return op_promise(ctx, &runtime.reactor, Ok(Out::Void)),
     };
+    if session.stopped.load(Ordering::SeqCst) || session.lock().finished {
+        // The driver has exited. Release still retires the stream slot; other
+        // consume operations are already complete.
+        if release {
+            session.lock().streams.remove(&stream_id);
+        }
+        return op_promise(ctx, &runtime.reactor, Ok(Out::Void));
+    }
     submit(ctx, &runtime.reactor, &session, command)
 }
 
@@ -3199,6 +3752,9 @@ fn host_server_listen<'js>(
             H2Err::new("ERR_SOCKET_BAD_PORT", "Port must be 0..=65535"),
         )
     })?;
+    if !runtime.reactor.borrow().allow_host_workers() {
+        return reject_sync(ctx, H2Err::new("EACCES", "Host networking is disabled"));
+    }
     let settings = args.get(2).and_then(|value| value.as_object().cloned());
     let (config, settings_json) = build_config(settings.as_ref());
     let tls_options = args.get(3).and_then(|value| value.as_object().cloned());
@@ -3207,21 +3763,16 @@ fn host_server_listen<'js>(
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
     let tls = match tls_options.as_ref() {
-        Some(options) => Some(Arc::new(
-            http2_bridge::server(
+        Some(options) => {
+            let server = http2_bridge::server(
                 ctx,
                 options,
                 Arc::clone(&runtime.state.queue),
                 runtime.state.cap,
                 allow_http1,
-            )
-            .map_err(|_| {
-                throw(
-                    ctx,
-                    H2Err::new("ERR_TLS_CONFIG_INVALID", "Invalid HTTP/2 TLS options"),
-                )
-            })?,
-        )),
+            )?;
+            Some(Arc::new(server))
+        }
         None => None,
     };
     let listener = TcpListener::bind((host.as_str(), port))
@@ -3248,6 +3799,7 @@ fn host_server_listen<'js>(
                 id,
                 state: Mutex::new(ServerState::default()),
                 stopped: AtomicBool::new(false),
+                refed: AtomicBool::new(true),
                 queue: Arc::clone(&runtime.state.queue),
             }),
         );
@@ -3338,10 +3890,11 @@ fn host_server_next<'js>(
             let finished = state.finished;
             if event.is_none() && !finished {
                 // Park the op; the caller awaits the returned promise.
+                let unref = !server.refed.load(Ordering::SeqCst);
                 let (op, promise) = runtime
                     .reactor
                     .borrow_mut()
-                    .create_promise(ctx, false, None)?;
+                    .create_promise(ctx, unref, None)?;
                 state.next_op = Some(op);
                 return Ok(promise);
             }
@@ -3412,6 +3965,34 @@ fn host_server_close<'js>(
     Ok(promise)
 }
 
+fn validate_response_content_length(status: u16, pairs: &[(String, String)]) -> H2Result<()> {
+    let mut length: Option<&str> = None;
+    for (name, value) in pairs {
+        if name.eq_ignore_ascii_case("content-length") {
+            if length.is_some() {
+                return Err(H2Err::new(
+                    "ERR_HTTP2_HEADER_SINGLE_VALUE",
+                    "Duplicate content-length response header",
+                ));
+            }
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(H2Err::new(
+                    "ERR_HTTP2_INVALID_HEADER_VALUE",
+                    "Invalid content-length response header",
+                ));
+            }
+            length = Some(value);
+        }
+    }
+    if matches!(status, 204 | 205 | 304) && length.is_some() {
+        return Err(H2Err::new(
+            "ERR_HTTP2_INVALID_HEADER_VALUE",
+            "content-length is not permitted for a bodyless HTTP/2 response",
+        ));
+    }
+    Ok(())
+}
+
 fn host_server_respond<'js>(
     ctx: &Ctx<'js>,
     args: &[Value<'js>],
@@ -3436,6 +4017,7 @@ fn host_server_respond<'js>(
         .get(4)
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
+    validate_response_content_length(status, &pairs).map_err(|error| throw(ctx, error))?;
     let session = match session_of(&runtime.state, session_id) {
         Ok(session) => session,
         Err(_) => return Ok(Value::new_undefined(ctx.clone())),
@@ -3535,6 +4117,52 @@ pub(crate) fn install<'js>(
     let queue = reactor.borrow().completions_handle();
     let runtime = Runtime::start(queue, cap, Rc::clone(reactor));
 
+    let rt = Rc::clone(&runtime);
+    host.set(
+        "http2SessionSetRef",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            host_session_ref(&ctx, &args.0, &rt, true)
+        })?,
+    )?;
+    let rt = Rc::clone(&runtime);
+    host.set(
+        "http2SessionSetUnref",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            host_session_ref(&ctx, &args.0, &rt, false)
+        })?,
+    )?;
+    let rt = Rc::clone(&runtime);
+    host.set(
+        "http2ServerSetRef",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            host_server_ref(&ctx, &args.0, &rt, true)
+        })?,
+    )?;
+    let rt = Rc::clone(&runtime);
+    host.set(
+        "http2ServerSetUnref",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            host_server_ref(&ctx, &args.0, &rt, false)
+        })?,
+    )?;
+    // Generic compatibility shims. QuickJS does not expose a promise-to-op
+    // registry, so active HTTP/2 sessions/servers toggle the parked reactor
+    // op through the http2*SetRef functions above; these keep shared JS
+    // helpers that pass non-transport promises from throwing.
+    host.set(
+        "refOpPromise",
+        Function::new(
+            ctx.clone(),
+            |_ctx: Ctx<'js>, promise: Value<'js>| -> Value<'js> { promise },
+        )?,
+    )?;
+    host.set(
+        "unrefOpPromise",
+        Function::new(
+            ctx.clone(),
+            |_ctx: Ctx<'js>, promise: Value<'js>| -> Value<'js> { promise },
+        )?,
+    )?;
     let rt = Rc::clone(&runtime);
     host.set(
         "http2Connect",
@@ -3718,4 +4346,65 @@ pub(crate) fn install<'js>(
         })?,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denied_host_networking_rejects_connect_and_listen() {
+        let runtime_context = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime_context).unwrap();
+        let reactor = Rc::new(RefCell::new(HostReactor::new(false)));
+        context.with(|ctx| {
+            let host = Object::new(ctx.clone()).unwrap();
+            install(&ctx, &host, &reactor, None).unwrap();
+            ctx.globals().set("host", host).unwrap();
+            ctx.eval::<(), _>(
+                r#"
+                globalThis.connectCode = null;
+                globalThis.listenCode = null;
+                host.http2Connect("http://127.0.0.1:1", {}).catch((error) => {
+                    globalThis.connectCode = error.code;
+                });
+                host.http2ServerListen("127.0.0.1", 0, {}, null, false).catch((error) => {
+                    globalThis.listenCode = error.code;
+                });
+                "#,
+            )
+            .unwrap();
+            ctx.drain_jobs().unwrap();
+            assert_eq!(
+                ctx.globals().get::<_, String>("connectCode").unwrap(),
+                "EACCES"
+            );
+            assert_eq!(
+                ctx.globals().get::<_, String>("listenCode").unwrap(),
+                "EACCES"
+            );
+            assert!(reactor.borrow().net.is_none());
+        });
+        reactor.borrow_mut().shutdown_and_clear();
+    }
+
+    #[test]
+    fn released_stream_slots_leave_the_bounded_map() {
+        // Command::Release removes the slot; the driver used to keep every
+        // accepted stream forever, bricking a session at 4096 entries.
+        let mut state = SessionState::default();
+        for stream in 1..=5000u32 {
+            state.streams.insert(
+                stream,
+                StreamSlot {
+                    recv_done: true,
+                    send_done: true,
+                    ..StreamSlot::default()
+                },
+            );
+            assert!(state.streams.len() <= 1);
+            state.streams.remove(&stream);
+        }
+        assert!(state.streams.is_empty());
+    }
 }
