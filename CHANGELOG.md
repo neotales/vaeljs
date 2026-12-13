@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.16] - 2026-12-12
+
 ### Breaking
 
 - **Rust source-compatibility (`vaeljs-core`, `vaeljs-lite-core`):** Publicly re-exported `TestReport` gained `pub skipped: u32` (counting skipped, filtered, or todo managed `node:test` cases). Exhaustive struct literals and pattern matches on `TestReport` must initialize `skipped: 0` (or use `..Default::default()`) and match with `..`.
@@ -541,7 +543,8 @@ Unpublished release tag superseded by [`0.0.0-alpha.3`](#000-alpha3---2026-12-03
 - Pre-release APIs across Rust crates and `vael:*` modules may change before `0.1.0` and `1.0.0`.
 - **Explicitly deferred beyond `0.0.0-alpha.0`:** crates.io publishing (`publish = false`), network DB drivers (Postgres, MySQL, MariaDB, and SQL Server remain feature-deferred), `vael:os/dirs`, `vael:fs/acl`, `vael:archive`, `vjs lsp`, and cute dragon mascot / logo assets.
 
-[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.15...HEAD
+[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.16...HEAD
+[0.0.0-alpha.16]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.15...v0.0.0-alpha.16
 [0.0.0-alpha.15]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.14...v0.0.0-alpha.15
 [0.0.0-alpha.14]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.13...v0.0.0-alpha.14
 [0.0.0-alpha.13]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.12...v0.0.0-alpha.13
