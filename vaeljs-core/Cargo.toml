@@ -14,6 +14,7 @@ keywords = ["javascript", "typescript", "runtime", "v8", "esm"]
 categories = ["compilers", "web-programming", "asynchronous"]
 
 [features]
+native-addons = ["node-compat", "dep:vaeljs-napi"]
 # A default V8 build keeps the existing surface: the native `vael:chars` and
 # `vael:strings` bindings and `vael:slices`, which depends on `chars`.
 # `vael-slices` implies `vael-chars` because `CharSlice` captures
@@ -135,6 +136,7 @@ cjs-exports = ["vaeljs-module-policy/cjs-exports"]
 test-support = ["vaeljs-remote/test-support", "vaeljs-std/test-support"]
 
 [dependencies]
+vaeljs-napi = { workspace = true, optional = true }
 # Decodes the `mlkem768x25519` stanza `enc` argument for the low-order X25519
 # share pre-check in `age.rs`. It was already a dev-dependency; the capi check
 # needs it at runtime, and the lockfile already records this edge.

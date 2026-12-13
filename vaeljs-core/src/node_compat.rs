@@ -27,6 +27,7 @@ use deno_core::JsRuntime;
 use deno_core::OpState;
 use deno_core::Resource;
 use deno_core::ResourceId;
+use deno_core::ToJsBuffer;
 use deno_core::V8CrossThreadTaskSpawner;
 use deno_core::ascii_str;
 use deno_core::op2;
@@ -81,6 +82,7 @@ use vaeljs_node_core::path::{
 use vaeljs_node_core::process::{
     chdir, cwd, env_entries, env_get, exec_path, hrtime_nanos, pid, write_stderr, write_stdout,
 };
+use vaeljs_node_core::sea::SeaAssets;
 use vaeljs_node_core::url::{
     domain_to_ascii, domain_to_unicode, file_url_to_path, path_to_file_url,
 };
@@ -1098,8 +1100,21 @@ struct OsInfoDto {
     cpus_count: usize,
 }
 
+/// Whether this runtime was started with native addons authorized. Kept as a
+/// separate op state marker so `process.versions.napi` follows the runtime
+/// grant, not merely the compile-time feature.
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(
+    not(feature = "native-addons"),
+    allow(dead_code, reason = "read only by the native-addons process info path")
+)]
+struct NativeAddonsAllowed(bool);
+
 #[derive(Serialize)]
 struct ProcessVersionsDto {
+    #[cfg(feature = "native-addons")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    napi: Option<&'static str>,
     node: &'static str,
     vjs: &'static str,
     v8: &'static str,
@@ -1575,6 +1590,11 @@ fn op_node_process_info(state: &mut OpState) -> ProcessInfoDto {
                 std::io::stderr().is_terminal(),
             )
         };
+    #[cfg(feature = "native-addons")]
+    let napi = state
+        .try_borrow::<NativeAddonsAllowed>()
+        .is_some_and(|allowed| allowed.0)
+        .then_some(vaeljs_napi::ABI_VERSION_STR);
     ProcessInfoDto {
         argv,
         argv0,
@@ -1585,6 +1605,8 @@ fn op_node_process_info(state: &mut OpState) -> ProcessInfoDto {
         arch: os_arch(),
         version: "v22.0.0",
         versions: ProcessVersionsDto {
+            #[cfg(feature = "native-addons")]
+            napi,
             node: "22.0.0",
             vjs: env!("CARGO_PKG_VERSION"),
             v8: v8::VERSION_STRING,
@@ -5182,6 +5204,62 @@ async fn op_node_web_fetch_read(
     ))
 }
 
+/// Per-isolate single-executable application asset set.
+#[derive(Clone, Default)]
+pub(crate) struct SeaRuntimeState {
+    assets: Option<Arc<SeaAssets>>,
+}
+
+impl SeaRuntimeState {
+    pub(crate) fn new(assets: Option<Arc<SeaAssets>>) -> Self {
+        Self { assets }
+    }
+}
+
+#[op2(fast)]
+fn op_node_sea_is_sea(state: &OpState) -> bool {
+    state
+        .try_borrow::<SeaRuntimeState>()
+        .is_some_and(|state| state.assets.is_some())
+}
+
+#[op2]
+#[serde]
+fn op_node_sea_get_asset_keys(state: &OpState) -> Vec<String> {
+    state
+        .try_borrow::<SeaRuntimeState>()
+        .and_then(|state| {
+            state
+                .assets
+                .as_ref()
+                .map(|assets| assets.keys().map(str::to_owned).collect())
+        })
+        .unwrap_or_default()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SeaRawAssetDto {
+    found: bool,
+    bytes: Option<ToJsBuffer>,
+}
+
+#[op2]
+#[serde]
+fn op_node_sea_get_raw_asset(state: &OpState, #[string] key: &str) -> SeaRawAssetDto {
+    let bytes = state.try_borrow::<SeaRuntimeState>().and_then(|state| {
+        state
+            .assets
+            .as_ref()
+            .and_then(|assets| assets.get(key))
+            .map(|bytes| deno_core::ToJsBuffer::from(bytes.to_vec()))
+    });
+    SeaRawAssetDto {
+        found: bytes.is_some(),
+        bytes,
+    }
+}
+
 #[op2(reentrant)]
 fn op_node_load_lazy_group<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
@@ -5235,6 +5313,9 @@ deno_core::extension!(
     vaeljs_node_compat,
     ops = [
         op_node_load_lazy_group,
+        op_node_sea_is_sea,
+        op_node_sea_get_asset_keys,
+        op_node_sea_get_raw_asset,
         op_node_test_managed,
         op_node_test_on_entry_done,
         op_node_v8_heap,
@@ -5478,7 +5559,9 @@ deno_core::extension!(
         crate::npm_cjs::op_npm_cjs_prepare_require_esm,
         crate::npm_cjs::op_npm_cjs_finish_require_esm,
     ],
-    state = |state| {
+    options = { allow_native: bool },
+    state = |state, options| {
+        state.put(NativeAddonsAllowed(options.allow_native));
         state.put(NodeFdTable::default());
         state.put(PendingFsOpens::default());
         state.put(NodeCipherTable::default());
@@ -5549,6 +5632,7 @@ const OS_EXPORTS: &[FastStaticString] = &[
 const PROCESS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("argv"),
     ascii_str!("cwd"),
+    ascii_str!("dlopen"),
     ascii_str!("chdir"),
     ascii_str!("env"),
     ascii_str!("exit"),
@@ -6354,6 +6438,24 @@ const SQLITE_EXPORTS: &[FastStaticString] = &[
     ascii_str!("constants"),
 ];
 
+const SEA_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("isSea"),
+    ascii_str!("getAsset"),
+    ascii_str!("getAssetAsBlob"),
+    ascii_str!("getRawAsset"),
+    ascii_str!("getAssetKeys"),
+];
+
+const REPL_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("start"),
+    ascii_str!("writer"),
+    ascii_str!("REPLServer"),
+    ascii_str!("REPL_MODE_SLOPPY"),
+    ascii_str!("REPL_MODE_STRICT"),
+    ascii_str!("Recoverable"),
+    ascii_str!("isValidSyntax"),
+];
+
 const WORKER_THREADS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("BroadcastChannel"),
     ascii_str!("MessageChannel"),
@@ -6416,6 +6518,7 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     ("node:tty", TTY_EXPORTS),
     ("node:readline", READLINE_EXPORTS),
     ("node:readline/promises", READLINE_PROMISES_EXPORTS),
+    ("node:repl", REPL_EXPORTS),
     ("node:async_hooks", ASYNC_HOOKS_EXPORTS),
     ("node:diagnostics_channel", DIAGNOSTICS_CHANNEL_EXPORTS),
     ("node:perf_hooks", PERF_HOOKS_EXPORTS),
@@ -6429,6 +6532,7 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     ("node:test/reporters", TEST_REPORTERS_EXPORTS),
     #[cfg(feature = "node-sqlite")]
     ("node:sqlite", SQLITE_EXPORTS),
+    ("node:sea", SEA_EXPORTS),
     ("node:worker_threads", WORKER_THREADS_EXPORTS),
 ];
 
@@ -6723,6 +6827,12 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         vmCheck: ops.op_node_vm_check,
         vmRun: ops.op_node_vm_run,
         vmCompileFunction: ops.op_node_vm_compile_function,
+        seaIsSea: ops.op_node_sea_is_sea,
+        seaGetAssetKeys: ops.op_node_sea_get_asset_keys,
+        seaGetRawAsset: (key) => {{
+            const asset = ops.op_node_sea_get_raw_asset(key);
+            return asset.found ? asset.bytes : null;
+        }},
         v8Spaces: ops.op_node_v8_spaces,
         v8Code: ops.op_node_v8_code,
         v8Writer: ops.op_node_v8_writer,
@@ -6763,6 +6873,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         osUserInfo: ops.op_node_os_user_info,
         osNetworkInterfaces: ops.op_node_os_network_interfaces,
         processInfo: ops.op_node_process_info,
+        nativeOpen: ops.op_vael_native_open,
         processExecPath: ops.op_node_process_exec_path,
         processWriteStdout: ops.op_node_process_write_stdout,
         processWriteStderr: ops.op_node_process_write_stderr,
@@ -7260,9 +7371,13 @@ pub(crate) fn install(
     node_globals: bool,
     memory_limit: Option<usize>,
     blocked_builtins: &[String],
+    sea_assets: Option<Arc<SeaAssets>>,
 ) -> Result<(), String> {
     js.op_state().borrow_mut().put(exit_state);
     js.op_state().borrow_mut().put(NodeProcessState::default());
+    js.op_state()
+        .borrow_mut()
+        .put(SeaRuntimeState::new(sea_assets));
     let allow_web_crypto = !blocked_builtins.iter().any(|name| name == "vael:crypto");
     let modules_val = js
         .execute_script("<vaeljs:node>", build_v8_node_bootstrap(allow_web_crypto))

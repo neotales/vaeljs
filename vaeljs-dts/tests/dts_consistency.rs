@@ -411,6 +411,8 @@ const V8_SPECIFIERS: &[&str] = &[
     "node:test",
     "node:test/reporters",
     "node:sqlite",
+    "node:sea",
+    "node:repl",
     "node:worker_threads",
     "node:zlib",
 ];
@@ -528,6 +530,8 @@ const LITE_SPECIFIERS: &[&str] = &[
     "node:test",
     "node:test/reporters",
     "node:sqlite",
+    "node:sea",
+    "node:repl",
     "node:worker_threads",
     "node:zlib",
 ];
@@ -834,14 +838,14 @@ fn profile_specifiers_and_metadata_match_expectations() {
             .iter()
             .filter(|s| s.starts_with("node:"))
             .count(),
-        50
+        52
     );
     assert_eq!(
         lite_expected
             .iter()
             .filter(|s| s.starts_with("node:"))
             .count(),
-        50
+        52
     );
 }
 

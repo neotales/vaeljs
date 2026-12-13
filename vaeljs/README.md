@@ -1,5 +1,9 @@
 # vaeljs
 
+The experimental V8 native-addon build is off by default. See
+[vaeljs-napi](../vaeljs-napi/README.md) for trusted local `.node` loading
+with `--allow-native`, host privileges, and current limitations.
+
 Command-line ECMAScript and erasable TypeScript runtime built on `vaeljs-core`.
 
 By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0craft).
@@ -118,7 +122,7 @@ console.log(res.status, res.json());
 
 `vaeljs` (`vjs`) is the V8-backed command-line runtime wrapping [`vaeljs-core`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-core/README.md), [`vaeljs-dbapi`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-dbapi/README.md) (`vjs db migrate`), [`vaeljs-lsp`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-lsp/README.md) (`vjs lsp`), and [`vaeljs-dts`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-dts/README.md) (`vjs types`).
 
-* **Built-in modules:** 112 default modules (`69 vael:*` specifiers including subpaths + `43 node:*` compatibility modules), plus 3 opt-in messaging modules (`vael:redis`, `vael:nats`, `vael:amqp`) for 115 total (`72 vael:*` + `43 node:*`). Canonical `vael:`/`node:` specifiers are never shadowed by `vael.jsonc` or `package.json`.
+* **Built-in modules:** 121 default modules (`69 vael:*` specifiers including subpaths + `52 node:*` compatibility modules), plus 3 opt-in messaging modules (`vael:redis`, `vael:nats`, `vael:amqp`) for 124 total (`72 vael:*` + `52 node:*`). Canonical `vael:`/`node:` specifiers are never shadowed by `vael.jsonc` or `package.json`.
 * **Manifest & workspaces:** Discovers `vael.jsonc` upward for `imports`, `workspaces`, and `db` migration config (`--config <path>` or `--no-config` to override).
 * **Offline-first remote & npm:** Remote loading (`https:`, `gh:`/`github:`, `jsr:`, and network `npm:` fetches) is disabled by default; pass `--allow-remote` or set `VAELJS_ALLOW_REMOTE=1` (`--no-allow-remote` overrides). `npm:` and `package.json` resolve via the verified CAS cache and `vael.lock` v1 without `node_modules` or install scripts (`--no-npm`, `--frozen-lockfile`, `--offline`).
 * **Exit codes:** `0` on clean exit or all tests passing, `1` on module/test failure (or if a test file registers no tests), and `2` on startup, argument, manifest, or glob errors.

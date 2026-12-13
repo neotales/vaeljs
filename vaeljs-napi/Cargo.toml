@@ -1,0 +1,27 @@
+[package]
+name = "vaeljs-napi"
+description = "Experimental V8 Node-API bridge for trusted local addons"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["javascript", "runtime", "v8", "node-api", "native"]
+categories = ["api-bindings", "web-programming"]
+include = ["src/**/*", "build.rs", "exports.in", "LICENSE-DENO.md", "LICENSE.md", "README.md", "Cargo.toml"]
+links = "vaeljs_node_api"
+
+[dependencies]
+deno_core.workspace = true
+deno_error.workspace = true
+libloading = "=0.8.9"
+log = "0.4"
+thiserror.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

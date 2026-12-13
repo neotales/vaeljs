@@ -221,7 +221,7 @@ test("node:module builtinModules, isBuiltin, findPackageJSON, and createRequire"
     }
 
     if (Vael.engine === "vael-lite") {
-        vaelAssert.strictEquals(builtinModules.length, 50);
+        vaelAssert.strictEquals(builtinModules.length, 52);
         vaelAssert.strictEquals(isBuiltin("node:http"), true);
         vaelAssert.strictEquals(isBuiltin("node:http2"), true);
         vaelAssert.strictEquals(isBuiltin("node:net"), true);
@@ -230,12 +230,19 @@ test("node:module builtinModules, isBuiltin, findPackageJSON, and createRequire"
         vaelAssert.strictEquals(isBuiltin("node:readline"), true);
         vaelAssert.strictEquals(isBuiltin("node:readline/promises"), true);
     } else {
-        vaelAssert.strictEquals(builtinModules.length, 50);
+        vaelAssert.strictEquals(builtinModules.length, 52);
         vaelAssert.strictEquals(isBuiltin("node:http"), true);
         vaelAssert.strictEquals(isBuiltin("node:http2"), true);
         vaelAssert.strictEquals(isBuiltin("node:net"), true);
         vaelAssert.strictEquals(isBuiltin("node:sqlite"), true);
     }
+    vaelAssert.strictEquals(isBuiltin("node:sea"), true);
+    vaelAssert.strictEquals(isBuiltin("sea"), false);
+    vaelAssert.strictEquals(builtinModules.includes("node:sea"), true);
+    vaelAssert.strictEquals(builtinModules.includes("sea"), false);
+    vaelAssert.strictEquals(isBuiltin("node:repl"), true);
+    vaelAssert.strictEquals(isBuiltin("repl"), true);
+    vaelAssert.strictEquals(builtinModules.includes("repl"), true);
     vaelAssert.strictEquals(isBuiltin("node:inspector"), false);
     vaelAssert.strictEquals(isBuiltin("inspector"), false);
 

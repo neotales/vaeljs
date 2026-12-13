@@ -15,6 +15,16 @@ function denied(code, action) {
     throw new Error(`expected ${code}: operation succeeded`);
 }
 
+function deniedAny(codes, action) {
+    try {
+        action();
+    } catch (err) {
+        if (codes.includes(err.code)) return;
+        throw new Error(`expected one of ${codes.join(", ")}, got ${err.code}`, { cause: err });
+    }
+    throw new Error(`expected one of ${codes.join(", ")}: operation succeeded`);
+}
+
 if (typeof globalThis.require !== "undefined") throw new Error("global require was installed");
 if (argv[2] === "no-root") {
     denied("ERR_UNSUPPORTED", () => createRequire(import.meta.url));
@@ -49,9 +59,13 @@ if (argv[2] === "no-root") {
     denied("ERR_UNSUPPORTED", () => eval(
         `createRequire(${JSON.stringify(import.meta.url)})\n//# sourceURL=${import.meta.url}`,
     ));
-    for (const specifier of ["../outside.cjs", "./native.node"]) {
-        denied("ERR_UNSUPPORTED", () => load(specifier));
-    }
+    denied("ERR_UNSUPPORTED", () => load("../outside.cjs"));
+    // A `.node` target inside the root reaches the engine's native gate, which
+    // reports the build/feature error rather than a generic confinement error.
+    deniedAny(
+        ["ERR_NATIVE_NOT_BUILT", "ERR_NATIVE_DENIED", "ERR_NATIVE_UNSUPPORTED_ENGINE"],
+        () => load("./native.node"),
+    );
     denied("ERR_MODULE_NOT_FOUND", () => load("undeclared-package"));
     if (argv[2] === "symlink") denied("ERR_UNSUPPORTED", () => load("./escape.cjs"));
     denied("ERR_REQUIRE_ESM", () => load("./esm.mjs"));

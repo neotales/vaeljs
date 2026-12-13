@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use vaeljs_node_core::buffer::{Encoding, MAX_DECODE_INPUT_BYTES, decode, encode};
 use vaeljs_node_core::canonical::{
     SUPPORTED_LITE_NODE_MODULES, SUPPORTED_NODE_MODULES, is_known_bare_node_module,
-    is_supported_lite_node_module, is_supported_node_module,
+    is_prefix_only_node_module, is_supported_lite_node_module, is_supported_node_module,
 };
 use vaeljs_node_core::child_process::{SpawnOptions, spawn_sync};
 use vaeljs_node_core::error::NodeCoreErrorCode;
@@ -301,8 +301,16 @@ fn canonical_supported_and_bare_node_modules() {
     assert!(!is_known_bare_node_module("./fs"));
     assert!(!is_known_bare_node_module("lodash"));
 
-    assert_eq!(SUPPORTED_NODE_MODULES.len(), 50);
-    assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 50);
+    assert_eq!(SUPPORTED_NODE_MODULES.len(), 52);
+    assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 52);
+    for spec in ["node:sea", "node:repl", "node:sqlite"] {
+        assert!(is_supported_node_module(spec));
+        assert!(is_supported_lite_node_module(spec));
+    }
+    assert!(is_prefix_only_node_module("node:sea"));
+    assert!(!is_prefix_only_node_module("node:repl"));
+    assert!(!is_known_bare_node_module("sea"));
+    assert!(is_known_bare_node_module("repl"));
 
     for spec in [
         "node:diagnostics_channel",

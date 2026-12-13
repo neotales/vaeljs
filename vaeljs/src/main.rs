@@ -315,6 +315,7 @@ struct NpmFlags {
     frozen_lockfile: bool,
     offline: bool,
     npm_cjs: bool,
+    allow_native: bool,
 }
 
 impl Default for NpmFlags {
@@ -324,6 +325,7 @@ impl Default for NpmFlags {
             frozen_lockfile: false,
             offline: false,
             npm_cjs: true,
+            allow_native: false,
         }
     }
 }
@@ -772,6 +774,13 @@ fn parse_args_with_local_root(
             return Err(add_install_cli::LIFECYCLE_POSITION.to_owned());
         }
         match argument.to_str() {
+            Some("--allow-native") => {
+                allow_native_flag(&mut npm)?;
+                index += 1;
+            }
+            Some(flag) if flag.starts_with("--allow-native=") => {
+                return Err(native_selector_error());
+            }
             Some("run")
                 if !explicit_run
                     && eval.is_none()
@@ -1059,7 +1068,7 @@ fn parse_args_with_local_root(
                 }
                 if npm != NpmFlags::default() {
                     return Err(
-                        "`types` does not accept `--no-npm`, `--frozen-lockfile`, or `--offline`"
+                        "`types` does not accept `--no-npm`, `--frozen-lockfile`, `--offline`, or `--allow-native`"
                             .to_string(),
                     );
                 }
@@ -1082,6 +1091,9 @@ fn parse_args_with_local_root(
                     return Ok(Command::AddHelp);
                 }
                 reject_node_globals_flag("add", node_globals)?;
+                if npm.allow_native {
+                    return Err("`add` does not accept `--allow-native`".to_string());
+                }
                 #[cfg(not(feature = "npm"))]
                 {
                     let _ = (config, npm, add_prefix);
@@ -1098,6 +1110,9 @@ fn parse_args_with_local_root(
                     return Ok(Command::InstallHelp);
                 }
                 reject_node_globals_flag("install", node_globals)?;
+                if npm.allow_native {
+                    return Err("`install` does not accept `--allow-native`".to_string());
+                }
                 if add_install_cli::install_has_positional(&rest[1..]) {
                     return Err(add_install_cli::install_positionals());
                 }
@@ -1128,7 +1143,7 @@ fn parse_args_with_local_root(
                 }
                 if npm != NpmFlags::default() {
                     return Err(
-                        "`lsp` does not accept `--no-npm`, `--frozen-lockfile`, or `--offline`"
+                        "`lsp` does not accept `--no-npm`, `--frozen-lockfile`, `--offline`, or `--allow-native`"
                             .to_string(),
                     );
                 }
@@ -1147,7 +1162,7 @@ fn parse_args_with_local_root(
                 }
                 if npm != NpmFlags::default() {
                     return Err(
-                        "`db` does not accept `--no-npm`, `--frozen-lockfile`, or `--offline`"
+                        "`db` does not accept `--no-npm`, `--frozen-lockfile`, `--offline`, or `--allow-native`"
                             .to_string(),
                     );
                 }
@@ -1336,6 +1351,18 @@ fn parse_test_args(
     let mut after_double_dash = false;
     let mut index = 0;
     while let Some(arg) = args.get(index) {
+        if !after_double_dash && arg == "--allow-native" {
+            allow_native_flag(&mut npm)?;
+            index += 1;
+            continue;
+        }
+        if !after_double_dash
+            && arg
+                .to_str()
+                .is_some_and(|flag| flag.starts_with("--allow-native="))
+        {
+            return Err(native_selector_error());
+        }
         if !after_double_dash && add_install_cli::is_lifecycle_switch(arg) {
             return Err(add_install_cli::LIFECYCLE_POSITION.to_owned());
         }
@@ -1788,6 +1815,17 @@ fn run(
     compat: CompatInputs,
     local_cjs_root: Option<PathBuf>,
 ) -> ExitCode {
+    if matches!(&input, Input::Path(path) if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("node")))
+    {
+        let message = if !cfg!(feature = "native-addons") {
+            "ERR_NATIVE_NOT_BUILT: vjs was built without native-addons"
+        } else if !npm.allow_native {
+            "ERR_NATIVE_DENIED: native addons require --allow-native"
+        } else {
+            "ERR_NATIVE_FORMAT: a .node file is not a script; load it from trusted code"
+        };
+        return startup_failure(prog_name, message);
+    }
     let loaded = match load_config(config) {
         Ok(loaded) => loaded,
         Err(message) => {
@@ -1898,9 +1936,23 @@ fn create_runtime(
     discover_project_config: bool,
     options: RuntimeOptions,
 ) -> Result<Runtime, Error> {
+    if npm.allow_native && (allow_remote || !compat.node_compat) {
+        return Err(Error::NativeBuiltins(
+            "ERR_NATIVE_DENIED: --allow-native requires local-only loading and Node compatibility"
+                .to_owned(),
+        ));
+    }
     let mut options = options
         .with_node_compat(compat.node_compat)
-        .with_node_globals(compat.node_globals);
+        .with_node_globals(compat.node_globals)
+        .with_allow_native(npm.allow_native);
+    // `--allow-native` is confined to the working directory unless the user
+    // supplied an explicit `--local-cjs-root`. This also applies when npm CJS
+    // is disabled so `process.dlopen` cannot escape the grant.
+    #[cfg(not(target_arch = "wasm32"))]
+    if npm.allow_native {
+        options = options.with_local_cjs_root_if_unset(".");
+    }
     if allow_remote {
         options = options.with_remote(RemoteOptions::new());
     }
@@ -1920,6 +1972,23 @@ fn create_runtime(
     #[cfg(not(feature = "npm"))]
     let _ = (npm, discover_project_config);
     Runtime::with_options(options)
+}
+
+fn allow_native_flag(flags: &mut NpmFlags) -> Result<(), String> {
+    if !cfg!(feature = "native-addons") {
+        return Err("ERR_NATIVE_NOT_BUILT: vjs was built without native-addons".to_owned());
+    }
+    flags.allow_native = true;
+    Ok(())
+}
+
+fn native_selector_error() -> String {
+    if cfg!(feature = "native-addons") {
+        "ERR_NATIVE_DENIED: selectors are unsupported; --allow-native is for trusted local code only"
+    } else {
+        "ERR_NATIVE_NOT_BUILT: vjs was built without native-addons"
+    }
+    .to_owned()
 }
 
 fn script_argv(input: &Input, script_args: Vec<OsString>) -> Vec<String> {
@@ -2262,6 +2331,11 @@ fn help(prog_name: &str) -> String {
         "  --frozen-lockfile    refuse npm resolutions not pinned in vael.lock\n",
         "  --offline            refuse network fetches; serve npm packages from the cache\n",
     );
+    // Only a build that can actually load `.node` files advertises the flag.
+    #[cfg(feature = "native-addons")]
+    let allow_native_line = "  --allow-native       authorize trusted local .node code\n";
+    #[cfg(not(feature = "native-addons"))]
+    let allow_native_line = "";
     #[cfg(not(feature = "npm"))]
     let remote_options = concat!(
         "  --allow-remote       allow https:, gh:, github:, and jsr: loads\n",
@@ -2308,13 +2382,12 @@ Subcommands:
 {db_line}
 Options:
   -e, --eval <code>    evaluate code instead of a file
-{remote_options}  --no-node-compat     disable built-in node:* compatibility modules
+{remote_options}{allow_native_line}  --no-node-compat     disable built-in node:* compatibility modules
   --local-cjs-root <dir>  grant confined createRequire() to local scripts (run only)
   --node-globals       install Node.js globals on globalThis (default: off)
   --no-node-globals    force Node.js globals off, overriding VAELJS_NODE_GLOBALS
   --config <path>      use an explicit vael.jsonc or vael.json
-  --no-config          disable vael.jsonc and vael.json discovery
-                       manifest compat sets per-entry nodeGlobals, nodeCompat, npmCjs
+  --no-config          disable vael.jsonc/vael.json discovery (manifest compat is per-entry)
   -h, --help           show this help
   -V, --version        show the version
   --                   end option parsing
@@ -2501,6 +2574,7 @@ mod tests {
                     frozen_lockfile: true,
                     offline: true,
                     npm_cjs: true,
+                    allow_native: false,
                 },
                 node_compat: true,
                 node_globals: NodeGlobals::Unspecified,
@@ -2523,6 +2597,7 @@ mod tests {
                     frozen_lockfile: true,
                     offline: true,
                     npm_cjs: true,
+                    allow_native: false,
                 },
                 node_compat: true,
                 node_globals: NodeGlobals::Unspecified,
@@ -2532,7 +2607,7 @@ mod tests {
         assert_eq!(
             parse_args(args(&["--offline", "types"])),
             Err(
-                "`types` does not accept `--no-npm`, `--frozen-lockfile`, or `--offline`"
+                "`types` does not accept `--no-npm`, `--frozen-lockfile`, `--offline`, or `--allow-native`"
                     .to_string()
             )
         );
@@ -2929,7 +3004,7 @@ mod tests {
         #[cfg(feature = "npm")]
         assert_eq!(
             parse_args(args(&["--offline", "db", "migrate", "status"])),
-            Err("`db` does not accept `--no-npm`, `--frozen-lockfile`, or `--offline`".to_string())
+            Err("`db` does not accept `--no-npm`, `--frozen-lockfile`, `--offline`, or `--allow-native`".to_string())
         );
         #[cfg(not(feature = "vael-db"))]
         assert_eq!(

@@ -69,9 +69,10 @@ all.push("node:sqlite");
 }
 "#
     };
-    // Base list below, plus two `timers` modules and one `node:sqlite` module.
+    // Base list below, plus two `timers` modules, one `node:sqlite` module,
+    // and `node:sea`/`node:repl`.
     let expected_len =
-        47 + 2 * usize::from(cfg!(feature = "timers")) + usize::from(cfg!(feature = "node-sqlite"));
+        49 + 2 * usize::from(cfg!(feature = "timers")) + usize::from(cfg!(feature = "node-sqlite"));
     let script = format!(
         r#"
 import assertDefault, {{ strictEqual }} from "node:assert";
@@ -182,6 +183,7 @@ all.push("node:console");
 all.push("node:constants");
 all.push("node:v8", "node:sys", "node:punycode", "node:test", "node:test/reporters");
 {sqlite_dyn}
+all.push("node:sea", "node:repl");
 all.push("node:worker_threads", "node:dgram");
 all.push("node:net", "node:tls", "node:dns", "node:dns/promises", "node:http", "node:https", "node:http2");
 {timers_dyn}
