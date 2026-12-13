@@ -18,5 +18,8 @@ mod node_dgram;
 #[path = "node_compat_suite/node_globals.rs"]
 mod node_globals;
 #[cfg(feature = "node-compat")]
+#[path = "node_compat_suite/node_sea_repl.rs"]
+mod node_sea_repl;
+#[cfg(feature = "node-compat")]
 #[path = "node_compat_suite/node_vm.rs"]
 mod node_vm;

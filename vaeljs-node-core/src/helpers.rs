@@ -69,6 +69,8 @@ macro_rules! build_node_compat_factory {
             "\n",
             include_str!("js/util.js"),
             "\n",
+            include_str!("js/sea.js"),
+            "\n",
             include_str!("js/assert.js"),
             "\n",
             include_str!("js/zlib.js"),
@@ -151,6 +153,7 @@ macro_rules! build_node_compat_factory {
         "node:test": nodeTestMod,
         "node:test/reporters": testReportersMod,
         "node:worker_threads": workerThreadsMod,
+        "node:sea": seaMod,
     };
     if (sqliteMod !== undefined) result["node:sqlite"] = sqliteMod;
     if (vmMod !== undefined) result["node:vm"] = vmMod;
@@ -352,7 +355,7 @@ macro_rules! lazy_group_factory {
         Object, Math, JSON, Reflect, Symbol,
         WeakMap, WeakSet, Map, Set, Promise, Array, Number, String, Boolean, Date, RegExp,
         Error, TypeError, RangeError, ArrayBuffer, Uint8Array, DataView, SharedArrayBuffer,
-        BigInt, queueMicrotask
+        BigInt, TextDecoder, queueMicrotask
     } = deps;
 "#,
             $bindings,
@@ -463,6 +466,8 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     lazySpecToGroup["node:punycode"] = "punycode";
     lazySpecToGroup["node:test"] = "test";
     lazySpecToGroup["node:test/reporters"] = "test_reporters";
+    lazySpecToGroup["node:sea"] = "sea";
+    if (typeof host.vmCheck === "function") lazySpecToGroup["node:repl"] = "repl";
     if (typeof host.sqlite === "function") lazySpecToGroup["node:sqlite"] = "sqlite";
     lazySpecToGroup["node:readline"] = "readline";
     lazySpecToGroup["node:readline/promises"] = "readline";
@@ -539,6 +544,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         ReadableStream,
         Request: webFetchExports.Request,
         URL, WritableStream,
+        TextDecoder: web.encoding.TextDecoder,
         abByteLengthOf, addAbortListener, arrayBufferProto, arrayIsArray, assertString,
         bindAsyncContinuation, createBlobFromPrivateBytes, cryptoMod, defineDataProp,
         dvBufferOf, dvByteLengthOf, dvByteOffsetOf, fileURLToPath, fnCallBind,
@@ -836,6 +842,18 @@ const LAZY_GROUP_SQLITE_SOURCE: &str = lazy_group_factory!(
     r#"{ modules: { "node:sqlite": sqliteMod } }"#
 );
 
+const LAZY_GROUP_SEA_SOURCE: &str = lazy_group_factory!(
+    "",
+    include_str!("js/sea.js"),
+    r#"{ modules: { "node:sea": seaMod } }"#
+);
+
+const LAZY_GROUP_REPL_SOURCE: &str = lazy_group_factory!(
+    "",
+    include_str!("js/repl.js"),
+    r#"{ modules: { "node:repl": replMod } }"#
+);
+
 const LAZY_GROUP_READLINE_SOURCE: &str = lazy_group_factory!(
     r#"    const { Stream } = deps._getBuiltin("node:stream");
     const { StringDecoder } = deps._getBuiltin("node:string_decoder");"#,
@@ -938,6 +956,8 @@ pub fn lazy_node_group_source(group: &str, is_v8: bool) -> Option<&'static str> 
         "punycode" => Some(LAZY_GROUP_PUNYCODE_SOURCE),
         "test" => Some(LAZY_GROUP_TEST_SOURCE),
         "test_reporters" => Some(LAZY_GROUP_TEST_REPORTERS_SOURCE),
+        "sea" => Some(LAZY_GROUP_SEA_SOURCE),
+        "repl" if is_v8 || cfg!(not(target_arch = "wasm32")) => Some(LAZY_GROUP_REPL_SOURCE),
         "sqlite" if is_v8 => Some(LAZY_GROUP_SQLITE_SOURCE),
         "readline" => Some(LAZY_GROUP_READLINE_SOURCE),
         "zlib" => Some(LAZY_GROUP_ZLIB_SOURCE),
@@ -1249,18 +1269,28 @@ mod tests {
         assert!(buffer_src.contains("enumerable: true"));
         assert!(buffer_src.contains("writable: true"));
         for specifier in crate::canonical::SUPPORTED_NODE_MODULES {
+            // `node:repl` is registered through the lazy group registry in
+            // both runtimes; the eager factory cannot evaluate it because it
+            // depends on `node:readline` and `node:vm` group loading.
+            if *specifier == "node:repl" {
+                assert!(NODE_COMPAT_CORE_FACTORY_SOURCE.contains("\"node:repl\""));
+                continue;
+            }
             assert!(
                 src.contains(&format!("\"{specifier}\"")),
                 "factory source missing {specifier}"
             );
         }
         for specifier in crate::canonical::SUPPORTED_LITE_NODE_MODULES {
+            if *specifier != "node:repl" {
+                assert!(
+                    src.contains(&format!("\"{specifier}\"")),
+                    "factory source missing Lite specifier {specifier}"
+                );
+            }
             assert!(
-                src.contains(&format!("\"{specifier}\"")),
-                "factory source missing Lite specifier {specifier}"
-            );
-            assert!(
-                NODE_COMPAT_LITE_FACTORY_SOURCE.contains(&format!("\"{specifier}\"")),
+                NODE_COMPAT_LITE_FACTORY_SOURCE.contains(&format!("\"{specifier}\""))
+                    || *specifier == "node:repl",
                 "lite factory source missing Lite specifier {specifier}"
             );
         }
@@ -1639,6 +1669,8 @@ mod tests {
             "module",
             "v8",
             "vm",
+            "sea",
+            "repl",
             "readline",
             "zlib",
             "tty",

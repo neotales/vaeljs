@@ -833,6 +833,8 @@ pub struct RuntimeOptions {
     #[cfg(feature = "npm")]
     npm: NpmOptions,
     node_compat: bool,
+    #[cfg(feature = "node-compat")]
+    sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
     node_globals: bool,
     #[cfg(feature = "npm")]
     npm_cjs: bool,
@@ -863,6 +865,8 @@ impl Default for RuntimeOptions {
             #[cfg(feature = "npm")]
             npm: NpmOptions::default(),
             node_compat: true,
+            #[cfg(feature = "node-compat")]
+            sea_assets: None,
             node_globals: false,
             script_argv: None,
             #[cfg(feature = "npm")]
@@ -964,6 +968,24 @@ impl RuntimeOptions {
     /// Has no effect when compiled without the `node-compat` Cargo feature.
     pub fn with_node_compat(mut self, enabled: bool) -> Self {
         self.node_compat = enabled;
+        self
+    }
+
+    /// Injects a bounded, read-only single-executable application asset
+    /// bundle exposed through `node:sea`.
+    ///
+    /// The bundle is built with [`vaeljs_node_core::sea::SeaAssets`], which
+    /// validates key and byte caps at insertion time. When unset, `node:sea`
+    /// reports `isSea() === false` and the asset getters throw
+    /// `ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION`. Asset bytes are copied into
+    /// fresh `ArrayBuffer`/`Blob` values on every read, so guest mutation never
+    /// changes the injected bundle.
+    ///
+    /// Has no effect when compiled without the `node-compat` Cargo feature.
+    #[cfg(feature = "node-compat")]
+    #[must_use]
+    pub fn with_sea_assets(mut self, assets: vaeljs_node_core::sea::SeaAssets) -> Self {
+        self.sea_assets = Some(Arc::new(assets));
         self
     }
 
@@ -1201,6 +1223,8 @@ pub(crate) struct ScriptArgv(pub Vec<String>);
 )]
 struct HostRuntimeConfig {
     script_argv: Option<Vec<String>>,
+    #[cfg(feature = "node-compat")]
+    sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
     host_modules: Vec<HostModule>,
     marshal_limits: HostMarshalLimits,
     io_sinks: HostIoSinks,
@@ -1221,6 +1245,8 @@ impl Default for HostRuntimeConfig {
         Self {
             host_modules: Vec::new(),
             script_argv: None,
+            #[cfg(feature = "node-compat")]
+            sea_assets: None,
             marshal_limits: HostMarshalLimits::default(),
             io_sinks: HostIoSinks::default(),
             stdin: None,
@@ -1448,6 +1474,8 @@ impl Runtime {
         let remote = options.remote.map(RemoteClient::new);
         let host_config = HostRuntimeConfig {
             script_argv: options.script_argv,
+            #[cfg(feature = "node-compat")]
+            sea_assets: options.sea_assets,
             host_modules: options.host_modules,
             marshal_limits: options.marshal_limits,
             stdin: options.stdin,
@@ -1597,6 +1625,8 @@ impl Runtime {
             .map(|opts| RemoteClient::with_transport(opts, transport));
         let host_config = HostRuntimeConfig {
             script_argv: options.script_argv,
+            #[cfg(feature = "node-compat")]
+            sea_assets: options.sea_assets,
             host_modules: options.host_modules,
             marshal_limits: options.marshal_limits,
             stdin: options.stdin,
@@ -2187,6 +2217,7 @@ impl Runtime {
                     node_globals && node_compat,
                     host_config.memory_limit,
                     &host_config.blocked_builtins,
+                    host_config.sea_assets.clone(),
                 )
                 .map_err(Error::NativeBuiltins)?;
                 #[cfg(feature = "vael-db")]

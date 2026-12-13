@@ -61,9 +61,9 @@
             builtinModuleList.push("http2");
         }
     }
-    if (typeof host.vmCheck === "function") builtinModuleList.push("vm");
+    if (typeof host.vmCheck === "function") builtinModuleList.push("vm", "repl");
     const builtinModuleSet = new Set(builtinModuleList);
-    const prefixOnlyBuiltins = new Set(["node:test", "node:test/reporters"]);
+    const prefixOnlyBuiltins = new Set(["node:sea", "node:test", "node:test/reporters"]);
     if (typeof host.sqlite === "function") prefixOnlyBuiltins.add("node:sqlite");
     const builtinModulesFrozen = Object.freeze(builtinModuleList.concat([...prefixOnlyBuiltins]).sort());
 

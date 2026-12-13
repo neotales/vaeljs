@@ -1,0 +1,953 @@
+    // -------------------------------------------------------------------------
+    // node:repl (V8 + QuickJS, native only; node:vm is absent on wasm32)
+    // -------------------------------------------------------------------------
+    let replMod = null;
+
+    {
+        const readlineMod = deps._getBuiltin("node:readline");
+        const vmMod = deps._getBuiltin("node:vm");
+        const Interface = readlineMod.Interface;
+        const SyntaxErrorCtor = bootProtos.cloneErrorCtors.SyntaxError;
+        const CONTINUATION_PROMPT = "| ";
+        const DEFAULT_PROMPT = "> ";
+        const MAX_HISTORY_SIZE = 10000;
+        const MAX_HISTORY_FILE_BYTES = 8 * 1024 * 1024;
+        const MAX_LINES = 100000;
+
+        const REPL_MODE_SLOPPY = Symbol("repl-sloppy");
+        const REPL_MODE_STRICT = Symbol("repl-strict");
+
+        function writer(obj) {
+            return inspectFn(obj, writer.options);
+        }
+        writer.options = {
+            showHidden: false,
+            depth: 2,
+            colors: false,
+            customInspect: true,
+            showProxy: true,
+            maxArrayLength: 100,
+            maxStringLength: 10000,
+            breakLength: 80,
+            compact: 3,
+            sorted: false,
+            getters: false,
+            numericSeparator: false,
+        };
+
+        function isObjectLiteral(code) {
+            const trimmed = stringTrim(code);
+            return stringStartsWith(trimmed, "{") && !stringEndsWith(trimmed, ";");
+        }
+
+        function checkSyntax(code) {
+            host.vmCheck(code, "<repl>", [0, 0, false]);
+        }
+
+        function containsAwait(code) {
+            return stringIndexOf(code, "await") !== -1;
+        }
+
+        function isValidSyntax(input) {
+            if (typeof input !== "string") return false;
+            try {
+                checkSyntax(input);
+                return true;
+            } catch (_) {
+                // Fall through to Node's `_=input` fallback.
+            }
+            try {
+                checkSyntax("_=" + input);
+                return true;
+            } catch (_) {
+                // Fall through to the top-level-await probe.
+            }
+            if (containsAwait(input)) {
+                try {
+                    checkSyntax("(async () => {\n" + input + "\n})");
+                    return true;
+                } catch (_) {
+                    // Not valid syntax.
+                }
+            }
+            return false;
+        }
+
+        const RECOVERABLE_MESSAGES = [
+            "Unexpected end of input",
+            "Unterminated template literal",
+            "Unterminated comment",
+            "Missing } in compound statement",
+            "Missing ) in",
+            "Missing ] after element list",
+            "unexpected end of string",
+            "unexpected end of comment",
+            "unexpected token in expression: ''",
+            "expecting '}'",
+            "expecting ')'",
+            "expecting ']'",
+        ];
+
+        function sourceBalance(code) {
+            let depth = 0;
+            let quote = 0;
+            let blockComment = false;
+            for (let index = 0; index < code.length; index++) {
+                const unit = code.charCodeAt(index);
+                if (blockComment) {
+                    if (unit === 42 && index + 1 < code.length && code.charCodeAt(index + 1) === 47) {
+                        blockComment = false;
+                        index++;
+                    }
+                    continue;
+                }
+                if (quote !== 0) {
+                    if (unit === 92) {
+                        index++;
+                    } else if (unit === quote) {
+                        quote = 0;
+                    }
+                    continue;
+                }
+                if (unit === 47 && index + 1 < code.length) {
+                    const next = code.charCodeAt(index + 1);
+                    if (next === 47) {
+                        while (index < code.length && code.charCodeAt(index) !== 10) index++;
+                        continue;
+                    }
+                    if (next === 42) {
+                        blockComment = true;
+                        index++;
+                        continue;
+                    }
+                }
+                if (unit === 34 || unit === 39 || unit === 96) {
+                    quote = unit;
+                } else if (unit === 123 || unit === 40 || unit === 91) {
+                    depth++;
+                } else if (unit === 125 || unit === 41 || unit === 93) {
+                    depth--;
+                }
+            }
+            return { depth, blockComment };
+        }
+
+        function isRecoverableError(error, code) {
+            if (error !== null && typeof error === "object") {
+                const message = error.message;
+                if (typeof message === "string") {
+                    for (let index = 0; index < RECOVERABLE_MESSAGES.length; index++) {
+                        if (stringIndexOf(message, RECOVERABLE_MESSAGES[index]) !== -1) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            // Object literals starting with `{` are ambiguous with block
+            // statements. Retry with an opening parenthesis, like Node does.
+            if (stringStartsWith(stringTrim(code), "{")) {
+                return isRecoverableError(error, "(" + code);
+            }
+            // QuickJS and V8 phrase some end-of-input errors without the
+            // `unexpected end` wording (for example `class A {`). An unclosed
+            // delimiter or block comment at end of input is safe to continue.
+            const balance = sourceBalance(code);
+            return balance.depth > 0 || balance.blockComment;
+        }
+
+        class Recoverable extends SyntaxErrorCtor {
+            constructor(err) {
+                super();
+                this.err = err;
+            }
+        }
+
+        function normalizeWriterOptions(server) {
+            if (server.writer === writer) {
+                writer.options.colors = server.useColors;
+            }
+        }
+
+        function parseHistoryOptions(config) {
+            const options = typeof config === "string"
+                ? { __proto__: null, filePath: config }
+                : (config && typeof config === "object" ? config : { __proto__: null });
+            let size = ownOpt(options, "size");
+            if (size === undefined) size = 1000;
+            if (typeof size !== "number" || !numberIsFinite(size) || size < 0) {
+                throw makeNodeError(
+                    makeRangeError,
+                    "ERR_OUT_OF_RANGE",
+                    "The \"size\" option must be a non-negative finite number",
+                );
+            }
+            size = mathTrunc(size);
+            if (size > MAX_HISTORY_SIZE) size = MAX_HISTORY_SIZE;
+            return {
+                __proto__: null,
+                filePath: ownOpt(options, "filePath"),
+                size,
+                removeHistoryDuplicates: Boolean(ownOpt(options, "removeHistoryDuplicates")),
+                onHistoryFileLoaded: ownOpt(options, "onHistoryFileLoaded"),
+            };
+        }
+
+        function resolveHistoryPath(filePath) {
+            if (filePath !== undefined) return typeof filePath === "string" ? filePath : "";
+            const fromEnv = processMod.env.NODE_REPL_HISTORY;
+            if (typeof fromEnv === "string") return fromEnv;
+            return pathMod.join(osMod.homedir(), ".node_repl_history");
+        }
+
+        function makeConsole(output) {
+            const write = (prefix, args) => {
+                if (typeof output.write !== "function") return;
+                let line = prefix;
+                for (let index = 0; index < args.length; index++) {
+                    if (index > 0) line += " ";
+                    const arg = args[index];
+                    line += typeof arg === "string" ? arg : inspectFn(arg, writer.options);
+                }
+                output.write(line + "\n");
+            };
+            return {
+                log: (...args) => write("", args),
+                info: (...args) => write("", args),
+                debug: (...args) => write("", args),
+                warn: (...args) => write("", args),
+                error: (...args) => write("", args),
+                dir: (value, options) => {
+                    if (typeof output.write === "function") {
+                        output.write(inspectFn(value, options || writer.options) + "\n");
+                    }
+                },
+                assert: (value, ...args) => {
+                    if (value) return;
+                    write("Assertion failed:", args);
+                },
+            };
+        }
+
+        class REPLServerImpl extends Interface {
+            constructor(prompt, stream, eval_, useGlobal, ignoreUndefined, replMode) {
+                let options;
+                if (prompt !== null && typeof prompt === "object") {
+                    options = { ...prompt };
+                    stream = ownOpt(options, "stream") ?? ownOpt(options, "socket");
+                    eval_ = ownOpt(options, "eval");
+                    useGlobal = ownOpt(options, "useGlobal");
+                    ignoreUndefined = ownOpt(options, "ignoreUndefined");
+                    prompt = ownOpt(options, "prompt");
+                    replMode = ownOpt(options, "replMode");
+                } else {
+                    options = { __proto__: null };
+                    if (prompt !== undefined) options.prompt = prompt;
+                }
+                if (!options.input && !options.output) {
+                    if (stream === undefined || stream === null) stream = processMod;
+                    options.input = stream.stdin || stream;
+                    options.output = stream.stdout || stream;
+                }
+                if (!options.input || typeof options.input.on !== "function") {
+                    throw makeNodeError(
+                        makeTypeError,
+                        "ERR_INVALID_ARG_TYPE",
+                        "The \"input\" option must be a readable stream",
+                    );
+                }
+                if (!options.output || typeof options.output.write !== "function") {
+                    throw makeNodeError(
+                        makeTypeError,
+                        "ERR_INVALID_ARG_TYPE",
+                        "The \"output\" option must be a writable stream",
+                    );
+                }
+                if (options.terminal === undefined) {
+                    options.terminal = Boolean(options.output.isTTY);
+                }
+                options.terminal = Boolean(options.terminal);
+                if (options.terminal && options.useColors === undefined) {
+                    options.useColors = typeof options.output.getColorDepth === "function"
+                        ? options.output.getColorDepth(processMod.env) > 1
+                        : false;
+                }
+                const initialPrompt = prompt === undefined
+                    ? (options.prompt === undefined ? DEFAULT_PROMPT : String(options.prompt))
+                    : String(prompt);
+                super({
+                    input: options.input,
+                    output: options.output,
+                    completer: options.completer,
+                    terminal: options.terminal,
+                    historySize: options.historySize,
+                    prompt: initialPrompt,
+                });
+                this._initialPrompt = initialPrompt;
+                if (typeof options.completer !== "function") {
+                    this.completer = (text, callback) => defaultCompleter.call(this, text || this.line, callback);
+                }
+                this.allowBlockingCompletions = Boolean(options.allowBlockingCompletions);
+                this.useColors = Boolean(options.useColors);
+                this.useGlobal = Boolean(useGlobal);
+                this.ignoreUndefined = Boolean(ignoreUndefined);
+                this.replMode = replMode || REPL_MODE_SLOPPY;
+                this.underscoreAssigned = false;
+                this.last = undefined;
+                this.underscoreErrAssigned = false;
+                this.lastError = undefined;
+                this.breakEvalOnSigint = Boolean(options.breakEvalOnSigint);
+                this.editorMode = false;
+                this._userErrorHandler = options.handleError;
+                this.lines = [];
+                this.lines.level = [];
+                this._bufferedCommand = "";
+                this._historyOptions = null;
+                this._historyListener = null;
+                this._closedEmitted = false;
+
+                if (this.breakEvalOnSigint && typeof eval_ === "function") {
+                    throw makeNodeError(
+                        makeError,
+                        "ERR_INVALID_REPL_EVAL_CONFIG",
+                        "breakEvalOnSigint and eval options cannot be set at the same time",
+                    );
+                }
+
+                this.commands = objectCreate(null);
+                this.writer = options.writer || writer;
+                normalizeWriterOptions(this);
+
+                const self = this;
+                this.eval = eval_ || function REPLEval(code, context, file, cb) {
+                    defaultEval(self, code, context, file, cb);
+                };
+                this.clearBufferedCommand();
+                this.resetContext();
+                defineDefaultCommands(this);
+
+                this.on("line", (line) => this._onLine(line));
+                this.on("close", () => {
+                    if (this._closedEmitted) return;
+                    this._closedEmitted = true;
+                    this.emit("exit");
+                });
+                this.displayPrompt();
+            }
+
+            clearBufferedCommand() {
+                this._bufferedCommand = "";
+            }
+
+            _handleError(error) {
+                if (typeof this._userErrorHandler === "function") {
+                    const state = this._userErrorHandler(error);
+                    if (state !== "ignore" && state !== "print" && state !== "unhandled") {
+                        throw makeNodeError(
+                            makeError,
+                            "ERR_INVALID_STATE",
+                            "External REPL error handler must return \"ignore\", \"print\", or \"unhandled\"",
+                        );
+                    }
+                    if (state === "ignore") return;
+                    if (state === "unhandled") return "unhandled";
+                }
+                if (!this.underscoreErrAssigned) this.lastError = error;
+                let text;
+                try {
+                    text = this.writer(error);
+                } catch (_) {
+                    text = String(error);
+                }
+                if (typeof text !== "string") text = String(text);
+                this.output.write("Uncaught " + text + (stringEndsWith(text, "\n") ? "" : "\n"));
+                if (!this.closed) this.displayPrompt();
+            }
+
+            createContext() {
+                let context;
+                if (this.useGlobal) {
+                    context = vmMod.runInThisContext("this", { filename: "<repl>" });
+                    return context;
+                }
+                if (typeof host.vmCreate === "function") {
+                    context = vmMod.createContext({});
+                } else {
+                    context = {};
+                }
+                context.global = context;
+                context.console = makeConsole(this.output);
+                context.process = processMod;
+                context.module = { exports: {}, id: "<repl>", filename: null, loaded: false, children: [] };
+                context.require = function require(_id) {
+                    throw makeNodeError(
+                        makeError,
+                        "ERR_UNSUPPORTED",
+                        "require() is not supported: VaelJS is an ESM-only runtime",
+                    );
+                };
+                return context;
+            }
+
+            resetContext() {
+                this.context = this.createContext();
+                this.underscoreAssigned = false;
+                this.underscoreErrAssigned = false;
+                this.lines = [];
+                this.lines.level = [];
+                const define = (name, get, set) => {
+                    try {
+                        objectDefineProperty(this.context, name, {
+                            __proto__: null,
+                            configurable: true,
+                            enumerable: false,
+                            get,
+                            set,
+                        });
+                    } catch (_) {
+                        // Some exotic context objects reject accessors. The
+                        // REPL still works without `_`/`_error` forwarding.
+                    }
+                };
+                define("_", () => this.last, (value) => {
+                    this.last = value;
+                    if (!this.underscoreAssigned) {
+                        this.underscoreAssigned = true;
+                        writeIfOpen(this.output, "Expression assignment to _ now disabled.\n");
+                    }
+                });
+                define("_error", () => this.lastError, (value) => {
+                    this.lastError = value;
+                    if (!this.underscoreErrAssigned) {
+                        this.underscoreErrAssigned = true;
+                        writeIfOpen(this.output, "Expression assignment to _error now disabled.\n");
+                    }
+                });
+                this.emit("reset", this.context);
+            }
+
+            displayPrompt(preserveCursor) {
+                if (this.closed) return;
+                const prompt = this._bufferedCommand.length > 0
+                    ? CONTINUATION_PROMPT
+                    : this._initialPrompt;
+                Interface.prototype.setPrompt.call(this, prompt);
+                this.prompt(preserveCursor);
+            }
+
+            setPrompt(prompt) {
+                this._initialPrompt = String(prompt);
+                Interface.prototype.setPrompt.call(this, this._initialPrompt);
+            }
+
+            complete(...args) {
+                reflectApplyIntrinsic(this.completer, this, args);
+            }
+
+            completeOnEditorMode(callback) {
+                return (err, results) => {
+                    if (err) return callback(err);
+                    const completions = results && results[0] ? results[0] : [];
+                    const completeOn = results && results[1] !== undefined ? results[1] : "";
+                    const filtered = [];
+                    for (let index = 0; index < completions.length; index++) {
+                        if (completions[index]) filtered.push(completions[index]);
+                    }
+                    callback(null, [filtered, completeOn]);
+                };
+            }
+
+            defineCommand(keyword, cmd) {
+                if (typeof keyword !== "string" || keyword.length === 0 || stringStartsWith(keyword, ".")) {
+                    throw makeNodeError(
+                        makeTypeError,
+                        "ERR_INVALID_ARG_VALUE",
+                        "The command keyword must be a non-empty string without a leading dot",
+                    );
+                }
+                let command;
+                if (typeof cmd === "function") {
+                    command = { action: cmd };
+                } else if (cmd !== null && typeof cmd === "object" && typeof cmd.action === "function") {
+                    command = cmd;
+                } else {
+                    throw makeNodeError(
+                        makeTypeError,
+                        "ERR_INVALID_ARG_TYPE",
+                        "cmd.action must be a function",
+                    );
+                }
+                this.commands[keyword] = command;
+            }
+
+            setupHistory(historyConfig, cb) {
+                const options = parseHistoryOptions(historyConfig);
+                if (typeof cb === "function") options.onHistoryFileLoaded = cb;
+                const onLoaded = typeof options.onHistoryFileLoaded === "function"
+                    ? options.onHistoryFileLoaded
+                    : null;
+                const filePath = resolveHistoryPath(options.filePath);
+                if (filePath === "") {
+                    if (onLoaded) scheduleMicrotask(() => onLoaded(null, this));
+                    return;
+                }
+                let lines = [];
+                let error = null;
+                try {
+                    const fsMod = deps._getBuiltin("node:fs");
+                    if (typeof fsMod.readFileSync === "function") {
+                        const text = fsMod.readFileSync(filePath, { encoding: "utf8" });
+                        if (typeof text === "string" && text.length <= MAX_HISTORY_FILE_BYTES) {
+                            const split = text.split(/\r?\n/);
+                            for (let index = 0; index < split.length && lines.length < options.size; index++) {
+                                if (split[index].length !== 0) lines.push(split[index]);
+                            }
+                        }
+                    }
+                } catch (readError) {
+                    error = readError;
+                }
+                if (lines.length > 0) {
+                    this.history = this.history.concat(lines).slice(0, options.size);
+                }
+                this.historySize = options.size;
+                this._historyOptions = options;
+                if (this._historyListener !== null) {
+                    this.removeListener("line", this._historyListener);
+                    this._historyListener = null;
+                }
+                this._historyListener = () => {
+                    if (this._historyOptions === null) return;
+                    try {
+                        const fsMod = deps._getBuiltin("node:fs");
+                        if (typeof fsMod.writeFileSync === "function") {
+                            const recent = this.history.slice(0, this._historyOptions.size);
+                            fsMod.writeFileSync(filePath, recent.join("\n"), { encoding: "utf8" });
+                        }
+                    } catch (_) {
+                        // A failed history flush must never break evaluation.
+                    }
+                };
+                this.on("line", this._historyListener);
+                if (onLoaded) scheduleMicrotask(() => onLoaded(error, this));
+            }
+
+            close() {
+                if (this.closed) return;
+                scheduleMicrotask(() => {
+                    Interface.prototype.close.call(this);
+                });
+            }
+
+            _onLine(raw) {
+                let cmd = raw;
+                if (typeof cmd !== "string") cmd = "";
+                if (this.editorMode) {
+                    this._bufferedCommand += cmd + "\n";
+                    rememberLine(this, cmd);
+                    return;
+                }
+                const trimmedCmd = stringTrim(cmd);
+                if (trimmedCmd.length > 0 &&
+                    stringStartsWith(trimmedCmd, ".") &&
+                    stringSlice(trimmedCmd, 0, 2) !== ".." &&
+                    bootNumberIsNaN(Number(trimmedCmd))) {
+                    const space = stringIndexOf(trimmedCmd, " ");
+                    const keyword = space === -1
+                        ? stringSlice(trimmedCmd, 1)
+                        : stringSlice(trimmedCmd, 1, space);
+                    const rest = space === -1 ? "" : stringTrim(stringSlice(trimmedCmd, space + 1));
+                    if (this._parseCommand(keyword, rest)) return;
+                    if (this._bufferedCommand.length === 0) {
+                        writeIfOpen(this.output, "Invalid REPL keyword\n");
+                        this.displayPrompt();
+                        return;
+                    }
+                }
+                const evalCmd = this._bufferedCommand + cmd + "\n";
+                const self = this;
+                let finished = false;
+                const finish = (error, ...rest) => {
+                    if (finished) return;
+                    finished = true;
+                    const hasResult = rest.length > 0;
+                    const result = rest.length > 0 ? rest[0] : undefined;
+                    rememberLine(self, cmd);
+                    if (error instanceof Recoverable) {
+                        self._bufferedCommand += cmd + "\n";
+                        self.displayPrompt();
+                        return;
+                    }
+                    if (error) {
+                        self._handleError(error.err || error);
+                        self.clearBufferedCommand();
+                        return;
+                    }
+                    self.clearBufferedCommand();
+                    if (hasResult && (!self.ignoreUndefined || result !== undefined)) {
+                        if (!self.underscoreAssigned) self.last = result;
+                        writeIfOpen(self.output, self.writer(result) + "\n");
+                    }
+                    if (!self.closed) self.displayPrompt();
+                };
+                try {
+                    this.eval(evalCmd, this.context, "repl", finish);
+                } catch (error) {
+                    finish(error);
+                }
+            }
+
+            _parseCommand(keyword, rest) {
+                const command = this.commands[keyword];
+                if (command === undefined) return false;
+                command.action.call(this, rest);
+                return true;
+            }
+        }
+
+        function writeIfOpen(stream, text) {
+            if (stream && typeof stream.write === "function") {
+                stream.write(text);
+            }
+        }
+
+        function rememberLine(repl, cmd) {
+            if (!arrayIsArray(repl.lines)) repl.lines = [];
+            if (!arrayIsArray(repl.lines.level)) repl.lines.level = [];
+            if (repl.lines.length >= MAX_LINES) return;
+            if (cmd) {
+                const depth = repl.lines.level.length > 0 ? repl.lines.level.length - 1 : 0;
+                repl.lines.push("  ".repeat(depth) + cmd);
+            } else {
+                repl.lines.push("");
+            }
+            if (!cmd) {
+                repl.lines.level = [];
+                return;
+            }
+            let down = 0;
+            let up = 0;
+            for (let index = 0; index < cmd.length; index++) {
+                const code = cmd.charCodeAt(index);
+                if (code === 123 || code === 40 || code === 91) down++;
+                else if (code === 125 || code === 41 || code === 93) up++;
+            }
+            let depth = down - up;
+            if (depth > 0) {
+                repl.lines.level.push({ line: repl.lines.length - 1, depth });
+            } else if (depth < 0) {
+                while (depth < 0 && repl.lines.level.length > 0) {
+                    const current = repl.lines.level.pop();
+                    const remaining = current.depth + depth;
+                    if (remaining < 0) {
+                        depth = remaining;
+                    } else {
+                        if (remaining > 0) {
+                            current.depth = remaining;
+                            repl.lines.level.push(current);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        function defaultEval(repl, code, context, file, cb) {
+            const input = code;
+            if (code === "\n") {
+                cb(null);
+                return;
+            }
+            let wrappedCmd = false;
+            let awaitPromise = false;
+            let err = null;
+
+            if (isObjectLiteral(code) && isValidSyntax(code)) {
+                code = "(" + stringTrim(code) + ")\n";
+                wrappedCmd = true;
+            }
+
+            const strict = repl.replMode === REPL_MODE_STRICT && stringTrim(code).length > 0;
+            const statement = (source) => strict ? "'use strict'; void 0;\n" + source : source;
+
+            const runSandbox = (source, expressionSource) => {
+                if (typeof host.vmCreate === "function") {
+                    return vmMod.runInContext(statement(source), context, { filename: file });
+                }
+                const expression = strict
+                    ? "'use strict'; return (" + expressionSource + "\n);"
+                    : "return (" + expressionSource + "\n);";
+                let expressionFn = null;
+                try {
+                    expressionFn = vmMod.compileFunction(expression, [], {
+                        filename: file,
+                        contextExtensions: [context],
+                    });
+                } catch (_) {
+                    expressionFn = null;
+                }
+                if (expressionFn !== null) return expressionFn();
+                const statementFn = vmMod.compileFunction(statement(source), [], {
+                    filename: file,
+                    contextExtensions: [context],
+                });
+                return statementFn();
+            };
+
+            const run = (source, expressionSource) => {
+                if (repl.useGlobal) {
+                    return vmMod.runInThisContext(statement(source), { filename: file });
+                }
+                return runSandbox(source, expressionSource === undefined ? source : expressionSource);
+            };
+
+            let result;
+            try {
+                result = run(code);
+            } catch (caught) {
+                if (wrappedCmd) {
+                    // Retry the original command without the expression wrap.
+                    wrappedCmd = false;
+                    try {
+                        result = run(input);
+                    } catch (retryError) {
+                        err = retryError;
+                    }
+                } else {
+                    err = caught;
+                }
+                if (err !== null && err instanceof SyntaxErrorCtor && containsAwait(code)) {
+                    const expressionWrapped =
+                        "(async () => { return (" + stringTrim(code) + "\n); })()";
+                    const statementWrapped = "(async () => {\n" + code + "\n})()";
+                    try {
+                        result = run(expressionWrapped);
+                        awaitPromise = true;
+                        err = null;
+                    } catch (_) {
+                        try {
+                            result = run(statementWrapped);
+                            awaitPromise = true;
+                            err = null;
+                        } catch (_) {
+                            // Keep the original syntax error.
+                        }
+                    }
+                }
+                if (err !== null && err instanceof SyntaxErrorCtor && isRecoverableError(err, code)) {
+                    err = new Recoverable(err);
+                }
+            }
+
+            if (awaitPromise) {
+                promiseThen(result, (value) => cb(null, value), (rejection) => cb(rejection));
+                return;
+            }
+            cb(err, result);
+        }
+
+        function defineDefaultCommands(repl) {
+            repl.defineCommand("break", {
+                help: "Sometimes you get stuck, this gets you out",
+                action() {
+                    this.clearBufferedCommand();
+                    this.displayPrompt();
+                },
+            });
+            repl.defineCommand("clear", {
+                help: repl.useGlobal ? "Alias for .break" : "Break, and also clear the local context",
+                action() {
+                    this.clearBufferedCommand();
+                    if (!this.useGlobal) {
+                        writeIfOpen(this.output, "Clearing context...\n");
+                        this.resetContext();
+                    }
+                    this.displayPrompt();
+                },
+            });
+            repl.defineCommand("exit", {
+                help: "Exit the REPL",
+                action() {
+                    this.close();
+                },
+            });
+            repl.defineCommand("help", {
+                help: "Print this help message",
+                action() {
+                    const names = objectKeys(this.commands).sort();
+                    let longest = 0;
+                    for (let index = 0; index < names.length; index++) {
+                        if (names[index].length > longest) longest = names[index].length;
+                    }
+                    for (let index = 0; index < names.length; index++) {
+                        const name = names[index];
+                        const command = this.commands[name];
+                        const spaces = " ".repeat(longest - name.length + 3);
+                        writeIfOpen(
+                            this.output,
+                            "." + name + (command.help ? spaces + command.help : "") + "\n",
+                        );
+                    }
+                    writeIfOpen(
+                        this.output,
+                        "\nPress Ctrl+C to abort current expression, Ctrl+D to exit the REPL\n",
+                    );
+                    this.displayPrompt();
+                },
+            });
+            repl.defineCommand("save", {
+                help: "Save all evaluated commands in this REPL session to a file",
+                action(file) {
+                    try {
+                        if (file === "") {
+                            throw makeNodeError(makeError, "ERR_MISSING_ARGS", "The \"file\" argument must be specified");
+                        }
+                        const fsMod = deps._getBuiltin("node:fs");
+                        fsMod.writeFileSync(file, this.lines.join("\n"), { encoding: "utf8" });
+                        writeIfOpen(this.output, "Session saved to: " + file + "\n");
+                    } catch (error) {
+                        if (error && error.code === "ERR_MISSING_ARGS") {
+                            writeIfOpen(this.output, error.message + "\n");
+                        } else {
+                            writeIfOpen(this.output, "Failed to save: " + file + "\n");
+                        }
+                    }
+                    this.displayPrompt();
+                },
+            });
+            repl.defineCommand("load", {
+                help: "Load JS from a file into the REPL session",
+                action(file) {
+                    try {
+                        if (file === "") {
+                            throw makeNodeError(makeError, "ERR_MISSING_ARGS", "The \"file\" argument must be specified");
+                        }
+                        const fsMod = deps._getBuiltin("node:fs");
+                        const stats = fsMod.statSync(file);
+                        if (stats && typeof stats.isFile === "function" && stats.isFile()) {
+                            this.editorMode = true;
+                            const data = fsMod.readFileSync(file, { encoding: "utf8" });
+                            this.write(data);
+                            this.editorMode = false;
+                            this.write("\n");
+                        } else {
+                            writeIfOpen(this.output, "Failed to load: " + file + " is not a valid file\n");
+                        }
+                    } catch (error) {
+                        if (error && error.code === "ERR_MISSING_ARGS") {
+                            writeIfOpen(this.output, error.message + "\n");
+                        } else {
+                            writeIfOpen(this.output, "Failed to load: " + file + "\n");
+                        }
+                    }
+                    this.displayPrompt();
+                },
+            });
+            if (repl.terminal) {
+                repl.defineCommand("editor", {
+                    help: "Enter editor mode",
+                    action() {
+                        this.editorMode = true;
+                        Interface.prototype.setPrompt.call(this, "");
+                        writeIfOpen(this.output, "// Entering editor mode (Ctrl+D to finish, Ctrl+C to cancel)\n");
+                    },
+                });
+            }
+        }
+
+        function defaultCompleter(line, callback) {
+            let text = typeof line === "string" ? line : "";
+            let hits = [];
+            try {
+                const keys = reflectOwnKeys(this.context);
+                for (let index = 0; index < keys.length && hits.length < 1000; index++) {
+                    const key = keys[index];
+                    if (typeof key !== "string") continue;
+                    if (stringStartsWith(key, text) && hits.indexOf(key) === -1) hits.push(key);
+                }
+            } catch (_) {
+                // A proxy-backed context may reject enumeration.
+            }
+            const commandNames = objectKeys(this.commands);
+            for (let index = 0; index < commandNames.length; index++) {
+                const candidate = "." + commandNames[index];
+                if (stringStartsWith(candidate, text) && hits.indexOf(candidate) === -1) {
+                    hits.push(candidate);
+                }
+            }
+            hits.sort();
+            callback(null, [hits, text]);
+        }
+
+        function start(prompt, stream, eval_, useGlobal, ignoreUndefined, replMode) {
+            if (prompt !== null && typeof prompt === "object") {
+                return new REPLServerImpl(prompt);
+            }
+            if (stream !== undefined && stream !== null &&
+                !(typeof stream.stdin !== "undefined") &&
+                typeof stream.on === "function") {
+                return new REPLServerImpl(prompt, stream, eval_, useGlobal, ignoreUndefined, replMode);
+            }
+            return new REPLServerImpl(prompt, stream, eval_, useGlobal, ignoreUndefined, replMode);
+        }
+
+        // Node exposes REPLServer as a legacy-callable constructor. Constructing
+        // either through `new` or a plain call returns the same class instance.
+        function REPLServer(...args) {
+            if (new.target && new.target !== REPLServer) {
+                return Reflect.construct(REPLServerImpl, args, new.target);
+            }
+            return Reflect.construct(REPLServerImpl, args, REPLServerImpl);
+        }
+        REPLServer.prototype = REPLServerImpl.prototype;
+        Object.setPrototypeOf(REPLServer, Interface);
+        objectDefineProperty(REPLServerImpl.prototype, "constructor", {
+            value: REPLServer,
+            writable: true,
+            configurable: true,
+            enumerable: false,
+        });
+
+        let replBuiltinLibs = null;
+        function getReplBuiltinLibs() {
+            if (replBuiltinLibs === null) {
+                const moduleMod = deps._getBuiltin("node:module");
+                const all = moduleMod.builtinModules;
+                replBuiltinLibs = [];
+                for (let index = 0; index < all.length; index++) {
+                    const name = all[index];
+                    if (typeof name !== "string") continue;
+                    if (stringStartsWith(name, "node:") || stringStartsWith(name, "_")) continue;
+                    replBuiltinLibs.push(name);
+                }
+            }
+            return replBuiltinLibs;
+        }
+        function setReplBuiltinLibs(value) {
+            replBuiltinLibs = value;
+        }
+
+        const replModObj = {
+            start,
+            writer,
+            REPLServer,
+            REPL_MODE_SLOPPY,
+            REPL_MODE_STRICT,
+            Recoverable,
+            isValidSyntax,
+        };
+        objectDefineProperty(replModObj, "builtinModules", {
+            __proto__: null,
+            configurable: true,
+            enumerable: false,
+            get: getReplBuiltinLibs,
+            set: setReplBuiltinLibs,
+        });
+        objectDefineProperty(replModObj, "_builtinLibs", {
+            __proto__: null,
+            configurable: true,
+            enumerable: false,
+            get: getReplBuiltinLibs,
+            set: setReplBuiltinLibs,
+        });
+        replMod = objectFreeze(replModObj);
+    }

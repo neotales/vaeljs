@@ -246,6 +246,8 @@ const nodeList = [
     "node:punycode",
     "node:test",
     "node:test/reporters",
+    "node:sea",
+    "node:repl",
     "node:worker_threads",
     "node:zlib",
 ];

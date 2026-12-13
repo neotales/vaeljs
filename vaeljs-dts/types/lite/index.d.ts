@@ -110,5 +110,7 @@
 /// <reference path="./node/punycode.d.ts" />
 /// <reference path="./node/test.d.ts" />
 /// <reference path="./node/test/reporters.d.ts" />
+/// <reference path="./node/sea.d.ts" />
+/// <reference path="./node/repl.d.ts" />
 /// <reference path="./node/worker_threads.d.ts" />
 /// <reference path="./node/zlib.d.ts" />
