@@ -16,6 +16,18 @@ fn signature(arguments: &[FfiType], return_type: FfiType) -> FfiSignature {
     }
 }
 
+/// Exported name of the C `time` function.
+///
+/// `ucrtbase.dll` (and `msvcrt.dll`) do not export `time`: MSVC headers
+/// implement it as an inline wrapper around `_time64`, whose `__time64_t`
+/// argument/result are 64-bit just like `time_t` on 64-bit Unix. The other
+/// CRT symbols exercised here (`strlen`, `abs`, `qsort`) are real exports
+/// of both DLLs and need no renaming.
+#[cfg(windows)]
+const TIME_SYMBOL: &str = "_time64";
+#[cfg(not(windows))]
+const TIME_SYMBOL: &str = "time";
+
 /// Opens a C runtime handle portably.
 ///
 /// `open(None)` opens the current process (executable) on every platform, but
@@ -67,7 +79,7 @@ fn process_namespace_strlen_abs_and_time() {
         .expect("abs call");
     assert_eq!(value, FfiValue::I64(42));
 
-    let time = runtime.symbol(library, "time").expect("time");
+    let time = runtime.symbol(library, TIME_SYMBOL).expect("time");
     let value = runtime
         .call(
             &signature(&[FfiType::Pointer], FfiType::Int64),
