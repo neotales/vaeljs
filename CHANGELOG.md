@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Native `URL` and `URLSearchParams` across all builds (`vaeljs-builtins`, `vaeljs-core`, `vaeljs-lite-core`):** Moved WHATWG `URL` and `URLSearchParams` from `node-compat` into the standalone native Web platform layer (`web-url` feature in `vaeljs-builtins`), making them available on `globalThis` under `--no-node-compat`, `--no-default-features`, workers, and `wasm32` (`virtual-fs`), while `node:url` re-exports the exact same realm-local constructors (`globalThis.URL === url.URL` and `globalThis.URLSearchParams === url.URLSearchParams`) and `vaeljs_node_core::url` delegates its public Rust API (`MAX_URL_BYTES`, `ParsedUrl`, `UrlComponent`, `parse_url`, `update_url`) to `vaeljs_builtins::web_url`.
+
 ## [0.0.0-alpha.16] - 2026-12-12
 
 ### Breaking

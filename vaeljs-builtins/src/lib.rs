@@ -110,6 +110,8 @@ pub mod test;
 pub mod uuid;
 #[cfg(feature = "web-intrinsics")]
 pub mod web_intrinsics;
+#[cfg(feature = "web-url")]
+pub mod web_url;
 
 /// Every shared module this build selected, in registration order.
 pub static MODULES: &[BuiltinModule] = &[

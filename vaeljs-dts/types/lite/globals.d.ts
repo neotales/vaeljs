@@ -1,10 +1,11 @@
 /**
  * Global runtime declarations for the `vjs-lite` (`vaeljs-lite`, QuickJS) profile.
  *
- * Declares `Vael`, `console`, and default Web globals. Text encoding works
- * with `--no-node-compat`; the native WebCrypto subset is available with
- * either the `vael-crypto` or `node-compat` Cargo feature. Other WinterCG
- * globals and extended WebCrypto are available only with Node compatibility.
+ * Declares `Vael`, `console`, and default Web globals. Text encoding and
+ * WHATWG `URL`/`URLSearchParams` work with `--no-node-compat` (including
+ * `wasm32`); the native WebCrypto subset is available with either the
+ * `vael-crypto` or `node-compat` Cargo feature. Other WinterCG globals and
+ * extended WebCrypto are available only with Node compatibility.
  * V8-only modules and opt-in legacy host globals (`--node-globals`) are absent
  * from this ambient surface.
  *

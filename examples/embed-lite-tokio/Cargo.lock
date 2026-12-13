@@ -3527,6 +3527,7 @@ version = "0.0.0-alpha.16"
 dependencies = [
  "getrandom 0.4.4",
  "unicode-general-category",
+ "url",
  "uuid",
 ]
 

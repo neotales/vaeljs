@@ -213,8 +213,8 @@ vael-db-all = ["vael-db-postgres", "vael-db-mysql", "vael-db-mariadb", "vael-db-
 
 [dependencies]
 getrandom = { workspace = true, optional = true }
-# Native text codecs use shared Web intrinsics even without default features.
-vaeljs-builtins = { workspace = true, features = ["web-intrinsics"] }
+# Native text codecs and WHATWG URL use shared Web intrinsics even without default features.
+vaeljs-builtins = { workspace = true, features = ["web-intrinsics", "web-url"] }
 vaeljs-manifest = { workspace = true, optional = true }
 vaeljs-module-policy.workspace = true
 vaeljs-node-core = { workspace = true, optional = true }

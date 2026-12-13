@@ -45,9 +45,9 @@ fn run_web_platform_probe(options: RuntimeOptions, check: &str) {
 #[test]
 fn native_web_platform_without_node_obeys_compile_time_crypto_availability() {
     let check = if cfg!(any(feature = "vael-crypto", feature = "node-compat")) {
-        "testTextEncoding(); await testWebCrypto();"
+        "testTextEncoding(); testUrlAndSearchParams(); await testWebCrypto();"
     } else {
-        r#"testTextEncoding();
+        r#"testTextEncoding(); testUrlAndSearchParams();
         for (const name of ["crypto", "Crypto", "CryptoKey", "SubtleCrypto"]) {
             if (name in globalThis) throw new Error(`${name} present in a text-only build`);
         }"#

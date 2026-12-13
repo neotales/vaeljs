@@ -3802,6 +3802,7 @@ for (const name of ["crypto", "Crypto", "CryptoKey", "SubtleCrypto"]) {{
     if (name in globalThis) throw new Error(`${{name}} escaped the blocklist`);
 }}
 if (typeof TextDecoder !== "function") throw new Error("text was blocked too");
+if (typeof URL !== "function" || typeof URLSearchParams !== "function") throw new Error("URL was blocked too");
 if (Vael.getBuiltInModule("vael:crypto") !== undefined)
     throw new Error("crypto registry escaped the blocklist");
 if (await import("vael:crypto").then(() => true, () => false))

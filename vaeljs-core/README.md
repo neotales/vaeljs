@@ -35,7 +35,7 @@ fn main() -> Result<(), vaeljs_core::Error> {
 }
 ```
 
-**Configure remote loading (`https:`, `gh:`, `jsr:`), `npm:`, and `node:*` compatibility.** `Runtime::new` is offline by default; opt in via `RuntimeOptions::with_remote` and run HTTPS/GitHub/JSR entrypoints with `Runtime::run_url`. Native `TextEncoder`, `TextDecoder`, and WebCrypto (random values, UUIDs, SHA-2 digests, and raw HMAC) do not depend on Node compatibility. `RuntimeOptions::with_node_compat(true)` (default) adds extended WebCrypto and WinterCG globals such as Web Streams, timers, and `fetch`. The latter permits loopback/private endpoints, while `vael:fetch` retains SSRF-hardened defaults. Node-specific globals (`global`, `process`, `Buffer`, `setImmediate`, `clearImmediate`) stay off unless `RuntimeOptions::with_node_globals(true)` is set with Node compatibility enabled.
+**Configure remote loading (`https:`, `gh:`, `jsr:`), `npm:`, and `node:*` compatibility.** `Runtime::new` is offline by default; opt in via `RuntimeOptions::with_remote` and run HTTPS/GitHub/JSR entrypoints with `Runtime::run_url`. Native `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, and WebCrypto (random values, UUIDs, SHA-2 digests, and raw HMAC) do not depend on Node compatibility. `RuntimeOptions::with_node_compat(true)` (default) adds extended WebCrypto and WinterCG globals such as Web Streams, timers, and `fetch`. The latter permits loopback/private endpoints, while `vael:fetch` retains SSRF-hardened defaults. Node-specific globals (`global`, `process`, `Buffer`, `setImmediate`, `clearImmediate`) stay off unless `RuntimeOptions::with_node_globals(true)` is set with Node compatibility enabled.
 
 ```rust,no_run
 use vaeljs_core::{RemoteOptions, Runtime, RuntimeOptions};

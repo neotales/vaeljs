@@ -12,8 +12,6 @@ fn run(options: RuntimeOptions, source: &str) -> Result<(), vaeljs_core::Error> 
 const ABSENT_WITHOUT_NODE_COMPAT: &[&str] = &[
     "Buffer",
     "process",
-    "URL",
-    "URLSearchParams",
     "setTimeout",
     "setImmediate",
     "EventTarget",

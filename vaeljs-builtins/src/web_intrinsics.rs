@@ -6,12 +6,13 @@ pub const STREAM_WEB_JS: &str = include_str!("stream_web.js");
 /// Named installer for the default Web and WinterCG globals.
 pub const WEB_GLOBALS_JS: &str = include_str!("web_globals.js");
 
-/// Realm-local text and WebCrypto factories. The returned installer accepts
-/// private engine operations and an optional extended crypto adapter.
+/// Realm-local text, URL, and WebCrypto factories. The returned installer
+/// accepts private engine operations and an optional extended crypto adapter.
 pub const WEB_PLATFORM_JS: &str = concat!(
     "(() => {\n",
     include_str!("web_platform.js"),
     include_str!("web_encoding.js"),
+    include_str!("web_url.js"),
     include_str!("web_crypto.js"),
     "\n    return installWebPlatform;\n})()",
 );

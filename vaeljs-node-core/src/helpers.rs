@@ -1521,8 +1521,6 @@ mod tests {
             "clearTimeout",
             "setInterval",
             "clearInterval",
-            "URL",
-            "URLSearchParams",
             "performance",
             "PerformanceEntry",
             "PerformanceMark",
@@ -1563,6 +1561,8 @@ mod tests {
             "clearImmediate",
             "defineGlobal(\"global\"",
             "defineReplaceable(\"process\"",
+            "URLSearchParams",
+            "installExport(urlMod",
         ] {
             assert!(
                 !src.contains(node_only),

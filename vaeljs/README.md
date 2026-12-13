@@ -157,7 +157,7 @@ console.log(res.status, res.json());
 | `vael-template` | Yes | `vael:template` Go `text/template` + Sprig helpers. |
 | `vael-unix` | Yes | All 3 `vael:unix/*` POSIX modules (`rlimit`, `signals`, `user`). |
 | `vael-win32` | Yes | All 8 `vael:win32/*` Windows host modules and `win32/pe`. |
-| `node-compat` | Yes | Enables `node:*` compatibility modules, extended WebCrypto, and Web/WinterCG globals such as `fetch`, Web Streams, timers, `structuredClone`, and messaging. `--no-node-compat` disables those additions but keeps native text codecs and the native WebCrypto subset. Node-specific globals (`global`, `process`, `Buffer`, `setImmediate`, `clearImmediate`) are off by default; enable them with `--node-globals` or `VAELJS_NODE_GLOBALS`. `--no-node-globals` overrides the environment variable. |
+| `node-compat` | Yes | Enables `node:*` compatibility modules, extended WebCrypto, and Web/WinterCG globals such as `fetch`, Web Streams, timers, `structuredClone`, and messaging. `--no-node-compat` disables those additions but keeps native text codecs, WHATWG `URL`/`URLSearchParams`, and the native WebCrypto subset. Node-specific globals (`global`, `process`, `Buffer`, `setImmediate`, `clearImmediate`) are off by default; enable them with `--node-globals` or `VAELJS_NODE_GLOBALS`. `--no-node-globals` overrides the environment variable. |
 | `node-http2` | Yes | Pure-Rust HTTP/2 client for `node:http2`; implies `node-compat`, but `node-compat` alone does not enable it. Server constructors fail closed in Phase 1. |
 | `npm` | Yes | `npm:`, `package.json`, and `vael.lock` CAS resolution. |
 

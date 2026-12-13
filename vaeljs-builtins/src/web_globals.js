@@ -154,10 +154,6 @@ function installWebGlobals(nodeModules) {
     installExport(timersMod, "setInterval", true);
     installExport(timersMod, "clearInterval", true);
 
-    const urlMod = readModule("node:url");
-    installExport(urlMod, "URL", false);
-    installExport(urlMod, "URLSearchParams", false);
-
     const perfMod = readModule("node:perf_hooks");
     defineReplaceable("performance", readExport(perfMod, "performance"), true);
     installExport(perfMod, "PerformanceEntry", false);

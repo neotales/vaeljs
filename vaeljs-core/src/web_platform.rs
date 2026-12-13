@@ -1,11 +1,15 @@
-//! Private native adapters for the shared Web encoding and crypto factories.
+//! Private native adapters for the shared Web encoding, URL, and crypto factories.
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use deno_core::{JsRuntime, op2, v8};
-use deno_error::JsErrorBox;
+use deno_error::{AdditionalProperties, JsErrorBox, JsErrorClass, PropertyValue};
 use vaeljs_builtins::web_intrinsics::{
     MAX_TEXT_DECODE_BYTES, MAX_TEXT_ENCODE_BYTES, WEB_PLATFORM_JS,
+};
+use vaeljs_builtins::web_url::{
+    MAX_URL_BYTES, ParsedUrl, UrlComponent, WebUrlError, parse_url, update_url,
 };
 use vaeljs_std::crypto::Zeroizing;
 use vaeljs_std::crypto::envelope::random_bytes;
@@ -69,6 +73,153 @@ fn op_web_decode_utf8(
                 .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()),
         )
     })
+}
+
+#[derive(Debug)]
+struct WebPlatformUrlError {
+    code: Option<&'static str>,
+    message: String,
+}
+
+impl WebPlatformUrlError {
+    fn invalid_url(message: impl Into<String>) -> Self {
+        Self {
+            code: Some("ERR_INVALID_URL"),
+            message: message.into(),
+        }
+    }
+
+    fn type_err(message: impl Into<String>) -> Self {
+        Self {
+            code: None,
+            message: message.into(),
+        }
+    }
+
+    fn from_web_url(err: WebUrlError) -> Self {
+        Self {
+            code: Some(err.code()),
+            message: err.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for WebPlatformUrlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for WebPlatformUrlError {}
+
+impl JsErrorClass for WebPlatformUrlError {
+    fn get_class(&self) -> Cow<'static, str> {
+        Cow::Borrowed("TypeError")
+    }
+
+    fn get_message(&self) -> Cow<'static, str> {
+        Cow::Owned(self.message.clone())
+    }
+
+    fn get_additional_properties(&self) -> AdditionalProperties {
+        match self.code {
+            Some(code) => Box::new(std::iter::once((
+                Cow::Borrowed("code"),
+                PropertyValue::String(Cow::Borrowed(code)),
+            ))),
+            None => Box::new(std::iter::empty()),
+        }
+    }
+
+    fn get_ref(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+}
+
+fn v8_bounded_url_string<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    value: v8::Local<'s, v8::Value>,
+    field_name: &str,
+    max_bytes: usize,
+) -> Result<String, WebPlatformUrlError> {
+    let Ok(s) = v8::Local::<v8::String>::try_from(value) else {
+        return Err(WebPlatformUrlError::invalid_url(format!(
+            "{field_name} must be a string"
+        )));
+    };
+    if s.length() > max_bytes || s.utf8_length(scope) > max_bytes {
+        return Err(WebPlatformUrlError::invalid_url(format!(
+            "URL input exceeds maximum length of {max_bytes} bytes"
+        )));
+    }
+    Ok(s.to_rust_string_lossy(scope))
+}
+
+fn parsed_url_to_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    parsed: ParsedUrl,
+) -> Result<v8::Local<'s, v8::Value>, WebPlatformUrlError> {
+    let null_proto = v8::null(scope);
+    let obj = v8::Object::with_prototype_and_properties(scope, null_proto.into(), &[], &[]);
+    for (key, value) in [
+        ("href", parsed.href),
+        ("origin", parsed.origin),
+        ("protocol", parsed.protocol),
+        ("username", parsed.username),
+        ("password", parsed.password),
+        ("host", parsed.host),
+        ("hostname", parsed.hostname),
+        ("port", parsed.port),
+        ("pathname", parsed.pathname),
+        ("search", parsed.search),
+        ("hash", parsed.hash),
+    ] {
+        let k = v8::String::new(scope, key)
+            .ok_or_else(|| WebPlatformUrlError::type_err("failed to allocate URL field key"))?;
+        let v = v8::String::new(scope, &value)
+            .ok_or_else(|| WebPlatformUrlError::type_err("failed to allocate URL field"))?;
+        if obj.create_data_property(scope, k.into(), v.into()) != Some(true) {
+            return Err(WebPlatformUrlError::type_err("failed to define URL field"));
+        }
+    }
+    Ok(obj.into())
+}
+
+#[op2]
+fn op_web_url_parse<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    input_val: v8::Local<'s, v8::Value>,
+    base_val: v8::Local<'s, v8::Value>,
+) -> Result<v8::Local<'s, v8::Value>, WebPlatformUrlError> {
+    let input = v8_bounded_url_string(scope, input_val, "input", MAX_URL_BYTES)?;
+    let base = if base_val.is_null_or_undefined() {
+        None
+    } else {
+        Some(v8_bounded_url_string(
+            scope,
+            base_val,
+            "base",
+            MAX_URL_BYTES,
+        )?)
+    };
+    let parsed = parse_url(&input, base.as_deref()).map_err(WebPlatformUrlError::from_web_url)?;
+    parsed_url_to_v8(scope, parsed)
+}
+
+#[op2]
+fn op_web_url_update<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    href_val: v8::Local<'s, v8::Value>,
+    component_val: v8::Local<'s, v8::Value>,
+    value_val: v8::Local<'s, v8::Value>,
+) -> Result<v8::Local<'s, v8::Value>, WebPlatformUrlError> {
+    let href = v8_bounded_url_string(scope, href_val, "href", MAX_URL_BYTES)?;
+    let component = v8_bounded_url_string(scope, component_val, "component", 64)?;
+    let value = v8_bounded_url_string(scope, value_val, "value", MAX_URL_BYTES)?;
+    let comp = UrlComponent::parse(&component)
+        .ok_or_else(|| WebPlatformUrlError::type_err("invalid URL component"))?;
+    let parsed = update_url(&href, comp, &value).map_err(WebPlatformUrlError::from_web_url)?;
+    parsed_url_to_v8(scope, parsed)
 }
 
 #[op2]
@@ -143,6 +294,8 @@ deno_core::extension!(
     ops = [
         op_web_encode_utf8,
         op_web_decode_utf8,
+        op_web_url_parse,
+        op_web_url_update,
         op_web_random_bytes,
         op_web_digest,
         op_web_hmac,
@@ -162,6 +315,8 @@ pub(super) fn bootstrap(allow_crypto: bool) -> &'static str {
                 encodeUtf8: ops.op_web_encode_utf8,
                 decodeUtf8: ops.op_web_decode_utf8,
                 maxTextDecodeBytes: {MAX_TEXT_DECODE_BYTES},
+                urlParse: ops.op_web_url_parse,
+                urlUpdate: ops.op_web_url_update,
                 randomBytes: ops.op_web_random_bytes,
                 digest: ops.op_web_digest,
                 hmac: ops.op_web_hmac,

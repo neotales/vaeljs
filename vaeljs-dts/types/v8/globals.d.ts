@@ -1,9 +1,10 @@
 /**
  * Global runtime declarations for the `vjs` (`vaeljs`, V8) profile.
  *
- * Declares `Vael`, `console`, and default Web globals. Text encoding and
- * the native WebCrypto subset work with `--no-node-compat`; other WinterCG
- * globals and extended WebCrypto are available only with Node compatibility.
+ * Declares `Vael`, `console`, and default Web globals. Text encoding,
+ * WHATWG `URL`/`URLSearchParams`, and the native WebCrypto subset work with
+ * `--no-node-compat`; other WinterCG globals and extended WebCrypto are
+ * available only with Node compatibility.
  * Opt-in legacy host globals enabled by `--node-globals` are intentionally
  * absent from this ambient surface.
  *

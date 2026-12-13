@@ -274,23 +274,184 @@ async function testModuleHmac(module, label, withAsync) {
     else equal(module.getHashes().some((hash) => hash.toLowerCase() === "sha1"), false, "Node digest list unchanged");
 }
 
+export function testUrlAndSearchParams() {
+    for (const name of ["URL", "URLSearchParams"]) {
+        const desc = Object.getOwnPropertyDescriptor(globalThis, name);
+        equal(typeof globalThis[name], "function", `${name} typeof`);
+        equal(desc.writable, true, `${name} writable`);
+        equal(desc.enumerable, false, `${name} enumerable`);
+        equal(desc.configurable, true, `${name} configurable`);
+    }
+
+    equal(URLSearchParams.prototype[Symbol.iterator], URLSearchParams.prototype.entries, "WebIDL @@iterator identity");
+    equal("_notify" in URLSearchParams.prototype, false, "no private _notify on prototype");
+
+    const expectInvalidUrl = (fn, label) => {
+        let caught;
+        try { fn(); } catch (err) { caught = err; }
+        equal(caught instanceof TypeError, true, `${label}: expected TypeError`);
+        equal(caught.code, "ERR_INVALID_URL", `${label}: expected ERR_INVALID_URL`);
+    };
+
+    expectInvalidUrl(() => new URL(), "new URL()");
+    expectInvalidUrl(() => new URL("not a url"), "invalid URL");
+    expectInvalidUrl(() => new URL("https://example.com/\0"), "NUL input");
+    expectInvalidUrl(() => new URL("/rel", "https://example.com/\0"), "NUL base");
+
+    const prefix = "https://example.com/";
+    const atCap = prefix + "a".repeat(65_536 - prefix.length);
+    equal(new URL(atCap).href.length, 65_536, "64 KiB URL at cap");
+    equal(URL.canParse(atCap), true, "URL.canParse at cap");
+    equal(URL.canParse(atCap + "a"), false, "URL.canParse above cap");
+    equal(URL.parse(atCap + "a"), null, "URL.parse above cap");
+    expectInvalidUrl(() => new URL(atCap + "a"), "64 KiB URL above cap");
+
+    const parsed = new URL("page?b=2&a=1#frag", "https://u:p@example.com:8443/dir/");
+    equal(parsed.href, "https://u:p@example.com:8443/dir/page?b=2&a=1#frag", "resolved href");
+    equal(parsed.origin, "https://example.com:8443", "origin");
+    equal(parsed.protocol, "https:", "protocol");
+    equal(parsed.username, "u", "username");
+    equal(parsed.password, "p", "password");
+    equal(parsed.host, "example.com:8443", "host");
+    equal(parsed.hostname, "example.com", "hostname");
+    equal(parsed.port, "8443", "port");
+    equal(parsed.pathname, "/dir/page", "pathname");
+    equal(parsed.search, "?b=2&a=1", "search");
+    equal(parsed.hash, "#frag", "hash");
+    equal(parsed.toString(), parsed.href, "toString");
+    equal(parsed.toJSON(), parsed.href, "toJSON");
+
+    parsed.searchParams.set("a", "99");
+    parsed.searchParams.append("c", "3");
+    equal(parsed.search, "?b=2&a=99&c=3", "searchParams mutates URL.search");
+    parsed.searchParams.sort();
+    equal(parsed.search, "?a=99&b=2&c=3", "searchParams.sort updates URL.search");
+    parsed.searchParams.delete("b");
+    equal(parsed.search, "?a=99&c=3", "searchParams.delete updates URL.search");
+
+    parsed.search = "?x=1&y=two";
+    equal(parsed.searchParams.size, 2, "URL.search setter updates searchParams.size");
+    equal(parsed.searchParams.get("y"), "two", "URL.search setter updates searchParams.get");
+    parsed.href = "https://example.org/reset?k=v";
+    equal(parsed.searchParams.get("k"), "v", "URL.href setter updates searchParams");
+    parsed.search = "";
+    equal(parsed.searchParams.size, 0, "clearing URL.search clears searchParams");
+
+    expectInvalidUrl(() => { parsed.pathname = "/bad\0path"; }, "NUL setter");
+    expectInvalidUrl(() => { parsed.search = "?" + "a".repeat(65_536); }, "64 KiB setter");
+
+    equal(URL.canParse(), false, "URL.canParse() with 0 args");
+    equal(URL.parse(), null, "URL.parse() with 0 args");
+    equal(URL.parse("https://example.com/ok")?.pathname, "/ok", "URL.parse valid");
+
+    // Prototype pollution resilience after bootstrap.
+    const savedObjEntries = Object.getOwnPropertyDescriptor(Object.prototype, "entries");
+    const savedObjOwner = Object.getOwnPropertyDescriptor(Object.prototype, "owner");
+    const savedObjParsed = Object.getOwnPropertyDescriptor(Object.prototype, "parsed");
+    const savedObjHref = Object.getOwnPropertyDescriptor(Object.prototype, "href");
+    const savedArrIter = Object.getOwnPropertyDescriptor(Array.prototype, Symbol.iterator);
+    const savedArr0 = Object.getOwnPropertyDescriptor(Array.prototype, "0");
+    const savedArrSort = Array.prototype.sort;
+    const savedArrFilter = Array.prototype.filter;
+    const savedArrMap = Array.prototype.map;
+    const savedArrJoin = Array.prototype.join;
+    const savedArrPush = Array.prototype.push;
+    const savedWmGet = WeakMap.prototype.get;
+    const savedWmSet = WeakMap.prototype.set;
+    const savedSpToString = URLSearchParams.prototype.toString;
+    const savedSpEntries = URLSearchParams.prototype.entries;
+    try {
+        for (const key of ["entries", "owner", "parsed", "href"]) {
+            Object.defineProperty(Object.prototype, key, {
+                configurable: true,
+                set() { throw new Error(`Object.prototype.${key} setter invoked`); },
+            });
+        }
+        Object.defineProperty(Array.prototype, Symbol.iterator, {
+            configurable: true,
+            writable: true,
+            value() { throw new Error("Array.prototype[Symbol.iterator] invoked"); },
+        });
+        Object.defineProperty(Array.prototype, "0", {
+            configurable: true,
+            set() { throw new Error("Array.prototype[0] setter invoked"); },
+        });
+        Array.prototype.sort = () => { throw new Error("Array.prototype.sort invoked"); };
+        Array.prototype.filter = () => { throw new Error("Array.prototype.filter invoked"); };
+        Array.prototype.map = () => { throw new Error("Array.prototype.map invoked"); };
+        Array.prototype.join = () => { throw new Error("Array.prototype.join invoked"); };
+        Array.prototype.push = () => { throw new Error("Array.prototype.push invoked"); };
+        WeakMap.prototype.get = () => { throw new Error("WeakMap.prototype.get invoked"); };
+        WeakMap.prototype.set = () => { throw new Error("WeakMap.prototype.set invoked"); };
+        URLSearchParams.prototype.toString = () => "tampered=1";
+        URLSearchParams.prototype.entries = () => { throw new Error("tampered entries"); };
+
+        const u = new URL("https://example.com/a?b=2&a=1&a=0");
+        u.searchParams.set("a", "9");
+        u.searchParams.append("a", "1");
+        u.searchParams.sort();
+        u.searchParams.delete("b");
+        equal(u.search, "?a=9&a=1", "live sync resists prototype pollution");
+        equal(savedArrJoin.call(u.searchParams.getAll("a"), ","), "9,1", "getAll resists pollution");
+        let seen = "";
+        for (const pair of u.searchParams) {
+            seen += (seen ? "&" : "") + `${pair[0]}=${pair[1]}`;
+        }
+        equal(seen, "a=9&a=1", "Symbol.iterator resists prototype pollution");
+        let forEachSeen = "";
+        u.searchParams.forEach((v, k) => {
+            forEachSeen += (forEachSeen ? "," : "") + `${k}:${v}`;
+        });
+        equal(forEachSeen, "a:9,a:1", "forEach resists prototype pollution");
+        u.search = "?z=1";
+        equal(u.searchParams.get("z"), "1", "search setter resists prototype pollution");
+        const seqParams = new URLSearchParams([["x", "1"], ["y", "2"]]);
+        equal(savedSpToString.call(seqParams), "x=1&y=2", "sequence init resists Array[Symbol.iterator] pollution");
+        equal(URL.parse("https://example.com/p")?.pathname, "/p", "URL.parse resists prototype pollution");
+    } finally {
+        const restoreProp = (target, key, desc) => {
+            if (desc) Object.defineProperty(target, key, desc);
+            else delete target[key];
+        };
+        restoreProp(Object.prototype, "entries", savedObjEntries);
+        restoreProp(Object.prototype, "owner", savedObjOwner);
+        restoreProp(Object.prototype, "parsed", savedObjParsed);
+        restoreProp(Object.prototype, "href", savedObjHref);
+        restoreProp(Array.prototype, Symbol.iterator, savedArrIter);
+        restoreProp(Array.prototype, "0", savedArr0);
+        Array.prototype.sort = savedArrSort;
+        Array.prototype.filter = savedArrFilter;
+        Array.prototype.map = savedArrMap;
+        Array.prototype.join = savedArrJoin;
+        Array.prototype.push = savedArrPush;
+        WeakMap.prototype.get = savedWmGet;
+        WeakMap.prototype.set = savedWmSet;
+        URLSearchParams.prototype.toString = savedSpToString;
+        URLSearchParams.prototype.entries = savedSpEntries;
+    }
+}
+
 export async function run(profile) {
     if (!["N", "C", "G"].includes(profile)) throw new Error("expected an explicit N/C/G profile");
-    const types = [typeof TextEncoder, typeof TextDecoder, typeof crypto, typeof Crypto, typeof SubtleCrypto].join(" ");
-    equal(types, "function function object function function", "Web global types");
+    const types = [typeof TextEncoder, typeof TextDecoder, typeof URL, typeof URLSearchParams, typeof crypto, typeof Crypto, typeof SubtleCrypto].join(" ");
+    equal(types, "function function function function object function function", "Web global types");
     equal(typeof CryptoKey, "function", "CryptoKey type");
     const nodeTypes = [typeof process, typeof Buffer, typeof require].join(" ");
     equal(nodeTypes, profile === "G" ? "object function undefined" : "undefined undefined undefined", "Node global types");
     const nodeCount = Vael.getBuiltInModulesList().filter((name) => name.startsWith("node:")).length;
     equal(nodeCount === 0, profile === "N", "Node registry");
     testTextEncoding();
+    testUrlAndSearchParams();
     await testWebCrypto();
     await testModuleHmac(await import("vael:crypto"), "vael:crypto", true);
     if (profile === "N") {
-        for (const name of ["node:util", "node:crypto"]) {
+        for (const name of ["node:util", "node:crypto", "node:url"]) {
             let denied = false;
             try { await import(name); } catch { denied = true; }
             equal(denied, true, `${name} denied`);
+        }
+        for (const absent of ["fetch", "Blob", "EventTarget", "ReadableStream", "AbortController", "process", "Buffer"]) {
+            equal(globalThis[absent], undefined, `${absent} absent in N profile`);
         }
         await rejects(() => crypto.subtle.importKey("raw", new Uint8Array(16), "AES-GCM", false, ["encrypt"]),
             "NotSupportedError", "native WebCrypto does not include AES");
@@ -298,6 +459,14 @@ export async function run(profile) {
         const util = await import("node:util");
         equal(util.TextEncoder, TextEncoder, "node:util encoder identity");
         equal(util.TextDecoder, TextDecoder, "node:util decoder identity");
+        const urlMod = await import("node:url");
+        equal(urlMod.URL, globalThis.URL, "node:url URL identity");
+        equal(urlMod.URLSearchParams, globalThis.URLSearchParams, "node:url URLSearchParams identity");
+        const isWin = (await import("vael:os")).WINDOWS;
+        const sampleFileUrl = isWin ? "file:///C:/tmp/vael-url-check" : "file:///tmp/vael-url-check";
+        const roundtripPath = urlMod.fileURLToPath(new URL(sampleFileUrl));
+        equal(urlMod.pathToFileURL(roundtripPath) instanceof globalThis.URL, true, "pathToFileURL returns native URL");
+        equal(urlMod.urlToHttpOptions(new URL("https://u:p@example.com:8443/p?q=1")).port, 8443, "urlToHttpOptions accepts native URL");
         const node = await import("node:crypto");
         equal(node.webcrypto, crypto, "node:crypto WebCrypto identity");
         const rawBuffer = (await import("node:buffer")).Buffer.from([65, 0, 66]);

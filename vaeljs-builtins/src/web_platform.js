@@ -23,15 +23,20 @@
     const hasOwn = fnCallBind(Object.prototype.hasOwnProperty);
     const weakMapGet = fnCallBind(WeakMap.prototype.get);
     const weakMapSet = fnCallBind(WeakMap.prototype.set);
+    const numberToString = fnCallBind(Number.prototype.toString);
     const stringCoerce = String;
     const stringToUpperCase = fnCallBind(String.prototype.toUpperCase);
     const stringToLowerCase = fnCallBind(String.prototype.toLowerCase);
     const stringTrim = fnCallBind(String.prototype.trim);
     const stringReplace = fnCallBind(String.prototype.replace);
     const stringSlice = fnCallBind(String.prototype.slice);
+    const stringIndexOf = fnCallBind(String.prototype.indexOf);
+    const stringStartsWith = fnCallBind(String.prototype.startsWith);
     const stringCharCodeAt = fnCallBind(String.prototype.charCodeAt);
     const stringCodePointAt = fnCallBind(String.prototype.codePointAt);
     const stringFromCharCode = String.fromCharCode;
+    const bootEncodeURIComponent = encodeURIComponent;
+    const bootDecodeURIComponent = decodeURIComponent;
     const stringifyCryptoJson = JSON.stringify;
 
     const typedArrayProto = Object.getPrototypeOf(makeUint8Array.prototype);
@@ -102,8 +107,24 @@
         defineGlobal("TextEncoder", encoding.TextEncoder);
         defineGlobal("TextDecoder", encoding.TextDecoder);
 
+        let url;
+        let getSearchParamsEntries;
+        if (host.urlParse && host.urlUpdate) {
+            const createdUrl = createUrl(host.urlParse, host.urlUpdate);
+            url = objectFreeze({
+                __proto__: null,
+                URL: createdUrl.URL,
+                URLSearchParams: createdUrl.URLSearchParams,
+            });
+            getSearchParamsEntries = createdUrl.getSearchParamsEntries;
+            defineGlobal("URL", url.URL);
+            defineGlobal("URLSearchParams", url.URLSearchParams);
+        }
+
         return {
             encoding,
+            url,
+            getSearchParamsEntries,
             toArrayBufferCopy,
             createCrypto(extended) {
                 if (!allowCrypto) return undefined;

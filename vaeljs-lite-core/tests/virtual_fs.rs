@@ -217,7 +217,8 @@ fn virtual_fs_local_streams_and_handle_streams_without_web_globals() {
         r#"
 import * as fs from "vael:fs";
 function check(ok, message) { if (!ok) throw new Error(message); }
-for (const name of ["URL", "ReadableStream", "WritableStream", "AbortSignal", "AbortController"]) {
+check(typeof globalThis.URL === "function" && typeof globalThis.URLSearchParams === "function", "missing native URL globals");
+for (const name of ["ReadableStream", "WritableStream", "AbortSignal", "AbortController"]) {
     check(globalThis[name] === undefined, "unexpected global: " + name);
 }
 const seed = fs.createSync("/seed");

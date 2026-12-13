@@ -67,7 +67,7 @@ fn main() -> Result<(), vaeljs_node_core::NodeCoreError> {
   runtimes dispatch asynchronous generation and asymmetric operations through
   bounded worker queues.
 * **`net`**: Strict IPv4/IPv6 parsing, CIDR/`BlockList` containment helpers, and bounded RFC 1035 DNS wire-format query/response codecs.
-* **`os` / `path` / `process` / `tty` / `url` / `zlib`**: Bounded host metadata, POSIX/Win32 lexical paths (`matches_glob`, `to_namespaced_path`), `exec_path`, env snapshot, `getBuiltinModule`, stdio, monotonic clock, `isatty`, hardened `file:` URL handling, and gzip/deflate/unzip/Brotli plus incremental streams and `crc32`.
+* **`os` / `path` / `process` / `tty` / `url` / `zlib`**: Bounded host metadata, POSIX/Win32 lexical paths (`matches_glob`, `to_namespaced_path`), `exec_path`, env snapshot, `getBuiltinModule`, stdio, monotonic clock, `isatty`, hardened `file:` URL and IDNA handling (while `node:url`'s `URL` and `URLSearchParams` re-export the shared native Web platform constructors from `vaeljs-builtins`), and gzip/deflate/unzip/Brotli plus incremental streams and `crc32`.
 * **`worker_threads`**: Engine-neutral structured-clone wire codec IR (`WorkerValue` / `WorkerGraph`), bounded message queues, worker entry policy, and tree-wide `WorkerBudget` / `MAX_WORKER_DEPTH` slot guards.
 * **`NODE_COMPAT_FACTORY_SOURCE`**: Shared strict-ESM module factory embedded by both runtimes with zero `globalThis` leakage. Streaming `spawn` stdio, `process.env` snapshot forwarding, `process.getBuiltinModule`, `constants`, `v8`, and shared `worker_threads` live in this factory; the host adapters live in `vaeljs-core` and `vaeljs-lite-core`.
 

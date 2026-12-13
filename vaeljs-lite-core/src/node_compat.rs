@@ -81,8 +81,7 @@ use vaeljs_node_core::process::{
 };
 use vaeljs_node_core::tty::isatty as tty_isatty;
 use vaeljs_node_core::url::{
-    ParsedUrl, UrlComponent, domain_to_ascii, domain_to_unicode, file_url_to_path, parse_url,
-    path_to_file_url, update_url,
+    domain_to_ascii, domain_to_unicode, file_url_to_path, path_to_file_url,
 };
 use vaeljs_node_core::zlib::{
     ZlibStreamKind, ZlibStreamOptions, ZlibStreamTable, brotli_compress as zlib_brotli_compress,
@@ -102,7 +101,7 @@ use vaeljs_std::fetch::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::native::{freeze_native, make_coded_error, set_null_proto};
 use crate::native::{
-    own_array_element, throw_coded_error, with_uint8_array_bytes_mut,
+    own_array_element, throw_coded_error, throw_coded_type_error, with_uint8_array_bytes_mut,
     with_uint8_array_bytes_non_shared,
 };
 use crate::runtime::ProcessExitState;
@@ -1111,23 +1110,7 @@ pub(super) fn throw_with_code<'js>(
             Exception::throw_range(ctx, message)
         }
         (Some("RangeError"), None) => Exception::throw_range(ctx, message),
-        (Some("TypeError"), Some(code_str)) => {
-            let _ = Exception::throw_type(ctx, message);
-            if ctx.has_exception() {
-                let exc = ctx.catch();
-                if let Some(obj) = exc.as_object() {
-                    let _ = obj.prop(
-                        "code",
-                        Property::from(code_str)
-                            .writable()
-                            .enumerable()
-                            .configurable(),
-                    );
-                }
-                return ctx.throw(exc);
-            }
-            Exception::throw_type(ctx, message)
-        }
+        (Some("TypeError"), Some(code_str)) => throw_coded_type_error(ctx, code_str, message),
         (Some("TypeError"), None) => Exception::throw_type(ctx, message),
         (_, Some(code_str)) => throw_coded_error(ctx, None, code_str, message),
         (_, None) => Exception::throw_message(ctx, message),
@@ -1226,22 +1209,6 @@ fn parsed_path_to_js<'js>(ctx: &Ctx<'js>, p: ParsedPath) -> Result<Object<'js>> 
     obj.set("base", p.base)?;
     obj.set("ext", p.ext)?;
     obj.set("name", p.name)?;
-    Ok(obj)
-}
-
-fn parsed_url_to_js<'js>(ctx: &Ctx<'js>, u: ParsedUrl) -> Result<Object<'js>> {
-    let obj = Object::new(ctx.clone())?;
-    obj.set("href", u.href)?;
-    obj.set("origin", u.origin)?;
-    obj.set("protocol", u.protocol)?;
-    obj.set("username", u.username)?;
-    obj.set("password", u.password)?;
-    obj.set("host", u.host)?;
-    obj.set("hostname", u.hostname)?;
-    obj.set("port", u.port)?;
-    obj.set("pathname", u.pathname)?;
-    obj.set("search", u.search)?;
-    obj.set("hash", u.hash)?;
     Ok(obj)
 }
 
@@ -1760,43 +1727,20 @@ fn lite_bounded_url_string<'js>(
     value: &Value<'js>,
     field_name: &str,
     max_bytes: usize,
-    use_input_too_large_error: bool,
 ) -> Result<String> {
     match crate::native::js_string_to_bounded_utf8(ctx, value, max_bytes) {
         Ok(s) => Ok(s),
-        Err(crate::native::BoundedStringError::NotString) => {
-            if use_input_too_large_error {
-                Err(Exception::throw_type(
-                    ctx,
-                    &format!("{field_name} must be a string"),
-                ))
-            } else {
-                Err(throw_with_code(
-                    ctx,
-                    Some("TypeError"),
-                    Some("ERR_INVALID_URL"),
-                    &format!("{field_name} must be a string"),
-                ))
-            }
-        }
-        Err(crate::native::BoundedStringError::TooLarge) => {
-            if use_input_too_large_error {
-                Err(throw_core_error(
-                    ctx,
-                    NodeCoreError::InputTooLarge {
-                        limit: max_bytes,
-                        actual: None,
-                    },
-                ))
-            } else {
-                Err(throw_with_code(
-                    ctx,
-                    Some("TypeError"),
-                    Some("ERR_INVALID_URL"),
-                    &format!("URL input exceeds maximum length of {max_bytes} bytes"),
-                ))
-            }
-        }
+        Err(crate::native::BoundedStringError::NotString) => Err(Exception::throw_type(
+            ctx,
+            &format!("{field_name} must be a string"),
+        )),
+        Err(crate::native::BoundedStringError::TooLarge) => Err(throw_core_error(
+            ctx,
+            NodeCoreError::InputTooLarge {
+                limit: max_bytes,
+                actual: None,
+            },
+        )),
         Err(crate::native::BoundedStringError::Engine) => Err(Exception::throw_type(
             ctx,
             &format!("failed to read {field_name} string"),
@@ -1805,13 +1749,8 @@ fn lite_bounded_url_string<'js>(
 }
 
 fn host_url_file_to_path<'js>(ctx: Ctx<'js>, url_val: Value<'js>) -> Result<String> {
-    let url_str = lite_bounded_url_string(
-        &ctx,
-        &url_val,
-        "url",
-        vaeljs_node_core::url::MAX_URL_BYTES,
-        true,
-    )?;
+    let url_str =
+        lite_bounded_url_string(&ctx, &url_val, "url", vaeljs_node_core::url::MAX_URL_BYTES)?;
     file_url_to_path(&url_str)
         .map_err(|e| throw_core_error(&ctx, e))
         .and_then(|p| path_to_string(&ctx, p))
@@ -1823,77 +1762,8 @@ fn host_url_path_to_file<'js>(ctx: Ctx<'js>, path_val: Value<'js>) -> Result<Str
         &path_val,
         "path",
         vaeljs_node_core::url::MAX_URL_BYTES,
-        true,
     )?;
     path_to_file_url(&path_str).map_err(|e| throw_core_error(&ctx, e))
-}
-
-fn host_url_parse<'js>(
-    ctx: Ctx<'js>,
-    input_val: Value<'js>,
-    base_val: Opt<Value<'js>>,
-) -> Result<Object<'js>> {
-    let input = lite_bounded_url_string(
-        &ctx,
-        &input_val,
-        "input",
-        vaeljs_node_core::url::MAX_URL_BYTES,
-        false,
-    )?;
-    let base = match base_val.0 {
-        None => None,
-        Some(v) if v.is_null() || v.is_undefined() => None,
-        Some(v) => Some(lite_bounded_url_string(
-            &ctx,
-            &v,
-            "base",
-            vaeljs_node_core::url::MAX_URL_BYTES,
-            false,
-        )?),
-    };
-    let parsed = parse_url(&input, base.as_deref()).map_err(|e| {
-        throw_with_code(
-            &ctx,
-            Some("TypeError"),
-            Some("ERR_INVALID_URL"),
-            &e.to_string(),
-        )
-    })?;
-    parsed_url_to_js(&ctx, parsed)
-}
-
-fn host_url_update<'js>(
-    ctx: Ctx<'js>,
-    href_val: Value<'js>,
-    component_val: Value<'js>,
-    value_val: Value<'js>,
-) -> Result<Object<'js>> {
-    let href = lite_bounded_url_string(
-        &ctx,
-        &href_val,
-        "href",
-        vaeljs_node_core::url::MAX_URL_BYTES,
-        false,
-    )?;
-    let component = lite_bounded_url_string(&ctx, &component_val, "component", 64, false)?;
-    let value = lite_bounded_url_string(
-        &ctx,
-        &value_val,
-        "value",
-        vaeljs_node_core::url::MAX_URL_BYTES,
-        false,
-    )?;
-    let comp = UrlComponent::parse(&component)
-        .ok_or_else(|| Exception::throw_type(&ctx, "invalid URL component"))?;
-    let parsed = update_url(&href, comp, &value).map_err(|e| {
-        throw_with_code(
-            &ctx,
-            Some("TypeError"),
-            Some("ERR_INVALID_URL"),
-            &e.to_string(),
-        )
-    })?;
-    parsed_url_to_js(&ctx, parsed)
 }
 
 fn host_url_domain_to_ascii<'js>(ctx: Ctx<'js>, domain_val: Value<'js>) -> Result<String> {
@@ -1902,7 +1772,6 @@ fn host_url_domain_to_ascii<'js>(ctx: Ctx<'js>, domain_val: Value<'js>) -> Resul
         &domain_val,
         "domain",
         vaeljs_node_core::url::MAX_URL_BYTES,
-        true,
     )?;
     domain_to_ascii(&domain).map_err(|e| throw_core_error(&ctx, e))
 }
@@ -1913,7 +1782,6 @@ fn host_url_domain_to_unicode<'js>(ctx: Ctx<'js>, domain_val: Value<'js>) -> Res
         &domain_val,
         "domain",
         vaeljs_node_core::url::MAX_URL_BYTES,
-        true,
     )?;
     domain_to_unicode(&domain).map_err(|e| throw_core_error(&ctx, e))
 }
@@ -7501,8 +7369,6 @@ pub(super) fn install<'js>(
         "urlPathToFile",
         Function::new(ctx.clone(), host_url_path_to_file)?,
     )?;
-    host.set("urlParse", Function::new(ctx.clone(), host_url_parse)?)?;
-    host.set("urlUpdate", Function::new(ctx.clone(), host_url_update)?)?;
     host.set(
         "urlDomainToAscii",
         Function::new(ctx.clone(), host_url_domain_to_ascii)?,

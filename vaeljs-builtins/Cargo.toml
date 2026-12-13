@@ -87,6 +87,8 @@ test = []
 uuid = ["dep:getrandom", "dep:uuid"]
 # Shared ECMAScript Web stream and globals bootstrap sources.
 web-intrinsics = []
+# Shared WHATWG URL parser/updater core and ECMAScript `URL` / `URLSearchParams`.
+web-url = ["web-intrinsics", "dep:url"]
 
 [dependencies]
 # Operating-system CSPRNG for `uuid`; failures return a typed `Err`.
@@ -94,6 +96,8 @@ getrandom = { workspace = true, optional = true }
 # Unicode General_Category lookup for the `chars` classifier. Version 1.1.0
 # ships the Unicode 16.0 tables and has no dependencies of its own.
 unicode-general-category = { workspace = true, optional = true }
+# WHATWG URL parser/serializer backing native `URL` and `URLSearchParams`.
+url = { workspace = true, optional = true }
 # RFC 9562 UUID bit layout and formatting through `uuid::Builder` only.
 uuid = { workspace = true, optional = true }
 

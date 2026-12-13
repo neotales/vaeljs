@@ -5065,6 +5065,7 @@ dependencies = [
  "getrandom 0.4.4",
  "sha2",
  "unicode-general-category",
+ "url",
  "uuid",
 ]
 

@@ -1776,8 +1776,6 @@ impl Runtime {
         let node_compat = node_compat && !in_virtual_fs;
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         let allow_web_crypto = !blocked_builtins.iter().any(|name| name == "vael:crypto");
-        // This is only used where the native Web or Node compatibility installer is built.
-        #[cfg(any(not(target_arch = "wasm32"), feature = "node-compat"))]
         #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
         let allow_web_crypto = true;
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -2108,7 +2106,6 @@ impl Runtime {
                     &reactor,
                     worker_env,
                 )?;
-                #[cfg(not(target_arch = "wasm32"))]
                 if !cfg!(feature = "node-compat") || !node_compat {
                     crate::web_platform::install_native(&ctx, allow_web_crypto)?;
                 }
@@ -2218,6 +2215,16 @@ impl Runtime {
                 crate::intl_segmenter::install(&ctx)?;
                 install_prepare_stack_trace(&ctx, prepare_stack_trace)?;
                 callbacks.init_intrinsics(&ctx)?;
+                #[cfg(feature = "virtual-fs")]
+                {
+                    let state = ctx
+                        .userdata::<crate::vael::VaelState>()
+                        .ok_or(rquickjs::Error::Unknown)?;
+                    if state.in_virtual_fs {
+                        let module = crate::virtual_fs::object(&ctx)?;
+                        *state.virtual_fs_obj.borrow_mut() = Some(Persistent::save(&ctx, module));
+                    }
+                }
                 #[cfg(feature = "vael-fs")]
                 {
                     let state = ctx
@@ -5081,6 +5088,7 @@ for (const name of ["crypto", "Crypto", "CryptoKey", "SubtleCrypto"]) {{
     if (name in globalThis) throw new Error(`${{name}} escaped the blocklist`);
 }}
 if (typeof TextDecoder !== "function") throw new Error("text was blocked too");
+if (typeof URL !== "function" || typeof URLSearchParams !== "function") throw new Error("URL was blocked too");
 if (Vael.getBuiltInModule("vael:crypto") !== undefined)
     throw new Error("crypto registry escaped the blocklist");
 if (await import("vael:crypto").then(() => true, () => false))

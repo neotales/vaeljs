@@ -155,30 +155,6 @@ pub(super) struct VaelState {
     #[cfg(feature = "vael-crypto")]
     pub(super) crypto_async_budget: std::sync::Arc<crate::crypto::CryptoAsyncBudget>,
     /// Internal QuickJS class ID for `SharedArrayBuffer`, if available.
-    #[cfg(any(
-        not(target_arch = "wasm32"),
-        feature = "vael-archive",
-        feature = "vael-keepass",
-        feature = "vael-crypto",
-        feature = "vael-darwin",
-        feature = "vael-darwin-plist",
-        feature = "vael-exec",
-        feature = "vael-fetch",
-        feature = "vael-fs",
-        feature = "vael-ssh",
-        feature = "vael-win32",
-        feature = "vael-win32-pe",
-        feature = "node-compat",
-        feature = "virtual-fs",
-        all(
-            not(target_arch = "wasm32"),
-            any(
-                feature = "vael-linux",
-                feature = "vael-os",
-                feature = "vael-os-facades"
-            )
-        )
-    ))]
     pub(super) shared_array_buffer_class_id: Option<rquickjs::qjs::JSClassID>,
     /// The frozen public `vael:exec` object, when the feature is selected.
     #[cfg(feature = "vael-exec")]
@@ -279,30 +255,6 @@ pub(super) struct VaelState {
     /// `vael:fs`, and `vael:ssh` to read the live byte length of
     /// length-tracking resizable-`ArrayBuffer` `Uint8Array` views without
     /// consulting mutable prototype properties.
-    #[cfg(any(
-        not(target_arch = "wasm32"),
-        feature = "vael-archive",
-        feature = "vael-keepass",
-        feature = "vael-crypto",
-        feature = "vael-darwin",
-        feature = "vael-darwin-plist",
-        feature = "vael-exec",
-        feature = "vael-fetch",
-        feature = "vael-fs",
-        feature = "vael-ssh",
-        feature = "vael-win32",
-        feature = "vael-win32-pe",
-        feature = "node-compat",
-        feature = "virtual-fs",
-        all(
-            not(target_arch = "wasm32"),
-            any(
-                feature = "vael-linux",
-                feature = "vael-os",
-                feature = "vael-os-facades"
-            )
-        )
-    ))]
     pub(super) typed_array_byte_length: Option<Persistent<Function<'static>>>,
     /// The frozen public `vael:os` object, when the feature is selected.
     #[cfg(feature = "vael-os")]
@@ -670,30 +622,6 @@ pub(super) fn install<'js>(
     };
     #[cfg(feature = "vael-console")]
     let console: Option<Object<'js>> = Some(ctx.globals().get("console")?);
-    #[cfg(any(
-        not(target_arch = "wasm32"),
-        feature = "vael-archive",
-        feature = "vael-keepass",
-        feature = "vael-crypto",
-        feature = "vael-darwin",
-        feature = "vael-darwin-plist",
-        feature = "vael-exec",
-        feature = "vael-fetch",
-        feature = "vael-fs",
-        feature = "vael-ssh",
-        feature = "vael-win32",
-        feature = "vael-win32-pe",
-        feature = "node-compat",
-        feature = "virtual-fs",
-        all(
-            not(target_arch = "wasm32"),
-            any(
-                feature = "vael-linux",
-                feature = "vael-os",
-                feature = "vael-os-facades"
-            )
-        )
-    ))]
     let shared_array_buffer_class_id: Option<rquickjs::qjs::JSClassID> = {
         let sab_ctor: Value<'js> = ctx.globals().get("SharedArrayBuffer")?;
         if sab_ctor.is_function() {
@@ -711,30 +639,6 @@ pub(super) fn install<'js>(
     let exec_locks = Rc::new(RefCell::new(crate::exec::ExecLockTable::new()));
     #[cfg(feature = "vael-exec")]
     let exec_children = Rc::new(RefCell::new(crate::exec::ExecChildTable::new()));
-    #[cfg(any(
-        not(target_arch = "wasm32"),
-        feature = "vael-archive",
-        feature = "vael-keepass",
-        feature = "vael-crypto",
-        feature = "vael-darwin",
-        feature = "vael-darwin-plist",
-        feature = "vael-exec",
-        feature = "vael-fetch",
-        feature = "vael-fs",
-        feature = "vael-ssh",
-        feature = "vael-win32",
-        feature = "vael-win32-pe",
-        feature = "node-compat",
-        feature = "virtual-fs",
-        all(
-            not(target_arch = "wasm32"),
-            any(
-                feature = "vael-linux",
-                feature = "vael-os",
-                feature = "vael-os-facades"
-            )
-        )
-    ))]
     let typed_array_byte_length: Persistent<Function<'static>> = {
         let uint8_ctor: Object<'js> = ctx.globals().get("Uint8Array")?;
         let uint8_proto: Object<'js> = uint8_ctor.get("prototype")?;
@@ -870,30 +774,6 @@ pub(super) fn install<'js>(
         digest_table: RefCell::new(vaeljs_std::crypto::hash::DigestTable::default()),
         #[cfg(feature = "vael-crypto")]
         crypto_async_budget: std::sync::Arc::new(crate::crypto::CryptoAsyncBudget::default()),
-        #[cfg(any(
-            not(target_arch = "wasm32"),
-            feature = "vael-archive",
-            feature = "vael-keepass",
-            feature = "vael-crypto",
-            feature = "vael-darwin",
-            feature = "vael-darwin-plist",
-            feature = "vael-exec",
-            feature = "vael-fetch",
-            feature = "vael-fs",
-            feature = "vael-ssh",
-            feature = "vael-win32",
-            feature = "vael-win32-pe",
-            feature = "node-compat",
-            feature = "virtual-fs",
-            all(
-                not(target_arch = "wasm32"),
-                any(
-                    feature = "vael-linux",
-                    feature = "vael-os",
-                    feature = "vael-os-facades"
-                )
-            )
-        ))]
         shared_array_buffer_class_id,
         #[cfg(feature = "vael-exec")]
         exec: RefCell::new(None),
@@ -944,30 +824,6 @@ pub(super) fn install<'js>(
         #[cfg(feature = "virtual-fs")]
         virtual_fs_obj: RefCell::new(None),
         in_virtual_fs,
-        #[cfg(any(
-            not(target_arch = "wasm32"),
-            feature = "vael-archive",
-            feature = "vael-keepass",
-            feature = "vael-crypto",
-            feature = "vael-darwin",
-            feature = "vael-darwin-plist",
-            feature = "vael-exec",
-            feature = "vael-fetch",
-            feature = "vael-fs",
-            feature = "vael-ssh",
-            feature = "vael-win32",
-            feature = "vael-win32-pe",
-            feature = "node-compat",
-            feature = "virtual-fs",
-            all(
-                not(target_arch = "wasm32"),
-                any(
-                    feature = "vael-linux",
-                    feature = "vael-os",
-                    feature = "vael-os-facades"
-                )
-            )
-        ))]
         typed_array_byte_length: Some(typed_array_byte_length),
         #[cfg(feature = "vael-os")]
         os: RefCell::new(None),
@@ -1100,14 +956,6 @@ pub(super) fn install<'js>(
     )?;
     freeze(ctx, &vael)?;
     ctx.globals().prop("Vael", vael)?;
-    #[cfg(feature = "virtual-fs")]
-    if in_virtual_fs {
-        let module = crate::virtual_fs::object(ctx)?;
-        let state = ctx
-            .userdata::<VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        *state.virtual_fs_obj.borrow_mut() = Some(Persistent::save(ctx, module));
-    }
     Ok(())
 }
 

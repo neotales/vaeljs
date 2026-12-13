@@ -82,8 +82,7 @@ use vaeljs_node_core::process::{
     chdir, cwd, env_entries, env_get, exec_path, hrtime_nanos, pid, write_stderr, write_stdout,
 };
 use vaeljs_node_core::url::{
-    UrlComponent, domain_to_ascii, domain_to_unicode, file_url_to_path, parse_url,
-    path_to_file_url, update_url,
+    domain_to_ascii, domain_to_unicode, file_url_to_path, path_to_file_url,
 };
 use vaeljs_node_core::zlib::{
     ZlibStreamKind, ZlibStreamOptions, ZlibStreamTable, brotli_compress as zlib_brotli_compress,
@@ -1128,39 +1127,6 @@ struct ProcessInfoDto {
 }
 
 #[derive(Serialize)]
-struct ParsedUrlDto {
-    href: String,
-    origin: String,
-    protocol: String,
-    username: String,
-    password: String,
-    host: String,
-    hostname: String,
-    port: String,
-    pathname: String,
-    search: String,
-    hash: String,
-}
-
-impl From<vaeljs_node_core::url::ParsedUrl> for ParsedUrlDto {
-    fn from(u: vaeljs_node_core::url::ParsedUrl) -> Self {
-        Self {
-            href: u.href,
-            origin: u.origin,
-            protocol: u.protocol,
-            username: u.username,
-            password: u.password,
-            host: u.host,
-            hostname: u.hostname,
-            port: u.port,
-            pathname: u.pathname,
-            search: u.search,
-            hash: u.hash,
-        }
-    }
-}
-
-#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StatDto {
     is_file: bool,
@@ -1901,32 +1867,17 @@ fn v8_bounded_url_string<'s, 'i>(
     value: v8::Local<'s, v8::Value>,
     field_name: &str,
     max_bytes: usize,
-    use_input_too_large_error: bool,
 ) -> Result<String, NodeOpError> {
     let Ok(s) = v8::Local::<v8::String>::try_from(value) else {
-        return Err(if use_input_too_large_error {
-            NodeOpError::type_err(format!("{field_name} must be a string"))
-        } else {
-            NodeOpError::new(
-                "TypeError",
-                Some("ERR_INVALID_URL"),
-                format!("{field_name} must be a string"),
-            )
-        });
+        return Err(NodeOpError::type_err(format!(
+            "{field_name} must be a string"
+        )));
     };
     if s.length() > max_bytes || s.utf8_length(scope) > max_bytes {
-        return Err(if use_input_too_large_error {
-            NodeOpError::from_core(NodeCoreError::InputTooLarge {
-                limit: max_bytes,
-                actual: None,
-            })
-        } else {
-            NodeOpError::new(
-                "TypeError",
-                Some("ERR_INVALID_URL"),
-                format!("URL input exceeds maximum length of {max_bytes} bytes"),
-            )
-        });
+        return Err(NodeOpError::from_core(NodeCoreError::InputTooLarge {
+            limit: max_bytes,
+            actual: None,
+        }));
     }
     Ok(s.to_rust_string_lossy(scope))
 }
@@ -1937,13 +1888,8 @@ fn op_node_url_file_to_path<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     url_val: v8::Local<'s, v8::Value>,
 ) -> Result<String, NodeOpError> {
-    let url_str = v8_bounded_url_string(
-        scope,
-        url_val,
-        "url",
-        vaeljs_node_core::url::MAX_URL_BYTES,
-        true,
-    )?;
+    let url_str =
+        v8_bounded_url_string(scope, url_val, "url", vaeljs_node_core::url::MAX_URL_BYTES)?;
     file_url_to_path(&url_str)
         .map_err(NodeOpError::from_core)
         .and_then(path_to_string)
@@ -1960,69 +1906,8 @@ fn op_node_url_path_to_file<'s, 'i>(
         path_val,
         "path",
         vaeljs_node_core::url::MAX_URL_BYTES,
-        true,
     )?;
     path_to_file_url(&path_str).map_err(NodeOpError::from_core)
-}
-
-#[op2]
-#[serde]
-fn op_node_url_parse<'s, 'i>(
-    scope: &mut v8::PinScope<'s, 'i>,
-    input_val: v8::Local<'s, v8::Value>,
-    base_val: v8::Local<'s, v8::Value>,
-) -> Result<ParsedUrlDto, NodeOpError> {
-    let input = v8_bounded_url_string(
-        scope,
-        input_val,
-        "input",
-        vaeljs_node_core::url::MAX_URL_BYTES,
-        false,
-    )?;
-    let base = if base_val.is_null_or_undefined() {
-        None
-    } else {
-        Some(v8_bounded_url_string(
-            scope,
-            base_val,
-            "base",
-            vaeljs_node_core::url::MAX_URL_BYTES,
-            false,
-        )?)
-    };
-    parse_url(&input, base.as_deref())
-        .map(ParsedUrlDto::from)
-        .map_err(|err| NodeOpError::new("TypeError", Some("ERR_INVALID_URL"), err.to_string()))
-}
-
-#[op2]
-#[serde]
-fn op_node_url_update<'s, 'i>(
-    scope: &mut v8::PinScope<'s, 'i>,
-    href_val: v8::Local<'s, v8::Value>,
-    component_val: v8::Local<'s, v8::Value>,
-    value_val: v8::Local<'s, v8::Value>,
-) -> Result<ParsedUrlDto, NodeOpError> {
-    let href = v8_bounded_url_string(
-        scope,
-        href_val,
-        "href",
-        vaeljs_node_core::url::MAX_URL_BYTES,
-        false,
-    )?;
-    let component = v8_bounded_url_string(scope, component_val, "component", 64, false)?;
-    let value = v8_bounded_url_string(
-        scope,
-        value_val,
-        "value",
-        vaeljs_node_core::url::MAX_URL_BYTES,
-        false,
-    )?;
-    let comp = UrlComponent::parse(&component)
-        .ok_or_else(|| NodeOpError::type_err("invalid URL component"))?;
-    update_url(&href, comp, &value)
-        .map(ParsedUrlDto::from)
-        .map_err(|err| NodeOpError::new("TypeError", Some("ERR_INVALID_URL"), err.to_string()))
 }
 
 #[op2]
@@ -2036,7 +1921,6 @@ fn op_node_url_domain_to_ascii<'s, 'i>(
         domain_val,
         "domain",
         vaeljs_node_core::url::MAX_URL_BYTES,
-        true,
     )?;
     domain_to_ascii(&domain).map_err(NodeOpError::from_core)
 }
@@ -2052,7 +1936,6 @@ fn op_node_url_domain_to_unicode<'s, 'i>(
         domain_val,
         "domain",
         vaeljs_node_core::url::MAX_URL_BYTES,
-        true,
     )?;
     domain_to_unicode(&domain).map_err(NodeOpError::from_core)
 }
@@ -5409,8 +5292,6 @@ deno_core::extension!(
         op_node_buffer_is_ascii,
         op_node_url_file_to_path,
         op_node_url_path_to_file,
-        op_node_url_parse,
-        op_node_url_update,
         op_node_url_domain_to_ascii,
         op_node_url_domain_to_unicode,
         op_node_fs_read_file_sync,
@@ -6894,8 +6775,6 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         bufferIsAscii: ops.op_node_buffer_is_ascii,
         urlFileToPath: ops.op_node_url_file_to_path,
         urlPathToFile: ops.op_node_url_path_to_file,
-        urlParse: ops.op_node_url_parse,
-        urlUpdate: ops.op_node_url_update,
         urlDomainToAscii: ops.op_node_url_domain_to_ascii,
         urlDomainToUnicode: ops.op_node_url_domain_to_unicode,
         fsIsNpmPath: ops.op_node_fs_is_npm_path,

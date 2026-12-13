@@ -9,7 +9,7 @@ By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0cr
 - **Erasable TypeScript out of the box:** Run `.ts`, `.mts`, `.vts`, `.js`, `.mjs`, and `.vjs` directly without a build step (`enum`, `namespace`, and transforms are rejected; no type-checking).
 - **Explicit `vael:*` standard library:** Canonical specifiers (`vael:http`, `vael:db`, `vael:template`, `vael:fs`, `vael:ssh`, `vael:crypto`, `vael:age`, `vael:cron`, `vael:env`, `vael:dotenv`, `vael:html`, `vael:test`, and platform `vael:os/*`, `vael:win32/*`, `vael:unix/*`, `vael:linux/*`, `vael:darwin/*`, `vael:freebsd/*`).
 - **Zero-`node_modules` `npm:`, remote & `vael.jsonc`:** Content-verified CAS cache, `vael.lock` v2, `.npmrc` scoped auth (`${ENV_VAR}`), `jsr:` / `gh:` / `https:` imports, `vael.jsonc` workspaces, and no automatic lifecycle scripts.
-- **Default Web/WinterCG globals & opt-outable `node:*` compatibility:** Native `TextEncoder`, `TextDecoder`, and a WebCrypto subset work without Node compatibility. The default Node-compatibility profile adds 50 `node:*` modules in `vjs` and 49 in `vjs-lite` (47 without Lite's `timers` Cargo feature), extended WebCrypto, Web Streams, `fetch`, timers, and other WinterCG globals. Global `fetch()` permits loopback/private endpoints (unlike SSRF-hardened `vael:fetch`). Node-specific globals (`global`, `process`, `Buffer`, `setImmediate`, `clearImmediate`) are off by default. Enable them with `compat.nodeGlobals` in `vael.jsonc`, `VAELJS_NODE_GLOBALS`, or `--node-globals`; `--no-node-globals` overrides project and environment settings, and `--no-node-compat` disables them.
+- **Default Web/WinterCG globals & opt-outable `node:*` compatibility:** Native `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, and a WebCrypto subset work without Node compatibility (including on `wasm32`). The default Node-compatibility profile adds 50 `node:*` modules in `vjs` and 49 in `vjs-lite` (47 without Lite's `timers` Cargo feature), extended WebCrypto, Web Streams, `fetch`, timers, and other WinterCG globals. Global `fetch()` permits loopback/private endpoints (unlike SSRF-hardened `vael:fetch`). Node-specific globals (`global`, `process`, `Buffer`, `setImmediate`, `clearImmediate`) are off by default. Enable them with `compat.nodeGlobals` in `vael.jsonc`, `VAELJS_NODE_GLOBALS`, or `--node-globals`; `--no-node-globals` overrides project and environment settings, and `--no-node-compat` disables them.
 - **Go-style frameworkless web apps:** Immutable `(req, ctx) => Response` handlers over `vael:http` `ServeMux`, SQLite via `vael:db`, and XSS-safe `vael:template`.
 
 ## Install
@@ -85,7 +85,7 @@ individual keys, including `nodeCompat`. CLI flags such as `--no-npm-cjs` take
 precedence; `VAELJS_NODE_GLOBALS` also overrides the manifest's `nodeGlobals`.
 `--no-config` skips project defaults. Disabling Node compatibility disables
 `node:*` modules, Node globals, npm CommonJS, and the additional WinterCG
-globals. The native text codecs and WebCrypto subset stay available. The subset
+globals. The native text codecs, WHATWG `URL`/`URLSearchParams`, and WebCrypto subset stay available. The subset
 provides random values, UUIDs, SHA-2 digests, and raw HMAC import, sign, and
 verify. HMAC accepts SHA-1 for legacy interoperability only, not for plain
 digests or HMAC JWK keys. Native Lite needs either the `vael-crypto` or
