@@ -253,7 +253,7 @@ Jobs:
   - Verifies `eng/size/toolchain` matches `RUST_TOOLCHAIN` (`1.100.0`).
   - Runs `cargo fmt --all -- --check`, `python3 eng/version-consistency.py --verify`,
     `python3 eng/package-preflight.py --self-test`, and `python3 eng/package-preflight.py`
-    (dry-run preflight classifier across all 15 crates).
+    (dry-run preflight classifier across all 16 crates).
 - **version (`if: startsWith(github.ref, 'refs/tags/v')`, `ubuntu-24.04`)**:
   - Verifies annotated tag (`git cat-file -t == tag`), branch ancestry on
     `origin/dev` or `origin/main`, `python3 eng/version-consistency.py --verify`,

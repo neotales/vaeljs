@@ -178,11 +178,36 @@ declare module "node:process" {
    */
   export const version: string;
   /**
-   * Runtime component version map (includes `node` and engine keys such as `vjs`/`v8` or `vaeljs`/`quickjs`).
+   * Runtime component version map.
+   *
+   * `node` and `vjs` are always present. V8 builds add `v8`; Lite builds add
+   * `quickjs`. `napi` is present only when native addons are authorized for
+   * this runtime (`--allow-native`); it is absent by default, on builds without
+   * the `native-addons` feature, and inside `node:worker_threads`.
    *
    * @since 0.0.0-alpha.0
    */
-  export const versions: Readonly<Record<string, string>>;
+  export interface ProcessVersions {
+    /** Node-API bridge version, only while native addons are authorized. */
+    napi?: string;
+    /** Node-compatibility version. */
+    node: string;
+    /** VaelJS version. */
+    vjs: string;
+    /** V8 version on the `vjs` runtime. */
+    v8?: string;
+    /** QuickJS version on the `vjs-lite` runtime. */
+    quickjs?: string;
+    [key: string]: string | undefined;
+  }
+
+  /**
+   * Runtime component version map (includes `node` and engine keys such as
+   * `vjs`/`v8` or `vaeljs`/`quickjs`).
+   *
+   * @since 0.0.0-alpha.0
+   */
+  export const versions: Readonly<ProcessVersions>;
   /**
    * Runtime capability flags mirroring Node's `process.features`.
    *
@@ -547,7 +572,7 @@ declare module "node:process" {
     setSourceMapsEnabled: typeof setSourceMapsEnabled;
     /** Emit a process warning event and write formatted warning output to `stderr`. @since 0.0.0-alpha.14 */
     emitWarning: typeof emitWarning;
-    /** Load a trusted native addon into `module.exports`. Only available on V8 builds compiled with the opt-in `native-addons` feature and `--allow-native`; otherwise throws `ERR_NATIVE_NOT_BUILT` (V8) or `ERR_NATIVE_UNSUPPORTED_ENGINE` (Lite). @since 0.0.0-alpha.16 */
+    /** Load a trusted native addon into `module.exports`. Only available on V8 builds compiled with the opt-in `native-addons` feature and `--allow-native`; otherwise throws `ERR_NATIVE_NOT_BUILT` (V8) or `ERR_NATIVE_UNSUPPORTED_ENGINE` (Lite). @since 0.0.0-alpha.17 */
     dlopen: typeof dlopen;
   }
 
@@ -874,7 +899,8 @@ declare module "node:process" {
    * `ERR_NATIVE_UNSUPPORTED_ENGINE`. Native addons run with full process
    * authority and must never be loaded from untrusted code.
    *
-   * @param module Module object whose `exports` the addon initializes.
+   * @param module Module object (or a `new Module()` record) whose `exports`
+   * the addon initializes.
    * @param filename Local addon filename.
    * @param flags Unsupported; passing flags throws `ERR_INVALID_ARG_VALUE`.
    * @throws {Error} `ERR_NATIVE_NOT_BUILT` without the `native-addons` feature, `ERR_NATIVE_DENIED` without `--allow-native`, or `ERR_NATIVE_UNSUPPORTED_ENGINE` on Lite.
@@ -885,9 +911,10 @@ declare module "node:process" {
    * const mod = { exports: {} };
    * process.dlopen(mod, "./addon.node");
    * ```
+   * @since 0.0.0-alpha.17
    */
   export function dlopen(
-    module: { exports: Record<string, unknown> },
+    module: { exports: unknown },
     filename: string,
     flags?: number,
   ): void;

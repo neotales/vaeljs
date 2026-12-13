@@ -17,17 +17,25 @@ use std::{
     sync::{LazyLock, OnceLock},
 };
 use value::napi_value;
+#[macro_use]
+mod util;
 mod async_work;
 mod function;
 mod js_native_api;
 mod node_api;
 mod scopes;
 mod tsfn;
-mod util;
 mod value;
 
 /// Experimental ABI floor; this is not a claim of full Node.js conformance.
-pub const ABI_VERSION: u32 = 1;
+pub(crate) const ABI_VERSION: u32 = 1;
+
+/// The Node-API version string reported by `process.versions.napi`.
+///
+/// `"1"` is the highest ABI version this bridge implements. VaelJS exposes it
+/// only while native addons are authorized (`--allow-native` /
+/// `RuntimeOptions::with_allow_native(true)`); it is absent otherwise and in
+/// `node:worker_threads` runtimes.
 pub const ABI_VERSION_STR: &str = "1";
 
 macro_rules! exports {
@@ -45,44 +53,45 @@ macro_rules! exports {
     }
 }
 include!("../exports.in");
-pub type napi_status = i32;
-pub type napi_env = *mut c_void;
-pub type napi_callback_info = *mut c_void;
-pub type napi_deferred = *mut c_void;
-pub type napi_ref = *mut c_void;
-pub type napi_threadsafe_function = *mut c_void;
-pub type napi_handle_scope = *mut c_void;
-pub type napi_callback_scope = *mut c_void;
-pub type napi_escapable_handle_scope = *mut c_void;
-pub type napi_async_work = *mut c_void;
-pub type napi_async_context = *mut c_void;
+pub(crate) type napi_status = i32;
+pub(crate) type napi_env = *mut c_void;
+pub(crate) type napi_callback_info = *mut c_void;
+pub(crate) type napi_deferred = *mut c_void;
+pub(crate) type napi_ref = *mut c_void;
+pub(crate) type napi_threadsafe_function = *mut c_void;
+pub(crate) type napi_handle_scope = *mut c_void;
+pub(crate) type napi_callback_scope = *mut c_void;
+pub(crate) type napi_escapable_handle_scope = *mut c_void;
+pub(crate) type napi_async_work = *mut c_void;
+pub(crate) type napi_async_context = *mut c_void;
 
-pub const napi_ok: napi_status = 0;
-pub const napi_invalid_arg: napi_status = 1;
-pub const napi_object_expected: napi_status = 2;
-pub const napi_string_expected: napi_status = 3;
-pub const napi_name_expected: napi_status = 4;
-pub const napi_function_expected: napi_status = 5;
-pub const napi_number_expected: napi_status = 6;
-pub const napi_boolean_expected: napi_status = 7;
-pub const napi_array_expected: napi_status = 8;
-pub const napi_generic_failure: napi_status = 9;
-pub const napi_pending_exception: napi_status = 10;
-pub const napi_cancelled: napi_status = 11;
-pub const napi_escape_called_twice: napi_status = 12;
-pub const napi_handle_scope_mismatch: napi_status = 13;
-pub const napi_callback_scope_mismatch: napi_status = 14;
-pub const napi_queue_full: napi_status = 15;
-pub const napi_closing: napi_status = 16;
-pub const napi_bigint_expected: napi_status = 17;
-pub const napi_date_expected: napi_status = 18;
-pub const napi_arraybuffer_expected: napi_status = 19;
-pub const napi_detachable_arraybuffer_expected: napi_status = 20;
-pub const napi_would_deadlock: napi_status = 21;
-pub const napi_no_external_buffers_allowed: napi_status = 22;
-pub const napi_cannot_run_js: napi_status = 23;
+pub(crate) const napi_ok: napi_status = 0;
+pub(crate) const napi_invalid_arg: napi_status = 1;
+pub(crate) const napi_object_expected: napi_status = 2;
+pub(crate) const napi_string_expected: napi_status = 3;
+pub(crate) const napi_name_expected: napi_status = 4;
+pub(crate) const napi_function_expected: napi_status = 5;
+pub(crate) const napi_number_expected: napi_status = 6;
+pub(crate) const napi_boolean_expected: napi_status = 7;
+pub(crate) const napi_array_expected: napi_status = 8;
+pub(crate) const napi_generic_failure: napi_status = 9;
+pub(crate) const napi_pending_exception: napi_status = 10;
+pub(crate) const napi_cancelled: napi_status = 11;
+pub(crate) const napi_escape_called_twice: napi_status = 12;
+pub(crate) const napi_handle_scope_mismatch: napi_status = 13;
+pub(crate) const napi_callback_scope_mismatch: napi_status = 14;
+pub(crate) const napi_queue_full: napi_status = 15;
+pub(crate) const napi_closing: napi_status = 16;
+pub(crate) const napi_bigint_expected: napi_status = 17;
+pub(crate) const napi_date_expected: napi_status = 18;
+pub(crate) const napi_arraybuffer_expected: napi_status = 19;
+pub(crate) const napi_detachable_arraybuffer_expected: napi_status = 20;
+pub(crate) const napi_would_deadlock: napi_status = 21;
+#[allow(dead_code, reason = "part of the Node-API ABI surface")]
+pub(crate) const napi_no_external_buffers_allowed: napi_status = 22;
+pub(crate) const napi_cannot_run_js: napi_status = 23;
 
-pub static ERROR_MESSAGES: &[&CStr] = &[
+pub(crate) static ERROR_MESSAGES: &[&CStr] = &[
     c"",
     c"Invalid argument",
     c"An object was expected",
@@ -109,11 +118,11 @@ pub static ERROR_MESSAGES: &[&CStr] = &[
     c"Cannot run JavaScript",
 ];
 
-pub const NAPI_AUTO_LENGTH: usize = usize::MAX;
+pub(crate) const NAPI_AUTO_LENGTH: usize = usize::MAX;
 
 /// `nm_version` value used by Node-API (N-API) modules. Legacy V8/nan addons
 /// registered via `node_module_register` use `NODE_MODULE_VERSION` instead.
-pub const NAPI_MODULE_VERSION: i32 = 1;
+pub(crate) const NAPI_MODULE_VERSION: i32 = 1;
 
 thread_local! {
     // LoadLibrary initializers can call napi_module_register under the loader
@@ -134,146 +143,153 @@ type napi_addon_register_func =
 
 #[repr(C)]
 #[derive(Clone)]
-pub struct NapiModule {
-    pub nm_version: i32,
-    pub nm_flags: u32,
+pub(crate) struct NapiModule {
+    pub(crate) nm_version: i32,
+    pub(crate) nm_flags: u32,
     nm_filename: *const c_char,
-    pub nm_register_func: Option<napi_addon_register_func>,
+    pub(crate) nm_register_func: Option<napi_addon_register_func>,
     nm_modname: *const c_char,
     nm_priv: *mut c_void,
     reserved: [*mut c_void; 4],
 }
 
-pub type napi_valuetype = i32;
+pub(crate) type napi_valuetype = i32;
 
-pub const napi_undefined: napi_valuetype = 0;
-pub const napi_null: napi_valuetype = 1;
-pub const napi_boolean: napi_valuetype = 2;
-pub const napi_number: napi_valuetype = 3;
-pub const napi_string: napi_valuetype = 4;
-pub const napi_symbol: napi_valuetype = 5;
-pub const napi_object: napi_valuetype = 6;
-pub const napi_function: napi_valuetype = 7;
-pub const napi_external: napi_valuetype = 8;
-pub const napi_bigint: napi_valuetype = 9;
+pub(crate) const napi_undefined: napi_valuetype = 0;
+pub(crate) const napi_null: napi_valuetype = 1;
+pub(crate) const napi_boolean: napi_valuetype = 2;
+pub(crate) const napi_number: napi_valuetype = 3;
+pub(crate) const napi_string: napi_valuetype = 4;
+pub(crate) const napi_symbol: napi_valuetype = 5;
+pub(crate) const napi_object: napi_valuetype = 6;
+pub(crate) const napi_function: napi_valuetype = 7;
+pub(crate) const napi_external: napi_valuetype = 8;
+pub(crate) const napi_bigint: napi_valuetype = 9;
 
-pub type napi_threadsafe_function_release_mode = i32;
+pub(crate) type napi_threadsafe_function_release_mode = i32;
 
-pub const napi_tsfn_release: napi_threadsafe_function_release_mode = 0;
-pub const napi_tsfn_abort: napi_threadsafe_function_release_mode = 1;
+#[allow(dead_code, reason = "part of the Node-API ABI surface")]
+pub(crate) const napi_tsfn_release: napi_threadsafe_function_release_mode = 0;
+pub(crate) const napi_tsfn_abort: napi_threadsafe_function_release_mode = 1;
 
-pub type napi_threadsafe_function_call_mode = i32;
+pub(crate) type napi_threadsafe_function_call_mode = i32;
 
-pub const napi_tsfn_nonblocking: napi_threadsafe_function_call_mode = 0;
-pub const napi_tsfn_blocking: napi_threadsafe_function_call_mode = 1;
+#[allow(dead_code, reason = "part of the Node-API ABI surface")]
+pub(crate) const napi_tsfn_nonblocking: napi_threadsafe_function_call_mode = 0;
+pub(crate) const napi_tsfn_blocking: napi_threadsafe_function_call_mode = 1;
 
-pub type napi_key_collection_mode = i32;
+pub(crate) type napi_key_collection_mode = i32;
 
-pub const napi_key_include_prototypes: napi_key_collection_mode = 0;
-pub const napi_key_own_only: napi_key_collection_mode = 1;
+pub(crate) const napi_key_include_prototypes: napi_key_collection_mode = 0;
+pub(crate) const napi_key_own_only: napi_key_collection_mode = 1;
 
-pub type napi_key_filter = i32;
+pub(crate) type napi_key_filter = i32;
 
-pub const napi_key_all_properties: napi_key_filter = 0;
-pub const napi_key_writable: napi_key_filter = 1;
-pub const napi_key_enumerable: napi_key_filter = 1 << 1;
-pub const napi_key_configurable: napi_key_filter = 1 << 2;
-pub const napi_key_skip_strings: napi_key_filter = 1 << 3;
-pub const napi_key_skip_symbols: napi_key_filter = 1 << 4;
+#[allow(dead_code, reason = "part of the Node-API ABI surface")]
+pub(crate) const napi_key_all_properties: napi_key_filter = 0;
+pub(crate) const napi_key_writable: napi_key_filter = 1;
+pub(crate) const napi_key_enumerable: napi_key_filter = 1 << 1;
+pub(crate) const napi_key_configurable: napi_key_filter = 1 << 2;
+pub(crate) const napi_key_skip_strings: napi_key_filter = 1 << 3;
+pub(crate) const napi_key_skip_symbols: napi_key_filter = 1 << 4;
 
-pub type napi_key_conversion = i32;
+pub(crate) type napi_key_conversion = i32;
 
-pub const napi_key_keep_numbers: napi_key_conversion = 0;
-pub const napi_key_numbers_to_strings: napi_key_conversion = 1;
+pub(crate) const napi_key_keep_numbers: napi_key_conversion = 0;
+pub(crate) const napi_key_numbers_to_strings: napi_key_conversion = 1;
 
-pub type napi_typedarray_type = i32;
+pub(crate) type napi_typedarray_type = i32;
 
-pub const napi_int8_array: napi_typedarray_type = 0;
-pub const napi_uint8_array: napi_typedarray_type = 1;
-pub const napi_uint8_clamped_array: napi_typedarray_type = 2;
-pub const napi_int16_array: napi_typedarray_type = 3;
-pub const napi_uint16_array: napi_typedarray_type = 4;
-pub const napi_int32_array: napi_typedarray_type = 5;
-pub const napi_uint32_array: napi_typedarray_type = 6;
-pub const napi_float32_array: napi_typedarray_type = 7;
-pub const napi_float64_array: napi_typedarray_type = 8;
-pub const napi_bigint64_array: napi_typedarray_type = 9;
-pub const napi_biguint64_array: napi_typedarray_type = 10;
-pub const napi_float16_array: napi_typedarray_type = 11;
+pub(crate) const napi_int8_array: napi_typedarray_type = 0;
+pub(crate) const napi_uint8_array: napi_typedarray_type = 1;
+pub(crate) const napi_uint8_clamped_array: napi_typedarray_type = 2;
+pub(crate) const napi_int16_array: napi_typedarray_type = 3;
+pub(crate) const napi_uint16_array: napi_typedarray_type = 4;
+pub(crate) const napi_int32_array: napi_typedarray_type = 5;
+pub(crate) const napi_uint32_array: napi_typedarray_type = 6;
+pub(crate) const napi_float32_array: napi_typedarray_type = 7;
+pub(crate) const napi_float64_array: napi_typedarray_type = 8;
+pub(crate) const napi_bigint64_array: napi_typedarray_type = 9;
+pub(crate) const napi_biguint64_array: napi_typedarray_type = 10;
+pub(crate) const napi_float16_array: napi_typedarray_type = 11;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq)]
-pub struct napi_type_tag {
-    pub lower: u64,
-    pub upper: u64,
+pub(crate) struct napi_type_tag {
+    pub(crate) lower: u64,
+    pub(crate) upper: u64,
 }
 
-pub type napi_callback =
+pub(crate) type napi_callback =
     unsafe extern "C" fn(env: napi_env, info: napi_callback_info) -> napi_value<'static>;
 
-pub type napi_finalize =
+pub(crate) type napi_finalize =
     unsafe extern "C" fn(env: napi_env, data: *mut c_void, finalize_hint: *mut c_void);
 
-pub type napi_async_execute_callback = unsafe extern "C" fn(env: napi_env, data: *mut c_void);
+pub(crate) type napi_async_execute_callback =
+    unsafe extern "C" fn(env: napi_env, data: *mut c_void);
 
-pub type napi_async_complete_callback =
+pub(crate) type napi_async_complete_callback =
     unsafe extern "C" fn(env: napi_env, status: napi_status, data: *mut c_void);
 
-pub type napi_threadsafe_function_call_js = unsafe extern "C" fn(
+pub(crate) type napi_threadsafe_function_call_js = unsafe extern "C" fn(
     env: napi_env,
     js_callback: napi_value,
     context: *mut c_void,
     data: *mut c_void,
 );
 
-pub type napi_cleanup_hook = unsafe extern "C" fn(data: *mut c_void);
+pub(crate) type napi_cleanup_hook = unsafe extern "C" fn(data: *mut c_void);
 
-pub type napi_property_attributes = i32;
+pub(crate) type napi_property_attributes = i32;
 
-pub const napi_default: napi_property_attributes = 0;
-pub const napi_writable: napi_property_attributes = 1 << 0;
-pub const napi_enumerable: napi_property_attributes = 1 << 1;
-pub const napi_configurable: napi_property_attributes = 1 << 2;
-pub const napi_static: napi_property_attributes = 1 << 10;
-pub const napi_default_method: napi_property_attributes = napi_writable | napi_configurable;
-pub const napi_default_jsproperty: napi_property_attributes =
+#[allow(dead_code, reason = "part of the Node-API ABI surface")]
+pub(crate) const napi_default: napi_property_attributes = 0;
+pub(crate) const napi_writable: napi_property_attributes = 1 << 0;
+pub(crate) const napi_enumerable: napi_property_attributes = 1 << 1;
+pub(crate) const napi_configurable: napi_property_attributes = 1 << 2;
+pub(crate) const napi_static: napi_property_attributes = 1 << 10;
+#[allow(dead_code, reason = "part of the Node-API ABI surface")]
+pub(crate) const napi_default_method: napi_property_attributes = napi_writable | napi_configurable;
+#[allow(dead_code, reason = "part of the Node-API ABI surface")]
+pub(crate) const napi_default_jsproperty: napi_property_attributes =
     napi_enumerable | napi_configurable | napi_writable;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
-pub struct napi_property_descriptor<'a> {
-    pub utf8name: *const c_char,
-    pub name: napi_value<'a>,
-    pub method: Option<napi_callback>,
-    pub getter: Option<napi_callback>,
-    pub setter: Option<napi_callback>,
-    pub value: napi_value<'a>,
-    pub attributes: napi_property_attributes,
-    pub data: *mut c_void,
+pub(crate) struct napi_property_descriptor<'a> {
+    pub(crate) utf8name: *const c_char,
+    pub(crate) name: napi_value<'a>,
+    pub(crate) method: Option<napi_callback>,
+    pub(crate) getter: Option<napi_callback>,
+    pub(crate) setter: Option<napi_callback>,
+    pub(crate) value: napi_value<'a>,
+    pub(crate) attributes: napi_property_attributes,
+    pub(crate) data: *mut c_void,
 }
 
 #[repr(C)]
 #[derive(Debug)]
-pub struct napi_extended_error_info {
-    pub error_message: *const c_char,
-    pub engine_reserved: *mut c_void,
-    pub engine_error_code: i32,
-    pub error_code: Cell<napi_status>,
+pub(crate) struct napi_extended_error_info {
+    pub(crate) error_message: *const c_char,
+    pub(crate) engine_reserved: *mut c_void,
+    pub(crate) engine_error_code: i32,
+    pub(crate) error_code: Cell<napi_status>,
 }
 
 #[repr(C)]
 #[derive(Debug)]
-pub struct napi_node_version {
-    pub major: u32,
-    pub minor: u32,
-    pub patch: u32,
-    pub release: *const c_char,
+pub(crate) struct napi_node_version {
+    pub(crate) major: u32,
+    pub(crate) minor: u32,
+    pub(crate) patch: u32,
+    pub(crate) release: *const c_char,
 }
 
 /// A pending NAPI finalizer callback to be called at environment shutdown.
 /// This matches Node.js's behavior of tracking references with finalize
 /// callbacks and calling them during `napi_env::DeleteMe()`.
-pub struct PendingNapiFinalizer {
+pub(crate) struct PendingNapiFinalizer {
     /// Unique identity of this registration. Finalizers must be deregistered by
     /// id, never by `data`: several live registrations can share the same `data`
     /// pointer (addons routinely pass a null or repeated `native_object`), and
@@ -283,20 +299,20 @@ pub struct PendingNapiFinalizer {
     /// `None` for entries in `RefTracker::gc_ready`: those were already
     /// deregistered by id when the GC handed them over, and are only waiting for
     /// a JS-safe point to run, so nothing can look them up again.
-    pub id: Option<NapiFinalizerId>,
-    pub env: napi_env,
-    pub cb: napi_finalize,
-    pub data: *mut c_void,
-    pub hint: *mut c_void,
+    pub(crate) id: Option<NapiFinalizerId>,
+    pub(crate) env: napi_env,
+    pub(crate) cb: napi_finalize,
+    pub(crate) data: *mut c_void,
+    pub(crate) hint: *mut c_void,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NapiFinalizerId(u64);
+pub(crate) struct NapiFinalizerId(u64);
 
 /// Tracked finalizer callbacks that should be called at shutdown.
 /// Matches Node.js `finalizing_reflist` / `reflist` behavior.
 #[derive(Default)]
-pub struct RefTracker {
+pub(crate) struct RefTracker {
     next_id: u64,
     pending: Vec<PendingNapiFinalizer>,
     /// Finalizers whose objects have already been collected by the GC and are
@@ -312,14 +328,21 @@ pub struct RefTracker {
 }
 
 impl RefTracker {
-    /// Removes and returns all finalizers still owed at environment teardown:
-    /// GC-collected finalizers that never got a chance to drain, plus
-    /// finalizers for objects that were never collected.
-    pub fn take_pending(&mut self) -> Vec<PendingNapiFinalizer> {
-        self.drain_requested = false;
-        let mut all = std::mem::take(&mut self.gc_ready);
-        all.append(&mut self.pending);
-        all
+    /// Removes and returns one finalizer still owed at environment teardown,
+    /// preferring GC-collected entries.
+    ///
+    /// Teardown must pop one at a time rather than drain the whole tracker up
+    /// front: an earlier finalizer may still call `napi_delete_reference` on a
+    /// sibling, and `remove` can only unlink entries that remain in `pending`.
+    /// Batch-draining would let a freed sibling be finalized a second time.
+    pub(crate) fn pop_pending(&mut self) -> Option<PendingNapiFinalizer> {
+        if let Some(finalizer) = self.gc_ready.pop() {
+            if self.gc_ready.is_empty() {
+                self.drain_requested = false;
+            }
+            return Some(finalizer);
+        }
+        self.pending.pop()
     }
 
     /// Queues a GC-collected finalizer to run at the next JS-safe point,
@@ -375,39 +398,46 @@ impl RefTracker {
     }
 }
 
-pub struct NapiState {
+pub(crate) struct NapiState {
     allowed: bool,
     closing: bool,
+    /// Directory that confines [`op_vael_native_open`] paths when the CLI (or
+    /// an embedder) opts into a local CommonJS root. `None` keeps the older
+    /// trusted-path behavior for embedders that grant bare native access.
+    local_cjs_root: Option<PathBuf>,
     // Thread safe functions.
-    pub ref_tracker: Rc<RefCell<RefTracker>>,
-    pub env_ptrs: Vec<*mut Env>,
+    pub(crate) ref_tracker: Rc<RefCell<RefTracker>>,
+    pub(crate) env_ptrs: Vec<*mut Env>,
     /// Per-isolate V8 Private key for napi_wrap/napi_unwrap.
     /// Node.js stores this per-isolate so that objects wrapped by one addon
     /// can be unwrapped by another. Lazily initialized on first addon load.
-    pub napi_wrap: Option<v8::Global<v8::Private>>,
+    pub(crate) napi_wrap: Option<v8::Global<v8::Private>>,
     /// Per-isolate V8 Private key for type tags.
-    pub type_tag: Option<v8::Global<v8::Private>>,
+    pub(crate) type_tag: Option<v8::Global<v8::Private>>,
 }
 
 #[repr(C)]
 #[derive(Debug)]
-pub struct InstanceData {
-    pub data: *mut c_void,
-    pub finalize_cb: Option<napi_finalize>,
-    pub finalize_hint: *mut c_void,
+pub(crate) struct InstanceData {
+    pub(crate) data: *mut c_void,
+    pub(crate) finalize_cb: Option<napi_finalize>,
+    pub(crate) finalize_hint: *mut c_void,
 }
 
 #[repr(C)]
 #[derive(Debug)]
 /// Env that is shared between all contexts in same native module.
-pub struct EnvShared {
-    pub instance_data: Option<InstanceData>,
-    pub napi_wrap: v8::Global<v8::Private>,
-    pub type_tag: v8::Global<v8::Private>,
+pub(crate) struct EnvShared {
+    pub(crate) instance_data: Option<InstanceData>,
+    pub(crate) napi_wrap: v8::Global<v8::Private>,
+    pub(crate) type_tag: v8::Global<v8::Private>,
 }
 
 impl EnvShared {
-    pub fn new(napi_wrap: v8::Global<v8::Private>, type_tag: v8::Global<v8::Private>) -> Self {
+    pub(crate) fn new(
+        napi_wrap: v8::Global<v8::Private>,
+        type_tag: v8::Global<v8::Private>,
+    ) -> Self {
         Self {
             instance_data: None,
             napi_wrap,
@@ -417,9 +447,9 @@ impl EnvShared {
 }
 
 #[repr(C)]
-pub struct Env {
+pub(crate) struct Env {
     context: NonNull<v8::Context>,
-    pub isolate_ptr: v8::UnsafeRawIsolatePtr,
+    pub(crate) isolate_ptr: v8::UnsafeRawIsolatePtr,
     scopes: scopes::Scopes,
     work: HashMap<usize, async_work::Work>,
     workers: std::sync::Arc<async_work::Workers>,
@@ -431,32 +461,37 @@ pub struct Env {
     callbacks: Vec<NonNull<function::CallbackInfo>>,
     externals: Vec<NonNull<js_native_api::ExternalWrapper>>,
     deferred: HashMap<usize, v8::Global<v8::PromiseResolver>>,
+    /// Live `NapiAsyncContext` boxes, keyed by address, so teardown can drop
+    /// their V8 globals before the isolate is disposed.
+    async_contexts: Vec<usize>,
+    /// Live `NapiCallbackScope` boxes, reclaimed at teardown.
+    callback_scope_boxes: Vec<usize>,
     backings: std::sync::Arc<deno_core::parking_lot::Mutex<util::BackingFinalizers>>,
-    pub open_callback_scopes: usize,
+    pub(crate) open_callback_scopes: usize,
     shared: EnvShared,
-    pub async_work_sender: V8CrossThreadTaskSpawner,
+    pub(crate) async_work_sender: V8CrossThreadTaskSpawner,
     /// Same-thread event-loop task queue, used to run GC-collected finalizers at
     /// the next JS-safe point (see [`Env::defer_gc_finalizer`]).
     gc_finalizer_spawner: V8TaskSpawner,
     cleanup_hooks: Vec<(napi_cleanup_hook, *mut c_void)>,
     ref_tracker: Rc<RefCell<RefTracker>>,
     external_ops_tracker: ExternalOpsTracker,
-    pub last_error: napi_extended_error_info,
-    pub last_exception: Option<v8::Global<v8::Value>>,
-    pub global: v8::Global<v8::Object>,
-    pub create_buffer: v8::Global<v8::Function>,
-    pub is_buffer: Option<v8::Global<v8::Function>>,
-    pub report_error: v8::Global<v8::Function>,
-    pub async_hooks_init: v8::Global<v8::Function>,
-    pub async_hooks_before: v8::Global<v8::Function>,
-    pub async_hooks_after: v8::Global<v8::Function>,
-    pub async_hooks_destroy: v8::Global<v8::Function>,
-    pub next_async_id: i64,
+    pub(crate) last_error: napi_extended_error_info,
+    pub(crate) last_exception: Option<v8::Global<v8::Value>>,
+    pub(crate) global: v8::Global<v8::Object>,
+    pub(crate) create_buffer: v8::Global<v8::Function>,
+    pub(crate) is_buffer: Option<v8::Global<v8::Function>>,
+    pub(crate) report_error: v8::Global<v8::Function>,
+    pub(crate) async_hooks_init: v8::Global<v8::Function>,
+    pub(crate) async_hooks_before: v8::Global<v8::Function>,
+    pub(crate) async_hooks_after: v8::Global<v8::Function>,
+    pub(crate) async_hooks_destroy: v8::Global<v8::Function>,
+    pub(crate) next_async_id: i64,
 }
 
 impl Env {
     #[allow(clippy::too_many_arguments, reason = "construction")]
-    pub fn new(
+    pub(crate) fn new(
         isolate_ptr: v8::UnsafeRawIsolatePtr,
         context: v8::Global<v8::Context>,
         global: v8::Global<v8::Object>,
@@ -496,6 +531,8 @@ impl Env {
             callbacks: Vec::new(),
             externals: Vec::new(),
             deferred: HashMap::new(),
+            async_contexts: Vec::new(),
+            callback_scope_boxes: Vec::new(),
             backings: Default::default(),
             open_callback_scopes: 0,
             async_work_sender: sender,
@@ -513,11 +550,11 @@ impl Env {
         }
     }
 
-    pub fn shared(&self) -> &EnvShared {
+    pub(crate) fn shared(&self) -> &EnvShared {
         &self.shared
     }
 
-    pub fn shared_mut(&mut self) -> &mut EnvShared {
+    pub(crate) fn shared_mut(&mut self) -> &mut EnvShared {
         &mut self.shared
     }
 
@@ -527,12 +564,12 @@ impl Env {
     }
 
     #[inline]
-    pub fn isolate(&mut self) -> &mut v8::Isolate {
+    pub(crate) fn isolate(&mut self) -> &mut v8::Isolate {
         // SAFETY: Lifetime of `Isolate` is longer than `Env`.
         unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut_unchecked(&mut self.isolate_ptr) }
     }
 
-    pub fn context<'s>(&'s self) -> v8::Local<'s, v8::Context> {
+    pub(crate) fn context<'s>(&'s self) -> v8::Local<'s, v8::Context> {
         // SAFETY: `v8::Local` is always non-null pointer; the `PinScope<'_, '_>` is
         // already on the stack, but we don't have access to it.
         unsafe { std::mem::transmute::<NonNull<v8::Context>, v8::Local<v8::Context>>(self.context) }
@@ -564,7 +601,7 @@ impl Env {
         }
     }
 
-    pub fn add_ref_finalizer(
+    pub(crate) fn add_ref_finalizer(
         &self,
         env: napi_env,
         cb: napi_finalize,
@@ -578,7 +615,7 @@ impl Env {
     /// pending (see `RefTracker::remove`).
     #[must_use = "the return value decides whether the finalizer may still \
                 be run"]
-    pub fn remove_ref_finalizer(&self, id: NapiFinalizerId) -> bool {
+    pub(crate) fn remove_ref_finalizer(&self, id: NapiFinalizerId) -> bool {
         self.ref_tracker.borrow_mut().remove(id)
     }
 
@@ -612,7 +649,7 @@ impl Env {
     /// # Safety
     ///
     /// `env_ptr` must point to a live `Env` owned by this isolate's thread.
-    pub unsafe fn defer_gc_finalizer(
+    pub(crate) unsafe fn defer_gc_finalizer(
         env_ptr: *mut Env,
         cb: napi_finalize,
         data: *mut c_void,
@@ -679,12 +716,13 @@ fn owner_callback(scope: &mut v8::PinScope, env: *mut Env, callback: impl FnOnce
 
 deno_core::extension!(vaeljs_native_addons,
     ops = [op_vael_native_open],
-    options = { allowed: bool },
+    options = { allowed: bool, local_cjs_root: Option<PathBuf> },
     state = |state, options| {
         retain_exports();
         state.put(NapiState {
             allowed: options.allowed,
             closing: false,
+            local_cjs_root: options.local_cjs_root,
             ref_tracker: Rc::default(),
             env_ptrs: Vec::new(),
             napi_wrap: None,
@@ -693,8 +731,22 @@ deno_core::extension!(vaeljs_native_addons,
     },
 );
 
-pub fn extension(allowed: bool) -> deno_core::Extension {
-    vaeljs_native_addons::init(allowed)
+/// Builds the Node-API bridge extension.
+///
+/// # Contract
+///
+/// * `allowed` is the host's explicit grant. When `false`, `process.dlopen`
+///   and `.node` CommonJS loads fail closed with `ERR_NATIVE_DENIED`.
+/// * `local_cjs_root` confines `process.dlopen` to a canonical directory
+///   subtree when the host opted into a local CommonJS root. Passing `None`
+///   keeps the trusted-path behavior for embedders that already grant native
+///   access; the CLI always supplies its `--local-cjs-root` (or `.`).
+/// * The extension is only additive when the `native-addons` Cargo feature is
+///   enabled. The final executable must link the export manifest produced by
+///   this crate's build script (`DEP_VAELJS_NODE_API_EXPORT_FLAG`); see
+///   `README.md`.
+pub fn extension(allowed: bool, local_cjs_root: Option<PathBuf>) -> deno_core::Extension {
+    vaeljs_native_addons::init(allowed, local_cjs_root)
 }
 
 #[derive(Clone, Copy, Debug, thiserror::Error, deno_error::JsError)]
@@ -779,7 +831,7 @@ fn op_vael_native_open<'s>(
     report_error: v8::Local<'s, v8::Function>,
     async_hook: v8::Local<'s, v8::Function>,
 ) -> Result<v8::Local<'s, v8::Value>, LoadError> {
-    let (sender, finalizer_sender, refs, tracker) = {
+    let (sender, finalizer_sender, refs, tracker, local_cjs_root) = {
         let state = state.borrow();
         let napi = state.borrow::<NapiState>();
         if !napi.allowed || napi.closing {
@@ -790,15 +842,32 @@ fn op_vael_native_open<'s>(
             state.borrow::<V8TaskSpawner>().clone(),
             napi.ref_tracker.clone(),
             state.external_ops_tracker.clone(),
+            napi.local_cjs_root.clone(),
         )
     };
     let path = Path::new(filename);
     if !is_addon_path(path) {
         return Err(LoadError::InvalidPath);
     }
+    // Resolve symlinks and relative components, then require a real regular
+    // `.node` file. `canonicalize` failures (missing file, permission) are the
+    // same invalid path.
     let path = path.canonicalize().map_err(|_| LoadError::InvalidPath)?;
-    if !is_addon_path(&path) || !path.is_file() {
+    if !is_addon_path(&path) {
         return Err(LoadError::InvalidPath);
+    }
+    let metadata = std::fs::metadata(&path).map_err(|_| LoadError::InvalidPath)?;
+    if !metadata.is_file() {
+        return Err(LoadError::InvalidPath);
+    }
+    // `process.dlopen` must obey the same directory confinement as confined
+    // CommonJS `require()`. Both sides are canonical here, so a symlink that
+    // escapes `local_cjs_root` is rejected rather than resolved outside it.
+    if let Some(root) = local_cjs_root {
+        let root = root.canonicalize().map_err(|_| LoadError::InvalidPath)?;
+        if !root.is_dir() || !path.starts_with(&root) {
+            return Err(LoadError::InvalidPath);
+        }
     }
     let init = image(&path)?;
 
@@ -872,6 +941,21 @@ fn is_addon_path(path: &Path) -> bool {
 }
 
 /// Runs addon teardown on the isolate thread, before dropping V8.
+///
+/// # Contract
+///
+/// Call this exactly once from [`JsRuntime`](deno_core::JsRuntime) teardown,
+/// after all event-loop work has stopped and before the isolate is disposed.
+/// It:
+///
+/// * closes TSFN producers and waits for entered async-execute callbacks;
+/// * drains work completions, cleanup hooks, and reference finalizers one at a
+///   time (so a finalizer may still delete a sibling reference);
+/// * runs `napi_set_instance_data` finalizers; and
+/// * reclaims tracked `NapiAsyncContext`/`NapiCallbackScope` state and drops
+///   every remaining V8 global while the isolate is still alive.
+///
+/// Calling it twice is harmless: the second call finds no registered `Env`.
 pub fn shutdown(runtime: &mut deno_core::JsRuntime) {
     let (refs, envs) = {
         let state = runtime.op_state();
@@ -911,17 +995,17 @@ pub fn shutdown(runtime: &mut deno_core::JsRuntime) {
             owner_callback(scope, env, || unsafe { hook(data) });
         }
     }
+    // Pop one finalizer at a time. An earlier finalizer may delete a sibling
+    // reference, and `remove` must still see that sibling in `pending` so it is
+    // never dispatched twice (use-after-free after the addon frees its data).
     loop {
-        let pending = refs.borrow_mut().take_pending();
-        if pending.is_empty() {
+        let Some(f) = refs.borrow_mut().pop_pending() else {
             break;
-        }
-        for f in pending {
-            owner_callback(scope, f.env.cast(), || {
-                // SAFETY: the tracker removes the entry before dispatch.
-                unsafe { (f.cb)(f.env, f.data, f.hint) };
-            });
-        }
+        };
+        owner_callback(scope, f.env.cast(), || {
+            // SAFETY: the tracker removed this exact entry before dispatch.
+            unsafe { (f.cb)(f.env, f.data, f.hint) };
+        });
     }
     for &env in &envs {
         // SAFETY: this pointer was allocated by this isolate, is unique, and
@@ -943,6 +1027,15 @@ pub fn shutdown(runtime: &mut deno_core::JsRuntime) {
         unsafe {
             js_native_api::drop_references(env);
             let mut env = Box::from_raw(env);
+            // Addons may leave an async context or callback scope un-destroyed.
+            // Drop those boxes now so their V8 globals never outlive the
+            // isolate (dropping a Global after disposal is undefined).
+            while let Some(addr) = env.async_contexts.pop() {
+                drop(Box::from_raw(addr as *mut node_api::NapiAsyncContext));
+            }
+            while let Some(addr) = env.callback_scope_boxes.pop() {
+                drop(Box::from_raw(addr as *mut node_api::NapiCallbackScope));
+            }
             while let Some(callback) = env.callbacks.pop() {
                 drop(Box::from_raw(callback.as_ptr()));
             }
@@ -988,5 +1081,35 @@ mod tests {
             REGISTRATION.replace(Registration::Inactive),
             Registration::Invalid
         ));
+    }
+
+    unsafe extern "C" fn noop_finalize(_: napi_env, _: *mut c_void, _: *mut c_void) {}
+
+    #[test]
+    fn deleting_a_sibling_ref_during_teardown_never_refinalizes_it() {
+        let mut tracker = RefTracker::default();
+        let first = tracker.add(
+            ptr::null_mut(),
+            noop_finalize,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        );
+        let sibling = tracker.add(
+            ptr::null_mut(),
+            noop_finalize,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        );
+        // Teardown pops one entry at a time. A finalizer that deletes its still
+        // pending sibling must unlink it from the tracker before its turn.
+        assert_eq!(
+            tracker.pop_pending().and_then(|finalizer| finalizer.id),
+            Some(sibling)
+        );
+        assert!(tracker.remove(first), "sibling was still pending");
+        assert!(
+            tracker.pop_pending().is_none(),
+            "a removed sibling must never be dispatched a second time"
+        );
     }
 }

@@ -11,9 +11,9 @@ use deno_core::v8;
 /// rusty_v8 Local handle cannot be empty but napi_value can be.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug)]
-pub struct NapiValue<'s>(Option<NonNull<v8::Value>>, std::marker::PhantomData<&'s ()>);
+pub(crate) struct NapiValue<'s>(Option<NonNull<v8::Value>>, std::marker::PhantomData<&'s ()>);
 
-pub type napi_value<'s> = NapiValue<'s>;
+pub(crate) type napi_value<'s> = NapiValue<'s>;
 
 impl<'s> Deref for napi_value<'s> {
     type Target = Option<v8::Local<'s, v8::Value>>;

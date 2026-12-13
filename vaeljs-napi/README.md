@@ -23,6 +23,34 @@ dependency exposes `DEP_VAELJS_NODE_API_EXPORT_FLAG` to the executable's
 Cargo build script. See `vaeljs/build.rs`. The runtime already does the
 pre-dispose addon cleanup. Never use this option for untrusted scripts.
 
+## Embedding build script
+
+The bridge registers its public C ABI through a linker export list. Declare a
+direct `vaeljs-napi` dependency and forward the flag from the final
+executable's build script (a Rust library cannot forward it):
+
+```rust
+// build.rs
+fn main() {
+    if std::env::var_os("CARGO_FEATURE_NATIVE_ADDONS").is_some() {
+        let flag = std::env::var("DEP_VAELJS_NODE_API_EXPORT_FLAG")
+            .expect("vaeljs-napi export flag");
+        println!("cargo:rustc-link-arg={flag}");
+    }
+}
+```
+
+Then build the bridge with `vaeljs_napi::extension(allowed, local_cjs_root)`.
+Pass `true` only for an explicitly opted-in, trusted local run; pass
+`Some(dir)` to confine `process.dlopen` to that canonical directory, or
+`None` when the embedder accepts bare native access. Call
+`vaeljs_napi::shutdown(&mut js_runtime)` exactly once before dropping the
+runtime. `ABI_VERSION_STR` is the `process.versions.napi` value and is exposed
+only while the grant is active.
+
+The only public items are `ABI_VERSION_STR`, `extension`, and `shutdown`; all
+ABI constants, types, and adapters are crate-internal.
+
 ## ABI and ownership
 
 `exports.in` is the reviewed exact symbol set. Rust's retention function takes

@@ -1811,6 +1811,10 @@ fn expected_help() -> String {
         "  --allow-remote       allow https:, gh:, github:, and jsr: loads\n",
         "  --no-allow-remote    force remote loading off, overriding VAELJS_ALLOW_REMOTE\n",
     );
+    #[cfg(feature = "native-addons")]
+    let allow_native_line = "  --allow-native       authorize trusted local .node code\n";
+    #[cfg(not(feature = "native-addons"))]
+    let allow_native_line = "";
     #[cfg(feature = "vael-db")]
     let db_line = "  db migrate <subcommand> — manage SQL migrations\n";
     #[cfg(not(feature = "vael-db"))]
@@ -1845,10 +1849,9 @@ Subcommands:
   types [--profile <v8|lite>] [--out-dir <dir>] — emit .d.ts declarations
   tasks [name] [args...] — list or run project tasks
   lsp [--stdio] — start the Language Server Protocol server
-{db_line}
-Options:
+{db_line}Options:
   -e, --eval <code>    evaluate code instead of a file
-{remote_options}  --no-node-compat     disable built-in node:* compatibility modules
+{remote_options}{allow_native_line}  --no-node-compat     disable built-in node:* compatibility modules
   --local-cjs-root <dir>  grant confined createRequire() to local scripts (run only)
   --node-globals       install Node.js globals on globalThis (default: off)
   --no-node-globals    force Node.js globals off, overriding VAELJS_NODE_GLOBALS

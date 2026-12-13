@@ -828,6 +828,15 @@ function createNpmCjsRuntime(cjsHost, getBuiltinModule) {
                 if (typeof nativeDlopen !== "function") {
                     throw makeError("ERR_NATIVE_DENIED", "native addons are unavailable in this runtime");
                 }
+                // `process.dlopen` is a local-root grant. An `npm://` package
+                // must never receive a native loader for `require('*.node')`,
+                // even when the host enabled `--allow-native`.
+                if (startsWith(id, "npm:")) {
+                    throw makeError(
+                        "ERR_NATIVE_DENIED",
+                        "native addons are not available to npm packages",
+                    );
+                }
                 nativeDlopen(entry, id);
                 entry.loaded = true;
                 return entry.exports;

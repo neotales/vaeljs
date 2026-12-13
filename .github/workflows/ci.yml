@@ -628,7 +628,7 @@ jobs:
       - name: Verify default Lite graphs exclude forbidden crates and do not mix QuickJS sys crates
         run: |
           set -euo pipefail
-          forbidden='^(deno_core|deno_v8|v8|tokio|hyper|tar|vaeljs-messaging-core|vaeljs-lsp|vaeljs-napi|libloading) v'
+          forbidden="^(deno_core|deno_v8|v8|tokio|hyper|tar|vaeljs-messaging-core|vaeljs-lsp|vaeljs-napi|libloading|${QUICKJS_PACKAGES}) v"
           for pkg in vaeljs-lite vaeljs-lite-core; do
             lite_tree=$(cargo tree --locked -p "${pkg}" --prefix none)
             if grep -Eq "${forbidden}" <<<"${lite_tree}"; then
@@ -665,7 +665,7 @@ jobs:
       - name: Verify engine-neutral shared crates exclude engines (and tokio/hyper where sync)
         run: |
           set -euo pipefail
-          js_engines="deno_core|deno_v8|v8|vaeljs-napi|${QUICKJS_PACKAGES}"
+          js_engines="deno_core|deno_v8|v8|vaeljs-napi|libloading|${QUICKJS_PACKAGES}"
           for pkg in \
             vaeljs-builtins \
             vaeljs-lsp \
@@ -713,7 +713,7 @@ jobs:
       - name: Verify offline vaeljs-remote and vaeljs-npm exclude ureq and engines
         run: |
           set -euo pipefail
-          forbidden="^(ureq|deno_core|deno_v8|v8|${QUICKJS_PACKAGES}) v"
+          forbidden="^(ureq|deno_core|deno_v8|v8|vaeljs-napi|libloading|${QUICKJS_PACKAGES}) v"
           remote_offline_tree=$(cargo tree --locked -e normal -p vaeljs-remote --no-default-features --prefix none)
           if grep -Eq "${forbidden}" <<<"${remote_offline_tree}"; then
             echo "ERROR: vaeljs-remote --no-default-features normal graph unexpectedly contains ureq or a JS engine" >&2

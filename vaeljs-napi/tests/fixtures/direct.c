@@ -101,6 +101,25 @@ static void wrapped(napi_env env, void *data, void *hint) {
     increment_count(wraps);
 }
 
+static napi_value cb_info(napi_env env, napi_callback_info info) {
+    // Count-only query must write the full `size_t` width (napi.h declares
+    // `size_t *argc`), clearing any pre-existing upper bits.
+#if SIZE_MAX > 0xFFFFFFFFu
+    size_t argc = (size_t)0xDEADBEEFCAFEBABEull;
+#else
+    size_t argc = (size_t)0xDEADBEEF;
+#endif
+    OK(napi_get_cb_info(env, info, &argc, NULL, NULL, NULL));
+    assert(argc == 3);
+    // A bounded copy may not write past the caller's capacity.
+    size_t capacity = 2;
+    napi_value argv[2];
+    OK(napi_get_cb_info(env, info, &capacity, argv, NULL, NULL));
+    assert(capacity == 3);
+    assert(argv[0] != NULL && argv[1] != NULL);
+    return integer(env, (int32_t)(argc + capacity));
+}
+
 static napi_value counter(napi_env env, napi_callback_info info) {
     napi_value receiver;
     OK(napi_get_cb_info(env, info, NULL, NULL, &receiver, NULL));
@@ -322,6 +341,7 @@ VAEL_NAPI_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exp
         METHOD("fail", fail), METHOD("catchCallback", catch_callback), METHOD("resolve", resolve),
         METHOD("reject", reject), METHOD("work", work), METHOD("threadsafe", threadsafe),
         METHOD("counts", counts), METHOD("saturate", saturate),
+        METHOD("cbInfo", cb_info),
     };
     OK(napi_define_properties(env, exports, sizeof(methods)/sizeof(*methods), methods));
     return exports;

@@ -402,6 +402,19 @@ impl LocalCjsRoot {
     }
 
     fn classify_existing(&self, lexical: &Path) -> Result<Option<LocalCjsTarget>, LocalCjsError> {
+        // A `.node` request that resolves (through a final-component symlink or
+        // another indirection) to a non-`.node` target is a native path error,
+        // not a generic confinement refusal. Resolve for this check before the
+        // regular-file walk so the specific error is reachable.
+        if is_node_addon(lexical)
+            && let Ok(resolved) = fs::canonicalize(lexical)
+            && !is_node_addon(&resolved)
+        {
+            return Err(LocalCjsError::new(
+                "ERR_NATIVE_PATH",
+                "native addon target must have a .node extension",
+            ));
+        }
         let Some(canonical) = self.contained_regular_file(lexical)? else {
             return Ok(None);
         };
@@ -1268,6 +1281,35 @@ mod tests {
         );
         assert!(outside.is_err());
         assert_eq!(outside.unwrap_err().code, "ERR_UNSUPPORTED");
+    }
+
+    #[test]
+    fn node_extension_is_classified_as_native() {
+        let (_dir, root) = root_with(&[("addon.node", ""), ("main.js", "")]);
+        let parent = path_id(&root.path().join("main.js"));
+        let resolved = root
+            .resolve(&parent, "./addon.node", |_| false)
+            .expect("a regular .node file resolves");
+        assert!(matches!(
+            resolved,
+            LocalCjsTarget::File {
+                kind: LocalCjsKind::Native,
+                ..
+            }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_symlink_to_non_node_reports_native_path() {
+        let (dir, root) = root_with(&[("helper.js", "module.exports = 1;\n"), ("main.js", "")]);
+        std::os::unix::fs::symlink(dir.path().join("helper.js"), dir.path().join("alias.node"))
+            .unwrap();
+        let parent = path_id(&root.path().join("main.js"));
+        let error = root
+            .resolve(&parent, "./alias.node", |_| false)
+            .expect_err("a .node symlink to a non-.node target is refused");
+        assert_eq!(error.code, "ERR_NATIVE_PATH");
     }
 
     #[test]

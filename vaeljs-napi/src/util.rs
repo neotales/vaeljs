@@ -29,7 +29,7 @@ unsafe impl<T> Send for SendPtr<T> {}
 // SAFETY: sharing the address does not grant access to the pointee.
 unsafe impl<T> Sync for SendPtr<T> {}
 
-pub fn get_array_buffer_ptr(ab: v8::Local<v8::ArrayBuffer>) -> *mut c_void {
+pub(crate) fn get_array_buffer_ptr(ab: v8::Local<v8::ArrayBuffer>) -> *mut c_void {
     match ab.data() {
         Some(p) => p.as_ptr(),
         None => std::ptr::null_mut(),
@@ -127,7 +127,6 @@ pub(crate) fn make_external_backing_store(
     }
 }
 
-#[macro_export]
 macro_rules! check_env {
     ($env: expr) => {{
         let env = $env;
@@ -143,7 +142,6 @@ macro_rules! check_env {
     }};
 }
 
-#[macro_export]
 macro_rules! return_error_status_if_false {
     ($env: expr, $condition: expr, $status: ident) => {
         if !$condition {
@@ -152,7 +150,6 @@ macro_rules! return_error_status_if_false {
     };
 }
 
-#[macro_export]
 macro_rules! return_status_if_false {
     ($env: expr, $condition: expr, $status: ident) => {
         if !$condition {
@@ -195,6 +192,49 @@ pub(crate) unsafe fn check_new_from_utf8<'s>(
     unsafe { check_new_from_utf8_len(env, str_, NAPI_AUTO_LENGTH) }
 }
 
+/// Rejects a caller-supplied element count that could not form a Rust slice
+/// (`count * size_of::<T>()` must not exceed `isize::MAX`).
+#[inline]
+pub(crate) fn bounded_len<T>(count: usize) -> Result<usize, napi_status> {
+    if count > isize::MAX as usize / std::mem::size_of::<T>().max(1) {
+        Err(napi_invalid_arg)
+    } else {
+        Ok(count)
+    }
+}
+
+/// Copies `argc` `napi_value` elements into non-null V8 handles.
+///
+/// `napi_value` is nullable but `v8::Local` is not; transmuting the raw array
+/// to `&[v8::Local]` lets a NULL element reach V8 as an invalid handle. A NULL
+/// element is rejected with `napi_invalid_arg` instead.
+///
+/// # Safety
+///
+/// `argv` must point to `argc` readable `napi_value` slots (or be null when
+/// `argc == 0`).
+pub(crate) unsafe fn argv_values<'s>(
+    argv: *const napi_value<'s>,
+    argc: usize,
+) -> Result<Vec<v8::Local<'s, v8::Value>>, napi_status> {
+    if argc == 0 {
+        return Ok(Vec::new());
+    }
+    if argv.is_null() {
+        return Err(napi_invalid_arg);
+    }
+    bounded_len::<napi_value<'s>>(argc)?;
+    let mut values = Vec::with_capacity(argc);
+    for index in 0..argc {
+        let value = unsafe { *argv.add(index) };
+        let Some(value) = *value else {
+            return Err(napi_invalid_arg);
+        };
+        values.push(value);
+    }
+    Ok(values)
+}
+
 pub(crate) unsafe fn v8_name_from_property_descriptor<'s>(
     env: *mut Env,
     p: &'s napi_property_descriptor,
@@ -227,7 +267,6 @@ pub(crate) fn napi_set_last_error(env: *const Env, error_code: napi_status) -> n
     error_code
 }
 
-#[macro_export]
 macro_rules! status_call {
     ($call: expr) => {
         let status = $call;
@@ -265,10 +304,9 @@ impl Nullable for napi_value<'_> {
     }
 }
 
-#[macro_export]
 macro_rules! check_arg {
     ($env: expr, $ptr: expr) => {
-        $crate::return_status_if_false!(
+        return_status_if_false!(
             $env,
             !$crate::util::Nullable::is_null(&$ptr),
             napi_invalid_arg
@@ -276,7 +314,6 @@ macro_rules! check_arg {
     };
 }
 
-#[macro_export]
 macro_rules! napi_wrap {
   ( $( # [ $attr:meta ] )* $vis:vis fn $name:ident $( < $( $x:lifetime ),* > )? ( $env:ident : & $( $lt:lifetime )? mut Env $( , $ident:ident : $ty:ty )* $(,)? ) -> napi_status $body:block ) => {
     const _: () = $crate::export_manifest::$name;
@@ -284,7 +321,7 @@ macro_rules! napi_wrap {
     #[unsafe(no_mangle)]
     pub(super) unsafe extern "C" fn $name $( < $( $x ),* > )? ( env_ptr : *mut Env , $( $ident : $ty ),* ) -> napi_status {
       $crate::util::ffi_guard(|| {
-      let env: & $( $lt )? mut Env = $crate::check_env!(env_ptr);
+      let env: & $( $lt )? mut Env = check_env!(env_ptr);
 
       if env.last_exception.is_some() {
         return napi_pending_exception;
@@ -303,6 +340,57 @@ macro_rules! napi_wrap {
       log::trace!("NAPI ENTER: {}", stringify!($name));
 
       let result = inner( env, $( $ident ),* );
+
+      #[cfg(debug_assertions)]
+      log::trace!("NAPI EXIT: {} {}", stringify!($name), result);
+
+      if let Some(exception) = try_catch.exception() {
+        let env = unsafe { &mut *env_ptr };
+        let global = v8::Global::new(env.isolate(), exception);
+        env.last_exception = Some(global);
+        return $crate::util::napi_set_last_error(env_ptr, napi_pending_exception);
+      }
+
+      if result != napi_ok {
+        return $crate::util::napi_set_last_error(env_ptr, result);
+      }
+
+      return result;
+      })
+    }
+  };
+
+  ( $( # [ $attr:meta ] )* $vis:vis fn $name:ident $( < $( $x:lifetime ),* > )? ( $env:ident : *mut Env $( , $ident:ident : $ty:ty )* $(,)? ) -> napi_status $body:block ) => {
+    const _: () = $crate::export_manifest::$name;
+    $( # [ $attr ] )*
+    #[unsafe(no_mangle)]
+    pub(super) unsafe extern "C" fn $name $( < $( $x ),* > )? ( $env : *mut Env , $( $ident : $ty ),* ) -> napi_status {
+      $crate::util::ffi_guard(|| {
+      let env_ptr = $env;
+      if env_ptr.is_null() {
+        return napi_invalid_arg;
+      }
+      // SAFETY: Node-API callers pass a live Env on its owner thread. A single
+      // non-owning read keeps worker callbacks from mutating V8 state.
+      if unsafe { (*env_ptr).owner_thread } != std::thread::current().id() {
+        return napi_cannot_run_js;
+      }
+      // Do not reject an already-pending exception here: the exception
+      // inspection/clear entry points must still run, and the `TryCatch` below
+      // records any exception a coercion or hook throws.
+      $crate::util::napi_clear_last_error(env_ptr);
+
+      let scope_env = unsafe { &mut *env_ptr };
+      deno_core::v8::callback_scope!(unsafe scope, scope_env.context());
+      deno_core::v8::tc_scope!(try_catch, scope);
+
+      #[inline(always)]
+      fn inner $( < $( $x ),* > )? ( $env : *mut Env , $( $ident : $ty ),* ) -> napi_status $body
+
+      #[cfg(debug_assertions)]
+      log::trace!("NAPI ENTER: {}", stringify!($name));
+
+      let result = inner( env_ptr, $( $ident ),* );
 
       #[cfg(debug_assertions)]
       log::trace!("NAPI EXIT: {} {}", stringify!($name), result);

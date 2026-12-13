@@ -1,12 +1,19 @@
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, path::PathBuf, process::ExitCode};
 
-fn main() {
+/// Fails the build with a single readable line instead of a raw panic.
+fn fail(message: impl std::fmt::Display) -> ExitCode {
+    eprintln!("error: {message}");
+    ExitCode::FAILURE
+}
+
+fn try_main() -> Result<(), String> {
     println!("cargo:rerun-if-changed=exports.in");
     let names = include_str!("exports.in").lines().filter_map(|line| {
         let (_, name) = line.trim().split_once("::")?;
         Some(name.trim_end_matches(','))
     });
-    let target = env::var("CARGO_CFG_TARGET_OS").expect("Cargo target OS");
+    let target = env::var("CARGO_CFG_TARGET_OS")
+        .map_err(|_| "Cargo did not set CARGO_CFG_TARGET_OS".to_owned())?;
     let (text, flag, filename) = match target.as_str() {
         "linux" => (
             format!("{{\n{};\n}};\n", names.collect::<Vec<_>>().join(";\n")),
@@ -26,9 +33,32 @@ fn main() {
             "/DEF:",
             "napi.def",
         ),
-        _ => panic!("native-addons has no executable export configuration for this target"),
+        other => {
+            return Err(format!(
+                "native-addons has no executable export configuration for target `{other}` \
+                 (supported: linux, macos, windows-msvc)"
+            ));
+        }
     };
-    let path = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR")).join(filename);
-    fs::write(&path, text).expect("write Node-API export manifest");
-    println!("cargo::metadata=export_flag={flag}{}", path.display());
+    let out_dir = env::var_os("OUT_DIR").ok_or_else(|| "Cargo did not set OUT_DIR".to_owned())?;
+    let path = PathBuf::from(out_dir).join(filename);
+    let display = path.to_string_lossy();
+    // Compiler drivers split `-Wl,...` on commas and whitespace, so a path with
+    // those bytes would silently become extra linker inputs or flags.
+    if display.contains([',', '\n', '\r', '\t', ' ']) {
+        return Err(format!(
+            "OUT_DIR contains a comma or whitespace, which cannot be passed safely to the \
+             linker: {display}"
+        ));
+    }
+    fs::write(&path, text).map_err(|err| format!("cannot write {display}: {err}"))?;
+    println!("cargo::metadata=export_flag={flag}{display}");
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match try_main() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => fail(message),
+    }
 }

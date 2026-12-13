@@ -7,6 +7,10 @@
     const kMaxListeners = Symbol("kMaxListeners");
     const kCaptureRejections = Symbol("kCaptureRejections");
     const kOnceOriginal = Symbol("kOnceOriginal");
+    // Captured at bootstrap so guest prototype pollution cannot substitute the
+    // error-normalization primitives used by `process.dlopen`.
+    const nativeStringStartsWith = String.prototype.startsWith;
+    const nativeArrayIterator = Array.prototype[Symbol.iterator];
 
     let defaultMaxListenersValue = 10;
     let captureRejectionsValue = false;
@@ -915,8 +919,14 @@
             // Translate host errors without touching arbitrary addon exceptions.
             const msg = error?.message;
             if (typeof msg === "string") {
-                for (const code of ["ERR_NATIVE_DENIED", "ERR_NATIVE_PATH", "ERR_NATIVE_LOAD", "ERR_NATIVE_MODULE", "ERR_NATIVE_ABI"]) {
-                    if (msg.startsWith(code + ": ")) {
+                const codes = [
+                    "ERR_NATIVE_DENIED", "ERR_NATIVE_PATH", "ERR_NATIVE_LOAD",
+                    "ERR_NATIVE_MODULE", "ERR_NATIVE_ABI",
+                ];
+                const iterator = reflectApplyIntrinsic(nativeArrayIterator, codes, []);
+                for (let step = iterator.next(); step.done !== true; step = iterator.next()) {
+                    const code = step.value;
+                    if (reflectApplyIntrinsic(nativeStringStartsWith, msg, [code + ": "])) {
                         throw makeNodeError(makeError, code, msg);
                     }
                 }

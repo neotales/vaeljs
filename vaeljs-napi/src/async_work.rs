@@ -28,6 +28,18 @@ pub(super) struct Workers {
     idle: Condvar,
 }
 
+/// Decrements the active-worker count even if `execute` unwinds. Without this
+/// guard a panicking addon would leave `active` non-zero and deadlock
+/// [`Workers::shutdown`] forever.
+struct ActiveGuard<'a>(&'a Workers);
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().1 -= 1;
+        self.0.idle.notify_all();
+    }
+}
+
 impl Workers {
     fn run(&self, execute: impl FnOnce()) {
         {
@@ -37,9 +49,8 @@ impl Workers {
             }
             state.1 += 1;
         }
+        let _active = ActiveGuard(self);
         execute();
-        self.state.lock().1 -= 1;
-        self.idle.notify_all();
     }
 
     pub(super) fn shutdown(&self) {

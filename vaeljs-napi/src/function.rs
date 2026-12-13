@@ -3,22 +3,22 @@ use crate::*;
 
 #[repr(C)]
 #[derive(Debug)]
-pub struct CallbackInfo {
-    pub env: *mut Env,
-    pub cb: napi_callback,
-    pub data: *mut c_void,
+pub(crate) struct CallbackInfo {
+    pub(crate) env: *mut Env,
+    pub(crate) cb: napi_callback,
+    pub(crate) data: *mut c_void,
 }
 
 #[repr(C)]
 #[derive(Debug)]
-pub struct CallbackInfoScope {
-    pub function_info: *const CallbackInfo,
-    pub args: *const c_void,
+pub(crate) struct CallbackInfoScope {
+    pub(crate) function_info: *const CallbackInfo,
+    pub(crate) args: *const c_void,
 }
 
 impl CallbackInfo {
     #[inline]
-    pub fn new_raw(env: *mut Env, cb: napi_callback, data: *mut c_void) -> *mut Self {
+    pub(crate) fn new_raw(env: *mut Env, cb: napi_callback, data: *mut c_void) -> *mut Self {
         let info = NonNull::from(Box::leak(Box::new(Self { env, cb, data })));
         // SAFETY: function creation runs on the live isolate's owner thread.
         unsafe { &mut *env }.callbacks.push(info);
@@ -71,27 +71,26 @@ fn call_addon_fn(info: *const v8::FunctionCallbackInfo) {
     }
 }
 
-pub fn create_function<'s>(
+pub(crate) fn create_function<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     env: *mut Env,
     name: Option<v8::Local<v8::String>>,
     cb: napi_callback,
     data: *mut c_void,
-) -> v8::Local<'s, v8::Function> {
+) -> Option<v8::Local<'s, v8::Function>> {
     let external = v8::External::new(scope, CallbackInfo::new_raw(env, cb, data) as *mut _);
     let function = v8::Function::builder_raw(call_fn)
         .data(external.into())
-        .build(scope)
-        .unwrap();
+        .build(scope)?;
 
     if let Some(v8str) = name {
         function.set_name(v8str);
     }
 
-    function
+    Some(function)
 }
 
-pub fn create_function_template<'s>(
+pub(crate) fn create_function_template<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     env: *mut Env,
     name: Option<v8::Local<v8::String>>,

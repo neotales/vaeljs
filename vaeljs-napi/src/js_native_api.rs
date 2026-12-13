@@ -16,8 +16,6 @@ use super::util::make_external_backing_store;
 use super::util::napi_clear_last_error;
 use super::util::napi_set_last_error;
 use super::util::v8_name_from_property_descriptor;
-use crate::check_arg;
-use crate::check_env;
 use crate::function::CallbackInfo;
 use crate::function::CallbackInfoScope;
 use crate::function::create_function;
@@ -303,7 +301,11 @@ fn napi_create_function<'s>(
 
   unsafe {
     v8::callback_scope!(unsafe scope, env.context());
-    *result = create_function(scope, env_ptr, name, cb.unwrap(), data).into();
+    let Some(function) = create_function(scope, env_ptr, name, cb.unwrap(), data)
+    else {
+      return napi_generic_failure;
+    };
+    *result = function.into();
   }
 
   napi_ok
@@ -328,6 +330,9 @@ fn napi_define_class<'s>(
 
   if property_count > 0 {
     check_arg!(env, properties);
+    if let Err(status) = crate::util::bounded_len::<napi_property_descriptor>(property_count) {
+      return status;
+    }
   }
 
   let name = match unsafe { check_new_from_utf8_len(env, utf8name, length) } {
@@ -396,11 +401,17 @@ fn napi_define_class<'s>(
         accessor_property =
           accessor_property | v8::PropertyAttribute::READ_ONLY;
       }
-      proto.set_with_attr(name, p.value.unwrap().into(), accessor_property);
+      let Some(value) = *p.value else {
+        return napi_invalid_arg;
+      };
+      proto.set_with_attr(name, value.into(), accessor_property);
     }
   }
 
-  let value: v8::Local<v8::Value> = tpl.get_function(scope).unwrap().into();
+  let Some(function) = tpl.get_function(scope) else {
+    return napi_generic_failure;
+  };
+  let value: v8::Local<v8::Value> = function.into();
 
   unsafe {
     *result = value.into();
@@ -415,7 +426,7 @@ fn napi_define_class<'s>(
       }
     }
 
-    crate::status_call!(unsafe {
+    status_call!(unsafe {
       napi_define_properties(
         env_ptr,
         *result,
@@ -868,6 +879,9 @@ fn napi_define_properties(
 
   if property_count > 0 {
     check_arg!(env, properties);
+    if let Err(status) = crate::util::bounded_len::<napi_property_descriptor>(property_count) {
+      return status;
+    }
   }
 
   v8::callback_scope!(unsafe scope, env.context());
@@ -896,14 +910,24 @@ fn napi_define_properties(
       let local_getter: v8::Local<v8::Value> =
         if let Some(getter) = property.getter {
           v8::callback_scope!(unsafe scope, env.context());
-          create_function(scope, env_ptr, None, getter, property.data).into()
+          let Some(function) =
+            create_function(scope, env_ptr, None, getter, property.data)
+          else {
+            return napi_generic_failure;
+          };
+          function.into()
         } else {
           v8::undefined(scope).into()
         };
       let local_setter: v8::Local<v8::Value> =
         if let Some(setter) = property.setter {
           v8::callback_scope!(unsafe scope, env.context());
-          create_function(scope, env_ptr, None, setter, property.data).into()
+          let Some(function) =
+            create_function(scope, env_ptr, None, setter, property.data)
+          else {
+            return napi_generic_failure;
+          };
+          function.into()
         } else {
           v8::undefined(scope).into()
         };
@@ -922,8 +946,11 @@ fn napi_define_properties(
     } else if let Some(method) = property.method {
       let method: v8::Local<v8::Value> = {
         v8::callback_scope!(unsafe scope, env.context());
-        let function =
-          create_function(scope, env_ptr, None, method, property.data);
+        let Some(function) =
+          create_function(scope, env_ptr, None, method, property.data)
+        else {
+          return napi_generic_failure;
+        };
         function.into()
       };
 
@@ -939,7 +966,9 @@ fn napi_define_properties(
         return napi_generic_failure;
       }
     } else {
-      let value = property.value.unwrap();
+      let Some(value) = *property.value else {
+        return napi_invalid_arg;
+      };
 
       if enumerable & writable & configurable {
         if !object
@@ -1137,9 +1166,18 @@ fn napi_create_array_with_length(
   let env = check_env!(env_ptr);
   check_arg!(env, result);
 
+  // V8's binding takes `i32`; a lossy cast would silently create an empty
+  // array for lengths above `i32::MAX`. Reject instead of truncating.
+  let Ok(length) = u32::try_from(length) else {
+    return napi_set_last_error(env_ptr, napi_invalid_arg);
+  };
+  let Ok(length) = i32::try_from(length) else {
+    return napi_set_last_error(env_ptr, napi_invalid_arg);
+  };
+
   unsafe {
     v8::callback_scope!(unsafe scope, env.context());
-    *result = v8::Array::new(scope, length as _).into();
+    *result = v8::Array::new(scope, length).into();
   }
 
   return napi_clear_last_error(env_ptr);
@@ -1158,7 +1196,7 @@ fn napi_create_string_latin1(
   if length > 0 {
     check_arg!(env, string);
   }
-  crate::return_status_if_false!(
+  return_status_if_false!(
     env,
     (length == NAPI_AUTO_LENGTH) || length <= INT_MAX as _,
     napi_invalid_arg
@@ -1206,7 +1244,7 @@ pub(crate) fn napi_create_string_utf8(
   if length > 0 {
     check_arg!(env, string);
   }
-  crate::return_status_if_false!(
+  return_status_if_false!(
     env,
     (length == NAPI_AUTO_LENGTH) || length <= INT_MAX as _,
     napi_invalid_arg
@@ -1254,7 +1292,7 @@ fn napi_create_string_utf16(
   if length > 0 {
     check_arg!(env, string);
   }
-  crate::return_status_if_false!(
+  return_status_if_false!(
     env,
     (length == NAPI_AUTO_LENGTH) || length <= INT_MAX as _,
     napi_invalid_arg
@@ -1502,8 +1540,12 @@ macro_rules! napi_create_error_impl {
     let error = v8::Exception::$error(scope, message);
 
     if let Some(code) = *code {
-      let error_obj: v8::Local<v8::Object> = error.try_into().unwrap();
-      let code_key = v8::String::new(scope, "code").unwrap();
+      let Ok(error_obj) = v8::Local::<v8::Object>::try_from(error) else {
+        return napi_set_last_error(env_ptr, napi_generic_failure);
+      };
+      let Some(code_key) = v8::String::new(scope, "code") else {
+        return napi_set_last_error(env_ptr, napi_generic_failure);
+      };
       if !error_obj
         .set(scope, code_key.into(), code)
         .unwrap_or(false)
@@ -1553,7 +1595,7 @@ fn napi_create_range_error(
 }
 }
 
-pub fn get_value_type(value: v8::Local<v8::Value>) -> Option<napi_valuetype> {
+pub(crate) fn get_value_type(value: v8::Local<v8::Value>) -> Option<napi_valuetype> {
     if value.is_number() {
         Some(napi_number)
     } else if value.is_big_int() {
@@ -1631,7 +1673,10 @@ napi_wrap! {
 fn napi_get_cb_info(
   env: *mut Env,
   cbinfo: napi_callback_info,
-  argc: *mut i32,
+  // Node-API declares this as `size_t *argc` (napi.h). Keeping it as `i32`
+  // would sign-extend large counts into an out-of-bounds write and leave the
+  // upper 32 bits of the caller's `size_t` uninitialized on count-only queries.
+  argc: *mut usize,
   argv: *mut napi_value,
   this_arg: *mut napi_value,
   data: *mut *mut c_void,
@@ -1643,11 +1688,14 @@ fn napi_get_cb_info(
     unsafe { &*(cbinfo as *const CallbackInfoScope) };
   let function_info: &CallbackInfo = unsafe { &*cbinfo.function_info };
   let args = unsafe { &*(cbinfo.args as *const v8::FunctionCallbackArguments) };
+  let actual = args.length().max(0) as usize;
 
   if !argv.is_null() {
     check_arg!(env, argc);
-    let argc = unsafe { *argc as usize };
-    for i in 0..argc {
+    // `*argc` is the caller's `argv` capacity on the way in.
+    let capacity = unsafe { *argc };
+    let copied = capacity.min(actual);
+    for i in 0..copied {
       let arg = args.get(i as _);
       unsafe {
         *argv.add(i) = arg.into();
@@ -1656,8 +1704,9 @@ fn napi_get_cb_info(
   }
 
   if !argc.is_null() {
+    // Count-only queries (`argv == NULL`) receive the full `size_t` width.
     unsafe {
-      *argc = args.length();
+      *argc = actual;
     }
   }
 
@@ -1710,13 +1759,9 @@ fn napi_call_function<'s>(
   result: *mut napi_value<'s>,
 ) -> napi_status {
   check_arg!(env, recv);
-  let args = if argc > 0 {
-    check_arg!(env, argv);
-    unsafe {
-      std::slice::from_raw_parts(argv as *mut v8::Local<v8::Value>, argc)
-    }
-  } else {
-    &[]
+  let args = match unsafe { crate::util::argv_values(argv, argc) } {
+    Ok(values) => values,
+    Err(status) => return status,
   };
 
   let Some(func) =
@@ -1726,7 +1771,7 @@ fn napi_call_function<'s>(
   };
 
   v8::callback_scope!(unsafe scope, env.context());
-  let Some(v) = func.call(scope, recv.unwrap(), args) else {
+  let Some(v) = func.call(scope, recv.unwrap(), &args) else {
     return napi_generic_failure;
   };
 
@@ -1804,7 +1849,10 @@ macro_rules! napi_throw_error_impl {
             let error = v8::Exception::$error(scope, str_);
 
             if !code.is_null() {
-                let error_obj: v8::Local<v8::Object> = error.try_into().unwrap();
+                let Ok(error_obj) = v8::Local::<v8::Object>::try_from(error) else {
+                    drop(scope_storage);
+                    return napi_set_last_error(env, napi_generic_failure);
+                };
                 let code = match unsafe { check_new_from_utf8(env_ptr, code) } {
                     Ok(s) => s,
                     Err(status) => {
@@ -1812,7 +1860,10 @@ macro_rules! napi_throw_error_impl {
                         return napi_set_last_error(env, status);
                     }
                 };
-                let code_key = v8::String::new(scope, "code").unwrap();
+                let Some(code_key) = v8::String::new(scope, "code") else {
+                    drop(scope_storage);
+                    return napi_set_last_error(env, napi_generic_failure);
+                };
                 if !error_obj
                     .set(scope, code_key.into(), code.into())
                     .unwrap_or(false)
@@ -2072,8 +2123,13 @@ fn napi_get_value_bigint_words(
   } else {
     check_arg!(env, sign_bit);
     check_arg!(env, words);
-    let out_words =
-      unsafe { std::slice::from_raw_parts_mut(words, *word_count) };
+    // `*word_count` is the caller's `words` capacity. Reject counts that could
+    // not form a Rust slice before creating one.
+    let capacity = unsafe { *word_count };
+    if let Err(status) = crate::util::bounded_len::<u64>(capacity) {
+      return napi_set_last_error(env, status);
+    }
+    let out_words = unsafe { std::slice::from_raw_parts_mut(words, capacity) };
     let (sign, slice_) = bigint.to_words_array(out_words);
     word_count_int = slice_.len();
     unsafe {
@@ -2133,16 +2189,24 @@ fn napi_get_value_string_latin1(
   };
 
   if buf.is_null() {
+    check_arg!(env, result);
     unsafe {
       *result = value.length();
     }
   } else if bufsize != 0 {
-    let length = value.length().min(bufsize - 1);
-    let buffer = unsafe { std::slice::from_raw_parts_mut(buf as _, length) };
-    value.write_one_byte_v2(scope, 0, buffer, v8::WriteFlags::kNullTerminate);
+    // Build the slice over the caller's full writable region and let V8 copy
+    // at most `bufsize - 1` characters without a NUL. Writing the terminator
+    // at `copied` stays inside both the C buffer and the Rust slice, unlike
+    // `kNullTerminate`, which writes one element past a `length`-sized slice.
+    let copied = value.length().min(bufsize - 1);
+    let buffer = unsafe { std::slice::from_raw_parts_mut(buf as _, bufsize - 1) };
+    value.write_one_byte_v2(scope, 0, buffer, v8::WriteFlags::empty());
+    unsafe {
+      buf.add(copied).write(0);
+    }
     if !result.is_null() {
       unsafe {
-        *result = length;
+        *result = copied;
       }
     }
   } else if !result.is_null() {
@@ -2231,12 +2295,17 @@ fn napi_get_value_string_utf16(
       *result = value.length();
     }
   } else if bufsize != 0 {
-    let length = value.length().min(bufsize - 1);
-    let buffer = unsafe { std::slice::from_raw_parts_mut(buf as _, length) };
-    value.write_v2(scope, 0, buffer, v8::WriteFlags::kNullTerminate);
+    // Same as Latin-1: slice the full writable region, copy without a
+    // terminator, then write the NUL at `copied` inside the slice.
+    let copied = value.length().min(bufsize - 1);
+    let buffer = unsafe { std::slice::from_raw_parts_mut(buf as _, bufsize - 1) };
+    value.write_v2(scope, 0, buffer, v8::WriteFlags::empty());
+    unsafe {
+      buf.add(copied).write(0);
+    }
     if !result.is_null() {
       unsafe {
-        *result = length;
+        *result = copied;
       }
     }
   } else if !result.is_null() {
@@ -2397,7 +2466,16 @@ fn napi_wrap(
   }
 
   let external = v8::External::new(scope, reference);
-  assert!(obj.set_private(scope, napi_wrap, external.into()).unwrap());
+  if !obj
+    .set_private(scope, napi_wrap, external.into())
+    .unwrap_or(false)
+  {
+    // Roll back the reference registered above; otherwise a failed wrap leaks
+    // it and leaves no way for the addon to delete it.
+    let reference = unsafe { &mut *(reference as *mut Reference) };
+    unsafe { Reference::remove(reference) };
+    return napi_generic_failure;
+  }
 
   napi_ok
 }
@@ -2433,7 +2511,10 @@ fn unwrap(env: &mut Env, obj: napi_value, result: *mut *mut c_void, keep: bool) 
     }
 
     if !keep {
-        assert!(obj.delete_private(scope, napi_wrap).unwrap_or(false));
+        if !obj.delete_private(scope, napi_wrap).unwrap_or(false) {
+            // Keep the reference registered: the External still points at it.
+            return napi_generic_failure;
+        }
         unsafe { Reference::remove(reference) };
     }
 
@@ -2849,10 +2930,11 @@ fn napi_new_instance<'s>(
   result: *mut napi_value<'s>,
 ) -> napi_status {
   check_arg!(env, constructor);
-  if argc > 0 {
-    check_arg!(env, argv);
-  }
   check_arg!(env, result);
+  let args = match unsafe { crate::util::argv_values(argv, argc) } {
+    Ok(values) => values,
+    Err(status) => return status,
+  };
 
   let Some(func) =
     constructor.and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
@@ -2860,20 +2942,12 @@ fn napi_new_instance<'s>(
     return napi_invalid_arg;
   };
 
-  let args = if argc > 0 {
-    unsafe {
-      std::slice::from_raw_parts(argv as *mut v8::Local<v8::Value>, argc)
-    }
-  } else {
-    &[]
-  };
-
   v8::callback_scope!(unsafe scope, env.context());
 
   // Native constructors are allowed to call back into JavaScript during
   // construction. For example, zeromq's `Context` constructor calls
   // `Object.seal(this)` while its addon is being initialized.
-  let value_opt = func.new_instance(scope, args);
+  let value_opt = func.new_instance(scope, &args);
   let Some(value) = value_opt else {
     return napi_pending_exception;
   };
@@ -3129,7 +3203,7 @@ fn napi_create_typedarray<'s>(
       v8::callback_scope!(unsafe scope, env.context());
       let soe = $size_of_element;
       if soe > 1 && byte_offset % soe != 0 {
-        let message = v8::String::new(
+        let Some(message) = v8::String::new(
           scope,
           format!(
             "start offset of {} should be multiple of {}",
@@ -3137,17 +3211,33 @@ fn napi_create_typedarray<'s>(
             soe
           )
           .as_str(),
-        )
-        .unwrap();
+        ) else {
+          return napi_generic_failure;
+        };
         let exc = v8::Exception::range_error(scope, message);
         scope.throw_exception(exc);
         return napi_pending_exception;
       }
 
-      if length * soe + byte_offset > ab.byte_length() {
-        let message =
-          v8::String::new(scope, "Invalid typed array length")
-            .unwrap();
+      // `length * soe + byte_offset` can overflow `usize` for addon-supplied
+      // values; wrapping would bypass the bounds check in release builds.
+      let Some(end) = length
+        .checked_mul(soe)
+        .and_then(|product| product.checked_add(byte_offset))
+      else {
+        let Some(message) = v8::String::new(scope, "Invalid typed array length")
+        else {
+          return napi_generic_failure;
+        };
+        let exc = v8::Exception::range_error(scope, message);
+        scope.throw_exception(exc);
+        return napi_pending_exception;
+      };
+      if end > ab.byte_length() {
+        let Some(message) = v8::String::new(scope, "Invalid typed array length")
+        else {
+          return napi_generic_failure;
+        };
         let exc = v8::Exception::range_error(scope, message);
         scope.throw_exception(exc);
         return napi_pending_exception;
@@ -3258,7 +3348,9 @@ fn napi_get_typedarray_info(
 
   if !arraybuffer.is_null() {
     v8::callback_scope!(unsafe scope, env.context());
-    let buf = array.buffer(scope).unwrap();
+    let Some(buf) = array.buffer(scope) else {
+      return napi_set_last_error(env_ptr, napi_generic_failure);
+    };
     unsafe {
       *arraybuffer = buf.into();
     }
@@ -3412,7 +3504,9 @@ fn napi_create_promise<'s>(
     // SAFETY: context roots are independent of the deferred registry.
     let context = unsafe { &*env_ptr }.context();
     v8::callback_scope!(unsafe scope, context);
-    let resolver = v8::PromiseResolver::new(scope).unwrap();
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+      return napi_generic_failure;
+    };
     let p = resolver.get_promise(scope);
     // SAFETY: Node-API requires writable output pointers.
     unsafe {
@@ -3672,17 +3766,31 @@ fn napi_set_instance_data(
   finalize_hint: *mut c_void,
 ) -> napi_status {
   let env = check_env!(env);
+  let env_ptr = env as *mut Env;
 
   // Note: instance data finalizers are NOT registered in ref_tracker because
   // they already have their own teardown path in NapiState::Drop which calls
   // EnvShared instance_data finalize_cb directly.
-  env.shared_mut().instance_data = Some(InstanceData {
-    data,
-    finalize_cb,
-    finalize_hint,
-  });
+  //
+  // Node-API runs the previous finalizer when instance data is overwritten.
+  // Do that only after the mutation, and through a raw pointer so the foreign
+  // callback never observes a live `&mut Env` borrow.
+  let previous = unsafe {
+    (*env_ptr).shared_mut().instance_data.replace(InstanceData {
+      data,
+      finalize_cb,
+      finalize_hint,
+    })
+  };
+  if let Some(previous) = previous
+    && let Some(callback) = previous.finalize_cb
+  {
+    // SAFETY: the callback receives its own previously registered data on the
+    // owner thread, matching the shutdown dispatch path.
+    unsafe { callback(env_ptr.cast(), previous.data, previous.finalize_hint) };
+  }
 
-  napi_clear_last_error(env)
+  napi_clear_last_error(env_ptr)
 }
 }
 
@@ -3720,8 +3828,9 @@ fn napi_detach_arraybuffer(env: *mut Env, value: napi_value) -> napi_status {
     return napi_set_last_error(env, napi_detachable_arraybuffer_expected);
   }
 
-  // Expected to crash for None.
-  ab.detach(None).unwrap();
+  if ab.detach(None).is_none() {
+    return napi_set_last_error(env, napi_generic_failure);
+  }
 
   napi_clear_last_error(env);
   napi_ok

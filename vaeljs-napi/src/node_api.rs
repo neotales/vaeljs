@@ -6,8 +6,6 @@ use super::util::get_array_buffer_ptr;
 use super::util::make_external_backing_store;
 use super::util::napi_clear_last_error;
 use super::util::napi_set_last_error;
-use crate::check_arg;
-use crate::check_env;
 use crate::*;
 
 napi_wrap! {
@@ -97,7 +95,7 @@ fn napi_fatal_error(
 /// NOT create a V8 HandleScope -- doing so would invalidate any
 /// napi_value handles created between open and close (since they'd be
 /// allocated in the scope's handle table and freed on drop).
-struct NapiCallbackScope {
+pub(super) struct NapiCallbackScope {
     async_id: i64,
 }
 
@@ -127,8 +125,9 @@ fn napi_open_callback_scope(
     let _ = before_fn.call(scope, undef, &[id_val]);
   }
 
-  let cb_scope = Box::new(NapiCallbackScope { async_id });
-  unsafe { *result = Box::into_raw(cb_scope) as napi_callback_scope }
+  let cb_scope = Box::into_raw(Box::new(NapiCallbackScope { async_id }));
+  env.callback_scope_boxes.push(cb_scope as usize);
+  unsafe { *result = cb_scope as napi_callback_scope }
   env.open_callback_scopes += 1;
   napi_clear_last_error(env)
 }
@@ -145,7 +144,17 @@ fn napi_close_callback_scope(
     return napi_set_last_error(env, napi_callback_scope_mismatch);
   }
 
+  let address = scope as usize;
+  let Some(position) = env
+    .callback_scope_boxes
+    .iter()
+    .rposition(|tracked| *tracked == address)
+  else {
+    return napi_set_last_error(env, napi_invalid_arg);
+  };
+  env.callback_scope_boxes.swap_remove(position);
   env.open_callback_scopes -= 1;
+  // SAFETY: the address came from this environment's tracked allocation.
   let cb_scope = unsafe { Box::from_raw(scope as *mut NapiCallbackScope) };
   let async_id = cb_scope.async_id;
   drop(cb_scope);
@@ -168,7 +177,7 @@ fn napi_close_callback_scope(
 /// to emit async_hooks init/before/after/destroy events so that
 /// native addons integrate with Node.js async_hooks and
 /// AsyncLocalStorage.
-struct NapiAsyncContext {
+pub(super) struct NapiAsyncContext {
     #[allow(dead_code, reason = "prevents GC of the resource object")]
     resource: v8::Global<v8::Object>,
     async_id: i64,
@@ -228,8 +237,9 @@ fn napi_async_init(
     v8::Global::new(scope, obj)
   };
 
-  let ctx = Box::new(NapiAsyncContext { resource, async_id });
-  unsafe { *result = Box::into_raw(ctx) as napi_async_context }
+  let ctx = Box::into_raw(Box::new(NapiAsyncContext { resource, async_id }));
+  env.async_contexts.push(ctx as usize);
+  unsafe { *result = ctx as napi_async_context }
   napi_clear_last_error(env)
 }
 }
@@ -242,6 +252,16 @@ fn napi_async_destroy(
   let env = check_env!(env);
   check_arg!(env, async_context);
 
+  let address = async_context as usize;
+  let Some(position) = env
+    .async_contexts
+    .iter()
+    .rposition(|tracked| *tracked == address)
+  else {
+    return napi_set_last_error(env, napi_invalid_arg);
+  };
+  env.async_contexts.swap_remove(position);
+  // SAFETY: the address came from this environment's tracked allocation.
   let ctx = unsafe { Box::from_raw(async_context as *mut NapiAsyncContext) };
 
   // Emit async_hooks destroy event
@@ -269,9 +289,10 @@ fn napi_make_callback<'s>(
   result: *mut napi_value<'s>,
 ) -> napi_status {
   check_arg!(env, recv);
-  if argc > 0 {
-    check_arg!(env, argv);
-  }
+  let args = match unsafe { crate::util::argv_values(argv, argc) } {
+    Ok(values) => values,
+    Err(status) => return status,
+  };
 
   v8::callback_scope!(unsafe scope, env.context());
 
@@ -314,15 +335,7 @@ fn napi_make_callback<'s>(
     return napi_function_expected;
   };
 
-  let args = if argc > 0 {
-    unsafe {
-      std::slice::from_raw_parts(argv as *mut v8::Local<v8::Value>, argc)
-    }
-  } else {
-    &[]
-  };
-
-  let call_result = func.call(scope, recv.into(), args);
+  let call_result = func.call(scope, recv.into(), &args);
 
   // Emit after hook
   if let Some(id) = async_id {
@@ -336,8 +349,11 @@ fn napi_make_callback<'s>(
     return napi_generic_failure;
   };
 
-  unsafe {
-    *result = v.into();
+  // Node-API allows callers to pass `result = NULL` to discard the value.
+  if !result.is_null() {
+    unsafe {
+      *result = v.into();
+    }
   }
 
   napi_ok
@@ -434,8 +450,17 @@ fn napi_create_buffer_copy<'s>(
   };
 
   let ptr = get_array_buffer_ptr(ab);
-  unsafe {
-    std::ptr::copy(data, ptr, length);
+  if length > 0 {
+    check_arg!(env, data);
+    // A zero-length copy must not reach `ptr::copy`: its pointers must be
+    // non-null even when the count is zero. V8 returns a null pointer for an
+    // empty backing store, so the copy is guarded by `length > 0`.
+    check_arg!(env, ptr);
+    // SAFETY: `data` holds `length` readable bytes and `ptr` is the start of a
+    // freshly allocated buffer of at least `length` bytes. Both are non-null.
+    unsafe {
+      std::ptr::copy(data, ptr, length);
+    }
   }
 
   if !result_data.is_null() {

@@ -529,7 +529,7 @@ def check_workspace_include_paths(root: pathlib.Path) -> list[str]:
 
 
 def run_include_path_preflight(root: pathlib.Path) -> int:
-    """Static include-path check for all 15 crates. Runs before `cargo publish --dry-run`."""
+    """Static include-path check for all 16 crates. Runs before `cargo publish --dry-run`."""
     dirs, lookup_errors = publishable_crate_dirs(root)
     if lookup_errors:
         print("ERROR: include path check could not locate crates:", file=sys.stderr)
@@ -1015,7 +1015,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Canonical publish order, preflight dry-run, and error classifier for vaeljs crates."
     )
-    parser.add_argument("--list-packages", action="store_true", help="Print the 15 crates in topological order.")
+    parser.add_argument("--list-packages", action="store_true", help="Print the 16 crates in topological order.")
     parser.add_argument("--check-order", action="store_true", help="Verify PACKAGES matches topological order.")
     parser.add_argument("--classify", metavar="FILE", type=pathlib.Path, help="Classify captured cargo publish log.")
     parser.add_argument("--package", help="Package name (required with --classify).")
