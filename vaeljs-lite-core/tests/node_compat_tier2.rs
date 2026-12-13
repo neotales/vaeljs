@@ -446,12 +446,16 @@ const server = start({ input, output, terminal: false, useGlobal: false });
 assert.equal(server instanceof REPLServer, true);
 assert.equal(server instanceof Interface, true);
 let text = "";
-output.on("data", (chunk) => { text += chunk.toString(); });
+const evaluated = new Promise((resolve) => {
+    output.on("data", (chunk) => {
+        text += chunk.toString();
+        if (text.includes("42\n")) resolve();
+    });
+    server.once("exit", resolve);
+});
 input.write("x = 41\n");
 input.write("x + 1\n");
-for (let attempt = 0; attempt < 200 && !text.includes("42\n"); attempt++) {
-    await new Promise((resolve) => setTimeout(resolve, 5));
-}
+await evaluated;
 assert.ok(text.includes("41\n"), text);
 assert.ok(text.includes("42\n"), text);
 server.close();
