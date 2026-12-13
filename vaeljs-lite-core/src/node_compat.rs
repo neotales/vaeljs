@@ -7130,6 +7130,8 @@ pub(super) fn install<'js>(
         crate::node_vm::install(ctx, &host, vm)?;
         crate::node_dgram::install(ctx, &host, reactor)?;
         crate::node_net_tls_dns::install(ctx, &host, reactor, memory_limit)?;
+        #[cfg(feature = "node-http2")]
+        crate::node_http2::install(ctx, &host, reactor, memory_limit)?;
     }
     host.set(
         "nodeTestRegister",

@@ -3618,18 +3618,20 @@ await new Promise((resolve, reject) => {{
     }});
 }});
 
-// A custom PING payload is rejected rather than silently discarded.
+// A non-zero custom PING payload is rejected rather than silently
+// discarded: h2 0.4.21 only exposes `Ping::opaque()`.
 assert.throws(
-    () => session.ping(Buffer.alloc(8), () => {{}}),
+    () => session.ping(Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]), () => {{}}),
     {{ code: "ERR_NOT_IMPLEMENTED" }},
 );
 
+// A zero payload is accepted and round-trips through the opaque PING.
 await new Promise((resolve, reject) => {{
-    const accepted = session.ping((error, duration, payload) => {{
+    const accepted = session.ping(Buffer.alloc(8), (error, duration, payload) => {{
         try {{
             assert.equal(error, null);
             assert.ok(typeof duration === "number" && duration >= 0);
-            assert.equal(payload, null);
+            assert.ok(payload instanceof Uint8Array && payload.byteLength === 8);
             resolve();
         }} catch (failure) {{
             reject(failure);

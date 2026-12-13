@@ -23,6 +23,7 @@
             "upgrade",
         ]);
         const H2_SENSITIVE_HEADERS = Symbol("sensitiveHeaders");
+        const ZERO_PING_PAYLOAD = new Uint8Array(8);
 
         // Private routing state. Session/stream ids, header snapshots and ref
         // state live here rather than in writable own properties, so same-isolate
@@ -634,10 +635,11 @@
                             makeTypeError,
                         );
                     }
-                    if (name === ":protocol") {
+                    if (name === ":protocol" && typeof value !== "string") {
                         throw h2Error(
-                            "ERR_NOT_IMPLEMENTED",
-                            "extended CONNECT (:protocol) is not supported",
+                            "ERR_HTTP2_HEADER_SINGLE_VALUE",
+                            "Header field \":protocol\" must be a string",
+                            makeTypeError,
                         );
                     }
                     if (arrayIsArray(value)) {
@@ -698,6 +700,19 @@
                 }
             }
             const out = collector.pairs;
+            let hasProtocol = false;
+            let methodValue = null;
+            for (let i = 0; i < out.length; i++) {
+                if (out[i][0] === ":protocol") hasProtocol = true;
+                if (out[i][0] === ":method") methodValue = out[i][1];
+            }
+            if (hasProtocol && methodValue !== "CONNECT") {
+                throw h2Error(
+                    "ERR_HTTP2_INVALID_PSEUDOHEADER",
+                    "The \":protocol\" pseudo-header requires \":method\": \"CONNECT\"",
+                    makeTypeError,
+                );
+            }
             for (let i = 0; i < out.length; i++) {
                 Object.freeze(out[i]);
             }
@@ -1113,6 +1128,45 @@
                 setSessionRef(this, false);
                 return this;
             }
+
+            get pendingSettingsAck() {
+                // Both backends ACK the initial SETTINGS inside their native
+                // engine before the first JS event; no SETTINGS update remains
+                // observable to the caller.
+                return false;
+            }
+
+            setLocalWindowSize(size) {
+                const value = Number(size);
+                if (!numberIsInteger(value) || value < 0 || value > 0x7fffffff) {
+                    throw h2Error(
+                        "ERR_OUT_OF_RANGE",
+                        "HTTP/2 window size must be an integer between 0 and 2^31-1",
+                        makeRangeError,
+                    );
+                }
+                throw h2Error(
+                    "ERR_NOT_IMPLEMENTED",
+                    "post-handshake SETTINGS window updates are not supported by either backend; pass settings to connect()/listen()",
+                );
+            }
+
+            get state() {
+                const state = h2SessionStateOf(this);
+                const settings = state.localSettings || getDefaultSettings();
+                return {
+                    effectiveLocalWindowSize: settings.initialWindowSize,
+                    effectiveRecvDataLength: 0,
+                    nextStreamID: this instanceof ClientHttp2Session
+                        ? 1 + state.streams.size * 2
+                        : 0,
+                    localWindowSize: settings.initialWindowSize,
+                    lastProcStreamID: 0,
+                    remoteWindowSize: settings.initialWindowSize,
+                    deflateDynamicTableSize: settings.headerTableSize,
+                    inflateDynamicTableSize: settings.headerTableSize,
+                };
+            }
         }
 
         function yieldSessionTick(state) {
@@ -1397,21 +1451,37 @@
 
             ping(payload, callback) {
                 let cb = callback;
-                let hasPayload = payload !== undefined;
+                let pingView = null;
                 if (typeof payload === "function") {
                     cb = payload;
-                    hasPayload = false;
+                } else if (payload !== undefined) {
+                    pingView = readViewSlice(payload);
+                    if (pingView === null) {
+                        throw h2Error(
+                            "ERR_INVALID_ARG_TYPE",
+                            "The \"payload\" argument must be a Buffer, TypedArray, or DataView",
+                            makeTypeError,
+                        );
+                    }
+                    if (pingView.byteLength !== 8) {
+                        throw h2Error(
+                            "ERR_HTTP2_PING_LENGTH",
+                            "HTTP/2 PING payload must be exactly 8 bytes",
+                            makeRangeError,
+                        );
+                    }
+                    if (isV8 && pingView.some((byte) => byte !== 0)) {
+                        // h2 0.4.21 routes PINGs through `Ping::opaque()` and
+                        // discards any payload. Accepting a non-zero payload
+                        // would silently corrupt caller data.
+                        throw h2Error(
+                            "ERR_NOT_IMPLEMENTED",
+                            "the h2 0.4.21 V8 client cannot carry a custom PING payload; only the QuickJS (simoom-h2) transport can",
+                        );
+                    }
                 }
                 if (typeof cb !== "function") {
                     throw h2Error("ERR_INVALID_ARG_TYPE", "callback must be a function", makeTypeError);
-                }
-                if (hasPayload) {
-                    // h2 0.4.21 PINGs are opaque and drop the payload, so accepting
-                    // one would silently discard caller data.
-                    throw h2Error(
-                        "ERR_NOT_IMPLEMENTED",
-                        "custom PING payloads are not supported by the Phase 1 HTTP/2 client",
-                    );
                 }
                 const state = h2SessionStateOf(this);
                 if (this.destroyed) {
@@ -1421,9 +1491,15 @@
                 state.pingPending = true;
                 const run = async () => {
                     if (state.id === 0) await awaitIntrinsic(whenConnected(this));
-                    const duration = await awaitIntrinsic(trackSessionOp(this, host.http2SessionPing(state.id)));
+                    const payload = pingView ?? ZERO_PING_PAYLOAD;
+                    const duration = await awaitIntrinsic(trackSessionOp(this,
+                        host.http2SessionPing(state.id, payload),
+                    ));
                     this._touch();
-                    cb(null, duration, null);
+                    // Clear before invoking the callback so a follow-up
+                    // ping() in the same turn is not refused.
+                    state.pingPending = false;
+                    cb(null, duration, payload);
                 };
                 thenIntrinsic(
                     thenIntrinsic(run(), undefined, (error) => cb(error)),
@@ -1437,11 +1513,60 @@
                 return true;
             }
 
-            goaway(_code, _lastStreamID, _opaqueData) {
-                throw h2Error(
-                    "ERR_NOT_IMPLEMENTED",
-                    "client GOAWAY control is not supported by the Phase 1 HTTP/2 client",
-                );
+            goaway(code = 0, lastStreamID, opaqueData) {
+                if (!numberIsInteger(code) || code < 0 || code > 0xffffffff) {
+                    throw h2Error(
+                        "ERR_OUT_OF_RANGE",
+                        "GOAWAY code must be an unsigned 32-bit integer",
+                        makeRangeError,
+                    );
+                }
+                if (lastStreamID !== undefined) {
+                    // Neither h2 0.4.21 nor simoom-h2 0.2.0 lets the caller
+                    // override the last processed stream id.
+                    throw h2Error(
+                        "ERR_NOT_IMPLEMENTED",
+                        "custom GOAWAY last-stream IDs are not supported",
+                    );
+                }
+                let debug;
+                if (opaqueData !== undefined) {
+                    const view = readViewSlice(opaqueData);
+                    if (view === null) {
+                        throw h2Error(
+                            "ERR_INVALID_ARG_TYPE",
+                            "The \"opaqueData\" argument must be a Buffer, TypedArray, or DataView",
+                            makeTypeError,
+                        );
+                    }
+                    if (view.byteLength > 4096) {
+                        throw h2Error(
+                            "ERR_OUT_OF_RANGE",
+                            "GOAWAY debug data must not exceed 4096 bytes",
+                            makeRangeError,
+                        );
+                    }
+                    if (isV8) {
+                        // h2 0.4.21's `abrupt_shutdown` carries only a reason.
+                        throw h2Error(
+                            "ERR_NOT_IMPLEMENTED",
+                            "the h2 0.4.21 V8 client cannot carry GOAWAY debug data",
+                        );
+                    }
+                    debug = view;
+                }
+                const state = h2SessionStateOf(this);
+                if (this.destroyed || this.closed) return;
+                this.closed = true;
+                if (typeof host.http2SessionGoaway !== "function") {
+                    throw h2Error(
+                        "ERR_NOT_IMPLEMENTED",
+                        "client GOAWAY control is unavailable in this build",
+                    );
+                }
+                ignoreRejection(trackSessionOp(this,
+                    host.http2SessionGoaway(state.id, code, debug),
+                ));
             }
 
             close(callback) {
@@ -1647,6 +1772,27 @@
 
             get session() {
                 return h2StreamStateOf(this).session;
+            }
+
+            get state() {
+                const state = h2StreamStateOf(this);
+                let streamState = h2Constants.NGHTTP2_STREAM_STATE_OPEN;
+                if (state.sendFinished && state.recvEnded) {
+                    streamState = h2Constants.NGHTTP2_STREAM_STATE_CLOSED;
+                } else if (state.sendFinished) {
+                    streamState = h2Constants.NGHTTP2_STREAM_STATE_HALF_CLOSED_LOCAL;
+                } else if (state.recvEnded) {
+                    streamState = h2Constants.NGHTTP2_STREAM_STATE_HALF_CLOSED_REMOTE;
+                }
+                return {
+                    id: state.sid,
+                    weight: h2Constants.NGHTTP2_DEFAULT_WEIGHT,
+                    sumDependencyWeight: 0,
+                    localWindowSize: h2Constants.DEFAULT_SETTINGS_INITIAL_WINDOW_SIZE,
+                    localClose: Boolean(state.sendFinished),
+                    remoteClose: Boolean(state.recvEnded),
+                    state: streamState,
+                };
             }
 
             _read() {
@@ -1929,6 +2075,7 @@
                             return;
                         }
                     } else if (event.type === "trailers") {
+                        this.rawTrailers = event.headers;
                         this.emit("trailers", headersFromPairs(event.headers));
                     } else if (event.type === "end") {
                         state.recvEnded = true;
@@ -2112,6 +2259,23 @@
         const startStreamPump = ClientHttp2Stream.prototype._startPump;
         const pumpStream = ClientHttp2Stream.prototype._pumpLoop;
 
+        function validateFileRange(offset, length, size) {
+            if (!numberIsSafeInteger(offset) || offset < 0 || !numberIsSafeInteger(length) || length < 0) {
+                throw h2Error(
+                    "ERR_OUT_OF_RANGE",
+                    "HTTP/2 file offset and length must be non-negative safe integers",
+                    makeRangeError,
+                );
+            }
+            if (offset > size || length > size - offset) {
+                throw h2Error(
+                    "ERR_OUT_OF_RANGE",
+                    "HTTP/2 file offset/length exceeds the file size",
+                    makeRangeError,
+                );
+            }
+        }
+
         function responsePairs(headers, trailers = false) {
             const collector = { pairs: [], total: 0 };
             for (const original of Object.keys(headers)) {
@@ -2168,8 +2332,107 @@
                 if (endStream && !this.writableEnded) this.end();
             }
 
-            respondWithFile() {
-                throw h2Error("ERR_NOT_IMPLEMENTED", "HTTP/2 respondWithFile is not supported");
+            additionalHeaders(headers = {}, callback) {
+                const cb = typeof callback === "function" ? callback : null;
+                const state = h2StreamStateOf(this);
+                if (this.destroyed || !state.session) throw h2DestroyedError();
+                if (state.responded) {
+                    throw h2Error("ERR_HTTP2_HEADERS_SENT", "Response headers already sent");
+                }
+                const supplied = ownOpt(headers, ":status");
+                const status = supplied === undefined ? 103 : supplied;
+                if (!numberIsInteger(status) || status < 100 || status > 199 || status === 101) {
+                    throw h2Error(
+                        "ERR_HTTP2_STATUS_INVALID",
+                        "Informational HTTP/2 responses use 100..=199 (101 is forbidden)",
+                    );
+                }
+                const pairs = responsePairs(headers);
+                const session = state.session;
+                const op = host.http2ServerInformational(
+                    h2SessionStateOf(session).id, state.sid, status, pairs,
+                );
+                continueNative(trackSessionOp(session, op), () => {
+                    this._touch?.();
+                    session._touch?.();
+                    if (cb) cb(null);
+                }, (error) => {
+                    if (cb) cb(error);
+                    else this.destroy(error);
+                });
+            }
+
+            respondWithFile(path, headers = {}, options = {}) {
+                if (typeof path !== "string") {
+                    throw h2Error(
+                        "ERR_INVALID_ARG_TYPE",
+                        "The \"path\" argument must be a string",
+                        makeTypeError,
+                    );
+                }
+                const opts = options && typeof options === "object" ? options : {};
+                const stat = fsMod.statSync(path);
+                if (!stat.isFile()) {
+                    throw h2Error(
+                        "ERR_INVALID_ARG_VALUE",
+                        "HTTP/2 respondWithFile requires a regular file",
+                        makeTypeError,
+                    );
+                }
+                const offset = ownOpt(opts, "offset") ?? 0;
+                const length = ownOpt(opts, "length") ?? (stat.size - offset);
+                validateFileRange(offset, length, stat.size);
+                const source = fsMod.createReadStream(path, {
+                    start: offset,
+                    end: length === 0 ? offset : offset + length - 1,
+                });
+                this._respondWithSource(source, length, headers);
+            }
+
+            respondWithFD(fd, headers = {}, options = {}) {
+                if (!numberIsInteger(fd) || fd < 0) {
+                    throw h2Error(
+                        "ERR_INVALID_ARG_TYPE",
+                        "The \"fd\" argument must be a non-negative integer",
+                        makeTypeError,
+                    );
+                }
+                const opts = options && typeof options === "object" ? options : {};
+                const stat = fsMod.fstatSync(fd);
+                const offset = ownOpt(opts, "offset") ?? 0;
+                const length = ownOpt(opts, "length") ?? (stat.size - offset);
+                validateFileRange(offset, length, stat.size);
+                const source = fsMod.createReadStream(null, {
+                    fd,
+                    start: offset,
+                    end: length === 0 ? offset : offset + length - 1,
+                    autoClose: ownOpt(opts, "autoClose") === true,
+                });
+                this._respondWithSource(source, length, headers);
+            }
+
+            _respondWithSource(source, length, headers) {
+                const state = h2StreamStateOf(this);
+                if (this.destroyed || !state.session) throw h2DestroyedError();
+                if (state.responded) {
+                    throw h2Error("ERR_HTTP2_HEADERS_SENT", "Response headers already sent");
+                }
+                const supplied = headers && typeof headers === "object" ? headers : {};
+                let hasLength = false;
+                for (const name of Object.keys(supplied)) {
+                    if (name.toLowerCase() === "content-length") hasLength = true;
+                }
+                const head = hasLength ? supplied : { ...supplied, "content-length": String(length) };
+                const bodyless = state.method === "HEAD" || length === 0;
+                this.respond(head, { endStream: bodyless });
+                if (bodyless) {
+                    source.destroy();
+                    return;
+                }
+                const pump = source.pipe(this);
+                source.once("error", (error) => this.destroy(error));
+                pump.once("error", (error) => this.destroy(error));
+                return this;
             }
 
             sendTrailers(headers = {}) {
@@ -2681,13 +2944,17 @@
                 this.httpVersionMinor = 0;
                 this.headers = headers;
                 this.trailers = objectCreate(null);
+                this.rawTrailers = [];
                 this.rawHeaders = pairs.flat();
                 this.method = headers[":method"];
                 this.url = headers[":path"];
                 this.authority = headers[":authority"];
                 this.scheme = headers[":scheme"];
                 if (!stream) return;
-                stream.on("trailers", (value) => { this.trailers = value; });
+                stream.on("trailers", (value) => {
+                    this.trailers = value;
+                    this.rawTrailers = stream.rawTrailers ? stream.rawTrailers.flat() : [];
+                });
                 stream.once("end", () => {
                     this.complete = true;
                     this.push(null);
@@ -2737,6 +3004,8 @@
                 this.stream = stream;
                 this.socket = stream?.session?.socket;
                 this.statusCode = 200;
+                this.statusMessage = undefined;
+                this.sendDate = true;
                 if (stream) {
                     stream.once("wantTrailers", () => stream.sendTrailers(this.#trailers));
                     stream.once("error", (error) => {
@@ -2760,6 +3029,54 @@
                 return this;
             }
 
+            appendHeader(name, value) {
+                if (this.headersSent) throw h2Error("ERR_HTTP2_HEADERS_SENT", "Response headers already sent");
+                validateH2HeaderName(name);
+                const key = name.toLowerCase();
+                const current = ownOpt(this.#headers, key);
+                let next;
+                if (current === undefined) next = value;
+                else if (arrayIsArray(current)) next = [...current, value];
+                else next = [current, value];
+                const headers = { ...this.#headers, [key]: next };
+                responsePairs(headers);
+                this.#headers = headers;
+                return this;
+            }
+
+            setTrailer(name, value) {
+                const headers = { ...this.#trailers };
+                if (name && typeof name === "object") {
+                    for (const key of Object.keys(name)) headers[key.toLowerCase()] = name[key];
+                } else {
+                    headers[String(name).toLowerCase()] = value;
+                }
+                responsePairs(headers, true);
+                this.#trailers = headers;
+                return this;
+            }
+
+            flushHeaders() {
+                if (!this.headersSent) this.writeHead(this.statusCode);
+                return this;
+            }
+
+            writeContinue() {
+                this.stream.additionalHeaders({ ":status": 100 });
+                return this;
+            }
+
+            writeEarlyHints(hints, callback) {
+                const headers = { ":status": 103, ...(hints && typeof hints === "object" ? hints : {}) };
+                this.stream.additionalHeaders(headers, callback);
+                return this;
+            }
+
+            writeInformation(headers = {}) {
+                this.stream.additionalHeaders(headers);
+                return this;
+            }
+
             getHeader(name) { return ownOpt(this.#headers, String(name).toLowerCase()); }
 
             removeHeader(name) {
@@ -2767,21 +3084,29 @@
                 delete this.#headers[String(name).toLowerCase()];
             }
 
-            writeHead(statusCode, headers) {
+            writeHead(statusCode, statusMessage, headers) {
+                let message = statusMessage;
+                let extra = headers;
+                if (statusMessage && typeof statusMessage === "object") {
+                    extra = statusMessage;
+                    message = undefined;
+                }
                 const head = { ...this.#headers, ":status": statusCode };
-                for (const name of Object.keys(headers ?? {})) {
+                if (this.sendDate !== false && ownOpt(head, "date") === undefined) {
+                    defineDataProp(head, "date", new Date().toUTCString());
+                }
+                for (const name of Object.keys(extra ?? {})) {
                     validateH2HeaderName(name);
-                    defineDataProp(head, name.toLowerCase(), headers[name]);
+                    defineDataProp(head, name.toLowerCase(), extra[name]);
                 }
                 this.stream.respond(head, { waitForTrailers: true });
                 this.statusCode = statusCode;
+                this.statusMessage = message;
                 return this;
             }
 
             addTrailers(headers) {
-                const next = { ...this.#trailers, ...headers };
-                responsePairs(next, true);
-                this.#trailers = next;
+                this.setTrailer(headers);
             }
 
             _write(chunk, encoding, callback) {

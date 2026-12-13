@@ -4,6 +4,9 @@
 #![forbid(unsafe_code)]
 
 mod dns;
+#[cfg(feature = "node-http2")]
+pub(crate) mod tls;
+#[cfg(not(feature = "node-http2"))]
 mod tls;
 
 use std::cell::RefCell;
@@ -42,10 +45,10 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 type Id = u32;
-type NetResult<T> = std::result::Result<T, NetError>;
+pub(crate) type NetResult<T> = std::result::Result<T, NetError>;
 
 #[derive(Clone, Copy, Debug)]
-struct NetError(&'static str, &'static str);
+pub(crate) struct NetError(pub(crate) &'static str, pub(crate) &'static str);
 
 const CLOSED: NetError = NetError("ERR_STREAM_DESTROYED", "Network handle is closed");
 const BUSY: NetError = NetError("EBUSY", "Network operation or queue is busy");
@@ -149,12 +152,13 @@ struct State {
     pending_dns: usize,
     accepting: usize,
     commands: VecDeque<(OpId, Cmd)>,
+    adoptions: VecDeque<(Id, Socket)>,
     jobs: VecDeque<(OpId, Job)>,
     live_jobs: HashSet<OpId>,
     results: VecDeque<(OpId, JobResult)>,
 }
 
-struct Control {
+pub(crate) struct Control {
     state: Mutex<State>,
     wake: Condvar,
     workers: Condvar,
@@ -1309,6 +1313,13 @@ fn drive(control: Arc<Control>) {
         for (op, result) in results {
             tables.job_done(&control, op, result);
         }
+        let adopted = {
+            let mut state = control.lock();
+            std::mem::take(&mut state.adoptions)
+        };
+        for (id, socket) in adopted {
+            tables.sockets.insert(id, socket);
+        }
         let mut active = !tables.jobs.is_empty() || !tables.dns.is_empty();
         for id in rotated(&tables.listeners, scan) {
             active |= tables.poll_listener(id, &control);
@@ -1410,7 +1421,7 @@ fn bounded_text<'js>(ctx: &Ctx<'js>, value: Value<'js>, limit: usize) -> Result<
     Ok(text)
 }
 
-struct Options<'js>(Ctx<'js>, Option<Object<'js>>);
+pub(crate) struct Options<'js>(Ctx<'js>, Option<Object<'js>>);
 
 impl<'js> Options<'js> {
     fn value(&self, name: &str) -> Result<Value<'js>> {
@@ -1580,6 +1591,11 @@ pub(super) fn install<'js>(
     let register = |name, command: fn(&Args<'_, '_>, &Control) -> Result<Cmd>| {
         async_hook(ctx, host, reactor, cap, name, command)
     };
+    // Without the `node-http2` transport the `node:http2` module still exports
+    // its API surface, and every transport entry point reports
+    // `ERR_NOT_IMPLEMENTED`. With the feature enabled the real host ops are
+    // installed by `crate::node_http2`.
+    #[cfg(not(feature = "node-http2"))]
     host.set("hasHttp2Surface", true)?;
     host.set("tlsAcceptsByteViews", true)?;
     host.set(
@@ -1983,5 +1999,127 @@ mod tests {
                 TcpListener::bind(("127.0.0.1", port)).expect("descriptor released at reset");
             }
         });
+    }
+}
+
+/// Narrow bridge used by the optional zero-Tokio `node:http2` transport.
+/// It reuses the verified TLS option parser and the net runtime's TLS socket
+/// table so `allowHTTP1` fallback can hand a negotiated HTTP/1.1 connection
+/// back to `node:http` without a second TLS stack.
+#[cfg(feature = "node-http2")]
+pub(crate) mod http2_bridge {
+    use super::*;
+
+    pub(crate) type TlsClient = tls::Client;
+    pub(crate) type TlsServer = tls::Server;
+
+    fn standalone(queue: Arc<CompletionQueue>, cap: usize) -> Control {
+        Control {
+            state: Mutex::new(State::default()),
+            wake: Condvar::new(),
+            workers: Condvar::new(),
+            ids: Arc::new(AtomicU32::new(1)),
+            queue,
+            cap,
+        }
+    }
+
+    pub(crate) fn client<'js>(
+        ctx: &Ctx<'js>,
+        options: &Object<'js>,
+        queue: Arc<CompletionQueue>,
+        cap: usize,
+    ) -> Result<TlsClient> {
+        let control = standalone(queue, cap);
+        let opts = Options(ctx.clone(), Some(options.clone()));
+        tls::Client::parse_with_alpn(&opts, &control, Some(vec![b"h2".to_vec()]))
+    }
+
+    pub(crate) fn server<'js>(
+        ctx: &Ctx<'js>,
+        options: &Object<'js>,
+        queue: Arc<CompletionQueue>,
+        cap: usize,
+        allow_http1: bool,
+    ) -> Result<TlsServer> {
+        let control = standalone(queue, cap);
+        let opts = Options(ctx.clone(), Some(options.clone()));
+        let mut alpn = vec![b"h2".to_vec()];
+        if allow_http1 {
+            alpn.push(b"http/1.1".to_vec());
+        }
+        tls::Server::parse_with_alpn(&opts, &control, Some(alpn))
+    }
+
+    pub(crate) fn client_connection(
+        client: &TlsClient,
+        tcp: &TcpStream,
+        host: Option<&str>,
+    ) -> std::result::Result<(rustls::Connection, Arc<Vec<ByteReservation>>), &'static str> {
+        tls::Side::Client(client, host)
+            .connection(tcp)
+            .map_err(|error| error.0)
+    }
+
+    pub(crate) fn server_connection(
+        server: &TlsServer,
+        tcp: &TcpStream,
+    ) -> std::result::Result<(rustls::Connection, Arc<Vec<ByteReservation>>), &'static str> {
+        tls::Side::Server(server)
+            .connection(tcp)
+            .map_err(|error| error.0)
+    }
+
+    pub(crate) fn reserve_connection(
+        queue: &Arc<CompletionQueue>,
+        cap: usize,
+    ) -> Option<ByteReservation> {
+        queue
+            .reserve_bytes_with_cap(tls::CONNECTION_BYTES, cap)
+            .ok()
+    }
+
+    /// Inserts a completed TLS connection into the net runtime's socket table
+    /// and returns its `node:tls` id for the HTTP/1.1 fallback.
+    pub(crate) fn adopt_http1(
+        reactor: &Reactor,
+        tcp: TcpStream,
+        conn: rustls::Connection,
+        tls_bytes: ByteReservation,
+        config_bytes: Arc<Vec<ByteReservation>>,
+        cap: usize,
+    ) -> std::result::Result<u32, &'static str> {
+        tcp.set_nonblocking(true)
+            .map_err(|error| NetError::io(error).0)?;
+        let net = runtime(reactor, cap).map_err(|error| error.0)?;
+        let id = net.shared.id().map_err(|error| error.0)?;
+        let socket = Socket {
+            tcp,
+            tls: Some(conn),
+            _tls_bytes: Some(tls_bytes),
+            _tls_config_bytes: Some(config_bytes),
+            read: None,
+            received_eof: false,
+            writes: VecDeque::new(),
+            handshake: None,
+            no_delay: None,
+        };
+        let snapshot = socket.snapshot();
+        {
+            let mut state = net.shared.lock();
+            state.sockets.insert(
+                id,
+                Meta {
+                    kind: Kind::Tls,
+                    slot: Slot {
+                        snapshot: Some(Arc::new(snapshot)),
+                        ..Slot::default()
+                    },
+                },
+            );
+            state.adoptions.push_back((id, socket));
+            net.shared.notify(&mut state);
+        }
+        Ok(id)
     }
 }

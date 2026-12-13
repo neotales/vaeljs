@@ -120,6 +120,10 @@ brotli = { version = "9.1.5", default-features = false, features = ["std"] }
 # (`bytes` + `http` + `tokio`), no nghttp2 C FFI.
 bytes = "1"
 h2 = "0.4.21"
+# Sans-io HTTP/2 (RFC 9113) engine for the zero-Tokio QuickJS `node:http2`
+# transport. Apache-2.0, `#![forbid(unsafe_code)]`, one dependency
+# (`simoom-hpack`), and no `tokio`/`hyper`.
+simoom-h2 = "0.2.0"
 indexmap = { version = "2.14.2", features = ["serde"] }
 libc = "0.2.191"
 # Shell-style test-file expansion for `vjs test`. The crate is already in the

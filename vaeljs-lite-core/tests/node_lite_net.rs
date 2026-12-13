@@ -641,6 +641,68 @@ await rejects(resolver.resolve4("loop.test"), {code:"ETIMEDOUT"});
     result.expect("DNS operations");
 }
 
+#[cfg(feature = "node-http2")]
+#[test]
+fn http2_module_identity_and_real_h2c_transport() {
+    run(r#"
+import h2 from "node:http2";
+import { Buffer } from "node:buffer";
+import { getBuiltinModule } from "node:process";
+import { strictEqual } from "node:assert";
+for (const name of ["net", "tls", "dns", "dns/promises", "http", "https", "http2"]) {
+    const loaded = await import("node:" + name);
+    strictEqual(loaded.default, getBuiltinModule(name));
+    strictEqual(loaded.default, getBuiltinModule("node:" + name));
+}
+const original = {initialWindowSize: 4096, enablePush: false};
+const decoded = h2.getUnpackedSettings(h2.getPackedSettings(original));
+strictEqual(decoded.initialWindowSize, 4096);
+strictEqual(decoded.enablePush, false);
+
+// Real zero-Tokio h2c wire transport: server, ALPN-less session, request,
+// trailers, custom PING payload, and graceful close.
+const server = h2.createServer((req, res) => {
+    res.setHeader("x-transport", "h2c");
+    res.end("h2c-ok");
+});
+await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+});
+const port = server.address().port;
+const session = h2.connect(`http://127.0.0.1:${port}`);
+await new Promise((resolve, reject) => {
+    session.once("connect", resolve);
+    session.once("error", reject);
+});
+strictEqual(session.encrypted, false);
+const req = session.request({":path": "/", ":method": "GET"});
+req.end();
+let body = "";
+req.setEncoding("utf8");
+req.on("data", (chunk) => { body += chunk; });
+await new Promise((resolve, reject) => {
+    req.once("end", resolve);
+    req.once("error", reject);
+});
+strictEqual(body, "h2c-ok");
+const payload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+await new Promise((resolve, reject) => {
+    session.ping(payload, (error, duration, echoed) => {
+        if (error) reject(error);
+        else {
+            strictEqual(duration >= 0, true);
+            strictEqual(Buffer.from(echoed).equals(Buffer.from(payload)), true);
+            resolve();
+        }
+    });
+});
+await new Promise((resolve) => session.close(resolve));
+await new Promise((resolve) => server.close(resolve));
+"#);
+}
+
+#[cfg(not(feature = "node-http2"))]
 #[test]
 fn http2_settings_and_module_identity_but_no_transport() {
     run(r#"

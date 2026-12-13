@@ -1,17 +1,30 @@
 /**
  * Node-compatible HTTP/2 client and server APIs (`node:http2`).
  *
- * Available in `vjs` only (not available in `vjs-lite`). Requires the
- * `node-http2` Cargo feature, which implies `node-compat` and is enabled by
- * default; a `--no-default-features --features node-compat` build omits
- * `node:http2`, so select `node-http2` explicitly to include it. Servers
- * accept prior-knowledge h2c or TLS. TLS servers can opt into HTTP/1.1
- * fallback with `allowHTTP1`; the HTTP/2 client always requires `h2` ALPN.
+ * Available in `vjs` (V8 + `h2 0.4.21` over Tokio) and in `vjs-lite` (native
+ * QuickJS + the zero-Tokio `simoom-h2 0.2.0` wire transport). Not available on
+ * `wasm32`. Requires the `node-http2` Cargo feature, which implies
+ * `node-compat` and is enabled by default; a
+ * `--no-default-features --features node-compat` build keeps the exports but
+ * omits the transport, so select `node-http2` explicitly to include it.
+ * Servers accept prior-knowledge h2c or TLS. TLS servers can opt into
+ * HTTP/1.1 fallback with `allowHTTP1`; the HTTP/2 client always requires `h2`
+ * ALPN.
  *
- * Client SETTINGS updates, client-initiated GOAWAY, server push, file
- * responses, custom PING/GOAWAY payloads, and handshakes on existing sockets
- * are not supported. Received GOAWAY events expose no last-stream ID or
- * debug data.
+ * Engine differences are explicit rather than hidden:
+ * - Server push is unavailable; `simoom-h2` fixes `SETTINGS_ENABLE_PUSH` to 0.
+ * - `h2 0.4.21` only exposes opaque PINGs, so the V8 client rejects non-zero
+ *   custom PING payloads with `ERR_NOT_IMPLEMENTED`; the Lite transport
+ *   round-trips any 8-byte payload.
+ * - The V8 client cannot send GOAWAY or GOAWAY debug data with `h2 0.4.21`;
+ *   the Lite client supports both. Neither backend accepts a custom
+ *   last-stream ID.
+ * - Post-handshake SETTINGS updates are limited: V8 servers may change
+ *   `initialWindowSize`; `simoom-h2 0.2.0` applies settings at handshake time
+ *   only, so a running Lite session rejects updates with
+ *   `ERR_NOT_IMPLEMENTED`.
+ * - `performServerHandshake()` on an existing socket remains
+ *   `ERR_NOT_IMPLEMENTED`.
  *
  * @example
  * ```ts
@@ -112,11 +125,12 @@ declare module "node:http2" {
   export type IncomingHttpHeaders = Record<string, string | string[] | number | undefined>;
 
   /**
-   * Settings accepted by `connect()` and the pack/unpack helpers. Phase 1
-   * applies settings at connection time only. For `connect()`, local inbound
-   * limits are capped at 64 KiB for the HPACK table and header list, 100
-   * peer-initiated streams, 65,535 bytes for initial stream flow control, and
-   * 16,384 bytes per frame. Smaller valid settings are honored.
+   * Settings accepted by `connect()`, `createServer()`, and the pack/unpack
+   * helpers. Both backends apply them at connection/handshake time; post-
+   * handshake updates are limited to the V8 server's `initialWindowSize`.
+   * Local inbound limits are capped at 64 KiB for the HPACK table and header
+   * list, 256 server-initiated streams, 65,535 bytes for initial stream flow
+   * control, and 65,536 bytes per frame. Smaller valid settings are honored.
    *
    * @since 0.0.0-alpha.14
    */
@@ -290,6 +304,29 @@ declare module "node:http2" {
     address(): { address: string; family: string; port: number };
   }
 
+  /** Approximate wire state exposed by `session.state`. */
+  export interface Http2SessionState {
+    effectiveLocalWindowSize: number;
+    effectiveRecvDataLength: number;
+    nextStreamID: number;
+    localWindowSize: number;
+    lastProcStreamID: number;
+    remoteWindowSize: number;
+    deflateDynamicTableSize: number;
+    inflateDynamicTableSize: number;
+  }
+
+  /** Connection state exposed by `stream.state`. */
+  export interface Http2StreamState {
+    id: number;
+    weight: number;
+    sumDependencyWeight: number;
+    localWindowSize: number;
+    localClose: boolean;
+    remoteClose: boolean;
+    state: number;
+  }
+
   /**
    * Base HTTP/2 session.
    *
@@ -304,6 +341,24 @@ declare module "node:http2" {
     readonly connecting: boolean;
     /** Current inactivity timeout in milliseconds. @since 0.0.0-alpha.14 */
     timeout: number;
+    /**
+     * Snapshot of native flow-control and HPACK state. Values are
+     * approximations on both backends and must not be treated as a stable
+     * protocol API.
+     */
+    readonly state: Http2SessionState;
+    /** Whether a local SETTINGS frame is awaiting its ACK. Always `false`. */
+    readonly pendingSettingsAck: boolean;
+    /**
+     * Post-handshake flow-control updates are unsupported; throws
+     * `ERR_NOT_IMPLEMENTED`. Pass `initialWindowSize` to `connect()` or
+     * `createServer()` instead.
+     * @example
+     * ```ts
+     * session.setLocalWindowSize(65535);
+     * ```
+     */
+    setLocalWindowSize(size: number): void;
     /**
      * Register an event listener. For `goaway`, the last stream ID and opaque
      * data are unavailable in Phase 1 and are passed as `null`.
@@ -422,41 +477,39 @@ declare module "node:http2" {
     settings(callback: (error: Error | null, settings: Settings, duration: number) => void): void;
     settings(settings?: Settings, callback?: (error: Error | null, settings: Settings, duration: number) => void): void;
     /**
-     * Send an opaque PING and report the round-trip duration. The payload is
-     * unavailable in Phase 1 and is passed as `null`.
+     * Send a PING and report the round-trip duration. The callback receives the
+     * eight-byte payload that was sent.
      *
      * @example
      * ```ts
-     * session.ping((error, duration) => console.log(error, duration));
+     * session.ping((error, duration, payload) => console.log(error, duration, payload));
      * ```
      * @throws {TypeError} when no callback is supplied.
-     * @throws {Error} `ERR_NOT_IMPLEMENTED` when a custom payload is supplied.
+     * @throws {RangeError} `ERR_HTTP2_PING_LENGTH` unless the payload is exactly
+     *   eight bytes.
+     * @throws {Error} `ERR_NOT_IMPLEMENTED` on V8 for a non-zero payload
+     *   (`h2 0.4.21` exposes only opaque PINGs); the Lite transport carries
+     *   arbitrary payloads.
      * @throws {Error} `ERR_HTTP2_INVALID_SESSION` when the session is destroyed.
      * @returns `true` when the PING was sent, `false` when another is pending.
      * @since 0.0.0-alpha.14
      */
-    ping(callback: (error: Error | null, duration: number, payload: null) => void): boolean;
+    ping(callback: (error: Error | null, duration: number, payload: Uint8Array) => void): boolean;
+    ping(payload: Uint8Array, callback: (error: Error | null, duration: number, payload: Uint8Array) => void): boolean;
     /**
-     * Send an opaque PING. Custom payloads are not supported.
-     *
-     * @throws {Error} `ERR_NOT_IMPLEMENTED` when `payload` is supplied.
-     * @since 0.0.0-alpha.14
-     */
-    ping(payload: Uint8Array, callback: (error: Error | null, duration: number, payload: null) => void): boolean;
-    /**
-     * Phase 1 always throws `ERR_NOT_IMPLEMENTED`; use `close()` to drain.
+     * Sends GOAWAY and closes the session.
      *
      * @example
      * ```ts
-     * // Throws ERR_NOT_IMPLEMENTED in the Phase 1 client.
-     * session.goaway();
+     * session.goaway(0);
      * ```
-     * @throws {Error} `ERR_NOT_IMPLEMENTED` — Phase 1 cannot send a controlled
-     *   GOAWAY frame. Use {@link close} for a graceful drain or
-     *   {@link ClientHttp2Session.destroy | destroy} for immediate teardown.
+     * @throws {Error} `ERR_NOT_IMPLEMENTED` for a custom `lastStreamID`
+     *   (unsupported by both backends). On V8 it is also thrown for any call
+     *   and for `opaqueData`, because `h2 0.4.21` cannot send a client GOAWAY.
+     *   Lite sends `code` and `opaqueData`, but not a custom last-stream ID.
      * @since 0.0.0-alpha.14
      */
-    goaway(code?: number, lastStreamID?: number, opaqueData?: Uint8Array): never;
+    goaway(code?: number, lastStreamID?: number, opaqueData?: Uint8Array): void;
     /**
      * Gracefully close the session after active streams finish.
      *
@@ -565,6 +618,10 @@ declare module "node:http2" {
     readonly readableEnded: boolean;
     /** Whether the writable side has ended. @since 0.0.0-alpha.14 */
     readonly writableEnded: boolean;
+    /** Raw trailer pairs received after the response/request body. */
+    readonly rawTrailers: string[];
+    /** Live stream state (half-closed flags and stream-state constant). */
+    readonly state: Http2StreamState;
     /**
      * Close the stream with an optional RST_STREAM code.
      *
@@ -620,13 +677,44 @@ declare module "node:http2" {
      */
     sendTrailers(headers?: OutgoingHttpHeaders): void;
     /**
-     * File responses are unsupported; throws `ERR_NOT_IMPLEMENTED`.
+     * Sends a 1xx informational response (100, 102, 103, …). `:status`
+     * defaults to 103. The final response still follows via `respond()`.
      * @example
      * ```ts
-     * try { stream.respondWithFile("index.html"); } catch { stream.close(); }
+     * stream.additionalHeaders({ ":status": 103, link: "</style.css>; rel=preload" });
+     * stream.respond({ ":status": 200 });
      * ```
      */
-    respondWithFile(path: string): never;
+    additionalHeaders(headers?: OutgoingHttpHeaders, callback?: (error: Error | null) => void): void;
+    /**
+     * Streams a regular file as the response body using bounded `node:fs`
+     * reads. `offset`/`length` must stay inside the file; `content-length` is
+     * added unless supplied. Paths are checked by the `node:fs` sandbox.
+     * @example
+     * ```ts
+     * stream.respondWithFile("index.html", { "content-type": "text/html" });
+     * ```
+     */
+    respondWithFile(path: string, headers?: OutgoingHttpHeaders, options?: Http2FileOptions): void;
+    /**
+     * Streams an existing file descriptor as the response body. The caller
+     * keeps ownership of `fd` unless `autoClose` is set.
+     * @example
+     * ```ts
+     * stream.respondWithFD(0, { "content-type": "text/plain" });
+     * ```
+     */
+    respondWithFD(fd: number, headers?: OutgoingHttpHeaders, options?: Http2FileOptions): void;
+  }
+
+  /** Range and ownership options for file-backed responses. */
+  export interface Http2FileOptions {
+    /** Starting byte offset (default `0`). */
+    offset?: number;
+    /** Number of bytes to send (default: from `offset` to EOF). */
+    length?: number;
+    /** Close `fd` when the descriptor-backed stream ends (default `false`). */
+    autoClose?: boolean;
   }
 
   /**
@@ -734,6 +822,8 @@ declare module "node:http2" {
     readonly headers: IncomingHttpHeaders;
     /** Incoming trailers. @since 0.0.0-alpha.14 */
     readonly trailers: IncomingHttpHeaders;
+    /** Raw trailer header pairs. */
+    readonly rawTrailers: string[];
     /** Request method. @since 0.0.0-alpha.14 */
     readonly method?: string;
     /** Request path. @since 0.0.0-alpha.14 */
@@ -756,6 +846,9 @@ declare module "node:http2" {
     readonly stream: ServerHttp2Stream;
     readonly socket: Http2SessionSocket;
     statusCode: number;
+    statusMessage: string | undefined;
+    /** Add a `Date` header when the response head is written (default `true`). */
+    sendDate: boolean;
     readonly headersSent: boolean;
     /**
      * Sets a header before the response head is sent.
@@ -772,6 +865,14 @@ declare module "node:http2" {
      * console.log(response.getHeader("content-type"));
      * ```
      */
+    /**
+     * Appends another value to a header, combining duplicates into an array.
+     * @example
+     * ```ts
+     * response.appendHeader("set-cookie", "a=1");
+     * ```
+     */
+    appendHeader(name: string, value: string | number | readonly string[]): this;
     getHeader(name: string): string | number | readonly string[] | undefined;
     /**
      * Removes a header before the response head is sent.
@@ -789,6 +890,48 @@ declare module "node:http2" {
      * ```
      */
     writeHead(statusCode: number, headers?: OutgoingHttpHeaders): this;
+    writeHead(statusCode: number, statusMessage: string, headers?: OutgoingHttpHeaders): this;
+    /**
+     * Sends the response head without ending the response.
+     * @example
+     * ```ts
+     * response.flushHeaders();
+     * ```
+     */
+    flushHeaders(): this;
+    /**
+     * Sets a trailer emitted when the response ends.
+     * @example
+     * ```ts
+     * response.setTrailer("x-result", "ok");
+     * ```
+     */
+    setTrailer(name: string, value: string | number | readonly string[]): this;
+    setTrailer(headers: OutgoingHttpHeaders): this;
+    /**
+     * Sends a `100 Continue` informational response.
+     * @example
+     * ```ts
+     * response.writeContinue();
+     * ```
+     */
+    writeContinue(): this;
+    /**
+     * Sends a `103 Early Hints` informational response.
+     * @example
+     * ```ts
+     * response.writeEarlyHints({ link: "</style.css>; rel=preload" });
+     * ```
+     */
+    writeEarlyHints(hints: OutgoingHttpHeaders, callback?: (error: Error | null) => void): this;
+    /**
+     * Sends an arbitrary 1xx informational response (`:status` defaults to 103).
+     * @example
+     * ```ts
+     * response.writeInformation({ ":status": 102 });
+     * ```
+     */
+    writeInformation(headers?: OutgoingHttpHeaders): this;
     /**
      * Queues trailing headers for the end of the response.
      * @example

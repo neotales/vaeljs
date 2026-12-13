@@ -102,7 +102,7 @@ async function plaintext(phase) {
             assert.throws(() => stream.respond({ "transfer-encoding": "chunked" }), { code: "ERR_HTTP2_INVALID_CONNECTION_HEADERS" });
             assert.throws(() => stream.respond({ "x-header": "a\r\nb" }), { code: "ERR_INVALID_CHAR" });
             assert.throws(() => stream.respond({ ":status": 101 }), { code: "ERR_HTTP2_STATUS_INVALID" });
-            assert.throws(() => stream.respondWithFile("ignored"), { code: "ERR_NOT_IMPLEMENTED" });
+            assert.throws(() => stream.respondWithFile("ignored"), { code: "ENOENT" });
             assert.throws(() => stream.sendTrailers({}), { code: "ERR_HTTP2_TRAILERS_NOT_READY" });
             stream.respond({ ":status": 202, "x-method": headers[":method"] }, { waitForTrailers: true });
             assert.equal(stream.headersSent, true);

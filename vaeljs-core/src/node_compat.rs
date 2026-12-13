@@ -7080,6 +7080,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         http2ServerGoaway: ops.op_node_http2_server_goaway,
         http2ServerWindow: ops.op_node_http2_server_window,
         http2ServerRespond: ops.op_node_http2_server_respond,
+        http2ServerInformational: ops.op_node_http2_server_informational,
         http2ServerTrailers: ops.op_node_http2_server_trailers,
         dnsLookup: ops.op_node_dns_lookup,
         dnsLookupService: ops.op_node_dns_lookup_service,

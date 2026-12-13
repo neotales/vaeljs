@@ -3936,6 +3936,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
+name = "simoom-h2"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8748b60ebd1f03832c8b8232d582f7e4d62a215520b34ba746a54ac3860d8c84"
+dependencies = [
+ "simoom-hpack",
+]
+
+[[package]]
+name = "simoom-hpack"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32d5c31551a5a0b588ba822c23c4031187aa9adcb2ffaeaa4d4bbdfcf2e76312"
+
+[[package]]
 name = "siphasher"
 version = "0.3.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5176,6 +5191,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "sha2",
+ "simoom-h2",
  "tempfile",
  "thiserror",
  "tokio",
