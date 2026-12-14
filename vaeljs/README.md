@@ -122,9 +122,9 @@ console.log(res.status, res.json());
 
 `vaeljs` (`vjs`) is the V8-backed command-line runtime wrapping [`vaeljs-core`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-core/README.md), [`vaeljs-dbapi`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-dbapi/README.md) (`vjs db migrate`), [`vaeljs-lsp`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-lsp/README.md) (`vjs lsp`), and [`vaeljs-dts`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-dts/README.md) (`vjs types`).
 
-* **Built-in modules:** 122 default modules (`69 vael:*` specifiers including subpaths + `53 node:*` compatibility modules), plus 3 opt-in messaging modules (`vael:redis`, `vael:nats`, `vael:amqp`) for 125 total (`72 vael:*` + `53 node:*`). Canonical `vael:`/`node:` specifiers are never shadowed by `vael.jsonc` or `package.json`.
+* **Built-in modules:** 123 default modules (`69 vael:*` specifiers including subpaths + `54 node:*` compatibility modules), plus 3 opt-in messaging modules (`vael:redis`, `vael:nats`, `vael:amqp`) for 126 total (`72 vael:*` + `54 node:*`). Canonical `vael:`/`node:` specifiers are never shadowed by `vael.jsonc` or `package.json`.
 * **Manifest & workspaces:** Discovers `vael.jsonc` upward for `imports`, `workspaces`, and `db` migration config (`--config <path>` or `--no-config` to override).
-* **Offline-first remote & npm:** Remote loading (`https:`, `gh:`/`github:`, `jsr:`, and network `npm:` fetches) is disabled by default; pass `--allow-remote` or set `VAELJS_ALLOW_REMOTE=1` (`--no-allow-remote` overrides). `npm:` and `package.json` resolve via the verified CAS cache and `vael.lock` v1 without `node_modules` or install scripts (`--no-npm`, `--frozen-lockfile`, `--offline`).
+* **Offline-first remote & npm:** Remote loading (`https:`, `gh:`/`github:`, `jsr:`, and network `npm:` fetches) is disabled by default; pass `--allow-remote` or set `VAELJS_ALLOW_REMOTE=1` (`--no-allow-remote` overrides). `npm:` and `package.json` resolve via the verified CAS cache and `vael.lock` v2 without `node_modules` or install scripts (`--no-npm`, `--frozen-lockfile`, `--offline`).
 * **Exit codes:** `0` on clean exit or all tests passing, `1` on module/test failure (or if a test file registers no tests), and `2` on startup, argument, manifest, or glob errors.
 
 ## Features
@@ -162,12 +162,16 @@ console.log(res.status, res.json());
 | `vael-unix` | Yes | All 3 `vael:unix/*` POSIX modules (`rlimit`, `signals`, `user`). |
 | `vael-win32` | Yes | All 8 `vael:win32/*` Windows host modules and `win32/pe`. |
 | `node-compat` | Yes | Enables `node:*` compatibility modules, extended WebCrypto, and Web/WinterCG globals such as `fetch`, Web Streams, timers, `structuredClone`, and messaging. `--no-node-compat` disables those additions but keeps native text codecs, WHATWG `URL`/`URLSearchParams`, and the native WebCrypto subset. Node-specific globals (`global`, `process`, `Buffer`, `setImmediate`, `clearImmediate`) are off by default; enable them with `--node-globals` or `VAELJS_NODE_GLOBALS`. `--no-node-globals` overrides the environment variable. |
-| `node-http2` | Yes | Pure-Rust HTTP/2 client for `node:http2`; implies `node-compat`, but `node-compat` alone does not enable it. Server constructors fail closed in Phase 1. |
-| `npm` | Yes | `npm:`, `package.json`, and `vael.lock` CAS resolution. |
+| `node-ffi` | Yes | Native `node:ffi` C ABI bridge backed by `vaeljs-ffi` (implies `node-compat`; native only). |
+| `node-http2` | Yes | Pure-Rust HTTP/2 client and server for `node:http2`; implies `node-compat`, but `node-compat` alone does not enable it. |
+| `node-quic` | Yes | Transport-only Phase 1 `node:quic` on both engines (`vaeljs-core/node-quic`). |
+| `node-sqlite` | Yes | Zero-Tokio synchronous `node:sqlite` backed by `vaeljs-sqlite`. |
+| `native-addons` | No | Opt-in V8 Node-API bridge (`vaeljs-napi`) for trusted local `.node` addons via `vjs --allow-native`. |
+| `npm` | Yes | `npm:`, `package.json`, and `vael.lock` v2 CAS resolution. |
 
 ## Limitations
 
-* **No non-erasable TypeScript, JSX, or type checking:** `enum`, `namespace`, parameter properties, `.tsx`, `.jsx`, `.cts`, `.cjs`, `.d.ts`/`.d.mts`/`.d.vts`/`.d.cts`, Wasm, and native addons are rejected.
+* **No non-erasable TypeScript, JSX, or type checking:** `enum`, `namespace`, parameter properties, `.tsx`, `.jsx`, `.cts`, `.cjs`, `.d.ts`/`.d.mts`/`.d.vts`/`.d.cts`, and Wasm modules are rejected; `.node` addons require building with `--features native-addons` and opting in with `--allow-native`.
 * **No sandbox:** Scripts run with the user's host filesystem and network authority (`--allow-remote` is not SSRF protection or a host allowlist).
 
 ## Verification
