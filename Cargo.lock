@@ -5034,7 +5034,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs"
-version = "0.0.0-alpha.16"
+version = "0.0.0-alpha.17"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -5062,7 +5062,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-builtins"
-version = "0.0.0-alpha.16"
+version = "0.0.0-alpha.17"
 dependencies = [
  "getrandom 0.4.4",
  "sha2",
@@ -5073,7 +5073,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-core"
-version = "0.0.0-alpha.16"
+version = "0.0.0-alpha.17"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -5121,7 +5121,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-dbapi"
-version = "0.0.0-alpha.16"
+version = "0.0.0-alpha.17"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-mariadb",
@@ -5144,11 +5144,11 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-dts"
-version = "0.0.0-alpha.16"
+version = "0.0.0-alpha.17"
 
 [[package]]
 name = "vaeljs-ffi"
-version = "0.0.0-alpha.16"
+version = "0.0.0-alpha.17"
 dependencies = [
  "libffi",
  "libloading",
@@ -5156,7 +5156,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-lite"
-version = "0.0.0-alpha.16"
+version = "0.0.0-alpha.17"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -5177,7 +5177,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-lite-core"
-version = "0.0.0-alpha.16"
+version = "0.0.0-alpha.17"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -5211,7 +5211,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-lsp"
-version = "0.0.0-alpha.16"
+version = "0.0.0-alpha.17"
 dependencies = [
  "deno_ast",
  "serde",
@@ -5227,7 +5227,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-manifest"
-version = "0.0.0-alpha.16"
+version = "0.0.0-alpha.17"
 dependencies = [
  "glob",
  "semver",
@@ -5240,7 +5240,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-messaging-core"
-version = "0.0.0-alpha.16"
+version = "0.0.0-alpha.17"
 dependencies = [
  "getrandom 0.4.4",
  "rustls",
@@ -5256,7 +5256,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-module-policy"
-version = "0.0.0-alpha.16"
+version = "0.0.0-alpha.17"
 dependencies = [
  "deno_ast",
  "glob",
@@ -5266,7 +5266,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-napi"
-version = "0.0.0-alpha.16"
+version = "0.0.0-alpha.17"
 dependencies = [
  "deno_core",
  "deno_error",
@@ -5279,7 +5279,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-node-core"
-version = "0.0.0-alpha.16"
+version = "0.0.0-alpha.17"
 dependencies = [
  "aes",
  "base64 0.23.1",
@@ -5321,7 +5321,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-npm"
-version = "0.0.0-alpha.16"
+version = "0.0.0-alpha.17"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -5352,7 +5352,7 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-remote"
-version = "0.0.0-alpha.16"
+version = "0.0.0-alpha.17"
 dependencies = [
  "httpdate",
  "rcgen",
@@ -5382,14 +5382,14 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-sqlite"
-version = "0.0.0-alpha.16"
+version = "0.0.0-alpha.17"
 dependencies = [
  "rusqlite",
 ]
 
 [[package]]
 name = "vaeljs-std"
-version = "0.0.0-alpha.16"
+version = "0.0.0-alpha.17"
 dependencies = [
  "aes",
  "aes-gcm",

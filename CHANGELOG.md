@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.17] - 2026-12-14
+
+> **Alpha Pre-Release & Breaking Change Notice:** `v0.0.0-alpha.17` expands the workspace to **18 crates** (adding `vaeljs-sqlite`, `vaeljs-ffi`, and `vaeljs-napi`), brings both `vjs` and `vjs-lite` to **54 `node:*` built-in modules** (`52` on Lite without `timers`), adds transport-only `node:quic` Phase 1, real zero-Tokio `node:http2` on Lite + V8 parity, `node:sqlite`, `node:ffi`, `node:sea`, `node:repl`, opt-in V8 `vaeljs-napi` native addons, native global `URL`/`URLSearchParams`, and WinterTC `"vael"` npm conditional `exports`/`imports`, and graduates all 24 `neotales-*` dependencies to `0.1.x` alongside `deno_ast 0.54.0`. **Review Breaking Changes before upgrading** (`vael:fs` method renames and `neotales-* 0.1.x` / `deno_ast 0.54.0` behavioral changes). `latest.txt` remains at `v0.0.0-alpha.16` until the `v0.0.0-alpha.17` GitHub Release assets are live.
+
+### Breaking Changes
+
+- **`vael:fs` method renames (`vaeljs-builtins`, `vaeljs-core`, `vaeljs-lite-core`, `vaeljs-dts`):** `copy`/`copySync` are now `cp`/`cpSync`, `utime`/`utimeSync` are now `utimes`/`utimesSync` (including `FsFile.utimes`/`FsFile.utimesSync`), `isdir`/`isdirSync` are now `isDir`/`isDirSync`, and `isfile`/`isfileSync` are now `isFile`/`isFileSync`; the old names are removed with no aliases. Parameter shapes are unchanged (`readTextFile`/`writeTextFile` aliases remain), and the TypeScript option interfaces are renamed to `CpOptions`/`RmOptions` with `CopyOptions`/`RemoveOptions` retained as compatibility type aliases.
+- **`neotales-env 0.1.0` shell rendering & fallibility (`vael:env`, `vaeljs-std`):**
+  - Updated `EnvDiff.render()` shell syntax: POSIX `sh`/`bash`/`zsh` emit `unset -v`, `fish` emits `set -eg`, and `nushell` emits double-quoted assignments and `hide-env --ignore-errors`.
+  - `EnvDiff.render()` is now fallible and throws `VAEL_ENV_INVALID_OPTION` when a recorded `PATH` entry or Nushell key is invalid/collides.
+  - `neotales-env::process` is now read-only; host environment mutation (`set`/`remove`/`set_path`/`prepend_path`/`append_path`) lives behind the `vaeljs-std` host boundary.
+- **`neotales-resilience 0.1.0` & `neotales-retry 0.1.0` event & budget semantics (`vael:resilience`, `vaeljs-builtins`, `vaeljs-dts`):**
+  - `CircuitBreaker` state transitions (`breaker_open`, `breaker_half_open`, `breaker_closed`) and `Policy.hedge` launches now emit `ResilienceEvent` with `kind: "transition"` (replacing the previous `"rejected"`/`"success"`/`"failure"` event kinds for those transitions).
+  - `retry` / `retrySync` now enforce the `neotales-retry 0.1.0` `fits` gate, stopping before scheduling a retry delay that would end at or past `budgetMs`.
+- **`neotales-keepass 0.1.0` stricter OTP, preset & limit validation (`vael:keepass`, `vaeljs-std`, `vaeljs-dts`):**
+  - `verifyTotp()` and `verifyHotp()` now throw `VAEL_KEEPASS_INVALID` when the decoded secret is under 16 bytes (128 bits) or the window/lookahead exceeds bounds, rather than returning `false`.
+  - `writeOtp` is fallible on oversized URIs (`VAEL_KEEPASS_MALFORMED`) or entropy failure (`VAEL_KEEPASS_RANDOM`); the `compatible` save preset now uses GZip compression (`AES-KDF`, 600,000 rounds, GZip); `Limits` enforces tightened `standard` defaults for new XML/binary-pool/icon/custom-data caps and clamps per-record `max_binary_record_bytes` when `maxBinaryBytes` is lowered, while preserving KDBX 3 read support (`allow_kdbx3`).
+- **`neotales-exec-script 0.1.2` task runner semantics (`vaeljs`, `vaeljs-lite`):**
+  - Upgraded to the `Block` AST (`for`/`while`/`continue` support); `$#` expands to the forwarded argument count (and suppresses appending), `$0` binds to `vrun` at index zero, and unbound numeric positional references now expand to empty string rather than failing startup.
+  - `${VAR:=...}` stores the expanded operand (instead of raw text), and `${1:=...}` fails startup with `PositionalAssignment`.
+- **`deno_ast 0.54.0` TypeScript strip diagnostics (`vaeljs-module-policy`):**
+  - Non-erasable TypeScript constructs (`enum`, `namespace`, parameter properties, `import =`, `export =`, angle-bracket casts) now report generic `[UnsupportedSyntax] Unsupported syntax` alongside the module specifier instead of construct-specific SWC diagnostics, and erased `import type` statements retain a trailing `;` on the blanked line.
+
 ### Added
 
 - **WinterTC `"vael"` npm export/import condition (`vaeljs-npm`, `vaeljs-core`, `vaeljs-lite-core`):** `package.json` `"exports"` and `"imports"` (`#...`) now match the native runtime condition `"vael"` on both `vjs` (V8) and `vjs-lite` (QuickJS). `ACTIVE_CONDITIONS` is `["vael", "import", "default"]` (so `--no-npm-cjs` still ignores `"node"`), `NODE_IMPORT_CONDITIONS` is `["vael", "node", "import", "default"]`, and `REQUIRE_CONDITIONS` is `["vael", "node", "require", "default"]`. JSON key insertion order still decides the winner, nested condition objects such as `"vael": { "types": ..., "default": ... }` and `"vael": { "import": ..., "require": ... }` recurse, and explicit `"vael": null` fails closed without falling through to `"node"`/`"import"`/`"default"`. GitHub package installs match `"vael"`, `"import"`, and `"default"` in JSON key order and no longer mistake condition keys (`"bun"`, `"deno"`, `"node"`, `"types"`) for subpath exports. Added unit tests and cross-engine runtime tests for import and confined `require()` paths.
@@ -24,9 +47,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Breaking — `vael:fs` method renames:** `copy`/`copySync` are now `cp`/`cpSync`, `utime`/`utimeSync` are now `utimes`/`utimesSync` (including `FsFile.utimes`/`FsFile.utimesSync`), `isdir`/`isdirSync` are now `isDir`/`isDirSync`, and `isfile`/`isfileSync` are now `isFile`/`isFileSync`; the old names are removed with no aliases. Parameter shapes are unchanged, and the TypeScript option types are renamed to `CpOptions`/`RmOptions` with `CopyOptions`/`RemoveOptions` retained as compatibility type aliases.
 - **Behavior — Node compatibility counts:** `vjs` now exposes `54` `node:*` modules and `vjs-lite` exposes `54` (`52` without `timers`). `module.builtinModules` lists prefix-only `node:sea`, `node:quic`, `node:sqlite`, and `node:ffi` and the bare `repl` name; bare `quic`, `sqlite`, and `ffi` names never resolve.
 - **Native `URL` and `URLSearchParams` across all builds (`vaeljs-builtins`, `vaeljs-core`, `vaeljs-lite-core`):** Moved WHATWG `URL` and `URLSearchParams` from `node-compat` into the standalone native Web platform layer (`web-url` feature in `vaeljs-builtins`), making them available on `globalThis` under `--no-node-compat`, `--no-default-features`, workers, and `wasm32` (`virtual-fs`), while `node:url` re-exports the exact same realm-local constructors (`globalThis.URL === url.URL` and `globalThis.URLSearchParams === url.URLSearchParams`) and `vaeljs_node_core::url` delegates its public Rust API (`MAX_URL_BYTES`, `ParsedUrl`, `UrlComponent`, `parse_url`, `update_url`) to `vaeljs_builtins::web_url`.
+- **Dependency Upgrades (`Cargo.toml`, `deny.toml`, lockfiles):**
+  - Graduated all 24 `neotales-*` workspace dependencies from `0.0.0-alpha.*` to `0.1.x`: `neotales-age`, `neotales-ssh`, `neotales-keepass`, `neotales-gotmpl`, `neotales-sprig`, `neotales-resilience`, `neotales-retry`, `neotales-dotenv`, `neotales-env`, and `neotales-args` at `0.1.0`; all 12 `neotales-dbapi*` / `neotales-migration*` crates (plus transitive `neotales-dbapi-tls`, `neotales-tokio-postgres`, and `neotales-mysql-wire`) at `0.1.1` (which also permits `ABORT` clauses on SQLite in `trusted_sql::preflight`); and `neotales-exec` / `neotales-exec-script` at `0.1.2`.
+  - Upgraded third-party dependencies to `deno_ast 0.54.0` (`swc_ecma_visit =30.0.0`), `rustls 0.23.49`, `indexmap 2.15.0`, and `socket2 0.6.7`, and refreshed root and standalone lockfiles (`tokio 1.54.2`, `httpdate 1.0.4`, `hyper-util 0.1.22`). Kept `libloading` pinned at `=0.8.9` to preserve single-version engine isolation, and pruned obsolete `deny.toml` skips (`bit-vec 0.9.1`, `siphasher 0.3.11`, `synstructure 0.13.2`).
+- **Hardening (`vaeljs-std`, `vaeljs-dbapi`):** `vael:template` rejects out-of-range integer conversions (`i64`) cleanly, and in-memory SQLite databases run the same `check_trusted_script` preflight as file-backed migrations.
+
+### Fixed
+
+- **Windows & Cross-Platform Build / Test Reliability (`vaeljs-core`, `vaeljs-node-core`, `vaeljs-lsp`, `.github/workflows/`, `.gitleaks.toml`):** Normalized Windows `EISDIR` handling in `node:http2` `respondWithFile`, hardened peer-close RST test flakes and file-option cleanup, restored `vael-http` default features and used `_time64` on Windows in `node:ffi` tests, updated `vaeljs-lsp` Lite profile assertions for `node:sqlite` and `node:quic`, hardened MSVC developer environment / linker discovery on Windows runners, and allowlisted the throwaway HTTP/2 test PEM in `.gitleaks.toml`.
 
 ## [0.0.0-alpha.16] - 2026-12-12
 
@@ -564,7 +594,8 @@ Unpublished release tag superseded by [`0.0.0-alpha.3`](#000-alpha3---2026-12-03
 - Pre-release APIs across Rust crates and `vael:*` modules may change before `0.1.0` and `1.0.0`.
 - **Explicitly deferred beyond `0.0.0-alpha.0`:** crates.io publishing (`publish = false`), network DB drivers (Postgres, MySQL, MariaDB, and SQL Server remain feature-deferred), `vael:os/dirs`, `vael:fs/acl`, `vael:archive`, `vjs lsp`, and cute dragon mascot / logo assets.
 
-[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.16...HEAD
+[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.17...HEAD
+[0.0.0-alpha.17]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.16...v0.0.0-alpha.17
 [0.0.0-alpha.16]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.15...v0.0.0-alpha.16
 [0.0.0-alpha.15]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.14...v0.0.0-alpha.15
 [0.0.0-alpha.14]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.13...v0.0.0-alpha.14
