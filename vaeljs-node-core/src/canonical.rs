@@ -348,7 +348,11 @@ mod tests {
             SUPPORTED_NODE_MODULES.len(),
             SUPPORTED_LITE_NODE_MODULES.len()
         );
-        assert_eq!(SUPPORTED_NODE_MODULES.len(), 54);
+        #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+        const EXPECTED: usize = 54;
+        #[cfg(not(all(feature = "node-quic", not(target_arch = "wasm32"))))]
+        const EXPECTED: usize = 53;
+        assert_eq!(SUPPORTED_NODE_MODULES.len(), EXPECTED);
         for spec in SUPPORTED_LITE_NODE_MODULES {
             assert!(is_supported_node_module(spec));
             assert!(is_supported_lite_node_module(spec));

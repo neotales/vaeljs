@@ -11,13 +11,14 @@
 //!
 //! * [`Profile::V8`] targets the full `vjs` (`vaeljs`) binary (`Vael.engine === "vael"`,
 //!   `console.{log,debug,info,warn,error}`, 72 `vael:*` built-in modules — 69 default
-//!   plus 3 opt-in messaging modules — and 53 `node:*` compatibility modules — 125
-//!   modules total).
+//!   plus 3 opt-in messaging modules — and 54 `node:*` compatibility modules —
+//!   126 modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   64 `vael:*` built-in modules, and 53 `node:*` compatibility modules —
-//!   117 default native modules. `node:http2` uses the native zero-Tokio `simoom-h2` transport when the default `node-http2` feature is enabled, and
-//!   `node:ffi` and `node:repl` are native-only, excluded with `node:vm` on `wasm32`).
+//!   64 `vael:*` built-in modules, and 54 `node:*` compatibility modules —
+//!   118 default native modules. `node:http2` uses the native zero-Tokio `simoom-h2` transport when the default `node-http2` feature is enabled, and
+//!   `node:quic`, `node:ffi` and `node:repl` are native-only, excluded with
+//!   `node:vm` on `wasm32`).
 
 //!
 //! # Example
