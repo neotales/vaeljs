@@ -2472,7 +2472,22 @@
                     fs = this._fileSource();
                     // Open once and fstat the opened descriptor. statSync() then
                     // createReadStream() was a symlink/FIFO TOCTOU window.
-                    fd = fs.openSync(path, "r");
+                    try {
+                        fd = fs.openSync(path, "r");
+                    } catch (openError) {
+                        // Windows refuses to open a directory with "r" (EISDIR),
+                        // whereas POSIX opens the descriptor and the fstat()/isFile()
+                        // check below rejects it. Normalize so every platform reports
+                        // the same ERR_HTTP2_INVALID_STREAM for a directory path.
+                        if (openError !== null && typeof openError === "object" && openError.code === "EISDIR") {
+                            throw h2Error(
+                                "ERR_HTTP2_INVALID_STREAM",
+                                "HTTP/2 respondWithFile requires a regular file",
+                                makeTypeError,
+                            );
+                        }
+                        throw openError;
+                    }
                     const stat = fs.fstatSync(fd);
                     if (!stat.isFile()) {
                         throw h2Error(

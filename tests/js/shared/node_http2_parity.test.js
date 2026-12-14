@@ -7,6 +7,7 @@ import http2 from "node:http2";
 import https from "node:https";
 import os from "node:os";
 import path from "node:path";
+import process from "node:process";
 
 // Long-lived self-signed test material: a CA, a leaf for localhost/127.0.0.1,
 // and its key. Generated for the VaelJS HTTP/2 parity suite.
@@ -297,74 +298,93 @@ test("node:http2 respondWithFile/respondWithFD statCheck, onError and autoClose"
         stream.end();
     });
     const port = await listen(server);
-    const session = connect(`http://127.0.0.1:${port}`);
-    await ready(session);
+    let session = null;
+    let serverClosed = false;
+    try {
+        session = connect(`http://127.0.0.1:${port}`);
+        await ready(session);
 
-    const ok = await request(session, { ":path": "/fdauto", ":method": "GET" });
-    assert.equal(ok.body.toString(), "file-options-body");
-    // autoClose: true closes the caller-supplied descriptor.
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    assert.throws(
-        () => fs.fstatSync(closedFd),
-        (error) => error.code === "EBADF",
-    );
-    const missing = await request(session, { ":path": "/onerror", ":method": "GET" });
-    assert.equal(missing.headers["x-handled"], "ENOENT");
-    assert.equal(missing.body.toString(), "handled");
-    const directory = await request(session, { ":path": "/directory", ":method": "GET" });
-    assert.equal(directory.headers["x-dir"], "ERR_HTTP2_INVALID_STREAM");
-    assert.equal(directory.body.toString(), "directory");
-    const fdDirectory = await request(session, { ":path": "/fddir", ":method": "GET" });
-    assert.equal(fdDirectory.headers["x-fddir"], "ERR_HTTP2_INVALID_STREAM");
-    assert.equal(fdDirectory.body.toString(), "fd-directory");
-    // Regression: a throwing statCheck must reach onError (not a
-    // ReferenceError from the catch block) and close the descriptor.
-    const fdStatThrow = await request(session, { ":path": "/fd-statthrow", ":method": "GET" });
-    assert.equal(fdStatThrow.headers["x-fd-statthrow"], "E_STATTHROW");
-    assert.equal(fdStatThrow.body.toString(), "handled");
-    assert.throws(
-        () => fs.fstatSync(statThrowFd),
-        (error) => error.code === "EBADF",
-        "respondWithFD closes fd when statCheck throws",
-    );
-    const fileStatThrow = await request(session, { ":path": "/file-statthrow", ":method": "GET" });
-    assert.equal(fileStatThrow.headers["x-file-statthrow"], "E_STATTHROW");
-    assert.equal(fileStatThrow.body.toString(), "handled");
-    // Regression: respond() throwing on the bodyless path must also close.
-    const fdRespondThrow = await request(session, { ":path": "/fd-respondthrow", ":method": "GET" });
-    assert.equal(fdRespondThrow.headers["x-fd-respondthrow"], "ERR_HTTP2_STATUS_INVALID");
-    assert.equal(fdRespondThrow.body.toString(), "handled");
-    assert.throws(
-        () => fs.fstatSync(respondThrowFd),
-        (error) => error.code === "EBADF",
-        "respondWithFD closes fd when respond throws",
-    );
+        const ok = await request(session, { ":path": "/fdauto", ":method": "GET" });
+        assert.equal(ok.body.toString(), "file-options-body");
+        // autoClose: true closes the caller-supplied descriptor.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        assert.throws(
+            () => fs.fstatSync(closedFd),
+            (error) => error.code === "EBADF",
+        );
+        const missing = await request(session, { ":path": "/onerror", ":method": "GET" });
+        assert.equal(missing.headers["x-handled"], "ENOENT");
+        assert.equal(missing.body.toString(), "handled");
+        const directory = await request(session, { ":path": "/directory", ":method": "GET" });
+        assert.equal(directory.headers["x-dir"], "ERR_HTTP2_INVALID_STREAM");
+        assert.equal(directory.body.toString(), "directory");
+        if (process.platform !== "win32") {
+            // Windows cannot open a directory FD for reading, so only POSIX can
+            // reach respondWithFD's fstat()/isFile() rejection.
+            const fdDirectory = await request(session, { ":path": "/fddir", ":method": "GET" });
+            assert.equal(fdDirectory.headers["x-fddir"], "ERR_HTTP2_INVALID_STREAM");
+            assert.equal(fdDirectory.body.toString(), "fd-directory");
+        }
+        // Regression: a throwing statCheck must reach onError (not a
+        // ReferenceError from the catch block) and close the descriptor.
+        const fdStatThrow = await request(session, { ":path": "/fd-statthrow", ":method": "GET" });
+        assert.equal(fdStatThrow.headers["x-fd-statthrow"], "E_STATTHROW");
+        assert.equal(fdStatThrow.body.toString(), "handled");
+        assert.throws(
+            () => fs.fstatSync(statThrowFd),
+            (error) => error.code === "EBADF",
+            "respondWithFD closes fd when statCheck throws",
+        );
+        const fileStatThrow = await request(session, { ":path": "/file-statthrow", ":method": "GET" });
+        assert.equal(fileStatThrow.headers["x-file-statthrow"], "E_STATTHROW");
+        assert.equal(fileStatThrow.body.toString(), "handled");
+        // Regression: respond() throwing on the bodyless path must also close.
+        const fdRespondThrow = await request(session, { ":path": "/fd-respondthrow", ":method": "GET" });
+        assert.equal(fdRespondThrow.headers["x-fd-respondthrow"], "ERR_HTTP2_STATUS_INVALID");
+        assert.equal(fdRespondThrow.body.toString(), "handled");
+        assert.throws(
+            () => fs.fstatSync(respondThrowFd),
+            (error) => error.code === "EBADF",
+            "respondWithFD closes fd when respond throws",
+        );
 
-    // statCheck() === false aborts the response without sending headers.
-    const aborted = await new Promise((resolve) => {
-        const stream = session.request({ ":path": "/statfalse", ":method": "GET" });
-        let timer = null;
-        const finish = (value) => {
-            if (timer !== null) clearTimeout(timer);
-            timer = null;
-            resolve(value);
-        };
-        stream.on("error", (error) => finish(error));
-        stream.on("close", () => finish(new Error("statCheck false aborted")));
-        stream.on("end", () => finish(new Error("statCheck false still responded")));
-        stream.resume();
-        stream.end();
-        timer = setTimeout(() => finish(new Error("statCheck false hung")), 3000);
-    });
-    assert.ok(aborted instanceof Error);
-    assert.notEqual(aborted.message, "statCheck false still responded");
-    assert.notEqual(aborted.message, "statCheck false hung");
+        // statCheck() === false aborts the response without sending headers.
+        const aborted = await new Promise((resolve) => {
+            const stream = session.request({ ":path": "/statfalse", ":method": "GET" });
+            let timer = null;
+            const finish = (value) => {
+                if (timer !== null) clearTimeout(timer);
+                timer = null;
+                resolve(value);
+            };
+            stream.on("error", (error) => finish(error));
+            stream.on("close", () => finish(new Error("statCheck false aborted")));
+            stream.on("end", () => finish(new Error("statCheck false still responded")));
+            stream.resume();
+            stream.end();
+            timer = setTimeout(() => finish(new Error("statCheck false hung")), 3000);
+        });
+        assert.ok(aborted instanceof Error);
+        assert.notEqual(aborted.message, "statCheck false still responded");
+        assert.notEqual(aborted.message, "statCheck false hung");
 
-    await new Promise((resolve) => session.close(resolve));
-    await closeServer(server);
-    fs.rmSync(tmp, { recursive: true, force: true });
-    assert.ok(errors.includes("ENOENT"));
-    assert.ok(errors.includes("ERR_HTTP2_INVALID_STREAM"));
+        await new Promise((resolve) => session.close(resolve));
+        session = null;
+        await closeServer(server);
+        serverClosed = true;
+        assert.ok(errors.includes("ENOENT"));
+        assert.ok(errors.includes("ERR_HTTP2_INVALID_STREAM"));
+    } finally {
+        // Never leave an event-loop handle behind when an assertion above fails.
+        if (session) await destroySession(session).catch(() => {});
+        if (!serverClosed) await closeServer(server).catch(() => {});
+        try {
+            fs.rmSync(tmp, { recursive: true, force: true });
+        } catch {
+            // Windows can transiently hold the directory; leaking a temp path
+            // must not mask the assertion failure that reached this cleanup.
+        }
+    }
 });
 
 test("node:http2 >16 MiB writes wait for budget instead of failing", async () => {
