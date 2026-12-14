@@ -556,8 +556,8 @@ test("standalone retry, retrySync, and outcomeToResult handle budgets, cancellat
       },
     },
   );
-  // attempt 1 (elapsed 0 < 15) -> sleep 10 (elapsed 10 < 15) -> attempt 2 (elapsed 10 < 15) ->
-  // sleep 10 (elapsed 20 >= 15) -> stops before attempt 3!
+  // attempt 1 (elapsed 0 < 15) -> sleep 10 (0 + 10 < 15 fits) -> attempt 2 (elapsed 10 < 15) ->
+  // next delay 10 would end at 20 >= 15, so the fits gate stops before the second sleep!
   assert.strictEquals(budgetCalls, 2);
   assert.strictEquals(budgetRes.error, "fail-2");
 
@@ -956,4 +956,129 @@ test("Wave 6 regressions: Policy.hedge abort/events/deadlines, CircuitBreaker ep
       (Object.prototype as unknown as { then?: unknown }).then = origThen;
     }
   }
+});
+
+test("breaker and hedge transitions emit kind transition, and retry fits gate stops before an over-budget wait", async () => {
+  // Async breaker pipeline: settlement to open, half-open probe admission,
+  // and settlement to closed are all `kind: "transition"` events.
+  const clock = new ManualClock(0);
+  const breaker = new CircuitBreaker({ threshold: 1, breakForMs: 100, clock });
+  const events: ResilienceEvent[] = [];
+  const onEvent = (ev: ResilienceEvent) => {
+    events.push(ev);
+  };
+  const pipe = new Pipeline([Policy.breaker(breaker)]);
+  const tripped = await pipe.execute(async () => fail("e1"), { clock, onEvent });
+  assert.strictEquals(tripped.kind, "failure");
+  assert.strictEquals(breaker.state, "open");
+  assert.ok(
+    events.some(
+      (e) => e.kind === "transition" && e.reason === "breaker_open" && e.attempt === 1,
+    ),
+    JSON.stringify(events),
+  );
+
+  clock.advance(100);
+  const probed = await pipe.execute(async () => ok("probe-ok"), { clock, onEvent });
+  assert.strictEquals(probed.kind, "success");
+  assert.strictEquals(breaker.state, "closed");
+  assert.ok(
+    events.some(
+      (e) => e.kind === "transition" && e.reason === "breaker_half_open" && e.attempt === 0,
+    ),
+    JSON.stringify(events),
+  );
+  assert.ok(
+    events.some(
+      (e) => e.kind === "transition" && e.reason === "breaker_closed" && e.attempt === 1,
+    ),
+    JSON.stringify(events),
+  );
+
+  // Sync breaker pipeline emits the same transition kinds.
+  const syncClock = new ManualClock(0);
+  const syncBreaker = new CircuitBreaker({ threshold: 1, breakForMs: 100, clock: syncClock });
+  const syncEvents: ResilienceEvent[] = [];
+  const syncPipe = new Pipeline([Policy.breaker(syncBreaker)]);
+  const syncOpts = {
+    clock: syncClock,
+    onEvent: (ev: ResilienceEvent) => {
+      syncEvents.push(ev);
+    },
+  };
+  assert.strictEquals(syncPipe.executeSync(() => fail("s1"), syncOpts).kind, "failure");
+  syncClock.advance(100);
+  assert.strictEquals(syncPipe.executeSync(() => ok("s-ok"), syncOpts).kind, "success");
+  assert.ok(
+    syncEvents.some((e) => e.kind === "transition" && e.reason === "breaker_open"),
+    JSON.stringify(syncEvents),
+  );
+  assert.ok(
+    syncEvents.some((e) => e.kind === "transition" && e.reason === "breaker_half_open"),
+    JSON.stringify(syncEvents),
+  );
+  assert.ok(
+    syncEvents.some((e) => e.kind === "transition" && e.reason === "breaker_closed"),
+    JSON.stringify(syncEvents),
+  );
+
+  // Hedge launch is a transition, not a failure.
+  const hedgeEvents: ResilienceEvent[] = [];
+  const hedgePipe = new Pipeline([Policy.hedge({ maxHedges: 2, delayMs: 1 })]);
+  const firstHedgeCleaned = new Deferred<void>();
+  let hedgeIdx = 0;
+  const hedgeOut = await hedgePipe.execute(
+    async (signal) => {
+      hedgeIdx += 1;
+      if (hedgeIdx === 1) {
+        signal.onCancel(() => {
+          firstHedgeCleaned.resolve();
+        });
+        await sleep(60_000, { signal });
+        return ok("slow");
+      }
+      return ok("fast-hedge");
+    },
+    {
+      idempotent: true,
+      onEvent: (ev: ResilienceEvent) => {
+        hedgeEvents.push(ev);
+      },
+    },
+  );
+  await firstHedgeCleaned.promise;
+  assert.strictEquals(hedgeOut.kind, "success");
+  assert.ok(
+    hedgeEvents.some((e) => e.kind === "transition" && e.reason === "hedge"),
+    JSON.stringify(hedgeEvents),
+  );
+  assert.strictEquals(
+    hedgeEvents.some((e) => e.kind === "failure" && e.reason === "hedge"),
+    false,
+  );
+
+  // Retry fits gate: a wait that would end at or past budgetMs is never
+  // scheduled, even when elapsed time is still below the budget.
+  const fitsClock = new ManualClock(0);
+  const fitsSleeps: number[] = [];
+  let fitsCalls = 0;
+  const fitsRes = await retry(
+    async () => {
+      fitsCalls += 1;
+      return fail(`fits-${fitsCalls}`);
+    },
+    {
+      maxAttempts: 5,
+      delay: Delay.fixed(10),
+      budgetMs: 10,
+      clock: fitsClock,
+      sleeper: async (ms) => {
+        fitsSleeps.push(ms);
+        fitsClock.advance(ms);
+      },
+    },
+  );
+  assert.strictEquals(fitsCalls, 1);
+  assert.equals(fitsSleeps, []);
+  assert.strictEquals(fitsRes.error, "fits-1");
 });

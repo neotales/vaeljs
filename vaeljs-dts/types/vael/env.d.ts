@@ -284,6 +284,7 @@ declare module "vael:env" {
      * @returns Rendered shell script text.
      * @throws {TypeError} when `shell` is not a string.
      * @throws {Error} (`"VAEL_ENV_INVALID_SHELL"`) when `shell` is not a recognized dialect.
+     * @throws {Error} (`"VAEL_ENV_INVALID_OPTION"`) when a recorded path entry or Nushell key is invalid.
      * @example
      * ```ts
      * import { EnvDiff } from "vael:env";

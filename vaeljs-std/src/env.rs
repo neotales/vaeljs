@@ -695,6 +695,20 @@ fn convenience_user(
 /// VaelJS's host-only boundary: writes go through validated `std::env`
 /// calls, preserving the pre-0.1 observable behavior (validation errors,
 /// PATH no-op rules, and the non-empty snapshot filter).
+///
+/// # Thread-safety precondition (writers)
+///
+/// `set` and `remove` below wrap the
+/// edition-2024 `unsafe` `std::env::set_var` / `remove_var`. The host
+/// process environment is process-global mutable state with no internal
+/// locking in these wrappers. Callers must therefore uphold this exact
+/// precondition for the whole duration of each call: the process is
+/// single-threaded with respect to environment access — no concurrent
+/// environment reads or writes from any thread (including concurrent
+/// `process::get` / `has` / `to_object`, `std::env` readers, or libc
+/// `getenv`/`setenv` callers) may race the mutation. JS callers reach the
+/// writers only through the validated, serialized `vael:env` process
+/// surface, which is the documented process-boundary contract.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod process {
     use super::*;
@@ -721,25 +735,46 @@ pub mod process {
     ///
     /// Mutating the host environment is inherently process-global; callers
     /// reach this only through the validated `vael:env` process surface.
+    ///
+    /// # Precondition
+    ///
+    /// The caller must guarantee single-threaded environment access for
+    /// the duration of this call: no concurrent environment reads or
+    /// writes from any thread (including `process::get` / `has` /
+    /// `to_object`, `std::env` readers, or libc `getenv`/`setenv` callers)
+    /// may race this mutation. See the [`process`] module
+    /// docs for the full contract. This safe wrapper relies on that
+    /// caller-upheld precondition because edition-2024
+    /// `std::env::set_var` is `unsafe` in multi-threaded processes.
     #[allow(unsafe_code)]
     pub fn set(key: &str, value: &str) -> Result<(), StdEnvError> {
         validate_key(key)?;
         validate_value(value)?;
-        // SAFETY: `validate_key` admits only `[A-Za-z0-9_]` names (no `=`
-        // or NUL) and `validate_value` rejects NULs, so the edition-2024
-        // `set_var` preconditions on key/value content hold. Concurrent
-        // environment reads from other threads remain the caller's
-        // documented process-boundary contract, as with the alpha crate's
-        // writer this replaces.
+        // SAFETY: `validate_key` admits only `[A-Za-z_][A-Za-z0-9_]*` names
+        // (no `=` or NUL) and `validate_value` rejects NULs, so the
+        // edition-2024 `set_var` preconditions on key/value content hold.
+        // The remaining precondition—no concurrent environment access from
+        // any thread during the call—is the caller's documented contract
+        // stated on this function and the `process` module; JS callers
+        // uphold it via the validated, serialized `vael:env` surface.
         unsafe { std::env::set_var(key, value) };
         Ok(())
     }
 
     /// Removes `key` from the host process environment.
+    ///
+    /// # Precondition
+    ///
+    /// Same single-threaded environment-access precondition as [`set`]:
+    /// no concurrent environment reads or writes from any thread may race
+    /// this mutation. See the [`process`] module docs.
     #[allow(unsafe_code)]
     pub fn remove(key: &str) -> Result<(), StdEnvError> {
         validate_key(key)?;
-        // SAFETY: same validated-key and caller-contract reasoning as `set`.
+        // SAFETY: `validate_key` admits only `[A-Za-z_][A-Za-z0-9_]*` names
+        // (no `=` or NUL), so the edition-2024 `remove_var` key-content
+        // precondition holds; the no-concurrent-access precondition is the
+        // caller's documented contract as in `set`.
         unsafe { std::env::remove_var(key) };
         Ok(())
     }

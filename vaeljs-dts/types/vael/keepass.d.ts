@@ -130,8 +130,8 @@ declare module "vael:keepass" {
     /**
      * `preserve`: reuse the settings captured at open; a new database uses
      * `recommended`. `recommended`: KDBX 4.1, Argon2id, AES-256-CBC, GZip,
-     * 64 MiB, time 2, one lane. `compatible`: AES-KDF, 600 000 rounds, no
-     * compression. `compatible` is weaker and is explicit only.
+     * 64 MiB, time 2, one lane. `compatible`: AES-KDF, 600 000 rounds, GZip.
+     * `compatible` is weaker and is explicit only.
      */
     preset?: KeePassSavePreset;
     /** Outer cipher. */
@@ -1238,7 +1238,8 @@ declare module "vael:keepass" {
    * void ok;
    * ```
    * @throws {TypeError} when the step count is above 5 or an option is invalid.
-   * @throws {KeePassError} with `VAEL_KEEPASS_MALFORMED` for a bad secret.
+   * @throws {KeePassError} with `VAEL_KEEPASS_MALFORMED` for a bad secret, or
+   * `VAEL_KEEPASS_INVALID` when the decoded secret is under 16 bytes (128 bits).
    * @since 0.0.0-alpha.10
    */
   export function verifyTotp(code: string, params: TotpParams, timestamp?: number, window?: number): boolean;
@@ -1255,7 +1256,8 @@ declare module "vael:keepass" {
    * void ok;
    * ```
    * @throws {TypeError} when `lookahead` is above 10 or an option is invalid.
-   * @throws {KeePassError} with `VAEL_KEEPASS_MALFORMED` for a bad secret.
+   * @throws {KeePassError} with `VAEL_KEEPASS_MALFORMED` for a bad secret, or
+   * `VAEL_KEEPASS_INVALID` when the decoded secret is under 16 bytes (128 bits).
    * @since 0.0.0-alpha.10
    */
   export function verifyHotp(code: string, params: HotpParams, lookahead?: number): boolean;

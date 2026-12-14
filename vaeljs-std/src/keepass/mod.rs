@@ -19,7 +19,9 @@
 //!   an entropy failure there is `VAEL_KEEPASS_RANDOM` instead of a panic.
 //!   In neotales-keepass 0.1 `Entry::new` is the only public entry
 //!   constructor, so it is called and its id immediately replaced with a
-//!   locally drawn one.
+//!   locally drawn one. Note `Entry::new` itself first calls
+//!   `KdbxUuid::new_random()`, which can still panic on OS entropy failure
+//!   before the locally drawn replacement happens.
 //! * A removed attachment is compacted out of the single `binary_pool`
 //!   (0.1 keeps one pool across KDBX 3/4, with no legacy fallback vector),
 //!   so deleted bytes cannot reappear on save.

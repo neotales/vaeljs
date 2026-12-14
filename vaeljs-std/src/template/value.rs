@@ -464,6 +464,17 @@ fn bounded_rendered_len(value: &GotmplValue, max_len: usize) -> Result<usize, Go
     Ok(total)
 }
 
+/// Truncates an `f64` to `i64` with `neotales_sprig` 0.1's exact bounds:
+/// finite floats outside `[-2^63, 2^63)` are out of range (`None`), never
+/// saturated like Rust's `as` cast.
+#[allow(clippy::cast_possible_truncation)]
+fn truncated_i64(value: f64) -> Option<i64> {
+    if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&value) {
+        return None;
+    }
+    Some(value as i64)
+}
+
 /// Coerces a template value to `i64` matching `neotales_sprig`'s integer coercion
 /// rules so sequence and repeat pre-checks cannot diverge from helper execution.
 #[allow(clippy::cast_possible_truncation)]
@@ -473,7 +484,9 @@ fn value_as_i64(value: &GotmplValue) -> Option<i64> {
         // Mirrors `neotales_sprig`'s signed coercion: a `u64` above
         // `i64::MAX` is out of range, not saturated.
         GotmplValue::Uint(n) => i64::try_from(*n).ok(),
-        GotmplValue::Float(n) if n.is_finite() => Some(*n as i64),
+        // Finite but out-of-`i64`-range floats (e.g. `1e30`) are out of
+        // range, not saturated to `i64::MAX`.
+        GotmplValue::Float(n) if n.is_finite() => truncated_i64(*n),
         GotmplValue::Bool(b) => Some(i64::from(*b)),
         GotmplValue::String(s) => s.trim().parse::<i64>().ok(),
         _ => None,
@@ -493,23 +506,43 @@ fn checked_int_arg(value: &GotmplValue) -> Result<Option<i64>, GotmplError> {
 /// Parses a `regexFindAll` / `regexSplit` count matching `neotales_sprig`'s
 /// `match_count` coercion (supports `bool`, finite `f64`, integer strings, and
 /// finite float strings).
+///
+/// Out-of-range counts (`1e30`, or an overflowing pure-digit string such as
+/// `"18446744073709551615"`) return `None` so the unchanged argument reaches
+/// `neotales_sprig::call`, which fails with `"match count out of range"`,
+/// instead of saturating to `i64::MAX` or float-rounding into range.
 #[allow(clippy::cast_possible_truncation)]
 fn regex_count_as_i64(value: &GotmplValue) -> Option<i64> {
     match value {
         GotmplValue::Bool(flag) => Some(i64::from(*flag)),
         GotmplValue::Int(n) => Some(*n),
         GotmplValue::Uint(n) => i64::try_from(*n).ok(),
-        GotmplValue::Float(n) if n.is_finite() => Some(n.trunc() as i64),
+        GotmplValue::Float(n) if n.is_finite() => truncated_i64(n.trunc()),
         GotmplValue::String(text) => {
             let trimmed = text.trim();
-            if let Ok(count) = trimmed.parse::<i64>() {
-                return Some(count);
+            match trimmed.parse::<i64>() {
+                Ok(count) => return Some(count),
+                // Do not let float rounding turn an overflowing integer
+                // spelling into a valid count (mirrors `neotales_sprig`).
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
+                    ) && trimmed
+                        .strip_prefix(['-', '+'])
+                        .unwrap_or(trimmed)
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit()) =>
+                {
+                    return None;
+                }
+                Err(_) => {}
             }
             trimmed
                 .parse::<f64>()
                 .ok()
                 .filter(|count| count.is_finite())
-                .map(|count| count.trunc() as i64)
+                .and_then(|count| truncated_i64(count.trunc()))
         }
         _ => None,
     }

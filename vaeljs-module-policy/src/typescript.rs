@@ -37,10 +37,14 @@ use url::Url;
 ///
 /// The result is parsed as an ECMAScript module, which is what both vaeljs
 /// runtimes execute. Any error is a rejection, not a type error, because no
-/// type checking happens: an unsupported construct names itself and its
-/// position, while invalid TypeScript is reported with the parser's position
-/// and source excerpt. The stripper consumes the source, so it is copied to
-/// locate a syntax error after the fact.
+/// type checking happens. With `deno_ast` 0.54, a non-erasable construct is
+/// reported only as the generic `[UnsupportedSyntax] Unsupported syntax`
+/// diagnostic (the construct name and position from the underlying SWC
+/// stripper are dropped by its pipeline, so this function appends the
+/// specifier—but no construct name or span). Invalid TypeScript, by
+/// contrast, is reported with the parser's position and source excerpt. The
+/// stripper consumes the source, so it is copied to locate a syntax error
+/// after the fact.
 pub fn strip(specifier: &Url, source: String) -> Result<String, String> {
     let original = source.clone();
     type_strip(specifier, source, TypeStripOptions { module: Some(true) })
@@ -49,10 +53,11 @@ pub fn strip(specifier: &Url, source: String) -> Result<String, String> {
 
 /// Returns a message for a failed strip, adding a position when it has none.
 ///
-/// The stripper reports a position for the constructs it rejects, but a parse
-/// failure is only `[InvalidSyntax] Syntax error`. Parsing the same source gives
-/// a line, a column, and an excerpt. If the parser accepts the file, the syntax
-/// is valid TypeScript that needs a transform, so the message says that instead
+/// A parse failure is only `[InvalidSyntax] Syntax error` with no position.
+/// Parsing the same source gives a line, a column, and an excerpt. If the
+/// parser accepts the file, the syntax is valid TypeScript that needs a
+/// transform (`deno_ast` 0.54 reports only generic `Unsupported syntax` with
+/// no construct name or position), so the message keeps the specifier instead
 /// of leaving a bare "syntax error".
 fn describe_error(specifier: &Url, source: &str, message: String) -> String {
     let positioned = format!(" at {specifier}:");

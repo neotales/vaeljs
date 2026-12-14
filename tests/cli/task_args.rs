@@ -177,6 +177,7 @@ fn explicit_references_suppress_appending_and_compound_shapes_fail_closed() {
             "literal": "echo '$1'",
             "escaped": r"echo \$1",
             "zero": "echo $0",
+            "count": "echo $#",
             "zero-and-first": "echo $0 $1",
             "group": "(echo ok)",
             "condition": "if true { echo ok; }",
@@ -202,6 +203,9 @@ fn explicit_references_suppress_appending_and_compound_shapes_fail_closed() {
     }
     // $0 is bound to `vrun` at index zero by the 0.1.2 runner.
     assert_eq!(success(run(root, &["zero", "arg"])), "vrun arg\n");
+    // $# expands to the argument count and suppresses argument appending.
+    assert_eq!(success(run(root, &["count", "arg1", "arg2"])), "2\n");
+    assert_eq!(success(run(root, &["count"])), "0\n");
     assert_eq!(success(run(root, &["zero-and-first", "arg"])), "vrun arg\n");
     for name in ["group", "condition"] {
         assert_eq!(success(run(root, &[name])), "ok\n");

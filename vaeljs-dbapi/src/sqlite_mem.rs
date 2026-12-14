@@ -757,7 +757,7 @@ impl Session for InMemorySession {
     // executing them; the trait default is `Unsupported`, so mirror the
     // validation `execute_trusted_script_async` applies.
     fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
-        check_sql(sql)
+        check_trusted_script(sql)
     }
 
     fn execute_trusted_script_async<'a>(
@@ -768,7 +768,7 @@ impl Session for InMemorySession {
         Box::pin(async move {
             options.prepare_script_provider(PoolDefaults::default())?;
             check_timeout(options.provider_execute_options())?;
-            check_sql(sql)?;
+            check_trusted_script(sql)?;
             let owned = sql.to_owned();
             self.dispatch(
                 |op_id, reply| Command::Script {
@@ -898,7 +898,7 @@ impl<'session> Transaction<'session> for InMemoryTransaction<'session> {
         if self.poisoned {
             return Err(DbError::new(ErrorKind::Connection));
         }
-        check_sql(sql)
+        check_trusted_script(sql)
     }
 
     fn execute_trusted_script_async<'a>(
@@ -912,7 +912,7 @@ impl<'session> Transaction<'session> for InMemoryTransaction<'session> {
             }
             options.prepare_script_provider(PoolDefaults::default())?;
             check_timeout(options.provider_execute_options())?;
-            check_sql(sql)?;
+            check_trusted_script(sql)?;
             let owned = sql.to_owned();
             let res = self
                 .session
@@ -1600,6 +1600,17 @@ fn check_sql(sql: &str) -> Result<(), DbError> {
     } else {
         Ok(())
     }
+}
+
+/// Trusted-script gate shared by `:memory:` session/transaction paths.
+///
+/// Mirrors `neotales-dbapi-sqlite` 0.1 exactly: run
+/// `neotales_dbapi::trusted_sql::preflight(sql, Dialect::Sqlite)` (rejecting
+/// `PRAGMA`/`ATTACH`/`DETACH`/`load_extension`, transaction control, and
+/// empty scripts) in addition to the NUL-byte `check_sql`.
+fn check_trusted_script(sql: &str) -> Result<(), DbError> {
+    neotales_dbapi::trusted_sql::preflight(sql, Dialect::Sqlite)?;
+    check_sql(sql)
 }
 
 fn check_one_statement(sql: &str) -> Result<(), DbError> {

@@ -2039,3 +2039,32 @@ fn rejects_non_finite_floats_pretty_json_expansion_and_variadic_budgets() {
         );
     }
 }
+
+#[test]
+fn regex_counts_out_of_i64_range_are_rejected_not_saturated() {
+    let opts = TemplateOptions::default();
+    for tmpl in [
+        r#"{{ regexFindAll "a" "aaa" 1e30 }}"#,
+        r#"{{ regexFindAll "a" "aaa" "18446744073709551615" }}"#,
+        r#"{{ regexFindAll "a" "aaa" "1e30" }}"#,
+        r#"{{ regexSplit "a" "aaa" 1e30 }}"#,
+    ] {
+        let err = render(tmpl, &json!({}), &opts).unwrap_err();
+        let text = format!("{err} {err:?}");
+        assert!(
+            text.contains("match count out of range")
+                || text.contains("LimitExceeded")
+                || text.contains("out of range"),
+            "{tmpl}: expected out-of-range error, got {err:?}"
+        );
+    }
+    // In-range counts still work, including float strings and truncation.
+    assert_eq!(
+        render(r#"{{ regexFindAll "a" "aaa" 2 }}"#, &json!({}), &opts).unwrap(),
+        "[a a]"
+    );
+    assert_eq!(
+        render(r#"{{ regexFindAll "a" "aaa" "2.9" }}"#, &json!({}), &opts).unwrap(),
+        "[a a]"
+    );
+}

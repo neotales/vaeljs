@@ -861,6 +861,11 @@ fn expansion_uses_positionals(mut text: &str) -> bool {
                 return true;
             }
             text = &braced[end + 1..];
+        } else if text.starts_with('#') {
+            // `$#` expands to the positional argument count in
+            // `neotales-exec-script` 0.1.2 (including inside arithmetic,
+            // handled conservatively as `WordPart::Arithmetic`).
+            return true;
         } else {
             let end = text
                 .find(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
@@ -890,6 +895,10 @@ fn braced_uses_positionals(token: &str) -> bool {
                 (name, operand, op)
             }
         });
+    if name == "#" {
+        // `${#}` conservatively tracks `$#` (argument count).
+        return true;
+    }
     match name.parse::<usize>() {
         Ok(index) => index > 0, // Numeric references do not expand their fallback.
         Err(_) => {
@@ -1126,11 +1135,16 @@ mod tests {
             "${MISSING:-$1}",
             "${MISSING:$1}",
             "${MISSING:-${MISSING:$1}}",
+            "$#",
+            "${#}",
+            "${MISSING:-$#}",
+            "count=$#",
         ] {
             assert!(expansion_uses_positionals(text), "{text}");
         }
         for text in [
             "$0",
+            r"\$#",
             "${0:-$1}",
             "$$1",
             r"\$1",

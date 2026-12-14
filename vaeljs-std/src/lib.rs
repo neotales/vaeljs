@@ -53,10 +53,14 @@ pub mod darwin;
 pub mod dotenv;
 
 #[cfg(feature = "env")]
-// Not `forbid(unsafe_code)`: the edition-2024 `std::env::set_var` /
-// `remove_var` are unsafe, and the process-env writers in this module
-// carry narrow, justified `#[allow(unsafe_code)]` blocks. The crate-level
+// On native targets this module is not `forbid(unsafe_code)`: the
+// edition-2024 `std::env::set_var` / `remove_var` are unsafe, and the
+// process-env writers (`env::process::{set, remove}`) carry the crate's
+// only narrow, justified `#[allow(unsafe_code)]` blocks under a documented
+// single-threaded precondition. On `wasm32` the writers are compiled out,
+// so restore `forbid(unsafe_code)` there. The crate-level
 // `deny(unsafe_code)` still applies everywhere else.
+#[cfg_attr(target_arch = "wasm32", forbid(unsafe_code))]
 pub mod env;
 
 #[cfg(feature = "exec")]

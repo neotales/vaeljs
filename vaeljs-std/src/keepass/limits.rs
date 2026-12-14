@@ -217,6 +217,15 @@ impl Limits {
             &mut limits.read.max_binary_bytes,
             self.read.max_binary_bytes,
         )?;
+        // `max_binary_record_bytes` is not exposed in `KeePassLimits`, and
+        // `KdbxReadLimits::validate()` rejects a per-record cap above the
+        // pool cap. Clamp it so lowering `maxBinaryBytes` below the
+        // profile's per-record cap (16 MiB standard / 32 MiB trusted) stays
+        // valid instead of failing validation.
+        limits.read.max_binary_record_bytes = limits
+            .read
+            .max_binary_record_bytes
+            .min(usize::try_from(limits.read.max_binary_bytes).unwrap_or(usize::MAX));
         lower_usize(
             "limits.maxBinaryRecords",
             overrides.max_binary_records,

@@ -1240,6 +1240,70 @@ fn file_helpers_refuse_symlinks_and_write_0600() {
 }
 
 #[test]
+fn lowering_max_binary_bytes_clamps_per_record_cap_and_validates() {
+    for profile in [
+        KeePassLimitsProfile::Standard,
+        KeePassLimitsProfile::Trusted,
+    ] {
+        let limits = profile
+            .limits()
+            .apply(&KeePassLimits {
+                max_binary_bytes: Some(1024),
+                ..KeePassLimits::default()
+            })
+            .expect("lowering maxBinaryBytes to 1024 must validate");
+        assert_eq!(limits.read.max_binary_bytes, 1024);
+        assert!(limits.read.max_binary_record_bytes <= 1024);
+    }
+    // End-to-end through vault creation with the lowered limits.
+    let limits = Limits::standard()
+        .apply(&KeePassLimits {
+            max_binary_bytes: Some(1024),
+            ..KeePassLimits::default()
+        })
+        .expect("apply lowered limits");
+    let _vault = Vault::create(limits, Some("vault".to_owned()), None).expect("create vault");
+}
+
+#[test]
+fn pre_1970_and_out_of_range_expiries_clamp_to_kdbx_calendar() {
+    let mut vault = create_vault();
+    let root = vault.root_group();
+
+    // Negative Unix millis (1969-12-31) must not corrupt to the Unix epoch.
+    let negative = vault
+        .create_entry(
+            &root.uuid,
+            &EntryInput {
+                title: "neg".to_owned(),
+                expires: Some(Some(-5000.0)),
+                ..EntryInput::default()
+            },
+        )
+        .expect("negative expiry entry");
+    assert_eq!(negative.times.expires, Some(-5000));
+
+    // Far-future millis beyond 9999-12-31 must clamp to the KDBX maximum
+    // (253_402_300_799 Unix seconds) so a later save does not fail.
+    let huge = vault
+        .create_entry(
+            &root.uuid,
+            &EntryInput {
+                title: "huge".to_owned(),
+                expires: Some(Some(253_402_300_800_000.0)),
+                ..EntryInput::default()
+            },
+        )
+        .expect("huge expiry entry");
+    assert_eq!(huge.times.expires, Some(253_402_300_799_000));
+
+    let mut creds = credentials();
+    vault
+        .save(&mut creds, &recommended())
+        .expect("save with clamped expiry");
+}
+
+#[test]
 fn protected_value_debug_does_not_print_text() {
     let value = neotales_keepass::ProtectedValue::from_text_protected(CANARY.to_owned())
         .expect("protected");

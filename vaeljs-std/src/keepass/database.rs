@@ -506,9 +506,16 @@ fn timestamp_from_millis(value: f64) -> KdbxTimestamp {
         millis as i64
     };
     // 0.1 timestamps are checked `Option`s bounded to the KDBX calendar
-    // range (year 1..=9999); clamp the seconds into that range instead of
-    // wrapping like the alpha's unchecked constructor.
-    let seconds = (millis / 1000).clamp(KdbxTimestamp::MIN_SECONDS, KdbxTimestamp::MAX_SECONDS);
+    // range (year 1..=9999); clamp the Unix seconds into the corresponding
+    // Unix-epoch range instead of wrapping like the alpha's unchecked
+    // constructor. `KdbxTimestamp::MIN/MAX_SECONDS` are KDBX-epoch seconds
+    // (0001-01-01 epoch), so subtract the 62_135_596_800-second offset to
+    // the Unix epoch (`-62_135_596_800..=253_402_300_799`).
+    const UNIX_EPOCH_OFFSET_SECONDS: i64 = 62_135_596_800;
+    let seconds = (millis / 1000).clamp(
+        KdbxTimestamp::MIN_SECONDS - UNIX_EPOCH_OFFSET_SECONDS,
+        KdbxTimestamp::MAX_SECONDS - UNIX_EPOCH_OFFSET_SECONDS,
+    );
     KdbxTimestamp::from_unix_seconds(seconds).unwrap_or_default()
 }
 
@@ -1850,13 +1857,15 @@ impl Vault {
         let id = uuid::parse(uuid)?;
         let meta = self.db.meta.clone();
         let entry = find_entry_mut(&mut self.db.root, id).ok_or_else(KeePassError::not_found)?;
-        // Validate on a probe clone first: 0.1 OTP writes are fallible and
-        // must not leave a history snapshot pushed behind a failed write.
+        // Work on a probe clone first: 0.1 OTP writes are fallible and must
+        // not leave a history snapshot pushed behind a failed write. Push
+        // history onto the probe (pre-write snapshot), write once, then
+        // swap the probe in—avoiding a double `write_otp`.
         let mut probe = entry.clone();
+        push_history(&mut probe, &meta)?;
         otp::write_otp(&mut probe, &parsed)?;
-        push_history(entry, &meta)?;
-        otp::write_otp(entry, &parsed)?;
-        entry.times.modified = now_timestamp();
+        probe.times.modified = now_timestamp();
+        *entry = probe;
         Ok(())
     }
 
@@ -1875,11 +1884,12 @@ impl Vault {
         let id = uuid::parse(uuid)?;
         let meta = self.db.meta.clone();
         let entry = find_entry_mut(&mut self.db.root, id).ok_or_else(KeePassError::not_found)?;
+        // See `set_otp`: history on the probe, one write, then swap in.
         let mut probe = entry.clone();
+        push_history(&mut probe, &meta)?;
         otp::write_otp(&mut probe, &uri)?;
-        push_history(entry, &meta)?;
-        otp::write_otp(entry, &uri)?;
-        entry.times.modified = now_timestamp();
+        probe.times.modified = now_timestamp();
+        *entry = probe;
         Ok(())
     }
 

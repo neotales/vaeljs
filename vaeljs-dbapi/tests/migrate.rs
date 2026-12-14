@@ -498,6 +498,44 @@ async fn sqlite_end_to_end_lifecycle() {
 
 #[cfg(feature = "sqlite")]
 #[tokio::test]
+async fn memory_sqlite_migrations_reject_pragma_and_transaction_control_like_file_sqlite() {
+    for sql in [
+        "PRAGMA user_version = 1; CREATE TABLE t (id INTEGER PRIMARY KEY);",
+        "COMMIT; CREATE TABLE t2 (id INTEGER PRIMARY KEY); BEGIN;",
+    ] {
+        // `:memory:` must enforce the same trusted-script preflight as
+        // file-backed SQLite (`trusted_sql::preflight`).
+        let dir = tempdir().expect("mig dir");
+        write_file(&dir.path().join("0001_bad.up.sql"), sql);
+        let db = Db::open(&parse_dsn("sqlite::memory:").unwrap())
+            .await
+            .expect("open memory sqlite");
+        let err = up(
+            MigrationTarget::Db(&db),
+            MigrationSource::Dir(dir.path()),
+            &UpOptions::default(),
+        )
+        .await
+        .expect_err(sql);
+        let _ = err;
+
+        // Parity: the same script is rejected against a file-backed DB.
+        let file_dir = tempdir().expect("db dir");
+        let db_path = file_dir.path().join("app.db");
+        let dsn = format!("sqlite://{}", db_path.display());
+        let file_err = up(
+            MigrationTarget::Config(&parse_dsn(&dsn).unwrap()),
+            MigrationSource::Dir(dir.path()),
+            &UpOptions::default(),
+        )
+        .await
+        .expect_err(sql);
+        let _ = file_err;
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
 async fn sqlite_down_step_and_to_and_untracked_objects() {
     let dir = tempdir().expect("mig dir");
     write_file(

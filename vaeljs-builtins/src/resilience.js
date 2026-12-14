@@ -2102,7 +2102,7 @@ function installVaelResilience(host) {
                                             return;
                                         }
                                         safeEmit(frame.onEvent, {
-                                            kind: "failure",
+                                            kind: "transition",
                                             attempt: started,
                                             reason: "hedge",
                                         });
