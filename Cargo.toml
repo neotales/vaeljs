@@ -71,7 +71,7 @@ cbc = { version = "0.2.1", default-features = false, features = ["block-padding"
 # the graph through `neotales-age`; the SHA-2 feature reuses this workspace's
 # reviewed `sha2` version.
 bcrypt = { version = "0.19.3" }
-deno_ast = { version = "0.53.3", default-features = false, features = ["type_strip"] }
+deno_ast = { version = "0.54.0", default-features = false, features = ["type_strip"] }
 # Stay on 0.413.0. `deno_core` 0.414.0 depends on `deno_v8` 0.6.0, which requires
 # `v8` 158.0.0. This workspace's `RUSTY_V8_ARCHIVE` is the 150.4.0
 # `librusty_v8` archive used by `deno_v8` 0.5.0. Moving V8 would miss that
