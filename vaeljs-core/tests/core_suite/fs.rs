@@ -68,16 +68,16 @@ check(data instanceof Uint8Array && data.length === 8);
 await fs.writeFile(file, new Uint8Array([1, 2]), { append: true });
 check(fs.statSync(file).size === 10);
 await fs.truncate(file, 4);
-await fs.utime(file, 1234567, new Date(1234568000));
+await fs.utimes(file, 1234567, new Date(1234568000));
 const info = await fs.stat(file);
 check(Object.isFrozen(info) && Object.getPrototypeOf(info) === null);
 check(info.size === 4 && info.mtime instanceof Date && info.atime instanceof Date);
 check(info.mtime.getTime() === 1234568000 && info.modifiedMs === 1234568000);
 check((await fs.stat(file)).mtime !== info.mtime);
 await fs.rename(file, root + "/renamed");
-check(await fs.isfile(root + "/renamed"));
-check(!(await fs.isdir(root + "/renamed")));
-check(!(await fs.isfile(root + "/absent")));
+check(await fs.isFile(root + "/renamed"));
+check(!(await fs.isDir(root + "/renamed")));
+check(!(await fs.isFile(root + "/absent")));
 await fs.rm(root + "/renamed");
 await rejects(fs.stat(file), fs.NotFoundError);
 "#,
@@ -95,10 +95,10 @@ for (const fn of [() => fs.statSync(), () => fs.statSync(root, 1),
     () => fs.mkdirSync(root, Object.create({recursive: true}))]) throws(fn, TypeError);
 throws(() => fs.truncateSync(root + "/missing", -1), RangeError);
 throws(() => fs.chmodSync(root, 0o10000), RangeError);
-throws(() => fs.utimeSync(root, Infinity, 0), RangeError);
+throws(() => fs.utimesSync(root, Infinity, 0), RangeError);
 throws(() => fs.statSync(""), "VAEL_FS_INVALID_PATH");
 throws(() => fs.writeTextFileSync(root + "/bad", "\uD800"), "VAEL_FS_INVALID_UTF8");
-check(!fs.isfileSync(root + "/bad"));
+check(!fs.isFileSync(root + "/bad"));
 throws(() => fs.writeFileSync(root + "/bad", new Uint8Array(), {append: true, createNew: true}),
     "VAEL_FS_INVALID_ARGUMENT");
 const pending = fs.stat();
@@ -209,10 +209,11 @@ fn fs_file_lifecycle_offsets_access_and_disposal() {
 const path = root + "/file";
 const file = fs.openSync(path, {read: true, write: true, create: true});
 check(!("rid" in file) && !("fd" in file) && Object.keys(file).length === 0);
+check(!("utime" in file) && !("utimeSync" in file), "legacy FsFile utime names must be removed");
 check(file.writeSync(new Uint8Array([1, 2, 3])) === 3);
 await file.sync(); file.syncSync(); await file.syncData(); file.syncDataSync();
 await file.truncate(6); file.truncateSync(5);
-await file.utime(1234567, 1234568); file.utimeSync(1234567, 1234568);
+await file.utimes(1234567, 1234568); file.utimesSync(1234567, 1234568);
 check((await file.stat()).size === 5 && file.statSync().modifiedMs === 1234568000);
 check(file.isTerminal() === false);
 throws(() => file.setRaw(true), "VAEL_FS_UNSUPPORTED");
@@ -317,7 +318,7 @@ fn fs_resource_cap_is_before_side_effects_and_slots_recover() {
 const handles = [];
 for (let i = 0; i < 256; i++) handles.push(fs.createSync(root + "/" + i));
 throws(() => fs.createSync(root + "/overflow"), "VAEL_FS_TOO_LARGE");
-check(!fs.isfileSync(root + "/overflow"));
+check(!fs.isFileSync(root + "/overflow"));
 throws(() => fs.mktempSync({dir: root}), "VAEL_FS_TOO_LARGE");
 handles[0].close();
 const next = fs.createSync(root + "/next"); next.close();
@@ -408,7 +409,7 @@ regular.close();
 for (const error of [readError, writeError, handleReadError, textError]) {
     check(error?.code === "VAEL_FS_TOO_LARGE", "sync staging must share the async budget");
 }
-check(!fs.isfileSync(root + "/blocked") && !fs.isfileSync(root + "/blocked-text"));
+check(!fs.isFileSync(root + "/blocked") && !fs.isFileSync(root + "/blocked-text"));
 check(results.filter(result => result.status === "fulfilled").length === 32);
 check(results[32].status === "rejected" && results[32].reason.code === "VAEL_FS_TOO_LARGE");
 check(await handles[32].read(new Uint8Array(1)) === 1, "staging reservation leaked");
@@ -459,7 +460,7 @@ const controller = new AbortController();
 const reason = {reason: "untouched"};
 controller.abort(reason);
 const error = await rejects(fs.writeTextFile(root + "/bad", "x", {signal: controller.signal}), "VAEL_FS_ABORTED");
-check(error.name === "AbortError" && error.cause === reason && !fs.isfileSync(root + "/bad"));
+check(error.name === "AbortError" && error.cause === reason && !fs.isFileSync(root + "/bad"));
 throws(() => fs.writeTextFileSync(root + "/bad", "x", {signal: controller.signal}), "VAEL_FS_INVALID_ARGUMENT");
 await rejects(fs.readFile(root, {signal: {aborted: false}}), TypeError);
 await rejects(fs.readFile(root, {signal: Object.create(AbortSignal.prototype)}), TypeError);
@@ -568,16 +569,16 @@ await rejects(fs.writeFileAtomic(file, "no", {overwrite: false}), fs.AlreadyExis
 await fs.copyFile(file, root + "/copy");
 await rejects(fs.copyFile(file, root + "/copy"), fs.AlreadyExistsError);
 await rejects(fs.copyFile(file, file, {overwrite: true}), "VAEL_FS_INVALID_ARGUMENT");
-await fs.copy(root + "/a", root + "/tree");
+await fs.cp(root + "/a", root + "/tree");
 await fs.move(root + "/tree", root + "/moved");
-check(fs.isdirSync(root + "/moved/b"));
+check(fs.isDirSync(root + "/moved/b"));
 const refusal = await rejects(fs.move(root + "/a", root + "/a/b/child"), fs.SubdirectoryMoveError);
 check(refusal.code === "VAEL_FS_INVALID_ARGUMENT" && !refusal.message.includes(root));
 const temp = await fs.mktemp({dir: root, prefix: "pre", suffix: ".tmp"});
 const dir = fs.mkdtempSync({dir: root, prefix: "dir"});
-check(/pre[0-9a-f]{32}\.tmp$/.test(temp) && fs.isfileSync(temp) && fs.isdirSync(dir));
+check(/pre[0-9a-f]{32}\.tmp$/.test(temp) && fs.isFileSync(temp) && fs.isDirSync(dir));
 await fs.emptyDir(root + "/a"); check([...fs.readdirSync(root + "/a")].length === 0);
-fs.emptyDirSync(root + "/new/deep"); check(fs.isdirSync(root + "/new/deep"));
+fs.emptyDirSync(root + "/new/deep"); check(fs.isDirSync(root + "/new/deep"));
 "#,
     );
 }
@@ -629,12 +630,12 @@ fs.writeTextFileSync(lexical, "lexical");
 check(fs.readTextFileSync(throughLink) === "native");
 check(await fs.readTextFile(throughLink) === "native", "async read changed native lookup");
 fs.rmSync(throughLink);
-check(!fs.isfileSync(native) && fs.isfileSync(lexical));
+check(!fs.isFileSync(native) && fs.isFileSync(lexical));
 fs.writeTextFileSync(native, "native");
 await fs.rm(throughLink);
-check(!fs.isfileSync(native) && fs.readTextFileSync(lexical) === "lexical");
+check(!fs.isFileSync(native) && fs.readTextFileSync(lexical) === "lexical");
 await fs.copyFile(lexical, root + "/alias/../copy");
-check(fs.readTextFileSync(root + "/real/copy") === "lexical" && !fs.isfileSync(root + "/copy"));
+check(fs.readTextFileSync(root + "/real/copy") === "lexical" && !fs.isFileSync(root + "/copy"));
 "#,
     );
 }
@@ -983,7 +984,7 @@ if ("default" in fsMod) throw new Error("unexpected default export");
 
 const expected = Object.keys(registry);
 if (expected.length !== 81) throw new Error("expected exactly 81 values");
-for (const name of ["exists", "existsSync", "remove", "readDir", "default"]) {
+for (const name of ["exists", "existsSync", "remove", "readDir", "default", "copy", "copySync", "utime", "utimeSync", "isdir", "isdirSync", "isfile", "isfileSync"]) {
     if (name in registry) throw new Error("legacy export");
 }
 const exported = Object.keys(fsMod).sort();
@@ -1042,7 +1043,7 @@ fn stat_lstat_realpath_and_remove_handle_symlinks() {
 
     let script = format!(
         r#"
-import {{ isfileSync, isdirSync, lstatSync as lstat, realpathSync as realpath, rmSync as remove, statSync as stat }} from "vael:fs";
+import {{ isFileSync, isDirSync, lstatSync as lstat, realpathSync as realpath, rmSync as remove, statSync as stat }} from "vael:fs";
 
 const targetFile = {target_file:?};
 const linkFile = {link_file:?};
@@ -1064,7 +1065,7 @@ if (!lDirSlash.isSymlink || lDirSlash.isDirectory) {{
     throw new Error(`unexpected lstat(linkDir + "/"): ${{JSON.stringify(lDirSlash)}}`);
 }}
 
-if (isfileSync(dangling) !== false) throw new Error("dangling is not a file");
+if (isFileSync(dangling) !== false) throw new Error("dangling is not a file");
 const lDangling = lstat(dangling);
 if (!lDangling.isSymlink) throw new Error("lstat(dangling) must report isSymlink");
 
@@ -1074,8 +1075,8 @@ if (realpath(linkFile) !== realpath(targetFile)) {{
 
 // Removing symlink with trailing slash must unlink only the symlink, not targetDir contents.
 remove(linkDir + "/", {{ recursive: true }});
-if (!isfileSync(targetFile)) throw new Error("removing linkDir/ deleted targetFile!");
-if (isdirSync(linkDir)) throw new Error("linkDir still exists after remove");
+if (!isFileSync(targetFile)) throw new Error("removing linkDir/ deleted targetFile!");
+if (isDirSync(linkDir)) throw new Error("linkDir still exists after remove");
 "#
     );
 

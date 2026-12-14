@@ -26,7 +26,7 @@ usage() {
   cat <<'EOF'
 Usage: eng/publish-crates.sh [OPTIONS]
 
-Publish all 16 vaeljs workspace crates to crates.io in canonical topological order.
+Publish all 18 vaeljs workspace crates to crates.io in canonical topological order.
 
 Options:
   --dry-run                    Run `cargo publish --dry-run --locked` instead of publishing

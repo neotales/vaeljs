@@ -149,6 +149,18 @@ const OS_EXPORTS: &[&str] = &[
     "networkInterfaces",
 ];
 
+#[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
+const SQLITE_EXPORTS: &[&str] = &[
+    "Database",
+    "DatabaseSync",
+    "Session",
+    "SQLTagStore",
+    "Statement",
+    "StatementSync",
+    "backup",
+    "constants",
+];
+
 const PROCESS_EXPORTS: &[&str] = &[
     "argv",
     "cwd",
@@ -792,6 +804,45 @@ const QUIC_EXPORTS: &[&str] = &[
     "QuicError",
     "constants",
 ];
+#[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+const FFI_EXPORTS: &[&str] = &[
+    "DynamicLibrary",
+    "dlopen",
+    "dlclose",
+    "dlsym",
+    "exportArrayBuffer",
+    "exportArrayBufferView",
+    "exportString",
+    "exportBuffer",
+    "getInt8",
+    "getUint8",
+    "getInt16",
+    "getUint16",
+    "getInt32",
+    "getUint32",
+    "getInt64",
+    "getUint64",
+    "getFloat32",
+    "getFloat64",
+    "getCurrentEventLoop",
+    "getRawPointer",
+    "setInt8",
+    "setUint8",
+    "setInt16",
+    "setUint16",
+    "setInt32",
+    "setUint32",
+    "setInt64",
+    "setUint64",
+    "setFloat32",
+    "setFloat64",
+    "suffix",
+    "toString",
+    "toArrayBuffer",
+    "toBuffer",
+    "types",
+];
+
 const SEA_EXPORTS: &[&str] = &[
     "isSea",
     "getAsset",
@@ -1044,6 +1095,10 @@ pub(super) struct NodeCompatState {
     pub(super) sea: RefCell<Option<Persistent<Object<'static>>>>,
     #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
     pub(super) quic: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+    pub(super) ffi: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+    pub(super) ffi_runtime: Option<Rc<vaeljs_ffi::FfiRuntime>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) repl: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) async_hooks: Persistent<Object<'static>>,
@@ -1055,6 +1110,8 @@ pub(super) struct NodeCompatState {
     node_test: RefCell<Option<Persistent<Object<'static>>>>,
     test_reporters: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) worker_threads: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
+    pub(super) sqlite: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) web_globals: Persistent<Value<'static>>,
     pub(super) get_builtin: Persistent<Function<'static>>,
     /// Worker-owned environment store shared with `vael:env`; `None` on the main
@@ -1087,6 +1144,17 @@ unsafe impl<'js> JsLifetime<'js> for NodeCompatState {
     type Changed<'to> = NodeCompatState;
 }
 
+impl Drop for NodeCompatState {
+    fn drop(&mut self) {
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        if let Some(runtime) = self.ffi_runtime.take() {
+            // Drop QuickJS `Persistent` callback roots before the context and
+            // runtime are freed.
+            runtime.shutdown();
+        }
+    }
+}
+
 /// Resolves an exact canonical `node:*` specifier supported by QuickJS
 /// (lowercase `node:` prefix only).
 pub(super) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
@@ -1097,8 +1165,16 @@ pub(super) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
     if matches!(specifier, "node:timers" | "node:timers/promises") {
         return None;
     }
+    #[cfg(not(all(feature = "node-sqlite", not(target_arch = "wasm32"))))]
+    if specifier == "node:sqlite" {
+        return None;
+    }
     #[cfg(target_arch = "wasm32")]
     if crate::is_node_module_wasm_excluded(specifier) {
+        return None;
+    }
+    #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
+    if specifier == "node:ffi" {
         return None;
     }
     vaeljs_node_core::canonical::SUPPORTED_LITE_NODE_MODULES
@@ -7134,6 +7210,8 @@ pub(super) fn install<'js>(
     allow_web_crypto: bool,
     blocked_builtins: &[String],
     sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
+    ffi_allowed: bool,
+    sqlite_memory_only: bool,
     enable_cjs: bool,
     #[cfg(not(target_arch = "wasm32"))] worker_install: Option<
         &crate::worker_threads::WorkerInstall,
@@ -7148,6 +7226,13 @@ pub(super) fn install<'js>(
     set_null_proto(ctx, &host)?;
     host.set("createRequire", Value::new_undefined(ctx.clone()))?;
     host.set("isV8", false)?;
+    if !blocked_builtins.is_empty() {
+        let blocked = Array::new(ctx.clone())?;
+        for (index, name) in blocked_builtins.iter().enumerate() {
+            blocked.set(index, JsString::from_str(ctx.clone(), name)?)?;
+        }
+        host.set("blockedBuiltins", blocked)?;
+    }
     if let Some(assets) = sea_assets {
         host.set("seaIsSea", Function::new(ctx.clone(), || true)?)?;
         let keys_assets = Arc::clone(&assets);
@@ -7181,7 +7266,25 @@ pub(super) fn install<'js>(
         crate::node_net_tls_dns::install(ctx, &host, reactor, memory_limit)?;
         #[cfg(feature = "node-quic")]
         crate::node_quic::install(ctx, &host, reactor)?;
+        #[cfg(feature = "node-http2")]
+        crate::node_http2::install(ctx, &host, reactor, memory_limit)?;
     }
+    #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+    let ffi_enabled = !blocked_builtins.iter().any(|name| name == "node:ffi");
+    #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
+    let ffi_enabled = false;
+    #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+    let ffi_runtime = Rc::new(vaeljs_ffi::FfiRuntime::new(ffi_allowed));
+    #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+    if ffi_enabled {
+        crate::node_ffi::install(ctx, &host, reactor, &ffi_runtime)?;
+    }
+    #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
+    let _ = (ffi_allowed, ffi_enabled);
+    #[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
+    crate::node_sqlite::install(ctx, &host, sqlite_memory_only)?;
+    #[cfg(not(all(feature = "node-sqlite", not(target_arch = "wasm32"))))]
+    let _ = sqlite_memory_only;
     host.set(
         "nodeTestRegister",
         ctx.eval::<Function<'_>, _>(
@@ -8356,6 +8459,10 @@ pub(super) fn install<'js>(
         sea: RefCell::new(None),
         #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
         quic: RefCell::new(None),
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        ffi: RefCell::new(None),
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        ffi_runtime: Some(ffi_runtime),
         #[cfg(not(target_arch = "wasm32"))]
         repl: RefCell::new(None),
         async_hooks: get_mod("node:async_hooks")?,
@@ -8367,6 +8474,8 @@ pub(super) fn install<'js>(
         node_test: RefCell::new(None),
         test_reporters: RefCell::new(None),
         worker_threads: RefCell::new(None),
+        #[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
+        sqlite: RefCell::new(None),
         web_globals: Persistent::save(ctx, root.get::<_, Value<'js>>("__vaelWebGlobals")?),
         get_builtin,
         worker_env: if is_worker {
@@ -8740,6 +8849,8 @@ lazy_node_module_def!(
 lazy_node_module_def!(NodeSeaModule, "node:sea", SEA_EXPORTS, sea);
 #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
 lazy_node_module_def!(NodeQuicModule, "node:quic", QUIC_EXPORTS, quic);
+#[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+lazy_node_module_def!(NodeFfiModule, "node:ffi", FFI_EXPORTS, ffi);
 #[cfg(not(target_arch = "wasm32"))]
 lazy_node_module_def!(NodeReplModule, "node:repl", REPL_EXPORTS, repl);
 node_module_def!(NodeAsyncHooksModule, ASYNC_HOOKS_EXPORTS, async_hooks);
@@ -8771,6 +8882,8 @@ lazy_node_module_def!(
     WORKER_THREADS_EXPORTS,
     worker_threads
 );
+#[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
+lazy_node_module_def!(NodeSqliteModule, "node:sqlite", SQLITE_EXPORTS, sqlite);
 
 pub(super) fn declare_module<'js>(
     ctx: &Ctx<'js>,
@@ -8854,6 +8967,8 @@ pub(super) fn declare_module<'js>(
         "node:sea" => Module::declare_def::<NodeSeaModule, _>(ctx.clone(), canonical),
         #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
         "node:quic" => Module::declare_def::<NodeQuicModule, _>(ctx.clone(), canonical),
+        #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+        "node:ffi" => Module::declare_def::<NodeFfiModule, _>(ctx.clone(), canonical),
         #[cfg(not(target_arch = "wasm32"))]
         "node:repl" => Module::declare_def::<NodeReplModule, _>(ctx.clone(), canonical),
         "node:async_hooks" => {
@@ -8871,6 +8986,8 @@ pub(super) fn declare_module<'js>(
         "node:worker_threads" => {
             Module::declare_def::<NodeWorkerThreadsModule, _>(ctx.clone(), canonical)
         }
+        #[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
+        "node:sqlite" => Module::declare_def::<NodeSqliteModule, _>(ctx.clone(), canonical),
         _ => Err(rquickjs::Error::new_loading_message(
             canonical,
             "Node.js built-in module is not implemented",

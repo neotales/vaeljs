@@ -453,6 +453,8 @@ mod node_child_spawn;
 mod node_compat;
 #[cfg(feature = "node-compat")]
 mod node_dgram;
+#[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+mod node_ffi;
 #[cfg(all(feature = "node-http2", not(target_arch = "wasm32")))]
 mod node_http2;
 #[cfg(feature = "node-compat")]

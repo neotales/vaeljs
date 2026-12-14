@@ -67,7 +67,7 @@ jobs:
       - name: Run package preflight self-test
         run: python3 eng/package-preflight.py --self-test
 
-      - name: Run dry-run preflight across all 16 crates
+      - name: Run dry-run preflight across all 18 crates
         run: python3 eng/package-preflight.py
 
   version:
@@ -158,7 +158,7 @@ jobs:
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
-      - name: Publish 16 crates in topological order
+      - name: Publish 18 crates in topological order
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: bash eng/publish-crates.sh --wait-rate-limit 60

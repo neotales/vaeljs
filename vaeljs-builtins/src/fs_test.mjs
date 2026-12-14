@@ -254,8 +254,8 @@ function fixture() {
         if (op === "writeFile" || op === "writeTextFile" || op === "writeFileAtomic") {
             nodes.set(normalize(request.path), { kind: "file", data: request.data.slice() }); return;
         }
-        if (op === "isdir" || op === "isfile") {
-            try { return node(request.path, true)[1].kind === (op === "isdir" ? "dir" : "file"); }
+        if (op === "isDir" || op === "isFile") {
+            try { return node(request.path, true)[1].kind === (op === "isDir" ? "dir" : "file"); }
             catch (error) { if (["VAEL_FS_NOT_FOUND", "VAEL_FS_NOT_A_DIRECTORY"].includes(error.code)) return false; throw error; }
         }
         if (op === "readlink") return node(request.path)[1].target;
@@ -375,14 +375,14 @@ const collect = async iterable => { const result = []; for await (const value of
 const paths = entries => entries.map(entry => entry.path);
 const stream = chunks => new ReadableStream({ start(controller) { for (const chunk of chunks) controller.enqueue(chunk); controller.close(); } });
 
-test("inventory: 81 sorted frozen own values, 22 type-only names, ESM identity", async () => {
+test("inventory: 81 sorted frozen own values, 24 type-only names, ESM identity", async () => {
     const { fs } = fixture();
     assert.equal(inventory.length, 81);
     assert.deepEqual(Object.keys(fs), inventory);
     assert.ok(Object.isFrozen(fs));
-    for (const name of ["default", "FsFile", "exists", "existsSync", "remove", "readDir"]) assert.equal(name in fs, false);
+    for (const name of ["default", "FsFile", "exists", "existsSync", "remove", "readDir", "copy", "copySync", "utime", "utimeSync", "isdir", "isdirSync", "isfile", "isfileSync"]) assert.equal(name in fs, false);
     const typesList = [...source("fs.rs").split("pub const TYPE_EXPORTS")[1].split("];")[0].matchAll(/"(\w+)"/g)];
-    assert.equal(typesList.length, 22);
+    assert.equal(typesList.length, 24);
     globalThis.Vael = { getBuiltInModule: () => fs };
     try {
         const namespace = await import(new URL("fs.esm.js", import.meta.url).href);
@@ -486,9 +486,9 @@ test("numeric and semantic validation: ranges, contradictory flags, strict arity
     for (const value of [-1, Infinity, NaN, 1.5, 2 ** 53]) assert.throws(() => f.fs.truncateSync("a", value), RangeError);
     assert.throws(() => f.fs.chmodSync("a", "1"), TypeError);
     assert.throws(() => f.fs.chownSync("a", 0xffffffff, null), RangeError);
-    assert.throws(() => f.fs.utimeSync("a", new Date(NaN), 0), RangeError);
-    assert.throws(() => f.fs.utimeSync("a", 1e11 + 1, 0), RangeError);
-    f.fs.utimeSync("a", new Date(2500), 3);
+    assert.throws(() => f.fs.utimesSync("a", new Date(NaN), 0), RangeError);
+    assert.throws(() => f.fs.utimesSync("a", 1e11 + 1, 0), RangeError);
+    f.fs.utimesSync("a", new Date(2500), 3);
     assert.equal(f.effects.at(-1)[1].atime, 2.5);
     for (const opts of [{ read: false }, { truncate: true }, { create: true }, { append: true, createNew: true }, { write: true, append: true, truncate: true }]) {
         assert.throws(() => f.fs.openSync("a", opts), coded("INVALID_ARGUMENT"));
@@ -738,11 +738,11 @@ test("FsFile: stream cancel/abort retain file, explicit close errors live stream
 });
 test("FsFile: complete method inventory dispatches with canonical units/options", async () => {
     const f = fixture(); f.file("a"); const file = f.fs.openSync("a", { write: true });
-    for (const name of ["stat", "sync", "syncData", "truncate", "utime", "lock", "unlock"]) {
-        const args = name === "utime" ? [new Date(2000), 3] : [];
+    for (const name of ["stat", "sync", "syncData", "truncate", "utimes", "lock", "unlock"]) {
+        const args = name === "utimes" ? [new Date(2000), 3] : [];
         file[name + "Sync"](...args); await file[name](...args);
     }
-    assert.ok(f.effects.some(([name, request]) => name === "resource:utime" && request.atime === 2 && request.mtime === 3));
+    assert.ok(f.effects.some(([name, request]) => name === "resource:utimes" && request.atime === 2 && request.mtime === 3));
     assert.ok(f.effects.some(([name, request]) => name === "resource:lock" && request.exclusive === true));
     file.close();
 });
@@ -919,10 +919,10 @@ test("glob: unrelated directories are pruned before enumeration", () => {
 });
 test("all path pairs: 32 operation pairs exist, validation rejects without backend effects", async () => {
     const f = fixture();
-    const ops = ["chmod", "chown", "copy", "copyFile", "create", "emptyDir", "ensureDir", "ensureFile",
-        "ensureLink", "ensureSymlink", "isdir", "isfile", "link", "lstat", "mkdir", "mkdtemp", "mktemp",
+    const ops = ["chmod", "chown", "copyFile", "cp", "create", "emptyDir", "ensureDir", "ensureFile",
+        "ensureLink", "ensureSymlink", "isDir", "isFile", "link", "lstat", "mkdir", "mkdtemp", "mktemp",
         "move", "open", "readFile", "readTextFile", "readlink", "realpath", "rename", "rm", "stat",
-        "symlink", "truncate", "utime", "writeFile", "writeFileAtomic", "writeTextFile"];
+        "symlink", "truncate", "utimes", "writeFile", "writeFileAtomic", "writeTextFile"];
     assert.equal(ops.length, 32);
     for (const op of ops) {
         const args = ["mktemp", "mkdtemp"].includes(op) ? [null] : [];
@@ -1034,11 +1034,11 @@ test("operation snapshots: cwd captured before async dispatch, relative symlink 
     assert.equal(f.effects.at(-1)[1].path, "relative");
     assert.equal(f.effects.at(-1)[1].to, "/root/link");
 });
-test("defaults: copy no-clobber, atomic private DTO and create resource flags", () => {
+test("defaults: cp no-clobber, atomic private DTO and create resource flags", () => {
     const f = fixture();
     f.fs.copyFileSync("a", "b");
     assert.equal(f.effects.at(-1)[1].options.overwrite, false);
-    f.fs.copySync("a", "b");
+    f.fs.cpSync("a", "b");
     assert.equal(f.effects.at(-1)[1].options.preserveTimestamps, false);
     f.fs.writeFileAtomicSync("a", "data");
     assert.deepEqual({ ...f.effects.at(-1)[1].options }, { sync: true, overwrite: true });

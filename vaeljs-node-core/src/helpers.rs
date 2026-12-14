@@ -108,6 +108,8 @@ macro_rules! build_node_compat_factory {
             "\n",
             include_str!("js/sqlite.js"),
             "\n",
+            include_str!("js/ffi.js"),
+            "\n",
             include_str!("js/web_fetch.js"),
             "\n",
             "const dgramSubscribeAbort = webFetchExports.subscribeSocketAbort;\n",
@@ -156,6 +158,7 @@ macro_rules! build_node_compat_factory {
         "node:sea": seaMod,
     };
     if (sqliteMod !== undefined) result["node:sqlite"] = sqliteMod;
+    if (ffiMod !== null) result["node:ffi"] = ffiMod;
     if (vmMod !== undefined) result["node:vm"] = vmMod;
     if (dgramMod !== undefined) result["node:dgram"] = dgramMod;
     if (hasFsPromises) {
@@ -194,6 +197,8 @@ macro_rules! build_node_compat_factory {
             if (!prefixed && nodeBuiltinNeedsPrefix(specifier)) return undefined;
             const key = prefixed ? specifier : "node:" + specifier;
             if (!reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [result, key])) return undefined;
+            if (isBlockedNodeBuiltin(key)) return undefined;
+            if (key === "node:sys" && isBlockedNodeBuiltin("node:util")) return undefined;
             return result[key];
         };
     }
@@ -301,10 +306,13 @@ macro_rules! build_node_compat_factory {
 /// - `host.dnsUdpQuery(hostname: string, rrtype: string, servers?: string[]) -> Promise<Array<any>>`: Wire DNS query backed by [`crate::net::build_dns_query`] and [`crate::net::parse_dns_response`].
 /// - `host.dnsGetServers?() -> string[]`: Optional host DNS server list.
 ///
-/// ## V8-Only HTTP/2 (`node:http2`, optional `node-http2` backend)
+/// ## HTTP/2 (`node:http2`, optional `node-http2` backend, V8 and native Lite)
+/// The same host contract is implemented by V8 (`h2 0.4.21`) and native Lite
+/// (`simoom-h2 0.2.0` over `HostReactor` + `std::net` + `rustls` ALPN).
 /// - `host.http2Connect(authority: string, options: object) -> Promise<{ id, authority, scheme, encrypted, alpnProtocol?, protocol?, remoteAddress?, remotePort?, localAddress?, localPort? }>`: Opens h2c or TLS, requires the peer to negotiate `h2`, and normalizes PEM buffers before the native call.
-/// - `host.http2SessionNext(sessionId: number) -> Promise<object | null>`: Yields `goaway`, `error`, or `close` session events; `null` ends the pump.
-/// - `host.http2SessionPing(sessionId: number) -> Promise<number>`: Sends an opaque PING and resolves the round-trip milliseconds.
+/// - `host.http2SessionNext(sessionId: number) -> Promise<object | null>`: Yields `goaway`, `error`, `close`, or `stream` session events; `null` ends the pump.
+/// - `host.http2SessionPing(sessionId: number, payload: Uint8Array) -> Promise<number>`: Sends an 8-byte PING and resolves the round-trip milliseconds. Lite round-trips arbitrary payloads; V8/h2 carries only zero payloads (non-zero is rejected at the JS boundary).
+/// - `host.http2SessionGoaway(sessionId: number, code: number, opaqueData?: Uint8Array) -> Promise<void>`: Lite sends a client GOAWAY with optional debug data; V8/h2 cannot send a client GOAWAY and reports `ERR_NOT_IMPLEMENTED`.
 /// - `host.http2SessionClose(sessionId: number) -> Promise<void>` / `host.http2SessionDestroy(sessionId: number) -> Promise<void>`: Gracefully drain or immediately tear down a session.
 /// - `host.http2Request(sessionId: number, headers: [string, string][], sensitive: string[], endStream: boolean) -> Promise<number>`: Sends validated request headers and resolves the HTTP/2 stream id.
 /// - `host.http2StreamNext(sessionId: number, streamId: number) -> Promise<object>`: Yields `headers`, `response`, `data`, `trailers`, `end`, `reset`, or `error`; a discarded stream rejects with `ERR_HTTP2_STREAM_CANCEL` instead of looking like clean EOF.
@@ -312,6 +320,8 @@ macro_rules! build_node_compat_factory {
 /// - `host.http2StreamWrite(sessionId: number, streamId: number, data: Uint8Array) -> Promise<number>` / `host.http2StreamEnd` / `host.http2StreamClose(sessionId, streamId, code)`: Bounded request-body and RST_STREAM controls. Write budget is reserved before the native copy.
 /// - `host.http2StreamConsume(sessionId: number, streamId: number, bytes: number) -> Promise<void>`: Releases HTTP/2 receive credit only after JS consumes data.
 /// - `host.http2StreamRelease(sessionId: number, streamId: number) -> Promise<void>`: Drops consume/finished bookkeeping for a terminal stream.
+/// - `host.http2ServerInformational(sessionId: number, streamId: number, status: number, headers: [string, string][]) -> Promise<void>`: Sends a 1xx informational response (100/102/103, never 101).
+/// - `host.http2ServerListen(host: string, port: number, settings: object, tls: object | null, allowHTTP1: boolean) -> Promise<object>` / `http2ServerNext` / `http2ServerClose` / `http2ServerGoaway` / `http2ServerWindow` / `http2ServerRespond` / `http2ServerTrailers`: Server lifecycle, compatibility responses, trailers, and bounded settings. `allowHTTP1` hands negotiated HTTP/1.1 TLS sockets back to `node:http`.
 pub const NODE_COMPAT_FACTORY_SOURCE: &str = build_node_compat_factory!(concat!(
     include_str!("js/net.js"),
     "\n",
@@ -335,6 +345,8 @@ macro_rules! lazy_group_factory {
             "(deps) => {\n    \"use strict\";\n",
             r#"    const {
         host, isV8, hasTimers, hasFsPromises, hasAsyncZlib, hasAsyncCrypto, hasAsyncChildProcess,
+        isBuiltinBlocked,
+        isBlockedNodeBuiltin,
         MAX_CHILD_ARGS, MAX_CHILD_ENV, MAX_MAX_BUFFER, MAX_TO_BYTES, MAX_BLOB_BYTES, BUFFER_CONSTANTS,
         Blob, Buffer, EventEmitter, File, ReadableStream, Request, URL, WritableStream,
         abByteLengthOf, addAbortListener, arrayBufferProto, arrayIsArray, assertString,
@@ -343,14 +355,15 @@ macro_rules! lazy_group_factory {
         formatArgTypeReceived, formatWithOptions, getOwnPropertyDescriptor, getPrototypeOf,
         hasOwn, inspectFn, installLegacyCallable, isDeepLooseEqual, isDeepStrictEqual,
         isRealArrayBuffer, isSharedArrayBuffer, makeArrayBuffer, _isBuiltinBlocked,
-        makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap,
+        makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap, makeMap, makeSet,
         mathTrunc, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth, ttyHasColors,
         objectDefineProperty, objectFreeze, objectKeys, osMeta, osMod, ownOpt, pathMod,
-        processMod, promiseThen, bootPromiseThen, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
+        processMod, promiseThen, bootPromiseThen, bootArraySort, setForEach, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
         scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
         stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
         stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim,
-        stringReplace, stringReplaceAll, bootStringCharCodeAt, bootDecodeURIComponent, reflectOwnKeys,
+        stringToLowerCase, stringReplace, stringReplaceAll, bootStringCharCodeAt,
+        bootDecodeURIComponent, reflectOwnKeys,
         NativeWeakRef, weakRefDeref, NativeFinalizationRegistry,
         finalizationRegister, finalizationUnregister,
         timersMod, toBuffer, toBytes, typedArrayProto, typedArraySet, typedArraySubarray,
@@ -430,15 +443,11 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         removeListener: fnCallBind(EventEmitter.prototype.removeListener),
     });
 
-    const blockedBuiltinSpecifiers = new Set();
-    function isBuiltinBlocked(specifier) {
-        return blockedBuiltinSpecifiers.has(specifier);
-    }
     function setBlockedBuiltins(specifiers) {
         if (!arrayIsArray(specifiers)) return;
         for (let index = 0; index < specifiers.length; index++) {
             const specifier = ownOpt(specifiers, index);
-            if (typeof specifier === "string") blockedBuiltinSpecifiers.add(specifier);
+            if (typeof specifier === "string") bootSetAdd(blockedBuiltinSet, specifier);
         }
     }
 
@@ -489,6 +498,9 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     if (typeof host.vmCheck === "function") lazySpecToGroup["node:repl"] = "repl";
     if (typeof host.quicConnect === "function") lazySpecToGroup["node:quic"] = "quic";
     if (typeof host.sqlite === "function") lazySpecToGroup["node:sqlite"] = "sqlite";
+    if (typeof host.ffiOpen === "function" && !isBlockedBuiltin("node:ffi")) {
+        lazySpecToGroup["node:ffi"] = "ffi";
+    }
     lazySpecToGroup["node:readline"] = "readline";
     lazySpecToGroup["node:readline/promises"] = "readline";
     lazySpecToGroup["node:zlib"] = "zlib";
@@ -558,6 +570,8 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     const coreDeps = objectFreeze({
         __proto__: null,
         host, isV8, hasTimers, hasFsPromises, hasAsyncZlib, hasAsyncCrypto, hasAsyncChildProcess,
+        isBuiltinBlocked,
+        isBlockedNodeBuiltin,
         MAX_CHILD_ARGS, MAX_CHILD_ENV, MAX_MAX_BUFFER, MAX_TO_BYTES, MAX_BLOB_BYTES, BUFFER_CONSTANTS,
         Blob, Buffer, EventEmitter,
         File: webFetchExports.File,
@@ -571,14 +585,15 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         formatArgTypeReceived, formatWithOptions, getOwnPropertyDescriptor, getPrototypeOf,
         hasOwn, inspectFn, installLegacyCallable, isDeepLooseEqual, isDeepStrictEqual,
         isRealArrayBuffer, isSharedArrayBuffer, makeArrayBuffer, _isBuiltinBlocked: isBuiltinBlocked,
-        makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap,
+        makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap, makeMap, makeSet,
         mathTrunc, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth, ttyHasColors,
         objectDefineProperty, objectFreeze, objectKeys, osMeta, osMod, ownOpt, pathMod,
-        processMod, nativeDlopen, promiseThen, bootPromiseThen, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
+        processMod, nativeDlopen, promiseThen, bootPromiseThen, bootArraySort, setForEach: bootSetForEach, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
         scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
         stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
         stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim,
-        stringReplace, stringReplaceAll, bootStringCharCodeAt, bootDecodeURIComponent, reflectOwnKeys,
+        stringToLowerCase, stringReplace, stringReplaceAll, bootStringCharCodeAt,
+        bootDecodeURIComponent, reflectOwnKeys,
         NativeWeakRef, weakRefDeref, NativeFinalizationRegistry,
         finalizationRegister, finalizationUnregister,
         timersMod, toBuffer, toBytes, typedArrayProto, typedArraySet, typedArraySubarray,
@@ -659,7 +674,12 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         const prefixed = reflectApplyIntrinsic(startsWithIntrinsic, specifier, ["node:"]);
         if (!prefixed && nodeBuiltinNeedsPrefix(specifier)) return undefined;
         const key = prefixed ? specifier : "node:" + specifier;
-        if (blockedBuiltinSpecifiers.has(key)) return undefined;
+        // `blocked_builtins` applies to this surface too, not just ESM import,
+        // CJS require, and `Vael.getBuiltInModule`.
+        if (isBlockedBuiltin(key)) return undefined;
+        if (isBlockedNodeBuiltin(key)) return undefined;
+        if (isBuiltinBlocked(key)) return undefined;
+        if (key === "node:sys" && isBlockedNodeBuiltin("node:util")) return undefined;
         if (reflectApplyIntrinsic(hasOwnIntrinsic, undefined, [coreModules, key])) {
             return coreModules[key];
         }
@@ -870,6 +890,12 @@ const LAZY_GROUP_SQLITE_SOURCE: &str = lazy_group_factory!(
     r#"{ modules: { "node:sqlite": sqliteMod } }"#
 );
 
+const LAZY_GROUP_FFI_SOURCE: &str = lazy_group_factory!(
+    "",
+    include_str!("js/ffi.js"),
+    r#"{ modules: (() => { const m = {}; if (ffiMod !== null) m["node:ffi"] = ffiMod; return m; })() }"#
+);
+
 const LAZY_GROUP_SEA_SOURCE: &str = lazy_group_factory!(
     "",
     include_str!("js/sea.js"),
@@ -962,6 +988,7 @@ const LAZY_GROUP_QUIC_SOURCE: &str = lazy_group_factory!(
 const LAZY_GROUP_HTTP2_SOURCE: &str = lazy_group_factory!(
     r#"    const netMod = deps._getBuiltin("node:net");
     const tlsMod = deps._getBuiltin("node:tls");
+    const fsMod = deps._getBuiltin("node:fs");
     const { Readable, Writable, Duplex } = deps._getBuiltin("node:stream");
     const { kReadableState } = deps._getInternal("stream");
     const attachHttpConnection = (server, socket) => deps._getInternal("http").attachHttpConnection(server, socket);
@@ -992,7 +1019,8 @@ pub fn lazy_node_group_source(group: &str, is_v8: bool) -> Option<&'static str> 
         "test_reporters" => Some(LAZY_GROUP_TEST_REPORTERS_SOURCE),
         "sea" => Some(LAZY_GROUP_SEA_SOURCE),
         "repl" if is_v8 || cfg!(not(target_arch = "wasm32")) => Some(LAZY_GROUP_REPL_SOURCE),
-        "sqlite" if is_v8 => Some(LAZY_GROUP_SQLITE_SOURCE),
+        "sqlite" => Some(LAZY_GROUP_SQLITE_SOURCE),
+        "ffi" => Some(LAZY_GROUP_FFI_SOURCE),
         "readline" => Some(LAZY_GROUP_READLINE_SOURCE),
         "zlib" => Some(LAZY_GROUP_ZLIB_SOURCE),
         "tty" => Some(LAZY_GROUP_TTY_SOURCE),
@@ -1716,7 +1744,7 @@ mod tests {
             "http",
             "http2",
         ];
-        let v8_only_groups = ["sqlite"];
+        let v8_only_groups: [&str; 0] = [];
         let mut combined_lite = core.to_owned();
         let mut combined_v8 = core.to_owned();
         for group in shared_groups {

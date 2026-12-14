@@ -2150,6 +2150,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libffi"
+version = "5.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35c640a983039b35eb10c3123f10c3747f644118421102bb7eedf7366e941034"
+dependencies = [
+ "libc",
+ "libffi-sys",
+]
+
+[[package]]
+name = "libffi-sys"
+version = "4.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "319a4103987f73e2c7416271ccd709713b59725e32e4c5fef6acdfa3a4bc733c"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "libloading"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3976,6 +3995,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
+name = "simoom-h2"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8748b60ebd1f03832c8b8232d582f7e4d62a215520b34ba746a54ac3860d8c84"
+dependencies = [
+ "simoom-hpack",
+]
+
+[[package]]
+name = "simoom-hpack"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32d5c31551a5a0b588ba822c23c4031187aa9adcb2ffaeaa4d4bbdfcf2e76312"
+
+[[package]]
 name = "siphasher"
 version = "0.3.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5131,7 +5165,6 @@ dependencies = [
  "neotales-retry",
  "neotales-ssh",
  "rcgen",
- "rusqlite",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -5145,6 +5178,7 @@ dependencies = [
  "vaeljs-builtins",
  "vaeljs-dbapi",
  "vaeljs-dts",
+ "vaeljs-ffi",
  "vaeljs-manifest",
  "vaeljs-messaging-core",
  "vaeljs-module-policy",
@@ -5152,6 +5186,7 @@ dependencies = [
  "vaeljs-node-core",
  "vaeljs-npm",
  "vaeljs-remote",
+ "vaeljs-sqlite",
  "vaeljs-std",
  "webpki-roots 1.0.12",
  "zeroize",
@@ -5185,6 +5220,14 @@ name = "vaeljs-dts"
 version = "0.0.0-alpha.16"
 
 [[package]]
+name = "vaeljs-ffi"
+version = "0.0.0-alpha.16"
+dependencies = [
+ "libffi",
+ "libloading",
+]
+
+[[package]]
 name = "vaeljs-lite"
 version = "0.0.0-alpha.16"
 dependencies = [
@@ -5214,8 +5257,10 @@ dependencies = [
  "getrandom 0.4.4",
  "neotales-ssh",
  "rustls",
+ "serde",
  "serde_json",
  "sha2",
+ "simoom-h2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -5224,12 +5269,14 @@ dependencies = [
  "vaeljs-builtins",
  "vaeljs-dbapi",
  "vaeljs-dts",
+ "vaeljs-ffi",
  "vaeljs-manifest",
  "vaeljs-module-policy",
  "vaeljs-node-core",
  "vaeljs-npm",
  "vaeljs-remote",
  "vaeljs-rquickjs-core",
+ "vaeljs-sqlite",
  "vaeljs-std",
  "webpki-roots 1.0.12",
  "zeroize",
@@ -5404,6 +5451,13 @@ dependencies = [
  "hashbrown 0.17.2",
  "relative-path",
  "vaeljs-quickjs-sys",
+]
+
+[[package]]
+name = "vaeljs-sqlite"
+version = "0.0.0-alpha.16"
+dependencies = [
+ "rusqlite",
 ]
 
 [[package]]

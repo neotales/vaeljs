@@ -1549,7 +1549,7 @@
                         _end: end,
                         _pos: start !== undefined ? start : null,
                         _fd: fd,
-                        _ownsFd: fd === null,
+                        _ownsFd: fd === null || autoClose,
                         pending: fd === null,
                         _closed: false,
                         _closeEmitted: false,

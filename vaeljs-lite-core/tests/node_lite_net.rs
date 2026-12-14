@@ -4,6 +4,8 @@ use std::net::{TcpListener, UdpSocket};
 use std::time::Duration;
 
 use base64::Engine as _;
+#[cfg(feature = "node-http2")]
+use vaeljs_lite_core::HostValue;
 use vaeljs_lite_core::{Runtime, RuntimeOptions};
 
 fn run(source: &str) {
@@ -641,6 +643,68 @@ await rejects(resolver.resolve4("loop.test"), {code:"ETIMEDOUT"});
     result.expect("DNS operations");
 }
 
+#[cfg(feature = "node-http2")]
+#[test]
+fn http2_module_identity_and_real_h2c_transport() {
+    run(r#"
+import h2 from "node:http2";
+import { Buffer } from "node:buffer";
+import { getBuiltinModule } from "node:process";
+import { strictEqual } from "node:assert";
+for (const name of ["net", "tls", "dns", "dns/promises", "http", "https", "http2"]) {
+    const loaded = await import("node:" + name);
+    strictEqual(loaded.default, getBuiltinModule(name));
+    strictEqual(loaded.default, getBuiltinModule("node:" + name));
+}
+const original = {initialWindowSize: 4096, enablePush: false};
+const decoded = h2.getUnpackedSettings(h2.getPackedSettings(original));
+strictEqual(decoded.initialWindowSize, 4096);
+strictEqual(decoded.enablePush, false);
+
+// Real zero-Tokio h2c wire transport: server, ALPN-less session, request,
+// trailers, custom PING payload, and graceful close.
+const server = h2.createServer((req, res) => {
+    res.setHeader("x-transport", "h2c");
+    res.end("h2c-ok");
+});
+await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+});
+const port = server.address().port;
+const session = h2.connect(`http://127.0.0.1:${port}`);
+await new Promise((resolve, reject) => {
+    session.once("connect", resolve);
+    session.once("error", reject);
+});
+strictEqual(session.encrypted, false);
+const req = session.request({":path": "/", ":method": "GET"});
+req.end();
+let body = "";
+req.setEncoding("utf8");
+req.on("data", (chunk) => { body += chunk; });
+await new Promise((resolve, reject) => {
+    req.once("end", resolve);
+    req.once("error", reject);
+});
+strictEqual(body, "h2c-ok");
+const payload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+await new Promise((resolve, reject) => {
+    session.ping(payload, (error, duration, echoed) => {
+        if (error) reject(error);
+        else {
+            strictEqual(duration >= 0, true);
+            strictEqual(Buffer.from(echoed).equals(Buffer.from(payload)), true);
+            resolve();
+        }
+    });
+});
+await new Promise((resolve) => session.close(resolve));
+await new Promise((resolve) => server.close(resolve));
+"#);
+}
+
+#[cfg(not(feature = "node-http2"))]
 #[test]
 fn http2_settings_and_module_identity_but_no_transport() {
     run(r#"
@@ -714,6 +778,406 @@ for (const name of ["net", "tls", "dns", "dns/promises", "http", "https", "http2
         .unwrap()
         .run_file(path)
         .unwrap();
+}
+
+#[cfg(feature = "node-http2")]
+#[test]
+fn lite_http2_serves_more_than_4096_sequential_streams_on_one_session() {
+    let mut runtime = Runtime::new().expect("runtime");
+    let loaded = runtime
+        .load_source(
+            "h2-sequential.mjs",
+            r#"
+import http2 from "node:http2";
+const server = http2.createServer();
+server.on("error", () => {});
+server.on("sessionError", () => {});
+server.on("stream", (stream) => {
+    stream.respond({ ":status": 204 });
+    stream.end();
+});
+let session = null;
+export async function start() {
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+    session = http2.connect(`http://127.0.0.1:${port}`);
+    await new Promise((resolve, reject) => {
+        session.once("connect", resolve);
+        session.once("error", reject);
+    });
+    return 0;
+}
+export async function step() {
+    return await new Promise((resolve, reject) => {
+        const stream = session.request({ ":path": "/", ":method": "GET" }, { endStream: true });
+        stream.on("error", reject);
+        stream.resume();
+        stream.on("end", () => resolve(1));
+    });
+}
+export async function finish() {
+    await new Promise((resolve) => session.close(resolve));
+    await new Promise((resolve) => server.close(resolve));
+    return "ok";
+}
+"#,
+        )
+        .expect("load sequential HTTP/2 module");
+    runtime
+        .call_export(&loaded, "start", vec![])
+        .expect("start HTTP/2 session");
+    for _ in 0..4100 {
+        assert_eq!(
+            runtime
+                .call_export(&loaded, "step", vec![])
+                .expect("sequential stream"),
+            HostValue::Int(1)
+        );
+    }
+    assert_eq!(
+        runtime
+            .call_export(&loaded, "finish", vec![])
+            .expect("finish"),
+        HostValue::String("ok".to_owned())
+    );
+}
+
+/// Minimal raw HTTP/2 peer for the locally-closed-stream test: answers
+/// every HEADERS frame with `:status 204` + END_STREAM and ignores
+/// RST_STREAM. A simoom-h2 server cannot be used here because its
+/// (correct) Rapid Reset budget legitimately GOAWAYs a session after 200
+/// received RST_STREAM frames in 10s, long before 4,100 are sent.
+#[cfg(feature = "node-http2")]
+fn spawn_raw_h2_peer() -> u16 {
+    use std::io::{Read, Write};
+    let listener = TcpListener::bind("127.0.0.1:0").expect("raw h2 peer bind");
+    let port = listener.local_addr().expect("raw h2 peer addr").port();
+    std::thread::spawn(move || {
+        let Ok((mut tcp, _)) = listener.accept() else {
+            return;
+        };
+        let _ = tcp.set_nodelay(true);
+        let mut preface = [0u8; 24];
+        if tcp.read_exact(&mut preface).is_err() {
+            return;
+        }
+        // Server SETTINGS (empty payload).
+        if tcp.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).is_err() {
+            return;
+        }
+        let mut header = [0u8; 9];
+        loop {
+            if tcp.read_exact(&mut header).is_err() {
+                return;
+            }
+            let len =
+                ((header[0] as usize) << 16) | ((header[1] as usize) << 8) | header[2] as usize;
+            let ty = header[3];
+            let flags = header[4];
+            let stream = u32::from_be_bytes([header[5] & 0x7f, header[6], header[7], header[8]]);
+            let mut payload = vec![0u8; len];
+            if tcp.read_exact(&mut payload).is_err() {
+                return;
+            }
+            match ty {
+                0x06 if flags & 0x01 == 0 => {
+                    // PING -> PING ACK with the same payload.
+                    let mut out = vec![0, 0, 8, 6, 1, 0, 0, 0, 0];
+                    out.extend_from_slice(&payload[..payload.len().min(8)]);
+                    if tcp.write_all(&out).is_err() {
+                        return;
+                    }
+                }
+                0x04 if flags & 0x01 == 0 => {
+                    // SETTINGS -> SETTINGS ACK.
+                    if tcp.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).is_err() {
+                        return;
+                    }
+                }
+                0x01 => {
+                    // HEADERS -> 204 + END_STREAM. HPACK literal without
+                    // indexing, name index 8 (:status), value "204".
+                    let mut out = vec![
+                        0,
+                        0,
+                        5,
+                        1,
+                        0x05,
+                        (stream >> 24) as u8,
+                        (stream >> 16) as u8,
+                        (stream >> 8) as u8,
+                        stream as u8,
+                    ];
+                    out.extend_from_slice(&[0x08, 0x03, b'2', b'0', b'4']);
+                    if tcp.write_all(&out).is_err() {
+                        return;
+                    }
+                }
+                0x07 => return, // GOAWAY: client is done.
+                _ => {}
+            }
+        }
+    });
+    port
+}
+
+#[cfg(feature = "node-http2")]
+#[test]
+fn lite_http2_serves_more_than_4096_locally_closed_streams_on_one_session() {
+    let port = spawn_raw_h2_peer();
+    let mut runtime = Runtime::new().expect("runtime");
+    let loaded = runtime
+        .load_source(
+            "h2-locally-closed.mjs",
+            &(format!(
+                r#"
+import http2 from "node:http2";
+let session = null;
+export async function start() {{
+    session = http2.connect(`http://127.0.0.1:{port}`);
+    await new Promise((resolve, reject) => {{
+        session.once("connect", resolve);
+        session.once("error", reject);
+    }});
+    return 0;
+}}
+"#,
+            ) + r#"
+let steps = 0;
+export async function step() {
+    const closed = await new Promise((resolve, reject) => {
+        const stream = session.request({ ":path": "/", ":method": "GET" }, { endStream: true });
+        stream.on("error", (error) => {
+            // A stream-limit rejection means a closed slot leaked; every
+            // other terminal error is an expected consequence of our RST.
+            if (error.code === "ERR_HTTP2_STREAM_LIMIT") reject(error);
+        });
+        stream.once("close", () => resolve(1));
+        // Local close (RST_STREAM) before the response arrives: this path
+        // never calls http2StreamRelease, so the native slot must be
+        // retired by StreamClose itself or the session exhausts MAX_STREAMS.
+        stream.close(8);
+    });
+    // Local closes settle without a network round trip, so pace the loop
+    // occasionally to let the reactor deliver completions instead of
+    // accumulating thousands of in-flight ops.
+    if (++steps % 128 === 0) await new Promise((resolve) => setTimeout(resolve, 0));
+    return closed;
+}
+export async function finish() {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await new Promise((resolve) => session.close(resolve));
+    return "ok";
+}
+"#),
+        )
+        .expect("load locally closed HTTP/2 module");
+    runtime
+        .call_export(&loaded, "start", vec![])
+        .expect("start HTTP/2 session");
+    for _ in 0..4100 {
+        assert_eq!(
+            runtime
+                .call_export(&loaded, "step", vec![])
+                .expect("locally closed stream"),
+            HostValue::Int(1)
+        );
+    }
+    assert_eq!(
+        runtime
+            .call_export(&loaded, "finish", vec![])
+            .expect("finish"),
+        HostValue::String("ok".to_owned())
+    );
+}
+
+#[cfg(feature = "node-http2")]
+#[test]
+fn lite_http2_pre_listen_unref_lets_runtime_exit() {
+    // server.unref() before listen() must propagate to the native accept
+    // pump once the listen op resolves; otherwise run_source hangs on the
+    // parked serverNext op.
+    run(r#"
+import http2 from "node:http2";
+const server = http2.createServer();
+server.on("error", () => {});
+server.on("stream", () => {});
+server.unref();
+server.listen(0, "127.0.0.1");
+"#);
+}
+
+#[cfg(feature = "node-http2")]
+#[test]
+fn lite_http2_open_stream_session_unref_lets_runtime_exit() {
+    // With a request in flight whose response never arrives, unref'ing the
+    // client session (and the server) must unref every parked stream op so
+    // run_source returns instead of hanging.
+    run(r#"
+import http2 from "node:http2";
+let sawServerStream;
+const serverStreamSeen = new Promise((resolve) => { sawServerStream = resolve; });
+const server = http2.createServer();
+server.on("error", () => {});
+server.on("sessionError", () => {});
+server.on("stream", (stream) => {
+    stream.on("error", () => {});
+    sawServerStream();
+    // Never respond: the exchange stays open on both peers.
+});
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+const session = http2.connect(`http://127.0.0.1:${server.address().port}`);
+session.on("error", () => {});
+await new Promise((resolve, reject) => {
+    session.once("connect", resolve);
+    session.once("error", reject);
+});
+const stream = session.request({ ":path": "/hang", ":method": "GET" });
+stream.on("error", () => {});
+stream.end();
+await serverStreamSeen;
+session.unref();
+server.unref();
+"#);
+}
+
+#[cfg(feature = "node-http2")]
+#[test]
+fn lite_http2_graceful_goaway_drains_and_abrupt_close_settles() {
+    let mut runtime = Runtime::new().expect("runtime");
+    let loaded = runtime
+        .load_source(
+            "h2-goaway.mjs",
+            r#"
+import { once } from "node:events";
+import http2 from "node:http2";
+
+async function withServer(handler, body) {
+    const server = http2.createServer();
+    server.on("error", () => {});
+    server.on("sessionError", () => {});
+    server.on("stream", handler);
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+    const session = http2.connect(`http://127.0.0.1:${port}`);
+    session.on("error", () => {});
+    await new Promise((resolve, reject) => {
+        session.once("connect", resolve);
+        session.once("error", reject);
+    });
+    const serverSession = once(server, "session").then(([value]) => value);
+    try {
+        return await body(session, serverSession);
+    } finally {
+        session.destroy();
+        await new Promise((resolve) => server.close(resolve));
+    }
+}
+
+function request(session, path) {
+    return new Promise((resolve, reject) => {
+        const stream = session.request({ ":path": path, ":method": "GET" });
+        const out = { body: "", error: null };
+        stream.on("data", (chunk) => { out.body += chunk.toString(); });
+        stream.on("error", (error) => { out.error = error; resolve(out); });
+        stream.on("end", () => resolve(out));
+        stream.end();
+    });
+}
+
+export async function gracefulDrain() {
+    let sawDrain;
+    const drainSeen = new Promise((resolve) => { sawDrain = resolve; });
+    return await withServer((stream, headers) => {
+        if (headers[":path"] === "/drain") sawDrain();
+        stream.respond({ ":status": 200 });
+        setTimeout(() => stream.end("drained-body"), 50);
+    }, async (session, serverSession) => {
+        const peer = await serverSession;
+        const reply = request(session, "/drain");
+        // Wait until the server accepted the stream before GOAWAY(0), so
+        // the drain never races stream creation (last-stream-id rules).
+        await drainSeen;
+        peer.goaway(0);
+        return (await reply).body;
+    });
+}
+
+export async function rapidReset() {
+    const server = http2.createServer();
+    server.on("error", () => {});
+    server.on("sessionError", () => {});
+    server.on("stream", (stream, headers) => {
+        if (headers[":path"] === "/ok") {
+            stream.respond({ ":status": 200 });
+            stream.end("ok");
+        }
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const session = http2.connect(`http://127.0.0.1:${server.address().port}`);
+    session.on("error", () => {});
+    await new Promise((resolve, reject) => {
+        session.once("connect", resolve);
+        session.once("error", reject);
+    });
+    let closed = false;
+    session.on("close", () => { closed = true; });
+    for (let i = 0; i < 32 && !closed; i++) {
+        let stream;
+        try {
+            stream = session.request({ ":path": "/rapid" });
+        } catch {
+            break;
+        }
+        stream.on("error", () => {});
+        stream.end();
+        stream.close(8);
+    }
+    let survived = false;
+    if (!closed) {
+        const reply = await request(session, "/ok");
+        survived = reply.error === null && reply.body === "ok";
+    }
+    session.destroy();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => server.close(resolve));
+    return survived ? "ok" : "closed";
+}
+
+export async function abruptClose() {
+    return await withServer((stream) => {
+        stream.respond({ ":status": 200 });
+        // Tear the session down mid-response; the client must observe an
+        // error/close instead of hanging forever.
+        setTimeout(() => stream.session.destroy(), 10);
+    }, async (session) => {
+        const reply = await request(session, "/abrupt");
+        return reply.error === null ? "closed" : "error";
+    });
+}
+"#,
+        )
+        .expect("load HTTP/2 goaway module");
+    assert_eq!(
+        runtime
+            .call_export(&loaded, "gracefulDrain", vec![])
+            .expect("graceful drain"),
+        HostValue::String("drained-body".to_owned())
+    );
+    let abrupt = runtime
+        .call_export(&loaded, "abruptClose", vec![])
+        .expect("abrupt close");
+    assert!(
+        matches!(abrupt, HostValue::String(ref value) if value == "error" || value == "closed"),
+        "unexpected abrupt-close result: {abrupt:?}"
+    );
+    let rapid = runtime
+        .call_export(&loaded, "rapidReset", vec![])
+        .expect("rapid reset");
+    assert!(
+        matches!(rapid, HostValue::String(ref value) if value == "ok" || value == "closed"),
+        "unexpected rapid-reset result: {rapid:?}"
+    );
 }
 
 #[cfg(feature = "virtual-fs")]

@@ -37,19 +37,51 @@ strictEqual(typeof timersPromisesMod.setTimeout, "function");
     } else {
         ""
     };
+    let ffi_import = if cfg!(all(feature = "node-ffi", not(target_arch = "wasm32"))) {
+        r#"all.push("node:ffi");"#
+    } else {
+        ""
+    };
+    let ffi_count = usize::from(cfg!(all(feature = "node-ffi", not(target_arch = "wasm32"))));
+    let sqlite_count = usize::from(cfg!(feature = "node-sqlite"));
+    // Base list below (49 modules), plus two `timers` modules, one
+    // `node:sqlite` module, and one `node:ffi` module when those features
+    // are enabled. `node:sea`/`node:repl` are already in the base pushes.
+    let quic_count = usize::from(cfg!(all(
+        feature = "node-quic",
+        not(target_arch = "wasm32")
+    )));
+    let expected_len =
+        49 + 2 * usize::from(cfg!(feature = "timers")) + sqlite_count + ffi_count + quic_count;
     let timers_dyn = if cfg!(feature = "timers") {
         r#"
 all.push("node:timers", "node:timers/promises");
 "#
     } else {
         r#"
-for (const disabledTimer of ["node:timers", "node:timers/promises"]) {
+for (const disabledTimer of ["node:timers", "node:timers/promises"]) {{
     let loaded = false;
-    try {
+    try {{
         await import(disabledTimer);
         loaded = true;
+    }} catch {{}}
+    strictEqual(loaded, false, `${{disabledTimer}} must be rejected without timers feature`);
+}}
+"#
+    };
+    let sqlite_dyn = if cfg!(feature = "node-sqlite") {
+        r#"
+all.push("node:sqlite");
+"#
+    } else {
+        r#"
+{
+    let loaded = false;
+    try {
+        await import("node:sqlite");
+        loaded = true;
     } catch {}
-    strictEqual(loaded, false, `${disabledTimer} must be rejected without timers feature`);
+    strictEqual(loaded, false, "node:sqlite must be rejected without node-sqlite feature");
 }
 "#
     };
@@ -59,11 +91,9 @@ for (const disabledTimer of ["node:timers", "node:timers/promises"]) {
         ""
     };
     let quic_dyn = if cfg!(feature = "node-quic") {
-        let expected = if cfg!(feature = "timers") { 52 } else { 50 };
-        format!("all.push(\"node:quic\");\nstrictEqual(all.length, {expected});")
+        "all.push(\"node:quic\");"
     } else {
-        let expected = if cfg!(feature = "timers") { 51 } else { 49 };
-        format!("strictEqual(all.length, {expected});")
+        ""
     };
     let script = format!(
         r#"
@@ -175,11 +205,14 @@ const all = [
 all.push("node:console");
 all.push("node:constants");
 all.push("node:v8", "node:sys", "node:punycode", "node:test", "node:test/reporters");
+{sqlite_dyn}
 all.push("node:sea", "node:repl");
 all.push("node:worker_threads", "node:dgram");
 all.push("node:net", "node:tls", "node:dns", "node:dns/promises", "node:http", "node:https", "node:http2");
 {timers_dyn}
+{ffi_import}
 {quic_dyn}
+strictEqual(all.length, {expected_len});
 for (const spec of all) {{
     const ns = await import(spec);
     const value = Vael.getBuiltInModule(spec);
@@ -191,29 +224,9 @@ const listed = Vael.getBuiltInModulesList().filter((s) => s.startsWith("node:"))
 strictEqual([...listed].sort().join(), [...all].sort().join());
 strictEqual(Vael.getBuiltInModule("fs"), undefined);
 
-// V8-only modules must be rejected on Lite
-for (const v8Only of ["node:sqlite"]) {{
-    strictEqual(Vael.getBuiltInModule(v8Only), undefined);
-    let loaded = false;
-    try {{
-        await import(v8Only);
-        loaded = true;
-    }} catch {{
-        // expected
-    }}
-    strictEqual(loaded, false, `${{v8Only}} must be rejected on Lite`);
-}}
-"#,
-        quic_import = quic_import,
-        quic_dyn = quic_dyn,
+"#
     );
     run(&script).expect("all supported modules and rejections");
-
-    let err = Runtime::new()
-        .expect("runtime")
-        .run_source("v8_only_static.js", "import 'node:sqlite';")
-        .expect_err("static import of V8-only SQLite");
-    assert!(err.to_string().contains("node:"), "{err}");
 }
 
 #[test]

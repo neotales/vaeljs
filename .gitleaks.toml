@@ -218,3 +218,14 @@ paths = [
 regexes = [
   '''\bops\.op_vael_[a-z0-9_]+\b''',
 ]
+
+[[allowlists]]
+description = "Throwaway self-signed localhost HTTP/2 test PEM keypair in node_http2 parity/transport tests"
+condition = "AND"
+paths = [
+  '''^tests/js/shared/node_http2_(?:parity|transport)\.test\.js$''',
+]
+regexTarget = "match"
+regexes = [
+  '''-----BEGIN PRIVATE KEY-----\r?\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC5frf1A/j/fVyu\r?\n''',
+]

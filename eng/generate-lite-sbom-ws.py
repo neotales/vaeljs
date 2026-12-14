@@ -30,7 +30,11 @@ EXCLUDED_MEMBERS: frozenset[str] = frozenset(
 )
 
 FORBIDDEN_CRATE_RE = re.compile(
-    r"^(?:tokio|tokio-macros|v8|deno_v8|deno_core|sqlx|neotales-dbapi|neotales-migration|vaeljs-dbapi|vaeljs-napi|libloading)(?:-|$)"
+    # `libloading`/`libffi` are intentionally part of the default native Lite
+    # graph through `vaeljs-ffi` (`node:ffi`), as are `rusqlite`/`libsqlite3-sys`
+    # through `vaeljs-sqlite` (`node:sqlite`). `vaeljs-napi`, V8, tokio, and the
+    # database crates remain forbidden.
+    r"^(?:tokio|tokio-macros|v8|deno_v8|deno_core|sqlx|neotales-dbapi|neotales-migration|vaeljs-dbapi|vaeljs-napi)(?:-|$)"
 )
 TOKIO_DEP_RE = re.compile(r"^(?:tokio|tokio-macros)(?:-|$)")
 

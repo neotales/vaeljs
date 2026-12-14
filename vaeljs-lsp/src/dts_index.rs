@@ -721,7 +721,7 @@ mod tests {
         assert!(dgram.has_default);
         assert!(dgram.symbols.contains_key("createSocket"));
         assert!(dgram.symbols.contains_key("Socket"));
-        assert!(index.module("node:sqlite").is_none());
+        assert!(index.module("node:sqlite").is_some());
         assert!(index.module("vael:fs").is_some());
         assert!(index.module("vael:keepass").is_some());
         assert!(index.module("vael:html").is_some());

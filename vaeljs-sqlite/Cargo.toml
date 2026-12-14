@@ -1,0 +1,18 @@
+[package]
+name = "vaeljs-sqlite"
+description = "Engine-neutral synchronous SQLite backend for node:sqlite"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["sqlite", "node", "sql", "synchronous", "embeddable"]
+categories = ["database", "api-bindings"]
+include = ["/src/**", "/Cargo.toml", "/README.md", "/LICENSE.md"]
+
+[dependencies]
+rusqlite = { workspace = true }

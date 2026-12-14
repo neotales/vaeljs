@@ -132,6 +132,7 @@ interface VaelBuiltInModuleMap {
   "node:readline/promises": typeof import("node:readline/promises").default | undefined;
   "node:sea": typeof import("node:sea").default | undefined;
   "node:quic": typeof import("node:quic").default | undefined;
+  "node:ffi": typeof import("node:ffi").default | undefined;
   "node:repl": typeof import("node:repl").default | undefined;
   "node:stream": typeof import("node:stream").default | undefined;
   "node:stream/consumers": typeof import("node:stream/consumers").default | undefined;
@@ -141,6 +142,7 @@ interface VaelBuiltInModuleMap {
   "node:sys": typeof import("node:sys").default | undefined;
   "node:test": typeof import("node:test").default | undefined;
   "node:test/reporters": typeof import("node:test/reporters").default | undefined;
+  "node:sqlite": typeof import("node:sqlite").default | undefined;
   "node:timers": typeof import("node:timers").default | undefined;
   "node:timers/promises": typeof import("node:timers/promises").default | undefined;
   "node:tls": typeof import("node:tls").default | undefined;

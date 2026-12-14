@@ -32,7 +32,9 @@
     feature = "vael-unix",
     feature = "vael-uuid",
     feature = "vael-win32",
-    feature = "node-compat"
+    feature = "node-compat",
+    feature = "node-ffi",
+    feature = "node-sqlite"
 ))]
 
 //! Live runtime CI drift test proving 1:1 parity between `vaeljs-dts` Lite
@@ -246,8 +248,10 @@ const nodeList = [
     "node:punycode",
     "node:test",
     "node:test/reporters",
+    "node:sqlite",
     "node:sea",
     ...(process.features.quic ? ["node:quic"] : []),
+    ...(process.getBuiltinModule("node:ffi") ? ["node:ffi"] : []),
     "node:repl",
     "node:worker_threads",
     "node:zlib",

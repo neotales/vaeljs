@@ -72,12 +72,12 @@ fn sync_and_async_paths_metadata_and_strict_utf8() {
         await rejects(() => fs.writeFileAtomic(p, "other", {overwrite:false}), "VAEL_FS_ALREADY_EXISTS");
         await rejects(() => fs.readFile(p, {maxBytes:2}), "VAEL_FS_TOO_LARGE");
         await fs.truncate(p, 2);
-        await fs.utime(p, 1000, 2000);
+        await fs.utimes(p, 1000, 2000);
         assert(fs.statSync(p).modifiedMs === 2000000);
         await fs.rename(p, p + "2");
-        assert(await fs.isfile(p + "2") && !(await fs.isfile(p)));
+        assert(await fs.isFile(p + "2") && !(await fs.isFile(p)));
         await fs.rm(p + "2");
-        assert(!fs.isfileSync(p + "2"));
+        assert(!fs.isFileSync(p + "2"));
         assert(typeof fs.cwd() === "string");
         assert(fs.uid() === null || Number.isInteger(fs.uid()));
         assert(fs.gid() === null || Number.isInteger(fs.gid()));
@@ -91,7 +91,7 @@ fn resources_sync_async_lifecycle_and_busy_refusal() {
         const f = await fs.open(p, {read:true,write:true,create:true});
         assert(Object.keys(f).length === 0);
         assert(await f.write(new Uint8Array([1,2,3])) === 3);
-        await f.sync(); await f.syncData(); await f.truncate(2); await f.utime(1000,2000);
+        await f.sync(); await f.syncData(); await f.truncate(2); await f.utimes(1000,2000);
         assert((await f.stat()).size === 2);
         assert(!f.isTerminal());
         code(() => f.setRaw(true), "VAEL_FS_UNSUPPORTED");
@@ -111,7 +111,7 @@ fn resources_sync_async_lifecycle_and_busy_refusal() {
         if (Symbol.dispose) input[Symbol.dispose](); else input.close();
         const created = fs.createSync(p);
         assert(created.writeSync(new Uint8Array([9])) === 1);
-        created.syncSync(); created.syncDataSync(); created.truncateSync(0); created.utimeSync(1,2);
+        created.syncSync(); created.syncDataSync(); created.truncateSync(0); created.utimesSync(1,2);
         created.close();
     "#);
 }
@@ -225,7 +225,7 @@ fn directories_walk_glob_copy_move_ensure_and_temporary_entries() {
         await fs.ensureDir(root + "/a/b");
         await fs.ensureFile(root + "/a/b/note.txt");
         fs.writeTextFileSync(root + "/a/b/note.txt", "data");
-        assert(await fs.isdir(root + "/a"));
+        assert(await fs.isDir(root + "/a"));
         const entries = [];
         for await (const e of fs.readdir(root + "/a/b")) entries.push(e.name);
         assert(entries.join() === "note.txt");
@@ -240,15 +240,15 @@ fn directories_walk_glob_copy_move_ensure_and_temporary_entries() {
         assert(asyncGlob.length === 1);
         try { [...fs.walkSync(root + "/missing")]; throw Error("expected WalkError"); }
         catch(e) { assert(e instanceof fs.WalkError && e.root === root + "/missing"); }
-        await fs.copy(root + "/a", root + "/copy");
+        await fs.cp(root + "/a", root + "/copy");
         await fs.copyFile(root + "/a/b/note.txt", p);
         await fs.move(root + "/copy", root + "/moved");
-        assert(fs.isdirSync(root + "/moved"));
+        assert(fs.isDirSync(root + "/moved"));
         await fs.emptyDir(root + "/moved");
         assert([...fs.readdirSync(root + "/moved")].length === 0);
         const tmp = await fs.mktemp({dir:root,prefix:"test-",suffix:".tmp"});
         const tmpDir = fs.mkdtempSync({dir:root,prefix:"dir-"});
-        assert(fs.isfileSync(tmp) && fs.isdirSync(tmpDir));
+        assert(fs.isFileSync(tmp) && fs.isDirSync(tmpDir));
         await fs.rm(root + "/a", {recursive:true});
     "#);
 }
@@ -448,7 +448,7 @@ fn native_handles_cursors_and_temporary_files_share_slots() {
             code(() => fs.mktempSync({dir: root}), "VAEL_FS_TOO_LARGE");
             files.pop().close();
             code(() => fs.copyFileSync(p, p + "-copy"), "VAEL_FS_TOO_LARGE");
-            assert(!fs.isfileSync(p + "-copy"), "copy must not start without both slots");
+            assert(!fs.isFileSync(p + "-copy"), "copy must not start without both slots");
             assert([...fs.readdirSync(root)].length === 1, "cursor can reuse a slot");
             files.pop().close();
             fs.copyFileSync(p, p + "-copy");

@@ -305,13 +305,14 @@ fn canonical_supported_and_bare_node_modules() {
         feature = "node-quic",
         not(target_arch = "wasm32")
     )));
-    assert_eq!(SUPPORTED_NODE_MODULES.len(), 52 + quic);
-    assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 51 + quic);
-    for spec in ["node:sea", "node:repl"] {
+    assert_eq!(SUPPORTED_NODE_MODULES.len(), 53 + quic);
+    assert_eq!(SUPPORTED_LITE_NODE_MODULES.len(), 53 + quic);
+    for spec in ["node:sea", "node:ffi", "node:repl", "node:sqlite"] {
         assert!(is_supported_node_module(spec));
         assert!(is_supported_lite_node_module(spec));
     }
     assert!(is_prefix_only_node_module("node:sea"));
+    assert!(is_prefix_only_node_module("node:ffi"));
     assert!(!is_prefix_only_node_module("node:repl"));
     assert!(!is_known_bare_node_module("sea"));
     assert!(is_known_bare_node_module("repl"));
@@ -347,7 +348,7 @@ fn canonical_supported_and_bare_node_modules() {
         assert!(is_supported_lite_node_module(spec));
     }
     assert!(is_supported_node_module("node:sqlite"));
-    assert!(!is_supported_lite_node_module("node:sqlite"));
+    assert!(is_supported_lite_node_module("node:sqlite"));
 }
 
 #[test]

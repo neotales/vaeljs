@@ -406,9 +406,9 @@ fn execute(
     // and may also open an enumeration handle. Move can fall back to copy.
     let slots = match op {
         "writeFile" | "writeTextFile" | "writeFileAtomic" | "mktemp" | "ensureFile"
-        | "truncate" | "utime" => 1,
+        | "truncate" | "utimes" => 1,
         "copyFile" => 2,
-        "copy" | "move" => 2 * (MAX_CP_DEPTH + 1) + 1,
+        "cp" | "move" => 2 * (MAX_CP_DEPTH + 1) + 1,
         _ => 0,
     };
     let _reservations = (0..slots)
@@ -446,8 +446,8 @@ fn execute(
         }
         "stat" => Output::Info(stat_rich(p)?),
         "lstat" => Output::Info(lstat_rich(p)?),
-        "isdir" => Output::Bool(isdir(p)?),
-        "isfile" => Output::Bool(isfile(p)?),
+        "isDir" => Output::Bool(isdir(p)?),
+        "isFile" => Output::Bool(isfile(p)?),
         "realpath" => Output::Text(path_string(realpath(p)?)?),
         "readlink" => Output::Text(readlink(p)?),
         "open" | "create" => {
@@ -560,7 +560,7 @@ fn execute(
                 "chmod" => chmod(p, r.mode)?,
                 "chown" => chown(p, r.uid, r.gid)?,
                 "truncate" => truncate(p, r.len)?,
-                "utime" => utime(p, r.atime, r.mtime)?,
+                "utimes" => utime(p, r.atime, r.mtime)?,
                 "rm" => rm(
                     p,
                     RemoveOptions {
@@ -576,7 +576,7 @@ fn execute(
                         overwrite: o.overwrite,
                     },
                 )?,
-                "copy" => copy_entry(
+                "cp" => copy_entry(
                     p,
                     to,
                     CopyTreeOptions {
@@ -627,7 +627,7 @@ fn resource(
                 "sync" => lease.sync()?,
                 "syncData" => lease.sync_data()?,
                 "truncate" => lease.truncate(r.len)?,
-                "utime" => lease.utime(r.atime, r.mtime)?,
+                "utimes" => lease.utime(r.atime, r.mtime)?,
                 "lock" if asynchronous => lease.lock_cancellable(r.exclusive, cancel)?,
                 "lock" => lease.lock(r.exclusive)?,
                 "unlock" => lease.unlock()?,

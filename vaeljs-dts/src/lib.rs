@@ -15,9 +15,9 @@
 //!   modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   64 `vael:*` built-in modules, and 51 `node:*` compatibility modules —
-//!   115 default native modules. `node:http2` has no wire transport on Lite and
-//!   `node:repl` is native-only, excluded with `node:vm` on `wasm32`).
+//!   64 `vael:*` built-in modules, and 53 `node:*` compatibility modules —
+//!   117 default native modules. `node:http2` uses the native zero-Tokio `simoom-h2` transport when the default `node-http2` feature is enabled, and
+//!   `node:ffi` and `node:repl` are native-only, excluded with `node:vm` on `wasm32`).
 
 //!
 //! # Example
@@ -49,11 +49,11 @@ use std::path::{Component, Path, PathBuf};
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
     /// methods, 72 `vael:*` built-ins — 69 default + 3 opt-in messaging — and
-    /// 53 `node:*` compatibility modules — 125 modules total).
+    /// 54 `node:*` compatibility modules — 126 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 64 `vael:*` built-ins, and 51
-    /// `node:*` compatibility modules — 116 default native modules).
+    /// `console.{log,debug,info,warn,error}`, 64 `vael:*` built-ins, and 54
+    /// `node:*` compatibility modules — 118 default native modules).
     Lite,
 }
 
@@ -318,6 +318,7 @@ const NODE_PUNYCODE_DTS: &str = include_str!("../types/node/punycode.d.ts");
 const NODE_SQLITE_DTS: &str = include_str!("../types/node/sqlite.d.ts");
 const NODE_SEA_DTS: &str = include_str!("../types/node/sea.d.ts");
 const NODE_QUIC_DTS: &str = include_str!("../types/node/quic.d.ts");
+const NODE_FFI_DTS: &str = include_str!("../types/node/ffi.d.ts");
 const NODE_REPL_DTS: &str = include_str!("../types/node/repl.d.ts");
 const NODE_TEST_DTS: &str = include_str!("../types/node/test.d.ts");
 const NODE_TEST_REPORTERS_DTS: &str = include_str!("../types/node/test/reporters.d.ts");
@@ -944,6 +945,9 @@ const V8_FILES: &[DtsFile] = &[
         path: "node/quic.d.ts",
         specifier: Some("node:quic"),
         content: NODE_QUIC_DTS,
+        path: "node/ffi.d.ts",
+        specifier: Some("node:ffi"),
+        content: NODE_FFI_DTS,
     },
     DtsFile {
         path: "node/repl.d.ts",
@@ -1529,6 +1533,11 @@ const LITE_FILES: &[DtsFile] = &[
         content: NODE_TEST_REPORTERS_DTS,
     },
     DtsFile {
+        path: "node/sqlite.d.ts",
+        specifier: Some("node:sqlite"),
+        content: NODE_SQLITE_DTS,
+    },
+    DtsFile {
         path: "node/sea.d.ts",
         specifier: Some("node:sea"),
         content: NODE_SEA_DTS,
@@ -1537,6 +1546,9 @@ const LITE_FILES: &[DtsFile] = &[
         path: "node/quic.d.ts",
         specifier: Some("node:quic"),
         content: NODE_QUIC_DTS,
+        path: "node/ffi.d.ts",
+        specifier: Some("node:ffi"),
+        content: NODE_FFI_DTS,
     },
     DtsFile {
         path: "node/repl.d.ts",
@@ -2032,10 +2044,10 @@ const FS_EXPORTS: ModuleExports = ModuleExports {
         "chmodSync",
         "chown",
         "chownSync",
-        "copy",
         "copyFile",
         "copyFileSync",
-        "copySync",
+        "cp",
+        "cpSync",
         "create",
         "createSync",
         "cwd",
@@ -2053,12 +2065,12 @@ const FS_EXPORTS: ModuleExports = ModuleExports {
         "expandGlobSync",
         "gid",
         "isAlreadyExistsError",
+        "isDir",
+        "isDirSync",
+        "isFile",
+        "isFileSync",
         "isNotFoundError",
         "isPermissionDeniedError",
-        "isdir",
-        "isdirSync",
-        "isfile",
-        "isfileSync",
         "link",
         "linkSync",
         "lstat",
@@ -2095,8 +2107,8 @@ const FS_EXPORTS: ModuleExports = ModuleExports {
         "truncateSync",
         "uid",
         "umask",
-        "utime",
-        "utimeSync",
+        "utimes",
+        "utimesSync",
         "walk",
         "walkSync",
         "writeFile",
@@ -3980,7 +3992,58 @@ const NODE_TEST_REPORTERS_EXPORTS: ModuleExports = ModuleExports {
 };
 const NODE_SQLITE_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:sqlite",
-    exports: &["DatabaseSync", "StatementSync", "constants", "backup"],
+    exports: &[
+        "Database",
+        "DatabaseSync",
+        "Session",
+        "SQLTagStore",
+        "Statement",
+        "StatementSync",
+        "backup",
+        "constants",
+    ],
+    has_default: true,
+};
+
+const NODE_FFI_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:ffi",
+    exports: &[
+        "DynamicLibrary",
+        "dlopen",
+        "dlclose",
+        "dlsym",
+        "exportArrayBuffer",
+        "exportArrayBufferView",
+        "exportString",
+        "exportBuffer",
+        "getInt8",
+        "getUint8",
+        "getInt16",
+        "getUint16",
+        "getInt32",
+        "getUint32",
+        "getInt64",
+        "getUint64",
+        "getFloat32",
+        "getFloat64",
+        "getCurrentEventLoop",
+        "getRawPointer",
+        "setInt8",
+        "setUint8",
+        "setInt16",
+        "setUint16",
+        "setInt32",
+        "setUint32",
+        "setInt64",
+        "setUint64",
+        "setFloat32",
+        "setFloat64",
+        "suffix",
+        "toString",
+        "toArrayBuffer",
+        "toBuffer",
+        "types",
+    ],
     has_default: true,
 };
 
@@ -4231,6 +4294,7 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_SQLITE_EXPORTS,
     NODE_SEA_EXPORTS,
     NODE_QUIC_EXPORTS,
+    NODE_FFI_EXPORTS,
     NODE_REPL_EXPORTS,
     NODE_WORKER_THREADS_EXPORTS,
     NODE_ZLIB_EXPORTS,
@@ -4348,8 +4412,10 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_PUNYCODE_EXPORTS,
     NODE_TEST_EXPORTS,
     NODE_TEST_REPORTERS_EXPORTS,
+    NODE_SQLITE_EXPORTS,
     NODE_SEA_EXPORTS,
     NODE_QUIC_EXPORTS,
+    NODE_FFI_EXPORTS,
     NODE_REPL_EXPORTS,
     NODE_WORKER_THREADS_EXPORTS,
     NODE_ZLIB_EXPORTS,

@@ -697,6 +697,7 @@ pub struct RuntimeOptions {
     #[cfg(feature = "npm")]
     npm: NpmOptions,
     node_compat: bool,
+    allow_ffi: Option<bool>,
     #[cfg(feature = "node-compat")]
     sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
     node_globals: bool,
@@ -780,6 +781,7 @@ impl RuntimeOptions {
             #[cfg(feature = "npm")]
             npm: NpmOptions::default(),
             node_compat: true,
+            allow_ffi: None,
             #[cfg(feature = "node-compat")]
             sea_assets: None,
             node_globals: false,
@@ -948,11 +950,15 @@ impl RuntimeOptions {
         self.worker_entry_policy
     }
 
-    /// Blocks resolved built-in specifiers in this runtime (propagated from
-    /// parent `HostModule` overrides into child worker isolates).
+    /// Blocks the given built-in specifiers for ESM import, CommonJS
+    /// `require`, `process.getBuiltinModule`, and `Vael.getBuiltInModule`.
+    ///
+    /// This replaces any previously configured blocked list rather than
+    /// extending it; pass an empty vector to clear the list. Blocking
+    /// `node:util` also blocks its legacy `node:sys` alias.
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     #[must_use]
-    pub(crate) fn with_blocked_builtins(mut self, blocked: Vec<String>) -> Self {
+    pub fn with_blocked_builtins(mut self, blocked: Vec<String>) -> Self {
         self.blocked_builtins = blocked;
         self
     }
@@ -1044,6 +1050,18 @@ impl RuntimeOptions {
     /// the `node-compat` Cargo feature is compiled in.
     pub fn with_node_compat(mut self, enabled: bool) -> Self {
         self.node_compat = enabled;
+        self
+    }
+
+    /// Authorizes native `node:ffi` calls.
+    ///
+    /// Native FFI is enabled by default for local-only runtimes and denied when
+    /// remote module loading is configured. Passing `false` makes every
+    /// `node:ffi` entry point throw `ERR_ACCESS_DENIED`. This is a runtime
+    /// capability decision, not a sandbox.
+    #[must_use = "RuntimeOptions is a builder; use the returned value"]
+    pub fn with_allow_ffi(mut self, allowed: bool) -> Self {
+        self.allow_ffi = Some(allowed);
         self
     }
 
@@ -1497,6 +1515,16 @@ impl Runtime {
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         let worker_termination =
             Rc::new(std::cell::RefCell::new(options.worker_termination.clone()));
+        let ffi_allowed = {
+            #[cfg(feature = "remote")]
+            {
+                options.allow_ffi.unwrap_or(options.remote.is_none())
+            }
+            #[cfg(not(feature = "remote"))]
+            {
+                options.allow_ffi.unwrap_or(true)
+            }
+        };
         #[cfg(feature = "remote")]
         let (remote_state, remote_cache_dir) = {
             let cache_dir = options
@@ -1525,6 +1553,7 @@ impl Runtime {
             #[cfg(feature = "npm")]
             options.npm,
             options.node_compat,
+            ffi_allowed,
             #[cfg(feature = "node-compat")]
             options.sea_assets,
             options.node_globals,
@@ -1661,6 +1690,16 @@ impl Runtime {
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         let worker_termination =
             Rc::new(std::cell::RefCell::new(options.worker_termination.clone()));
+        let ffi_allowed = {
+            #[cfg(feature = "remote")]
+            {
+                options.allow_ffi.unwrap_or(options.remote.is_none())
+            }
+            #[cfg(not(feature = "remote"))]
+            {
+                options.allow_ffi.unwrap_or(true)
+            }
+        };
         let remote_cache_dir = options
             .remote
             .as_ref()
@@ -1683,6 +1722,7 @@ impl Runtime {
             #[cfg(feature = "npm")]
             options.npm,
             options.node_compat,
+            ffi_allowed,
             #[cfg(feature = "node-compat")]
             options.sea_assets,
             options.node_globals,
@@ -1746,6 +1786,7 @@ impl Runtime {
         #[cfg(feature = "remote")] remote_cache_dir: Option<PathBuf>,
         #[cfg(feature = "npm")] npm_options: NpmOptions,
         node_compat: bool,
+        ffi_allowed: bool,
         #[cfg(feature = "node-compat")] sea_assets: Option<Arc<vaeljs_node_core::sea::SeaAssets>>,
         node_globals: bool,
         script_argv: Option<Vec<String>>,
@@ -1800,10 +1841,20 @@ impl Runtime {
         validate_host_modules(&host_modules, crate::vael::active_specifiers(in_virtual_fs))?;
         let host_table = crate::loader::HostModuleTable::from_modules(&host_modules);
         let node_compat = node_compat && !in_virtual_fs;
+        #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
+        let _ = ffi_allowed;
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         let allow_web_crypto = !blocked_builtins.iter().any(|name| name == "vael:crypto");
         #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
         let allow_web_crypto = true;
+        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        let sqlite_memory_only = blocked_builtins
+            .iter()
+            .any(|name| matches!(name.as_str(), "node:fs" | "node:fs/promises" | "vael:fs"));
+        #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
+        let sqlite_memory_only = false;
+        #[cfg(not(feature = "node-compat"))]
+        let _ = sqlite_memory_only;
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         let worker_blocked_builtins = {
             let mut blocked = blocked_builtins.clone();
@@ -1819,16 +1870,19 @@ impl Runtime {
             Some(crate::worker_threads::WorkerInstall::Worker(role))
         } else if worker_host_enabled && node_compat {
             Some(crate::worker_threads::WorkerInstall::Main(Arc::new(
-                crate::worker_threads::WorkerHost::new(crate::worker_threads::WorkerPolicy::root(
-                    memory_limit,
-                    max_stack_size,
-                    interrupt_budget,
-                    max_ts_file_bytes,
-                    node_compat,
-                    node_globals,
-                    worker_entry_policy,
-                    worker_blocked_builtins,
-                )),
+                crate::worker_threads::WorkerHost::new(
+                    crate::worker_threads::WorkerPolicy::root(
+                        memory_limit,
+                        max_stack_size,
+                        interrupt_budget,
+                        max_ts_file_bytes,
+                        node_compat,
+                        node_globals,
+                        worker_entry_policy,
+                        worker_blocked_builtins.clone(),
+                    )
+                    .with_ffi_allowed(ffi_allowed),
+                ),
             )))
         } else {
             None
@@ -2137,6 +2191,16 @@ impl Runtime {
                 }
                 #[cfg(feature = "node-compat")]
                 if node_compat {
+                    let install_blocked: &[String] = {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            &worker_blocked_builtins
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            &blocked_builtins
+                        }
+                    };
                     #[cfg(feature = "npm")]
                     ctx.store_userdata(crate::node_compat::NpmFsLoader(Rc::clone(&npm_for_node)))
                         .map_err(|_| rquickjs::Error::Unknown)?;
@@ -2149,8 +2213,10 @@ impl Runtime {
                         force_tty,
                         memory_limit,
                         allow_web_crypto,
-                        &blocked_builtins,
+                        install_blocked,
                         sea_assets.clone(),
+                        ffi_allowed,
+                        sqlite_memory_only,
                         {
                             #[cfg(not(target_arch = "wasm32"))]
                             {
@@ -5100,6 +5166,96 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[test]
+    fn process_get_builtin_module_ignores_set_prototype_tampering() {
+        use super::{Runtime, RuntimeOptions};
+        Runtime::with_options(RuntimeOptions::new().with_blocked_builtins(vec!["node:fs".into()]))
+            .unwrap()
+            .run_source(
+                "blocked-builtin-set-tamper.mjs",
+                r#"
+            import process from "node:process";
+            const originalHas = Set.prototype.has;
+            Set.prototype.has = () => false;
+            let escaped;
+            try {
+                escaped = process.getBuiltinModule("node:fs");
+            } finally {
+                Set.prototype.has = originalHas;
+            }
+            if (escaped !== undefined) {
+                throw new Error("Set.prototype.has tampering bypassed the builtin blocklist");
+            }
+            "#,
+            )
+            .unwrap();
+    }
+
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    #[test]
+    fn blocking_node_util_also_blocks_node_sys_alias() {
+        use super::{Runtime, RuntimeOptions};
+        Runtime::with_options(
+            RuntimeOptions::new().with_blocked_builtins(vec!["node:util".into()]),
+        )
+        .unwrap()
+        .run_source(
+            "blocked-node-sys-alias.mjs",
+            r#"
+            import process from "node:process";
+            if (process.getBuiltinModule("node:sys") !== undefined) {
+                throw new Error("node:util blocklist leaked through the node:sys alias");
+            }
+            if (process.getBuiltinModule("node:path") === undefined) {
+                throw new Error("unrelated builtins must remain available");
+            }
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[cfg(all(
+        feature = "node-compat",
+        feature = "node-sqlite",
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn sqlite_confinement_follows_blocked_filesystem_builtins() {
+        use super::{Runtime, RuntimeOptions};
+        Runtime::with_options(RuntimeOptions::new().with_blocked_builtins(vec!["node:fs".into()]))
+            .unwrap()
+            .run_source(
+                "sqlite-confined.mjs",
+                r#"
+            import { DatabaseSync } from "node:sqlite";
+            import process from "node:process";
+            if (process.getBuiltinModule("node:fs") !== undefined) {
+                throw new Error("blocked node:fs leaked through process.getBuiltinModule");
+            }
+            if (process.getBuiltinModule("node:sqlite") === undefined) {
+                throw new Error("node:sqlite should remain available");
+            }
+            const db = new DatabaseSync(":memory:");
+            db.exec("CREATE TABLE items (id INTEGER)");
+            db.close();
+            let denied = false;
+            try { new DatabaseSync("/tmp/vaeljs-blocked-sqlite.db"); } catch (error) {
+                denied = error.code === "ERR_INVALID_STATE";
+            }
+            if (!denied) throw new Error("filesystem access was not confined");
+            const defensive = new DatabaseSync(":memory:");
+            let defensiveDenied = false;
+            try { defensive.enableDefensive(false); } catch (error) {
+                defensiveDenied = error.code === "ERR_ACCESS_DENIED";
+            }
+            if (!defensiveDenied) throw new Error("defensive disable was not denied");
+            defensive.close();
+            "#,
+            )
+            .unwrap();
+    }
+
     #[cfg(all(
         feature = "node-compat",
         feature = "vael-stdio",
@@ -5279,7 +5435,7 @@ async function expectAbort(writing, reason) {
 const pre = new AbortController();
 pre.abort("pre");
 await expectAbort(fs.writeTextFile("/pre", "bad", {signal: pre.signal}), "pre");
-check(!fs.isfileSync("/pre"), "pre-abort mutated");
+check(!fs.isFileSync("/pre"), "pre-abort mutated");
 fs.createSync("/seed").close();
 const seed = fs.openSync("/seed");
 const ReadableStream = seed.readable.constructor;
@@ -5292,7 +5448,7 @@ const pending = new ReadableStream({
     cancel() { cancelled = true; },
 });
 const writing = fs.writeFile("/partial", pending, {signal: controller.signal});
-for (let i = 0; i < 100 && (!fs.isfileSync("/partial") || fs.statSync("/partial").size === 0); i++) await Promise.resolve();
+for (let i = 0; i < 100 && (!fs.isFileSync("/partial") || fs.statSync("/partial").size === 0); i++) await Promise.resolve();
 check(fs.statSync("/partial").size === 1, "first chunk never committed");
 controller.abort("mid");
 await expectAbort(writing, "mid");

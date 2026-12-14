@@ -16,6 +16,8 @@
     const objectCreate = Object.create;
     const objectKeys = Object.keys;
     const objectFreeze = Object.freeze;
+    const jsonParse = JSON.parse;
+    const jsonStringify = JSON.stringify;
     const objectDefineProperty = Object.defineProperty;
     const getPrototypeOf = Object.getPrototypeOf;
     const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
@@ -43,9 +45,43 @@
     const fnBind = Function.prototype.bind;
     const fnCallBind = (fn) => reflectApplyIntrinsic(fnBind, fnCall, [fn]);
     const bootPromiseThen = fnCallBind(Promise.prototype.then);
+    const bootArraySort = fnCallBind(Array.prototype.sort);
     const hasOwn = fnCallBind(Object.prototype.hasOwnProperty);
     const weakMapGet = fnCallBind(WeakMap.prototype.get);
     const weakMapSet = fnCallBind(WeakMap.prototype.set);
+
+    // Embedder-blocked builtins. Captured before any user code runs so later
+    // mutation of `Set.prototype.has` cannot bypass the policy. `node:sys` is
+    // the legacy alias of `node:util`, so blocking one blocks both.
+    const blockedBuiltinSet = new makeSet();
+    const bootSetAdd = fnCallBind(makeSet.prototype.add);
+    const bootSetHas = fnCallBind(makeSet.prototype.has);
+    const bootSetForEach = fnCallBind(makeSet.prototype.forEach);
+    {
+        const blocked = host.blockedBuiltins;
+        if (arrayIsArray(blocked)) {
+            for (let i = 0; i < blocked.length; i++) {
+                const specifier = blocked[i];
+                if (typeof specifier === "string") bootSetAdd(blockedBuiltinSet, specifier);
+            }
+        } else if (blocked instanceof makeSet) {
+            bootSetForEach(blocked, (specifier) => {
+                if (typeof specifier === "string") bootSetAdd(blockedBuiltinSet, specifier);
+            });
+        }
+    }
+    const isBlockedBuiltin = (key) =>
+        bootSetHas(blockedBuiltinSet, key) ||
+        (key === "node:sys" && bootSetHas(blockedBuiltinSet, "node:util"));
+    // Alias for call sites that spell the policy check with the longer name.
+    const isBlockedNodeBuiltin = isBlockedBuiltin;
+    function isBuiltinBlocked(specifier) {
+        if (typeof specifier !== "string") return false;
+        const prefixedInput = reflectApplyIntrinsic(stringStartsWith, specifier, ["node:"]);
+        const prefixed = prefixedInput ? specifier : "node:" + specifier;
+        const bare = prefixedInput ? specifier.slice(5) : specifier;
+        return isBlockedNodeBuiltin(prefixed) || isBlockedNodeBuiltin(bare);
+    }
     const vmIdentifier = /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u;
     const vmRegexExec = fnCallBind(RegExp.prototype.exec);
     const vmSimpleIdentifier = (name) => {
@@ -114,11 +150,8 @@
         : null;
     const bootQueueMicrotask = typeof queueMicrotask === "function" ? queueMicrotask : null;
     function nodeBuiltinNeedsPrefix(bare) {
-        return bare === "sea"
-            || bare === "sqlite"
-            || bare === "quic"
-            || bare === "test"
-            || bare === "test/reporters";
+        return bare === "sea" || bare === "sqlite" || bare === "quic" || bare === "test" ||
+            bare === "test/reporters" || bare === "ffi";
     }
     const bootProtos = (() => {
         const NativeWeakMapCtor = WeakMap;
@@ -187,6 +220,7 @@
             setHas: NativeSetCtor.prototype.has,
             setDelete: NativeSetCtor.prototype.delete,
             setValues: NativeSetCtor.prototype.values,
+            regExpTest: fnCallBind(RegExp.prototype.test),
             setSizeGet: fnCallBind(getOwnPropertyDescriptor(NativeSetCtor.prototype, "size").get),
             setAddIntrinsic: fnCallBind(NativeSetCtor.prototype.add),
             setHasIntrinsic: fnCallBind(NativeSetCtor.prototype.has),

@@ -19,6 +19,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use std::time::{Duration, SystemTime};
 
+#[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+use crate::node_ffi::{
+    op_node_ffi_call, op_node_ffi_callback_check, op_node_ffi_callback_ref,
+    op_node_ffi_callback_unref, op_node_ffi_check_access, op_node_ffi_close,
+    op_node_ffi_export_bytes, op_node_ffi_get_raw_pointer, op_node_ffi_open, op_node_ffi_read,
+    op_node_ffi_register_callback, op_node_ffi_suffix, op_node_ffi_symbol,
+    op_node_ffi_to_array_buffer, op_node_ffi_to_string, op_node_ffi_unregister_callback,
+    op_node_ffi_write,
+};
 use crate::node_vm::{op_node_vm_check, op_node_vm_compile_function, op_node_vm_run};
 use deno_core::ExternalOpsTracker;
 use deno_core::FastStaticString;
@@ -126,7 +135,7 @@ use crate::runtime::ProcessExitState;
 
 mod clone;
 mod heap;
-#[cfg(feature = "vael-db")]
+#[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
 pub(crate) mod sqlite;
 use clone::{op_node_v8_clone, op_node_v8_reader, op_node_v8_writer};
 use heap::{op_node_v8_code, op_node_v8_heap, op_node_v8_spaces};
@@ -158,6 +167,10 @@ pub(crate) struct NodeOpError {
     class: &'static str,
     code: Option<&'static str>,
     message: String,
+    #[cfg(feature = "node-sqlite")]
+    errcode: Option<i32>,
+    #[cfg(feature = "node-sqlite")]
+    errstr: Option<String>,
 }
 
 impl NodeOpError {
@@ -170,7 +183,18 @@ impl NodeOpError {
             class,
             code,
             message: message.into(),
+            #[cfg(feature = "node-sqlite")]
+            errcode: None,
+            #[cfg(feature = "node-sqlite")]
+            errstr: None,
         }
+    }
+
+    #[cfg(feature = "node-sqlite")]
+    pub(crate) fn with_sqlite(mut self, errcode: Option<i32>, errstr: Option<String>) -> Self {
+        self.errcode = errcode;
+        self.errstr = errstr;
+        self
     }
 
     fn type_err(message: impl Into<String>) -> Self {
@@ -243,13 +267,28 @@ impl JsErrorClass for NodeOpError {
     }
 
     fn get_additional_properties(&self) -> AdditionalProperties {
-        match self.code {
-            Some(code) => Box::new(std::iter::once((
+        let mut properties: Vec<(Cow<'static, str>, PropertyValue)> = Vec::new();
+        if let Some(code) = self.code {
+            properties.push((
                 Cow::Borrowed("code"),
                 PropertyValue::String(Cow::Borrowed(code)),
-            ))),
-            None => Box::new(std::iter::empty()),
+            ));
         }
+        #[cfg(feature = "node-sqlite")]
+        if let Some(errcode) = self.errcode {
+            properties.push((
+                Cow::Borrowed("errcode"),
+                PropertyValue::Number(f64::from(errcode)),
+            ));
+        }
+        #[cfg(feature = "node-sqlite")]
+        if let Some(errstr) = &self.errstr {
+            properties.push((
+                Cow::Borrowed("errstr"),
+                PropertyValue::String(Cow::Owned(errstr.clone())),
+            ));
+        }
+        Box::new(properties.into_iter())
     }
 
     fn get_ref(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
@@ -5591,6 +5630,37 @@ deno_core::extension!(
     docs = "Private host ops for the read-only npm mount in node:fs."
 );
 
+// Native `node:ffi` host ops.
+//
+// This is a separate extension so `--no-default-features --features
+// node-compat` (without `node-ffi`) keeps a stable op set: the
+// `deno_core::extension!` macro cannot mix feature-gated ops with the main
+// `vaeljs_node_compat` list without an `E0308` signature mismatch.
+#[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+deno_core::extension!(
+    vaeljs_node_ffi,
+    ops = [
+        op_node_ffi_suffix,
+        op_node_ffi_check_access,
+        op_node_ffi_open,
+        op_node_ffi_close,
+        op_node_ffi_symbol,
+        op_node_ffi_call,
+        op_node_ffi_read,
+        op_node_ffi_write,
+        op_node_ffi_export_bytes,
+        op_node_ffi_to_string,
+        op_node_ffi_to_array_buffer,
+        op_node_ffi_get_raw_pointer,
+        op_node_ffi_register_callback,
+        op_node_ffi_unregister_callback,
+        op_node_ffi_callback_check,
+        op_node_ffi_callback_ref,
+        op_node_ffi_callback_unref,
+    ],
+    docs = "Private host ops for native FFI behind node:ffi."
+);
+
 const PATH_EXPORTS: &[FastStaticString] = &[
     ascii_str!("sep"),
     ascii_str!("delimiter"),
@@ -6438,12 +6508,16 @@ const TEST_REPORTERS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("junit"),
     ascii_str!("lcov"),
 ];
-#[cfg(feature = "vael-db")]
+#[cfg(feature = "node-sqlite")]
 const SQLITE_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("Database"),
     ascii_str!("DatabaseSync"),
+    ascii_str!("Session"),
+    ascii_str!("SQLTagStore"),
+    ascii_str!("Statement"),
     ascii_str!("StatementSync"),
-    ascii_str!("constants"),
     ascii_str!("backup"),
+    ascii_str!("constants"),
 ];
 
 const SEA_EXPORTS: &[FastStaticString] = &[
@@ -6462,6 +6536,45 @@ const REPL_EXPORTS: &[FastStaticString] = &[
     ascii_str!("REPL_MODE_STRICT"),
     ascii_str!("Recoverable"),
     ascii_str!("isValidSyntax"),
+];
+
+#[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+const FFI_EXPORTS: &[FastStaticString] = &[
+    ascii_str!("DynamicLibrary"),
+    ascii_str!("dlopen"),
+    ascii_str!("dlclose"),
+    ascii_str!("dlsym"),
+    ascii_str!("exportArrayBuffer"),
+    ascii_str!("exportArrayBufferView"),
+    ascii_str!("exportString"),
+    ascii_str!("exportBuffer"),
+    ascii_str!("getInt8"),
+    ascii_str!("getUint8"),
+    ascii_str!("getInt16"),
+    ascii_str!("getUint16"),
+    ascii_str!("getInt32"),
+    ascii_str!("getUint32"),
+    ascii_str!("getInt64"),
+    ascii_str!("getUint64"),
+    ascii_str!("getFloat32"),
+    ascii_str!("getFloat64"),
+    ascii_str!("getCurrentEventLoop"),
+    ascii_str!("getRawPointer"),
+    ascii_str!("setInt8"),
+    ascii_str!("setUint8"),
+    ascii_str!("setInt16"),
+    ascii_str!("setUint16"),
+    ascii_str!("setInt32"),
+    ascii_str!("setUint32"),
+    ascii_str!("setInt64"),
+    ascii_str!("setUint64"),
+    ascii_str!("setFloat32"),
+    ascii_str!("setFloat64"),
+    ascii_str!("suffix"),
+    ascii_str!("toString"),
+    ascii_str!("toArrayBuffer"),
+    ascii_str!("toBuffer"),
+    ascii_str!("types"),
 ];
 
 const WORKER_THREADS_EXPORTS: &[FastStaticString] = &[
@@ -6538,11 +6651,13 @@ const MODULE_SPECS: &[(&str, &[FastStaticString])] = &[
     ("node:punycode", PUNYCODE_EXPORTS),
     ("node:test", TEST_EXPORTS),
     ("node:test/reporters", TEST_REPORTERS_EXPORTS),
-    #[cfg(feature = "vael-db")]
+    #[cfg(feature = "node-sqlite")]
     ("node:sqlite", SQLITE_EXPORTS),
     ("node:sea", SEA_EXPORTS),
     #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
     ("node:quic", QUIC_EXPORTS),
+    #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+    ("node:ffi", FFI_EXPORTS),
     ("node:worker_threads", WORKER_THREADS_EXPORTS),
 ];
 
@@ -6555,6 +6670,10 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
             format!(
                 r#"(() => {{
     const ops = Deno.core.ops;
+    const blockedBuiltins = globalThis.__vaelBlockedBuiltins || [];
+    const ffiEnabled = globalThis.__vaelFfiEnabled === true;
+    delete globalThis.__vaelBlockedBuiltins;
+    delete globalThis.__vaelFfiEnabled;
     const refOpPromise = Deno.core.refOpPromise;
     const unrefOpPromise = Deno.core.unrefOpPromise;
     const isSab = Deno.core.isSharedArrayBuffer;
@@ -6768,9 +6887,12 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
     const normalizeTlsOpts = (opts) => {{
         if (!opts || typeof opts !== "object") return {{}};
         const out = {{ ...opts }};
-        if (out.ca !== undefined) out.ca = toPemOrArray(out.ca);
-        if (out.cert !== undefined) out.cert = toPemOrArray(out.cert);
-        if (out.key !== undefined && out.key !== null) out.key = toPemString(out.key);
+        // Own-property lookups only: a polluted Object.prototype must not
+        // inject TLS material into an options bag that never carried it.
+        const hasOwnTlsKey = (key) => Object.prototype.hasOwnProperty.call(out, key);
+        if (hasOwnTlsKey("ca") && out.ca !== undefined) out.ca = toPemOrArray(out.ca);
+        if (hasOwnTlsKey("cert") && out.cert !== undefined) out.cert = toPemOrArray(out.cert);
+        if (hasOwnTlsKey("key") && out.key !== undefined && out.key !== null) out.key = toPemString(out.key);
         return out;
     }};
     const childRefStates = new Map();
@@ -6828,6 +6950,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
 
     const host = {{
         isV8: true,
+        blockedBuiltins: blockedBuiltins,
         nodeTestManaged: ops.op_node_test_managed,
         nodeTestOnEntryDone: ops.op_node_test_on_entry_done,
         nodeTestRegister: ((vael, options) => (name, fn) =>
@@ -6868,6 +6991,10 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         v8Clone: ops.op_node_v8_clone,
         sqlite: ops.op_node_sqlite,
         sqliteOpen: ops.op_node_sqlite_open,
+        sqliteFunction: ops.op_node_sqlite_function,
+        sqliteAggregate: ops.op_node_sqlite_aggregate,
+        sqliteAuthorizer: ops.op_node_sqlite_authorizer,
+        sqliteBackup: ops.op_node_sqlite_backup,
         hasTimers: true,
         hasFsPromises: true,
         hasAsyncZlib: true,
@@ -7199,6 +7326,7 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         http2ServerGoaway: ops.op_node_http2_server_goaway,
         http2ServerWindow: ops.op_node_http2_server_window,
         http2ServerRespond: ops.op_node_http2_server_respond,
+        http2ServerInformational: ops.op_node_http2_server_informational,
         http2ServerTrailers: ops.op_node_http2_server_trailers,
         dnsLookup: ops.op_node_dns_lookup,
         dnsLookupService: ops.op_node_dns_lookup_service,
@@ -7247,6 +7375,25 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         webFetchCancel: (requestId) => ops.op_node_web_fetch_cancel(requestId),
         {cjs_hook}
     }};
+    if (ffiEnabled && typeof ops.op_node_ffi_open === "function") {{
+        host.ffiCheckAccess = ops.op_node_ffi_check_access;
+        host.ffiSuffix = ops.op_node_ffi_suffix;
+        host.ffiOpen = ops.op_node_ffi_open;
+        host.ffiClose = ops.op_node_ffi_close;
+        host.ffiSymbol = ops.op_node_ffi_symbol;
+        host.ffiCall = ops.op_node_ffi_call;
+        host.ffiRead = ops.op_node_ffi_read;
+        host.ffiWrite = ops.op_node_ffi_write;
+        host.ffiExportBytes = ops.op_node_ffi_export_bytes;
+        host.ffiToString = ops.op_node_ffi_to_string;
+        host.ffiToArrayBuffer = ops.op_node_ffi_to_array_buffer;
+        host.ffiGetRawPointer = ops.op_node_ffi_get_raw_pointer;
+        host.ffiRegisterCallback = ops.op_node_ffi_register_callback;
+        host.ffiUnregisterCallback = ops.op_node_ffi_unregister_callback;
+        host.ffiRefCallbackCheck = ops.op_node_ffi_callback_check;
+        host.ffiRefCallback = ops.op_node_ffi_callback_ref;
+        host.ffiUnrefCallback = ops.op_node_ffi_callback_unref;
+    }}
     Object.setPrototypeOf(host, null);
     // Keep optional extension points own and inert; consumers capture these
     // values during factory initialization rather than probing the record later.
@@ -7407,9 +7554,24 @@ pub(crate) fn install(
         .borrow_mut()
         .put(SeaRuntimeState::new(sea_assets));
     let allow_web_crypto = !blocked_builtins.iter().any(|name| name == "vael:crypto");
+    let ffi_enabled = !blocked_builtins.iter().any(|name| name == "node:ffi");
+    let blocked_json =
+        serde_json::to_string(blocked_builtins).map_err(|error| error.to_string())?;
+    js.execute_script(
+        "<vaeljs:node-policy>",
+        format!(
+            "globalThis.__vaelFfiEnabled = {ffi_enabled}; globalThis.__vaelBlockedBuiltins = {blocked_json};"
+        ),
+    )
+    .map_err(|err| err.to_string())?;
     let modules_val = js
         .execute_script("<vaeljs:node>", build_v8_node_bootstrap(allow_web_crypto))
         .map_err(|err| err.to_string())?;
+    js.execute_script(
+        "<vaeljs:blocked-builtins-cleanup>",
+        "delete globalThis.__vaelBlockedBuiltins;",
+    )
+    .map_err(|error| error.to_string())?;
 
     {
         let context = js.main_context();
@@ -7642,12 +7804,16 @@ pub(crate) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
     if specifier == "node:sys" {
         return Some("node:util");
     }
-    #[cfg(not(feature = "vael-db"))]
+    #[cfg(not(feature = "node-sqlite"))]
     if specifier == "node:sqlite" {
         return None;
     }
     #[cfg(not(feature = "node-http2"))]
     if specifier == "node:http2" {
+        return None;
+    }
+    #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
+    if specifier == "node:ffi" {
         return None;
     }
     vaeljs_node_core::canonical::SUPPORTED_NODE_MODULES
@@ -7656,9 +7822,13 @@ pub(crate) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
         .find(|&canonical| canonical == specifier)
 }
 
-#[cfg(feature = "vael-db")]
+#[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
 pub(crate) fn configure_sqlite(js: &mut JsRuntime, memory_only: bool) {
     let mut sqlite = sqlite::SqliteState::default();
     sqlite.memory_only = memory_only;
+    let isolate: &mut deno_core::v8::Isolate = js.v8_isolate();
+    // SAFETY: the runtime owns the isolate for its whole lifetime.
+    sqlite.isolate = Some(unsafe { isolate.as_raw_isolate_ptr() });
+    sqlite.context = Some(js.main_context());
     js.op_state().borrow_mut().put(sqlite);
 }

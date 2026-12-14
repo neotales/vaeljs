@@ -58,6 +58,7 @@ macro_rules! node_module_list {
             "node:sqlite",
             "node:sea",
             "node:repl",
+            "node:ffi",
             "node:worker_threads",
             $($extra,)*
         ]
@@ -117,6 +118,8 @@ macro_rules! lite_node_module_list {
             "node:test/reporters",
             "node:sea",
             "node:repl",
+            "node:sqlite",
+            "node:ffi",
             "node:worker_threads",
             $($extra,)*
         ]
@@ -135,6 +138,12 @@ pub const SUPPORTED_NODE_MODULES: &[&str] = node_module_list!("node:quic");
 pub const SUPPORTED_NODE_MODULES: &[&str] = node_module_list!();
 
 /// Canonical `node:*` module specifiers supported in the QuickJS (`vaeljs-lite`) runtime.
+///
+/// Includes all Tier 1 synchronous, Web-compatible, and worker-offloaded async
+/// entries from [`SUPPORTED_NODE_MODULES`], plus the pure-JavaScript
+/// `"node:readline"`, `"node:readline/promises"`, and `"node:async_hooks"`,
+/// including `node:sqlite` and the native-only `node:ffi` on native builds
+/// (both excluded on `wasm32`), plus `node:sea` and the native `node:repl`.
 #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
 pub const SUPPORTED_LITE_NODE_MODULES: &[&str] = lite_node_module_list!("node:quic");
 
@@ -209,7 +218,7 @@ const KNOWN_BARE_NODE_MODULES: &[&str] = &[
 pub fn is_prefix_only_node_module(specifier: &str) -> bool {
     matches!(
         specifier,
-        "node:sqlite" | "node:sea" | "node:test" | "node:test/reporters" | "node:quic"
+        "node:sqlite" | "node:sea" | "node:ffi" | "node:test" | "node:test/reporters" | "node:quic"
     )
 }
 
@@ -240,7 +249,7 @@ pub fn is_supported_node_module(specifier: &str) -> bool {
 /// assert!(is_supported_lite_node_module("node:zlib"));
 /// assert!(is_supported_lite_node_module("node:fs/promises"));
 /// assert!(is_supported_lite_node_module("node:timers"));
-/// assert!(!is_supported_lite_node_module("node:sqlite"));
+/// assert!(is_supported_lite_node_module("node:sqlite"));
 /// ```
 #[must_use]
 pub fn is_supported_lite_node_module(specifier: &str) -> bool {
@@ -313,6 +322,14 @@ mod tests {
     }
 
     #[test]
+    fn ffi_is_prefix_only_and_supported_on_both_engines() {
+        assert!(!is_known_bare_node_module("ffi"));
+        assert!(is_prefix_only_node_module("node:ffi"));
+        assert!(is_supported_node_module("node:ffi"));
+        assert!(is_supported_lite_node_module("node:ffi"));
+    }
+
+    #[test]
     fn sea_is_prefix_only_and_repl_allows_bare_specifiers() {
         assert!(!is_known_bare_node_module("sea"));
         assert!(is_prefix_only_node_module("node:sea"));
@@ -326,20 +343,15 @@ mod tests {
     }
 
     #[test]
-    fn lite_supported_list_matches_v8_minus_v8_only_modules() {
-        let v8_only = ["node:sqlite"];
+    fn lite_supported_list_matches_v8_on_native_builds() {
         assert_eq!(
             SUPPORTED_NODE_MODULES.len(),
-            SUPPORTED_LITE_NODE_MODULES.len() + v8_only.len()
+            SUPPORTED_LITE_NODE_MODULES.len()
         );
+        assert_eq!(SUPPORTED_NODE_MODULES.len(), 54);
         for spec in SUPPORTED_LITE_NODE_MODULES {
             assert!(is_supported_node_module(spec));
             assert!(is_supported_lite_node_module(spec));
-            assert!(!v8_only.contains(spec), "{spec} must not be in Lite list");
-        }
-        for spec in v8_only {
-            assert!(is_supported_node_module(spec));
-            assert!(!is_supported_lite_node_module(spec));
         }
         for spec in [
             "node:diagnostics_channel",

@@ -14,6 +14,9 @@ mod node_compat_tier2;
 #[cfg(feature = "node-compat")]
 #[path = "node_compat_suite/node_dgram.rs"]
 mod node_dgram;
+#[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
+#[path = "node_compat_suite/node_ffi.rs"]
+mod node_ffi;
 #[cfg(feature = "node-compat")]
 #[path = "node_compat_suite/node_globals.rs"]
 mod node_globals;
