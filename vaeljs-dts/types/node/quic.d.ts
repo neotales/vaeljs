@@ -60,6 +60,7 @@ declare module "node:quic" {
 
   /** Error carrying a stable Node-style `code`. */
   export class QuicError extends Error {
+    constructor(message?: string, options?: QuicErrorOptions);
     /** Stable `ERR_QUIC_*` code. */
     readonly code: string;
     /** Alias of {@link code}. */
@@ -68,6 +69,16 @@ declare module "node:quic" {
     readonly errorCode: number;
     /** Whether the close originated with the peer. */
     readonly remote: boolean;
+  }
+
+  /** Optional fields accepted by the `QuicError` constructor. */
+  export interface QuicErrorOptions {
+    /** Stable `ERR_QUIC_*` code; defaults to `"ERR_QUIC"`. */
+    code?: string;
+    /** QUIC transport or TLS alert code. */
+    errorCode?: number;
+    /** Whether the close originated with the peer. */
+    remote?: boolean;
   }
 
   /** Local UDP binding options for an endpoint. */
@@ -235,6 +246,8 @@ declare module "node:quic" {
 
   /** A QUIC connection between a client and a server. */
   export class QuicSession extends EventEmitter {
+    /** Numeric session identifier. */
+    readonly id: number;
     /** Resolves when the TLS handshake completes. */
     readonly opened: Promise<this>;
     readonly closed: boolean;

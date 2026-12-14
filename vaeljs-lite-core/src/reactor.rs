@@ -1642,6 +1642,8 @@ impl HostReactor {
         {
             #[cfg(feature = "node-compat")]
             self.dgram.clear();
+            #[cfg(feature = "node-quic")]
+            self.quic.clear();
             self.cancel_all();
             #[cfg(feature = "node-compat")]
             if let Some(net) = self.net.take() {
@@ -1666,6 +1668,8 @@ impl HostReactor {
         {
             #[cfg(feature = "node-compat")]
             self.dgram.clear();
+            #[cfg(feature = "node-quic")]
+            self.quic.clear();
             self.cancel_all();
             #[cfg(feature = "node-compat")]
             if let Some(net) = self.net.take() {

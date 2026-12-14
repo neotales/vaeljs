@@ -1,16 +1,22 @@
 //! `node:quic` integration coverage for the V8 runtime.
 
+#[cfg(feature = "node-quic")]
 use vaeljs_core::{Runtime, RuntimeOptions};
 
+#[cfg(feature = "node-quic")]
 const CERT_PEM: &str = include_str!("../../../tests/js/shared/fixtures/quic/server.pem");
+#[cfg(feature = "node-quic")]
 const KEY_PEM: &str = include_str!("../../../tests/js/shared/fixtures/quic/server.key");
+#[cfg(feature = "node-quic")]
 const CA_PEM: &str = include_str!("../../../tests/js/shared/fixtures/quic/ca.pem");
 
+#[cfg(feature = "node-quic")]
 fn run(source: &str) -> Result<(), vaeljs_core::Error> {
     let mut runtime = Runtime::with_options(RuntimeOptions::new())?;
     runtime.run_source("node_quic_test.mjs", source)
 }
 
+#[cfg(feature = "node-quic")]
 fn material() -> (String, String, String) {
     (
         serde_json::to_string(CERT_PEM).unwrap(),

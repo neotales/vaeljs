@@ -17,12 +17,17 @@ import {
 } from "node:quic";
 import { readTextFileSync } from "vael:fs";
 import { fileURLToPath } from "node:url";
+import { Buffer } from "node:buffer";
 
 const fixtureRoot = fileURLToPath(new URL("./fixtures/quic/", import.meta.url));
-const certs = [readTextFileSync(fixtureRoot + "server.pem")];
-const keys = [readTextFileSync(fixtureRoot + "server.key")];
-const ca = [readTextFileSync(fixtureRoot + "ca.pem")];
-const otherCa = [readTextFileSync(fixtureRoot + "other-ca.pem")];
+const certPem = readTextFileSync(fixtureRoot + "server.pem");
+const keyPem = readTextFileSync(fixtureRoot + "server.key");
+const caPem = readTextFileSync(fixtureRoot + "ca.pem");
+const otherCaPem = readTextFileSync(fixtureRoot + "other-ca.pem");
+const certs = [certPem];
+const keys = [keyPem];
+const ca = [caPem];
+const otherCa = [otherCaPem];
 
 function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -377,4 +382,238 @@ test("endpoint destroy and async disposal are idempotent", async () => {
     disposable.destroy();
     await disposable[Symbol.asyncDispose ?? Symbol.for("nodejs.asyncDispose")]();
     assert.strictEqual(disposable.destroyed, true);
+});
+
+// --- Regression coverage for the audit findings -------------------------
+//
+// Every case below failed before the Q-01..Q-15 / reviewer fixes landed.
+
+test("binary TLS material accepts Buffer, Uint8Array, and ArrayBuffer", async () => {
+    // Blocking #1/#2: `bytesToBase64` called the Uint8Array constructor without
+    // `new`, so any non-string cert/key/CA threw immediately.
+    const variants = [
+        ["Buffer", (text) => Buffer.from(text)],
+        ["Uint8Array", (text) => new TextEncoder().encode(text)],
+        ["ArrayBuffer", (text) => new TextEncoder().encode(text).buffer],
+    ];
+    for (const [label, toBinary] of variants) {
+        const alpn = `vael-quic-binary-${label.toLowerCase()}`;
+        const endpoint = await listen(
+            (session) => {
+                session.on("error", () => {});
+                session.on("stream", (stream) => {
+                    stream.on("error", () => {});
+                    void (async () => {
+                        for await (const chunk of stream) await stream.write(chunk);
+                        await stream.end();
+                    })().catch(() => {});
+                });
+            },
+            {
+                address: "127.0.0.1:0",
+                alpn,
+                certs: [toBinary(certPem)],
+                keys: [toBinary(keyPem)],
+            },
+        );
+        const session = await connect(endpoint.address, {
+            alpn,
+            ca: [toBinary(caPem)],
+            servername: "localhost",
+            rejectUnauthorized: true,
+        });
+        session.on("error", () => {});
+        await session.opened;
+        const stream = await session.openStream({ body: `binary-${label}` });
+        assert.strictEqual(new TextDecoder().decode(await readAll(stream)), `binary-${label}`);
+        await session.close();
+        await endpoint.close();
+    }
+});
+
+test("openStream honours body and ArrayBuffer payloads", async () => {
+    // Blocking #2: `openStream({ body })` silently produced an empty stream and
+    // write()/sendDatagram() rejected ArrayBuffer.
+    const server = await echoServer({ alpn: "vael-quic-body" });
+    const session = await connect(
+        server.endpoint.address,
+        clientOptions({ alpn: "vael-quic-body" }),
+    );
+    session.on("error", () => {});
+    await session.opened;
+    await server.nextSession();
+
+    const viaOpen = await session.openStream({ body: "open-body" });
+    await viaOpen.end();
+    assert.strictEqual(new TextDecoder().decode(await readAll(viaOpen)), "open-body");
+
+    const viaUni = await session.openStream({ direction: "uni", body: "uni-body" });
+    assert.strictEqual(viaUni.direction, "uni");
+
+    const payload = new TextEncoder().encode("array-buffer");
+    const viaArrayBuffer = await session.createBidirectionalStream();
+    await viaArrayBuffer.write(payload.buffer);
+    await viaArrayBuffer.end();
+    assert.strictEqual(new TextDecoder().decode(await readAll(viaArrayBuffer)), "array-buffer");
+
+    await session.close();
+    await server.endpoint.close();
+});
+
+test("concurrent reads on two streams never lose wakeups", async () => {
+    // Q-06/Blocking #4: one shared `Notify::notify_one` woke a single parked
+    // reader and deadlocked the other.
+    let resolveServerSession;
+    const serverSessionPromise = new Promise((resolve) => {
+        resolveServerSession = resolve;
+    });
+    const serverStreams = [];
+    const waiting = [];
+    const endpoint = await listen(
+        (session) => {
+            session.on("error", () => {});
+            resolveServerSession(session);
+            session.on("stream", (stream) => {
+                stream.on("error", () => {});
+                if (waiting.length > 0) waiting.shift()(stream);
+                else serverStreams.push(stream);
+            });
+        },
+        serverOptions({ alpn: "vael-quic-concurrent-read" }),
+    );
+    const nextServerStream = () =>
+        serverStreams.length > 0
+            ? Promise.resolve(serverStreams.shift())
+            : new Promise((resolve) => waiting.push(resolve));
+
+    const session = await connect(
+        endpoint.address,
+        clientOptions({ alpn: "vael-quic-concurrent-read" }),
+    );
+    session.on("error", () => {});
+    await session.opened;
+    await serverSessionPromise;
+
+    const first = await session.createBidirectionalStream();
+    const second = await session.createBidirectionalStream();
+    const serverFirst = await nextServerStream();
+    const serverSecond = await nextServerStream();
+
+    // Park both client readers before any response bytes exist.
+    const firstRead = first.read();
+    const secondRead = second.read();
+
+    await serverSecond.write("second-only");
+    assert.strictEqual(new TextDecoder().decode(await secondRead), "second-only");
+
+    await serverFirst.write("first-later");
+    assert.strictEqual(new TextDecoder().decode(await firstRead), "first-later");
+
+    await serverFirst.end();
+    await first.end();
+    await serverSecond.end();
+    await second.end();
+    await session.close();
+    await endpoint.close();
+});
+
+test("destroying a stream settles parked reads", async () => {
+    // Blocking #8: `stream.destroy()` left an in-flight `read()` pending forever.
+    const server = await echoServer({ alpn: "vael-quic-destroy-read" });
+    const session = await connect(
+        server.endpoint.address,
+        clientOptions({ alpn: "vael-quic-destroy-read" }),
+    );
+    session.on("error", () => {});
+    await session.opened;
+    await server.nextSession();
+
+    const stream = await session.createBidirectionalStream();
+    stream.on("error", () => {});
+    const parked = stream.read();
+    await sleep(20);
+    stream.destroy();
+    assert.strictEqual(await parked, null, "parked read must settle on destroy");
+    assert.strictEqual(stream.destroyed, true);
+
+    await session.close();
+    await server.endpoint.close();
+});
+
+test("peer stopSending reaches a parked reader", async () => {
+    // Blocking #7: Lite dropped `Stopped` when a read waiter was parked.
+    let resolveServerStream;
+    const serverStreamPromise = new Promise((resolve) => {
+        resolveServerStream = resolve;
+    });
+    const endpoint = await listen(
+        (session) => {
+            session.on("error", () => {});
+            session.on("stream", (stream) => {
+                stream.on("error", () => {});
+                resolveServerStream(stream);
+            });
+        },
+        serverOptions({ alpn: "vael-quic-parked-stop" }),
+    );
+    const session = await connect(
+        endpoint.address,
+        clientOptions({ alpn: "vael-quic-parked-stop" }),
+    );
+    session.on("error", () => {});
+    await session.opened;
+
+    const stream = await session.createBidirectionalStream();
+    await stream.write("pending");
+    const serverStream = await serverStreamPromise;
+    const parked = stream.read();
+    const failure = assert.rejects(parked, (error) => {
+        assert.strictEqual(error.code, "ERR_QUIC_STOPPED");
+        return true;
+    });
+    await sleep(20);
+    serverStream.stopSending(77);
+    await failure;
+
+    await session.close();
+    await endpoint.close();
+});
+
+test("endpoint.close notifies connected peers", async () => {
+    // Blocking #6: `close_endpoint` short-circuited `poll` before the queued
+    // CONNECTION_CLOSE was transmitted, so peers never observed the close.
+    const server = await echoServer({ alpn: "vael-quic-endpoint-close" });
+    const session = await connect(
+        server.endpoint.address,
+        clientOptions({ alpn: "vael-quic-endpoint-close" }),
+    );
+    session.on("error", () => {});
+    await session.opened;
+    await server.nextSession();
+
+    const closed = new Promise((resolve) => session.once("close", resolve));
+    await server.endpoint.close();
+    await Promise.race([
+        closed,
+        sleep(5000).then(() => {
+            throw new Error("peer never observed endpoint close");
+        }),
+    ]);
+    assert.strictEqual(session.closed, true);
+});
+
+test("an unlistened session error rejects opened without hanging", async () => {
+    // Blocking #3: `emit("error")` without a listener threw out of `_dispatch`
+    // before the session was marked closed, hanging `opened` forever.
+    const server = await echoServer({ alpn: "vael-quic-unlistened" });
+    const session = await connect(
+        server.endpoint.address,
+        clientOptions({ alpn: "vael-quic-unlistened", ca: otherCa }),
+    );
+    // Deliberately no `session.on("error")` handler.
+    await assert.rejects(session.opened, (error) => {
+        assert.ok(typeof error.code === "string");
+        return true;
+    });
+    await server.endpoint.close();
 });

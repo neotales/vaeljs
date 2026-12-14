@@ -945,6 +945,8 @@ const V8_FILES: &[DtsFile] = &[
         path: "node/quic.d.ts",
         specifier: Some("node:quic"),
         content: NODE_QUIC_DTS,
+    },
+    DtsFile {
         path: "node/ffi.d.ts",
         specifier: Some("node:ffi"),
         content: NODE_FFI_DTS,
@@ -1546,6 +1548,8 @@ const LITE_FILES: &[DtsFile] = &[
         path: "node/quic.d.ts",
         specifier: Some("node:quic"),
         content: NODE_QUIC_DTS,
+    },
+    DtsFile {
         path: "node/ffi.d.ts",
         specifier: Some("node:ffi"),
         content: NODE_FFI_DTS,

@@ -22,15 +22,43 @@
             DEFAULT_GROUPS: "X25519:P-256:P-384",
         });
         const MAX_STREAM_BUFFER = 16 * 1024 * 1024;
+        // `host.bufferDecode` rejects inputs above 16 MiB of base64 (~12 MiB
+        // raw), so never request a chunk whose encoding could exceed it.
+        const MAX_READ_CHUNK = 8 * 1024 * 1024;
         const HIGH_WATER = 1024 * 1024;
         const MAX_UDP_PAYLOAD = 65507;
         const endpoints = new Set();
         const jsonParse = JSON.parse;
+        const PromiseCtor = Promise;
         const stringToLowerCase = fnCallBind(String.prototype.toLowerCase);
+        const mapGet = fnCallBind(Map.prototype.get);
+        const mapSet = fnCallBind(Map.prototype.set);
+        const mapDelete = fnCallBind(Map.prototype.delete);
+        const mapClear = fnCallBind(Map.prototype.clear);
+        const mapForEach = fnCallBind(Map.prototype.forEach);
+        const setAdd = fnCallBind(Set.prototype.add);
+        const setDelete = fnCallBind(Set.prototype.delete);
+        const setHas = fnCallBind(Set.prototype.has);
+        const setClear = fnCallBind(Set.prototype.clear);
+        const setForEach = fnCallBind(Set.prototype.forEach);
         const symbolAsyncDispose = typeof Symbol.asyncDispose === "symbol"
             ? Symbol.asyncDispose
             : Symbol.for("nodejs.asyncDispose");
         const symbolAsyncIterator = Symbol.asyncIterator;
+
+        // Emits without letting a throwing listener escape internal state
+        // transitions. `"error"` still reaches registered listeners.
+        function emitGuarded(target, name, ...args) {
+            try {
+                return target.emit(name, ...args);
+            } catch {
+                return false;
+            }
+        }
+
+        function fireAndForget(promise) {
+            bootPromiseThen(promise, undefined, () => {});
+        }
 
         const quicError = (code, message, ctor) => makeNodeError(ctor || makeError, code, message);
         const argType = (name, value) => quicError(
@@ -98,7 +126,7 @@
                 throw argType(name, view);
             }
             if (isSharedArrayBuffer(buffer)) throw argType(name, view);
-            return host.bufferEncode(makeUint8Array(buffer, offset, length), "base64");
+            return host.bufferEncode(new makeUint8Array(buffer, offset, length), "base64");
         }
 
         function materialList(value, name) {
@@ -202,10 +230,12 @@
 
         function invoke(name, ...args) {
             const result = host[name](...args);
-            if (result !== null && typeof result === "object"
-                && typeof result.then !== "function") {
+            if (result instanceof PromiseCtor) {
+                return { promise: result, token: null };
+            }
+            if (result !== null && typeof result === "object") {
                 const promise = ownOpt(result, 0);
-                if (promise !== undefined && typeof promise.then === "function") {
+                if (promise !== undefined) {
                     return { promise, token: ownOpt(result, 1) };
                 }
             }
@@ -225,7 +255,18 @@
 
         function parseResult(value) {
             if (value === null || value === undefined) return null;
-            return typeof value === "string" ? jsonParse(value) : value;
+            const parsed = typeof value === "string" ? jsonParse(value) : value;
+            if (parsed === null || typeof parsed !== "object" || arrayIsArray(parsed)) return parsed;
+            // Host results are plain objects that inherit `Object.prototype`.
+            // Rebuild them with a null prototype so guest tampering (for
+            // example `Object.prototype.reset = 1`) cannot forge fields.
+            const out = { __proto__: null };
+            const keys = objectKeys(parsed);
+            for (let index = 0; index < keys.length; index++) {
+                const key = keys[index];
+                defineDataProp(out, key, ownOpt(parsed, key));
+            }
+            return out;
         }
 
         function applyRef(pending, refed) {
@@ -264,6 +305,7 @@
             #sessions = new Map();
             #onsession = null;
             #keepAlive = null;
+            #closePromise = null;
             #stats = objectFreeze({
                 __proto__: null,
                 bytesSent: 0n,
@@ -298,17 +340,18 @@
             }
 
             _track(pending) {
-                if (pending.promise === null || typeof pending.promise !== "object"
-                    || typeof pending.promise.then !== "function") {
-                    return bootPromiseResolve(pending.promise);
+                const promise = pending.promise;
+                if (promise === null || promise === undefined
+                    || (typeof promise !== "object" && typeof promise !== "function")) {
+                    return bootPromiseResolve(promise);
                 }
                 const entry = { pending, refed: this.#refed };
-                this.#pending.add(entry);
+                setAdd(this.#pending, entry);
                 applyRef(pending, entry.refed);
-                bootPromiseThen(pending.promise,
-                    () => { this.#pending.delete(entry); },
-                    () => { this.#pending.delete(entry); });
-                return pending.promise;
+                bootPromiseThen(promise,
+                    () => { setDelete(this.#pending, entry); },
+                    () => { setDelete(this.#pending, entry); });
+                return promise;
             }
 
             #mergeOptions(options, forServer) {
@@ -332,7 +375,7 @@
                 if (info === null || typeof info.id !== "number") throw closedError();
                 this.#id = info.id;
                 this.#address = info.address;
-                endpoints.add(this);
+                setAdd(endpoints, this);
                 return this.#id;
             }
 
@@ -367,7 +410,7 @@
                 if (info === null || typeof info.endpoint !== "number") throw closedError();
                 this.#id = info.endpoint;
                 this.#address = info.address;
-                endpoints.add(this);
+                setAdd(endpoints, this);
                 this.#startPump();
                 return this.#sessionFromConnect(info);
             }
@@ -375,7 +418,7 @@
             #sessionFromConnect(info) {
                 if (info === null || typeof info.session !== "number") throw closedError();
                 const session = new QuicSession(this, info.session, info);
-                this.#sessions.set(info.session, session);
+                mapSet(this.#sessions, info.session, session);
                 return session;
             }
 
@@ -392,22 +435,44 @@
                 }
             }
 
+            #stopKeepAlive() {
+                if (this.#keepAlive === null) return;
+                const timer = this.#keepAlive;
+                this.#keepAlive = null;
+                try {
+                    if (timersMod !== null && timersMod !== undefined
+                        && typeof timersMod.clearInterval === "function") {
+                        timersMod.clearInterval(timer);
+                    }
+                } catch {
+                    // Timer teardown must never throw out of a close path.
+                }
+            }
+
             #startPump() {
                 if (this.#pumping || this.#destroyed || this.#id === null) return;
                 this.#ensureKeepAlive();
                 this.#pumping = true;
                 const pending = invoke("quicEvent", this.#id);
-                this._track(pending).then(
+                bootPromiseThen(this._track(pending),
                     (raw) => {
                         this.#pumping = false;
                         if (this.#destroyed) return;
-                        const event = parseResult(raw);
-                        if (event !== null) this.#dispatch(event);
+                        try {
+                            const event = parseResult(raw);
+                            if (event !== null) this.#dispatch(event);
+                        } catch {
+                            // A throwing user listener must never stop the pump.
+                        }
                         this.#startPump();
                     },
                     (error) => {
                         this.#pumping = false;
-                        if (!this.#destroyed) this.emit("error", error);
+                        if (this.#destroyed) return;
+                        // The pump is dead; release the keep-alive timer so an
+                        // idle process can still exit.
+                        this.#stopKeepAlive();
+                        emitGuarded(this, "error", error);
                     },
                 );
             }
@@ -417,20 +482,26 @@
             }
 
             #session(event) {
-                return this.#sessions.get(this.#sessionId(event)) ?? null;
+                return mapGet(this.#sessions, this.#sessionId(event)) ?? null;
             }
 
             #dispatch(event) {
                 if (event.type === "session") {
                     const session = new QuicSession(this, event.session, event);
-                    this.#sessions.set(event.session, session);
-                    if (typeof this.#onsession === "function") this.#onsession.call(this, session);
+                    mapSet(this.#sessions, event.session, session);
+                    if (typeof this.#onsession === "function") {
+                        try {
+                            this.#onsession.call(this, session);
+                        } catch {
+                            // User callback failures must not stop other sessions.
+                        }
+                    }
                     return;
                 }
                 const session = this.#session(event);
                 if (session === null) return;
                 session._dispatch(event);
-                if (event.type === "close") this.#sessions.delete(event.session);
+                if (event.type === "close") mapDelete(this.#sessions, event.session);
             }
 
             async refreshStats() {
@@ -448,10 +519,10 @@
                 }
                 if (this.#refed) return this;
                 this.#refed = true;
-                for (const entry of this.#pending) {
+                setForEach(this.#pending, (entry) => {
                     entry.refed = true;
                     applyRef(entry.pending, true);
-                }
+                });
                 return this;
             }
 
@@ -461,52 +532,56 @@
                 }
                 if (!this.#refed) return this;
                 this.#refed = false;
-                for (const entry of this.#pending) {
+                setForEach(this.#pending, (entry) => {
                     entry.refed = false;
                     applyRef(entry.pending, false);
-                }
+                });
                 return this;
             }
 
             async close() {
-                if (this.#closed) return;
+                if (this.#closed) {
+                    if (this.#closePromise !== null) await this.#closePromise;
+                    return;
+                }
                 this.#closed = true;
-                endpoints.delete(this);
-                for (const session of this.#sessions.values()) session._markClosing();
-                if (this.#id !== null) {
-                    await this._track(invoke("quicEndpointClose", this.#id));
-                }
-                for (const session of this.#sessions.values()) session._markClosed();
-                this.#sessions.clear();
-                this.#destroyed = true;
-                if (this.#keepAlive !== null) {
-                    if (timersMod !== null && timersMod !== undefined
-                        && typeof timersMod.clearInterval === "function") {
-                        timersMod.clearInterval(this.#keepAlive);
+                setDelete(endpoints, this);
+                const sessionIds = [];
+                mapForEach(this.#sessions, (session) => {
+                    session._markClosing();
+                    sessionIds.push(session.id);
+                });
+                const id = this.#id;
+                this.#closePromise = (async () => {
+                    try {
+                        if (id !== null) await this._track(invoke("quicEndpointClose", id));
+                    } finally {
+                        for (let index = 0; index < sessionIds.length; index++) {
+                            const session = mapGet(this.#sessions, sessionIds[index]);
+                            if (session !== undefined) session._markClosed();
+                        }
+                        mapClear(this.#sessions);
+                        this.#destroyed = true;
+                        this.#stopKeepAlive();
+                        emitGuarded(this, "close");
+                        this.#closePromise = null;
                     }
-                    this.#keepAlive = null;
-                }
-                this.emit("close");
+                })();
+                await this.#closePromise;
             }
 
             destroy() {
                 if (this.#destroyed) return;
                 this.#closed = true;
                 this.#destroyed = true;
-                endpoints.delete(this);
+                setDelete(endpoints, this);
                 if (this.#id !== null && typeof host.quicEndpointDestroy === "function") {
                     host.quicEndpointDestroy(this.#id);
                 }
-                for (const session of this.#sessions.values()) session._markClosed();
-                this.#sessions.clear();
-                if (this.#keepAlive !== null) {
-                    if (timersMod !== null && timersMod !== undefined
-                        && typeof timersMod.clearInterval === "function") {
-                        timersMod.clearInterval(this.#keepAlive);
-                    }
-                    this.#keepAlive = null;
-                }
-                this.emit("close");
+                mapForEach(this.#sessions, (session) => session._markClosed());
+                mapClear(this.#sessions);
+                this.#stopKeepAlive();
+                emitGuarded(this, "close");
             }
 
             [symbolAsyncDispose]() {
@@ -530,6 +605,7 @@
             #openReject = null;
             #closeResolve = null;
             #closeError = null;
+            #closePromise = null;
             #autoEndpoint = false;
             #stats = objectFreeze({
                 __proto__: null,
@@ -589,20 +665,20 @@
                 this.#opened = true;
                 this.#protocol = typeof protocol === "string" ? protocol : null;
                 this.#hostname = typeof servername === "string" ? servername : null;
-                this.emit("connect");
                 if (this.#openResolve !== null) {
                     const resolve = this.#openResolve;
                     this.#openResolve = null;
                     this.#openReject = null;
                     resolve(this);
                 }
+                emitGuarded(this, "connect");
             }
 
             _markClosing() {
                 this.#closing = true;
                 this.#closed = true;
-                for (const stream of this.#streams.values()) stream._markDestroyed();
-                this.#streams.clear();
+                mapForEach(this.#streams, (stream) => stream._markDestroyed());
+                mapClear(this.#streams);
             }
 
             _markClosed() {
@@ -610,8 +686,8 @@
                 this.#closing = false;
                 this.#closed = true;
                 this.#destroyed = true;
-                for (const stream of this.#streams.values()) stream._markDestroyed();
-                this.#streams.clear();
+                mapForEach(this.#streams, (stream) => stream._markDestroyed());
+                mapClear(this.#streams);
                 if (this.#openReject !== null) {
                     const reject = this.#openReject;
                     this.#openReject = null;
@@ -623,11 +699,16 @@
                     this.#closeResolve = null;
                     resolve();
                 }
-                this.emit("close");
+                emitGuarded(this, "close");
                 if (this.#autoEndpoint) {
                     this.#autoEndpoint = false;
                     this.#endpoint.destroy();
                 }
+            }
+
+            _retireStream(id) {
+                if (this.#closed || this.#destroyed) return;
+                mapDelete(this.#streams, id);
             }
 
             _autoDisposeEndpoint() {
@@ -653,13 +734,16 @@
                                 remote: event.remote,
                             });
                         this.#closeError = error;
-                        if (error !== null) this.emit("error", error);
+                        // Close state must be final before any user listener
+                        // runs, so a throwing/unlistened "error" cannot hang
+                        // `opened` or the event pump.
                         this._markClosed();
+                        if (error !== null) emitGuarded(this, "error", error);
                         break;
                     }
                     case "stream": {
                         const stream = this.#stream(event.stream, event.direction, event.local === true);
-                        if (event.local !== true) this.emit("stream", stream);
+                        if (event.local !== true) emitGuarded(this, "stream", stream);
                         break;
                     }
                     case "reset": {
@@ -673,23 +757,23 @@
                         break;
                     }
                     case "writable": {
-                        const stream = this.#streams.get(event.stream);
+                        const stream = mapGet(this.#streams, event.stream);
                         if (stream !== undefined) stream._onWritable(event.buffered);
                         break;
                     }
                     case "finished": {
-                        const stream = this.#streams.get(event.stream);
+                        const stream = mapGet(this.#streams, event.stream);
                         if (stream !== undefined) stream._onFinished();
                         break;
                     }
                     case "stopped": {
-                        const stream = this.#streams.get(event.stream);
+                        const stream = mapGet(this.#streams, event.stream);
                         if (stream !== undefined) stream._onStopped(event.errorCode);
                         break;
                     }
                     case "datagram": {
                         const data = host.bufferDecode(event.data, "base64");
-                        this.emit("datagram", data);
+                        emitGuarded(this, "datagram", data);
                         break;
                     }
                     default:
@@ -698,10 +782,10 @@
             }
 
             #stream(id, direction, local) {
-                let stream = this.#streams.get(id);
+                let stream = mapGet(this.#streams, id);
                 if (stream === undefined) {
                     stream = new QuicStream(this, id, direction, local);
-                    this.#streams.set(id, stream);
+                    mapSet(this.#streams, id, stream);
                 }
                 return stream;
             }
@@ -722,11 +806,12 @@
             }
 
             openStream(options) {
-                const direction = ownOpt(options ?? {}, "direction");
+                const dirOpts = options ?? {};
+                const direction = ownOpt(dirOpts, "direction");
                 if (direction !== undefined && direction !== "bidi" && direction !== "uni") {
                     throw quicError("ERR_INVALID_ARG_VALUE", "direction must be 'bidi' or 'uni'");
                 }
-                return this.#open(direction ?? "bidi", undefined);
+                return this.#open(direction ?? "bidi", ownOpt(dirOpts, "body"));
             }
 
             createBidirectionalStream(options) {
@@ -752,23 +837,37 @@
             }
 
             async close(code, reason) {
-                if (this.#closed) {
-                    if (this.#closeResolve === null) return;
-                    await new Promise((resolve) => { this.#closeResolve = resolve; });
+                if (this.#closed || this.#closing) {
+                    if (this.#closePromise !== null) await this.#closePromise;
                     return;
                 }
                 const normalizedCode = code === undefined ? 0 : checkInt("code", code, 0, 0xffffffffffff);
                 const normalizedReason = reason === undefined ? "" : String(reason);
-                if (normalizedReason.length > 1024) {
+                // QUIC close reasons are length-delimited in bytes, not UTF-16
+                // code units.
+                let reasonBytes = 0;
+                for (let index = 0; index < normalizedReason.length; index++) {
+                    const point = normalizedReason.codePointAt(index);
+                    if (point >= 0x10000) index++;
+                    reasonBytes += point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
+                }
+                if (reasonBytes > 1024) {
                     throw quicError("ERR_INVALID_ARG_VALUE", "reason must not exceed 1024 bytes", makeRangeError);
                 }
                 this.#closing = true;
-                await this.#endpoint._track(
-                    invoke("quicSessionClose", this.#id, normalizedCode, normalizedReason),
-                );
-                // The close frame is queued with the engine. Resolve the
-                // caller immediately; a later `close` event is idempotent.
-                this._markClosed();
+                this.#closePromise = (async () => {
+                    try {
+                        await this.#endpoint._track(
+                            invoke("quicSessionClose", this.#id, normalizedCode, normalizedReason),
+                        );
+                    } finally {
+                        this.#closePromise = null;
+                        // The close frame is queued with the engine. Finish the
+                        // caller now; a later `close` event is idempotent.
+                        this._markClosed();
+                    }
+                })();
+                await this.#closePromise;
             }
 
             destroy(error) {
@@ -777,9 +876,9 @@
                 this.#closing = false;
                 this.#closed = true;
                 this.#destroyed = true;
-                for (const stream of this.#streams.values()) stream._markDestroyed();
-                this.#streams.clear();
-                if (error !== undefined) this.emit("error", error);
+                mapForEach(this.#streams, (stream) => stream._markDestroyed());
+                mapClear(this.#streams);
+                if (error !== undefined) emitGuarded(this, "error", error);
                 if (this.#openReject !== null) {
                     const reject = this.#openReject;
                     this.#openReject = null;
@@ -791,7 +890,11 @@
                     this.#closeResolve = null;
                     resolve();
                 }
-                this.emit("close");
+                emitGuarded(this, "close");
+                if (this.#autoEndpoint) {
+                    this.#autoEndpoint = false;
+                    this.#endpoint.destroy();
+                }
             }
 
             ref() {
@@ -828,15 +931,21 @@
             let offset;
             let length;
             try {
-                const tag = taTagOf(data);
-                if (tag !== undefined) {
-                    buffer = taBufferOf(data);
-                    offset = taByteOffsetOf(data);
-                    length = taByteLengthOf(data);
+                if (data instanceof makeArrayBuffer) {
+                    buffer = data;
+                    offset = 0;
+                    length = abByteLengthOf(data);
                 } else {
-                    buffer = dvBufferOf(data);
-                    offset = dvByteOffsetOf(data);
-                    length = dvByteLengthOf(data);
+                    const tag = taTagOf(data);
+                    if (tag !== undefined) {
+                        buffer = taBufferOf(data);
+                        offset = taByteOffsetOf(data);
+                        length = taByteLengthOf(data);
+                    } else {
+                        buffer = dvBufferOf(data);
+                        offset = dvByteOffsetOf(data);
+                        length = dvByteLengthOf(data);
+                    }
                 }
             } catch {
                 throw argType("data", data);
@@ -863,6 +972,7 @@
             #readable = false;
             #flowing = false;
             #reading = null;
+            #retired = false;
             #bytesRead = 0;
             #bytesWritten = 0;
             #buffered = 0;
@@ -914,35 +1024,59 @@
             }
 
             _onFinished() {
-                this.emit("finish");
+                this.#ended = true;
+                this.#maybeRetire();
+                emitGuarded(this, "finish");
             }
 
             _onReset(code) {
                 this.#readEnded = true;
                 this.#closed = true;
-                this.emit("error", new QuicError("Stream was reset by the peer", {
+                const error = new QuicError("Stream was reset by the peer", {
                     code: "ERR_QUIC_STREAM_RESET",
                     errorCode: code,
                     remote: true,
-                }));
-                this.emit("close");
+                });
+                this.#maybeRetire();
+                emitGuarded(this, "error", error);
+                emitGuarded(this, "close");
             }
 
             _onStopped(code) {
                 this.#ended = true;
-                this.emit("error", new QuicError("Peer stopped the stream", {
+                const error = new QuicError("Peer stopped the stream", {
                     code: "ERR_QUIC_STOPPED",
                     errorCode: code,
                     remote: true,
-                }));
-                this.emit("close");
+                });
+                this.#maybeRetire();
+                emitGuarded(this, "error", error);
+                emitGuarded(this, "close");
             }
 
             _markDestroyed() {
                 if (this.#destroyed) return;
+                this.#readEnded = true;
                 this.#closed = true;
                 this.#destroyed = true;
-                this.emit("close");
+                emitGuarded(this, "close");
+            }
+
+            // Removes this wrapper from the session once both halves are done,
+            // so long-lived sessions do not retain every retired stream.
+            #maybeRetire() {
+                if (this.#retired) return;
+                const readDone = this.#readEnded
+                    || (!this.#bidi() && this.#local);
+                const writeDone = this.#ended
+                    || (!this.#bidi() && !this.#local);
+                if (!readDone || !writeDone) return;
+                this.#retired = true;
+                this.#session._retireStream(this.#id);
+            }
+
+            #bidi() {
+                return this.#direction === "bidi";
             }
 
             async #flow() {
@@ -965,10 +1099,11 @@
                 this.#reading = (async () => {
                     const raw = parseResult(
                         await this.#session._track(
-                            invoke("quicRead", this.#session.id, this.#id, MAX_STREAM_BUFFER),
+                            invoke("quicRead", this.#session.id, this.#id, MAX_READ_CHUNK),
                         ),
                     );
                     this.#reading = null;
+                    if (this.#destroyed || this.#readEnded) return null;
                     if (raw === null) return null;
                     if (raw.reset !== undefined && raw.reset !== null) {
                         this.#closed = true;
@@ -985,8 +1120,9 @@
                     }
                     if (raw.fin === true) {
                         this.#readEnded = true;
-                        this.emit("end");
+                        emitGuarded(this, "end");
                         if (this.#ended || this.#direction === "uni") this.#closed = true;
+                        this.#maybeRetire();
                         return null;
                     }
                     return null;
@@ -1021,24 +1157,38 @@
                 await this.#session._track(
                     invoke("quicEnd", this.#session.id, this.#id),
                 );
+                this.#ending = false;
                 this.#ended = true;
+                this.#maybeRetire();
             }
 
             reset(code) {
                 if (this.#destroyed) return;
+                if (!this.#bidi() && !this.#local) {
+                    throw quicError("ERR_QUIC_STREAM_CLOSED", "Peer unidirectional stream has no send side");
+                }
+                if (this.#ended) return;
                 const normalized = code === undefined ? 0 : checkInt("code", code, 0, 0xffffffffffff);
                 this.#closed = true;
-                void this.#session._track(
+                this.#ended = true;
+                fireAndForget(this.#session._track(
                     invoke("quicReset", this.#session.id, this.#id, normalized),
-                );
+                ));
+                this.#maybeRetire();
             }
 
             stopSending(code) {
                 if (this.#destroyed) return;
+                if (!this.#bidi() && this.#local) {
+                    throw quicError("ERR_QUIC_STREAM_CLOSED", "Local unidirectional stream has no receive side");
+                }
+                if (this.#readEnded) return;
                 const normalized = code === undefined ? 0 : checkInt("code", code, 0, 0xffffffffffff);
-                void this.#session._track(
+                this.#readEnded = true;
+                fireAndForget(this.#session._track(
                     invoke("quicStopSending", this.#session.id, this.#id, normalized),
-                );
+                ));
+                this.#maybeRetire();
             }
 
             close() {
@@ -1047,8 +1197,21 @@
 
             destroy() {
                 if (this.#destroyed) return;
-                this.reset(0);
+                // Reset only a send half that exists and is still open, and
+                // stop only a receive half that exists and is still open.
+                if ((this.#bidi() || this.#local) && !this.#ended) {
+                    try { this.reset(0); } catch { /* no send side */ }
+                }
+                if ((this.#bidi() || !this.#local) && !this.#readEnded) {
+                    try { this.stopSending(0); } catch { /* no receive side */ }
+                }
+                this.#readEnded = true;
+                this.#ended = true;
                 this._markDestroyed();
+                if (!this.#retired) {
+                    this.#retired = true;
+                    this.#session._retireStream(this.#id);
+                }
             }
 
             [symbolAsyncIterator]() {
@@ -1080,7 +1243,7 @@
             const endpoint = ownsEndpoint ? new QuicEndpoint(endpointOpt ?? {}) : endpointOpt;
             const result = endpoint.connect(address, options);
             if (!ownsEndpoint) return result;
-            return result.then((session) => {
+            return bootPromiseThen(result, (session) => {
                 session._autoDisposeEndpoint();
                 return session;
             });
@@ -1098,10 +1261,10 @@
         function listEndpoints() {
             const out = [];
             let count = 0;
-            for (const endpoint of endpoints) {
+            setForEach(endpoints, (endpoint) => {
                 defineDataProp(out, count, endpoint);
                 count++;
-            }
+            });
             return out;
         }
 

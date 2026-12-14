@@ -3941,6 +3941,8 @@ impl Runtime {
         if let Some(network) = network {
             network.shutdown();
         }
+        #[cfg(feature = "node-quic")]
+        self.reactor.borrow_mut().quic.clear();
     }
 
     /// Turns rejections still unhandled after the drain into one error.

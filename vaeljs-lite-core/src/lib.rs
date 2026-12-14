@@ -252,6 +252,7 @@ pub const WASM_EXCLUDED_NODE_MODULES: &[&str] = &[
     "node:http",
     "node:https",
     "node:http2",
+    "node:quic",
 ];
 
 /// Returns whether `specifier` is excluded on `wasm32` regardless of the

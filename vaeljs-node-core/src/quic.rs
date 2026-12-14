@@ -28,7 +28,7 @@
 //!
 //! let mut engine = Engine::new();
 //! let id = engine
-//!     .add_endpoint(None, None, None)
+//!     .add_endpoint(None)
 //!     .expect("endpoint slots are available");
 //! assert_eq!(engine.endpoint_count(), 1);
 //! assert!(engine.next_timeout(id, Instant::now()).is_none());
@@ -45,7 +45,8 @@ use quinn_proto::congestion::{BbrConfig, CubicConfig, NewRenoConfig};
 use quinn_proto::crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig};
 use quinn_proto::{
     ClientConfig, Connection, ConnectionError, ConnectionHandle, DatagramEvent, Dir, Endpoint,
-    EndpointConfig, IdleTimeout, ServerConfig, StreamEvent, StreamId, TransportConfig, VarInt,
+    EndpointConfig, EndpointEvent, IdleTimeout, ServerConfig, StreamEvent, StreamId,
+    TransportConfig, VarInt,
 };
 use rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
@@ -65,6 +66,9 @@ pub const MAX_STREAMS_PER_SESSION: usize = 256;
 pub const MAX_DATAGRAMS_PER_POLL: usize = 256;
 /// Maximum queued events per endpoint; polling pauses when the queue is full.
 pub const MAX_PENDING_EVENTS: usize = 1024;
+/// Maximum events one session may add in a single poll pass, so a noisy
+/// session cannot starve its siblings of the shared endpoint event budget.
+pub const MAX_EVENTS_PER_SESSION_POLL: usize = 128;
 /// Maximum application write backlog per stream (16 MiB).
 pub const MAX_STREAM_BUFFER: usize = 16 * 1024 * 1024;
 /// Datagram send and receive buffers (16 MiB).
@@ -222,6 +226,36 @@ impl Options {
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| "localhost".to_owned())
     }
+
+    /// Server name for a connection to `address`.
+    ///
+    /// An explicit `servername` always wins. Otherwise the host component of
+    /// the target address is used, so SNI and certificate verification bind to
+    /// the host actually being connected to instead of a fixed placeholder.
+    pub fn server_name_for(&self, address: &str) -> String {
+        if let Some(name) = self.servername.as_ref().filter(|name| !name.is_empty()) {
+            return name.clone();
+        }
+        host_of(address).unwrap_or_else(|| "localhost".to_owned())
+    }
+}
+
+/// Extracts the host component of a `host:port` or `[v6]:port` address.
+fn host_of(address: &str) -> Option<String> {
+    let address = address.trim();
+    if let Ok(addr) = address.parse::<SocketAddr>() {
+        return Some(addr.ip().to_string());
+    }
+    if let Some(rest) = address.strip_prefix('[')
+        && let Some((host, _)) = rest.split_once(']')
+        && !host.is_empty()
+    {
+        return Some(host.to_owned());
+    }
+    address
+        .rsplit_once(':')
+        .map(|(host, _)| host.to_owned())
+        .filter(|host| !host.is_empty())
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -528,7 +562,7 @@ impl StreamSlot {
         let send_done = if !self.bidi && !self.local {
             true
         } else {
-            self.send_finished || self.reset_sent
+            self.send_finished || self.reset_sent || self.stopped.is_some()
         };
         recv_done && send_done
     }
@@ -552,19 +586,20 @@ struct SessionSlot {
 struct EndpointSlot {
     endpoint: Endpoint,
     server_config: Option<Arc<ServerConfig>>,
-    client_config: Option<ClientConfig>,
-    servername: String,
+    handshake_timeout: Duration,
     sessions: HashMap<u32, SessionSlot>,
     by_handle: HashMap<usize, u32>,
     events: VecDeque<EngineEvent>,
     scratch: Vec<u8>,
     closed: bool,
+    draining: bool,
     packets_sent: u64,
     packets_received: u64,
     bytes_sent: u64,
     bytes_received: u64,
     client_sessions: u64,
     server_sessions: u64,
+    poll_cursor: usize,
     created_at: Instant,
 }
 
@@ -855,13 +890,12 @@ impl Engine {
         }
     }
 
-    /// Registers an endpoint. `server` enables listening; `client` enables
-    /// outgoing sessions. The same endpoint may carry both.
+    /// Registers an endpoint. `server` enables listening; outgoing sessions are
+    /// started with [`Engine::connect`], which carries a per-session client
+    /// configuration and server name.
     pub fn add_endpoint(
         &mut self,
         server: Option<Arc<ServerConfig>>,
-        client: Option<ClientConfig>,
-        servername: Option<String>,
     ) -> Result<u32, QuicError> {
         if self.endpoints.len() >= MAX_ENDPOINTS {
             return Err(QuicError::new(
@@ -882,23 +916,34 @@ impl Engine {
             EndpointSlot {
                 endpoint,
                 server_config: server,
-                client_config: client,
-                servername: servername.unwrap_or_else(|| "localhost".to_owned()),
+                handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
                 sessions: HashMap::new(),
                 by_handle: HashMap::new(),
                 events: VecDeque::new(),
                 scratch: Vec::with_capacity(2048),
                 closed: false,
+                draining: false,
                 packets_sent: 0,
                 packets_received: 0,
                 bytes_sent: 0,
                 bytes_received: 0,
                 client_sessions: 0,
                 server_sessions: 0,
+                poll_cursor: 0,
                 created_at: Instant::now(),
             },
         );
         Ok(id)
+    }
+
+    /// Sets the handshake deadline used for sessions accepted by an endpoint.
+    pub fn set_handshake_timeout(&mut self, endpoint: u32, timeout: Duration) -> bool {
+        if let Some(entry) = self.endpoints.get_mut(&endpoint) {
+            entry.handshake_timeout = timeout;
+            true
+        } else {
+            false
+        }
     }
 
     /// Number of live endpoints.
@@ -939,11 +984,14 @@ impl Engine {
     }
 
     /// Closes every session on an endpoint with an application close.
+    ///
+    /// The endpoint is marked draining rather than closed so the driver can
+    /// still poll and transmit the queued `CONNECTION_CLOSE` frames.
     pub fn close_endpoint(&mut self, endpoint: u32, code: u64, reason: &str, now: Instant) {
         let Some(entry) = self.endpoints.get_mut(&endpoint) else {
             return;
         };
-        entry.closed = true;
+        entry.draining = true;
         let sessions: Vec<u32> = entry.sessions.keys().copied().collect();
         for session in sessions {
             if let Some(slot) = entry.sessions.get_mut(&session) {
@@ -979,11 +1027,17 @@ impl Engine {
             .any(|entry| entry.sessions.contains_key(&session))
     }
 
-    /// Starts a client session.
+    /// Starts a client session using a per-session TLS configuration.
+    ///
+    /// The caller supplies the `ClientConfig` and server name derived from the
+    /// individual `connect`/`connectOn` options so that reusing an endpoint can
+    /// never silently downgrade verification or reuse another session's SNI.
     pub fn connect(
         &mut self,
         endpoint: u32,
         remote: SocketAddr,
+        client: ClientConfig,
+        servername: &str,
         now: Instant,
     ) -> Result<u32, QuicError> {
         let Engine {
@@ -998,13 +1052,9 @@ impl Engine {
                 "Too many QUIC sessions on this endpoint",
             ));
         }
-        let client = entry
-            .client_config
-            .clone()
-            .ok_or_else(|| QuicError::new("ERR_QUIC_INVALID_STATE", "Endpoint is not a client"))?;
         let (handle, conn) = entry
             .endpoint
-            .connect(now, client, remote, &entry.servername)
+            .connect(now, client, remote, servername)
             .map_err(|error| QuicError::invalid(format!("QUIC connect failed: {error}")))?;
         let session = *next_session;
         *next_session = next_session.saturating_add(1);
@@ -1016,7 +1066,7 @@ impl Engine {
                 conn,
                 handle: handle.0,
                 remote,
-                servername: entry.servername.clone(),
+                servername: servername.to_owned(),
                 streams: HashMap::new(),
                 connected: false,
                 lost_emitted: false,
@@ -1056,7 +1106,7 @@ impl Engine {
             ..
         } = self;
         let entry = endpoints.get_mut(&endpoint).ok_or_else(QuicError::closed)?;
-        if entry.closed {
+        if entry.closed || entry.draining {
             return Ok(Vec::new());
         }
         entry.bytes_received = entry.bytes_received.saturating_add(data.len() as u64);
@@ -1065,6 +1115,7 @@ impl Engine {
         let EndpointSlot {
             endpoint: quinn_endpoint,
             server_config,
+            handshake_timeout,
             sessions,
             by_handle,
             events,
@@ -1099,9 +1150,14 @@ impl Engine {
             }
             Some(DatagramEvent::NewConnection(incoming)) => {
                 let Some(server) = server_config.clone() else {
+                    // Dropping an `Incoming` without `ignore()` leaks a slot in
+                    // quinn's `incoming_buffers` and can eventually brick the
+                    // endpoint, so always release it explicitly.
+                    quinn_endpoint.ignore(incoming);
                     return Ok(out);
                 };
                 if sessions.len() >= MAX_SESSIONS_PER_ENDPOINT {
+                    quinn_endpoint.ignore(incoming);
                     return Ok(out);
                 }
                 match quinn_endpoint.accept(incoming, now, scratch, Some(server)) {
@@ -1122,7 +1178,10 @@ impl Engine {
                                 connected: false,
                                 lost_emitted: false,
                                 closed_at: None,
-                                handshake_deadline: None,
+                                // Server sessions are never armed by a driver
+                                // `connect`, so the endpoint-wide handshake
+                                // timeout is applied here.
+                                handshake_deadline: Some(now + *handshake_timeout),
                                 timeout: None,
                                 datagram_backlog: false,
                                 created_at: now,
@@ -1165,16 +1224,23 @@ impl Engine {
         let EndpointSlot {
             endpoint: quinn_endpoint,
             server_config: _,
-            client_config: _,
-            servername: _,
+            handshake_timeout: _,
             sessions,
             by_handle,
             events,
             scratch,
+            poll_cursor,
             ..
         } = entry;
 
-        let ids: Vec<u32> = sessions.keys().copied().collect();
+        let mut ids: Vec<u32> = sessions.keys().copied().collect();
+        if !ids.is_empty() {
+            // Round-robin the start of each poll pass so a busy session
+            // cannot starve its siblings of the shared event budget.
+            let start = *poll_cursor % ids.len();
+            ids.rotate_left(start);
+            *poll_cursor = poll_cursor.wrapping_add(1);
+        }
         for id in ids {
             let Some(slot) = sessions.get_mut(&id) else {
                 continue;
@@ -1189,6 +1255,7 @@ impl Engine {
                     VarInt::from_u32(0),
                     Bytes::from_static(b"handshake timeout"),
                 );
+                slot.handshake_deadline = None;
                 if !slot.lost_emitted {
                     slot.lost_emitted = true;
                     events.push_back(EngineEvent::ConnectionLost {
@@ -1208,6 +1275,11 @@ impl Engine {
             flush_all_writes(endpoint, id, slot, events);
             poll_transmits(slot, scratch, &mut out, now);
             slot.timeout = slot.conn.poll_timeout();
+            // A completed handshake must stop contributing a deadline, or
+            // `next_timeout` keeps reporting the past deadline forever.
+            if !slot.conn.is_handshaking() {
+                slot.handshake_deadline = None;
+            }
             if slot.conn.is_drained() {
                 slot.closed_at.get_or_insert(now);
             }
@@ -1230,6 +1302,10 @@ impl Engine {
         for id in remove {
             if let Some(slot) = sessions.remove(&id) {
                 by_handle.remove(&slot.handle);
+                // `quinn-proto` only releases connection/CID/address state on
+                // `EndpointEvent::drained`.
+                quinn_endpoint
+                    .handle_event(ConnectionHandle(slot.handle), EndpointEvent::drained());
             }
         }
         Ok(out)
@@ -1240,10 +1316,10 @@ impl Engine {
         let entry = self.endpoints.get(&endpoint)?;
         let mut next: Option<Instant> = None;
         for slot in entry.sessions.values() {
-            for candidate in [slot.timeout, slot.handshake_deadline]
-                .into_iter()
-                .flatten()
-            {
+            let handshake = slot
+                .handshake_deadline
+                .filter(|_| slot.conn.is_handshaking());
+            for candidate in [slot.timeout, handshake].into_iter().flatten() {
                 if candidate <= now {
                     return Some(now);
                 }
@@ -1339,12 +1415,23 @@ impl Engine {
         let id = stream_id(stream);
         let mut written = 0usize;
         if state.pending.is_empty() {
-            let mut send = slot.conn.send_stream(id);
-            match send.write(data) {
+            let result = {
+                let mut send = slot.conn.send_stream(id);
+                send.write(data)
+            };
+            match result {
                 Ok(accepted) => written = accepted,
                 Err(quinn_proto::WriteError::Blocked) => {}
                 Err(quinn_proto::WriteError::Stopped(code)) => {
-                    state.stopped = Some(code.into_inner());
+                    let code = code.into_inner();
+                    state.stopped = Some(code);
+                    state.reset_sent = true;
+                    state.pending.clear();
+                    state.pending_bytes = 0;
+                    let _ = slot
+                        .conn
+                        .send_stream(id)
+                        .reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
                     return Err(QuicError::new(
                         "ERR_QUIC_STOPPED",
                         "Peer stopped the stream",
@@ -1381,8 +1468,13 @@ impl Engine {
         state.end_requested = true;
         if state.pending_bytes == 0 && !state.send_finished {
             let id = stream_id(stream);
-            if slot.conn.send_stream(id).finish().is_ok() {
-                state.send_finished = true;
+            match slot.conn.send_stream(id).finish() {
+                Ok(()) => state.send_finished = true,
+                Err(quinn_proto::FinishError::Stopped(code)) => {
+                    state.stopped = Some(code.into_inner());
+                    state.reset_sent = true;
+                }
+                Err(quinn_proto::FinishError::ClosedStream) => state.reset_sent = true,
             }
         }
         let _ = now;
@@ -1422,6 +1514,8 @@ impl Engine {
                     if state.fin_read {
                         return Ok(ReadResult::Finished);
                     }
+                    state.fin_read = true;
+                    state.reset_received = Some(0);
                     return Ok(ReadResult::Reset(0));
                 }
                 Err(quinn_proto::ReadableError::IllegalOrderedRead) => {
@@ -1466,6 +1560,12 @@ impl Engine {
         let Some(state) = slot.streams.get_mut(&stream) else {
             return Err(QuicError::new("ERR_QUIC_STREAM_CLOSED", "Stream is closed"));
         };
+        if !state.bidi && !state.local {
+            return Err(QuicError::new(
+                "ERR_QUIC_STREAM_CLOSED",
+                "Unidirectional peer stream has no send side",
+            ));
+        }
         let id = stream_id(stream);
         let _ = slot
             .conn
@@ -1489,14 +1589,24 @@ impl Engine {
         let Some(slot) = self.session_mut(session) else {
             return Err(QuicError::closed());
         };
+        let Some(state) = slot.streams.get_mut(&stream) else {
+            return Err(QuicError::new("ERR_QUIC_STREAM_CLOSED", "Stream is closed"));
+        };
+        if !state.bidi && state.local {
+            return Err(QuicError::new(
+                "ERR_QUIC_STREAM_CLOSED",
+                "Unidirectional local stream has no receive side",
+            ));
+        }
+        if state.fin_read || state.reset_received.is_some() {
+            return Ok(());
+        }
         let id = stream_id(stream);
         slot.conn
             .recv_stream(id)
             .stop(VarInt::from_u64(code).unwrap_or(VarInt::MAX))
             .map_err(|_| QuicError::new("ERR_QUIC_STREAM_CLOSED", "Stream is closed"))?;
-        if let Some(state) = slot.streams.get_mut(&stream) {
-            state.fin_read = true;
-        }
+        state.fin_read = true;
         let _ = now;
         Ok(())
     }
@@ -1554,6 +1664,9 @@ impl Engine {
         for entry in self.endpoints.values_mut() {
             if let Some(slot) = entry.sessions.remove(&session) {
                 entry.by_handle.remove(&slot.handle);
+                entry
+                    .endpoint
+                    .handle_event(ConnectionHandle(slot.handle), EndpointEvent::drained());
                 return true;
             }
         }
@@ -1735,7 +1848,11 @@ fn poll_session(
             slot.conn.handle_event(event);
         }
     }
-    while events.len() < MAX_PENDING_EVENTS {
+    let session_limit = events
+        .len()
+        .saturating_add(MAX_EVENTS_PER_SESSION_POLL)
+        .min(MAX_PENDING_EVENTS);
+    while events.len() < session_limit {
         let Some(event) = slot.conn.poll() else {
             break;
         };
@@ -1770,7 +1887,13 @@ fn poll_session(
                 }
             }
             quinn_proto::Event::Stream(StreamEvent::Opened { dir }) => {
-                while let Some(id) = slot.conn.streams().accept(dir) {
+                // Never overshoot the shared event cap: each accepted stream
+                // queues at most two events, and remaining streams stay queued
+                // in quinn for the next poll.
+                while events.len() + 2 <= session_limit {
+                    let Some(id) = slot.conn.streams().accept(dir) else {
+                        break;
+                    };
                     let key = u64::from(id);
                     if slot.streams.contains_key(&key) {
                         continue;
@@ -1889,16 +2012,25 @@ fn poll_session(
             }
             quinn_proto::Event::Stream(StreamEvent::Stopped { id, error_code }) => {
                 let key = u64::from(id);
+                let code = error_code.into_inner();
                 if let Some(state) = slot.streams.get_mut(&key) {
-                    state.stopped = Some(error_code.into_inner());
+                    state.stopped = Some(code);
+                    state.reset_sent = true;
                     state.pending.clear();
                     state.pending_bytes = 0;
                 }
+                // A peer STOP_SENDING only releases the receive half in quinn;
+                // reset the send half so the stream slot actually retires and
+                // the flow-control credit is reclaimed.
+                let _ = slot
+                    .conn
+                    .send_stream(id)
+                    .reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
                 events.push_back(EngineEvent::Stopped {
                     endpoint,
                     session,
                     stream: key,
-                    error_code: error_code.into_inner(),
+                    error_code: code,
                 });
             }
             quinn_proto::Event::Stream(StreamEvent::Available { .. }) => {}
@@ -1950,8 +2082,11 @@ fn flush_stream(
     let had_pending = state.pending_bytes > 0;
     let id = stream_id(stream);
     while let Some(front) = state.pending.front_mut() {
-        let mut send = slot.conn.send_stream(id);
-        match send.write(front) {
+        let result = {
+            let mut send = slot.conn.send_stream(id);
+            send.write(front)
+        };
+        match result {
             Ok(0) => break,
             Ok(written) => {
                 state.bytes_sent = state.bytes_sent.saturating_add(written as u64);
@@ -1964,14 +2099,20 @@ fn flush_stream(
             }
             Err(quinn_proto::WriteError::Blocked) => break,
             Err(quinn_proto::WriteError::Stopped(code)) => {
-                state.stopped = Some(code.into_inner());
+                let code = code.into_inner();
+                state.stopped = Some(code);
+                state.reset_sent = true;
                 state.pending.clear();
                 state.pending_bytes = 0;
+                let _ = slot
+                    .conn
+                    .send_stream(id)
+                    .reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
                 events.push_back(EngineEvent::Stopped {
                     endpoint,
                     session,
                     stream,
-                    error_code: code.into_inner(),
+                    error_code: code,
                 });
                 return;
             }
@@ -1986,9 +2127,17 @@ fn flush_stream(
     if state.pending_bytes == 0
         && state.end_requested
         && !state.send_finished
-        && slot.conn.send_stream(id).finish().is_ok()
+        && !state.reset_sent
+        && state.stopped.is_none()
     {
-        state.send_finished = true;
+        match slot.conn.send_stream(id).finish() {
+            Ok(()) => state.send_finished = true,
+            Err(quinn_proto::FinishError::Stopped(code)) => {
+                state.stopped = Some(code.into_inner());
+                state.reset_sent = true;
+            }
+            Err(quinn_proto::FinishError::ClosedStream) => state.reset_sent = true,
+        }
     }
     if had_pending && state.pending_bytes == 0 && events.len() < MAX_PENDING_EVENTS {
         events.push_back(EngineEvent::Writable {
@@ -2008,10 +2157,11 @@ fn flush_all_writes(
 ) {
     let streams: Vec<u64> = slot.streams.keys().copied().collect();
     for stream in streams {
-        let pending = slot
-            .streams
-            .get(&stream)
-            .is_some_and(|state| state.pending_bytes > 0 || state.end_requested);
+        let pending = slot.streams.get(&stream).is_some_and(|state| {
+            !state.reset_sent
+                && state.stopped.is_none()
+                && (state.pending_bytes > 0 || state.end_requested)
+        });
         if pending {
             flush_stream(endpoint, session, slot, stream, events);
         }
@@ -2134,14 +2284,20 @@ mod tests {
             let now = Instant::now();
             let mut client_engine = Engine::new();
             let client_ep = client_engine
-                .add_endpoint(None, Some(client), Some("localhost".to_owned()))
+                .add_endpoint(None)
                 .expect("client endpoint");
             let mut server_engine = Engine::new();
             let server_ep = server_engine
-                .add_endpoint(Some(server), None, None)
+                .add_endpoint(Some(server))
                 .expect("server endpoint");
             let client_session = client_engine
-                .connect(client_ep, SERVER_ADDR.parse().expect("server addr"), now)
+                .connect(
+                    client_ep,
+                    SERVER_ADDR.parse().expect("server addr"),
+                    client,
+                    "localhost",
+                    now,
+                )
                 .expect("connect");
             client_engine.arm_handshake_timeout(client_session, DEFAULT_HANDSHAKE_TIMEOUT, now);
             Self {

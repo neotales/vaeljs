@@ -1177,6 +1177,10 @@ pub(super) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
     if specifier == "node:ffi" {
         return None;
     }
+    #[cfg(not(all(feature = "node-quic", not(target_arch = "wasm32"))))]
+    if specifier == "node:quic" {
+        return None;
+    }
     vaeljs_node_core::canonical::SUPPORTED_LITE_NODE_MODULES
         .iter()
         .copied()

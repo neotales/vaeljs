@@ -54,6 +54,20 @@ enum Cmd {
         address: String,
         options: Options,
     },
+    /// A connect whose hostname was already resolved off the driver thread.
+    ConnectResolved {
+        op: OpId,
+        endpoint: Option<u32>,
+        remote: SocketAddr,
+        servername: String,
+        options: Options,
+    },
+    /// A pre-driver failure (for example DNS resolution) reported as a rejection.
+    Fail {
+        op: OpId,
+        code: String,
+        message: String,
+    },
     Event {
         op: OpId,
         endpoint: u32,
@@ -120,6 +134,32 @@ enum Cmd {
     },
 }
 
+impl Cmd {
+    /// Operation slot that must be released if the command cannot be queued.
+    fn op(&self) -> Option<OpId> {
+        match self {
+            Cmd::Listen { op, .. }
+            | Cmd::ListenOn { op, .. }
+            | Cmd::Connect { op, .. }
+            | Cmd::ConnectOn { op, .. }
+            | Cmd::ConnectResolved { op, .. }
+            | Cmd::Fail { op, .. }
+            | Cmd::Event { op, .. }
+            | Cmd::OpenStream { op, .. }
+            | Cmd::Write { op, .. }
+            | Cmd::End { op, .. }
+            | Cmd::Read { op, .. }
+            | Cmd::Reset { op, .. }
+            | Cmd::StopSending { op, .. }
+            | Cmd::SendDatagram { op, .. }
+            | Cmd::SessionClose { op, .. }
+            | Cmd::EndpointClose { op, .. }
+            | Cmd::Stats { op, .. } => Some(*op),
+            Cmd::SessionDestroy { .. } | Cmd::EndpointDestroy { .. } => None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     stopped: bool,
@@ -183,6 +223,15 @@ impl Drop for EndpointHandle {
 #[derive(Default)]
 pub(crate) struct QuicState {
     runtime: Option<Rc<QuicRuntime>>,
+}
+
+impl QuicState {
+    /// Stops the QUIC driver and joins every endpoint receiver thread.
+    pub(crate) fn clear(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            drop(runtime);
+        }
+    }
 }
 
 struct QuicRuntime {
@@ -293,12 +342,18 @@ impl Driver {
                             deadline.saturating_duration_since(now)
                         })
                         .min(Duration::from_secs(3600));
-                    let (guard, _) = self
+                    let (guard, wait) = self
                         .control
                         .wake
                         .wait_timeout(state, timeout)
                         .unwrap_or_else(|err| err.into_inner());
                     state = guard;
+                    // A timer deadline elapsed: leave the wait loop so
+                    // `pump_endpoints` runs quinn's handshake/idle/ack timers
+                    // instead of spinning on a zero timeout.
+                    if wait.timed_out() || timeout.is_zero() {
+                        break;
+                    }
                 }
                 let commands = state.commands.drain(..).collect::<Vec<_>>();
                 let stopped = state.stopped;
@@ -361,6 +416,23 @@ impl Driver {
                 Ok(json) => finish_json(&queue, op, json),
                 Err(error) => finish_quic_error(&queue, op, error),
             },
+            Cmd::ConnectResolved {
+                op,
+                endpoint,
+                remote,
+                servername,
+                mut options,
+            } => {
+                options.servername = Some(servername.clone());
+                match self.connect_resolved(endpoint, remote, servername, options) {
+                    Ok(json) => {
+                        finish_json(&queue, op, json);
+                        self.pump_endpoints();
+                    }
+                    Err(error) => finish_quic_error(&queue, op, error),
+                }
+            }
+            Cmd::Fail { op, code, message } => finish_error(&queue, op, code, message),
             Cmd::Event { op, endpoint } => self.park_event(op, endpoint),
             Cmd::OpenStream { op, session, bidi } => {
                 match self.engine.open_stream(session, bidi, now) {
@@ -484,8 +556,13 @@ impl Driver {
         let server = quic_server_config(&options)?;
         let address = options.address.as_deref().unwrap_or("0.0.0.0:0");
         let (socket, local) = bind(address)?;
-        let endpoint = self.engine.add_endpoint(Some(server), None, None)?;
-        self.start_endpoint(endpoint, socket)?;
+        let endpoint = self.engine.add_endpoint(Some(server))?;
+        self.engine
+            .set_handshake_timeout(endpoint, options.handshake_timeout());
+        if let Err(error) = self.start_endpoint(endpoint, socket) {
+            self.engine.remove_endpoint(endpoint);
+            return Err(error);
+        }
         self.pump_endpoint(endpoint);
         Ok(endpoint_json(endpoint, local))
     }
@@ -493,6 +570,8 @@ impl Driver {
     fn listen_on(&mut self, endpoint: u32, options: Options) -> std::result::Result<(), QuicError> {
         let server = quic_server_config(&options)?;
         self.engine.enable_server(endpoint, server)?;
+        self.engine
+            .set_handshake_timeout(endpoint, options.handshake_timeout());
         self.control.notify();
         Ok(())
     }
@@ -500,43 +579,90 @@ impl Driver {
     fn connect(
         &mut self,
         address: String,
-        options: Options,
+        mut options: Options,
     ) -> std::result::Result<String, QuicError> {
-        let (client, servername) = quic_client_config(&options)?;
-        let bind_address = options.address.as_deref().unwrap_or("0.0.0.0:0");
-        let (socket, local) = bind(bind_address)?;
         let remote = parse_address(&address)
             .map_err(|_| QuicError::invalid("Invalid QUIC remote address"))?;
-        let now = Instant::now();
-        let endpoint = self
-            .engine
-            .add_endpoint(None, Some(client), Some(servername.clone()))?;
-        self.start_endpoint(endpoint, socket)?;
-        let session = self.engine.connect(endpoint, remote, now)?;
-        self.engine
-            .arm_handshake_timeout(session, options.handshake_timeout(), now);
-        Ok(format!(
-            "{{\"endpoint\":{endpoint},\"session\":{session},\"address\":\"{}\",\"remote\":\"{}\",\"servername\":\"{}\",\"connected\":false}}",
-            local, remote, servername
-        ))
+        let servername = options.server_name_for(&address);
+        options.servername = Some(servername.clone());
+        self.connect_resolved(None, remote, servername, options)
     }
 
     fn connect_on(
         &mut self,
         endpoint: u32,
         address: String,
-        options: Options,
+        mut options: Options,
     ) -> std::result::Result<String, QuicError> {
         let remote = parse_address(&address)
             .map_err(|_| QuicError::invalid("Invalid QUIC remote address"))?;
+        let servername = options.server_name_for(&address);
+        options.servername = Some(servername.clone());
+        self.connect_resolved(Some(endpoint), remote, servername, options)
+    }
+
+    /// Creates a client session against an already-resolved address.
+    ///
+    /// Kept separate from hostname parsing so DNS can run on a worker thread
+    /// instead of stalling the single QUIC driver thread.
+    fn connect_resolved(
+        &mut self,
+        existing: Option<u32>,
+        remote: SocketAddr,
+        servername: String,
+        options: Options,
+    ) -> std::result::Result<String, QuicError> {
+        let (client, _) = quic_client_config(&options)?;
         let now = Instant::now();
-        let session = self.engine.connect(endpoint, remote, now)?;
+        let (endpoint, local) = match existing {
+            Some(endpoint) => {
+                let local = self
+                    .endpoints
+                    .get(&endpoint)
+                    .map_or_else(|| "0.0.0.0:0".to_owned(), |handle| {
+                        handle
+                            .socket
+                            .local_addr()
+                            .map_or_else(|_| "0.0.0.0:0".to_owned(), |addr| addr.to_string())
+                    });
+                (endpoint, local)
+            }
+            None => {
+                let bind_address = options.address.as_deref().unwrap_or("0.0.0.0:0");
+                let (socket, local) = bind(bind_address)?;
+                let endpoint = self.engine.add_endpoint(None)?;
+                if let Err(error) = self.start_endpoint(endpoint, socket) {
+                    self.engine.remove_endpoint(endpoint);
+                    return Err(error);
+                }
+                (endpoint, local.to_string())
+            }
+        };
+        let session = match self
+            .engine
+            .connect(endpoint, remote, client, &servername, now)
+        {
+            Ok(session) => session,
+            Err(error) => {
+                if existing.is_none() {
+                    // Roll back the endpoint slot, socket, and receiver thread.
+                    self.endpoints.remove(&endpoint);
+                    self.engine.remove_endpoint(endpoint);
+                }
+                return Err(error);
+            }
+        };
         self.engine
             .arm_handshake_timeout(session, options.handshake_timeout(), now);
-        self.control.notify();
+        if existing.is_none() {
+            self.control.notify();
+        }
         Ok(format!(
-            "{{\"endpoint\":{endpoint},\"session\":{session},\"remote\":\"{}\",\"connected\":false}}",
-            remote
+            "{{\"endpoint\":{endpoint},\"session\":{session},\"address\":\"{}\",\"remote\":\"{}\",\"servername\":{},\"connected\":false}}",
+            local,
+            remote,
+            serde_json::to_string(&servername)
+                .map_err(|error| QuicError::new("EIO", format!("QUIC servername: {error}")))?
         ))
     }
 
@@ -572,6 +698,11 @@ impl Driver {
                                 io::ErrorKind::WouldBlock
                                     | io::ErrorKind::TimedOut
                                     | io::ErrorKind::Interrupted
+                                    // Windows returns WSAECONNRESET for a prior
+                                    // datagram to an unreachable peer.
+                                    | io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::ConnectionAborted
+                                    | io::ErrorKind::ConnectionRefused
                             ) => {}
                         Err(_) => thread::sleep(Duration::from_millis(10)),
                     }
@@ -659,17 +790,34 @@ impl Driver {
     }
 
     fn dispatch_events(&mut self, endpoint: u32) {
-        while let Some(event) = self.engine.take_event(endpoint) {
+        loop {
+            let queue_full = self
+                .pending_events
+                .get(&endpoint)
+                .is_some_and(|queue| queue.len() >= MAX_PENDING_EVENTS);
+            let has_waiter = self
+                .event_waiters
+                .get(&endpoint)
+                .is_some_and(|waiters| !waiters.is_empty());
+            if queue_full && !has_waiter {
+                // Leave events queued in the engine; it pauses polling at the
+                // same cap and resumes once JavaScript drains the queue.
+                break;
+            }
+            let Some(event) = self.engine.take_event(endpoint) else {
+                break;
+            };
             let json = event.to_json();
             let (session, stream) = event_target(&event);
-            let readable = matches!(
+            // Only receive-side progress may be consumed by a parked read.
+            // `Finished` and `Stopped` always reach JS so `finish`/`error`
+            // are never dropped when a reader happens to be parked.
+            let consume_read = matches!(
                 &event,
                 vaeljs_node_core::quic::EngineEvent::Readable { .. }
                     | vaeljs_node_core::quic::EngineEvent::StreamReset { .. }
-                    | vaeljs_node_core::quic::EngineEvent::Finished { .. }
-                    | vaeljs_node_core::quic::EngineEvent::Stopped { .. }
             );
-            if readable {
+            if consume_read {
                 let key = (session, stream);
                 if let Some(waiters) = self.read_waiters.get_mut(&key)
                     && let Some((op, max)) = waiters.pop_front()
@@ -688,7 +836,6 @@ impl Driver {
                                 .entry(key)
                                 .or_default()
                                 .push_front((op, max));
-                            continue;
                         }
                     }
                 }
@@ -705,6 +852,8 @@ impl Driver {
             return;
         }
         let queue = self.pending_events.entry(endpoint).or_default();
+        // `dispatch_events` stops before this cap, so this branch should be
+        // unreachable; never silently drop if it is.
         if queue.len() < MAX_PENDING_EVENTS {
             queue.push_back(json);
         }
@@ -850,6 +999,14 @@ fn pending<'js>(ctx: &Ctx<'js>, reactor: &mut HostReactor) -> Result<(OpId, Obje
 }
 
 fn ensure_runtime(reactor: &mut HostReactor) -> std::result::Result<Rc<QuicRuntime>, QuicError> {
+    // Defense in depth: even if `node_compat` were ever enabled without host
+    // workers, never spawn the QUIC driver thread.
+    if !reactor.allow_host_workers() {
+        return Err(QuicError::new(
+            "EACCES",
+            "QUIC is not available in this runtime",
+        ));
+    }
     if let Some(runtime) = reactor.quic.runtime.as_ref() {
         return Ok(runtime.clone());
     }
@@ -877,9 +1034,101 @@ fn submit(
     reactor: &mut HostReactor,
     command: Cmd,
 ) -> std::result::Result<Rc<QuicRuntime>, QuicError> {
-    let runtime = ensure_runtime(reactor)?;
+    let op = command.op();
+    let runtime = match ensure_runtime(reactor) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            // A failed dispatch must not leak the allocated `OpId`, its
+            // pending promise, or its in-flight ref count.
+            if let Some(op) = op {
+                reactor.cancel_op(op);
+            }
+            return Err(error);
+        }
+    };
     runtime.control.submit(command);
     Ok(runtime)
+}
+
+/// Submits a connect command, resolving hostnames on a worker thread.
+///
+/// Literal IP addresses skip the worker entirely. A hostname is resolved off
+/// the isolate and off the single QUIC driver thread, then handed back as a
+/// [`Cmd::ConnectResolved`] command.
+fn submit_connect(
+    reactor: &mut HostReactor,
+    ctx: &Ctx<'_>,
+    op: OpId,
+    endpoint: Option<u32>,
+    address: String,
+    options: Options,
+) -> Result<()> {
+    let literal = address.parse::<SocketAddr>().is_ok();
+    if literal {
+        let command = match endpoint {
+            Some(endpoint) => Cmd::ConnectOn {
+                op,
+                endpoint,
+                address,
+                options,
+            },
+            None => Cmd::Connect {
+                op,
+                address,
+                options,
+            },
+        };
+        submit(reactor, command)
+            .map_err(|error| throw_with_code(ctx, Some("Error"), Some(error.code), &error.message))?;
+        return Ok(());
+    }
+    let runtime = match ensure_runtime(reactor) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            reactor.cancel_op(op);
+            return Err(throw_with_code(ctx, Some("Error"), Some(error.code), &error.message));
+        }
+    };
+    let control = Arc::clone(&runtime.control);
+    let fallback = options.clone();
+    let fallback_address = address.clone();
+    let job = Box::new(move || match parse_address(&address) {
+        Ok(remote) => {
+            let servername = options.server_name_for(&address);
+            control.submit(Cmd::ConnectResolved {
+                op,
+                endpoint,
+                remote,
+                servername,
+                options,
+            });
+        }
+        Err(_) => control.submit(Cmd::Fail {
+            op,
+            code: "ERR_INVALID_ARG_VALUE".to_owned(),
+            message: "Invalid QUIC remote address".to_owned(),
+        }),
+    });
+    if reactor.spawn_worker(job).is_ok() {
+        return Ok(());
+    }
+    // No worker pool: fall back to the driver's synchronous resolver.
+    let command = match endpoint {
+        Some(endpoint) => Cmd::ConnectOn {
+            op,
+            endpoint,
+            address: fallback_address,
+            options: fallback,
+        },
+        None => Cmd::Connect {
+            op,
+            address: fallback_address,
+            options: fallback,
+        },
+    };
+    submit(reactor, command)
+        .map_err(|error| throw_with_code(ctx, Some("Error"), Some(error.code), &error.message))?;
+    Ok(())
 }
 
 fn deny(ctx: &Ctx<'_>) -> Result<()> {
@@ -897,7 +1146,7 @@ fn options_from(reactor: &HostReactor, raw: String) -> std::result::Result<Optio
 }
 
 pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor) -> Result<()> {
-    host.set("hasQuic", true)?;
+    host.set("hasQuic", reactor.borrow().allow_host_workers())?;
     macro_rules! bind {
         ($name:literal, |$r:ident $(, $arg:ident : $ty:ty)*| -> $ret:ty $body:block) => {{
             let reactor = reactor.clone();
@@ -971,15 +1220,7 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
             throw_with_code(&ctx, Some("TypeError"), Some(error.code), &error.message)
         })?;
         let (op, out) = pending(&ctx, r)?;
-        submit(
-            r,
-            Cmd::Connect {
-                op,
-                address,
-                options: parsed,
-            },
-        )
-        .map_err(|error| throw_with_code(&ctx, Some("Error"), Some(error.code), &error.message))?;
+        submit_connect(r, &ctx, op, None, address, parsed)?;
         Ok(out)
     });
     bind!("quicConnectOn", |r,
@@ -995,16 +1236,7 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>, host: &Object<'js>, reactor: &Reactor
             throw_with_code(&ctx, Some("TypeError"), Some(error.code), &error.message)
         })?;
         let (op, out) = pending(&ctx, r)?;
-        submit(
-            r,
-            Cmd::ConnectOn {
-                op,
-                endpoint,
-                address,
-                options: parsed,
-            },
-        )
-        .map_err(|error| throw_with_code(&ctx, Some("Error"), Some(error.code), &error.message))?;
+        submit_connect(r, &ctx, op, Some(endpoint), address, parsed)?;
         Ok(out)
     });
     bind!("quicEvent", |r,
