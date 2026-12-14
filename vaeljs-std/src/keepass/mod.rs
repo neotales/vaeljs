@@ -15,12 +15,16 @@
 //!   caller passes an explicit preset.
 //! * The default read budget is tighter than `KdbxReadLimits::default()`; a
 //!   caller may only lower it.
-//! * `KdbxUuid::new_random`, `Group::new`, and `Entry::new` are never called.
-//!   Ids come from `getrandom`, and an entropy failure is `VAEL_KEEPASS_RANDOM`
-//!   instead of a panic.
-//! * A removed attachment is compacted out of `binary_pool` **and** the KDBX 3
-//!   `meta.legacy_binaries` fallback, because `KdbxFile::save` writes the pool
-//!   records and otherwise falls back to the stale legacy copies.
+//! * Locally created ids come from `getrandom` through `uuid::random`, and
+//!   an entropy failure there is `VAEL_KEEPASS_RANDOM` instead of a panic.
+//!   In neotales-keepass 0.1 `Entry::new` is the only public entry
+//!   constructor, so it is called and its id immediately replaced with a
+//!   locally drawn one. Note `Entry::new` itself first calls
+//!   `KdbxUuid::new_random()`, which can still panic on OS entropy failure
+//!   before the locally drawn replacement happens.
+//! * A removed attachment is compacted out of the single `binary_pool`
+//!   (0.1 keeps one pool across KDBX 3/4, with no legacy fallback vector),
+//!   so deleted bytes cannot reappear on save.
 //! * Vaults are zeroized on drop, including the off-thread save snapshot.
 
 mod credentials;

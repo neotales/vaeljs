@@ -71,19 +71,24 @@ impl TemplateOptions {
         &self,
         effective_max_source_length: usize,
     ) -> neotales_gotmpl::ParseOptions {
-        neotales_gotmpl::ParseOptions {
-            max_source_length: effective_max_source_length,
-            max_nesting_depth: self.max_nesting_depth,
-        }
+        // `ParseOptions` is `#[non_exhaustive]` in neotales-gotmpl 0.1, so
+        // build from the default and mutate the public fields instead of a
+        // struct literal.
+        let mut options = neotales_gotmpl::ParseOptions::default();
+        options.max_source_length = effective_max_source_length;
+        options.max_nesting_depth = self.max_nesting_depth;
+        options
     }
 
     pub(crate) fn to_render_options(&self) -> neotales_gotmpl::RenderOptions<'static> {
-        neotales_gotmpl::RenderOptions {
-            max_output_length: self.max_output_length,
-            max_iterations: self.max_iterations,
-            max_function_calls: self.max_function_calls,
-            max_nesting_depth: self.max_nesting_depth,
-            ..neotales_gotmpl::RenderOptions::default()
-        }
+        // Same construction rule as parse options. Starting from the 0.1
+        // default also picks up its new `max_live_value_bytes` ceiling,
+        // which VaelJS does not expose as its own option.
+        let mut options = neotales_gotmpl::RenderOptions::default();
+        options.max_output_length = self.max_output_length;
+        options.max_iterations = self.max_iterations;
+        options.max_function_calls = self.max_function_calls;
+        options.max_nesting_depth = self.max_nesting_depth;
+        options
     }
 }

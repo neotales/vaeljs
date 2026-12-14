@@ -412,8 +412,11 @@ declare module "vael:resilience" {
    * Observability event emitted to `options.onEvent` during `Pipeline`,
    * `CircuitBreaker`, or `Bulkhead` execution.
    *
-   * Note: `breaker_half_open` probe admission emits `kind: "rejected"` with
-   * `reason: "breaker_half_open"` (matching `neotales-resilience` 1:1).
+   * Note: breaker transitions emit `kind: "transition"` (matching
+   * `neotales-resilience` 1:1): `breaker_half_open` on probe admission, and
+   * `breaker_open` / `breaker_closed` when a settled call moves the breaker.
+   * A `hedge` launch likewise emits `kind: "transition"` with
+   * `reason: "hedge"`.
    *
    * Observer callbacks are wrapped in `try/catch`; observer throws never alter
    * resilience outcomes.
@@ -421,8 +424,8 @@ declare module "vael:resilience" {
    * @since 0.0.0-alpha.5
    */
   export interface ResilienceEvent {
-    /** Outcome kind associated with the event. @since 0.0.0-alpha.5 */
-    readonly kind: Outcome<unknown, unknown>["kind"];
+    /** Outcome kind associated with the event, or `"transition"` for breaker/hedge transitions. @since 0.0.0-alpha.5 */
+    readonly kind: Outcome<unknown, unknown>["kind"] | "transition";
     /** Attempt counter when the event occurred. @since 0.0.0-alpha.5 */
     readonly attempt: number;
     /** Specific lifecycle reason or transition tag. @since 0.0.0-alpha.5 */

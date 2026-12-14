@@ -1172,7 +1172,7 @@ fn rejects_non_erasable_typescript_with_exit_one_and_tsx_with_exit_two() {
     let ts_out = run(&[bad_ts.as_os_str()]);
     assert_eq!(ts_out.status.code(), Some(1), "stderr: {}", stderr(&ts_out));
     assert!(
-        stderr(&ts_out).contains("enum is not supported in strip-only mode"),
+        stderr(&ts_out).contains("Unsupported syntax"),
         "{}",
         stderr(&ts_out)
     );

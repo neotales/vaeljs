@@ -56,7 +56,7 @@ aes = { version = "=0.9.4", features = ["zeroize"] }
 subtle = "=2.6.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-socket2 = { version = "0.6.5", features = ["all"] }
+socket2 = { version = "0.6.7", features = ["all"] }
 # Sans-I/O QUIC state machine. `rustls-ring` replaces the default
 # `aws-lc-rs` backend, so the graph stays on the workspace's existing rustls
 # 0.23 `ring` provider with no `aws-lc-sys` C build and no `quinn-udp`.

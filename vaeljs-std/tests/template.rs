@@ -486,8 +486,8 @@ fn invalid_syntax_and_invalid_data_errors() {
 fn json_conversion_and_sprig_call_adapter() {
     assert_eq!(json_to_template_value(&json!(null)), Value::Null);
     assert_eq!(json_to_template_value(&json!(false)), Value::Bool(false));
-    assert_eq!(json_to_template_value(&json!(-7)), Value::Number(-7.0));
-    assert_eq!(json_to_template_value(&json!(42u64)), Value::Number(42.0));
+    assert_eq!(json_to_template_value(&json!(-7)), Value::Int(-7));
+    assert_eq!(json_to_template_value(&json!(42u64)), Value::Int(42));
     assert_eq!(json_to_template_value(&json!(3.25)), Value::Float(3.25));
     assert_eq!(
         json_to_template_value(&json!("neo")),
@@ -495,12 +495,12 @@ fn json_conversion_and_sprig_call_adapter() {
     );
     assert_eq!(
         json_to_template_value(&json!([1, "a"])),
-        Value::List(vec![Value::Number(1.0), Value::String("a".to_owned())])
+        Value::List(vec![Value::Int(1), Value::String("a".to_owned())])
     );
 
     // `takes_rendered_strings("upper")` is true: numbers are rendered to strings.
     assert_eq!(
-        sprig_call("upper", &[Value::Number(123.0)]).unwrap(),
+        sprig_call("upper", &[Value::Int(123)]).unwrap(),
         Value::String("123".to_owned())
     );
 
@@ -510,7 +510,7 @@ fn json_conversion_and_sprig_call_adapter() {
             "join",
             &[
                 Value::String("-".to_owned()),
-                Value::List(vec![Value::String("a".to_owned()), Value::Number(2.0)])
+                Value::List(vec![Value::String("a".to_owned()), Value::Int(2)])
             ]
         )
         .unwrap(),
@@ -529,8 +529,8 @@ fn json_conversion_and_sprig_call_adapter() {
     assert!(matches!(nested, Value::Map(_)));
 
     assert_eq!(
-        sprig_call("toString", &[Value::Number(f64::NAN)]).unwrap(),
-        Value::String(Value::Number(f64::NAN).render())
+        sprig_call("toString", &[Value::Uint(u64::MAX)]).unwrap(),
+        Value::String(Value::Uint(u64::MAX).render())
     );
     assert_eq!(
         sprig_call("toString", &[Value::Float(f64::NAN)]).unwrap(),
@@ -1778,7 +1778,8 @@ fn rejects_sprig_string_and_regex_allocation_dos_with_limit_exceeded() {
         render(backref_bomb, &json!({}), &sandbox_opts),
         Err(TemplateError::LimitExceeded(_))
     ));
-    let big_doc = "ab12cd ".repeat(14_000);
+    // Sized under neotales-sprig 0.1's hard 300k regex-work ceiling.
+    let big_doc = "ab12cd ".repeat(2_000);
     let ok_regex = render(
         r#"{{ regexReplaceAll "([0-9]+)" "[$1]" .doc }}"#,
         &json!({ "doc": big_doc }),
@@ -1969,20 +1970,36 @@ fn rejects_regex_capture_oom_trimall_non_finite_floats_pretty_json_and_variadic_
 fn rejects_non_finite_floats_pretty_json_expansion_and_variadic_budgets() {
     let sandbox_opts = sandbox_template_options();
 
-    // 3. Non-finite floats (1e500 -> +inf) must fail with LimitExceeded across sequence/indent helpers.
+    // 3. Non-finite floats must never reach the sequence/indent helpers.
+    // neotales-gotmpl 0.1 rejects out-of-range numeric literals at parse
+    // time; a non-finite value produced at runtime (`fromJson "1e500"`)
+    // still fails with LimitExceeded through the local coercion guards.
     for tmpl in [
         "{{ until 1e500 }}",
         "{{ seq 1e500 }}",
         "{{ untilStep 0 1e500 1 }}",
-        r#"{{ until (fromJson "1e500") }}"#,
         r#"{{ indent 1e500 "a" }}"#,
     ] {
         let err = render(tmpl, &json!({}), &sandbox_opts).unwrap_err();
         assert!(
-            matches!(err, TemplateError::LimitExceeded(_)),
-            "{tmpl}: expected LimitExceeded, got {err:?}"
+            matches!(err, TemplateError::Parse(_)),
+            "{tmpl}: expected Parse, got {err:?}"
         );
     }
+    // neotales-sprig 0.1 `fromJson` rejects out-of-range numbers and
+    // returns "" (its documented invalid-JSON result), which `until`
+    // then rejects as a non-integer: still fail-closed, never a huge
+    // allocation, but surfaced as a render error rather than a limit.
+    let err = render(
+        r#"{{ until (fromJson "1e500") }}"#,
+        &json!({}),
+        &sandbox_opts,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, TemplateError::Render(_)),
+        "fromJson 1e500: expected Render, got {err:?}"
+    );
 
     // 4. toPrettyJson / mustToPrettyJson pre-bounds indentation expansion past max_output_length.
     let mut nested = json!(vec!["a".repeat(85); 9_000]);
@@ -2021,4 +2038,33 @@ fn rejects_non_finite_floats_pretty_json_expansion_and_variadic_budgets() {
             "{tmpl}: expected LimitExceeded, got {err:?}"
         );
     }
+}
+
+#[test]
+fn regex_counts_out_of_i64_range_are_rejected_not_saturated() {
+    let opts = TemplateOptions::default();
+    for tmpl in [
+        r#"{{ regexFindAll "a" "aaa" 1e30 }}"#,
+        r#"{{ regexFindAll "a" "aaa" "18446744073709551615" }}"#,
+        r#"{{ regexFindAll "a" "aaa" "1e30" }}"#,
+        r#"{{ regexSplit "a" "aaa" 1e30 }}"#,
+    ] {
+        let err = render(tmpl, &json!({}), &opts).unwrap_err();
+        let text = format!("{err} {err:?}");
+        assert!(
+            text.contains("match count out of range")
+                || text.contains("LimitExceeded")
+                || text.contains("out of range"),
+            "{tmpl}: expected out-of-range error, got {err:?}"
+        );
+    }
+    // In-range counts still work, including float strings and truncation.
+    assert_eq!(
+        render(r#"{{ regexFindAll "a" "aaa" 2 }}"#, &json!({}), &opts).unwrap(),
+        "[a a]"
+    );
+    assert_eq!(
+        render(r#"{{ regexFindAll "a" "aaa" "2.9" }}"#, &json!({}), &opts).unwrap(),
+        "[a a]"
+    );
 }

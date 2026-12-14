@@ -164,7 +164,7 @@ All module features are opt-in (`default = []`):
 
 * **Synchronous only:** Every API blocks the calling thread. Async JS wrappers (`Promise` scheduling, Tokio I/O, Hyper server loops) live in the runtime crates (`vaeljs-core` / `vaeljs-lite-core`), not here.
 * **Compile-time surface selection, not a sandbox:** Cargo features are additive across the dependency graph and select which backends are compiled in; runtime permission enforcement belongs to the host runtime.
-* **Targeted `unsafe`:** The crate root uses `#![deny(unsafe_code)]`; `archive`, `crypto`, `darwin`, `darwin-plist`, `dotenv`, `env`, `fetch`, `freebsd`, `html`, `http`, `platform-facades`, `ssh`, `template`, and `win32-pe` use `#![forbid(unsafe_code)]`, while `exec`, `fs`, `linux`, `os`, `unix`, and `win32` contain audited platform-specific FFI.
+* **Targeted `unsafe`:** The crate root uses `#![deny(unsafe_code)]`; `archive`, `crypto`, `darwin`, `darwin-plist`, `dotenv`, `fetch`, `freebsd`, `html`, `http`, `platform-facades`, `ssh`, `template`, and `win32-pe` use `#[forbid(unsafe_code)]`, while `exec`, `fs`, `linux`, `os`, `unix`, and `win32` contain audited platform-specific FFI. The `env` module is the narrow exception on native targets: only `env::process::{set, remove}` carry `#[allow(unsafe_code)]` for POSIX/native `std::env::{set_var, remove_var}`, under a documented single-threaded / no-concurrent-process-env-access precondition; on `wasm32` those writers are compiled out and `env` restores `#[forbid(unsafe_code)]`.
 
 ## Verification
 

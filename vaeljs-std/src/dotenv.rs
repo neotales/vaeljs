@@ -29,11 +29,15 @@ pub struct DotenvSpan {
 
 impl From<Span> for DotenvSpan {
     fn from(span: Span) -> Self {
+        // neotales-dotenv 0.1 renamed `line`/`column` to
+        // `start_line`/`start_column` and widened the fields to `usize`
+        // (saturating at `u32::MAX`); the public `DotenvSpan` shape is
+        // unchanged, so narrow with saturation.
         Self {
-            line: span.line,
-            column: span.column,
-            end_line: span.end_line,
-            end_column: span.end_column,
+            line: u32::try_from(span.start_line).unwrap_or(u32::MAX),
+            column: u32::try_from(span.start_column).unwrap_or(u32::MAX),
+            end_line: u32::try_from(span.end_line).unwrap_or(u32::MAX),
+            end_column: u32::try_from(span.end_column).unwrap_or(u32::MAX),
         }
     }
 }
@@ -66,11 +70,14 @@ impl DotenvQuoteStyle {
 
 impl From<QuoteStyle> for DotenvQuoteStyle {
     fn from(q: QuoteStyle) -> Self {
+        // `QuoteStyle` is `#[non_exhaustive]` in neotales-dotenv 0.1; any
+        // future style degrades to `Unquoted` rather than failing to compile.
         match q {
             QuoteStyle::Unquoted => Self::Unquoted,
             QuoteStyle::Single => Self::Single,
             QuoteStyle::Double => Self::Double,
             QuoteStyle::Raw => Self::Raw,
+            _ => Self::Unquoted,
         }
     }
 }
@@ -116,32 +123,34 @@ pub enum DotenvNode {
     },
 }
 
-impl From<&Node> for DotenvNode {
-    fn from(node: &Node) -> Self {
+impl From<Node<'_>> for DotenvNode {
+    fn from(node: Node<'_>) -> Self {
+        // neotales-dotenv 0.1 nodes are borrowed views (`Node<'a>`) with
+        // accessor-only `Assignment` fields; `Invalid` now carries a
+        // `ParseDiagnostic` whose `kind` renders the same message text the
+        // alpha stored inline. `Node` is `#[non_exhaustive]`, so future
+        // variants degrade to a blank node carrying the node span.
         match node {
-            Node::Blank { span } => Self::Blank {
-                span: (*span).into(),
-            },
+            Node::Blank { span } => Self::Blank { span: span.into() },
             Node::Comment { text, span } => Self::Comment {
-                text: text.clone(),
-                span: (*span).into(),
+                text: text.to_owned(),
+                span: span.into(),
             },
             Node::Assignment(a) => Self::Assignment {
-                exported: a.exported,
-                key: a.key.clone(),
-                value: a.value.clone(),
-                quote: a.quote.into(),
-                inline_comment: a.inline_comment.clone(),
-                span: a.span.into(),
+                exported: a.exported(),
+                key: a.key().to_owned(),
+                value: a.value().to_owned(),
+                quote: a.quote().into(),
+                inline_comment: a.inline_comment().map(str::to_owned),
+                span: a.span().into(),
             },
-            Node::Invalid {
-                text,
-                message,
-                span,
-            } => Self::Invalid {
-                text: text.clone(),
-                message: message.clone(),
-                span: (*span).into(),
+            Node::Invalid(diagnostic) => Self::Invalid {
+                text: diagnostic.source().to_owned(),
+                message: diagnostic.kind().to_string(),
+                span: diagnostic.span().into(),
+            },
+            other => Self::Blank {
+                span: other.span().into(),
             },
         }
     }
@@ -178,7 +187,7 @@ impl DotenvDocument {
         let parsed = neotales_dotenv::parse(content);
         Self {
             original_source: content.to_owned(),
-            nodes: parsed.nodes().iter().map(DotenvNode::from).collect(),
+            nodes: parsed.nodes().map(DotenvNode::from).collect(),
             trailing_newline: content.ends_with('\n'),
         }
     }

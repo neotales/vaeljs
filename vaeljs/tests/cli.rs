@@ -1593,10 +1593,7 @@ fn reports_an_unsupported_typescript_construct_and_exits_1() {
     let message = stderr(&output);
     assert!(message.contains("cannot compile"), "{message}");
     assert!(message.contains("enum.ts"), "{message}");
-    assert!(
-        message.contains("enum is not supported in strip-only mode"),
-        "{message}"
-    );
+    assert!(message.contains("Unsupported syntax"), "{message}");
 }
 
 #[test]
@@ -1678,10 +1675,7 @@ fn reports_a_typescript_import_that_cannot_be_stripped_and_exits_1() {
     assert_eq!(output.status.code(), Some(1));
     let message = stderr(&output);
     assert!(message.contains("bad.ts"), "{message}");
-    assert!(
-        message.contains("enum is not supported in strip-only mode"),
-        "{message}"
-    );
+    assert!(message.contains("Unsupported syntax"), "{message}");
 }
 
 #[test]

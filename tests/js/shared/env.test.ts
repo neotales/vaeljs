@@ -383,22 +383,22 @@ test("EnvDiff renders escaped changes for every supported shell", () => {
 
     const bash = diff.render("bash");
     assert.ok(bash.includes("export APP_ENV='a'\"'\"'$(unsafe)'"));
-    assert.ok(bash.includes("unset OLD_VAR"));
+    assert.ok(bash.includes("unset -v OLD_VAR"));
 
     assert.strictEquals(diff.render("sh"), bash);
     assert.strictEquals(diff.render("zsh"), bash);
 
     const fish = diff.render("fish");
     assert.ok(fish.includes("set -gx APP_ENV"));
-    assert.ok(fish.includes("set -e OLD_VAR"));
+    assert.ok(fish.includes("set -eg OLD_VAR"));
 
     const pwsh = diff.render("pwsh");
     assert.ok(pwsh.includes("$env:APP_ENV = 'a''$(unsafe)'"));
     assert.strictEquals(diff.render("powershell"), pwsh);
 
     const nu = diff.render("nushell");
-    assert.ok(nu.includes("$env.APP_ENV = 'a''$(unsafe)'"));
-    assert.ok(nu.includes("hide-env OLD_VAR"));
+    assert.ok(nu.includes(`$env.APP_ENV = "a'$(unsafe)"`));
+    assert.ok(nu.includes("hide-env --ignore-errors OLD_VAR"));
     assert.strictEquals(diff.render("nu"), nu);
 
     assert.throws(() => new EnvDiff().set("1BAD", "v"), Error);

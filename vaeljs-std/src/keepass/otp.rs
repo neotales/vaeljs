@@ -333,24 +333,24 @@ pub fn encode_base32(bytes: &[u8]) -> String {
 /// URI is not echoed.
 pub fn parse_otp_uri(uri: &str) -> Result<OtpConfig, KeePassError> {
     let parsed = OtpUri::parse(uri).map_err(KeePassError::from_kdbx)?;
-    let secret_length = OtpSecret::from_base32(&parsed.secret)
-        .map_err(KeePassError::from_kdbx)?
-        .len();
+    // `OtpUri` fields are encapsulated in neotales-keepass 0.1; use the
+    // accessor methods. The secret is already decoded at parse time.
+    let secret_length = parsed.secret().len();
     Ok(OtpConfig {
-        kind: match parsed.kind {
+        kind: match parsed.kind() {
             OtpKind::Totp => "totp",
             OtpKind::Hotp => "hotp",
         },
-        account: parsed.account.clone(),
-        issuer: parsed.issuer.clone(),
-        algorithm: algorithm_name(parsed.algorithm),
-        digits: digits_count(parsed.digits),
-        encoder: match parsed.encoder {
+        account: parsed.account().to_owned(),
+        issuer: parsed.issuer().map(str::to_owned),
+        algorithm: algorithm_name(parsed.algorithm()),
+        digits: digits_count(parsed.digits()),
+        encoder: match parsed.encoder() {
             OtpEncoder::Standard => "standard",
             OtpEncoder::Steam => "steam",
         },
-        period: parsed.period,
-        counter: parsed.counter,
+        period: parsed.period(),
+        counter: parsed.counter(),
         secret_length,
     })
 }
@@ -375,10 +375,14 @@ pub fn totp(params: &TotpParams, timestamp: u64) -> Result<String, KeePassError>
         ));
     }
     let secret = decode_secret(&params.secret)?;
+    // 0.1 generation is fallible (empty secret / digit validation) and
+    // returns a redacted `SecretString`.
     if params.encoder == OtpEncoderOption::Steam {
-        return Ok(Totp::generate_steam(secret.expose(), timestamp));
+        return Totp::generate_steam(secret.expose(), timestamp)
+            .map(|code| code.as_str().to_owned())
+            .map_err(KeePassError::from_kdbx);
     }
-    Ok(Totp::generate(
+    Totp::generate(
         &TotpParameters {
             secret: secret.expose(),
             algorithm: params.algorithm.to_crate(),
@@ -386,7 +390,9 @@ pub fn totp(params: &TotpParams, timestamp: u64) -> Result<String, KeePassError>
             period: params.period,
         },
         timestamp,
-    ))
+    )
+    .map(|code| code.as_str().to_owned())
+    .map_err(KeePassError::from_kdbx)
 }
 
 /// Generates an HOTP code without incrementing a counter.
@@ -396,12 +402,14 @@ pub fn totp(params: &TotpParams, timestamp: u64) -> Result<String, KeePassError>
 /// Returns `VAEL_KEEPASS_MALFORMED` for a bad secret.
 pub fn hotp(params: &HotpParams) -> Result<String, KeePassError> {
     let secret = decode_secret(&params.secret)?;
-    Ok(Hotp::generate(&HotpParameters {
+    Hotp::generate(&HotpParameters {
         secret: secret.expose(),
         algorithm: params.algorithm.to_crate(),
         digits: params.digits.to_crate(),
         counter: params.counter,
-    }))
+    })
+    .map(|code| code.as_str().to_owned())
+    .map_err(KeePassError::from_kdbx)
 }
 
 /// Verifies a TOTP code in a past/future window.
@@ -434,13 +442,14 @@ pub fn verify_totp(
         let start = (timestamp / step).saturating_sub(window);
         let end = (timestamp / step).saturating_add(window);
         return Ok((start..=end).any(|counter| {
-            constant_time_eq(
-                code.as_bytes(),
-                Totp::generate_steam(secret.expose(), counter.saturating_mul(step)).as_bytes(),
-            )
+            Totp::generate_steam(secret.expose(), counter.saturating_mul(step))
+                .map(|generated| constant_time_eq(code.as_bytes(), generated.as_str().as_bytes()))
+                .unwrap_or(false)
         }));
     }
-    Ok(Totp::verify(
+    // 0.1 verify returns the matched step (`Option<i64>`) and rejects
+    // short secrets / oversized windows with an error instead of `false`.
+    Totp::verify(
         code,
         &TotpParameters {
             secret: secret.expose(),
@@ -450,7 +459,9 @@ pub fn verify_totp(
         },
         timestamp,
         window,
-    ))
+    )
+    .map(|matched| matched.is_some())
+    .map_err(KeePassError::from_kdbx)
 }
 
 /// Verifies an HOTP code within a forward lookahead.
@@ -460,7 +471,9 @@ pub fn verify_totp(
 /// Returns `VAEL_KEEPASS_MALFORMED` for a bad secret.
 pub fn verify_hotp(code: &str, params: &HotpParams, lookahead: u64) -> Result<bool, KeePassError> {
     let secret = decode_secret(&params.secret)?;
-    Ok(Hotp::verify(
+    // 0.1 verify returns the matched counter (`Option<u64>`); see the
+    // TOTP note above.
+    Hotp::verify(
         code,
         &HotpParameters {
             secret: secret.expose(),
@@ -469,7 +482,9 @@ pub fn verify_hotp(code: &str, params: &HotpParams, lookahead: u64) -> Result<bo
             counter: params.counter,
         },
         lookahead,
-    ))
+    )
+    .map(|matched| matched.is_some())
+    .map_err(KeePassError::from_kdbx)
 }
 
 /// Reads an entry's OTP configuration with KeePassXC and KeePass 2.x fallback.
@@ -493,8 +508,15 @@ pub fn read_entry_otp(entry: &neotales_keepass::Entry) -> Result<OtpUri, KeePass
 }
 
 /// Writes a parsed OTP URI into an entry.
-pub fn write_otp(entry: &mut neotales_keepass::Entry, uri: &OtpUri) {
-    KeePassXcOtp::write(entry, uri);
+///
+/// # Errors
+///
+/// Returns `VAEL_KEEPASS_MALFORMED` when the serialized URI exceeds the
+/// crate's length limit, and `VAEL_KEEPASS_RANDOM` when memory protection
+/// cannot draw entropy (neotales-keepass 0.1 made this write fallible; the
+/// crate validates before mutating the entry).
+pub fn write_otp(entry: &mut neotales_keepass::Entry, uri: &OtpUri) -> Result<(), KeePassError> {
+    KeePassXcOtp::write(entry, uri).map_err(KeePassError::from_kdbx)
 }
 
 /// Builds an OTP URI from structured parameters without returning the URI.
@@ -508,9 +530,13 @@ pub fn uri_from_params(params: OtpUriParams<'_>) -> Result<OtpUri, KeePassError>
 
 /// Removes every OTP field from an entry and reports whether any existed.
 pub fn remove_otp_fields(entry: &mut neotales_keepass::Entry) -> bool {
-    let before = entry.fields.len();
-    entry.fields.retain(|field| !is_otp_field(&field.key));
-    before != entry.fields.len()
+    // Entry fields are encapsulated in neotales-keepass 0.1; remove by key
+    // through `Entry::remove_field`, preserving the remaining order.
+    let mut removed = false;
+    for key in OTP_FIELD_KEYS {
+        removed |= entry.remove_field(key).is_some();
+    }
+    removed
 }
 
 /// Returns whether fallback OTP reading would find a field.

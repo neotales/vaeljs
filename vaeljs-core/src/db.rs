@@ -151,6 +151,7 @@ pub(crate) const fn provider_kind_str(kind: ProviderErrorKind) -> &'static str {
         ProviderErrorKind::Null => "Null",
         ProviderErrorKind::Overflow => "Overflow",
         ProviderErrorKind::WrongType => "WrongType",
+        _ => "Unknown",
     }
 }
 
@@ -170,6 +171,7 @@ const fn reason_str(reason: InvalidArgumentReason) -> &'static str {
         InvalidArgumentReason::ExpressionTooDeep => "ExpressionTooDeep",
         InvalidArgumentReason::EmptyProjection => "EmptyProjection",
         InvalidArgumentReason::EmptyListParameter => "EmptyListParameter",
+        _ => "Unknown",
     }
 }
 
@@ -179,6 +181,7 @@ const fn constraint_kind_str(kind: ConstraintKind) -> &'static str {
         ConstraintKind::ForeignKey => "ForeignKey",
         ConstraintKind::NotNull => "NotNull",
         ConstraintKind::Check => "Check",
+        _ => "Unknown",
     }
 }
 
@@ -190,6 +193,7 @@ const fn provider_dialect_str(dialect: ProviderDialect) -> &'static str {
         ProviderDialect::MariaDb => "mariadb",
         ProviderDialect::Mssql => "mssql",
         ProviderDialect::ClickHouse => "clickhouse",
+        _ => "unknown",
     }
 }
 
@@ -1708,6 +1712,9 @@ fn value_to_v8<'s>(
             }
             parsed
         }
+        // `Value` is `#[non_exhaustive]` in neotales-dbapi 0.1; future
+        // variants have no JS representation yet.
+        _ => None,
     }
 }
 

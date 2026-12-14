@@ -105,9 +105,11 @@ fn outcome_kind_str(kind: OutcomeKind) -> &'static str {
     match kind {
         OutcomeKind::Success => "success",
         OutcomeKind::Failure => "failure",
+        OutcomeKind::Transition => "transition",
         OutcomeKind::Cancelled => "cancelled",
         OutcomeKind::TimedOut => "timed_out",
         OutcomeKind::Rejected => "rejected",
+        _ => "unknown",
     }
 }
 
@@ -128,6 +130,8 @@ fn reason_str(reason: Reason) -> &'static str {
         Reason::Retry => "retry",
         Reason::Hedge => "hedge",
         Reason::Fallback => "fallback",
+        Reason::PolicyDepthExceeded => "policy_depth_exceeded",
+        _ => "unknown",
     }
 }
 
@@ -169,10 +173,7 @@ fn delay_sequences_match_neotales_retry() {
     let mut rust_exp = Vec::new();
     let exp_policy = RetryPolicy::new(
         9,
-        Delay::Exponential {
-            base: Duration::from_millis(10),
-            max: Duration::from_millis(100),
-        },
+        Delay::exponential(Duration::from_millis(10), Duration::from_millis(100)),
     )
     .unwrap();
     let _ = exp_policy.run_with_sleeper(
@@ -185,10 +186,7 @@ fn delay_sequences_match_neotales_retry() {
     let mut rust_jitter_zero = Vec::new();
     let jitter_policy = RetryPolicy::new(
         9,
-        Delay::JitteredExponential {
-            base: Duration::from_millis(15),
-            max: Duration::from_millis(200),
-        },
+        Delay::decorrelated_jitter(Duration::from_millis(15), Duration::from_millis(200)),
     )
     .unwrap();
     let _ = jitter_policy.run_with_sleeper(
@@ -1309,14 +1307,15 @@ return {
     assert_eq!(raw_js["zeroSleeps"].as_u64(), Some(0));
     assert_eq!(raw_js["zeroErr"].as_str(), Some("fail"));
 
-    // Both Rust wall-clock and JS deterministic ManualClock sleep once (0 -> 130 >= 120)
-    // and stop before starting attempt 2.
+    // neotales-retry 0.1 gates the wait itself: a 130ms wait does not fit
+    // a 120ms budget (elapsed + wait < budget), so neither side sleeps or
+    // starts attempt 2. The JS implementation mirrors the fits gate.
     assert_eq!(rust_bounded_attempts, 1);
-    assert_eq!(rust_bounded_sleeps, 1);
+    assert_eq!(rust_bounded_sleeps, 0);
     assert_eq!(rust_bounded_err, "fail");
     assert_eq!(raw_js["boundedAttempts"].as_u64(), Some(1));
-    assert_eq!(raw_js["boundedSleeps"].as_u64(), Some(1));
-    assert_eq!(raw_js["clockMs"].as_u64(), Some(130));
+    assert_eq!(raw_js["boundedSleeps"].as_u64(), Some(0));
+    assert_eq!(raw_js["clockMs"].as_u64(), Some(0));
     assert_eq!(raw_js["boundedErr"].as_str(), Some("fail"));
 }
 

@@ -178,35 +178,27 @@ if (missing !== undefined) throw new Error("the cast added a value");
 fn rejects_typescript_that_needs_a_transform() {
     let dir = tempfile::tempdir().expect("temp dir");
     let cases = [
-        (
-            "enum.ts",
-            "enum Color { Red }\n",
-            "enum is not supported in strip-only mode",
-        ),
+        ("enum.ts", "enum Color { Red }\n", "Unsupported syntax"),
         (
             "namespace.ts",
             "namespace N { export const x = 1; }\n",
-            "namespace declaration is not supported",
+            "Unsupported syntax",
         ),
         (
             "parameter.ts",
             "class A { constructor(private x: number) {} }\n",
-            "parameter property is not supported",
+            "Unsupported syntax",
         ),
         (
             "equals.ts",
             "import value = require(\"./value.js\");\n",
-            "import equals declaration is not supported",
+            "Unsupported syntax",
         ),
-        (
-            "assignment.ts",
-            "export = 1;\n",
-            "export assignment is not supported",
-        ),
+        ("assignment.ts", "export = 1;\n", "Unsupported syntax"),
         (
             "angle.ts",
             "const value = <number>1;\n",
-            "angle-bracket syntax",
+            "Unsupported syntax",
         ),
         (
             "decorator.ts",
@@ -539,10 +531,7 @@ fn an_imported_typescript_error_names_the_module() {
     let message = error.to_string();
 
     assert!(message.contains("bad.ts"), "{message}");
-    assert!(
-        message.contains("enum is not supported in strip-only mode"),
-        "{message}"
-    );
+    assert!(message.contains("Unsupported syntax"), "{message}");
     let error = runtime
         .run_file(&valid)
         .expect_err("a failed import must consume the runtime");
@@ -3781,7 +3770,7 @@ test("vjs test", () => {
         .run_file(&non_erasable)
         .expect_err("non-erasable .vts must fail");
     assert!(
-        matches!(err, Error::TypeScript { ref reason, .. } if reason.contains("enum is not supported")),
+        matches!(err, Error::TypeScript { ref reason, .. } if reason.contains("Unsupported syntax")),
         "{err:?}"
     );
 

@@ -1357,7 +1357,16 @@ fn shared_tls_config() -> Arc<rustls::ClientConfig> {
         let root_store = rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
-        let mut cfg = rustls::ClientConfig::builder()
+        // `ClientConfig::builder_with_provider` below is not deprecated;
+        // spell the ring provider explicitly, as the other VaelJS TLS
+        // configs do. (`ring::default_provider` itself is deprecated since
+        // rustls 0.23.48 for lacking post-quantum support, hence the
+        // narrowly scoped allow on this line only.)
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("ring provider supports the safe default protocol versions")
             .with_root_certificates(root_store)
             .with_no_client_auth();
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];

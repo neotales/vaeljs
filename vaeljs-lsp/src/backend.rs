@@ -13,7 +13,7 @@ use std::time::SystemTime;
 
 use deno_ast::diagnostics::Diagnostic as _;
 use deno_ast::swc::ast::{
-    BlockStmtOrExpr, Callee, Decl, ExportSpecifier, Expr, ImportSpecifier, Lit, ModuleDecl,
+    ArrowFunctionBody, Callee, Decl, ExportSpecifier, Expr, ImportSpecifier, Lit, ModuleDecl,
     ModuleExportName, Stmt, VarDeclOrExpr,
 };
 use deno_ast::{MediaType, ParseParams, SourceRangedForSpanned, StartSourcePos, parse_module};
@@ -2622,7 +2622,9 @@ fn collect_dynamic_imports_in_expr(
             }
         }
         Expr::Arrow(a) => match &*a.body {
-            BlockStmtOrExpr::BlockStmt(b) => {
+            // deno_ast 0.54 renamed `BlockStmtOrExpr::BlockStmt` to
+            // `ArrowFunctionBody::FunctionBody` (same `stmts` payload).
+            ArrowFunctionBody::FunctionBody(b) => {
                 collect_dynamic_imports_in_stmts(
                     &b.stmts,
                     bom_offset,
@@ -2632,7 +2634,7 @@ fn collect_dynamic_imports_in_expr(
                     out,
                 );
             }
-            BlockStmtOrExpr::Expr(e) => {
+            ArrowFunctionBody::Expr(e) => {
                 collect_dynamic_imports_in_expr(e, bom_offset, text, line_index, depth + 1, out);
             }
         },

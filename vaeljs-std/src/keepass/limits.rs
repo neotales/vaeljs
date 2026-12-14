@@ -2,8 +2,11 @@
 //!
 //! Two profiles are exposed. `standard` is the default and is deliberately
 //! tighter than the crate's library baseline. `trusted` is the crate's
-//! `KdbxReadLimits::default()` ceiling. A caller may only lower a profile;
-//! every field that raises a ceiling is `VAEL_KEEPASS_INVALID`.
+//! `KdbxReadLimits::default()` ceiling. Both profiles enable
+//! `allow_kdbx3`: neotales-keepass 0.1 refuses legacy KDBX 3 vaults by
+//! default, and reading them was the pre-0.1 behavior VaelJS preserves. A
+//! caller may only lower a profile; every field that raises a ceiling is
+//! `VAEL_KEEPASS_INVALID`.
 
 use neotales_keepass::KdbxReadLimits;
 
@@ -14,7 +17,8 @@ use super::error::{KeePassError, KeePassErrorCode};
 pub enum KeePassLimitsProfile {
     /// Tightened default for ordinary local vaults.
     Standard,
-    /// The crate's trusted-local ceiling (`KdbxReadLimits::default()`).
+    /// The crate's trusted-local ceiling (`KdbxReadLimits::default()`, plus
+    /// legacy KDBX 3 reading; see the module docs).
     Trusted,
 }
 
@@ -101,8 +105,18 @@ impl Limits {
                 max_block_bytes: 1024 * 1024,
                 max_xml_chars: 32 * 1024 * 1024,
                 max_xml_depth: 64,
+                // Fields added by neotales-keepass 0.1, tightened like the
+                // rest of the standard profile (defaults are 500_000 nodes,
+                // 64 attributes, 32 MiB per record, 16 MiB of custom icons,
+                // and 1_024 public-custom-data entries).
+                max_xml_nodes: 250_000,
+                max_xml_attributes_per_element: 32,
                 max_binary_bytes: 32 * 1024 * 1024,
+                max_binary_record_bytes: 16 * 1024 * 1024,
                 max_binary_records: 4096,
+                max_custom_icons_bytes: 8 * 1024 * 1024,
+                max_public_custom_data_entries: 512,
+                allow_kdbx3: true,
             },
             max_entries: 100_000,
         }
@@ -112,7 +126,7 @@ impl Limits {
     #[must_use]
     pub fn trusted() -> Self {
         Self {
-            read: KdbxReadLimits::default(),
+            read: KdbxReadLimits::default().with_kdbx3(true),
             max_entries: 1_000_000,
         }
     }
@@ -203,6 +217,15 @@ impl Limits {
             &mut limits.read.max_binary_bytes,
             self.read.max_binary_bytes,
         )?;
+        // `max_binary_record_bytes` is not exposed in `KeePassLimits`, and
+        // `KdbxReadLimits::validate()` rejects a per-record cap above the
+        // pool cap. Clamp it so lowering `maxBinaryBytes` below the
+        // profile's per-record cap (16 MiB standard / 32 MiB trusted) stays
+        // valid instead of failing validation.
+        limits.read.max_binary_record_bytes = limits
+            .read
+            .max_binary_record_bytes
+            .min(usize::try_from(limits.read.max_binary_bytes).unwrap_or(usize::MAX));
         lower_usize(
             "limits.maxBinaryRecords",
             overrides.max_binary_records,

@@ -210,13 +210,20 @@ impl StdEnvError {
 
 impl From<EnvError> for StdEnvError {
     fn from(err: EnvError) -> Self {
+        // `neotales-env` 0.1 `EnvError` is `#[non_exhaustive]` with redacted
+        // `Display` text and a `Syntax { reason }` payload (no caller text).
+        // New variants (`InvalidPathEntry`, `NushellKeyCollision`, `NonUnicode`,
+        // `LimitExceeded`) have no `StdEnvError` counterpart; they surface as
+        // `InvalidOption` carrying the crate's redacted message.
+        let fallback = err.to_string();
         match err {
             EnvError::InvalidKey { key } => Self::InvalidKey { key },
-            EnvError::Syntax { message } => Self::Syntax { message },
+            EnvError::Syntax { .. } => Self::Syntax { message: fallback },
             EnvError::Required { message } => Self::Required { message },
             EnvError::SetFailed { key, message } => Self::SetFailed { key, message },
             EnvError::CommandFailed { message } => Self::CommandSpawn { reason: message },
             EnvError::NulValue => Self::NulValue,
+            _ => Self::InvalidOption { message: fallback },
         }
     }
 }
@@ -275,9 +282,13 @@ pub fn join_path_platform(entries: &[String], platform: Platform) -> Result<Stri
 }
 
 fn entries_equal(platform: Platform, left: &str, right: &str) -> bool {
-    match platform {
-        Platform::Unix => left == right,
-        Platform::Windows => left.eq_ignore_ascii_case(right),
+    // `Platform` is `#[non_exhaustive]` in neotales-env 0.1: only Windows
+    // gets case-insensitive comparison; any future variant falls back to
+    // exact text like Unix.
+    if matches!(platform, Platform::Windows) {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left == right
     }
 }
 
@@ -376,13 +387,13 @@ impl MemoryEnvStore {
         if !queryable(key) {
             return None;
         }
-        match self.platform {
-            Platform::Unix => self.vars.get(key).cloned(),
-            Platform::Windows => self
-                .vars
+        if matches!(self.platform, Platform::Windows) {
+            self.vars
                 .iter()
                 .find(|(k, _)| keys_equal(self.platform, k, key))
-                .map(|(_, v)| v.clone()),
+                .map(|(_, v)| v.clone())
+        } else {
+            self.vars.get(key).cloned()
         }
     }
 
@@ -396,21 +407,18 @@ impl MemoryEnvStore {
     pub fn set(&mut self, key: &str, value: &str) -> Result<(), StdEnvError> {
         validate_key(key)?;
         validate_value(value)?;
-        match self.platform {
-            Platform::Unix => {
+        if matches!(self.platform, Platform::Windows) {
+            if let Some((_, existing_val)) = self
+                .vars
+                .iter_mut()
+                .find(|(k, _)| keys_equal(self.platform, k, key))
+            {
+                value.clone_into(existing_val);
+            } else {
                 self.vars.insert(key.to_owned(), value.to_owned());
             }
-            Platform::Windows => {
-                if let Some((_, existing_val)) = self
-                    .vars
-                    .iter_mut()
-                    .find(|(k, _)| keys_equal(self.platform, k, key))
-                {
-                    value.clone_into(existing_val);
-                } else {
-                    self.vars.insert(key.to_owned(), value.to_owned());
-                }
-            }
+        } else {
+            self.vars.insert(key.to_owned(), value.to_owned());
         }
         Ok(())
     }
@@ -418,20 +426,17 @@ impl MemoryEnvStore {
     /// Removes `key` from this store after validating key name.
     pub fn remove(&mut self, key: &str) -> Result<(), StdEnvError> {
         validate_key(key)?;
-        match self.platform {
-            Platform::Unix => {
-                self.vars.shift_remove(key);
+        if matches!(self.platform, Platform::Windows) {
+            if let Some(actual) = self
+                .vars
+                .keys()
+                .find(|k| keys_equal(self.platform, k, key))
+                .cloned()
+            {
+                self.vars.shift_remove(&actual);
             }
-            Platform::Windows => {
-                if let Some(actual) = self
-                    .vars
-                    .keys()
-                    .find(|k| keys_equal(self.platform, k, key))
-                    .cloned()
-                {
-                    self.vars.shift_remove(&actual);
-                }
-            }
+        } else {
+            self.vars.shift_remove(key);
         }
         Ok(())
     }
@@ -624,19 +629,17 @@ fn convenience_home(
     mut get: impl FnMut(&str) -> Option<String>,
     platform: Platform,
 ) -> Option<String> {
-    match platform {
-        Platform::Windows => {
-            if let Some(profile) = non_empty(get("USERPROFILE")) {
-                return Some(profile);
-            }
-            if let (Some(drive), Some(path)) =
-                (non_empty(get("HOMEDRIVE")), non_empty(get("HOMEPATH")))
-            {
-                return Some(format!("{drive}{path}"));
-            }
-            non_empty(get("HOME"))
+    if matches!(platform, Platform::Windows) {
+        if let Some(profile) = non_empty(get("USERPROFILE")) {
+            return Some(profile);
         }
-        Platform::Unix => non_empty(get("HOME")),
+        if let (Some(drive), Some(path)) = (non_empty(get("HOMEDRIVE")), non_empty(get("HOMEPATH")))
+        {
+            return Some(format!("{drive}{path}"));
+        }
+        non_empty(get("HOME"))
+    } else {
+        non_empty(get("HOME"))
     }
 }
 
@@ -644,13 +647,14 @@ fn convenience_hostname(
     mut get: impl FnMut(&str) -> Option<String>,
     platform: Platform,
 ) -> Option<String> {
-    match platform {
-        Platform::Windows => non_empty(get("COMPUTERNAME"))
+    if matches!(platform, Platform::Windows) {
+        non_empty(get("COMPUTERNAME"))
             .or_else(|| non_empty(get("HOSTNAME")))
-            .or_else(|| non_empty(get("HOST"))),
-        Platform::Unix => non_empty(get("HOSTNAME"))
             .or_else(|| non_empty(get("HOST")))
-            .or_else(|| non_empty(get("COMPUTERNAME"))),
+    } else {
+        non_empty(get("HOSTNAME"))
+            .or_else(|| non_empty(get("HOST")))
+            .or_else(|| non_empty(get("COMPUTERNAME")))
     }
 }
 
@@ -658,9 +662,10 @@ fn convenience_shell(
     mut get: impl FnMut(&str) -> Option<String>,
     platform: Platform,
 ) -> Option<String> {
-    match platform {
-        Platform::Windows => non_empty(get("COMSPEC")).or_else(|| non_empty(get("SHELL"))),
-        Platform::Unix => non_empty(get("SHELL")).or_else(|| non_empty(get("COMSPEC"))),
+    if matches!(platform, Platform::Windows) {
+        non_empty(get("COMSPEC")).or_else(|| non_empty(get("SHELL")))
+    } else {
+        non_empty(get("SHELL")).or_else(|| non_empty(get("COMSPEC")))
     }
 }
 
@@ -672,17 +677,38 @@ fn convenience_user(
     mut get: impl FnMut(&str) -> Option<String>,
     platform: Platform,
 ) -> Option<String> {
-    match platform {
-        Platform::Windows => non_empty(get("USERNAME"))
+    if matches!(platform, Platform::Windows) {
+        non_empty(get("USERNAME"))
             .or_else(|| non_empty(get("USER")))
-            .or_else(|| non_empty(get("LOGNAME"))),
-        Platform::Unix => non_empty(get("USER"))
             .or_else(|| non_empty(get("LOGNAME")))
-            .or_else(|| non_empty(get("USERNAME"))),
+    } else {
+        non_empty(get("USER"))
+            .or_else(|| non_empty(get("LOGNAME")))
+            .or_else(|| non_empty(get("USERNAME")))
     }
 }
 
 /// Process-backed environment operations (native targets).
+///
+/// `neotales-env` 0.1 is read-only for the host process (`process::get_var`
+/// and friends); it deliberately removed process writers. This module is
+/// VaelJS's host-only boundary: writes go through validated `std::env`
+/// calls, preserving the pre-0.1 observable behavior (validation errors,
+/// PATH no-op rules, and the non-empty snapshot filter).
+///
+/// # Thread-safety precondition (writers)
+///
+/// `set` and `remove` below wrap the
+/// edition-2024 `unsafe` `std::env::set_var` / `remove_var`. The host
+/// process environment is process-global mutable state with no internal
+/// locking in these wrappers. Callers must therefore uphold this exact
+/// precondition for the whole duration of each call: the process is
+/// single-threaded with respect to environment access — no concurrent
+/// environment reads or writes from any thread (including concurrent
+/// `process::get` / `has` / `to_object`, `std::env` readers, or libc
+/// `getenv`/`setenv` callers) may race the mutation. JS callers reach the
+/// writers only through the validated, serialized `vael:env` process
+/// surface, which is the documented process-boundary contract.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod process {
     use super::*;
@@ -693,7 +719,7 @@ pub mod process {
         if !queryable(key) {
             return None;
         }
-        neotales_env::get_var(key)
+        neotales_env::process::get_var(key)
     }
 
     /// Returns `true` if `key` exists in the host process environment.
@@ -702,23 +728,68 @@ pub mod process {
         if !queryable(key) {
             return false;
         }
-        neotales_env::has_var(key)
+        neotales_env::process::has_var(key)
     }
 
     /// Sets `key` in the host process environment.
+    ///
+    /// Mutating the host environment is inherently process-global; callers
+    /// reach this only through the validated `vael:env` process surface.
+    ///
+    /// # Precondition
+    ///
+    /// The caller must guarantee single-threaded environment access for
+    /// the duration of this call: no concurrent environment reads or
+    /// writes from any thread (including `process::get` / `has` /
+    /// `to_object`, `std::env` readers, or libc `getenv`/`setenv` callers)
+    /// may race this mutation. See the [`process`] module
+    /// docs for the full contract. This safe wrapper relies on that
+    /// caller-upheld precondition because edition-2024
+    /// `std::env::set_var` is `unsafe` in multi-threaded processes.
+    #[allow(unsafe_code)]
     pub fn set(key: &str, value: &str) -> Result<(), StdEnvError> {
-        neotales_env::set_var(key, value).map_err(StdEnvError::from)
+        validate_key(key)?;
+        validate_value(value)?;
+        // SAFETY: `validate_key` admits only `[A-Za-z_][A-Za-z0-9_]*` names
+        // (no `=` or NUL) and `validate_value` rejects NULs, so the
+        // edition-2024 `set_var` preconditions on key/value content hold.
+        // The remaining precondition—no concurrent environment access from
+        // any thread during the call—is the caller's documented contract
+        // stated on this function and the `process` module; JS callers
+        // uphold it via the validated, serialized `vael:env` surface.
+        unsafe { std::env::set_var(key, value) };
+        Ok(())
     }
 
     /// Removes `key` from the host process environment.
+    ///
+    /// # Precondition
+    ///
+    /// Same single-threaded environment-access precondition as [`set`]:
+    /// no concurrent environment reads or writes from any thread may race
+    /// this mutation. See the [`process`] module docs.
+    #[allow(unsafe_code)]
     pub fn remove(key: &str) -> Result<(), StdEnvError> {
-        neotales_env::unset_var(key).map_err(StdEnvError::from)
+        validate_key(key)?;
+        // SAFETY: `validate_key` admits only `[A-Za-z_][A-Za-z0-9_]*` names
+        // (no `=` or NUL), so the edition-2024 `remove_var` key-content
+        // precondition holds; the no-concurrent-access precondition is the
+        // caller's documented contract as in `set`.
+        unsafe { std::env::remove_var(key) };
+        Ok(())
     }
 
     /// Returns non-empty process environment variables in OS order.
     #[must_use]
     pub fn to_object() -> IndexMap<String, String> {
-        neotales_env::vars()
+        // Pre-0.1 `vars()` dropped empty values and skipped non-Unicode
+        // pairs; `vars_lossy()` keeps that skip behavior, so retain the
+        // empty-value filter the JS surface has always exposed.
+        neotales_env::process::vars_lossy()
+            .iter()
+            .filter(|(_, value)| !value.is_empty())
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect()
     }
 
     /// Merges `values` into the process environment (`None` removes the key).
@@ -756,7 +827,8 @@ pub mod process {
 
     /// Replaces the host `PATH` value.
     pub fn set_path(value: &str) -> Result<(), StdEnvError> {
-        neotales_env::set_path(value).map_err(StdEnvError::from)
+        validate_value(value)?;
+        set(Platform::host().path_key(), value)
     }
 
     /// Splits `value` (or host `PATH`) on the host separator.
@@ -780,7 +852,21 @@ pub mod process {
         if entry.is_empty() {
             return Ok(());
         }
-        neotales_env::prepend_path(entry).map_err(StdEnvError::from)
+        let platform = Platform::host();
+        let key = platform.path_key();
+        let current = get(key);
+        let already_first = current.as_deref().is_some_and(|value| {
+            value
+                .split(platform.path_separator())
+                .next()
+                .is_some_and(|first| entries_equal(platform, first, entry))
+        });
+        if already_first {
+            return Ok(());
+        }
+        let updated =
+            neotales_env::prepend_path_platform(current.as_deref(), &[entry.to_owned()], platform);
+        set(key, &updated)
     }
 
     /// Appends `entry` to host `PATH` unless already last.
@@ -789,13 +875,27 @@ pub mod process {
         if entry.is_empty() {
             return Ok(());
         }
-        neotales_env::append_path(entry).map_err(StdEnvError::from)
+        let platform = Platform::host();
+        let key = platform.path_key();
+        let current = get(key);
+        let already_last = current.as_deref().is_some_and(|value| {
+            value
+                .split(platform.path_separator())
+                .next_back()
+                .is_some_and(|last| entries_equal(platform, last, entry))
+        });
+        if already_last {
+            return Ok(());
+        }
+        let updated =
+            neotales_env::append_path_platform(current.as_deref(), &[entry.to_owned()], platform);
+        set(key, &updated)
     }
 
     /// Returns `true` if `entry` is present in host `PATH`.
     #[must_use]
     pub fn has_path(entry: &str) -> bool {
-        neotales_env::has_path(entry)
+        neotales_env::process::has_path(entry)
     }
 
     /// Removes all matching occurrences of `entry` from host `PATH`.

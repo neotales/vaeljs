@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use neotales_exec_script::{
-    CommandExpr, Condition, Error as ScriptError, Node, Pipeline, Redirect, Runner, Script, Word,
-    WordPart,
+    Block, CommandExpr, Condition, Error as ScriptError, ForSource, List, Node, Pipeline, Redirect,
+    Runner, Script, Word, WordPart,
 };
 use vaeljs_manifest::{
     MAX_DISCOVERY_DEPTH, MAX_TASK_COMMAND_BYTES, Manifest, TaskMap, TaskName, discover_manifest,
@@ -536,10 +536,10 @@ fn run_one(
     env: &[(String, String)],
     invocation: &InvocationEnv,
 ) -> Result<i32, String> {
-    let mut runner = Runner::new()
-        .current_dir(cwd)
-        .templates(false)
-        .fail_fast(true);
+    // neotales-exec-script 0.1.2 removed template rendering from `Runner`
+    // entirely (no `templates()` builder, no `Error::Template`), so task
+    // commands are never template-expanded now.
+    let mut runner = Runner::new().current_dir(cwd).fail_fast(true);
     for (key, value) in env {
         runner = runner.env(key, value);
     }
@@ -580,7 +580,6 @@ fn task_runner_error(error: ScriptError) -> String {
             };
             format!("parse error at {line}:{column}: {message}")
         }
-        ScriptError::Template(_) => "template error".to_owned(),
         ScriptError::Env(_) => "environment expansion failed".to_owned(),
         ScriptError::Exec(_) => "external command failed".to_owned(),
         ScriptError::Io { source, .. } => format!("I/O error: {}", source.kind()),
@@ -611,13 +610,12 @@ fn prepare_task_command<'a>(
     if args.iter().any(|arg| arg.contains('\0')) {
         return Err("task arguments must not contain NUL bytes".to_owned());
     }
-    let mut expected = Script::parse(command).map_err(task_runner_error)?;
+    let expected = Script::parse(command).map_err(task_runner_error)?;
     if script_uses_positionals(&expected) {
         return Ok(PreparedTaskCommand::Positional { command, args });
     }
     let base = without_command_suffix(command, &expected);
-    let final_command =
-        trailing_command(&mut expected).ok_or_else(|| CANNOT_APPEND_ARGS.to_owned())?;
+    let final_command = trailing_command(&expected).ok_or_else(|| CANNOT_APPEND_ARGS.to_owned())?;
     if final_command.words.iter().all(is_assignment_word) {
         return Err(CANNOT_APPEND_ARGS.to_owned());
     }
@@ -626,11 +624,28 @@ fn prepare_task_command<'a>(
         composed.push_str(" '");
         composed.push_str(&arg.replace('\'', "'\\''"));
         composed.push('\'');
-        final_command.words.push(Word {
-            parts: vec![WordPart::Literal(arg.clone())],
-        });
     }
-    if Script::parse(&composed).is_ok_and(|actual| actual == expected) {
+    // neotales-exec-script 0.1.2 encapsulates `Script`/`Word` (no mutable
+    // AST access and no public `Word` constructor), so the round-trip check
+    // compares word parts read-only: the trailing command must keep its
+    // original words verbatim followed by exactly the appended literals.
+    let Ok(actual) = Script::parse(&composed) else {
+        return Err(CANNOT_APPEND_ARGS.to_owned());
+    };
+    let Some(actual_final) = trailing_command(&actual) else {
+        return Err(CANNOT_APPEND_ARGS.to_owned());
+    };
+    let original_words = &final_command.words;
+    let appended_ok = actual_final.words.len() == original_words.len() + args.len()
+        && actual_final.words[..original_words.len()]
+            .iter()
+            .zip(original_words)
+            .all(|(actual_word, original_word)| actual_word.parts == original_word.parts)
+        && actual_final.words[original_words.len()..]
+            .iter()
+            .zip(args)
+            .all(|(word, arg)| word.parts == [WordPart::Literal(arg.clone())]);
+    if appended_ok {
         Ok(PreparedTaskCommand::Appended(composed))
     } else {
         Err(CANNOT_APPEND_ARGS.to_owned())
@@ -654,13 +669,13 @@ fn is_assignment_word(word: &Word) -> bool {
         && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
-fn trailing_command(script: &mut Script) -> Option<&mut CommandExpr> {
-    let list = script.statements.last_mut()?;
-    let pipeline = match list.rest.last_mut() {
+fn trailing_command(script: &Script) -> Option<&CommandExpr> {
+    let list = script.statements().last()?;
+    let pipeline = match list.rest.last() {
         Some((_, pipeline)) => pipeline,
-        None => &mut list.first,
+        None => &list.first,
     };
-    match pipeline.stages.last_mut()? {
+    match pipeline.stages.last()? {
         Node::Command(command) => Some(command),
         _ => None,
     }
@@ -688,13 +703,22 @@ fn without_command_suffix<'a>(mut source: &'a str, original: &Script) -> &'a str
 }
 
 fn script_uses_positionals(script: &Script) -> bool {
-    script.statements.iter().any(|list| {
-        pipeline_uses_positionals(&list.first)
-            || list
-                .rest
-                .iter()
-                .any(|(_, pipeline)| pipeline_uses_positionals(pipeline))
-    })
+    script.statements().iter().any(list_uses_positionals)
+}
+
+/// `Block` is the nested-body type in neotales-exec-script 0.1.2 (group,
+/// branch, loop, and substitution bodies); `Script` only wraps the
+/// top-level block behind `statements()`.
+fn block_uses_positionals(block: &Block) -> bool {
+    block.statements().iter().any(list_uses_positionals)
+}
+
+fn list_uses_positionals(list: &List) -> bool {
+    pipeline_uses_positionals(&list.first)
+        || list
+            .rest
+            .iter()
+            .any(|(_, pipeline)| pipeline_uses_positionals(pipeline))
 }
 
 fn pipeline_uses_positionals(pipeline: &Pipeline) -> bool {
@@ -704,35 +728,58 @@ fn pipeline_uses_positionals(pipeline: &Pipeline) -> bool {
                 || redirects_use_positionals(&command.redirects)
         }
         Node::Group { script, redirects } => {
-            script_uses_positionals(script) || redirects_use_positionals(redirects)
+            block_uses_positionals(script) || redirects_use_positionals(redirects)
         }
         Node::If(expr) => {
             expr.branches.iter().any(|branch| {
                 condition_uses_positionals(&branch.condition)
-                    || script_uses_positionals(&branch.body)
+                    || block_uses_positionals(&branch.body)
             }) || expr
                 .else_branch
                 .as_ref()
-                .is_some_and(script_uses_positionals)
+                .is_some_and(block_uses_positionals)
                 || redirects_use_positionals(&expr.redirects)
         }
         Node::Try(expr) => {
-            script_uses_positionals(&expr.body)
+            block_uses_positionals(&expr.body)
                 || expr
                     .catches
                     .iter()
-                    .any(|arm| script_uses_positionals(&arm.body))
+                    .any(|arm| block_uses_positionals(&arm.body))
                 || redirects_use_positionals(&expr.redirects)
         }
         Node::Switch(expr) => {
             word_uses_positionals(&expr.subject)
                 || expr.arms.iter().any(|arm| {
                     arm.labels.iter().any(word_uses_positionals)
-                        || script_uses_positionals(&arm.body)
+                        || block_uses_positionals(&arm.body)
                 })
                 || redirects_use_positionals(&expr.redirects)
         }
-        Node::Break => false,
+        // `for`/`while`/`continue` are new in neotales-exec-script 0.1.2.
+        Node::For(expr) => {
+            block_uses_positionals(&expr.body)
+                || (match &expr.source {
+                    ForSource::Words(words) => words.iter().any(word_uses_positionals),
+                    ForSource::Range { .. } => false,
+                    ForSource::LinesCommand(block) => block_uses_positionals(block),
+                    ForSource::LinesFile(word) | ForSource::Glob(word) => {
+                        word_uses_positionals(word)
+                    }
+                    _ => true,
+                })
+                || redirects_use_positionals(&expr.redirects)
+        }
+        Node::While(expr) => {
+            condition_uses_positionals(&expr.condition)
+                || block_uses_positionals(&expr.body)
+                || redirects_use_positionals(&expr.redirects)
+        }
+        Node::Break | Node::Continue => false,
+        // `Node` is `#[non_exhaustive]`; unknown stages conservatively
+        // count as positional-using so appended args route through
+        // `Runner::args` instead of source composition.
+        _ => true,
     })
 }
 
@@ -748,6 +795,7 @@ fn condition_uses_positionals(condition: &Condition) -> bool {
             condition_uses_positionals(left) || condition_uses_positionals(right)
         }
         Condition::Command(pipeline) => pipeline_uses_positionals(pipeline),
+        _ => true,
     }
 }
 
@@ -757,8 +805,14 @@ fn redirects_use_positionals(redirects: &[Redirect]) -> bool {
         | Redirect::StdoutAppend(word)
         | Redirect::StderrCreate(word)
         | Redirect::StderrAppend(word)
-        | Redirect::StdinFile(word) => word_uses_positionals(word),
-        Redirect::StdinCommand(script) => script_uses_positionals(script),
+        | Redirect::StdinFile(word)
+        | Redirect::BothCreate(word)
+        | Redirect::BothAppend(word)
+        | Redirect::HereString(word)
+        | Redirect::HereDoc(word) => word_uses_positionals(word),
+        Redirect::StdinCommand(script) => block_uses_positionals(script),
+        Redirect::StderrToStdout | Redirect::StdoutToStderr => false,
+        _ => true,
     })
 }
 
@@ -766,11 +820,16 @@ fn word_uses_positionals(word: &Word) -> bool {
     word.parts.iter().any(|part| match part {
         WordPart::Literal(_) => false,
         WordPart::Expandable(text) => expansion_uses_positionals(text),
-        WordPart::CommandSubst(script) => script_uses_positionals(script),
+        WordPart::CommandSubst(script) => block_uses_positionals(script),
+        // `$@` is positional by definition; arithmetic parts are treated
+        // conservatively (they may embed positional expansions).
+        WordPart::AllArgs => true,
+        WordPart::Arithmetic(_) => true,
+        _ => true,
     })
 }
 
-/// Mirrors the dollar scanner in `neotales-env` 0.0.0-alpha.2, without expanding
+/// Mirrors the dollar scanner in `neotales-env`, without expanding
 /// values, accessing the environment, or performing assignments.
 fn expansion_uses_positionals(mut text: &str) -> bool {
     while let Some(dollar) = text.find('$') {
@@ -802,6 +861,11 @@ fn expansion_uses_positionals(mut text: &str) -> bool {
                 return true;
             }
             text = &braced[end + 1..];
+        } else if text.starts_with('#') {
+            // `$#` expands to the positional argument count in
+            // `neotales-exec-script` 0.1.2 (including inside arithmetic,
+            // handled conservatively as `WordPart::Arithmetic`).
+            return true;
         } else {
             let end = text
                 .find(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
@@ -831,6 +895,10 @@ fn braced_uses_positionals(token: &str) -> bool {
                 (name, operand, op)
             }
         });
+    if name == "#" {
+        // `${#}` conservatively tracks `$#` (argument count).
+        return true;
+    }
     match name.parse::<usize>() {
         Ok(index) => index > 0, // Numeric references do not expand their fallback.
         Err(_) => {
@@ -1067,11 +1135,16 @@ mod tests {
             "${MISSING:-$1}",
             "${MISSING:$1}",
             "${MISSING:-${MISSING:$1}}",
+            "$#",
+            "${#}",
+            "${MISSING:-$#}",
+            "count=$#",
         ] {
             assert!(expansion_uses_positionals(text), "{text}");
         }
         for text in [
             "$0",
+            r"\$#",
             "${0:-$1}",
             "$$1",
             r"\$1",

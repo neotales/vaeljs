@@ -329,7 +329,9 @@ fn new_database_saves_argon2id_and_opened_writer_settings_are_preserved() {
 #[test]
 fn lossy_document_refuses_to_save() {
     let mut vault = create_vault();
-    vault.db.can_save_losslessly = false;
+    // neotales-keepass 0.1 encapsulates the lossless flag; zeroizing the
+    // document is the public way to reach the same non-lossless state.
+    vault.zeroize();
     let mut creds = credentials();
     let error = vault.save(&mut creds, &recommended()).expect_err("lossy");
     assert_eq!(error.code(), KeePassErrorCode::Lossy);
@@ -683,9 +685,9 @@ fn merge_strategies_and_dangling_attachment() {
     let uuid = entry.uuid.clone();
 
     let mut source = target.snapshot();
-    source.db.root.entries[0].username = "source".to_owned();
+    source.db.root.entries[0].set_username_plaintext("source");
     source.db.root.entries[0].times.modified =
-        neotales_keepass::KdbxTimestamp::from_unix_seconds(4_000_000_000);
+        neotales_keepass::KdbxTimestamp::from_unix_seconds(4_000_000_000).unwrap();
 
     target
         .merge(&source, MergeStrategyOption::KeepTarget)
@@ -809,7 +811,7 @@ fn uuid_forms_are_accepted() {
 }
 
 #[test]
-fn kdbx3_legacy_binaries_do_not_resurrect_deleted_attachments() {
+fn kdbx3_deleted_attachments_do_not_resurrect_on_save() {
     fn write_kdbx3(vault: &Vault) -> Vec<u8> {
         let mut credentials = credentials();
         let mut bytes = Vec::new();
@@ -824,11 +826,14 @@ fn kdbx3_legacy_binaries_do_not_resurrect_deleted_attachments() {
         bytes
     }
     fn pool_contains(vault: &Vault, needle: &[u8]) -> bool {
+        // BinaryRecord bytes are encapsulated in neotales-keepass 0.1;
+        // reveal each record inside a short-lived callback to scan it.
         vault.db.binary_pool.records().iter().any(|record| {
             record
-                .data
-                .windows(needle.len())
-                .any(|window| window == needle)
+                .with_revealed_bytes(|bytes| {
+                    bytes.windows(needle.len()).any(|window| window == needle)
+                })
+                .unwrap_or(false)
         })
     }
 
@@ -854,11 +859,12 @@ fn kdbx3_legacy_binaries_do_not_resurrect_deleted_attachments() {
         .expect("gone");
     let kdbx3 = write_kdbx3(&source);
 
-    // Partial deletion: the KDBX 3 vault carries `legacy_binaries`; removing one
-    // attachment must not leave the two pools disagreeing, and must not write
-    // the deleted bytes back.
+    // Partial deletion: removing one attachment from the KDBX 3 vault must
+    // not write the deleted bytes back on save. (0.1 keeps a single binary
+    // pool across formats, so there is no legacy vector to resurrect from;
+    // `Limits::standard` enables `allow_kdbx3` to open the fixture.)
     let mut legacy = open(&kdbx3, Limits::standard()).expect("open kdbx3");
-    assert!(!legacy.db.meta.legacy_binaries.is_empty());
+    assert_eq!(legacy.db.binary_pool.len(), 2);
     legacy
         .remove_attachment(&entry.uuid, "gone.txt")
         .expect("remove one");
@@ -869,7 +875,6 @@ fn kdbx3_legacy_binaries_do_not_resurrect_deleted_attachments() {
     assert!(!bytes.windows(gone.len()).any(|window| window == gone));
     let reopened = open(&bytes, Limits::standard()).expect("reopen");
     assert_eq!(reopened.db.binary_pool.len(), 1);
-    assert!(reopened.db.meta.legacy_binaries.is_empty());
     assert!(!pool_contains(&reopened, gone));
     assert!(
         reopened
@@ -879,8 +884,7 @@ fn kdbx3_legacy_binaries_do_not_resurrect_deleted_attachments() {
     );
     assert!(reopened.reveal_attachment(&entry.uuid, "gone.txt").is_err());
 
-    // Deleting the last attachment: the empty pool must not fall back to the
-    // stale legacy vector on save.
+    // Deleting the last attachment: the empty pool must save as empty.
     let mut single = create_vault();
     let root = single.root_group();
     let entry = single
@@ -897,7 +901,7 @@ fn kdbx3_legacy_binaries_do_not_resurrect_deleted_attachments() {
         .expect("gone");
     let kdbx3 = write_kdbx3(&single);
     let mut legacy = open(&kdbx3, Limits::standard()).expect("open kdbx3");
-    assert!(!legacy.db.meta.legacy_binaries.is_empty());
+    assert_eq!(legacy.db.binary_pool.len(), 1);
     legacy
         .remove_attachment(&entry.uuid, "gone.txt")
         .expect("remove last");
@@ -906,7 +910,6 @@ fn kdbx3_legacy_binaries_do_not_resurrect_deleted_attachments() {
     assert!(!bytes.windows(gone.len()).any(|window| window == gone));
     let reopened = open(&bytes, Limits::standard()).expect("reopen");
     assert!(reopened.db.binary_pool.is_empty());
-    assert!(reopened.db.meta.legacy_binaries.is_empty());
     assert!(!pool_contains(&reopened, gone));
     assert!(reopened.reveal_attachment(&entry.uuid, "gone.txt").is_err());
 }
@@ -1072,12 +1075,10 @@ fn protect_title_redacts_snapshot_titles_and_paths() {
         .iter_mut()
         .find(|candidate| candidate.id == id)
         .expect("entry");
-    live.set_field(neotales_keepass::Field {
-        key: "Title".to_owned(),
-        value: neotales_keepass::ProtectedValue::from_text("title-secret"),
-        protected: true,
-        protect_in_memory: false,
-    });
+    live.set_field(neotales_keepass::Field::from_protected(
+        "Title",
+        neotales_keepass::ProtectedValue::from_text("title-secret"),
+    ));
     let listed = vault
         .list_entries(ListOptions {
             group: None,
@@ -1236,6 +1237,70 @@ fn file_helpers_refuse_symlinks_and_write_0600() {
     assert_eq!(error.code(), KeePassErrorCode::UnsafePath);
     assert_eq!(std::fs::read(&destination).expect("unchanged"), bytes);
     assert_eq!(std::fs::read(&link).expect("link target"), bytes);
+}
+
+#[test]
+fn lowering_max_binary_bytes_clamps_per_record_cap_and_validates() {
+    for profile in [
+        KeePassLimitsProfile::Standard,
+        KeePassLimitsProfile::Trusted,
+    ] {
+        let limits = profile
+            .limits()
+            .apply(&KeePassLimits {
+                max_binary_bytes: Some(1024),
+                ..KeePassLimits::default()
+            })
+            .expect("lowering maxBinaryBytes to 1024 must validate");
+        assert_eq!(limits.read.max_binary_bytes, 1024);
+        assert!(limits.read.max_binary_record_bytes <= 1024);
+    }
+    // End-to-end through vault creation with the lowered limits.
+    let limits = Limits::standard()
+        .apply(&KeePassLimits {
+            max_binary_bytes: Some(1024),
+            ..KeePassLimits::default()
+        })
+        .expect("apply lowered limits");
+    let _vault = Vault::create(limits, Some("vault".to_owned()), None).expect("create vault");
+}
+
+#[test]
+fn pre_1970_and_out_of_range_expiries_clamp_to_kdbx_calendar() {
+    let mut vault = create_vault();
+    let root = vault.root_group();
+
+    // Negative Unix millis (1969-12-31) must not corrupt to the Unix epoch.
+    let negative = vault
+        .create_entry(
+            &root.uuid,
+            &EntryInput {
+                title: "neg".to_owned(),
+                expires: Some(Some(-5000.0)),
+                ..EntryInput::default()
+            },
+        )
+        .expect("negative expiry entry");
+    assert_eq!(negative.times.expires, Some(-5000));
+
+    // Far-future millis beyond 9999-12-31 must clamp to the KDBX maximum
+    // (253_402_300_799 Unix seconds) so a later save does not fail.
+    let huge = vault
+        .create_entry(
+            &root.uuid,
+            &EntryInput {
+                title: "huge".to_owned(),
+                expires: Some(Some(253_402_300_800_000.0)),
+                ..EntryInput::default()
+            },
+        )
+        .expect("huge expiry entry");
+    assert_eq!(huge.times.expires, Some(253_402_300_799_000));
+
+    let mut creds = credentials();
+    vault
+        .save(&mut creds, &recommended())
+        .expect("save with clamped expiry");
 }
 
 #[test]

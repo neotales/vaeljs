@@ -564,7 +564,7 @@ fn typescript_that_needs_a_transform_is_a_remote_typescript_error() {
     match error {
         Error::RemoteTypeScript { url, reason } => {
             assert_eq!(url, "https://mods.test/main.ts");
-            assert!(reason.contains("enum"), "{reason}");
+            assert!(reason.contains("Unsupported syntax"), "{reason}");
         }
         other => panic!("unexpected error: {other:?}"),
     }

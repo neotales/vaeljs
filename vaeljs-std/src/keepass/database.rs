@@ -343,7 +343,10 @@ pub enum SavePreset {
     Preserve,
     /// KDBX 4.1, Argon2id, AES-256-CBC, GZip, 64 MiB, time 2, one lane.
     Recommended,
-    /// The crate's weaker `KdbxWriteOptions::default()` (AES-KDF, no compression).
+    /// The crate's legacy-compatible `KdbxWriteOptions::compatibility()`
+    /// (AES-KDF, GZip). In 0.1 `KdbxWriteOptions::default()` became an alias
+    /// for `recommended()` (Argon2id), so the old alpha default is spelled
+    /// out through `compatibility()` here.
     Compatible,
 }
 
@@ -459,6 +462,10 @@ pub struct Vault {
     pub db: KeePassDatabase,
     /// Read budget used for load and save.
     pub limits: Limits,
+    /// Writer settings captured at load or stored by a successful save.
+    /// Tracked here because neotales-keepass 0.1 keeps
+    /// `KeePassDatabase::write_options` private (`source_write_options()`).
+    write_options: Option<KdbxWriteOptions>,
 }
 
 impl std::fmt::Debug for Vault {
@@ -484,7 +491,9 @@ fn now_seconds() -> i64 {
 }
 
 fn now_timestamp() -> KdbxTimestamp {
-    KdbxTimestamp::from_unix_seconds(now_seconds())
+    // 0.1 `from_unix_seconds` is checked and returns `Option`; the current
+    // time is always in calendar range, but never panic on the fallback.
+    KdbxTimestamp::from_unix_seconds(now_seconds()).unwrap_or_default()
 }
 
 fn timestamp_from_millis(value: f64) -> KdbxTimestamp {
@@ -496,19 +505,52 @@ fn timestamp_from_millis(value: f64) -> KdbxTimestamp {
     } else {
         millis as i64
     };
-    KdbxTimestamp::from_unix_seconds(millis / 1000)
+    // 0.1 timestamps are checked `Option`s bounded to the KDBX calendar
+    // range (year 1..=9999); clamp the Unix seconds into the corresponding
+    // Unix-epoch range instead of wrapping like the alpha's unchecked
+    // constructor. `KdbxTimestamp::MIN/MAX_SECONDS` are KDBX-epoch seconds
+    // (0001-01-01 epoch), so subtract the 62_135_596_800-second offset to
+    // the Unix epoch (`-62_135_596_800..=253_402_300_799`).
+    const UNIX_EPOCH_OFFSET_SECONDS: i64 = 62_135_596_800;
+    let seconds = (millis / 1000).clamp(
+        KdbxTimestamp::MIN_SECONDS - UNIX_EPOCH_OFFSET_SECONDS,
+        KdbxTimestamp::MAX_SECONDS - UNIX_EPOCH_OFFSET_SECONDS,
+    );
+    KdbxTimestamp::from_unix_seconds(seconds).unwrap_or_default()
 }
 
 fn times_from_millis(times: &KeePassTimes) -> KeePassTimesInfo {
     KeePassTimesInfo {
-        created: times.created.unix_seconds().saturating_mul(1000),
-        modified: times.modified.unix_seconds().saturating_mul(1000),
-        accessed: times.accessed.unix_seconds().saturating_mul(1000),
-        expires: times
-            .expires_enabled
-            .then(|| times.expires.unix_seconds().saturating_mul(1000)),
+        // 0.1 `unix_seconds()` is a checked `Option` (overflow yields
+        // `None`); an unrepresentable stored value reads as the epoch.
+        created: times
+            .created
+            .unix_seconds()
+            .unwrap_or_default()
+            .saturating_mul(1000),
+        modified: times
+            .modified
+            .unix_seconds()
+            .unwrap_or_default()
+            .saturating_mul(1000),
+        accessed: times
+            .accessed
+            .unix_seconds()
+            .unwrap_or_default()
+            .saturating_mul(1000),
+        expires: times.expires_enabled.then(|| {
+            times
+                .expires
+                .unix_seconds()
+                .unwrap_or_default()
+                .saturating_mul(1000)
+        }),
         usage_count: times.usage_count,
-        location_changed: times.location_changed.unix_seconds().saturating_mul(1000),
+        location_changed: times
+            .location_changed
+            .unix_seconds()
+            .unwrap_or_default()
+            .saturating_mul(1000),
     }
 }
 
@@ -572,18 +614,14 @@ fn protected_password(password: String) -> Result<ProtectedValue, KeePassError> 
     ProtectedValue::from_text_protected(password).map_err(KeePassError::from_memory_protection)
 }
 
-fn protected_field(value: String, protected: bool) -> Result<Field, KeePassError> {
-    let value = if protected {
-        protected_password(value)?
+fn protected_field(key: String, value: String, protected: bool) -> Result<Field, KeePassError> {
+    // `Field` keys are encapsulated in neotales-keepass 0.1; construct with
+    // the key up front instead of assigning it after the fact.
+    if protected {
+        Ok(Field::from_protected(key, protected_password(value)?))
     } else {
-        ProtectedValue::from_text(value)
-    };
-    Ok(Field {
-        key: String::new(),
-        value,
-        protected,
-        protect_in_memory: false,
-    })
+        Ok(Field::new(key, value))
+    }
 }
 
 fn new_group(name: &str) -> Result<Group, KeePassError> {
@@ -614,49 +652,37 @@ fn new_group(name: &str) -> Result<Group, KeePassError> {
 }
 
 fn new_entry(title: String) -> Result<Entry, KeePassError> {
-    Ok(Entry {
-        id: uuid::random()?,
-        title,
-        username: String::new(),
-        password: ProtectedValue::from_text(String::new()),
-        url: String::new(),
-        override_url: String::new(),
-        notes: String::new(),
-        icon_id: 0,
-        custom_icon_id: KdbxUuid::ZERO,
-        foreground_color: Default::default(),
-        background_color: Default::default(),
-        quality_check: None,
-        previous_parent_group_id: KdbxUuid::ZERO,
-        tags: Vec::new(),
-        times: KeePassTimes {
-            created: now_timestamp(),
-            modified: now_timestamp(),
-            accessed: now_timestamp(),
-            location_changed: now_timestamp(),
-            ..KeePassTimes::default()
-        },
-        fields: Vec::new(),
-        attachments: Vec::new(),
-        auto_type: Default::default(),
-        custom_data: Default::default(),
-        history: Vec::new(),
-    })
+    // neotales-keepass 0.1 stores the standard fields in one ordered field
+    // list behind accessors, and `Entry::new` is the only public
+    // constructor. Its id is replaced with one from `uuid::random` so the
+    // stored id still comes from the fallible local entropy path; the
+    // empty standard fields are created explicitly, mirroring the alpha
+    // model's always-present string properties.
+    let mut entry = Entry::new(title);
+    entry.id = uuid::random()?;
+    entry.set_username_plaintext(String::new());
+    entry.set_password(ProtectedValue::from_text(String::new()));
+    entry.set_url_plaintext(String::new());
+    entry.set_notes_plaintext(String::new());
+    entry.times = KeePassTimes {
+        created: now_timestamp(),
+        modified: now_timestamp(),
+        accessed: now_timestamp(),
+        location_changed: now_timestamp(),
+        ..KeePassTimes::default()
+    };
+    Ok(entry)
 }
 
 /// Creates a new document with a random root id and `generator: "vaeljs"`.
 fn new_database() -> Result<KeePassDatabase, KeePassError> {
     let root = new_group("Root")?;
-    let mut db = KeePassDatabase {
-        meta: KeePassMeta::default(),
-        root,
-        deleted_objects: Vec::new(),
-        binary_pool: BinaryPool::default(),
-        public_custom_data: Default::default(),
-        typed_public_custom_data: Default::default(),
-        can_save_losslessly: true,
-        write_options: None,
-    };
+    // `KeePassDatabase` fields are encapsulated in neotales-keepass 0.1
+    // (`can_save_losslessly`/`write_options` are private, and
+    // `public_custom_data` is now the typed `VariantDictionary`), so the
+    // document starts from `Default` with the fallible local root swapped in.
+    let mut db = KeePassDatabase::default();
+    db.root = root;
     db.meta.generator = "vaeljs".to_owned();
     db.meta.protect_password = true;
     // KeePass keeps a bounded history by default; an unlimited history grows the
@@ -809,13 +835,24 @@ fn entry_path_with_title(db: &KeePassDatabase, entry: &Entry, title: &str) -> Op
 
 /// Returns whether the KeePass `Title` string field is marked protected.
 ///
-/// `entry.title` is a plain copy. A vault that protected the `Title` field
-/// still has the plaintext on that copy, so snapshots must check the field.
+/// The revealable title text exists regardless of these flags, so
+/// snapshots must check the field itself before exposing it.
 fn title_field_protected(entry: &Entry) -> bool {
     entry
-        .fields
+        .fields()
         .iter()
-        .any(|field| field.key == "Title" && (field.protected || field.protect_in_memory))
+        .any(|field| field.key() == "Title" && (field.protected || field.protect_in_memory))
+}
+
+/// Reveals a standard field for a snapshot: present text, `Some("")` when
+/// the field is absent (the alpha model always carried empty strings), and
+/// `None` when revealing fails so the snapshot redacts instead.
+fn snapshot_standard_text(entry: &Entry, key: &str) -> Option<String> {
+    match entry.with_revealed_field(key, |text| text.to_owned()) {
+        Ok(Some(text)) => Some(text),
+        Ok(None) => Some(String::new()),
+        Err(_) => None,
+    }
 }
 
 /// Returns the title a snapshot may expose.
@@ -827,7 +864,7 @@ fn entry_display_title(db: &KeePassDatabase, entry: &Entry) -> String {
     if db.meta.protect_title || title_field_protected(entry) {
         PROTECTED_TITLE.to_owned()
     } else {
-        entry.title.clone()
+        snapshot_standard_text(entry, "Title").unwrap_or_default()
     }
 }
 
@@ -837,16 +874,16 @@ fn entry_snapshot(
     entry: &Entry,
 ) -> Result<EntryInfo, KeePassError> {
     let fields = entry
-        .fields
+        .fields()
         .iter()
-        .filter(|field| !STANDARD_KEYS.contains(&field.key.as_str()))
+        .filter(|field| !STANDARD_KEYS.contains(&field.key()))
         .map(|field| {
             // OTP seeds are secrets regardless of the XML `Protected` flag:
             // KeePass 2.x `TimeOtp-*` / `HmacOtp-*` / `TOTP*` fallback fields
             // are often stored unprotected, and the crate reads them.
-            if field.protected || field.protect_in_memory || otp::is_otp_field(&field.key) {
+            if field.protected || field.protect_in_memory || otp::is_otp_field(field.key()) {
                 Ok(FieldInfo::Protected {
-                    key: field.key.clone(),
+                    key: field.key().to_owned(),
                     length: field.value.len(),
                 })
             } else {
@@ -854,7 +891,7 @@ fn entry_snapshot(
                     KeePassError::new(KeePassErrorCode::Malformed, "field is not UTF-8")
                 })?;
                 Ok(FieldInfo::Plain {
-                    key: field.key.clone(),
+                    key: field.key().to_owned(),
                     value: value.as_str().to_owned(),
                 })
             }
@@ -872,7 +909,7 @@ fn entry_snapshot(
             length: db
                 .binary_pool
                 .get(attachment.reference)
-                .map_or(0, |record| record.data.len()),
+                .map_or(0, |record| record.len()),
         })
         .collect();
     let title = entry_display_title(db, entry);
@@ -882,12 +919,18 @@ fn entry_snapshot(
         parent_uuid: uuid::format(&parent.id),
         path: entry_path_with_title(db, entry, &title).unwrap_or_default(),
         title,
-        username: (!db.meta.protect_username).then(|| entry.username.clone()),
+        username: (!db.meta.protect_username)
+            .then(|| snapshot_standard_text(entry, "UserName"))
+            .flatten(),
         password: ProtectedField {
-            length: entry.password.len(),
+            length: entry.password().map_or(0, |value| value.len()),
         },
-        url: (!db.meta.protect_url).then(|| entry.url.clone()),
-        notes: (!db.meta.protect_notes).then(|| entry.notes.clone()),
+        url: (!db.meta.protect_url)
+            .then(|| snapshot_standard_text(entry, "URL"))
+            .flatten(),
+        notes: (!db.meta.protect_notes)
+            .then(|| snapshot_standard_text(entry, "Notes"))
+            .flatten(),
         tags: entry.tags.clone(),
         icon_id: entry.icon_id,
         custom_icon_id: uuid::format_optional(entry.custom_icon_id),
@@ -896,7 +939,7 @@ fn entry_snapshot(
         attachments,
         history_count: entry.history.len(),
         has_otp: otp::has_otp_field(entry),
-        can_save_losslessly: db.can_save_losslessly,
+        can_save_losslessly: db.can_save_losslessly(),
     })
 }
 
@@ -928,7 +971,7 @@ fn write_options_from_existing(
             existing.unwrap_or_else(neotales_keepass::KdbxWriteOptions::recommended)
         }
         SavePreset::Recommended => neotales_keepass::KdbxWriteOptions::recommended(),
-        SavePreset::Compatible => neotales_keepass::KdbxWriteOptions::default(),
+        SavePreset::Compatible => neotales_keepass::KdbxWriteOptions::compatibility(),
     };
     let overrides = &options.overrides;
     if let Some(cipher) = overrides.cipher {
@@ -1001,7 +1044,11 @@ impl Vault {
             check_short("options.description", &description)?;
             db.meta.description = description;
         }
-        Ok(Self { db, limits })
+        Ok(Self {
+            db,
+            limits,
+            write_options: None,
+        })
     }
 
     /// Loads a KDBX byte stream.
@@ -1029,14 +1076,19 @@ impl Vault {
                 "KDBX entry count exceeds the configured limit",
             ));
         }
-        Ok(Self { db, limits })
+        let write_options = db.source_write_options();
+        Ok(Self {
+            db,
+            limits,
+            write_options,
+        })
     }
 
     /// Saves the document as KDBX 4.1 bytes.
     ///
     /// Compacts the live binary pool before writing, so an attachment removed
-    /// since the last save cannot reappear (including via a KDBX 3
-    /// `legacy_binaries` fallback).
+    /// since the last save cannot reappear. (neotales-keepass 0.1 keeps a
+    /// single binary pool across KDBX 3/4, so compaction is now sufficient.)
     ///
     /// # Errors
     ///
@@ -1065,20 +1117,20 @@ impl Vault {
         credentials: &mut KdbxCredentials,
         options: &SaveOptions,
     ) -> Result<SaveResult, KeePassError> {
-        if !self.db.can_save_losslessly {
+        if !self.db.can_save_losslessly() {
             return Err(KeePassError::new(
                 KeePassErrorCode::Lossy,
                 "document cannot be saved losslessly",
             ));
         }
         compact_pool(&mut self.db)?;
-        let write = write_options_from_existing(self.db.write_options, options);
+        let write = write_options_from_existing(self.write_options_or_source(), options);
         let mut output = Vec::new();
         KdbxFile::save(&self.db, &mut output, credentials, write, &self.limits.read)
             .map_err(KeePassError::from_kdbx)?;
         let store_write_options =
             if options.preset != SavePreset::Preserve || !options.overrides.is_empty() {
-                self.db.write_options = Some(write);
+                self.write_options = Some(write);
                 Some(write)
             } else {
                 None
@@ -1092,8 +1144,7 @@ impl Vault {
     /// Compacts the live binary pool before an off-thread snapshot is cloned.
     ///
     /// This runs under the handle lock so a deleted attachment is removed from
-    /// both the live `binary_pool` and `legacy_binaries` before the snapshot is
-    /// taken.
+    /// the live `binary_pool` before the snapshot is taken.
     ///
     /// # Errors
     ///
@@ -1108,7 +1159,14 @@ impl Vault {
     /// The live document itself is not replaced, so concurrent mutations made
     /// while the save ran are preserved.
     pub fn store_write_options(&mut self, write: KdbxWriteOptions) {
-        self.db.write_options = Some(write);
+        self.write_options = Some(write);
+    }
+
+    /// Effective captured writer options: the stored value, or the source
+    /// options the crate captured at load.
+    fn write_options_or_source(&self) -> Option<KdbxWriteOptions> {
+        self.write_options
+            .or_else(|| self.db.source_write_options())
     }
 
     /// Wipes secrets held by this document.
@@ -1119,7 +1177,7 @@ impl Vault {
     /// Returns metadata without secrets.
     #[must_use]
     pub fn meta(&self) -> DatabaseMeta {
-        let (kdf, cipher, compression) = match self.db.write_options {
+        let (kdf, cipher, compression) = match self.write_options_or_source() {
             Some(options) => (
                 Some(match options.kdf {
                     KdbxKdf::Aes => "aes",
@@ -1150,7 +1208,7 @@ impl Vault {
             protect_password: self.db.meta.protect_password,
             protect_url: self.db.meta.protect_url,
             protect_notes: self.db.meta.protect_notes,
-            can_save_losslessly: self.db.can_save_losslessly,
+            can_save_losslessly: self.db.can_save_losslessly(),
             loaded_kdf: kdf,
             loaded_cipher: cipher,
             loaded_compression: compression,
@@ -1382,16 +1440,16 @@ impl Vault {
         let group_id = uuid::parse(group_uuid)?;
         let mut entry = new_entry(input.title.clone())?;
         if let Some(username) = &input.username {
-            entry.username = username.clone();
+            entry.set_username_plaintext(username.clone());
         }
         if let Some(password) = &input.password {
-            entry.password = protected_password(password.clone())?;
+            entry.set_password(protected_password(password.clone())?);
         }
         if let Some(url) = &input.url {
-            entry.url = url.clone();
+            entry.set_url_plaintext(url.clone());
         }
         if let Some(notes) = &input.notes {
-            entry.notes = notes.clone();
+            entry.set_notes_plaintext(notes.clone());
         }
         if let Some(tags) = &input.tags {
             entry.tags = tags.clone();
@@ -1411,8 +1469,7 @@ impl Vault {
                     "use updateEntry for standard fields",
                 ));
             }
-            let mut built = protected_field(field.value.clone(), field.protected)?;
-            built.key = field.key.clone();
+            let built = protected_field(field.key.clone(), field.value.clone(), field.protected)?;
             entry.set_field(built);
         }
         let id = entry.id;
@@ -1463,23 +1520,24 @@ impl Vault {
         let entry = find_entry_mut(&mut self.db.root, id).ok_or_else(KeePassError::not_found)?;
         let mut changed = false;
         if let Some(title) = &patch.title {
-            changed |= entry.title != *title;
+            changed |= entry.title() != Some(title.as_str());
         }
         if let Some(username) = &patch.username {
-            changed |= entry.username != *username;
+            changed |= entry.username() != Some(username.as_str());
         }
         if let Some(password) = &patch.password {
-            let equal = entry
-                .password
-                .try_eq(&ProtectedValue::from_text(password.clone()))
-                .unwrap_or(false);
+            let equal = entry.password().is_some_and(|value| {
+                value
+                    .try_eq(&ProtectedValue::from_text(password.clone()))
+                    .unwrap_or(false)
+            });
             changed |= !equal;
         }
         if let Some(url) = &patch.url {
-            changed |= entry.url != *url;
+            changed |= entry.url() != Some(url.as_str());
         }
         if let Some(notes) = &patch.notes {
-            changed |= entry.notes != *notes;
+            changed |= entry.notes() != Some(notes.as_str());
         }
         if let Some(tags) = &patch.tags {
             changed |= entry.tags != *tags;
@@ -1524,7 +1582,7 @@ impl Vault {
         let id = uuid::parse(uuid)?;
         let meta = self.db.meta.clone();
         let entry = find_entry_mut(&mut self.db.root, id).ok_or_else(KeePassError::not_found)?;
-        let new_value = protected_field(value.to_owned(), protected)?;
+        let new_value = protected_field(key.to_owned(), value.to_owned(), protected)?;
         let changed = match entry.field(key) {
             Some(existing) => {
                 !existing.value.try_eq(&new_value.value).unwrap_or(false)
@@ -1534,9 +1592,7 @@ impl Vault {
         };
         if changed {
             push_history(entry, &meta)?;
-            let mut field = new_value;
-            field.key = key.to_owned();
-            entry.set_field(field);
+            entry.set_field(new_value);
             entry.times.modified = now_timestamp();
         }
         Ok(())
@@ -1557,7 +1613,7 @@ impl Vault {
             return Err(KeePassError::not_found());
         }
         push_history(entry, &meta)?;
-        entry.fields.retain(|field| field.key != key);
+        entry.remove_field(key);
         entry.times.modified = now_timestamp();
         Ok(())
     }
@@ -1582,7 +1638,7 @@ impl Vault {
             .binary_pool
             .records()
             .iter()
-            .map(|record| u64::try_from(record.data.len()).unwrap_or(u64::MAX))
+            .map(|record| u64::try_from(record.len()).unwrap_or(u64::MAX))
             .sum();
         let next = current.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
         if next > self.limits.read.max_binary_bytes {
@@ -1600,7 +1656,11 @@ impl Vault {
         if self.db.find_entry(id).is_none() {
             return Err(KeePassError::not_found());
         }
-        let reference = self.db.binary_pool.add(data, protected);
+        let reference = self
+            .db
+            .binary_pool
+            .add(data, protected)
+            .map_err(KeePassError::from_memory_protection)?;
         let meta = self.db.meta.clone();
         let entry = find_entry_mut(&mut self.db.root, id).ok_or_else(KeePassError::not_found)?;
         push_history(entry, &meta)?;
@@ -1655,7 +1715,12 @@ impl Vault {
     pub fn reveal_password(&self, uuid: &str) -> Result<String, KeePassError> {
         let id = uuid::parse(uuid)?;
         let entry = self.db.find_entry(id).ok_or_else(KeePassError::not_found)?;
-        reveal_text(&entry.password)
+        // The alpha model always carried a password value; an absent
+        // Password field in 0.1 reveals as empty to preserve that surface.
+        match entry.password() {
+            Some(value) => reveal_text(value),
+            None => Ok(String::new()),
+        }
     }
 
     /// Reveals a standard or custom field.
@@ -1668,11 +1733,7 @@ impl Vault {
         let id = uuid::parse(uuid)?;
         let entry = self.db.find_entry(id).ok_or_else(KeePassError::not_found)?;
         match key {
-            "Title" => Ok(entry.title.clone()),
-            "UserName" => Ok(entry.username.clone()),
-            "Password" => reveal_text(&entry.password),
-            "URL" => Ok(entry.url.clone()),
-            "Notes" => Ok(entry.notes.clone()),
+            "Title" | "UserName" | "Password" | "URL" | "Notes" => reveal_entry_field(entry, key),
             _ => {
                 let field = entry.field(key).ok_or_else(KeePassError::not_found)?;
                 reveal_text(&field.value)
@@ -1698,7 +1759,9 @@ impl Vault {
             .binary_pool
             .get(attachment.reference)
             .ok_or_else(KeePassError::not_found)?;
-        Ok(record.data.clone())
+        record
+            .with_revealed_bytes(|bytes| bytes.to_vec())
+            .map_err(KeePassError::from_memory_protection)
     }
 
     /// Returns redacted history snapshots, oldest first.
@@ -1794,9 +1857,15 @@ impl Vault {
         let id = uuid::parse(uuid)?;
         let meta = self.db.meta.clone();
         let entry = find_entry_mut(&mut self.db.root, id).ok_or_else(KeePassError::not_found)?;
-        push_history(entry, &meta)?;
-        otp::write_otp(entry, &parsed);
-        entry.times.modified = now_timestamp();
+        // Work on a probe clone first: 0.1 OTP writes are fallible and must
+        // not leave a history snapshot pushed behind a failed write. Push
+        // history onto the probe (pre-write snapshot), write once, then
+        // swap the probe in—avoiding a double `write_otp`.
+        let mut probe = entry.clone();
+        push_history(&mut probe, &meta)?;
+        otp::write_otp(&mut probe, &parsed)?;
+        probe.times.modified = now_timestamp();
+        *entry = probe;
         Ok(())
     }
 
@@ -1815,9 +1884,12 @@ impl Vault {
         let id = uuid::parse(uuid)?;
         let meta = self.db.meta.clone();
         let entry = find_entry_mut(&mut self.db.root, id).ok_or_else(KeePassError::not_found)?;
-        push_history(entry, &meta)?;
-        otp::write_otp(entry, &uri);
-        entry.times.modified = now_timestamp();
+        // See `set_otp`: history on the probe, one write, then swap in.
+        let mut probe = entry.clone();
+        push_history(&mut probe, &meta)?;
+        otp::write_otp(&mut probe, &uri)?;
+        probe.times.modified = now_timestamp();
+        *entry = probe;
         Ok(())
     }
 
@@ -1837,7 +1909,8 @@ impl Vault {
         let id = uuid::parse(uuid)?;
         let meta = self.db.meta.clone();
         let entry = find_entry_mut(&mut self.db.root, id).ok_or_else(KeePassError::not_found)?;
-        if !otp::has_otp_field(entry) && !entry.fields.iter().any(|f| otp::is_otp_field(&f.key)) {
+        if !otp::has_otp_field(entry) && !entry.fields().iter().any(|f| otp::is_otp_field(f.key()))
+        {
             return Ok(false);
         }
         push_history(entry, &meta)?;
@@ -2076,6 +2149,7 @@ impl Vault {
         Self {
             db: self.db.clone(),
             limits: self.limits,
+            write_options: self.write_options,
         }
     }
 }
@@ -2111,6 +2185,24 @@ fn check_field_key(key: &str) -> Result<(), KeePassError> {
     Ok(())
 }
 
+/// Reveals a standard entry field by key, mapping the crate error the same
+/// way [`reveal_text`] maps a protected value.
+fn reveal_entry_field(entry: &Entry, key: &str) -> Result<String, KeePassError> {
+    let revealed = entry.reveal_field(key).map_err(|error| {
+        if error.kind == neotales_keepass::KdbxFailureKind::Malformed {
+            KeePassError::new(KeePassErrorCode::Malformed, "revealed value is not UTF-8")
+        } else {
+            KeePassError::from_kdbx(error)
+        }
+    })?;
+    match revealed {
+        // Absent standard fields read as empty, matching the alpha model's
+        // always-present string properties (see `reveal_password`).
+        Some(text) => Ok(text.as_str().to_owned()),
+        None => Ok(String::new()),
+    }
+}
+
 fn reveal_text(value: &ProtectedValue) -> Result<String, KeePassError> {
     value
         .reveal_text()
@@ -2138,28 +2230,24 @@ fn apply_expiry(times: &mut KeePassTimes, expires: Option<f64>) {
 }
 
 fn apply_patch(entry: &mut Entry, patch: &EntryPatch) -> Result<(), KeePassError> {
+    // Standard fields live in the entry field list in neotales-keepass 0.1;
+    // the plaintext setters preserve order and disk protection flags. The
+    // password setter updates the field in place (creating it protected
+    // when absent), replacing the alpha-era pair of assignments.
     if let Some(title) = &patch.title {
-        entry.title = title.clone();
+        entry.set_title_plaintext(title.clone());
     }
     if let Some(username) = &patch.username {
-        entry.username = username.clone();
+        entry.set_username_plaintext(username.clone());
     }
     if let Some(password) = &patch.password {
-        entry.password = protected_password(password.clone())?;
-        if let Some(field) = entry
-            .fields
-            .iter_mut()
-            .find(|field| field.key == "Password")
-        {
-            field.value = protected_password(password.clone())?;
-            field.protected = true;
-        }
+        entry.set_password(protected_password(password.clone())?);
     }
     if let Some(url) = &patch.url {
-        entry.url = url.clone();
+        entry.set_url_plaintext(url.clone());
     }
     if let Some(notes) = &patch.notes {
-        entry.notes = notes.clone();
+        entry.set_notes_plaintext(notes.clone());
     }
     if let Some(tags) = &patch.tags {
         entry.tags = tags.clone();
@@ -2212,18 +2300,18 @@ fn trim_history(history: &mut Vec<Entry>, meta: &KeePassMeta) {
 /// Approximate serialized size of a history snapshot, excluding attachment
 /// bytes (those are bounded separately in the binary pool).
 fn entry_approx_size(entry: &Entry) -> u64 {
-    let mut total = entry.title.len()
-        + entry.username.len()
-        + entry.password.len()
-        + entry.url.len()
+    let mut total = entry.title().unwrap_or_default().len()
+        + entry.username().unwrap_or_default().len()
+        + entry.password().map_or(0, |value| value.len())
+        + entry.url().unwrap_or_default().len()
         + entry.override_url.len()
-        + entry.notes.len();
+        + entry.notes().unwrap_or_default().len();
     for tag in &entry.tags {
         total = total.saturating_add(tag.len());
     }
-    for field in &entry.fields {
+    for field in entry.fields() {
         total = total
-            .saturating_add(field.key.len())
+            .saturating_add(field.key().len())
             .saturating_add(field.value.len());
     }
     for attachment in &entry.attachments {
@@ -2250,7 +2338,7 @@ fn pool_bytes(db: &KeePassDatabase) -> u64 {
     db.binary_pool
         .records()
         .iter()
-        .map(|record| u64::try_from(record.data.len()).unwrap_or(u64::MAX))
+        .map(|record| u64::try_from(record.len()).unwrap_or(u64::MAX))
         .fold(0u64, u64::saturating_add)
 }
 
@@ -2273,14 +2361,11 @@ fn resolve_delete_mode(
 
 /// Rebuilds the binary pool from still-referenced records.
 ///
-/// KDBX 3 loads clone every pool record into `meta.legacy_binaries`, and
-/// `KdbxFile::save` falls back to writing `legacy_binaries` unprotected when
-/// `binary_pool` is empty. Compacting only `binary_pool` would therefore
-/// resurrect a deleted attachment, so a vault that carried legacy binaries has
-/// its legacy vector rebuilt from the new pool as well (and zeroized first).
+/// neotales-keepass 0.1 removed the alpha's duplicated KDBX 3
+/// `meta.legacy_binaries` vector: one pool serves every format now, and
+/// save never falls back to stale legacy copies, so rebuilding this pool
+/// is the whole compaction.
 fn compact_pool(db: &mut KeePassDatabase) -> Result<(), KeePassError> {
-    let had_legacy = !db.meta.legacy_binaries.is_empty();
-    let mut old_legacy = std::mem::take(&mut db.meta.legacy_binaries);
     let old = std::mem::take(&mut db.binary_pool);
     let mut new_pool = BinaryPool::default();
     let mut mapping: BTreeMap<usize, usize> = BTreeMap::new();
@@ -2297,7 +2382,12 @@ fn compact_pool(db: &mut KeePassDatabase) -> Result<(), KeePassError> {
                     let record = old
                         .get(attachment.reference)
                         .ok_or_else(KeePassError::not_found)?;
-                    let index = new_pool.add(record.data.clone(), record.protected);
+                    let bytes = record
+                        .with_revealed_bytes(|bytes| bytes.to_vec())
+                        .map_err(KeePassError::from_memory_protection)?;
+                    let index = new_pool
+                        .add(bytes, record.protected)
+                        .map_err(KeePassError::from_memory_protection)?;
                     mapping.insert(attachment.reference, index);
                     index
                 }
@@ -2325,23 +2415,12 @@ fn compact_pool(db: &mut KeePassDatabase) -> Result<(), KeePassError> {
     }
     let remapped = remap_group(&mut db.root, &old, &mut new_pool, &mut mapping);
     if let Err(error) = remapped {
-        // Restore the original pools rather than leaving the document empty.
+        // Restore the original pool rather than leaving the document empty.
         db.binary_pool = old;
-        db.meta.legacy_binaries = old_legacy;
         return Err(error);
     }
-    if had_legacy {
-        // Keep the two vectors exactly in sync. If nothing is referenced the
-        // legacy vector becomes empty, so save cannot emit the stale records.
-        new_pool.records().iter().for_each(|record| {
-            db.meta.legacy_binaries.push(record.data.clone());
-        });
-    }
-    db.binary_pool = new_pool;
     drop(old);
-    for binary in &mut old_legacy {
-        binary.zeroize();
-    }
+    db.binary_pool = new_pool;
     Ok(())
 }
 
@@ -2406,16 +2485,16 @@ fn search_group(
     for entry in &group.entries {
         let protect_title = db.meta.protect_title || title_field_protected(entry);
         let display_title = if protect_title {
-            PROTECTED_TITLE
+            PROTECTED_TITLE.to_owned()
         } else {
-            entry.title.as_str()
+            snapshot_standard_text(entry, "Title").unwrap_or_default()
         };
         let entry_path = if group_path.is_empty() {
             display_title.to_owned()
         } else {
             format!("{group_path}/{display_title}")
         };
-        if !protect_title && entry.title.to_ascii_lowercase().contains(needle) {
+        if !protect_title && display_title.to_ascii_lowercase().contains(needle) {
             hits.push(SearchHit {
                 kind: "entry",
                 uuid: uuid::format(&entry.id),
@@ -2423,7 +2502,12 @@ fn search_group(
                 field: "title",
             });
         }
-        if !db.meta.protect_username && entry.username.to_ascii_lowercase().contains(needle) {
+        if !db.meta.protect_username
+            && snapshot_standard_text(entry, "UserName")
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .contains(needle)
+        {
             hits.push(SearchHit {
                 kind: "entry",
                 uuid: uuid::format(&entry.id),
@@ -2431,7 +2515,12 @@ fn search_group(
                 field: "username",
             });
         }
-        if !db.meta.protect_url && entry.url.to_ascii_lowercase().contains(needle) {
+        if !db.meta.protect_url
+            && snapshot_standard_text(entry, "URL")
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .contains(needle)
+        {
             hits.push(SearchHit {
                 kind: "entry",
                 uuid: uuid::format(&entry.id),
@@ -2439,7 +2528,12 @@ fn search_group(
                 field: "url",
             });
         }
-        if !db.meta.protect_notes && entry.notes.to_ascii_lowercase().contains(needle) {
+        if !db.meta.protect_notes
+            && snapshot_standard_text(entry, "Notes")
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .contains(needle)
+        {
             hits.push(SearchHit {
                 kind: "entry",
                 uuid: uuid::format(&entry.id),

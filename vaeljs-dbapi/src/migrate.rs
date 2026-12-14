@@ -309,6 +309,8 @@ impl From<CoreMigrationError> for MigrateError {
             CoreMigrationError::UnsupportedSchema => {
                 Self::invalid("schema migration uses a feature this dialect does not support")
             }
+            // `Error` is `#[non_exhaustive]` in neotales-migration 0.1.
+            _ => Self::invalid("migration core validation failed"),
         }
     }
 }
@@ -1792,6 +1794,10 @@ fn map_sqlite_err(err: neotales_migration_sqlite::Error) -> MigrateError {
             MigrateErrorCode::InvalidMigration,
             "SQLite migration rejected by core validation (missing down, drift, or baseline)",
         ),
+        _ => MigrateError::new(
+            MigrateErrorCode::Database,
+            "SQLite migration database operation failed",
+        ),
     }
 }
 
@@ -1822,6 +1828,7 @@ fn map_postgres_err(err: neotales_migration_postgres::Error) -> MigrateError {
             | HistoryReason::InconsistentRows => {
                 MigrateError::drift("PostgreSQL ledger history verification failed")
             }
+            _ => MigrateError::drift("PostgreSQL ledger history verification failed"),
         },
         PgErr::UnsupportedVersion => MigrateError::unsupported(
             "PostgreSQL server major version is below supported minimum (13+)",
@@ -1836,6 +1843,10 @@ fn map_postgres_err(err: neotales_migration_postgres::Error) -> MigrateError {
         PgErr::LockTimeout => MigrateError::new(
             MigrateErrorCode::LockTimeout,
             "timed out waiting for PostgreSQL migration advisory lock",
+        ),
+        _ => MigrateError::new(
+            MigrateErrorCode::Database,
+            "PostgreSQL migration database operation failed",
         ),
     }
 }
@@ -1871,6 +1882,7 @@ fn map_mysql_err(err: neotales_migration_mysql::Error) -> MigrateError {
             | HistoryReason::InconsistentRows => {
                 MigrateError::drift("MySQL ledger history verification failed")
             }
+            _ => MigrateError::drift("MySQL ledger history verification failed"),
         },
         MyErr::Dirty(_) => MigrateError::new(
             MigrateErrorCode::Dirty,
@@ -1895,6 +1907,10 @@ fn map_mysql_err(err: neotales_migration_mysql::Error) -> MigrateError {
                 database_kind: Some(db.kind()),
             }
         }
+        _ => MigrateError::new(
+            MigrateErrorCode::Database,
+            "MySQL migration database operation failed",
+        ),
     }
 }
 
@@ -1929,6 +1945,7 @@ fn map_mariadb_err(err: neotales_migration_mariadb::Error) -> MigrateError {
             | HistoryReason::InconsistentRows => {
                 MigrateError::drift("MariaDB ledger history verification failed")
             }
+            _ => MigrateError::drift("MariaDB ledger history verification failed"),
         },
         MdErr::Dirty(_) => MigrateError::new(
             MigrateErrorCode::Dirty,
@@ -1953,6 +1970,10 @@ fn map_mariadb_err(err: neotales_migration_mariadb::Error) -> MigrateError {
                 database_kind: Some(db.kind()),
             }
         }
+        _ => MigrateError::new(
+            MigrateErrorCode::Database,
+            "MariaDB migration database operation failed",
+        ),
     }
 }
 
@@ -1985,6 +2006,7 @@ fn map_mssql_err(err: neotales_migration_mssql::Error) -> MigrateError {
             | HistoryReason::InconsistentRows => {
                 MigrateError::drift("SQL Server ledger history verification failed")
             }
+            _ => MigrateError::drift("SQL Server ledger history verification failed"),
         },
         MsErr::UnsupportedVersion => {
             MigrateError::unsupported("SQL Server major version is below supported minimum (14+)")
@@ -1997,6 +2019,10 @@ fn map_mssql_err(err: neotales_migration_mssql::Error) -> MigrateError {
         MsErr::LockTimeout => MigrateError::new(
             MigrateErrorCode::LockTimeout,
             "timed out waiting for SQL Server migration application lock",
+        ),
+        _ => MigrateError::new(
+            MigrateErrorCode::Database,
+            "SQL Server migration database operation failed",
         ),
     }
 }
@@ -2095,6 +2121,10 @@ impl Session for VerifyingImmediateTx {
         options: ProviderQueryOptions,
     ) -> DbFuture<'a, ()> {
         self.inner.execute_trusted_script_async(sql, options)
+    }
+
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), ProviderDbError> {
+        self.inner.preflight_trusted_script(sql)
     }
 
     fn begin_async<'a>(
@@ -2392,6 +2422,10 @@ impl Session for VerifyingPostgresSession {
         self.inner.execute_trusted_script_async(sql, options)
     }
 
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), ProviderDbError> {
+        self.inner.preflight_trusted_script(sql)
+    }
+
     fn begin_async<'a>(
         &'a mut self,
         options: TxOptions,
@@ -2489,6 +2523,10 @@ impl<'session> ProviderTransaction<'session> for VerifyingPostgresTransaction<'s
         options: ProviderQueryOptions,
     ) -> DbFuture<'a, ()> {
         self.inner.execute_trusted_script_async(sql, options)
+    }
+
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), ProviderDbError> {
+        self.inner.preflight_trusted_script(sql)
     }
 
     fn savepoint_async<'a>(&'a mut self, name: &'a str) -> DbFuture<'a, ()> {
