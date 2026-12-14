@@ -15,7 +15,7 @@ use vaeljs_dbapi::migrate::{
     MigrationFormat, MigrationSource, MigrationTarget, ScaffoldOptions, load_migrations_dir,
     scaffold_migration, status, verify,
 };
-use vaeljs_dbapi::{DbConfig, Driver, ErrorKind, TlsMode, parse_dsn};
+use vaeljs_dbapi::{DbConfig, Driver, ErrorKind, ProviderErrorKind, TlsMode, parse_dsn};
 
 fn write_file(path: &Path, content: &str) {
     fs::write(path, content).expect("write test migration file");
@@ -532,6 +532,81 @@ async fn memory_sqlite_migrations_reject_pragma_and_transaction_control_like_fil
         .expect_err(sql);
         let _ = file_err;
     }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn sqlite_migrations_allow_raise_abort_trigger_and_on_conflict_abort() {
+    // neotales-dbapi 0.1.1 relaxes `trusted_sql::preflight`: `ABORT` is
+    // transaction control on non-SQLite dialects but the SQLite
+    // `RAISE(ABORT, ...)` trigger action and `ON CONFLICT ABORT` clause in
+    // the SQLite family. Both `:memory:` and file-backed SQLite must accept
+    // those migrations (and the append-only trigger must still fire).
+    let dir = tempdir().expect("mig dir");
+    write_file(
+        &dir.path().join("0001_auth_audit.up.sql"),
+        "CREATE TABLE auth_audit (id INTEGER PRIMARY KEY, event TEXT NOT NULL);",
+    );
+    write_file(
+        &dir.path().join("0002_no_update_trigger.up.sql"),
+        "CREATE TRIGGER auth_audit_no_update BEFORE UPDATE ON auth_audit BEGIN SELECT RAISE(ABORT, 'append-only'); END;",
+    );
+    write_file(
+        &dir.path().join("0003_conflict_abort.up.sql"),
+        "CREATE TABLE conflict_abort_items (id INTEGER PRIMARY KEY ON CONFLICT ABORT, label TEXT NOT NULL);",
+    );
+
+    // `:memory:` parity: the in-memory session path preflights through the
+    // same upstream gate as file-backed SQLite.
+    let db = Db::open(&parse_dsn("sqlite::memory:").unwrap())
+        .await
+        .expect("open memory sqlite");
+    up(
+        MigrationTarget::Db(&db),
+        MigrationSource::Dir(dir.path()),
+        &UpOptions::default(),
+    )
+    .await
+    .expect("memory sqlite ABORT-clause migrations apply");
+    db.execute(
+        "INSERT INTO auth_audit (id, event) VALUES (1, 'created')",
+        &vaeljs_dbapi::Params::none(),
+    )
+    .await
+    .expect("insert audit row");
+    let update_err = db
+        .execute(
+            "UPDATE auth_audit SET event = 'tampered' WHERE id = 1",
+            &vaeljs_dbapi::Params::none(),
+        )
+        .await
+        .expect_err("append-only trigger must block UPDATE");
+    assert_eq!(update_err.kind(), ErrorKind::Database);
+    assert_eq!(
+        update_err.database_kind(),
+        Some(ProviderErrorKind::Constraint)
+    );
+    let row = db
+        .query_one(
+            "SELECT event FROM auth_audit WHERE id = 1",
+            &vaeljs_dbapi::Params::none(),
+        )
+        .await
+        .expect("read audit row")
+        .expect("one audit row");
+    assert_eq!(row.read::<String>("event").expect("event value"), "created");
+
+    // File-backed parity through the upstream SQLite provider.
+    let file_dir = tempdir().expect("db dir");
+    let db_path = file_dir.path().join("app.db");
+    let dsn = format!("sqlite://{}", db_path.display());
+    up(
+        MigrationTarget::Config(&parse_dsn(&dsn).unwrap()),
+        MigrationSource::Dir(dir.path()),
+        &UpOptions::default(),
+    )
+    .await
+    .expect("file sqlite ABORT-clause migrations apply");
 }
 
 #[cfg(feature = "sqlite")]

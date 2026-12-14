@@ -910,7 +910,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1555,9 +1555,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52c5d919b8ef56d3599680db0e2cb668d8bdff41ea88ed28f1bf255a460d63f9"
+checksum = "186d85192bbcc91b4cd45c689382326345c5875c45fea7c257fae8a52573d4cf"
 dependencies = [
  "futures-core",
  "neotales-resilience",
@@ -1565,9 +1565,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-sqlite"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c8fe1797918dee7beba21a6a36aab2bdc56cf700740929177372092519692b2"
+checksum = "655a2b6df1ca92896846e10bb5098ff4d74531c2a99a84a44b140eb3b6dcf433"
 dependencies = [
  "neotales-dbapi",
  "rusqlite",
@@ -1621,9 +1621,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aae228467de47df40a087aee1d57d58f8dfc2bddbe90d43cca36acfff030299b"
+checksum = "e3e0ca184dd17099ad524ac2d8a5b2a9a76a8390607845836655d3e8b02d59f5"
 dependencies = [
  "futures-util",
  "neotales-dbapi",
@@ -1632,9 +1632,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration-sqlite"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "998c3161bf87695b44bb985b2d405618ea0cb8c38f66edfcde900558e7ab48a0"
+checksum = "dce81692a39ff19cbe48a1d8ab04a8d7d3cf5d40cf67bf4a23a3dad867a2f9db"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-sqlite",
@@ -2323,7 +2323,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3731,7 +3731,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

@@ -1604,7 +1604,7 @@ fn check_sql(sql: &str) -> Result<(), DbError> {
 
 /// Trusted-script gate shared by `:memory:` session/transaction paths.
 ///
-/// Mirrors `neotales-dbapi-sqlite` 0.1 exactly: run
+/// Mirrors `neotales-dbapi-sqlite` 0.1.1 exactly: run
 /// `neotales_dbapi::trusted_sql::preflight(sql, Dialect::Sqlite)` (rejecting
 /// `PRAGMA`/`ATTACH`/`DETACH`/`load_extension`, transaction control, and
 /// empty scripts) in addition to the NUL-byte `check_sql`.
