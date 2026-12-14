@@ -20,7 +20,7 @@ path = "src/main.rs"
 
 [features]
 native-addons = ["node-compat", "vaeljs-core/native-addons", "dep:vaeljs-napi"]
-default = ["vael-ansi", "vael-archive", "vael-concurrency", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-keepass", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-template", "vael-unix", "vael-win32", "node-compat", "node-ffi", "node-http2", "node-sqlite", "npm"]
+default = ["vael-ansi", "vael-archive", "vael-concurrency", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-keepass", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-template", "vael-unix", "vael-win32", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "npm"]
 # Enables `vael:ansi` in `vaeljs-core`. Opt-outable with `--no-default-features`.
 vael-ansi = ["vaeljs-core/vael-ansi"]
 # Enables `vael:archive` in `vaeljs-core`. Opt-outable with `--no-default-features`.
@@ -83,6 +83,8 @@ node-ffi = ["node-compat", "vaeljs-core/node-ffi"]
 # Enables the pure-Rust `node:http2` client in `vaeljs-core`. Opt-outable with
 # `--no-default-features`; it implies `node-compat`.
 node-http2 = ["vaeljs-core/node-http2"]
+# Enables the transport-only Phase 1 `node:quic` surface in `vaeljs-core`.
+node-quic = ["vaeljs-core/node-quic"]
 # Standalone zero-Tokio `node:sqlite` in `vaeljs-core`.
 node-sqlite = ["vaeljs-core/node-sqlite"]
 

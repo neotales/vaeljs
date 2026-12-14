@@ -229,3 +229,14 @@ regexTarget = "match"
 regexes = [
   '''-----BEGIN PRIVATE KEY-----\r?\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC5frf1A/j/fVyu\r?\n''',
 ]
+
+[[allowlists]]
+description = "Throwaway self-signed localhost QUIC test PEM keypair in tests/js/shared/fixtures/quic"
+condition = "AND"
+paths = [
+  '''^tests/js/shared/fixtures/quic/server\.key$''',
+]
+regexTarget = "match"
+regexes = [
+  '''-----BEGIN PRIVATE KEY-----\r?\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgMmmN\+Gt3/d6z5IAX''',
+]

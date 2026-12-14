@@ -2074,6 +2074,8 @@ impl Runtime {
                 host_config.allow_native,
                 host_config.local_cjs_root.clone(),
             ));
+            #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+            extensions.push(crate::node_quic::vaeljs_node_quic::init());
             #[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
             extensions.push(crate::node_compat::sqlite::vaeljs_node_sqlite::init());
             #[cfg(feature = "npm")]
@@ -4026,6 +4028,39 @@ if ({node_compat}) {{
         )
         .unwrap()
         .run_file(&main)
+        .unwrap();
+    }
+
+    #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+    #[test]
+    fn node_quic_respects_builtin_blocklist() {
+        use super::{Runtime, RuntimeOptions};
+        Runtime::with_options(
+            RuntimeOptions::new().with_blocked_builtins(vec!["node:quic".into()]),
+        )
+        .unwrap()
+        .run_source(
+            "quic-blocked.mjs",
+            r#"
+            import process from "node:process";
+            import * as moduleMod from "node:module";
+            if (moduleMod.isBuiltin("node:quic")) throw new Error("blocked node:quic is builtin");
+            if (moduleMod.builtinModules.includes("node:quic")) {
+                throw new Error("blocked node:quic is listed");
+            }
+            if (Vael.getBuiltInModule("node:quic") !== undefined) {
+                throw new Error("blocked node:quic is in the Vael registry");
+            }
+            if (process.getBuiltinModule("node:quic") !== undefined) {
+                throw new Error("blocked node:quic is retrievable");
+            }
+            for (const name of ["node:quic", "quic"]) {
+                let imported = false;
+                try { await import(name); imported = true; } catch {}
+                if (imported) throw new Error(`blocked ${name} is importable`);
+            }
+            "#,
+        )
         .unwrap();
     }
 

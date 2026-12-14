@@ -250,6 +250,7 @@ const nodeList = [
     "node:test/reporters",
     "node:sqlite",
     "node:sea",
+    ...(process.features.quic ? ["node:quic"] : []),
     ...(process.getBuiltinModule("node:ffi") ? ["node:ffi"] : []),
     "node:repl",
     "node:worker_threads",

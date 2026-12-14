@@ -459,6 +459,8 @@ mod node_ffi;
 mod node_http2;
 #[cfg(feature = "node-compat")]
 mod node_net_tls_dns;
+#[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+mod node_quic;
 #[cfg(feature = "node-compat")]
 mod node_vm;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]

@@ -159,6 +159,8 @@ mod node_ffi;
 mod node_http2;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
 mod node_net_tls_dns;
+#[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+mod node_quic;
 #[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
 mod node_sqlite;
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -250,6 +252,7 @@ pub const WASM_EXCLUDED_NODE_MODULES: &[&str] = &[
     "node:http",
     "node:https",
     "node:http2",
+    "node:quic",
 ];
 
 /// Returns whether `specifier` is excluded on `wasm32` regardless of the

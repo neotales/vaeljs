@@ -21,6 +21,9 @@ mod node_ffi;
 #[path = "node_compat_suite/node_globals.rs"]
 mod node_globals;
 #[cfg(feature = "node-compat")]
+#[path = "node_compat_suite/node_quic.rs"]
+mod node_quic;
+#[cfg(feature = "node-compat")]
 #[path = "node_compat_suite/node_sea_repl.rs"]
 mod node_sea_repl;
 #[cfg(feature = "node-compat")]

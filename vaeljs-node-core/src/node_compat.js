@@ -45,6 +45,7 @@
     const fnBind = Function.prototype.bind;
     const fnCallBind = (fn) => reflectApplyIntrinsic(fnBind, fnCall, [fn]);
     const bootPromiseThen = fnCallBind(Promise.prototype.then);
+    const bootArraySort = fnCallBind(Array.prototype.sort);
     const hasOwn = fnCallBind(Object.prototype.hasOwnProperty);
     const weakMapGet = fnCallBind(WeakMap.prototype.get);
     const weakMapSet = fnCallBind(WeakMap.prototype.set);
@@ -76,9 +77,9 @@
     const isBlockedNodeBuiltin = isBlockedBuiltin;
     function isBuiltinBlocked(specifier) {
         if (typeof specifier !== "string") return false;
-        const prefixedInput = reflectApplyIntrinsic(stringStartsWith, specifier, ["node:"]);
+        const prefixedInput = stringStartsWith(specifier, "node:");
         const prefixed = prefixedInput ? specifier : "node:" + specifier;
-        const bare = prefixedInput ? specifier.slice(5) : specifier;
+        const bare = prefixedInput ? stringSlice(specifier, 5) : specifier;
         return isBlockedNodeBuiltin(prefixed) || isBlockedNodeBuiltin(bare);
     }
     const vmIdentifier = /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u;
@@ -149,7 +150,7 @@
         : null;
     const bootQueueMicrotask = typeof queueMicrotask === "function" ? queueMicrotask : null;
     function nodeBuiltinNeedsPrefix(bare) {
-        return bare === "sea" || bare === "sqlite" || bare === "test" ||
+        return bare === "sea" || bare === "sqlite" || bare === "quic" || bare === "test" ||
             bare === "test/reporters" || bare === "ffi";
     }
     const bootProtos = (() => {

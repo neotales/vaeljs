@@ -62,16 +62,38 @@
         }
     }
     if (typeof host.vmCheck === "function") builtinModuleList.push("vm", "repl");
-    const builtinModuleSet = new Set(builtinModuleList);
-    const prefixOnlyBuiltins = new Set(["node:sea", "node:test", "node:test/reporters"]);
-    if (typeof host.sqlite === "function") prefixOnlyBuiltins.add("node:sqlite");
-    if (typeof host.ffiOpen === "function") prefixOnlyBuiltins.add("node:ffi");
-    const builtinModulesFrozen = Object.freeze(builtinModuleList.concat([...prefixOnlyBuiltins]).sort());
+    const builtinModuleSet = new makeSet();
+    for (let index = 0; index < builtinModuleList.length; index++) {
+        setAdd(builtinModuleSet, builtinModuleList[index]);
+    }
+    const prefixOnlyBuiltins = new makeSet();
+    setAdd(prefixOnlyBuiltins, "node:sea");
+    setAdd(prefixOnlyBuiltins, "node:test");
+    setAdd(prefixOnlyBuiltins, "node:test/reporters");
+    if (typeof host.sqlite === "function") setAdd(prefixOnlyBuiltins, "node:sqlite");
+    if (typeof host.quicConnect === "function") setAdd(prefixOnlyBuiltins, "node:quic");
+    if (typeof host.ffiOpen === "function") setAdd(prefixOnlyBuiltins, "node:ffi");
+    const blockedBuiltin = (name) => isBuiltinBlockedFn !== null
+        && isBuiltinBlockedFn(stringStartsWith(name, "node:") ? name : "node:" + name);
+    const builtinModulesFrozen = (() => {
+        const merged = [];
+        for (let index = 0; index < builtinModuleList.length; index++) {
+            const name = builtinModuleList[index];
+            if (!blockedBuiltin(name)) merged[merged.length] = name;
+        }
+        setForEach(prefixOnlyBuiltins, (name) => {
+            if (!blockedBuiltin(name)) merged[merged.length] = name;
+        });
+        bootArraySort(merged, (left, right) => (left < right ? -1 : left > right ? 1 : 0));
+        return objectFreeze(merged);
+    })();
 
     function isBuiltinFn(id) {
         if (typeof id !== "string" || id.length === 0) return false;
-        const bare = id.startsWith("node:") ? id.slice(5) : id;
-        return builtinModuleSet.has(bare) || prefixOnlyBuiltins.has(id);
+        const prefixed = stringStartsWith(id, "node:");
+        const bare = prefixed ? stringSlice(id, 5) : id;
+        if (blockedBuiltin(id)) return false;
+        return setHas(builtinModuleSet, bare) || setHas(prefixOnlyBuiltins, id);
     }
 
     function createRequireFn(filename) {

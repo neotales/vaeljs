@@ -64,6 +64,8 @@ pub mod net;
 pub mod os;
 pub mod path;
 pub mod process;
+#[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+pub mod quic;
 pub mod sea;
 pub mod tty;
 pub mod url;

@@ -189,7 +189,8 @@ fn main() -> Result<(), vaeljs_core::Error> {
 | `vael-template` | Yes | `vael:template` Go `text/template` + Sprig helpers. |
 | `vael-unix` | Yes | All 3 `vael:unix/*` POSIX user, signal, and `rlimit` modules. |
 | `vael-win32` | Yes | All 8 `vael:win32/*` host integration and PE metadata modules. |
-| `node-compat` | Yes | `50` core `node:*` compatibility modules (including `node:worker_threads` and `node:repl`, excluding `node:http2` and `node:sqlite`; `vaeljs-node-core`, `rustls`) plus default Web/WinterCG globals (`--node-globals` adds `global`, `process`, `Buffer`, `setImmediate`, `clearImmediate`); `node-ffi` adds the native FFI surface. Add `node-http2` and `vael-db` for `53` total. |
+| `node-compat` | Yes | `50` core `node:*` compatibility modules (including `node:worker_threads` and `node:repl`, excluding `node:http2`, `node:quic`, `node:sqlite`, and `node:ffi`; `vaeljs-node-core`, `rustls`) plus default Web/WinterCG globals (`--node-globals` adds `global`, `process`, `Buffer`, `setImmediate`, `clearImmediate`). `node-ffi`, `node-http2`, `node-quic`, and `node-sqlite` add the native FFI surface, the `node:http2` wire transport, transport-only `node:quic`, and synchronous `node:sqlite` respectively, for `54` total on native builds. |
+| `node-quic` | Yes | Transport-only Phase 1 `node:quic` over the shared sans-I/O `quinn-proto 0.11.19` engine (`rustls` 0.23 `ring`, RFC 9000/9001/9221). Native only; adds one Tokio UDP driver per endpoint. Implies `node-compat` and is enabled by default. |
 | `node-http2` | Yes | Pure-Rust HTTP/2 client for `node:http2` (`h2`, `bytes`, `url`). Implies `node-compat` and is enabled by default, but `node-compat` alone does not imply it; experimental server constructors fail closed. |
 | `npm` | Yes | `npm:`, `package.json`, and `vael.lock` v1 CAS resolution (`vaeljs-npm`). |
 | `test-support` | No | Test-only fault-injection and clock hooks (`vaeljs_core::test_support`). |

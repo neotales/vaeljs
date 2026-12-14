@@ -130,6 +130,7 @@ interface VaelBuiltInModuleMap {
   "node:readline/promises": typeof import("node:readline/promises").default | undefined;
   "node:sqlite": typeof import("node:sqlite").default | undefined;
   "node:sea": typeof import("node:sea").default | undefined;
+  "node:quic": typeof import("node:quic").default | undefined;
   "node:ffi": typeof import("node:ffi").default | undefined;
   "node:repl": typeof import("node:repl").default | undefined;
   "node:stream": typeof import("node:stream").default | undefined;

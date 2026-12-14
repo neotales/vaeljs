@@ -220,6 +220,12 @@ macro_rules! build_node_compat_factory {
             MessagePort: _channels.MessagePort,
             BroadcastChannel: _channels.BroadcastChannel,
         });
+        Object.defineProperty(result, "__vaelSetBlockedBuiltins", {
+            value: setBlockedBuiltins,
+            enumerable: false,
+            configurable: true,
+            writable: false,
+        });
         Object.defineProperty(result, "__vaelWebGlobals", {
             value: webGlobalsBag,
             enumerable: false,
@@ -348,11 +354,11 @@ macro_rules! lazy_group_factory {
         dvBufferOf, dvByteLengthOf, dvByteOffsetOf, fileURLToPath, fnCallBind,
         formatArgTypeReceived, formatWithOptions, getOwnPropertyDescriptor, getPrototypeOf,
         hasOwn, inspectFn, installLegacyCallable, isDeepLooseEqual, isDeepStrictEqual,
-        isRealArrayBuffer, isSharedArrayBuffer, makeArrayBuffer,
+        isRealArrayBuffer, isSharedArrayBuffer, makeArrayBuffer, _isBuiltinBlocked,
         makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap, makeMap, makeSet,
         mathTrunc, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth, ttyHasColors,
         objectDefineProperty, objectFreeze, objectKeys, osMeta, osMod, ownOpt, pathMod,
-        processMod, promiseThen, bootPromiseThen, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
+        processMod, promiseThen, bootPromiseThen, bootArraySort, setForEach, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
         scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
         stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
         stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim,
@@ -370,6 +376,7 @@ macro_rules! lazy_group_factory {
         Error, TypeError, RangeError, ArrayBuffer, Uint8Array, DataView, SharedArrayBuffer,
         BigInt, TextDecoder, queueMicrotask
     } = deps;
+    const isBuiltinBlockedFn = typeof _isBuiltinBlocked === "function" ? _isBuiltinBlocked : null;
 "#,
             $bindings,
             "\n",
@@ -436,6 +443,14 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         removeListener: fnCallBind(EventEmitter.prototype.removeListener),
     });
 
+    function setBlockedBuiltins(specifiers) {
+        if (!arrayIsArray(specifiers)) return;
+        for (let index = 0; index < specifiers.length; index++) {
+            const specifier = ownOpt(specifiers, index);
+            if (typeof specifier === "string") bootSetAdd(blockedBuiltinSet, specifier);
+        }
+    }
+
     const coreModules = objectCreate(null);
     coreModules["node:path"] = pathMod;
     coreModules["node:path/posix"] = pathPosix;
@@ -481,6 +496,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     lazySpecToGroup["node:test/reporters"] = "test_reporters";
     lazySpecToGroup["node:sea"] = "sea";
     if (typeof host.vmCheck === "function") lazySpecToGroup["node:repl"] = "repl";
+    if (typeof host.quicConnect === "function") lazySpecToGroup["node:quic"] = "quic";
     if (typeof host.sqlite === "function") lazySpecToGroup["node:sqlite"] = "sqlite";
     if (typeof host.ffiOpen === "function" && !isBlockedBuiltin("node:ffi")) {
         lazySpecToGroup["node:ffi"] = "ffi";
@@ -568,11 +584,11 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         dvBufferOf, dvByteLengthOf, dvByteOffsetOf, fileURLToPath, fnCallBind,
         formatArgTypeReceived, formatWithOptions, getOwnPropertyDescriptor, getPrototypeOf,
         hasOwn, inspectFn, installLegacyCallable, isDeepLooseEqual, isDeepStrictEqual,
-        isRealArrayBuffer, isSharedArrayBuffer, makeArrayBuffer,
+        isRealArrayBuffer, isSharedArrayBuffer, makeArrayBuffer, _isBuiltinBlocked: isBuiltinBlocked,
         makeError, makeNodeError, makeRangeError, makeTypeError, makeUint8Array, makeWeakMap, makeMap, makeSet,
         mathTrunc, normalizeEncoding, numberIsFinite, numberIsInteger, objectCreate, computeTtyColorDepth, ttyHasColors,
         objectDefineProperty, objectFreeze, objectKeys, osMeta, osMod, ownOpt, pathMod,
-        processMod, nativeDlopen, promiseThen, bootPromiseThen, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
+        processMod, nativeDlopen, promiseThen, bootPromiseThen, bootArraySort, setForEach: bootSetForEach, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
         scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
         stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
         stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim,
@@ -725,6 +741,12 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
     });
     objectDefineProperty(result, "__vaelGetBuiltin", {
         value: getBuiltinModuleFn,
+        enumerable: false,
+        configurable: true,
+        writable: false,
+    });
+    objectDefineProperty(result, "__vaelSetBlockedBuiltins", {
+        value: setBlockedBuiltins,
         enumerable: false,
         configurable: true,
         writable: false,
@@ -957,6 +979,12 @@ const LAZY_GROUP_HTTP_SOURCE: &str = lazy_group_factory!(
     r#"{ modules: { "node:http": httpMod, "node:https": httpsMod }, internal: { attachHttpConnection } }"#
 );
 
+const LAZY_GROUP_QUIC_SOURCE: &str = lazy_group_factory!(
+    "",
+    include_str!("js/quic.js"),
+    r#"{ modules: { "node:quic": quicMod } }"#
+);
+
 const LAZY_GROUP_HTTP2_SOURCE: &str = lazy_group_factory!(
     r#"    const netMod = deps._getBuiltin("node:net");
     const tlsMod = deps._getBuiltin("node:tls");
@@ -1003,6 +1031,7 @@ pub fn lazy_node_group_source(group: &str, is_v8: bool) -> Option<&'static str> 
         "dns" => Some(LAZY_GROUP_DNS_SOURCE),
         "http" => Some(LAZY_GROUP_HTTP_SOURCE),
         "http2" => Some(LAZY_GROUP_HTTP2_SOURCE),
+        "quic" if is_v8 || cfg!(not(target_arch = "wasm32")) => Some(LAZY_GROUP_QUIC_SOURCE),
         _ => None,
     }
 }

@@ -793,6 +793,17 @@ const READLINE_EXPORTS: &[&str] = &[
     "promises",
 ];
 const READLINE_PROMISES_EXPORTS: &[&str] = &["Interface", "Readline", "createInterface"];
+#[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+const QUIC_EXPORTS: &[&str] = &[
+    "connect",
+    "listen",
+    "listEndpoints",
+    "QuicEndpoint",
+    "QuicSession",
+    "QuicStream",
+    "QuicError",
+    "constants",
+];
 #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
 const FFI_EXPORTS: &[&str] = &[
     "DynamicLibrary",
@@ -1082,6 +1093,8 @@ pub(super) struct NodeCompatState {
     pub(super) readline: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) readline_promises: RefCell<Option<Persistent<Object<'static>>>>,
     pub(super) sea: RefCell<Option<Persistent<Object<'static>>>>,
+    #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+    pub(super) quic: RefCell<Option<Persistent<Object<'static>>>>,
     #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
     pub(super) ffi: RefCell<Option<Persistent<Object<'static>>>>,
     #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
@@ -1162,6 +1175,10 @@ pub(super) fn resolve_specifier(specifier: &str) -> Option<&'static str> {
     }
     #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
     if specifier == "node:ffi" {
+        return None;
+    }
+    #[cfg(not(all(feature = "node-quic", not(target_arch = "wasm32"))))]
+    if specifier == "node:quic" {
         return None;
     }
     vaeljs_node_core::canonical::SUPPORTED_LITE_NODE_MODULES
@@ -7251,6 +7268,8 @@ pub(super) fn install<'js>(
         crate::node_vm::install(ctx, &host, vm)?;
         crate::node_dgram::install(ctx, &host, reactor)?;
         crate::node_net_tls_dns::install(ctx, &host, reactor, memory_limit)?;
+        #[cfg(feature = "node-quic")]
+        crate::node_quic::install(ctx, &host, reactor)?;
         #[cfg(feature = "node-http2")]
         crate::node_http2::install(ctx, &host, reactor, memory_limit)?;
     }
@@ -8360,6 +8379,14 @@ pub(super) fn install<'js>(
         let web = crate::web_platform::install(ctx, allow_web_crypto)?;
         factory.call((host, load_group, web))?
     };
+    if !blocked_builtins.is_empty() {
+        let setter: Function<'js> = root.get("__vaelSetBlockedBuiltins")?;
+        let list = rquickjs::Array::new(ctx.clone())?;
+        for (index, specifier) in blocked_builtins.iter().enumerate() {
+            list.set(index, rquickjs::String::from_str(ctx.clone(), specifier)?)?;
+        }
+        setter.call::<_, ()>((list,))?;
+    }
 
     let get_mod = |key: &str| -> Result<Persistent<Object<'static>>> {
         let obj: Object<'js> = root.get(key)?;
@@ -8434,6 +8461,8 @@ pub(super) fn install<'js>(
         readline: RefCell::new(None),
         readline_promises: RefCell::new(None),
         sea: RefCell::new(None),
+        #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+        quic: RefCell::new(None),
         #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
         ffi: RefCell::new(None),
         #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
@@ -8822,6 +8851,8 @@ lazy_node_module_def!(
     readline_promises
 );
 lazy_node_module_def!(NodeSeaModule, "node:sea", SEA_EXPORTS, sea);
+#[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+lazy_node_module_def!(NodeQuicModule, "node:quic", QUIC_EXPORTS, quic);
 #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
 lazy_node_module_def!(NodeFfiModule, "node:ffi", FFI_EXPORTS, ffi);
 #[cfg(not(target_arch = "wasm32"))]
@@ -8938,6 +8969,8 @@ pub(super) fn declare_module<'js>(
             Module::declare_def::<NodeReadlinePromisesModule, _>(ctx.clone(), canonical)
         }
         "node:sea" => Module::declare_def::<NodeSeaModule, _>(ctx.clone(), canonical),
+        #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+        "node:quic" => Module::declare_def::<NodeQuicModule, _>(ctx.clone(), canonical),
         #[cfg(all(feature = "node-ffi", not(target_arch = "wasm32")))]
         "node:ffi" => Module::declare_def::<NodeFfiModule, _>(ctx.clone(), canonical),
         #[cfg(not(target_arch = "wasm32"))]

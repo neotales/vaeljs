@@ -1093,6 +1093,8 @@ pub(crate) struct HostReactor {
     workers: Option<WorkerPool>,
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     pub(crate) dgram: crate::node_dgram::DgramState,
+    #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+    pub(crate) quic: crate::node_quic::QuicState,
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     pub(super) net: Option<Rc<crate::node_net_tls_dns::NetRuntime>>,
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -1145,6 +1147,8 @@ impl HostReactor {
             workers: None,
             #[cfg(feature = "node-compat")]
             dgram: crate::node_dgram::DgramState::default(),
+            #[cfg(all(feature = "node-quic", not(target_arch = "wasm32")))]
+            quic: crate::node_quic::QuicState::default(),
             #[cfg(feature = "node-compat")]
             net: None,
             #[cfg(feature = "node-compat")]
@@ -1638,6 +1642,8 @@ impl HostReactor {
         {
             #[cfg(feature = "node-compat")]
             self.dgram.clear();
+            #[cfg(feature = "node-quic")]
+            self.quic.clear();
             self.cancel_all();
             #[cfg(feature = "node-compat")]
             if let Some(net) = self.net.take() {
@@ -1662,6 +1668,8 @@ impl HostReactor {
         {
             #[cfg(feature = "node-compat")]
             self.dgram.clear();
+            #[cfg(feature = "node-quic")]
+            self.quic.clear();
             self.cancel_all();
             #[cfg(feature = "node-compat")]
             if let Some(net) = self.net.take() {

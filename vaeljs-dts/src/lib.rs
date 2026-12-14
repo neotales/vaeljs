@@ -49,11 +49,11 @@ use std::path::{Component, Path, PathBuf};
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
     /// methods, 72 `vael:*` built-ins — 69 default + 3 opt-in messaging — and
-    /// 53 `node:*` compatibility modules — 125 modules total).
+    /// 54 `node:*` compatibility modules — 126 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 64 `vael:*` built-ins, and 53
-    /// `node:*` compatibility modules — 117 default native modules).
+    /// `console.{log,debug,info,warn,error}`, 64 `vael:*` built-ins, and 54
+    /// `node:*` compatibility modules — 118 default native modules).
     Lite,
 }
 
@@ -317,6 +317,7 @@ const NODE_SYS_DTS: &str = include_str!("../types/node/sys.d.ts");
 const NODE_PUNYCODE_DTS: &str = include_str!("../types/node/punycode.d.ts");
 const NODE_SQLITE_DTS: &str = include_str!("../types/node/sqlite.d.ts");
 const NODE_SEA_DTS: &str = include_str!("../types/node/sea.d.ts");
+const NODE_QUIC_DTS: &str = include_str!("../types/node/quic.d.ts");
 const NODE_FFI_DTS: &str = include_str!("../types/node/ffi.d.ts");
 const NODE_REPL_DTS: &str = include_str!("../types/node/repl.d.ts");
 const NODE_TEST_DTS: &str = include_str!("../types/node/test.d.ts");
@@ -941,6 +942,11 @@ const V8_FILES: &[DtsFile] = &[
         content: NODE_SEA_DTS,
     },
     DtsFile {
+        path: "node/quic.d.ts",
+        specifier: Some("node:quic"),
+        content: NODE_QUIC_DTS,
+    },
+    DtsFile {
         path: "node/ffi.d.ts",
         specifier: Some("node:ffi"),
         content: NODE_FFI_DTS,
@@ -1537,6 +1543,11 @@ const LITE_FILES: &[DtsFile] = &[
         path: "node/sea.d.ts",
         specifier: Some("node:sea"),
         content: NODE_SEA_DTS,
+    },
+    DtsFile {
+        path: "node/quic.d.ts",
+        specifier: Some("node:quic"),
+        content: NODE_QUIC_DTS,
     },
     DtsFile {
         path: "node/ffi.d.ts",
@@ -4052,6 +4063,21 @@ const NODE_SEA_EXPORTS: ModuleExports = ModuleExports {
     has_default: true,
 };
 
+const NODE_QUIC_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "node:quic",
+    exports: &[
+        "connect",
+        "listen",
+        "listEndpoints",
+        "QuicEndpoint",
+        "QuicSession",
+        "QuicStream",
+        "QuicError",
+        "constants",
+    ],
+    has_default: true,
+};
+
 const NODE_REPL_EXPORTS: ModuleExports = ModuleExports {
     specifier: "node:repl",
     exports: &[
@@ -4271,6 +4297,7 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_TEST_REPORTERS_EXPORTS,
     NODE_SQLITE_EXPORTS,
     NODE_SEA_EXPORTS,
+    NODE_QUIC_EXPORTS,
     NODE_FFI_EXPORTS,
     NODE_REPL_EXPORTS,
     NODE_WORKER_THREADS_EXPORTS,
@@ -4391,6 +4418,7 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     NODE_TEST_REPORTERS_EXPORTS,
     NODE_SQLITE_EXPORTS,
     NODE_SEA_EXPORTS,
+    NODE_QUIC_EXPORTS,
     NODE_FFI_EXPORTS,
     NODE_REPL_EXPORTS,
     NODE_WORKER_THREADS_EXPORTS,

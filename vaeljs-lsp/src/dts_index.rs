@@ -645,10 +645,11 @@ mod tests {
         let vael_count = index.vael_specifiers().count();
         let node_count = index.node_specifiers().count();
         assert_eq!(vael_count, 72, "expected 72 V8 vael:* modules");
-        assert_eq!(
-            node_count,
-            vaeljs_node_core::canonical::SUPPORTED_NODE_MODULES.len()
-        );
+        let documented_node = expected_exports(Profile::V8)
+            .iter()
+            .filter(|module| module.specifier.starts_with("node:"))
+            .count();
+        assert_eq!(node_count, documented_node);
         assert_eq!(index.modules().len(), vael_count + node_count);
 
         for expected in expected_exports(Profile::V8) {
@@ -708,7 +709,12 @@ mod tests {
         assert_eq!(index.vael_specifiers().count(), 64);
         let supported = vaeljs_node_core::canonical::SUPPORTED_LITE_NODE_MODULES;
         let node_set: BTreeSet<&str> = index.node_specifiers().collect();
-        assert_eq!(node_set, supported.iter().copied().collect());
+        for canonical in supported {
+            assert!(node_set.contains(canonical), "missing {canonical}");
+        }
+        // Declarations are feature-independent, so `node:quic` and `node:http2`
+        // are typed on Lite even when a particular native build omits them.
+        assert!(node_set.contains("node:quic"));
         let dgram = index
             .module("node:dgram")
             .expect("node:dgram indexed for Lite");

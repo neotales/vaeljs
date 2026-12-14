@@ -47,18 +47,18 @@ strictEqual(typeof timersPromisesMod.setTimeout, "function");
     // Base list below (49 modules), plus two `timers` modules, one
     // `node:sqlite` module, and one `node:ffi` module when those features
     // are enabled. `node:sea`/`node:repl` are already in the base pushes.
-    let expected_len = 49 + 2 * usize::from(cfg!(feature = "timers")) + sqlite_count + ffi_count;
-    let pre_ffi_len = expected_len - ffi_count;
+    let quic_count = usize::from(cfg!(all(
+        feature = "node-quic",
+        not(target_arch = "wasm32")
+    )));
+    let expected_len =
+        49 + 2 * usize::from(cfg!(feature = "timers")) + sqlite_count + ffi_count + quic_count;
     let timers_dyn = if cfg!(feature = "timers") {
-        format!(
-            r#"
+        r#"
 all.push("node:timers", "node:timers/promises");
-strictEqual(all.length, {pre_ffi_len});
 "#
-        )
     } else {
-        format!(
-            r#"
+        r#"
 for (const disabledTimer of ["node:timers", "node:timers/promises"]) {{
     let loaded = false;
     try {{
@@ -67,9 +67,7 @@ for (const disabledTimer of ["node:timers", "node:timers/promises"]) {{
     }} catch {{}}
     strictEqual(loaded, false, `${{disabledTimer}} must be rejected without timers feature`);
 }}
-strictEqual(all.length, {pre_ffi_len});
 "#
-        )
     };
     let sqlite_dyn = if cfg!(feature = "node-sqlite") {
         r#"
@@ -86,6 +84,16 @@ all.push("node:sqlite");
     strictEqual(loaded, false, "node:sqlite must be rejected without node-sqlite feature");
 }
 "#
+    };
+    let quic_import = if cfg!(feature = "node-quic") {
+        "import quicMod from \"node:quic\";\nstrictEqual(typeof quicMod.connect, \"function\");"
+    } else {
+        ""
+    };
+    let quic_dyn = if cfg!(feature = "node-quic") {
+        "all.push(\"node:quic\");"
+    } else {
+        ""
     };
     let script = format!(
         r#"
@@ -117,6 +125,7 @@ import utilMod from "node:util";
 import utilTypesMod from "node:util/types";
 import workerThreadsMod, {{ MessageChannel as WorkerMessageChannel }} from "node:worker_threads";
 import zlibMod from "node:zlib";
+{quic_import}
 
 strictEqual(typeof assertDefault, "function");
 strictEqual(typeof assertStrictDefault, "function");
@@ -202,6 +211,7 @@ all.push("node:worker_threads", "node:dgram");
 all.push("node:net", "node:tls", "node:dns", "node:dns/promises", "node:http", "node:https", "node:http2");
 {timers_dyn}
 {ffi_import}
+{quic_dyn}
 strictEqual(all.length, {expected_len});
 for (const spec of all) {{
     const ns = await import(spec);
@@ -1277,3 +1287,125 @@ try {
 
 #[path = "support/node_globals.rs"]
 mod node_globals;
+
+#[cfg(feature = "node-quic")]
+fn quic_material() -> (String, String, String) {
+    (
+        serde_json::to_string(include_str!(
+            "../../tests/js/shared/fixtures/quic/server.pem"
+        ))
+        .unwrap(),
+        serde_json::to_string(include_str!(
+            "../../tests/js/shared/fixtures/quic/server.key"
+        ))
+        .unwrap(),
+        serde_json::to_string(include_str!("../../tests/js/shared/fixtures/quic/ca.pem")).unwrap(),
+    )
+}
+
+#[cfg(feature = "node-quic")]
+#[test]
+fn lite_node_quic_transport_roundtrip() {
+    let (cert, key, ca) = quic_material();
+    let source = format!(
+        r#"
+import assert from "node:assert/strict";
+import process from "node:process";
+import * as moduleMod from "node:module";
+import {{ listen, connect }} from "node:quic";
+
+assert.equal(process.features.quic, true);
+assert.equal(moduleMod.isBuiltin("node:quic"), true);
+assert.equal(moduleMod.isBuiltin("quic"), false);
+assert.ok(moduleMod.builtinModules.includes("node:quic"));
+assert.ok(!moduleMod.builtinModules.includes("quic"));
+assert.equal(process.getBuiltinModule("quic"), undefined);
+let bareError = null;
+try {{ await import("quic"); }} catch (error) {{ bareError = error; }}
+assert.ok(bareError);
+
+const decoder = new TextDecoder();
+let resolveSession;
+const sessionPromise = new Promise((resolve) => {{ resolveSession = resolve; }});
+const endpoint = await listen((session) => {{
+    session.on("error", () => {{}});
+    session.on("stream", (stream) => {{
+        stream.on("error", () => {{}});
+        void (async () => {{
+            for await (const chunk of stream) {{
+                if (stream.direction === "uni") continue;
+                await stream.write(chunk);
+            }}
+            if (stream.direction !== "uni") await stream.end();
+        }})().catch(() => {{}});
+    }});
+    resolveSession(session);
+}}, {{
+    address: "127.0.0.1:0",
+    alpn: "vael-lite-quic",
+    certs: [{cert}],
+    keys: [{key}],
+}});
+const session = await connect(endpoint.address, {{
+    alpn: "vael-lite-quic",
+    ca: [{ca}],
+    servername: "localhost",
+    cc: "reno",
+}});
+session.on("error", () => {{}});
+await session.opened;
+assert.equal(session.protocol, "vael-lite-quic");
+const serverSession = await sessionPromise;
+await serverSession.opened;
+const stream = await session.createBidirectionalStream();
+await stream.write("hello lite");
+await stream.end();
+let echoed = "";
+for await (const chunk of stream) echoed += decoder.decode(chunk);
+assert.equal(echoed, "hello lite");
+const datagram = new Promise((resolve) => serverSession.once("datagram", resolve));
+await session.sendDatagram(new TextEncoder().encode("datagram"));
+assert.equal(decoder.decode(await datagram), "datagram");
+const stats = await session.refreshStats();
+assert.ok(stats.bytesSent > 0n);
+await session.close();
+await endpoint.close();
+"#
+    );
+    run(&source).expect("node:quic Lite roundtrip");
+}
+
+#[cfg(not(feature = "node-quic"))]
+#[test]
+fn lite_node_quic_is_absent_without_the_feature() {
+    let source = r#"
+import assert from "node:assert/strict";
+import process from "node:process";
+import * as moduleMod from "node:module";
+assert.equal(process.features.quic, false);
+assert.equal(moduleMod.isBuiltin("node:quic"), false);
+assert.equal(process.getBuiltinModule("node:quic"), undefined);
+let error = null;
+try { await import("node:quic"); } catch (caught) { error = caught; }
+assert.ok(error);
+"#;
+    run(source).expect("node:quic absent on Lite without the feature");
+}
+
+#[cfg(feature = "virtual-fs")]
+#[test]
+fn lite_node_quic_is_denied_in_virtual_fs() {
+    let source = r#"
+let error = null;
+try { await import("node:quic"); } catch (caught) { error = caught; }
+if (error === null) throw new Error("node:quic must be denied in virtual-fs");
+"#;
+    let files =
+        std::collections::BTreeMap::from([("/main.mjs".to_owned(), source.as_bytes().to_vec())]);
+    let mut runtime =
+        Runtime::with_options(vaeljs_lite_core::RuntimeOptions::new().with_virtual_fs(files))
+            .expect("virtual-fs runtime");
+    runtime
+        .run_source("/main.mjs", source)
+        .expect("node:quic denied in virtual-fs");
+}

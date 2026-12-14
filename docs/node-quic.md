@@ -1,0 +1,90 @@
+# `node:quic` — Transport-Only Phase 1
+
+VaelJS runs the same sans-I/O QUIC engine on both engines:
+
+- **V8 (`vjs`)** drives it from `tokio::net::UdpSocket` with one receive/timer
+  task per endpoint.
+- **Lite (`vjs-lite`)** drives it from `HostReactor` plus one tracked blocking
+  `std::net::UdpSocket` receiver thread per endpoint (bounded read timeout) and
+  a command/timer driver thread. Lite has **zero Tokio**.
+
+The shared Rust engine lives in `vaeljs-node-core/src/quic.rs` behind the
+`node-quic` feature and is excluded on `wasm32`. It is built on
+`quinn-proto 0.11.19` (`rustls` 0.23 with the `ring` provider) and uses no
+`quinn-udp`, no Tokio, and no JavaScript-engine dependency.
+
+## Surface
+
+```js
+import {
+  connect,
+  listen,
+  listEndpoints,
+  QuicEndpoint,
+  QuicSession,
+  QuicStream,
+  QuicError,
+  constants,
+} from "node:quic";
+```
+
+- `connect(address, options?)` → `Promise<QuicSession>`
+- `listen(onsession, options?)` → `Promise<QuicEndpoint>`
+- `listEndpoints()` → `QuicEndpoint[]`
+- `QuicEndpoint`: `listen`, `connect`, `close`, `destroy`, `ref`, `unref`,
+  `refreshStats`, `[Symbol.asyncDispose]`
+- `QuicSession`: `opened`, `protocol`, `hostname`, `openStream`,
+  `createBidirectionalStream`, `createUnidirectionalStream`, `sendDatagram`,
+  `refreshStats`, `close`, `destroy`, events `connect`/`stream`/`datagram`/
+  `close`/`error`
+- `QuicStream`: `write`, `end`, `read`, `[Symbol.asyncIterator]`,
+  `reset`, `stopSending`, `close`, `destroy`, events `data`/`readable`/`end`/
+  `drain`/`finish`/`close`/`error`
+- `constants`: frozen `cc` (`RENO`/`CUBIC`/`BBR`), `DEFAULT_CIPHERS`,
+  `DEFAULT_GROUPS`
+
+Options: `address`, `alpn` (string or ordered list), `certs`, `keys`, `ca`
+(PEM text or bytes), `servername`, `rejectUnauthorized` (default `true`),
+`cc`, `maxIdleTimeout`, `maxStreamsBidi`, `maxStreamsUni`,
+`handshakeTimeout`, and an `endpoint` to reuse an existing `QuicEndpoint`.
+
+`node:quic` is **prefix-only**: `import "quic"`, `require("quic")`, and
+`process.getBuiltinModule("quic")` do not resolve. `module.builtinModules`
+contains `"node:quic"` and never the bare `"quic"`.
+
+## Resource bounds
+
+| Bound | Value |
+| --- | --- |
+| Endpoints per runtime | 16 |
+| Sessions per endpoint | 64 |
+| Tracked streams per session | 256 |
+| Pending events per endpoint | 1024 |
+| Stream send backlog | 16 MiB |
+| Datagram send/receive buffers | 16 MiB |
+| Handshake timeout | 10 s (configurable up to 300 s) |
+| Idle timeout | 30 s (configurable up to 24 h) |
+
+Closed streams and drained sessions are removed from their maps as soon as both
+halves complete, so a long-lived session can carry more than 1,000 sequential
+streams without leaking slots. Data is never silently dropped: writes are
+bounded and reject with `ERR_QUIC_BACKPRESSURE`, and datagram sends report
+`ERR_QUIC_BACKPRESSURE` / `ERR_QUIC_DATAGRAM_TOO_LARGE` instead of evicting
+queued data.
+
+## Security
+
+- `rejectUnauthorized` defaults to **true**, so an untrusted certificate fails
+  the handshake. `ca` supplies private trust anchors; omitting it uses the
+  WebPKI roots.
+- TLS is 1.3 only (QUIC requirement), using the pure-Rust `ring` provider.
+- `host.quicConnect` is absent when the feature is off, on `wasm32`, in
+  virtual-FS runtimes, and when `node:quic` is in `blocked_builtins`.
+- `EACCES` is returned by the Lite host when host workers are disabled.
+
+## Phase 2 / out of scope
+
+HTTP/3, QPACK, `sendHeaders`, `sendInformationalHeaders`, `sendTrailers`,
+`qlog`, certificate compression, and 0-RTT (`enableEarlyData`) are not
+implemented. The methods and options exist only to throw
+`ERR_NOT_IMPLEMENTED` with a clear message.
