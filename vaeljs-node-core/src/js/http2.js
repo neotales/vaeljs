@@ -1119,7 +1119,12 @@
                 }
                 const state = h2SessionStateOf(this);
                 if (state.id !== 0 && typeof host.http2SessionDestroy === "function") {
-                    ignoreRejection(host.http2SessionDestroy(state.id));
+                    // Teardown must never abort `_emitClose` (and strand the
+                    // "close" emission or a pending close callback), even if
+                    // the native call throws synchronously.
+                    try {
+                        ignoreRejection(host.http2SessionDestroy(state.id));
+                    } catch {}
                 }
                 if (destroyStreams && state.streams.size > 0) {
                     const active = bootArrayFrom(state.streams);
@@ -1292,7 +1297,11 @@
                             ? info.id
                             : 0;
                         if (this.destroyed) {
-                            if (nativeId > 0) ignoreRejection(host.http2SessionDestroy(nativeId));
+                            if (nativeId > 0) {
+                                try {
+                                    ignoreRejection(host.http2SessionDestroy(nativeId));
+                                } catch {}
+                            }
                             settleConnectWaiters(state, h2Error(
                                 "ERR_HTTP2_INVALID_SESSION",
                                 "The session has been destroyed",
@@ -1326,7 +1335,10 @@
                         this.socket = createSessionSocket(this, info);
                         settleConnectWaiters(state, null);
                         this.emit("connect", this, this.socket);
-                        this._pump();
+                        // `_pump` is fire-and-forget: a throwing listener or
+                        // teardown step inside it must never surface as an
+                        // unhandled rejection.
+                        ignoreRejection(this._pump());
                     },
                     (error) => {
                         this.connecting = false;
@@ -1351,16 +1363,25 @@
                         // A caller-initiated close/destroy removes the native
                         // terminal state on purpose; the resulting lost-state
                         // error is the expected end of that session, not a fault.
-                        if (state.closedLocally && error && error.code === "ERR_HTTP2_SESSION_ERROR") {
-                            this._emitClose(true);
-                            break;
+                        const expectedClose = state.closedLocally
+                            && error && error.code === "ERR_HTTP2_SESSION_ERROR";
+                        try {
+                            if (!expectedClose && !this.destroyed) this.emit("error", error);
+                        } finally {
+                            // A throwing "error" listener (including the
+                            // no-listener throw) must not skip teardown.
+                            try {
+                                this._emitClose(true);
+                            } catch {}
                         }
-                        if (!this.destroyed) this.emit("error", error);
-                        this._emitClose(true);
                         break;
                     }
                     if (event === null) {
-                        if (!state.closeRequested) this._emitClose(true);
+                        if (!state.closeRequested) {
+                            try {
+                                this._emitClose(true);
+                            } catch {}
+                        }
                         break;
                     }
                     this._touch();
@@ -1378,7 +1399,9 @@
                                 // their JS stream pumps having run yet.
                                 await waitForReadableEnd(state, Date.now() + 1000);
                             }
-                            this._emitClose(true);
+                            try {
+                                this._emitClose(true);
+                            } catch {}
                         }
                         break;
                     }
@@ -1596,9 +1619,11 @@
                         "client GOAWAY control is unavailable in this build",
                     );
                 }
-                ignoreRejection(trackSessionOp(this,
-                    host.http2SessionGoaway(state.id, code, debug),
-                ));
+                try {
+                    ignoreRejection(trackSessionOp(this,
+                        host.http2SessionGoaway(state.id, code, debug),
+                    ));
+                } catch {}
             }
 
             close(callback) {
@@ -1637,28 +1662,42 @@
                     }
                 };
                 const run = async () => {
-                    await waitForAttach();
-                    let sessionId = state.id;
-                    if (sessionId === 0 && state.connectError === null && !this.destroyed) {
-                        // Still connecting: wait for the private id, not a derived
-                        // promise payload.
-                        try {
-                            await awaitIntrinsic(whenConnected(this));
-                        } catch {}
-                        sessionId = state.id;
-                    }
-                    if (sessionId !== 0) {
-                        try {
-                            await awaitIntrinsic(trackSessionOp(this, host.http2SessionClose(sessionId)));
-                        } catch (error) {
-                            if (!this.destroyed) this.emit("error", error);
+                    try {
+                        await waitForAttach();
+                        let sessionId = state.id;
+                        if (sessionId === 0 && state.connectError === null && !this.destroyed) {
+                            // Still connecting: wait for the private id, not a derived
+                            // promise payload.
+                            try {
+                                await awaitIntrinsic(whenConnected(this));
+                            } catch {}
+                            sessionId = state.id;
                         }
+                        if (sessionId !== 0) {
+                            try {
+                                await awaitIntrinsic(trackSessionOp(this, host.http2SessionClose(sessionId)));
+                            } catch (error) {
+                                if (!this.destroyed) this.emit("error", error);
+                            }
+                        }
+                        await waitForReadableEnd(state);
+                    } catch {
+                        // A failed close handshake (or a throwing "error"
+                        // listener) must never strand the close callback or
+                        // surface as an unhandled rejection.
+                    } finally {
+                        try {
+                            this._emitClose(true);
+                        } catch {}
+                        if (cb) cb();
                     }
-                    await waitForReadableEnd(state);
-                    this._emitClose(true);
-                    if (cb) cb();
                 };
-                run();
+                // Fire-and-forget: attach a rejection handler through the
+                // captured intrinsic so `run()` can never reject unhandled
+                // (e.g. if the callback itself throws).
+                try {
+                    ignoreRejection(run());
+                } catch {}
             }
 
             destroy(error, callback) {
@@ -1674,7 +1713,11 @@
                 }
                 const state = h2SessionStateOf(this);
                 state.closedLocally = true;
-                if (state.id !== 0) ignoreRejection(trackSessionOp(this, host.http2SessionDestroy(state.id)));
+                if (state.id !== 0) {
+                    try {
+                        ignoreRejection(trackSessionOp(this, host.http2SessionDestroy(state.id)));
+                    } catch {}
+                }
                 try {
                     if (err) this.emit("error", err);
                 } finally {
@@ -1851,9 +1894,11 @@
                 const count = bytes >>> 0;
                 if (count === 0) return;
                 // Fire-and-forget: errors mean the stream/session already ended.
-                ignoreRejection(trackSessionOp(session,
-                    host.http2StreamConsume(h2SessionStateOf(session).id, state.sid, count),
-                ));
+                try {
+                    ignoreRejection(trackSessionOp(session,
+                        host.http2StreamConsume(h2SessionStateOf(session).id, state.sid, count),
+                    ));
+                } catch {}
             }
 
             [Symbol.asyncIterator]() { return iterateBody(this); }
@@ -1942,15 +1987,21 @@
                 if (willSendClose) {
                     state.nativeClosed = true;
                     const code = state.closeCode === null ? 8 : state.closeCode;
-                    ignoreRejection(trackSessionOp(session,
-                        host.http2StreamClose(sessionId, state.sid, code),
-                    ));
+                    // A sync throw here must not skip the destroy callback
+                    // below (which emits "close"); teardown is best-effort.
+                    try {
+                        ignoreRejection(trackSessionOp(session,
+                            host.http2StreamClose(sessionId, state.sid, code),
+                        ));
+                    } catch {}
                 } else if (sessionId !== 0 && session && !session.destroyed) {
                     // Clean finish or an already-terminal remote reset: drop the
                     // native consume/finished bookkeeping without another RST.
-                    ignoreRejection(trackSessionOp(session,
-                        host.http2StreamRelease(sessionId, state.sid),
-                    ));
+                    try {
+                        ignoreRejection(trackSessionOp(session,
+                            host.http2StreamRelease(sessionId, state.sid),
+                        ));
+                    } catch {}
                 }
                 if (session) {
                     setDelete(h2SessionStateOf(session).streams, this);
@@ -2003,6 +2054,7 @@
                 thenIntrinsic(
                     sendStreamWrite(this, state, chunk, encoding, byteLen),
                     (error) => done(error),
+                    (error) => done(error),
                 );
             }
 
@@ -2034,13 +2086,19 @@
                     state.endRequested = true;
                     return;
                 }
-                thenIntrinsic(
-                    trackSessionOp(session,
-                        host.http2StreamEnd(h2SessionStateOf(session).id, state.sid),
-                    ),
-                    () => done(),
-                    (error) => done(error),
-                );
+                // A sync throw from the native call must reach `done`, not
+                // escape `_final` and strand the writable finish.
+                try {
+                    thenIntrinsic(
+                        trackSessionOp(session,
+                            host.http2StreamEnd(h2SessionStateOf(session).id, state.sid),
+                        ),
+                        () => done(),
+                        (error) => done(error),
+                    );
+                } catch (error) {
+                    done(error);
+                }
             }
 
             _startPump() {
@@ -2073,12 +2131,21 @@
                             host.http2StreamNext(h2SessionStateOf(session).id, state.sid),
                         ));
                     } catch (error) {
+                        if (this.destroyed) return;
                         if (state.server && error?.code === "ERR_HTTP2_STREAM_CANCEL") return;
                         this.destroy(error);
                         return;
                     }
+                    // The stream may have been destroyed locally while the
+                    // native wait was parked; its pump must not emit
+                    // secondary events or errors after teardown.
+                    if (this.destroyed) return;
                     if (event === null) {
-                        if (state.server && state.recvEnded) return;
+                        // A retired server stream ends cleanly here,
+                        // mirroring the ERR_HTTP2_STREAM_CANCEL exemption
+                        // above: slot retirement is how teardown settles a
+                        // parked server waiter.
+                        if (state.server) return;
                         // A missing native stream is only clean EOF if an
                         // explicit End event was already delivered. Otherwise it
                         // means the finished-event queue was discarded.
@@ -2253,9 +2320,11 @@
             }
             if (stream.destroyed) {
                 const code = state.closeCode === null ? 8 : state.closeCode;
-                ignoreRejection(trackSessionOp(session,
-                    host.http2StreamClose(h2SessionStateOf(session).id, streamId, code),
-                ));
+                try {
+                    ignoreRejection(trackSessionOp(session,
+                        host.http2StreamClose(h2SessionStateOf(session).id, streamId, code),
+                    ));
+                } catch {}
                 return;
             }
             state.sid = streamId;
@@ -2274,13 +2343,23 @@
                 state.finalCallback = null;
                 chain = thenIntrinsic(
                     chain,
-                    () => thenIntrinsic(
-                        trackSessionOp(session,
-                            host.http2StreamEnd(h2SessionStateOf(session).id, streamId),
-                        ),
-                        () => finalCallback(),
-                        (error) => finalCallback(error),
-                    ),
+                    () => {
+                        // A sync throw from the native call must reach the
+                        // final callback, not reject the replay chain and
+                        // strand the writable finish.
+                        try {
+                            return thenIntrinsic(
+                                trackSessionOp(session,
+                                    host.http2StreamEnd(h2SessionStateOf(session).id, streamId),
+                                ),
+                                () => finalCallback(),
+                                (error) => finalCallback(error),
+                            );
+                        } catch (error) {
+                            finalCallback(error);
+                            return undefined;
+                        }
+                    },
                     (error) => finalCallback(error),
                 );
             }
@@ -2384,9 +2463,18 @@
                 }
                 const pairs = responsePairs(headers);
                 const session = state.session;
-                const op = host.http2ServerInformational(
-                    h2SessionStateOf(session).id, state.sid, status, pairs,
-                );
+                let op;
+                try {
+                    op = host.http2ServerInformational(
+                        h2SessionStateOf(session).id, state.sid, status, pairs,
+                    );
+                } catch (error) {
+                    // Mirror the rejected-op path below: report through the
+                    // callback (or destroy) instead of throwing synchronously.
+                    if (cb) cb(error);
+                    else this.destroy(error);
+                    return;
+                }
                 continueNative(trackSessionOp(session, op), () => {
                     this._touch?.();
                     session._touch?.();
@@ -2635,7 +2723,11 @@
                     return;
                 }
                 if (state.bodyless) callback();
-                else thenIntrinsic(sendStreamWrite(this, state, chunk, encoding, length), callback);
+                else thenIntrinsic(
+                    sendStreamWrite(this, state, chunk, encoding, length),
+                    callback,
+                    (error) => callback(error),
+                );
             }
 
             _final(callback) {
@@ -2666,15 +2758,23 @@
             const state = h2StreamStateOf(stream);
             const session = state.session;
             const id = h2SessionStateOf(session).id;
-            const op = trailers === null
-                ? host.http2StreamEnd(id, state.sid)
-                : host.http2ServerTrailers(id, state.sid, trailers);
             const done = (error) => {
                 const cb = state.finalCallback;
                 state.finalCallback = null;
                 if (!error) state.sendFinished = true;
                 if (cb) cb(error);
             };
+            let op;
+            try {
+                op = trailers === null
+                    ? host.http2StreamEnd(id, state.sid)
+                    : host.http2ServerTrailers(id, state.sid, trailers);
+            } catch (error) {
+                // Report through the final callback (as a rejected op
+                // would) instead of throwing out of `_final`/`sendTrailers`.
+                done(error);
+                return;
+            }
             continueNative(trackSessionOp(session, op), () => done(), done);
         }
 
@@ -2764,7 +2864,9 @@
                 const state = h2SessionStateOf(this);
                 if (this.closed || this.destroyed) return;
                 this.closed = true;
-                ignoreRejection(trackSessionOp(this, host.http2ServerGoaway(state.id, code)));
+                try {
+                    ignoreRejection(trackSessionOp(this, host.http2ServerGoaway(state.id, code)));
+                } catch {}
             }
 
             close(callback) {
@@ -2776,15 +2878,25 @@
                 if (this.closed || this.destroyed) return;
                 this.closed = true;
                 const state = h2SessionStateOf(this);
-                continueNative(trackSessionOp(this, host.http2SessionClose(state.id)),
-                    () => finishServerSession(this), () => finishServerSession(this));
+                // A sync throw must still finish the session so the
+                // registered close callback fires.
+                try {
+                    continueNative(trackSessionOp(this, host.http2SessionClose(state.id)),
+                        () => finishServerSession(this), () => finishServerSession(this));
+                } catch {
+                    finishServerSession(this);
+                }
             }
 
             destroy(error) {
                 requireServerSessionTransport();
                 if (this.destroyed) return;
                 const state = h2SessionStateOf(this);
-                if (state.id) ignoreRejection(trackSessionOp(this, host.http2SessionDestroy(state.id)));
+                if (state.id) {
+                    try {
+                        ignoreRejection(trackSessionOp(this, host.http2SessionDestroy(state.id)));
+                    } catch {}
+                }
                 try {
                     if (error) this.emit("error", error);
                 } finally {
@@ -2862,7 +2974,19 @@
             ), (event) => {
                 if (event !== null) destroyFromPeer(stream, state, event);
             }, (error) => {
-                if (!stream.destroyed) stream.destroy(error);
+                if (stream.destroyed) return;
+                // Driver-exit cancellation of the terminal waiter is session
+                // teardown, not a stream failure: destroy silently (as
+                // `finishServerSession` does) instead of emitting an
+                // `"error"` the server handler may not be listening for.
+                const code = error && error.code;
+                if (session.destroyed || code === "ERR_HTTP2_STREAM_CANCEL"
+                    || code === "ERR_HTTP2_INVALID_SESSION") {
+                    if (!stream.readableEnded) stream.aborted = true;
+                    stream.destroy();
+                } else {
+                    stream.destroy(error);
+                }
             });
             try {
                 session.emit("stream", stream, headers, event.flags);

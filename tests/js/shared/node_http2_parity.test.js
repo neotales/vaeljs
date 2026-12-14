@@ -454,3 +454,60 @@ test("node:http2 transport teardown settles on explicit close", async () => {
     await new Promise((resolve) => session.close(resolve));
     await closeServer(server);
 });
+
+test("node:http2 rapid close/destroy teardown always settles", async () => {
+    // Regression for the Lite close race: `http2SessionClose` used to
+    // resolve before driver teardown finished, so the JS `_emitClose`
+    // destroy acknowledgement could be queued after the final command
+    // drain (unsettled work) or throw synchronously out of the host call
+    // (unhandled rejection + a close callback that never fired). A stream
+    // held open across teardown also exercises parked stream-next waiters
+    // being settled by driver exit rather than parked forever.
+    const server = http2.createServer();
+    server.on("stream", (stream, headers) => {
+        if (headers[":path"] === "/hold") return; // never responds
+        stream.respond({ ":status": 200 });
+        stream.end("ok");
+    });
+    const port = await listen(server);
+    const closeGuarded = (session, label) => new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`${label} hung`)), 2000);
+        session.close(() => {
+            clearTimeout(timer);
+            resolve();
+        });
+    });
+    try {
+        for (let i = 0; i < 25; i++) {
+            const session = connect(`http://127.0.0.1:${port}`);
+            await ready(session);
+            const reply = await request(session, { ":path": "/", ":method": "GET" });
+            assert.equal(reply.body.toString(), "ok");
+            await closeGuarded(session, `session.close iter ${i}`);
+            assert.equal(session.destroyed, true);
+        }
+        for (let i = 0; i < 15; i++) {
+            const session = connect(`http://127.0.0.1:${port}`);
+            await ready(session);
+            // A stream pending across teardown: its native next waiter is
+            // parked when the driver exits and must settle, not leak. For
+            // the graceful-close half the held stream is destroyed first
+            // (a graceful close legitimately waits for open streams);
+            // the destroy half tears the session down around it.
+            const held = session.request({ ":path": "/hold", ":method": "GET" });
+            held.on("error", () => {});
+            held.end();
+            if (i % 2 === 0) {
+                held.destroy();
+                await closeGuarded(session, `held session.close iter ${i}`);
+            } else {
+                const closed = once(session, "close").catch(() => {});
+                session.destroy();
+                await closed;
+            }
+            assert.equal(session.destroyed, true);
+        }
+    } finally {
+        await closeServer(server).catch(() => {});
+    }
+});

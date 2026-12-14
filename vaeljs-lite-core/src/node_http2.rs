@@ -2217,26 +2217,32 @@ impl Driver {
                     self.connection.release(stream, remaining as usize);
                 }
                 self.connection.stream_finished(stream);
-                let terminal_op = {
+                let (next_op, terminal_op) = {
                     let mut state = self.session.lock();
                     let slot = state.streams.get_mut(&stream);
-                    let terminal_op = slot.and_then(|slot| {
+                    let parked = slot.map(|slot| {
                         slot.events.clear();
                         slot.terminal = None;
                         slot.cleaned = true;
                         slot.finished = true;
-                        slot.terminal_op.take()
+                        (slot.next_op.take(), slot.terminal_op.take())
                     });
                     // Releasing a stream retires its slot. Without this a
                     // long-lived session permanently fills the 4096 entry map
                     // after enough sequential requests.
                     state.streams.remove(&stream);
-                    terminal_op
+                    parked.unwrap_or((None, None))
                 };
                 self.drop_pending_stream(
                     stream,
                     &H2Err::new("ERR_HTTP2_STREAM_CANCEL", "HTTP/2 stream was released"),
                 );
+                // A released stream has no further events: settle any parked
+                // next/terminal waiters with a clean end-of-stream instead of
+                // dropping their ops unsettled with the slot.
+                if let Some(next) = next_op {
+                    settle(&queue, next, Ok(Out::Null));
+                }
                 if let Some(terminal) = terminal_op {
                     settle(&queue, terminal, Ok(Out::Null));
                 }
@@ -2497,11 +2503,11 @@ impl Driver {
                     "Timed out waiting for the peer to enable the extended CONNECT protocol",
                 ));
             }
-            if self.destroyed || self.connection.wants_close() {
-                for op in std::mem::take(&mut self.close_ops) {
-                    settle(&self.state.queue, op, Ok(Out::Void));
-                }
-            }
+            // `close_ops` are settled exclusively by `finish()`, after the
+            // session is atomically marked finished and every queued/parked
+            // op is drained. Settling them here would wake the JS thread
+            // while teardown is still in progress and reopen the
+            // check-then-act window against `state.finished`.
             if let Some(deadline) = self.close_deadline
                 && Instant::now() >= deadline
             {
@@ -2635,19 +2641,59 @@ impl Driver {
 
     fn finish(&mut self) {
         self.flush_on_close();
-        for op in std::mem::take(&mut self.close_ops) {
-            settle(&self.state.queue, op, Ok(Out::Void));
-        }
-        let commands: VecDeque<Command> = {
+        let drained = !self.ungraceful && !self.destroyed;
+        let close_event = json!({"type": "close", "drained": drained});
+        let queue = Arc::clone(&self.state.queue);
+        let session_id = self.session.id;
+        let close_ops = std::mem::take(&mut self.close_ops);
+
+        // One atomic session-lock section: mark the session finished and
+        // drain every JS-visible op slot before any of them is settled.
+        // Host entry points re-check `finished` under this same lock, so a
+        // command submitted concurrently either lands in `commands` before
+        // the drain (and is settled below) or observes `finished == true`
+        // afterwards (and settles immediately without queueing). No op can
+        // be stranded between the drain and `state.finished = true`.
+        let (commands, next_session, stream_ops, remaining_streams) = {
             let mut state = self.session.lock();
-            std::mem::take(&mut state.commands)
+            if state.finished {
+                (VecDeque::new(), None, Vec::new(), !state.streams.is_empty())
+            } else {
+                state.finished = true;
+                let commands = std::mem::take(&mut state.commands);
+                let next_session = state.next_op.take();
+                if next_session.is_none() {
+                    // The terminal close event must never be dropped for a
+                    // full backlog: evict the oldest queued event to reserve
+                    // its slot so the JS session pump always observes close.
+                    if state.events.len() >= MAX_SESSION_EVENTS {
+                        state.events.pop_front();
+                    }
+                    state.events.push_back(close_event.clone());
+                }
+                let mut stream_ops = Vec::new();
+                for slot in state.streams.values_mut() {
+                    slot.finished = true;
+                    if let Some(op) = slot.next_op.take() {
+                        stream_ops.push(op);
+                    }
+                    if let Some(op) = slot.terminal_op.take() {
+                        stream_ops.push(op);
+                    }
+                }
+                let remaining_streams = !state.streams.is_empty();
+                (commands, next_session, stream_ops, remaining_streams)
+            }
         };
-        for command in commands {
+
+        // Budget accounting first: release queued-write reservations and
+        // drop the session's held reservations before JS can wake up.
+        for command in &commands {
             if let Command::Write {
                 stream,
                 reservation,
                 ..
-            } = &command
+            } = command
             {
                 let _ = self
                     .state
@@ -2656,17 +2702,8 @@ impl Driver {
                     .unwrap_or_else(|error| error.into_inner())
                     .cancel(self.session.id, *stream, *reservation);
             }
-            if let Some(op) = command.op() {
-                settle(
-                    &self.state.queue,
-                    op,
-                    Err(H2Err::new(
-                        "ERR_HTTP2_SESSION_ERROR",
-                        "HTTP/2 session closed before the operation completed",
-                    )),
-                );
-            }
         }
+        let mut pending_ops = Vec::new();
         for (_, queue) in self.pending.drain() {
             for write in queue {
                 self.state
@@ -2674,70 +2711,8 @@ impl Driver {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .release(write.budget);
-                settle(
-                    &self.state.queue,
-                    write.op,
-                    Err(H2Err::new(
-                        "ERR_HTTP2_STREAM_CANCEL",
-                        "HTTP/2 session closed",
-                    )),
-                );
+                pending_ops.push(write.op);
             }
-        }
-        let closing_error = H2Err::new("ERR_HTTP2_SESSION_ERROR", "HTTP/2 session closed");
-        self.reject_deferred(closing_error.clone());
-        if let Some((op, _, _)) = self.ping.take() {
-            settle(&self.state.queue, op, Err(closing_error.clone()));
-        }
-        for (op, _, _) in self.write_waiters.drain(..) {
-            settle(&self.state.queue, op, Err(closing_error.clone()));
-        }
-        let drained = !self.ungraceful && !self.destroyed;
-        let close_event = json!({"type": "close", "drained": drained});
-        let queue = Arc::clone(&self.state.queue);
-        let session_id = self.session.id;
-        let mut next_session = None;
-        let mut stream_ops = Vec::new();
-        let remaining_streams;
-        {
-            let mut state = self.session.lock();
-            if state.finished {
-                return;
-            }
-            state.finished = true;
-            if let Some(op) = state.next_op.take() {
-                next_session = Some(op);
-            } else {
-                // The terminal close event must never be dropped for a
-                // full backlog: evict the oldest queued event to reserve
-                // its slot so the JS session pump always observes close.
-                if state.events.len() >= MAX_SESSION_EVENTS {
-                    state.events.pop_front();
-                }
-                state.events.push_back(close_event.clone());
-            }
-            for slot in state.streams.values_mut() {
-                if let Some(op) = slot.next_op.take() {
-                    stream_ops.push(op);
-                }
-                if let Some(op) = slot.terminal_op.take() {
-                    stream_ops.push(op);
-                }
-            }
-            remaining_streams = !state.streams.is_empty();
-        }
-        if let Some(op) = next_session {
-            settle(&queue, op, Ok(Out::Json(close_event)));
-        }
-        for op in stream_ops {
-            settle(
-                &queue,
-                op,
-                Err(H2Err::new(
-                    "ERR_HTTP2_STREAM_CANCEL",
-                    "HTTP/2 session closed",
-                )),
-            );
         }
         self.state
             .budget
@@ -2751,6 +2726,63 @@ impl Driver {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .remove(&session_id);
+        }
+
+        // Only now — finished is set, the session map and budget are
+        // updated, and every lock is released — settle the drained ops.
+        // Teardown ops (close/destroy/goaway/stream close/consume/release)
+        // resolve cleanly; all other queued ops reject with the session
+        // error, matching their post-exit behaviour at the host boundary.
+        for op in close_ops {
+            settle(&queue, op, Ok(Out::Void));
+        }
+        for command in commands {
+            if let Some(op) = command.op() {
+                let result = match &command {
+                    Command::Close { .. }
+                    | Command::Destroy { .. }
+                    | Command::Goaway { .. }
+                    | Command::StreamClose { .. }
+                    | Command::Consume { .. }
+                    | Command::Release { .. } => Ok(Out::Void),
+                    _ => Err(H2Err::new(
+                        "ERR_HTTP2_SESSION_ERROR",
+                        "HTTP/2 session closed before the operation completed",
+                    )),
+                };
+                settle(&queue, op, result);
+            }
+        }
+        for op in pending_ops {
+            settle(
+                &queue,
+                op,
+                Err(H2Err::new(
+                    "ERR_HTTP2_STREAM_CANCEL",
+                    "HTTP/2 session closed",
+                )),
+            );
+        }
+        let closing_error = H2Err::new("ERR_HTTP2_SESSION_ERROR", "HTTP/2 session closed");
+        self.reject_deferred(closing_error.clone());
+        if let Some((op, _, _)) = self.ping.take() {
+            settle(&queue, op, Err(closing_error.clone()));
+        }
+        for (op, _, _) in self.write_waiters.drain(..) {
+            settle(&queue, op, Err(closing_error.clone()));
+        }
+        if let Some(op) = next_session {
+            settle(&queue, op, Ok(Out::Json(close_event)));
+        }
+        for op in stream_ops {
+            settle(
+                &queue,
+                op,
+                Err(H2Err::new(
+                    "ERR_HTTP2_STREAM_CANCEL",
+                    "HTTP/2 session closed",
+                )),
+            );
         }
     }
 }
@@ -2805,32 +2837,101 @@ fn session_of(state: &Arc<State>, id: u32) -> H2Result<Arc<Session>> {
         })
 }
 
+fn invalid_session_err() -> H2Err {
+    H2Err::new(
+        "ERR_HTTP2_INVALID_SESSION",
+        "The session has been destroyed",
+    )
+}
+
+/// How `submit` settles a command that arrives after the driver exited.
+#[derive(Clone, Copy)]
+enum FinishedResult {
+    /// Idempotent teardown ops resolve cleanly: the desired end state
+    /// (session/stream gone) already holds.
+    Void,
+    /// Non-idempotent ops reject through their returned promise, matching
+    /// `session_of` failures and the V8 async ops. A Promise-returning host
+    /// function must never throw this synchronously.
+    Reject,
+}
+
+enum SubmitOutcome<'js> {
+    Promise(Promise<'js>),
+    /// The driver has exited. Carries any parked stream ops retired with a
+    /// slot-retiring command (`StreamClose`/`Release`); the caller settles
+    /// them. Every other command carries an empty vec.
+    Finished(Vec<OpId>),
+}
+
+/// Atomically checks liveness, allocates the op promise, and queues the
+/// command under one `session.lock()` acquisition.
+///
+/// Holding the session lock across `create_promise` + `push_back` closes
+/// the window where `Driver::finish()` could drain `commands` after the
+/// liveness check but before the push, stranding the op unsettled. Lock
+/// ordering is safe: `HostReactor` is a JS-thread-only `Rc<RefCell>` and
+/// `create_promise` never touches session state, while the driver thread
+/// never borrows the reactor (it settles via the completion queue), so
+/// `session.lock() -> reactor.borrow_mut()` cannot deadlock.
+fn submit_inner<'js>(
+    ctx: &Ctx<'js>,
+    reactor: &Rc<RefCell<HostReactor>>,
+    session: &Arc<Session>,
+    command: Command,
+) -> rquickjs::Result<SubmitOutcome<'js>> {
+    let unref = !session.refed.load(Ordering::SeqCst);
+    let mut state = session.lock();
+    if state.finished || session.stopped.load(Ordering::SeqCst) {
+        // Slot-retiring commands also retire (and drain) the stream slot
+        // here, under the same lock, so no parked op is dropped with a
+        // removed slot.
+        let retired = match &command {
+            Command::StreamClose { stream, .. } | Command::Release { stream, .. } => Some(*stream),
+            _ => None,
+        };
+        let mut parked = Vec::new();
+        if let Some(stream) = retired
+            && let Some(mut slot) = state.streams.remove(&stream)
+        {
+            if let Some(op) = slot.next_op.take() {
+                parked.push(op);
+            }
+            if let Some(op) = slot.terminal_op.take() {
+                parked.push(op);
+            }
+        }
+        drop(state);
+        return Ok(SubmitOutcome::Finished(parked));
+    }
+    let (op, promise) = reactor.borrow_mut().create_promise(ctx, unref, None)?;
+    state.commands.push_back(command.with_op(op));
+    drop(state);
+    session.wake.notify_one();
+    Ok(SubmitOutcome::Promise(promise))
+}
+
 fn submit<'js>(
     ctx: &Ctx<'js>,
     reactor: &Rc<RefCell<HostReactor>>,
     session: &Arc<Session>,
     command: Command,
+    on_finished: FinishedResult,
 ) -> rquickjs::Result<Promise<'js>> {
-    let unref = !session.refed.load(Ordering::SeqCst);
-    let (op, promise) = reactor.borrow_mut().create_promise(ctx, unref, None)?;
-    let command = command.with_op(op);
-    {
-        let mut state = session.lock();
-        if state.finished || session.stopped.load(Ordering::SeqCst) {
-            drop(state);
-            reactor.borrow_mut().cancel_op(op);
-            return Err(throw(
-                ctx,
-                H2Err::new(
-                    "ERR_HTTP2_INVALID_SESSION",
-                    "The session has been destroyed",
-                ),
-            ));
+    match submit_inner(ctx, reactor, session, command)? {
+        SubmitOutcome::Promise(promise) => Ok(promise),
+        SubmitOutcome::Finished(parked) => {
+            // Defensive: generic callers never pass slot-retiring commands,
+            // but a parked op must never be dropped unsettled.
+            for op in parked {
+                settle(&reactor.borrow().completions_handle(), op, Ok(Out::Null));
+            }
+            match on_finished {
+                FinishedResult::Void => op_promise(ctx, reactor, Ok(Out::Void)),
+                FinishedResult::Reject => op_promise(ctx, reactor, Err(invalid_session_err())),
+            }
         }
-        state.commands.push_back(command);
     }
-    session.wake.notify_one();
-    Ok(promise)
 }
 
 // ---------------------------------------------------------------------------
@@ -3545,12 +3646,16 @@ fn host_session_ping<'js>(
         payload.copy_from_slice(&bytes);
         payload
     };
-    let session = session_of(&runtime.state, id).map_err(|error| throw(ctx, error))?;
+    let session = match session_of(&runtime.state, id) {
+        Ok(session) => session,
+        Err(error) => return op_promise(ctx, &runtime.reactor, Err(error)),
+    };
     submit(
         ctx,
         &runtime.reactor,
         &session,
         Command::Ping { op: 0, payload },
+        FinishedResult::Reject,
     )
 }
 
@@ -3567,18 +3672,11 @@ fn host_session_close<'js>(
         // caller error, and Node's teardown paths call both unconditionally.
         Err(_) => return op_promise(ctx, &runtime.reactor, Ok(Out::Void)),
     };
-    if session.stopped.load(Ordering::SeqCst) || session.lock().finished {
-        // The driver has already exited; this is the JS acknowledgement that
-        // drains the retained finished-session entry.
-        runtime
-            .state
-            .sessions
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&id);
-        return op_promise(ctx, &runtime.reactor, Ok(Out::Void));
-    }
-    submit(
+    // `submit_inner` re-checks `finished || stopped` atomically with the
+    // queue push; there is no check-then-act window for the driver to exit
+    // into. On the finished path this call is the JS acknowledgement that
+    // drains the retained finished-session entry.
+    match submit_inner(
         ctx,
         &runtime.reactor,
         &session,
@@ -3587,7 +3685,18 @@ fn host_session_close<'js>(
         } else {
             Command::Close { op: 0 }
         },
-    )
+    )? {
+        SubmitOutcome::Promise(promise) => Ok(promise),
+        SubmitOutcome::Finished(_) => {
+            runtime
+                .state
+                .sessions
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&id);
+            op_promise(ctx, &runtime.reactor, Ok(Out::Void))
+        }
+    }
 }
 
 fn host_session_goaway<'js>(
@@ -3613,14 +3722,12 @@ fn host_session_goaway<'js>(
         Ok(session) => session,
         Err(_) => return op_promise(ctx, &runtime.reactor, Ok(Out::Void)),
     };
-    if session.stopped.load(Ordering::SeqCst) || session.lock().finished {
-        return op_promise(ctx, &runtime.reactor, Ok(Out::Void));
-    }
     submit(
         ctx,
         &runtime.reactor,
         &session,
         Command::Goaway { op: 0, code, debug },
+        FinishedResult::Void,
     )
 }
 
@@ -3637,7 +3744,10 @@ fn host_request<'js>(
         .get(3)
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
-    let session = session_of(&runtime.state, id).map_err(|error| throw(ctx, error))?;
+    let session = match session_of(&runtime.state, id) {
+        Ok(session) => session,
+        Err(error) => return op_promise(ctx, &runtime.reactor, Err(error)),
+    };
     submit(
         ctx,
         &runtime.reactor,
@@ -3647,6 +3757,7 @@ fn host_request<'js>(
             pairs,
             end_stream,
         },
+        FinishedResult::Reject,
     )
 }
 
@@ -3680,19 +3791,28 @@ fn host_stream_next<'js>(
         .reactor
         .borrow_mut()
         .create_promise(ctx, unref, None)?;
-    let (queued, finished) = {
+    let (queued, finished, displaced) = {
         let mut state = session.lock();
+        let session_finished = state.finished;
         let Some(slot) = state.streams.get_mut(&stream_id) else {
             drop(state);
             settle(&runtime.state.queue, op, Ok(Out::Null));
             return Ok(promise);
         };
         let queued = slot.events.pop_front();
-        if queued.is_none() && !slot.finished {
-            slot.next_op = Some(op);
+        // Never park a waiter once the driver has exited (or is stopping):
+        // no driver remains to settle it. Queued events above still drain
+        // first; with nothing queued the pump sees a clean end.
+        let finished = slot.finished || session_finished || session.stopped.load(Ordering::SeqCst);
+        let mut displaced = None;
+        if queued.is_none() && !finished {
+            displaced = slot.next_op.replace(op);
         }
-        (queued, slot.finished)
+        (queued, finished, displaced)
     };
+    if let Some(old) = displaced {
+        settle(&runtime.state.queue, old, Ok(Out::Null));
+    }
     match queued {
         Some(Queued::Json(event)) => settle(&runtime.state.queue, op, Ok(Out::Json(event))),
         Some(Queued::Data(bytes, permit)) => {
@@ -3723,22 +3843,28 @@ fn host_stream_terminal<'js>(
         .reactor
         .borrow_mut()
         .create_promise(ctx, unref, None)?;
-    let (terminal, finished) = {
+    let (terminal, finished, displaced) = {
         let mut state = session.lock();
+        let session_finished = state.finished;
         let Some(slot) = state.streams.get_mut(&stream_id) else {
             drop(state);
             settle(&runtime.state.queue, op, Ok(Out::Null));
             return Ok(promise);
         };
+        // Same post-exit rule as `host_stream_next`: a recorded terminal
+        // event still delivers, but never park a waiter with no driver left.
+        let finished = slot.finished || session_finished || session.stopped.load(Ordering::SeqCst);
         if let Some(event) = slot.terminal.clone() {
-            (Some(event), slot.clean_done())
-        } else if slot.clean_done() {
-            (None, true)
+            (Some(event), slot.clean_done(), None)
+        } else if finished || slot.clean_done() {
+            (None, true, None)
         } else {
-            slot.terminal_op = Some(op);
-            (None, false)
+            (None, false, slot.terminal_op.replace(op))
         }
     };
+    if let Some(old) = displaced {
+        settle(&runtime.state.queue, old, Ok(Out::Null));
+    }
     match terminal {
         Some(event) => settle(&runtime.state.queue, op, Ok(Out::Json(event))),
         None if finished => settle(&runtime.state.queue, op, Ok(Out::Null)),
@@ -3768,6 +3894,7 @@ fn host_stream_write_reserve<'js>(
             stream: stream_id,
             len,
         },
+        FinishedResult::Reject,
     )
 }
 
@@ -3792,6 +3919,7 @@ fn host_stream_write_cancel<'js>(
             stream: stream_id,
             reservation,
         },
+        FinishedResult::Reject,
     )
 }
 
@@ -3820,6 +3948,7 @@ fn host_stream_write<'js>(
             reservation,
             bytes,
         },
+        FinishedResult::Reject,
     )
 }
 
@@ -3853,13 +3982,34 @@ fn host_stream_end<'js>(
             };
         }
     };
-    if session.stopped.load(Ordering::SeqCst) || session.lock().finished {
-        if stream_command {
-            session.lock().streams.remove(&stream_id);
+    // `submit_inner` owns the atomic finished check: for a stream-close it
+    // also retires the slot and returns its parked ops; for a plain end the
+    // command is non-idempotent and rejects like a lost session.
+    match submit_inner(ctx, &runtime.reactor, &session, command)? {
+        SubmitOutcome::Promise(promise) => Ok(promise),
+        SubmitOutcome::Finished(parked) => {
+            if stream_command {
+                for op in parked {
+                    settle(
+                        &runtime.state.queue,
+                        op,
+                        Err(H2Err::new(
+                            "ERR_HTTP2_STREAM_CANCEL",
+                            "HTTP/2 session closed",
+                        )),
+                    );
+                }
+                op_promise(ctx, &runtime.reactor, Ok(Out::Void))
+            } else {
+                // Unreachable in practice (plain `End` never retires a
+                // slot), but never drop a parked op unsettled.
+                for op in parked {
+                    settle(&runtime.state.queue, op, Ok(Out::Null));
+                }
+                op_promise(ctx, &runtime.reactor, Err(invalid_session_err()))
+            }
         }
-        return op_promise(ctx, &runtime.reactor, Ok(Out::Void));
     }
-    submit(ctx, &runtime.reactor, &session, command)
 }
 
 fn host_stream_consume<'js>(
@@ -3886,15 +4036,18 @@ fn host_stream_consume<'js>(
         Ok(session) => session,
         Err(_) => return op_promise(ctx, &runtime.reactor, Ok(Out::Void)),
     };
-    if session.stopped.load(Ordering::SeqCst) || session.lock().finished {
-        // The driver has exited. Release still retires the stream slot; other
-        // consume operations are already complete.
-        if release {
-            session.lock().streams.remove(&stream_id);
+    // Consume/release are idempotent acknowledgements: after driver exit
+    // they resolve cleanly. `submit_inner` retires the slot (and returns
+    // its parked ops) for `Release` under the same atomic check.
+    match submit_inner(ctx, &runtime.reactor, &session, command)? {
+        SubmitOutcome::Promise(promise) => Ok(promise),
+        SubmitOutcome::Finished(parked) => {
+            for op in parked {
+                settle(&runtime.state.queue, op, Ok(Out::Null));
+            }
+            op_promise(ctx, &runtime.reactor, Ok(Out::Void))
         }
-        return op_promise(ctx, &runtime.reactor, Ok(Out::Void));
     }
-    submit(ctx, &runtime.reactor, &session, command)
 }
 
 fn host_server_listen<'js>(
@@ -4276,6 +4429,7 @@ fn host_server_informational<'js>(
             status,
             pairs,
         },
+        FinishedResult::Reject,
     )
 }
 
@@ -4302,6 +4456,7 @@ fn host_server_trailers<'js>(
             stream: stream_id,
             pairs,
         },
+        FinishedResult::Reject,
     )
 }
 
@@ -4607,5 +4762,88 @@ mod tests {
             state.streams.remove(&stream);
         }
         assert!(state.streams.is_empty());
+    }
+
+    #[test]
+    fn submit_to_finished_session_never_throws_queues_or_leaks_parked_ops() {
+        // Regression for the close/destroy teardown race: once the driver
+        // has finished, a Promise-returning host op must settle through its
+        // returned promise (void for idempotent teardown, rejected for
+        // non-idempotent ops) instead of throwing synchronously, must not
+        // queue a command no driver will ever drain, and a slot-retiring
+        // command must drain the slot's parked ops instead of dropping
+        // them with the removed slot.
+        let runtime_context = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime_context).unwrap();
+        let reactor = Rc::new(RefCell::new(HostReactor::new(false)));
+        context.with(|ctx| {
+            let session = Arc::new(Session {
+                id: 7,
+                role: Role::Client,
+                server_id: None,
+                state: Mutex::new(SessionState {
+                    finished: true,
+                    streams: [(
+                        3u32,
+                        StreamSlot {
+                            next_op: Some(101),
+                            terminal_op: Some(102),
+                            ..StreamSlot::default()
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                    ..SessionState::default()
+                }),
+                wake: Condvar::new(),
+                stopped: AtomicBool::new(false),
+                refed: AtomicBool::new(true),
+                authority: String::new(),
+                scheme: "http".to_owned(),
+            });
+            assert!(
+                submit(
+                    &ctx,
+                    &reactor,
+                    &session,
+                    Command::Ping {
+                        op: 0,
+                        payload: [0u8; 8],
+                    },
+                    FinishedResult::Reject,
+                )
+                .is_ok(),
+                "non-idempotent submit to a finished session returns a promise",
+            );
+            assert!(
+                submit(
+                    &ctx,
+                    &reactor,
+                    &session,
+                    Command::Destroy { op: 0 },
+                    FinishedResult::Void,
+                )
+                .is_ok(),
+                "idempotent submit to a finished session returns a promise",
+            );
+            assert!(session.lock().commands.is_empty());
+            match submit_inner(
+                &ctx,
+                &reactor,
+                &session,
+                Command::StreamClose {
+                    op: 0,
+                    stream: 3,
+                    code: 8,
+                },
+            )
+            .unwrap()
+            {
+                SubmitOutcome::Finished(parked) => assert_eq!(parked, vec![101, 102]),
+                SubmitOutcome::Promise(_) => panic!("finished session must not queue commands"),
+            }
+            assert!(!session.lock().streams.contains_key(&3));
+        });
+        reactor.borrow_mut().shutdown_and_clear();
     }
 }
