@@ -73,6 +73,8 @@ mod keepass;
 mod manifest;
 #[path = "core_suite/npm_loader.rs"]
 mod npm_loader;
+#[path = "core_suite/npm_loader_vael.rs"]
+mod npm_loader_vael;
 #[path = "core_suite/os.rs"]
 mod os;
 #[path = "core_suite/os_dirs.rs"]
