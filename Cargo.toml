@@ -76,7 +76,7 @@ deno_ast = { version = "0.54.0", default-features = false, features = ["type_str
 # `v8` 158.0.0. This workspace's `RUSTY_V8_ARCHIVE` is the 150.4.0
 # `librusty_v8` archive used by `deno_v8` 0.5.0. Moving V8 would miss that
 # cache and risk a second `v8` version under `deny.toml` `multiple-versions = "deny"`.
-deno_core = "0.413.0"
+deno_core = "0.414.0"
 # Floor stays 0.7. `deno_core` 0.413.0 exact-pins `deno_error` 0.7.1, so
 # 0.7.2/0.7.3 cannot be selected without a duplicate version.
 deno_error = "0.7"
