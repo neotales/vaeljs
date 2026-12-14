@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.18] - 2026-12-14
+
+> **Alpha Pre-Release Notice:** `v0.0.0-alpha.18` supersedes [`0.0.0-alpha.17`](#000-alpha17---2026-12-14) (which published all 18 crates to crates.io without GitHub Release binaries after `macos-amd64` smoke tests caught a `node:http2` Lite session teardown race), delivering the full `v0.0.0-alpha.17` feature set and breaking changes (`vael:fs` renames, `neotales-* 0.1.x`, and `deno_ast 0.54.0` — see [`0.0.0-alpha.17`](#000-alpha17---2026-12-14)) together with the Lite HTTP/2 teardown fix. `latest.txt` remains at `v0.0.0-alpha.16` until the `v0.0.0-alpha.18` GitHub Release assets are live.
+
+### Fixed
+
+- **`node:http2` Lite session teardown race (`vaeljs-lite-core`, `vaeljs-node-core`, `tests/js/shared/node_http2_parity.test.js`):**
+  - Settled `close_ops` exclusively from `Driver::finish()` after an atomic `session.lock()` section marks the session finished and drains every queued command and parked stream op, preventing JS from waking mid-teardown and queueing ops that no driver will ever settle.
+  - Held `session.lock()` across the finished/stopped check, promise creation, and command push in `submit()`, resolving finished idempotent ops cleanly and returning rejected promises rather than synchronous throws on finished non-idempotent ops.
+  - Drained parked stream `next`/`terminal` ops on `Release` and finished stream-close/release slot retirement (`NH2-02`), and refused to park stream waiters after driver exit.
+  - Guarded JS teardown paths (`session.destroy`/`close`/`goaway`, `stream.destroy`/`_final`/consume, `finishServerStream`, server informational/`close`/`destroy`, and session/stream pumps) so synchronous host throws cannot strand callbacks or surface unhandled rejections, and retired server streams end cleanly.
+  - Added Rust and shared JS regression tests covering rapid close/destroy teardown and held streams across driver exit.
+
 ## [0.0.0-alpha.17] - 2026-12-14
 
 > **Alpha Pre-Release & Breaking Change Notice:** `v0.0.0-alpha.17` expands the workspace to **18 crates** (adding `vaeljs-sqlite`, `vaeljs-ffi`, and `vaeljs-napi`), brings both `vjs` and `vjs-lite` to **54 `node:*` built-in modules** (`52` on Lite without `timers`), adds transport-only `node:quic` Phase 1, real zero-Tokio `node:http2` on Lite + V8 parity, `node:sqlite`, `node:ffi`, `node:sea`, `node:repl`, opt-in V8 `vaeljs-napi` native addons, native global `URL`/`URLSearchParams`, and WinterTC `"vael"` npm conditional `exports`/`imports`, and graduates all 24 `neotales-*` dependencies to `0.1.x` alongside `deno_ast 0.54.0`. **Review Breaking Changes before upgrading** (`vael:fs` method renames and `neotales-* 0.1.x` / `deno_ast 0.54.0` behavioral changes). `latest.txt` remains at `v0.0.0-alpha.16` until the `v0.0.0-alpha.17` GitHub Release assets are live.
@@ -594,7 +607,8 @@ Unpublished release tag superseded by [`0.0.0-alpha.3`](#000-alpha3---2026-12-03
 - Pre-release APIs across Rust crates and `vael:*` modules may change before `0.1.0` and `1.0.0`.
 - **Explicitly deferred beyond `0.0.0-alpha.0`:** crates.io publishing (`publish = false`), network DB drivers (Postgres, MySQL, MariaDB, and SQL Server remain feature-deferred), `vael:os/dirs`, `vael:fs/acl`, `vael:archive`, `vjs lsp`, and cute dragon mascot / logo assets.
 
-[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.17...HEAD
+[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.18...HEAD
+[0.0.0-alpha.18]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.17...v0.0.0-alpha.18
 [0.0.0-alpha.17]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.16...v0.0.0-alpha.17
 [0.0.0-alpha.16]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.15...v0.0.0-alpha.16
 [0.0.0-alpha.15]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.14...v0.0.0-alpha.15
