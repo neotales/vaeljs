@@ -15,5 +15,5 @@ categories = ["api-bindings", "development-tools::ffi"]
 include = ["src/**/*", "tests/**/*", "README.md", "LICENSE.md", "Cargo.toml"]
 
 [dependencies]
-libloading = "=0.8.9"
+libloading = "=0.9.1"
 libffi = "=5.3.0"
