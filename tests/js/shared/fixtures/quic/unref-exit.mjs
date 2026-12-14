@@ -32,6 +32,7 @@ const session = await connect(endpoint.address, {
     servername: "localhost",
 });
 
+await session.opened;
 const stream = await session.openStream({ body: "unref" });
 for await (const _chunk of stream) break;
 

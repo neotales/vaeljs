@@ -856,6 +856,8 @@ pub enum ReadResult {
     Finished,
     /// The peer reset the stream.
     Reset(u64),
+    /// The peer stopped our send side; the stream is unusable.
+    Stopped(u64),
     /// No data is currently available.
     Blocked,
 }
@@ -893,10 +895,7 @@ impl Engine {
     /// Registers an endpoint. `server` enables listening; outgoing sessions are
     /// started with [`Engine::connect`], which carries a per-session client
     /// configuration and server name.
-    pub fn add_endpoint(
-        &mut self,
-        server: Option<Arc<ServerConfig>>,
-    ) -> Result<u32, QuicError> {
+    pub fn add_endpoint(&mut self, server: Option<Arc<ServerConfig>>) -> Result<u32, QuicError> {
         if self.endpoints.len() >= MAX_ENDPOINTS {
             return Err(QuicError::new(
                 "ERR_QUIC_ENDPOINT_LIMIT",
@@ -1502,6 +1501,13 @@ impl Engine {
         }
         if let Some(code) = state.reset_received {
             return Ok(ReadResult::Reset(code));
+        }
+        // A peer STOP_SENDING errors the stream: settle parked reads instead of
+        // leaving them waiting for data that can never arrive.
+        if let Some(code) = state.stopped {
+            state.fin_read = true;
+            state.reset_received = Some(code);
+            return Ok(ReadResult::Stopped(code));
         }
         state.readable_signaled = false;
         let id = stream_id(stream);
@@ -2283,9 +2289,7 @@ mod tests {
         fn new(server: Arc<ServerConfig>, client: ClientConfig) -> Self {
             let now = Instant::now();
             let mut client_engine = Engine::new();
-            let client_ep = client_engine
-                .add_endpoint(None)
-                .expect("client endpoint");
+            let client_ep = client_engine.add_endpoint(None).expect("client endpoint");
             let mut server_engine = Engine::new();
             let server_ep = server_engine
                 .add_endpoint(Some(server))
@@ -2457,6 +2461,7 @@ mod tests {
                 ReadResult::Data(data) => out.extend_from_slice(&data),
                 ReadResult::Finished => return out,
                 ReadResult::Reset(code) => panic!("unexpected reset {code}"),
+                ReadResult::Stopped(code) => panic!("unexpected stop {code}"),
                 ReadResult::Blocked => {
                     assert!(
                         harness.now.duration_since(started) < Duration::from_secs(5),
@@ -2660,6 +2665,7 @@ mod tests {
                         harness.pump();
                     }
                     ReadResult::Reset(code) => panic!("unexpected reset {code}"),
+                    ReadResult::Stopped(code) => panic!("unexpected stop {code}"),
                 }
             }
             if index % 100 == 0 {

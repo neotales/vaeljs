@@ -616,15 +616,15 @@ impl Driver {
         let now = Instant::now();
         let (endpoint, local) = match existing {
             Some(endpoint) => {
-                let local = self
-                    .endpoints
-                    .get(&endpoint)
-                    .map_or_else(|| "0.0.0.0:0".to_owned(), |handle| {
+                let local = self.endpoints.get(&endpoint).map_or_else(
+                    || "0.0.0.0:0".to_owned(),
+                    |handle| {
                         handle
                             .socket
                             .local_addr()
                             .map_or_else(|_| "0.0.0.0:0".to_owned(), |addr| addr.to_string())
-                    });
+                    },
+                );
                 (endpoint, local)
             }
             None => {
@@ -907,6 +907,7 @@ impl Driver {
             )),
             Ok(ReadResult::Finished) => ReadOutcome::Data("{\"fin\":true}".to_owned()),
             Ok(ReadResult::Reset(code)) => ReadOutcome::Data(format!("{{\"reset\":{code}}}")),
+            Ok(ReadResult::Stopped(code)) => ReadOutcome::Data(format!("{{\"stopped\":{code}}}")),
             Ok(ReadResult::Blocked) => ReadOutcome::Blocked,
             Err(error) => ReadOutcome::Error(error),
         }
@@ -979,6 +980,12 @@ fn bind(address: &str) -> std::result::Result<(UdpSocket, SocketAddr), QuicError
         parse_address(address).map_err(|_| QuicError::invalid("Invalid QUIC bind address"))?;
     let socket = UdpSocket::bind(addr)
         .map_err(|error| QuicError::new("EADDRINUSE", format!("QUIC bind failed: {error}")))?;
+    // The driver socket stays blocking so the receiver thread parks in
+    // `recv_from` instead of spinning. A short write timeout bounds the one
+    // blocking send path; QUIC retransmits anything the kernel refuses.
+    socket
+        .set_write_timeout(Some(Duration::from_millis(1)))
+        .map_err(|error| QuicError::new("EIO", format!("QUIC send timeout failed: {error}")))?;
     let local = socket
         .local_addr()
         .map_err(|error| QuicError::new("EIO", format!("QUIC address failed: {error}")))?;
@@ -1078,15 +1085,21 @@ fn submit_connect(
                 options,
             },
         };
-        submit(reactor, command)
-            .map_err(|error| throw_with_code(ctx, Some("Error"), Some(error.code), &error.message))?;
+        submit(reactor, command).map_err(|error| {
+            throw_with_code(ctx, Some("Error"), Some(error.code), &error.message)
+        })?;
         return Ok(());
     }
     let runtime = match ensure_runtime(reactor) {
         Ok(runtime) => runtime,
         Err(error) => {
             reactor.cancel_op(op);
-            return Err(throw_with_code(ctx, Some("Error"), Some(error.code), &error.message));
+            return Err(throw_with_code(
+                ctx,
+                Some("Error"),
+                Some(error.code),
+                &error.message,
+            ));
         }
     };
     let control = Arc::clone(&runtime.control);

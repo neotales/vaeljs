@@ -60,6 +60,16 @@ declare module "node:quic" {
 
   /** Error carrying a stable Node-style `code`. */
   export class QuicError extends Error {
+    /**
+     * @example Constructing a QUIC error
+     * ```ts
+     * const error = new QuicError("stream reset", {
+     *   code: "ERR_QUIC_STREAM_RESET",
+     *   errorCode: 7,
+     *   remote: true,
+     * });
+     * ```
+     */
     constructor(message?: string, options?: QuicErrorOptions);
     /** Stable `ERR_QUIC_*` code. */
     readonly code: string;

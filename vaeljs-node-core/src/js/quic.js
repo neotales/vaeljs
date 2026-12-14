@@ -1044,6 +1044,8 @@
 
             _onStopped(code) {
                 this.#ended = true;
+                this.#readEnded = true;
+                this.#closed = true;
                 const error = new QuicError("Peer stopped the stream", {
                     code: "ERR_QUIC_STOPPED",
                     errorCode: code,
@@ -1097,12 +1099,31 @@
                 if (this.#destroyed || this.#readEnded) return null;
                 if (this.#reading !== null) return this.#reading;
                 this.#reading = (async () => {
-                    const raw = parseResult(
-                        await this.#session._track(
-                            invoke("quicRead", this.#session.id, this.#id, MAX_READ_CHUNK),
-                        ),
-                    );
+                    let raw;
+                    try {
+                        raw = parseResult(
+                            await this.#session._track(
+                                invoke("quicRead", this.#session.id, this.#id, MAX_READ_CHUNK),
+                            ),
+                        );
+                    } catch (error) {
+                        this.#reading = null;
+                        // A destroyed stream's parked read must settle instead
+                        // of surfacing the engine's closed-stream error.
+                        if (this.#destroyed) return null;
+                        throw error;
+                    }
                     this.#reading = null;
+                    if (raw !== null && raw.stopped !== undefined && raw.stopped !== null) {
+                        this.#readEnded = true;
+                        this.#closed = true;
+                        this.#maybeRetire();
+                        throw new QuicError("Peer stopped the stream", {
+                            code: "ERR_QUIC_STOPPED",
+                            errorCode: raw.stopped,
+                            remote: true,
+                        });
+                    }
                     if (this.#destroyed || this.#readEnded) return null;
                     if (raw === null) return null;
                     if (raw.reset !== undefined && raw.reset !== null) {

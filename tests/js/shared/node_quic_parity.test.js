@@ -463,28 +463,25 @@ test("openStream honours body and ArrayBuffer payloads", async () => {
 test("concurrent reads on two streams never lose wakeups", async () => {
     // Q-06/Blocking #4: one shared `Notify::notify_one` woke a single parked
     // reader and deadlocked the other.
-    let resolveServerSession;
-    const serverSessionPromise = new Promise((resolve) => {
-        resolveServerSession = resolve;
+    const labelled = new Map();
+    let resolveLabelled;
+    const labelledReady = new Promise((resolve) => {
+        resolveLabelled = resolve;
     });
-    const serverStreams = [];
-    const waiting = [];
     const endpoint = await listen(
         (session) => {
             session.on("error", () => {});
-            resolveServerSession(session);
             session.on("stream", (stream) => {
                 stream.on("error", () => {});
-                if (waiting.length > 0) waiting.shift()(stream);
-                else serverStreams.push(stream);
+                void (async () => {
+                    const label = new TextDecoder().decode(await stream.read());
+                    labelled.set(label, stream);
+                    if (labelled.size === 2) resolveLabelled();
+                })().catch(() => {});
             });
         },
         serverOptions({ alpn: "vael-quic-concurrent-read" }),
     );
-    const nextServerStream = () =>
-        serverStreams.length > 0
-            ? Promise.resolve(serverStreams.shift())
-            : new Promise((resolve) => waiting.push(resolve));
 
     const session = await connect(
         endpoint.address,
@@ -492,26 +489,27 @@ test("concurrent reads on two streams never lose wakeups", async () => {
     );
     session.on("error", () => {});
     await session.opened;
-    await serverSessionPromise;
 
     const first = await session.createBidirectionalStream();
     const second = await session.createBidirectionalStream();
-    const serverFirst = await nextServerStream();
-    const serverSecond = await nextServerStream();
+    // Labels let the server pair streams regardless of arrival order.
+    await first.write("A");
+    await second.write("B");
+    await labelledReady;
 
     // Park both client readers before any response bytes exist.
     const firstRead = first.read();
     const secondRead = second.read();
 
-    await serverSecond.write("second-only");
+    await labelled.get("B").write("second-only");
     assert.strictEqual(new TextDecoder().decode(await secondRead), "second-only");
 
-    await serverFirst.write("first-later");
+    await labelled.get("A").write("first-later");
     assert.strictEqual(new TextDecoder().decode(await firstRead), "first-later");
 
-    await serverFirst.end();
+    await labelled.get("A").end();
     await first.end();
-    await serverSecond.end();
+    await labelled.get("B").end();
     await second.end();
     await session.close();
     await endpoint.close();
@@ -592,14 +590,19 @@ test("endpoint.close notifies connected peers", async () => {
     await server.nextSession();
 
     const closed = new Promise((resolve) => session.once("close", resolve));
+    let timer = null;
+    const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("peer never observed endpoint close")), 5000);
+    });
     await server.endpoint.close();
-    await Promise.race([
-        closed,
-        sleep(5000).then(() => {
-            throw new Error("peer never observed endpoint close");
-        }),
-    ]);
+    try {
+        await Promise.race([closed, timeout]);
+    } finally {
+        clearTimeout(timer);
+    }
     assert.strictEqual(session.closed, true);
+    session.destroy();
+    server.endpoint.destroy();
 });
 
 test("an unlistened session error rejects opened without hanging", async () => {
@@ -616,4 +619,50 @@ test("an unlistened session error rejects opened without hanging", async () => {
         return true;
     });
     await server.endpoint.close();
+});
+
+test("reusing an endpoint keeps per-connect TLS options", async () => {
+    // Q-01: the first `connect` used to pin its ClientConfig and servername on
+    // the endpoint, silently downgrading later `connectOn` calls.
+    const server = await echoServer({ alpn: "vael-quic-per-connect" });
+    const clientEndpoint = new QuicEndpoint();
+
+    // The first session disables verification; that must not leak onward.
+    const insecure = await clientEndpoint.connect(server.endpoint.address, {
+        alpn: "vael-quic-per-connect",
+        servername: "localhost",
+        rejectUnauthorized: false,
+    });
+    insecure.on("error", () => {});
+    await insecure.opened;
+    await server.nextSession();
+
+    const rejected = await clientEndpoint.connect(server.endpoint.address, {
+        alpn: "vael-quic-per-connect",
+        servername: "localhost",
+        rejectUnauthorized: true,
+        ca: otherCa,
+    });
+    rejected.on("error", () => {});
+    await assert.rejects(rejected.opened, (error) => {
+        assert.ok(typeof error.code === "string");
+        return true;
+    });
+
+    // A later call with the right CA still verifies and connects, proving the
+    // endpoint was not left permanently insecure.
+    const secure = await clientEndpoint.connect(server.endpoint.address, {
+        alpn: "vael-quic-per-connect",
+        servername: "localhost",
+        rejectUnauthorized: true,
+        ca,
+    });
+    secure.on("error", () => {});
+    await secure.opened;
+    assert.strictEqual(secure.hostname, "localhost");
+
+    await insecure.close();
+    await secure.close();
+    await server.endpoint.close();
+    clientEndpoint.destroy();
 });

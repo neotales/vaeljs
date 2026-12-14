@@ -74,7 +74,7 @@
     if (typeof host.quicConnect === "function") setAdd(prefixOnlyBuiltins, "node:quic");
     if (typeof host.ffiOpen === "function") setAdd(prefixOnlyBuiltins, "node:ffi");
     const blockedBuiltin = (name) => isBuiltinBlockedFn !== null
-        && isBuiltinBlockedFn(reflectApplyIntrinsic(stringStartsWith, name, ["node:"]) ? name : "node:" + name);
+        && isBuiltinBlockedFn(stringStartsWith(name, "node:") ? name : "node:" + name);
     const builtinModulesFrozen = (() => {
         const merged = [];
         for (let index = 0; index < builtinModuleList.length; index++) {
@@ -90,8 +90,8 @@
 
     function isBuiltinFn(id) {
         if (typeof id !== "string" || id.length === 0) return false;
-        const prefixed = reflectApplyIntrinsic(stringStartsWith, id, ["node:"]);
-        const bare = prefixed ? reflectApplyIntrinsic(stringSlice, id, [5]) : id;
+        const prefixed = stringStartsWith(id, "node:");
+        const bare = prefixed ? stringSlice(id, 5) : id;
         if (blockedBuiltin(id)) return false;
         return setHas(builtinModuleSet, bare) || setHas(prefixOnlyBuiltins, id);
     }

@@ -176,11 +176,7 @@ fn start_driver(
 /// socket writability instead of failing with `WouldBlock` on a freshly bound
 /// socket (the previous design trapped the client Initial until QUIC's ~1 s
 /// PTO timer, producing second-long loopback handshakes).
-async fn drive(
-    socket: Arc<UdpSocket>,
-    wake: Arc<Wake>,
-    mut outbound: mpsc::Receiver<Transmit>,
-) {
+async fn drive(socket: Arc<UdpSocket>, wake: Arc<Wake>, mut outbound: mpsc::Receiver<Transmit>) {
     let mut buffer = vec![0u8; RECV_CAPACITY];
     loop {
         let deadline = *wake.deadline.lock().unwrap_or_else(|err| err.into_inner());
@@ -536,6 +532,7 @@ pub(crate) async fn op_node_quic_read(
                 }
                 ReadResult::Finished => return Ok("{\"fin\":true}".to_owned()),
                 ReadResult::Reset(code) => return Ok(format!("{{\"reset\":{code}}}")),
+                ReadResult::Stopped(code) => return Ok(format!("{{\"stopped\":{code}}}")),
                 ReadResult::Blocked => {}
             }
             let Some(driver) = quic.drivers.get(&endpoint) else {

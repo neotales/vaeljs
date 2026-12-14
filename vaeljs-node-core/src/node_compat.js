@@ -77,9 +77,9 @@
     const isBlockedNodeBuiltin = isBlockedBuiltin;
     function isBuiltinBlocked(specifier) {
         if (typeof specifier !== "string") return false;
-        const prefixedInput = reflectApplyIntrinsic(stringStartsWith, specifier, ["node:"]);
+        const prefixedInput = stringStartsWith(specifier, "node:");
         const prefixed = prefixedInput ? specifier : "node:" + specifier;
-        const bare = prefixedInput ? specifier.slice(5) : specifier;
+        const bare = prefixedInput ? stringSlice(specifier, 5) : specifier;
         return isBlockedNodeBuiltin(prefixed) || isBlockedNodeBuiltin(bare);
     }
     const vmIdentifier = /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u;
