@@ -341,7 +341,7 @@ fn package_json_entry(
     if let Some(exports) = &pkg.exports {
         let mut map = BTreeMap::new();
         let mut dot = None;
-        collect_package_exports(exports, ".", &mut map, &mut dot)?;
+        collect_package_exports(exports, &mut map, &mut dot)?;
         let entry = dot.ok_or_else(|| {
             format!("github:{owner}/{repo} package.json exports has no `.` target")
         })?;
@@ -398,8 +398,16 @@ fn select_export_target(field: &ExportsField) -> Result<SelectedExport<'_>, Stri
         ExportsField::Array(items) => {
             for item in items {
                 match select_export_target(item)? {
-                    SelectedExport::Target(target) => return Ok(SelectedExport::Target(target)),
-                    SelectedExport::Blocked | SelectedExport::NoMatch => {}
+                    // Match `exports.rs`: an invalid string target falls through
+                    // to the next array item instead of failing the whole list.
+                    SelectedExport::Target(target)
+                        if target.starts_with("./") && !target.contains('*') =>
+                    {
+                        return Ok(SelectedExport::Target(target));
+                    }
+                    SelectedExport::Target(_)
+                    | SelectedExport::Blocked
+                    | SelectedExport::NoMatch => {}
                 }
             }
             Ok(SelectedExport::NoMatch)
@@ -424,13 +432,18 @@ fn select_export_target(field: &ExportsField) -> Result<SelectedExport<'_>, Stri
     }
 }
 
+/// Collects `package.json` `"exports"` into a subpath map plus the root entry.
+///
+/// The top-level shape is dispatched exactly once: either a subpath map (every
+/// key starts with `.`) or a single implicit `"."` target (string, array, or
+/// condition object). Subpath expansion never re-enters itself, so nested maps
+/// such as `{".": {"./nested": "./a.js"}}` are rejected rather than flattening
+/// their keys into the install map.
 fn collect_package_exports(
     field: &ExportsField,
-    key: &str,
     map: &mut BTreeMap<String, String>,
     dot: &mut Option<String>,
 ) -> Result<(), String> {
-    reject_export_wildcard(key, None)?;
     if let ExportsField::Object(entries) = field {
         let has_dot_keys = entries.keys().any(|sub| sub.starts_with('.'));
         let has_condition_keys = entries.keys().any(|sub| !sub.starts_with('.'));
@@ -444,28 +457,45 @@ fn collect_package_exports(
                 return Err("package.json exports wildcards are not supported".to_owned());
             }
             for (sub, value) in entries {
-                collect_package_exports(value, sub, map, dot)?;
+                collect_subpath_export(sub, value, map, dot)?;
             }
             return Ok(());
         }
     }
+    collect_subpath_export(".", field, map, dot)
+}
 
+/// Resolves one subpath entry with [`select_export_target`] only.
+///
+/// A blocked or unmatched root `"."` stays fatal, while blocked or unmatched
+/// non-root subpaths (for example `"./internal": null`) are skipped so they do
+/// not abort the install.
+fn collect_subpath_export(
+    key: &str,
+    field: &ExportsField,
+    map: &mut BTreeMap<String, String>,
+    dot: &mut Option<String>,
+) -> Result<(), String> {
+    reject_export_wildcard(key, None)?;
+    let is_root = key == ".";
     let target = match select_export_target(field)? {
         SelectedExport::Target(target) => target,
-        SelectedExport::Blocked => {
+        SelectedExport::Blocked if is_root => {
             return Err("package.json export exclusion is not installable".to_owned());
         }
-        SelectedExport::NoMatch => {
+        SelectedExport::Blocked => return Ok(()),
+        SelectedExport::NoMatch if is_root => {
             return Err(
                 "package.json export has no `vael`, `import`, or `default` condition".to_owned(),
             );
         }
+        SelectedExport::NoMatch => return Ok(()),
     };
     reject_export_wildcard(key, Some(target))?;
     if !target.starts_with("./") {
         return Err("package.json export target must start with `./`".to_owned());
     }
-    if key == "." {
+    if is_root {
         *dot = Some(target.to_owned());
     }
     map.insert(key.to_owned(), target.to_owned());
@@ -1620,6 +1650,99 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err.contains("exclusion is not installable"), "{err}");
+    }
+
+    #[test]
+    fn package_json_vael_subpath_alongside_conditional_dot_is_accepted() {
+        let prepared = prepare(&[
+            (
+                "package.json",
+                r#"{"name":"widgets","type":"module","engines":{"vaeljs":"*"},"exports":{".":{"vael":"./esm/vael.js","node":"./esm/node.js","default":"./esm/default.js"},"./vael":"./esm/vael.js"}}"#,
+            ),
+            ("esm/vael.js", "export const side = \"vael\";\n"),
+        ])
+        .expect("subpath map with a conditional root");
+        assert_eq!(
+            prepared.locked.exports.get(".").map(String::as_str),
+            Some("./esm/vael.js")
+        );
+        assert_eq!(
+            prepared.locked.exports.get("./vael").map(String::as_str),
+            Some("./esm/vael.js")
+        );
+        assert_eq!(prepared.locked.exports.len(), 2);
+    }
+
+    #[test]
+    fn package_json_nested_subpath_map_is_rejected() {
+        for exports in [
+            r#"{".":{"./nested":"./a.js"}}"#,
+            r#"{"./sub":{".":"./evil.js"}}"#,
+        ] {
+            let manifest = format!(
+                r#"{{"name":"widgets","type":"module","engines":{{"vaeljs":"*"}},"exports":{exports}}}"#
+            );
+            let err = prepare(&[
+                ("package.json", &manifest),
+                ("a.js", "export const value = 1;\n"),
+                ("evil.js", "export const value = 1;\n"),
+                ("esm/vael.js", "export const value = 1;\n"),
+            ])
+            .unwrap_err();
+            assert!(
+                err.contains("mixes subpath keys"),
+                "nested subpath map `{exports}` must be rejected, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn package_json_blocked_or_unmatched_non_root_subpaths_are_skipped() {
+        let prepared = prepare(&[
+            (
+                "package.json",
+                r#"{"name":"widgets","type":"module","engines":{"vaeljs":"*"},"exports":{".":{"vael":"./esm/vael.js"},"./internal":null,"./cjs":{"require":"./cjs.cjs"}}}"#,
+            ),
+            ("esm/vael.js", "export const side = \"vael\";\n"),
+        ])
+        .expect("blocked non-root subpaths do not abort the install");
+        assert_eq!(
+            prepared.locked.exports.get(".").map(String::as_str),
+            Some("./esm/vael.js")
+        );
+        assert!(!prepared.locked.exports.contains_key("./internal"));
+        assert!(!prepared.locked.exports.contains_key("./cjs"));
+        assert_eq!(prepared.locked.exports.len(), 1);
+    }
+
+    #[test]
+    fn package_json_root_vael_null_stays_fatal_with_other_subpaths() {
+        let err = prepare(&[
+            (
+                "package.json",
+                r#"{"name":"widgets","type":"module","engines":{"vaeljs":"*"},"exports":{".":{"vael":null,"import":"./esm/import.js"},"./ok":"./esm/ok.js"}}"#,
+            ),
+            ("esm/import.js", "export const value = 1;\n"),
+            ("esm/ok.js", "export const value = 1;\n"),
+        ])
+        .unwrap_err();
+        assert!(err.contains("exclusion is not installable"), "{err}");
+    }
+
+    #[test]
+    fn package_json_array_fallback_skips_non_dot_slash_targets() {
+        let prepared = prepare(&[
+            (
+                "package.json",
+                r#"{"name":"widgets","type":"module","engines":{"vaeljs":"*"},"exports":{".":["../escape.js","./esm/good.js"]}}"#,
+            ),
+            ("esm/good.js", "export const side = \"good\";\n"),
+        ])
+        .expect("invalid array entry falls through to the next target");
+        assert_eq!(
+            prepared.locked.exports.get(".").map(String::as_str),
+            Some("./esm/good.js")
+        );
     }
 
     #[test]

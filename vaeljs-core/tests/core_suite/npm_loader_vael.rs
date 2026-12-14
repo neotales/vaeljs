@@ -1,5 +1,9 @@
 //! End-to-end V8 integration tests for the WinterTC `"vael"` condition in npm
 //! package `"exports"` and `"imports"`, including cross-condition fallback.
+//!
+//! The ESM-only test runs under `--no-default-features --features npm`. The
+//! `require()`/`.cjs` test is gated on `node-compat`, which the ESM-only build
+//! omits.
 
 #![cfg(feature = "npm")]
 
@@ -77,13 +81,32 @@ fn seed_cas_package(cas: &CasStore, pkg_json: &str, files: &[(&str, &str)]) -> (
     (sri, tree.tree_sha256)
 }
 
+fn write_lock(project: &Path, packages: &[(&str, (String, String))]) {
+    let mut lock = Lockfile::new();
+    for (name, (sri, tree)) in packages {
+        lock.specifiers
+            .insert(format!("{name}@^1.0.0"), format!("{name}@1.0.0"));
+        lock.packages.insert(
+            format!("{name}@1.0.0"),
+            LockedPackage {
+                version: "1.0.0".to_owned(),
+                integrity: sri.clone(),
+                tree_sha256: Some(tree.clone()),
+                tarball_url: format!("https://registry.npmjs.org/{name}/-/1.0.0.tgz"),
+                dependencies: BTreeMap::new(),
+            },
+        );
+    }
+    lock.write_atomic(&project.join("vael.lock")).unwrap();
+}
+
 #[test]
-fn vael_wintertc_condition_runs_imports_and_requires_on_v8() {
+fn vael_wintertc_condition_runs_imports_on_v8() {
     let project = TempDir::new().unwrap();
     let cache = TempDir::new().unwrap();
     let cas = CasStore::new(cache.path());
 
-    let (vael_sri, vael_tree) = seed_cas_package(
+    let vael = seed_cas_package(
         &cas,
         r##"{
             "name": "vael-cond",
@@ -106,8 +129,7 @@ fn vael_wintertc_condition_runs_imports_and_requires_on_v8() {
                     "vael": "./esm/sub-vael.mjs",
                     "node": "./esm/sub-node.mjs",
                     "default": "./esm/sub-default.mjs"
-                },
-                "./probe.cjs": "./probe.cjs"
+                }
             },
             "imports": {
                 "#helper": {
@@ -123,20 +145,15 @@ fn vael_wintertc_condition_runs_imports_and_requires_on_v8() {
                 "esm/vael.mjs",
                 "import { kind } from '#helper';\nexport const side = 'vael-esm';\nexport const helper = kind;\n",
             ),
-            ("cjs/vael.cjs", "exports.side = 'vael-cjs';\n"),
             (
                 "esm/helper-vael.mjs",
                 "export const kind = 'helper-vael';\n",
             ),
             ("esm/sub-vael.mjs", "export const side = 'sub-vael';\n"),
-            (
-                "probe.cjs",
-                "const root = require('.');\nexports.side = root.side;\n",
-            ),
         ],
     );
 
-    let (plain_sri, plain_tree) = seed_cas_package(
+    let plain = seed_cas_package(
         &cas,
         r#"{
             "name": "plain-cond",
@@ -147,22 +164,17 @@ fn vael_wintertc_condition_runs_imports_and_requires_on_v8() {
                     "node": "./node.cjs",
                     "import": "./esm/import.mjs",
                     "default": "./esm/default.mjs"
-                },
-                "./probe.cjs": "./probe.cjs"
+                }
             }
         }"#,
         &[
             ("node.cjs", "exports.side = 'node';\n"),
             ("esm/import.mjs", "export const side = 'import';\n"),
             ("esm/default.mjs", "export const side = 'default';\n"),
-            (
-                "probe.cjs",
-                "const root = require('.');\nexports.side = root.side;\n",
-            ),
         ],
     );
 
-    let (import_sri, import_tree) = seed_cas_package(
+    let import_only = seed_cas_package(
         &cas,
         r#"{
             "name": "import-cond",
@@ -181,27 +193,62 @@ fn vael_wintertc_condition_runs_imports_and_requires_on_v8() {
         ],
     );
 
-    let mut lock = Lockfile::new();
-    for (name, sri, tree) in [
-        ("vael-cond", vael_sri, vael_tree),
-        ("plain-cond", plain_sri, plain_tree),
-        ("import-cond", import_sri, import_tree),
-    ] {
-        lock.specifiers
-            .insert(format!("{name}@^1.0.0"), format!("{name}@1.0.0"));
-        lock.packages.insert(
-            format!("{name}@1.0.0"),
-            LockedPackage {
-                version: "1.0.0".to_owned(),
-                integrity: sri,
-                tree_sha256: Some(tree),
-                tarball_url: format!("https://registry.npmjs.org/{name}/-/1.0.0.tgz"),
-                dependencies: BTreeMap::new(),
-            },
-        );
-    }
-    lock.write_atomic(&project.path().join("vael.lock"))
-        .unwrap();
+    // `node` precedes `vael` here: `--no-npm-cjs` must ignore `node` and keep
+    // resolving `vael`.
+    let node_first = seed_cas_package(
+        &cas,
+        r#"{
+            "name": "node-first-cond",
+            "version": "1.0.0",
+            "type": "module",
+            "exports": {
+                ".": {
+                    "node": "./esm/node.mjs",
+                    "vael": "./esm/vael.mjs",
+                    "default": "./esm/default.mjs"
+                }
+            }
+        }"#,
+        &[
+            ("esm/node.mjs", "export const side = 'node';\n"),
+            ("esm/vael.mjs", "export const side = 'vael';\n"),
+            ("esm/default.mjs", "export const side = 'default';\n"),
+        ],
+    );
+
+    // An explicit `"vael": null` is a blocked condition, not a missing one.
+    let null = seed_cas_package(
+        &cas,
+        r#"{
+            "name": "null-cond",
+            "version": "1.0.0",
+            "type": "module",
+            "exports": {
+                ".": {
+                    "vael": null,
+                    "node": "./esm/node.mjs",
+                    "import": "./esm/import.mjs",
+                    "default": "./esm/default.mjs"
+                }
+            }
+        }"#,
+        &[
+            ("esm/node.mjs", "export const side = 'node';\n"),
+            ("esm/import.mjs", "export const side = 'import';\n"),
+            ("esm/default.mjs", "export const side = 'default';\n"),
+        ],
+    );
+
+    write_lock(
+        project.path(),
+        &[
+            ("vael-cond", vael),
+            ("plain-cond", plain),
+            ("import-cond", import_only),
+            ("node-first-cond", node_first),
+            ("null-cond", null),
+        ],
+    );
 
     write_file(
         project.path(),
@@ -240,27 +287,155 @@ fn vael_wintertc_condition_runs_imports_and_requires_on_v8() {
         "main.mjs",
         r##"
 import { side, helper } from "npm:vael-cond@^1.0.0";
-import probe from "npm:vael-cond@^1.0.0/probe.cjs";
 import * as sub from "npm:vael-cond@^1.0.0/sub";
-import plain from "npm:plain-cond@^1.0.0";
-import plainProbe from "npm:plain-cond@^1.0.0/probe.cjs";
 import * as importOnly from "npm:import-cond@^1.0.0";
+import * as nodeFirst from "npm:node-first-cond@^1.0.0";
 import { backend } from "#backend";
 
 if (side !== "vael-esm") throw new Error("vael exports import: " + side);
 if (helper !== "helper-vael") throw new Error("vael package #imports: " + helper);
 if (sub.side !== "sub-vael") throw new Error("vael subpath: " + sub.side);
-if (probe.side !== "vael-cjs") throw new Error("vael exports require: " + probe.side);
 if (backend !== "vael") throw new Error("project #imports: " + backend);
-if (plain.side !== "node") throw new Error("plain node fallback: " + plain.side);
-if (plainProbe.side !== "node") throw new Error("plain require fallback: " + plainProbe.side);
 if (importOnly.side !== "import") throw new Error("import fallback: " + importOnly.side);
+if (nodeFirst.side !== "node") throw new Error("node-first key order: " + nodeFirst.side);
 "##,
     );
 
     Runtime::with_options(RuntimeOptions::new().with_npm_cache_dir(cache.path()))
         .unwrap()
         .run_file(&main)
-        .expect("vael condition runs on V8 import and require paths");
+        .expect("vael condition runs on the V8 import path");
+    assert!(!project.path().join("node_modules").exists());
+
+    // `--no-npm-cjs` (`ResolveMode::EsmOnly`) ignores `node` in key order.
+    let no_cjs = write_file(
+        project.path(),
+        "no-cjs.mjs",
+        r##"
+import { side } from "npm:vael-cond@^1.0.0";
+import * as plain from "npm:plain-cond@^1.0.0";
+import * as nodeFirst from "npm:node-first-cond@^1.0.0";
+
+if (side !== "vael-esm") throw new Error("vael under --no-npm-cjs: " + side);
+if (plain.side !== "import") throw new Error("no-cjs import fallback: " + plain.side);
+if (nodeFirst.side !== "vael") throw new Error("node before vael under --no-npm-cjs: " + nodeFirst.side);
+"##,
+    );
+    Runtime::with_options(
+        RuntimeOptions::new()
+            .with_npm_cache_dir(cache.path())
+            .with_npm_cjs(false),
+    )
+    .unwrap()
+    .run_file(&no_cjs)
+    .expect("vael condition runs under --no-npm-cjs");
+
+    // Explicit `"vael": null` fails closed in both modes: no fallthrough to
+    // `node`, `import`, or `default`.
+    let null_main = write_file(
+        project.path(),
+        "null.mjs",
+        r#"import nullCond from "npm:null-cond@^1.0.0"; nullCond;"#,
+    );
+    for npm_cjs in [true, false] {
+        let error = Runtime::with_options(
+            RuntimeOptions::new()
+                .with_npm_cache_dir(cache.path())
+                .with_npm_cjs(npm_cjs),
+        )
+        .unwrap()
+        .run_file(&null_main)
+        .expect_err("explicit `vael: null` must fail closed");
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("does not export subpath"),
+            "npm_cjs={npm_cjs}: {rendered}"
+        );
+    }
+}
+
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+#[test]
+fn vael_wintertc_condition_runs_requires_on_v8() {
+    let project = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let cas = CasStore::new(cache.path());
+
+    let vael = seed_cas_package(
+        &cas,
+        r##"{
+            "name": "vael-cond",
+            "version": "1.0.0",
+            "type": "module",
+            "exports": {
+                ".": {
+                    "vael": {
+                        "import": "./esm/vael.mjs",
+                        "require": "./cjs/vael.cjs"
+                    },
+                    "node": "./esm/node.cjs",
+                    "import": "./esm/import.mjs",
+                    "default": "./esm/default.mjs"
+                },
+                "./probe.cjs": "./probe.cjs"
+            }
+        }"##,
+        &[
+            ("esm/vael.mjs", "export const side = 'vael-esm';\n"),
+            ("cjs/vael.cjs", "exports.side = 'vael-cjs';\n"),
+            (
+                "probe.cjs",
+                "const root = require('.');\nexports.side = root.side;\n",
+            ),
+        ],
+    );
+
+    let plain = seed_cas_package(
+        &cas,
+        r#"{
+            "name": "plain-cond",
+            "version": "1.0.0",
+            "type": "module",
+            "exports": {
+                ".": {
+                    "node": "./node.cjs",
+                    "import": "./esm/import.mjs",
+                    "default": "./esm/default.mjs"
+                },
+                "./probe.cjs": "./probe.cjs"
+            }
+        }"#,
+        &[
+            ("node.cjs", "exports.side = 'node';\n"),
+            ("esm/import.mjs", "export const side = 'import';\n"),
+            ("esm/default.mjs", "export const side = 'default';\n"),
+            (
+                "probe.cjs",
+                "const root = require('.');\nexports.side = root.side;\n",
+            ),
+        ],
+    );
+
+    write_lock(
+        project.path(),
+        &[("vael-cond", vael), ("plain-cond", plain)],
+    );
+
+    let main = write_file(
+        project.path(),
+        "main.mjs",
+        r##"
+import probe from "npm:vael-cond@^1.0.0/probe.cjs";
+import plainProbe from "npm:plain-cond@^1.0.0/probe.cjs";
+
+if (probe.side !== "vael-cjs") throw new Error("vael exports require: " + probe.side);
+if (plainProbe.side !== "node") throw new Error("plain require fallback: " + plainProbe.side);
+"##,
+    );
+
+    Runtime::with_options(RuntimeOptions::new().with_npm_cache_dir(cache.path()))
+        .unwrap()
+        .run_file(&main)
+        .expect("vael condition runs on the V8 require path");
     assert!(!project.path().join("node_modules").exists());
 }
