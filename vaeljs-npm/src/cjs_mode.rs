@@ -775,3 +775,27 @@ fn is_node_extension(rel_path: &str) -> bool {
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("node"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{REQUIRE_CONDITIONS, primary_conditions};
+    use crate::exports::{ACTIVE_CONDITIONS, NODE_IMPORT_CONDITIONS, ResolveMode};
+
+    #[test]
+    fn every_resolve_mode_activates_the_vael_condition() {
+        assert!(ACTIVE_CONDITIONS.contains(&"vael"));
+        assert!(NODE_IMPORT_CONDITIONS.contains(&"vael"));
+        assert!(REQUIRE_CONDITIONS.contains(&"vael"));
+        for mode in [
+            ResolveMode::EsmOnly,
+            ResolveMode::EsmWithCjs,
+            ResolveMode::CjsRequire,
+            ResolveMode::CjsRequireEsm,
+        ] {
+            assert!(
+                primary_conditions(mode).contains(&"vael"),
+                "{mode:?} must honor the WinterTC `vael` condition"
+            );
+        }
+    }
+}

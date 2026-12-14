@@ -17,10 +17,12 @@
 //! - **Zero auto-install scripts:** Lifecycle hooks (`preinstall`, `install`,
 //!   `postinstall`, etc.) are audited into [`ScriptAudit`] and never executed;
 //!   native `.node`/`.dll`/`.so`/`.dylib` binaries are excluded from CAS.
-//! - **ESM by default:** [`exports::ACTIVE_CONDITIONS`] stay `["import", "default"]`
-//!   in manifest key order (`--no-npm-cjs` does not consult `"node"`). Confined
-//!   CJS import uses [`exports::NODE_IMPORT_CONDITIONS`] (`["node", "import",
-//!   "default"]`) and prefers `"main"` over the bundler `"module"` field.
+//! - **ESM by default:** [`exports::ACTIVE_CONDITIONS`] stay `["vael", "import",
+//!   "default"]` in manifest key order (`--no-npm-cjs` does not consult
+//!   `"node"`). Confined CJS import uses [`exports::NODE_IMPORT_CONDITIONS`]
+//!   (`["vael", "node", "import", "default"]`) and prefers `"main"` over the
+//!   bundler `"module"` field. The WinterTC runtime condition `"vael"` is active
+//!   in every [`ResolveMode`].
 //!   [`ResolveMode::EsmOnly`] still classifies every file with
 //!   [`vaeljs_module_policy::package_module_format`]. Confined CommonJS is a
 //!   separate [`ResolveMode`] and never reads the host filesystem. On

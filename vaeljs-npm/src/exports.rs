@@ -1,9 +1,11 @@
 //! Package `"exports"`, `"imports"` (`#...`), self-reference, restricted
 //! `"main"` fallback, and nearest-`package.json` ESM classification.
 //!
-//! `--no-npm-cjs` conditions stay `["import", "default"]` and ignore `"node"`.
-//! Confined CJS treats `"node"` as an active condition. Priority is JSON key
-//! insertion order from `package.json`, not the order of the condition array.
+//! `--no-npm-cjs` conditions stay `["vael", "import", "default"]` and ignore
+//! `"node"`. Confined CJS treats `"node"` as an active condition. Priority is
+//! JSON key insertion order from `package.json`, not the order of the condition
+//! array. The WinterTC runtime condition `"vael"` is honored in every mode
+//! (`EsmOnly`, `EsmWithCjs`, `CjsRequire`, `CjsRequireEsm`).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -190,12 +192,15 @@ pub(crate) fn load_package_json_cached(
 
 /// Export/import conditions for [`ResolveMode::EsmOnly`] (`--no-npm-cjs`).
 ///
-/// Does not include `"node"`. Confined CJS import uses
-/// [`NODE_IMPORT_CONDITIONS`] instead, and retries [`REQUIRE_CONDITIONS`] only
-/// when that set misses. [`ResolveMode::CjsRequire`] never consults `"import"`.
-pub const ACTIVE_CONDITIONS: &[&str] = &["import", "default"];
+/// The WinterTC runtime condition `"vael"` is a first-class member, followed by
+/// the bundler-safe `"import"` and `"default"`. Does not include `"node"`.
+/// Confined CJS import uses [`NODE_IMPORT_CONDITIONS`] instead, and retries
+/// [`REQUIRE_CONDITIONS`] only when that set misses. [`ResolveMode::CjsRequire`]
+/// never consults `"import"`.
+pub const ACTIVE_CONDITIONS: &[&str] = &["vael", "import", "default"];
 
-/// Node's import condition set, used by [`ResolveMode::EsmWithCjs`].
+/// Node's import condition set plus `"vael"`, used by
+/// [`ResolveMode::EsmWithCjs`].
 ///
 /// This slice is an active-condition membership set, not a priority order.
 /// Manifest JSON key order decides which matching key wins, matching Node.js
@@ -205,15 +210,16 @@ pub const ACTIVE_CONDITIONS: &[&str] = &["import", "default"];
 /// `"import"`. A package such as rxjs (`"node"` then `"default"`, no
 /// `"import"`) selects the Node entry only because `"node"` is the first key
 /// that is in this set. [`ResolveMode::EsmOnly`] does not use this set.
-pub const NODE_IMPORT_CONDITIONS: &[&str] = &["node", "import", "default"];
+pub const NODE_IMPORT_CONDITIONS: &[&str] = &["vael", "node", "import", "default"];
 
 /// Conditions used by [`ResolveMode::CjsRequire`], and as the miss-only
 /// fallback of [`ResolveMode::EsmWithCjs`]. Never includes `"import"`.
 ///
-/// `"node"` matches Node's `require()` condition set, so a `"node"` key that
-/// appears before `"default"` wins, and a nested `"node"."require"` target is
-/// visible on the fallback pass.
-pub const REQUIRE_CONDITIONS: &[&str] = &["node", "require", "default"];
+/// `"vael"` stays active so a package that ships a native CJS entry can target
+/// it without `"node"`. `"node"` matches Node's `require()` condition set, so a
+/// `"node"` key that appears before `"default"` wins, and a nested
+/// `"node"."require"` target is visible on the fallback pass.
+pub const REQUIRE_CONDITIONS: &[&str] = &["vael", "node", "require", "default"];
 
 /// Which condition set and extension probe a package-file resolution uses.
 ///
@@ -1780,6 +1786,218 @@ mod cjs_tests {
                 .rel_path,
             "cjs-only.cjs",
             "key order selects ./cjs-only.cjs when node is the first matching key"
+        );
+    }
+
+    #[test]
+    fn vael_condition_selects_native_target_in_export_modes() {
+        let store = Store::new(&[
+            ("package.json", r#"{"type":"module"}"#),
+            ("types/vael.d.ts", "export declare const side: string;\n"),
+            ("esm/vael.js", "export const side = \"vael\";\n"),
+            ("esm/bun.js", "export const side = \"bun\";\n"),
+            ("esm/deno.js", "export const side = \"deno\";\n"),
+            ("esm/node.mjs", "export const side = \"node\";\n"),
+            ("esm/import.mjs", "export const side = \"import\";\n"),
+            ("esm/default.mjs", "export const side = \"default\";\n"),
+        ]);
+        let json = pkg(
+            r#"{"name":"demo","exports":{".":{"vael":{"types":"./types/vael.d.ts","default":"./esm/vael.js"},"bun":"./esm/bun.js","deno":"./esm/deno.js","node":"./esm/node.mjs","import":"./esm/import.mjs","default":"./esm/default.mjs"}}}"#,
+        );
+
+        for mode in [ResolveMode::EsmOnly, ResolveMode::EsmWithCjs] {
+            let target = resolve(&store, &json, None, mode).unwrap();
+            assert_eq!(target.rel_path, "esm/vael.js", "{mode:?}");
+            assert_eq!(
+                target.load_kind,
+                vaeljs_module_policy::NpmLoadKind::Esm(ModuleFormat::JavaScript),
+                "{mode:?}"
+            );
+        }
+        let esm_require = resolve(&store, &json, None, ResolveMode::CjsRequireEsm).unwrap();
+        assert_eq!(esm_require.rel_path, "esm/vael.js");
+        // Strict `require()` still selects the `vael` entry; it rejects that
+        // entry's ESM format instead of falling through to a CJS condition.
+        let err = resolve(&store, &json, None, ResolveMode::CjsRequire).unwrap_err();
+        assert!(
+            matches!(&err, ExportsError::RequireEsm { path, .. } if path == "esm/vael.js"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn nested_vael_import_and_require_select_by_mode() {
+        let store = Store::new(&[
+            ("package.json", r#"{"type":"module"}"#),
+            ("esm/vael.mjs", "export const side = \"esm\";\n"),
+            ("cjs/vael.cjs", "exports.side = \"cjs\";\n"),
+            ("default.mjs", "export const side = \"default\";\n"),
+        ]);
+        let json = pkg(
+            r#"{"name":"demo","exports":{".":{"vael":{"import":"./esm/vael.mjs","require":"./cjs/vael.cjs"},"default":"./default.mjs"}}}"#,
+        );
+
+        for mode in [ResolveMode::EsmOnly, ResolveMode::EsmWithCjs] {
+            let target = resolve(&store, &json, None, mode).unwrap();
+            assert_eq!(target.rel_path, "esm/vael.mjs", "{mode:?}");
+            assert_eq!(
+                target.load_kind,
+                vaeljs_module_policy::NpmLoadKind::Esm(ModuleFormat::JavaScript),
+                "{mode:?}"
+            );
+        }
+        for mode in [ResolveMode::CjsRequire, ResolveMode::CjsRequireEsm] {
+            let target = resolve(&store, &json, None, mode).unwrap();
+            assert_eq!(target.rel_path, "cjs/vael.cjs", "{mode:?}");
+            assert_eq!(
+                target.load_kind,
+                vaeljs_module_policy::NpmLoadKind::CommonJs,
+                "{mode:?}"
+            );
+            assert!(target.is_cjs_extension);
+        }
+    }
+
+    #[test]
+    fn node_before_vael_keeps_vael_for_esm_only() {
+        let store = Store::new(&[
+            ("package.json", r#"{"type":"module"}"#),
+            ("node.cjs", "exports.side = \"node\";\n"),
+            ("esm/vael.js", "export const side = \"vael\";\n"),
+            ("default.mjs", "export const side = \"default\";\n"),
+        ]);
+        let json = pkg(
+            r#"{"name":"demo","exports":{".":{"node":"./node.cjs","vael":"./esm/vael.js","default":"./default.mjs"}}}"#,
+        );
+
+        assert_eq!(
+            resolve(&store, &json, None, ResolveMode::EsmWithCjs)
+                .unwrap()
+                .rel_path,
+            "node.cjs",
+            "JSON key order lets `node` win when CJS is enabled"
+        );
+        assert_eq!(
+            resolve(&store, &json, None, ResolveMode::EsmOnly)
+                .unwrap()
+                .rel_path,
+            "esm/vael.js",
+            "--no-npm-cjs ignores `node` but still honors `vael`"
+        );
+        assert_eq!(
+            resolve(&store, &json, None, ResolveMode::CjsRequire)
+                .unwrap()
+                .rel_path,
+            "node.cjs"
+        );
+        assert_eq!(
+            resolve(&store, &json, None, ResolveMode::CjsRequireEsm)
+                .unwrap()
+                .rel_path,
+            "node.cjs"
+        );
+    }
+
+    #[test]
+    fn explicit_vael_null_blocks_every_mode() {
+        let store = Store::new(&[
+            ("package.json", r#"{"type":"module"}"#),
+            ("node.cjs", "exports.side = \"node\";\n"),
+            ("import.mjs", "export const side = \"import\";\n"),
+            ("default.mjs", "export const side = \"default\";\n"),
+        ]);
+        let json = pkg(
+            r#"{"name":"demo","exports":{".":{"vael":null,"node":"./node.cjs","import":"./import.mjs","default":"./default.mjs"}}}"#,
+        );
+
+        for mode in [
+            ResolveMode::EsmOnly,
+            ResolveMode::EsmWithCjs,
+            ResolveMode::CjsRequire,
+            ResolveMode::CjsRequireEsm,
+        ] {
+            let err = resolve(&store, &json, None, mode).unwrap_err();
+            assert!(
+                matches!(&err, ExportsError::PackagePathNotExported { subpath, .. } if subpath == "."),
+                "{mode:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn imports_map_vael_condition_resolves_first() {
+        let store = Store::new(&[
+            ("package.json", r#"{"type":"module"}"#),
+            ("src/vael.js", "export const backend = \"vael\";\n"),
+            ("src/node.js", "export const backend = \"node\";\n"),
+            ("src/default.js", "export const backend = \"default\";\n"),
+        ]);
+        let json = pkg(
+            r##"{"name":"demo","imports":{"#backend":{"vael":"./src/vael.js","node":"./src/node.js","default":"./src/default.js"}}}"##,
+        );
+
+        match ExportsResolver::resolve_package_import(
+            &store.tree,
+            &store.cas,
+            &json,
+            "demo",
+            "#backend",
+        )
+        .unwrap()
+        {
+            PackageImportTarget::InternalFile(file) => {
+                assert_eq!(file.rel_path, "src/vael.js");
+                assert_eq!(file.format, ModuleFormat::JavaScript);
+            }
+            other => panic!("unexpected import target: {other:?}"),
+        }
+
+        for mode in [ResolveMode::EsmWithCjs, ResolveMode::CjsRequireEsm] {
+            match ExportsResolver::resolve_package_import_target(
+                &store.tree,
+                &store.cas,
+                &json,
+                "demo",
+                "#backend",
+                mode,
+            )
+            .unwrap()
+            {
+                NpmImportTarget::Internal(target) => {
+                    assert_eq!(target.rel_path, "src/vael.js", "{mode:?}");
+                }
+                other => panic!("unexpected import target: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn subpath_exports_honor_vael_condition() {
+        let store = Store::new(&[
+            ("package.json", r#"{"type":"module"}"#),
+            ("esm/sub-vael.mjs", "export const side = \"sub-vael\";\n"),
+            ("esm/sub-node.cjs", "exports.side = \"sub-node\";\n"),
+            (
+                "esm/sub-default.mjs",
+                "export const side = \"sub-default\";\n",
+            ),
+        ]);
+        let json = pkg(
+            r#"{"name":"demo","exports":{"./sub":{"vael":"./esm/sub-vael.mjs","node":"./esm/sub-node.cjs","default":"./esm/sub-default.mjs"}}}"#,
+        );
+
+        for mode in [
+            ResolveMode::EsmOnly,
+            ResolveMode::EsmWithCjs,
+            ResolveMode::CjsRequireEsm,
+        ] {
+            let target = resolve(&store, &json, Some("sub"), mode).unwrap();
+            assert_eq!(target.rel_path, "esm/sub-vael.mjs", "{mode:?}");
+        }
+        let err = resolve(&store, &json, Some("sub"), ResolveMode::CjsRequire).unwrap_err();
+        assert!(
+            matches!(&err, ExportsError::RequireEsm { path, .. } if path == "esm/sub-vael.mjs"),
+            "{err}"
         );
     }
 }

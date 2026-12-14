@@ -373,6 +373,57 @@ fn reject_export_wildcard(key: &str, target: Option<&str>) -> Result<(), String>
     Ok(())
 }
 
+/// Conditions honored when installing a GitHub package from `package.json`.
+///
+/// `"vael"` is the WinterTC runtime condition and wins whenever it appears in
+/// the manifest (subject to JSON key order), then `"import"` and `"default"`.
+/// `"node"`, `"bun"`, `"deno"`, `"types"`, and other keys are never selected
+/// and are never mistaken for subpath exports.
+const GITHUB_EXPORT_CONDITIONS: &[&str] = &["vael", "import", "default"];
+
+/// Result of walking a `package.json` export target under
+/// [`GITHUB_EXPORT_CONDITIONS`].
+enum SelectedExport<'a> {
+    Target(&'a str),
+    /// An active condition resolved to `null`; it must not fall through.
+    Blocked,
+    /// No active condition matched.
+    NoMatch,
+}
+
+fn select_export_target(field: &ExportsField) -> Result<SelectedExport<'_>, String> {
+    match field {
+        ExportsField::String(target) => Ok(SelectedExport::Target(target)),
+        ExportsField::Null => Ok(SelectedExport::Blocked),
+        ExportsField::Array(items) => {
+            for item in items {
+                match select_export_target(item)? {
+                    SelectedExport::Target(target) => return Ok(SelectedExport::Target(target)),
+                    SelectedExport::Blocked | SelectedExport::NoMatch => {}
+                }
+            }
+            Ok(SelectedExport::NoMatch)
+        }
+        ExportsField::Object(entries) => {
+            if entries.keys().any(|key| key.starts_with('.')) {
+                return Err("package.json exports condition object mixes subpath keys".to_owned());
+            }
+            // Preserve exact JSON manifest key insertion order.
+            for (condition, value) in entries {
+                if !GITHUB_EXPORT_CONDITIONS.contains(&condition.as_str()) {
+                    continue;
+                }
+                match select_export_target(value)? {
+                    SelectedExport::Target(target) => return Ok(SelectedExport::Target(target)),
+                    SelectedExport::Blocked => return Ok(SelectedExport::Blocked),
+                    SelectedExport::NoMatch => {}
+                }
+            }
+            Ok(SelectedExport::NoMatch)
+        }
+    }
+}
+
 fn collect_package_exports(
     field: &ExportsField,
     key: &str,
@@ -380,47 +431,45 @@ fn collect_package_exports(
     dot: &mut Option<String>,
 ) -> Result<(), String> {
     reject_export_wildcard(key, None)?;
-    match field {
-        ExportsField::String(target) => {
-            reject_export_wildcard(key, Some(target))?;
-            if !target.starts_with("./") {
-                return Err("package.json export target must start with `./`".to_owned());
-            }
-            if key == "." {
-                *dot = Some(target.clone());
-            }
-            map.insert(key.to_owned(), target.clone());
-            Ok(())
+    if let ExportsField::Object(entries) = field {
+        let has_dot_keys = entries.keys().any(|sub| sub.starts_with('.'));
+        let has_condition_keys = entries.keys().any(|sub| !sub.starts_with('.'));
+        if has_dot_keys && has_condition_keys {
+            return Err(
+                "package.json exports cannot mix subpath keys and condition keys".to_owned(),
+            );
         }
-        ExportsField::Object(entries) => {
+        if has_dot_keys {
             if entries.keys().any(|sub| sub.contains('*')) {
                 return Err("package.json exports wildcards are not supported".to_owned());
-            }
-            if entries.contains_key("import") || entries.contains_key("default") {
-                let chosen = entries
-                    .get("import")
-                    .or_else(|| entries.get("default"))
-                    .ok_or_else(|| {
-                        "package.json export has no import or default condition".to_owned()
-                    })?;
-                return collect_package_exports(chosen, key, map, dot);
             }
             for (sub, value) in entries {
                 collect_package_exports(value, sub, map, dot)?;
             }
-            Ok(())
+            return Ok(());
         }
-        ExportsField::Array(items) => {
-            let Some(first) = items
-                .iter()
-                .find(|item| !matches!(item, ExportsField::Null))
-            else {
-                return Err("package.json export exclusion is not installable".to_owned());
-            };
-            collect_package_exports(first, key, map, dot)
-        }
-        ExportsField::Null => Err("package.json export exclusion is not installable".to_owned()),
     }
+
+    let target = match select_export_target(field)? {
+        SelectedExport::Target(target) => target,
+        SelectedExport::Blocked => {
+            return Err("package.json export exclusion is not installable".to_owned());
+        }
+        SelectedExport::NoMatch => {
+            return Err(
+                "package.json export has no `vael`, `import`, or `default` condition".to_owned(),
+            );
+        }
+    };
+    reject_export_wildcard(key, Some(target))?;
+    if !target.starts_with("./") {
+        return Err("package.json export target must start with `./`".to_owned());
+    }
+    if key == "." {
+        *dot = Some(target.to_owned());
+    }
+    map.insert(key.to_owned(), target.to_owned());
+    Ok(())
 }
 
 fn npm_type_to_policy(package_type: PackageType) -> PackageType {
@@ -1512,6 +1561,95 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err.contains("wildcard"), "{err}");
+    }
+
+    #[test]
+    fn package_json_vael_condition_wins_and_conditions_are_not_subpaths() {
+        let prepared = prepare(&[
+            (
+                "package.json",
+                r#"{"name":"widgets","type":"module","engines":{"vaeljs":"*"},"exports":{".":{"vael":{"types":"./types/vael.d.ts","default":"./esm/vael.js"},"bun":"./esm/bun.js","deno":"./esm/deno.js","node":"./esm/node.js","import":"./esm/import.js","default":"./esm/default.js"},"./sub":{"vael":"./esm/sub.js","node":"./esm/sub-node.js","default":"./esm/sub-default.js"}}}"#,
+            ),
+            ("esm/vael.js", "export const side = \"vael\";\n"),
+            ("esm/sub.js", "export const side = \"sub-vael\";\n"),
+        ])
+        .expect("vael conditional exports are installable");
+        assert_eq!(
+            prepared.locked.exports.get(".").map(String::as_str),
+            Some("./esm/vael.js")
+        );
+        assert_eq!(
+            prepared.locked.exports.get("./sub").map(String::as_str),
+            Some("./esm/sub.js")
+        );
+        for condition in ["vael", "bun", "deno", "node", "types", "import", "default"] {
+            assert!(
+                !prepared.locked.exports.contains_key(condition),
+                "condition key `{condition}` must not become a subpath export"
+            );
+        }
+        assert_eq!(prepared.locked.exports.len(), 2);
+    }
+
+    #[test]
+    fn package_json_vael_condition_wins_after_earlier_node_key() {
+        let prepared = prepare(&[
+            (
+                "package.json",
+                r#"{"name":"widgets","type":"module","engines":{"vaeljs":"*"},"exports":{".":{"node":"./esm/node.js","vael":"./esm/vael.js","default":"./esm/default.js"}}}"#,
+            ),
+            ("esm/vael.js", "export const side = \"vael\";\n"),
+        ])
+        .expect("vael is always an install condition");
+        assert_eq!(
+            prepared.locked.exports.get(".").map(String::as_str),
+            Some("./esm/vael.js"),
+            "GitHub installs ignore `node`, so `vael` still wins"
+        );
+    }
+
+    #[test]
+    fn package_json_vael_null_fails_closed() {
+        let err = prepare(&[
+            (
+                "package.json",
+                r#"{"name":"widgets","type":"module","engines":{"vaeljs":"*"},"exports":{".":{"vael":null,"import":"./esm/vael.js","default":"./esm/default.js"}}}"#,
+            ),
+            ("esm/vael.js", "export const side = \"vael\";\n"),
+            ("esm/default.js", "export const side = \"default\";\n"),
+        ])
+        .unwrap_err();
+        assert!(err.contains("exclusion is not installable"), "{err}");
+    }
+
+    #[test]
+    fn package_json_without_vael_falls_back_to_import_then_default() {
+        let prepared = prepare(&[
+            (
+                "package.json",
+                r#"{"name":"widgets","type":"module","engines":{"vaeljs":"*"},"exports":{".":{"bun":"./esm/bun.js","deno":"./esm/deno.js","import":"./esm/import.js","default":"./esm/default.js"}}}"#,
+            ),
+            ("esm/import.js", "export const side = \"import\";\n"),
+            ("esm/default.js", "export const side = \"default\";\n"),
+        ])
+        .expect("import fallback");
+        assert_eq!(
+            prepared.locked.exports.get(".").map(String::as_str),
+            Some("./esm/import.js")
+        );
+
+        let prepared = prepare(&[
+            (
+                "package.json",
+                r#"{"name":"widgets","type":"module","engines":{"vaeljs":"*"},"exports":{".":{"bun":"./esm/bun.js","default":"./esm/default.js"}}}"#,
+            ),
+            ("esm/default.js", "export const side = \"default\";\n"),
+        ])
+        .expect("default fallback");
+        assert_eq!(
+            prepared.locked.exports.get(".").map(String::as_str),
+            Some("./esm/default.js")
+        );
     }
 
     #[test]
