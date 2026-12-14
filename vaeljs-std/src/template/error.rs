@@ -36,7 +36,8 @@ impl From<neotales_gotmpl::Error> for TemplateError {
             | neotales_gotmpl::Error::UnsupportedAction(_)
             | neotales_gotmpl::Error::UnexpectedControl(_)
             | neotales_gotmpl::Error::DuplicateTemplate(_)
-            | neotales_gotmpl::Error::RecursiveTemplate(_) => Self::Parse(error.to_string()),
+            | neotales_gotmpl::Error::RecursiveTemplate(_)
+            | neotales_gotmpl::Error::InvalidRange => Self::Parse(error.to_string()),
             neotales_gotmpl::Error::MissingTemplate(name) => Self::TemplateNotFound(name),
             neotales_gotmpl::Error::ResourceLimitExceeded => Self::LimitExceeded(error.to_string()),
             neotales_gotmpl::Error::MissingValue(_)
@@ -45,6 +46,9 @@ impl From<neotales_gotmpl::Error> for TemplateError {
             | neotales_gotmpl::Error::EmptyGroupName
             | neotales_gotmpl::Error::MissingVariable(_)
             | neotales_gotmpl::Error::Cancelled => Self::Render(error.to_string()),
+            // `Error` is `#[non_exhaustive]` in neotales-gotmpl 0.1; future
+            // variants surface as render errors.
+            _ => Self::Render(error.to_string()),
         }
     }
 }

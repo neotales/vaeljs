@@ -137,6 +137,9 @@ impl Param {
             Value::TimestampTz(v) => Self::TimestampTz(v),
             Value::Decimal(v) => Self::Decimal(v),
             Value::Json(v) => Self::Json(v),
+            // `Value` is `#[non_exhaustive]` in neotales-dbapi 0.1; future
+            // variants degrade to an untyped null parameter.
+            _ => Self::Null,
         }
     }
 
@@ -354,6 +357,8 @@ const fn bind_dialect_for(provider_dialect: ProviderDialect) -> Result<Dialect, 
         ProviderDialect::MySql | ProviderDialect::MariaDb => Ok(Dialect::MySql),
         ProviderDialect::Mssql => Ok(Dialect::Mssql),
         ProviderDialect::ClickHouse => Err(Error::sql("unsupported SQL dialect")),
+        // `Dialect` is `#[non_exhaustive]` in neotales-dbapi 0.1.
+        _ => Err(Error::sql("unsupported SQL dialect")),
     }
 }
 

@@ -612,8 +612,10 @@ enum Input {
 /// never echo the value.
 fn apply_inline_env(assignments: &[(String, String)]) -> Result<(), String> {
     for (key, value) in assignments {
-        neotales_env::set_var(key, value).map_err(|error| match error {
-            neotales_env::EnvError::NulValue => {
+        // neotales-env 0.1 removed process writers; the validated host
+        // boundary now lives in `vaeljs-std::env::process`.
+        vaeljs_std::env::process::set(key, value).map_err(|error| match error {
+            vaeljs_std::env::StdEnvError::NulValue => {
                 "environment variable values must not contain NUL bytes".to_string()
             }
             other => format!("cannot set environment variable `{key}`: {other}"),

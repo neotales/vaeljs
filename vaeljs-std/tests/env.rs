@@ -235,15 +235,15 @@ fn env_diff_and_url_detection_work() {
     assert_eq!(parse_shell("pwsh").unwrap(), Shell::PowerShell);
     assert!(parse_shell("unknown-shell").is_err());
 
-    let bash = diff.render(Shell::Bash);
+    let bash = diff.render(Shell::Bash).unwrap();
     assert!(bash.contains("export FOO='bar'"));
-    assert!(bash.contains("unset OLD"));
-    let fish = diff.render(Shell::Fish);
+    assert!(bash.contains("unset -v OLD"));
+    let fish = diff.render(Shell::Fish).unwrap();
     assert!(fish.contains("set -gx FOO 'bar'"));
-    let pwsh = diff.render(Shell::PowerShell);
+    let pwsh = diff.render(Shell::PowerShell).unwrap();
     assert!(pwsh.contains("$env:FOO = 'bar'"));
-    let nu = diff.render(Shell::Nushell);
-    assert!(nu.contains("$env.FOO = 'bar'"));
+    let nu = diff.render(Shell::Nushell).unwrap();
+    assert!(nu.contains("$env.FOO = \"bar\""));
     assert_eq!(parse_shell("nu").unwrap(), Shell::Nushell);
 }
 

@@ -492,12 +492,12 @@ pub(crate) fn decrypt(
     if header_has_low_order_mlkem768x25519_share(&ciphertext) {
         return Err(AgeError::new(AgeErrorCode::Format));
     }
-    let options = AgeReadOptions {
-        max_header_bytes: MAX_HEADER_BYTES,
-        max_stanzas: MAX_STANZAS,
-        max_stanza_body_bytes: MAX_STANZA_BODY_BYTES,
-        max_payload_bytes: limits.max_plaintext,
-    };
+    // `AgeReadOptions` is `#[non_exhaustive]` in neotales-age 0.1.
+    let mut options = AgeReadOptions::default();
+    options.max_header_bytes = MAX_HEADER_BYTES;
+    options.max_stanzas = MAX_STANZAS;
+    options.max_stanza_body_bytes = MAX_STANZA_BODY_BYTES;
+    options.max_payload_bytes = limits.max_plaintext;
     match AgeFile::decrypt_with_options(&ciphertext, slice::from_ref(&identity), options) {
         Ok(plaintext) => Ok(plaintext),
         // A passphrase-encrypted file is valid age but unsupported here. The
@@ -522,18 +522,19 @@ pub(crate) fn inspect(
     if !ciphertext.starts_with(BINARY_MAGIC) {
         return Err(AgeError::new(AgeErrorCode::Format));
     }
-    let options = AgeReadOptions {
-        max_header_bytes: MAX_HEADER_BYTES,
-        max_stanzas: MAX_STANZAS,
-        max_stanza_body_bytes: MAX_STANZA_BODY_BYTES,
-        max_payload_bytes: limits.max_plaintext,
-    };
+    // `AgeReadOptions` is `#[non_exhaustive]` in neotales-age 0.1.
+    let mut options = AgeReadOptions::default();
+    options.max_header_bytes = MAX_HEADER_BYTES;
+    options.max_stanzas = MAX_STANZAS;
+    options.max_stanza_body_bytes = MAX_STANZA_BODY_BYTES;
+    options.max_payload_bytes = limits.max_plaintext;
     let inspection =
         AgeFile::inspect_with_options(&ciphertext, options).map_err(map_decrypt_error)?;
     let (post_quantum_status, is_post_quantum) = match inspection.post_quantum {
         PostQuantumStatus::Yes => ("yes", true),
         PostQuantumStatus::No => ("no", false),
         PostQuantumStatus::Unknown => ("unknown", false),
+        _ => ("unknown", false),
     };
     let stanza_count = inspection.stanza_types.len();
     Ok(AgeHeaderInspection {
@@ -716,7 +717,9 @@ fn map_encrypt_error(error: AgeCrateError) -> AgeError {
         | AgeCrateError::NoSecretKeys
         | AgeCrateError::NoRecipients
         | AgeCrateError::InvalidIdentityLine { .. }
-        | AgeCrateError::MalformedRecipientLine { .. } => AgeError::new(AgeErrorCode::Internal),
+        | AgeCrateError::MalformedRecipientLine { .. }
+        | AgeCrateError::MissingPlugin { .. } => AgeError::new(AgeErrorCode::Internal),
+        _ => AgeError::new(AgeErrorCode::Internal),
     }
 }
 
@@ -743,7 +746,9 @@ fn map_decrypt_error(error: AgeCrateError) -> AgeError {
         | AgeCrateError::NoRecipients
         | AgeCrateError::InvalidIdentityLine { .. }
         | AgeCrateError::MalformedRecipientLine { .. }
+        | AgeCrateError::MissingPlugin { .. }
         | AgeCrateError::Io(_) => AgeError::new(AgeErrorCode::Internal),
+        _ => AgeError::new(AgeErrorCode::Internal),
     }
 }
 

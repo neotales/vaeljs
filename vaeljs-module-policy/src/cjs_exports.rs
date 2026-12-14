@@ -7296,7 +7296,10 @@ mod tests {
                 "const f3 = async () => ({{ a: await /{p}/ }});\n",
                 "const f4 = async () => async () => await /{p}/;\n",
                 "const f5 = async function*() {{ await /{p}/; yield /{p}/; }};\n",
-                "for await (const {{a}} of /{p}/) {{}}\n",
+                // Wrapped in an async function: a bare top-level `for await`
+                // is invalid in the classic-script wrapper the extractor
+                // parses, which deno_ast 0.54's parser now rejects.
+                "async function af() {{ for await (const {{a}} of /{p}/) {{}} }}\n",
                 "for (let of of /{p}/) {{}}\n",
                 "exports.ok = 1;\n",
             ),

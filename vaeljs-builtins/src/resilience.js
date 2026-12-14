@@ -766,7 +766,7 @@ function installVaelResilience(host) {
                     this.#consecutive = 0;
                     this.#phase = "closed";
                     this.#openedAt = null;
-                    return;
+                    return "breaker_closed";
                 }
                 if (this.#phase !== "closed") {
                     return;
@@ -785,7 +785,7 @@ function installVaelResilience(host) {
                 this.#openedAt = this.#clock.nowMs();
                 this.#consecutive = 0;
                 this.#clearWindow();
-                return;
+                return "breaker_open";
             }
             if (this.#phase !== "closed") {
                 return;
@@ -796,6 +796,7 @@ function installVaelResilience(host) {
                     this.#phase = "open";
                     this.#openedAt = this.#clock.nowMs();
                     this.#consecutive = 0;
+                    return "breaker_open";
                 }
             } else {
                 this.#recordWindow(true);
@@ -806,6 +807,7 @@ function installVaelResilience(host) {
                     this.#phase = "open";
                     this.#openedAt = this.#clock.nowMs();
                     this.#clearWindow();
+                    return "breaker_open";
                 }
             }
         }
@@ -1419,16 +1421,6 @@ function installVaelResilience(host) {
     // Pipeline execution (async & sync)
     // -------------------------------------------------------------------------
 
-    function noteBreakerTransition(onEvent, before, breaker, attempt) {
-        const after = breaker.state;
-        if (before === after) return;
-        if (after === "open") {
-            safeEmit(onEvent, { kind: "rejected", attempt, reason: "breaker_open" });
-        } else if (after === "closed") {
-            safeEmit(onEvent, { kind: "success", attempt, reason: "breaker_closed" });
-        }
-    }
-
     function mapFallbackProduced(classify, produced, attempt) {
         if (isResult(produced)) {
             if (isOk(produced)) {
@@ -1703,6 +1695,15 @@ function installVaelResilience(host) {
                             const delayMs = computeNextDelay(p.delay, previousDelay);
                             previousDelay = delayMs;
 
+                            // neotales-retry 0.1 fits gate: a wait that would
+                            // end at or past the budget is never scheduled.
+                            if (
+                                p.budgetMs !== undefined &&
+                                clock.nowMs() - startedMs + delayMs >= p.budgetMs
+                            ) {
+                                return outcome;
+                            }
+
                             safeEmit(frame.onEvent, {
                                 kind: outcome.kind,
                                 attempt: frame.attempts,
@@ -1839,7 +1840,6 @@ function installVaelResilience(host) {
                     case "breaker": {
                         const breaker = p.breaker;
                         const internal = weakMapGet(breakerInternals, breaker);
-                        const before = breaker.state;
                         const ticket = internal.admit();
                         if (ticket.kind === "rejected") {
                             return {
@@ -1850,7 +1850,7 @@ function installVaelResilience(host) {
                         }
                         if (ticket.kind === "probe") {
                             safeEmit(frame.onEvent, {
-                                kind: "rejected",
+                                kind: "transition",
                                 attempt: frame.attempts,
                                 reason: "breaker_half_open",
                             });
@@ -1858,13 +1858,14 @@ function installVaelResilience(host) {
                         try {
                             const outcome = await dispatch(index + 1, attemptSource, deadlines);
                             const counts = isHandledOutcome(frame.classify, outcome);
-                            internal.settle(ticket, outcome, counts);
-                            noteBreakerTransition(
-                                frame.onEvent,
-                                before,
-                                breaker,
-                                outcome.attempt,
-                            );
+                            const transitionReason = internal.settle(ticket, outcome, counts);
+                            if (transitionReason) {
+                                safeEmit(frame.onEvent, {
+                                    kind: "transition",
+                                    attempt: outcome.attempt,
+                                    reason: transitionReason,
+                                });
+                            }
                             return outcome;
                         } finally {
                             internal.releaseUnsettled(ticket);
@@ -2276,6 +2277,13 @@ function installVaelResilience(host) {
                             const delayMs = computeNextDelay(p.delay, previousDelay);
                             previousDelay = delayMs;
 
+                            if (
+                                p.budgetMs !== undefined &&
+                                clock.nowMs() - startedMs + delayMs >= p.budgetMs
+                            ) {
+                                return outcome;
+                            }
+
                             if (delayMs > 0 && syncSleeper === undefined) {
                                 throw new ResilienceError(
                                     "VAEL_RESILIENCE_INVALID_POLICY",
@@ -2335,7 +2343,6 @@ function installVaelResilience(host) {
                     case "breaker": {
                         const breaker = p.breaker;
                         const internal = weakMapGet(breakerInternals, breaker);
-                        const before = breaker.state;
                         const ticket = internal.admit();
                         if (ticket.kind === "rejected") {
                             return {
@@ -2346,7 +2353,7 @@ function installVaelResilience(host) {
                         }
                         if (ticket.kind === "probe") {
                             safeEmit(frame.onEvent, {
-                                kind: "rejected",
+                                kind: "transition",
                                 attempt: frame.attempts,
                                 reason: "breaker_half_open",
                             });
@@ -2354,13 +2361,14 @@ function installVaelResilience(host) {
                         try {
                             const outcome = dispatchSync(index + 1);
                             const counts = isHandledOutcome(frame.classify, outcome);
-                            internal.settle(ticket, outcome, counts);
-                            noteBreakerTransition(
-                                frame.onEvent,
-                                before,
-                                breaker,
-                                outcome.attempt,
-                            );
+                            const transitionReason = internal.settle(ticket, outcome, counts);
+                            if (transitionReason) {
+                                safeEmit(frame.onEvent, {
+                                    kind: "transition",
+                                    attempt: outcome.attempt,
+                                    reason: transitionReason,
+                                });
+                            }
                             return outcome;
                         } finally {
                             internal.releaseUnsettled(ticket);
@@ -2498,6 +2506,13 @@ function installVaelResilience(host) {
                 const delayMs = computeNextDelay(cfg.delay, previousDelay);
                 previousDelay = delayMs;
 
+                if (
+                    cfg.budgetMs !== undefined &&
+                    cfg.clock.nowMs() - startedMs + delayMs >= cfg.budgetMs
+                ) {
+                    return res;
+                }
+
                 if (cfg.onRetry !== undefined) {
                     try {
                         cfg.onRetry(attempt, delayMs);
@@ -2581,6 +2596,13 @@ function installVaelResilience(host) {
 
                 const delayMs = computeNextDelay(cfg.delay, previousDelay);
                 previousDelay = delayMs;
+
+                if (
+                    cfg.budgetMs !== undefined &&
+                    cfg.clock.nowMs() - startedMs + delayMs >= cfg.budgetMs
+                ) {
+                    return res;
+                }
 
                 if (delayMs > 0 && cfg.sleeper === undefined) {
                     throw new ResilienceError(

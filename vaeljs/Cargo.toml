@@ -104,11 +104,13 @@ vaeljs-npm = { workspace = true, optional = true, default-features = false }
 vaeljs-remote = { workspace = true, optional = true }
 # Deterministic shell-style expansion for `vjs test`.
 vaeljs-module-policy = { workspace = true, features = ["test-glob"] }
-# Process-environment writes for inline `KEY=VALUE` arguments. Safe wrapper; no Tokio.
-neotales-env.workspace = true
+# Process-environment writes for inline `KEY=VALUE` arguments, via the
+# validated host boundary in `vaeljs-std::env::process` (neotales-env 0.1
+# removed its process writers). No Tokio.
+vaeljs-std = { workspace = true, features = ["env"] }
 # Task commands. Not used by the manifest crate or the embeddable runtime.
-# `exec` and `args` are direct so the workspace exact pins constrain the
-# caret requirements published by `neotales-exec-script`.
+# `exec` and `args` are direct so the workspace 0.1.x requirements
+# constrain the published requirements of `neotales-exec-script`.
 neotales-exec-script.workspace = true
 neotales-exec.workspace = true
 neotales-args.workspace = true

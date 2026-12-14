@@ -1089,7 +1089,17 @@ fn host_diff_render<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object
         Ok(s) => s,
         Err(err) => return err_env(&ctx, &err),
     };
-    let rendered = cls.borrow().0.borrow().render(shell);
+    // `EnvDiff::render` returns `Result` in neotales-env 0.1.
+    let rendered = match cls
+        .borrow()
+        .0
+        .borrow()
+        .render(shell)
+        .map_err(StdEnvError::from)
+    {
+        Ok(rendered) => rendered,
+        Err(err) => return err_env(&ctx, &err),
+    };
     ok_result(&ctx, rendered)
 }
 

@@ -217,7 +217,8 @@ pub(crate) fn escape_js_raw_value(value: &Value) -> String {
         Value::Null => "null".to_owned(),
         Value::Bool(true) => "true".to_owned(),
         Value::Bool(false) => "false".to_owned(),
-        Value::Number(n) | Value::Float(n) => {
+        Value::Int(_) | Value::Uint(_) => value.render(),
+        Value::Float(n) => {
             if n.is_finite() {
                 if *n == 0.0 && n.is_sign_negative() {
                     "0".to_owned()
@@ -249,6 +250,8 @@ pub(crate) fn escape_js_raw_value(value: &Value) -> String {
         Value::Object { .. } | Value::Method { .. } => {
             format!("\"{}\"", escape_js_string(&value.render(), false))
         }
+        // `Value` is `#[non_exhaustive]` in neotales-gotmpl 0.1.
+        _ => format!("\"{}\"", escape_js_string(&value.render(), false)),
     }
 }
 

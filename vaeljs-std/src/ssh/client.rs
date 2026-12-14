@@ -1081,7 +1081,10 @@ pub(crate) fn is_timeout(error: &io::Error) -> bool {
 
 pub(crate) fn map_session_error(error: SessionError, deadline: Instant) -> SshError {
     match error {
-        SessionError::Channel(ChannelError::Transport) => {
+        // neotales-ssh 0.1 `ChannelError::Transport` carries a
+        // `ChannelTransportError` kind instead of being a unit variant; the
+        // deadline is still the timeout test, as before.
+        SessionError::Channel(ChannelError::Transport(_)) => {
             if Instant::now() >= deadline {
                 SshError::Timeout
             } else {
@@ -1625,18 +1628,28 @@ mod tests {
         fail_at: usize,
     }
 
+    // neotales-ssh 0.1 `ChannelTransport` reports `ChannelTransportError`
+    // instead of `()`; a non-retryable `Failed` kind preserves the test's
+    // fail-the-write/read intent.
     impl ChannelTransport for FailingCloseTransport {
-        fn write_channel_payload(&mut self, _payload: &[u8]) -> Result<(), ()> {
+        fn write_channel_payload(
+            &mut self,
+            _payload: &[u8],
+        ) -> Result<(), neotales_ssh::channel::ChannelTransportError> {
             self.writes += 1;
             if self.writes == self.fail_at {
-                Err(())
+                Err(neotales_ssh::channel::ChannelTransportError::failed())
             } else {
                 Ok(())
             }
         }
 
-        fn read_channel_payload(&mut self) -> Result<Vec<u8>, ()> {
-            self.reads.pop_front().ok_or(())
+        fn read_channel_payload(
+            &mut self,
+        ) -> Result<Vec<u8>, neotales_ssh::channel::ChannelTransportError> {
+            self.reads
+                .pop_front()
+                .ok_or_else(neotales_ssh::channel::ChannelTransportError::failed)
         }
     }
 

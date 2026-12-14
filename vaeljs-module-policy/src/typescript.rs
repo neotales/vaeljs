@@ -69,8 +69,12 @@ fn describe_error(specifier: &Url, source: &str, message: String) -> String {
     };
     match parse_module(params) {
         Err(diagnostic) => diagnostic.to_string(),
+        // deno_ast 0.54 reports unsupported constructs as a bare
+        // `[UnsupportedSyntax] Unsupported syntax` with no position or
+        // construct name (the specific SWC diagnostics are dropped by its
+        // strip pipeline), so keep at least the specifier here.
         Ok(_) => format!(
-            "{message}; the file is valid TypeScript, so it uses syntax that type stripping cannot erase"
+            "{message} at {specifier}; the file is valid TypeScript, so it uses syntax that type stripping cannot erase"
         ),
     }
 }
@@ -101,8 +105,10 @@ mod tests {
 
         assert_eq!(stripped_lines.len(), original_lines.len());
         // `import type` and `interface` and `type` are erased to spaces.
+        // deno_ast 0.54 retains the erased statement's semicolon as an
+        // empty statement on the import-type line.
         assert!(
-            stripped_lines[0].trim().is_empty(),
+            stripped_lines[0].trim().is_empty() || stripped_lines[0].trim() == ";",
             "{:?}",
             stripped_lines[0]
         );
@@ -135,36 +141,32 @@ mod tests {
 
     #[test]
     fn rejects_non_erasable_typescript_constructs() {
+        // deno_ast 0.54 collapses every unsupported construct to a bare
+        // `[UnsupportedSyntax] Unsupported syntax` (the construct-specific
+        // SWC diagnostics are dropped by its strip pipeline), so the cases
+        // below assert rejection plus that marker and the specifier.
         let cases = [
-            (
-                "enum.ts",
-                "enum Color { Red }\n",
-                "enum is not supported in strip-only mode",
-            ),
+            ("enum.ts", "enum Color { Red }\n", "Unsupported syntax"),
             (
                 "namespace.ts",
                 "namespace N { export const x = 1; }\n",
-                "namespace declaration is not supported",
+                "Unsupported syntax",
             ),
             (
                 "parameter.ts",
                 "class A { constructor(private x: number) {} }\n",
-                "parameter property is not supported",
+                "Unsupported syntax",
             ),
             (
                 "equals.ts",
                 "import value = require(\"./value.js\");\n",
-                "import equals declaration is not supported",
+                "Unsupported syntax",
             ),
-            (
-                "assignment.ts",
-                "export = 1;\n",
-                "export assignment is not supported",
-            ),
+            ("assignment.ts", "export = 1;\n", "Unsupported syntax"),
             (
                 "angle.ts",
                 "const value = <number>1;\n",
-                "angle-bracket syntax",
+                "Unsupported syntax",
             ),
             (
                 "decorator.ts",
@@ -194,7 +196,7 @@ mod tests {
 
         assert_eq!(stripped_lines.len(), original_lines.len());
         assert!(
-            stripped_lines[0].trim().is_empty(),
+            stripped_lines[0].trim().is_empty() || stripped_lines[0].trim() == ";",
             "{:?}",
             stripped_lines[0]
         );
@@ -219,10 +221,7 @@ mod tests {
 
         let enum_err = strip(&file_url("enum.vts"), "enum Color { Red }\n".to_owned())
             .expect_err(".vts non-erasable enum");
-        assert!(
-            enum_err.contains("enum is not supported in strip-only mode"),
-            "{enum_err}"
-        );
-        assert!(enum_err.contains("file:///work/enum.vts:"), "{enum_err}");
+        assert!(enum_err.contains("Unsupported syntax"), "{enum_err}");
+        assert!(enum_err.contains("file:///work/enum.vts"), "{enum_err}");
     }
 }

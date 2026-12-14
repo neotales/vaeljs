@@ -53,7 +53,10 @@ pub mod darwin;
 pub mod dotenv;
 
 #[cfg(feature = "env")]
-#[forbid(unsafe_code)]
+// Not `forbid(unsafe_code)`: the edition-2024 `std::env::set_var` /
+// `remove_var` are unsafe, and the process-env writers in this module
+// carry narrow, justified `#[allow(unsafe_code)]` blocks. The crate-level
+// `deny(unsafe_code)` still applies everywhere else.
 pub mod env;
 
 #[cfg(feature = "exec")]

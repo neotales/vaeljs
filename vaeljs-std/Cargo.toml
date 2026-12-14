@@ -110,7 +110,7 @@ neotales-dotenv = { workspace = true, optional = true }
 neotales-env = { workspace = true, optional = true }
 neotales-gotmpl = { workspace = true, optional = true }
 neotales-sprig = { workspace = true, optional = true }
-neotales-keepass = { workspace = true, optional = true }
+neotales-keepass = { workspace = true, optional = true, features = ["otp"] }
 neotales-ssh = { workspace = true, optional = true }
 pbkdf2 = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
@@ -163,6 +163,9 @@ windows-sys = { version = "0.61.2", optional = true, features = [
 [dev-dependencies]
 ed25519-dalek = { version = "3.0.0", features = ["pkcs8"] }
 tempfile.workspace = true
+# Test-only: the KDBX 3 fixture in `tests/keepass.rs` is written with the
+# crate's legacy writer, which is not part of the published library surface.
+neotales-keepass = { workspace = true, features = ["legacy-kdbx3-write"] }
 
 [[test]]
 name = "archive_suite"

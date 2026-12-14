@@ -1211,7 +1211,7 @@ console.log(mul(p.a, p.b), dyn.mul(2, 3));
         .run_virtual_file("/app/bad.vts")
         .expect_err("non-erasable .vts must fail");
     assert!(
-        matches!(err, vaeljs_lite_core::Error::TypeScript { ref reason, .. } if reason.contains("enum is not supported")),
+        matches!(err, vaeljs_lite_core::Error::TypeScript { ref reason, .. } if reason.contains("Unsupported syntax")),
         "{err:?}"
     );
 

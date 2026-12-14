@@ -1533,10 +1533,7 @@ if (viaB() !== "BA") throw new Error("module cycle did not evaluate");
             );
 
         let message = error_message(run_with_jsr(registry, "import \"jsr:@scope/pkg@1\";\n"));
-        assert!(
-            message.contains("enum is not supported in strip-only mode"),
-            "{message}"
-        );
+        assert!(message.contains("Unsupported syntax"), "{message}");
     }
 
     // Integration test through the actual runtime: the default runtime still

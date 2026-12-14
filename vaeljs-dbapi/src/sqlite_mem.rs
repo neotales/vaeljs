@@ -513,12 +513,11 @@ impl Drop for InMemorySqlitePool {
 
 impl InMemorySqlitePool {
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            transactions: true,
-            isolation_level: false,
-            read_only_transactions: false,
-            trusted_scripts: true,
-        }
+        // `Capabilities` is `#[non_exhaustive]` in neotales-dbapi 0.1; use
+        // its builders over the defaults (all false).
+        Capabilities::default()
+            .with_transactions(true)
+            .with_trusted_scripts(true)
     }
 
     fn dialect(&self) -> Option<Dialect> {
@@ -754,6 +753,13 @@ impl Session for InMemorySession {
         })
     }
 
+    // neotales-migration-* 0.1 backends preflight trusted scripts before
+    // executing them; the trait default is `Unsupported`, so mirror the
+    // validation `execute_trusted_script_async` applies.
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        check_sql(sql)
+    }
+
     fn execute_trusted_script_async<'a>(
         &'a mut self,
         sql: &'a str,
@@ -886,6 +892,13 @@ impl<'session> Transaction<'session> for InMemoryTransaction<'session> {
                 }
             }
         })
+    }
+
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        if self.poisoned {
+            return Err(DbError::new(ErrorKind::Connection));
+        }
+        check_sql(sql)
     }
 
     fn execute_trusted_script_async<'a>(
@@ -1454,6 +1467,9 @@ fn bind_parameters(statement: &mut Statement<'_>, parameters: &[Value]) -> Resul
                     .ok_or_else(|| DbError::new(ErrorKind::InvalidArgument))?;
                 statement.raw_bind_parameter(index, text)
             }
+            // `Value` is `#[non_exhaustive]` in neotales-dbapi 0.1; future
+            // variants bind as SQL NULL.
+            _ => statement.raw_bind_parameter(index, Option::<i64>::None),
         };
         result.map_err(|error| map_sqlite_error(&error))?;
     }

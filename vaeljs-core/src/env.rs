@@ -1011,7 +1011,12 @@ fn op_vael_env_diff_render<'s, 'i>(
             .resource_table
             .get::<EnvDiffResource>(id)
             .map_err(|_| EnvBindingError::Type("invalid EnvDiff handle"))?;
-        let rendered = resource.diff.borrow().render(shell);
+        // `EnvDiff::render` returns `Result` in neotales-env 0.1.
+        let rendered = resource
+            .diff
+            .borrow()
+            .render(shell)
+            .map_err(StdEnvError::from)?;
         v8_string(scope, &rendered)
     })();
     outcome_value(scope, res)

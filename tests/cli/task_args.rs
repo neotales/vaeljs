@@ -200,7 +200,8 @@ fn explicit_references_suppress_appending_and_compound_shapes_fail_closed() {
     for name in ["literal", "escaped"] {
         assert_eq!(success(run(root, &[name, "arg"])), "$1 arg\n");
     }
-    startup_error(run(root, &["zero", "arg"]), "environment expansion failed");
+    // $0 is bound to `vrun` at index zero by the 0.1.2 runner.
+    assert_eq!(success(run(root, &["zero", "arg"])), "vrun arg\n");
     assert_eq!(success(run(root, &["zero-and-first", "arg"])), "vrun arg\n");
     for name in ["group", "condition"] {
         assert_eq!(success(run(root, &[name])), "ok\n");
@@ -258,12 +259,11 @@ fn dotenv_only_sees_forwarded_args_in_positional_mode() {
         }),
     );
     fs::write(root.join(".env"), "FROM_DOTENV=$1\n").unwrap();
-    // The pinned runner rejects unbound numeric references rather than expanding
-    // them to empty strings. If append mode also bound args, this would succeed.
-    startup_error(
-        run(root, &["append", "arg"]),
-        "environment expansion failed",
-    );
+    // neotales-exec-script 0.1.2 expands unbound numeric references to
+    // empty strings instead of rejecting them, so append mode succeeds
+    // with an empty FROM_DOTENV. If append mode also bound args, the
+    // value would be "arg" instead of empty.
+    assert_eq!(success(run(root, &["append", "arg"])), " arg\n");
     assert_eq!(success(run(root, &["bind", "arg"])), "arg arg\n");
 
     // With a literal dotenv value, only the final command receives the arg.
@@ -272,7 +272,7 @@ fn dotenv_only_sees_forwarded_args_in_positional_mode() {
 }
 
 #[test]
-fn assign_fallback_is_literal_but_named_defaults_use_positionals() {
+fn assign_fallback_expands_but_named_defaults_use_positionals() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     manifest(
@@ -285,13 +285,21 @@ fn assign_fallback_is_literal_but_named_defaults_use_positionals() {
             "numeric-assign": "echo ${1:=unused}",
         }),
     );
+    // neotales-env 0.1 `:=` stores the expanded operand, so the unbound
+    // `$1` in append mode expands to empty (the alpha stored it raw).
     assert_eq!(
         success(run(root, &["assign", "echo", "sample"])),
-        "$1 echo sample\n"
+        " echo sample\n"
     );
-    for name in ["default", "colon", "numeric-assign"] {
+    for name in ["default", "colon"] {
         assert_eq!(success(run(root, &[name, "echo", "sample"])), "echo\n");
     }
+    // neotales-env 0.1 rejects assignment to a positional parameter
+    // (`PositionalAssignment`) where the alpha runner expanded it.
+    startup_error(
+        run(root, &["numeric-assign", "echo", "sample"]),
+        "environment expansion failed",
+    );
 }
 
 #[test]

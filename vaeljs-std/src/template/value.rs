@@ -58,7 +58,8 @@ impl ValueBudget {
 
 /// Converts a [`serde_json::Value`] into a [`neotales_gotmpl::Value`].
 ///
-/// JSON integers (`i64` / `u64`) map to [`neotales_gotmpl::Value::Number`],
+/// JSON integers (`i64` / `u64`) map to [`neotales_gotmpl::Value::Int`] /
+/// [`neotales_gotmpl::Value::Uint`] (exact, no `f64` precision loss),
 /// floating-point JSON numbers map to [`neotales_gotmpl::Value::Float`],
 /// preserving Go `text/template` and Sprig `kindOf` semantics. Arrays map to
 /// [`neotales_gotmpl::Value::List`] and objects map to
@@ -71,7 +72,7 @@ impl ValueBudget {
 ///
 /// assert_eq!(json_to_template_value(&json!(null)), Value::Null);
 /// assert_eq!(json_to_template_value(&json!(true)), Value::Bool(true));
-/// assert_eq!(json_to_template_value(&json!(42)), Value::Number(42.0));
+/// assert_eq!(json_to_template_value(&json!(42)), Value::Int(42));
 /// assert_eq!(json_to_template_value(&json!(3.5)), Value::Float(3.5));
 /// assert_eq!(
 ///     json_to_template_value(&json!("hi")),
@@ -83,13 +84,11 @@ pub fn json_to_template_value(value: &serde_json::Value) -> GotmplValue {
     match value {
         serde_json::Value::Null => GotmplValue::Null,
         serde_json::Value::Bool(b) => GotmplValue::Bool(*b),
-        serde_json::Value::Number(n) =>
-        {
-            #[allow(clippy::cast_precision_loss)]
+        serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                GotmplValue::Number(i as f64)
+                GotmplValue::Int(i)
             } else if let Some(u) = n.as_u64() {
-                GotmplValue::Number(u as f64)
+                GotmplValue::Uint(u)
             } else if let Some(f) = n.as_f64() {
                 GotmplValue::Float(f)
             } else {
@@ -169,7 +168,8 @@ fn gotmpl_to_sprig_value_bounded(
             SprigValue::String(s.clone())
         }
         GotmplValue::Bool(b) => SprigValue::Bool(*b),
-        GotmplValue::Number(n) => SprigValue::Number(*n),
+        GotmplValue::Int(n) => SprigValue::Int(*n),
+        GotmplValue::Uint(n) => SprigValue::Uint(*n),
         GotmplValue::Float(f) => SprigValue::Float(*f),
         GotmplValue::Null => SprigValue::Null,
         GotmplValue::List(items) => {
@@ -226,6 +226,9 @@ fn gotmpl_to_sprig_value_bounded(
                 )?),
             }
         }
+        // `Value` is `#[non_exhaustive]` in both 0.1 crates; future
+        // variants degrade to null rather than failing conversion.
+        _ => SprigValue::Null,
     })
 }
 
@@ -244,7 +247,8 @@ fn sprig_to_gotmpl_value_bounded(
             GotmplValue::String(s)
         }
         SprigValue::Bool(b) => GotmplValue::Bool(b),
-        SprigValue::Number(n) => GotmplValue::Number(n),
+        SprigValue::Int(n) => GotmplValue::Int(n),
+        SprigValue::Uint(n) => GotmplValue::Uint(n),
         SprigValue::Float(f) => GotmplValue::Float(f),
         SprigValue::Null => GotmplValue::Null,
         SprigValue::List(items) => {
@@ -301,6 +305,7 @@ fn sprig_to_gotmpl_value_bounded(
                 )?),
             }
         }
+        _ => GotmplValue::Null,
     })
 }
 
@@ -342,9 +347,11 @@ fn check_gotmpl_value_budget(
             check_gotmpl_value_budget(receiver, limits, depth + 1, budget)?;
         }
         GotmplValue::Bool(_)
-        | GotmplValue::Number(_)
+        | GotmplValue::Int(_)
+        | GotmplValue::Uint(_)
         | GotmplValue::Float(_)
         | GotmplValue::Null => {}
+        _ => {}
     }
     Ok(())
 }
@@ -377,7 +384,7 @@ fn bounded_render_into(
     match value {
         GotmplValue::String(s) => push_bounded(out, s, max_len),
         GotmplValue::Bool(b) => push_bounded(out, if *b { "true" } else { "false" }, max_len),
-        GotmplValue::Number(_) | GotmplValue::Float(_) | GotmplValue::Null => {
+        GotmplValue::Int(_) | GotmplValue::Uint(_) | GotmplValue::Float(_) | GotmplValue::Null => {
             push_bounded(out, &value.render(), max_len)
         }
         GotmplValue::Object { display, .. } => push_bounded(out, display, max_len),
@@ -404,6 +411,7 @@ fn bounded_render_into(
             }
             push_bounded(out, "]", max_len)
         }
+        _ => push_bounded(out, &value.render(), max_len),
     }
 }
 
@@ -427,7 +435,7 @@ fn bounded_rendered_len(value: &GotmplValue, max_len: usize) -> Result<usize, Go
             GotmplValue::String(s) => add_bounded_len(total, s.len(), max_len),
             GotmplValue::Bool(b) => add_bounded_len(total, if *b { 4 } else { 5 }, max_len),
             GotmplValue::Null => add_bounded_len(total, 10, max_len),
-            GotmplValue::Number(_) | GotmplValue::Float(_) => {
+            GotmplValue::Int(_) | GotmplValue::Uint(_) | GotmplValue::Float(_) => {
                 add_bounded_len(total, value.render().len(), max_len)
             }
             GotmplValue::Object { display, .. } => add_bounded_len(total, display.len(), max_len),
@@ -447,6 +455,7 @@ fn bounded_rendered_len(value: &GotmplValue, max_len: usize) -> Result<usize, Go
                 }
                 Ok(())
             }
+            _ => add_bounded_len(total, value.render().len(), max_len),
         }
     }
 
@@ -460,7 +469,11 @@ fn bounded_rendered_len(value: &GotmplValue, max_len: usize) -> Result<usize, Go
 #[allow(clippy::cast_possible_truncation)]
 fn value_as_i64(value: &GotmplValue) -> Option<i64> {
     match value {
-        GotmplValue::Number(n) | GotmplValue::Float(n) if n.is_finite() => Some(*n as i64),
+        GotmplValue::Int(n) => Some(*n),
+        // Mirrors `neotales_sprig`'s signed coercion: a `u64` above
+        // `i64::MAX` is out of range, not saturated.
+        GotmplValue::Uint(n) => i64::try_from(*n).ok(),
+        GotmplValue::Float(n) if n.is_finite() => Some(*n as i64),
         GotmplValue::Bool(b) => Some(i64::from(*b)),
         GotmplValue::String(s) => s.trim().parse::<i64>().ok(),
         _ => None,
@@ -471,7 +484,7 @@ fn value_as_i64(value: &GotmplValue) -> Option<i64> {
 /// with [`GotmplError::ResourceLimitExceeded`] so callers cannot hit
 /// `neotales_sprig`'s saturating `f64 as i64` coercion.
 fn checked_int_arg(value: &GotmplValue) -> Result<Option<i64>, GotmplError> {
-    if matches!(value, GotmplValue::Number(n) | GotmplValue::Float(n) if !n.is_finite()) {
+    if matches!(value, GotmplValue::Float(n) if !n.is_finite()) {
         return Err(GotmplError::ResourceLimitExceeded);
     }
     Ok(value_as_i64(value))
@@ -484,7 +497,9 @@ fn checked_int_arg(value: &GotmplValue) -> Result<Option<i64>, GotmplError> {
 fn regex_count_as_i64(value: &GotmplValue) -> Option<i64> {
     match value {
         GotmplValue::Bool(flag) => Some(i64::from(*flag)),
-        GotmplValue::Number(n) | GotmplValue::Float(n) if n.is_finite() => Some(n.trunc() as i64),
+        GotmplValue::Int(n) => Some(*n),
+        GotmplValue::Uint(n) => i64::try_from(*n).ok(),
+        GotmplValue::Float(n) if n.is_finite() => Some(n.trunc() as i64),
         GotmplValue::String(text) => {
             let trimmed = text.trim();
             if let Ok(count) = trimmed.parse::<i64>() {
@@ -839,7 +854,9 @@ fn check_pretty_json_lower_bound(
                 },
                 max_len,
             ),
-            GotmplValue::Number(_) | GotmplValue::Float(_) => add_bounded_len(total, 1, max_len),
+            GotmplValue::Int(_) | GotmplValue::Uint(_) | GotmplValue::Float(_) => {
+                add_bounded_len(total, 1, max_len)
+            }
             GotmplValue::String(s) | GotmplValue::Object { display: s, .. } => {
                 add_bounded_len(total, s.len().saturating_add(2), max_len)
             }
@@ -875,6 +892,7 @@ fn check_pretty_json_lower_bound(
                 }
                 Ok(())
             }
+            _ => add_bounded_len(total, 1, max_len),
         }
     }
 
@@ -1182,13 +1200,16 @@ fn sprig_call_bounded(
         } else {
             limits.iterations.saturating_add(2)
         };
-        #[allow(clippy::cast_precision_loss)]
-        let clamped = clamp as f64;
-        sprig_args[2] = SprigValue::Number(clamped);
+        sprig_args[2] = SprigValue::Int(i64::try_from(clamp).unwrap_or(i64::MAX));
     }
 
-    let raw_result = neotales_sprig::call(name, &sprig_args)
-        .map_err(|err| GotmplError::from(err.to_string()))?;
+    let raw_result = neotales_sprig::call(name, &sprig_args).map_err(|err| match err {
+        // neotales-sprig 0.1 enforces its own per-call ceilings (e.g. regex
+        // work) as a typed `ResourceLimit` error; surface those as the
+        // gotmpl resource-limit error so callers see `LimitExceeded`.
+        neotales_sprig::Error::ResourceLimit { .. } => GotmplError::ResourceLimitExceeded,
+        other => GotmplError::from(other.to_string()),
+    })?;
     let mut out_budget = ValueBudget::default();
     let result = sprig_to_gotmpl_value_bounded(raw_result, limits, 0, &mut out_budget)?;
     check_sprig_output(&result, limits)?;
