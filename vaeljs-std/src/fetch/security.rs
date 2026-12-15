@@ -483,6 +483,26 @@ impl SsrfGuardResolver {
         deadline: Option<Instant>,
         before_spawn: &dyn Fn(),
     ) -> io::Result<Vec<SocketAddr>> {
+        self.resolve_cancellable_with_worker(netloc, cancel, deadline, before_spawn, |host| {
+            host.to_socket_addrs().map(|iter| iter.collect::<Vec<_>>())
+        })
+    }
+
+    /// [`Self::resolve_cancellable_inner`] with the lookup itself injected,
+    /// letting tests use a worker that blocks past the deadline (rather than
+    /// a real DNS lookup) to prove the wait is bounded by the pre-spawn
+    /// absolute deadline. Production passes the real `to_socket_addrs`.
+    fn resolve_cancellable_with_worker<F>(
+        &self,
+        netloc: &str,
+        cancel: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+        before_spawn: &dyn Fn(),
+        worker: F,
+    ) -> io::Result<Vec<SocketAddr>>
+    where
+        F: FnOnce(String) -> io::Result<Vec<SocketAddr>> + Send + 'static,
+    {
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
@@ -529,7 +549,7 @@ impl SsrfGuardResolver {
             .name("vaeljs-fetch-dns".to_owned())
             .spawn(move || {
                 let _slot = slot;
-                let res = host.to_socket_addrs().map(|iter| iter.collect::<Vec<_>>());
+                let res = worker(host);
                 let _ = tx.send(res);
             })?;
         // The wait below is against `dns_deadline` (computed before spawn),
@@ -832,6 +852,80 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "lookup must not wait a second allowance past the absolute deadline"
+        );
+    }
+
+    /// A resolver worker that blocks for 2s — far past every deadline in
+    /// the partial-startup tests — before returning a result the caller
+    /// must already have given up on.
+    fn blocked_lookup() -> impl FnOnce(String) -> io::Result<Vec<SocketAddr>> + Send {
+        |_| {
+            std::thread::sleep(Duration::from_secs(2));
+            Ok(vec!["127.0.0.1:80".parse().expect("loopback socket addr")])
+        }
+    }
+
+    #[test]
+    fn resolve_cancellable_charges_partial_startup_against_phase_deadline() {
+        // Startup consumes 150ms of a 300ms phase budget and the blocked
+        // worker (2s) outlives the original deadline. The wait must time
+        // out against the ORIGINAL deadline (~300ms total); a regression
+        // that resets the wait after spawn would take ~450ms (150ms
+        // startup + a fresh 300ms allowance).
+        let resolver = SsrfGuardResolver::new(true, Instant::now() + Duration::from_secs(60));
+        let phase_deadline = Instant::now() + Duration::from_millis(300);
+        let started = Instant::now();
+        let err = resolver
+            .resolve_cancellable_with_worker(
+                "127.0.0.1:80",
+                None,
+                Some(phase_deadline),
+                &|| std::thread::sleep(Duration::from_millis(150)),
+                blocked_lookup(),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(280),
+            "must wait out the original deadline, elapsed {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "partial startup delay must be charged against the phase \
+             deadline, not added on top: elapsed {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_cancellable_charges_partial_startup_against_dns_cap() {
+        // Same partial-startup accounting, but the binding deadline is the
+        // `max_dns_timeout` cap (300ms) rather than the phase deadline:
+        // startup consumes 150ms of the cap and the blocked worker (2s)
+        // outlives it, so the wait must time out at ~300ms total, not
+        // ~450ms after a post-spawn reset.
+        let mut resolver = SsrfGuardResolver::new(true, Instant::now() + Duration::from_secs(60));
+        resolver.max_dns_timeout = Duration::from_millis(300);
+        let started = Instant::now();
+        let err = resolver
+            .resolve_cancellable_with_worker(
+                "127.0.0.1:80",
+                None,
+                None,
+                &|| std::thread::sleep(Duration::from_millis(150)),
+                blocked_lookup(),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(280),
+            "must wait out the original DNS cap, elapsed {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "partial startup delay must be charged against the DNS cap, \
+             not added on top: elapsed {elapsed:?}"
         );
     }
 

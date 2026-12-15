@@ -1557,6 +1557,77 @@ mod tests {
     }
 
     #[test]
+    fn observer_skips_large_interim_headers_in_small_chunks() {
+        // ~50 KiB of interim headers (well past the 8 KiB status-line scan
+        // bound, within the 64 KiB interim cap), fed in small chunks with
+        // the blank-line delimiter split across feeds: `\r`|`\n` for CRLF
+        // and the final `\n` on its own for LF-only.
+        for (interim_prefix, interim_suffix) in [
+            ("HTTP/1.1 100 Continue\r\n", "\r\n\r\n"),
+            ("HTTP/1.1 100 Continue\n", "\n\n"),
+        ] {
+            let header_prefix = "X-Pad: ";
+            let pad_len = 50 * 1024 - header_prefix.len() - interim_suffix.len();
+            let mut interim = interim_prefix.as_bytes().to_vec();
+            interim.extend_from_slice(header_prefix.as_bytes());
+            interim.extend_from_slice(&vec![b'x'; pad_len]);
+            interim.extend_from_slice(interim_suffix.as_bytes());
+            assert_eq!(interim.len() - interim_prefix.len(), 50 * 1024);
+
+            let slot: WireStatusSlot = Arc::new(Mutex::new(None));
+            let mut observer = WireStatusObserver::default();
+            // Everything except the final blank-line byte, in small chunks.
+            // Interim header bytes are counted, never buffered, so the
+            // status-line buffer stays tiny throughout.
+            let split = interim.len() - 1;
+            for chunk in interim[..split].chunks(113) {
+                observer.feed(chunk, &slot);
+                assert!(
+                    observer.pending.len() <= 128,
+                    "interim headers must not be buffered: pending = {} bytes",
+                    observer.pending.len()
+                );
+                assert_eq!(slot_value(&slot), None);
+            }
+            // The final blank-line byte alone completes the interim headers
+            // but must not capture a status.
+            observer.feed(&interim[split..], &slot);
+            assert_eq!(slot_value(&slot), None);
+            assert!(observer.pending.is_empty());
+            for chunk in b"HTTP/1.1 200 Custom\r\nContent-Length: 0\r\n\r\n".chunks(7) {
+                observer.feed(chunk, &slot);
+            }
+            assert_eq!(slot_value(&slot).as_deref(), Some("Custom"));
+        }
+    }
+
+    #[test]
+    fn observer_gives_up_on_interim_headers_past_the_cap() {
+        // An interim header block exceeding MAX_INTERIM_HEADER_BYTES stops
+        // the scan cleanly: no stale status is captured from the final
+        // response that follows.
+        let slot: WireStatusSlot = Arc::new(Mutex::new(None));
+        let mut observer = WireStatusObserver::default();
+        let mut bytes = b"HTTP/1.1 100 Continue\r\n".to_vec();
+        bytes.extend_from_slice(b"X-Pad: ");
+        bytes.extend_from_slice(&vec![b'x'; MAX_INTERIM_HEADER_BYTES + 1024]);
+        bytes.extend_from_slice(b"\r\n\r\nHTTP/1.1 200 Custom\r\nContent-Length: 0\r\n\r\n");
+        for chunk in bytes.chunks(1024) {
+            observer.feed(chunk, &slot);
+            assert!(
+                observer.pending.len() <= 128,
+                "interim headers must not be buffered: pending = {} bytes",
+                observer.pending.len()
+            );
+        }
+        assert!(observer.done);
+        assert_eq!(slot_value(&slot), None);
+        // Later bytes cannot resurrect the scan.
+        observer.feed(b"HTTP/1.1 200 Custom\r\nContent-Length: 0\r\n\r\n", &slot);
+        assert_eq!(slot_value(&slot), None);
+    }
+
+    #[test]
     fn header_values_decode_utf8_lossily() {
         let value = ureq::http::HeaderValue::from_bytes("café".as_bytes()).unwrap();
         assert_eq!(header_value_to_string(&value), "café");

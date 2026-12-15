@@ -2366,3 +2366,18 @@ fn fetch_status_text_skips_lf_only_interim_100_continue() {
     assert_eq!(response.status, 200);
     assert_eq!(response.status_text, "Custom");
 }
+
+#[test]
+fn fetch_status_text_skips_large_interim_100_continue_headers() {
+    // ~12 KiB of interim headers (within ureq's 64 KiB cap) before the
+    // final response: the interim block is skipped and the final wire
+    // reason phrase is preserved.
+    let pad = "x".repeat(12 * 1024);
+    let mut raw = format!("HTTP/1.1 100 Continue\r\nX-Pad: {pad}\r\n\r\n").into_bytes();
+    raw.extend_from_slice(&raw_reply("HTTP/1.1 200 Custom", &[], b"ok"));
+    let server = RawTestServer::spawn(vec![raw]);
+    let response = fetch_sync(&server.url("/"), &loopback_fetch_options()).expect("fetch");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.status_text, "Custom");
+    assert_eq!(response.body, b"ok");
+}
