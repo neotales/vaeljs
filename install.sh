@@ -112,7 +112,7 @@ Environment:
   XDG_BIN_HOME              Shared user bin directory (see precedence above)
   XDG_DATA_HOME             Base for supporting files (<XDG_DATA_HOME>/vaeljs)
   VAEL_NO_MODIFY_PATH=1     Same as --no-modify-path
-  VAEL_ALLOW_ROOT=1         Allow running as root (id -u = 0). Root runs are
+  VAEL_ALLOW_ROOT=1         Allow running as root (EUID = 0). Root runs are
                             refused by default before any directory is
                             touched; VAEL_ALLOW_ROOT_INSTALL=1 also works
                             (legacy name)
@@ -205,7 +205,7 @@ assert_https_url() {
 # example GitHub release-asset CDNs) are constrained to HTTPS here, exactly
 # like curl --proto-redir '=https'.
 resolve_https_redirect() {
-  local current="$1" loc="$2" origin rest path dir
+  local current="$1" loc="$2" origin rest path dir authority remainder no_fragment
   loc=$(printf '%s' "${loc}" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
   [[ -n "${loc}" ]] || return 1
   case "${loc}" in
@@ -224,21 +224,44 @@ resolve_https_redirect() {
       esac
       ;;
   esac
-  # Exact origin and base directory, extracted separately: origin keeps only
-  # host[:port]; the base directory is taken from the URL path after the
-  # origin, so a relative reference never duplicates the hostname.
+  # Split the current URL into authority and the rest at the FIRST of
+  # '/', '?' or '#', so an origin-only URL carrying a query or fragment
+  # (https://host?x, https://host#x) never leaves that query/fragment in
+  # the computed origin. The current path is whatever remains after the
+  # authority, with any query/fragment stripped.
+  case "${current}" in
+    https://*) ;;
+    *) return 1 ;;
+  esac
   rest="${current#https://}"
-  origin="https://${rest%%/*}"
+  authority="${rest%%/*}"
+  authority="${authority%%\?*}"
+  authority="${authority%%#*}"
+  [[ -n "${authority}" ]] || return 1
+  origin="https://${authority}"
+  remainder="${rest:${#authority}}"
+  path="${remainder%%\?*}"
+  path="${path%%#*}"
+  [[ -n "${path}" ]] || path="/"
+  # Standard URI-reference resolution (RFC 3986 §5.2), HTTPS-only result:
+  #   //host/path -> https://host/path   (network-path reference)
+  #   ?query      -> current path with the query replaced (old query and
+  #                  fragment dropped)
+  #   #fragment   -> current URL without its fragment, plus the fragment
+  #                  (query retained)
+  #   /path       -> origin + path
+  #   file        -> origin + current path's directory + file
   case "${loc}" in
-    //*) printf 'https:%s' "${loc}"; return 0 ;;
+    //*)
+      [[ -n "${loc#//}" ]] || return 1
+      printf 'https:%s' "${loc}"; return 0 ;;
+    \?*)
+      no_fragment="${current%%#*}"
+      printf '%s%s' "${no_fragment%%\?*}" "${loc}"; return 0 ;;
+    \#*)
+      printf '%s%s' "${current%%#*}" "${loc}"; return 0 ;;
     /*) printf '%s%s' "${origin}" "${loc}"; return 0 ;;
   esac
-  case "${rest}" in
-    */*) path="/${rest#*/}" ;;
-    *) path="/" ;;
-  esac
-  path="${path%%\?*}"
-  path="${path%%#*}"
   dir="${path%/*}/"
   printf '%s%s%s' "${origin}" "${dir}" "${loc}"
 }
@@ -313,7 +336,12 @@ wget_manual_download() {
           code="${rest%%[[:space:]]*}"
           status="HTTP/2 ${code}"
           ;;
-        [Ll]ocation:*) location="${trimmed#*:}" ;;
+        # Header names are case-insensitive (RFC 9110 §5.1); Wget 1.x
+        # prints "Location:", Wget2 prints "location:", and builds in
+        # the wild emit e.g. "LOCATION:". Matching each letter in
+        # either case (the portable Bash 3.2 equivalent of
+        # tolower(field) before comparing) accepts every casing.
+        [Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:*) location="${trimmed#*:}" ;;
       esac
     done <<< "${headers}"
     [[ -n "${status}" ]] || return 1
@@ -1410,29 +1438,36 @@ paths_overlap() {
   return 1
 }
 
-# Refuse to run as root at all (id -u = 0) unless VAEL_ALLOW_ROOT=1 (or the
+# Refuse to run as root at all (EUID = 0) unless VAEL_ALLOW_ROOT=1 (or the
 # legacy VAEL_ALLOW_ROOT_INSTALL=1) explicitly opts in. Called from main()
 # before any destination directory is created or resolved for creation, so
 # an elevated invocation cannot establish or mutate an untrusted user tree.
-# --help is exempt (it prints and exits before this check).
+# --help is exempt (it prints and exits before this check). The effective
+# uid comes from Bash's own ${EUID} directly — no external `id` to fail or
+# spoof via PATH — and an unset/non-numeric EUID fails closed (refused),
+# since non-root cannot be proven without it.
 assert_root_install_permitted() {
-  local uid
-  uid=$(id -u 2>/dev/null || printf '')
+  local uid="${EUID:-}"
+  if [[ ! "${uid}" =~ ^[0-9]+$ ]]; then
+    printf 'refusing to run install.sh as root (EUID unset or non-numeric); re-run as a regular user, or set VAEL_ALLOW_ROOT=1 to override\n' >&2
+    return 1
+  fi
   [[ "${uid}" == "0" ]] || return 0
   [[ "${VAEL_ALLOW_ROOT:-}" == "1" || "${VAEL_ALLOW_ROOT_INSTALL:-}" == "1" ]] && return 0
-  printf 'refusing to run install.sh as root (id -u = 0); re-run as a regular user, or set VAEL_ALLOW_ROOT=1 to override\n' >&2
+  printf 'refusing to run install.sh as root (EUID = 0); re-run as a regular user, or set VAEL_ALLOW_ROOT=1 to override\n' >&2
   return 1
 }
 
 # Refuse elevated installs into a tree the effective user does not own:
-# running as root (id -u = 0) into a non-root-owned bin/data directory is
+# running as root (EUID = 0) into a non-root-owned bin/data directory is
 # refused unless VAEL_ALLOW_ROOT=1 / VAEL_ALLOW_ROOT_INSTALL=1 explicitly
 # overrides. Ownership is read from the nearest existing ancestor of $1
 # (checked before mkdir). Defence in depth behind the main() root refusal.
 assert_root_install_allowed() {
-  local dir="$1" ancestor owner uid
-  uid=$(id -u 2>/dev/null || printf '')
-  [[ "${uid}" == "0" ]] || return 0
+  local dir="$1" ancestor owner uid="${EUID:-}"
+  # Bash ${EUID} directly (no external `id`); unset/non-numeric fails
+  # closed into the root path below (ownership + explicit override).
+  if [[ "${uid}" =~ ^[0-9]+$ && "${uid}" != "0" ]]; then return 0; fi
   [[ "${VAEL_ALLOW_ROOT:-}" == "1" || "${VAEL_ALLOW_ROOT_INSTALL:-}" == "1" ]] && return 0
   ancestor="${dir}"
   while [[ ! -e "${ancestor}" && "${ancestor}" != "/" && -n "${ancestor}" ]]; do

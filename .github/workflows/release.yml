@@ -1253,6 +1253,49 @@ jobs:
           fi
           echo "draft asset verification passed: ${#draft_names[@]} expected assets present on draft '${tag}'"
 
+          # Verify the UPLOADED draft BYTES before promotion (names alone
+          # prove nothing): download the still-draft assets into a clean
+          # dir, compare the hosted SHA256SUMS.txt byte-for-byte with the
+          # trusted local manifest, verify every hosted asset against
+          # that manifest, verify the freshly minted SLSA provenance
+          # attestations against the downloaded draft files, and
+          # smoke-run the downloaded linux-amd64-glibc binaries. Any
+          # failure leaves the unpublished draft in place for inspection;
+          # the release is promoted only after all of this passes.
+          draft_dir=$(mktemp -d)
+          smoke_dir=$(mktemp -d)
+          trap 'rm -rf "${draft_dir}" "${smoke_dir}" "${notes_file}"' EXIT
+          gh release download "${tag}" --dir "${draft_dir}"
+          cmp -s "dist/SHA256SUMS.txt" "${draft_dir}/SHA256SUMS.txt"
+          (cd "${draft_dir}" && sha256sum -c SHA256SUMS.txt)
+          for attested in "vjs-${tag}-linux-amd64-glibc.tar.gz" "vjs-lite-${tag}-linux-amd64-glibc.tar.gz" "SHA256SUMS.txt"; do
+            gh attestation verify "${draft_dir}/${attested}" --repo "${GITHUB_REPOSITORY}"
+          done
+          mkdir -p "${smoke_dir}/vjs" "${smoke_dir}/vjs-lite"
+          tar -xzf "${draft_dir}/vjs-${tag}-linux-amd64-glibc.tar.gz" -C "${smoke_dir}/vjs"
+          tar -xzf "${draft_dir}/vjs-lite-${tag}-linux-amd64-glibc.tar.gz" -C "${smoke_dir}/vjs-lite"
+          vjs_version_out=$("${smoke_dir}/vjs/vjs" --version)
+          if [ "${vjs_version_out}" != "vjs ${tag_version}" ]; then
+            echo "ERROR: downloaded draft vjs --version returned '${vjs_version_out}', expected 'vjs ${tag_version}'" >&2
+            exit 1
+          fi
+          vjs_eval_out=$("${smoke_dir}/vjs/vjs" -e "console.log(1+1)")
+          if [ "${vjs_eval_out}" != "2" ]; then
+            echo "ERROR: downloaded draft vjs -e returned '${vjs_eval_out}', expected '2'" >&2
+            exit 1
+          fi
+          lite_version_out=$("${smoke_dir}/vjs-lite/vjs-lite" --version)
+          if [ "${lite_version_out}" != "vjs-lite ${tag_version}" ]; then
+            echo "ERROR: downloaded draft vjs-lite --version returned '${lite_version_out}', expected 'vjs-lite ${tag_version}'" >&2
+            exit 1
+          fi
+          lite_eval_out=$("${smoke_dir}/vjs-lite/vjs-lite" -e "console.log(1+1)")
+          if [ "${lite_eval_out}" != "2" ]; then
+            echo "ERROR: downloaded draft vjs-lite -e returned '${lite_eval_out}', expected '2'" >&2
+            exit 1
+          fi
+          echo "draft byte/attestation/smoke verification passed for '${tag}'; promoting"
+
           gh release edit "${tag}" --draft=false
 
           release_meta=$(gh release view "${tag}" --json isDraft,assets --jq '"\(.isDraft) \(.assets | length)"')

@@ -210,9 +210,10 @@ function Resolve-HttpsRedirect {
   return $resolved
 }
 
-# Throw when $Watch has run past $MaxSeconds. Called at every redirect hop
-# and after every body read, so the deadline bounds the WHOLE download, not
-# just individual reads.
+# Throw when $Watch has run past $MaxSeconds. Called at every redirect hop,
+# after every body read, and on EOF, so the deadline bounds the WHOLE
+# download, not just individual reads; blocking GetResponse()/Read() calls
+# are additionally bounded by the remaining budget (see Save-HttpsFile).
 function Assert-DownloadWithinDeadline {
   param(
     [Parameter(Mandatory = $true)][System.Diagnostics.Stopwatch]$Watch,
@@ -265,8 +266,13 @@ function Save-HttpsFile {
       $request = [Net.HttpWebRequest]::Create($current)
       $request.AllowAutoRedirect = $false
       $request.Method = 'GET'
-      $request.Timeout = 60000
-      $request.ReadWriteTimeout = 300000
+      # Bound the BLOCKING GetResponse() by the REMAINING overall budget,
+      # not a fixed timeout: a server that stalls during connect/headers
+      # must not be able to park the download past the deadline.
+      $remainingMs = [int][Math]::Floor(($MaxDownloadSeconds * 1000) - $downloadWatch.ElapsedMilliseconds)
+      if ($remainingMs -le 0) { throw 'download exceeded the overall time limit' }
+      $request.Timeout = $remainingMs
+      $request.ReadWriteTimeout = $remainingMs
       $request.UserAgent = 'vaeljs-installer'
       $response = $request.GetResponse()
       try {
@@ -287,8 +293,17 @@ function Save-HttpsFile {
           $buffer = New-Object byte[] 65536
           $total = [int64]0
           while ($true) {
+            # Bound each BLOCKING Read() by the remaining budget too, and
+            # re-check the deadline even on EOF (below): a late EOF must
+            # never report success past the overall deadline.
+            $remainingMs = [int][Math]::Floor(($MaxDownloadSeconds * 1000) - $downloadWatch.ElapsedMilliseconds)
+            if ($remainingMs -le 0) { throw 'download exceeded the overall time limit' }
+            if ($input.CanTimeout) { $input.ReadTimeout = $remainingMs }
             $read = $input.Read($buffer, 0, $buffer.Length)
-            if ($read -le 0) { break }
+            if ($read -le 0) {
+              Assert-DownloadWithinDeadline -Watch $downloadWatch -MaxSeconds $MaxDownloadSeconds
+              break
+            }
             Assert-DownloadWithinDeadline -Watch $downloadWatch -MaxSeconds $MaxDownloadSeconds
             $total += $read
             if ($total -gt $MaxBytes) {
@@ -648,7 +663,7 @@ function Resolve-PhysicalPath {
   for ($iter = 0; $iter -lt 40; $iter++) {
     $root = [IO.Path]::GetPathRoot($full)
     $rest = $full.Substring($root.Length)
-    $parts = @($rest.Split(@($sep, [IO.Path]::AltDirectorySeparatorChar), [StringSplitOptions]::RemoveEmptyEntries))
+    $parts = @($rest.Split([char[]]@($sep, [IO.Path]::AltDirectorySeparatorChar), [StringSplitOptions]::RemoveEmptyEntries))
     $current = $root
     $resolved = $true
     for ($i = 0; $i -lt $parts.Count; $i++) {
@@ -1277,10 +1292,16 @@ function Expand-VerifiedZip {
     # Pass 1: validate EVERY entry up front (allowlist, traversal, symlink/
     # reparse external attributes, declared sizes, required members) before
     # writing a single file.
-    $destByKey = @{}
-    $fileKeys = @{}
     $destComparison = [StringComparison]::Ordinal
     try { if (Test-OnWindows) { $destComparison = [StringComparison]::OrdinalIgnoreCase } } catch { }
+    # PowerShell @{} hashtables compare string keys case-INSENSITIVELY on
+    # every platform, which would falsely collide case-distinct Unix paths
+    # (types/Foo.d.ts vs types/foo.d.ts). Use typed dictionaries carrying
+    # the platform comparer (Ordinal on Unix, OrdinalIgnoreCase on
+    # Windows) so key equality matches the filesystem semantics.
+    $comparer = if (Test-OnWindows) { [StringComparer]::OrdinalIgnoreCase } else { [StringComparer]::Ordinal }
+    $destByKey = [System.Collections.Generic.Dictionary[string, bool]]::new($comparer)
+    $fileKeys = [System.Collections.Generic.Dictionary[string, bool]]::new($comparer)
     $destSep = [IO.Path]::DirectorySeparatorChar
     foreach ($entry in $zip.Entries) {
       $count++
@@ -1327,13 +1348,13 @@ function Expand-VerifiedZip {
       }
       if (-not $isDir) {
         $destPrefix = $entryDest + [string]$destSep
-        foreach ($seenDest in @($destByKey.Values)) {
+        foreach ($seenDest in @($destByKey.Keys)) {
           if ($seenDest.StartsWith($destPrefix, $destComparison)) {
             throw 'refusing zip: file/directory destination collision'
           }
         }
       }
-      $destByKey[$destKey] = $entryDest
+      $destByKey[$destKey] = $true
       if (-not $isDir) { $fileKeys[$destKey] = $true }
       if ($normalized -eq ($BinName + '.exe')) { $sawBin = 1 }
       elseif ($normalized -eq 'LICENSE.md') { $sawLicense = 1 }

@@ -293,23 +293,27 @@ if "--version" in sys.argv:
 # - wget2: Wget2 2.x prints ":status: 302", lowercase "location: ...",
 #   and an "HTTP response 302  [url]" trailer, on stdout.
 if "--spider" in sys.argv:
-    def emit(code, loc=None):
+    def emit(code, loc=None, header=None):
         if flavor == "wget2":
             out = ":status: %d\r\n" % code
             if loc:
-                out += "location: %s\r\n" % loc
+                out += "%s: %s\r\n" % (header or "location", loc)
             out += "\r\nHTTP response %d  [%s]\r\n" % (code, url)
             sys.stdout.write(out)
         else:
             reason = "Found" if code == 302 else "OK"
             out = "  HTTP/1.1 %d %s\r\n" % (code, reason)
             if loc:
-                out += "  Location: %s\r\n" % loc
+                out += "  %s: %s\r\n" % (header or "Location", loc)
             out += "\r\n"
             sys.stderr.write(out)
     base = "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11"
     # NB: check redir-https before redir-http ("redir-https" contains it).
-    if "redir-https" in url:
+    if "redir-mixedcase" in url:
+        # Header names are case-insensitive: LOCATION:/LoCaTiOn: must be
+        # recognised exactly like Location:/location:.
+        emit(302, base + "/payload-small", header="LOCATION" if flavor != "wget2" else "LoCaTiOn")
+    elif "redir-https" in url:
         emit(302, base + "/payload-small")
     elif "redir-http" in url:
         emit(302, "http://insecure.example/payload")
@@ -503,12 +507,38 @@ for wget_flavor in wget1 wget2; do
   if ! run_wget_redirect_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/redir-bare-rel" ok "${wget_flavor}"; then
     fail "wget ${wget_flavor} redir-bare-rel harness failed"
   fi
+  if ! run_wget_redirect_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/redir-mixedcase" ok "${wget_flavor}"; then
+    fail "wget ${wget_flavor} redir-mixedcase (LOCATION:) harness failed"
+  fi
 done
 # Direct unit checks of the origin/base extraction (no duplicated host).
 if [[ "$(resolve_https_redirect 'https://github.com/a/b/file' 'rel')" == "https://github.com/a/b/rel" ]] && [[ "$(resolve_https_redirect 'https://example.com:8443/a/file' '/x')" == "https://example.com:8443/x" ]] && [[ "$(resolve_https_redirect 'https://host/file' 'rel')" == "https://host/rel" ]]; then
   ok "install.sh resolve_https_redirect origin+base_dir without hostname duplication"
 else
   fail "install.sh resolve_https_redirect origin/base extraction wrong"
+fi
+# RFC 3986 reference kinds: ?query replaces the current query (fragment
+# dropped), #frag replaces only the fragment (query retained), an
+# origin-only current URL with ?query must not leak that query into the
+# computed origin, and //host/path is a network-path reference.
+if [[ "$(resolve_https_redirect 'https://github.com/a/b/file?old=1#frag' '?new=2')" == "https://github.com/a/b/file?new=2" ]] \
+  && [[ "$(resolve_https_redirect 'https://github.com/a/b/file?old=1#frag' '#new')" == "https://github.com/a/b/file?old=1#new" ]] \
+  && [[ "$(resolve_https_redirect 'https://example.com?old=1' '/x')" == "https://example.com/x" ]] \
+  && [[ "$(resolve_https_redirect 'https://example.com?old=1' 'rel')" == "https://example.com/rel" ]] \
+  && [[ "$(resolve_https_redirect 'https://example.com?old=1' '?new=2')" == "https://example.com?new=2" ]] \
+  && [[ "$(resolve_https_redirect 'https://example.com#old' 'rel')" == "https://example.com/rel" ]] \
+  && [[ "$(resolve_https_redirect 'https://github.com/a/b/file' '//cdn.example.com/x')" == "https://cdn.example.com/x" ]] \
+  && [[ "$(resolve_https_redirect 'https://example.com:8443/a/file?o=1' '?n=2')" == "https://example.com:8443/a/file?n=2" ]]; then
+  ok "install.sh resolve_https_redirect handles ?query/#frag/origin-only-?query//host references"
+else
+  fail "install.sh resolve_https_redirect ?query/#frag/origin-only handling wrong"
+fi
+# Non-HTTPS results are always rejected, including scheme-relative tricks
+# that drifted and bare scheme references.
+if resolve_https_redirect 'https://github.com/a/b/file' 'http://insecure.example/x' >/dev/null 2>&1; then
+  fail "install.sh resolve_https_redirect accepted an http Location"
+else
+  ok "install.sh resolve_https_redirect rejects non-https Location"
 fi
 # Optional real-wget smoke (network + real GNU Wget/Wget2 on PATH): opt-in
 # via VAEL_WGET_REAL_SMOKE=1 so the default guard lane stays offline. The
@@ -670,37 +700,50 @@ if [[ "$(uname -s)" == "Linux" ]]; then
   else
     fail "install.sh --self-test alias overlap rejection was not clean: $(cat "${TMP}/overlap2.out")"
   fi
-  # Root refusal: with a fake `id` reporting uid 0, install.sh must refuse
-  # before touching any destination directory (the XDG bin dir must not be
-  # created), unless VAEL_ALLOW_ROOT=1 (or legacy VAEL_ALLOW_ROOT_INSTALL=1)
-  # is set. --check would otherwise create nothing, so the refusal itself
-  # is the assertion.
-  root_bin="${TMP}/root-bin"
+  # Root refusal: install.sh reads Bash ${EUID} directly (no external
+  # `id` on PATH to fail or spoof) and fails closed when EUID is unset or
+  # non-numeric. Simulated uid 0 uses a user namespace (unshare -r yields
+  # a real EUID=0): install.sh must refuse before touching any destination
+  # directory (the XDG bin dir must not be created), unless
+  # VAEL_ALLOW_ROOT=1 (or legacy VAEL_ALLOW_ROOT_INSTALL=1) is set.
   root_dest="${TMP}/root-dest"
-  mkdir -p "${root_bin}"
-  real_id=$(command -v id)
-  cat > "${root_bin}/id" << EOF
-#!/bin/sh
-if [ "\${1:-}" = "-u" ] && [ \$# -eq 1 ]; then printf '0\n'; exit 0; fi
-exec "${real_id}" "\$@"
-EOF
-  chmod 0755 "${root_bin}/id"
-  if PATH="${root_bin}:${PATH}" XDG_BIN_HOME="${root_dest}" bash "${INSTALL_SH}" --check >"${TMP}/root.out" 2>&1; then
-    fail "install.sh --check accepted a root (fake id -u = 0) run"
-  elif grep -q 'refusing to run install.sh as root' "${TMP}/root.out" && [[ ! -e "${root_dest}" ]]; then
-    ok "install.sh refuses root by default before touching destination dirs"
+  if grep -q 'id -u' "${INSTALL_SH}"; then
+    fail "install.sh root check still shells out to external id -u"
+  elif grep -q 'EUID' "${INSTALL_SH}"; then
+    ok "install.sh root check uses Bash EUID directly (no external id)"
   else
-    fail "install.sh root refusal was not clean: $(cat "${TMP}/root.out")"
+    fail "install.sh root check does not reference EUID"
   fi
-  if PATH="${root_bin}:${PATH}" VAEL_ALLOW_ROOT=1 XDG_BIN_HOME="${root_dest}" bash "${INSTALL_SH}" --check >"${TMP}/root2.out" 2>&1 && grep -q 'bin_dir: ' "${TMP}/root2.out"; then
-    ok "install.sh root run allowed with VAEL_ALLOW_ROOT=1"
+  # Fail-closed branch: evaluate the exact production function with the
+  # EUID source swapped for a non-numeric sentinel; it must refuse even
+  # though the sentinel is not "0".
+  sed -n '/^assert_root_install_permitted() {/,/^}/p' "${INSTALL_SH}" | sed 's/\${EUID:-}/${VAEL_TEST_UID:-}/' > "${TMP}/root-failclosed.sh"
+  printf '\nassert_root_install_permitted\n' >> "${TMP}/root-failclosed.sh"
+  if VAEL_TEST_UID='not-a-uid' bash "${TMP}/root-failclosed.sh" >/dev/null 2>&1; then
+    fail "install.sh root check accepted a non-numeric EUID (must fail closed)"
   else
-    fail "install.sh VAEL_ALLOW_ROOT=1 --check failed: $(cat "${TMP}/root2.out")"
+    ok "install.sh root check fails closed on non-numeric EUID"
   fi
-  if PATH="${root_bin}:${PATH}" VAEL_ALLOW_ROOT_INSTALL=1 XDG_BIN_HOME="${root_dest}" bash "${INSTALL_SH}" --check >"${TMP}/root3.out" 2>&1 && grep -q 'bin_dir: ' "${TMP}/root3.out"; then
-    ok "install.sh root run allowed with legacy VAEL_ALLOW_ROOT_INSTALL=1"
+  if command -v unshare >/dev/null 2>&1 && unshare -r bash -c '[[ "${EUID}" == "0" ]]' >/dev/null 2>&1; then
+    if XDG_BIN_HOME="${root_dest}" unshare -r bash "${INSTALL_SH}" --check >"${TMP}/root.out" 2>&1; then
+      fail "install.sh --check accepted a root (EUID=0) run"
+    elif grep -q 'refusing to run install.sh as root' "${TMP}/root.out" && [[ ! -e "${root_dest}" ]]; then
+      ok "install.sh refuses root by default before touching destination dirs"
+    else
+      fail "install.sh root refusal was not clean: $(cat "${TMP}/root.out")"
+    fi
+    if VAEL_ALLOW_ROOT=1 XDG_BIN_HOME="${root_dest}" unshare -r bash "${INSTALL_SH}" --check >"${TMP}/root2.out" 2>&1 && grep -q 'bin_dir: ' "${TMP}/root2.out"; then
+      ok "install.sh root run allowed with VAEL_ALLOW_ROOT=1"
+    else
+      fail "install.sh root run allowed with VAEL_ALLOW_ROOT=1 --check failed: $(cat "${TMP}/root2.out")"
+    fi
+    if VAEL_ALLOW_ROOT_INSTALL=1 XDG_BIN_HOME="${root_dest}" unshare -r bash "${INSTALL_SH}" --check >"${TMP}/root3.out" 2>&1 && grep -q 'bin_dir: ' "${TMP}/root3.out"; then
+      ok "install.sh root run allowed with legacy VAEL_ALLOW_ROOT_INSTALL=1"
+    else
+      fail "install.sh root run allowed with legacy VAEL_ALLOW_ROOT_INSTALL=1 --check failed: $(cat "${TMP}/root3.out")"
+    fi
   else
-    fail "install.sh VAEL_ALLOW_ROOT_INSTALL=1 --check failed: $(cat "${TMP}/root3.out")"
+    ok "install.sh root EUID=0 behaviour not exercised (unshare user namespaces unavailable); EUID statics + fail-closed branch above cover the check"
   fi
   if bash "${INSTALL_SH}" --check >/dev/null 2>&1; then
     ok "install.sh non-root --check unaffected by root guard"
@@ -931,6 +974,26 @@ try {
   } finally {
     Remove-Item -LiteralPath $zipOkRoot -Recurse -Force
   }
+  # Case-distinct destinations (types/Foo.d.ts vs types/foo.d.ts) must NOT
+  # collide on case-sensitive Unix filesystems — PowerShell @{} keys are
+  # case-insensitive everywhere, so the production dictionaries must carry
+  # the platform comparer (Ordinal on Unix). On Windows they DO collide.
+  if (Test-OnWindows) {
+    Assert-ZipRejected -Label 'case-distinct destinations on case-insensitive Windows' -Names @('vjs.exe', 'LICENSE.md', 'types/Foo.d.ts', 'types/foo.d.ts')
+  } else {
+    $zipCaseRoot = Join-Path ([IO.Path]::GetTempPath()) ('vael-zipcase-' + [guid]::NewGuid().ToString('n'))
+    New-Item -ItemType Directory -Path $zipCaseRoot | Out-Null
+    try {
+      $zipPath = Join-Path $zipCaseRoot 'case.zip'
+      New-TestZip -ZipPath $zipPath -Names @('vjs.exe', 'LICENSE.md', 'types/Foo.d.ts', 'types/foo.d.ts')
+      $zipExtract = Join-Path $zipCaseRoot 'extract'
+      Expand-VerifiedZip -ArchivePath $zipPath -ExtractDir $zipExtract -BinName 'vjs'
+      Assert-True (Test-Path -LiteralPath (Join-Path $zipExtract 'types/Foo.d.ts')) "install.ps1 zip case-distinct types/Foo.d.ts extracts on Unix"
+      Assert-True (Test-Path -LiteralPath (Join-Path $zipExtract 'types/foo.d.ts')) "install.ps1 zip case-distinct types/foo.d.ts does not collide on Unix"
+    } finally {
+      Remove-Item -LiteralPath $zipCaseRoot -Recurse -Force
+    }
+  }
 } catch {
   if ($_.Exception.Message -match 'FAIL:') { throw }
   throw "FAIL: install.ps1 zip duplicate/collision harness failed: $($_.Exception.Message)"
@@ -1084,6 +1147,25 @@ try {
   Remove-Item -LiteralPath $aliasRealBin -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# Physical-path overlap: an INTERMEDIATE symlink ancestor with a
+# non-existing tail must still resolve through the link (regression: the
+# untyped Split separator array returned one unsplit component, so the
+# ancestor was never inspected and the alias was missed).
+$aliasRealDir = Join-Path ([IO.Path]::GetTempPath()) ('vael-alias-realdir-' + [guid]::NewGuid().ToString('n'))
+New-Item -ItemType Directory -Path $aliasRealDir | Out-Null
+$aliasMidLink = Join-Path ([IO.Path]::GetTempPath()) ('vael-alias-mid-' + [guid]::NewGuid().ToString('n'))
+try {
+  New-Item -ItemType SymbolicLink -Path $aliasMidLink -Target $aliasRealDir | Out-Null
+  $viaAlias = Join-Path $aliasMidLink 'not-yet/deeper'
+  $viaReal = Join-Path $aliasRealDir 'not-yet/deeper'
+  Assert-True (-not (Test-Path -LiteralPath $viaAlias)) "install.ps1 intermediate-symlink fixture tail does not exist"
+  Assert-True ((Resolve-PhysicalPath -Path $viaAlias) -eq (Resolve-PhysicalPath -Path $viaReal)) "install.ps1 Resolve-PhysicalPath resolves intermediate symlink ancestor with non-existing tail"
+  Assert-True (Test-PathOverlap -A $viaAlias -B $aliasRealDir) "install.ps1 overlap detected through intermediate symlink ancestor with non-existing tail"
+} finally {
+  Remove-Item -LiteralPath $aliasMidLink -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $aliasRealDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 # Overall download deadline: the Stopwatch helper used in the copy loop
 # rejects an already-elapsed watch against a zero budget and allows a
 # fresh watch within budget.
@@ -1100,6 +1182,11 @@ $installerText = [IO.File]::ReadAllText($InstallPs1)
 Assert-True ($installerText.Contains('AllowAutoRedirect = $false')) "install.ps1 disables auto-redirect (manual https validation)"
 Assert-True ($installerText.Contains('Stopwatch') -and $installerText.Contains('Assert-DownloadWithinDeadline')) "install.ps1 download copy loop enforces overall Stopwatch deadline"
 Assert-True ($installerText.Contains('duplicate destination') -and $installerText.Contains('file/directory destination collision')) "install.ps1 zip preflight rejects duplicate/colliding destinations"
+Assert-True ($installerText.Contains('[char[]]@($sep')) "install.ps1 Resolve-PhysicalPath splits on a typed char[] separator array"
+Assert-True ($installerText.Contains('Dictionary[string, bool]') -and $installerText.Contains('[StringComparer]::Ordinal') -and $installerText.Contains('[StringComparer]::OrdinalIgnoreCase')) "install.ps1 zip collision dictionaries carry the platform comparer"
+Assert-True ($installerText.Contains('$remainingMs') -and $installerText.Contains('Timeout = $remainingMs') -and $installerText.Contains('ReadTimeout = $remainingMs') -and $installerText.Contains('CanTimeout')) "install.ps1 blocking download operations bounded by remaining budget"
+$eofIdx = $installerText.IndexOf('if ($read -le 0)')
+Assert-True ($eofIdx -ge 0 -and $installerText.Substring($eofIdx, 220).Contains('Assert-DownloadWithinDeadline')) "install.ps1 EOF branch checks the deadline before reporting success"
 Assert-True (-not $installerText.Contains('export PATH="{0}')) "install.ps1 no raw double-quoted PATH hint remains"
 Assert-True ($installerText.Contains('function Assert-ExpectedChecksum')) "install.ps1 shared production checksum verifier present"
 Assert-True ((Get-LegacyLinuxTarget 'linux-arm64-musl') -eq 'linux-arm64') "install.ps1 legacy target strips libc"
