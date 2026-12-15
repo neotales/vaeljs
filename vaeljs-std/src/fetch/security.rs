@@ -434,6 +434,18 @@ pub(crate) fn filter_resolved_addrs(
     Ok(addrs)
 }
 
+/// The single absolute DNS deadline: `min(effective_deadline,
+/// now + max_dns_timeout)`, computed once by the caller before slot
+/// acquisition and worker spawn so startup delay cannot extend it.
+fn dns_absolute_deadline(
+    now: Instant,
+    effective_deadline: Instant,
+    max_dns_timeout: Duration,
+) -> Instant {
+    now.checked_add(max_dns_timeout)
+        .map_or(effective_deadline, |cap| cap.min(effective_deadline))
+}
+
 /// Custom `ureq` resolver enforcing bounded DNS lookup (`min(remaining, 10s)`)
 /// and blocking disallowed IP addresses when `allow_private_ips == false`.
 #[derive(Debug)]
@@ -458,18 +470,38 @@ impl SsrfGuardResolver {
         cancel: Option<&AtomicBool>,
         deadline: Option<Instant>,
     ) -> io::Result<Vec<SocketAddr>> {
+        self.resolve_cancellable_inner(netloc, cancel, deadline, &|| {})
+    }
+
+    /// [`Self::resolve_cancellable`] with a hook run between slot
+    /// acquisition and worker spawn, letting tests inject controlled
+    /// worker-startup delay. Production passes a no-op.
+    fn resolve_cancellable_inner(
+        &self,
+        netloc: &str,
+        cancel: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+        before_spawn: &dyn Fn(),
+    ) -> io::Result<Vec<SocketAddr>> {
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "fetch cancelled",
             ));
         }
-        // The earlier of this resolver's absolute deadline and any tighter
-        // per-phase deadline supplied by the caller bounds the wait.
+        // The single absolute deadline is computed ONCE, before acquiring
+        // the concurrency slot or spawning the resolver thread: the earlier
+        // of this resolver's absolute deadline and any tighter per-phase
+        // deadline supplied by the caller, capped at `max_dns_timeout`
+        // from now. Worker startup/scheduling delay is therefore never
+        // added to the phase allowance.
         let effective_deadline = deadline.map_or(self.deadline, |d| self.deadline.min(d));
-        let remaining = effective_deadline.saturating_duration_since(Instant::now());
-        let dns_timeout = remaining.min(self.max_dns_timeout);
-        if dns_timeout.is_zero() {
+        let dns_deadline =
+            dns_absolute_deadline(Instant::now(), effective_deadline, self.max_dns_timeout);
+        if dns_deadline
+            .checked_duration_since(Instant::now())
+            .is_none_or(|r| r.is_zero())
+        {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "DNS resolution timed out",
@@ -478,6 +510,19 @@ impl SsrfGuardResolver {
         let slot = DnsSlotGuard::try_acquire().ok_or_else(|| {
             io::Error::new(io::ErrorKind::WouldBlock, "too many concurrent DNS lookups")
         })?;
+        before_spawn();
+        // Re-check against the pre-spawn absolute deadline: time spent
+        // acquiring the slot / starting the worker counts against the
+        // allowance instead of extending it.
+        if dns_deadline
+            .checked_duration_since(Instant::now())
+            .is_none_or(|r| r.is_zero())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "DNS resolution timed out",
+            ));
+        }
         let host = netloc.to_owned();
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
@@ -487,7 +532,8 @@ impl SsrfGuardResolver {
                 let res = host.to_socket_addrs().map(|iter| iter.collect::<Vec<_>>());
                 let _ = tx.send(res);
             })?;
-        let dns_deadline = Instant::now() + dns_timeout;
+        // The wait below is against `dns_deadline` (computed before spawn),
+        // so any startup delay after the checks above is also absorbed.
         loop {
             if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 return Err(io::Error::new(
@@ -749,6 +795,44 @@ mod tests {
             allowed.resolve(&uri, &config, timeout),
             Err(ureq::Error::Timeout(ureq::Timeout::Resolve))
         ));
+    }
+
+    #[test]
+    fn dns_absolute_deadline_is_not_extended_by_startup_delay() {
+        let start = Instant::now();
+        let budget = Duration::from_millis(30);
+        let effective = start + Duration::from_secs(60);
+        let abs_deadline = dns_absolute_deadline(start, effective, budget);
+        assert_eq!(abs_deadline, start + budget);
+        // Simulate worker-startup delay after the deadline was computed:
+        // the stored absolute deadline does not move, and is now expired.
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            abs_deadline
+                .checked_duration_since(Instant::now())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn resolve_cancellable_absolute_deadline_spans_startup_delay() {
+        let allowed = SsrfGuardResolver::new(true, Instant::now() + Duration::from_secs(60));
+        let phase_deadline = Instant::now() + Duration::from_millis(30);
+        let started = Instant::now();
+        // A nonzero 30ms budget whose worker startup is delayed by 80ms:
+        // the (instantly resolvable) loopback lookup must time out against
+        // the pre-spawn absolute deadline instead of gaining a fresh
+        // allowance after the delay.
+        let err = allowed
+            .resolve_cancellable_inner("127.0.0.1:80", None, Some(phase_deadline), &|| {
+                std::thread::sleep(Duration::from_millis(80));
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "lookup must not wait a second allowance past the absolute deadline"
+        );
     }
 
     #[test]

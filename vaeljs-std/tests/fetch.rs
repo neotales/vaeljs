@@ -2331,3 +2331,38 @@ fn fetch_status_text_skips_interim_100_continue() {
     assert_eq!(response.status, 200);
     assert_eq!(response.status_text, "Custom");
 }
+
+#[test]
+fn fetch_status_text_with_large_response_headers() {
+    // >12 KiB of headers (within ureq's 64 KiB limit): the reason phrase is
+    // captured at the end of the status line, not after the header block.
+    let pad = "x".repeat(13 * 1024);
+    let server = RawTestServer::spawn(vec![raw_reply(
+        "HTTP/1.1 200 Custom",
+        &[("X-Pad", &pad)],
+        b"ok",
+    )]);
+    let response = fetch_sync(&server.url("/"), &loopback_fetch_options()).expect("fetch");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.status_text, "Custom");
+}
+
+#[test]
+fn fetch_status_text_lf_only_response() {
+    let raw = b"HTTP/1.1 200 Custom\nContent-Length: 0\n\n".to_vec();
+    let server = RawTestServer::spawn(vec![raw]);
+    let response = fetch_sync(&server.url("/"), &loopback_fetch_options()).expect("fetch");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.status_text, "Custom");
+    assert!(response.body.is_empty());
+}
+
+#[test]
+fn fetch_status_text_skips_lf_only_interim_100_continue() {
+    let mut raw = b"HTTP/1.1 100 Continue\n\n".to_vec();
+    raw.extend_from_slice(b"HTTP/1.1 200 Custom\nContent-Length: 0\n\n");
+    let server = RawTestServer::spawn(vec![raw]);
+    let response = fetch_sync(&server.url("/"), &loopback_fetch_options()).expect("fetch");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.status_text, "Custom");
+}

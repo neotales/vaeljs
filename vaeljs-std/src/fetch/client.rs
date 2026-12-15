@@ -524,74 +524,147 @@ fn reject_body_on_get_or_head(method: &str) -> Result<(), FetchError> {
 /// before every hop so a value can never leak across redirects.
 type WireStatusSlot = Arc<Mutex<Option<String>>>;
 
-/// Upper bound on the bytes scanned while looking for a response status line.
+/// Upper bound on a single status line. Only the status-line buffer is
+/// bounded by this; response headers after a final status line are never
+/// buffered or scanned.
 const MAX_WIRE_STATUS_SCAN_BYTES: usize = 8 * 1024;
+
+/// Upper bound on bytes skipped while discarding an interim (1xx) response's
+/// headers, matching ureq's 64 KiB response-header limit. Interim header
+/// bytes are counted, never buffered.
+const MAX_INTERIM_HEADER_BYTES: usize = 64 * 1024;
+
+/// Which part of a response the [`WireStatusObserver`] is consuming.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum WireStatusPhase {
+    /// Accumulating a single status line (bounded by
+    /// [`MAX_WIRE_STATUS_SCAN_BYTES`]).
+    #[default]
+    StatusLine,
+    /// Streaming-skip of an interim response's headers until the blank line.
+    InterimHeaders,
+}
 
 /// Passively extracts the wire reason phrase from incoming response bytes.
 ///
 /// ureq 3 returns an `http::Response`, which drops the peer's reason phrase,
 /// so [`WireStatusObserver`] watches the plaintext byte stream that the
-/// transport hands to ureq and records the phrase from the final status line,
-/// skipping any 1xx interim responses (except 101 Switching Protocols, which
-/// ureq returns as the response). It never modifies or delays bytes; it only
-/// copies what has already been read into its own bounded scan buffer.
+/// transport hands to ureq. As soon as a status line ends (first `\n`, with
+/// an optional preceding `\r` stripped — matching httparse's LF/CRLF and
+/// mixed line endings), a non-interim status (including 101) records its
+/// reason phrase immediately, however large the following headers are.
+/// Interim 1xx responses (100, 102..=199) have their headers skipped in a
+/// streaming state machine (counted up to 64 KiB, never buffered) until the
+/// blank line, then the next status line is read. It never modifies or
+/// delays bytes.
 #[derive(Debug, Default)]
 struct WireStatusObserver {
-    /// Bytes not yet consumed by the scan (status line plus headers so far).
+    /// The current status line being accumulated (only this is buffered).
     pending: Vec<u8>,
     /// Set once the final reason phrase was recorded or the scan gave up.
     done: bool,
+    phase: WireStatusPhase,
+    /// Interim header bytes consumed for the current interim response.
+    interim_bytes: usize,
+    /// Whether the next interim-header byte starts a new line.
+    interim_at_line_start: bool,
+    /// A `\r` was seen as the first byte of an interim header line; a
+    /// following `\n` makes it the blank line terminating the headers.
+    interim_cr_pending: bool,
 }
 
 impl WireStatusObserver {
-    /// Feed newly received plaintext bytes and, once the final response
-    /// header block is complete, store its wire reason phrase in `slot`.
+    /// Feed newly received plaintext bytes. A final status line stores its
+    /// wire reason phrase in `slot` as soon as its terminating `\n` arrives;
+    /// interim responses are skipped through their blank line.
     fn feed(&mut self, bytes: &[u8], slot: &WireStatusSlot) {
-        if self.done {
-            return;
-        }
-        self.pending.extend_from_slice(bytes);
-        loop {
-            let Some(header_end) = find_bytes(&self.pending, b"\r\n\r\n") else {
-                if self.pending.len() > MAX_WIRE_STATUS_SCAN_BYTES {
-                    self.done = true;
-                    self.pending.clear();
+        let mut i = 0;
+        while i < bytes.len() && !self.done {
+            match self.phase {
+                WireStatusPhase::StatusLine => {
+                    if let Some(rel) = bytes[i..].iter().position(|&b| b == b'\n') {
+                        let line_end = i + rel;
+                        if self.pending.len() + (line_end - i) > MAX_WIRE_STATUS_SCAN_BYTES {
+                            self.done = true;
+                            self.pending.clear();
+                            return;
+                        }
+                        self.pending.extend_from_slice(&bytes[i..line_end]);
+                        i = line_end + 1;
+                        let line = std::mem::take(&mut self.pending);
+                        let Some((code, reason)) = parse_status_line(&line) else {
+                            self.done = true;
+                            return;
+                        };
+                        if (100..=199).contains(&code) && code != 101 {
+                            self.phase = WireStatusPhase::InterimHeaders;
+                            self.interim_bytes = 0;
+                            self.interim_at_line_start = true;
+                            self.interim_cr_pending = false;
+                            continue;
+                        }
+                        match slot.lock() {
+                            Ok(mut guard) => *guard = Some(reason),
+                            Err(poisoned) => *poisoned.into_inner() = Some(reason),
+                        }
+                        self.done = true;
+                        return;
+                    }
+                    if self.pending.len() + (bytes.len() - i) > MAX_WIRE_STATUS_SCAN_BYTES {
+                        self.done = true;
+                        self.pending.clear();
+                        return;
+                    }
+                    self.pending.extend_from_slice(&bytes[i..]);
+                    return;
                 }
-                return;
-            };
-            if header_end + 4 > MAX_WIRE_STATUS_SCAN_BYTES {
-                self.done = true;
-                self.pending.clear();
-                return;
+                WireStatusPhase::InterimHeaders => {
+                    let byte = bytes[i];
+                    i += 1;
+                    self.interim_bytes += 1;
+                    if self.interim_bytes > MAX_INTERIM_HEADER_BYTES {
+                        self.done = true;
+                        return;
+                    }
+                    if self.interim_cr_pending {
+                        self.interim_cr_pending = false;
+                        if byte == b'\n' {
+                            // Blank line (`\r\n` at line start, possibly
+                            // after an LF-terminated previous line): the
+                            // interim headers are done.
+                            self.phase = WireStatusPhase::StatusLine;
+                            self.interim_bytes = 0;
+                            self.interim_at_line_start = false;
+                        } else {
+                            self.interim_at_line_start = false;
+                        }
+                        continue;
+                    }
+                    if self.interim_at_line_start && byte == b'\r' {
+                        self.interim_cr_pending = true;
+                        continue;
+                    }
+                    if self.interim_at_line_start && byte == b'\n' {
+                        // Blank line (LF-only): interim headers are done.
+                        self.phase = WireStatusPhase::StatusLine;
+                        self.interim_bytes = 0;
+                        self.interim_at_line_start = false;
+                        continue;
+                    }
+                    self.interim_at_line_start = byte == b'\n';
+                }
             }
-            let Some((code, reason)) = parse_status_line(&self.pending[..header_end]) else {
-                self.done = true;
-                self.pending.clear();
-                return;
-            };
-            if (100..=199).contains(&code) && code != 101 {
-                // Interim response: discard through its header terminator
-                // and keep scanning for the final status line.
-                self.pending.drain(..header_end + 4);
-                continue;
-            }
-            match slot.lock() {
-                Ok(mut guard) => *guard = Some(reason),
-                Err(poisoned) => *poisoned.into_inner() = Some(reason),
-            }
-            self.done = true;
-            self.pending.clear();
-            return;
         }
     }
 }
 
-/// Parse `HTTP/x.y <code>[ <reason>]` from the start of a header block,
+/// Parse `HTTP/x.y <code>[ <reason>]` from a single status line (without its
+/// terminating `\n`; an optional trailing `\r` is stripped, matching
+/// httparse's acceptance of CRLF, LF-only, and mixed line endings),
 /// returning the numeric code and the lossy-UTF-8 reason phrase (possibly
 /// empty when the status line carries no reason at all).
-fn parse_status_line(header_block: &[u8]) -> Option<(u16, String)> {
-    let line_end = find_bytes(header_block, b"\r\n").unwrap_or(header_block.len());
-    let line = &header_block[..line_end];
+fn parse_status_line(line: &[u8]) -> Option<(u16, String)> {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
     let mut parts = line.splitn(3, |b| *b == b' ');
     let version = parts.next()?;
     if !version.starts_with(b"HTTP/") {
@@ -601,10 +674,6 @@ fn parse_status_line(header_block: &[u8]) -> Option<(u16, String)> {
     let code: u16 = std::str::from_utf8(code_bytes).ok()?.parse().ok()?;
     let reason = parts.next().unwrap_or(&[]);
     Some((code, String::from_utf8_lossy(reason).into_owned()))
-}
-
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 /// [`ureq::unversioned::transport::Transport`] decorator that forwards every
@@ -1434,6 +1503,44 @@ mod tests {
         assert_eq!(slot_value(&slot), None);
         observer.feed(b"\nHTTP/1.1 200 Cus", &slot);
         observer.feed(b"tom\r\nContent-Length: 0\r\n\r\n", &slot);
+        assert_eq!(slot_value(&slot).as_deref(), Some("Custom"));
+    }
+
+    #[test]
+    fn observer_records_reason_at_status_line_before_large_headers() {
+        // The reason is captured as soon as the status line ends, without
+        // waiting for (or buffering) any of the following header block.
+        let slot: WireStatusSlot = Arc::new(Mutex::new(None));
+        let mut observer = WireStatusObserver::default();
+        observer.feed(b"HTTP/1.1 200 Custom\r\nX-Pad: ", &slot);
+        assert_eq!(slot_value(&slot).as_deref(), Some("Custom"));
+        assert!(observer.done);
+        observer.feed(&vec![b'x'; 20 * 1024], &slot);
+        assert_eq!(slot_value(&slot).as_deref(), Some("Custom"));
+    }
+
+    #[test]
+    fn observer_handles_lf_only_and_mixed_line_endings() {
+        let slot: WireStatusSlot = Arc::new(Mutex::new(None));
+        let mut observer = WireStatusObserver::default();
+        observer.feed(b"HTTP/1.1 200 Custom\nContent-Length: 0\n\n", &slot);
+        assert_eq!(slot_value(&slot).as_deref(), Some("Custom"));
+
+        // LF-only interim response, then an LF-only final response.
+        let slot: WireStatusSlot = Arc::new(Mutex::new(None));
+        let mut observer = WireStatusObserver::default();
+        observer.feed(b"HTTP/1.1 100 Continue\n\nHTTP/1.1 200 Custom\n", &slot);
+        assert_eq!(slot_value(&slot).as_deref(), Some("Custom"));
+
+        // CRLF interim headers after an LF interim status line, split at
+        // the `\r` of the blank line.
+        let slot: WireStatusSlot = Arc::new(Mutex::new(None));
+        let mut observer = WireStatusObserver::default();
+        observer.feed(b"HTTP/1.1 103 Early Hints\nLink: </style.css>\r", &slot);
+        assert_eq!(slot_value(&slot), None);
+        observer.feed(b"\n\r", &slot);
+        assert_eq!(slot_value(&slot), None);
+        observer.feed(b"\nHTTP/1.1 200 Custom\r\nContent-Length: 0\r\n\r\n", &slot);
         assert_eq!(slot_value(&slot).as_deref(), Some("Custom"));
     }
 
