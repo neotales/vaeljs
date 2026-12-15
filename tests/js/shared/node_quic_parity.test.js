@@ -298,13 +298,18 @@ test("stream reset and stopSending surface clean errors", async () => {
     // owns the session from the moment `connect` returns it, so a failure
     // during connection, stream setup, reset, stopSending, or write still
     // cleans up instead of leaking into later tests.
+    // Preserve the primary failure, but do not swallow cleanup failures
+    // on the happy path: cleanup errors are recorded independently and
+    // rethrown only when no earlier failure exists.
+    let primaryError = null;
+    let cleanupError = null;
     try {
         const session = await connect(
             endpoint.address,
             clientOptions({ alpn: "vael-quic-reset" }),
         );
-        session.on("error", () => {});
         try {
+            session.on("error", () => {});
             await session.opened;
             await sessionPromise;
 
@@ -340,20 +345,39 @@ test("stream reset and stopSending surface clean errors", async () => {
             if (writeError !== null) {
                 assert.strictEqual(writeError.code, "ERR_QUIC_STOPPED");
             }
+        } catch (error) {
+            primaryError = error;
         } finally {
-            // Attempt session cleanup on every outcome, but never let a
-            // failed close mask the original result or skip the outer
-            // endpoint cleanup: swallow secondary close errors here and
-            // let the outer finally run regardless.
+            // Attempt session cleanup on every outcome, independently of
+            // the endpoint cleanup below: a failed session close is
+            // recorded (never masking a primary failure, never skipping
+            // endpoint.close()) and rethrown only on the happy path.
             try {
                 await session.close();
-            } catch {
-                // Secondary close failure: the outer finally still closes
-                // the endpoint; the original outcome is preserved.
+            } catch (error) {
+                if (cleanupError === null) {
+                    cleanupError = error;
+                }
             }
         }
+    } catch (error) {
+        if (primaryError === null) {
+            primaryError = error;
+        }
     } finally {
-        await endpoint.close();
+        try {
+            await endpoint.close();
+        } catch (error) {
+            if (cleanupError === null) {
+                cleanupError = error;
+            }
+        }
+    }
+    if (primaryError !== null) {
+        throw primaryError;
+    }
+    if (cleanupError !== null) {
+        throw cleanupError;
     }
 });
 
