@@ -2172,3 +2172,162 @@ fn brotli_shared_memory_budget_bounds_concurrent_readers_and_recovers_on_close()
 
     let _ = server.join();
 }
+
+/// Loopback responder writing exact raw response bytes (one entry per
+/// accepted connection), for wire-level tests the scripted reply helper
+/// cannot express (custom/empty reason phrases, interim responses).
+struct RawTestServer {
+    addr: SocketAddr,
+    captured: Arc<Mutex<Vec<CapturedRequest>>>,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl RawTestServer {
+    fn spawn(responses: Vec<Vec<u8>>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_bg = Arc::clone(&captured);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let total = responses.len();
+
+        let handle = thread::spawn(move || {
+            for response in responses {
+                if shutdown_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let (mut stream, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                if shutdown_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let req = read_http_request(&mut stream);
+                captured_bg.lock().unwrap().push(req);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+            let _ = total;
+        });
+
+        Self {
+            addr,
+            captured,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{}", self.addr, path)
+    }
+
+    fn requests(&self) -> Vec<CapturedRequest> {
+        self.captured.lock().unwrap().clone()
+    }
+}
+
+impl Drop for RawTestServer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.shutdown.store(true, Ordering::Release);
+            let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(500));
+            let _ = handle.join();
+        }
+    }
+}
+
+fn raw_reply(status_line: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+    let mut out = format!("{status_line}\r\n").into_bytes();
+    for (name, value) in headers {
+        out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    }
+    out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    out.extend_from_slice(body);
+    out
+}
+
+fn loopback_fetch_options() -> FetchOptions {
+    FetchOptions {
+        allow_private_ips: true,
+        timeout: Duration::from_secs(10),
+        ..FetchOptions::default()
+    }
+}
+
+#[test]
+fn fetch_preserves_non_ascii_utf8_response_header() {
+    let server = RawTestServer::spawn(vec![raw_reply(
+        "HTTP/1.1 200 OK",
+        &[("X-Name", "café")],
+        b"ok",
+    )]);
+    let response = fetch_sync(&server.url("/"), &loopback_fetch_options()).expect("fetch");
+    assert_eq!(response.status, 200);
+    assert!(
+        response
+            .headers
+            .iter()
+            .any(|(name, value)| name == "x-name" && value == "café"),
+        "headers: {:?}",
+        response.headers
+    );
+}
+
+#[test]
+fn fetch_follows_non_ascii_utf8_redirect_location() {
+    let server = RawTestServer::spawn(vec![
+        raw_reply("HTTP/1.1 302 Found", &[("Location", "/café")], b""),
+        raw_reply("HTTP/1.1 200 OK", &[], b"landed"),
+    ]);
+    let response = fetch_sync(&server.url("/start"), &loopback_fetch_options()).expect("fetch");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"landed");
+    assert!(response.redirected);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "redirect hop must be followed");
+    assert_eq!(requests[1].target, "/caf%C3%A9");
+}
+
+#[test]
+fn fetch_preserves_noncanonical_wire_status_text() {
+    let server = RawTestServer::spawn(vec![raw_reply("HTTP/1.1 200 Custom", &[], b"ok")]);
+    let response = fetch_sync(&server.url("/"), &loopback_fetch_options()).expect("fetch");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.status_text, "Custom");
+}
+
+#[test]
+fn fetch_preserves_unknown_status_code_and_wire_text() {
+    let server = RawTestServer::spawn(vec![raw_reply("HTTP/1.1 299 Weird", &[], b"ok")]);
+    let response = fetch_sync(&server.url("/"), &loopback_fetch_options()).expect("fetch");
+    assert_eq!(response.status, 299);
+    assert_eq!(response.status_text, "Weird");
+    assert!(response.ok);
+}
+
+#[test]
+fn fetch_empty_wire_status_text_stays_empty() {
+    // Status line with no reason phrase at all: "HTTP/1.1 200\r\n".
+    let server = RawTestServer::spawn(vec![raw_reply("HTTP/1.1 200", &[], b"ok")]);
+    let response = fetch_sync(&server.url("/"), &loopback_fetch_options()).expect("fetch");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.status_text, "");
+}
+
+#[test]
+fn fetch_status_text_skips_interim_100_continue() {
+    let mut raw = b"HTTP/1.1 100 Continue\r\n\r\n".to_vec();
+    raw.extend_from_slice(&raw_reply("HTTP/1.1 200 Custom", &[], b"ok"));
+    let server = RawTestServer::spawn(vec![raw]);
+    let response = fetch_sync(&server.url("/"), &loopback_fetch_options()).expect("fetch");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.status_text, "Custom");
+}

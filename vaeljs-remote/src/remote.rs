@@ -3436,12 +3436,18 @@ fn ureq_error_reason(error: ureq::Error) -> String {
     reason.to_string()
 }
 
+/// Decode a response header value with UTF-8 (lossy) semantics.
+///
+/// `HeaderValue::to_str` rejects any byte >= 0x80, which would silently drop
+/// valid UTF-8 values such as a `Location: /café` redirect target; the bytes
+/// are decoded lossily instead, matching the previous ureq 2 behaviour for
+/// non-ASCII values.
 #[cfg(feature = "network")]
-fn header_str<'a>(response: &'a ureq::http::Response<ureq::Body>, name: &str) -> Option<&'a str> {
+fn header_str(response: &ureq::http::Response<ureq::Body>, name: &str) -> Option<String> {
     response
         .headers()
         .get(name)
-        .and_then(|value| value.to_str().ok())
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
 }
 
 #[cfg(feature = "network")]
@@ -3494,15 +3500,15 @@ impl RemoteTransport for UreqTransport {
         // so the policy reports them uniformly.
         let response = call.call().map_err(ureq_error_reason)?;
         let status = response.status().as_u16();
-        let location = header_str(&response, "location").map(str::to_owned);
+        let location = header_str(&response, "location");
         let declared_length =
             header_str(&response, "content-length").and_then(|value| value.parse().ok());
-        let etag = header_str(&response, "etag").map(str::to_owned);
-        let last_modified = header_str(&response, "last-modified").map(str::to_owned);
-        let cache_control = header_str(&response, "cache-control").map(str::to_owned);
-        let date = header_str(&response, "date").map(str::to_owned);
-        let age = header_str(&response, "age").map(str::to_owned);
-        let content_type = header_str(&response, "content-type").map(str::to_owned);
+        let etag = header_str(&response, "etag");
+        let last_modified = header_str(&response, "last-modified");
+        let cache_control = header_str(&response, "cache-control");
+        let date = header_str(&response, "date");
+        let age = header_str(&response, "age");
+        let content_type = header_str(&response, "content-type");
         Ok(RemoteResponse {
             status,
             location,
@@ -5443,6 +5449,48 @@ mod tests {
             (port, handle)
         }
 
+        fn spawn_tls_server_with_response(
+            cert_der: Vec<u8>,
+            key_der: Vec<u8>,
+            response: Vec<u8>,
+        ) -> (u16, std::thread::JoinHandle<()>) {
+            use rustls::pki_types::CertificateDer;
+            use rustls::pki_types::PrivateKeyDer;
+            use rustls::pki_types::PrivatePkcs8KeyDer;
+
+            let config = {
+                // Deliberately use the pure-Rust `ring` provider (`rustls 0.23.48` deprecated it in favor of `aws-lc-rs`).
+                #[allow(deprecated)]
+                let provider = Arc::new(rustls::crypto::ring::default_provider());
+                rustls::ServerConfig::builder_with_provider(provider)
+            }
+            .with_safe_default_protocol_versions()
+            .expect("server protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert_der)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
+            )
+            .expect("server config");
+            let config = Arc::new(config);
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let handle = std::thread::spawn(move || {
+                let Ok((tcp, _)) = listener.accept() else {
+                    return;
+                };
+                let Ok(connection) = rustls::ServerConnection::new(config) else {
+                    return;
+                };
+                let mut stream = rustls::StreamOwned::new(connection, tcp);
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            });
+            (port, handle)
+        }
+
         fn spawn_counting_tls_server(
             cert_der: Vec<u8>,
             key_der: Vec<u8>,
@@ -5541,6 +5589,41 @@ mod tests {
                 true,
                 super::super::DEFAULT_DNS_TIMEOUT,
             )
+        }
+
+        #[test]
+        fn transport_preserves_non_ascii_utf8_location_and_etag_headers() {
+            let (cert_der, key_der) = certificate();
+            let body = b"redirecting";
+            let mut response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: /café\r\nETag: \"café-tag\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(body);
+            let (port, handle) =
+                spawn_tls_server_with_response(cert_der.clone(), key_der, response);
+            let url = Url::parse(&format!("https://127.0.0.1:{port}/mod.js")).expect("url");
+            let transport =
+                UreqTransport::with_agent_allowing_private_ips(trusted_agent(&cert_der), true);
+            let response = transport
+                .get(&RemoteRequest {
+                    url: &url,
+                    timeout: Duration::from_secs(5),
+                    if_none_match: None,
+                    if_modified_since: None,
+                    authorization: None,
+                    accept: None,
+                })
+                .expect("request succeeds");
+            handle.join().expect("server");
+            assert_eq!(response.status, 302);
+            assert_eq!(response.location.as_deref(), Some("/café"));
+            assert_eq!(
+                response.etag.as_deref(),
+                Some("\"caf\u{e9}-tag\""),
+                "non-ASCII UTF-8 header values must be preserved, not dropped"
+            );
         }
 
         #[test]

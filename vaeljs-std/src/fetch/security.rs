@@ -456,6 +456,7 @@ impl SsrfGuardResolver {
         &self,
         netloc: &str,
         cancel: Option<&AtomicBool>,
+        deadline: Option<Instant>,
     ) -> io::Result<Vec<SocketAddr>> {
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return Err(io::Error::new(
@@ -463,7 +464,10 @@ impl SsrfGuardResolver {
                 "fetch cancelled",
             ));
         }
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        // The earlier of this resolver's absolute deadline and any tighter
+        // per-phase deadline supplied by the caller bounds the wait.
+        let effective_deadline = deadline.map_or(self.deadline, |d| self.deadline.min(d));
+        let remaining = effective_deadline.saturating_duration_since(Instant::now());
         let dns_timeout = remaining.min(self.max_dns_timeout);
         if dns_timeout.is_zero() {
             return Err(io::Error::new(
@@ -580,8 +584,14 @@ impl ureq::unversioned::resolver::Resolver for SsrfGuardResolver {
         if effective_timeout.is_zero() {
             return Err(ureq::Error::Timeout(ureq::Timeout::Resolve));
         }
+        // Honor ureq's tighter per-phase allowance: pass the earlier of the
+        // effective-timeout deadline and this resolver's own deadline.
+        let phase_deadline = Instant::now()
+            .checked_add(effective_timeout)
+            .unwrap_or(self.deadline)
+            .min(self.deadline);
 
-        let addrs = match self.resolve_cancellable(&netloc, None) {
+        let addrs = match self.resolve_cancellable(&netloc, None, Some(phase_deadline)) {
             Ok(addrs) => addrs,
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 return Err(ureq::Error::Io(err));
@@ -681,17 +691,21 @@ mod tests {
             deadline: Instant::now(),
             max_dns_timeout: Duration::from_secs(10),
         };
-        let err = zero.resolve_cancellable("127.0.0.1:80", None).unwrap_err();
+        let err = zero
+            .resolve_cancellable("127.0.0.1:80", None, None)
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
 
         let public_only = SsrfGuardResolver::new(false, Instant::now() + Duration::from_secs(5));
         let err = public_only
-            .resolve_cancellable("127.0.0.1:80", None)
+            .resolve_cancellable("127.0.0.1:80", None, None)
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
         let allowed = SsrfGuardResolver::new(true, Instant::now() + Duration::from_secs(5));
-        let resolved = allowed.resolve_cancellable("127.0.0.1:80", None).unwrap();
+        let resolved = allowed
+            .resolve_cancellable("127.0.0.1:80", None, None)
+            .unwrap();
         assert_eq!(resolved, vec!["127.0.0.1:80".parse().unwrap()]);
 
         let uri: ureq::http::Uri = "http://127.0.0.1:80/test".parse().unwrap();
@@ -711,6 +725,30 @@ mod tests {
         ));
         let addrs = allowed.resolve(&uri, &config, timeout).unwrap();
         assert_eq!(&addrs[..], &["127.0.0.1:80".parse().unwrap()]);
+    }
+
+    #[test]
+    fn resolve_cancellable_honors_a_tighter_phase_deadline() {
+        let allowed = SsrfGuardResolver::new(true, Instant::now() + Duration::from_secs(60));
+        // Even with a far-future resolver deadline, an already-expired phase
+        // deadline must make the lookup time out immediately.
+        let err = allowed
+            .resolve_cancellable("127.0.0.1:80", None, Some(Instant::now()))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        // The ureq resolver path maps a zero effective timeout the same way.
+        let uri: ureq::http::Uri = "http://127.0.0.1:80/test".parse().unwrap();
+        let config = ureq::config::Config::builder().proxy(None).build();
+        let timeout = ureq::unversioned::transport::NextTimeout {
+            after: ureq::unversioned::transport::time::Duration::Exact(Duration::ZERO),
+            reason: ureq::Timeout::Resolve,
+            ..Default::default()
+        };
+        assert!(matches!(
+            allowed.resolve(&uri, &config, timeout),
+            Err(ureq::Error::Timeout(ureq::Timeout::Resolve))
+        ));
     }
 
     #[test]

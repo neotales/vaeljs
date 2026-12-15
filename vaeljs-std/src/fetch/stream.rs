@@ -1415,7 +1415,7 @@ fn connect_transport(
 
     let resolver = SsrfGuardResolver::new(allow_private_ips, deadline);
     let addrs = resolver
-        .resolve_cancellable(&netloc, Some(cancel.flag()))
+        .resolve_cancellable(&netloc, Some(cancel.flag()), None)
         .map_err(|err| classify_dns_or_connect_io(&err, cancel, deadline, &redacted, true))?;
 
     let tcp = connect_addrs(&addrs, deadline, cancel, &redacted)?;

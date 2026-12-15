@@ -5,6 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -56,7 +57,7 @@ pub fn fetch_sync(url: &str, opts: &FetchOptions) -> Result<FetchResponse, Fetch
     let body_bytes = prepare_body(&method, &opts.body, &mut active_headers)?;
     let initial_url = validate_and_prepare_initial_url(url, &opts.query, opts.allow_private_ips)?;
 
-    let agent = build_agent(
+    let (agent, wire_status) = build_agent(
         opts.allow_private_ips,
         deadline,
         opts.timeout,
@@ -64,6 +65,7 @@ pub fn fetch_sync(url: &str, opts: &FetchOptions) -> Result<FetchResponse, Fetch
     );
     let (response, final_url, redirected) = execute_with_redirects(
         &agent,
+        &wire_status,
         initial_url,
         method,
         active_headers,
@@ -75,11 +77,7 @@ pub fn fetch_sync(url: &str, opts: &FetchOptions) -> Result<FetchResponse, Fetch
     )?;
 
     let status = response.status().as_u16();
-    let status_text = response
-        .status()
-        .canonical_reason()
-        .unwrap_or("")
-        .to_owned();
+    let status_text = wire_status_text(&wire_status, response.status());
     let headers = collect_response_headers(&response);
 
     if let Some(declared) = parse_content_length(&response)
@@ -193,7 +191,7 @@ pub fn download_sync_cancellable(
         });
     }
 
-    let agent = build_agent(
+    let (agent, wire_status) = build_agent(
         opts.allow_private_ips,
         deadline,
         opts.timeout,
@@ -201,6 +199,7 @@ pub fn download_sync_cancellable(
     );
     let (response, final_url, _redirected) = execute_with_redirects(
         &agent,
+        &wire_status,
         initial_url,
         "GET".to_owned(),
         active_headers,
@@ -518,12 +517,240 @@ fn reject_body_on_get_or_head(method: &str) -> Result<(), FetchError> {
     Ok(())
 }
 
+/// Shared slot holding the wire reason phrase observed for the current hop.
+///
+/// `None` means no status line has been captured for the hop yet; `Some`
+/// (including `Some("")`) is the exact reason phrase sent by the peer. Cleared
+/// before every hop so a value can never leak across redirects.
+type WireStatusSlot = Arc<Mutex<Option<String>>>;
+
+/// Upper bound on the bytes scanned while looking for a response status line.
+const MAX_WIRE_STATUS_SCAN_BYTES: usize = 8 * 1024;
+
+/// Passively extracts the wire reason phrase from incoming response bytes.
+///
+/// ureq 3 returns an `http::Response`, which drops the peer's reason phrase,
+/// so [`WireStatusObserver`] watches the plaintext byte stream that the
+/// transport hands to ureq and records the phrase from the final status line,
+/// skipping any 1xx interim responses (except 101 Switching Protocols, which
+/// ureq returns as the response). It never modifies or delays bytes; it only
+/// copies what has already been read into its own bounded scan buffer.
+#[derive(Debug, Default)]
+struct WireStatusObserver {
+    /// Bytes not yet consumed by the scan (status line plus headers so far).
+    pending: Vec<u8>,
+    /// Set once the final reason phrase was recorded or the scan gave up.
+    done: bool,
+}
+
+impl WireStatusObserver {
+    /// Feed newly received plaintext bytes and, once the final response
+    /// header block is complete, store its wire reason phrase in `slot`.
+    fn feed(&mut self, bytes: &[u8], slot: &WireStatusSlot) {
+        if self.done {
+            return;
+        }
+        self.pending.extend_from_slice(bytes);
+        loop {
+            let Some(header_end) = find_bytes(&self.pending, b"\r\n\r\n") else {
+                if self.pending.len() > MAX_WIRE_STATUS_SCAN_BYTES {
+                    self.done = true;
+                    self.pending.clear();
+                }
+                return;
+            };
+            if header_end + 4 > MAX_WIRE_STATUS_SCAN_BYTES {
+                self.done = true;
+                self.pending.clear();
+                return;
+            }
+            let Some((code, reason)) = parse_status_line(&self.pending[..header_end]) else {
+                self.done = true;
+                self.pending.clear();
+                return;
+            };
+            if (100..=199).contains(&code) && code != 101 {
+                // Interim response: discard through its header terminator
+                // and keep scanning for the final status line.
+                self.pending.drain(..header_end + 4);
+                continue;
+            }
+            match slot.lock() {
+                Ok(mut guard) => *guard = Some(reason),
+                Err(poisoned) => *poisoned.into_inner() = Some(reason),
+            }
+            self.done = true;
+            self.pending.clear();
+            return;
+        }
+    }
+}
+
+/// Parse `HTTP/x.y <code>[ <reason>]` from the start of a header block,
+/// returning the numeric code and the lossy-UTF-8 reason phrase (possibly
+/// empty when the status line carries no reason at all).
+fn parse_status_line(header_block: &[u8]) -> Option<(u16, String)> {
+    let line_end = find_bytes(header_block, b"\r\n").unwrap_or(header_block.len());
+    let line = &header_block[..line_end];
+    let mut parts = line.splitn(3, |b| *b == b' ');
+    let version = parts.next()?;
+    if !version.starts_with(b"HTTP/") {
+        return None;
+    }
+    let code_bytes = parts.next()?;
+    let code: u16 = std::str::from_utf8(code_bytes).ok()?.parse().ok()?;
+    let reason = parts.next().unwrap_or(&[]);
+    Some((code, String::from_utf8_lossy(reason).into_owned()))
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// [`ureq::unversioned::transport::Transport`] decorator that forwards every
+/// call to the wrapped transport while copying each freshly read input chunk
+/// into owned buffers so [`WireStatusObserver`] can scan it.
+///
+/// The wrapped transport's buffers are drained into `buffers` after every
+/// `await_input`, and outgoing bytes are copied into the wrapped transport
+/// before `transmit_output`; the peer-visible byte stream is unchanged.
+#[derive(Debug)]
+struct ObservingTransport {
+    inner: Box<dyn ureq::unversioned::transport::Transport>,
+    buffers: ureq::unversioned::transport::LazyBuffers,
+    observer: WireStatusObserver,
+    slot: WireStatusSlot,
+}
+
+impl ObservingTransport {
+    /// Append `bytes` to the owned input buffers, growing the underlying
+    /// buffer through `tmp_and_output` when no free space is available.
+    fn append_input(&mut self, bytes: &[u8]) {
+        use ureq::unversioned::transport::Buffers as _;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let copied = {
+                let free = self.buffers.input_append_buf();
+                let n = rest.len().min(free.len());
+                free[..n].copy_from_slice(&rest[..n]);
+                n
+            };
+            if copied == 0 {
+                // `LazyBuffers::tmp_and_output` grows the input buffer when
+                // fewer than 10 KiB are free; use it to guarantee progress.
+                let _ = self.buffers.tmp_and_output();
+                continue;
+            }
+            self.buffers.input_appended(copied);
+            rest = &rest[copied..];
+        }
+    }
+}
+
+impl ureq::unversioned::transport::Transport for ObservingTransport {
+    fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(
+        &mut self,
+        amount: usize,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<(), ureq::Error> {
+        use ureq::unversioned::transport::Buffers as _;
+        self.inner.buffers().output()[..amount].copy_from_slice(&self.buffers.output()[..amount]);
+        self.inner.transmit_output(amount, timeout)
+    }
+
+    fn await_input(
+        &mut self,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<bool, ureq::Error> {
+        let progress = self.inner.await_input(timeout)?;
+        let fresh: Vec<u8> = self.inner.buffers().input().to_vec();
+        if !fresh.is_empty() {
+            let read = fresh.len();
+            self.append_input(&fresh);
+            self.observer.feed(&fresh, &self.slot);
+            self.inner.buffers().input_consume(read);
+        }
+        Ok(progress)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.inner.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
+}
+
+/// Connector decorator around [`ureq::unversioned::transport::DefaultConnector`]
+/// that wraps every established connection in an [`ObservingTransport`]
+/// reporting to `slot`.
+#[derive(Debug)]
+struct ObservingConnector {
+    inner: ureq::unversioned::transport::DefaultConnector,
+    slot: WireStatusSlot,
+}
+
+impl ureq::unversioned::transport::Connector<()> for ObservingConnector {
+    type Out = ObservingTransport;
+
+    fn connect(
+        &self,
+        details: &ureq::unversioned::transport::ConnectionDetails,
+        chained: Option<()>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        let transport = self.inner.connect(details, chained)?;
+        slot_clear(&self.slot);
+        Ok(transport.map(|inner| ObservingTransport {
+            inner,
+            buffers: ureq::unversioned::transport::LazyBuffers::new(
+                details.config.input_buffer_size(),
+                details.config.output_buffer_size(),
+            ),
+            observer: WireStatusObserver::default(),
+            slot: Arc::clone(&self.slot),
+        }))
+    }
+}
+
+/// Clear the per-hop wire status slot, ignoring poisoning.
+fn slot_clear(slot: &WireStatusSlot) {
+    match slot.lock() {
+        Ok(mut guard) => *guard = None,
+        Err(poisoned) => *poisoned.into_inner() = None,
+    }
+}
+
+/// Resolve the response text for display: the observed wire reason phrase
+/// when a status line was captured for this hop, otherwise the canonical
+/// reason for the code (empty for unknown codes).
+fn wire_status_text(slot: &WireStatusSlot, status: ureq::http::StatusCode) -> String {
+    let observed = match slot.lock() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
+    observed.unwrap_or_else(|| status.canonical_reason().unwrap_or("").to_owned())
+}
+
+/// Decode a response header value with UTF-8 (lossy) semantics.
+///
+/// `HeaderValue::to_str` rejects any byte >= 0x80, which would silently drop
+/// valid UTF-8 values such as `café`; the bytes are decoded lossily instead,
+/// matching the previous ureq 2 behaviour for non-ASCII values.
+fn header_value_to_string(value: &ureq::http::HeaderValue) -> String {
+    String::from_utf8_lossy(value.as_bytes()).into_owned()
+}
+
 fn build_agent(
     allow_private_ips: bool,
     deadline: Instant,
     timeout: Duration,
     user_agent: Option<&str>,
-) -> ureq::Agent {
+) -> (ureq::Agent, WireStatusSlot) {
     // Deliberately use the pure-Rust `ring` provider (`rustls 0.23.48` deprecated it in favor of `aws-lc-rs`).
     #[allow(deprecated)]
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
@@ -550,16 +777,22 @@ fn build_agent(
             ""
         })
         .build();
-    ureq::Agent::with_parts(
+    let wire_status: WireStatusSlot = Arc::new(Mutex::new(None));
+    let agent = ureq::Agent::with_parts(
         config,
-        ureq::unversioned::transport::DefaultConnector::default(),
+        ObservingConnector {
+            inner: ureq::unversioned::transport::DefaultConnector::default(),
+            slot: Arc::clone(&wire_status),
+        },
         SsrfGuardResolver::new(allow_private_ips, deadline),
-    )
+    );
+    (agent, wire_status)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn execute_with_redirects(
     agent: &ureq::Agent,
+    wire_status: &WireStatusSlot,
     mut current_url: Url,
     mut method: String,
     mut headers: Vec<(String, String)>,
@@ -582,6 +815,8 @@ fn execute_with_redirects(
                 url: redact_url(&current_url),
             });
         }
+
+        slot_clear(wire_status);
 
         let mut builder = ureq::http::Request::builder()
             .method(method.as_str())
@@ -625,7 +860,7 @@ fn execute_with_redirects(
                     if let Some(location) = response
                         .headers()
                         .get("location")
-                        .and_then(|v| v.to_str().ok())
+                        .map(header_value_to_string)
                     {
                         if redirects_followed >= max_redirects {
                             break Err(FetchError::TooManyRedirects {
@@ -634,14 +869,12 @@ fn execute_with_redirects(
                             });
                         }
 
-                        let next_url = match validate_redirect_url(
-                            &current_url,
-                            location,
-                            allow_private_ips,
-                        ) {
-                            Ok(next) => next,
-                            Err(err) => break Err(err),
-                        };
+                        let next_url =
+                            match validate_redirect_url(&current_url, &location, allow_private_ips)
+                            {
+                                Ok(next) => next,
+                                Err(err) => break Err(err),
+                            };
 
                         if next_url.origin() != current_url.origin() {
                             headers.retain_mut(|(name, value)| {
@@ -725,9 +958,7 @@ fn find_header<'a>(headers: &'a [(String, String)], target: &str) -> Option<&'a 
 fn collect_response_headers(response: &ureq::http::Response<ureq::Body>) -> Vec<(String, String)> {
     let mut headers = Vec::new();
     for (name, value) in response.headers() {
-        if let Ok(v) = value.to_str() {
-            headers.push((name.as_str().to_owned(), v.to_owned()));
-        }
+        headers.push((name.as_str().to_owned(), header_value_to_string(value)));
     }
     headers
 }
@@ -736,7 +967,7 @@ fn parse_content_length(response: &ureq::http::Response<ureq::Body>) -> Option<u
     response
         .headers()
         .get("content-length")
-        .and_then(|v| v.to_str().ok())
+        .map(header_value_to_string)
         .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
@@ -1165,5 +1396,62 @@ fn map_io_error(err: io::Error) -> FetchError {
     }
     FetchError::Io {
         reason: err.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slot_value(slot: &WireStatusSlot) -> Option<String> {
+        slot.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn observer_records_custom_and_unknown_reasons() {
+        let slot: WireStatusSlot = Arc::new(Mutex::new(None));
+        let mut observer = WireStatusObserver::default();
+        observer.feed(b"HTTP/1.1 200 Custom\r\nContent-Length: 0\r\n\r\n", &slot);
+        assert_eq!(slot_value(&slot).as_deref(), Some("Custom"));
+
+        let slot: WireStatusSlot = Arc::new(Mutex::new(None));
+        let mut observer = WireStatusObserver::default();
+        observer.feed(b"HTTP/1.1 299 Weird\r\nContent-Length: 0\r\n\r\n", &slot);
+        assert_eq!(slot_value(&slot).as_deref(), Some("Weird"));
+    }
+
+    #[test]
+    fn observer_records_empty_reason_and_skips_interim_responses() {
+        let slot: WireStatusSlot = Arc::new(Mutex::new(None));
+        let mut observer = WireStatusObserver::default();
+        observer.feed(b"HTTP/1.1 200\r\nContent-Length: 0\r\n\r\n", &slot);
+        assert_eq!(slot_value(&slot), Some(String::new()));
+
+        // Interim 100 split across feeds, final chunk also split mid-line.
+        let slot: WireStatusSlot = Arc::new(Mutex::new(None));
+        let mut observer = WireStatusObserver::default();
+        observer.feed(b"HTTP/1.1 100 Continue\r\n\r", &slot);
+        assert_eq!(slot_value(&slot), None);
+        observer.feed(b"\nHTTP/1.1 200 Cus", &slot);
+        observer.feed(b"tom\r\nContent-Length: 0\r\n\r\n", &slot);
+        assert_eq!(slot_value(&slot).as_deref(), Some("Custom"));
+    }
+
+    #[test]
+    fn observer_gives_up_past_the_scan_bound() {
+        let slot: WireStatusSlot = Arc::new(Mutex::new(None));
+        let mut observer = WireStatusObserver::default();
+        observer.feed(&vec![b'x'; MAX_WIRE_STATUS_SCAN_BYTES + 1], &slot);
+        assert!(observer.done);
+        assert_eq!(slot_value(&slot), None);
+        // Later bytes cannot resurrect the scan.
+        observer.feed(b"HTTP/1.1 200 Custom\r\n\r\n", &slot);
+        assert_eq!(slot_value(&slot), None);
+    }
+
+    #[test]
+    fn header_values_decode_utf8_lossily() {
+        let value = ureq::http::HeaderValue::from_bytes("café".as_bytes()).unwrap();
+        assert_eq!(header_value_to_string(&value), "café");
     }
 }
