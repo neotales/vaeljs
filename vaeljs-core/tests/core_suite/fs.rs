@@ -796,8 +796,25 @@ fn fs_slow_native_read_and_write_do_not_block_timers() {
                 .success()
         );
         let other = fifo.clone();
+        // Deterministic (not wall-clock) synchronization: the peer must not
+        // service the FIFO until the JS timer has fired and written this
+        // marker. The timer may fire arbitrarily late under CI load, but
+        // the I/O can then never complete before it, so the check after
+        // the await is order-guaranteed rather than a 10ms-vs-150ms race.
+        // The 10s bound only prevents a hang if the event loop truly is
+        // blocked (in which case the JS assertion below fails as intended).
+        let marker = dir.path().join(if writing {
+            "write-marker"
+        } else {
+            "read-marker"
+        });
+        let peer_marker = marker.clone();
         let peer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(150));
+            let mut waited = Duration::ZERO;
+            while !peer_marker.exists() && waited < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+                waited += Duration::from_millis(5);
+            }
             if writing {
                 let mut bytes = Vec::new();
                 std::fs::File::open(other)
@@ -813,6 +830,7 @@ fn fs_slow_native_read_and_write_do_not_block_timers() {
             }
         });
         let path = serde_json::to_string(fifo.to_str().unwrap()).unwrap();
+        let marker_path = serde_json::to_string(marker.to_str().unwrap()).unwrap();
         let operation = if writing {
             format!("await fs.writeTextFile({path}, 'slow');")
         } else {
@@ -823,8 +841,9 @@ fn fs_slow_native_read_and_write_do_not_block_timers() {
             &format!(
                 r#"
 import * as fs from "vael:fs";
+import {{ writeFileSync as nodeWriteFileSync }} from "node:fs";
 let fired = false;
-setTimeout(() => {{ fired = true; }}, 10);
+setTimeout(() => {{ fired = true; nodeWriteFileSync({marker_path}, "1"); }}, 10);
 {operation}
 if (!fired) throw new Error("native disk I/O blocked timer");
 "#

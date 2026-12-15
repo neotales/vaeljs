@@ -304,13 +304,26 @@ test("node:util aborted resolves on already-aborted and later-aborted signals an
         return promise;
     })();
     void gcPromise;
-    for (let round = 0; round < 20 && removedByGc === 0; round += 1) {
+    // Drive a major GC reliably (notably on Windows V8, where 25k tiny
+    // objects alone may never leave young-gen): churn retained-then-dropped
+    // large typed-array buffers plus objects across up to 80 rounds,
+    // yielding a macrotask each round, and stop as soon as cleanup runs.
+    let retainedChurn = null;
+    for (let round = 0; round < 80 && removedByGc === 0; round += 1) {
         const churn = new Array(25_000);
         for (let i = 0; i < churn.length; i += 1) {
             churn[i] = { i };
         }
+        for (let i = 0; i < 32; i += 1) {
+            const buf = new Uint8Array(256 * 1024);
+            buf[0] = round;
+            churn.push(buf);
+        }
+        retainedChurn = churn;
         await new Promise((r) => setTimeout(r, 2));
+        retainedChurn = null;
     }
+    void retainedChurn;
     assert.equal(removedByGc, 1);
     acGc.abort();
     await Promise.resolve();

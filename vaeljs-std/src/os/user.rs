@@ -985,7 +985,10 @@ mod win_impl {
         let Some(account) = found else {
             return Ok(None);
         };
-        let is_user = matches!(account.kind, SID_TYPE_USER | SID_TYPE_WELL_KNOWN_GROUP);
+        // Direct `==` (not `matches!` patterns): the `SID_TYPE_*` values are
+        // Win32 SDK constants (`SID_NAME_USE`), and pattern use trips
+        // `non_upper_case_globals` on some toolchains.
+        let is_user = account.kind == SID_TYPE_USER || account.kind == SID_TYPE_WELL_KNOWN_GROUP;
         if !is_user {
             return Ok(None);
         }
@@ -1022,10 +1025,11 @@ mod win_impl {
         let Some(account) = found else {
             return Ok(None);
         };
-        let is_group = matches!(
-            account.kind,
-            SID_TYPE_GROUP | SID_TYPE_ALIAS | SID_TYPE_WELL_KNOWN_GROUP
-        );
+        // Direct `==` (not `matches!` patterns) for the Win32 SDK
+        // `SID_NAME_USE` constants; see `is_user` above.
+        let is_group = account.kind == SID_TYPE_GROUP
+            || account.kind == SID_TYPE_ALIAS
+            || account.kind == SID_TYPE_WELL_KNOWN_GROUP;
         if !is_group {
             return Ok(None);
         }

@@ -315,11 +315,29 @@ test("stream reset and stopSending surface clean errors", async () => {
     const serverSecond = await nextServerStream();
     const stopped = new Promise((resolve) => second.once("error", resolve));
     serverSecond.stopSending(3);
-    await second.write("blocked by peer");
-    const stopError = await stopped;
-    assert.strictEqual(stopError.code, "ERR_QUIC_STOPPED");
-    await session.close();
-    await endpoint.close();
+    // Attach the rejection handler synchronously, before awaiting anything
+    // else: on some runtimes (e.g. macOS arm64 Lite) the peer's STOP_SENDING
+    // can reject this write concurrently, and an unhandled rejection (or a
+    // throw that skips the cleanup below) flakes as "1 unsettled". Convert
+    // the outcome to a value so `Promise.all` can await both settlements.
+    const writeOutcome = second.write("blocked by peer").then(
+        () => null,
+        (error) => error,
+    );
+    try {
+        const [stopError, writeError] = await Promise.all([stopped, writeOutcome]);
+        assert.strictEqual(stopError.code, "ERR_QUIC_STOPPED");
+        assert.strictEqual(stopError.errorCode, 3);
+        // The write may either have been buffered locally before the stop
+        // took effect or reject cleanly with the same stopped error; a
+        // rejection with any other error is a failure.
+        if (writeError !== null) {
+            assert.strictEqual(writeError.code, "ERR_QUIC_STOPPED");
+        }
+    } finally {
+        await session.close();
+        await endpoint.close();
+    }
 });
 
 test("Phase 2 HTTP/3 and diagnostic options are explicit ERR_NOT_IMPLEMENTED", async () => {
