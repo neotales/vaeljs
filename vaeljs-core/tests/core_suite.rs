@@ -87,6 +87,9 @@ mod remote;
 #[path = "core_suite/runtime.rs"]
 mod runtime;
 #[cfg(feature = "vael-slices")]
+#[cfg(feature = "vael-s3")]
+#[path = "core_suite/s3.rs"]
+mod s3;
 #[path = "core_suite/slices.rs"]
 mod slices;
 #[path = "core_suite/ssh.rs"]

@@ -118,6 +118,9 @@ fn expected_specifiers() -> String {
     if cfg!(feature = "vael-slices") {
         entries.push("vael:slices");
     }
+    if cfg!(feature = "vael-s3") {
+        entries.push("vael:s3");
+    }
     entries.extend(["vael:ssh", "vael:stdio"]);
     if cfg!(feature = "vael-strings") {
         entries.push("vael:strings");
@@ -324,6 +327,9 @@ fn v8_lazy_installer_bags_isolate_object_prototype_accessors() {
     }
     if cfg!(feature = "vael-slices") {
         specs.push("vael:slices");
+    }
+    if cfg!(feature = "vael-s3") {
+        specs.push("vael:s3");
     }
     let specs_json = format!(
         "[{}]",

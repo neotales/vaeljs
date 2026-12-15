@@ -239,6 +239,9 @@ fn expected_list() -> String {
     if cfg!(feature = "vael-slices") {
         entries.push(r#""vael:slices""#);
     }
+    if cfg!(feature = "vael-s3") {
+        entries.push(r#""vael:s3""#);
+    }
     if cfg!(feature = "vael-ssh") {
         entries.push(r#""vael:ssh""#);
     }

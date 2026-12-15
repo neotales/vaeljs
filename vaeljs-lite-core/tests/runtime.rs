@@ -222,6 +222,9 @@ fn expected_list() -> (String, usize) {
     if cfg!(feature = "vael-slices") {
         entries.push(r#""vael:slices""#);
     }
+    if cfg!(feature = "vael-s3") {
+        entries.push(r#""vael:s3""#);
+    }
     if cfg!(feature = "vael-ssh") {
         entries.push(r#""vael:ssh""#);
     }
@@ -2582,6 +2585,9 @@ fn lazy_native_capability_tables_ignore_object_prototype_setters() {
     }
     if cfg!(feature = "vael-slices") {
         specs.push("vael:slices");
+    }
+    if cfg!(feature = "vael-s3") {
+        specs.push("vael:s3");
     }
     if cfg!(feature = "vael-ssh") {
         specs.push("vael:ssh");

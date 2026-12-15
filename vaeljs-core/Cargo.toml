@@ -24,7 +24,7 @@ native-addons = ["node-compat", "dep:vaeljs-napi"]
 # under `vael-slices`, so it is not embedded in a disabled binary. Features are
 # additive and unify across the dependency graph; this is surface selection,
 # not a sandbox.
-default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-keepass", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-slices", "vael-strings", "vael-template", "vael-unix", "vael-win32", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "npm"]
+default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-keepass", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-s3", "vael-slices", "vael-strings", "vael-template", "vael-unix", "vael-win32", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "npm"]
 # The shared `vael:ansi` module backed by `vaeljs-builtins/ansi`.
 vael-ansi = ["vaeljs-builtins/ansi"]
 # The `vael:archive` hardened archive module (`tar`, `tar.gz`, `tar.zst`, `zip`)
@@ -88,6 +88,9 @@ vael-strings = ["vaeljs-builtins/strings"]
 # The `vael:template` Go text/template + Sprig module backed by
 # `vaeljs-std/template`. Opt-outable with `--no-default-features`.
 vael-template = ["vaeljs-std/template", "dep:serde_json"]
+# The `vael:s3` object-storage module backed by `vaeljs-std/s3` (SigV4 over
+# ureq, SSRF-guarded; omitted on wasm32 builds that exclude it, like fetch).
+vael-s3 = ["vaeljs-std/s3", "dep:serde_json"]
 # The 3 `vael:darwin/*` macOS Keychain, `launchd`, and pure-Rust property list
 # modules backed by `vaeljs-std/darwin`. Opt-outable with `--no-default-features`.
 vael-darwin = ["vaeljs-std/darwin"]

@@ -75,6 +75,9 @@ pub(super) struct VaelState {
     /// The frozen public `vael:archive` object, when selected.
     #[cfg(feature = "vael-archive")]
     pub(super) archive: RefCell<Option<Persistent<Object<'static>>>>,
+    /// The frozen public `vael:s3` object, when selected.
+    #[cfg(feature = "vael-s3")]
+    pub(super) s3: RefCell<Option<Persistent<Object<'static>>>>,
     /// The frozen public `vael:keepass` object, when selected.
     #[cfg(all(feature = "vael-keepass", not(target_arch = "wasm32")))]
     pub(super) keepass: RefCell<Option<Persistent<Object<'static>>>>,
@@ -730,6 +733,8 @@ pub(super) fn install<'js>(
         ansi: RefCell::new(None),
         #[cfg(feature = "vael-archive")]
         archive: RefCell::new(None),
+        #[cfg(feature = "vael-s3")]
+        s3: RefCell::new(None),
         #[cfg(all(feature = "vael-keepass", not(target_arch = "wasm32")))]
         keepass: RefCell::new(None),
         #[cfg(all(feature = "vael-keepass", not(target_arch = "wasm32")))]
@@ -2212,6 +2217,14 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         let obj = get_or_init_obj(ctx, |s| &s.archive, super::archive::object)?;
         return Ok(Some(obj.into_value()));
     }
+    #[cfg(feature = "vael-s3")]
+    if name == super::s3::SPECIFIER {
+        if in_virtual_fs {
+            return Ok(None);
+        }
+        let obj = get_or_init_obj(ctx, |s| &s.s3, super::s3::object)?;
+        return Ok(Some(obj.into_value()));
+    }
     #[cfg(all(feature = "vael-keepass", not(target_arch = "wasm32")))]
     if name == super::keepass::SPECIFIER {
         let obj = get_or_init_obj(ctx, |s| &s.keepass, super::keepass::object)?;
@@ -2921,6 +2934,10 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
     specs.push(vaeljs_builtins::results::SPECIFIER);
     #[cfg(feature = "vael-slices")]
     specs.push(vaeljs_builtins::slices::SPECIFIER);
+    #[cfg(feature = "vael-s3")]
+    if !in_virtual_fs {
+        specs.push(super::s3::SPECIFIER);
+    }
     #[cfg(feature = "vael-ssh")]
     if !in_virtual_fs {
         specs.push(vaeljs_std::ssh::SPECIFIER);
@@ -2966,6 +2983,7 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
         feature = "vael-db",
         feature = "vael-exec",
         feature = "vael-fetch",
+        feature = "vael-s3",
         feature = "vael-fs",
         feature = "vael-ssh",
         feature = "vael-win32",
