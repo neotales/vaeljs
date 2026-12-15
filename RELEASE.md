@@ -280,15 +280,44 @@ host and run the binaries read-only-mounted in a clean-room runtime image
 alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab`
 plus only the `ldd`-proven `libgcc`/`libstdc++` runtime libraries), including
 the shared `node_ffi_parity` dlopen tests. rusty_v8 158.1.0 prebuilt archives
-exist for both musl targets. v8 158.1.0's `build.rs` accepts an optional
-`RUSTY_V8_ARCHIVE_SHA256` pin (the 64-hex SHA-256 of the `.gz` archive,
-verified before decompression); without a pin it records the archive
-hash/URL in a `.sum` sidecar on first download (trust-on-first-use) and
-re-verifies cache reuse against that record. This workflow sets **no**
-per-target pin — no independently verified musl archive digests are recorded
-here, so none is claimed — and V8 archive integrity rests on HTTPS to the
-rusty_v8 release plus the recorded `.sum`; set `RUSTY_V8_ARCHIVE_SHA256`
-per target once digests are verified out-of-band.
+exist for both musl targets. v8 158.1.0's `build.rs` requests
+`librusty_v8_release_<target>.a.gz` (Windows:
+`rusty_v8_release_<target>.lib.gz`; no `_ptrcomp`/`_sandbox` suffix — those
+features are off in this workspace) and `src_binding_release_<target>.rs`.
+`RUSTY_V8_ARCHIVE_SHA256` is the SHA-256 of the **compressed** `.gz` bytes,
+verified before decompression. Every build lane pre-downloads the exact
+official `.gz` and binding from `denoland/rusty_v8` `v158.1.0`, verifies both
+digests below against the matrix pins in `release.yml`, and exports
+`RUSTY_V8_ARCHIVE=<pinned dir>` + `RUSTY_V8_ARCHIVE_SHA256` +
+`RUSTY_V8_SRC_BINDING_PATH` (the binding has no `build.rs` pin knob, so it is
+pinned workflow-side and handed to `build.rs` as a local file). `build.rs`
+then copies the verified local archive and re-verifies the `.gz` pin itself;
+nothing rests on the trust-on-first-use `.sum` record. Digests are the
+official GitHub Release asset digests for `denoland/rusty_v8` `v158.1.0`
+(spot-verified locally: the `x86_64-unknown-linux-gnu` `.gz` digest matches,
+and its gunzipped `.a` is byte-identical to the workspace's cached
+`librusty_v8_cache.a`):
+
+| Rust target | `.gz` archive SHA-256 |
+| :--- | :--- |
+| `x86_64-unknown-linux-gnu` | `c5182b69b5530da17d086a99deb595509af439cc26cc3612713087ebd75b7894` |
+| `aarch64-unknown-linux-gnu` | `cba08428385cbcd7f62e0ebd47646a65656372d6e762356f7212cb0d5dfafbe7` |
+| `x86_64-unknown-linux-musl` | `80d8a1159d7e95d917fc43207cf15e1887f1d383e53310092d95bd7c7b3d04c2` |
+| `aarch64-unknown-linux-musl` | `7ce87b62fb255d922c232852517847ee990b8f7d232299f54b45c854306e4edf` |
+| `x86_64-apple-darwin` | `7df8397d1e516232b0d773368c346f9d1e242bc6819a1304391d3e565708e603` |
+| `aarch64-apple-darwin` | `f122dc10a7007ed2f7473c3f99abef18d728f78b12bbc110ebf3254bd5d21985` |
+| `x86_64-pc-windows-msvc` | `6eda664328789d105601de0388a136ab603c291a1ae2b77e6be99faae0b71745` |
+| `aarch64-pc-windows-msvc` | `3a16e7a71e5dc109ed8717370cb75b5d4867664892fae5ed04dfd09da76c98eb` |
+
+`src_binding_release_<target>.rs` SHA-256 by OS group: Linux
+(glibc and musl, both arches)
+`b983a214c4ae807bb3cf733ac77f252c2c21f00ec32fd145036dc429db21021f`; macOS
+(both arches) `9dc8fb82f9bc3b815396f4a0a59755aa3600192df0602167de801cad2c007506`;
+Windows MSVC (both arches)
+`ec958ad68647b06165accd18020b589042d79deebd35a729d5f3410ef6b2d320`. When the
+`v8` crate version bumps, re-derive both tables from the new rusty_v8
+release's asset digests and update the `v8_*` matrix fields — a lane whose
+pinned digest no longer matches fails before compiling.
 
 Omitted lanes: 32-bit `amd32` (`i686-*`) and `arm32` (`armv7-*`) are **not**
 shipped. Reason: no maintained 32-bit runner/test coverage in this workflow;
@@ -414,3 +443,5 @@ until both pointers move.
 | npm tarball content drift | `eng/build-npm-types.py check-registry` exits `1` with SHA-256 diff | Never republish over an existing version; cut a new patch or prerelease tag |
 | `latest.txt` ahead of assets | `install.sh` / `install.ps1` resolve a tag whose `SHA256SUMS.txt` or archive 404s and exit non-zero before extract | Point both `latest.txt` files back at the last tag whose assets are downloadable, or wait until `release.yml` finishes and then move the pointers |
 | `latest.txt` left behind | One-liner installs the previous tag | After assets are live, write the new tag to `latest.txt` and `vaeljs-site/public/latest.txt` |
+| rusty_v8 pin mismatch | `Download and verify pinned rusty_v8...` step fails with `SHA-256 mismatch`, or `build.rs` panics on `RUSTY_V8_ARCHIVE_SHA256` | The upstream archive/binding changed or the matrix pin is stale; re-derive the §5 digests from the `denoland/rusty_v8` release assets, update the `v8_*` matrix fields, and re-run |
+| Draft asset mismatch | `draft release assets ... do not match the expected 34 names; refusing to promote` | The draft is still unpublished: inspect `gh release view <tag> --json assets`, fix/delete the draft manually, and re-run; nothing was promoted |

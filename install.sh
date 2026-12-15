@@ -112,8 +112,10 @@ Environment:
   XDG_BIN_HOME              Shared user bin directory (see precedence above)
   XDG_DATA_HOME             Base for supporting files (<XDG_DATA_HOME>/vaeljs)
   VAEL_NO_MODIFY_PATH=1     Same as --no-modify-path
-  VAEL_ALLOW_ROOT_INSTALL=1 Allow installing as root (id -u = 0) into a
-                            non-root-owned bin/data directory
+  VAEL_ALLOW_ROOT=1         Allow running as root (id -u = 0). Root runs are
+                            refused by default before any directory is
+                            touched; VAEL_ALLOW_ROOT_INSTALL=1 also works
+                            (legacy name)
 
 Linux archives are named linux-<arch>-glibc or linux-<arch>-musl (auto-detected
 from ldd / /lib/ld-musl-*.so.1). Tags <= v0.0.0-alpha.18 used the legacy
@@ -222,13 +224,19 @@ resolve_https_redirect() {
       esac
       ;;
   esac
+  # Exact origin and base directory, extracted separately: origin keeps only
+  # host[:port]; the base directory is taken from the URL path after the
+  # origin, so a relative reference never duplicates the hostname.
   rest="${current#https://}"
   origin="https://${rest%%/*}"
   case "${loc}" in
     //*) printf 'https:%s' "${loc}"; return 0 ;;
     /*) printf '%s%s' "${origin}" "${loc}"; return 0 ;;
   esac
-  path="/${current#https://}"
+  case "${rest}" in
+    */*) path="/${rest#*/}" ;;
+    *) path="/" ;;
+  esac
   path="${path%%\?*}"
   path="${path%%#*}"
   dir="${path%/*}/"
@@ -242,33 +250,73 @@ resolve_https_redirect() {
 # If response headers cannot be fetched/parsed (e.g. a wget without
 # --spider/--server-response, such as BusyBox wget), the download fails
 # cleanly instead of following redirects blindly. curl remains preferred.
+#
+# Real header formats differ and both are parsed (leading whitespace is
+# stripped per line):
+# - GNU Wget 1.x --server-response indents records by two spaces:
+#     "  HTTP/1.1 200 OK" and "  Location: https://..."
+# - GNU Wget2 2.x prints HTTP/2-style pseudo-headers plus a trailer:
+#     ":status: 200", "location: https://...", "HTTP response 200  [url]"
+# --no-config (ignore ~/.wgetrc / wget2rc, so user config cannot weaken
+# TLS or redirect policy) is passed only when the installed wget accepts
+# it (probed once with --version; Wget2 hides it from --help); older and
+# BusyBox wgets simply omit it.
 wget_manual_download() {
   local url="$1"
   local dest="$2"
   local max_bytes="$3"
   local max_time="$4"
-  local hop=0 headers line status="" location="" code="" rest
-  local cap wget_status head_status had_errexit
+  local hop=0 headers line status="" location="" code="" rest wget_no_config=""
+  local cap wget_status head_status had_errexit trimmed
   local -a pipe_status=()
   command -v head >/dev/null 2>&1 || die "head is required to cap wget downloads"
+  # Probe, don't grep --help: Wget2 accepts --no-config but hides it from
+  # --help, and a wget without the option rejects it before --version runs.
+  if wget --no-config --version >/dev/null 2>&1; then
+    wget_no_config="--no-config"
+  fi
   while true; do
     case "${url}" in
       https://*) ;;
       *) return 1 ;;
     esac
-    headers=$(wget --spider --max-redirect=0 --server-response --timeout="${max_time}" "${url}" 2>&1 >/dev/null) || true
+    # Word splitting of ${wget_no_config} is intentional (empty or a single
+    # flag); it is never attacker-controlled.
+    # shellcheck disable=SC2086
+    # No >/dev/null: GNU Wget 1.x --server-response writes to stderr, but
+    # Wget2 writes its spider log (":status:", "location:", ...) to stdout.
+    # Spider mode fetches no body, so capturing both streams pollutes
+    # nothing; -q on the body fetch below keeps diagnostics off stdout.
+    headers=$(wget ${wget_no_config} --spider --max-redirect=0 --server-response --timeout="${max_time}" "${url}" 2>&1) || true
     status=""
     location=""
+    code=""
     while IFS= read -r line || [[ -n "${line}" ]]; do
       line=${line%$'\r'}
-      case "${line}" in
-        HTTP/*) status="${line}" ;;
-        [Ll]ocation:*) location="${line#*:}" ;;
+      trimmed="${line#"${line%%[![:space:]]*}"}"
+      case "${trimmed}" in
+        HTTP/*)
+          rest="${trimmed#* }"
+          code="${rest%% *}"
+          status="${trimmed}"
+          ;;
+        "HTTP response "*)
+          # Wget2 trailer "HTTP response 302  [url]": code is the 3rd field.
+          rest="${trimmed#HTTP response }"
+          rest="${rest#"${rest%%[![:space:]]*}"}"
+          code="${rest%%[[:space:]]*}"
+          status="${trimmed}"
+          ;;
+        :status:*)
+          rest="${trimmed#:status:}"
+          rest="${rest#"${rest%%[![:space:]]*}"}"
+          code="${rest%%[[:space:]]*}"
+          status="HTTP/2 ${code}"
+          ;;
+        [Ll]ocation:*) location="${trimmed#*:}" ;;
       esac
     done <<< "${headers}"
     [[ -n "${status}" ]] || return 1
-    rest="${status#* }"
-    code="${rest%% *}"
     if [[ "${code}" =~ ^3[0-9][0-9]$ ]]; then
       [[ "${hop}" -lt 5 ]] || return 1
       url=$(resolve_https_redirect "${url}" "${location}") || return 1
@@ -291,7 +339,9 @@ wget_manual_download() {
     *e*) had_errexit=1 ;;
   esac
   set +e
-  wget --https-only --secure-protocol=TLSv1_2 --timeout="${max_time}" \
+  # Word splitting of ${wget_no_config} is intentional (see above).
+  # shellcheck disable=SC2086
+  wget ${wget_no_config} --https-only --secure-protocol=TLSv1_2 --timeout="${max_time}" \
     --max-redirect=0 -qO- "${url}" | head -c "${cap}" > "${dest}"
   pipe_status=("${PIPESTATUS[@]}")
   if [[ "${had_errexit}" -eq 1 ]]; then
@@ -1360,15 +1410,30 @@ paths_overlap() {
   return 1
 }
 
+# Refuse to run as root at all (id -u = 0) unless VAEL_ALLOW_ROOT=1 (or the
+# legacy VAEL_ALLOW_ROOT_INSTALL=1) explicitly opts in. Called from main()
+# before any destination directory is created or resolved for creation, so
+# an elevated invocation cannot establish or mutate an untrusted user tree.
+# --help is exempt (it prints and exits before this check).
+assert_root_install_permitted() {
+  local uid
+  uid=$(id -u 2>/dev/null || printf '')
+  [[ "${uid}" == "0" ]] || return 0
+  [[ "${VAEL_ALLOW_ROOT:-}" == "1" || "${VAEL_ALLOW_ROOT_INSTALL:-}" == "1" ]] && return 0
+  printf 'refusing to run install.sh as root (id -u = 0); re-run as a regular user, or set VAEL_ALLOW_ROOT=1 to override\n' >&2
+  return 1
+}
+
 # Refuse elevated installs into a tree the effective user does not own:
 # running as root (id -u = 0) into a non-root-owned bin/data directory is
-# refused unless VAEL_ALLOW_ROOT_INSTALL=1 explicitly overrides. Ownership
-# is read from the nearest existing ancestor of $1 (checked before mkdir).
+# refused unless VAEL_ALLOW_ROOT=1 / VAEL_ALLOW_ROOT_INSTALL=1 explicitly
+# overrides. Ownership is read from the nearest existing ancestor of $1
+# (checked before mkdir). Defence in depth behind the main() root refusal.
 assert_root_install_allowed() {
   local dir="$1" ancestor owner uid
   uid=$(id -u 2>/dev/null || printf '')
   [[ "${uid}" == "0" ]] || return 0
-  [[ "${VAEL_ALLOW_ROOT_INSTALL:-}" == "1" ]] && return 0
+  [[ "${VAEL_ALLOW_ROOT:-}" == "1" || "${VAEL_ALLOW_ROOT_INSTALL:-}" == "1" ]] && return 0
   ancestor="${dir}"
   while [[ ! -e "${ancestor}" && "${ancestor}" != "/" && -n "${ancestor}" ]]; do
     ancestor="${ancestor%/*}"
@@ -1376,7 +1441,7 @@ assert_root_install_allowed() {
   done
   owner=$(stat -c '%u' -- "${ancestor}" 2>/dev/null) || owner=$(stat -f '%u' -- "${ancestor}" 2>/dev/null) || owner=""
   [[ "${owner}" == "0" ]] && return 0
-  printf 'refusing to install as root into non-root-owned directory: %s (set VAEL_ALLOW_ROOT_INSTALL=1 to override)\n' "${dir}" >&2
+  printf 'refusing to install as root into non-root-owned directory: %s (set VAEL_ALLOW_ROOT=1 to override)\n' "${dir}" >&2
   return 1
 }
 
@@ -1900,6 +1965,10 @@ main() {
     usage
     exit 0
   fi
+  # Root refusal first: before mktemp scratch, directory creation, or any
+  # download, so an elevated run touches nothing. Applies to --check and
+  # --self-test too (only --help above is exempt).
+  assert_root_install_permitted || die "refusing to run as root (set VAEL_ALLOW_ROOT=1 to override)"
   apply_defaults
   detect_target
   if [[ "${SHOW_CHECK}" -eq 1 ]]; then

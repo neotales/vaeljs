@@ -271,6 +271,7 @@ cat > "${wget_bin}/wget" << 'PY'
 import os, sys
 url = sys.argv[-1]
 count_path = os.environ["WGET_BYTES_FILE"]
+flavor = os.environ.get("WGET_FLAVOR", "wget1")
 written = 0
 
 def finish(code):
@@ -278,22 +279,52 @@ def finish(code):
         handle.write(str(written))
     os._exit(code)
 
-# Header (spider) phase of the manual redirect loop: emit a synthetic
-# response status/Location on stderr, like GNU wget --server-response.
-if "--spider" in sys.argv:
-    if "redirect-https" in url:
-        sys.stderr.write("HTTP/1.1 302 Found\r\nLocation: https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/payload-small\r\n\r\n")
-    elif "redirect-http" in url:
-        sys.stderr.write("HTTP/1.1 302 Found\r\nLocation: http://insecure.example/payload\r\n\r\n")
-    elif "redirect-relative" in url:
-        sys.stderr.write("HTTP/1.1 302 Found\r\nLocation: /neotales/vaeljs/releases/download/v0.0.0-alpha.11/payload-small\r\n\r\n")
+# install.sh probes --no-config support with `wget --no-config --version`.
+if "--version" in sys.argv:
+    if flavor == "wget2":
+        sys.stdout.write("GNU Wget2 2.3.0 (mock)\n")
     else:
-        sys.stderr.write("HTTP/1.1 200 OK\r\n\r\n")
+        sys.stdout.write("GNU Wget 1.24.5 (mock)\n")
+    os._exit(0)
+
+# Header (spider) phase of the manual redirect loop. Both REAL formats:
+# - wget1: GNU Wget 1.x --server-response records carry TWO leading spaces
+#   ("  HTTP/1.1 200 OK", "  Location: ...") on stderr.
+# - wget2: Wget2 2.x prints ":status: 302", lowercase "location: ...",
+#   and an "HTTP response 302  [url]" trailer, on stdout.
+if "--spider" in sys.argv:
+    def emit(code, loc=None):
+        if flavor == "wget2":
+            out = ":status: %d\r\n" % code
+            if loc:
+                out += "location: %s\r\n" % loc
+            out += "\r\nHTTP response %d  [%s]\r\n" % (code, url)
+            sys.stdout.write(out)
+        else:
+            reason = "Found" if code == 302 else "OK"
+            out = "  HTTP/1.1 %d %s\r\n" % (code, reason)
+            if loc:
+                out += "  Location: %s\r\n" % loc
+            out += "\r\n"
+            sys.stderr.write(out)
+    base = "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11"
+    # NB: check redir-https before redir-http ("redir-https" contains it).
+    if "redir-https" in url:
+        emit(302, base + "/payload-small")
+    elif "redir-http" in url:
+        emit(302, "http://insecure.example/payload")
+    elif "redir-abs-path" in url:
+        emit(302, "/neotales/vaeljs/releases/download/v0.0.0-alpha.11/payload-small")
+    elif "redir-bare-rel" in url:
+        emit(302, "payload-small")
+    else:
+        emit(200)
+    sys.stdout.flush()
     sys.stderr.flush()
     os._exit(0)
 
 # A body fetch for the downgrade target must never happen; leave a marker.
-if "redirect-http" in url and "insecure.example" in url:
+if "insecure.example" in url:
     marker = os.environ.get("WGET_MARKER", "")
     if marker:
         with open(marker, "w") as handle:
@@ -340,12 +371,14 @@ run_wget_case() {
   local url="$1"
   local max_bytes="$2"
   local expect="$3"
+  local flavor="${4:-wget1}"
   local dest="${TMP}/wget-dest"
   local bytes="${TMP}/wget-bytes"
   local rc=0
   local written=0
   rm -f -- "${dest}" "${bytes}"
   (
+    export WGET_FLAVOR="${flavor}"
     export WGET_BYTES_FILE="${bytes}"
     export PATH="${wget_bin}"
     hash -r
@@ -399,13 +432,16 @@ run_wget_case() {
   fi
 }
 
-if ! run_wget_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/payload-small" 1024 ok; then
-  fail "wget small harness failed"
+if ! run_wget_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/payload-small" 1024 ok wget1; then
+  fail "wget1 indented small harness failed"
 fi
-if ! run_wget_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/payload-exact" 1024 ok; then
+if ! run_wget_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/payload-small" 1024 ok wget2; then
+  fail "wget2 small harness failed"
+fi
+if ! run_wget_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/payload-exact" 1024 ok wget1; then
   fail "wget exact harness failed"
 fi
-if ! run_wget_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/payload-huge" 1024 reject; then
+if ! run_wget_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/payload-huge" 1024 reject wget1; then
   fail "wget huge harness failed"
 fi
 
@@ -414,11 +450,13 @@ fi
 run_wget_redirect_case() {
   local url="$1"
   local expect="$2"
+  local flavor="${3:-wget1}"
   local dest="${TMP}/wget-redir-dest"
   local bytes="${TMP}/wget-redir-bytes"
   local marker="${TMP}/wget-redir-marker"
   rm -f -- "${dest}" "${bytes}" "${marker}"
   (
+    export WGET_FLAVOR="${flavor}"
     export WGET_BYTES_FILE="${bytes}"
     export WGET_MARKER="${marker}"
     export PATH="${wget_bin}"
@@ -449,14 +487,44 @@ run_wget_redirect_case() {
   fi
 }
 
-if ! run_wget_redirect_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/redirect-http" reject; then
-  fail "wget redirect-http harness failed"
+# Both real header flavours x absolute-https / absolute-path / bare-relative
+# redirects succeed (bounded hops); the HTTP downgrade is rejected before
+# any body fetch in both flavours.
+for wget_flavor in wget1 wget2; do
+  if ! run_wget_redirect_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/redir-http" reject "${wget_flavor}"; then
+    fail "wget ${wget_flavor} redir-http harness failed"
+  fi
+  if ! run_wget_redirect_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/redir-https" ok "${wget_flavor}"; then
+    fail "wget ${wget_flavor} redir-https harness failed"
+  fi
+  if ! run_wget_redirect_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/redir-abs-path" ok "${wget_flavor}"; then
+    fail "wget ${wget_flavor} redir-abs-path harness failed"
+  fi
+  if ! run_wget_redirect_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/redir-bare-rel" ok "${wget_flavor}"; then
+    fail "wget ${wget_flavor} redir-bare-rel harness failed"
+  fi
+done
+# Direct unit checks of the origin/base extraction (no duplicated host).
+if [[ "$(resolve_https_redirect 'https://github.com/a/b/file' 'rel')" == "https://github.com/a/b/rel" ]] && [[ "$(resolve_https_redirect 'https://example.com:8443/a/file' '/x')" == "https://example.com:8443/x" ]] && [[ "$(resolve_https_redirect 'https://host/file' 'rel')" == "https://host/rel" ]]; then
+  ok "install.sh resolve_https_redirect origin+base_dir without hostname duplication"
+else
+  fail "install.sh resolve_https_redirect origin/base extraction wrong"
 fi
-if ! run_wget_redirect_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/redirect-https" ok; then
-  fail "wget redirect-https harness failed"
-fi
-if ! run_wget_redirect_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/redirect-relative" ok; then
-  fail "wget redirect-relative harness failed"
+# Optional real-wget smoke (network + real GNU Wget/Wget2 on PATH): opt-in
+# via VAEL_WGET_REAL_SMOKE=1 so the default guard lane stays offline. The
+# mock flavours above mirror the recorded real Wget 1.x (two-space indented)
+# and real Wget2 2.3.0 (":status:"/"location:"/"HTTP response") wire formats.
+if [[ "${VAEL_WGET_REAL_SMOKE:-}" == "1" ]] && command -v wget >/dev/null 2>&1; then
+  if wget_manual_download "https://vaeljs.com/latest.txt" "${TMP}/wget-real-latest.txt" 1024 30 && [[ -s "${TMP}/wget-real-latest.txt" ]]; then
+    ok "real wget ($(wget --version 2>/dev/null | head -n 1)) downloaded latest.txt via manual loop"
+  else
+    fail "real wget smoke download of latest.txt failed"
+  fi
+  if wget_manual_download "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.18/SHA256SUMS.txt" "${TMP}/wget-real-sums.txt" 1048576 30 && [[ -s "${TMP}/wget-real-sums.txt" ]]; then
+    ok "real wget followed https 302 to release asset via manual loop"
+  else
+    fail "real wget smoke 302 download failed"
+  fi
 fi
 
 # --- Shared bin dir, XDG precedence, libc/arch selection, legacy slugs ---
@@ -602,8 +670,45 @@ if [[ "$(uname -s)" == "Linux" ]]; then
   else
     fail "install.sh --self-test alias overlap rejection was not clean: $(cat "${TMP}/overlap2.out")"
   fi
+  # Root refusal: with a fake `id` reporting uid 0, install.sh must refuse
+  # before touching any destination directory (the XDG bin dir must not be
+  # created), unless VAEL_ALLOW_ROOT=1 (or legacy VAEL_ALLOW_ROOT_INSTALL=1)
+  # is set. --check would otherwise create nothing, so the refusal itself
+  # is the assertion.
+  root_bin="${TMP}/root-bin"
+  root_dest="${TMP}/root-dest"
+  mkdir -p "${root_bin}"
+  real_id=$(command -v id)
+  cat > "${root_bin}/id" << EOF
+#!/bin/sh
+if [ "\${1:-}" = "-u" ] && [ \$# -eq 1 ]; then printf '0\n'; exit 0; fi
+exec "${real_id}" "\$@"
+EOF
+  chmod 0755 "${root_bin}/id"
+  if PATH="${root_bin}:${PATH}" XDG_BIN_HOME="${root_dest}" bash "${INSTALL_SH}" --check >"${TMP}/root.out" 2>&1; then
+    fail "install.sh --check accepted a root (fake id -u = 0) run"
+  elif grep -q 'refusing to run install.sh as root' "${TMP}/root.out" && [[ ! -e "${root_dest}" ]]; then
+    ok "install.sh refuses root by default before touching destination dirs"
+  else
+    fail "install.sh root refusal was not clean: $(cat "${TMP}/root.out")"
+  fi
+  if PATH="${root_bin}:${PATH}" VAEL_ALLOW_ROOT=1 XDG_BIN_HOME="${root_dest}" bash "${INSTALL_SH}" --check >"${TMP}/root2.out" 2>&1 && grep -q 'bin_dir: ' "${TMP}/root2.out"; then
+    ok "install.sh root run allowed with VAEL_ALLOW_ROOT=1"
+  else
+    fail "install.sh VAEL_ALLOW_ROOT=1 --check failed: $(cat "${TMP}/root2.out")"
+  fi
+  if PATH="${root_bin}:${PATH}" VAEL_ALLOW_ROOT_INSTALL=1 XDG_BIN_HOME="${root_dest}" bash "${INSTALL_SH}" --check >"${TMP}/root3.out" 2>&1 && grep -q 'bin_dir: ' "${TMP}/root3.out"; then
+    ok "install.sh root run allowed with legacy VAEL_ALLOW_ROOT_INSTALL=1"
+  else
+    fail "install.sh VAEL_ALLOW_ROOT_INSTALL=1 --check failed: $(cat "${TMP}/root3.out")"
+  fi
+  if bash "${INSTALL_SH}" --check >/dev/null 2>&1; then
+    ok "install.sh non-root --check unaffected by root guard"
+  else
+    fail "install.sh non-root --check failed"
+  fi
   # Transport hardening statics: curl -q first + proto-redir, wget manual loop.
-  if grep -q 'curl -q -fsSL' "${INSTALL_SH}" && grep -q -- "--proto-redir '=https'" "${INSTALL_SH}" && grep -q -- '--max-redirect=0' "${INSTALL_SH}" && grep -q 'resolve_https_redirect' "${INSTALL_SH}"; then
+  if grep -q 'curl -q -fsSL' "${INSTALL_SH}" && grep -q -- "--proto-redir '=https'" "${INSTALL_SH}" && grep -q -- '--max-redirect=0' "${INSTALL_SH}" && grep -q 'resolve_https_redirect' "${INSTALL_SH}" && grep -q -- '--no-config' "${INSTALL_SH}" && grep -q 'VAEL_ALLOW_ROOT' "${INSTALL_SH}"; then
     ok "install.sh curl -q/proto-redir + wget manual https redirect loop present"
   else
     fail "install.sh transport hardening markers missing"
@@ -775,6 +880,62 @@ try {
   throw "FAIL: install.ps1 zip cap harness failed: $($_.Exception.Message)"
 }
 
+# ZIP preflight: duplicate destinations and file/directory collisions are
+# rejected BEFORE any payload file is written; a well-formed zip (including
+# an explicit types/ dir entry after types/index.d.ts) still extracts.
+function New-TestZip {
+  param([string]$ZipPath, [string[]]$Names)
+  $zipStream = [IO.File]::Create($ZipPath)
+  $archive = New-Object System.IO.Compression.ZipArchive($zipStream, [System.IO.Compression.ZipArchiveMode]::Create)
+  try {
+    foreach ($entryName in $Names) {
+      $entry = $archive.CreateEntry($entryName)
+      if (-not $entryName.EndsWith('/')) {
+        $writer = New-Object IO.StreamWriter($entry.Open())
+        try { $writer.Write('x') } finally { $writer.Dispose() }
+      }
+    }
+  } finally {
+    $archive.Dispose()
+    $zipStream.Dispose()
+  }
+}
+function Assert-ZipRejected {
+  param([string]$Label, [string[]]$Names)
+  $zipRoot = Join-Path ([IO.Path]::GetTempPath()) ('vael-zipdup-' + [guid]::NewGuid().ToString('n'))
+  New-Item -ItemType Directory -Path $zipRoot | Out-Null
+  try {
+    $zipPath = Join-Path $zipRoot 'bad.zip'
+    New-TestZip -ZipPath $zipPath -Names $Names
+    $zipExtract = Join-Path $zipRoot 'extract'
+    $zipThrew = $false
+    try { Expand-VerifiedZip -ArchivePath $zipPath -ExtractDir $zipExtract -BinName 'vjs' } catch { $zipThrew = $true }
+    Assert-True $zipThrew "install.ps1 zip preflight rejects $Label"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $zipExtract 'vjs.exe'))) "install.ps1 zip preflight for $Label wrote no payload file"
+  } finally {
+    Remove-Item -LiteralPath $zipRoot -Recurse -Force
+  }
+}
+try {
+  Assert-ZipRejected -Label 'duplicate file destination' -Names @('vjs.exe', 'vjs.exe', 'LICENSE.md', 'types/index.d.ts')
+  Assert-ZipRejected -Label 'file used as parent directory' -Names @('vjs.exe', 'LICENSE.md', 'types/index.d.ts', 'types/index.d.ts/child')
+  Assert-ZipRejected -Label 'file that is an ancestor of an earlier entry' -Names @('vjs.exe', 'LICENSE.md', 'types/index.d.ts/child', 'types/index.d.ts')
+  $zipOkRoot = Join-Path ([IO.Path]::GetTempPath()) ('vael-zipok-' + [guid]::NewGuid().ToString('n'))
+  New-Item -ItemType Directory -Path $zipOkRoot | Out-Null
+  try {
+    $zipPath = Join-Path $zipOkRoot 'ok.zip'
+    New-TestZip -ZipPath $zipPath -Names @('vjs.exe', 'LICENSE.md', 'types/index.d.ts', 'types/')
+    $zipExtract = Join-Path $zipOkRoot 'extract'
+    Expand-VerifiedZip -ArchivePath $zipPath -ExtractDir $zipExtract -BinName 'vjs'
+    Assert-True (Test-Path -LiteralPath (Join-Path $zipExtract 'vjs.exe')) "install.ps1 zip with explicit dir entry after file still extracts"
+  } finally {
+    Remove-Item -LiteralPath $zipOkRoot -Recurse -Force
+  }
+} catch {
+  if ($_.Exception.Message -match 'FAIL:') { throw }
+  throw "FAIL: install.ps1 zip duplicate/collision harness failed: $($_.Exception.Message)"
+}
+
 $fakeRoot = Join-Path ([IO.Path]::GetTempPath()) ('vael-tar-' + [guid]::NewGuid().ToString('n'))
 New-Item -ItemType Directory -Path $fakeRoot | Out-Null
 try {
@@ -900,9 +1061,45 @@ try {
   $env:XDG_BIN_HOME = $savedOverlapXdg
 }
 
+# Physical-path overlap: a symlinked scratch alias of the bin dir (and vice
+# versa) must be rejected just like the exact-path case above. GetFullPath
+# alone is lexical and would miss the alias.
+$aliasRealBin = Join-Path ([IO.Path]::GetTempPath()) ('vael-alias-real-' + [guid]::NewGuid().ToString('n'))
+New-Item -ItemType Directory -Path $aliasRealBin | Out-Null
+$aliasLink = Join-Path ([IO.Path]::GetTempPath()) ('vael-alias-link-' + [guid]::NewGuid().ToString('n'))
+try {
+  New-Item -ItemType SymbolicLink -Path $aliasLink -Target $aliasRealBin | Out-Null
+  Assert-True ((Resolve-PhysicalPath -Path $aliasLink) -eq (Resolve-PhysicalPath -Path $aliasRealBin)) "install.ps1 Resolve-PhysicalPath resolves symlink alias to target"
+  $env:XDG_BIN_HOME = $aliasRealBin
+  $aliasThrew = $false
+  try { Assert-ScratchOutsideInstallDirs -ScratchRoot $aliasLink } catch { $aliasThrew = $true }
+  Assert-True $aliasThrew "install.ps1 symlinked scratch alias of bin dir rejected"
+  $env:XDG_BIN_HOME = $aliasLink
+  $aliasThrew2 = $false
+  try { Assert-ScratchOutsideInstallDirs -ScratchRoot $aliasRealBin } catch { $aliasThrew2 = $true }
+  Assert-True $aliasThrew2 "install.ps1 scratch rejected when bin dir is a symlink alias of it"
+} finally {
+  $env:XDG_BIN_HOME = $savedOverlapXdg
+  Remove-Item -LiteralPath $aliasLink -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $aliasRealBin -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# Overall download deadline: the Stopwatch helper used in the copy loop
+# rejects an already-elapsed watch against a zero budget and allows a
+# fresh watch within budget.
+$elapsedWatch = [System.Diagnostics.Stopwatch]::StartNew()
+Start-Sleep -Milliseconds 20
+$deadlineThrew = $false
+try { Assert-DownloadWithinDeadline -Watch $elapsedWatch -MaxSeconds 0 } catch { $deadlineThrew = $true }
+Assert-True $deadlineThrew "install.ps1 download deadline rejects elapsed stopwatch"
+Assert-DownloadWithinDeadline -Watch $elapsedWatch -MaxSeconds 300
+Write-Output 'ok: install.ps1 download deadline allows fresh stopwatch'
+
 # Transport statics: no auto-redirect, no raw double-quoted PATH hint.
 $installerText = [IO.File]::ReadAllText($InstallPs1)
 Assert-True ($installerText.Contains('AllowAutoRedirect = $false')) "install.ps1 disables auto-redirect (manual https validation)"
+Assert-True ($installerText.Contains('Stopwatch') -and $installerText.Contains('Assert-DownloadWithinDeadline')) "install.ps1 download copy loop enforces overall Stopwatch deadline"
+Assert-True ($installerText.Contains('duplicate destination') -and $installerText.Contains('file/directory destination collision')) "install.ps1 zip preflight rejects duplicate/colliding destinations"
 Assert-True (-not $installerText.Contains('export PATH="{0}')) "install.ps1 no raw double-quoted PATH hint remains"
 Assert-True ($installerText.Contains('function Assert-ExpectedChecksum')) "install.ps1 shared production checksum verifier present"
 Assert-True ((Get-LegacyLinuxTarget 'linux-arm64-musl') -eq 'linux-arm64') "install.ps1 legacy target strips libc"

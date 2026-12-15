@@ -14,7 +14,7 @@ By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0cr
 cargo install vaeljs-lite --locked
 ```
 
-Prebuilt release archives (`vjs-lite`) for 6 targets (`linux`, `macos`, `windows` × `amd64`, `arm64`) with `SHA256SUMS.txt` and bundled `types/` are published on [GitHub Releases](https://github.com/neotales/vaeljs/releases).
+Prebuilt release archives (`vjs-lite`) for eight ABI-qualified targets (Linux glibc/musl, macOS, and Windows × `amd64`, `arm64`; see [`RELEASE.md`](../RELEASE.md) §5) with `SHA256SUMS.txt` and bundled `types/` are published on [GitHub Releases](https://github.com/neotales/vaeljs/releases). On stock Alpine the dynamic musl archive needs `apk add --no-cache libgcc` before it can start.
 
 Because `vaeljs-lite` is excluded from the workspace's default V8 members, build or run it from source explicitly with `-p vaeljs-lite`:
 

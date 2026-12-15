@@ -17,17 +17,20 @@
 # mounted read-only, in a clean-room runtime image
 # (`eng/release/Dockerfile.musl-smoke`, FROM the digest-pinned
 # alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
-# plus only the ldd-proven runtime libraries). rusty_v8 158.1.0 prebuilt
-# archives were verified to exist for x86_64-unknown-linux-musl and
-# aarch64-unknown-linux-musl (`librusty_v8_release_<target>.a.gz`, HTTP 302).
-# v8 158.1.0's build.rs accepts an optional RUSTY_V8_ARCHIVE_SHA256 pin
-# (64-hex SHA-256 of the .gz archive, verified before decompression);
-# without a pin it records the archive hash/URL in a `.sum` sidecar on first
-# download (trust-on-first-use) and re-verifies cache reuse against that
-# record. This workflow sets no per-target pin — no independently verified
-# musl .gz digests are recorded in RELEASE.md — so V8 archive integrity
-# rests on HTTPS to the rusty_v8 release plus the recorded .sum. See
-# RELEASE.md §5.
+# plus only the ldd-proven runtime libraries). rusty_v8 v158.1.0 native
+# inputs are PINNED for all 8 targets: v8 158.1.0's build.rs downloads
+# `librusty_v8_release_<target>.a.gz` (Windows: `rusty_v8_release_<target>.lib.gz`;
+# no _ptrcomp/_sandbox suffix — those features are off) and
+# `src_binding_release_<target>.rs`, and RUSTY_V8_ARCHIVE_SHA256 is the
+# SHA-256 of the COMPRESSED .gz bytes, verified before decompression.
+# Each build lane therefore pre-downloads the exact official .gz and
+# binding from denoland/rusty_v8 v158.1.0, verifies both against the
+# matrix-carried digests (also documented in RELEASE.md §5), and exports
+# RUSTY_V8_ARCHIVE=<pinned dir> + RUSTY_V8_ARCHIVE_SHA256 +
+# RUSTY_V8_SRC_BINDING_PATH, so build.rs copies the verified local files
+# (re-verifying the .gz pin itself) instead of trusting a TOFU `.sum`.
+# The src binding has no build.rs pin knob, hence the workflow-side
+# verification + explicit path. See RELEASE.md §5.
 #
 # Security & release boundary:
 # - Workflow-level permissions are `contents: read`, so `verify-tag`,
@@ -248,41 +251,73 @@ jobs:
             os: ubuntu-24.04
             archive: tar.gz
             libc: glibc
+            v8_archive: librusty_v8_release_x86_64-unknown-linux-gnu.a.gz
+            v8_sha256: c5182b69b5530da17d086a99deb595509af439cc26cc3612713087ebd75b7894
+            v8_binding: src_binding_release_x86_64-unknown-linux-gnu.rs
+            v8_binding_sha256: b983a214c4ae807bb3cf733ac77f252c2c21f00ec32fd145036dc429db21021f
           - slug: linux-arm64-glibc
             target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             archive: tar.gz
             libc: glibc
+            v8_archive: librusty_v8_release_aarch64-unknown-linux-gnu.a.gz
+            v8_sha256: cba08428385cbcd7f62e0ebd47646a65656372d6e762356f7212cb0d5dfafbe7
+            v8_binding: src_binding_release_aarch64-unknown-linux-gnu.rs
+            v8_binding_sha256: b983a214c4ae807bb3cf733ac77f252c2c21f00ec32fd145036dc429db21021f
           - slug: linux-amd64-musl
             target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
             archive: tar.gz
             libc: musl
+            v8_archive: librusty_v8_release_x86_64-unknown-linux-musl.a.gz
+            v8_sha256: 80d8a1159d7e95d917fc43207cf15e1887f1d383e53310092d95bd7c7b3d04c2
+            v8_binding: src_binding_release_x86_64-unknown-linux-musl.rs
+            v8_binding_sha256: b983a214c4ae807bb3cf733ac77f252c2c21f00ec32fd145036dc429db21021f
           - slug: linux-arm64-musl
             target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             archive: tar.gz
             libc: musl
+            v8_archive: librusty_v8_release_aarch64-unknown-linux-musl.a.gz
+            v8_sha256: 7ce87b62fb255d922c232852517847ee990b8f7d232299f54b45c854306e4edf
+            v8_binding: src_binding_release_aarch64-unknown-linux-musl.rs
+            v8_binding_sha256: b983a214c4ae807bb3cf733ac77f252c2c21f00ec32fd145036dc429db21021f
           - slug: macos-arm64
             target: aarch64-apple-darwin
             os: macos-15
             archive: tar.gz
             libc: ""
+            v8_archive: librusty_v8_release_aarch64-apple-darwin.a.gz
+            v8_sha256: f122dc10a7007ed2f7473c3f99abef18d728f78b12bbc110ebf3254bd5d21985
+            v8_binding: src_binding_release_aarch64-apple-darwin.rs
+            v8_binding_sha256: 9dc8fb82f9bc3b815396f4a0a59755aa3600192df0602167de801cad2c007506
           - slug: macos-amd64
             target: x86_64-apple-darwin
             os: macos-15
             archive: tar.gz
             libc: ""
+            v8_archive: librusty_v8_release_x86_64-apple-darwin.a.gz
+            v8_sha256: 7df8397d1e516232b0d773368c346f9d1e242bc6819a1304391d3e565708e603
+            v8_binding: src_binding_release_x86_64-apple-darwin.rs
+            v8_binding_sha256: 9dc8fb82f9bc3b815396f4a0a59755aa3600192df0602167de801cad2c007506
           - slug: windows-amd64
             target: x86_64-pc-windows-msvc
             os: windows-2022
             archive: zip
             libc: ""
+            v8_archive: rusty_v8_release_x86_64-pc-windows-msvc.lib.gz
+            v8_sha256: 6eda664328789d105601de0388a136ab603c291a1ae2b77e6be99faae0b71745
+            v8_binding: src_binding_release_x86_64-pc-windows-msvc.rs
+            v8_binding_sha256: ec958ad68647b06165accd18020b589042d79deebd35a729d5f3410ef6b2d320
           - slug: windows-arm64
             target: aarch64-pc-windows-msvc
             os: windows-11-arm
             archive: zip
             libc: ""
+            v8_archive: rusty_v8_release_aarch64-pc-windows-msvc.lib.gz
+            v8_sha256: 3a16e7a71e5dc109ed8717370cb75b5d4867664892fae5ed04dfd09da76c98eb
+            v8_binding: src_binding_release_aarch64-pc-windows-msvc.rs
+            v8_binding_sha256: ec958ad68647b06165accd18020b589042d79deebd35a729d5f3410ef6b2d320
     steps:
       - name: Harden runner
         if: runner.os == 'Linux'
@@ -294,6 +329,55 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # Pin native V8 inputs (H1): download the exact rusty_v8 v158.1.0
+      # .gz archive and src_binding for this lane's target, verify both
+      # SHA-256 digests against the matrix pins, and export them for
+      # build.rs. Runs on the runner host (incl. musl lanes, whose
+      # .v8-pinned/ dir is mounted into the builder at /work).
+      - name: Download and verify pinned rusty_v8 v158.1.0 archive and binding
+        shell: bash
+        env:
+          MATRIX_V8_ARCHIVE: ${{ matrix.v8_archive }}
+          MATRIX_V8_SHA256: ${{ matrix.v8_sha256 }}
+          MATRIX_V8_BINDING: ${{ matrix.v8_binding }}
+          MATRIX_V8_BINDING_SHA256: ${{ matrix.v8_binding_sha256 }}
+        run: |
+          set -euo pipefail
+          pinned_dir="${PWD}/.v8-pinned"
+          if command -v cygpath >/dev/null 2>&1; then
+            pinned_dir=$(cygpath -m -- "${pinned_dir}")
+          fi
+          mkdir -p "${pinned_dir}"
+          base="https://github.com/denoland/rusty_v8/releases/download/v158.1.0"
+          curl -fsSL --retry 3 --retry-delay 2 -o "${pinned_dir}/${MATRIX_V8_ARCHIVE}" "${base}/${MATRIX_V8_ARCHIVE}"
+          curl -fsSL --retry 3 --retry-delay 2 -o "${pinned_dir}/${MATRIX_V8_BINDING}" "${base}/${MATRIX_V8_BINDING}"
+          sha256_of() {
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$1" | awk '{print $1}'
+            elif command -v shasum >/dev/null 2>&1; then
+              shasum -a 256 "$1" | awk '{print $1}'
+            else
+              echo "ERROR: no sha256sum/shasum available to verify pinned V8 inputs" >&2
+              return 1
+            fi
+          }
+          actual_archive=$(sha256_of "${pinned_dir}/${MATRIX_V8_ARCHIVE}")
+          if [ "${actual_archive}" != "${MATRIX_V8_SHA256}" ]; then
+            echo "::error title=rusty_v8 archive SHA-256 mismatch::expected ${MATRIX_V8_SHA256}, got ${actual_archive} for ${MATRIX_V8_ARCHIVE}"
+            exit 1
+          fi
+          actual_binding=$(sha256_of "${pinned_dir}/${MATRIX_V8_BINDING}")
+          if [ "${actual_binding}" != "${MATRIX_V8_BINDING_SHA256}" ]; then
+            echo "::error title=rusty_v8 src_binding SHA-256 mismatch::expected ${MATRIX_V8_BINDING_SHA256}, got ${actual_binding} for ${MATRIX_V8_BINDING}"
+            exit 1
+          fi
+          echo "verified pinned rusty_v8 inputs: ${MATRIX_V8_ARCHIVE} (${actual_archive}), ${MATRIX_V8_BINDING} (${actual_binding})"
+          {
+            echo "RUSTY_V8_ARCHIVE_SHA256=${MATRIX_V8_SHA256}"
+            echo "RUSTY_V8_ARCHIVE=${pinned_dir}"
+            echo "RUSTY_V8_SRC_BINDING_PATH=${pinned_dir}/${MATRIX_V8_BINDING}"
+          } >> "${GITHUB_ENV}"
 
       - name: Install pinned Rust toolchain and target
         if: matrix.libc != 'musl'
@@ -381,6 +465,7 @@ jobs:
         env:
           MATRIX_SLUG: ${{ matrix.slug }}
           MATRIX_TARGET: ${{ matrix.target }}
+          MATRIX_V8_BINDING: ${{ matrix.v8_binding }}
         run: |
           set -euo pipefail
           mkdir -p .musl-home .musl-cargo
@@ -390,6 +475,9 @@ jobs:
             -e HOME=/work/.musl-home \
             -e CARGO_HOME=/work/.musl-cargo \
             -e MATRIX_TARGET \
+            -e RUSTY_V8_ARCHIVE_SHA256 \
+            -e RUSTY_V8_ARCHIVE=/work/.v8-pinned \
+            -e RUSTY_V8_SRC_BINDING_PATH="/work/.v8-pinned/${MATRIX_V8_BINDING}" \
             -e RUSTFLAGS="-C target-feature=-crt-static" \
             vaeljs-musl-builder:local sh -eu -c '
               fetch_ok=0
@@ -1151,6 +1239,19 @@ jobs:
             --draft \
             --verify-tag \
             "${prerelease_args[@]}"
+
+          # Verify the UPLOADED assets on the still-draft release BEFORE
+          # promotion: exact count and names via the API. A mismatch
+          # leaves an unpublished draft that can be inspected/fixed,
+          # never a promoted immutable release with wrong assets.
+          mapfile -t expected_names < <(printf '%s\n' "${assets[@]}" | xargs -n1 basename | LC_ALL=C sort)
+          mapfile -t draft_names < <(gh release view "${tag}" --json assets --jq '.assets[].name' | LC_ALL=C sort)
+          if [ "${#draft_names[@]}" -ne 34 ] || ! diff <(printf '%s\n' "${expected_names[@]}") <(printf '%s\n' "${draft_names[@]}") >/dev/null; then
+            echo "ERROR: draft release assets on '${tag}' do not match the expected 34 names; refusing to promote" >&2
+            diff <(printf '%s\n' "${expected_names[@]}") <(printf '%s\n' "${draft_names[@]}") >&2 || true
+            exit 1
+          fi
+          echo "draft asset verification passed: ${#draft_names[@]} expected assets present on draft '${tag}'"
 
           gh release edit "${tag}" --draft=false
 

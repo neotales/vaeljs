@@ -57,6 +57,11 @@ $MaxArchiveBytes = 209715200
 $MaxEntries = 2000
 # 256 MiB. Declared zip sizes and bytes written to disk share this cap.
 $MaxExtractedBytes = 268435456
+# Overall wall-clock deadline for one download (redirect hops + body stream
+# copy), enforced with a Stopwatch in Save-HttpsFile. Per-read inactivity
+# timeouts alone would let a slow-drip response hold the installer open
+# indefinitely. 300s matches the Bash installer's default max_time.
+$MaxDownloadSeconds = 300
 $OnWindows = $false
 $script:IwrSslProtocol = $null
 
@@ -205,6 +210,19 @@ function Resolve-HttpsRedirect {
   return $resolved
 }
 
+# Throw when $Watch has run past $MaxSeconds. Called at every redirect hop
+# and after every body read, so the deadline bounds the WHOLE download, not
+# just individual reads.
+function Assert-DownloadWithinDeadline {
+  param(
+    [Parameter(Mandatory = $true)][System.Diagnostics.Stopwatch]$Watch,
+    [Parameter(Mandatory = $true)][long]$MaxSeconds
+  )
+  if ($Watch.Elapsed.TotalSeconds -gt $MaxSeconds) {
+    throw 'download exceeded the overall time limit'
+  }
+}
+
 function Save-HttpsFile {
   param(
     [Parameter(Mandatory = $true)][string]$Url,
@@ -240,8 +258,10 @@ function Save-HttpsFile {
   Enable-Tls12
   $current = $uri
   $hops = 0
+  $downloadWatch = [System.Diagnostics.Stopwatch]::StartNew()
   try {
     while ($true) {
+      Assert-DownloadWithinDeadline -Watch $downloadWatch -MaxSeconds $MaxDownloadSeconds
       $request = [Net.HttpWebRequest]::Create($current)
       $request.AllowAutoRedirect = $false
       $request.Method = 'GET'
@@ -269,6 +289,7 @@ function Save-HttpsFile {
           while ($true) {
             $read = $input.Read($buffer, 0, $buffer.Length)
             if ($read -le 0) { break }
+            Assert-DownloadWithinDeadline -Watch $downloadWatch -MaxSeconds $MaxDownloadSeconds
             $total += $read
             if ($total -gt $MaxBytes) {
               throw 'download size is outside the allowed range'
@@ -613,6 +634,68 @@ function Resolve-InstallDirs {
   return @{ BinDir = $fullBin; DataDir = $fullData }
 }
 
+# Resolve a path through existing symlink/reparse components to its
+# physical target, so an alias (e.g. a symlinked TMPDIR pointing at
+# XDG_BIN_HOME, or a junction) compares equal to the directory it really
+# is. Non-existing trailing components are appended lexically. Relative
+# link targets resolve against the link's parent. A link whose target
+# cannot be read, or a link loop, fails closed (throws) instead of
+# silently comparing lexical paths. Bounded at 40 substitutions.
+function Resolve-PhysicalPath {
+  param([Parameter(Mandatory = $true)][string]$Path)
+  $full = [IO.Path]::GetFullPath($Path)
+  $sep = [IO.Path]::DirectorySeparatorChar
+  for ($iter = 0; $iter -lt 40; $iter++) {
+    $root = [IO.Path]::GetPathRoot($full)
+    $rest = $full.Substring($root.Length)
+    $parts = @($rest.Split(@($sep, [IO.Path]::AltDirectorySeparatorChar), [StringSplitOptions]::RemoveEmptyEntries))
+    $current = $root
+    $resolved = $true
+    for ($i = 0; $i -lt $parts.Count; $i++) {
+      $candidate = Join-Path $current $parts[$i]
+      if (-not (Test-Path -LiteralPath $candidate)) {
+        # Remainder does not exist yet: keep it lexical under the
+        # already-resolved prefix; nothing further can be a link.
+        $tail = @($parts[$i..($parts.Count - 1)])
+        return [IO.Path]::GetFullPath((Join-Path $current ($tail -join [string]$sep)))
+      }
+      $item = Get-Item -LiteralPath $candidate -Force
+      $isReparse = (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
+      if (-not $isReparse) {
+        $current = $candidate
+        continue
+      }
+      $target = $null
+      foreach ($propName in @('Target', 'LinkTarget')) {
+        $prop = $item.PSObject.Properties[$propName]
+        if ($null -ne $prop -and -not [string]::IsNullOrEmpty([string]$prop.Value)) {
+          $target = [string](@($prop.Value)[0])
+          break
+        }
+      }
+      if ([string]::IsNullOrEmpty($target)) {
+        throw "cannot resolve link target for $candidate"
+      }
+      if (-not [IO.Path]::IsPathRooted($target)) {
+        $target = Join-Path (Split-Path -Parent $candidate) $target
+      }
+      $tailParts = @()
+      if ($i + 1 -lt $parts.Count) {
+        $tailParts = @($parts[($i + 1)..($parts.Count - 1)])
+      }
+      if ($tailParts.Count -gt 0) {
+        $full = [IO.Path]::GetFullPath((Join-Path $target ($tailParts -join [string]$sep)))
+      } else {
+        $full = [IO.Path]::GetFullPath($target)
+      }
+      $resolved = $false
+      break
+    }
+    if ($resolved) { return [IO.Path]::GetFullPath($full) }
+  }
+  throw "too many link levels resolving path: $Path"
+}
+
 function Test-PathOverlap {
   param(
     [Parameter(Mandatory = $true)][string]$A,
@@ -620,8 +703,10 @@ function Test-PathOverlap {
   )
   $comparison = [StringComparison]::Ordinal
   try { if (Test-OnWindows) { $comparison = [StringComparison]::OrdinalIgnoreCase } } catch { }
-  $aFull = [IO.Path]::GetFullPath($A).TrimEnd('\', '/')
-  $bFull = [IO.Path]::GetFullPath($B).TrimEnd('\', '/')
+  # Physical (symlink-resolved) comparison, not lexical GetFullPath only:
+  # a symlinked scratch alias of the bin dir must overlap its target.
+  $aFull = (Resolve-PhysicalPath -Path $A).TrimEnd('\', '/')
+  $bFull = (Resolve-PhysicalPath -Path $B).TrimEnd('\', '/')
   if ([string]::Equals($aFull, $bFull, $comparison)) { return $true }
   $aPrefix = $aFull + [IO.Path]::DirectorySeparatorChar
   $bPrefix = $bFull + [IO.Path]::DirectorySeparatorChar
@@ -1192,13 +1277,18 @@ function Expand-VerifiedZip {
     # Pass 1: validate EVERY entry up front (allowlist, traversal, symlink/
     # reparse external attributes, declared sizes, required members) before
     # writing a single file.
+    $destByKey = @{}
+    $fileKeys = @{}
+    $destComparison = [StringComparison]::Ordinal
+    try { if (Test-OnWindows) { $destComparison = [StringComparison]::OrdinalIgnoreCase } } catch { }
+    $destSep = [IO.Path]::DirectorySeparatorChar
     foreach ($entry in $zip.Entries) {
       $count++
       if ($count -gt $MaxEntries -or $entry.FullName.Length -gt 256) {
         throw 'refusing zip: too many entries or an overlong name'
       }
       Test-ExpectedZipEntry -EntryName $entry.FullName -BinName $BinName
-      [void](Get-SafeExtractPath -ExtractRoot $ExtractDir -EntryName $entry.FullName)
+      $entryDest = Get-SafeExtractPath -ExtractRoot $ExtractDir -EntryName $entry.FullName
       $external = [int64]$entry.ExternalAttributes
       $unixMode = ($external -shr 16) -band 0xFFFF
       $isSymlinkMode = (($unixMode -band 0xF000) -eq 0xA000)
@@ -1215,6 +1305,36 @@ function Expand-VerifiedZip {
         $total += [int64]$entry.Length
         if ($total -gt $MaxExtractedBytes) { throw 'zip expands beyond the size limit' }
       }
+      # Duplicate destinations and file/directory collisions are rejected
+      # up front, before any file is written: a second entry must never
+      # overwrite or pass through an earlier entry's destination. Explicit
+      # directory entries that merely contain earlier files (e.g. "types/"
+      # after "types/index.d.ts") stay legal; a FILE used as a path
+      # component, or a file that is an ancestor of another entry, is not.
+      $destKey = $entryDest
+      if ($destComparison -eq [StringComparison]::OrdinalIgnoreCase) { $destKey = $entryDest.ToLowerInvariant() }
+      if ($destByKey.ContainsKey($destKey)) {
+        throw 'refusing zip: duplicate destination path'
+      }
+      $ancestor = $entryDest
+      while (($sepIdx = $ancestor.LastIndexOf([string]$destSep)) -gt 0) {
+        $ancestor = $ancestor.Substring(0, $sepIdx)
+        $ancestorKey = $ancestor
+        if ($destComparison -eq [StringComparison]::OrdinalIgnoreCase) { $ancestorKey = $ancestor.ToLowerInvariant() }
+        if ($fileKeys.ContainsKey($ancestorKey)) {
+          throw 'refusing zip: file/directory destination collision'
+        }
+      }
+      if (-not $isDir) {
+        $destPrefix = $entryDest + [string]$destSep
+        foreach ($seenDest in @($destByKey.Values)) {
+          if ($seenDest.StartsWith($destPrefix, $destComparison)) {
+            throw 'refusing zip: file/directory destination collision'
+          }
+        }
+      }
+      $destByKey[$destKey] = $entryDest
+      if (-not $isDir) { $fileKeys[$destKey] = $true }
       if ($normalized -eq ($BinName + '.exe')) { $sawBin = 1 }
       elseif ($normalized -eq 'LICENSE.md') { $sawLicense = 1 }
       elseif ($normalized -eq 'types' -or $normalized.StartsWith('types/')) { $sawTypes = 1 }
