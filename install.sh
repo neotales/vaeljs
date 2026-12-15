@@ -112,10 +112,14 @@ Environment:
   XDG_BIN_HOME              Shared user bin directory (see precedence above)
   XDG_DATA_HOME             Base for supporting files (<XDG_DATA_HOME>/vaeljs)
   VAEL_NO_MODIFY_PATH=1     Same as --no-modify-path
+  VAEL_ALLOW_ROOT_INSTALL=1 Allow installing as root (id -u = 0) into a
+                            non-root-owned bin/data directory
 
 Linux archives are named linux-<arch>-glibc or linux-<arch>-musl (auto-detected
 from ldd / /lib/ld-musl-*.so.1). Tags <= v0.0.0-alpha.18 used the legacy
-linux-<arch> slug; pinning such a tag falls back to it automatically.
+glibc-only linux-<arch> slug; pinning such a tag on glibc falls back to it
+only when the suffixed archive is absent from SHA256SUMS.txt. Musl hosts
+never use the legacy slug: musl binaries require v0.0.0-alpha.19 or later.
 
 Examples:
   curl -fsSL https://vaeljs.com/install.sh | bash
@@ -192,45 +196,135 @@ assert_https_url() {
   esac
 }
 
+# Resolve a redirect Location against the current URL. Prints the absolute
+# URL, or returns 1 unless the result is https://. Relative references are
+# resolved against the current https:// origin. The host allowlist is only
+# applied to the initial URL (assert_https_url); redirect targets (for
+# example GitHub release-asset CDNs) are constrained to HTTPS here, exactly
+# like curl --proto-redir '=https'.
+resolve_https_redirect() {
+  local current="$1" loc="$2" origin rest path dir
+  loc=$(printf '%s' "${loc}" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+  [[ -n "${loc}" ]] || return 1
+  case "${loc}" in
+    https://*) printf '%s' "${loc}"; return 0 ;;
+  esac
+  rest="${loc}"
+  case "${rest}" in
+    *://*) return 1 ;;
+  esac
+  # A leading scheme (token ':') that is not https:// is not a relative path.
+  case "${loc}" in
+    [A-Za-z]*:*)
+      case "${loc%%:*}" in
+        *[!A-Za-z0-9+.-]*) ;;
+        *) return 1 ;;
+      esac
+      ;;
+  esac
+  rest="${current#https://}"
+  origin="https://${rest%%/*}"
+  case "${loc}" in
+    //*) printf 'https:%s' "${loc}"; return 0 ;;
+    /*) printf '%s%s' "${origin}" "${loc}"; return 0 ;;
+  esac
+  path="/${current#https://}"
+  path="${path%%\?*}"
+  path="${path%%#*}"
+  dir="${path%/*}/"
+  printf '%s%s%s' "${origin}" "${dir}" "${loc}"
+}
+
+# GNU wget fallback with a bounded manual redirect loop. wget's own redirect
+# following does not apply --https-only to redirects, so auto-redirects are
+# disabled (--max-redirect=0); each hop's headers are fetched with --spider
+# first and every Location is validated as https before the next request.
+# If response headers cannot be fetched/parsed (e.g. a wget without
+# --spider/--server-response, such as BusyBox wget), the download fails
+# cleanly instead of following redirects blindly. curl remains preferred.
+wget_manual_download() {
+  local url="$1"
+  local dest="$2"
+  local max_bytes="$3"
+  local max_time="$4"
+  local hop=0 headers line status="" location="" code="" rest
+  local cap wget_status head_status had_errexit
+  local -a pipe_status=()
+  command -v head >/dev/null 2>&1 || die "head is required to cap wget downloads"
+  while true; do
+    case "${url}" in
+      https://*) ;;
+      *) return 1 ;;
+    esac
+    headers=$(wget --spider --max-redirect=0 --server-response --timeout="${max_time}" "${url}" 2>&1 >/dev/null) || true
+    status=""
+    location=""
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      line=${line%$'\r'}
+      case "${line}" in
+        HTTP/*) status="${line}" ;;
+        [Ll]ocation:*) location="${line#*:}" ;;
+      esac
+    done <<< "${headers}"
+    [[ -n "${status}" ]] || return 1
+    rest="${status#* }"
+    code="${rest%% *}"
+    if [[ "${code}" =~ ^3[0-9][0-9]$ ]]; then
+      [[ "${hop}" -lt 5 ]] || return 1
+      url=$(resolve_https_redirect "${url}" "${location}") || return 1
+      hop=$((hop + 1))
+      continue
+    fi
+    [[ "${code}" == "200" ]] || return 1
+    break
+  done
+  # Final body fetch: no redirects are followed at all (--max-redirect=0).
+  # wget has no --max-filesize, so cap the body in the pipe: head -c closes
+  # after max_bytes+1 and wget stops on SIGPIPE instead of writing an
+  # unbounded file. pipefail would treat that SIGPIPE (141) as failure even
+  # when the cap worked, so read PIPESTATUS in one assignment. A short body
+  # is wget 0 and head 0; anything else, including a body over the cap, is
+  # rejected below.
+  cap=$((max_bytes + 1))
+  had_errexit=0
+  case $- in
+    *e*) had_errexit=1 ;;
+  esac
+  set +e
+  wget --https-only --secure-protocol=TLSv1_2 --timeout="${max_time}" \
+    --max-redirect=0 -qO- "${url}" | head -c "${cap}" > "${dest}"
+  pipe_status=("${PIPESTATUS[@]}")
+  if [[ "${had_errexit}" -eq 1 ]]; then
+    set -e
+  fi
+  wget_status="${pipe_status[0]:-1}"
+  head_status="${pipe_status[1]:-1}"
+  if [[ "${wget_status}" -ne 0 || "${head_status}" -ne 0 ]]; then
+    rm -f -- "${dest}"
+    return 1
+  fi
+  return 0
+}
+
 download() {
   local url="$1"
   local dest="$2"
   local max_bytes="$3"
   local max_time="${4:-300}"
-  local size cap wget_status head_status had_errexit
-  local -a pipe_status=()
+  local size
   rm -f -- "${dest}"
   assert_https_url "${url}" || return 1
   if command -v curl >/dev/null 2>&1; then
-    if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 1 \
+    # -q first: ignore any user ~/.curlrc (e.g. one disabling certificate
+    # checks); the explicit --proto/--proto-redir/TLS flags then apply.
+    if ! curl -q -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --retry-delay 1 \
       --max-time "${max_time}" --max-redirs 5 --max-filesize "${max_bytes}" \
       -o "${dest}" "${url}"; then
       rm -f -- "${dest}"
       return 1
     fi
   elif command -v wget >/dev/null 2>&1; then
-    # curl is absent. wget has no --max-filesize, so cap the body in the
-    # pipe: head -c closes after max_bytes+1 and wget stops on SIGPIPE
-    # instead of writing an unbounded file. pipefail would treat that
-    # SIGPIPE (141) as failure even when the cap worked, so read PIPESTATUS
-    # in one assignment. A short body is wget 0 and head 0; anything else,
-    # including a body over the cap, is rejected below.
-    command -v head >/dev/null 2>&1 || die "head is required to cap wget downloads"
-    cap=$((max_bytes + 1))
-    had_errexit=0
-    case $- in
-      *e*) had_errexit=1 ;;
-    esac
-    set +e
-    wget --https-only --secure-protocol=TLSv1_2 --timeout="${max_time}" \
-      --max-redirect=5 -qO- "${url}" | head -c "${cap}" > "${dest}"
-    pipe_status=("${PIPESTATUS[@]}")
-    if [[ "${had_errexit}" -eq 1 ]]; then
-      set -e
-    fi
-    wget_status="${pipe_status[0]:-1}"
-    head_status="${pipe_status[1]:-1}"
-    if [[ "${wget_status}" -ne 0 || "${head_status}" -ne 0 ]]; then
+    if ! wget_manual_download "${url}" "${dest}" "${max_bytes}" "${max_time}"; then
       rm -f -- "${dest}"
       return 1
     fi
@@ -331,6 +425,9 @@ lookup_hash() {
         count=$((count + 1))
         expected=$(printf '%s' "${BASH_REMATCH[1]}" | tr 'A-F' 'a-f')
       fi
+    else
+      printf '%s\n' 'SHA256SUMS.txt contains a malformed line' >&2
+      return 1
     fi
   done < "${sums_file}"
   if [[ "${count}" -ne 1 ]]; then
@@ -338,6 +435,37 @@ lookup_hash() {
     return 1
   fi
   printf '%s\n' "${expected}"
+}
+
+# Count well-formed checksum entries for a name. Prints the count.
+# Returns 1 (no count printed) when the manifest itself is invalid
+# (unexpected size, NUL, or a malformed non-empty line), so callers only
+# fall back to a legacy slug when the preferred slug is *genuinely absent*
+# from a valid manifest — never on a duplicate or malformed manifest.
+lookup_hash_count() {
+  local sums_file="$1"
+  local archive_name="$2"
+  local line name count=0 size
+  local re='^([0-9a-fA-F]{64})  ([^[:space:]]+)$'
+  size=$(wc -c < "${sums_file}" | tr -d '[:space:]')
+  if [[ ! "${size}" =~ ^[0-9]+$ ]] || [[ "${size}" -lt 1 ]] || [[ "${size}" -gt ${MAX_SUMS_BYTES} ]]; then
+    return 1
+  fi
+  if ! cmp -s "${sums_file}" <(tr -d '\000' < "${sums_file}"); then
+    return 1
+  fi
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line=${line%$'\r'}
+    [[ -z "${line}" ]] && continue
+    if [[ ! "${line}" =~ ${re} ]]; then
+      return 1
+    fi
+    name="${BASH_REMATCH[2]}"
+    if [[ "${name}" == "${archive_name}" ]]; then
+      count=$((count + 1))
+    fi
+  done < "${sums_file}"
+  printf '%s\n' "${count}"
 }
 
 verify_sha256() {
@@ -404,6 +532,11 @@ detect_libc_linux() {
 }
 
 # Tags up to v0.0.0-alpha.18 shipped linux-<arch> without a libc suffix.
+# Overflow-free and octal-safe: strip leading zeros (so "018" is decimal 18,
+# never octal), then decide by digit count ("18" is the largest legacy
+# value, so any 3+ digit canonical suffix is newer) and a string compare
+# for the two-digit case. No Bash arithmetic on the raw suffix, so an
+# oversized suffix (e.g. alpha.99999999999999999999) cannot wrap.
 version_uses_legacy_linux_slug() {
   local v="$1" n
   case "${v}" in
@@ -414,7 +547,17 @@ version_uses_legacy_linux_slug() {
   case "${n}" in
     ''|*[!0-9]*) return 1 ;;
   esac
-  [[ "${n}" -le 18 ]]
+  n="${n#"${n%%[!0]*}"}"
+  [[ -n "${n}" ]] || n="0"
+  case "${#n}" in
+    1) return 0 ;;
+    2)
+      [[ "${n}" == "18" ]] && return 0
+      [[ "${n}" < "18" ]]
+      return $?
+      ;;
+    *) return 1 ;;
+  esac
 }
 
 legacy_target_for() {
@@ -1160,18 +1303,100 @@ assert_inside() {
   esac
 }
 
+# Refuse if any existing component of $1 (each ancestor, and $1 itself when
+# it exists) is a symlink. Components that do not exist yet cannot be links.
+# Bash 3.2 compatible: no mapfile/readarray.
+assert_no_symlink_components() {
+  local target="$1"
+  local cur="" part rest
+  case "${target}" in
+    /*) cur="" ;;
+    *) target="${PWD}/${target}" ;;
+  esac
+  rest="${target#/}"
+  while [[ -n "${rest}" ]]; do
+    case "${rest}" in
+      */*) part="${rest%%/*}"; rest="${rest#*/}" ;;
+      *) part="${rest}"; rest="" ;;
+    esac
+    [[ -n "${part}" ]] || continue
+    cur="${cur}/${part}"
+    if [[ -L "${cur}" ]]; then
+      printf 'refusing symlinked path component: %s\n' "${cur}" >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
+# Canonical form for overlap checks: resolve the longest existing prefix
+# with pwd -P, then re-append the non-existing remainder lexically.
+canonical_prefix() {
+  local p="$1" prefix suffix resolved
+  prefix="${p}"
+  suffix=""
+  while [[ ! -e "${prefix}" && "${prefix}" != "/" && -n "${prefix}" ]]; do
+    suffix="/${prefix##*/}${suffix}"
+    prefix="${prefix%/*}"
+    [[ -n "${prefix}" ]] || prefix="/"
+  done
+  if [[ -e "${prefix}" ]]; then
+    resolved=$(cd -- "${prefix}" 2>/dev/null && pwd -P) || return 1
+  else
+    resolved="${prefix}"
+  fi
+  printf '%s%s' "${resolved}" "${suffix}"
+}
+
+# True (rc 0) when two canonical paths overlap: equal, or one inside the other.
+paths_overlap() {
+  local a="$1" b="$2"
+  case "${a}" in
+    "${b}"|"${b}/"*) return 0 ;;
+  esac
+  case "${b}" in
+    "${a}/"*) return 0 ;;
+  esac
+  return 1
+}
+
+# Refuse elevated installs into a tree the effective user does not own:
+# running as root (id -u = 0) into a non-root-owned bin/data directory is
+# refused unless VAEL_ALLOW_ROOT_INSTALL=1 explicitly overrides. Ownership
+# is read from the nearest existing ancestor of $1 (checked before mkdir).
+assert_root_install_allowed() {
+  local dir="$1" ancestor owner uid
+  uid=$(id -u 2>/dev/null || printf '')
+  [[ "${uid}" == "0" ]] || return 0
+  [[ "${VAEL_ALLOW_ROOT_INSTALL:-}" == "1" ]] && return 0
+  ancestor="${dir}"
+  while [[ ! -e "${ancestor}" && "${ancestor}" != "/" && -n "${ancestor}" ]]; do
+    ancestor="${ancestor%/*}"
+    [[ -n "${ancestor}" ]] || ancestor="/"
+  done
+  owner=$(stat -c '%u' -- "${ancestor}" 2>/dev/null) || owner=$(stat -f '%u' -- "${ancestor}" 2>/dev/null) || owner=""
+  [[ "${owner}" == "0" ]] && return 0
+  printf 'refusing to install as root into non-root-owned directory: %s (set VAEL_ALLOW_ROOT_INSTALL=1 to override)\n' "${dir}" >&2
+  return 1
+}
+
 atomic_install() {
   local src="$1"
   local dest="$2"
   local mode="$3"
-  local tmp="${dest}.new.$$"
+  local tmp
+  # Unpredictable staging name in the target directory (mktemp), never a
+  # predictable "${dest}.new.$$" another local user could pre-plant.
+  tmp=$(mktemp "${dest}.new.XXXXXX") || return 1
   PARTIAL_FILES+=("${tmp}")
   if [[ -L "${dest}" ]]; then
-    rm -f -- "${dest}"
+    printf 'refusing to replace a symlink: %s\n' "${dest}" >&2
+    return 1
   elif [[ -e "${dest}" && ! -f "${dest}" ]]; then
     printf 'refusing to replace non-file: %s\n' "${dest}" >&2
     return 1
   fi
+  assert_no_symlink_components "$(dirname -- "${dest}")" || return 1
   if command -v install >/dev/null 2>&1; then
     command install -m "${mode}" "${src}" "${tmp}" || return 1
   else
@@ -1218,8 +1443,14 @@ install_types() {
   local src="$1"
   local dest="$2"
   [[ -d "${src}" && ! -L "${src}" ]] || return 1
+  # Every existing component of the destination (including data_dir/types
+  # and the per-binary types dir itself) must be link-free before the
+  # recursive removal/copy below. A symlinked types/ parent would otherwise
+  # redirect the rm -rf/cp outside the selected data tree.
+  assert_no_symlink_components "${dest}" || return 1
   if [[ -L "${dest}" ]]; then
-    rm -f -- "${dest}"
+    printf 'refusing symlinked types destination: %s\n' "${dest}" >&2
+    return 1
   elif [[ -d "${dest}" ]]; then
     rm -rf -- "${dest}"
   elif [[ -e "${dest}" ]]; then
@@ -1238,17 +1469,25 @@ install_one() {
   local archive_path="${TMP_DIR}/${archive_name}"
   local extract_dir="${TMP_DIR}/extract-${bin}"
   local list="${TMP_DIR}/list-${bin}.txt"
-  local expected src exe dest_types bin_file legacy_target=""
+  local expected src exe dest_types bin_file legacy_target="" preferred_count=""
   local url="${RELEASE_BASE}/${VERSION}/${archive_name}"
 
   bin_file="${bin}${BIN_SUFFIX}"
   # Resolve the checksum before downloading so a legacy-slug pin
   # (<= v0.0.0-alpha.18) falls back cleanly, and nothing is fetched blind.
+  # Legacy linux-<arch> archives are glibc-only: NEVER fall back to them on
+  # musl. Fallback happens only when the preferred slug is genuinely absent
+  # (count 0) from a valid manifest — never on duplicates/malformed entries.
   if ! expected=$(lookup_hash "${TMP_DIR}/SHA256SUMS.txt" "${archive_name}" 2>/dev/null); then
     expected=""
+    if [[ "${OS_SLUG}" == "linux" && "${TARGET}" == *-musl ]]; then
+      die "no musl archive (${archive_name}) in SHA256SUMS.txt for ${VERSION}; musl binaries require v0.0.0-alpha.19 or later (or pass --libc glibc on a glibc host)"
+    fi
     if [[ "${OS_SLUG}" == "linux" ]] && version_uses_legacy_linux_slug "${VERSION}"; then
       legacy_target=$(legacy_target_for "${TARGET}") || legacy_target=""
       if [[ -n "${legacy_target}" ]]; then
+        preferred_count=$(lookup_hash_count "${TMP_DIR}/SHA256SUMS.txt" "${archive_name}") || die "checksum manifest rejected for ${archive_name}"
+        [[ "${preferred_count}" == "0" ]] || die "checksum entry rejected for ${archive_name}"
         archive_name="${bin}-${VERSION}-${legacy_target}.${ARCHIVE_EXT}"
         archive_path="${TMP_DIR}/${archive_name}"
         url="${RELEASE_BASE}/${VERSION}/${archive_name}"
@@ -1279,6 +1518,11 @@ install_one() {
   [[ -f "${extract_dir}/LICENSE.md" && ! -L "${extract_dir}/LICENSE.md" ]] || die "LICENSE.md is missing"
   [[ -d "${extract_dir}/types" && ! -L "${extract_dir}/types" ]] || die "types/ is missing"
 
+  # Reject symlinked ancestors inside/at the selected dirs (notably a
+  # pre-planted ${DATA_DIR}/types link) before any mkdir/rm/cp follows them.
+  assert_no_symlink_components "${BIN_DIR}" || die "refusing symlinked bin dir: ${BIN_DIR}"
+  assert_no_symlink_components "${DATA_DIR}" || die "refusing symlinked data dir: ${DATA_DIR}"
+  assert_no_symlink_components "${DATA_DIR}/types" || die "refusing symlinked types path: ${DATA_DIR}/types"
   mkdir -p -- "${BIN_DIR}" "${DATA_DIR}/types"
   exe="${BIN_DIR}/${bin_file}"
   atomic_install "${src}" "${exe}" 0755 || die "failed to install ${exe}"
@@ -1456,7 +1700,7 @@ windows_unix_path() {
 # Sets BIN_DIR and DATA_DIR. $1 = 1 to create/resolve real dirs (install),
 # 0 for print-only resolution (--check: no mkdir, no canonicalisation).
 resolve_install_dirs() {
-  local create="${1:-1}" resolved_dir resolved_data local_app
+  local create="${1:-1}" resolved_dir resolved_data local_app tmp_canon bin_canon data_canon
   # Binary directory: explicit > XDG_BIN_HOME > platform default.
   if [[ -n "${INSTALL_DIR}" ]]; then
     BIN_DIR="${INSTALL_DIR}"
@@ -1499,6 +1743,12 @@ resolve_install_dirs() {
     *$'\n'*|*$'\r'*) die "data dir contains control characters" ;;
   esac
   if [[ "${create}" -eq 1 ]]; then
+    # Before mkdir follows anything: no symlinked existing components in
+    # either selected dir, and no elevated install into a user-owned tree.
+    assert_no_symlink_components "${BIN_DIR}" || die "refusing symlinked bin dir: ${BIN_DIR}"
+    assert_no_symlink_components "${DATA_DIR}" || die "refusing symlinked data dir: ${DATA_DIR}"
+    assert_root_install_allowed "${BIN_DIR}" || die "refusing elevated install into ${BIN_DIR}"
+    assert_root_install_allowed "${DATA_DIR}" || die "refusing elevated install into ${DATA_DIR}"
     mkdir -p -- "${BIN_DIR}" "${DATA_DIR}" || die "cannot create bin/data directories"
     resolved_dir=$(cd -- "${BIN_DIR}" && pwd -P) || die "cannot resolve bin dir"
     BIN_DIR="${resolved_dir}"
@@ -1509,36 +1759,52 @@ resolve_install_dirs() {
     die "refusing to install into /"
   fi
   if [[ -n "${TMP_DIR}" ]]; then
-    case "${BIN_DIR}" in
-      "${TMP_DIR}"|"${TMP_DIR}"/*) die "bin dir must not be inside the temporary directory" ;;
-    esac
-    case "${DATA_DIR}" in
-      "${TMP_DIR}"|"${TMP_DIR}"/*) die "data dir must not be inside the temporary directory" ;;
-    esac
+    tmp_canon=$(canonical_prefix "${TMP_DIR}") || die "cannot resolve temporary directory"
+    bin_canon=$(canonical_prefix "${BIN_DIR}") || die "cannot resolve bin dir"
+    data_canon=$(canonical_prefix "${DATA_DIR}") || die "cannot resolve data dir"
+    if paths_overlap "${bin_canon}" "${tmp_canon}"; then
+      die "scratch dir overlaps bin dir (bin_dir=${BIN_DIR}, scratch=${TMP_DIR}); TMPDIR must not point into/alias the install dirs"
+    fi
+    if paths_overlap "${data_canon}" "${tmp_canon}"; then
+      die "scratch dir overlaps data dir (data_dir=${DATA_DIR}, scratch=${TMP_DIR}); TMPDIR must not point into/alias the install dirs"
+    fi
   fi
 }
 
 print_check() {
-  local display_version b archive_name
+  local display_version b archive_name check_target="${TARGET}" legacy_note=""
   if [[ -n "${VERSION}" ]]; then
     display_version=$(normalize_version "${VERSION}") || die "invalid version tag"
   else
     display_version="<latest>"
   fi
   resolve_install_dirs 0
+  # Offline legacy handling: tags <= v0.0.0-alpha.18 shipped the unsuffixed
+  # linux-<arch> slug (glibc-only). Print the archive that would actually
+  # be installed (manifest-dependent fallback) without any network access.
+  if [[ "${OS_SLUG}" == "linux" && "${display_version}" != "<latest>" ]] && version_uses_legacy_linux_slug "${display_version}"; then
+    check_target=$(legacy_target_for "${TARGET}") || check_target="${TARGET}"
+    legacy_note="legacy glibc naming for tags <= v0.0.0-alpha.18 (${check_target} without a libc suffix); install falls back to this slug only if the suffixed archive is absent from SHA256SUMS.txt"
+  fi
   printf 'target: %s\n' "${TARGET}"
   printf 'version: %s\n' "${display_version}"
   if [[ "${BIN}" == "all" ]]; then
     for b in vjs vjs-lite; do
-      archive_name="${b}-${display_version}-${TARGET}.${ARCHIVE_EXT}"
+      archive_name="${b}-${display_version}-${check_target}.${ARCHIVE_EXT}"
       printf 'archive: %s\n' "${archive_name}"
     done
   else
-    archive_name="${BIN}-${display_version}-${TARGET}.${ARCHIVE_EXT}"
+    archive_name="${BIN}-${display_version}-${check_target}.${ARCHIVE_EXT}"
     printf 'archive: %s\n' "${archive_name}"
+  fi
+  if [[ -n "${legacy_note}" ]]; then
+    printf 'archive_note: %s\n' "${legacy_note}"
   fi
   printf 'bin_dir: %s\n' "${BIN_DIR}"
   printf 'data_dir: %s\n' "${DATA_DIR}"
+  if [[ -n "${legacy_note}" && "${TARGET}" == *-musl ]]; then
+    die "musl binaries require v0.0.0-alpha.19 or later: legacy archives (<= v0.0.0-alpha.18) are glibc-only and are never used on musl (or pass --libc glibc on a glibc host)"
+  fi
 }
 
 # Offline checks only: synthetic SHA-256 verification and archive-entry
@@ -1599,6 +1865,15 @@ PY
     [[ ! -e "${TMP_DIR}/evil" ]] || die "self-test: evil entry was extracted"
     printf 'self-test: tar gate rejects ../evil before extract\n'
   fi
+  # Symlinked data-dir ancestor rejection (the types/ parent case): a
+  # symlinked component inside the scratch tree must be refused before
+  # any rm/cp would follow it outside the selected data dir.
+  mkdir -p "${TMP_DIR}/link-target" "${TMP_DIR}/link-parent"
+  ln -s "${TMP_DIR}/link-target" "${TMP_DIR}/link-parent/types"
+  if assert_no_symlink_components "${TMP_DIR}/link-parent/types" 2>/dev/null; then
+    die "self-test: accepted a symlinked types path"
+  fi
+  printf 'self-test: symlinked types ancestor rejected ok\n'
   printf 'self-test: ok (target %s, no network)\n' "${TARGET}"
 }
 
@@ -1619,7 +1894,7 @@ require_tools() {
 }
 
 main() {
-  local bin sums_url
+  local bin sums_url tmp_base_canon bin_base_canon data_base_canon
   parse_args "$@"
   if [[ "${SHOW_HELP}" -eq 1 ]]; then
     usage
@@ -1633,6 +1908,16 @@ main() {
   fi
   if [[ "${SHOW_SELF_TEST}" -eq 1 ]]; then
     require_local_tools
+    # Reject scratch overlap BEFORE creating anything: resolve the install
+    # dirs print-only, then refuse when the effective TMPDIR base overlaps
+    # or aliases bin_dir/data_dir (e.g. TMPDIR == XDG_BIN_HOME).
+    resolve_install_dirs 0
+    tmp_base_canon=$(canonical_prefix "${TMPDIR:-/tmp}") || die "cannot resolve TMPDIR"
+    bin_base_canon=$(canonical_prefix "${BIN_DIR}") || die "cannot resolve bin dir"
+    data_base_canon=$(canonical_prefix "${DATA_DIR}") || die "cannot resolve data dir"
+    if paths_overlap "${tmp_base_canon}" "${bin_base_canon}" || paths_overlap "${tmp_base_canon}" "${data_base_canon}"; then
+      die "self-test scratch overlaps install dirs (TMPDIR=${TMPDIR:-/tmp}, bin_dir=${BIN_DIR}, data_dir=${DATA_DIR}); refusing to run"
+    fi
     TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/vaeljs-install.XXXXXX") || die "mktemp failed"
     chmod 0700 "${TMP_DIR}"
     trap cleanup EXIT

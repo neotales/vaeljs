@@ -278,6 +278,31 @@ def finish(code):
         handle.write(str(written))
     os._exit(code)
 
+# Header (spider) phase of the manual redirect loop: emit a synthetic
+# response status/Location on stderr, like GNU wget --server-response.
+if "--spider" in sys.argv:
+    if "redirect-https" in url:
+        sys.stderr.write("HTTP/1.1 302 Found\r\nLocation: https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/payload-small\r\n\r\n")
+    elif "redirect-http" in url:
+        sys.stderr.write("HTTP/1.1 302 Found\r\nLocation: http://insecure.example/payload\r\n\r\n")
+    elif "redirect-relative" in url:
+        sys.stderr.write("HTTP/1.1 302 Found\r\nLocation: /neotales/vaeljs/releases/download/v0.0.0-alpha.11/payload-small\r\n\r\n")
+    else:
+        sys.stderr.write("HTTP/1.1 200 OK\r\n\r\n")
+    sys.stderr.flush()
+    os._exit(0)
+
+# A body fetch for the downgrade target must never happen; leave a marker.
+if "redirect-http" in url and "insecure.example" in url:
+    marker = os.environ.get("WGET_MARKER", "")
+    if marker:
+        with open(marker, "w") as handle:
+            handle.write("body-fetched\n")
+    sys.stdout.buffer.write(b"evil-payload\n")
+    sys.stdout.buffer.flush()
+    written = 13
+    finish(0)
+
 try:
     if "payload-small" in url:
         data = b"vaeljs-ok-payload\n"
@@ -307,7 +332,7 @@ except Exception as exc:
     finish(1)
 PY
 chmod 0755 "${wget_bin}/wget"
-for tool in wc tr rm head; do
+for tool in wc tr rm head sed; do
   ln -s "$(command -v "${tool}")" "${wget_bin}/${tool}"
 done
 
@@ -384,6 +409,56 @@ if ! run_wget_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-
   fail "wget huge harness failed"
 fi
 
+# Manual redirect loop: HTTPS -> HTTP downgrade must be rejected before any
+# body fetch; HTTPS and relative redirects are followed (bounded hops).
+run_wget_redirect_case() {
+  local url="$1"
+  local expect="$2"
+  local dest="${TMP}/wget-redir-dest"
+  local bytes="${TMP}/wget-redir-bytes"
+  local marker="${TMP}/wget-redir-marker"
+  rm -f -- "${dest}" "${bytes}" "${marker}"
+  (
+    export WGET_BYTES_FILE="${bytes}"
+    export WGET_MARKER="${marker}"
+    export PATH="${wget_bin}"
+    hash -r
+    if download "${url}" "${dest}" 1024 5; then
+      printf '0\n' > "${TMP}/wget-redir-rc"
+    else
+      printf '1\n' > "${TMP}/wget-redir-rc"
+    fi
+  ) || {
+    fail "wget redirect case harness failed"
+    return 0
+  }
+  local rc
+  rc=$(tr -d '[:space:]' < "${TMP}/wget-redir-rc")
+  if [[ "${expect}" == "ok" ]]; then
+    if [[ "${rc}" -ne 0 || ! -f "${dest}" ]]; then
+      fail "wget redirect (${url}) was rejected but should succeed"
+    else
+      ok "wget https redirect followed to a valid payload"
+    fi
+  else
+    if [[ "${rc}" -eq 0 || -f "${dest}" || -e "${marker}" ]]; then
+      fail "wget HTTPS->HTTP redirect was not rejected before body fetch (rc=${rc}, marker=$(test -e "${marker}" && echo present || echo absent))"
+    else
+      ok "wget HTTPS->HTTP redirect rejected before body fetch"
+    fi
+  fi
+}
+
+if ! run_wget_redirect_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/redirect-http" reject; then
+  fail "wget redirect-http harness failed"
+fi
+if ! run_wget_redirect_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/redirect-https" ok; then
+  fail "wget redirect-https harness failed"
+fi
+if ! run_wget_redirect_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.11/redirect-relative" ok; then
+  fail "wget redirect-relative harness failed"
+fi
+
 # --- Shared bin dir, XDG precedence, libc/arch selection, legacy slugs ---
 if [[ "$(normalize_arch_slug x64)" == "amd64" && "$(normalize_arch_slug amd64)" == "amd64" && "$(normalize_arch_slug aarch64)" == "arm64" ]]; then
   ok "install.sh arch normalisation x64/amd64/aarch64"
@@ -447,6 +522,91 @@ if [[ "$(uname -s)" == "Linux" ]]; then
     ok "install.sh --check prints musl archive, bin dir, data dir"
   else
     fail "install.sh --check output unexpected: ${check_out}"
+  fi
+  # Legacy <= alpha.18 --check: glibc prints the actual legacy archive and
+  # note; musl refuses (legacy archives are glibc-only).
+  legacy_glibc_out=$(
+    unset XDG_BIN_HOME XDG_DATA_HOME VAEL_INSTALL_DIR
+    ARCH=amd64 VAEL_LIBC=glibc VAEL_VERSION=v0.0.0-alpha.18 bash "${INSTALL_SH}" --check 2>/dev/null
+  ) && legacy_glibc_rc=0 || legacy_glibc_rc=$?
+  if [[ "${legacy_glibc_rc}" -eq 0 ]] && grep -q 'archive: vjs-v0.0.0-alpha.18-linux-amd64.tar.gz' <<<"${legacy_glibc_out}" && grep -q 'legacy glibc naming' <<<"${legacy_glibc_out}"; then
+    ok "install.sh --check alpha.18 glibc prints legacy archive + note"
+  else
+    fail "install.sh --check alpha.18 glibc unexpected (rc=${legacy_glibc_rc}): ${legacy_glibc_out}"
+  fi
+  legacy_musl_out=$(
+    unset XDG_BIN_HOME XDG_DATA_HOME VAEL_INSTALL_DIR
+    ARCH=amd64 VAEL_LIBC=musl VAEL_VERSION=v0.0.0-alpha.18 bash "${INSTALL_SH}" --check 2>&1
+  ) && legacy_musl_rc=0 || legacy_musl_rc=$?
+  if [[ "${legacy_musl_rc}" -ne 0 ]] && grep -q 'archive: vjs-v0.0.0-alpha.18-linux-amd64.tar.gz' <<<"${legacy_musl_out}" && grep -q 'musl binaries require v0.0.0-alpha.19 or later' <<<"${legacy_musl_out}"; then
+    ok "install.sh --check alpha.18 musl refuses with alpha.19 guidance"
+  else
+    fail "install.sh --check alpha.18 musl not refused cleanly (rc=${legacy_musl_rc}): ${legacy_musl_out}"
+  fi
+  # Canonical legacy predicate: octal-safe and overflow-free.
+  if version_uses_legacy_linux_slug "v0.0.0-alpha.018" && version_uses_legacy_linux_slug "v0.0.0-alpha.0" && ! version_uses_legacy_linux_slug "v0.0.0-alpha.099" && ! version_uses_legacy_linux_slug "v0.0.0-alpha.99999999999999999999999"; then
+    ok "install.sh legacy predicate octal-safe + overflow-free"
+  else
+    fail "install.sh legacy predicate canonicalisation failed"
+  fi
+  # Manifest-validity primitives the musl-safe fallback relies on: absent
+  # (0) vs duplicate vs malformed are distinguished.
+  printf '%s  %s\n' "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "vjs-v0.0.0-alpha.18-linux-amd64.tar.gz" > "${TMP}/sums-test.txt"
+  printf '%s  %s\n' "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "vjs-v0.0.0-alpha.18-linux-amd64.tar.gz" >> "${TMP}/sums-test.txt"
+  if [[ "$(lookup_hash_count "${TMP}/sums-test.txt" 'vjs-v0.0.0-alpha.18-linux-amd64-glibc.tar.gz')" == "0" ]] && [[ "$(lookup_hash_count "${TMP}/sums-test.txt" 'vjs-v0.0.0-alpha.18-linux-amd64.tar.gz')" == "2" ]]; then
+    ok "install.sh lookup_hash_count distinguishes absent (0) vs duplicate (2)"
+  else
+    fail "install.sh lookup_hash_count absent/duplicate mismatch"
+  fi
+  if lookup_hash "${TMP}/sums-test.txt" 'vjs-v0.0.0-alpha.18-linux-amd64.tar.gz' >/dev/null 2>&1; then
+    fail "install.sh lookup_hash accepted a duplicate entry"
+  else
+    ok "install.sh lookup_hash rejects duplicate entries"
+  fi
+  printf 'not-a-checksum-line\n' >> "${TMP}/sums-test.txt"
+  if lookup_hash_count "${TMP}/sums-test.txt" 'vjs-v0.0.0-alpha.18-linux-amd64.tar.gz' >/dev/null 2>&1; then
+    fail "install.sh lookup_hash_count accepted a malformed manifest"
+  else
+    ok "install.sh lookup_hash_count rejects malformed manifests"
+  fi
+  # Symlinked data_dir/types rejection (install_types must not rm/cp through it).
+  mkdir -p "${TMP}/link-target" "${TMP}/link-src/types"
+  printf 'types\n' > "${TMP}/link-src/types/index.d.ts"
+  ln -s "${TMP}/link-target" "${TMP}/types-link"
+  if assert_no_symlink_components "${TMP}/types-link" >/dev/null 2>&1; then
+    fail "install.sh accepted a symlinked types path component"
+  else
+    ok "install.sh rejects symlinked types path component"
+  fi
+  if install_types "${TMP}/link-src/types" "${TMP}/types-link/vjs" >/dev/null 2>&1; then
+    fail "install.sh install_types followed a symlinked types parent"
+  else
+    ok "install.sh install_types refuses symlinked types parent"
+  fi
+  # Scratch-overlap rejection: TMPDIR == XDG_BIN_HOME (and via a symlink
+  # alias) must fail the self-test cleanly before creating scratch there.
+  overlap_bin="${TMP}/overlap-bin"
+  mkdir -p "${overlap_bin}"
+  if TMPDIR="${overlap_bin}" XDG_BIN_HOME="${overlap_bin}" bash "${INSTALL_SH}" --self-test >"${TMP}/overlap.out" 2>&1; then
+    fail "install.sh --self-test accepted TMPDIR inside XDG_BIN_HOME"
+  elif grep -q 'scratch overlaps install dirs' "${TMP}/overlap.out" && [[ -z "$(find "${overlap_bin}" -mindepth 1 -print -quit)" ]]; then
+    ok "install.sh --self-test rejects TMPDIR==XDG_BIN_HOME scratch overlap cleanly"
+  else
+    fail "install.sh --self-test overlap rejection was not clean: $(cat "${TMP}/overlap.out")"
+  fi
+  ln -s "${overlap_bin}" "${TMP}/overlap-alias"
+  if TMPDIR="${TMP}/overlap-alias" XDG_BIN_HOME="${overlap_bin}" bash "${INSTALL_SH}" --self-test >"${TMP}/overlap2.out" 2>&1; then
+    fail "install.sh --self-test accepted TMPDIR aliasing XDG_BIN_HOME"
+  elif grep -q 'scratch overlaps install dirs' "${TMP}/overlap2.out"; then
+    ok "install.sh --self-test rejects TMPDIR symlinked onto XDG_BIN_HOME"
+  else
+    fail "install.sh --self-test alias overlap rejection was not clean: $(cat "${TMP}/overlap2.out")"
+  fi
+  # Transport hardening statics: curl -q first + proto-redir, wget manual loop.
+  if grep -q 'curl -q -fsSL' "${INSTALL_SH}" && grep -q -- "--proto-redir '=https'" "${INSTALL_SH}" && grep -q -- '--max-redirect=0' "${INSTALL_SH}" && grep -q 'resolve_https_redirect' "${INSTALL_SH}"; then
+    ok "install.sh curl -q/proto-redir + wget manual https redirect loop present"
+  else
+    fail "install.sh transport hardening markers missing"
   fi
   if bash "${INSTALL_SH}" --self-test >"${TMP}/selftest.out" 2>&1 && grep -q 'self-test: ok' "${TMP}/selftest.out"; then
     ok "install.sh --self-test passes offline"
@@ -581,6 +741,40 @@ try {
   if (Test-Path -LiteralPath $extract) { Remove-Item -LiteralPath $extract -Recurse -Force }
 }
 
+try {
+  Add-Type -AssemblyName System.IO.Compression
+  $zipRoot = Join-Path ([IO.Path]::GetTempPath()) ('vael-zipcap-' + [guid]::NewGuid().ToString('n'))
+  New-Item -ItemType Directory -Path $zipRoot | Out-Null
+  $zipPath = Join-Path $zipRoot 'oversized.zip'
+  $zipStream = [IO.File]::Create($zipPath)
+  $archive = New-Object System.IO.Compression.ZipArchive($zipStream, [System.IO.Compression.ZipArchiveMode]::Create)
+  try {
+    foreach ($pair in @(@('vjs.exe', 64), @('LICENSE.md', 4), @('types/index.d.ts', 4))) {
+      $entry = $archive.CreateEntry($pair[0])
+      $writer = New-Object IO.StreamWriter($entry.Open())
+      try { $writer.Write(('x' * [int]$pair[1])) } finally { $writer.Dispose() }
+    }
+  } finally {
+    $archive.Dispose()
+    $zipStream.Dispose()
+  }
+  $zipExtract = Join-Path $zipRoot 'extract'
+  $savedZipCap = $MaxExtractedBytes
+  try {
+    $MaxExtractedBytes = 16
+    $zipThrew = $false
+    try { Expand-VerifiedZip -ArchivePath $zipPath -ExtractDir $zipExtract -BinName 'vjs' } catch { $zipThrew = $true }
+    Assert-True $zipThrew "install.ps1 zip declared-size cap rejects before writing payload"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $zipExtract 'vjs.exe'))) "install.ps1 oversized zip wrote no payload file"
+  } finally {
+    $MaxExtractedBytes = $savedZipCap
+    Remove-Item -LiteralPath $zipRoot -Recurse -Force
+  }
+} catch {
+  if ($_.Exception.Message -match 'FAIL:') { throw }
+  throw "FAIL: install.ps1 zip cap harness failed: $($_.Exception.Message)"
+}
+
 $fakeRoot = Join-Path ([IO.Path]::GetTempPath()) ('vael-tar-' + [guid]::NewGuid().ToString('n'))
 New-Item -ItemType Directory -Path $fakeRoot | Out-Null
 try {
@@ -639,6 +833,78 @@ try { ConvertTo-ArchSlug 'bogus' | Out-Null } catch { $badThrew = $true }
 Assert-True $badThrew "install.ps1 rejected bogus arch"
 Assert-True (Test-LegacyLinuxSlugTag 'v0.0.0-alpha.18') "install.ps1 legacy slug gate alpha.18"
 Assert-True (-not (Test-LegacyLinuxSlugTag 'v0.0.0-alpha.19')) "install.ps1 legacy slug gate alpha.19"
+Assert-True (Test-LegacyLinuxSlugTag 'v0.0.0-alpha.018') "install.ps1 legacy predicate octal-safe alpha.018"
+Assert-True (-not (Test-LegacyLinuxSlugTag 'v0.0.0-alpha.099')) "install.ps1 legacy predicate alpha.099 not legacy"
+Assert-True (-not (Test-LegacyLinuxSlugTag 'v0.0.0-alpha.99999999999999999999999')) "install.ps1 legacy predicate overflow-free oversized suffix"
+
+# Production checksum verifier: matching passes, wrong checksum rejected.
+$csPayload = Join-Path ([IO.Path]::GetTempPath()) ('vael-cs-' + [guid]::NewGuid().ToString('n'))
+[IO.File]::WriteAllText($csPayload, "payload`n")
+try {
+  $csHash = (Get-FileHash -LiteralPath $csPayload -Algorithm SHA256).Hash.ToLowerInvariant()
+  Assert-ExpectedChecksum -Path $csPayload -Expected $csHash -Label 'guard-payload'
+  Write-Output 'ok: install.ps1 Assert-ExpectedChecksum accepts matching checksum'
+  $csThrew = $false
+  try { Assert-ExpectedChecksum -Path $csPayload -Expected ('0' * 64) -Label 'guard-payload' } catch { $csThrew = $true }
+  Assert-True $csThrew "install.ps1 Assert-ExpectedChecksum rejects wrong checksum"
+  # Manifest validity primitives: absent vs duplicate vs malformed.
+  $csSums = Join-Path ([IO.Path]::GetTempPath()) ('vael-sums-' + [guid]::NewGuid().ToString('n'))
+  [IO.File]::WriteAllText($csSums, ("$csHash  vjs-v0.0.0-alpha.18-linux-amd64.tar.gz`n$csHash  vjs-v0.0.0-alpha.18-linux-amd64.tar.gz`n"))
+  Assert-True ((Get-HashEntryCount -SumsPath $csSums -ArchiveName 'vjs-v0.0.0-alpha.18-linux-amd64-glibc.tar.gz') -eq 0) "install.ps1 Get-HashEntryCount absent is 0"
+  Assert-True ((Get-HashEntryCount -SumsPath $csSums -ArchiveName 'vjs-v0.0.0-alpha.18-linux-amd64.tar.gz') -eq 2) "install.ps1 Get-HashEntryCount duplicate is 2"
+  $dupThrew = $false
+  try { Get-ExpectedHash -SumsPath $csSums -ArchiveName 'vjs-v0.0.0-alpha.18-linux-amd64.tar.gz' | Out-Null } catch { $dupThrew = $true }
+  Assert-True $dupThrew "install.ps1 Get-ExpectedHash rejects duplicates"
+  [IO.File]::AppendAllText($csSums, "not-a-checksum-line`n")
+  $malThrew = $false
+  try { Get-HashEntryCount -SumsPath $csSums -ArchiveName 'vjs-v0.0.0-alpha.18-linux-amd64.tar.gz' | Out-Null } catch { $malThrew = $true }
+  Assert-True $malThrew "install.ps1 manifest parser rejects malformed lines"
+  Remove-Item -LiteralPath $csSums -Force
+} finally {
+  if (Test-Path -LiteralPath $csPayload) { Remove-Item -LiteralPath $csPayload -Force }
+}
+
+# Redirect resolution: https only, relative references against the origin.
+$redirBase = [Uri]'https://github.com/neotales/vaeljs/releases/download/v1/file.tar.gz'
+Assert-True ((Resolve-HttpsRedirect -Current $redirBase -Location 'https://objects.example.com/file.tar.gz').AbsoluteUri -eq 'https://objects.example.com/file.tar.gz') "install.ps1 redirect accepts absolute https"
+$redirThrew = $false
+try { Resolve-HttpsRedirect -Current $redirBase -Location 'http://insecure.example/file.tar.gz' | Out-Null } catch { $redirThrew = $true }
+Assert-True $redirThrew "install.ps1 redirect rejects https->http downgrade"
+Assert-True ((Resolve-HttpsRedirect -Current $redirBase -Location '/other/file.tar.gz').AbsoluteUri -eq 'https://github.com/other/file.tar.gz') "install.ps1 redirect resolves absolute-path relative reference"
+Assert-True ((Resolve-HttpsRedirect -Current $redirBase -Location 'other.tar.gz').AbsoluteUri -eq 'https://github.com/neotales/vaeljs/releases/download/v1/other.tar.gz') "install.ps1 redirect resolves relative reference"
+
+# Unix PATH hint quoting: single-quote data, shell-active chars stay inert.
+$evilPath = '/tmp/$(touch /tmp/pwned)/o''clock/bin'
+$quotedEvil = ConvertTo-ShSingleQuoted -Value $evilPath
+$expectedQuoted = "'" + $evilPath.Replace("'", "'\''") + "'"
+Assert-True ($quotedEvil -eq $expectedQuoted) "install.ps1 sh single-quote escaping neutralises shell-active path"
+
+# Windows PATH representability: ';', '%' and control chars refused.
+Assert-True (-not (Test-PathEntryRepresentable -Entry 'C:\a;b\bin')) "install.ps1 PATH guard rejects semicolon"
+Assert-True (-not (Test-PathEntryRepresentable -Entry 'C:\%FOO%\bin')) "install.ps1 PATH guard rejects percent"
+Assert-True (-not (Test-PathEntryRepresentable -Entry ("C:\bin`n"))) "install.ps1 PATH guard rejects control characters"
+Assert-True (Test-PathEntryRepresentable -Entry 'C:\Users\dev\.local\bin') "install.ps1 PATH guard accepts plain path"
+$pathGuardThrew = $false
+try { Add-UserPathEntry -Entry 'C:\a;b\bin' } catch { $pathGuardThrew = $true }
+Assert-True $pathGuardThrew "install.ps1 Add-UserPathEntry refuses semicolon entry before writing"
+
+# Scratch-overlap refusal (TMPDIR/TEMP pointing at the bin dir).
+$overlapScratchRoot = Join-Path ([IO.Path]::GetTempPath()) ('vael-overlap-bin-' + [guid]::NewGuid().ToString('n'))
+$savedOverlapXdg = $env:XDG_BIN_HOME
+try {
+  $env:XDG_BIN_HOME = $overlapScratchRoot
+  $overlapThrew = $false
+  try { Assert-ScratchOutsideInstallDirs -ScratchRoot $overlapScratchRoot } catch { $overlapThrew = $true }
+  Assert-True $overlapThrew "install.ps1 scratch overlap with bin dir rejected"
+} finally {
+  $env:XDG_BIN_HOME = $savedOverlapXdg
+}
+
+# Transport statics: no auto-redirect, no raw double-quoted PATH hint.
+$installerText = [IO.File]::ReadAllText($InstallPs1)
+Assert-True ($installerText.Contains('AllowAutoRedirect = $false')) "install.ps1 disables auto-redirect (manual https validation)"
+Assert-True (-not $installerText.Contains('export PATH="{0}')) "install.ps1 no raw double-quoted PATH hint remains"
+Assert-True ($installerText.Contains('function Assert-ExpectedChecksum')) "install.ps1 shared production checksum verifier present"
 Assert-True ((Get-LegacyLinuxTarget 'linux-arm64-musl') -eq 'linux-arm64') "install.ps1 legacy target strips libc"
 
 Invoke-SelfTest | ForEach-Object { Write-Output "ok: install.ps1 $_" }

@@ -103,7 +103,9 @@ Environment:
 
 Linux archives are named linux-<arch>-glibc or linux-<arch>-musl (auto-detected
 from ldd / /lib/ld-musl-*.so.1). Tags <= v0.0.0-alpha.18 used the legacy
-linux-<arch> slug; pinning such a tag falls back to it automatically.
+glibc-only linux-<arch> slug; pinning such a tag on glibc falls back to it
+only when the suffixed archive is absent from SHA256SUMS.txt. Musl hosts
+never use the legacy slug: musl binaries require v0.0.0-alpha.19 or later.
 
 Examples:
   irm https://vaeljs.com/install.ps1 | iex
@@ -181,6 +183,28 @@ function ConvertTo-ReleaseTag {
   return $tag
 }
 
+# Resolve a redirect Location against the current Uri. Returns the absolute
+# Uri, or throws unless the result is https://. Relative references resolve
+# against the current https origin.
+function Resolve-HttpsRedirect {
+  param(
+    [Parameter(Mandatory = $true)][Uri]$Current,
+    [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Location
+  )
+  $loc = ($Location -replace '\s+$', '').Trim()
+  if ($loc.Length -eq 0) { throw 'refusing redirect without a Location' }
+  $resolved = $null
+  try {
+    $resolved = New-Object Uri($Current, $loc)
+  } catch {
+    throw 'refusing malformed redirect Location'
+  }
+  if ($resolved.Scheme -ne 'https') {
+    throw 'refusing non-HTTPS redirect'
+  }
+  return $resolved
+}
+
 function Save-HttpsFile {
   param(
     [Parameter(Mandatory = $true)][string]$Url,
@@ -207,22 +231,65 @@ function Save-HttpsFile {
   if (Test-Path -LiteralPath $Destination) {
     Remove-Item -LiteralPath $Destination -Force
   }
+  # Manual redirect loop on HttpWebRequest with auto-redirect OFF. This is
+  # load-bearing on Windows PowerShell 5.1 (.NET Framework), whose
+  # auto-redirect accepts HTTPS -> HTTP downgrades; validating every 3xx
+  # Location here (max 5 hops) closes that path on every edition. The body
+  # is streamed with the byte limit enforced DURING the download, not only
+  # after the file is fully written.
+  Enable-Tls12
+  $current = $uri
+  $hops = 0
   try {
-    if ($null -ne $script:IwrSslProtocol) {
-      Invoke-WebRequest -Uri $Url -OutFile $Destination -UseBasicParsing -MaximumRedirection 5 -SslProtocol $script:IwrSslProtocol | Out-Null
-    } else {
-      Invoke-WebRequest -Uri $Url -OutFile $Destination -UseBasicParsing -MaximumRedirection 5 | Out-Null
+    while ($true) {
+      $request = [Net.HttpWebRequest]::Create($current)
+      $request.AllowAutoRedirect = $false
+      $request.Method = 'GET'
+      $request.Timeout = 60000
+      $request.ReadWriteTimeout = 300000
+      $request.UserAgent = 'vaeljs-installer'
+      $response = $request.GetResponse()
+      try {
+        $statusCode = [int]$response.StatusCode
+        if ($statusCode -ge 300 -and $statusCode -lt 400) {
+          if ($hops -ge 5) { throw 'refusing redirect chain longer than 5 hops' }
+          $location = $response.Headers['Location']
+          $current = Resolve-HttpsRedirect -Current $current -Location $location
+          $hops++
+          continue
+        }
+        if ($statusCode -ne 200) {
+          throw "download failed with HTTP $statusCode"
+        }
+        $input = $response.GetResponseStream()
+        $output = [IO.File]::Create($Destination)
+        try {
+          $buffer = New-Object byte[] 65536
+          $total = [int64]0
+          while ($true) {
+            $read = $input.Read($buffer, 0, $buffer.Length)
+            if ($read -le 0) { break }
+            $total += $read
+            if ($total -gt $MaxBytes) {
+              throw 'download size is outside the allowed range'
+            }
+            $output.Write($buffer, 0, $read)
+          }
+        } finally {
+          $output.Dispose()
+          $input.Dispose()
+        }
+        if ($total -le 0) { throw 'download size is outside the allowed range' }
+        return
+      } finally {
+        $response.Dispose()
+      }
     }
   } catch {
     if (Test-Path -LiteralPath $Destination) {
       Remove-Item -LiteralPath $Destination -Force
     }
     throw
-  }
-  $length = (Get-Item -LiteralPath $Destination).Length
-  if ($length -le 0 -or $length -gt $MaxBytes) {
-    Remove-Item -LiteralPath $Destination -Force
-    throw 'download size is outside the allowed range'
   }
 }
 
@@ -451,9 +518,18 @@ function Get-LibcSlug {
 function Test-LegacyLinuxSlugTag {
   param([Parameter(Mandatory = $true)][string]$Tag)
   # Tags up to v0.0.0-alpha.18 shipped linux-<arch> without a libc suffix.
+  # Overflow-free and octal-safe: strip leading zeros ("018" is decimal 18),
+  # then decide by digit count ("18" is the largest legacy value, so any
+  # 3+ digit canonical suffix is newer) and an ordinal string compare for
+  # the two-digit case. No [int] cast on the raw suffix, so oversized
+  # suffixes (alpha.99999999999999999999) cannot throw or wrap.
   $m = [regex]::Match($Tag, '^v0\.0\.0-alpha\.([0-9]+)$')
   if (-not $m.Success) { return $false }
-  return ([int]$m.Groups[1].Value -le 18)
+  $n = $m.Groups[1].Value.TrimStart('0')
+  if ($n.Length -eq 0) { return $true }
+  if ($n.Length -gt 2) { return $false }
+  if ($n.Length -eq 1) { return $true }
+  return ([string]::CompareOrdinal($n, '18') -le 0)
 }
 
 function Get-LegacyLinuxTarget {
@@ -537,23 +613,68 @@ function Resolve-InstallDirs {
   return @{ BinDir = $fullBin; DataDir = $fullData }
 }
 
+function Test-PathOverlap {
+  param(
+    [Parameter(Mandatory = $true)][string]$A,
+    [Parameter(Mandatory = $true)][string]$B
+  )
+  $comparison = [StringComparison]::Ordinal
+  try { if (Test-OnWindows) { $comparison = [StringComparison]::OrdinalIgnoreCase } } catch { }
+  $aFull = [IO.Path]::GetFullPath($A).TrimEnd('\', '/')
+  $bFull = [IO.Path]::GetFullPath($B).TrimEnd('\', '/')
+  if ([string]::Equals($aFull, $bFull, $comparison)) { return $true }
+  $aPrefix = $aFull + [IO.Path]::DirectorySeparatorChar
+  $bPrefix = $bFull + [IO.Path]::DirectorySeparatorChar
+  if ($aFull.StartsWith($bPrefix, $comparison)) { return $true }
+  if ($bFull.StartsWith($aPrefix, $comparison)) { return $true }
+  return $false
+}
+
+# Refuse when the effective temp/scratch root overlaps the resolved install
+# dirs (e.g. TMPDIR/TEMP pointing at XDG_BIN_HOME). Checked BEFORE creating
+# any scratch directory, so a clean refusal replaces a doomed mkdir.
+function Assert-ScratchOutsideInstallDirs {
+  param([Parameter(Mandatory = $true)][string]$ScratchRoot)
+  $dirs = Resolve-InstallDirs
+  if ((Test-PathOverlap -A $ScratchRoot -B $dirs.BinDir) -or (Test-PathOverlap -A $ScratchRoot -B $dirs.DataDir)) {
+    throw "scratch dir overlaps install dirs (scratch=$ScratchRoot, bin_dir=$($dirs.BinDir), data_dir=$($dirs.DataDir)); TEMP/TMPDIR must not point into/alias the install dirs"
+  }
+}
+
 # Offline checks only: SHA-256 verification and archive-entry traversal
 # rejection against synthetic fixtures. No network.
 function Invoke-SelfTest {
+  Assert-ScratchOutsideInstallDirs -ScratchRoot ([IO.Path]::GetTempPath())
   $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('vaeljs-selftest-' + [guid]::NewGuid().ToString('n'))
   New-Item -ItemType Directory -Path $tempRoot | Out-Null
   try {
     $payload = Join-Path $tempRoot 'payload.bin'
     [IO.File]::WriteAllText($payload, "vaeljs-self-test`n")
     $actual = (Get-FileHash -LiteralPath $payload -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actual.Length -ne 64 -or -not [string]::Equals($actual, $actual, [StringComparison]::Ordinal)) {
+    if ($actual.Length -ne 64) {
       throw 'self-test: sha256 hashing failed'
     }
+    # Exercise the EXACT production verifier with a matching checksum...
+    Assert-ExpectedChecksum -Path $payload -Expected $actual -Label 'selftest-payload'
     Write-Output 'self-test: sha256 verify ok'
-    if ([string]::Equals($actual, ('0' * 64), [StringComparison]::Ordinal)) {
+    # ...and with a deliberately wrong checksum, which must be rejected.
+    $wrongThrew = $false
+    try {
+      Assert-ExpectedChecksum -Path $payload -Expected ('0' * 64) -Label 'selftest-payload'
+    } catch {
+      $wrongThrew = $true
+    }
+    if (-not $wrongThrew) {
       throw 'self-test: sha256 accepted a wrong checksum'
     }
     Write-Output 'self-test: sha256 mismatch rejected ok'
+    if (Test-PathEntryRepresentable -Entry 'C:\a;b\bin') { throw 'self-test: accepted semicolon PATH entry' }
+    if (Test-PathEntryRepresentable -Entry 'C:\%FOO%\bin') { throw 'self-test: accepted percent PATH entry' }
+    if (-not (Test-PathEntryRepresentable -Entry 'C:\Users\dev\.local\bin')) { throw 'self-test: rejected a plain PATH entry' }
+    Write-Output 'self-test: PATH entry guard ok'
+    $quoted = ConvertTo-ShSingleQuoted -Value "/home/dev/o'clock/bin"
+    if ($quoted -ne "'" + "/home/dev/o'clock/bin".Replace("'", "'\''") + "'") { throw 'self-test: sh single-quote escaping failed' }
+    Write-Output 'self-test: PATH hint quoting ok'
     $sums = Join-Path $tempRoot 'SHA256SUMS.txt'
     [IO.File]::WriteAllText($sums, ("$actual  vjs-selftest.tar.gz`n"))
     $got = Get-ExpectedHash -SumsPath $sums -ArchiveName 'vjs-selftest.tar.gz'
@@ -931,11 +1052,28 @@ function Test-UnixPathHas {
   return $false
 }
 
-function Get-ExpectedHash {
+# Shared production checksum verifier: hash $Path and require an exact
+# match with $Expected. -SelfTest exercises THIS function with both a
+# matching and a deliberately wrong checksum, so mismatch rejection is
+# actually tested (a hash compared to itself would prove nothing).
+function Assert-ExpectedChecksum {
   param(
-    [Parameter(Mandatory = $true)][string]$SumsPath,
-    [Parameter(Mandatory = $true)][string]$ArchiveName
+    [Parameter(Mandatory = $true)][string]$Path,
+    [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Expected,
+    [Parameter(Mandatory = $true)][string]$Label
   )
+  $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+  $expectedNorm = $Expected.Trim().ToLowerInvariant()
+  if ($expectedNorm.Length -ne 64 -or $actual.Length -ne 64 -or -not [string]::Equals($actual, $expectedNorm, [StringComparison]::Ordinal)) {
+    throw "SHA-256 mismatch for $Label"
+  }
+}
+
+# Parse SHA256SUMS.txt into entries. Throws on a malformed non-empty line,
+# so callers can distinguish "genuinely absent from a valid manifest"
+# (count 0) from duplicates/malformed manifests (never fall back).
+function Get-SumsEntries {
+  param([Parameter(Mandatory = $true)][string]$SumsPath)
   $bytes = [IO.File]::ReadAllBytes($SumsPath)
   if ($bytes.Length -lt 1 -or $bytes.Length -gt $MaxSumsBytes) {
     throw 'SHA256SUMS.txt is an unexpected size'
@@ -943,15 +1081,41 @@ function Get-ExpectedHash {
   foreach ($b in $bytes) {
     if ($b -eq 0) { throw 'SHA256SUMS.txt contains NUL' }
   }
-  $hits = New-Object System.Collections.Generic.List[string]
+  $entries = New-Object System.Collections.Generic.List[object]
   $re = [regex]'^([0-9a-fA-F]{64})  (\S+)$'
   foreach ($raw in [IO.File]::ReadAllLines($SumsPath)) {
     $line = $raw.TrimEnd("`r")
     if ($line.Length -eq 0) { continue }
     $match = $re.Match($line)
-    if (-not $match.Success) { continue }
-    if ($match.Groups[2].Value -eq $ArchiveName) {
-      [void]$hits.Add($match.Groups[1].Value.ToLowerInvariant())
+    if (-not $match.Success) {
+      throw 'SHA256SUMS.txt contains a malformed line'
+    }
+    $entries.Add(@{ Hash = $match.Groups[1].Value.ToLowerInvariant(); Name = $match.Groups[2].Value })
+  }
+  return $entries
+}
+
+function Get-HashEntryCount {
+  param(
+    [Parameter(Mandatory = $true)][string]$SumsPath,
+    [Parameter(Mandatory = $true)][string]$ArchiveName
+  )
+  $count = 0
+  foreach ($entry in (Get-SumsEntries -SumsPath $SumsPath)) {
+    if ($entry.Name -eq $ArchiveName) { $count++ }
+  }
+  return $count
+}
+
+function Get-ExpectedHash {
+  param(
+    [Parameter(Mandatory = $true)][string]$SumsPath,
+    [Parameter(Mandatory = $true)][string]$ArchiveName
+  )
+  $hits = New-Object System.Collections.Generic.List[string]
+  foreach ($entry in (Get-SumsEntries -SumsPath $SumsPath)) {
+    if ($entry.Name -eq $ArchiveName) {
+      [void]$hits.Add($entry.Hash)
     }
   }
   if ($hits.Count -ne 1) {
@@ -1025,33 +1189,75 @@ function Expand-VerifiedZip {
   $sawLicense = 0
   $sawTypes = 0
   try {
+    # Pass 1: validate EVERY entry up front (allowlist, traversal, symlink/
+    # reparse external attributes, declared sizes, required members) before
+    # writing a single file.
     foreach ($entry in $zip.Entries) {
       $count++
       if ($count -gt $MaxEntries -or $entry.FullName.Length -gt 256) {
         throw 'refusing zip: too many entries or an overlong name'
       }
       Test-ExpectedZipEntry -EntryName $entry.FullName -BinName $BinName
-      $dest = Get-SafeExtractPath -ExtractRoot $ExtractDir -EntryName $entry.FullName
+      [void](Get-SafeExtractPath -ExtractRoot $ExtractDir -EntryName $entry.FullName)
+      $external = [int64]$entry.ExternalAttributes
+      $unixMode = ($external -shr 16) -band 0xFFFF
+      $isSymlinkMode = (($unixMode -band 0xF000) -eq 0xA000)
+      $isReparse = (($external -band 0x400) -ne 0)
+      if ($isSymlinkMode -or $isReparse) {
+        throw 'refusing archive that contains a symlink'
+      }
       $normalized = $entry.FullName.Replace('\', '/').TrimEnd('/')
+      $isDir = $entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\') -or [string]::IsNullOrEmpty($entry.Name)
+      if (-not $isDir) {
+        if ($entry.Length -lt 0 -or $entry.Length -gt $MaxExtractedBytes) {
+          throw 'zip entry exceeds the size limit'
+        }
+        $total += [int64]$entry.Length
+        if ($total -gt $MaxExtractedBytes) { throw 'zip expands beyond the size limit' }
+      }
+      if ($normalized -eq ($BinName + '.exe')) { $sawBin = 1 }
+      elseif ($normalized -eq 'LICENSE.md') { $sawLicense = 1 }
+      elseif ($normalized -eq 'types' -or $normalized.StartsWith('types/')) { $sawTypes = 1 }
+    }
+    if ($sawBin -ne 1 -or $sawLicense -ne 1 -or $sawTypes -ne 1) {
+      throw 'archive is missing the binary, LICENSE.md, or types/'
+    }
+    # Pass 2: extract by streaming each entry through a bounded byte-counting
+    # copy. An oversized expanded stream is rejected mid-stream (partial
+    # file deleted), never after ExtractToFile has written it all.
+    $writtenTotal = [int64]0
+    foreach ($entry in $zip.Entries) {
+      $dest = Get-SafeExtractPath -ExtractRoot $ExtractDir -EntryName $entry.FullName
       $isDir = $entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\') -or [string]::IsNullOrEmpty($entry.Name)
       if ($isDir) {
         New-Item -ItemType Directory -Force -Path $dest | Out-Null
-        if ($normalized -eq 'types' -or $normalized.StartsWith('types/')) { $sawTypes = 1 }
         continue
       }
-      if ($entry.Length -lt 0 -or $entry.Length -gt $MaxExtractedBytes) {
-        throw 'zip entry exceeds the size limit'
-      }
-      $total += [int64]$entry.Length
-      if ($total -gt $MaxExtractedBytes) { throw 'zip expands beyond the size limit' }
       $parent = Split-Path -Parent $dest
       if (-not (Test-Path -LiteralPath $parent)) {
         New-Item -ItemType Directory -Force -Path $parent | Out-Null
       }
-      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dest, $false)
-      if ($normalized -eq ($BinName + '.exe')) { $sawBin = 1 }
-      elseif ($normalized -eq 'LICENSE.md') { $sawLicense = 1 }
-      elseif ($normalized -eq 'types' -or $normalized.StartsWith('types/')) { $sawTypes = 1 }
+      $entryStream = $entry.Open()
+      $outStream = $null
+      try {
+        $outStream = [IO.File]::Create($dest)
+        $buffer = New-Object byte[] 65536
+        while ($true) {
+          $read = $entryStream.Read($buffer, 0, $buffer.Length)
+          if ($read -le 0) { break }
+          $writtenTotal += $read
+          if ($writtenTotal -gt $MaxExtractedBytes) {
+            $outStream.Dispose()
+            $outStream = $null
+            if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force }
+            throw 'zip expands beyond the size limit'
+          }
+          $outStream.Write($buffer, 0, $read)
+        }
+      } finally {
+        if ($null -ne $outStream) { $outStream.Dispose() }
+        $entryStream.Dispose()
+      }
     }
   } finally {
     $zip.Dispose()
@@ -1286,8 +1492,32 @@ function Send-UserEnvironmentChange {
   [void][VaelInstaller.NativeMethods]::SendMessageTimeoutW([IntPtr]0xffff, [uint32]0x001A, [UIntPtr]::Zero, 'Environment', [uint32]0x0002, [uint32]5000, [ref]$result)
 }
 
+# A Windows PATH entry is a single ';'-separated REG_EXPAND_SZ segment: an
+# entry containing ';' would split into extra entries, '%' would expand as
+# an environment variable, and control characters are never valid. Such an
+# entry cannot be represented as one segment — refuse before writing.
+function Test-PathEntryRepresentable {
+  param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Entry)
+  if ($Entry.Length -eq 0) { return $false }
+  if ($Entry.IndexOf(';') -ge 0) { return $false }
+  if ($Entry.IndexOf('%') -ge 0) { return $false }
+  if ($Entry -match '[\x00-\x1F\x7F]') { return $false }
+  return $true
+}
+
+# Single-quote a path for sh/bash/zsh as DATA (embedded single quotes use
+# the standard '\'' escape), never raw double-quoted interpolation where
+# $(...), backticks and $VAR in the path would execute/expand when pasted.
+function ConvertTo-ShSingleQuoted {
+  param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value)
+  return ("'" + ($Value -replace "'", "'\''") + "'")
+}
+
 function Add-UserPathEntry {
   param([Parameter(Mandatory = $true)][string]$Entry)
+  if (-not (Test-PathEntryRepresentable -Entry $Entry)) {
+    throw "refusing to add '$Entry' to the user Path: it contains ';', '%', or control characters and cannot be stored as a single PATH entry; add the install directory to Path manually"
+  }
   # [Environment]::SetEnvironmentVariable expands REG_EXPAND_SZ and writes REG_SZ.
   # Read and write HKCU\Environment so existing %VAR% entries are never rewritten.
   $needle = $Entry.TrimEnd('\')
@@ -1437,6 +1667,18 @@ if ($Check) {
   $dirs = Resolve-InstallDirs
   $displayTag = '<latest>'
   if (-not [string]::IsNullOrEmpty($explicitTag)) { $displayTag = $explicitTag }
+  # Offline legacy handling: tags <= v0.0.0-alpha.18 shipped the unsuffixed
+  # linux-<arch> slug (glibc-only). Print the archive that would actually
+  # be installed (manifest-dependent fallback) without any network access.
+  $checkTarget = $target
+  $legacyCheck = $false
+  if ($osSlug -eq 'linux' -and $displayTag -ne '<latest>' -and (Test-LegacyLinuxSlugTag $displayTag)) {
+    $legacyTargetCheck = Get-LegacyLinuxTarget $target
+    if (-not [string]::IsNullOrEmpty($legacyTargetCheck)) {
+      $checkTarget = $legacyTargetCheck
+      $legacyCheck = $true
+    }
+  }
   Write-Host "target: $target"
   Write-Host "version: $displayTag"
   $checkNames = @()
@@ -1445,11 +1687,17 @@ if ($Check) {
     if ($OnWindows) {
       Write-Host ('archive: {0}-{1}-windows-{2}.zip' -f $checkName, $displayTag, $arch)
     } else {
-      Write-Host ('archive: {0}-{1}-{2}.tar.gz' -f $checkName, $displayTag, $target)
+      Write-Host ('archive: {0}-{1}-{2}.tar.gz' -f $checkName, $displayTag, $checkTarget)
     }
+  }
+  if ($legacyCheck) {
+    Write-Host "archive_note: legacy glibc naming for tags <= v0.0.0-alpha.18 ($checkTarget without a libc suffix); install falls back to this slug only if the suffixed archive is absent from SHA256SUMS.txt"
   }
   Write-Host "bin_dir: $($dirs.BinDir)"
   Write-Host "data_dir: $($dirs.DataDir)"
+  if ($legacyCheck -and $libcSlug -eq 'musl') {
+    throw 'musl binaries require v0.0.0-alpha.19 or later: legacy archives (<= v0.0.0-alpha.18) are glibc-only and are never used on musl (or pass -Libc glibc on a glibc host)'
+  }
   return
 }
 
@@ -1459,6 +1707,7 @@ $binDirResolved = $resolvedDirs.BinDir
 $dataDirResolved = $resolvedDirs.DataDir
 $tempRoot = $null
 try {
+  Assert-ScratchOutsideInstallDirs -ScratchRoot ([IO.Path]::GetTempPath())
   $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('vaeljs-install-' + [guid]::NewGuid().ToString('n'))
   New-Item -ItemType Directory -Path $tempRoot | Out-Null
 
@@ -1492,19 +1741,23 @@ try {
     }
     # Resolve the checksum before downloading so a legacy-slug pin
     # (<= v0.0.0-alpha.18) falls back cleanly, and nothing is fetched blind.
+    # Legacy linux-<arch> archives are glibc-only: NEVER fall back to them
+    # on musl. Fallback happens only when the preferred slug is genuinely
+    # absent (count 0) from a valid manifest — never on duplicates or
+    # malformed manifests.
     $expected = $null
     try {
       $expected = Get-ExpectedHash -SumsPath $sumsPath -ArchiveName $archiveName
     } catch {
       $expected = $null
+      if ($osSlug -eq 'linux' -and $libcSlug -eq 'musl') {
+        throw "no musl archive ($archiveName) in SHA256SUMS.txt for $tag; musl binaries require v0.0.0-alpha.19 or later (or pass -Libc glibc on a glibc host)"
+      }
       if ($osSlug -eq 'linux' -and (Test-LegacyLinuxSlugTag $tag)) {
         $legacyTarget = Get-LegacyLinuxTarget $target
         if (-not [string]::IsNullOrEmpty($legacyTarget)) {
-          if ($OnWindows) {
-            $archiveName = '{0}-{1}-windows-{2}.zip' -f $binName, $tag, $arch
-          } else {
-            $archiveName = '{0}-{1}-{2}.tar.gz' -f $binName, $tag, $legacyTarget
-          }
+          if ((Get-HashEntryCount -SumsPath $sumsPath -ArchiveName $archiveName) -ne 0) { throw }
+          $archiveName = '{0}-{1}-{2}.tar.gz' -f $binName, $tag, $legacyTarget
           $expected = Get-ExpectedHash -SumsPath $sumsPath -ArchiveName $archiveName
         }
       }
@@ -1514,10 +1767,7 @@ try {
     $archiveUrl = '{0}/{1}/{2}' -f $ReleaseBase, $tag, $archiveName
     Write-Host "vaeljs: downloading $archiveName"
     Save-HttpsFile -Url $archiveUrl -Destination $archivePath -MaxBytes $MaxArchiveBytes
-    $actual = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($expected.Length -ne 64 -or $actual.Length -ne 64 -or -not [string]::Equals($actual, $expected, [StringComparison]::Ordinal)) {
-      throw "SHA-256 mismatch for $archiveName"
-    }
+    Assert-ExpectedChecksum -Path $archivePath -Expected $expected -Label $archiveName
     $extractDir = Join-Path $tempRoot ('extract-' + $binName)
     if ($OnWindows) {
       # Checksum matched. Clear Mark-of-the-Web before extraction. Windows only.
@@ -1558,7 +1808,9 @@ try {
     Write-Host ''
     Write-Host ($binDir + ' is not on PATH. Shell profiles were not modified. Add it with:')
     Write-Host ''
-    Write-Host ('  export PATH="{0}:$PATH"' -f $binDir)
+    # The path is single-quoted as data ('\''-escaped): a path containing
+    # $, backticks or quotes must not become code when the hint is pasted.
+    Write-Host ('  export PATH=' + (ConvertTo-ShSingleQuoted -Value $binDir) + ':"$PATH"')
     Write-Host ''
   }
 } finally {

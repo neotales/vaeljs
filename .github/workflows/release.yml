@@ -6,23 +6,40 @@
 # windows-arm64. Linux slugs always carry the libc. 32-bit lanes (amd32/arm32)
 # are omitted: see RELEASE.md §5 for the recorded reason.
 # Linux musl lanes are dynamic (`-C target-feature=-crt-static`) so dlopen()
-# and node:ffi work on Alpine/musl hosts. They build and smoke-test inside a
-# pinned Alpine container via `docker run` on the native-arch ubuntu runner
-# (amd64 lane on ubuntu-24.04, arm64 lane on ubuntu-24.04-arm): this gives real
-# musl headers/interpreter and authentic Alpine smoke tests (including the
-# shared node_ffi_parity dlopen tests), and stays clean with harden-runner,
-# unlike a GHA `container:` job. rusty_v8 158.1.0 prebuilt archives were
-# verified to exist for x86_64-unknown-linux-musl and
+# and node:ffi work on Alpine/musl hosts. They build inside a local builder
+# image (`eng/release/Dockerfile.musl`, FROM the digest-pinned
+# rust:1.100.0-alpine3.21) via `docker run --user <runner uid>:<runner gid>`
+# on the native-arch ubuntu runner (amd64 lane on ubuntu-24.04, arm64 lane
+# on ubuntu-24.04-arm): this gives real musl headers/interpreter, installs
+# all APK dependencies as root at image build time (never as non-root, never
+# via a live sh.rustup.rs bootstrap), and stays clean with harden-runner,
+# unlike a GHA `container:` job. Smoke tests run the extracted binaries,
+# mounted read-only, in a clean-room runtime image
+# (`eng/release/Dockerfile.musl-smoke`, FROM the digest-pinned
+# alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+# plus only the ldd-proven runtime libraries). rusty_v8 158.1.0 prebuilt
+# archives were verified to exist for x86_64-unknown-linux-musl and
 # aarch64-unknown-linux-musl (`librusty_v8_release_<target>.a.gz`, HTTP 302).
+# v8 158.1.0's build.rs accepts an optional RUSTY_V8_ARCHIVE_SHA256 pin
+# (64-hex SHA-256 of the .gz archive, verified before decompression);
+# without a pin it records the archive hash/URL in a `.sum` sidecar on first
+# download (trust-on-first-use) and re-verifies cache reuse against that
+# record. This workflow sets no per-target pin — no independently verified
+# musl .gz digests are recorded in RELEASE.md — so V8 archive integrity
+# rests on HTTPS to the rusty_v8 release plus the recorded .sum. See
+# RELEASE.md §5.
 #
 # Security & release boundary:
 # - Workflow-level permissions are `contents: read`, so `verify-tag`,
-#   `security-gates`, and all 8 `build` matrix jobs remain strictly read-only.
+#   `security-gates`, `generate-sboms`, and all 8 `build` matrix jobs remain
+#   strictly read-only. SBOM generation runs in the read-only
+#   `generate-sboms` job and uploads artifacts; it never holds write/OIDC
+#   permissions.
 # - Tag builds run without `Swatinem/rust-cache` (cold build cache isolation)
 #   so shipped release binaries compile cleanly from `Cargo.lock`.
 # - Only `publish-release` grants `contents: write`, `id-token: write`, and
-#   `attestations: write` to generate CycloneDX/SPDX SBOMs, `SHA256SUMS.txt`,
-#   SLSA build provenance / SBOM attestations, and create an immutable GitHub
+#   `attestations: write` to verify checksums, attest SLSA build provenance /
+#   SBOMs (including install.sh/install.ps1), and create an immutable GitHub
 #   Release (failing closed if a release already exists for the tag).
 # - OS code-signing remains outside this workflow; crates.io publishing is
 #   handled independently by `publish-crates.yml` via Trusted Publishing OIDC.
@@ -343,10 +360,22 @@ jobs:
 
       # Dynamic musl: RUSTFLAGS=-C target-feature=-crt-static so the binary
       # links /lib/ld-musl-*.so.1 and dlopen()/node:ffi keep full parity on
-      # Alpine/musl hosts. `docker run` (not a GHA container job) on the
-      # native-arch runner keeps harden-runner effective and avoids
-      # container-step quirks; --user keeps target/ off root ownership.
-      - name: Build dynamic musl binaries in pinned Alpine container
+      # Alpine/musl hosts. The builder image (eng/release/Dockerfile.musl)
+      # is FROM the digest-pinned rust:1.100.0-alpine3.21 with all APK
+      # packages and musl stdlib targets installed as root at image build
+      # time — no `apk add` as non-root (which fails with exit 99) and no
+      # live sh.rustup.rs bootstrap. `docker run` (not a GHA container job)
+      # on the native-arch runner keeps harden-runner effective; --user
+      # <runner uid>:<gid> keeps target/ off root ownership, with HOME and
+      # CARGO_HOME in writable mounted directories.
+      - name: Build digest-pinned musl builder image
+        if: matrix.libc == 'musl'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build -f eng/release/Dockerfile.musl -t vaeljs-musl-builder:local .
+
+      - name: Build dynamic musl binaries in pinned builder image
         if: matrix.libc == 'musl'
         shell: bash
         env:
@@ -354,27 +383,28 @@ jobs:
           MATRIX_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
+          mkdir -p .musl-home .musl-cargo
           docker run --rm \
             --user "$(id -u):$(id -g)" \
             -v "${PWD}:/work" -w /work \
             -e HOME=/work/.musl-home \
-            -e RUST_TOOLCHAIN \
+            -e CARGO_HOME=/work/.musl-cargo \
             -e MATRIX_TARGET \
-            alpine:3.21 sh -eu -c '
-              apk add --no-cache bash build-base clang curl git libffi-dev linux-headers musl-dev perl pkgconf python3 sqlite-dev xz zstd
-              mkdir -p "${HOME}"
-              curl -fsSL --proto "=https" --tlsv1.2 https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}"
-              export PATH="${HOME}/.cargo/bin:${PATH}"
-              rustup target add "${MATRIX_TARGET}"
+            -e RUSTFLAGS="-C target-feature=-crt-static" \
+            vaeljs-musl-builder:local sh -eu -c '
               fetch_ok=0
               for attempt in 1 2 3; do
                 if cargo fetch --locked; then fetch_ok=1; break; fi
                 if [ "${attempt}" -lt 3 ]; then echo "cargo fetch failed (attempt ${attempt}/3); retrying in 10s" >&2; sleep 10; fi
               done
               test "${fetch_ok}" -eq 1
-              RUSTFLAGS="-C target-feature=-crt-static" cargo build --release --locked --target "${MATRIX_TARGET}" -p vaeljs -p vaeljs-lite
+              cargo build --release --locked --target "${MATRIX_TARGET}" -p vaeljs -p vaeljs-lite
               ldd "target/${MATRIX_TARGET}/release/vjs" | grep -qi musl
               ldd "target/${MATRIX_TARGET}/release/vjs-lite" | grep -qi musl
+              if ldd "target/${MATRIX_TARGET}/release/vjs" "target/${MATRIX_TARGET}/release/vjs-lite" 2>&1 | grep -qi "error loading shared library"; then
+                echo "ERROR: musl binary has unresolved shared libraries in the builder image" >&2
+                exit 1
+              fi
             '
 
       - name: Download canonical TypeScript declarations
@@ -608,47 +638,64 @@ jobs:
             run_smoke "${lite_bin}" "vjs-lite" ""
           fi
 
-      # Authentic Alpine smoke test: unpack both formats, verify the musl
-      # interpreter via ldd, run --version/--help/unknown-flag, then the
-      # shared JS/TS suite (which includes node_ffi_parity dlopen tests).
-      - name: Smoke test extracted musl archives in pinned Alpine container
+      # Authentic Alpine smoke test: archives are extracted on the runner
+      # host, then the extracted binaries run (mounted read-only) inside a
+      # clean-room runtime image FROM the digest-pinned alpine:3.21 with
+      # only the ldd-proven runtime libraries (libgcc, libstdc++). No
+      # package installation happens at smoke time and nothing runs as
+      # root. Verify the musl interpreter via ldd (and no unresolved
+      # libraries), run --version/--help/unknown-flag, then the shared
+      # JS/TS suite (which includes node_ffi_parity dlopen tests).
+      - name: Smoke test extracted musl archives in pinned Alpine runtime
         if: matrix.libc == 'musl'
         shell: bash
         env:
           MATRIX_SLUG: ${{ matrix.slug }}
         run: |
           set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          slug="${MATRIX_SLUG}"
+
+          smoke_dir=$(mktemp -d)
+          trap 'rm -rf "${smoke_dir}"' EXIT
+          mkdir -p "${smoke_dir}/vjs" "${smoke_dir}/vjs-lite" "${smoke_dir}/zst-vjs" "${smoke_dir}/zst-vjs-lite"
+          tar -xzf "dist/vjs-${tag}-${slug}.tar.gz" -C "${smoke_dir}/vjs"
+          tar -xzf "dist/vjs-lite-${tag}-${slug}.tar.gz" -C "${smoke_dir}/vjs-lite"
+          zstd -dc "dist/vjs-${tag}-${slug}.tar.zst" | tar -xf - -C "${smoke_dir}/zst-vjs"
+          zstd -dc "dist/vjs-lite-${tag}-${slug}.tar.zst" | tar -xf - -C "${smoke_dir}/zst-vjs-lite"
+          for d in "${smoke_dir}/vjs" "${smoke_dir}/vjs-lite" "${smoke_dir}/zst-vjs" "${smoke_dir}/zst-vjs-lite"; do
+            test -f "${d}/LICENSE.md"
+            test -f "${d}/types/index.d.ts"
+          done
+          test -x "${smoke_dir}/vjs/vjs"
+          test -x "${smoke_dir}/vjs-lite/vjs-lite"
+          cmp -s "${smoke_dir}/vjs/vjs" "${smoke_dir}/zst-vjs/vjs"
+          cmp -s "${smoke_dir}/vjs-lite/vjs-lite" "${smoke_dir}/zst-vjs-lite/vjs-lite"
+
+          docker build -f eng/release/Dockerfile.musl-smoke -t vaeljs-musl-smoke:local .
+
           docker run --rm \
             --user "$(id -u):$(id -g)" \
-            -v "${PWD}:/work" -w /work \
-            -e HOME=/work/.musl-home \
+            -v "${PWD}:/work:ro" \
+            -v "${smoke_dir}:/smoke:ro" \
+            -w /work \
+            -e HOME=/tmp \
             -e GITHUB_REF_NAME \
             -e MATRIX_SLUG \
-            alpine:3.21 sh -eu -c '
-              apk add --no-cache bash zstd
+            vaeljs-musl-smoke:local sh -eu -c '
               tag="${GITHUB_REF_NAME}"
               ver="${tag#v}"
-              slug="${MATRIX_SLUG}"
-              smoke=$(mktemp -d)
-              trap "rm -rf \"\${smoke}\"" EXIT
-              mkdir -p "${smoke}/vjs" "${smoke}/vjs-lite" "${smoke}/zst-vjs" "${smoke}/zst-vjs-lite"
-              tar -xzf "dist/vjs-${tag}-${slug}.tar.gz" -C "${smoke}/vjs"
-              tar -xzf "dist/vjs-lite-${tag}-${slug}.tar.gz" -C "${smoke}/vjs-lite"
-              zstd -dc "dist/vjs-${tag}-${slug}.tar.zst" | tar -xf - -C "${smoke}/zst-vjs"
-              zstd -dc "dist/vjs-lite-${tag}-${slug}.tar.zst" | tar -xf - -C "${smoke}/zst-vjs-lite"
-              for d in "${smoke}/vjs" "${smoke}/vjs-lite" "${smoke}/zst-vjs" "${smoke}/zst-vjs-lite"; do
-                test -f "${d}/LICENSE.md"
-                test -f "${d}/types/index.d.ts"
-              done
-              test -x "${smoke}/vjs/vjs"
-              test -x "${smoke}/vjs-lite/vjs-lite"
-              cmp -s "${smoke}/vjs/vjs" "${smoke}/zst-vjs/vjs"
-              cmp -s "${smoke}/vjs-lite/vjs-lite" "${smoke}/zst-vjs-lite/vjs-lite"
-              ldd "${smoke}/vjs/vjs" | grep -qi musl
-              ldd "${smoke}/vjs-lite/vjs-lite" | grep -qi musl
+              ldd /smoke/vjs/vjs
+              ldd /smoke/vjs-lite/vjs-lite
+              ldd /smoke/vjs/vjs | grep -qi musl
+              ldd /smoke/vjs-lite/vjs-lite | grep -qi musl
+              if ldd /smoke/vjs/vjs /smoke/vjs-lite/vjs-lite 2>&1 | grep -qi "error loading shared library"; then
+                echo "ERROR: musl binary has unresolved shared libraries in the clean-room runtime image" >&2
+                exit 1
+              fi
               set -- tests/js/shared/*.test.js tests/js/shared/*.test.ts
               test -e "$1"
-              for pair in "vjs:${smoke}/vjs/vjs" "vjs-lite:${smoke}/vjs-lite/vjs-lite"; do
+              for pair in "vjs:/smoke/vjs/vjs" "vjs-lite:/smoke/vjs-lite/vjs-lite"; do
                 name="${pair%%:*}"
                 bin="${pair#*:}"
                 out="$("${bin}" --version)"
@@ -762,15 +809,17 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  publish-release:
-    name: Package SBOMs, Attest Provenance, and Publish Immutable Release
-    needs: [build, security-gates]
+  # SBOM generation in a strictly read-only job: tool installers and SBOM
+  # generators never run under the publish job's write/OIDC permissions.
+  # Artifacts flow to publish-release, which only verifies checksums,
+  # attests provenance, and publishes.
+  generate-sboms:
+    name: Generate SBOMs (read-only)
+    needs: [verify-tag, security-gates]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: read
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -865,6 +914,34 @@ jobs:
 
           jq -e '(.spdxVersion | type == "string" and length > 0) and (.SPDXID | type == "string" and length > 0)' "sbom/vaeljs-${tag}.spdx.json" >/dev/null
 
+      - name: Upload SBOM artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-sboms-${{ github.ref_name }}
+          path: sbom/*
+          retention-days: 7
+          if-no-files-found: error
+
+  publish-release:
+    name: Verify Checksums, Attest Provenance, and Publish Immutable Release
+    needs: [build, security-gates, generate-sboms]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout tagged repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Download all target archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -872,33 +949,62 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Stage SBOMs and generate/verify SHA256SUMS.txt
+      - name: Download SBOM artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-sboms-${{ github.ref_name }}
+          path: dist
+
+      # Exact 34-asset validation (28 archives + 3 SBOMs + install.sh +
+      # install.ps1 + SHA256SUMS.txt), not just a count: every expected
+      # filename must exist and no unexpected file may be present.
+      # SHA256SUMS.txt covers the other 33 assets (installers included).
+      - name: Stage installers, validate exact asset set, generate/verify SHA256SUMS.txt
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          mv sbom/* dist/
-          rmdir sbom
+          cp install.sh install.ps1 dist/
 
-          cd dist
-          shopt -s nullglob
-          archives=(vjs-*.tar.gz vjs-*.tar.zst vjs-*.zip)
-          sboms=("vjs-${tag}.cdx.json" "vjs-lite-${tag}.cdx.json" "vaeljs-${tag}.spdx.json")
-          if [ "${#archives[@]}" -ne 28 ]; then
-            echo "ERROR: expected exactly 28 release archives in dist/ (4 linux x 2 formats x 2 bins + 2 macos x 2 formats x 2 bins + 2 windows x 1 format x 2 bins), found ${#archives[@]}" >&2
-            ls -la >&2
+          expected=()
+          for slug in linux-amd64-glibc linux-arm64-glibc linux-amd64-musl linux-arm64-musl macos-amd64 macos-arm64; do
+            for bin in vjs vjs-lite; do
+              expected+=("${bin}-${tag}-${slug}.tar.gz" "${bin}-${tag}-${slug}.tar.zst")
+            done
+          done
+          for slug in windows-amd64 windows-arm64; do
+            for bin in vjs vjs-lite; do
+              expected+=("${bin}-${tag}-${slug}.zip")
+            done
+          done
+          expected+=("vjs-${tag}.cdx.json" "vjs-lite-${tag}.cdx.json" "vaeljs-${tag}.spdx.json" "install.sh" "install.ps1")
+          if [ "${#expected[@]}" -ne 33 ]; then
+            echo "ERROR: internal expected-asset list must have 33 entries (28 archives + 3 SBOMs + 2 installers), found ${#expected[@]}" >&2
             exit 1
           fi
-          for s in "${sboms[@]}"; do
-            if [ ! -s "${s}" ]; then
-              echo "ERROR: missing SBOM file '${s}' in dist/" >&2
+          cd dist
+          for f in "${expected[@]}"; do
+            if [ ! -s "${f}" ]; then
+              echo "ERROR: missing expected release asset '${f}' in dist/" >&2
+              ls -la >&2
               exit 1
             fi
           done
-          mapfile -t sorted_files < <(printf '%s\n' "${archives[@]}" "${sboms[@]}" | LC_ALL=C sort)
-          sha256sum "${sorted_files[@]}" > SHA256SUMS.txt
+          mapfile -t actual_files < <(find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
+          mapfile -t expected_sorted < <(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)
+          if ! diff <(printf '%s\n' "${actual_files[@]}") <(printf '%s\n' "${expected_sorted[@]}") >/dev/null; then
+            echo "ERROR: dist/ contents do not match the exact expected 33-asset set (before SHA256SUMS.txt)" >&2
+            diff <(printf '%s\n' "${actual_files[@]}") <(printf '%s\n' "${expected_sorted[@]}") >&2 || true
+            exit 1
+          fi
+          sha256sum "${expected_sorted[@]}" > SHA256SUMS.txt
+          sums_lines=$(wc -l < SHA256SUMS.txt | tr -d '[:space:]')
+          if [ "${sums_lines}" != "33" ]; then
+            echo "ERROR: expected 33 SHA256SUMS.txt entries (28 archives + 3 SBOMs + install.sh + install.ps1), found ${sums_lines}" >&2
+            exit 1
+          fi
           sha256sum -c SHA256SUMS.txt
 
-      - name: Attest SLSA build provenance for archives, SBOMs, and SHA256SUMS.txt
+      - name: Attest SLSA build provenance for archives, SBOMs, installers, and SHA256SUMS.txt
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
@@ -907,6 +1013,8 @@ jobs:
             dist/vjs-*.zip
             dist/*.cdx.json
             dist/*.spdx.json
+            dist/install.sh
+            dist/install.ps1
             dist/SHA256SUMS.txt
 
       - name: Attest SPDX SBOM for all release archives
@@ -996,7 +1104,7 @@ jobs:
 
           if [ ! -s "${notes_file}" ]; then
             # shellcheck disable=SC2016
-            printf 'Release `%s`.\n\nSee `CHANGELOG.md` for release notes and `SHA256SUMS.txt` for archive/SBOM checksums.\n' "${tag}" > "${notes_file}"
+            printf 'Release `%s`.\n\nSee `CHANGELOG.md` for release notes and `SHA256SUMS.txt` for archive/SBOM/installer checksums.\n' "${tag}" > "${notes_file}"
           fi
 
           prerelease_args=()
@@ -1004,13 +1112,29 @@ jobs:
             prerelease_args=(--prerelease)
           fi
 
-          shopt -s nullglob
-          assets=(dist/vjs-*.tar.gz dist/vjs-*.tar.zst dist/vjs-*.zip dist/*.cdx.json dist/*.spdx.json dist/SHA256SUMS.txt)
-          if [ "${#assets[@]}" -ne 32 ]; then
-            echo "ERROR: expected 32 release assets (28 archives + 3 SBOMs + SHA256SUMS.txt), found ${#assets[@]}" >&2
+          assets=()
+          for slug in linux-amd64-glibc linux-arm64-glibc linux-amd64-musl linux-arm64-musl macos-amd64 macos-arm64; do
+            for bin in vjs vjs-lite; do
+              assets+=("dist/${bin}-${tag}-${slug}.tar.gz" "dist/${bin}-${tag}-${slug}.tar.zst")
+            done
+          done
+          for slug in windows-amd64 windows-arm64; do
+            for bin in vjs vjs-lite; do
+              assets+=("dist/${bin}-${tag}-${slug}.zip")
+            done
+          done
+          assets+=("dist/vjs-${tag}.cdx.json" "dist/vjs-lite-${tag}.cdx.json" "dist/vaeljs-${tag}.spdx.json" "dist/install.sh" "dist/install.ps1" "dist/SHA256SUMS.txt")
+          if [ "${#assets[@]}" -ne 34 ]; then
+            echo "ERROR: expected 34 release assets (28 archives + 3 SBOMs + install.sh + install.ps1 + SHA256SUMS.txt), found ${#assets[@]}" >&2
             ls -la dist/ >&2
             exit 1
           fi
+          for a in "${assets[@]}"; do
+            if [ ! -s "${a}" ]; then
+              echo "ERROR: missing expected release asset '${a}'" >&2
+              exit 1
+            fi
+          done
 
           remote_tag_sha=$(git ls-remote origin "refs/tags/${tag}^{}" | awk '{print $1}')
           if [ -z "${remote_tag_sha}" ]; then
@@ -1032,7 +1156,7 @@ jobs:
 
           release_meta=$(gh release view "${tag}" --json isDraft,assets --jq '"\(.isDraft) \(.assets | length)"')
           read -r is_draft asset_count <<<"${release_meta}"
-          if [ "${is_draft}" != "false" ] || [ "${asset_count}" -ne 32 ]; then
-            echo "ERROR: expected published release (isDraft=false) with 32 attached assets on '${tag}', found isDraft=${is_draft}, assets=${asset_count}" >&2
+          if [ "${is_draft}" != "false" ] || [ "${asset_count}" -ne 34 ]; then
+            echo "ERROR: expected published release (isDraft=false) with 34 attached assets on '${tag}', found isDraft=${is_draft}, assets=${asset_count}" >&2
             exit 1
           fi

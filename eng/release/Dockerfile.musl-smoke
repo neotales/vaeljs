@@ -1,0 +1,10 @@
+# Clean-room Alpine runtime for the dynamic musl smoke test: the exact
+# digest-pinned alpine:3.21 base plus ONLY the runtime libraries the musl
+# binaries link against (proven by `ldd` in the smoke step: libgcc_s for
+# Rust unwinding, libstdc++ for rusty_v8's `dylib=stdc++` link on Linux).
+# Packages are installed as root at image build time; the smoke test itself
+# runs non-root (`--user <uid>:<gid>`) with the extracted binaries mounted
+# read-only. Archive extraction happens on the runner host, so this image
+# needs no shell tools beyond Alpine's sh/ldd.
+FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+RUN apk add --no-cache libgcc libstdc++
