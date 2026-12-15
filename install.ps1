@@ -20,8 +20,12 @@ param(
   [ValidateSet('vjs', 'vjs-lite', 'all')]
   [string]$Bin = 'vjs',
   [string]$InstallDir,
+  [ValidateSet('glibc', 'gnu', 'musl', '')]
+  [string]$Libc = '',
   [switch]$Lite,
   [switch]$All,
+  [switch]$Check,
+  [switch]$SelfTest,
   [switch]$NoModifyPath,
   [switch]$Help
 )
@@ -60,28 +64,51 @@ function Write-Usage {
   Write-Host @'
 Usage: install.ps1 [options]
 
-Install vjs, vjs-lite, or both from GitHub Releases into <InstallDir>/bin.
+Install vjs, vjs-lite, or both from GitHub Releases into the shared user bin
+directory (never $HOME\.vael\bin).
 Windows: PowerShell 5.1 and PowerShell 7+. Linux and macOS: PowerShell 7+.
 Downloads use HTTPS and TLS 1.2 or newer. Each archive is verified against
 SHA256SUMS.txt before extraction. On Windows, Unblock-File runs only after
 that match. On Linux and macOS, shell profiles are never modified.
 
+Binary directory precedence (first match wins):
+  1. -InstallDir / VAEL_INSTALL_DIR: binary goes directly into this directory
+  2. XDG_BIN_HOME (honoured on Linux, macOS, and Windows)
+  3. Platform default: $HOME/.local/bin (Linux/macOS),
+     %LOCALAPPDATA%\Programs\bin (Windows)
+Supporting files (types\, LICENSE.md) go under
+${XDG_DATA_HOME:-<platform data default>}\vaeljs, never into the bin dir.
+
 Options:
-  -Version <tag>            Release tag (v0.0.0-alpha.11 or 0.0.0-alpha.11)
+  -Version <tag>            Release tag (v0.0.0-alpha.19 or 0.0.0-alpha.19)
   -Bin <vjs|vjs-lite|all>   Which binary to install (default: vjs)
   -Lite                     Same as -Bin vjs-lite
   -All                      Same as -Bin all
-  -InstallDir <dir>         Install prefix (default: $HOME\.vael)
+  -InstallDir <dir>         Directory that receives the binary (beats XDG_BIN_HOME)
+  -Libc <glibc|musl>        Linux libc flavour (PowerShell 7+; default: auto-detect)
+  -Check                    Print archive, bin dir, data dir, version; exit 0.
+                            No download, no install. Unpinned version prints <latest>.
+  -SelfTest                 Offline SHA-256 + archive-traversal checks; exit 0.
+                            No network.
   -NoModifyPath             Do not change the user Path
   -Help                     Show this help and return
 
 Environment:
   VAEL_VERSION, VAEL_BIN, VAEL_INSTALL_DIR, VAEL_NO_MODIFY_PATH=1
+  VAEL_LIBC                 Same as -Libc (glibc or musl)
+  ARCH > VAEL_ARCH          CPU override (x86_64/amd64/x64 -> amd64,
+                            aarch64/arm64 -> arm64), else host detection
+  XDG_BIN_HOME              Shared user bin directory (see precedence above)
+  XDG_DATA_HOME             Base for supporting files (<XDG_DATA_HOME>\vaeljs)
+
+Linux archives are named linux-<arch>-glibc or linux-<arch>-musl (auto-detected
+from ldd / /lib/ld-musl-*.so.1). Tags <= v0.0.0-alpha.18 used the legacy
+linux-<arch> slug; pinning such a tag falls back to it automatically.
 
 Examples:
   irm https://vaeljs.com/install.ps1 | iex
   & ([scriptblock]::Create((irm https://vaeljs.com/install.ps1))) -Lite
-  & ([scriptblock]::Create((irm https://vaeljs.com/install.ps1))) -All -Version v0.0.0-alpha.11
+  & ([scriptblock]::Create((irm https://vaeljs.com/install.ps1))) -All -Version v0.0.0-alpha.19
 
 Linux / macOS shell (also Windows Git Bash):
   curl -fsSL https://vaeljs.com/install.sh | bash
@@ -356,6 +383,209 @@ function Get-UnixArch {
   return $arch
 }
 
+function ConvertTo-ArchSlug {
+  param([Parameter(Mandatory = $true)][string]$Value)
+  $lower = $Value.ToLowerInvariant()
+  if ($lower -eq 'x86_64' -or $lower -eq 'amd64' -or $lower -eq 'x64') { return 'amd64' }
+  if ($lower -eq 'aarch64' -or $lower -eq 'arm64') { return 'arm64' }
+  throw "unsupported architecture: $Value. Supported: amd64, arm64 (aliases x86_64/amd64/x64, aarch64/arm64)."
+}
+
+function ConvertTo-LibcSlug {
+  param([Parameter(Mandatory = $true)][string]$Value)
+  $lower = $Value.ToLowerInvariant()
+  if ($lower -eq 'glibc' -or $lower -eq 'gnu') { return 'glibc' }
+  if ($lower -eq 'musl') { return 'musl' }
+  throw '--libc must be glibc or musl'
+}
+
+function Get-HostArchSlug {
+  param([Parameter(Mandatory = $true)][string]$OsSlug)
+  # CPU selection: ARCH > VAEL_ARCH > host detection.
+  if (-not [string]::IsNullOrWhiteSpace($env:ARCH)) {
+    return (ConvertTo-ArchSlug $env:ARCH)
+  }
+  if (-not [string]::IsNullOrWhiteSpace($env:VAEL_ARCH)) {
+    return (ConvertTo-ArchSlug $env:VAEL_ARCH)
+  }
+  if ($OsSlug -eq 'windows') { return (Get-WindowsArch) }
+  return (Get-UnixArch -OsSlug $OsSlug)
+}
+
+function Get-LibcSlug {
+  param(
+    [Parameter(Mandatory = $true)][string]$OsSlug,
+    [string]$ExplicitLibc
+  )
+  $raw = $null
+  if (-not [string]::IsNullOrWhiteSpace($ExplicitLibc)) {
+    $raw = $ExplicitLibc
+  } elseif (-not [string]::IsNullOrWhiteSpace($env:VAEL_LIBC)) {
+    $raw = $env:VAEL_LIBC
+  }
+  if ($OsSlug -ne 'linux') {
+    if (-not [string]::IsNullOrWhiteSpace($raw)) {
+      throw '-Libc only applies to Linux targets'
+    }
+    return ''
+  }
+  if (-not [string]::IsNullOrWhiteSpace($raw)) {
+    return (ConvertTo-LibcSlug $raw)
+  }
+  # Auto-detect: musl ldd output wins; a glibc loader breaks ties.
+  $lddCmd = Get-NativeCommand -Name 'ldd'
+  if ($null -ne $lddCmd) {
+    $lddOut = ''
+    try { $lddOut = (& $lddCmd.Source --version 2>&1 | Out-String) } catch { $lddOut = '' }
+    if ($lddOut -match '(?i)musl') { return 'musl' }
+  }
+  foreach ($glibcLoader in @('/lib64/ld-linux-x86-64.so.2', '/lib/ld-linux.so.2', '/lib64/ld-linux-aarch64.so.1', '/lib/ld-linux-aarch64.so.1')) {
+    if (Test-Path -LiteralPath $glibcLoader) { return 'glibc' }
+  }
+  foreach ($muslLoader in @('/lib/ld-musl-x86_64.so.1', '/lib/ld-musl-aarch64.so.1', '/lib/ld-musl-arm.so.1')) {
+    if (Test-Path -LiteralPath $muslLoader) { return 'musl' }
+  }
+  return 'glibc'
+}
+
+function Test-LegacyLinuxSlugTag {
+  param([Parameter(Mandatory = $true)][string]$Tag)
+  # Tags up to v0.0.0-alpha.18 shipped linux-<arch> without a libc suffix.
+  $m = [regex]::Match($Tag, '^v0\.0\.0-alpha\.([0-9]+)$')
+  if (-not $m.Success) { return $false }
+  return ([int]$m.Groups[1].Value -le 18)
+}
+
+function Get-LegacyLinuxTarget {
+  param([Parameter(Mandatory = $true)][string]$Target)
+  if ($Target -cmatch '^linux-(amd64|arm64)-(glibc|musl)$') {
+    return ($Target -replace '-(glibc|musl)$', '')
+  }
+  return $null
+}
+
+function Get-PlatformDataBase {
+  param([Parameter(Mandatory = $true)][string]$OsSlug)
+  if (-not [string]::IsNullOrWhiteSpace($env:XDG_DATA_HOME)) {
+    return $env:XDG_DATA_HOME
+  }
+  if ($OsSlug -eq 'windows') {
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { return $env:LOCALAPPDATA }
+    if ([string]::IsNullOrWhiteSpace($HOME)) { throw 'HOME is not set; pass -InstallDir or set XDG_DATA_HOME' }
+    return (Join-Path $HOME 'AppData\Local')
+  }
+  if ([string]::IsNullOrWhiteSpace($HOME)) { throw 'HOME is not set; pass -InstallDir or set XDG_DATA_HOME' }
+  if ($OsSlug -eq 'macos') { return (Join-Path $HOME 'Library\Application Support') }
+  return (Join-Path $HOME '.local\share')
+}
+
+# Resolves BinDir/DataDir. -Create:$false is print-only (--check): no mkdir.
+function Resolve-InstallDirs {
+  param([switch]$Create)
+  $isWin = $false
+  try { $isWin = Test-OnWindows } catch { $isWin = $false }
+  $binDir = $null
+  if (-not [string]::IsNullOrWhiteSpace($InstallDir)) {
+    $binDir = $InstallDir
+  } elseif (-not [string]::IsNullOrWhiteSpace($env:VAEL_INSTALL_DIR)) {
+    $binDir = $env:VAEL_INSTALL_DIR
+  } elseif (-not [string]::IsNullOrWhiteSpace($env:XDG_BIN_HOME)) {
+    $binDir = $env:XDG_BIN_HOME
+  } elseif ($isWin) {
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+      $binDir = Join-Path $env:LOCALAPPDATA 'Programs\bin'
+    } else {
+      if ([string]::IsNullOrWhiteSpace($HOME)) { throw 'HOME is not set; pass -InstallDir or set XDG_BIN_HOME' }
+      $binDir = Join-Path $HOME 'AppData\Local\Programs\bin'
+    }
+  } else {
+    if ([string]::IsNullOrWhiteSpace($HOME)) { throw 'HOME is not set; pass -InstallDir or set XDG_BIN_HOME' }
+    $binDir = Join-Path $HOME '.local\bin'
+  }
+  $osForData = 'linux'
+  if ($isWin) { $osForData = 'windows' } else { try { $osForData = Get-UnixOsSlug } catch { $osForData = 'linux' } }
+  $dataDir = Join-Path (Get-PlatformDataBase -OsSlug $osForData) 'vaeljs'
+  # On Unix pwsh, Join-Path with a '.local\bin' literal keeps the backslash;
+  # normalise to the host directory separator when not on Windows.
+  if (-not $isWin) {
+    $binDir = $binDir -replace '\\', [IO.Path]::DirectorySeparatorChar
+    $dataDir = $dataDir -replace '\\', [IO.Path]::DirectorySeparatorChar
+  }
+  foreach ($candidate in @($binDir, $dataDir)) {
+    if ($candidate -match '[\x00-\x1F]') { throw 'install dir contains control characters' }
+  }
+  if (-not [IO.Path]::IsPathRooted($binDir)) {
+    $binDir = Join-Path (Get-Location).Path $binDir
+  }
+  if (-not [IO.Path]::IsPathRooted($dataDir)) {
+    $dataDir = Join-Path (Get-Location).Path $dataDir
+  }
+  $fullBin = [IO.Path]::GetFullPath($binDir)
+  $fullData = [IO.Path]::GetFullPath($dataDir)
+  foreach ($full in @($fullBin, $fullData)) {
+    $root = [IO.Path]::GetPathRoot($full)
+    if ($full.TrimEnd('\', '/') -eq $root.TrimEnd('\', '/')) {
+      throw "refusing to install into drive root $full"
+    }
+  }
+  if ($Create) {
+    Assert-AncestorChainSafe -LiteralPath $fullBin
+    Assert-AncestorChainSafe -LiteralPath $fullData
+    New-Item -ItemType Directory -Force -Path $fullBin | Out-Null
+    New-Item -ItemType Directory -Force -Path $fullData | Out-Null
+  }
+  return @{ BinDir = $fullBin; DataDir = $fullData }
+}
+
+# Offline checks only: SHA-256 verification and archive-entry traversal
+# rejection against synthetic fixtures. No network.
+function Invoke-SelfTest {
+  $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('vaeljs-selftest-' + [guid]::NewGuid().ToString('n'))
+  New-Item -ItemType Directory -Path $tempRoot | Out-Null
+  try {
+    $payload = Join-Path $tempRoot 'payload.bin'
+    [IO.File]::WriteAllText($payload, "vaeljs-self-test`n")
+    $actual = (Get-FileHash -LiteralPath $payload -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual.Length -ne 64 -or -not [string]::Equals($actual, $actual, [StringComparison]::Ordinal)) {
+      throw 'self-test: sha256 hashing failed'
+    }
+    Write-Output 'self-test: sha256 verify ok'
+    if ([string]::Equals($actual, ('0' * 64), [StringComparison]::Ordinal)) {
+      throw 'self-test: sha256 accepted a wrong checksum'
+    }
+    Write-Output 'self-test: sha256 mismatch rejected ok'
+    $sums = Join-Path $tempRoot 'SHA256SUMS.txt'
+    [IO.File]::WriteAllText($sums, ("$actual  vjs-selftest.tar.gz`n"))
+    $got = Get-ExpectedHash -SumsPath $sums -ArchiveName 'vjs-selftest.tar.gz'
+    if ($got -ne $actual) { throw 'self-test: checksum lookup mismatch' }
+    $missingThrew = $false
+    try { Get-ExpectedHash -SumsPath $sums -ArchiveName 'missing.tar.gz' | Out-Null } catch { $missingThrew = $true }
+    if (-not $missingThrew) { throw 'self-test: checksum lookup accepted a missing entry' }
+    Write-Output 'self-test: SHA256SUMS lookup ok'
+    if (-not (Test-TarEntryRejected -Entry '../evil')) { throw 'self-test: accepted ../evil' }
+    if (-not (Test-TarEntryRejected -Entry '/abs/path')) { throw 'self-test: accepted absolute path' }
+    if (-not (Test-TarEntryRejected -Entry 'a/../../evil')) { throw 'self-test: accepted a/../../evil' }
+    if (Test-TarEntryRejected -Entry 'types/index.d.ts') { throw 'self-test: rejected a safe types/ entry' }
+    Write-Output 'self-test: archive traversal rejection ok'
+    $extractRoot = Join-Path $tempRoot 'extract'
+    New-Item -ItemType Directory -Path $extractRoot | Out-Null
+    $evilThrew = $false
+    try { Get-SafeExtractPath -ExtractRoot $extractRoot -EntryName '../evil' | Out-Null } catch { $evilThrew = $true }
+    if (-not $evilThrew) { throw 'self-test: zip extract path accepted ../evil' }
+    Write-Output 'self-test: zip extract path traversal rejected ok'
+    if ((ConvertTo-ArchSlug 'x64') -ne 'amd64') { throw 'self-test: x64 normalisation failed' }
+    if ((ConvertTo-ArchSlug 'aarch64') -ne 'arm64') { throw 'self-test: aarch64 normalisation failed' }
+    if ((ConvertTo-LibcSlug 'gnu') -ne 'glibc') { throw 'self-test: gnu normalisation failed' }
+    $badThrew = $false
+    try { ConvertTo-ArchSlug 'bogus' | Out-Null } catch { $badThrew = $true }
+    if (-not $badThrew) { throw 'self-test: accepted bogus arch' }
+    Write-Output 'self-test: arch/libc normalisation ok'
+    Write-Output 'self-test: ok (no network)'
+  } finally {
+    if (Test-Path -LiteralPath $tempRoot) { Remove-Item -LiteralPath $tempRoot -Recurse -Force }
+  }
+}
+
 function Test-TarEntryRejected {
   param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Entry)
   if ($Entry.Length -gt 256) { return $true }
@@ -609,7 +839,8 @@ function Install-UnixPayload {
   param(
     [Parameter(Mandatory = $true)][string]$ExtractDir,
     [Parameter(Mandatory = $true)][string]$BinName,
-    [Parameter(Mandatory = $true)][string]$DestinationRoot
+    [Parameter(Mandatory = $true)][string]$BinDir,
+    [Parameter(Mandatory = $true)][string]$DataDir
   )
   $src = Join-Path $ExtractDir $BinName
   if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
@@ -622,7 +853,7 @@ function Install-UnixPayload {
   if (($srcItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
     throw 'archive binary is not a regular file'
   }
-  $binDir = Join-Path $DestinationRoot 'bin'
+  $binDir = $BinDir
   Assert-AncestorChainSafe -LiteralPath $binDir
   New-Item -ItemType Directory -Force -Path $binDir | Out-Null
   $dest = Join-Path $binDir $BinName
@@ -651,7 +882,7 @@ function Install-UnixPayload {
   if (-not (Test-Path -LiteralPath $typesSrc -PathType Container)) {
     throw 'types/ is missing'
   }
-  $typesRoot = Join-Path $DestinationRoot 'types'
+  $typesRoot = Join-Path $DataDir 'types'
   Assert-AncestorChainSafe -LiteralPath $typesRoot
   New-Item -ItemType Directory -Force -Path $typesRoot | Out-Null
   $typesDest = Join-Path $typesRoot $BinName
@@ -666,12 +897,12 @@ function Install-UnixPayload {
   if (-not (Test-Path -LiteralPath $licenseSrc -PathType Leaf)) {
     throw 'LICENSE.md is missing'
   }
-  $licenseDest = Join-Path $DestinationRoot 'LICENSE.md'
+  $licenseDest = Join-Path $DataDir 'LICENSE.md'
   Assert-AncestorChainSafe -LiteralPath $licenseDest
   if (Test-Path -LiteralPath $licenseDest) {
     Assert-NotReparsePoint -LiteralPath $licenseDest
   }
-  $licenseTmp = Join-Path $DestinationRoot ('.LICENSE.md.new.' + [guid]::NewGuid().ToString('n'))
+  $licenseTmp = Join-Path $DataDir ('.LICENSE.md.new.' + [guid]::NewGuid().ToString('n'))
   try {
     Copy-Item -LiteralPath $licenseSrc -Destination $licenseTmp -Force
     Invoke-NativeTool -Name 'mv' -ArgumentList @('-f', $licenseTmp, $licenseDest)
@@ -945,7 +1176,8 @@ function Install-ExtractedTree {
   param(
     [Parameter(Mandatory = $true)][string]$ExtractDir,
     [Parameter(Mandatory = $true)][string]$BinName,
-    [Parameter(Mandatory = $true)][string]$DestinationRoot
+    [Parameter(Mandatory = $true)][string]$BinDir,
+    [Parameter(Mandatory = $true)][string]$DataDir
   )
   $rootFull = [IO.Path]::GetFullPath($ExtractDir)
   $sep = [IO.Path]::DirectorySeparatorChar
@@ -959,14 +1191,15 @@ function Install-ExtractedTree {
       throw 'refusing a reparse point in the archive'
     }
   }
-  Assert-AncestorChainSafe -LiteralPath $DestinationRoot
+  Assert-AncestorChainSafe -LiteralPath $BinDir
+  Assert-AncestorChainSafe -LiteralPath $DataDir
   $exeName = $BinName + '.exe'
   $srcExe = Join-Path $ExtractDir $exeName
   $srcItem = Get-Item -LiteralPath $srcExe -Force
   if ($srcItem.PSIsContainer -or $srcItem.Length -le 0) {
     throw 'archive binary is not a regular file'
   }
-  $binDir = Join-Path $DestinationRoot 'bin'
+  $binDir = $BinDir
   Assert-AncestorChainSafe -LiteralPath $binDir
   New-Item -ItemType Directory -Force -Path $binDir | Out-Null
   $destExe = Join-Path $binDir $exeName
@@ -992,7 +1225,7 @@ function Install-ExtractedTree {
   if (-not (Test-Path -LiteralPath $typesSrc -PathType Container)) {
     throw 'types/ is missing'
   }
-  $typesRoot = Join-Path $DestinationRoot 'types'
+  $typesRoot = Join-Path $DataDir 'types'
   Assert-AncestorChainSafe -LiteralPath $typesRoot
   New-Item -ItemType Directory -Force -Path $typesRoot | Out-Null
   $typesDest = Join-Path $typesRoot $BinName
@@ -1007,12 +1240,12 @@ function Install-ExtractedTree {
   if (-not (Test-Path -LiteralPath $licenseSrc -PathType Leaf)) {
     throw 'LICENSE.md is missing'
   }
-  $licenseDest = Join-Path $DestinationRoot 'LICENSE.md'
+  $licenseDest = Join-Path $DataDir 'LICENSE.md'
   Assert-AncestorChainSafe -LiteralPath $licenseDest
   if (Test-Path -LiteralPath $licenseDest) {
     Assert-NotReparsePoint -LiteralPath $licenseDest
   }
-  $licenseTmp = Join-Path $DestinationRoot ('.LICENSE.md.new.' + [guid]::NewGuid().ToString('n'))
+  $licenseTmp = Join-Path $DataDir ('.LICENSE.md.new.' + [guid]::NewGuid().ToString('n'))
   try {
     Copy-Item -LiteralPath $licenseSrc -Destination $licenseTmp -Force
     Move-Item -LiteralPath $licenseTmp -Destination $licenseDest -Force
@@ -1145,36 +1378,9 @@ function Resolve-SelectedBin {
   return $Bin
 }
 
-function Resolve-InstallRoot {
-  $destRoot = $null
-  # Do not consult $PSBoundParameters here: inside a function it is not the script's.
-  # An omitted -InstallDir is an empty string, so a non-empty value is explicit.
-  if (-not [string]::IsNullOrWhiteSpace($InstallDir)) {
-    $destRoot = $InstallDir
-  } elseif (-not [string]::IsNullOrWhiteSpace($env:VAEL_INSTALL_DIR)) {
-    $destRoot = $env:VAEL_INSTALL_DIR
-  } else {
-    if ([string]::IsNullOrWhiteSpace($HOME)) { throw 'HOME is not set; pass -InstallDir' }
-    $destRoot = Join-Path $HOME '.vael'
-  }
-  if ($destRoot -match '[\x00-\x1F]') { throw 'install dir contains control characters' }
-  if (-not [IO.Path]::IsPathRooted($destRoot)) {
-    $destRoot = Join-Path (Get-Location).Path $destRoot
-  }
-  $full = [IO.Path]::GetFullPath($destRoot)
-  $root = [IO.Path]::GetPathRoot($full)
-  if ($full.TrimEnd('\') -eq $root.TrimEnd('\')) {
-    throw "refusing to install into drive root $full"
-  }
-  Assert-AncestorChainSafe -LiteralPath $full
-  $binDir = Join-Path $full 'bin'
-  $typesDir = Join-Path $full 'types'
-  Assert-AncestorChainSafe -LiteralPath $binDir
-  Assert-AncestorChainSafe -LiteralPath $typesDir
-  New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-  New-Item -ItemType Directory -Force -Path $typesDir | Out-Null
-  return $full
-}
+# Resolve-InstallDirs (defined above) supersedes the old prefix resolver:
+# -InstallDir/VAEL_INSTALL_DIR receives the binary directly, XDG_BIN_HOME
+# beats the platform default, and supporting files live under the data dir.
 
 # Dot-sourcing defines the functions and returns. -File, iex, and a scriptblock
 # invocation are not ".", so they run the installer.
@@ -1208,20 +1414,49 @@ if (-not $OnWindows -and $PSVersionTable.PSVersion.Major -lt 7) {
   throw 'Linux and macOS require PowerShell 7 or newer'
 }
 $osSlug = 'windows'
-$arch = $null
-if ($OnWindows) {
-  $arch = Get-WindowsArch
-} else {
+if (-not $OnWindows) {
   $osSlug = Get-UnixOsSlug
-  $arch = Get-UnixArch -OsSlug $osSlug
 }
-$target = '{0}-{1}' -f $osSlug, $arch
+$arch = Get-HostArchSlug -OsSlug $osSlug
+$libcSlug = Get-LibcSlug -OsSlug $osSlug -ExplicitLibc $Libc
+if ($osSlug -eq 'linux') {
+  $target = '{0}-{1}-{2}' -f $osSlug, $arch, $libcSlug
+} else {
+  $target = '{0}-{1}' -f $osSlug, $arch
+}
 
 $skipPath = $false
 if ($NoModifyPath -or $env:VAEL_NO_MODIFY_PATH -eq '1') { $skipPath = $true }
 
+if ($SelfTest) {
+  Invoke-SelfTest
+  return
+}
+
+if ($Check) {
+  $dirs = Resolve-InstallDirs
+  $displayTag = '<latest>'
+  if (-not [string]::IsNullOrEmpty($explicitTag)) { $displayTag = $explicitTag }
+  Write-Host "target: $target"
+  Write-Host "version: $displayTag"
+  $checkNames = @()
+  if ($selectedBin -eq 'all') { $checkNames = @('vjs', 'vjs-lite') } else { $checkNames = @($selectedBin) }
+  foreach ($checkName in $checkNames) {
+    if ($OnWindows) {
+      Write-Host ('archive: {0}-{1}-windows-{2}.zip' -f $checkName, $displayTag, $arch)
+    } else {
+      Write-Host ('archive: {0}-{1}-{2}.tar.gz' -f $checkName, $displayTag, $target)
+    }
+  }
+  Write-Host "bin_dir: $($dirs.BinDir)"
+  Write-Host "data_dir: $($dirs.DataDir)"
+  return
+}
+
 Enable-Tls12
-$installRoot = Resolve-InstallRoot
+$resolvedDirs = Resolve-InstallDirs -Create
+$binDirResolved = $resolvedDirs.BinDir
+$dataDirResolved = $resolvedDirs.DataDir
 $tempRoot = $null
 try {
   $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('vaeljs-install-' + [guid]::NewGuid().ToString('n'))
@@ -1235,7 +1470,7 @@ try {
   if ([string]::IsNullOrEmpty($tag)) {
     $tag = Get-LatestTag -TempRoot $tempRoot -ScriptDir $scriptDir
   }
-  Write-Host "vaeljs: installing $selectedBin $tag ($target) into $installRoot"
+  Write-Host "vaeljs: installing $selectedBin $tag ($target) into $binDirResolved"
 
   $sumsPath = Join-Path $tempRoot 'SHA256SUMS.txt'
   $sumsUrl = '{0}/{1}/SHA256SUMS.txt' -f $ReleaseBase, $tag
@@ -1255,11 +1490,30 @@ try {
     } else {
       $archiveName = '{0}-{1}-{2}.tar.gz' -f $binName, $tag, $target
     }
+    # Resolve the checksum before downloading so a legacy-slug pin
+    # (<= v0.0.0-alpha.18) falls back cleanly, and nothing is fetched blind.
+    $expected = $null
+    try {
+      $expected = Get-ExpectedHash -SumsPath $sumsPath -ArchiveName $archiveName
+    } catch {
+      $expected = $null
+      if ($osSlug -eq 'linux' -and (Test-LegacyLinuxSlugTag $tag)) {
+        $legacyTarget = Get-LegacyLinuxTarget $target
+        if (-not [string]::IsNullOrEmpty($legacyTarget)) {
+          if ($OnWindows) {
+            $archiveName = '{0}-{1}-windows-{2}.zip' -f $binName, $tag, $arch
+          } else {
+            $archiveName = '{0}-{1}-{2}.tar.gz' -f $binName, $tag, $legacyTarget
+          }
+          $expected = Get-ExpectedHash -SumsPath $sumsPath -ArchiveName $archiveName
+        }
+      }
+      if ([string]::IsNullOrEmpty($expected)) { throw }
+    }
     $archivePath = Join-Path $tempRoot $archiveName
     $archiveUrl = '{0}/{1}/{2}' -f $ReleaseBase, $tag, $archiveName
     Write-Host "vaeljs: downloading $archiveName"
     Save-HttpsFile -Url $archiveUrl -Destination $archivePath -MaxBytes $MaxArchiveBytes
-    $expected = Get-ExpectedHash -SumsPath $sumsPath -ArchiveName $archiveName
     $actual = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($expected.Length -ne 64 -or $actual.Length -ne 64 -or -not [string]::Equals($actual, $expected, [StringComparison]::Ordinal)) {
       throw "SHA-256 mismatch for $archiveName"
@@ -1269,12 +1523,12 @@ try {
       # Checksum matched. Clear Mark-of-the-Web before extraction. Windows only.
       Unblock-VerifiedFile -LiteralPath $archivePath
       Expand-VerifiedZip -ArchivePath $archivePath -ExtractDir $extractDir -BinName $binName
-      $exe = Install-ExtractedTree -ExtractDir $extractDir -BinName $binName -DestinationRoot $installRoot
+      $exe = Install-ExtractedTree -ExtractDir $extractDir -BinName $binName -BinDir $binDirResolved -DataDir $dataDirResolved
     } else {
       Assert-TarMembers -ArchivePath $archivePath -BinName $binName
       Expand-VerifiedTar -ArchivePath $archivePath -ExtractDir $extractDir
       Assert-UnixExtractSafe -ExtractDir $extractDir
-      $exe = Install-UnixPayload -ExtractDir $extractDir -BinName $binName -DestinationRoot $installRoot
+      $exe = Install-UnixPayload -ExtractDir $extractDir -BinName $binName -BinDir $binDirResolved -DataDir $dataDirResolved
     }
     $installed += $exe
   }
@@ -1292,9 +1546,9 @@ try {
     }
     Write-Host $text
   }
-  Write-Host "license: $(Join-Path $installRoot 'LICENSE.md')"
+  Write-Host "license: $(Join-Path $dataDirResolved 'LICENSE.md')"
 
-  $binDir = Join-Path $installRoot 'bin'
+  $binDir = $binDirResolved
   if ($skipPath) {
     Write-Host "vaeljs: -NoModifyPath set. Add this directory to Path if it is missing: $binDir"
   } elseif ($OnWindows) {

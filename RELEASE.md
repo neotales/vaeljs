@@ -239,9 +239,38 @@ a clean, tagged checkout, then configure OIDC:
    ```
 
 Pushing `vX.Y.Z` triggers **both**:
-- [`.github/workflows/release.yml`](.github/workflows/release.yml) — builds 6-target
+- [`.github/workflows/release.yml`](.github/workflows/release.yml) — builds 8-target
   `vjs` and `vjs-lite` release archives, SBOMs, SLSA attestations, and creates
   the immutable GitHub Release.
+
+Release matrix (8 shipped targets; Linux slugs always carry the libc):
+
+| Slug | Rust target | Runner | Formats |
+| :--- | :--- | :--- | :--- |
+| `linux-amd64-glibc` | `x86_64-unknown-linux-gnu` | `ubuntu-24.04` | `.tar.gz` + `.tar.zst` |
+| `linux-arm64-glibc` | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | `.tar.gz` + `.tar.zst` |
+| `linux-amd64-musl` | `x86_64-unknown-linux-musl` | `ubuntu-24.04` (Alpine container) | `.tar.gz` + `.tar.zst` |
+| `linux-arm64-musl` | `aarch64-unknown-linux-musl` | `ubuntu-24.04-arm` (Alpine container) | `.tar.gz` + `.tar.zst` |
+| `macos-amd64` | `x86_64-apple-darwin` | `macos-15` | `.tar.gz` + `.tar.zst` |
+| `macos-arm64` | `aarch64-apple-darwin` | `macos-15` | `.tar.gz` + `.tar.zst` |
+| `windows-amd64` | `x86_64-pc-windows-msvc` | `windows-2022` | `.zip` |
+| `windows-arm64` | `aarch64-pc-windows-msvc` | `windows-11-arm` | `.zip` |
+
+That is 28 binary archives (4 Linux × 2 formats × 2 bins + 2 macOS × 2 formats
+× 2 bins + 2 Windows × 1 format × 2 bins) + 3 SBOMs + `SHA256SUMS.txt` =
+32 release assets; `release.yml` fails closed on any other count.
+
+Musl lanes are **dynamic** (`RUSTFLAGS="-C target-feature=-crt-static"`) so
+`dlopen()` / `node:ffi` work on Alpine/musl hosts. They build and smoke-test
+inside a pinned `alpine:3.21` container via `docker run` on the native-arch
+Ubuntu runner (real musl headers/interpreter + authentic Alpine smoke tests,
+including the shared `node_ffi_parity` dlopen tests), which stays clean with
+harden-runner. rusty_v8 158.1.0 prebuilt archives exist for both musl targets.
+
+Omitted lanes: 32-bit `amd32` (`i686-*`) and `arm32` (`armv7-*`) are **not**
+shipped. Reason: no maintained 32-bit runner/test coverage in this workflow;
+per `binary-releases.md` Package and verify #1 the omission is recorded here
+rather than listed or appearing to pass. 32-bit users must build from source.
 - [`.github/workflows/publish-crates.yml`](.github/workflows/publish-crates.yml) —
   runs preflight checks, verifies `github.ref_name == "vX.Y.Z"`, exchanges an
   OIDC token via `rust-lang/crates-io-auth-action`, and publishes all 18 crates
@@ -264,6 +293,15 @@ version is passed, they read a one-line tag from:
 
 1. `https://raw.githubusercontent.com/neotales/vaeljs/dev/latest.txt`
 2. `https://vaeljs.com/latest.txt` if that fetch fails
+
+Installers honour the shared XDG user bin location (no per-app `~/.vael/bin`):
+`VAEL_INSTALL_DIR`/`--install-dir` (binary directly into that directory) >
+`XDG_BIN_HOME` (Linux, macOS, Windows) > platform default (`~/.local/bin`, or
+`%LOCALAPPDATA%\Programs\bin` on Windows). Supporting files (`types/`,
+`LICENSE.md`) go under `${XDG_DATA_HOME:-<platform data default>}/vaeljs`.
+Linux installers auto-detect glibc vs musl (`ldd` / `/lib/ld-musl-*.so.1`);
+`--libc`/`VAEL_LIBC` (PS: `-Libc`) overrides. Pinning a tag
+`<= v0.0.0-alpha.18` falls back to the legacy `linux-<arch>` slug.
 
 Both files must be the same bytes: `vX.Y.Z\n` (the annotated tag, including the
 leading `v`). Update them only after `release.yml` has published the GitHub

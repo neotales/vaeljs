@@ -384,6 +384,77 @@ if ! run_wget_case "https://github.com/neotales/vaeljs/releases/download/v0.0.0-
   fail "wget huge harness failed"
 fi
 
+# --- Shared bin dir, XDG precedence, libc/arch selection, legacy slugs ---
+if [[ "$(normalize_arch_slug x64)" == "amd64" && "$(normalize_arch_slug amd64)" == "amd64" && "$(normalize_arch_slug aarch64)" == "arm64" ]]; then
+  ok "install.sh arch normalisation x64/amd64/aarch64"
+else
+  fail "install.sh arch normalisation failed"
+fi
+if normalize_arch_slug bogus >/dev/null 2>&1; then
+  fail "install.sh accepted bogus arch"
+else
+  ok "install.sh rejected bogus arch"
+fi
+if [[ "$(normalize_libc_value gnu)" == "glibc" && "$(normalize_libc_value MUSL)" == "musl" ]]; then
+  ok "install.sh libc normalisation gnu/musl"
+else
+  fail "install.sh libc normalisation failed"
+fi
+if normalize_libc_value bogus >/dev/null 2>&1; then
+  fail "install.sh accepted bogus libc"
+else
+  ok "install.sh rejected bogus libc"
+fi
+if version_uses_legacy_linux_slug "v0.0.0-alpha.18" && ! version_uses_legacy_linux_slug "v0.0.0-alpha.19"; then
+  ok "install.sh legacy slug gate alpha.18/alpha.19"
+else
+  fail "install.sh legacy slug gate failed"
+fi
+if [[ "$(legacy_target_for linux-arm64-musl)" == "linux-arm64" && "$(legacy_target_for linux-amd64-glibc)" == "linux-amd64" ]]; then
+  ok "install.sh legacy target strips libc suffix"
+else
+  fail "install.sh legacy target failed"
+fi
+
+if [[ "$(uname -s)" == "Linux" ]]; then
+  if ( LIBC="gnu"; ARCH=x64 detect_target >/dev/null 2>&1 && [[ "${TARGET}" == "linux-amd64-glibc" ]] ); then
+    ok "install.sh ARCH/LIBC target linux-amd64-glibc"
+  else
+    fail "install.sh ARCH=x64 LIBC=gnu target mismatch"
+  fi
+  if ( LIBC="musl"; ARCH=arm64 detect_target >/dev/null 2>&1 && [[ "${TARGET}" == "linux-arm64-musl" ]] ); then
+    ok "install.sh ARCH=arm64 LIBC=musl target linux-arm64-musl"
+  else
+    fail "install.sh ARCH=arm64 LIBC=musl target mismatch"
+  fi
+  xdg_bin="${TMP}/xdg-bin"
+  xdg_data="${TMP}/xdg-data"
+  if ( unset VAEL_INSTALL_DIR; INSTALL_DIR=""; LIBC=""; export XDG_BIN_HOME="${xdg_bin}" XDG_DATA_HOME="${xdg_data}"; detect_target >/dev/null 2>&1; resolve_install_dirs 0 >/dev/null 2>&1; [[ "${BIN_DIR}" == "${xdg_bin}" && "${DATA_DIR}" == "${xdg_data}/vaeljs" && ! -e "${xdg_bin}" ]] ); then
+    ok "install.sh XDG_BIN_HOME/XDG_DATA_HOME precedence, --check creates nothing"
+  else
+    fail "install.sh XDG precedence failed"
+  fi
+  if ( INSTALL_DIR="${TMP}/explicit-bin"; LIBC=""; export XDG_BIN_HOME="${xdg_bin}"; detect_target >/dev/null 2>&1; resolve_install_dirs 0 >/dev/null 2>&1; [[ "${BIN_DIR}" == "${TMP}/explicit-bin" ]] ); then
+    ok "install.sh explicit install dir beats XDG_BIN_HOME"
+  else
+    fail "install.sh explicit install dir precedence failed"
+  fi
+  check_out=$(
+    unset XDG_BIN_HOME XDG_DATA_HOME VAEL_INSTALL_DIR
+    ARCH=arm64 VAEL_LIBC=musl VAEL_VERSION=v0.0.0-alpha.19 bash "${INSTALL_SH}" --check
+  )
+  if grep -q 'archive: vjs-v0.0.0-alpha.19-linux-arm64-musl.tar.gz' <<<"${check_out}" && grep -q 'bin_dir: ' <<<"${check_out}" && grep -q 'data_dir: ' <<<"${check_out}"; then
+    ok "install.sh --check prints musl archive, bin dir, data dir"
+  else
+    fail "install.sh --check output unexpected: ${check_out}"
+  fi
+  if bash "${INSTALL_SH}" --self-test >"${TMP}/selftest.out" 2>&1 && grep -q 'self-test: ok' "${TMP}/selftest.out"; then
+    ok "install.sh --self-test passes offline"
+  else
+    fail "install.sh --self-test failed: $(cat "${TMP}/selftest.out")"
+  fi
+fi
+
 cat > "${TMP}/ps-guards.ps1" << 'PS1'
 param(
   [Parameter(Mandatory = $true)]
@@ -558,6 +629,43 @@ exit 1
   Assert-True ($callText -notmatch 'EXTRACT') "install.ps1 did not extract the hardlink archive"
 } finally {
   Remove-Item -LiteralPath $fakeRoot -Recurse -Force
+}
+
+Assert-True ((ConvertTo-ArchSlug 'x64') -eq 'amd64') "install.ps1 arch normalisation x64"
+Assert-True ((ConvertTo-ArchSlug 'aarch64') -eq 'arm64') "install.ps1 arch normalisation aarch64"
+Assert-True ((ConvertTo-LibcSlug 'gnu') -eq 'glibc') "install.ps1 libc normalisation gnu"
+$badThrew = $false
+try { ConvertTo-ArchSlug 'bogus' | Out-Null } catch { $badThrew = $true }
+Assert-True $badThrew "install.ps1 rejected bogus arch"
+Assert-True (Test-LegacyLinuxSlugTag 'v0.0.0-alpha.18') "install.ps1 legacy slug gate alpha.18"
+Assert-True (-not (Test-LegacyLinuxSlugTag 'v0.0.0-alpha.19')) "install.ps1 legacy slug gate alpha.19"
+Assert-True ((Get-LegacyLinuxTarget 'linux-arm64-musl') -eq 'linux-arm64') "install.ps1 legacy target strips libc"
+
+Invoke-SelfTest | ForEach-Object { Write-Output "ok: install.ps1 $_" }
+
+$savedXdgBin = $env:XDG_BIN_HOME
+$savedXdgData = $env:XDG_DATA_HOME
+$savedVaelInstall = $env:VAEL_INSTALL_DIR
+$savedInstallDir = $InstallDir
+try {
+  $xdgBin = Join-Path ([IO.Path]::GetTempPath()) ('vael-xdg-bin-' + [guid]::NewGuid().ToString('n'))
+  $xdgData = Join-Path ([IO.Path]::GetTempPath()) ('vael-xdg-data-' + [guid]::NewGuid().ToString('n'))
+  $env:XDG_BIN_HOME = $xdgBin
+  $env:XDG_DATA_HOME = $xdgData
+  $env:VAEL_INSTALL_DIR = $null
+  $InstallDir = $null
+  $dirs = Resolve-InstallDirs
+  Assert-True ([string]::Equals($dirs.BinDir, $xdgBin, [StringComparison]::Ordinal)) "install.ps1 XDG_BIN_HOME precedence ($($dirs.BinDir))"
+  Assert-True ($dirs.DataDir.EndsWith('vaeljs')) "install.ps1 XDG_DATA_HOME vaeljs suffix ($($dirs.DataDir))"
+  Assert-True (-not (Test-Path -LiteralPath $xdgBin)) "install.ps1 --check resolution creates nothing"
+  $env:VAEL_INSTALL_DIR = Join-Path ([IO.Path]::GetTempPath()) 'vael-explicit-bin'
+  $dirs2 = Resolve-InstallDirs
+  Assert-True ($dirs2.BinDir.EndsWith('vael-explicit-bin')) "install.ps1 explicit install dir beats XDG_BIN_HOME"
+} finally {
+  $env:XDG_BIN_HOME = $savedXdgBin
+  $env:XDG_DATA_HOME = $savedXdgData
+  $env:VAEL_INSTALL_DIR = $savedVaelInstall
+  $InstallDir = $savedInstallDir
 }
 PS1
 

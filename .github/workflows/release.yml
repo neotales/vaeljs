@@ -1,9 +1,23 @@
-# Tag-only 6-target release build, packaging, smoke verification, SBOM/provenance
+# Tag-only 8-target release build, packaging, smoke verification, SBOM/provenance
 # generation, and immutable GitHub Release publishing for vaeljs.
+#
+# Targets (binary-releases.md): linux-amd64-glibc, linux-arm64-glibc,
+# linux-amd64-musl, linux-arm64-musl, macos-amd64, macos-arm64, windows-amd64,
+# windows-arm64. Linux slugs always carry the libc. 32-bit lanes (amd32/arm32)
+# are omitted: see RELEASE.md §5 for the recorded reason.
+# Linux musl lanes are dynamic (`-C target-feature=-crt-static`) so dlopen()
+# and node:ffi work on Alpine/musl hosts. They build and smoke-test inside a
+# pinned Alpine container via `docker run` on the native-arch ubuntu runner
+# (amd64 lane on ubuntu-24.04, arm64 lane on ubuntu-24.04-arm): this gives real
+# musl headers/interpreter and authentic Alpine smoke tests (including the
+# shared node_ffi_parity dlopen tests), and stays clean with harden-runner,
+# unlike a GHA `container:` job. rusty_v8 158.1.0 prebuilt archives were
+# verified to exist for x86_64-unknown-linux-musl and
+# aarch64-unknown-linux-musl (`librusty_v8_release_<target>.a.gz`, HTTP 302).
 #
 # Security & release boundary:
 # - Workflow-level permissions are `contents: read`, so `verify-tag`,
-#   `security-gates`, and all 6 `build` matrix jobs remain strictly read-only.
+#   `security-gates`, and all 8 `build` matrix jobs remain strictly read-only.
 # - Tag builds run without `Swatinem/rust-cache` (cold build cache isolation)
 #   so shipped release binaries compile cleanly from `Cargo.lock`.
 # - Only `publish-release` grants `contents: write`, `id-token: write`, and
@@ -212,30 +226,46 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - slug: linux-amd64
+          - slug: linux-amd64-glibc
             target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
             archive: tar.gz
-          - slug: linux-arm64
+            libc: glibc
+          - slug: linux-arm64-glibc
             target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             archive: tar.gz
+            libc: glibc
+          - slug: linux-amd64-musl
+            target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            archive: tar.gz
+            libc: musl
+          - slug: linux-arm64-musl
+            target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            libc: musl
           - slug: macos-arm64
             target: aarch64-apple-darwin
             os: macos-15
             archive: tar.gz
+            libc: ""
           - slug: macos-amd64
             target: x86_64-apple-darwin
             os: macos-15
             archive: tar.gz
+            libc: ""
           - slug: windows-amd64
             target: x86_64-pc-windows-msvc
             os: windows-2022
             archive: zip
+            libc: ""
           - slug: windows-arm64
             target: aarch64-pc-windows-msvc
             os: windows-11-arm
             archive: zip
+            libc: ""
     steps:
       - name: Harden runner
         if: runner.os == 'Linux'
@@ -249,6 +279,7 @@ jobs:
           persist-credentials: false
 
       - name: Install pinned Rust toolchain and target
+        if: matrix.libc != 'musl'
         shell: bash
         env:
           MATRIX_TARGET: ${{ matrix.target }}
@@ -259,6 +290,7 @@ jobs:
           rustup target add "${MATRIX_TARGET}"
 
       - name: Fetch locked Cargo dependencies (with retry)
+        if: matrix.libc != 'musl'
         shell: bash
         env:
           MATRIX_SLUG: ${{ matrix.slug }}
@@ -281,6 +313,7 @@ jobs:
           fi
 
       - name: Build release binaries
+        if: matrix.libc != 'musl'
         shell: bash
         env:
           MATRIX_SLUG: ${{ matrix.slug }}
@@ -307,6 +340,42 @@ jobs:
             echo "::error title=Build failed (${MATRIX_SLUG})::${summary:-cargo build exited ${build_rc}}"
             exit "${build_rc}"
           fi
+
+      # Dynamic musl: RUSTFLAGS=-C target-feature=-crt-static so the binary
+      # links /lib/ld-musl-*.so.1 and dlopen()/node:ffi keep full parity on
+      # Alpine/musl hosts. `docker run` (not a GHA container job) on the
+      # native-arch runner keeps harden-runner effective and avoids
+      # container-step quirks; --user keeps target/ off root ownership.
+      - name: Build dynamic musl binaries in pinned Alpine container
+        if: matrix.libc == 'musl'
+        shell: bash
+        env:
+          MATRIX_SLUG: ${{ matrix.slug }}
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -v "${PWD}:/work" -w /work \
+            -e HOME=/work/.musl-home \
+            -e RUST_TOOLCHAIN \
+            -e MATRIX_TARGET \
+            alpine:3.21 sh -eu -c '
+              apk add --no-cache bash build-base clang curl git libffi-dev linux-headers musl-dev perl pkgconf python3 sqlite-dev xz zstd
+              mkdir -p "${HOME}"
+              curl -fsSL --proto "=https" --tlsv1.2 https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}"
+              export PATH="${HOME}/.cargo/bin:${PATH}"
+              rustup target add "${MATRIX_TARGET}"
+              fetch_ok=0
+              for attempt in 1 2 3; do
+                if cargo fetch --locked; then fetch_ok=1; break; fi
+                if [ "${attempt}" -lt 3 ]; then echo "cargo fetch failed (attempt ${attempt}/3); retrying in 10s" >&2; sleep 10; fi
+              done
+              test "${fetch_ok}" -eq 1
+              RUSTFLAGS="-C target-feature=-crt-static" cargo build --release --locked --target "${MATRIX_TARGET}" -p vaeljs -p vaeljs-lite
+              ldd "target/${MATRIX_TARGET}/release/vjs" | grep -qi musl
+              ldd "target/${MATRIX_TARGET}/release/vjs-lite" | grep -qi musl
+            '
 
       - name: Download canonical TypeScript declarations
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -434,7 +503,7 @@ jobs:
           }
 
       - name: Smoke test extracted Unix archives
-        if: matrix.archive == 'tar.gz'
+        if: matrix.archive == 'tar.gz' && matrix.libc != 'musl'
         shell: bash
         env:
           MATRIX_SLUG: ${{ matrix.slug }}
@@ -538,6 +607,62 @@ jobs:
             run_smoke "${vjs_bin}" "vjs" ""
             run_smoke "${lite_bin}" "vjs-lite" ""
           fi
+
+      # Authentic Alpine smoke test: unpack both formats, verify the musl
+      # interpreter via ldd, run --version/--help/unknown-flag, then the
+      # shared JS/TS suite (which includes node_ffi_parity dlopen tests).
+      - name: Smoke test extracted musl archives in pinned Alpine container
+        if: matrix.libc == 'musl'
+        shell: bash
+        env:
+          MATRIX_SLUG: ${{ matrix.slug }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -v "${PWD}:/work" -w /work \
+            -e HOME=/work/.musl-home \
+            -e GITHUB_REF_NAME \
+            -e MATRIX_SLUG \
+            alpine:3.21 sh -eu -c '
+              apk add --no-cache bash zstd
+              tag="${GITHUB_REF_NAME}"
+              ver="${tag#v}"
+              slug="${MATRIX_SLUG}"
+              smoke=$(mktemp -d)
+              trap "rm -rf \"\${smoke}\"" EXIT
+              mkdir -p "${smoke}/vjs" "${smoke}/vjs-lite" "${smoke}/zst-vjs" "${smoke}/zst-vjs-lite"
+              tar -xzf "dist/vjs-${tag}-${slug}.tar.gz" -C "${smoke}/vjs"
+              tar -xzf "dist/vjs-lite-${tag}-${slug}.tar.gz" -C "${smoke}/vjs-lite"
+              zstd -dc "dist/vjs-${tag}-${slug}.tar.zst" | tar -xf - -C "${smoke}/zst-vjs"
+              zstd -dc "dist/vjs-lite-${tag}-${slug}.tar.zst" | tar -xf - -C "${smoke}/zst-vjs-lite"
+              for d in "${smoke}/vjs" "${smoke}/vjs-lite" "${smoke}/zst-vjs" "${smoke}/zst-vjs-lite"; do
+                test -f "${d}/LICENSE.md"
+                test -f "${d}/types/index.d.ts"
+              done
+              test -x "${smoke}/vjs/vjs"
+              test -x "${smoke}/vjs-lite/vjs-lite"
+              cmp -s "${smoke}/vjs/vjs" "${smoke}/zst-vjs/vjs"
+              cmp -s "${smoke}/vjs-lite/vjs-lite" "${smoke}/zst-vjs-lite/vjs-lite"
+              ldd "${smoke}/vjs/vjs" | grep -qi musl
+              ldd "${smoke}/vjs-lite/vjs-lite" | grep -qi musl
+              set -- tests/js/shared/*.test.js tests/js/shared/*.test.ts
+              test -e "$1"
+              for pair in "vjs:${smoke}/vjs/vjs" "vjs-lite:${smoke}/vjs-lite/vjs-lite"; do
+                name="${pair%%:*}"
+                bin="${pair#*:}"
+                out="$("${bin}" --version)"
+                test "${out}" = "${name} ${ver}"
+                "${bin}" --help >/dev/null
+                "${bin}" types --help >/dev/null
+                set +e
+                "${bin}" --unknown-flag >/dev/null 2>&1
+                rc=$?
+                set -e
+                test "${rc}" -eq 2
+                "${bin}" test "$@"
+              done
+            '
 
       - name: Smoke test extracted Windows archives
         if: matrix.archive == 'zip'
@@ -758,8 +883,8 @@ jobs:
           shopt -s nullglob
           archives=(vjs-*.tar.gz vjs-*.tar.zst vjs-*.zip)
           sboms=("vjs-${tag}.cdx.json" "vjs-lite-${tag}.cdx.json" "vaeljs-${tag}.spdx.json")
-          if [ "${#archives[@]}" -ne 20 ]; then
-            echo "ERROR: expected exactly 20 release archives in dist/, found ${#archives[@]}" >&2
+          if [ "${#archives[@]}" -ne 28 ]; then
+            echo "ERROR: expected exactly 28 release archives in dist/ (4 linux x 2 formats x 2 bins + 2 macos x 2 formats x 2 bins + 2 windows x 1 format x 2 bins), found ${#archives[@]}" >&2
             ls -la >&2
             exit 1
           fi
@@ -881,8 +1006,8 @@ jobs:
 
           shopt -s nullglob
           assets=(dist/vjs-*.tar.gz dist/vjs-*.tar.zst dist/vjs-*.zip dist/*.cdx.json dist/*.spdx.json dist/SHA256SUMS.txt)
-          if [ "${#assets[@]}" -ne 24 ]; then
-            echo "ERROR: expected 24 release assets (20 archives + 3 SBOMs + SHA256SUMS.txt), found ${#assets[@]}" >&2
+          if [ "${#assets[@]}" -ne 32 ]; then
+            echo "ERROR: expected 32 release assets (28 archives + 3 SBOMs + SHA256SUMS.txt), found ${#assets[@]}" >&2
             ls -la dist/ >&2
             exit 1
           fi
@@ -907,7 +1032,7 @@ jobs:
 
           release_meta=$(gh release view "${tag}" --json isDraft,assets --jq '"\(.isDraft) \(.assets | length)"')
           read -r is_draft asset_count <<<"${release_meta}"
-          if [ "${is_draft}" != "false" ] || [ "${asset_count}" -ne 24 ]; then
-            echo "ERROR: expected published release (isDraft=false) with 24 attached assets on '${tag}', found isDraft=${is_draft}, assets=${asset_count}" >&2
+          if [ "${is_draft}" != "false" ] || [ "${asset_count}" -ne 32 ]; then
+            echo "ERROR: expected published release (isDraft=false) with 32 attached assets on '${tag}', found isDraft=${is_draft}, assets=${asset_count}" >&2
             exit 1
           fi
