@@ -783,8 +783,76 @@ throws(() => fs.umask(0o1000), RangeError);
 #[cfg(all(unix, feature = "node-compat"))]
 #[test]
 fn fs_slow_native_read_and_write_do_not_block_timers() {
-    use std::io::{Read, Write};
-    use std::time::Duration;
+    use std::{
+        io::{self, Read, Write},
+        os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+        path::Path,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+    // Hard bound for every peer wait/open/read/write. If JS fails before
+    // ever opening the FIFO (or the event loop truly is blocked), the peer
+    // exits on this deadline instead of hanging the test.
+    const DEADLINE: Duration = Duration::from_secs(10);
+    const PAYLOAD: usize = 512 * 1024;
+
+    // RAII cancellation: dropping this guard (explicitly after `run_source`,
+    // or during unwind if setup panics) sets the flag every peer loop polls,
+    // so the peer can never block indefinitely and is always joinable.
+    struct CancelGuard(Arc<AtomicBool>);
+    impl Drop for CancelGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    fn expired(cancel: &AtomicBool, deadline: Instant) -> Option<&'static str> {
+        if cancel.load(Ordering::SeqCst) {
+            Some("cancelled")
+        } else if Instant::now() >= deadline {
+            Some("deadline exceeded")
+        } else {
+            None
+        }
+    }
+    fn wait_for_marker(path: &Path, cancel: &AtomicBool, deadline: Instant) -> bool {
+        loop {
+            if path.exists() {
+                return true;
+            }
+            if expired(cancel, deadline).is_some() {
+                return path.exists();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn write_marker(path: &Path) -> Result<(), String> {
+        fs::write(path, b"1").map_err(|error| format!("marker write failed: {error}"))
+    }
+    fn write_all_bounded(
+        file: &mut fs::File,
+        mut bytes: &[u8],
+        cancel: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        while !bytes.is_empty() {
+            if let Some(reason) = expired(cancel, deadline) {
+                return Err(format!("write {reason}"));
+            }
+            match file.write(bytes) {
+                Ok(0) => return Err("write returned zero".to_string()),
+                Ok(written) => bytes = &bytes[written..],
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => return Err(format!("write failed: {error}")),
+            }
+        }
+        Ok(())
+    }
+
     let dir = tempfile::tempdir().unwrap();
     for writing in [false, true] {
         let fifo = dir.path().join(if writing { "write" } else { "read" });
@@ -795,44 +863,158 @@ fn fs_slow_native_read_and_write_do_not_block_timers() {
                 .unwrap()
                 .success()
         );
-        let other = fifo.clone();
-        // Deterministic (not wall-clock) synchronization: the peer must not
-        // service the FIFO until the JS timer has fired and written this
-        // marker. The timer may fire arbitrarily late under CI load, but
-        // the I/O can then never complete before it, so the check after
-        // the await is order-guaranteed rather than a 10ms-vs-150ms race.
-        // The 10s bound only prevents a hang if the event loop truly is
-        // blocked (in which case the JS assertion below fails as intended).
-        let marker = dir.path().join(if writing {
-            "write-marker"
+        let (blocked_marker, timer_marker) = if writing {
+            (
+                dir.path().join("writer_blocked"),
+                dir.path().join("write_timer_fired"),
+            )
         } else {
-            "read-marker"
-        });
-        let peer_marker = marker.clone();
-        let peer = std::thread::spawn(move || {
-            let mut waited = Duration::ZERO;
-            while !peer_marker.exists() && waited < Duration::from_secs(10) {
-                std::thread::sleep(Duration::from_millis(5));
-                waited += Duration::from_millis(5);
-            }
+            (
+                dir.path().join("reader_blocked"),
+                dir.path().join("read_timer_fired"),
+            )
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_guard = CancelGuard(Arc::clone(&cancel));
+        let peer_fifo = fifo.clone();
+        let peer_blocked = blocked_marker.clone();
+        let peer_timer = timer_marker.clone();
+        let peer_cancel = Arc::clone(&cancel);
+        // The peer never performs a blocking open(2)/read(2)/write(2): every
+        // descriptor is O_NONBLOCK and every loop is bounded by DEADLINE and
+        // the cancel flag, so early JS failure cannot strand it.
+        let peer = std::thread::spawn(move || -> Result<Vec<u8>, String> {
+            let deadline = Instant::now() + DEADLINE;
             if writing {
+                // Open the read end before JS starts. O_RDONLY|O_NONBLOCK
+                // succeeds with no writer, but we deliberately do not drain.
+                let mut reader = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&peer_fifo)
+                    .map_err(|error| format!("peer open failed: {error}"))?;
+                // Causality: the native writeFile worker must fill the pipe
+                // and block in write(2) (payload >> pipe capacity, peer not
+                // draining). FIONREAD plateauing at a non-zero level while
+                // bytes remain unwritten is only possible because the
+                // writer is blocked on the full pipe; zero means not started.
+                let mut last: libc::c_int = -1;
+                let mut stable = 0u32;
+                loop {
+                    if let Some(reason) = expired(&peer_cancel, deadline) {
+                        return Err(format!("writer-blocked wait {reason}"));
+                    }
+                    let mut buffered: libc::c_int = 0;
+                    let rc = unsafe {
+                        libc::ioctl(
+                            reader.as_raw_fd(),
+                            libc::FIONREAD,
+                            &mut buffered as *mut libc::c_int,
+                        )
+                    };
+                    if rc != 0 {
+                        return Err(format!("FIONREAD failed: {}", io::Error::last_os_error()));
+                    }
+                    if buffered > 0 && buffered == last {
+                        stable += 1;
+                        if stable >= 4 {
+                            break;
+                        }
+                    } else {
+                        stable = 0;
+                    }
+                    last = buffered;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                write_marker(&peer_blocked)?;
+                let fired = wait_for_marker(&peer_timer, &peer_cancel, deadline);
+                if peer_cancel.load(Ordering::SeqCst) {
+                    // Dropping the read end gives the blocked writer EPIPE.
+                    return Err("cancelled while writer blocked".to_string());
+                }
+                let timer_timed_out = !fired;
+                // Only now drain, until EOF, on bounded nonblocking reads.
                 let mut bytes = Vec::new();
-                std::fs::File::open(other)
-                    .unwrap()
-                    .read_to_end(&mut bytes)
-                    .unwrap();
-                assert_eq!(bytes, b"slow");
+                let mut chunk = [0u8; 64 * 1024];
+                loop {
+                    // Read first: once JS has completed, the cancel guard
+                    // may already be dropped, but remaining/EOF reads must
+                    // still win over cancellation or a finished drain could
+                    // spuriously fail. Cancellation only aborts a drain that
+                    // is actually stalled (WouldBlock).
+                    match reader.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(read) => bytes.extend_from_slice(&chunk[..read]),
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            if let Some(reason) = expired(&peer_cancel, deadline) {
+                                return Err(format!("drain {reason}"));
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => return Err(format!("drain read failed: {error}")),
+                    }
+                }
+                if timer_timed_out {
+                    return Err(
+                        "JS timer did not fire while native writeFile was blocked".to_string()
+                    );
+                }
+                Ok(bytes)
             } else {
-                std::fs::File::create(other)
-                    .unwrap()
-                    .write_all(b"slow")
-                    .unwrap();
+                // Causality: O_WRONLY|O_NONBLOCK open(2) on a FIFO fails
+                // with ENXIO until a reader has opened the FIFO. Success
+                // therefore proves the native readFile worker has opened
+                // it for reading and is blocked in read(2) (no writer data
+                // has been supplied yet).
+                let mut writer = loop {
+                    if let Some(reason) = expired(&peer_cancel, deadline) {
+                        return Err(format!("reader-open wait {reason}"));
+                    }
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(&peer_fifo)
+                    {
+                        Ok(file) => break file,
+                        Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => return Err(format!("peer open failed: {error}")),
+                    }
+                };
+                write_marker(&peer_blocked)?;
+                let fired = wait_for_marker(&peer_timer, &peer_cancel, deadline);
+                if peer_cancel.load(Ordering::SeqCst) {
+                    // Closing the write end gives the blocked reader EOF.
+                    return Err("cancelled while reader blocked".to_string());
+                }
+                let timer_timed_out = !fired;
+                // Service the read even on timer timeout, so a blocking
+                // implementation fails via the JS assertion instead of
+                // hanging. Bounded, nonblocking write then close.
+                write_all_bounded(&mut writer, b"slow", &peer_cancel, deadline)?;
+                drop(writer);
+                if timer_timed_out {
+                    return Err(
+                        "JS timer did not fire while native readFile was blocked".to_string()
+                    );
+                }
+                Ok(Vec::new())
             }
         });
         let path = serde_json::to_string(fifo.to_str().unwrap()).unwrap();
-        let marker_path = serde_json::to_string(marker.to_str().unwrap()).unwrap();
+        let blocked_path = serde_json::to_string(blocked_marker.to_str().unwrap()).unwrap();
+        let timer_path = serde_json::to_string(timer_marker.to_str().unwrap()).unwrap();
+        // The JS side is a polling timer: it can only observe the peer's
+        // blocked marker and record `firedAt` while the event loop is free
+        // to run timers. If native I/O blocked the event loop, `firedAt`
+        // stays null (polling also gives up at 9s) and the check after the
+        // await fails; the peer deadline is what then unblocks the I/O.
         let operation = if writing {
-            format!("await fs.writeTextFile({path}, 'slow');")
+            format!(
+                "const payload = new Uint8Array({PAYLOAD}).fill(97);\n\
+                 await fs.writeFile({path}, payload);"
+            )
         } else {
             format!("if (await fs.readTextFile({path}) !== 'slow') throw new Error('read');")
         };
@@ -841,16 +1023,39 @@ fn fs_slow_native_read_and_write_do_not_block_timers() {
             &format!(
                 r#"
 import * as fs from "vael:fs";
-import {{ writeFileSync as nodeWriteFileSync }} from "node:fs";
-let fired = false;
-setTimeout(() => {{ fired = true; nodeWriteFileSync({marker_path}, "1"); }}, 10);
+import {{ writeFileSync as nodeWriteFileSync, existsSync }} from "node:fs";
+const started = Date.now();
+let firedAt = null;
+const poll = () => {{
+    if (existsSync({blocked_path})) {{
+        firedAt = Date.now();
+        nodeWriteFileSync({timer_path}, String(firedAt));
+        return;
+    }}
+    if (Date.now() - started > 9000) return;
+    setTimeout(poll, 5);
+}};
+setTimeout(poll, 5);
 {operation}
-if (!fired) throw new Error("native disk I/O blocked timer");
+if (firedAt === null) throw new Error("native disk I/O blocked timer");
 "#
             ),
         );
-        peer.join().unwrap();
+        // Set the cancel flag before joining on every outcome, then always
+        // join: a peer stranded by early JS failure exits via the flag (or
+        // its deadline) instead of hanging in a FIFO open.
+        drop(cancel_guard);
+        let peer_result = peer.join().expect("fifo peer thread panicked");
         result.expect("nonblocking native I/O");
+        let drained = peer_result.expect("fifo peer handshake");
+        if writing {
+            assert_eq!(drained.len(), PAYLOAD, "drained payload length");
+            assert!(
+                drained.iter().all(|byte| *byte == b'a'),
+                "drained payload bytes"
+            );
+        }
+        assert!(timer_marker.exists(), "timer marker must exist");
     }
 }
 

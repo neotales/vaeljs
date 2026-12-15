@@ -293,49 +293,66 @@ test("stream reset and stopSending surface clean errors", async () => {
             }
         });
     }, serverOptions({ alpn: "vael-quic-reset" }));
-    const session = await connect(
-        endpoint.address,
-        clientOptions({ alpn: "vael-quic-reset" }),
-    );
-    session.on("error", () => {});
-    await session.opened;
-    await sessionPromise;
-
-    const first = await session.createBidirectionalStream();
-    await first.write("first");
-    const serverFirst = await nextServerStream();
-    const serverError = new Promise((resolve) => serverFirst.once("error", resolve));
-    first.reset(7);
-    const error = await serverError;
-    assert.strictEqual(error.code, "ERR_QUIC_STREAM_RESET");
-    assert.strictEqual(error.errorCode, 7);
-
-    const second = await session.createBidirectionalStream();
-    await second.write("second");
-    const serverSecond = await nextServerStream();
-    const stopped = new Promise((resolve) => second.once("error", resolve));
-    serverSecond.stopSending(3);
-    // Attach the rejection handler synchronously, before awaiting anything
-    // else: on some runtimes (e.g. macOS arm64 Lite) the peer's STOP_SENDING
-    // can reject this write concurrently, and an unhandled rejection (or a
-    // throw that skips the cleanup below) flakes as "1 unsettled". Convert
-    // the outcome to a value so `Promise.all` can await both settlements.
-    const writeOutcome = second.write("blocked by peer").then(
-        () => null,
-        (error) => error,
-    );
+    // Wrap the entire acquired-resource lifetime: the outer finally owns
+    // the endpoint from the moment `listen` succeeds, and the inner finally
+    // owns the session from the moment `connect` returns it, so a failure
+    // during connection, stream setup, reset, stopSending, or write still
+    // cleans up instead of leaking into later tests.
     try {
-        const [stopError, writeError] = await Promise.all([stopped, writeOutcome]);
-        assert.strictEqual(stopError.code, "ERR_QUIC_STOPPED");
-        assert.strictEqual(stopError.errorCode, 3);
-        // The write may either have been buffered locally before the stop
-        // took effect or reject cleanly with the same stopped error; a
-        // rejection with any other error is a failure.
-        if (writeError !== null) {
-            assert.strictEqual(writeError.code, "ERR_QUIC_STOPPED");
+        const session = await connect(
+            endpoint.address,
+            clientOptions({ alpn: "vael-quic-reset" }),
+        );
+        session.on("error", () => {});
+        try {
+            await session.opened;
+            await sessionPromise;
+
+            const first = await session.createBidirectionalStream();
+            await first.write("first");
+            const serverFirst = await nextServerStream();
+            const serverError = new Promise((resolve) => serverFirst.once("error", resolve));
+            first.reset(7);
+            const error = await serverError;
+            assert.strictEqual(error.code, "ERR_QUIC_STREAM_RESET");
+            assert.strictEqual(error.errorCode, 7);
+
+            const second = await session.createBidirectionalStream();
+            await second.write("second");
+            const serverSecond = await nextServerStream();
+            const stopped = new Promise((resolve) => second.once("error", resolve));
+            serverSecond.stopSending(3);
+            // Attach the rejection handler synchronously, before awaiting anything
+            // else: on some runtimes (e.g. macOS arm64 Lite) the peer's STOP_SENDING
+            // can reject this write concurrently, and an unhandled rejection (or a
+            // throw that skips the cleanup below) flakes as "1 unsettled". Convert
+            // the outcome to a value so `Promise.all` can await both settlements.
+            const writeOutcome = second.write("blocked by peer").then(
+                () => null,
+                (error) => error,
+            );
+            const [stopError, writeError] = await Promise.all([stopped, writeOutcome]);
+            assert.strictEqual(stopError.code, "ERR_QUIC_STOPPED");
+            assert.strictEqual(stopError.errorCode, 3);
+            // The write may either have been buffered locally before the stop
+            // took effect or reject cleanly with the same stopped error; a
+            // rejection with any other error is a failure.
+            if (writeError !== null) {
+                assert.strictEqual(writeError.code, "ERR_QUIC_STOPPED");
+            }
+        } finally {
+            // Attempt session cleanup on every outcome, but never let a
+            // failed close mask the original result or skip the outer
+            // endpoint cleanup: swallow secondary close errors here and
+            // let the outer finally run regardless.
+            try {
+                await session.close();
+            } catch {
+                // Secondary close failure: the outer finally still closes
+                // the endpoint; the original outcome is preserved.
+            }
         }
     } finally {
-        await session.close();
         await endpoint.close();
     }
 });

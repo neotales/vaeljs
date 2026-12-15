@@ -5106,6 +5106,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "neotales-age",
  "neotales-resilience",
  "neotales-retry",
