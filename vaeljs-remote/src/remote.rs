@@ -27,9 +27,9 @@
 //!   configured redirect limit. Cross-origin HTTPS redirects are allowed;
 //!   default fetches carry no credential, cookie, or referrer, and
 //!   authenticated fetches strip `Authorization` before following them.
-//! - Idle connection pooling is disabled. `ureq` may otherwise retry a request
-//!   whose reused connection was closed, which would be an invisible extra
-//!   request; every actual request must count against the request budget.
+//! - Idle connection pooling is disabled. `ureq` may otherwise reuse or retry a
+//!   request on a pooled connection; every actual request must count against the
+//!   request budget.
 //! - The body is streamed with a byte limit and the whole fetch, including every
 //!   redirect and the body, is bounded by one deadline. A declared
 //!   `Content-Length` above the limit fails before the body is read.
@@ -3211,18 +3211,19 @@ fn filter_resolved_addrs(
 const DEFAULT_DNS_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(feature = "network")]
+#[derive(Debug)]
 struct SsrfGuardResolver {
     allow_private_ips: bool,
     timeout: Duration,
 }
 
 #[cfg(feature = "network")]
-impl ureq::Resolver for SsrfGuardResolver {
-    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
+impl SsrfGuardResolver {
+    fn resolve_netloc(&self, netloc: &str, timeout: Duration) -> std::io::Result<Vec<SocketAddr>> {
         use std::net::ToSocketAddrs as _;
         use std::sync::mpsc;
 
-        if self.timeout.is_zero() {
+        if timeout.is_zero() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "DNS resolution timed out",
@@ -3236,7 +3237,7 @@ impl ureq::Resolver for SsrfGuardResolver {
                 let res = host.to_socket_addrs().map(|iter| iter.collect::<Vec<_>>());
                 let _ = tx.send(res);
             })?;
-        match rx.recv_timeout(self.timeout) {
+        match rx.recv_timeout(timeout) {
             Ok(Ok(addrs)) => filter_resolved_addrs(addrs, self.allow_private_ips),
             Ok(Err(err)) => Err(err),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
@@ -3250,6 +3251,55 @@ impl ureq::Resolver for SsrfGuardResolver {
     }
 }
 
+#[cfg(feature = "network")]
+impl ureq::unversioned::resolver::Resolver for SsrfGuardResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let Some(scheme) = uri.scheme() else {
+            return Err(ureq::Error::BadUri("missing URI scheme".to_owned()));
+        };
+        let Some(authority) = uri.authority() else {
+            return Err(ureq::Error::BadUri("missing URI authority".to_owned()));
+        };
+        let Some(netloc) =
+            ureq::unversioned::resolver::DefaultResolver::host_and_port(scheme, authority)
+        else {
+            return Err(ureq::Error::BadUri("missing URI port".to_owned()));
+        };
+
+        let effective_timeout = match timeout.after {
+            ureq::unversioned::transport::time::Duration::Exact(d) => self.timeout.min(d),
+            ureq::unversioned::transport::time::Duration::NotHappening => self.timeout,
+        };
+
+        let addrs = match self.resolve_netloc(&netloc, effective_timeout) {
+            Ok(addrs) => addrs,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(ureq::Error::Io(err));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+                return Err(ureq::Error::Timeout(ureq::Timeout::Resolve));
+            }
+            Err(_) => return Err(ureq::Error::HostNotFound),
+        };
+
+        let mut result = self.empty();
+        for addr in config.ip_family().keep_wanted(addrs.into_iter()) {
+            if result.try_push(addr).is_err() {
+                break;
+            }
+        }
+        if result.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(result)
+    }
+}
+
 /// The production transport: blocking HTTPS through `ureq` and `rustls`.
 #[cfg(feature = "network")]
 struct UreqTransport {
@@ -3259,51 +3309,74 @@ struct UreqTransport {
 
 #[cfg(feature = "network")]
 impl UreqTransport {
-    /// Returns the production agent configuration with SSRF DNS resolution
-    /// policy (`allow_private_ips`) and bounded DNS lookup timeout.
-    ///
-    /// Tests with a local CA variant must start from this builder, so the
-    /// transport policy (HTTPS-only, no redirects, no environment proxy, no idle
-    /// pooling, timeout, user agent, SSRF DNS resolver) is shared rather than
-    /// duplicated.
-    fn agent_builder_with_policy_and_dns_timeout(
-        allow_private_ips: bool,
-        dns_timeout: Duration,
-    ) -> ureq::AgentBuilder {
-        // `https_only` and `redirects(0)` mirror the policy in `RemoteClient`;
-        // they are defence in depth, because every hop is already checked there.
-        // Environment proxy detection is not enabled, and no cookie store or
-        // authorization header exists on this agent.
-        // The custom `SsrfGuardResolver` blocks private/loopback/link-local/metadata
-        // IPs and pins the checked `SocketAddr`s to prevent DNS rebinding.
-        ureq::AgentBuilder::new()
-            .https_only(true)
-            .redirects(0)
-            // Explicit even though the `proxy-from-env` feature is off: no
-            // ambient proxy URL or proxy credential is ever read.
-            .try_proxy_from_env(false)
-            // A pooled connection that the server has closed can make ureq
-            // silently retry. Every actual request must be visible to the
-            // request budget, so keep no idle connections.
-            .max_idle_connections(0)
-            .max_idle_connections_per_host(0)
-            .timeout(DEFAULT_TIMEOUT)
-            .resolver(SsrfGuardResolver {
-                allow_private_ips,
-                timeout: dns_timeout,
-            })
-            .user_agent(concat!("vaeljs/", env!("CARGO_PKG_VERSION")))
+    /// Returns the production `rustls` TLS configuration using the pure-Rust
+    /// `ring` crypto provider and bundled `webpki-roots` store.
+    fn default_tls_config() -> ureq::tls::TlsConfig {
+        // Deliberately use the pure-Rust `ring` provider (`rustls 0.23.48` deprecated it in favor of `aws-lc-rs`).
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::Rustls)
+            .unversioned_rustls_crypto_provider(provider)
+            .root_certs(ureq::tls::RootCerts::WebPki)
+            .build()
     }
 
-    #[cfg(test)]
-    fn agent_builder_with_policy(allow_private_ips: bool) -> ureq::AgentBuilder {
-        Self::agent_builder_with_policy_and_dns_timeout(allow_private_ips, DEFAULT_DNS_TIMEOUT)
+    /// Returns the production `ureq::config::Config` with explicit TLS,
+    /// HTTPS-only, no redirects, no environment proxy, and bounded timeouts.
+    ///
+    /// Tests with a local CA or pooling override must start from this helper so
+    /// the security policy is shared rather than duplicated.
+    fn config_with_policy(
+        timeout: Duration,
+        max_idle_connections: usize,
+        max_idle_connections_per_host: usize,
+        tls_config: ureq::tls::TlsConfig,
+    ) -> ureq::config::Config {
+        // `https_only` and `max_redirects(0)` mirror the policy in `RemoteClient`;
+        // they are defence in depth, because every hop is already checked there.
+        // Environment proxy detection is disabled via `.proxy(None)`, and no
+        // cookie store or authorization header exists on this agent.
+        // The custom `SsrfGuardResolver` blocks private/loopback/link-local/metadata
+        // IPs and pins the checked `SocketAddr`s to prevent DNS rebinding.
+        ureq::config::Config::builder()
+            .https_only(true)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            // Explicit: never pick up ambient HTTP_PROXY / HTTPS_PROXY / ALL_PROXY.
+            .proxy(None)
+            // A pooled connection that the server has closed can otherwise be
+            // reused across requests. Every actual request must be visible to
+            // the request budget, so keep no idle connections.
+            .max_idle_connections(max_idle_connections)
+            .max_idle_connections_per_host(max_idle_connections_per_host)
+            .timeout_global(Some(timeout))
+            .tls_config(tls_config)
+            .accept("")
+            .accept_encoding("")
+            .user_agent(concat!("vaeljs/", env!("CARGO_PKG_VERSION")))
+            .build()
+    }
+
+    fn agent_with_config_and_policy(
+        config: ureq::config::Config,
+        allow_private_ips: bool,
+        dns_timeout: Duration,
+    ) -> ureq::Agent {
+        ureq::Agent::with_parts(
+            config,
+            ureq::unversioned::transport::DefaultConnector::default(),
+            SsrfGuardResolver {
+                allow_private_ips,
+                timeout: dns_timeout,
+            },
+        )
     }
 
     fn new_with_dns_timeout(allow_private_ips: bool, dns_timeout: Duration) -> Self {
+        let config = Self::config_with_policy(DEFAULT_TIMEOUT, 0, 0, Self::default_tls_config());
         Self {
-            agent: Self::agent_builder_with_policy_and_dns_timeout(allow_private_ips, dns_timeout)
-                .build(),
+            agent: Self::agent_with_config_and_policy(config, allow_private_ips, dns_timeout),
             allow_private_ips,
         }
     }
@@ -3313,7 +3386,7 @@ impl UreqTransport {
         Self::new_with_dns_timeout(allow_private_ips, DEFAULT_DNS_TIMEOUT)
     }
 
-    /// Wraps an agent built from [`Self::agent_builder_with_policy`] with a test trust store.
+    /// Wraps an agent built from [`Self::config_with_policy`] with a test trust store.
     #[cfg(test)]
     fn with_agent_allowing_private_ips(agent: ureq::Agent, allow_private_ips: bool) -> Self {
         Self {
@@ -3329,92 +3402,52 @@ impl UreqTransport {
 /// and the transport message can include it. The category is enough to act on.
 #[cfg(feature = "network")]
 fn ureq_error_reason(error: ureq::Error) -> String {
-    let Some(error) = error.into_transport() else {
-        return "HTTP transport error".to_string();
-    };
-    if std::error::Error::source(&error)
-        .and_then(|src| src.downcast_ref::<std::io::Error>())
-        .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::PermissionDenied)
-    {
-        return "connection to private or non-public IP address refused".to_string();
-    }
-    let reason = match error.kind() {
-        ureq::ErrorKind::InvalidUrl => "invalid URL",
-        ureq::ErrorKind::UnknownScheme => "unsupported URL scheme",
-        ureq::ErrorKind::Dns => "DNS resolution failed",
-        ureq::ErrorKind::InsecureRequestHttpsOnly => "non-HTTPS request refused",
-        ureq::ErrorKind::ConnectionFailed => "connection failed",
-        ureq::ErrorKind::TooManyRedirects => "too many redirects",
-        ureq::ErrorKind::BadStatus => "invalid HTTP status line",
-        ureq::ErrorKind::BadHeader => "invalid HTTP header",
-        ureq::ErrorKind::Io => "network I/O error",
-        ureq::ErrorKind::InvalidProxyUrl => "invalid proxy URL",
-        ureq::ErrorKind::ProxyConnect => "proxy connection failed",
-        ureq::ErrorKind::ProxyUnauthorized => "proxy authentication failed",
-        ureq::ErrorKind::HTTP => "HTTP transport error",
+    let reason = match error {
+        ureq::Error::Io(io_err) => {
+            if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+                "connection to private or non-public IP address refused"
+            } else {
+                "network I/O error"
+            }
+        }
+        ureq::Error::Timeout(ureq::Timeout::Resolve) | ureq::Error::HostNotFound => {
+            "DNS resolution failed"
+        }
+        ureq::Error::Timeout(_) => "request timed out",
+        ureq::Error::BadUri(_) => "invalid URL",
+        ureq::Error::RequireHttpsOnly(_) => "non-HTTPS request refused",
+        ureq::Error::ConnectionFailed => "connection failed",
+        ureq::Error::TooManyRedirects | ureq::Error::RedirectFailed => "too many redirects",
+        ureq::Error::InvalidProxyUrl => "invalid proxy URL",
+        ureq::Error::ConnectProxyFailed(_) => "proxy connection failed",
+        ureq::Error::Protocol(_) => "HTTP protocol error",
+        ureq::Error::LargeResponseHeader(_, _) => "invalid HTTP header",
+        ureq::Error::Tls(_)
+        | ureq::Error::Pem(_)
+        | ureq::Error::Rustls(_)
+        | ureq::Error::TlsRequired => "TLS connection failed",
+        ureq::Error::StatusCode(_)
+        | ureq::Error::Http(_)
+        | ureq::Error::BodyExceedsLimit(_)
+        | ureq::Error::BodyStalled
+        | ureq::Error::Other(_) => "HTTP transport error",
+        _ => "HTTP transport error",
     };
     reason.to_string()
 }
 
 #[cfg(feature = "network")]
+fn header_str<'a>(response: &'a ureq::http::Response<ureq::Body>, name: &str) -> Option<&'a str> {
+    response
+        .headers()
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+}
+
+#[cfg(feature = "network")]
 impl RemoteTransport for UreqTransport {
     fn get(&self, request: &RemoteRequest<'_>) -> Result<RemoteResponse, String> {
-        if !self.allow_private_ips {
-            let blocked_literal = match request.url.host() {
-                Some(url::Host::Ipv4(v4)) => is_disallowed_ip(IpAddr::V4(v4)),
-                Some(url::Host::Ipv6(v6)) => is_disallowed_ip(IpAddr::V6(v6)),
-                _ => false,
-            };
-            if blocked_literal {
-                return Err("connection to private or non-public IP address refused".to_owned());
-            }
-        }
-        let mut call = self
-            .agent
-            .get(request.url.as_str())
-            .timeout(request.timeout);
-        if let Some(etag) = request.if_none_match {
-            call = call.set("If-None-Match", etag);
-        }
-        if let Some(last_modified) = request.if_modified_since {
-            call = call.set("If-Modified-Since", last_modified);
-        }
-        if let Some(authorization) = request.authorization {
-            call = call.set("Authorization", authorization);
-        }
-        if let Some(accept) = request.accept {
-            call = call.set("Accept", accept);
-        }
-        let response = match call.call() {
-            Ok(response) => response,
-            // A 4xx or 5xx response still carries a status, headers, and a
-            // body. Treat it as a response so the policy reports it uniformly.
-            Err(ureq::Error::Status(_, response)) => response,
-            Err(error) => return Err(ureq_error_reason(error)),
-        };
-        let status = response.status();
-        let location = response.header("location").map(str::to_owned);
-        let declared_length = response
-            .header("content-length")
-            .and_then(|value| value.parse().ok());
-        let etag = response.header("etag").map(str::to_owned);
-        let last_modified = response.header("last-modified").map(str::to_owned);
-        let cache_control = response.header("cache-control").map(str::to_owned);
-        let date = response.header("date").map(str::to_owned);
-        let age = response.header("age").map(str::to_owned);
-        let content_type = response.header("content-type").map(str::to_owned);
-        Ok(RemoteResponse {
-            status,
-            location,
-            declared_length,
-            etag,
-            last_modified,
-            cache_control,
-            date,
-            age,
-            content_type,
-            body: response.into_reader(),
-        })
+        self.get_with_headers(request, &[])
     }
 
     fn get_with_headers(
@@ -3435,42 +3468,41 @@ impl RemoteTransport for UreqTransport {
         let mut call = self
             .agent
             .get(request.url.as_str())
-            .timeout(request.timeout);
+            .config()
+            .timeout_global(Some(request.timeout))
+            .build();
         if let Some(etag) = request.if_none_match {
-            call = call.set("If-None-Match", etag);
+            call = call.header("If-None-Match", etag);
         }
         if let Some(last_modified) = request.if_modified_since {
-            call = call.set("If-Modified-Since", last_modified);
+            call = call.header("If-Modified-Since", last_modified);
         }
         // Registry auth stays on RemoteRequest. Extra headers cannot inject it.
         if let Some(authorization) = request.authorization {
-            call = call.set("Authorization", authorization);
+            call = call.header("Authorization", authorization);
         }
         if let Some(accept) = request.accept {
-            call = call.set("Accept", accept);
+            call = call.header("Accept", accept);
         }
         for (name, value) in headers {
             if name.eq_ignore_ascii_case("authorization") {
                 return Err("refusing an Authorization header on this request".to_owned());
             }
-            call = call.set(name, value);
+            call = call.header(*name, *value);
         }
-        let response = match call.call() {
-            Ok(response) => response,
-            Err(ureq::Error::Status(_, response)) => response,
-            Err(error) => return Err(ureq_error_reason(error)),
-        };
-        let status = response.status();
-        let location = response.header("location").map(str::to_owned);
-        let declared_length = response
-            .header("content-length")
-            .and_then(|value| value.parse().ok());
-        let etag = response.header("etag").map(str::to_owned);
-        let last_modified = response.header("last-modified").map(str::to_owned);
-        let cache_control = response.header("cache-control").map(str::to_owned);
-        let date = response.header("date").map(str::to_owned);
-        let age = response.header("age").map(str::to_owned);
-        let content_type = response.header("content-type").map(str::to_owned);
+        // `http_status_as_error(false)` returns 4xx and 5xx responses directly
+        // so the policy reports them uniformly.
+        let response = call.call().map_err(ureq_error_reason)?;
+        let status = response.status().as_u16();
+        let location = header_str(&response, "location").map(str::to_owned);
+        let declared_length =
+            header_str(&response, "content-length").and_then(|value| value.parse().ok());
+        let etag = header_str(&response, "etag").map(str::to_owned);
+        let last_modified = header_str(&response, "last-modified").map(str::to_owned);
+        let cache_control = header_str(&response, "cache-control").map(str::to_owned);
+        let date = header_str(&response, "date").map(str::to_owned);
+        let age = header_str(&response, "age").map(str::to_owned);
+        let content_type = header_str(&response, "content-type").map(str::to_owned);
         Ok(RemoteResponse {
             status,
             location,
@@ -3481,7 +3513,7 @@ impl RemoteTransport for UreqTransport {
             date,
             age,
             content_type,
-            body: response.into_reader(),
+            body: Box::new(response.into_body().into_reader()),
         })
     }
 }
@@ -5484,32 +5516,31 @@ mod tests {
             (port, accepted, handle)
         }
 
-        fn trusted_tls_config(cert_der: &[u8]) -> Arc<rustls::ClientConfig> {
-            use rustls::pki_types::CertificateDer;
-
-            let mut roots = rustls::RootCertStore::empty();
-            roots
-                .add(CertificateDer::from(cert_der.to_vec()))
-                .expect("trust test certificate");
-            Arc::new(
-                {
-                    // Deliberately use the pure-Rust `ring` provider (`rustls 0.23.48` deprecated it in favor of `aws-lc-rs`).
-                    #[allow(deprecated)]
-                    let provider = Arc::new(rustls::crypto::ring::default_provider());
-                    rustls::ClientConfig::builder_with_provider(provider)
-                }
-                .with_safe_default_protocol_versions()
-                .expect("client protocol versions")
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-            )
+        fn trusted_tls_config(cert_der: &[u8]) -> ureq::tls::TlsConfig {
+            // Deliberately use the pure-Rust `ring` provider (`rustls 0.23.48` deprecated it in favor of `aws-lc-rs`).
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::Rustls)
+                .unversioned_rustls_crypto_provider(provider)
+                .root_certs(ureq::tls::RootCerts::Specific(Arc::new(vec![
+                    ureq::tls::Certificate::from_der(cert_der).to_owned(),
+                ])))
+                .build()
         }
 
         fn trusted_agent(cert_der: &[u8]) -> ureq::Agent {
-            UreqTransport::agent_builder_with_policy(true)
-                .timeout(Duration::from_secs(5))
-                .tls_config(trusted_tls_config(cert_der))
-                .build()
+            let config = UreqTransport::config_with_policy(
+                Duration::from_secs(5),
+                0,
+                0,
+                trusted_tls_config(cert_der),
+            );
+            UreqTransport::agent_with_config_and_policy(
+                config,
+                true,
+                super::super::DEFAULT_DNS_TIMEOUT,
+            )
         }
 
         #[test]
@@ -5657,13 +5688,18 @@ mod tests {
             let (cert_der, key_der) = certificate();
             let (port, accepted, _handle) = spawn_counting_tls_server(cert_der.clone(), key_der, 2);
             let url = Url::parse(&format!("https://127.0.0.1:{port}/mod.js")).expect("url");
-            // Deliberately mutate the shared production builder to allow pooling.
-            let agent = UreqTransport::agent_builder_with_policy(true)
-                .timeout(Duration::from_millis(500))
-                .max_idle_connections(1)
-                .max_idle_connections_per_host(1)
-                .tls_config(trusted_tls_config(&cert_der))
-                .build();
+            // Deliberately override the shared production policy to allow pooling.
+            let config = UreqTransport::config_with_policy(
+                Duration::from_millis(500),
+                1,
+                1,
+                trusted_tls_config(&cert_der),
+            );
+            let agent = UreqTransport::agent_with_config_and_policy(
+                config,
+                true,
+                super::super::DEFAULT_DNS_TIMEOUT,
+            );
             let transport = UreqTransport::with_agent_allowing_private_ips(agent, true);
             let first = transport
                 .get(&RemoteRequest {
@@ -7681,27 +7717,53 @@ mod tests {
     #[cfg(feature = "network")]
     #[test]
     fn ssrf_guard_resolver_enforces_timeout_and_filters_ips() {
-        use ureq::Resolver as _;
+        use ureq::unversioned::resolver::Resolver as _;
 
         let zero = super::SsrfGuardResolver {
             allow_private_ips: false,
             timeout: Duration::ZERO,
         };
-        let err = zero.resolve("127.0.0.1:443").unwrap_err();
+        let err = zero
+            .resolve_netloc("127.0.0.1:443", zero.timeout)
+            .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
 
         let public_only = super::SsrfGuardResolver {
             allow_private_ips: false,
             timeout: super::DEFAULT_DNS_TIMEOUT,
         };
-        let err = public_only.resolve("127.0.0.1:443").unwrap_err();
+        let err = public_only
+            .resolve_netloc("127.0.0.1:443", public_only.timeout)
+            .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
 
         let allowed = super::SsrfGuardResolver {
             allow_private_ips: true,
             timeout: super::DEFAULT_DNS_TIMEOUT,
         };
-        let addrs = allowed.resolve("127.0.0.1:443").expect("loopback allowed");
+        let addrs = allowed
+            .resolve_netloc("127.0.0.1:443", allowed.timeout)
+            .expect("loopback allowed");
         assert_eq!(addrs, vec!["127.0.0.1:443".parse().unwrap()]);
+
+        let uri: ureq::http::Uri = "https://127.0.0.1:443/mod.js".parse().unwrap();
+        let config = ureq::config::Config::builder().proxy(None).build();
+        let timeout = ureq::unversioned::transport::NextTimeout {
+            after: ureq::unversioned::transport::time::Duration::NotHappening,
+            reason: ureq::Timeout::Resolve,
+            ..Default::default()
+        };
+        assert!(matches!(
+            zero.resolve(&uri, &config, timeout),
+            Err(ureq::Error::Timeout(ureq::Timeout::Resolve))
+        ));
+        assert!(matches!(
+            public_only.resolve(&uri, &config, timeout),
+            Err(ureq::Error::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        let resolved = allowed
+            .resolve(&uri, &config, timeout)
+            .expect("loopback allowed via ureq::Resolver");
+        assert_eq!(&resolved[..], &["127.0.0.1:443".parse().unwrap()]);
     }
 }

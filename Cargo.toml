@@ -234,12 +234,11 @@ tempfile = "3"
 # in the lockfile through `deno_ast`, so this floor stays on the 1.x line and
 # does not pull a second major. 1.29.3 is the latest 1.x release.
 uuid = { version = "1.29.3", default-features = false, features = ["std"] }
-# HTTPS module loading. `ureq` is a blocking client over `rustls`; only the
-# `tls` feature is enabled, so it uses the bundled `webpki-roots` store and no
+# HTTPS module loading and fetch transport. `ureq` is a blocking client over
+# `rustls` using the explicit `ring` crypto provider (`rustls-no-provider`) and
+# bundled `webpki-roots` store (`rustls-webpki-roots`), with no `aws-lc-rs`,
 # native certificate store, decompression, cookie jar, or environment proxy.
-# Stay on 2.12.1. ureq 3.x is a breaking client rewrite; `vaeljs-remote` and
-# `vaeljs-std` fetch are not being rewritten in this dependency bump.
-ureq = { version = "2.12.1", default-features = false, features = ["tls"] }
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 url = "2"
 # Unicode General_Category lookup for `vaeljs-builtins::chars`. The crate ships
 # the Unicode 16.0 tables, is `no_std`, and has no dependencies of its own.

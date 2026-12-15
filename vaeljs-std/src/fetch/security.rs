@@ -434,8 +434,9 @@ pub(crate) fn filter_resolved_addrs(
     Ok(addrs)
 }
 
-/// Custom `ureq::Resolver` enforcing bounded DNS lookup (`min(remaining, 10s)`)
+/// Custom `ureq` resolver enforcing bounded DNS lookup (`min(remaining, 10s)`)
 /// and blocking disallowed IP addresses when `allow_private_ips == false`.
+#[derive(Debug)]
 pub(crate) struct SsrfGuardResolver {
     pub(crate) allow_private_ips: bool,
     pub(crate) deadline: Instant,
@@ -553,16 +554,61 @@ impl Drop for DnsSlotGuard {
     }
 }
 
-impl ureq::Resolver for SsrfGuardResolver {
-    fn resolve(&self, netloc: &str) -> io::Result<Vec<SocketAddr>> {
-        self.resolve_cancellable(netloc, None)
+impl ureq::unversioned::resolver::Resolver for SsrfGuardResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let Some(scheme) = uri.scheme() else {
+            return Err(ureq::Error::BadUri("missing URI scheme".to_owned()));
+        };
+        let Some(authority) = uri.authority() else {
+            return Err(ureq::Error::BadUri("missing URI authority".to_owned()));
+        };
+        let Some(netloc) =
+            ureq::unversioned::resolver::DefaultResolver::host_and_port(scheme, authority)
+        else {
+            return Err(ureq::Error::BadUri("missing URI port".to_owned()));
+        };
+
+        let effective_timeout = match timeout.after {
+            ureq::unversioned::transport::time::Duration::Exact(d) => self.max_dns_timeout.min(d),
+            ureq::unversioned::transport::time::Duration::NotHappening => self.max_dns_timeout,
+        };
+        if effective_timeout.is_zero() {
+            return Err(ureq::Error::Timeout(ureq::Timeout::Resolve));
+        }
+
+        let addrs = match self.resolve_cancellable(&netloc, None) {
+            Ok(addrs) => addrs,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                return Err(ureq::Error::Io(err));
+            }
+            Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+                return Err(ureq::Error::Timeout(ureq::Timeout::Resolve));
+            }
+            Err(_) => return Err(ureq::Error::HostNotFound),
+        };
+
+        let mut result = self.empty();
+        for addr in config.ip_family().keep_wanted(addrs.into_iter()) {
+            if result.try_push(addr).is_err() {
+                break;
+            }
+        }
+        if result.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(result)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ureq::Resolver as _;
+    use ureq::unversioned::resolver::Resolver as _;
 
     #[test]
     fn ip_blocklist_covers_all_required_ranges() {
@@ -635,16 +681,36 @@ mod tests {
             deadline: Instant::now(),
             max_dns_timeout: Duration::from_secs(10),
         };
-        let err = zero.resolve("127.0.0.1:80").unwrap_err();
+        let err = zero.resolve_cancellable("127.0.0.1:80", None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
 
         let public_only = SsrfGuardResolver::new(false, Instant::now() + Duration::from_secs(5));
-        let err = public_only.resolve("127.0.0.1:80").unwrap_err();
+        let err = public_only
+            .resolve_cancellable("127.0.0.1:80", None)
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
         let allowed = SsrfGuardResolver::new(true, Instant::now() + Duration::from_secs(5));
-        let resolved = allowed.resolve("127.0.0.1:80").unwrap();
+        let resolved = allowed.resolve_cancellable("127.0.0.1:80", None).unwrap();
         assert_eq!(resolved, vec!["127.0.0.1:80".parse().unwrap()]);
+
+        let uri: ureq::http::Uri = "http://127.0.0.1:80/test".parse().unwrap();
+        let config = ureq::config::Config::builder().proxy(None).build();
+        let timeout = ureq::unversioned::transport::NextTimeout {
+            after: ureq::unversioned::transport::time::Duration::NotHappening,
+            reason: ureq::Timeout::Resolve,
+            ..Default::default()
+        };
+        assert!(matches!(
+            zero.resolve(&uri, &config, timeout),
+            Err(ureq::Error::Timeout(ureq::Timeout::Resolve))
+        ));
+        assert!(matches!(
+            public_only.resolve(&uri, &config, timeout),
+            Err(ureq::Error::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied
+        ));
+        let addrs = allowed.resolve(&uri, &config, timeout).unwrap();
+        assert_eq!(&addrs[..], &["127.0.0.1:80".parse().unwrap()]);
     }
 
     #[test]

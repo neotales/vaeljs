@@ -4171,17 +4171,30 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "ureq"
-version = "2.12.1"
+version = "3.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02d1a66277ed75f640d608235660df48c8e3c19f3b4edb6a263315626cc3c01d"
+checksum = "d14ef2a0a9a4a8ae4425f87bf7e33a29dcbb7ccfa382d5becaae62dca7e588a4"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "log",
- "once_cell",
+ "percent-encoding",
  "rustls",
  "rustls-pki-types",
- "url",
- "webpki-roots 0.26.11",
+ "ureq-proto",
+ "utf8-zero",
+ "webpki-roots",
+]
+
+[[package]]
+name = "ureq-proto"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab9375d563e483ef4fa1268fbd7c0fefc0e39598920872e1e7eff4f05210b57"
+dependencies = [
+ "base64 0.23.1",
+ "http",
+ "httparse",
+ "log",
 ]
 
 [[package]]
@@ -4196,6 +4209,12 @@ dependencies = [
  "serde",
  "serde_derive",
 ]
+
+[[package]]
+name = "utf8-zero"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8c0a043c9540bae7c578c88f91dda8bd82e59ae27c21baca69c8b191aaf5a6e"
 
 [[package]]
 name = "utf8_iter"
@@ -4299,7 +4318,7 @@ dependencies = [
  "vaeljs-remote",
  "vaeljs-sqlite",
  "vaeljs-std",
- "webpki-roots 1.0.12",
+ "webpki-roots",
  "zeroize",
 ]
 
@@ -4386,7 +4405,7 @@ dependencies = [
  "url",
  "vaeljs-builtins",
  "vaeljs-std",
- "webpki-roots 1.0.12",
+ "webpki-roots",
  "x25519-dalek",
  "zeroize",
  "zstd",
@@ -4418,6 +4437,7 @@ name = "vaeljs-remote"
 version = "0.0.0-alpha.18"
 dependencies = [
  "httpdate",
+ "rustls",
  "semver",
  "serde",
  "serde_json",
@@ -4471,7 +4491,7 @@ dependencies = [
  "ureq",
  "url",
  "vaeljs-builtins",
- "webpki-roots 1.0.12",
+ "webpki-roots",
  "windows-sys 0.61.2",
  "zeroize",
  "zstd",
@@ -4575,15 +4595,6 @@ dependencies = [
  "phf_codegen",
  "string_cache",
  "string_cache_codegen",
-]
-
-[[package]]
-name = "webpki-roots"
-version = "0.26.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
-dependencies = [
- "webpki-roots 1.0.12",
 ]
 
 [[package]]

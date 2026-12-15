@@ -74,8 +74,12 @@ pub fn fetch_sync(url: &str, opts: &FetchOptions) -> Result<FetchResponse, Fetch
         deadline,
     )?;
 
-    let status = response.status();
-    let status_text = response.status_text().to_owned();
+    let status = response.status().as_u16();
+    let status_text = response
+        .status()
+        .canonical_reason()
+        .unwrap_or("")
+        .to_owned();
     let headers = collect_response_headers(&response);
 
     if let Some(declared) = parse_content_length(&response)
@@ -88,7 +92,7 @@ pub fn fetch_sync(url: &str, opts: &FetchOptions) -> Result<FetchResponse, Fetch
     }
 
     let body = read_bounded_body(
-        response.into_reader(),
+        response.into_body().into_reader(),
         opts.max_response_bytes,
         deadline,
         &final_url,
@@ -207,7 +211,7 @@ pub fn download_sync_cancellable(
         deadline,
     )?;
 
-    let status = response.status();
+    let status = response.status().as_u16();
     if !(200..=299).contains(&status) {
         return Err(FetchError::HttpStatus {
             status,
@@ -240,7 +244,7 @@ pub fn download_sync_cancellable(
 
     {
         let mut file = file;
-        let mut reader = response.into_reader();
+        let mut reader = response.into_body().into_reader();
         let mut buf = vec![0u8; DOWNLOAD_CHUNK_BYTES];
 
         loop {
@@ -520,20 +524,37 @@ fn build_agent(
     timeout: Duration,
     user_agent: Option<&str>,
 ) -> ureq::Agent {
-    ureq::AgentBuilder::new()
+    // Deliberately use the pure-Rust `ring` provider (`rustls 0.23.48` deprecated it in favor of `aws-lc-rs`).
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let tls_config = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(provider)
+        .root_certs(ureq::tls::RootCerts::WebPki)
+        .build();
+    let config = ureq::config::Config::builder()
         .https_only(false)
-        .redirects(0)
-        .try_proxy_from_env(false)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        // Explicit: never pick up ambient HTTP_PROXY / HTTPS_PROXY / ALL_PROXY.
+        .proxy(None)
         .max_idle_connections(0)
         .max_idle_connections_per_host(0)
-        .timeout(timeout)
-        .resolver(SsrfGuardResolver::new(allow_private_ips, deadline))
+        .timeout_global(Some(timeout))
+        .tls_config(tls_config)
+        .accept("")
+        .accept_encoding("")
         .user_agent(if user_agent.is_some() {
             DEFAULT_USER_AGENT
         } else {
             ""
         })
-        .build()
+        .build();
+    ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        SsrfGuardResolver::new(allow_private_ips, deadline),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -547,7 +568,7 @@ fn execute_with_redirects(
     redirect_policy: RedirectPolicy,
     allow_private_ips: bool,
     deadline: Instant,
-) -> Result<(ureq::Response, Url, bool), FetchError> {
+) -> Result<(ureq::http::Response<ureq::Body>, Url, bool), FetchError> {
     let mut redirects_followed: usize = 0;
 
     let result = loop {
@@ -562,27 +583,50 @@ fn execute_with_redirects(
             });
         }
 
-        let mut req = agent.request_url(&method, &current_url).timeout(remaining);
+        let mut builder = ureq::http::Request::builder()
+            .method(method.as_str())
+            .uri(current_url.as_str());
         for (name, value) in &headers {
-            req = req.set(name, value);
+            builder = builder.header(name.as_str(), value.as_str());
         }
 
         let call_result = match body.as_deref() {
-            Some(bytes) => req.send_bytes(bytes),
-            None => req.call(),
+            Some(bytes) => match builder.body(bytes) {
+                Ok(req) => {
+                    let req = agent
+                        .configure_request(req)
+                        .timeout_global(Some(remaining))
+                        .build();
+                    agent.run(req)
+                }
+                Err(err) => Err(ureq::Error::Http(err)),
+            },
+            None => match builder.body(()) {
+                Ok(req) => {
+                    let req = agent
+                        .configure_request(req)
+                        .timeout_global(Some(remaining))
+                        .build();
+                    agent.run(req)
+                }
+                Err(err) => Err(ureq::Error::Http(err)),
+            },
         };
 
         let response = match call_result {
             Ok(resp) => resp,
-            Err(ureq::Error::Status(_, resp)) => resp,
             Err(err) => break Err(classify_ureq_error(err, &current_url, deadline)),
         };
 
-        let status = response.status();
+        let status = response.status().as_u16();
         if is_redirect_status(status) {
             match redirect_policy {
                 RedirectPolicy::Follow => {
-                    if let Some(location) = response.header("location") {
+                    if let Some(location) = response
+                        .headers()
+                        .get("location")
+                        .and_then(|v| v.to_str().ok())
+                    {
                         if redirects_followed >= max_redirects {
                             break Err(FetchError::TooManyRedirects {
                                 url: redact_url(&current_url),
@@ -678,29 +722,26 @@ fn find_header<'a>(headers: &'a [(String, String)], target: &str) -> Option<&'a 
         .map(|(_, value)| value.as_str())
 }
 
-fn collect_response_headers(response: &ureq::Response) -> Vec<(String, String)> {
+fn collect_response_headers(response: &ureq::http::Response<ureq::Body>) -> Vec<(String, String)> {
     let mut headers = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for name in response.headers_names() {
-        let lower = name.to_ascii_lowercase();
-        if !seen.insert(lower) {
-            continue;
-        }
-        for value in response.all(&name) {
-            headers.push((name.clone(), value.to_owned()));
+    for (name, value) in response.headers() {
+        if let Ok(v) = value.to_str() {
+            headers.push((name.as_str().to_owned(), v.to_owned()));
         }
     }
     headers
 }
 
-fn parse_content_length(response: &ureq::Response) -> Option<u64> {
+fn parse_content_length(response: &ureq::http::Response<ureq::Body>) -> Option<u64> {
     response
-        .header("content-length")
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
 fn read_bounded_body(
-    mut reader: Box<dyn Read + Send + Sync>,
+    mut reader: impl Read,
     limit: usize,
     deadline: Instant,
     url: &Url,
@@ -747,57 +788,93 @@ fn read_bounded_body(
 
 fn classify_ureq_error(error: ureq::Error, url: &Url, deadline: Instant) -> FetchError {
     let redacted = redact_url(url);
-    let Some(transport) = error.into_transport() else {
-        return FetchError::Network {
-            url: redacted,
-            reason: "HTTP status transport error",
-        };
-    };
 
-    let io_kind = std::error::Error::source(&transport)
-        .and_then(|src| src.downcast_ref::<io::Error>())
-        .map(io::Error::kind);
-
-    if transport.kind() == ureq::ErrorKind::Dns {
-        return match io_kind {
-            Some(io::ErrorKind::PermissionDenied) => FetchError::SsrfBlocked { url: redacted },
-            Some(io::ErrorKind::TimedOut) => FetchError::DnsTimeout { url: redacted },
-            _ if Instant::now() >= deadline => FetchError::Timeout { url: redacted },
-            _ => FetchError::Network {
+    match error {
+        ureq::Error::Io(io_err) => {
+            let kind = io_err.kind();
+            if kind == io::ErrorKind::PermissionDenied {
+                return FetchError::SsrfBlocked { url: redacted };
+            }
+            if kind == io::ErrorKind::TimedOut
+                || kind == io::ErrorKind::WouldBlock
+                || Instant::now() >= deadline
+            {
+                return FetchError::Timeout { url: redacted };
+            }
+            FetchError::Network {
                 url: redacted,
-                reason: "DNS resolution failed",
-            },
-        };
-    }
-
-    if io_kind.is_some_and(|k| k == io::ErrorKind::PermissionDenied) {
-        return FetchError::SsrfBlocked { url: redacted };
-    }
-    if io_kind.is_some_and(|k| k == io::ErrorKind::TimedOut || k == io::ErrorKind::WouldBlock)
-        || Instant::now() >= deadline
-    {
-        return FetchError::Timeout { url: redacted };
-    }
-
-    let reason = match transport.kind() {
-        ureq::ErrorKind::InvalidUrl => "invalid URL",
-        ureq::ErrorKind::UnknownScheme => "unsupported URL scheme",
-        ureq::ErrorKind::Dns => "DNS resolution failed",
-        ureq::ErrorKind::InsecureRequestHttpsOnly => "non-HTTPS request refused",
-        ureq::ErrorKind::ConnectionFailed => "connection failed",
-        ureq::ErrorKind::TooManyRedirects => "too many redirects",
-        ureq::ErrorKind::BadStatus => "invalid HTTP status line",
-        ureq::ErrorKind::BadHeader => "invalid HTTP header",
-        ureq::ErrorKind::Io => "network I/O error",
-        ureq::ErrorKind::InvalidProxyUrl => "invalid proxy URL",
-        ureq::ErrorKind::ProxyConnect => "proxy connection failed",
-        ureq::ErrorKind::ProxyUnauthorized => "proxy authentication failed",
-        ureq::ErrorKind::HTTP => "HTTP transport error",
-    };
-
-    FetchError::Network {
-        url: redacted,
-        reason,
+                reason: "network I/O error",
+            }
+        }
+        ureq::Error::Timeout(ureq::Timeout::Resolve) => {
+            if Instant::now() >= deadline {
+                FetchError::Timeout { url: redacted }
+            } else {
+                FetchError::DnsTimeout { url: redacted }
+            }
+        }
+        ureq::Error::Timeout(_) => FetchError::Timeout { url: redacted },
+        ureq::Error::HostNotFound => {
+            if Instant::now() >= deadline {
+                FetchError::Timeout { url: redacted }
+            } else {
+                FetchError::Network {
+                    url: redacted,
+                    reason: "DNS resolution failed",
+                }
+            }
+        }
+        ureq::Error::BadUri(_) => FetchError::Network {
+            url: redacted,
+            reason: "invalid URL",
+        },
+        ureq::Error::RequireHttpsOnly(_) => FetchError::Network {
+            url: redacted,
+            reason: "non-HTTPS request refused",
+        },
+        ureq::Error::ConnectionFailed => FetchError::Network {
+            url: redacted,
+            reason: "connection failed",
+        },
+        ureq::Error::TooManyRedirects | ureq::Error::RedirectFailed => FetchError::Network {
+            url: redacted,
+            reason: "too many redirects",
+        },
+        ureq::Error::InvalidProxyUrl => FetchError::Network {
+            url: redacted,
+            reason: "invalid proxy URL",
+        },
+        ureq::Error::ConnectProxyFailed(_) => FetchError::Network {
+            url: redacted,
+            reason: "proxy connection failed",
+        },
+        ureq::Error::Protocol(_) => FetchError::Network {
+            url: redacted,
+            reason: "HTTP protocol error",
+        },
+        ureq::Error::LargeResponseHeader(_, _) => FetchError::Network {
+            url: redacted,
+            reason: "response headers exceed size limit",
+        },
+        ureq::Error::Tls(_)
+        | ureq::Error::Pem(_)
+        | ureq::Error::Rustls(_)
+        | ureq::Error::TlsRequired => FetchError::Network {
+            url: redacted,
+            reason: "TLS connection failed",
+        },
+        ureq::Error::StatusCode(_)
+        | ureq::Error::Http(_)
+        | ureq::Error::BodyExceedsLimit(_)
+        | ureq::Error::BodyStalled
+        | ureq::Error::Other(_) => FetchError::Network {
+            url: redacted,
+            reason: "HTTP transport error",
+        },
+        _ => FetchError::Network {
+            url: redacted,
+            reason: "HTTP transport error",
+        },
     }
 }
 
@@ -805,7 +882,10 @@ fn is_timeout_io_error(err: &io::Error) -> bool {
     matches!(
         err.kind(),
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-    )
+    ) || err
+        .get_ref()
+        .and_then(|src| src.downcast_ref::<ureq::Error>())
+        .is_some_and(|ue| matches!(ue, ureq::Error::Timeout(_)))
 }
 
 fn validate_destination_upfront(

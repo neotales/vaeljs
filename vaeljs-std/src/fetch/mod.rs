@@ -8,7 +8,7 @@
 //! # Security Guarantees
 //!
 //! * **SSRF Protection:** Only `http:` and `https:` URLs without embedded
-//!   userinfo are accepted. A custom `ureq::Resolver` with a bounded lookup
+//!   userinfo are accepted. A custom `ureq` resolver with a bounded lookup
 //!   timeout (`min(timeout, 10s)`) blocks private, loopback, link-local, cloud
 //!   metadata, CGNAT, ULA, unspecified, multicast, broadcast, NAT64, and
 //!   IPv4-mapped/compatible IPv6 addresses unless `allow_private_ips` is
