@@ -877,16 +877,20 @@ fn fs_slow_native_read_and_write_do_not_block_timers() {
         // until the peer drains; see MIN_PAYLOAD elsewhere.
         let mut payload_len = MIN_PAYLOAD;
         #[cfg(target_os = "linux")]
-        if writing
-            && let Ok(probe) = std::fs::OpenOptions::new()
+        if writing {
+            let probe = std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NONBLOCK)
                 .open(&fifo)
-        {
+                .expect("FIFO pipe-size probe open");
             let pipe_size = unsafe { libc::fcntl(probe.as_raw_fd(), libc::F_GETPIPE_SZ) };
-            if pipe_size > 0 {
-                payload_len = payload_len.max((pipe_size as usize) * 2);
-            }
+            assert!(pipe_size > 0, "F_GETPIPE_SZ probe failed: {pipe_size}");
+            payload_len = MIN_PAYLOAD.max(
+                (pipe_size as usize)
+                    .checked_mul(2)
+                    .and_then(|v| v.checked_add(1))
+                    .expect("pipe_size overflow"),
+            );
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let _cancel_guard = CancelGuard(Arc::clone(&cancel));

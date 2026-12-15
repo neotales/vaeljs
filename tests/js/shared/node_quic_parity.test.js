@@ -301,8 +301,9 @@ test("stream reset and stopSending surface clean errors", async () => {
     // Preserve the primary failure, but do not swallow cleanup failures
     // on the happy path: cleanup errors are recorded independently and
     // rethrown only when no earlier failure exists.
-    let primaryError = null;
-    let cleanupError = null;
+    const NO_ERROR = Symbol("no-error");
+    let primaryError = NO_ERROR;
+    let cleanupError = NO_ERROR;
     try {
         const session = await connect(
             endpoint.address,
@@ -355,28 +356,28 @@ test("stream reset and stopSending surface clean errors", async () => {
             try {
                 await session.close();
             } catch (error) {
-                if (cleanupError === null) {
+                if (cleanupError === NO_ERROR) {
                     cleanupError = error;
                 }
             }
         }
     } catch (error) {
-        if (primaryError === null) {
+        if (primaryError === NO_ERROR) {
             primaryError = error;
         }
     } finally {
         try {
             await endpoint.close();
         } catch (error) {
-            if (cleanupError === null) {
+            if (cleanupError === NO_ERROR) {
                 cleanupError = error;
             }
         }
     }
-    if (primaryError !== null) {
+    if (primaryError !== NO_ERROR) {
         throw primaryError;
     }
-    if (cleanupError !== null) {
+    if (cleanupError !== NO_ERROR) {
         throw cleanupError;
     }
 });
