@@ -50,7 +50,7 @@ resource identities rather than `filename` or `sourceURL`. Diagnostic
 filename and adjusted source coordinates when the runtime can identify a VM
 frame on a thrown native error. `displayErrors: false` omits that metadata.
 
-V8 guest realms remain disabled with `deno_core` 0.413.0. The
+V8 guest realms remain disabled with `deno_core` 0.414.0. The
 isolate-wide promise-rejection callback unconditionally reads the current
 context's Deno state slot before tracking the rejection. A bare V8 context
 doesn't have that slot. Tagging script imports with Deno's native VM option

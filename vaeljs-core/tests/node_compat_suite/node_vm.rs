@@ -26,8 +26,9 @@ fn runtime_with_fixture() {
 fn probe_embedder_slots() {
     use deno_core::{CONTEXT_STATE_SLOT_INDEX, MODULE_MAP_SLOT_INDEX, v8};
 
-    // Read-only binding already used internally by rusty_v8 150.4.0. Probe
-    // slot capacity, not the invalid pointer. Never enter or execute guest JS.
+    // Read-only binding already used internally by rusty_v8. Probe slot capacity
+    // and verify a bare V8 context lacks Deno's realm pointers. Never enter or
+    // execute guest JS.
     unsafe extern "C" {
         fn v8__Context__GetNumberOfEmbedderDataFields(context: *const v8::Context) -> u32;
     }
@@ -44,8 +45,21 @@ fn probe_embedder_slots() {
             v8__Context__GetNumberOfEmbedderDataFields(&*bare),
         )
     };
-    assert!(bare_fields <= CONTEXT_STATE_SLOT_INDEX as u32);
-    assert!(main_fields > MODULE_MAP_SLOT_INDEX as u32);
+    // `v8::Context` offsets user embedder slots by `INTERNAL_SLOT_COUNT` (2).
+    // Even when V8 pre-allocates raw embedder slots on a bare context, Deno's
+    // realm slots remain uninitialized (`undefined`) and `main` reserves more
+    // slots than `bare`.
+    const INTERNAL_SLOT_COUNT: u32 = 2;
+    let bare_lacks_slot = |slot: i32| {
+        bare_fields <= slot as u32 + INTERNAL_SLOT_COUNT
+            || bare
+                .get_embedder_data(scope, slot)
+                .is_none_or(|value| value.is_undefined())
+    };
+    assert!(bare_lacks_slot(CONTEXT_STATE_SLOT_INDEX));
+    assert!(bare_lacks_slot(MODULE_MAP_SLOT_INDEX));
+    assert!(bare_fields < main_fields);
+    assert!(main_fields > MODULE_MAP_SLOT_INDEX as u32 + INTERNAL_SLOT_COUNT);
     eprintln!("embedder data fields: deno main={main_fields}, bare context={bare_fields}");
 }
 

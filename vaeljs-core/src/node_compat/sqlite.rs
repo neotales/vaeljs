@@ -111,13 +111,13 @@ impl JsCallbacks {
         if isolate.is_execution_terminating() {
             return Err("SQLite callback execution was terminated".to_owned());
         }
-        let function = function.open(isolate);
         v8::scope_with_context!(let outer, isolate, &self.context);
         let context = outer.get_current_context();
         let callback_storage = std::pin::pin!(unsafe { v8::CallbackScope::new(context) });
         let mut callback_scope = callback_storage.init();
         let catch_storage = std::pin::pin!(v8::TryCatch::new(&mut callback_scope));
         let mut try_catch = catch_storage.init();
+        let function = v8::Local::new(&try_catch, &function);
         let kind: v8::Local<v8::Value> = v8::String::new(&try_catch, kind)
             .ok_or_else(|| "SQLite callback dispatch failed".to_owned())?
             .into();

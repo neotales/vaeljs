@@ -1,9 +1,10 @@
 // Unicode 16.0.0 UAX #29 segmentation conformance for `Intl.Segmenter`.
 //
-// Grapheme and sentence vectors must match exactly. V8's ICU word iterator
-// tailors a small, explicitly enumerated set of MidLetter (colon) cases; any
-// other mismatch, a missing recorded case, or a recorded case that starts
-// passing fails the suite.
+// Sentence vectors must match exactly. V8's ICU tailors a small, explicitly
+// enumerated set of MidLetter (colon) word cases and (since V8 158 / Unicode
+// 17.0+) U+2701 Extended_Pictographic removal in grapheme/word; any other
+// mismatch, a missing recorded case, or a recorded case that starts passing
+// fails the suite.
 
 import test from "vael:test";
 import assert from "vael:assert";
@@ -22,6 +23,8 @@ const EXPECTED_VECTOR_COUNTS = new Map([
 
 const REASON_WORD_COLON =
     "V8 ICU word tailoring treats U+003A COLON as a boundary instead of applying UAX #29 WB6/WB7 MidLetter rules";
+const REASON_V8_UNICODE17 =
+    "V8 158 ICU ships Unicode 17.0+ where U+2701 is no longer Extended_Pictographic vs pinned Unicode 16.0.0 vectors";
 const REASON_LITE_UNICODE18 =
     "QuickJS Intl.Segmenter uses unicode-segmentation 1.14.0 (UNICODE_VERSION = (18, 0, 0); observed U+2701 and Indic virama divergences vs pinned Unicode 16.0.0 vectors)";
 
@@ -49,6 +52,15 @@ const KNOWN_V8_WORD_TAILORING = new Map([
     [1266, { text: "a:a,", expected: [0, 3, 4], actual: [0, 1, 2, 3, 4], reason: REASON_WORD_COLON }],
     [1267, { text: "a:\u0308a,", expected: [0, 4, 5], actual: [0, 1, 3, 4, 5], reason: REASON_WORD_COLON }],
     [1690, { text: "A:A", expected: [0, 3], actual: [0, 1, 2, 3], reason: REASON_WORD_COLON }],
+    [1708, { text: "\u2701\u200D\u2701", expected: [0, 3], actual: [0, 2, 3], reason: REASON_V8_UNICODE17 }],
+    [1709, { text: "a\u200D\u2701", expected: [0, 3], actual: [0, 2, 3], reason: REASON_V8_UNICODE17 }],
+]);
+
+/**
+ * Exact V8 ICU grapheme divergences vs pinned Unicode 16.0.0 `GraphemeBreakTest.txt` vectors.
+ */
+const KNOWN_V8_GRAPHEME_DIVERGENCES = new Map([
+    [1080, { text: "\u2701\u200D\u2701", expected: [0, 3], actual: [0, 2, 3], reason: REASON_V8_UNICODE17 }],
 ]);
 
 /**
@@ -72,7 +84,7 @@ const KNOWN_LITE_WORD_DIVERGENCES = new Map([
     [1709, { text: "a\u200D\u2701", expected: [0, 3], actual: [0, 2, 3], reason: REASON_LITE_UNICODE18 }],
 ]);
 
-const KNOWN_GRAPHEME_TAILORING = IS_LITE ? KNOWN_LITE_GRAPHEME_DIVERGENCES : new Map();
+const KNOWN_GRAPHEME_TAILORING = IS_LITE ? KNOWN_LITE_GRAPHEME_DIVERGENCES : KNOWN_V8_GRAPHEME_DIVERGENCES;
 const KNOWN_WORD_TAILORING = IS_LITE ? KNOWN_LITE_WORD_DIVERGENCES : KNOWN_V8_WORD_TAILORING;
 /** No sentence-tailoring divergences are observed on either V8 ICU or QuickJS. */
 const KNOWN_SENTENCE_TAILORING = new Map();
