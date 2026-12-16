@@ -7,4 +7,7 @@
 # read-only. Archive extraction happens on the runner host, so this image
 # needs no shell tools beyond Alpine's sh/ldd.
 FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
+ARG SMOKE_UID=1001
+ARG SMOKE_GID=1001
 RUN apk add --no-cache libgcc libstdc++
+RUN (getent group "${SMOKE_GID}" >/dev/null 2>&1 || addgroup -g "${SMOKE_GID}" runner) && (getent passwd "${SMOKE_UID}" >/dev/null 2>&1 || adduser -D -u "${SMOKE_UID}" -G "$(getent group "${SMOKE_GID}" | cut -d: -f1)" runner)

@@ -304,26 +304,30 @@ test("node:util aborted resolves on already-aborted and later-aborted signals an
         return promise;
     })();
     void gcPromise;
-    // Drive a major GC reliably (notably on Windows V8, where 25k tiny
-    // objects alone may never leave young-gen): churn retained-then-dropped
-    // large typed-array buffers plus objects across up to 80 rounds,
-    // yielding a macrotask each round, and stop as soon as cleanup runs.
-    let retainedChurn = null;
+    // Drive a major GC reliably: Uint8Array backing stores live off-heap
+    // in V8's ArrayBuffer allocator (so they do not reliably push JS
+    // old-space over its mark-compact threshold) and tiny objects stay in
+    // the nursery (minor scavenges never finalize promoted
+    // WeakRef/FinalizationRegistry targets). Instead churn a 4-slot ring
+    // of true on-heap strings + boxed objects: each round retains ~4,000
+    // distinct ~1 KiB JS strings in `ring[round % 4]` across a macrotask
+    // yield, so they survive minor GC, promote into old space, and turn
+    // over ~16-32 MiB of old space every 4 rounds until cleanup runs.
+    const pad = "x".repeat(1024);
+    const ring = new Array(4);
     for (let round = 0; round < 80 && removedByGc === 0; round += 1) {
-        const churn = new Array(25_000);
-        for (let i = 0; i < churn.length; i += 1) {
-            churn[i] = { i };
+        const batch = new Array(4_000);
+        for (let i = 0; i < batch.length; i += 1) {
+            const s = String("gc-" + round + "-" + i + "-" + pad);
+            // Force flattening on V8 so `s` is a true ~1 KiB on-heap
+            // allocation rather than a shallow cons string sharing `pad`.
+            void s.charCodeAt(s.length - 1);
+            batch[i] = { i, s };
         }
-        for (let i = 0; i < 32; i += 1) {
-            const buf = new Uint8Array(256 * 1024);
-            buf[0] = round;
-            churn.push(buf);
-        }
-        retainedChurn = churn;
+        ring[round % 4] = batch;
         await new Promise((r) => setTimeout(r, 2));
-        retainedChurn = null;
     }
-    void retainedChurn;
+    ring.length = 0;
     assert.equal(removedByGc, 1);
     acGc.abort();
     await Promise.resolve();

@@ -760,7 +760,7 @@ jobs:
           cmp -s "${smoke_dir}/vjs/vjs" "${smoke_dir}/zst-vjs/vjs"
           cmp -s "${smoke_dir}/vjs-lite/vjs-lite" "${smoke_dir}/zst-vjs-lite/vjs-lite"
 
-          docker build -f eng/release/Dockerfile.musl-smoke -t vaeljs-musl-smoke:local .
+          docker build -f eng/release/Dockerfile.musl-smoke --build-arg "SMOKE_UID=$(id -u)" --build-arg "SMOKE_GID=$(id -g)" -t vaeljs-musl-smoke:local .
 
           docker run --rm \
             --user "$(id -u):$(id -g)" \
