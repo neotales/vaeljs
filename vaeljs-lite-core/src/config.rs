@@ -172,6 +172,17 @@ fn define_intrinsics<'js>(ctx: &Ctx<'js>, host: &Object<'js>) -> Result<()> {
     Ok(())
 }
 
+/// Returns the bootstrap-captured `WeakMap` constructor value, falling
+/// back to the global only if the captured bag is unavailable.
+fn captured_weak_map<'js>(ctx: &Ctx<'js>) -> Option<Value<'js>> {
+    if let Ok(bag) = super::vael::captured_boot_intrinsics(ctx)
+        && let Ok(v) = bag.get::<_, Value<'js>>("makeWeakMap")
+    {
+        return Some(v);
+    }
+    ctx.globals().get::<_, Value<'js>>("WeakMap").ok()
+}
+
 /// Returns the private shared KeePass credential bridge (a `WeakMap`)
 /// for this runtime, creating it on first use. The same map is handed to
 /// both the `vael:config` and `vael:config/keepass` facade host bags at
@@ -189,7 +200,11 @@ fn keepass_creds_value<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
     if let Some(existing) = state.config_keepass_creds.borrow().as_ref() {
         return Ok(existing.clone().restore(ctx)?.into_value());
     }
-    let ctor_val: Value<'_> = ctx.globals().get("WeakMap")?;
+    // Use the bootstrap-captured `WeakMap` constructor, never a late
+    // lookup of the mutable `globalThis.WeakMap`, so pre-import intrinsic
+    // replacement cannot substitute the private credential map.
+    let bag = super::vael::captured_boot_intrinsics(ctx)?;
+    let ctor_val: Value<'_> = bag.get("makeWeakMap")?;
     let ctor = ctor_val.as_constructor().ok_or(rquickjs::Error::Unknown)?;
     let obj: Object<'_> = ctor.construct(())?;
     let mut guard = state.config_keepass_creds.borrow_mut();
@@ -254,7 +269,7 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     ))]
     define_own_prop(ctx, &host, "keepassCreds", keepass_creds_value(ctx)?)?;
     let globals = ctx.globals();
-    if let Ok(weak_map) = globals.get::<_, Value<'js>>("WeakMap") {
+    if let Some(weak_map) = captured_weak_map(ctx) {
         define_own_prop(ctx, &host, "WeakMap", weak_map)?;
     }
     if let Ok(promise) = globals.get::<_, Value<'js>>("Promise") {
@@ -309,7 +324,7 @@ pub(super) fn keepass_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
             define_own_prop(ctx, &host, "objectDefineProperty", dp)?;
         }
     }
-    if let Ok(weak_map) = ctx.globals().get::<_, Value<'js>>("WeakMap") {
+    if let Some(weak_map) = captured_weak_map(ctx) {
         define_own_prop(ctx, &host, "WeakMap", weak_map)?;
     }
     freeze_native(ctx, &host)?;

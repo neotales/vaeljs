@@ -792,7 +792,9 @@ function createVaelConfig(host) {
     }
     if (kind === "map" && props.data !== undefined) {
       if (!isPlainObject(props.data)) throw invalid("mapSource data must be a plain object");
-      d.data = sanitizeNode(props.data, new Set());
+      // Explicit distinct wire field: only `typedData` is decoded as a
+      // typed node tree natively; plain `data` never triggers sniffing.
+      d.typedData = sanitizeNode(props.data, new Set());
     }
     if (kind === "keepass") {
       // Prefer opaque WeakMap credentials over any enumerable fields.
@@ -836,7 +838,7 @@ function createVaelConfig(host) {
   }
   function providerDescriptor(provider, data, i) {
     if (!isPlainObject(data)) throw cfgError("VAEL_CONFIG_PROVIDER_ERROR", `custom provider '${provider.name}' must return a plain object`, provider.name);
-    const d = { kind: "map", name: provider.name, data: sanitizeNode(data, new Set()) };
+    const d = { kind: "map", name: provider.name, typedData: sanitizeNode(data, new Set()) };
     if (provider.secretPaths) d.secretPaths = [...provider.secretPaths];
     if (provider.secret !== undefined) d.secret = provider.secret;
     if (provider.optional) d.optional = true;

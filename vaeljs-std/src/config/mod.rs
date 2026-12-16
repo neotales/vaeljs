@@ -590,27 +590,18 @@ fn node_to_value(v: &Json, src: &str) -> CoreResult<Value> {
     })
 }
 
-/// Converts map/custom `data` to a `Value`. Data produced by the JS facade
-/// is an explicit typed node tree; a plain JSON object (direct Rust callers)
-/// is accepted as a legacy convenience and decoded without any tag magic.
-fn map_data_to_value(data: &Json, src: &str) -> CoreResult<Value> {
-    if let Some(obj) = data.as_object()
-        && let Some(kind) = obj.get("kind").and_then(Json::as_str)
-        && obj.contains_key("value")
-        && matches!(
-            kind,
-            "null" | "bool" | "int" | "uint" | "float" | "string" | "datetime" | "array" | "map"
-        )
-        && obj.keys().all(|k| {
-            matches!(
-                k.as_str(),
-                "kind" | "value" | "secret" | "origin" | "originIndex"
-            )
-        })
-    {
-        return node_to_value(data, src);
+/// Converts map/custom input to a `Value`. Only an explicit `typedData`
+/// field (sent by the JS facade) is decoded as a typed node tree; `data`
+/// is always a plain JSON value, so an ordinary map such as
+/// `{"kind": "x", "value": "y"}` under `data` can never trigger node
+/// decoding for direct Rust callers.
+fn map_data_to_value(desc: &JsonMap<String, Json>, src: &str) -> CoreResult<Value> {
+    match (desc.get("typedData"), desc.get("data")) {
+        (Some(_), Some(_)) => Err(invalid("map source must not set both data and typedData")),
+        (Some(typed), None) => node_to_value(typed, src),
+        (None, Some(data)) => json_to_value(data, src),
+        (None, None) => Err(invalid("mapSource requires data")),
     }
-    json_to_value(data, src)
 }
 
 // ---------------------------------------------------------------------------
@@ -1290,6 +1281,7 @@ fn utf8_text(bytes: &[u8]) -> Result<String, SourceError> {
 
 #[cfg(any(feature = "config-json", feature = "config-jsonc"))]
 struct JsonParser<'a> {
+    input: &'a str,
     b: &'a [u8],
     pos: usize,
     depth: usize,
@@ -1299,6 +1291,7 @@ struct JsonParser<'a> {
 impl<'a> JsonParser<'a> {
     fn new(text: &'a str) -> Self {
         Self {
+            input: text,
             b: text.as_bytes(),
             pos: 0,
             depth: 0,
@@ -1412,12 +1405,21 @@ impl<'a> JsonParser<'a> {
         }
         self.pos += 1;
         let mut out = String::new();
+        // `input` is already validated UTF-8, so scan in chunks between
+        // special bytes and slice directly — linear, never revalidating
+        // the remaining suffix per character.
+        let mut chunk_start = self.pos;
         loop {
             let c = *self.b.get(self.pos).ok_or_else(SourceError::invalid)?;
-            self.pos += 1;
             match c {
-                b'"' => return Ok(out),
+                b'"' => {
+                    out.push_str(&self.input[chunk_start..self.pos]);
+                    self.pos += 1;
+                    return Ok(out);
+                }
                 b'\\' => {
+                    out.push_str(&self.input[chunk_start..self.pos]);
+                    self.pos += 1;
                     let e = *self.b.get(self.pos).ok_or_else(SourceError::invalid)?;
                     self.pos += 1;
                     match e {
@@ -1452,17 +1454,10 @@ impl<'a> JsonParser<'a> {
                         }
                         _ => return Err(SourceError::invalid()),
                     }
+                    chunk_start = self.pos;
                 }
                 0x00..=0x1f => return Err(SourceError::invalid()),
-                _ => {
-                    // Re-decode the full UTF-8 sequence starting at pos-1.
-                    let start = self.pos - 1;
-                    let rest = std::str::from_utf8(&self.b[start..])
-                        .map_err(|_| SourceError::invalid())?;
-                    let ch = rest.chars().next().ok_or_else(SourceError::invalid)?;
-                    out.push(ch);
-                    self.pos = start + ch.len_utf8();
-                }
+                _ => self.pos += 1,
             }
         }
     }
@@ -1900,10 +1895,7 @@ fn build_source(
 ) -> CoreResult<Arc<dyn Source>> {
     match kind {
         "map" => {
-            let data = desc
-                .get("data")
-                .ok_or_else(|| invalid("mapSource requires data"))?;
-            let v = map_data_to_value(data, name)?;
+            let v = map_data_to_value(desc, name)?;
             if !matches!(v, Value::Map(_)) {
                 return Err(ConfigCoreError::with_source(
                     "VAEL_CONFIG_INVALID_OPTION",
@@ -2159,6 +2151,7 @@ struct KeepassCreds {
 struct StagedVaultGuard {
     path: PathBuf,
     len: usize,
+    file: Option<std::fs::File>,
 }
 
 #[cfg(all(feature = "config-keepass", not(target_arch = "wasm32")))]
@@ -2183,22 +2176,36 @@ impl StagedVaultGuard {
             use std::os::unix::fs::OpenOptionsExt as _;
             opts.mode(0o600);
         }
-        let mut file = opts.open(&path).map_err(|_| SourceError::unavailable())?;
-        file.write_all(bytes)
-            .map_err(|_| SourceError::unavailable())?;
-        file.flush().map_err(|_| SourceError::unavailable())?;
-        Ok(Self {
+        let file = opts.open(&path).map_err(|_| SourceError::unavailable())?;
+        // Arm the RAII guard immediately, holding the open handle, so a
+        // partial write/flush failure still zeroes & deletes via that
+        // handle (never reopening by pathname) when this guard drops.
+        let mut guard = Self {
             path,
             len: bytes.len(),
-        })
+            file: Some(file),
+        };
+        {
+            let file = guard
+                .file
+                .as_mut()
+                .expect("staged vault guard holds its file handle");
+            file.write_all(bytes)
+                .map_err(|_| SourceError::unavailable())?;
+            file.flush().map_err(|_| SourceError::unavailable())?;
+        }
+        Ok(guard)
     }
 }
 
 #[cfg(all(feature = "config-keepass", not(target_arch = "wasm32")))]
 impl Drop for StagedVaultGuard {
     fn drop(&mut self) {
-        use std::io::Write as _;
-        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&self.path) {
+        use std::io::{Seek as _, Write as _};
+        if let Some(mut f) = self.file.take()
+            && self.len > 0
+        {
+            let _ = f.seek(std::io::SeekFrom::Start(0));
             let zeros = vec![0u8; self.len];
             let _ = f.write_all(&zeros);
             let _ = f.flush();
@@ -2621,7 +2628,7 @@ mod tests {
     fn node_encoding_has_no_bigint_collision() {
         // Explicit typed node encoding: a literal {"$vael_i128": "42"} map
         // stays a map, while an explicit int node decodes as an integer.
-        let req = r#"{"sources":[{"kind":"map","name":"a","data":{"kind":"map","value":[["$vael_i128",{"kind":"string","value":"42"}],["n",{"kind":"int","value":"42"}]]}}]}"#;
+        let req = r#"{"sources":[{"kind":"map","name":"a","typedData":{"kind":"map","value":[["$vael_i128",{"kind":"string","value":"42"}],["n",{"kind":"int","value":"42"}]]}}]}"#;
         let out = load_from_json(req).expect("loads");
         let lit = node_at(&out["value"], &["$vael_i128"]).expect("literal node");
         assert_eq!(lit["kind"], Json::String("string".into()));
@@ -2629,9 +2636,48 @@ mod tests {
         let n = node_at(&out["value"], &["n"]).expect("int node");
         assert_eq!(n["kind"], Json::String("int".into()));
         // Out-of-range integer nodes are rejected, never silently retyped.
-        let req2 = r#"{"sources":[{"kind":"map","name":"a","data":{"kind":"map","value":[["n",{"kind":"int","value":"999999999999999999999999999999999999999999"}]]}}]}"#;
+        let req2 = r#"{"sources":[{"kind":"map","name":"a","typedData":{"kind":"map","value":[["n",{"kind":"int","value":"999999999999999999999999999999999999999999"}]]}}]}"#;
         let e = load_from_json(req2).expect_err("out of range rejected");
         assert_eq!(e.code, "VAEL_CONFIG_INVALID_OPTION");
+    }
+
+    #[test]
+    fn plain_data_kind_value_is_not_a_typed_node() {
+        // Direct Rust callers: `{kind, value}` under `data` is an ordinary
+        // map with those literal keys — never node decoding.
+        let req = r#"{"sources":[{"kind":"map","name":"a","data":{"kind":"x","value":"y"}}]}"#;
+        let out = load_from_json(req).expect("loads as plain map");
+        let kind_node = node_at(&out["value"], &["kind"]).expect("kind key");
+        assert_eq!(node_value(kind_node).clone(), Json::String("x".into()));
+        let value_node = node_at(&out["value"], &["value"]).expect("value key");
+        assert_eq!(node_value(value_node).clone(), Json::String("y".into()));
+        // Even a shape that exactly matches a node stays a plain map.
+        let req2 =
+            r#"{"sources":[{"kind":"map","name":"a","data":{"kind":"string","value":"hi"}}]}"#;
+        let out2 = load_from_json(req2).expect("loads as plain map");
+        let kind_node2 = node_at(&out2["value"], &["kind"]).expect("kind key");
+        assert_eq!(
+            node_value(kind_node2).clone(),
+            Json::String("string".into())
+        );
+    }
+
+    #[cfg(feature = "config-json")]
+    #[test]
+    fn json_large_string_parses_linearly() {
+        // 512 KiB string value: must complete cleanly (and, with the linear
+        // chunk scan, far faster than the previous quadratic suffix checks).
+        let big = "a".repeat(512 * 1024);
+        let text = format!(r#"{{"s":"{big}"}}"#);
+        let started = std::time::Instant::now();
+        let value = parse_json_bytes(text.as_bytes()).expect("parses");
+        let elapsed = started.elapsed();
+        let map = value.as_map().expect("map root");
+        assert_eq!(map["s"], Value::String(big));
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "512 KiB string parse took {elapsed:?}"
+        );
     }
 
     #[test]
