@@ -21,7 +21,7 @@ in `release.yml`, `publish` in `publish-crates.yml`, and `codeql` in
 
 Runs on pushes to `dev` and `main` and on pull requests targeting `dev` or `main`,
 ignoring non-code docs/repo metadata (`CHANGELOG.md`, `EMBEDDING.md`, `LICENSE.md`,
-`docs/**`, `.gitignore`, `.gitattributes`) while keeping crate `README.md` doctests
+`THIRD_PARTY_NOTICES.md`, `docs/**`, `.gitignore`, `.gitattributes`) while keeping crate `README.md` doctests
 and all workflow/Rust/JS/TS files gated. Stale pull-request runs are cancelled
 automatically; `dev` and `main` push runs are never cancelled.
 
@@ -195,6 +195,9 @@ Jobs:
   - Runs `cargo deny` (`cargo-deny@0.22.1`) across the V8 workspace, standalone
     `vaeljs-lite`, standalone `vaeljs-playground-wasm`, `examples/embed-v8`, and
     `examples/embed-lite-tokio` (`-A unmatched-skip -A unnecessary-skip`).
+  - Fails unless `cargo tree --locked --all-features -i cooked-waker` reports
+    no match for both `vaeljs-lite/Cargo.toml` and `vaeljs-lite-core/Cargo.toml`.
+    An optional feature cannot hide that edge.
   - Downloads SHA-256 verified `gitleaks` (`8.30.1`) and scans full git history
     using `.gitleaks.toml`.
 - **build (`needs: verify-tag`, `fail-fast: false`, 8 targets)**:
@@ -211,6 +214,9 @@ Jobs:
     dependencies with 3x retry, builds `cargo build --release --locked --target <target> -p vaeljs -p vaeljs-lite`
     (emitting a `::error` check-run annotation on failure), and packs deterministic
     archives (`zstd -q -19 -T0` for `.tar.zst`, `gzip`/`pigz -n` for `.tar.gz`, `7z`/ZIP for Windows).
+  - Before packing, Unix lanes fail if `strings` or `nm` find `cooked_waker` or
+    `cooked-waker` in `vjs` or `vjs-lite`. Windows lanes read `vjs.exe` and
+    `vjs-lite.exe` and fail on any ASCII/UTF-8 or UTF-16LE occurrence of those names.
   - Extracts each archive into a clean temporary directory (verifying `.tar.zst`
     extraction matches `.tar.gz` binaries byte-for-byte) and runs smoke checks
     (including strictly fail-closed `arch -x86_64` verification on `macos-amd64`).
@@ -332,7 +338,7 @@ When npm publishing is re-enabled, restore the tag-driven OIDC workflow and the
 
 ## `security.yml`
 
-Runs on pushes/PRs to `dev` and `main` (with `paths-ignore: ['**/*.md', 'docs/**', 'LICENSE.md', '.gitignore', '.gitattributes']`),
+Runs on pushes/PRs to `dev` and `main` (with `paths-ignore: ['**/*.md', 'docs/**', 'LICENSE.md', '.gitignore', '.gitattributes']`; `deny.toml` is not ignored),
 on a daily `06:41 UTC` schedule (`41 6 * * *`), and on `workflow_dispatch`.
 All `actions/checkout` steps set `persist-credentials: false`.
 
@@ -343,6 +349,10 @@ Jobs:
 - **cargo-deny (`cargo-deny@0.22.1`)**: Checks advisories, bans, licenses, and sources
   against `deny.toml` for the V8 workspace, standalone `vaeljs-lite`, standalone
   `vaeljs-playground-wasm`, `examples/embed-v8`, and `examples/embed-lite-tokio`.
+  MPL-2.0 is banned except five exact `[[licenses.exceptions]]` pins. Graphs that
+  do not contain `cooked-waker` pass `-A license-exception-not-encountered`.
+  The same job fails if `vaeljs-lite` or `vaeljs-lite-core` gains any
+  `cooked-waker` edge under `cargo tree --locked --all-features`.
 - **gitleaks (`gitleaks` `8.30.1`, SHA-256 verified)**: Scans PR commit ranges
   (`PR_BASE_SHA..PR_HEAD_SHA`) on pull requests or full git history otherwise, using `.gitleaks.toml`.
 - **codeql**: Runs CodeQL (`security-extended,security-and-quality`) for `rust`

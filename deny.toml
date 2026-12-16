@@ -28,9 +28,13 @@ ignore = [
 ]
 
 [licenses]
-# Verified against Cargo.lock (including `cooked-waker` MPL-2.0 via deno_core,
-# `icu_*` Unicode-3.0, `webpki-roots` CDLA-Permissive-2.0,
-# `foldhash`/`zlib-rs` Zlib, and `ed25519-dalek`/`curve25519-dalek` BSD-3-Clause).
+# MPL-2.0 is banned. The five `[[licenses.exceptions]]` entries below are the
+# only allowed occurrences, each pinned to the exact crate version in
+# Cargo.lock (`crate = "name@version"` is an exact match in cargo-deny 0.22.1;
+# `name = "name@version"` is not). Do not add another MPL-2.0 crate.
+# Verified against Cargo.lock (`icu_*` Unicode-3.0, `webpki-roots`
+# CDLA-Permissive-2.0, `foldhash`/`zlib-rs` Zlib, and
+# `ed25519-dalek`/`curve25519-dalek` BSD-3-Clause).
 allow = [
   "MIT",
   "Apache-2.0",
@@ -38,7 +42,6 @@ allow = [
   "BSD-2-Clause",
   "BSD-3-Clause",
   "ISC",
-  "MPL-2.0",
   "Unicode-3.0",
   "Zlib",
   "CC0-1.0",
@@ -48,7 +51,32 @@ confidence-threshold = 0.8
 # Keep cross-graph checks (`vaeljs` V8 vs `vaeljs-lite` QuickJS) quiet when an
 # allowlisted license only appears in one runtime graph.
 unused-allowed-license = "allow"
-exceptions = []
+# The workspace and `examples/embed-v8` graphs contain every exception.
+# `vaeljs-lite`, `vaeljs-playground-wasm`, and `examples/embed-lite-tokio` do
+# not contain `cooked-waker`; those checks pass
+# `-A license-exception-not-encountered`. A stale pin must still fail here.
+unused-license-exception = "deny"
+
+# cargo-deny 0.22.1: `crate` is the package spec. `@` pins an exact version.
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "selectors@0.41.0"
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "cssparser@0.38.0"
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "cssparser-macros@0.7.1"
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "dtoa-short@0.3.5"
+
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "cooked-waker@5.0.0"
 
 [bans]
 multiple-versions = "deny"
