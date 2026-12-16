@@ -959,33 +959,37 @@ mod tests {
             ),
             "1"
         );
-        assert_eq!(
-            value_text(
-                &mut session,
-                base,
-                "import * as fs from \"vael:fs\"; typeof fs.readFileSync"
-            ),
-            "'function'"
-        );
-        assert_eq!(
-            value_text(&mut session, base, "fs === await import(\"vael:fs\")"),
-            "true"
-        );
+        #[cfg(feature = "vael-fs")]
+        {
+            assert_eq!(
+                value_text(
+                    &mut session,
+                    base,
+                    "import * as fs from \"vael:fs\"; typeof fs.readFileSync"
+                ),
+                "'function'"
+            );
+            assert_eq!(
+                value_text(&mut session, base, "fs === await import(\"vael:fs\")"),
+                "true"
+            );
+            assert_eq!(
+                value_text(
+                    &mut session,
+                    base,
+                    "typeof (await import(\"vael:fs\")).readFileSync"
+                ),
+                "'function'"
+            );
+        }
+        #[cfg(feature = "node-compat")]
         assert_eq!(
             value_text(
                 &mut session,
                 base,
                 "import { join } from \"node:path\"; join(\"a\", \"b\")"
             ),
-            "'a/b'"
-        );
-        assert_eq!(
-            value_text(
-                &mut session,
-                base,
-                "typeof (await import(\"vael:fs\")).readFileSync"
-            ),
-            "'function'"
+            if cfg!(windows) { "'a\\\\b'" } else { "'a/b'" }
         );
         assert_eq!(
             value_text(
@@ -1014,12 +1018,15 @@ mod tests {
             session.prepare("const counter = 1", origin(base)),
             Probe::Invalid(_)
         ));
-        let timer = value_text(
-            &mut session,
-            base,
-            "await new Promise((resolve) => setTimeout(() => resolve(7), 20))",
-        );
-        assert_eq!(timer, "7");
+        #[cfg(feature = "node-compat")]
+        {
+            let timer = value_text(
+                &mut session,
+                base,
+                "await new Promise((resolve) => setTimeout(() => resolve(7), 20))",
+            );
+            assert_eq!(timer, "7");
+        }
     }
 
     #[test]
@@ -1075,7 +1082,12 @@ mod tests {
         let module = session
             .complete(&parse_completion_context("import(\"vael:f", 14).unwrap())
             .unwrap();
+        #[cfg(feature = "vael-fs")]
+        assert!(module.iter().any(|name| name == "vael:fs"), "{module:?}");
+        #[cfg(feature = "vael-fmt")]
         assert!(module.iter().any(|name| name == "vael:fmt"), "{module:?}");
+        #[cfg(not(any(feature = "vael-fs", feature = "vael-fmt")))]
+        assert!(module.is_empty(), "{module:?}");
         let name = session
             .complete(&parse_completion_context("conso", 5).unwrap())
             .unwrap();
@@ -1323,6 +1335,7 @@ mod tests {
 
         drop(interrupted_turn("while (true) {}"));
         drop(interrupted_turn("await new Promise(() => {})"));
+        #[cfg(feature = "node-compat")]
         drop(interrupted_turn(
             "await new Promise((resolve) => setTimeout(() => resolve(1), 60000))",
         ));

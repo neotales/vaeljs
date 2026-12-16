@@ -919,7 +919,7 @@ jobs:
             exit 1
           fi
           vaeljs_tree=$(cargo tree --locked -e normal -p vaeljs --prefix none)
-          if grep -Eq '^(${QUICKJS_PACKAGES}) v' <<<"${vaeljs_tree}"; then
+          if grep -Eq "${quickjs}" <<<"${vaeljs_tree}"; then
             echo "ERROR: vaeljs REPL CLI graph contains QuickJS" >&2
             exit 1
           fi

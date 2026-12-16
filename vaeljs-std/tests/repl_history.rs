@@ -26,6 +26,19 @@ fn linux_env() -> DirEnv {
     DirEnv::mock(DirPlatform::Linux)
 }
 
+fn host_env(state: &Path) -> DirEnv {
+    if cfg!(target_os = "windows") {
+        DirEnv::mock(DirPlatform::Windows).with_var("LOCALAPPDATA", state.display().to_string())
+    } else {
+        let platform = if cfg!(target_os = "macos") {
+            DirPlatform::MacOs
+        } else {
+            DirPlatform::Linux
+        };
+        DirEnv::mock(platform).with_var("XDG_STATE_HOME", state.display().to_string())
+    }
+}
+
 #[test]
 fn resolution_precedence_relative_paths_and_platform_fallbacks() {
     let env = linux_env().with_var("VAEL_REPL_HISTORY", "");
@@ -111,7 +124,7 @@ fn disabled_and_empty_env_never_touch_explicit_paths() {
 fn default_path_creates_private_directories_and_roundtrips_multiline() {
     let dir = tempdir().expect("temp dir");
     let state = dir.path().join("state");
-    let env = linux_env().with_var("XDG_STATE_HOME", state.display().to_string());
+    let env = host_env(&state);
     let mut store = HistoryStore::open(&env, &HistoryChoice::Default, dir.path());
     assert!(store.disk_enabled());
     assert_eq!(
@@ -160,34 +173,31 @@ fn unsafe_corrupt_truncated_and_oversized_files_warn_and_stay_intact() {
     let env = linux_env();
 
     // Permissive mode (0644) is rejected without modification.
-    let unsafe_path = dir.path().join("unsafe.hist");
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
+        let unsafe_path = dir.path().join("unsafe.hist");
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
-    }
-    {
-        let mut file = options.open(&unsafe_path).expect("create");
-        file.write_all(b"\"safe\"\n").expect("write");
-    }
-    #[cfg(unix)]
-    {
+        {
+            let mut file = options.open(&unsafe_path).expect("create");
+            file.write_all(b"\"safe\"\n").expect("write");
+        }
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(&unsafe_path, fs::Permissions::from_mode(0o644)).expect("chmod");
+        let before = fs::read(&unsafe_path).expect("read");
+        let mut store = HistoryStore::open(
+            &env,
+            &HistoryChoice::Explicit(unsafe_path.clone()),
+            dir.path(),
+        );
+        assert!(!store.disk_enabled());
+        assert!(store.take_warning().is_some());
+        store.record("3 + 3");
+        store.flush();
+        assert_eq!(fs::read(&unsafe_path).expect("read"), before);
     }
-    let before = fs::read(&unsafe_path).expect("read");
-    let mut store = HistoryStore::open(
-        &env,
-        &HistoryChoice::Explicit(unsafe_path.clone()),
-        dir.path(),
-    );
-    assert!(!store.disk_enabled());
-    assert!(store.take_warning().is_some());
-    store.record("3 + 3");
-    store.flush();
-    assert_eq!(fs::read(&unsafe_path).expect("read"), before);
 
     // Corrupt / truncated JSONL.
     let corrupt_path = dir.path().join("corrupt.hist");
@@ -267,7 +277,7 @@ fn existing_default_parent_is_validated_for_private_permissions() {
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).expect("chmod");
     }
-    let env = linux_env().with_var("XDG_STATE_HOME", state.display().to_string());
+    let env = host_env(&state);
     let mut store = HistoryStore::open(&env, &HistoryChoice::Default, dir.path());
     #[cfg(unix)]
     {

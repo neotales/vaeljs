@@ -375,7 +375,14 @@ import type { Missing } from \"./does-not-exist.vts\"
             "import path from \"node:path\"\npath.join(\"a\", \"b\")\n.exit\n",
         );
         assert_eq!(output.status.code(), Some(0), "{}", err(&output));
-        assert_eq!(out(&output), "undefined\n'a/b'\n");
+        assert_eq!(
+            out(&output),
+            if cfg!(windows) {
+                "undefined\n'a\\\\b'\n"
+            } else {
+                "undefined\n'a/b'\n"
+            }
+        );
     }
 }
 

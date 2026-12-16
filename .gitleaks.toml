@@ -129,6 +129,20 @@ regexes = [
 ]
 
 [[allowlists]]
+description = "Synthetic OTLP redaction canaries in vaeljs-std and JS collector integration tests"
+condition = "AND"
+paths = [
+  '''^vaeljs-std/tests/otel\.rs$''',
+  '''^tests/js/otel/collector\.js$''',
+]
+regexTarget = "line"
+regexes = [
+  '''SYNTHETIC_SECRET_CANARY_42''',
+  '''SYNTHETIC_SECRET_CANARY_7f3a''',
+  '''SYNTHETIC_KEY_CANARY_9c1e''',
+]
+
+[[allowlists]]
 description = "Synthetic .npmrc auth token test fixture in npm_loader tests"
 condition = "AND"
 paths = [
