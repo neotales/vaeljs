@@ -19,6 +19,10 @@ use std::path::Path;
 use semver::Version;
 use serde_json::Value;
 use vaeljs_module_policy::module_format;
+use vaeljs_module_policy::permissions::{
+    Effect, MAX_RULES_PER_LAYER, ManifestPermissionLayer, PermissionDomain, PermissionError,
+    PermissionLayer, PermissionRule, Verb,
+};
 
 use crate::Error;
 use crate::jsonc;
@@ -139,6 +143,103 @@ pub struct Manifest {
     pub db: Option<DbConfig>,
     /// Task definitions. Empty when `tasks` is omitted. Not executed here.
     pub tasks: crate::TaskMap,
+    /// Optional strict runtime permission allow rules/ceiling and deny vetoes.
+    ///
+    /// Omitted `allow` means no explicit allow block (no ceiling in ceiling
+    /// mode and no grants in active-local mode); `"allow": []` is an explicit
+    /// empty cap that denies everything. Omitted `deny` means no explicit
+    /// vetoes. The empty object is identity. How `allow` is applied is chosen
+    /// by `vaeljs_module_policy::permissions::ManifestPermissionMode`:
+    /// manifest allows are only an intersection ceiling by default, or grants
+    /// for local project runs in active-local mode. Denies always override.
+    pub permissions: ManifestPermissions,
+}
+
+/// Strict `permissions` block from a manifest.
+///
+/// Relative filesystem/addon selectors are validated lexically here and keep
+/// their original spelling in [`ManifestPermissionRule::target`] so callers can
+/// later re-resolve them against the manifest's declaring directory.
+///
+/// The `allow` field preserves the distinction between an omitted block
+/// (`None`: no ceiling and no grants) and an explicit empty array (`Some([])`:
+/// an explicit cap that denies everything). The launcher's
+/// `ManifestPermissionMode` decides whether non-empty manifest `allow` rules
+/// are an intersection ceiling (default `CeilingOnly`) or grants for local
+/// project runs (`ActiveLocal`). Manifest `deny` rules always veto matching
+/// effects.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ManifestPermissions {
+    /// Allow rules forming a maximum ceiling or active-local grants, or
+    /// `None` when omitted. `Some(Vec::new())` is an explicit empty cap.
+    pub allow: Option<Vec<ManifestPermissionRule>>,
+    /// Deny rules vetoing matching effects.
+    pub deny: Vec<ManifestPermissionRule>,
+}
+
+impl ManifestPermissions {
+    /// Returns whether this block is identity (no allow ceiling/grants and no denies).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.allow.is_none() && self.deny.is_empty()
+    }
+
+    /// Resolves this block into separate allow and deny layers anchored at
+    /// `base`, preserving omitted `allow` (`None`) versus explicit
+    /// `"allow": []` (`Some` closed layer).
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying rule validation or layer bound error.
+    pub fn resolve(&self, base: &Path) -> Result<ManifestPermissionLayer, PermissionError> {
+        let allow = match &self.allow {
+            Some(rules) => {
+                let mut layer = PermissionLayer::closed();
+                for rule in rules {
+                    layer.insert_rule(rule.to_rule(Effect::Allow, base)?)?;
+                }
+                Some(layer)
+            }
+            None => None,
+        };
+        let mut deny = PermissionLayer::closed();
+        for rule in &self.deny {
+            deny.insert_rule(rule.to_rule(Effect::Deny, base)?)?;
+        }
+        Ok(ManifestPermissionLayer::new(allow, deny))
+    }
+}
+
+/// One validated permission rule entry from a manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestPermissionRule {
+    /// Permission domain.
+    pub domain: PermissionDomain,
+    /// Expanded verbs (environment `read` includes `list`).
+    pub verbs: Vec<Verb>,
+    /// Kind-tagged selector target exactly as written, if any.
+    pub target: Option<String>,
+}
+
+impl ManifestPermissionRule {
+    /// Resolves this entry into a policy rule anchored at `base`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying rule validation error.
+    pub fn to_rule(
+        &self,
+        effect: Effect,
+        base: &Path,
+    ) -> Result<PermissionRule, vaeljs_module_policy::permissions::PermissionError> {
+        PermissionRule::parse(
+            effect,
+            self.domain,
+            &self.verbs,
+            self.target.as_deref(),
+            base,
+        )
+    }
 }
 
 impl Manifest {
@@ -182,6 +283,7 @@ impl Manifest {
         let mut workspaces = Vec::new();
         let mut db = None;
         let mut tasks = crate::TaskMap::default();
+        let mut permissions = ManifestPermissions::default();
 
         for (key, value) in &object {
             match key.as_str() {
@@ -197,6 +299,7 @@ impl Manifest {
                 "workspaces" => workspaces = parse_patterns(value, "workspaces")?,
                 "db" => db = Some(parse_db(value)?),
                 "tasks" => tasks = crate::tasks::parse_tasks(value)?,
+                "permissions" => permissions = parse_permissions(value)?,
                 other => {
                     let position = positions
                         .get(other)
@@ -221,6 +324,7 @@ impl Manifest {
             workspaces,
             db,
             tasks,
+            permissions,
         })
     }
 
@@ -939,6 +1043,147 @@ fn parse_patterns(value: &Value, field: &'static str) -> Result<Vec<Pattern>, Er
         patterns.push(Pattern::parse_in(raw, field)?);
     }
     Ok(patterns)
+}
+
+fn permission_invalid(error: vaeljs_module_policy::permissions::PermissionError) -> Error {
+    invalid_field("permissions", error.message())
+}
+
+fn parse_permissions(value: &Value) -> Result<ManifestPermissions, Error> {
+    let Value::Object(object) = value else {
+        return Err(invalid_field(
+            "permissions",
+            format!("`permissions` must be an object, not {}", kind_name(value)),
+        ));
+    };
+    let mut permissions = ManifestPermissions::default();
+    let mut layer = PermissionLayer::closed();
+    let mut total_rules = 0usize;
+    for (key, value) in object {
+        match key.as_str() {
+            "allow" => {
+                let items = array(value, "permissions")?;
+                let rules =
+                    parse_permission_rules(items, Effect::Allow, &mut layer, &mut total_rules)?;
+                permissions.allow = Some(rules);
+            }
+            "deny" => {
+                let items = array(value, "permissions")?;
+                let rules =
+                    parse_permission_rules(items, Effect::Deny, &mut layer, &mut total_rules)?;
+                permissions.deny = rules;
+            }
+            _ => {
+                return Err(invalid_field(
+                    "permissions",
+                    "`permissions` contains an unknown field",
+                ));
+            }
+        }
+    }
+    Ok(permissions)
+}
+
+fn parse_permission_rules(
+    items: &[Value],
+    effect: Effect,
+    layer: &mut PermissionLayer,
+    total_rules: &mut usize,
+) -> Result<Vec<ManifestPermissionRule>, Error> {
+    let new_total = total_rules.saturating_add(items.len());
+    if new_total > MAX_RULES_PER_LAYER {
+        return Err(permission_invalid(PermissionError::LimitExceeded));
+    }
+    *total_rules = new_total;
+    let mut rules = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::Object(object) = item else {
+            return Err(invalid_field(
+                "permissions",
+                format!(
+                    "a permission rule must be an object, not {}",
+                    kind_name(item)
+                ),
+            ));
+        };
+        let mut domain_raw: Option<&str> = None;
+        let mut verbs_raw: Option<Vec<&str>> = None;
+        let mut target: Option<String> = None;
+        for (key, value) in object {
+            match key.as_str() {
+                "domain" => {
+                    let raw = string(value, "permissions")?;
+                    domain_raw = Some(raw);
+                }
+                "verbs" => {
+                    let items = array(value, "permissions")?;
+                    if items.is_empty() {
+                        return Err(invalid_field(
+                            "permissions",
+                            "`verbs` must be a nonempty array when present",
+                        ));
+                    }
+                    let mut parsed = Vec::with_capacity(items.len());
+                    for verb in items {
+                        parsed.push(string(verb, "permissions")?);
+                    }
+                    verbs_raw = Some(parsed);
+                }
+                "target" => {
+                    let raw = string(value, "permissions")?;
+                    target = Some(raw.to_owned());
+                }
+                _ => {
+                    return Err(invalid_field(
+                        "permissions",
+                        "a permission rule contains an unknown field",
+                    ));
+                }
+            }
+        }
+        let Some(domain_raw) = domain_raw else {
+            return Err(invalid_field(
+                "permissions",
+                "a permission rule requires `domain`",
+            ));
+        };
+        let domain = PermissionDomain::parse(domain_raw).map_err(permission_invalid)?;
+        if effect == Effect::Allow && domain == PermissionDomain::Native {
+            return Err(invalid_field(
+                "permissions",
+                "the manifest may deny native permissions but may not grant them",
+            ));
+        }
+        let verbs: Vec<Verb> = match verbs_raw {
+            Some(raw_list) => {
+                let mut verbs = Vec::with_capacity(raw_list.len());
+                for raw in raw_list {
+                    verbs.push(domain.parse_verb(raw).map_err(permission_invalid)?);
+                }
+                verbs
+            }
+            None => domain.verbs().to_vec(),
+        };
+        // Validation is host-independent: accept a target spelling that is
+        // valid against either placeholder base, then re-resolve it against
+        // the real base when the manifest block is resolved.
+        let rule = PermissionRule::parse(effect, domain, &verbs, target.as_deref(), Path::new("/"))
+            .or_else(|_| {
+                PermissionRule::parse(effect, domain, &verbs, target.as_deref(), Path::new(r"C:\"))
+            })
+            .map_err(permission_invalid)?;
+        let expanded_verbs: Vec<Verb> = match rule.verbs() {
+            Some(set) => set.iter().collect(),
+            None => verbs,
+        };
+        layer.insert_rule(rule).map_err(permission_invalid)?;
+        rules.push(ManifestPermissionRule {
+            domain,
+            verbs: expanded_verbs,
+            target,
+        });
+    }
+    Ok(rules)
 }
 
 fn parse_imports(value: &Value) -> Result<ImportMap, Error> {
