@@ -19,7 +19,7 @@ Linux, macOS, and Windows Git Bash, MSYS2, and Cygwin (`install.sh`; HTTPS, TLS 
 ```sh
 curl -fsSL https://vaeljs.com/install.sh | bash
 curl -fsSL https://vaeljs.com/install.sh | bash -s -- --lite
-curl -fsSL https://vaeljs.com/install.sh | bash -s -- --all --version v0.0.0-alpha.18
+curl -fsSL https://vaeljs.com/install.sh | bash -s -- --all --version v0.0.0-alpha.19
 ```
 
 Windows PowerShell 5.1 or PowerShell 7+, and PowerShell 7+ on Linux or macOS (`install.ps1`). On Windows, `Unblock-File` runs only after the checksum matches. On Linux and macOS, `install.ps1` does not edit shell profiles.
@@ -28,7 +28,9 @@ Windows PowerShell 5.1 or PowerShell 7+, and PowerShell 7+ on Linux or macOS (`i
 irm https://vaeljs.com/install.ps1 | iex
 ```
 
-Binaries land in `~/.vael/bin`. `install.sh` does not edit shell profiles. On Windows, `install.ps1` adds the resolved `bin` directory to the current user's `Path` unless `-NoModifyPath` or `VAEL_NO_MODIFY_PATH=1` is set: `%USERPROFILE%\.vael\bin` expanded to an absolute path, or `<InstallDir>\bin` when `-InstallDir` or `VAEL_INSTALL_DIR` is set. It does not modify the system `Path` or rewrite unexpanded `%VAR%` entries. See [Installation](https://vaeljs.com/getting-started/installation/) for flags, manual checksums, and building from source. When no version is passed, the installers read `https://raw.githubusercontent.com/neotales/vaeljs/dev/latest.txt` first and fall back to `https://vaeljs.com/latest.txt`. Update `latest.txt` only after that tag's release assets are live ([`RELEASE.md`](RELEASE.md)).
+Binaries go into the shared user bin directory — `~/.local/bin` on Linux/macOS, `%LOCALAPPDATA%\Programs\bin` on Windows — honouring `XDG_BIN_HOME` on every platform; `--install-dir` / `VAEL_INSTALL_DIR` places the binary **directly** in that directory (no `bin` child is appended, unlike older releases). Supporting files (`types/`, `LICENSE.md`) go under `${XDG_DATA_HOME:-<platform data default>}/vaeljs`. Linux hosts auto-detect glibc (dynamic) vs musl (dynamic, `>= v0.0.0-alpha.19`; older tags are glibc-only). Migration from the old per-app layout: remove `~/.vael/bin` (and any `PATH` entry pointing at it or at `<VAEL_INSTALL_DIR>\bin`) and add the shared bin directory to `PATH` instead; reinstalling with the current installers places binaries in the shared location. `install.sh` does not edit shell profiles. On Windows, `install.ps1` adds the resolved bin directory to the current user's `Path` unless `-NoModifyPath` or `VAEL_NO_MODIFY_PATH=1` is set; it does not modify the system `Path` or rewrite unexpanded `%VAR%` entries. See [Installation](https://vaeljs.com/getting-started/installation/) for flags, manual checksums, and building from source. When no version is passed, the installers read `https://raw.githubusercontent.com/neotales/vaeljs/dev/latest.txt` first and fall back to `https://vaeljs.com/latest.txt`. Update `latest.txt` only after that tag's release assets are live ([`RELEASE.md`](RELEASE.md)).
+
+**Alpine Linux runtime prerequisite:** the musl archives are dynamic, so on stock Alpine they need their runtime libraries installed before they can start: `apk add --no-cache libgcc` for `vjs-lite`, or `apk add --no-cache libgcc libstdc++` for `vjs`.
 
 ## Quick Start
 
@@ -225,7 +227,7 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-Prebuilt release archives for 6 targets (`linux`, `macos`, `windows` × `amd64`, `arm64`) with `SHA256SUMS.txt` and bundled `types/` are published on [GitHub Releases](https://github.com/neotales/vaeljs/releases).
+Prebuilt release archives for eight ABI-qualified targets (Linux glibc/musl, macOS, and Windows × `amd64`, `arm64`; see the matrix in [`RELEASE.md`](RELEASE.md) §5) with `SHA256SUMS.txt` and bundled `types/` are published on [GitHub Releases](https://github.com/neotales/vaeljs/releases).
 
 ### Pre-push native checks on internal runners
 

@@ -158,14 +158,15 @@ Jobs:
 
 ## `release.yml`
 
-Tag-only (`v*`) 6-target release build, packaging, smoke verification,
+Tag-only (`v*`) 8-target release build, packaging, smoke verification,
 security gating, SBOM/provenance generation, and immutable GitHub Release
 publishing workflow. Workflow-level permissions are strictly `contents: read` so
-`verify-tag`, `security-gates`, and all 6 `build` matrix jobs remain read-only;
-`contents: write`, `id-token: write`, and `attestations: write` are granted
-exclusively to `publish-release` to generate SBOMs/attestations and create the
-GitHub Release via `GITHUB_TOKEN` (zero external secrets; no crates.io
-publishing). All `actions/checkout` steps set `persist-credentials: false`.
+`verify-tag`, `security-gates`, the read-only `generate-sboms` job, and all 8
+`build` matrix jobs remain read-only; `contents: write`, `id-token: write`, and
+`attestations: write` are granted exclusively to `publish-release` to verify
+checksums, attest provenance, and create the GitHub Release via `GITHUB_TOKEN`
+(zero external secrets; no crates.io publishing). All `actions/checkout` steps
+set `persist-credentials: false`.
 
 Jobs:
 - **verify-tag (`ubuntu-24.04`)**:
@@ -189,9 +190,11 @@ Jobs:
     `examples/embed-lite-tokio` (`-A unmatched-skip -A unnecessary-skip`).
   - Downloads SHA-256 verified `gitleaks` (`8.30.1`) and scans full git history
     using `.gitleaks.toml`.
-- **build (`needs: verify-tag`, `fail-fast: false`, 6 targets)**:
-  - `linux-amd64` (`x86_64-unknown-linux-gnu` on `ubuntu-24.04`, `.tar.gz` + `.tar.zst`, native)
-  - `linux-arm64` (`aarch64-unknown-linux-gnu` on `ubuntu-24.04-arm`, `.tar.gz` + `.tar.zst`, native)
+- **build (`needs: verify-tag`, `fail-fast: false`, 8 targets)**:
+  - `linux-amd64-glibc` (`x86_64-unknown-linux-gnu` on `ubuntu-24.04`, `.tar.gz` + `.tar.zst`, native)
+  - `linux-arm64-glibc` (`aarch64-unknown-linux-gnu` on `ubuntu-24.04-arm`, `.tar.gz` + `.tar.zst`, native)
+  - `linux-amd64-musl` (`x86_64-unknown-linux-musl` on `ubuntu-24.04`, `.tar.gz` + `.tar.zst`, dynamic musl built in the digest-pinned `eng/release/Dockerfile.musl` builder image as the non-root runner UID; smoke-tested read-only in the digest-pinned `eng/release/Dockerfile.musl-smoke` clean-room runtime)
+  - `linux-arm64-musl` (`aarch64-unknown-linux-musl` on `ubuntu-24.04-arm`, `.tar.gz` + `.tar.zst`, dynamic musl as above)
   - `macos-arm64` (`aarch64-apple-darwin` on `macos-15`, `.tar.gz` + `.tar.zst`, native)
   - `macos-amd64` (`x86_64-apple-darwin` on `macos-15`, `.tar.gz` + `.tar.zst`, cross)
   - `windows-amd64` (`x86_64-pc-windows-msvc` on `windows-2022`, `.zip`, native)
@@ -205,9 +208,11 @@ Jobs:
     extraction matches `.tar.gz` binaries byte-for-byte) and runs smoke checks
     (including strictly fail-closed `arch -x86_64` verification on `macos-amd64`).
   - Uploads `release-archives-<slug>`.
-- **publish-release (`needs: [build, security-gates]`, `ubuntu-24.04`, `permissions: contents: write, id-token: write, attestations: write`)**:
+- **generate-sboms (`needs: [verify-tag, security-gates]`, `ubuntu-24.04`, `permissions: contents: read`)**:
+  - Generates the 3 SBOMs (SPDX + 2× CycloneDX, steps below) under read-only permissions and uploads `release-sboms-<tag>`; SBOM tooling never runs under publish write/OIDC permissions.
+- **publish-release (`needs: [build, security-gates, generate-sboms]`, `ubuntu-24.04`, `permissions: contents: write, id-token: write, attestations: write`)**:
   - Runs `step-security/harden-runner` (`egress-policy: audit`).
-  - Generates an SPDX JSON SBOM (`anchore/sbom-action`) and CycloneDX JSON SBOMs (`cargo-cyclonedx@0.5.10`):
+  - (SBOM generation itself runs in `generate-sboms` above.) It generates an SPDX JSON SBOM (`anchore/sbom-action`) and CycloneDX JSON SBOMs (`cargo-cyclonedx@0.5.10`):
     - `vjs-<tag>.cdx.json`: generated from `vaeljs` in the full workspace and
       verified with `jq -e` to be non-empty CycloneDX with no `sqlx`, stock QuickJS, or forked QuickJS components.
     - `vjs-lite-<tag>.cdx.json`: generated via `eng/generate-lite-sbom-ws.py prepare`
@@ -221,15 +226,18 @@ Jobs:
       `tokio-macros`, `v8`, `deno_v8`, `deno_core`, `sqlx`, `neotales-dbapi`,
       `neotales-migration`, or `vaeljs-dbapi` components and not to mix stock and
       forked QuickJS sys crates.
-  - Downloads all 20 archives into `dist/`, stages the 3 SBOMs, generates and
-    verifies `SHA256SUMS.txt`, attests SLSA build provenance (`actions/attest-build-provenance` v4.2.2)
-    and **all 3 SBOMs** via `actions/attest` v4.2.2 (SPDX SBOM across all 20 archives,
-    `vjs` CycloneDX SBOM across the 10 `vjs` archives, and `vjs-lite` CycloneDX SBOM
-    across the 10 `vjs-lite` archives), and uploads `release-bundle-<tag>` (`retention-days: 30`).
+  - Downloads all 28 archives and the 3 SBOM artifacts into `dist/`, copies the
+    tag-matched `install.sh`/`install.ps1` from the tagged checkout, validates the
+    exact expected 33-filename set, generates and verifies `SHA256SUMS.txt` (33
+    entries including both installers), attests SLSA build provenance
+    (`actions/attest-build-provenance` v4.2.2; subjects include the installers)
+    and **all 3 SBOMs** via `actions/attest` v4.2.2 (SPDX SBOM across all 28 archives,
+    `vjs` CycloneDX SBOM across the 14 `vjs` archives, and `vjs-lite` CycloneDX SBOM
+    across the 14 `vjs-lite` archives), and uploads `release-bundle-<tag>` (`retention-days: 30`).
   - Creates the release atomically as draft first (`gh release create --draft --verify-tag`),
     promotes via `gh release edit --draft=false`, marks `-` tags `--prerelease`,
     refuses to overwrite existing releases, and verifies `isDraft == false` and
-    asset count equals `24`.
+    asset count equals `34` (28 archives + 3 SBOMs + `install.sh` + `install.ps1` + `SHA256SUMS.txt`).
 
 ### Documented failure modes (`release.yml`)
 - **Lightweight tag pushed**: `git cat-file -t refs/tags/<tag>` returns `commit`

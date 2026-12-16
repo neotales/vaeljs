@@ -1,0 +1,47 @@
+# Digest-pinned Rust-on-Alpine builder for the dynamic musl release lanes.
+#
+# The base image is pinned by multi-arch OCI digest (never a mutable tag):
+# `rust:1.100.0-alpine3.21` already ships the host musl stdlib. All APK
+# packages and any extra rustup targets are installed here as root at image
+# build time, so the release workflow can run `cargo build` inside
+# `docker run --user <runner uid>:<runner gid>` without ever running
+# `apk add` (impossible as non-root: exit 99, unable to lock the APK
+# database) and without executing a live `curl https://sh.rustup.rs | sh`
+# bootstrap. Rebuild/repin deliberately: update the digest only after
+# verifying the new image, then rebuild this image.
+FROM rust:1.100.0-alpine3.21@sha256:9ebb58cb22e0b1d959d5cb58de06e8e45b67760c80eaccaf8b7bbc4dfc6c1be9
+
+# Build dependencies for the workspace (V8/QuickJS/sqlite/libffi native
+# builds). Installed as root here; consumers run the image non-root.
+RUN apk add --no-cache \
+      bash \
+      binutils \
+      clang \
+      cmake \
+      curl \
+      g++ \
+      gcc \
+      git \
+      libffi-dev \
+      libgcc \
+      libstdc++ \
+      linux-headers \
+      lld \
+      make \
+      musl-dev \
+      perl \
+      pkgconf \
+      python3 \
+      sqlite-dev \
+      xz \
+      zstd
+
+# Pre-install both musl stdlib targets as root so non-root consumers never
+# run `rustup target add` against the read-only RUSTUP_HOME. On the native
+# runner arch the matching target is already present and this is a no-op
+# component check; the cross target is fetched once at image build time.
+RUN rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+
+# `cargo fetch`/`cargo build` need a writable CARGO_HOME when run as the
+# runner UID; the workflow mounts the checkout at /work and overrides
+# CARGO_HOME/HOME to writable mounted directories.
