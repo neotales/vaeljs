@@ -2668,7 +2668,10 @@ impl Loader for FileLoader {
             feature = "vael-slices",
             feature = "vael-strings",
             feature = "vael-test",
-            feature = "vael-uuid"
+            feature = "vael-uuid",
+            feature = "vael-log",
+            feature = "vael-metrics",
+            feature = "vael-trace"
         ))]
         if let Some(builtin) = vaeljs_builtins::module(name) {
             match builtin.specifier {
@@ -2690,6 +2693,30 @@ impl Loader for FileLoader {
                         ctx.clone(),
                         name,
                         vaeljs_builtins::concurrency::ESM_SOURCE,
+                    );
+                }
+                #[cfg(feature = "vael-log")]
+                vaeljs_builtins::telemetry::LOG_SPECIFIER => {
+                    return Module::declare(
+                        ctx.clone(),
+                        name,
+                        vaeljs_builtins::telemetry::LOG_ESM_SOURCE,
+                    );
+                }
+                #[cfg(feature = "vael-trace")]
+                vaeljs_builtins::telemetry::TRACE_SPECIFIER => {
+                    return Module::declare(
+                        ctx.clone(),
+                        name,
+                        vaeljs_builtins::telemetry::TRACE_ESM_SOURCE,
+                    );
+                }
+                #[cfg(feature = "vael-metrics")]
+                vaeljs_builtins::telemetry::METRICS_SPECIFIER => {
+                    return Module::declare(
+                        ctx.clone(),
+                        name,
+                        vaeljs_builtins::telemetry::METRICS_ESM_SOURCE,
                     );
                 }
                 #[cfg(feature = "vael-console")]

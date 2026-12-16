@@ -376,11 +376,143 @@ function createVaelFetch(deps) {
         }
     }
 
+
+    // Private `vael:fetch` auto-instrumentation hook, wired at bootstrap
+    // through `deps.fetchInstrumentation` (the same slot object handed to
+    // `vael:trace`). No writable global is consulted and execution control
+    // never leaves this wrapper: the handler only creates/finishes spans,
+    // reports whether an allowlisted origin may receive a traceparent, and
+    // runs the real fetch inside the child span context. It cannot wrap,
+    // replace, or observe the fetch result.
+    const fetchInstrumentationSlot = deps.fetchInstrumentation || null;
+
+    function ownDataOption(options, key) {
+        if (!options || typeof options !== "object") return undefined;
+        const desc = getOwnPropertyDescriptor(options, key);
+        return desc !== undefined && "value" in desc ? desc.value : undefined;
+    }
+
+    function isTraceHeaderName(name) {
+        return typeof name === "string"
+            && (stringToLowerCase(name) === "traceparent"
+                || stringToLowerCase(name) === "tracestate");
+    }
+
+    function isHeadersLike(value) {
+        return typeof value === "object" && value !== null
+            && typeof value.get === "function"
+            && typeof value.set === "function"
+            && typeof value.entries === "function";
+    }
+
+    // Copy `options` (own data properties only) with `traceHeaders` merged
+    // into its headers, replacing any existing traceparent/tracestate field
+    // case-insensitively. Returns the original options when the headers
+    // carrier cannot be cloned safely (injection is then skipped, never
+    // applied to some other request).
+    function withTraceHeaders(options, traceHeaders) {
+        const traceNames = Object.keys(traceHeaders);
+        if (traceNames.length === 0) return options;
+        const existing = ownDataOption(options, "headers");
+        let merged = null;
+        let headersLike = false;
+        if (existing === undefined || existing === null) {
+            merged = objectCreate(null);
+        } else if (Array.isArray(existing)) {
+            merged = [];
+            for (let i = 0; i < existing.length; i += 1) {
+                const desc = getOwnPropertyDescriptor(existing, i);
+                if (desc === undefined || !("value" in desc)) continue;
+                const pair = desc.value;
+                if (Array.isArray(pair) && pair.length >= 2 && !isTraceHeaderName(pair[0])) {
+                    merged.push([pair[0], pair[1]]);
+                }
+            }
+        } else if (isHeadersLike(existing)) {
+            try {
+                if (typeof Headers !== "function") return options;
+                merged = new Headers(existing);
+            } catch {
+                return options;
+            }
+            headersLike = true;
+            for (const name of traceNames) merged.set(name, traceHeaders[name]);
+        } else if (typeof existing === "object") {
+            merged = objectCreate(null);
+            for (const key of Object.keys(existing)) {
+                if (isTraceHeaderName(key)) continue;
+                const desc = getOwnPropertyDescriptor(existing, key);
+                if (desc !== undefined && "value" in desc) defineOwn(merged, key, desc.value, true, true);
+            }
+        } else {
+            return options;
+        }
+        if (!headersLike) {
+            for (const name of traceNames) defineOwn(merged, name, traceHeaders[name], true, true);
+        }
+        const out = {};
+        if (options && typeof options === "object") {
+            for (const key of Object.keys(options)) {
+                if (key === "headers") continue;
+                const desc = getOwnPropertyDescriptor(options, key);
+                if (desc !== undefined && "value" in desc) defineOwn(out, key, desc.value, true, true);
+            }
+        }
+        defineOwn(out, "headers", merged, true, true);
+        return out;
+    }
+
+    function tracedFetchSync(url, options) {
+        const handler = fetchInstrumentationSlot && fetchInstrumentationSlot.handler;
+        if (!handler) return fetchSync(url, options);
+        let ticket = null;
+        try {
+            ticket = handler.begin(url, ownDataOption(options, "method"));
+        } catch {
+            ticket = null;
+        }
+        if (!ticket) return fetchSync(url, options);
+        const outgoing = ticket.headers ? withTraceHeaders(options, ticket.headers) : options;
+        let result;
+        try {
+            result = handler.run(ticket, () => fetchSync(url, outgoing));
+        } catch (error) {
+            handler.finish(ticket, true, error);
+            throw error;
+        }
+        handler.finish(ticket, false);
+        return result;
+    }
+
+    function tracedFetch(url, options) {
+        const handler = fetchInstrumentationSlot && fetchInstrumentationSlot.handler;
+        if (!handler) return fetch(url, options);
+        let ticket = null;
+        try {
+            ticket = handler.begin(url, ownDataOption(options, "method"));
+        } catch {
+            ticket = null;
+        }
+        if (!ticket) return fetch(url, options);
+        const outgoing = ticket.headers ? withTraceHeaders(options, ticket.headers) : options;
+        const promise = handler.run(ticket, () => fetch(url, outgoing));
+        return promise.then(
+            (value) => {
+                handler.finish(ticket, false);
+                return value;
+            },
+            (error) => {
+                handler.finish(ticket, true, error);
+                throw error;
+            },
+        );
+    }
+
     return freeze({
         FetchError,
         download,
         downloadSync,
-        fetch,
-        fetchSync,
+        fetch: tracedFetch,
+        fetchSync: tracedFetchSync,
     });
 }

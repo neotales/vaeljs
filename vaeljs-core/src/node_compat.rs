@@ -7338,6 +7338,11 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
                 : rows;
         }},
         asyncContextHook: (hooks) => {{
+            const __vaelHookRegistry = globalThis[Symbol.for("vael.telemetry.promiseHooks")];
+            if (__vaelHookRegistry && typeof __vaelHookRegistry.register === "function") {{
+                __vaelHookRegistry.register(hooks.capture, hooks.restore);
+                return;
+            }}
             const promiseStates = new WeakMap();
             let asyncContextTop = null;
             Deno.core.setPromiseHooks(

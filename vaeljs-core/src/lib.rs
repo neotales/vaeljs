@@ -400,7 +400,13 @@
 //! ```
 
 mod age;
-#[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]
+#[cfg(any(
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-trace",
+    feature = "vael-metrics"
+))]
 mod ansi_fmt;
 #[cfg(feature = "vael-archive")]
 mod archive;

@@ -99,7 +99,13 @@ pub(super) fn write_stdout_text(sink: Option<&StdoutSink>, text: &str) {
 
 /// Returns whether stdout is an interactive terminal (`false` when redirected
 /// to a custom sink unless overridden via [`RuntimeOptions::with_force_tty`]).
-#[cfg(any(feature = "vael-ansi", feature = "node-compat"))]
+#[cfg(any(
+    feature = "vael-ansi",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace",
+    feature = "node-compat"
+))]
 pub(super) fn is_stdout_tty(
     sink: Option<&StdoutSink>,
     force_tty: Option<bool>,
@@ -686,6 +692,38 @@ pub(crate) struct ProcessExitState {
     pub(crate) node_test_entry_done: Option<Persistent<Function<'static>>>,
 }
 
+type TelemetrySinkFn = dyn Fn(&str, &str, &str) + Send + Sync;
+
+/// Host-owned telemetry event sink invoked with `(level, target, message)`.
+#[derive(Clone)]
+pub(crate) struct TelemetrySink(
+    #[cfg_attr(
+        not(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace")),
+        allow(dead_code)
+    )]
+    Arc<TelemetrySinkFn>,
+);
+
+impl TelemetrySink {
+    pub(crate) fn new<F>(sink: F) -> Self
+    where
+        F: Fn(&str, &str, &str) + Send + Sync + 'static,
+    {
+        Self(Arc::new(sink))
+    }
+
+    #[cfg(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace"))]
+    pub(crate) fn emit(&self, level: &str, target: &str, message: &str) {
+        (self.0)(level, target, message);
+    }
+}
+
+impl std::fmt::Debug for TelemetrySink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TelemetrySink(..)")
+    }
+}
+
 /// Configuration options for constructing a [`Runtime`].
 #[derive(Debug, Clone)]
 pub struct RuntimeOptions {
@@ -726,6 +764,8 @@ pub struct RuntimeOptions {
     force_tty: Option<bool>,
     #[cfg_attr(not(feature = "typescript"), allow(dead_code))]
     max_ts_file_bytes: Option<usize>,
+    telemetry_provider_lock: bool,
+    telemetry_sink: Option<TelemetrySink>,
     #[cfg(feature = "virtual-fs")]
     virtual_fs: Option<std::collections::BTreeMap<String, Vec<u8>>>,
     host_modules: Vec<HostModule>,
@@ -806,6 +846,8 @@ impl RuntimeOptions {
             worker_entry_policy: default_worker_entry_policy(),
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             blocked_builtins: Vec::new(),
+            telemetry_provider_lock: false,
+            telemetry_sink: None,
             max_stack_size: None,
             interrupt_budget: None,
             force_tty: None,
@@ -948,6 +990,33 @@ impl RuntimeOptions {
     #[must_use]
     pub fn worker_entry_policy(&self) -> vaeljs_node_core::worker_threads::WorkerEntryPolicy {
         self.worker_entry_policy
+    }
+
+    /// Locks the `vael:log`/`vael:trace`/`vael:metrics` default providers
+    /// against replacement from JavaScript (`setDefaultProvider` and kin then
+    /// throw `TelemetryError` with code `VAEL_TELEMETRY_PROVIDER_LOCKED`).
+    /// Embedders use this when the host owns the telemetry pipeline. The
+    /// library itself never installs a global Rust `tracing` subscriber.
+    #[must_use]
+    pub fn with_telemetry_provider_lock(mut self, locked: bool) -> Self {
+        self.telemetry_provider_lock = locked;
+        self
+    }
+
+    /// Configures a host-owned telemetry event sink invoked with
+    /// `(level, target, message)` for JavaScript telemetry records.
+    ///
+    /// Combine with [`Self::with_telemetry_provider_lock`] when the host owns
+    /// the telemetry pipeline and wants to prevent untrusted scripts from
+    /// replacing or muting default providers. Never installs a global Rust
+    /// `tracing` subscriber.
+    #[must_use]
+    pub fn with_telemetry_sink<F>(mut self, sink: F) -> Self
+    where
+        F: Fn(&str, &str, &str) + Send + Sync + 'static,
+    {
+        self.telemetry_sink = Some(TelemetrySink::new(sink));
+        self
     }
 
     /// Blocks the given built-in specifiers for ESM import, CommonJS
@@ -1586,6 +1655,8 @@ impl Runtime {
             options.worker_entry_policy,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             options.blocked_builtins,
+            options.telemetry_provider_lock,
+            options.telemetry_sink,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             worker_termination,
         )
@@ -1755,6 +1826,8 @@ impl Runtime {
             options.worker_entry_policy,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             options.blocked_builtins,
+            options.telemetry_provider_lock,
+            options.telemetry_sink,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             worker_termination,
         )
@@ -1820,6 +1893,8 @@ impl Runtime {
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))] blocked_builtins: Vec<
             String,
         >,
+        telemetry_provider_lock: bool,
+        telemetry_sink: Option<TelemetrySink>,
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))] worker_termination: Rc<
             std::cell::RefCell<Option<Arc<crate::worker_threads::WorkerWakeSignal>>>,
         >,
@@ -2041,6 +2116,51 @@ impl Runtime {
                     .record(&ctx, promise, reason, handled);
             },
         )));
+        #[cfg(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace"))]
+        {
+            // Native QuickJS promise hooks drive the telemetry async-context
+            // multiplexer registry (created lazily by `vael:trace` on first
+            // use). This is what lets `withSpan` contexts survive `await`
+            // on Lite/wasm32, where a Promise.prototype.then patch cannot
+            // observe native await continuations. The registry is looked up
+            // per event (never rooted in a Persistent) so runtimes drop
+            // cleanly.
+            runtime.set_promise_hook(Some(Box::new(
+                move |ctx: Ctx<'_>,
+                      ty: rquickjs::promise::PromiseHookType,
+                      promise: Value<'_>,
+                      _parent: Value<'_>| {
+                    let method = match ty {
+                        rquickjs::promise::PromiseHookType::Init => "__init",
+                        rquickjs::promise::PromiseHookType::Before => "__before",
+                        rquickjs::promise::PromiseHookType::After => "__after",
+                        rquickjs::promise::PromiseHookType::Resolve => return,
+                    };
+                    let found: Result<Value<'_>, _> =
+                        ctx.eval("globalThis[Symbol.for('vael.telemetry.promiseHooks')]");
+                    let value = match found {
+                        Ok(value) => value,
+                        Err(_) => {
+                            clear_pending_exception(&ctx);
+                            return;
+                        }
+                    };
+                    let Some(registry) = value.into_object() else {
+                        return;
+                    };
+                    let found_method = match registry.get::<_, Function<'_>>(method) {
+                        Ok(func) => func,
+                        Err(_) => {
+                            clear_pending_exception(&ctx);
+                            return;
+                        }
+                    };
+                    if found_method.call::<_, Value<'_>>((promise,)).is_err() {
+                        clear_pending_exception(&ctx);
+                    }
+                },
+            )));
+        }
         let exit_state = Rc::new(RefCell::new(ProcessExitState::default()));
         let interrupt_exit = Rc::clone(&exit_state);
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -2186,6 +2306,8 @@ impl Runtime {
                     #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
                     stdin,
                     force_tty,
+                    telemetry_provider_lock,
+                    telemetry_sink,
                     #[cfg(feature = "virtual-fs")]
                     virtual_fs.as_ref(),
                     #[cfg(feature = "vael-test")]

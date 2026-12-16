@@ -206,6 +206,9 @@ const VAEL_CONCURRENCY_DTS: &str = include_str!("../types/vael/concurrency.d.ts"
 const VAEL_CONSOLE_DTS: &str = include_str!("../types/vael/console.d.ts");
 const VAEL_CONFIG_DTS: &str = include_str!("../types/vael/config.d.ts");
 const VAEL_CONFIG_KEEPASS_DTS: &str = include_str!("../types/vael/config/keepass.d.ts");
+const VAEL_LOG_DTS: &str = include_str!("../types/vael/log.d.ts");
+const VAEL_METRICS_DTS: &str = include_str!("../types/vael/metrics.d.ts");
+const VAEL_TRACE_DTS: &str = include_str!("../types/vael/trace.d.ts");
 const VAEL_CRON_DTS: &str = include_str!("../types/vael/cron.d.ts");
 const VAEL_CRYPTO_DTS: &str = include_str!("../types/vael/crypto.d.ts");
 const VAEL_DARWIN_KEYCHAIN_DTS: &str = include_str!("../types/vael/darwin/keychain.d.ts");
@@ -536,6 +539,16 @@ const V8_FILES: &[DtsFile] = &[
         content: VAEL_LINUX_SYSTEMD_DTS,
     },
     DtsFile {
+        path: "vael/log.d.ts",
+        specifier: Some("vael:log"),
+        content: VAEL_LOG_DTS,
+    },
+    DtsFile {
+        path: "vael/metrics.d.ts",
+        specifier: Some("vael:metrics"),
+        content: VAEL_METRICS_DTS,
+    },
+    DtsFile {
         path: "vael/nats.d.ts",
         specifier: Some("vael:nats"),
         content: VAEL_NATS_DTS,
@@ -644,6 +657,11 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/test.d.ts",
         specifier: Some("vael:test"),
         content: VAEL_TEST_DTS,
+    },
+    DtsFile {
+        path: "vael/trace.d.ts",
+        specifier: Some("vael:trace"),
+        content: VAEL_TRACE_DTS,
     },
     DtsFile {
         path: "vael/unix/rlimit.d.ts",
@@ -1164,6 +1182,16 @@ const LITE_FILES: &[DtsFile] = &[
         content: VAEL_LINUX_SYSTEMD_DTS,
     },
     DtsFile {
+        path: "vael/log.d.ts",
+        specifier: Some("vael:log"),
+        content: VAEL_LOG_DTS,
+    },
+    DtsFile {
+        path: "vael/metrics.d.ts",
+        specifier: Some("vael:metrics"),
+        content: VAEL_METRICS_DTS,
+    },
+    DtsFile {
         path: "vael/os.d.ts",
         specifier: Some("vael:os"),
         content: VAEL_OS_DTS,
@@ -1262,6 +1290,11 @@ const LITE_FILES: &[DtsFile] = &[
         path: "vael/test.d.ts",
         specifier: Some("vael:test"),
         content: VAEL_TEST_DTS,
+    },
+    DtsFile {
+        path: "vael/trace.d.ts",
+        specifier: Some("vael:trace"),
+        content: VAEL_TRACE_DTS,
     },
     DtsFile {
         path: "vael/unix/rlimit.d.ts",
@@ -1819,6 +1852,66 @@ const CONSOLE_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:console",
     exports: &["log", "debug", "info", "warn", "error"],
     has_default: true,
+};
+
+const LOG_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:log",
+    exports: &[
+        "ConsoleProvider",
+        "LogLevel",
+        "MemoryProvider",
+        "NoopProvider",
+        "SecretRedactor",
+        "TelemetryError",
+        "createLogger",
+        "defineLogProvider",
+        "getDefaultProvider",
+        "resetDefaultProvider",
+        "setDefaultProvider",
+    ],
+    has_default: false,
+};
+
+const METRICS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:metrics",
+    exports: &[
+        "ConsoleMeterProvider",
+        "MemoryMeterProvider",
+        "NoopMeterProvider",
+        "createMeter",
+        "defineMeterProvider",
+        "getMeter",
+        "getMeterProvider",
+        "renderConsoleSummary",
+        "renderPrometheus",
+        "setMeterProvider",
+        "snapshotMetrics",
+    ],
+    has_default: false,
+};
+
+const TRACE_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:trace",
+    exports: &[
+        "ConsoleTracerProvider",
+        "MemoryTracerProvider",
+        "NoopTracerProvider",
+        "activeContext",
+        "defineTracerProvider",
+        "disableAutoInstrumentation",
+        "enableAutoInstrumentation",
+        "extractTraceContext",
+        "formatTraceparent",
+        "getActiveSpan",
+        "getTracerProvider",
+        "injectTraceHeaders",
+        "parseTraceparent",
+        "parseTracestate",
+        "setTracerProvider",
+        "startSpan",
+        "withSpan",
+    ],
+    has_default: false,
 };
 
 const CRON_EXPORTS: ModuleExports = ModuleExports {
@@ -4293,6 +4386,8 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     LINUX_LIBSECRET_EXPORTS,
     LINUX_MOUNTS_EXPORTS,
     LINUX_SYSTEMD_EXPORTS,
+    LOG_EXPORTS,
+    METRICS_EXPORTS,
     NATS_EXPORTS,
     OS_EXPORTS,
     OS_DIRS_EXPORTS,
@@ -4315,6 +4410,7 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     STRINGS_EXPORTS,
     TEMPLATE_EXPORTS,
     TEST_EXPORTS,
+    TRACE_EXPORTS,
     UNIX_RLIMIT_EXPORTS,
     UNIX_SIGNALS_EXPORTS,
     UNIX_USER_EXPORTS,
@@ -4419,6 +4515,8 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     LINUX_LIBSECRET_EXPORTS,
     LINUX_MOUNTS_EXPORTS,
     LINUX_SYSTEMD_EXPORTS,
+    LOG_EXPORTS,
+    METRICS_EXPORTS,
     OS_EXPORTS,
     OS_DIRS_EXPORTS,
     OS_KEYRING_EXPORTS,
@@ -4439,6 +4537,7 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     STRINGS_EXPORTS,
     TEMPLATE_EXPORTS,
     TEST_EXPORTS,
+    TRACE_EXPORTS,
     UNIX_RLIMIT_EXPORTS,
     UNIX_SIGNALS_EXPORTS,
     UNIX_USER_EXPORTS,

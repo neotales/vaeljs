@@ -52,7 +52,12 @@ deno_core::extension!(
 
 /// Reports whether the process standard output is connected to a terminal
 /// (respecting [`crate::RuntimeOptions::with_force_tty`] and redirected sinks).
-#[cfg(feature = "vael-ansi")]
+#[cfg(any(
+    feature = "vael-ansi",
+    feature = "vael-log",
+    feature = "vael-trace",
+    feature = "vael-metrics"
+))]
 #[op2(fast)]
 fn op_vael_ansi_is_stdout_tty(state: &mut OpState) -> bool {
     use std::io::IsTerminal;
@@ -62,11 +67,16 @@ fn op_vael_ansi_is_stdout_tty(state: &mut OpState) -> bool {
     std::io::stdout().is_terminal()
 }
 
-#[cfg(feature = "vael-ansi")]
+#[cfg(any(
+    feature = "vael-ansi",
+    feature = "vael-log",
+    feature = "vael-trace",
+    feature = "vael-metrics"
+))]
 deno_core::extension!(
     vaeljs_ansi,
     ops = [op_vael_ansi_is_stdout_tty],
-    docs = "Private TTY detection host op for `vael:ansi`."
+    docs = "Private TTY detection host op for `vael:ansi` and telemetry modules."
 );
 
 /// Writes raw UTF-8 bytes directly to the configured stdout sink (or standard

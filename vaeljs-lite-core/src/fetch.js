@@ -15,6 +15,9 @@ function createVaelFetch(host) {
     const fnCallBind = boot ? null : (fn) => callBind(Function.prototype.call, fn);
     const hasOwn = boot ? boot.hasOwn : fnCallBind(Object.prototype.hasOwnProperty);
     const jsonParse = boot ? boot.jsonParse : JSON.parse;
+    const objectKeys = boot && boot.objectKeys ? boot.objectKeys : Object.keys;
+    const getOwnDesc = boot && boot.objectGetOwnPropertyDescriptor ? boot.objectGetOwnPropertyDescriptor : Object.getOwnPropertyDescriptor;
+    const arrayIsArray = boot && boot.arrayIsArray ? boot.arrayIsArray : Array.isArray;
     const stringToLowerCase = boot ? boot.strLower : fnCallBind(String.prototype.toLowerCase);
 
     const typedArrayProto = boot ? null : getPrototypeOf(makeUint8Array.prototype);
@@ -439,11 +442,126 @@ function createVaelFetch(host) {
         });
     }
 
+
+    // Private `vael:fetch` auto-instrumentation hook, wired at bootstrap
+    // through `host.fetchInstrumentation` (the same slot object handed to
+    // `vael:trace`). No writable global is consulted and execution control
+    // never leaves this wrapper: the handler only creates/finishes spans,
+    // reports whether an allowlisted origin may receive a traceparent, and
+    // runs the real fetch inside the child span context.
+    const fetchInstrumentationSlot = host.fetchInstrumentation || null;
+
+    function ownDataOption(options, key) {
+        if (!options || typeof options !== "object") return undefined;
+        const desc = getOwnDesc(options, key);
+        return desc !== undefined && "value" in desc ? desc.value : undefined;
+    }
+
+    function isTraceHeaderName(name) {
+        return typeof name === "string"
+            && (stringToLowerCase(name) === "traceparent"
+                || stringToLowerCase(name) === "tracestate");
+    }
+
+    function withTraceHeaders(options, traceHeaders) {
+        const traceNames = objectKeys(traceHeaders);
+        if (traceNames.length === 0) return options;
+        const existing = ownDataOption(options, "headers");
+        let merged = null;
+        if (existing === undefined || existing === null) {
+            merged = objectCreate(null);
+        } else if (arrayIsArray(existing)) {
+            merged = [];
+            for (let i = 0; i < existing.length; i += 1) {
+                const pair = existing[i];
+                const desc = getOwnDesc(existing, i);
+                if (desc === undefined || !("value" in desc)) continue;
+                if (arrayIsArray(pair) && pair.length >= 2 && !isTraceHeaderName(pair[0])) {
+                    merged.push([pair[0], pair[1]]);
+                }
+            }
+        } else if (typeof existing === "object"
+            && typeof existing.get === "function"
+            && typeof existing.set === "function"
+            && typeof existing.entries === "function") {
+            // Headers-like carriers are not accepted by the native parser;
+            // skip injection rather than mutating the caller's carrier.
+            return options;
+        } else if (typeof existing === "object") {
+            merged = objectCreate(null);
+            for (const key of objectKeys(existing)) {
+                if (isTraceHeaderName(key)) continue;
+                const desc = getOwnDesc(existing, key);
+                if (desc !== undefined && "value" in desc) defineOwn(merged, key, desc.value, true, true);
+            }
+        } else {
+            return options;
+        }
+        for (const name of traceNames) defineOwn(merged, name, traceHeaders[name], true, true);
+        // The native parser accepts null-prototype bags (own-property
+        // enumeration), so the copied options need no prototype ceremony.
+        const target = objectCreate(null);
+        if (options && typeof options === "object") {
+            for (const key of objectKeys(options)) {
+                if (key === "headers") continue;
+                const desc = getOwnDesc(options, key);
+                if (desc !== undefined && "value" in desc) defineOwn(target, key, desc.value, true, true);
+            }
+        }
+        defineOwn(target, "headers", merged, true, true);
+        return target;
+    }
+
+    function tracedFetchSync(url, options) {
+        const handler = fetchInstrumentationSlot && fetchInstrumentationSlot.handler;
+        if (!handler) return fetchSync(url, options);
+        let ticket = null;
+        try {
+            ticket = handler.begin(url, ownDataOption(options, "method"));
+        } catch {
+            ticket = null;
+        }
+        if (!ticket) return fetchSync(url, options);
+        const outgoing = ticket.headers ? withTraceHeaders(options, ticket.headers) : options;
+        let result;
+        try {
+            result = handler.run(ticket, () => fetchSync(url, outgoing));
+        } catch (error) {
+            handler.finish(ticket, true, error);
+            throw error;
+        }
+        handler.finish(ticket, false);
+        return result;
+    }
+
+    function tracedFetch(url, options) {
+        const handler = fetchInstrumentationSlot && fetchInstrumentationSlot.handler;
+        if (!handler) return fetch(url, options);
+        let ticket = null;
+        try {
+            ticket = handler.begin(url, ownDataOption(options, "method"));
+        } catch {
+            ticket = null;
+        }
+        if (!ticket) return fetch(url, options);
+        const outgoing = ticket.headers ? withTraceHeaders(options, ticket.headers) : options;
+        const promise = handler.run(ticket, () => fetch(url, outgoing));
+        return promiseThen(promise,
+            (value) => {
+                handler.finish(ticket, false);
+                return value;
+            },
+            (error) => {
+                handler.finish(ticket, true, error);
+                throw error;
+            });
+    }
+
     const mod = objectCreate(null);
     defineOwn(mod, "FetchError", FetchError, true, false);
     defineOwn(mod, "download", download, true, false);
     defineOwn(mod, "downloadSync", downloadSync, true, false);
-    defineOwn(mod, "fetch", fetch, true, false);
-    defineOwn(mod, "fetchSync", fetchSync, true, false);
+    defineOwn(mod, "fetch", tracedFetch, true, false);
+    defineOwn(mod, "fetchSync", tracedFetchSync, true, false);
     return freeze(mod);
 }

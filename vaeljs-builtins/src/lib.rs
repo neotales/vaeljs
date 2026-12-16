@@ -104,6 +104,8 @@ pub mod slices;
 pub mod stdio;
 #[cfg(feature = "strings")]
 pub mod strings;
+#[cfg(any(feature = "vael-log", feature = "vael-trace", feature = "vael-metrics"))]
+pub mod telemetry;
 #[cfg(feature = "test")]
 pub mod test;
 #[cfg(feature = "uuid")]
@@ -159,6 +161,12 @@ pub static MODULES: &[BuiltinModule] = &[
     strings::MODULE,
     #[cfg(feature = "test")]
     test::MODULE,
+    #[cfg(feature = "vael-log")]
+    telemetry::LOG_MODULE,
+    #[cfg(feature = "vael-trace")]
+    telemetry::TRACE_MODULE,
+    #[cfg(feature = "vael-metrics")]
+    telemetry::METRICS_MODULE,
     #[cfg(feature = "uuid")]
     uuid::MODULE,
     #[cfg(feature = "uuid")]
@@ -285,6 +293,41 @@ mod tests {
         #[cfg(not(feature = "console"))]
         {
             assert!(module("vael:console").is_none());
+        }
+
+        #[cfg(feature = "vael-log")]
+        {
+            assert_eq!(module("vael:log").map(|b| b.specifier), Some("vael:log"));
+            assert!(module("log").is_none());
+            assert_eq!(telemetry::LOG_MODULE.backend, Backend::Ecmascript);
+        }
+        #[cfg(not(feature = "vael-log"))]
+        {
+            assert!(module("vael:log").is_none());
+        }
+        #[cfg(feature = "vael-trace")]
+        {
+            assert_eq!(
+                module("vael:trace").map(|b| b.specifier),
+                Some("vael:trace")
+            );
+            assert_eq!(telemetry::TRACE_MODULE.backend, Backend::Ecmascript);
+        }
+        #[cfg(not(feature = "vael-trace"))]
+        {
+            assert!(module("vael:trace").is_none());
+        }
+        #[cfg(feature = "vael-metrics")]
+        {
+            assert_eq!(
+                module("vael:metrics").map(|b| b.specifier),
+                Some("vael:metrics")
+            );
+            assert_eq!(telemetry::METRICS_MODULE.backend, Backend::Ecmascript);
+        }
+        #[cfg(not(feature = "vael-metrics"))]
+        {
+            assert!(module("vael:metrics").is_none());
         }
 
         #[cfg(feature = "db")]
@@ -570,7 +613,10 @@ mod tests {
             feature = "slices",
             feature = "strings",
             feature = "test",
-            feature = "uuid"
+            feature = "uuid",
+            feature = "vael-log",
+            feature = "vael-trace",
+            feature = "vael-metrics"
         )))]
         assert!(MODULES.is_empty());
     }
@@ -603,7 +649,10 @@ mod tests {
                 | "vael:resilience/http"
                 | "vael:results"
                 | "vael:slices"
-                | "vael:test" => {
+                | "vael:test"
+                | "vael:log"
+                | "vael:trace"
+                | "vael:metrics" => {
                     assert_eq!(builtin.backend, Backend::Ecmascript)
                 }
                 other => panic!("unexpected built-in module: {other}"),

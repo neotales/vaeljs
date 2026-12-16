@@ -2256,6 +2256,7 @@ name = "vaeljs-builtins"
 version = "0.0.0-alpha.18"
 dependencies = [
  "getrandom",
+ "tracing",
  "unicode-general-category",
  "url",
  "uuid",

@@ -5202,6 +5202,7 @@ version = "0.0.0-alpha.18"
 dependencies = [
  "getrandom 0.4.4",
  "sha2",
+ "tracing",
  "unicode-general-category",
  "url",
  "uuid",

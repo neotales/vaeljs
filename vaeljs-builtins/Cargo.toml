@@ -77,6 +77,18 @@ slices = ["chars"]
 strings = ["dep:unicode-general-category"]
 # Shared synchronous byte stream facade and bounded host input adapter.
 stdio = []
+# The shared `vael:log` structured logger (Console/Memory/Noop providers,
+# two-stage secret redaction, lazy level fast-path, child bindings). Pure
+# ECMAScript over the telemetry factory; zero engine deps and zero I/O.
+vael-log = []
+# The shared `vael:trace` spans module (W3C traceparent/tracestate,
+# `withSpan`/`startSpan` with `Symbol.dispose`, TracingChannel
+# auto-instrumentation). Enables the optional Rust `tracing` bridge
+# (`emit_tracing_event`) which never installs a subscriber.
+vael-trace = ["dep:tracing"]
+# The shared `vael:metrics` bounded instruments module (CardinalityGuard,
+# Prometheus 0.0.4 and console-summary renderers). Pure ECMAScript.
+vael-metrics = []
 # The shared `vael:test` ECMAScript implementation and descriptor. Zero engine
 # dependencies and zero I/O; each engine supplies output, Promise, and queue
 # hooks.
@@ -100,6 +112,11 @@ unicode-general-category = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 # RFC 9562 UUID bit layout and formatting through `uuid::Builder` only.
 uuid = { workspace = true, optional = true }
+# Optional Rust `tracing` event bridge for `vael:trace` hosts. The crate is
+# already a single locked version in the workspace graph (via deno_core);
+# this direct edge changes no versions. Libraries emit through it only when
+# a host-installed subscriber is active and never install one themselves.
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 # Checks the pinned CaseFolding.txt artifact hash in the exhaustive table test.
