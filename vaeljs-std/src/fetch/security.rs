@@ -928,13 +928,26 @@ impl DnsLanePool {
                         .spawn(move || {
                             while let Ok(job) = lane_rx.recv() {
                                 let guard = BusyGuard(Arc::clone(&worker_busy));
-                                let resolved = (lookup)(&job.host, job.port).map(|mut addrs| {
+                                let DnsJob {
+                                    host,
+                                    port,
+                                    _slot,
+                                    result,
+                                } = job;
+                                let resolved = (lookup)(&host, port).map(|mut addrs| {
                                     addrs.truncate(OTLP_DNS_ANSWER_CAP);
                                     addrs
                                 });
-                                let _ = job.result.try_send(resolved);
-                                drop(job._slot);
+                                // `lane_rx` already popped this job (the
+                                // sync_channel(1) is empty), so releasing the
+                                // slot and busy flag before replying establishes
+                                // a happens-before edge guaranteeing the caller
+                                // observes the lane idle and slot free upon
+                                // return while safely accepting an immediate
+                                // follow-up job.
+                                drop(_slot);
                                 drop(guard);
+                                let _ = result.try_send(resolved);
                             }
                         });
                     match spawn {
