@@ -105,6 +105,9 @@ pub(super) struct VaelState {
     /// Host-configured telemetry provider lock from `RuntimeOptions`.
     #[cfg(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace"))]
     pub(super) telemetry_locked: bool,
+    /// Optional host-owned telemetry event sink `(level, target, message)`.
+    #[cfg(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace"))]
+    pub(super) telemetry_sink: Option<crate::runtime::TelemetrySink>,
     /// The frozen public `vael:log` object, when selected.
     #[cfg(feature = "vael-log")]
     pub(super) telemetry_log: RefCell<Option<Persistent<Object<'static>>>>,
@@ -142,21 +145,34 @@ pub(super) struct VaelState {
         feature = "vael-env",
         feature = "node-compat",
         feature = "vael-ansi",
-        feature = "vael-fmt"
+        feature = "vael-fmt",
+        feature = "vael-log",
+        feature = "vael-metrics",
+        feature = "vael-trace"
     ))]
     #[cfg_attr(
         not(any(
             feature = "vael-env",
             feature = "node-compat",
             feature = "vael-ansi",
-            feature = "vael-fmt"
+            feature = "vael-fmt",
+            feature = "vael-log",
+            feature = "vael-metrics",
+            feature = "vael-trace"
         )),
         allow(dead_code)
     )]
     pub(super) env_store: Rc<RefCell<SharedEnvStore>>,
     /// Whether this runtime is a `node:worker_threads` worker.
     #[cfg_attr(
-        not(any(feature = "vael-env", feature = "vael-ansi", feature = "vael-fmt")),
+        not(any(
+            feature = "vael-env",
+            feature = "vael-ansi",
+            feature = "vael-fmt",
+            feature = "vael-log",
+            feature = "vael-metrics",
+            feature = "vael-trace"
+        )),
         allow(dead_code)
     )]
     pub(super) is_worker: bool,
@@ -491,6 +507,7 @@ pub(super) fn install<'js>(
     >,
     force_tty: Option<bool>,
     telemetry_provider_lock: bool,
+    telemetry_sink: Option<crate::runtime::TelemetrySink>,
     #[cfg(feature = "virtual-fs")] virtual_fs: Option<&Rc<RefCell<crate::virtual_fs::VirtualFs>>>,
     #[cfg(feature = "vael-test")] rejections: &Rc<RefCell<crate::runtime::RejectionState>>,
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
@@ -503,7 +520,10 @@ pub(super) fn install<'js>(
         feature = "vael-env",
         feature = "node-compat",
         feature = "vael-ansi",
-        feature = "vael-fmt"
+        feature = "vael-fmt",
+        feature = "vael-log",
+        feature = "vael-metrics",
+        feature = "vael-trace"
     ))]
     let env_store = Rc::new(RefCell::new(match worker_env {
         Some(snapshot) => SharedEnvStore::from_snapshot(snapshot),
@@ -513,17 +533,32 @@ pub(super) fn install<'js>(
         feature = "vael-env",
         feature = "node-compat",
         feature = "vael-ansi",
-        feature = "vael-fmt"
+        feature = "vael-fmt",
+        feature = "vael-log",
+        feature = "vael-metrics",
+        feature = "vael-trace"
     )))]
     let _ = worker_env;
-    #[cfg(not(any(feature = "vael-ansi", feature = "vael-fmt", feature = "vael-test")))]
+    #[cfg(not(any(
+        feature = "vael-ansi",
+        feature = "vael-fmt",
+        feature = "vael-log",
+        feature = "vael-metrics",
+        feature = "vael-test",
+        feature = "vael-trace"
+    )))]
     let _ = stdout;
-    #[cfg(not(feature = "vael-test"))]
+    #[cfg(not(any(
+        feature = "vael-log",
+        feature = "vael-metrics",
+        feature = "vael-test",
+        feature = "vael-trace"
+    )))]
     let _ = stderr;
     #[cfg(not(feature = "vael-ansi"))]
     let _ = force_tty;
     #[cfg(not(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace")))]
-    let _ = telemetry_provider_lock;
+    let _ = (telemetry_provider_lock, telemetry_sink);
     #[cfg(not(all(feature = "timers", not(target_arch = "wasm32"))))]
     let _ = reactor;
     #[cfg(all(
@@ -781,6 +816,8 @@ pub(super) fn install<'js>(
         concurrency: RefCell::new(None),
         #[cfg(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace"))]
         telemetry_locked: telemetry_provider_lock,
+        #[cfg(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace"))]
+        telemetry_sink,
         #[cfg(feature = "vael-log")]
         telemetry_log: RefCell::new(None),
         #[cfg(feature = "vael-trace")]
@@ -805,7 +842,10 @@ pub(super) fn install<'js>(
             feature = "vael-env",
             feature = "node-compat",
             feature = "vael-ansi",
-            feature = "vael-fmt"
+            feature = "vael-fmt",
+            feature = "vael-log",
+            feature = "vael-metrics",
+            feature = "vael-trace"
         ))]
         env_store,
         is_worker,
@@ -1010,7 +1050,10 @@ pub(super) fn install<'js>(
     feature = "vael-env",
     feature = "node-compat",
     feature = "vael-ansi",
-    feature = "vael-fmt"
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
 ))]
 #[derive(Default)]
 pub(super) struct SharedEnvStore {
@@ -1026,7 +1069,10 @@ pub(super) struct SharedEnvStore {
     feature = "vael-env",
     feature = "node-compat",
     feature = "vael-ansi",
-    feature = "vael-fmt"
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
 ))]
 impl SharedEnvStore {
     pub(super) fn from_snapshot(snapshot: &std::collections::HashMap<String, String>) -> Self {
@@ -1210,11 +1256,14 @@ impl SharedEnvStore {
     }
 }
 
-#[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]
+#[cfg(any(
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
 fn host_get_env<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>> {
-    if ctx.userdata::<VaelState>().is_some_and(|s| s.in_virtual_fs) {
-        return Ok(Value::new_undefined(ctx));
-    }
     let Some(value) = name.0 else {
         return Ok(Value::new_undefined(ctx));
     };
@@ -1227,11 +1276,14 @@ fn host_get_env<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>>
     if name.is_empty() || name.contains('=') || name.contains('\0') {
         return Ok(Value::new_undefined(ctx));
     }
-    let worker_val = ctx
-        .userdata::<VaelState>()
-        .filter(|s| s.is_worker)
-        .map(|s| s.env_store.borrow().get_vael(&name));
-    if let Some(found) = worker_val {
+    let use_memory = cfg!(target_arch = "wasm32")
+        || ctx
+            .userdata::<VaelState>()
+            .is_some_and(|s| s.in_virtual_fs || s.is_worker);
+    if use_memory {
+        let found = ctx
+            .userdata::<VaelState>()
+            .and_then(|s| s.env_store.borrow().get_vael(&name));
         return match found {
             Some(val) => Ok(JsString::from_str(ctx, &val)?.into_value()),
             None => Ok(Value::new_undefined(ctx)),
@@ -1941,7 +1993,7 @@ fn build_telemetry<'js>(
 )> {
     let factory: Function<'js> = ctx.eval(vaeljs_builtins::telemetry::INSTALLER_SOURCE)?;
     let host = crate::native::new_null_proto_object(ctx)?;
-    let (stdout_sink, stderr_sink, force_tty, locked, in_virtual_fs) = {
+    let (stdout_sink, stderr_sink, force_tty, locked, telemetry_sink, in_virtual_fs) = {
         let state = ctx
             .userdata::<VaelState>()
             .ok_or(rquickjs::Error::Unknown)?;
@@ -1982,8 +2034,16 @@ fn build_telemetry<'js>(
         #[cfg(not(feature = "vael-ansi"))]
         let force_tty: Option<bool> = None;
         let locked = state.telemetry_locked;
+        let telemetry_sink = state.telemetry_sink.clone();
         let in_virtual_fs = state.in_virtual_fs;
-        (stdout_sink, stderr_sink, force_tty, locked, in_virtual_fs)
+        (
+            stdout_sink,
+            stderr_sink,
+            force_tty,
+            locked,
+            telemetry_sink,
+            in_virtual_fs,
+        )
     };
     let print_out = stdout_sink.clone();
     let print_err = stderr_sink.clone();
@@ -2031,6 +2091,58 @@ fn build_telemetry<'js>(
         "hostLocked",
         Value::new_bool(ctx.clone(), locked),
     )?;
+    crate::native::define_own_prop(
+        ctx,
+        &host,
+        "emitTracing",
+        Function::new(
+            ctx.clone(),
+            |level: Opt<Value<'js>>, target: Opt<Value<'js>>, message: Opt<Value<'js>>| {
+                let level = level
+                    .0
+                    .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
+                    .unwrap_or_else(|| "info".to_owned());
+                let target = target
+                    .0
+                    .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
+                    .unwrap_or_default();
+                let message = message
+                    .0
+                    .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
+                    .unwrap_or_default();
+                vaeljs_builtins::telemetry::emit_tracing_event(
+                    vaeljs_builtins::telemetry::TracingSeverity::parse(&level),
+                    &target,
+                    &message,
+                );
+            },
+        )?,
+    )?;
+    if let Some(sink) = telemetry_sink {
+        crate::native::define_own_prop(
+            ctx,
+            &host,
+            "hostSink",
+            Function::new(
+                ctx.clone(),
+                move |level: Opt<Value<'js>>, target: Opt<Value<'js>>, message: Opt<Value<'js>>| {
+                    let level = level
+                        .0
+                        .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
+                        .unwrap_or_else(|| "info".to_owned());
+                    let target = target
+                        .0
+                        .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
+                        .unwrap_or_default();
+                    let message = message
+                        .0
+                        .and_then(|v| v.as_string().and_then(|s| s.to_string().ok()))
+                        .unwrap_or_default();
+                    sink.emit(&level, &target, &message);
+                },
+            )?,
+        )?;
+    }
     #[cfg(feature = "node-compat")]
     crate::native::define_own_prop(
         ctx,

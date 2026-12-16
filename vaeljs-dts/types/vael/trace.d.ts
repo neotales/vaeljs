@@ -60,28 +60,47 @@ declare module "vael:trace" {
     /**
      * @example
      * ```ts
-     * const onStartExample = onStart;
+     * import { defineTracerProvider, type SpanRecord } from "vael:trace";
+     *
+     * const provider = defineTracerProvider({
+     *   onStart(record: SpanRecord) {
+     *     console.log("start", record.name);
+     *   },
+     *   onEnd(record: SpanRecord) {
+     *     console.log("end", record.name, record.durationMs);
+     *   },
+     * });
      * ```
      */
     onStart?(record: SpanRecord): void;
     /**
      * @example
      * ```ts
-     * const onEndExample = onEnd;
+     * import { defineTracerProvider, type SpanRecord } from "vael:trace";
+     *
+     * const provider = defineTracerProvider({
+     *   onEnd(record: SpanRecord) {
+     *     console.log(record.traceId, record.name);
+     *   },
+     * });
      * ```
      */
     onEnd(record: SpanRecord): void;
     /**
      * @example
      * ```ts
-     * const flushExample = flush;
+     * import { getTracerProvider } from "vael:trace";
+     *
+     * await getTracerProvider().flush?.();
      * ```
      */
     flush?(): void | Promise<void>;
     /**
      * @example
      * ```ts
-     * const shutdownExample = shutdown;
+     * import { getTracerProvider } from "vael:trace";
+     *
+     * await getTracerProvider().shutdown?.();
      * ```
      */
     shutdown?(): void | Promise<void>;
@@ -105,63 +124,95 @@ declare module "vael:trace" {
     /**
      * @example
      * ```ts
-     * const contextExample = context;
+     * import { startSpan } from "vael:trace";
+     *
+     * using span = startSpan("work");
+     * const ctx = span.context();
+     * console.log(ctx.traceId, ctx.spanId);
      * ```
      */
     context(): TraceContext;
     /**
      * @example
      * ```ts
-     * const setAttributeExample = setAttribute;
+     * import { startSpan } from "vael:trace";
+     *
+     * using span = startSpan("db.query");
+     * span.setAttribute("db.system", "sqlite");
      * ```
      */
     setAttribute(key: string, value: unknown): this;
     /**
      * @example
      * ```ts
-     * const setAttributesExample = setAttributes;
+     * import { startSpan } from "vael:trace";
+     *
+     * using span = startSpan("http.request");
+     * span.setAttributes({ "http.method": "GET", "http.status_code": 200 });
      * ```
      */
     setAttributes(attributes: Record<string, unknown>): this;
     /**
      * @example
      * ```ts
-     * const addEventExample = addEvent;
+     * import { startSpan } from "vael:trace";
+     *
+     * using span = startSpan("job.run");
+     * span.addEvent("checkpoint", { processed: 50 });
      * ```
      */
     addEvent(name: string, attributes?: Record<string, unknown>): this;
     /**
      * @example
      * ```ts
-     * const setStatusExample = setStatus;
+     * import { startSpan } from "vael:trace";
+     *
+     * using span = startSpan("validate");
+     * span.setStatus({ code: "ok" });
      * ```
      */
     setStatus(status: SpanStatus | string): this;
     /**
      * @example
      * ```ts
-     * const recordExceptionExample = recordException;
+     * import { startSpan } from "vael:trace";
+     *
+     * using span = startSpan("parse");
+     * span.recordException(new Error("invalid syntax"));
      * ```
      */
     recordException(error: unknown): this;
     /**
      * @example
      * ```ts
-     * const runExample = run;
+     * import { startSpan, getActiveSpan } from "vael:trace";
+     *
+     * using span = startSpan("scoped");
+     * span.run(() => {
+     *   console.log(getActiveSpan()?.context().spanId);
+     * });
      * ```
      */
     run<T>(fn: () => T): T;
     /**
      * @example
      * ```ts
-     * const endExample = end;
+     * import { startSpan } from "vael:trace";
+     *
+     * const span = startSpan("manual");
+     * span.end();
      * ```
      */
     end(): void;
     /**
      * @example
      * ```ts
-     * const SymboldisposeExample = Symbol.dispose;
+     * import { startSpan } from "vael:trace";
+     *
+     * {
+     *   using span = startSpan("auto-ended");
+     *   span.setAttribute("step", 1);
+     * }
      * ```
      */
     [Symbol.dispose](): void;
@@ -171,7 +222,9 @@ declare module "vael:trace" {
     /**
      * @example
      * ```ts
-     * const constructorExample = constructor;
+     * import { ConsoleTracerProvider, setTracerProvider } from "vael:trace";
+     *
+     * setTracerProvider(new ConsoleTracerProvider({ destination: "stderr" }));
      * ```
      */
     constructor(opts?: { destination?: "stderr" | "stdout" | ((line: string) => void) | { write(text: string): void } });
@@ -179,28 +232,51 @@ declare module "vael:trace" {
     /**
      * @example
      * ```ts
-     * const onStartExample = onStart;
+     * import { ConsoleTracerProvider, startSpan } from "vael:trace";
+     *
+     * const provider = new ConsoleTracerProvider();
+     * const span = startSpan("demo");
+     * provider.onStart({
+     *   name: "demo",
+     *   kind: "internal",
+     *   traceId: span.context().traceId,
+     *   spanId: span.context().spanId,
+     *   traceFlags: 1,
+     *   status: { code: "unset" },
+     *   attributes: {},
+     *   events: [],
+     *   startTime: new Date().toISOString(),
+     * });
+     * span.end();
      * ```
      */
     onStart(record: SpanRecord): void;
     /**
      * @example
      * ```ts
-     * const onEndExample = onEnd;
+     * import { ConsoleTracerProvider, setTracerProvider, withSpan } from "vael:trace";
+     *
+     * const provider = new ConsoleTracerProvider();
+     * setTracerProvider(provider);
+     * withSpan("op", () => {});
      * ```
      */
     onEnd(record: SpanRecord): void;
     /**
      * @example
      * ```ts
-     * const flushExample = flush;
+     * import { ConsoleTracerProvider } from "vael:trace";
+     *
+     * new ConsoleTracerProvider().flush();
      * ```
      */
     flush(): void;
     /**
      * @example
      * ```ts
-     * const shutdownExample = shutdown;
+     * import { ConsoleTracerProvider } from "vael:trace";
+     *
+     * new ConsoleTracerProvider().shutdown();
      * ```
      */
     shutdown(): void;
@@ -210,7 +286,12 @@ declare module "vael:trace" {
     /**
      * @example
      * ```ts
-     * const constructorExample = constructor;
+     * import { MemoryTracerProvider, setTracerProvider, withSpan } from "vael:trace";
+     *
+     * const memory = new MemoryTracerProvider();
+     * setTracerProvider(memory);
+     * withSpan("unit.test", () => {});
+     * console.log(memory.spans.length);
      * ```
      */
     constructor();
@@ -219,28 +300,41 @@ declare module "vael:trace" {
     /**
      * @example
      * ```ts
-     * const onStartExample = onStart;
+     * import { MemoryTracerProvider, setTracerProvider, startSpan } from "vael:trace";
+     *
+     * const memory = new MemoryTracerProvider();
+     * setTracerProvider(memory);
+     * using span = startSpan("started");
      * ```
      */
     onStart(record: SpanRecord): void;
     /**
      * @example
      * ```ts
-     * const onEndExample = onEnd;
+     * import { MemoryTracerProvider, setTracerProvider, withSpan } from "vael:trace";
+     *
+     * const memory = new MemoryTracerProvider();
+     * setTracerProvider(memory);
+     * withSpan("recorded", () => {});
+     * console.log(memory.spans[0]?.name);
      * ```
      */
     onEnd(record: SpanRecord): void;
     /**
      * @example
      * ```ts
-     * const flushExample = flush;
+     * import { MemoryTracerProvider } from "vael:trace";
+     *
+     * new MemoryTracerProvider().flush();
      * ```
      */
     flush(): void;
     /**
      * @example
      * ```ts
-     * const shutdownExample = shutdown;
+     * import { MemoryTracerProvider } from "vael:trace";
+     *
+     * new MemoryTracerProvider().shutdown();
      * ```
      */
     shutdown(): void;
@@ -250,7 +344,9 @@ declare module "vael:trace" {
     /**
      * @example
      * ```ts
-     * const constructorExample = constructor;
+     * import { NoopTracerProvider, setTracerProvider } from "vael:trace";
+     *
+     * setTracerProvider(new NoopTracerProvider());
      * ```
      */
     constructor();
@@ -258,151 +354,267 @@ declare module "vael:trace" {
     /**
      * @example
      * ```ts
-     * const onStartExample = onStart;
+     * import { NoopTracerProvider, setTracerProvider, startSpan } from "vael:trace";
+     *
+     * setTracerProvider(new NoopTracerProvider());
+     * using span = startSpan("noop");
      * ```
      */
     onStart(record: SpanRecord): void;
     /**
      * @example
      * ```ts
-     * const onEndExample = onEnd;
+     * import { NoopTracerProvider, setTracerProvider, withSpan } from "vael:trace";
+     *
+     * setTracerProvider(new NoopTracerProvider());
+     * withSpan("noop", () => {});
      * ```
      */
     onEnd(record: SpanRecord): void;
     /**
      * @example
      * ```ts
-     * const flushExample = flush;
+     * import { NoopTracerProvider } from "vael:trace";
+     *
+     * new NoopTracerProvider().flush();
      * ```
      */
     flush(): void;
     /**
      * @example
      * ```ts
-     * const shutdownExample = shutdown;
+     * import { NoopTracerProvider } from "vael:trace";
+     *
+     * new NoopTracerProvider().shutdown();
      * ```
      */
     shutdown(): void;
   }
 
   export interface SetProviderOptions {
+    /** Lock the tracer provider so subsequent `setTracerProvider` calls throw `TelemetryError` (`VAEL_TELEMETRY_PROVIDER_LOCKED`). */
     lock?: boolean;
     veto?: (next: TracerProviderLike, current: TracerProviderLike) => boolean;
   }
 
-  /** Run `fn` inside a child span's async context; errors land on the span. */
   /**
+   * Run `fn` inside a child span's async context; errors land on the span.
+   *
    * @example
    * ```ts
-   * const withSpanExample = withSpan;
+   * import { withSpan } from "vael:trace";
+   *
+   * const total = await withSpan("checkout", async (span) => {
+   *   span.setAttribute("items", 2);
+   *   return 42;
+   * });
    * ```
    */
   export function withSpan<T>(name: string, fn: (span: Span) => T): T;
   /**
+   * Run `fn` inside a child span's async context with explicit span options.
+   *
    * @example
    * ```ts
-   * const withSpanExample = withSpan;
+   * import { withSpan } from "vael:trace";
+   *
+   * await withSpan("rpc.call", { kind: "client" }, async (span) => {
+   *   span.setAttribute("rpc.method", "GetUser");
+   * });
    * ```
    */
   export function withSpan<T>(name: string, opts: SpanOptions, fn: (span: Span) => T): T;
-  /** Start a span without running a callback; end it or use `using`. */
+
   /**
+   * Start a span without running a callback; end it or use `using`.
+   *
    * @example
    * ```ts
-   * const startSpanExample = startSpan;
+   * import { startSpan } from "vael:trace";
+   *
+   * using span = startSpan("config.load", { kind: "internal" });
+   * span.setAttribute("source", "vael.jsonc");
    * ```
    */
   export function startSpan(name: string, opts?: SpanOptions): Span;
-  /** The active trace context, or `null` outside any span. */
+
   /**
+   * The active trace context, or `null` outside any span.
+   *
    * @example
    * ```ts
-   * const activeContextExample = activeContext;
+   * import { withSpan, activeContext } from "vael:trace";
+   *
+   * withSpan("handler", () => {
+   *   const ctx = activeContext();
+   *   console.log(ctx?.traceId);
+   * });
    * ```
    */
   export function activeContext(): TraceContext | null;
-  /** The active span, or `null` outside any span. */
+
   /**
+   * The active span, or `null` outside any span.
+   *
    * @example
    * ```ts
-   * const getActiveSpanExample = getActiveSpan;
+   * import { withSpan, getActiveSpan } from "vael:trace";
+   *
+   * withSpan("handler", () => {
+   *   getActiveSpan()?.addEvent("validated");
+   * });
    * ```
    */
   export function getActiveSpan(): Span | null;
-  /** Strict W3C `traceparent` parser; `null` for any invalid header. */
+
   /**
+   * Strict W3C `traceparent` parser; `null` for any invalid header.
+   *
    * @example
    * ```ts
-   * const parseTraceparentExample = parseTraceparent;
+   * import { parseTraceparent } from "vael:trace";
+   *
+   * const ctx = parseTraceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01");
+   * console.log(ctx?.traceId);
    * ```
    */
   export function parseTraceparent(header: string | null | undefined): TraceContext | null;
-  /** Format a validated context as `00-<traceId>-<spanId>-<flags>`. */
+
   /**
+   * Format a validated context as `00-<traceId>-<spanId>-<flags>`.
+   *
    * @example
    * ```ts
-   * const formatTraceparentExample = formatTraceparent;
+   * import { withSpan, activeContext, formatTraceparent } from "vael:trace";
+   *
+   * withSpan("outbound", () => {
+   *   const ctx = activeContext();
+   *   if (ctx) console.log(formatTraceparent(ctx));
+   * });
    * ```
    */
   export function formatTraceparent(ctx: TraceContext): string;
-  /** Strict W3C `tracestate` parser; `null` when invalid or absent. */
+
   /**
+   * Strict W3C `tracestate` parser; `null` when invalid or absent.
+   *
    * @example
    * ```ts
-   * const parseTracestateExample = parseTracestate;
+   * import { parseTracestate } from "vael:trace";
+   *
+   * const state = parseTracestate("rojo=00f067aa0ba902b7,congo=t61rcWkgMzE");
+   * console.log(state?.rojo);
    * ```
    */
   export function parseTracestate(header: string | null | undefined): Record<string, string> | null;
-  /** Extract a context from Headers-like, plain-object, Map, or pair-array headers. */
+
   /**
+   * Extract a context from Headers-like, plain-object, Map, or pair-array headers.
+   *
    * @example
    * ```ts
-   * const extractTraceContextExample = extractTraceContext;
+   * import { extractTraceContext } from "vael:trace";
+   *
+   * const ctx = extractTraceContext({
+   *   traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+   * });
+   * console.log(ctx?.spanId);
    * ```
    */
   export function extractTraceContext(headers: unknown): TraceContext | null;
-  /** Inject `traceparent`/`tracestate` for `ctx` (default: the active span). */
+
   /**
+   * Inject W3C `traceparent` (and `tracestate` when present) for `ctx`
+   * (default: the active span).
+   *
+   * **Mutation contract:** Mutates `headers` in place (supporting `Headers`,
+   * `Map`, tuple arrays, and plain objects) and returns the same `headers`
+   * reference.
+   *
    * @example
    * ```ts
-   * const injectTraceHeadersExample = injectTraceHeaders;
+   * import { withSpan, injectTraceHeaders } from "vael:trace";
+   *
+   * withSpan("http.client", () => {
+   *   const headers: Record<string, string> = {};
+   *   injectTraceHeaders(headers);
+   *   console.log(headers.traceparent);
+   * });
    * ```
    */
   export function injectTraceHeaders<T>(headers: T, ctx?: TraceContext): T;
+
   /**
+   * Install the realm-wide tracer provider (honors `{ lock, veto }`).
+   *
+   * **Provider lock contract:** Once locked (via `{ lock: true }` or host
+   * `RuntimeOptions::with_telemetry_provider_lock(true)`), subsequent calls to
+   * `setTracerProvider` throw `TelemetryError` with code
+   * `VAEL_TELEMETRY_PROVIDER_LOCKED`, and `getTracerProvider()` returns a
+   * frozen facade.
+   *
    * @example
    * ```ts
-   * const setTracerProviderExample = setTracerProvider;
+   * import { ConsoleTracerProvider, setTracerProvider } from "vael:trace";
+   *
+   * setTracerProvider(new ConsoleTracerProvider(), { lock: true });
    * ```
    */
   export function setTracerProvider(provider: TracerProviderLike, opts?: SetProviderOptions): TracerProviderLike;
+
   /**
+   * Return the realm-wide tracer provider. When the provider is locked,
+   * returns a frozen read-only facade rather than a mutable live instance.
+   *
    * @example
    * ```ts
-   * const getTracerProviderExample = getTracerProvider;
+   * import { getTracerProvider } from "vael:trace";
+   *
+   * console.log(getTracerProvider().name);
    * ```
    */
   export function getTracerProvider(): TracerProviderLike;
-  /** Validate and brand a community tracer provider. */
+
   /**
+   * Validate and brand a community tracer provider.
+   *
    * @example
    * ```ts
-   * const defineTracerProviderExample = defineTracerProvider;
+   * import { defineTracerProvider, setTracerProvider, type SpanRecord } from "vael:trace";
+   *
+   * const provider = defineTracerProvider({
+   *   name: "custom-tracer",
+   *   onEnd(record: SpanRecord) {
+   *     console.log(record.name, record.durationMs);
+   *   },
+   * });
+   * setTracerProvider(provider);
    * ```
    */
   export function defineTracerProvider(spec: TracerProviderLike): TracerProviderLike;
-  /** Subscribe to TracingChannel channels and emit child spans automatically. */
+
   /**
+   * Subscribe to TracingChannel channels and emit child spans automatically.
+   *
    * @example
    * ```ts
-   * const enableAutoInstrumentationExample = enableAutoInstrumentation;
+   * import { enableAutoInstrumentation } from "vael:trace";
+   *
+   * const handle = enableAutoInstrumentation({ channels: ["vael:fetch"] });
+   * console.log(handle.enabled, handle.channels);
    * ```
    */
   export function enableAutoInstrumentation(opts?: { channels?: string[] }): { enabled: boolean; channels: string[]; disable(): boolean };
+
   /**
+   * Unsubscribe all active auto-instrumentation TracingChannel listeners.
+   *
    * @example
    * ```ts
-   * const disableAutoInstrumentationExample = disableAutoInstrumentation;
+   * import { enableAutoInstrumentation, disableAutoInstrumentation } from "vael:trace";
+   *
+   * enableAutoInstrumentation();
+   * disableAutoInstrumentation();
    * ```
    */
   export function disableAutoInstrumentation(): boolean;

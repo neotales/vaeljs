@@ -38,28 +38,41 @@ declare module "vael:metrics" {
     /**
      * @example
      * ```ts
-     * const addExample = add;
+     * import { createMeter } from "vael:metrics";
+     *
+     * const hits = createMeter("cache").counter("cache_hits_total");
+     * hits.add(1, { tier: "l1" });
      * ```
      */
     add(value: number, attrs?: MetricLabels): unknown;
     /**
      * @example
      * ```ts
-     * const recordExample = record;
+     * import { createMeter } from "vael:metrics";
+     *
+     * const latency = createMeter("http").histogram("http_duration_seconds");
+     * latency.record(0.015, { route: "/health" });
      * ```
      */
     record(value: number, attrs?: MetricLabels): unknown;
     /**
      * @example
      * ```ts
-     * const observeExample = observe;
+     * import { createMeter } from "vael:metrics";
+     *
+     * const depth = createMeter("queue").gauge("queue_depth");
+     * depth.observe(12, { queue: "jobs" });
      * ```
      */
     observe(value: number, attrs?: MetricLabels): unknown;
     /**
      * @example
      * ```ts
-     * const bindExample = bind;
+     * import { createMeter } from "vael:metrics";
+     *
+     * const counter = createMeter("http").counter("http_requests_total");
+     * const ok = counter.bind({ status: "200" });
+     * ok.add(1);
      * ```
      */
     bind(attrs?: MetricLabels): {
@@ -73,21 +86,33 @@ declare module "vael:metrics" {
     /**
      * @example
      * ```ts
-     * const recordExample = record;
+     * import { createMeter } from "vael:metrics";
+     *
+     * createMeter("sys").observableGauge("open_handles", (obs) => {
+     *   obs.record(7, { kind: "socket" });
+     * });
      * ```
      */
     record(value: number, attrs?: MetricLabels): void;
     /**
      * @example
      * ```ts
-     * const observeExample = observe;
+     * import { createMeter } from "vael:metrics";
+     *
+     * createMeter("sys").observableGauge("pool_idle", (obs) => {
+     *   obs.observe(4, { pool: "primary" });
+     * });
      * ```
      */
     observe(value: number, attrs?: MetricLabels): void;
     /**
      * @example
      * ```ts
-     * const addExample = add;
+     * import { createMeter } from "vael:metrics";
+     *
+     * createMeter("sys").observableGauge("workers_active", (obs) => {
+     *   obs.add(2, { role: "io" });
+     * });
      * ```
      */
     add(value: number, attrs?: MetricLabels): void;
@@ -98,35 +123,52 @@ declare module "vael:metrics" {
     /**
      * @example
      * ```ts
-     * const counterExample = counter;
+     * import { createMeter } from "vael:metrics";
+     *
+     * const requests = createMeter("api").counter("api_requests_total");
+     * requests.add(1, { method: "POST" });
      * ```
      */
     counter(name: string, opts?: InstrumentOptions): Instrument;
     /**
      * @example
      * ```ts
-     * const upDownCounterExample = upDownCounter;
+     * import { createMeter } from "vael:metrics";
+     *
+     * const inflight = createMeter("api").upDownCounter("api_inflight");
+     * inflight.add(1);
+     * inflight.add(-1);
      * ```
      */
     upDownCounter(name: string, opts?: InstrumentOptions): Instrument;
     /**
      * @example
      * ```ts
-     * const gaugeExample = gauge;
+     * import { createMeter } from "vael:metrics";
+     *
+     * const temp = createMeter("sensor").gauge("cpu_temp_celsius");
+     * temp.record(54.2);
      * ```
      */
     gauge(name: string, opts?: InstrumentOptions): Instrument;
     /**
      * @example
      * ```ts
-     * const histogramExample = histogram;
+     * import { createMeter } from "vael:metrics";
+     *
+     * const dur = createMeter("db").histogram("db_query_seconds", { buckets: [0.01, 0.1, 1] });
+     * dur.record(0.032, { op: "select" });
      * ```
      */
     histogram(name: string, opts?: InstrumentOptions): Instrument;
     /**
      * @example
      * ```ts
-     * const observableGaugeExample = observableGauge;
+     * import { createMeter } from "vael:metrics";
+     *
+     * createMeter("runtime").observableGauge("queue_size", (obs) => {
+     *   obs.observe(3);
+     * });
      * ```
      */
     observableGauge(
@@ -151,28 +193,40 @@ declare module "vael:metrics" {
     /**
      * @example
      * ```ts
-     * const onRecordExample = onRecord;
+     * import { defineMeterProvider, type MetricSample } from "vael:metrics";
+     *
+     * const provider = defineMeterProvider({
+     *   onRecord(sample: MetricSample) {
+     *     console.log(sample.name, sample.value);
+     *   },
+     * });
      * ```
      */
     onRecord?(sample: MetricSample): void;
     /**
      * @example
      * ```ts
-     * const snapshotExample = snapshot;
+     * import { getMeterProvider } from "vael:metrics";
+     *
+     * const snap = getMeterProvider().snapshot?.();
      * ```
      */
     snapshot?(): unknown;
     /**
      * @example
      * ```ts
-     * const flushExample = flush;
+     * import { getMeterProvider } from "vael:metrics";
+     *
+     * await getMeterProvider().flush?.();
      * ```
      */
     flush?(): void | Promise<void>;
     /**
      * @example
      * ```ts
-     * const shutdownExample = shutdown;
+     * import { getMeterProvider } from "vael:metrics";
+     *
+     * await getMeterProvider().shutdown?.();
      * ```
      */
     shutdown?(): void | Promise<void>;
@@ -204,6 +258,7 @@ declare module "vael:metrics" {
   }
 
   export interface SetProviderOptions {
+    /** Lock the meter provider so subsequent `setMeterProvider` calls throw `TelemetryError` (`VAEL_TELEMETRY_PROVIDER_LOCKED`). */
     lock?: boolean;
     veto?: (next: MeterProviderLike, current: MeterProviderLike) => boolean;
   }
@@ -212,7 +267,9 @@ declare module "vael:metrics" {
     /**
      * @example
      * ```ts
-     * const constructorExample = constructor;
+     * import { ConsoleMeterProvider, setMeterProvider } from "vael:metrics";
+     *
+     * setMeterProvider(new ConsoleMeterProvider({ destination: "stderr" }));
      * ```
      */
     constructor(opts?: { destination?: "stderr" | "stdout" | ((line: string) => void) | { write(text: string): void } });
@@ -220,28 +277,38 @@ declare module "vael:metrics" {
     /**
      * @example
      * ```ts
-     * const onRecordExample = onRecord;
+     * import { ConsoleMeterProvider, setMeterProvider, createMeter } from "vael:metrics";
+     *
+     * setMeterProvider(new ConsoleMeterProvider());
+     * createMeter("app").counter("events_total").add(1);
      * ```
      */
     onRecord(sample: MetricSample): void;
     /**
      * @example
      * ```ts
-     * const snapshotExample = snapshot;
+     * import { ConsoleMeterProvider } from "vael:metrics";
+     *
+     * const snap = new ConsoleMeterProvider().snapshot();
+     * console.log(snap.instruments.length);
      * ```
      */
     snapshot(): MetricsSnapshot;
     /**
      * @example
      * ```ts
-     * const flushExample = flush;
+     * import { ConsoleMeterProvider } from "vael:metrics";
+     *
+     * new ConsoleMeterProvider().flush();
      * ```
      */
     flush(): void;
     /**
      * @example
      * ```ts
-     * const shutdownExample = shutdown;
+     * import { ConsoleMeterProvider } from "vael:metrics";
+     *
+     * new ConsoleMeterProvider().shutdown();
      * ```
      */
     shutdown(): void;
@@ -251,7 +318,12 @@ declare module "vael:metrics" {
     /**
      * @example
      * ```ts
-     * const constructorExample = constructor;
+     * import { MemoryMeterProvider, setMeterProvider, createMeter } from "vael:metrics";
+     *
+     * const memory = new MemoryMeterProvider();
+     * setMeterProvider(memory);
+     * createMeter("test").counter("jobs_total").add(1);
+     * console.log(memory.samples.length);
      * ```
      */
     constructor();
@@ -260,35 +332,49 @@ declare module "vael:metrics" {
     /**
      * @example
      * ```ts
-     * const onRecordExample = onRecord;
+     * import { MemoryMeterProvider, setMeterProvider, createMeter } from "vael:metrics";
+     *
+     * const memory = new MemoryMeterProvider();
+     * setMeterProvider(memory);
+     * createMeter("test").counter("ticks").add(1);
      * ```
      */
     onRecord(sample: MetricSample): void;
     /**
      * @example
      * ```ts
-     * const snapshotExample = snapshot;
+     * import { MemoryMeterProvider } from "vael:metrics";
+     *
+     * const snap = new MemoryMeterProvider().snapshot();
+     * console.log(snap.timestamp);
      * ```
      */
     snapshot(): MetricsSnapshot;
     /**
      * @example
      * ```ts
-     * const clearExample = clear;
+     * import { MemoryMeterProvider } from "vael:metrics";
+     *
+     * const memory = new MemoryMeterProvider();
+     * memory.clear();
      * ```
      */
     clear(): void;
     /**
      * @example
      * ```ts
-     * const flushExample = flush;
+     * import { MemoryMeterProvider } from "vael:metrics";
+     *
+     * new MemoryMeterProvider().flush();
      * ```
      */
     flush(): void;
     /**
      * @example
      * ```ts
-     * const shutdownExample = shutdown;
+     * import { MemoryMeterProvider } from "vael:metrics";
+     *
+     * new MemoryMeterProvider().shutdown();
      * ```
      */
     shutdown(): void;
@@ -298,7 +384,9 @@ declare module "vael:metrics" {
     /**
      * @example
      * ```ts
-     * const constructorExample = constructor;
+     * import { NoopMeterProvider, setMeterProvider } from "vael:metrics";
+     *
+     * setMeterProvider(new NoopMeterProvider());
      * ```
      */
     constructor();
@@ -306,99 +394,163 @@ declare module "vael:metrics" {
     /**
      * @example
      * ```ts
-     * const onRecordExample = onRecord;
+     * import { NoopMeterProvider, setMeterProvider, createMeter } from "vael:metrics";
+     *
+     * setMeterProvider(new NoopMeterProvider());
+     * createMeter("app").counter("dropped_total").add(1);
      * ```
      */
     onRecord(sample: MetricSample): void;
     /**
      * @example
      * ```ts
-     * const snapshotExample = snapshot;
+     * import { NoopMeterProvider } from "vael:metrics";
+     *
+     * const snap = new NoopMeterProvider().snapshot();
+     * console.log(snap.instruments.length);
      * ```
      */
     snapshot(): MetricsSnapshot;
     /**
      * @example
      * ```ts
-     * const flushExample = flush;
+     * import { NoopMeterProvider } from "vael:metrics";
+     *
+     * new NoopMeterProvider().flush();
      * ```
      */
     flush(): void;
     /**
      * @example
      * ```ts
-     * const shutdownExample = shutdown;
+     * import { NoopMeterProvider } from "vael:metrics";
+     *
+     * new NoopMeterProvider().shutdown();
      * ```
      */
     shutdown(): void;
   }
 
-  /** Create a meter bound to the default registry. */
   /**
+   * Create a meter bound to the default registry.
+   *
    * @example
    * ```ts
-   * const createMeterExample = createMeter;
+   * import { createMeter } from "vael:metrics";
+   *
+   * const meter = createMeter("billing", { version: "1.0.0" });
+   * meter.counter("invoices_total").add(1);
    * ```
    */
   export function createMeter(name?: string, opts?: { description?: string; version?: string }): Meter;
-  /** Get-or-create the named meter on the default registry. */
+
   /**
+   * Get-or-create the named meter on the default registry.
+   *
    * @example
    * ```ts
-   * const getMeterExample = getMeter;
+   * import { getMeter } from "vael:metrics";
+   *
+   * const meter = getMeter("billing");
+   * meter.counter("invoices_total").add(1);
    * ```
    */
   export function getMeter(name?: string, opts?: { description?: string; version?: string }): Meter;
+
   /**
+   * Install the realm-wide meter provider (honors `{ lock, veto }`).
+   *
+   * **Provider lock contract:** Once locked (via `{ lock: true }` or host
+   * `RuntimeOptions::with_telemetry_provider_lock(true)`), subsequent calls to
+   * `setMeterProvider` throw `TelemetryError` with code
+   * `VAEL_TELEMETRY_PROVIDER_LOCKED`, and `getMeterProvider()` returns a
+   * frozen facade.
+   *
    * @example
    * ```ts
-   * const setMeterProviderExample = setMeterProvider;
+   * import { ConsoleMeterProvider, setMeterProvider } from "vael:metrics";
+   *
+   * setMeterProvider(new ConsoleMeterProvider(), { lock: true });
    * ```
    */
   export function setMeterProvider(provider: MeterProviderLike, opts?: SetProviderOptions): MeterProviderLike;
+
   /**
+   * Return the realm-wide meter provider. When the provider is locked,
+   * returns a frozen read-only facade rather than a mutable live instance.
+   *
    * @example
    * ```ts
-   * const getMeterProviderExample = getMeterProvider;
+   * import { getMeterProvider } from "vael:metrics";
+   *
+   * console.log(getMeterProvider().name);
    * ```
    */
   export function getMeterProvider(): MeterProviderLike;
-  /** Validate and brand a community meter provider. */
+
   /**
+   * Validate and brand a community meter provider.
+   *
    * @example
    * ```ts
-   * const defineMeterProviderExample = defineMeterProvider;
+   * import { defineMeterProvider, setMeterProvider, type MetricSample } from "vael:metrics";
+   *
+   * const provider = defineMeterProvider({
+   *   name: "custom-meter",
+   *   onRecord(sample: MetricSample) {
+   *     console.log(sample.name, sample.value);
+   *   },
+   * });
+   * setMeterProvider(provider);
    * ```
    */
   export function defineMeterProvider(spec: MeterProviderLike): MeterProviderLike;
-  /** Deterministic Prometheus 0.0.4 text exposition. */
+
   /**
+   * Deterministic Prometheus 0.0.4 text exposition.
+   *
    * @example
    * ```ts
-   * const renderPrometheusExample = renderPrometheus;
+   * import { createMeter, renderPrometheus } from "vael:metrics";
+   *
+   * createMeter("app").counter("requests_total").add(1);
+   * const body = renderPrometheus();
    * ```
    */
   export function renderPrometheus(registry?: unknown): string;
-  /** Structured snapshot of every instrument and series. */
+
   /**
+   * Structured snapshot of every instrument and series.
+   *
    * @example
    * ```ts
-   * const snapshotMetricsExample = snapshotMetrics;
+   * import { snapshotMetrics } from "vael:metrics";
+   *
+   * const snap = snapshotMetrics();
+   * console.log(snap.overflow.cardinality);
    * ```
    */
   export function snapshotMetrics(registry?: unknown): MetricsSnapshot;
-  /** Pretty table (default) or single-line NDJSON metrics summary. */
+
   /**
+   * Pretty table (default) or single-line NDJSON metrics summary.
+   *
    * @example
    * ```ts
-   * const renderConsoleSummaryExample = renderConsoleSummary;
+   * import { renderConsoleSummary } from "vael:metrics";
+   *
+   * console.log(renderConsoleSummary(undefined, { format: "pretty" }));
    * ```
    */
   export function renderConsoleSummary(registry?: unknown, opts?: { format?: "pretty" | "json" | "ndjson" }): string;
   /**
+   * Pretty table (default) or single-line NDJSON metrics summary for the default registry.
+   *
    * @example
    * ```ts
-   * const renderConsoleSummaryExample = renderConsoleSummary;
+   * import { renderConsoleSummary } from "vael:metrics";
+   *
+   * console.log(renderConsoleSummary({ format: "ndjson" }));
    * ```
    */
   export function renderConsoleSummary(opts?: { format?: "pretty" | "json" | "ndjson" }): string;

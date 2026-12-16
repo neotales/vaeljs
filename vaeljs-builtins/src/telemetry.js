@@ -37,11 +37,14 @@ function installVaelTelemetry(host) {
     const setDelete = Function.prototype.call.bind(Set.prototype.delete);
     const weakAdd = Function.prototype.call.bind(WeakSet.prototype.add);
     const weakHas = Function.prototype.call.bind(WeakSet.prototype.has);
+    const weakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
+    const weakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);
     const nativeStringify = JSON.stringify;
     const nativeParse = JSON.parse;
     const nativeIsFinite = Number.isFinite;
     const mathFloor = Math.floor;
     const mathMax = Math.max;
+    const mathMin = Math.min;
     const dateNow = Date.now;
     const symbolDispose = typeof Symbol.dispose === "symbol" ? Symbol.dispose : null;
     const cryptoObj = typeof globalThis.crypto === "object" && globalThis.crypto !== null
@@ -54,6 +57,16 @@ function installVaelTelemetry(host) {
     const hostPrint = typeof host.print === "function" ? host.print : null;
     const hostGetEnv = typeof host.getEnv === "function" ? host.getEnv : null;
     const hostLockedInitially = host.hostLocked === true;
+    const hostSink = typeof host.hostSink === "function" ? host.hostSink : null;
+    const hostEmitTracing = typeof host.emitTracing === "function" ? host.emitTracing : null;
+    function emitToHost(level, target, message) {
+        try {
+            if (hostSink) hostSink(level, target, message);
+            else if (hostEmitTracing) hostEmitTracing(level, target, message);
+        } catch {
+            // Host sinks must never break instrumentation call sites.
+        }
+    }
 
     function getEnv(name) {
         if (!hostGetEnv) return undefined;
@@ -82,8 +95,12 @@ function installVaelTelemetry(host) {
                 ? message
                 : String(code);
             super(text);
-            this.name = "TelemetryError";
-            this.code = String(code);
+            defineProperty(this, "name", {
+                value: "TelemetryError", writable: true, configurable: true, enumerable: false,
+            });
+            defineProperty(this, "code", {
+                value: String(code), writable: true, configurable: true, enumerable: false,
+            });
             if (!text.includes(this.code)) this.message = `${this.code}: ${text}`;
         }
     }
@@ -159,45 +176,72 @@ function installVaelTelemetry(host) {
         }
     }
 
+    let quickjsInject = false;
     function promiseHookRegistry() {
         const registryKey = Symbol.for("vael.telemetry.promiseHooks");
         const existing = globalThis[registryKey];
         if (existing && typeof existing.register === "function") return existing;
         const subs = [];
         const states = new WeakMap();
-        const stack = [];
+        let stackTop = null;
         const registry = {
-            register(capture, restore) {
-                arrayPush(subs, { capture, restore });
+            __vaelHookInstalled: false,
+            __vaelInjecting: false,
+            register(capture, restore, isActive) {
+                if (typeof capture !== "function" || typeof restore !== "function") return;
+                arrayPush(subs, {
+                    capture,
+                    restore,
+                    isActive: typeof isActive === "function" ? isActive : null,
+                });
             },
             __init(promise) {
                 const m = create(null);
+                for (let i = 0; i < subs.length; i += 1) {
+                    try {
+                        m[i] = subs[i].capture();
+                    } catch {
+                        m[i] = undefined;
+                    }
+                }
+                try {
+                    states.set(promise, m);
+                } catch {
+                    return;
+                }
+                // QuickJS native hooks wrap `then` invocation, not reaction
+                // jobs, so a fulfillment-only restore reaction registered at
+                // creation (before user reactions) re-enters the captured
+                // context for await continuations; a guarded microtask then
+                // unwinds it behind already-queued user jobs. No rejection
+                // handler is attached to the source promise.
                 let anyActive = false;
                 for (let i = 0; i < subs.length; i += 1) {
-                    m[i] = subs[i].capture();
-                    if (m[i] !== undefined) anyActive = true;
+                    const sub = subs[i];
+                    let active = m[i] !== undefined;
+                    if (sub.isActive) {
+                        try { active = sub.isActive(m[i]) === true; } catch { active = false; }
+                    }
+                    if (active) anyActive = true;
                 }
-                states.set(promise, m);
-                // QuickJS exposes no reaction-job hook, so while a context
-                // is active we register a restore reaction at creation time.
-                // It runs before user reactions (registered later) and
-                // re-queues the previous context behind them. The guard
-                // prevents recursive injection for the derived promise.
-                if (anyActive && registry.__vaelInject === true && !registry.__vaelInjecting
+                if (anyActive && quickjsInject && !registry.__vaelInjecting
                     && promise && typeof promise.then === "function") {
                     registry.__vaelInjecting = true;
                     try {
-                        const restore = () => {
-                            const prevs = new Array(subs.length);
+                        const derived = promise.then(() => {
+                            const prevs = create(null);
                             for (let i = 0; i < subs.length; i += 1) {
-                                prevs[i] = subs[i].restore(m[i]);
+                                try { prevs[i] = subs[i].restore(m[i]); } catch { prevs[i] = undefined; }
                             }
                             const reset = () => {
-                                // Only unwind when this context is still the
-                                // ambient one; a later branch restore must not
-                                // be clobbered by an earlier branch's reset.
                                 for (let i = subs.length - 1; i >= 0; i -= 1) {
-                                    if (subs[i].capture() === m[i]) subs[i].restore(prevs[i]);
+                                    try {
+                                        const now = subs[i].capture();
+                                        const same = now === m[i]
+                                            || (now && m[i] && typeof now === "object"
+                                                && typeof m[i] === "object" && now.context === m[i].context);
+                                        if (same) subs[i].restore(prevs[i]);
+                                    } catch { /* best effort unwind */ }
                                 }
                             };
                             if (typeof globalThis.queueMicrotask === "function") {
@@ -205,8 +249,8 @@ function installVaelTelemetry(host) {
                             } else {
                                 Promise.resolve().then(reset);
                             }
-                        };
-                        promise.then(restore, restore);
+                        });
+                        if (derived && typeof derived.catch === "function") derived.catch(() => {});
                     } catch {
                         // Injection is best-effort context propagation.
                     } finally {
@@ -215,59 +259,87 @@ function installVaelTelemetry(host) {
                 }
             },
             __before(promise) {
-                const m = states.get(promise);
+                let m = null;
+                try {
+                    m = states.get(promise);
+                } catch {
+                    m = null;
+                }
                 if (!m) {
-                    arrayPush(stack, null);
+                    stackTop = { __proto__: null, prevs: null, count: 0, prev: stackTop };
                     return;
                 }
-                const prevs = new Array(subs.length);
+                const prevs = create(null);
                 for (let i = 0; i < subs.length; i += 1) {
-                    prevs[i] = subs[i].restore(m[i]);
+                    try {
+                        prevs[i] = subs[i].restore(m[i]);
+                    } catch {
+                        prevs[i] = undefined;
+                    }
                 }
-                arrayPush(stack, prevs);
+                stackTop = { __proto__: null, prevs, count: subs.length, prev: stackTop };
             },
             __after() {
-                const prevs = stack.pop();
+                const node = stackTop;
+                if (!node) return;
+                stackTop = node.prev;
+                const prevs = node.prevs;
                 if (!prevs) return;
-                for (let i = subs.length - 1; i >= 0; i -= 1) {
-                    subs[i].restore(prevs[i]);
+                for (let i = node.count - 1; i >= 0; i -= 1) {
+                    try {
+                        subs[i].restore(prevs[i]);
+                    } catch {
+                        // Isolate a failing hook from the others.
+                    }
                 }
             },
         };
         defineProperty(globalThis, registryKey, {
             value: registry,
-            configurable: true,
-            writable: true,
+            configurable: false,
+            writable: false,
+            enumerable: false,
         });
         return registry;
     }
 
+    function drainPendingHooks(registry) {
+        try {
+            const pending = globalThis[Symbol.for("vael.telemetry.pendingHooks")];
+            if (pending && Array.isArray(pending.list)) {
+                for (let i = 0; i < pending.list.length; i += 1) {
+                    const entry = pending.list[i];
+                    if (entry && typeof entry.capture === "function" && typeof entry.restore === "function") {
+                        registry.register(entry.capture, entry.restore, entry.isActive);
+                    }
+                }
+                pending.list.length = 0;
+            }
+        } catch {
+            // Pending-hook drain is best-effort.
+        }
+    }
+
     function installPromiseHookCarrier() {
+        const capture = () => currentCtx;
+        const captureIsActive = (state) => state !== undefined;
+        const restore = (saved) => {
+            const prev = currentCtx;
+            currentCtx = saved;
+            return prev;
+        };
         if (host.nativePromiseHooks === true) {
+            quickjsInject = true;
             const registry = promiseHookRegistry();
-            registry.__vaelInject = true;
-            registry.register(
-                () => currentCtx,
-                (saved) => {
-                    const prev = currentCtx;
-                    currentCtx = saved;
-                    return prev;
-                },
-            );
+            registry.register(capture, restore, captureIsActive);
+            drainPendingHooks(registry);
             return true;
         }
         if (typeof host.setPromiseHooks !== "function") return false;
         try {
             const registry = promiseHookRegistry();
-            registry.__vaelInject = false;
-            registry.register(
-                () => currentCtx,
-                (saved) => {
-                    const prev = currentCtx;
-                    currentCtx = saved;
-                    return prev;
-                },
-            );
+            registry.register(capture, restore, captureIsActive);
+            drainPendingHooks(registry);
             if (!registry.__vaelHookInstalled) {
                 registry.__vaelHookInstalled = true;
                 host.setPromiseHooks(
@@ -276,6 +348,11 @@ function installVaelTelemetry(host) {
                     (promise) => registry.__after(promise),
                     null,
                 );
+            }
+            try {
+                freeze(registry);
+            } catch {
+                // An engine-bootstrapped registry may already be frozen.
             }
             return true;
         } catch {
@@ -321,7 +398,8 @@ function installVaelTelemetry(host) {
         "authorization", "proxy-authorization", "cookie", "set-cookie",
         "private_key", "client_secret", "x-api-key", "credential",
         "connection_string", "access_token", "refresh_token", "auth_token",
-        "session_token", "bearer",
+        "session_token", "bearer", "sig", "signature", "x-amz-signature",
+        "x-amz-security-token", "api-key",
     ]);
     const ALLOWED_KEYS = new Set([
         "token_type", "token_endpoint_auth_method", "max_tokens",
@@ -337,7 +415,6 @@ function installVaelTelemetry(host) {
         for (let i = 0; i < text.length; i += 1) {
             const code = text.charCodeAt(i);
             if (code === 0x1b) {
-                // Drop a CSI/escape sequence entirely.
                 let j = i + 1;
                 if (text[j] === "[") {
                     j += 1;
@@ -347,11 +424,26 @@ function installVaelTelemetry(host) {
                         if (c >= 0x40 && c <= 0x7e) break;
                     }
                     i = j - 1;
+                } else if (j < text.length) {
+                    i = j;
                 }
                 continue;
             }
             if (code < 0x20 || code === 0x7f) {
-                out += code === 0x09 ? "\t" : " ";
+                out += " ";
+                continue;
+            }
+            if (code >= 0x80 && code <= 0x9f) {
+                out += " ";
+                continue;
+            }
+            if (
+                code === 0x061c || code === 0x200e || code === 0x200f
+                || code === 0x2028 || code === 0x2029 || code === 0xfeff
+                || (code >= 0x202a && code <= 0x202e)
+                || (code >= 0x2066 && code <= 0x2069)
+            ) {
+                // Bidi, line/paragraph separator, and invisible controls.
                 continue;
             }
             out += text[i];
@@ -359,31 +451,194 @@ function installVaelTelemetry(host) {
         return out;
     }
 
-    function truncateUtf8(text, maxBytes) {
-        if (text.length <= maxBytes) return text;
-        const suffix = "...[truncated]";
-        let end = maxBytes;
-        // Stay on a UTF-8 byte boundary conservatively for ASCII payloads and
-        // in UTF-16 code units otherwise; never split a surrogate pair.
-        if (end > 0) {
-            const code = text.charCodeAt(end - 1);
-            if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+    function utf8ByteLength(text) {
+        let bytes = 0;
+        for (let i = 0; i < text.length; i += 1) {
+            const code = text.charCodeAt(i);
+            if (code < 0x80) {
+                bytes += 1;
+            } else if (code < 0x800) {
+                bytes += 2;
+            } else if (code >= 0xd800 && code <= 0xdbff) {
+                const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+                if (next >= 0xdc00 && next <= 0xdfff) {
+                    bytes += 4;
+                    i += 1;
+                } else {
+                    bytes += 3;
+                }
+            } else {
+                bytes += 3;
+            }
         }
-        return text.slice(0, mathMax(0, end - suffix.length)) + suffix;
+        return bytes;
     }
 
+    function truncateUtf8(text, maxBytes) {
+        if (utf8ByteLength(text) <= maxBytes) return text;
+        const suffix = "...[truncated]";
+        const budget = mathMax(0, maxBytes - 14);
+        let used = 0;
+        let end = 0;
+        while (end < text.length) {
+            const code = text.charCodeAt(end);
+            let width = 1;
+            let bytes = 1;
+            if (code >= 0x80 && code < 0x800) {
+                bytes = 2;
+            } else if (code >= 0xd800 && code <= 0xdbff) {
+                const next = end + 1 < text.length ? text.charCodeAt(end + 1) : 0;
+                if (next >= 0xdc00 && next <= 0xdfff) {
+                    width = 2;
+                    bytes = 4;
+                } else {
+                    bytes = 3;
+                }
+            } else if (code >= 0x800) {
+                bytes = 3;
+            }
+            if (used + bytes > budget) break;
+            used += bytes;
+            end += width;
+        }
+        return text.slice(0, end) + suffix;
+    }
+
+    function truncateBytesNoSuffix(text, maxBytes) {
+        const truncated = truncateUtf8(text, maxBytes);
+        return truncated.endsWith("...[truncated]")
+            ? truncated.slice(0, -14)
+            : truncated;
+    }
+
+    const QUERY_SENSITIVE = new Set([
+        "token", "api_key", "apikey", "api-key", "x-api-key", "sig",
+        "signature", "secret", "password", "passwd", "auth",
+        "access_token", "x-amz-security-token", "x-amz-signature",
+        "credential", "key",
+    ]);
+
+    function hexValue(code) {
+        if (code >= 0x30 && code <= 0x39) return code - 0x30;
+        if (code >= 0x61 && code <= 0x66) return code - 0x57;
+        if (code >= 0x41 && code <= 0x46) return code - 0x37;
+        return -1;
+    }
+
+    function percentDecodeName(name) {
+        let out = "";
+        for (let i = 0; i < name.length; i += 1) {
+            if (name[i] === "%" && i + 2 < name.length + 1 && i + 2 <= name.length - 1) {
+                const hi = hexValue(name.charCodeAt(i + 1));
+                const lo = hexValue(name.charCodeAt(i + 2));
+                if (hi >= 0 && lo >= 0) {
+                    out += String.fromCharCode(hi * 16 + lo);
+                    i += 2;
+                    continue;
+                }
+            }
+            out += name[i];
+        }
+        return out.toLowerCase();
+    }
+
+    function isSchemeChar(code) {
+        return (code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x5a)
+            || (code >= 0x61 && code <= 0x7a) || code === 0x2b || code === 0x2d
+            || code === 0x2e;
+    }
+
+    // Linear-time O(n) URL scrubbing via indexOf scans; no backtracking regex.
     function scrubUrlText(text) {
-        let out = text.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]*@/g, `$1${REDACTED}@`);
-        out = out.replace(
-            /([?&](?:token|api[_-]?key|apikey|secret|password|passwd|sig|signature|access_token|auth|credential|session)[^=&\s]*=)[^&\s]*/gi,
-            `$1${REDACTED}`,
-        );
-        return out;
+        // Pass 1: redact userinfo (user:pass@ and user@) in scheme://authority.
+        let first = "";
+        let start = 0;
+        while (true) {
+            const idx = text.indexOf("://", start);
+            if (idx < 0) {
+                first += text.slice(start);
+                break;
+            }
+            let schemeStart = idx;
+            while (schemeStart > start && isSchemeChar(text.charCodeAt(schemeStart - 1))) {
+                schemeStart -= 1;
+            }
+            const schemeCode = schemeStart < idx ? text.charCodeAt(schemeStart) : 0;
+            const schemeOk = schemeStart < idx && idx - schemeStart <= 32
+                && ((schemeCode >= 0x41 && schemeCode <= 0x5a)
+                    || (schemeCode >= 0x61 && schemeCode <= 0x7a));
+            if (!schemeOk) {
+                first += text.slice(start, idx + 3);
+                start = idx + 3;
+                continue;
+            }
+            const authStart = idx + 3;
+            let authEnd = authStart;
+            while (authEnd < text.length) {
+                const c = text[authEnd];
+                if (c === "/" || c === "?" || c === "#" || c <= " " || c === '"'
+                    || c === "'" || c === "<" || c === ">") break;
+                authEnd += 1;
+            }
+            let at = -1;
+            let scan = authStart;
+            while (true) {
+                const found = text.indexOf("@", scan);
+                if (found < 0 || found >= authEnd) break;
+                at = found;
+                scan = found + 1;
+            }
+            if (at > authStart) {
+                first += text.slice(start, authStart) + REDACTED + "@";
+                start = at + 1;
+            } else {
+                first += text.slice(start, authEnd);
+                start = authEnd;
+            }
+        }
+        // Pass 2: redact sensitive query parameter values (percent-decoded names).
+        // Chunked slices keep this linear on engines without rope strings.
+        const parts = [];
+        let chunkStart = 0;
+        let i = 0;
+        while (i < first.length) {
+            const c = first[i];
+            if (c === "?" || c === "&") {
+                let j = i + 1;
+                while (j < first.length) {
+                    const nc = first[j];
+                    if (nc === "=" || nc === "&" || nc === "#" || nc === '"'
+                        || nc === "'" || nc === "<" || nc === ">" || nc <= " ") break;
+                    j += 1;
+                }
+                if (j < first.length && first[j] === "=") {
+                    const name = first.slice(i + 1, j);
+                    if (name !== "" && QUERY_SENSITIVE.has(percentDecodeName(name))) {
+                        let v = j + 1;
+                        while (v < first.length) {
+                            const vc = first[v];
+                            if (vc === "&" || vc === "#" || vc === '"'
+                                || vc === "'" || vc === "<" || vc === ">" || vc <= " ") break;
+                            v += 1;
+                        }
+                        arrayPush(parts, first.slice(chunkStart, i + 1 + name.length) + "=" + REDACTED);
+                        chunkStart = v;
+                        i = v;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+        arrayPush(parts, first.slice(chunkStart));
+        return parts.join("");
     }
 
+    const secretRedactorBrand = new WeakSet();
     class SecretRedactor {
         constructor(secrets) {
             this._secrets = [];
+            weakAdd(secretRedactorBrand, this);
             if (secrets !== undefined) {
                 const list = Array.isArray(secrets) ? secrets : [secrets];
                 for (const secret of list) this.register(secret);
@@ -391,6 +646,9 @@ function installVaelTelemetry(host) {
         }
 
         register(secret) {
+            if (!weakHas(secretRedactorBrand, this)) {
+                throw typeErr("SecretRedactor method requires a SecretRedactor receiver");
+            }
             if (typeof secret !== "string" || secret === "") return this;
             if (!this._secrets.includes(secret)) {
                 arrayPush(this._secrets, secret);
@@ -404,6 +662,9 @@ function installVaelTelemetry(host) {
         }
 
         redact(text) {
+            if (!weakHas(secretRedactorBrand, this)) {
+                throw typeErr("SecretRedactor method requires a SecretRedactor receiver");
+            }
             if (typeof text !== "string") return text;
             let out = text;
             for (const secret of this._secrets) {
@@ -413,12 +674,19 @@ function installVaelTelemetry(host) {
         }
 
         scrubValue(value, depth) {
+            if (!weakHas(secretRedactorBrand, this)) {
+                throw typeErr("SecretRedactor method requires a SecretRedactor receiver");
+            }
             return redactValue(value, depth || 0, this);
         }
     }
     SecretRedactor.prototype.toString = function secretRedactorToString() {
         return "SecretRedactor([redacted])";
     };
+    freeze(SecretRedactor);
+    freeze(SecretRedactor.prototype);
+    freeze(TelemetryError);
+    freeze(TelemetryError.prototype);
 
     const defaultRedactor = new SecretRedactor();
 
@@ -428,19 +696,42 @@ function installVaelTelemetry(host) {
         return SENSITIVE_KEYS.has(lower);
     }
 
+    const getOwnDesc = Object.getOwnPropertyDescriptor;
+    function ownDataValue(obj, key) {
+        let desc = null;
+        try {
+            desc = getOwnDesc(obj, key);
+        } catch {
+            return { omit: true, value: undefined };
+        }
+        if (!desc || !("value" in desc)) return { omit: true, value: undefined };
+        return { omit: false, value: desc.value };
+    }
+    function copyOwnData(target, source) {
+        if (!source || typeof source !== "object") return target;
+        for (const key of objectKeys(source)) {
+            if (key === "__proto__" || key === "prototype" || key === "constructor") continue;
+            const entry = ownDataValue(source, key);
+            if (!entry.omit) target[key] = entry.value;
+        }
+        return target;
+    }
+
     function redactValue(value, depth, redactor) {
         if (typeof value === "string") {
-            let out = value;
+            let out = truncateUtf8(value, MAX_STRING_BYTES);
             if (redactor) out = redactor.redact(out);
             out = scrubUrlText(out);
             return truncateUtf8(out, MAX_STRING_BYTES);
         }
         if (value === null || typeof value !== "object") return value;
-        if (depth >= 5) return value;
+        if (depth >= 5) return "[TRUNCATED]";
         if (Array.isArray(value)) {
             const out = [];
-            for (let i = 0; i < value.length; i += 1) {
-                arrayPush(out, redactValue(value[i], depth + 1, redactor));
+            const limit = mathMin(value.length, 64);
+            for (let i = 0; i < limit; i += 1) {
+                const entry = ownDataValue(value, i);
+                arrayPush(out, entry.omit ? "[TRUNCATED]" : redactValue(entry.value, depth + 1, redactor));
             }
             return out;
         }
@@ -448,12 +739,16 @@ function installVaelTelemetry(host) {
         const keys = objectKeys(value);
         let count = 0;
         for (const key of keys) {
-            if (count >= MAX_ATTRS) break;
-            count += 1;
             if (key === "__proto__" || key === "prototype" || key === "constructor") continue;
-            out[key] = isSensitiveKey(key)
+            if (key === "toJSON") continue;
+            if (count >= MAX_ATTRS) break;
+            const entry = ownDataValue(value, key);
+            if (entry.omit) continue;
+            count += 1;
+            const safeKey = truncateBytesNoSuffix(key, 256);
+            out[safeKey] = isSensitiveKey(key)
                 ? REDACTED
-                : redactValue(value[key], depth + 1, redactor);
+                : redactValue(entry.value, depth + 1, redactor);
         }
         return out;
     }
@@ -462,28 +757,33 @@ function installVaelTelemetry(host) {
         const out = create(null);
         if (!source || typeof source !== "object") return out;
         const keys = objectKeys(source);
+        const usedKeys = [];
         let truncated = false;
-        let lastKey = null;
         for (const key of keys) {
-            if (objectKeys(out).length >= MAX_ATTRS) {
+            if (key === "__proto__" || key === "prototype" || key === "constructor") continue;
+            if (usedKeys.length >= MAX_ATTRS) {
                 truncated = true;
                 break;
             }
-            if (key === "__proto__" || key === "prototype" || key === "constructor") continue;
-            out[key] = isSensitiveKey(key)
+            const entry = ownDataValue(source, key);
+            if (entry.omit) continue;
+            const safeKey = truncateBytesNoSuffix(key, 256);
+            out[safeKey] = isSensitiveKey(key)
                 ? REDACTED
-                : redactValue(source[key], 0, redactor || defaultRedactor);
-            lastKey = key;
+                : redactValue(entry.value, 0, redactor || defaultRedactor);
+            arrayPush(usedKeys, safeKey);
         }
         if (truncated) {
-            if (objectKeys(out).length >= MAX_ATTRS && lastKey !== null) delete out[lastKey];
+            if (usedKeys.length >= MAX_ATTRS && usedKeys.length > 0) {
+                delete out[usedKeys[usedKeys.length - 1]];
+            }
             out.__truncated_attrs = true;
         }
         return out;
     }
 
     function cleanMessage(message, redactor) {
-        let out = typeof message === "string" ? message : String(message);
+        let out = truncateUtf8(typeof message === "string" ? message : String(message), MAX_MESSAGE_BYTES);
         if (redactor) out = redactor.redact(out);
         out = scrubUrlText(out);
         return truncateUtf8(out, MAX_MESSAGE_BYTES);
@@ -511,6 +811,7 @@ function installVaelTelemetry(host) {
         return fallback;
     }
     function levelName(rank) {
+        if (rank >= 60) return "silent";
         if (rank <= 10) return "trace";
         if (rank <= 20) return "debug";
         if (rank <= 30) return "info";
@@ -533,58 +834,167 @@ function installVaelTelemetry(host) {
     }
 
     // ------------------------------------------------------------ provider core
-    function makeProviderState(defaultFactory) {
+    // Dispatch functions and policy state live only in closure-private slots
+    // captured at registration time. Guest code never receives a mutable
+    // handle to them: when locked, getters return a frozen facade whose
+    // methods delegate to the captured dispatch but cannot be replaced.
+    function makeProviderState(defaultFactory, kind) {
         return {
             provider: null,
+            dispatch: null,
             locked: hostLockedInitially,
             veto: null,
             defaultFactory,
+            kind,
+            busy: false,
+            facade: null,
         };
     }
+    function captureDispatch(kind, provider) {
+        if (kind === "log") {
+            const emitFn = provider.emit;
+            const flushFn = typeof provider.flush === "function" ? provider.flush : null;
+            const shutdownFn = typeof provider.shutdown === "function" ? provider.shutdown : null;
+            return freeze({
+                __proto__: null,
+                provider,
+                name: typeof provider.name === "string" ? provider.name : "log-provider",
+                level: provider.level,
+                emit: (record) => emitFn.call(provider, record),
+                flush: flushFn ? () => flushFn.call(provider) : undefined,
+                shutdown: shutdownFn ? () => shutdownFn.call(provider) : undefined,
+            });
+        }
+        if (kind === "trace") {
+            const onStartFn = typeof provider.onStart === "function" ? provider.onStart : null;
+            const onEndFn = typeof provider.onEnd === "function" ? provider.onEnd : null;
+            const flushFn = typeof provider.flush === "function" ? provider.flush : null;
+            const shutdownFn = typeof provider.shutdown === "function" ? provider.shutdown : null;
+            return freeze({
+                __proto__: null,
+                provider,
+                name: typeof provider.name === "string" ? provider.name : "tracer-provider",
+                onStart: onStartFn ? (r) => onStartFn.call(provider, r) : undefined,
+                onEnd: onEndFn ? (r) => onEndFn.call(provider, r) : undefined,
+                flush: flushFn ? () => flushFn.call(provider) : undefined,
+                shutdown: shutdownFn ? () => shutdownFn.call(provider) : undefined,
+            });
+        }
+        const onRecordFn = typeof provider.onRecord === "function" ? provider.onRecord : null;
+        const snapshotFn = typeof provider.snapshot === "function" ? provider.snapshot : null;
+        const flushFn = typeof provider.flush === "function" ? provider.flush : null;
+        const shutdownFn = typeof provider.shutdown === "function" ? provider.shutdown : null;
+        return freeze({
+            __proto__: null,
+            provider,
+            name: typeof provider.name === "string" ? provider.name : "meter-provider",
+            onRecord: onRecordFn ? (sample) => onRecordFn.call(provider, sample) : undefined,
+            snapshot: snapshotFn ? () => snapshotFn.call(provider) : undefined,
+            flush: flushFn ? () => flushFn.call(provider) : undefined,
+            shutdown: shutdownFn ? () => shutdownFn.call(provider) : undefined,
+        });
+    }
     function currentProvider(state) {
-        if (!state.provider) state.provider = state.defaultFactory();
+        if (!state.dispatch) {
+            const provider = state.defaultFactory();
+            state.provider = provider;
+            state.dispatch = captureDispatch(state.kind, provider);
+            if (state.locked) {
+                try { freeze(provider); } catch { /* best effort */ }
+            }
+        }
         return state.provider;
     }
+    function currentDispatch(state) {
+        currentProvider(state);
+        return state.dispatch;
+    }
+    function publicProvider(state) {
+        const provider = currentProvider(state);
+        if (!state.locked) return provider;
+        if (state.facade) return state.facade;
+        const d = state.dispatch;
+        const facade = create(null);
+        facade.name = d.name;
+        if (state.kind === "log") {
+            facade.level = d.level;
+            facade.emit = (record) => d.emit(record);
+            facade.flush = d.flush;
+            facade.shutdown = d.shutdown;
+        } else if (state.kind === "trace") {
+            facade.onStart = d.onStart;
+            facade.onEnd = d.onEnd;
+            facade.flush = d.flush;
+            facade.shutdown = d.shutdown;
+        } else {
+            facade.onRecord = d.onRecord;
+            facade.snapshot = d.snapshot;
+            facade.flush = d.flush;
+            facade.shutdown = d.shutdown;
+        }
+        state.facade = freeze(facade);
+        return state.facade;
+    }
+    function lockedError() {
+        return new TelemetryError(
+            "VAEL_TELEMETRY_PROVIDER_LOCKED",
+            "telemetry provider is locked",
+        );
+    }
+    function vetoedError() {
+        return new TelemetryError(
+            "VAEL_TELEMETRY_PROVIDER_VETOED",
+            "telemetry provider change vetoed",
+        );
+    }
     function setProvider(state, provider, opts, validate) {
-        if (state.locked) {
-            throw new TelemetryError(
-                "VAEL_TELEMETRY_PROVIDER_LOCKED",
-                "telemetry provider is locked",
-            );
-        }
+        if (state.locked) throw lockedError();
+        if (state.busy) throw vetoedError();
         const options = opts && typeof opts === "object" ? opts : {};
-        // A veto supplied with this call governs future changes; only a
-        // previously stored veto gates the current replacement.
-        const veto = state.veto;
-        const current = currentProvider(state);
-        if (veto && veto(provider, current) === false) {
-            throw new TelemetryError(
-                "VAEL_TELEMETRY_PROVIDER_VETOED",
-                "telemetry provider change vetoed",
-            );
+        state.busy = true;
+        try {
+            const veto = state.veto;
+            const current = currentProvider(state);
+            if (veto && veto(provider, current) === false) throw vetoedError();
+            validate(provider);
+            const dispatch = captureDispatch(state.kind, provider);
+            state.provider = provider;
+            state.dispatch = dispatch;
+            state.facade = null;
+            if (typeof options.veto === "function") state.veto = options.veto;
+            if (options.lock === true) {
+                state.locked = true;
+                try { freeze(provider); } catch { /* best effort */ }
+            }
+        } finally {
+            state.busy = false;
         }
-        validate(provider);
-        state.provider = provider;
-        if (typeof options.veto === "function") state.veto = options.veto;
-        if (options.lock === true) state.locked = true;
         return provider;
     }
     function resetProvider(state) {
-        if (state.locked) {
-            throw new TelemetryError(
-                "VAEL_TELEMETRY_PROVIDER_LOCKED",
-                "telemetry provider is locked",
-            );
+        if (state.locked) throw lockedError();
+        if (state.busy) throw vetoedError();
+        state.busy = true;
+        try {
+            const next = state.defaultFactory();
+            const current = currentProvider(state);
+            const veto = state.veto;
+            if (veto && veto(next, current) === false) throw vetoedError();
+            const dispatch = captureDispatch(state.kind, next);
+            state.provider = next;
+            state.dispatch = dispatch;
+            state.veto = null;
+            state.facade = null;
+            return next;
+        } finally {
+            state.busy = false;
         }
-        state.provider = state.defaultFactory();
-        state.veto = null;
-        return state.provider;
     }
 
     // ---------------------------------------------------------------- vael:log
     const logProviderBrand = new WeakSet();
     const loggerBrand = new WeakSet();
-    const logState = makeProviderState(() => new ConsoleProvider());
+    const logState = makeProviderState(() => new ConsoleProvider(), "log");
 
     function brandLogProvider(provider) {
         weakAdd(logProviderBrand, provider);
@@ -684,6 +1094,9 @@ function installVaelTelemetry(host) {
         }
 
         emit(record) {
+            if (!weakHas(logProviderBrand, this)) {
+                throw typeErr("ConsoleProvider.emit requires a ConsoleProvider receiver");
+            }
             let rec = record;
             if (this._redactor) {
                 rec = objectAssign({}, record, {
@@ -711,28 +1124,84 @@ function installVaelTelemetry(host) {
         flush() {}
         shutdown() {}
     }
+    freeze(ConsoleProvider);
+    freeze(ConsoleProvider.prototype);
 
+    const MAX_MEMORY_ENTRIES = 10000;
+    const MAX_MEMORY_BYTES = 16 * 1024 * 1024;
+    function estimateRecordBytes(record) {
+        try {
+            const text = nativeStringify(record);
+            return text ? utf8ByteLength(text) : 64;
+        } catch {
+            return 1024;
+        }
+    }
+    function pushBounded(backing, record) {
+        backing.bytes += estimateRecordBytes(record);
+        arrayPush(backing.items, record);
+        while (backing.items.length > MAX_MEMORY_ENTRIES
+            || backing.bytes > MAX_MEMORY_BYTES) {
+            const removed = backing.items.shift();
+            backing.bytes -= estimateRecordBytes(removed);
+            if (backing.bytes < 0) backing.bytes = 0;
+            if (backing.items.length === 0) break;
+        }
+    }
+    const memoryLogBacking = new WeakMap();
     class MemoryProvider {
         constructor(opts) {
             const options = opts && typeof opts === "object" ? opts : {};
             this.name = "memory";
             this.level = options.level !== undefined ? options.level : "trace";
-            this.records = [];
+            this._redactor = options.redactor && typeof options.redactor.redact === "function"
+                ? options.redactor
+                : null;
+            if (Array.isArray(options.secrets)) {
+                if (!this._redactor) this._redactor = new SecretRedactor();
+                for (const secret of options.secrets) this._redactor.register(secret);
+            }
+            weakMapSet(memoryLogBacking, this, { items: [], bytes: 0 });
             brandLogProvider(this);
         }
 
+        get records() {
+            const backing = weakMapGet(memoryLogBacking, this);
+            return backing ? arraySlice(backing.items) : [];
+        }
+
         emit(record) {
-            arrayPush(this.records, record);
-            if (this.records.length > 10000) arraySplice(this.records, 0, 1);
+            if (!weakHas(logProviderBrand, this)) {
+                throw typeErr("MemoryProvider.emit requires a MemoryProvider receiver");
+            }
+            const backing = weakMapGet(memoryLogBacking, this);
+            if (!backing) return;
+            let rec = record;
+            if (this._redactor) {
+                rec = objectAssign({}, record, {
+                    message: cleanMessage(record.message, this._redactor),
+                    fields: redactValue(record.fields || {}, 0, this._redactor),
+                });
+            }
+            pushBounded(backing, rec);
         }
 
         clear() {
-            this.records.length = 0;
+            if (!weakHas(logProviderBrand, this)) {
+                throw typeErr("MemoryProvider.clear requires a MemoryProvider receiver");
+            }
+            const backing = weakMapGet(memoryLogBacking, this);
+            if (backing) {
+                backing.items.length = 0;
+                backing.bytes = 0;
+            }
         }
 
         flush() {}
         shutdown() {}
     }
+    freeze(MemoryProvider);
+    freeze(MemoryProvider.prototype);
 
     class NoopProvider {
         constructor() {
@@ -745,6 +1214,8 @@ function installVaelTelemetry(host) {
         flush() {}
         shutdown() {}
     }
+    freeze(NoopProvider);
+    freeze(NoopProvider.prototype);
 
     function providerLevelRank(provider) {
         if (!provider) return LEVEL_RANKS.trace;
@@ -752,11 +1223,13 @@ function installVaelTelemetry(host) {
     }
 
     class Logger {
-        constructor(name, bindings, provider, level) {
-            this._name = name;
+        constructor(name, bindings, provider, level, redactor) {
+            this._name = cleanMessage(typeof name === "string" && name !== "" ? name : "vael", defaultRedactor);
             this._bindings = bindings || create(null);
             this._provider = provider || null;
+            this._dispatch = provider ? captureDispatch("log", provider) : null;
             this._level = level;
+            this._redactor = redactor && typeof redactor.redact === "function" ? redactor : null;
             weakAdd(loggerBrand, this);
         }
 
@@ -764,32 +1237,33 @@ function installVaelTelemetry(host) {
             return this._name;
         }
 
-        _effectiveProvider() {
-            return this._provider || currentProvider(logState);
+        _effectiveDispatch() {
+            return this._dispatch || currentDispatch(logState);
         }
 
         _enabledRank(rank) {
             const own = levelRank(this._level, LEVEL_RANKS.trace);
-            const provided = providerLevelRank(this._effectiveProvider());
+            const provided = levelRank(this._effectiveDispatch().level, LEVEL_RANKS.trace);
             return rank >= own && rank >= provided;
         }
 
         isLevelEnabled(level) {
+            if (!weakHas(loggerBrand, this)) throw typeErr("Logger method requires a Logger receiver");
             const rank = levelRank(level, NaN);
             if (rank !== rank) throw typeErr(`unknown log level: ${String(level)}`);
             return this._enabledRank(rank);
         }
 
         child(bindings) {
+            if (!weakHas(loggerBrand, this)) throw typeErr("Logger method requires a Logger receiver");
             const merged = create(null);
-            objectAssign(merged, this._bindings);
-            if (bindings && typeof bindings === "object") objectAssign(merged, bindings);
-            return new Logger(this._name, merged, this._provider, this._level);
+            copyOwnData(merged, this._bindings);
+            if (bindings && typeof bindings === "object") copyOwnData(merged, bindings);
+            return new Logger(this._name, merged, this._provider, this._level, this._redactor);
         }
 
         _emit(rank, msgOrThunk, fieldsArg) {
-            // Zero-cost fast path: numeric rank check before thunk, lazy
-            // bindings, redaction, or any host crossing.
+            if (!weakHas(loggerBrand, this)) throw typeErr("Logger method requires a Logger receiver");
             if (!this._enabledRank(rank)) return;
             let message = msgOrThunk;
             let callFields = fieldsArg;
@@ -804,19 +1278,22 @@ function installVaelTelemetry(host) {
             }
             const merged = create(null);
             for (const key of objectKeys(this._bindings)) {
-                const binding = this._bindings[key];
+                const entry = ownDataValue(this._bindings, key);
+                if (entry.omit) continue;
+                const binding = entry.value;
                 const value = typeof binding === "function" ? binding() : binding;
                 if (value !== undefined) merged[key] = value;
             }
-            if (callFields && typeof callFields === "object") objectAssign(merged, callFields);
+            if (callFields && typeof callFields === "object") copyOwnData(merged, callFields);
+            const redactor = this._redactor || defaultRedactor;
             const store = carrierGet();
             const record = {
                 timestamp: new Date(dateNow()).toISOString(),
                 level: levelName(rank),
                 target: this._name,
                 logger: this._name,
-                message: cleanMessage(message === undefined ? "" : message, defaultRedactor),
-                fields: boundedFields(merged, defaultRedactor),
+                message: cleanMessage(message === undefined ? "" : message, redactor),
+                fields: boundedFields(merged, redactor),
             };
             const spanCtx = store && store.__vaelTelemetrySpan === true ? store.context : null;
             if (spanCtx) {
@@ -824,9 +1301,15 @@ function installVaelTelemetry(host) {
                 record.span_id = spanCtx.spanId;
                 record.trace_flags = spanCtx.traceFlags;
             }
-            const provider = this._effectiveProvider();
-            if (!this._enabledRank(rank)) return;
-            provider.emit(record);
+            const dispatch = this._effectiveDispatch();
+            const enabledNow = levelRank(this._level, LEVEL_RANKS.trace) <= rank
+                && levelRank(dispatch.level, LEVEL_RANKS.trace) <= rank;
+            if (!enabledNow) return;
+            try {
+                dispatch.emit(record);
+            } finally {
+                if (!this._dispatch) emitToHost(record.level, record.target, record.message);
+            }
         }
 
         trace(message, fields) { this._emit(LEVEL_RANKS.trace, message, fields); }
@@ -835,6 +1318,8 @@ function installVaelTelemetry(host) {
         warn(message, fields) { this._emit(LEVEL_RANKS.warn, message, fields); }
         error(message, fields) { this._emit(LEVEL_RANKS.error, message, fields); }
     }
+    freeze(Logger);
+    freeze(Logger.prototype);
 
     function createLogger(opts) {
         const options = opts && typeof opts === "object" ? opts : {};
@@ -844,21 +1329,24 @@ function installVaelTelemetry(host) {
         }
         const bindings = create(null);
         if (options.bindings && typeof options.bindings === "object") {
-            objectAssign(bindings, options.bindings);
+            copyOwnData(bindings, options.bindings);
         }
+        const redactor = options.redactor && typeof options.redactor.redact === "function"
+            ? options.redactor
+            : null;
         const name = typeof options.name === "string" && options.name !== ""
             ? options.name
             : typeof options.target === "string" && options.target !== ""
                 ? options.target
                 : "vael";
-        return new Logger(name, bindings, provider, options.level);
+        return new Logger(name, bindings, provider, options.level, redactor);
     }
 
     function setDefaultProvider(provider, opts) {
         return setProvider(logState, provider, opts, validateLogProvider);
     }
     function getDefaultProvider() {
-        return currentProvider(logState);
+        return publicProvider(logState);
     }
     function resetDefaultProvider() {
         return resetProvider(logState);
@@ -882,7 +1370,7 @@ function installVaelTelemetry(host) {
     // --------------------------------------------------------------- vael:trace
     const tracerProviderBrand = new WeakSet();
     const spanBrand = new WeakSet();
-    const traceState = makeProviderState(() => new NoopTracerProvider());
+    const traceState = makeProviderState(() => new NoopTracerProvider(), "trace");
 
     function brandTracerProvider(provider) {
         weakAdd(tracerProviderBrand, provider);
@@ -922,23 +1410,36 @@ function installVaelTelemetry(host) {
         shutdown() {}
     }
 
+    const memoryTracerBacking = new WeakMap();
     class MemoryTracerProvider {
         constructor() {
             this.name = "memory";
-            this.spans = [];
+            weakMapSet(memoryTracerBacking, this, { items: [], bytes: 0 });
             brandTracerProvider(this);
+        }
+
+        get spans() {
+            const backing = weakMapGet(memoryTracerBacking, this);
+            return backing ? arraySlice(backing.items) : [];
         }
 
         onStart() {}
 
         onEnd(record) {
-            arrayPush(this.spans, record);
-            if (this.spans.length > 10000) arraySplice(this.spans, 0, 1);
+            if (!weakHas(tracerProviderBrand, this)) {
+                throw typeErr("MemoryTracerProvider.onEnd requires a MemoryTracerProvider receiver");
+            }
+            const backing = weakMapGet(memoryTracerBacking, this);
+            if (backing) pushBounded(backing, record);
         }
 
         flush() {}
         shutdown() {}
     }
+    freeze(MemoryTracerProvider);
+    freeze(MemoryTracerProvider.prototype);
+    freeze(NoopTracerProvider);
+    freeze(NoopTracerProvider.prototype);
 
     class ConsoleTracerProvider {
         constructor(opts) {
@@ -972,6 +1473,8 @@ function installVaelTelemetry(host) {
         flush() {}
         shutdown() {}
     }
+    freeze(ConsoleTracerProvider);
+    freeze(ConsoleTracerProvider.prototype);
 
     function activeStore() {
         const store = carrierGet();
@@ -1041,40 +1544,76 @@ function installVaelTelemetry(host) {
         });
     }
 
+    function isValidTracestateKey(key) {
+        if (typeof key !== "string" || key.length === 0 || key.length > 256) return false;
+        return /^[a-z][_0-9a-z\-*/]{0,255}$/.test(key)
+            || /^[a-z0-9][_0-9a-z\-*/]{0,240}@[a-z][_0-9a-z\-*/]{0,13}$/.test(key);
+    }
+    function isValidTracestateValue(value) {
+        if (typeof value !== "string" || value.length === 0 || value.length > 256) return false;
+        if (value.includes("=")) return false;
+        if (value.startsWith(" ") || value.startsWith("\t")
+            || value.endsWith(" ") || value.endsWith("\t")) return false;
+        for (let i = 0; i < value.length; i += 1) {
+            const c = value.charCodeAt(i);
+            const ok = (c >= 0x20 && c <= 0x2b) || (c >= 0x2d && c <= 0x3c)
+                || (c >= 0x3d && c <= 0x7e);
+            if (!ok || c === 0x3d) return false;
+        }
+        return true;
+    }
     function parseTracestate(header) {
         if (header === undefined || header === null || header === "") return null;
         if (typeof header !== "string") return null;
-        if (header.length > 512) return null;
-        if (hasControlChars(header.replace(/ /g, ""))) {
-            const compact = header.replace(/[ \t]/g, "");
-            if (hasControlChars(compact)) return null;
+        if (utf8ByteLength(header) > 512) return null;
+        for (let i = 0; i < header.length; i += 1) {
+            const c = header.charCodeAt(i);
+            if (c === 0x7f || (c < 0x20 && c !== 0x09)) return null;
+            if (c > 0x7e) return null;
         }
         const rawPairs = header.split(",");
-        if (rawPairs.length > 32) return null;
         const out = create(null);
+        let members = 0;
         for (const rawPair of rawPairs) {
             const pair = rawPair.replace(/^[ \t]+|[ \t]+$/g, "");
-            if (pair === "") return null;
+            if (pair === "") continue;
+            members += 1;
+            if (members > 32) return null;
             const eq = pair.indexOf("=");
             if (eq <= 0) return null;
             const key = pair.slice(0, eq);
             const value = pair.slice(eq + 1);
-            if (key.length > 256 || value.length > 256 || value === "") return null;
-            if (!/^[a-z][_0-9a-z\-*/]{0,255}$/.test(key)
-                && !/^[a-z0-9][_0-9a-z\-*/]{0,240}@[a-z][_0-9a-z\-*/]{0,13}$/.test(key)) {
-                return null;
-            }
-            if (value.endsWith(" ") || value.endsWith("\t")) return null;
-            for (let i = 0; i < value.length; i += 1) {
-                const c = value.charCodeAt(i);
-                const ok = (c >= 0x20 && c <= 0x2b) || (c >= 0x2d && c <= 0x3c)
-                    || (c >= 0x3d && c <= 0x7e);
-                if (!ok) return null;
-            }
+            if (!isValidTracestateKey(key)) return null;
+            if (!isValidTracestateValue(value)) return null;
             if (hasOwn(out, key)) return null;
             out[key] = value;
         }
+        if (members === 0) return null;
         return freeze(out);
+    }
+    // Returns a frozen tracestate object, undefined when absent, or null when invalid.
+    function normalizeTracestate(input) {
+        if (input === undefined || input === null) return undefined;
+        if (typeof input === "string") return parseTracestate(input);
+        if (typeof input !== "object" || Array.isArray(input)) return null;
+        const keys = objectKeys(input);
+        if (keys.length > 32) return null;
+        const out = create(null);
+        let total = 0;
+        for (const key of keys) {
+            if (!isValidTracestateKey(key)) return null;
+            const entry = ownDataValue(input, key);
+            if (entry.omit || !isValidTracestateValue(entry.value)) return null;
+            if (hasOwn(out, key)) return null;
+            total += key.length + 1 + entry.value.length + 1;
+            if (total > 512) return null;
+            out[key] = entry.value;
+        }
+        return keys.length === 0 ? undefined : freeze(out);
+    }
+    function serializeTracestate(state) {
+        if (!state) return "";
+        return objectKeys(state).map((k) => `${k}=${state[k]}`).join(",");
     }
 
     function formatTraceparent(ctx) {
@@ -1157,6 +1696,8 @@ function installVaelTelemetry(host) {
         });
     }
 
+    // Mutates `headers` in place (via headers.set for Headers-like carriers,
+    // tuple push for arrays, otherwise property assignment) and returns it.
     function injectTraceHeaders(headers, ctx) {
         const target = headers && typeof headers === "object" ? headers : {};
         const context = ctx || activeContext();
@@ -1168,13 +1709,10 @@ function installVaelTelemetry(host) {
             return target;
         }
         headerSet(target, "traceparent", formatted);
-        if (context.tracestate) {
-            const state = typeof context.tracestate === "string"
-                ? context.tracestate
-                : objectKeys(context.tracestate)
-                    .map((k) => `${k}=${context.tracestate[k]}`)
-                    .join(",");
-            if (state) headerSet(target, "tracestate", state);
+        const state = normalizeTracestate(context.tracestate);
+        if (state) {
+            const serialized = serializeTracestate(state);
+            if (serialized) headerSet(target, "tracestate", serialized);
         }
         return target;
     }
@@ -1192,7 +1730,9 @@ function installVaelTelemetry(host) {
             if (typeof code !== "string" || code === "") code = "unset";
             return {
                 code,
-                message: typeof status.message === "string" ? status.message : undefined,
+                message: typeof status.message === "string"
+                    ? cleanMessage(status.message, defaultRedactor)
+                    : undefined,
             };
         }
         return { code: "unset", message: undefined };
@@ -1205,6 +1745,7 @@ function installVaelTelemetry(host) {
         }
 
         context() {
+            if (!weakHas(spanBrand, this)) throw typeErr("Span method requires a Span receiver");
             const r = this._record;
             return freeze({
                 __proto__: null,
@@ -1217,23 +1758,42 @@ function installVaelTelemetry(host) {
         }
 
         setAttribute(key, value) {
+            if (!weakHas(spanBrand, this)) throw typeErr("Span method requires a Span receiver");
             if (this._record.ended) return this;
             if (typeof key !== "string" || key === "") return this;
-            this._record.attributes[key] = isSensitiveKey(key)
+            const attrs = this._record.attributes;
+            const safeKey = truncateBytesNoSuffix(key, 256);
+            if (!hasOwn(attrs, safeKey)) {
+                const count = objectKeys(attrs).length;
+                if (count >= MAX_ATTRS) {
+                    attrs.__truncated_attrs = true;
+                    return this;
+                }
+                if (count >= MAX_ATTRS - 1 && safeKey !== "__truncated_attrs") {
+                    attrs.__truncated_attrs = true;
+                    return this;
+                }
+            }
+            attrs[safeKey] = isSensitiveKey(key)
                 ? REDACTED
                 : redactValue(value, 0, defaultRedactor);
             return this;
         }
 
         setAttributes(attributes) {
+            if (!weakHas(spanBrand, this)) throw typeErr("Span method requires a Span receiver");
             if (attributes && typeof attributes === "object") {
+                const entries = ownDataValue(attributes, "__ignore__");
+                void entries;
                 for (const key of objectKeys(attributes)) this.setAttribute(key, attributes[key]);
             }
             return this;
         }
 
         addEvent(name, attributes) {
+            if (!weakHas(spanBrand, this)) throw typeErr("Span method requires a Span receiver");
             if (this._record.ended) return this;
+            if (this._record.events.length >= 64) return this;
             arrayPush(this._record.events, {
                 name: cleanMessage(String(name), defaultRedactor),
                 timestamp: new Date(dateNow()).toISOString(),
@@ -1243,12 +1803,14 @@ function installVaelTelemetry(host) {
         }
 
         setStatus(status) {
+            if (!weakHas(spanBrand, this)) throw typeErr("Span method requires a Span receiver");
             if (this._record.ended) return this;
             this._record.status = normalizeStatus(status);
             return this;
         }
 
         recordException(error) {
+            if (!weakHas(spanBrand, this)) throw typeErr("Span method requires a Span receiver");
             if (this._record.ended) return this;
             let message;
             let type;
@@ -1268,6 +1830,7 @@ function installVaelTelemetry(host) {
         }
 
         run(fn) {
+            if (!weakHas(spanBrand, this)) throw typeErr("Span method requires a Span receiver");
             if (typeof fn !== "function") throw typeErr("span.run(fn) requires a function");
             const store = {
                 __proto__: null,
@@ -1279,6 +1842,7 @@ function installVaelTelemetry(host) {
         }
 
         end() {
+            if (!weakHas(spanBrand, this)) throw typeErr("Span method requires a Span receiver");
             const record = this._record;
             if (record.ended) return;
             record.ended = true;
@@ -1301,8 +1865,16 @@ function installVaelTelemetry(host) {
                 endTime: new Date(now).toISOString(),
                 durationMs: record.durationMs,
             });
-            const provider = currentProvider(traceState);
-            if (provider && typeof provider.onEnd === "function") provider.onEnd(snapshot);
+            const dispatch = currentDispatch(traceState);
+            try {
+                if (dispatch.onEnd) dispatch.onEnd(snapshot);
+            } finally {
+                emitToHost(
+                    record.status && record.status.code === "error" ? "error" : "info",
+                    record.name,
+                    record.status && record.status.message ? record.status.message : record.name,
+                );
+            }
         }
     }
     if (symbolDispose) {
@@ -1315,16 +1887,49 @@ function installVaelTelemetry(host) {
         });
     }
     Span.prototype[Symbol.toStringTag] = "VaelSpan";
+    freeze(Span);
+    freeze(Span.prototype);
 
     function resolveParent(opts) {
-        if (opts && typeof opts.parent === "string") return parseTraceparent(opts.parent);
-        if (opts && opts.parent && typeof opts.parent === "object") {
-            const p = opts.parent;
-            if (typeof p.traceId === "string" && typeof p.spanId === "string") return p;
-            if (typeof p.context === "function") return resolveParent({ parent: p.context() });
+        const options = opts && typeof opts === "object" ? opts : {};
+        if (hasOwn(options, "parent") && options.parent !== undefined) {
+            const parent = options.parent;
+            if (parent === null) return null;
+            if (typeof parent === "string") return parseTraceparent(parent);
+            if (typeof parent === "object") {
+                if (typeof parent.context === "function") {
+                    let ctx = null;
+                    try { ctx = parent.context(); } catch { return null; }
+                    return resolveParent({ parent: ctx });
+                }
+                if (typeof parent.traceId === "string" && typeof parent.spanId === "string") {
+                    if (!isHexLower(parent.traceId, 32) || isAllZero(parent.traceId)) return null;
+                    if (!isHexLower(parent.spanId, 16) || isAllZero(parent.spanId)) return null;
+                    let flags = 1;
+                    if (parent.traceFlags !== undefined) {
+                        if (!Number.isInteger(parent.traceFlags)
+                            || parent.traceFlags < 0 || parent.traceFlags > 255) return null;
+                        flags = parent.traceFlags;
+                    }
+                    const state = normalizeTracestate(parent.tracestate);
+                    return freeze({
+                        __proto__: null,
+                        traceId: parent.traceId,
+                        spanId: parent.spanId,
+                        parentSpanId: parent.parentSpanId
+                            && typeof parent.parentSpanId === "string"
+                            ? parent.parentSpanId
+                            : parent.spanId,
+                        traceFlags: flags,
+                        sampled: (flags & 1) === 1,
+                        tracestate: state || undefined,
+                    });
+                }
+                return null;
+            }
             return null;
         }
-        if (opts && opts.traceparent) return parseTraceparent(opts.traceparent);
+        if (options.traceparent) return parseTraceparent(options.traceparent);
         const active = activeContext();
         return active || null;
     }
@@ -1347,7 +1952,7 @@ function installVaelTelemetry(host) {
             spanId,
             parentSpanId: parent ? parent.spanId : undefined,
             traceFlags,
-            tracestate: parent ? parent.tracestate : options.tracestate,
+            tracestate: parent ? parent.tracestate : normalizeTracestate(options.tracestate),
             attributes: create(null),
             events: [],
             status: { code: "unset", message: undefined },
@@ -1361,9 +1966,9 @@ function installVaelTelemetry(host) {
         if (options.attributes && typeof options.attributes === "object") {
             span.setAttributes(options.attributes);
         }
-        const provider = currentProvider(traceState);
-        if (provider && typeof provider.onStart === "function") {
-            provider.onStart(freeze({
+        const dispatch = currentDispatch(traceState);
+        if (dispatch.onStart) {
+            dispatch.onStart(freeze({
                 __proto__: null,
                 name: record.name,
                 kind: record.kind,
@@ -1424,10 +2029,50 @@ function installVaelTelemetry(host) {
         return setProvider(traceState, provider, opts, validateTracerProvider);
     }
     function getTracerProvider() {
-        return currentProvider(traceState);
+        return publicProvider(traceState);
     }
 
     let autoInstrumentation = null;
+    let autoPropagateTo = [];
+    const autoSpanStart = new WeakMap();
+    const autoMetricDone = new WeakSet();
+
+    function originOf(url) {
+        if (typeof url !== "string") return "";
+        const schemeEnd = url.indexOf("://");
+        if (schemeEnd < 0) return "";
+        const authStart = schemeEnd + 3;
+        let authEnd = authStart;
+        while (authEnd < url.length) {
+            const c = url[authEnd];
+            if (c === "/" || c === "?" || c === "#" || c <= " ") break;
+            authEnd += 1;
+        }
+        let authority = url.slice(authStart, authEnd);
+        const at = authority.lastIndexOf("@");
+        if (at >= 0) authority = authority.slice(at + 1);
+        return url.slice(0, schemeEnd).toLowerCase() + "://" + authority.toLowerCase();
+    }
+
+    function recordAutoMetrics(span, channelName, isError) {
+        try {
+            if (!span || weakHas(autoMetricDone, span)) return;
+            weakAdd(autoMetricDone, span);
+            const meter = getMeter("vael.auto-instrumentation");
+            const durationMs = span._record && typeof span._record.durationMs === "number"
+                ? span._record.durationMs
+                : 0;
+            meter.histogram("vael_auto_duration_seconds")
+                .record(durationMs / 1000, { channel: String(channelName) });
+            if (isError) {
+                meter.counter("vael_auto_errors_total")
+                    .add(1, { channel: String(channelName) });
+            }
+        } catch {
+            // Metrics must never break instrumentation.
+        }
+    }
+
     function diagnosticsModule() {
         if (typeof host.getDiagnosticsChannelModule === "function") {
             try {
@@ -1444,6 +2089,9 @@ function installVaelTelemetry(host) {
     function enableAutoInstrumentation(opts) {
         if (autoInstrumentation) return autoInstrumentation;
         const options = opts && typeof opts === "object" ? opts : {};
+        autoPropagateTo = Array.isArray(options.propagateTo)
+            ? options.propagateTo.filter((o) => typeof o === "string")
+            : [];
         const mod = diagnosticsModule();
         const subscriptions = [];
         const channels = Array.isArray(options.channels) && options.channels.length > 0
@@ -1455,40 +2103,65 @@ function installVaelTelemetry(host) {
                     const channel = new mod.TracingChannel(String(channelName));
                     if (!channel || typeof channel.subscribe !== "function") continue;
                     const spanKey = "__vaelTelemetrySpanRecord";
+                    const finishSpan = (message, isError) => {
+                        const span = message && message[spanKey];
+                        if (!span) return;
+                        try {
+                            if (isError) span.recordException(message.error || new NativeError(String(channelName)));
+                        } catch { /* ignore */ }
+                        span.end();
+                        recordAutoMetrics(span, String(channelName), isError);
+                    };
                     const handler = {
                         start(message) {
                             const msg = message && typeof message === "object" ? message : null;
                             if (!msg) return;
                             try {
-                                msg[spanKey] = startSpan(String(channelName), {
+                                const attrs = {
+                                    "diagnostics.channel": String(channelName),
+                                };
+                                if (typeof msg.url === "string") {
+                                    attrs.url = scrubUrlText(truncateBytesNoSuffix(msg.url, 2048));
+                                }
+                                if (typeof msg.method === "string") {
+                                    attrs.method = truncateBytesNoSuffix(stripControl(msg.method), 64);
+                                }
+                                const span = startSpan(String(channelName), {
                                     kind: "client",
-                                    attributes: {
-                                        "diagnostics.channel": String(channelName),
-                                    },
+                                    attributes: attrs,
                                 });
+                                msg[spanKey] = span;
+                                weakMapSet(autoSpanStart, span, dateNow());
+                                if (autoPropagateTo.length > 0 && msg.headers
+                                    && typeof msg.headers === "object" && typeof msg.url === "string") {
+                                    const origin = originOf(msg.url);
+                                    if (autoPropagateTo.includes(origin)) {
+                                        injectTraceHeaders(msg.headers, span.context());
+                                    }
+                                }
                             } catch {
                                 msg[spanKey] = null;
                             }
                         },
                         end(message) {
-                            const span = message && message[spanKey];
-                            if (span && typeof span.end === "function") span.end();
+                            // traceSync sets context.result before publishing end;
+                            // tracePromise publishes end before the async result,
+                            // so only finish synchronous operations here and let
+                            // asyncEnd/error finish asynchronous ones.
+                            if (message && hasOwn(message, "result")) {
+                                finishSpan(message, false);
+                            }
                         },
                         asyncStart(message) {
-                            // The span created in `start` remains bound to the
-                            // async store by TracingChannel.bindStore users;
-                            // nothing extra is required here.
+                            // Span stays bound via the message record for the
+                            // full async operation; asyncEnd finishes it.
                         },
                         asyncEnd(message) {
-                            const span = message && message[spanKey];
-                            if (span && typeof span.end === "function") span.end();
+                            finishSpan(message, false);
                         },
                         error(message, error) {
-                            const span = message && message[spanKey];
-                            if (span && typeof span.recordException === "function") {
-                                span.recordException(error);
-                                span.end();
-                            }
+                            if (message) message.error = message.error || error;
+                            finishSpan(message, true);
                         },
                     };
                     channel.subscribe(handler);
@@ -1501,7 +2174,7 @@ function installVaelTelemetry(host) {
         autoInstrumentation = freeze({
             __proto__: null,
             enabled: subscriptions.length > 0,
-            channels: Object.freeze(subscriptions.map((s) => s.name)),
+            channels: Object.freeze(subscriptions.map((s_) => s_.name)),
             disable() {
                 return disableAutoInstrumentation();
             },
@@ -1523,6 +2196,7 @@ function installVaelTelemetry(host) {
             }
         }
         autoInstrumentation = null;
+        autoPropagateTo = [];
         return true;
     }
 
@@ -1551,12 +2225,16 @@ function installVaelTelemetry(host) {
     const MAX_INSTRUMENTS = 2048;
     const MAX_SERIES = 512;
     const MAX_LABELS = 16;
+    const MAX_METERS = 512;
+    const MAX_BUCKETS = 64;
+    const PROM_NAME_RE = /^[a-zA-Z_:][a-zA-Z0-9_:]*$/;
+    const PROM_LABEL_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
     const MAX_LABEL_KEY_BYTES = 64;
     const MAX_LABEL_VALUE_BYTES = 256;
     const DEFAULT_BUCKETS = [0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10];
 
     const meterProviderBrand = new WeakSet();
-    const meterState = makeProviderState(() => new NoopMeterProvider());
+    const meterState = makeProviderState(() => new NoopMeterProvider(), "meter");
 
     function brandMeterProvider(provider) {
         weakAdd(meterProviderBrand, provider);
@@ -1599,16 +2277,25 @@ function installVaelTelemetry(host) {
         shutdown() {}
     }
 
+    const memoryMeterBacking = new WeakMap();
     class MemoryMeterProvider {
         constructor() {
             this.name = "memory";
-            this.samples = [];
+            weakMapSet(memoryMeterBacking, this, { items: [], bytes: 0 });
             brandMeterProvider(this);
         }
 
+        get samples() {
+            const backing = weakMapGet(memoryMeterBacking, this);
+            return backing ? arraySlice(backing.items) : [];
+        }
+
         onRecord(sample) {
-            arrayPush(this.samples, sample);
-            if (this.samples.length > 10000) arraySplice(this.samples, 0, 1);
+            if (!weakHas(meterProviderBrand, this)) {
+                throw typeErr("MemoryMeterProvider.onRecord requires a MemoryMeterProvider receiver");
+            }
+            const backing = weakMapGet(memoryMeterBacking, this);
+            if (backing) pushBounded(backing, sample);
         }
 
         snapshot() {
@@ -1616,12 +2303,23 @@ function installVaelTelemetry(host) {
         }
 
         clear() {
-            this.samples.length = 0;
+            if (!weakHas(meterProviderBrand, this)) {
+                throw typeErr("MemoryMeterProvider.clear requires a MemoryMeterProvider receiver");
+            }
+            const backing = weakMapGet(memoryMeterBacking, this);
+            if (backing) {
+                backing.items.length = 0;
+                backing.bytes = 0;
+            }
         }
 
         flush() {}
         shutdown() {}
     }
+    freeze(MemoryMeterProvider);
+    freeze(MemoryMeterProvider.prototype);
+    freeze(NoopMeterProvider);
+    freeze(NoopMeterProvider.prototype);
 
     class ConsoleMeterProvider {
         constructor(opts) {
@@ -1647,28 +2345,47 @@ function installVaelTelemetry(host) {
 
         shutdown() {}
     }
+    freeze(ConsoleMeterProvider);
+    freeze(ConsoleMeterProvider.prototype);
 
+    const registryStates = new WeakMap();
+    function regState(registry) {
+        let state = weakMapGet(registryStates, registry);
+        if (!state) {
+            state = {
+                instruments: new Map(),
+                meters: new Map(),
+                cardinalityOverflow: 0,
+                instrumentOverflow: 0,
+            };
+            weakMapSet(registryStates, registry, state);
+        }
+        return state;
+    }
+    const instrumentRegistryStates = registryStates;
     class MetricRegistry {
         constructor() {
-            this.instruments = new Map();
-            this.meters = new Map();
-            this.cardinalityOverflow = 0;
-            this.instrumentOverflow = 0;
+            regState(this);
         }
     }
+    freeze(MetricRegistry);
+    freeze(MetricRegistry.prototype);
     const defaultRegistry = new MetricRegistry();
 
     function registryFrom(value) {
         if (!value) return defaultRegistry;
         if (value instanceof MetricRegistry) return value;
-        if (value._registry instanceof MetricRegistry) return value._registry;
-        if (value.registry instanceof MetricRegistry) return value.registry;
+        const nested = value._registry || value.registry;
+        if (nested instanceof MetricRegistry) return nested;
         return defaultRegistry;
     }
 
     function sanitizeLabelPart(text, maxBytes) {
-        const cleaned = stripControl(String(text));
-        return truncateUtf8(cleaned, maxBytes).replace(/\.\.\.\[truncated\]$/, "");
+        let cleaned = truncateUtf8(String(text), maxBytes);
+        cleaned = stripControl(cleaned);
+        cleaned = scrubUrlText(cleaned);
+        cleaned = defaultRedactor.redact(cleaned);
+        return truncateBytesNoSuffix(cleaned, maxBytes);
     }
 
     function sanitizeLabels(attrs) {
@@ -1678,10 +2395,14 @@ function installVaelTelemetry(host) {
         let count = 0;
         for (const rawKey of keys) {
             if (count >= MAX_LABELS) break;
+            if (rawKey === "__overflow") continue;
+            const entry = ownDataValue(attrs, rawKey);
+            if (entry.omit) continue;
             const key = sanitizeLabelPart(rawKey, MAX_LABEL_KEY_BYTES);
-            if (key === "" || key === "__proto__") continue;
+            if (key === "" || key === "__proto__" || key === "__overflow") continue;
+            if (!PROM_LABEL_RE.test(key)) continue;
             count += 1;
-            const rawValue = attrs[rawKey];
+            const rawValue = entry.value;
             out[key] = sanitizeLabelPart(
                 rawValue === undefined || rawValue === null ? "" : String(rawValue),
                 MAX_LABEL_VALUE_BYTES,
@@ -1692,9 +2413,9 @@ function installVaelTelemetry(host) {
 
     function seriesKeyOf(labels) {
         const keys = objectKeys(labels).sort();
-        const parts = [];
-        for (const key of keys) arrayPush(parts, `${key}=${labels[key]}`);
-        return parts.join("\u0000");
+        const pairs = [];
+        for (const key of keys) arrayPush(pairs, [key, labels[key]]);
+        return nativeStringify(pairs);
     }
 
     function newSeriesValue(type, buckets) {
@@ -1711,10 +2432,10 @@ function installVaelTelemetry(host) {
     }
 
     function notifySample(instrument, labels, value) {
-        const provider = currentProvider(meterState);
-        if (provider && typeof provider.onRecord === "function") {
+        const dispatch = currentDispatch(meterState);
+        if (dispatch.onRecord) {
             try {
-                provider.onRecord({
+                dispatch.onRecord({
                     meter: instrument.meter,
                     name: instrument.name,
                     type: instrument.type,
@@ -1728,9 +2449,12 @@ function installVaelTelemetry(host) {
         }
     }
 
+    const instrumentBrand = new WeakSet();
     class Instrument {
         constructor(registry, meter, type, name, opts, noop) {
-            this._registry = registry;
+            defineProperty(this, "_registry", {
+                value: registry, enumerable: false, writable: true, configurable: true,
+            });
             this.meter = meter;
             this.type = type;
             this.name = name;
@@ -1742,6 +2466,12 @@ function installVaelTelemetry(host) {
                 : null;
             this._series = new Map();
             this._callback = null;
+            weakAdd(instrumentBrand, this);
+            for (const priv of ["_series", "_callback", "_buckets", "_noop"]) {
+                try {
+                    defineProperty(this, priv, { enumerable: false });
+                } catch { /* optional */ }
+            }
         }
 
         _resolveSeries(attrs) {
@@ -1749,8 +2479,8 @@ function installVaelTelemetry(host) {
             let key = seriesKeyOf(labels);
             let series = mapGet(this._series, key);
             if (series) return { labels, entry: series };
-            if (this._series.size >= MAX_SERIES) {
-                this._registry.cardinalityOverflow += 1;
+            if (this._series.size >= MAX_SERIES - 1) {
+                regState(this._registry).cardinalityOverflow += 1;
                 labels = create(null);
                 labels.__overflow = "true";
                 key = seriesKeyOf(labels);
@@ -1768,6 +2498,7 @@ function installVaelTelemetry(host) {
         }
 
         _recordValue(value, attrs) {
+            if (!weakHas(instrumentBrand, this)) throw typeErr("Instrument method requires an Instrument receiver");
             if (this._noop || !nativeIsFinite(value)) return;
             const { entry } = this._resolveSeries(attrs);
             const data = entry.data;
@@ -1791,6 +2522,7 @@ function installVaelTelemetry(host) {
         }
 
         add(value, attrs) {
+            if (!weakHas(instrumentBrand, this)) throw typeErr("Instrument method requires an Instrument receiver");
             if (this.type === "counter" || this.type === "upDownCounter") {
                 this._recordValue(value === undefined ? 1 : value, attrs);
             } else {
@@ -1800,16 +2532,19 @@ function installVaelTelemetry(host) {
         }
 
         record(value, attrs) {
+            if (!weakHas(instrumentBrand, this)) throw typeErr("Instrument method requires an Instrument receiver");
             this._recordValue(value, attrs);
             return this;
         }
 
         observe(value, attrs) {
+            if (!weakHas(instrumentBrand, this)) throw typeErr("Instrument method requires an Instrument receiver");
             this._recordValue(value, attrs);
             return this;
         }
 
         bind(attrs) {
+            if (!weakHas(instrumentBrand, this)) throw typeErr("Instrument method requires an Instrument receiver");
             const instrument = this;
             const labels = attrs;
             return freeze({
@@ -1829,7 +2564,12 @@ function installVaelTelemetry(host) {
 
     function normalizeBuckets(buckets) {
         if (!Array.isArray(buckets) || buckets.length === 0) return DEFAULT_BUCKETS.slice();
-        const clean = buckets.filter((b) => nativeIsFinite(b)).sort((a, b) => a - b);
+        const sorted = buckets.filter((b) => nativeIsFinite(b)).sort((a, b) => a - b);
+        const clean = [];
+        for (const b of sorted) {
+            if (clean.length === 0 || clean[clean.length - 1] !== b) arrayPush(clean, b);
+            if (clean.length >= MAX_BUCKETS) break;
+        }
         return clean.length > 0 ? clean : DEFAULT_BUCKETS.slice();
     }
 
@@ -1837,43 +2577,59 @@ function installVaelTelemetry(host) {
         if (typeof name !== "string" || name === "") {
             throw typeErr(`${type} requires a non-empty string name`);
         }
-        const key = `${meter} ${type} ${name}`;
-        let instrument = mapGet(registry.instruments, key);
+        if (!PROM_NAME_RE.test(name)) {
+            throw typeErr(`invalid metric name: ${name}`);
+        }
+        const rst = regState(registry);
+        const key = nativeStringify([meter, type, name]);
+        let instrument = mapGet(rst.instruments, key);
         if (instrument) return instrument;
-        if (registry.instruments.size >= MAX_INSTRUMENTS) {
-            registry.instrumentOverflow += 1;
+        if (rst.instruments.size >= MAX_INSTRUMENTS) {
+            rst.instrumentOverflow += 1;
             return new Instrument(registry, meter, type, name, opts, true);
         }
         instrument = new Instrument(registry, meter, type, name, opts, false);
-        mapSet(registry.instruments, key, instrument);
+        mapSet(rst.instruments, key, instrument);
         return instrument;
     }
 
+    const meterBrand = new WeakSet();
     class Meter {
         constructor(registry, name, opts) {
-            this._registry = registry;
+            defineProperty(this, "_registry", {
+                value: registry, enumerable: false, writable: true, configurable: true,
+            });
             this.name = name;
             this.description = opts && typeof opts.description === "string" ? opts.description : "";
             this.version = opts && typeof opts.version === "string" ? opts.version : undefined;
+            weakAdd(meterBrand, this);
+        }
+        _assertBrand() {
+            if (!weakHas(meterBrand, this)) throw typeErr("Meter method requires a Meter receiver");
         }
 
         counter(name, opts) {
+            this._assertBrand();
             return obtainInstrument(this._registry, this.name, "counter", name, opts);
         }
 
         upDownCounter(name, opts) {
+            this._assertBrand();
             return obtainInstrument(this._registry, this.name, "upDownCounter", name, opts);
         }
 
         gauge(name, opts) {
+            this._assertBrand();
             return obtainInstrument(this._registry, this.name, "gauge", name, opts);
         }
 
         histogram(name, opts) {
+            this._assertBrand();
             return obtainInstrument(this._registry, this.name, "histogram", name, opts);
         }
 
         observableGauge(name, callback, opts) {
+            this._assertBrand();
             const instrument = obtainInstrument(
                 this._registry, this.name, "observableGauge", name, opts,
             );
@@ -1882,16 +2638,22 @@ function installVaelTelemetry(host) {
         }
     }
 
+    freeze(Meter);
+    freeze(Meter.prototype);
+    freeze(Instrument);
+    freeze(Instrument.prototype);
+
     function createMeter(name, opts) {
         const meterName = typeof name === "string" && name !== "" ? name : "default";
         return new Meter(defaultRegistry, meterName, opts);
     }
     function getMeter(name, opts) {
         const meterName = typeof name === "string" && name !== "" ? name : "default";
-        let meter = mapGet(defaultRegistry.meters, meterName);
+        const rst = regState(defaultRegistry);
+        let meter = mapGet(rst.meters, meterName);
         if (!meter) {
             meter = new Meter(defaultRegistry, meterName, opts);
-            mapSet(defaultRegistry.meters, meterName, meter);
+            if (rst.meters.size < MAX_METERS) mapSet(rst.meters, meterName, meter);
         }
         return meter;
     }
@@ -1900,7 +2662,7 @@ function installVaelTelemetry(host) {
         return setProvider(meterState, provider, opts, validateMeterProvider);
     }
     function getMeterProvider() {
-        return currentProvider(meterState);
+        return publicProvider(meterState);
     }
 
     function collectObservableSeries(instrument) {
@@ -1909,8 +2671,14 @@ function installVaelTelemetry(host) {
         const observer = {
             record(value, attrs) {
                 if (!nativeIsFinite(value)) return;
-                const labels = sanitizeLabels(attrs);
-                mapSet(collected, seriesKeyOf(labels), { labels, value });
+                let labels = sanitizeLabels(attrs);
+                let key = seriesKeyOf(labels);
+                if (!mapHas(collected, key) && collected.size >= MAX_SERIES - 1) {
+                    labels = create(null);
+                    labels.__overflow = "true";
+                    key = seriesKeyOf(labels);
+                }
+                mapSet(collected, key, { labels, value });
             },
             observe(value, attrs) {
                 this.record(value, attrs);
@@ -1929,7 +2697,7 @@ function installVaelTelemetry(host) {
 
     function instrumentSnapshot(registry) {
         const out = [];
-        const instruments = Array.from(registry.instruments.values()).sort((a, b) => {
+        const instruments = Array.from(regState(registry).instruments.values()).sort((a, b) => {
             if (a.meter !== b.meter) return a.meter < b.meter ? -1 : 1;
             if (a.name !== b.name) return a.name < b.name ? -1 : 1;
             return a.type < b.type ? -1 : 1;
@@ -1989,8 +2757,8 @@ function installVaelTelemetry(host) {
             timestamp: new Date(dateNow()).toISOString(),
             instruments: instrumentSnapshot(registry),
             overflow: {
-                cardinality: registry.cardinalityOverflow,
-                instruments: registry.instrumentOverflow,
+                cardinality: regState(registry).cardinalityOverflow,
+                instruments: regState(registry).instrumentOverflow,
             },
         };
     }
@@ -2001,7 +2769,7 @@ function installVaelTelemetry(host) {
     function prometheusLabels(labels, extra) {
         const merged = objectAssign({}, labels);
         if (extra) objectAssign(merged, extra);
-        const keys = objectKeys(merged).sort();
+        const keys = objectKeys(merged).filter((k) => PROM_LABEL_RE.test(k)).sort();
         if (keys.length === 0) return "";
         return `{${keys.map((k) => `${k}="${escapeLabelValue(merged[k])}"`).join(",")}}`;
     }
@@ -2012,9 +2780,11 @@ function installVaelTelemetry(host) {
 
     function renderPrometheus(registryArg) {
         const registry = registryFrom(registryArg);
+        const rst = regState(registry);
         const snapshot = instrumentSnapshot(registry);
         let out = "";
         for (const instrument of snapshot) {
+            if (!PROM_NAME_RE.test(instrument.name)) continue;
             const promType = instrument.type === "histogram"
                 ? "histogram"
                 : instrument.type === "gauge" || instrument.type === "observableGauge"
@@ -2035,11 +2805,11 @@ function installVaelTelemetry(host) {
                 }
             }
         }
-        if (registry.cardinalityOverflow > 0 || registry.instrumentOverflow > 0) {
+        if (rst.cardinalityOverflow > 0 || rst.instrumentOverflow > 0) {
             out += "# TYPE vaelx_telemetry_metric_cardinality_overflow_total counter\n";
-            out += `vaelx_telemetry_metric_cardinality_overflow_total ${registry.cardinalityOverflow}\n`;
+            out += `vaelx_telemetry_metric_cardinality_overflow_total ${rst.cardinalityOverflow}\n`;
             out += "# TYPE vaelx_telemetry_metric_overflow_instruments_total counter\n";
-            out += `vaelx_telemetry_metric_overflow_instruments_total ${registry.instrumentOverflow}\n`;
+            out += `vaelx_telemetry_metric_overflow_instruments_total ${rst.instrumentOverflow}\n`;
         }
         return out;
     }

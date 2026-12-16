@@ -126,9 +126,9 @@ test("vael:log levels, lazy thunk fast-path, child dynamic bindings", () => {
 });
 
 test("vael:log redaction: keys, allowlist, URLs, registered secrets, bounds", () => {
-    const provider = new MemoryProvider();
-    const log = createLogger({ name: "test.redact", provider });
     const redactor = new SecretRedactor(["s3cr3t-value-long", "s3cr3t"]);
+    const provider = new MemoryProvider({ redactor });
+    const log = createLogger({ name: "test.redact", provider });
     assert.strictEquals(redactor.redact("prefix s3cr3t-value-long suffix"), "prefix [REDACTED] suffix");
 
     log.info("connect https://user:hunter2@db.test/?token=abc123&ok=1 using s3cr3t-value-long", {
@@ -157,6 +157,8 @@ test("vael:log redaction: keys, allowlist, URLs, registered secrets, bounds", ()
     assert.ok(!message.includes("abc123"), "URL query secret scrubbed");
     assert.ok(message.includes("ok=1"), "non-secret query preserved");
     assert.ok(message.includes("[REDACTED]"));
+    assert.ok(!message.includes("s3cr3t-value-long"), "registered secret absent from emitted message");
+    assert.ok(!JSON.stringify(fields).includes("s3cr3t-value-long"), "registered secret absent from emitted fields");
 
     const big = createLogger({ name: "test.bounds", provider });
     const many = {};
@@ -491,7 +493,7 @@ test("vael:metrics CardinalityGuard folds overflow series", () => {
     counter.add(1, { idx: "0" });
     const snapshot = snapshotMetrics();
     const instrument = snapshot.instruments.find((i) => i.name === "cardinality_total");
-    assert.ok(instrument.series.length <= 513, `series capped, got ${instrument.series.length}`);
+    assert.ok(instrument.series.length <= 512, `series capped, got ${instrument.series.length}`);
     const overflow = instrument.series.find((s) => s.labels.__overflow === "true");
     assert.ok(overflow, "overflow folded into __overflow series");
     assert.ok(overflow.value >= 88, `overflow counted the rest, got ${overflow.value}`);
@@ -561,10 +563,116 @@ test("node:diagnostics_channel TracingChannel auto-instrumentation", async () =>
     assert.strictEquals(disableAutoInstrumentation(), true);
 });
 
+test("vael:log depth-6 nested secret and 32KB multibyte UTF-8 truncation", () => {
+    const redactor = new SecretRedactor(["depth-secret-value"]);
+    const provider = new MemoryProvider({ redactor });
+    const log = createLogger({ name: "test.depth", provider });
+    log.info("nested depth-secret-value", {
+        l1: { l2: { l3: { l4: { l5: { l6: { password: "depth-secret-value", note: "depth-secret-value" } } } } } },
+    });
+    const record = provider.records[0];
+    const serialized = JSON.stringify(record.fields) + record.message;
+    assert.ok(!serialized.includes("depth-secret-value"), "secret beyond depth limit must not leak");
+    assert.ok(!serialized.includes("password"), "over-depth subtree replaced inertly");
+
+    log.info("utf8", { v: "é".repeat(16000) });
+    const utf8Field = provider.records[1].fields.v;
+    assert.ok(utf8Field.endsWith("...[truncated]"), "32KB multibyte value truncated");
+    assert.ok(utf8Field.length < 16000, "truncated by UTF-8 bytes, not UTF-16 units");
+    if (typeof TextEncoder === "function") {
+        assert.ok(new TextEncoder().encode(utf8Field).length <= 16 * 1024, "UTF-8 bytes within 16 KiB");
+    }
+});
+
+test("vael:log 64KB scheme-like string scrubs in linear time", () => {
+    const provider = new MemoryProvider();
+    const log = createLogger({ name: "test.perf", provider });
+    const hostile = "a".repeat(60000) + "://" + "b".repeat(4000) + "?token=abc";
+    const started = Date.now();
+    log.info(hostile, { url: hostile });
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 2000, `scrubbing finished quickly, took ${elapsed}ms`);
+    const record = provider.records[0];
+    assert.ok(!record.message.includes("token=abc"), "hostile query secret scrubbed");
+    assert.ok(record.fields.url.endsWith("...[truncated]"), "oversized field truncated");
+});
+
+test("vael:metrics series keys are unambiguous (no a=b collision)", () => {
+    const meter = getMeter("telemetry.serieskey");
+    const counter = meter.counter("serieskey_total");
+    counter.add(1, { a: "b=c" });
+    counter.add(2, { "a=b": "c" });
+    const instrument = snapshotMetrics().instruments.find((i) => i.name === "serieskey_total");
+    assert.strictEquals(instrument.series.length, 2, "distinct label sets must not merge");
+    assert.ok(instrument.series.some((s) => s.value === 1));
+    assert.ok(instrument.series.some((s) => s.value === 2));
+    // User-supplied __overflow sentinel is reserved and rejected as a label.
+    counter.add(3, { __overflow: "true", keep: "1" });
+    const after = snapshotMetrics().instruments.find((i) => i.name === "serieskey_total");
+    const userSeries = after.series.find((s) => s.labels.keep === "1");
+    assert.ok(userSeries && !("__overflow" in userSeries.labels), "__overflow label reserved");
+});
+
+test("vael:trace tracestate grammar and inject validation", () => {
+    assert.strictEquals(parseTracestate("a=b=c"), null, "'=' inside value rejected");
+    const withEmpty = parseTracestate(",a=1,,b=2,");
+    assert.ok(withEmpty && withEmpty.a === "1" && withEmpty.b === "2", "empty members allowed");
+    const headers = {};
+    injectTraceHeaders(headers, {
+        traceId: "4bf92f3577b34da6a3ce929d0e0e4736",
+        spanId: "b7ad6b7169203331",
+        traceFlags: 1,
+        tracestate: "bad=va=lue",
+    });
+    assert.ok(headers.traceparent, "valid traceparent injected");
+    assert.strictEquals(headers.tracestate, undefined, "invalid tracestate not injected");
+    const badParent = startSpan("bad-parent-span", {
+        parent: { traceId: "zzzz", spanId: "b7ad6b7169203331" },
+    });
+    assert.ok(/^[0-9a-f]{32}$/.test(badParent.context().traceId), "invalid object parent ignored");
+    badParent.end();
+});
+
+test("vael:trace span attribute and event caps", () => {
+    const memory = new MemoryTracerProvider();
+    setTracerProvider(memory);
+    const span = startSpan("caps-span");
+    for (let i = 0; i < 200; i += 1) span.setAttribute(`k${i}`, i);
+    for (let i = 0; i < 200; i += 1) span.addEvent(`e${i}`);
+    span.end();
+    const record = memory.spans.find((s_) => s_.name === "caps-span");
+    assert.ok(Object.keys(record.attributes).length <= 64, "span attributes capped at 64");
+    assert.strictEquals(record.attributes.__truncated_attrs, true);
+    assert.ok(record.events.length <= 64, "span events capped at 64");
+});
+
+test("node:async_hooks AsyncLocalStorage coexists with vael:trace spans", async () => {
+    let asyncHooks = null;
+    try {
+        asyncHooks = await import("node:async_hooks");
+    } catch {
+        asyncHooks = null;
+    }
+    assert.ok(asyncHooks && typeof asyncHooks.AsyncLocalStorage === "function", "async_hooks available");
+    const memory = new MemoryTracerProvider();
+    setTracerProvider(memory);
+    const als = new asyncHooks.AsyncLocalStorage();
+    await als.run("als-value", async () => {
+        await withSpan("als-spanned", async () => {
+            await delay(1);
+            assert.strictEquals(als.getStore(), "als-value", "ALS store survives inside span");
+            assert.ok(activeContext(), "span context active inside ALS");
+        });
+        assert.strictEquals(als.getStore(), "als-value");
+    });
+    assert.ok(memory.spans.some((s) => s.name === "als-spanned"), "span recorded alongside ALS");
+});
+
 test("provider lock and veto enforcement (must run last)", () => {
-    // Veto: a predicate returning false rejects the change.
+    // Veto: a predicate returning false rejects set AND reset.
     const first = new MemoryProvider();
-    setDefaultProvider(first, { veto: () => false });
+    let vetoAllows = false;
+    setDefaultProvider(first, { veto: () => vetoAllows });
     let vetoError = null;
     try {
         setDefaultProvider(new MemoryProvider());
@@ -574,10 +682,22 @@ test("provider lock and veto enforcement (must run last)", () => {
     assert.ok(vetoError instanceof TelemetryError, `expected TelemetryError, got ${vetoError}`);
     assert.strictEquals(vetoError.code, "VAEL_TELEMETRY_PROVIDER_VETOED");
     assert.strictEquals(getDefaultProvider(), first);
+    let resetVetoError = null;
+    try {
+        resetDefaultProvider();
+    } catch (error) {
+        resetVetoError = error;
+    }
+    assert.ok(resetVetoError instanceof TelemetryError, "reset must consult the veto predicate");
+    assert.strictEquals(resetVetoError.code, "VAEL_TELEMETRY_PROVIDER_VETOED");
+    assert.strictEquals(getDefaultProvider(), first);
+    vetoAllows = true;
     resetDefaultProvider();
 
-    // Lock: once locked, neither set nor reset is allowed.
-    setDefaultProvider(new MemoryProvider(), { lock: true });
+    // Lock: once locked, neither set nor reset is allowed, and the getter
+    // returns a frozen facade that cannot silence the captured dispatch.
+    const lockedProvider = new MemoryProvider();
+    setDefaultProvider(lockedProvider, { lock: true });
     let lockError = null;
     try {
         setDefaultProvider(new MemoryProvider());
@@ -594,4 +714,11 @@ test("provider lock and veto enforcement (must run last)", () => {
     }
     assert.ok(resetError instanceof TelemetryError);
     assert.strictEquals(resetError.code, "VAEL_TELEMETRY_PROVIDER_LOCKED");
+    const facade = getDefaultProvider();
+    assert.ok(facade !== lockedProvider, "locked getter returns a facade, not the live provider");
+    assert.ok(Object.isFrozen(facade), "locked facade is frozen");
+    try { facade.emit = () => {}; } catch { /* frozen facade rejects mutation */ }
+    createLogger({ name: "test.locked" }).info("through locked facade");
+    assert.strictEquals(lockedProvider.records.length, 1, "captured dispatch still delivers");
+    assert.strictEquals(lockedProvider.records[0].message, "through locked facade");
 });

@@ -553,7 +553,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(any(feature = "vael-log", feature = "vael-trace", feature = "vael-metrics"))]
         "telemetry" => Some(cached_lazy_vael!(format!(
-            "const telemetry = (\n{}\n)(makeBag({{ __proto__: null, print, getEnv: ops.op_vael_ansi_fmt_get_env, isStdoutTty: ops.op_vael_ansi_is_stdout_tty, setPromiseHooks: Deno.core.setPromiseHooks, hostLocked: ops.op_vael_telemetry_host_locked() }}));\nreturn makeBag({{ __proto__: null, \"vael:log\": telemetry.log, \"vael:trace\": telemetry.trace, \"vael:metrics\": telemetry.metrics }});",
+            "const telemetry = (\n{}\n)(makeBag({{ __proto__: null, print, getEnv: ops.op_vael_ansi_fmt_get_env, isStdoutTty: ops.op_vael_ansi_is_stdout_tty, setPromiseHooks: Deno.core.setPromiseHooks, hostLocked: ops.op_vael_telemetry_host_locked(), emitTracing: ops.op_vael_telemetry_emit_tracing, hostSink: ops.op_vael_telemetry_has_host_sink() ? ops.op_vael_telemetry_host_sink : undefined }}));\nreturn makeBag({{ __proto__: null, \"vael:log\": telemetry.log, \"vael:trace\": telemetry.trace, \"vael:metrics\": telemetry.metrics }});",
             vaeljs_builtins::telemetry::INSTALLER_SOURCE
         ))),
         #[cfg(feature = "vael-resilience")]
@@ -578,13 +578,41 @@ pub fn op_vael_load_factory<'s, 'i>(
     eval_static_v8(scope, src, group).map_err(JsErrorBox::generic)
 }
 
+type TelemetrySinkFn = dyn Fn(&str, &str, &str) + Send + Sync;
+
+/// Host-owned telemetry event sink invoked with `(level, target, message)`.
+#[derive(Clone)]
+pub(crate) struct TelemetrySink(std::sync::Arc<TelemetrySinkFn>);
+
+impl TelemetrySink {
+    pub(crate) fn new<F>(sink: F) -> Self
+    where
+        F: Fn(&str, &str, &str) + Send + Sync + 'static,
+    {
+        Self(std::sync::Arc::new(sink))
+    }
+
+    pub(crate) fn emit(&self, level: &str, target: &str, message: &str) {
+        (self.0)(level, target, message);
+    }
+}
+
+impl std::fmt::Debug for TelemetrySink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TelemetrySink(..)")
+    }
+}
+
 /// Host-configured telemetry state for one isolate: whether the embedder
 /// locked the default `vael:log`/`vael:trace`/`vael:metrics` providers via
-/// `RuntimeOptions::with_telemetry_provider_lock`.
-#[derive(Debug, Clone, Copy)]
+/// `RuntimeOptions::with_telemetry_provider_lock`, and an optional host sink
+/// configured via `RuntimeOptions::with_telemetry_sink`.
+#[derive(Debug, Clone)]
 pub(crate) struct TelemetryHostState {
     /// Whether JavaScript provider replacement is locked.
     pub locked: bool,
+    /// Optional host-owned telemetry event sink `(level, target, message)`.
+    pub sink: Option<TelemetrySink>,
 }
 
 /// Whether the host locked the telemetry default providers for this isolate.
@@ -595,9 +623,63 @@ pub fn op_vael_telemetry_host_locked(state: &mut OpState) -> bool {
         .is_some_and(|host| host.locked)
 }
 
+/// Whether the host configured an explicit telemetry sink for this isolate.
+#[op2(fast)]
+pub fn op_vael_telemetry_has_host_sink(state: &mut OpState) -> bool {
+    state
+        .try_borrow::<TelemetryHostState>()
+        .is_some_and(|host| host.sink.is_some())
+}
+
+/// Forwards a JavaScript telemetry event `(level, target, message)` to the
+/// host-owned sink configured via `RuntimeOptions::with_telemetry_sink`.
+#[op2(fast)]
+pub fn op_vael_telemetry_host_sink(
+    state: &mut OpState,
+    #[string] level: &str,
+    #[string] target: &str,
+    #[string] message: &str,
+) {
+    let sink = state
+        .try_borrow::<TelemetryHostState>()
+        .and_then(|host| host.sink.clone());
+    if let Some(sink) = sink {
+        sink.emit(level, target, message);
+    }
+}
+
+/// Forwards a JavaScript telemetry event `(level, target, message)` to the
+/// process-wide Rust `tracing` dispatcher when the host application has
+/// installed a subscriber. Never installs a subscriber itself.
+#[op2(fast)]
+pub fn op_vael_telemetry_emit_tracing(
+    #[string] level: &str,
+    #[string] target: &str,
+    #[string] message: &str,
+) {
+    #[cfg(any(feature = "vael-log", feature = "vael-trace", feature = "vael-metrics"))]
+    {
+        vaeljs_builtins::telemetry::emit_tracing_event(
+            vaeljs_builtins::telemetry::TracingSeverity::parse(level),
+            target,
+            message,
+        );
+    }
+    #[cfg(not(any(feature = "vael-log", feature = "vael-trace", feature = "vael-metrics")))]
+    {
+        let _ = (level, target, message);
+    }
+}
+
 deno_core::extension!(
     vaeljs_builtins_lazy,
-    ops = [op_vael_load_factory, op_vael_telemetry_host_locked],
+    ops = [
+        op_vael_load_factory,
+        op_vael_telemetry_host_locked,
+        op_vael_telemetry_has_host_sink,
+        op_vael_telemetry_host_sink,
+        op_vael_telemetry_emit_tracing
+    ],
     docs = "Private on-demand static script loader for built-in vael:* modules."
 );
 

@@ -377,16 +377,100 @@ function createVaelFetch(deps) {
     }
 
 
+    const FETCH_URL_MAX_LEN = 2048;
+    const SENSITIVE_QUERY_KEYS = freeze({
+        __proto__: null,
+        token: true,
+        api_key: true,
+        apikey: true,
+        "api-key": true,
+        sig: true,
+        signature: true,
+        secret: true,
+        password: true,
+        passwd: true,
+        auth: true,
+        access_token: true,
+        "x-amz-security-token": true,
+        "x-amz-signature": true,
+        credential: true,
+        key: true,
+    });
+    function scrubFetchUrl(raw) {
+        let s;
+        try {
+            s = String(raw);
+        } catch {
+            return "";
+        }
+        if (s.length > FETCH_URL_MAX_LEN) {
+            s = s.slice(0, FETCH_URL_MAX_LEN);
+        }
+        const schemeIdx = s.indexOf("://");
+        if (schemeIdx !== -1) {
+            const authStart = schemeIdx + 3;
+            let authEnd = s.length;
+            const slashIdx = s.indexOf("/", authStart);
+            if (slashIdx !== -1 && slashIdx < authEnd) authEnd = slashIdx;
+            const qIdx = s.indexOf("?", authStart);
+            if (qIdx !== -1 && qIdx < authEnd) authEnd = qIdx;
+            const hIdx = s.indexOf("#", authStart);
+            if (hIdx !== -1 && hIdx < authEnd) authEnd = hIdx;
+            const atIdx = s.lastIndexOf("@", authEnd - 1);
+            if (atIdx >= authStart) {
+                s = s.slice(0, authStart) + s.slice(atIdx + 1);
+            }
+        }
+        const qStart = s.indexOf("?");
+        if (qStart === -1) return s;
+        const hashIdx = s.indexOf("#", qStart + 1);
+        const qEnd = hashIdx === -1 ? s.length : hashIdx;
+        const prefix = s.slice(0, qStart + 1);
+        const query = s.slice(qStart + 1, qEnd);
+        const suffix = hashIdx === -1 ? "" : s.slice(hashIdx);
+        if (query.length === 0) return s;
+        let out = "";
+        let pos = 0;
+        let changed = false;
+        while (pos <= query.length) {
+            const ampIdx = query.indexOf("&", pos);
+            const segEnd = ampIdx === -1 ? query.length : ampIdx;
+            const seg = query.slice(pos, segEnd);
+            const eqIdx = seg.indexOf("=");
+            if (eqIdx > 0) {
+                const rawKey = seg.slice(0, eqIdx);
+                let normKey = rawKey;
+                if (normKey.indexOf("%") !== -1) {
+                    try {
+                        normKey = decodeURIComponent(normKey);
+                    } catch {
+                        // Keep raw key if percent-decoding fails.
+                    }
+                }
+                if (SENSITIVE_QUERY_KEYS[normKey.toLowerCase()]) {
+                    out += rawKey + "=[REDACTED]";
+                    changed = true;
+                } else {
+                    out += seg;
+                }
+            } else {
+                out += seg;
+            }
+            if (ampIdx === -1) break;
+            out += "&";
+            pos = ampIdx + 1;
+        }
+        return changed ? prefix + out + suffix : s;
+    }
+
     // Zero-cost `vael:fetch` TracingChannel hook: when
     // `node:diagnostics_channel` subscribers exist (for example via
     // `vael:trace` `enableAutoInstrumentation()`), fetch operations are
     // traced as child spans; with no subscribers the cached channel is
     // only consulted and no context/message objects are allocated.
     let fetchTracingChannel = null;
-    let fetchTracingTried = false;
     function vaelFetchChannel() {
-        if (!fetchTracingTried) {
-            fetchTracingTried = true;
+        if (!fetchTracingChannel) {
             try {
                 const dc = globalThis[Symbol.for("vael.diagnosticsChannelModule")];
                 if (dc && typeof dc.TracingChannel === "function") {
@@ -404,13 +488,13 @@ function createVaelFetch(deps) {
         const channel = vaelFetchChannel();
         const args = arguments;
         if (!channel) return fetchSync.apply(null, args);
-        return channel.traceSync(() => fetchSync.apply(null, args), { url: String(args[0]) });
+        return channel.traceSync(() => fetchSync.apply(null, args), { url: scrubFetchUrl(args[0]) });
     }
     function tracedFetch() {
         const channel = vaelFetchChannel();
         const args = arguments;
         if (!channel) return fetch.apply(null, args);
-        return channel.tracePromise(() => fetch.apply(null, args), { url: String(args[0]) });
+        return channel.tracePromise(() => fetch.apply(null, args), { url: scrubFetchUrl(args[0]) });
     }
 
     return freeze({

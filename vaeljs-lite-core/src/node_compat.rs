@@ -7230,12 +7230,50 @@ pub(super) fn install<'js>(
     set_null_proto(ctx, &host)?;
     host.set("createRequire", Value::new_undefined(ctx.clone()))?;
     host.set("isV8", false)?;
-    if !blocked_builtins.is_empty() {
-        let blocked = Array::new(ctx.clone())?;
-        for (index, name) in blocked_builtins.iter().enumerate() {
-            blocked.set(index, JsString::from_str(ctx.clone(), name)?)?;
-        }
-        host.set("blockedBuiltins", blocked)?;
+    {
+        // Register AsyncLocalStorage capture/restore pairs into the private
+        // telemetry promise-hook multiplexer so ALS and vael:trace contexts
+        // compose across await in either load order. When the multiplexer
+        // does not exist yet (ALS loaded first), queue the pair in a pending
+        // holder that the telemetry factory drains at install time.
+        let _: rquickjs::Result<()> = (|| {
+            let define = ctx.eval::<Function<'_>, _>("Object.defineProperty".to_string());
+            let _ = define;
+            ctx.eval::<Value<'_>, _>(
+                r#"(() => {
+                    const key = Symbol.for("vael.telemetry.pendingHooks");
+                    if (!globalThis[key]) {
+                        Object.defineProperty(globalThis, key, {
+                            value: { __proto__: null, list: [] },
+                            writable: false,
+                            configurable: false,
+                            enumerable: false,
+                        });
+                    }
+                    return globalThis[key];
+                })()"#,
+            )?;
+            let hook_fn: Function<'_> = ctx.eval(
+                r#"((hooks) => {
+                    const registry = globalThis[Symbol.for("vael.telemetry.promiseHooks")];
+                    if (registry && typeof registry.register === "function") {
+                        registry.register(hooks.capture, hooks.restore);
+                        return;
+                    }
+                    const pending = globalThis[Symbol.for("vael.telemetry.pendingHooks")];
+                    if (pending && Array.isArray(pending.list)) {
+                        pending.list.push({
+                            __proto__: null,
+                            capture: hooks.capture,
+                            restore: hooks.restore,
+                            isActive: (state) => !!(state && state.context && state.context.size > 0),
+                        });
+                    }
+                })"#,
+            )?;
+            host.set("asyncContextHook", hook_fn)?;
+            Ok(())
+        })();
     }
     if let Some(assets) = sea_assets {
         host.set("seaIsSea", Function::new(ctx.clone(), || true)?)?;

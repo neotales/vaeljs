@@ -289,7 +289,10 @@ pub(crate) fn effective_v8_memory_limit(limit: usize) -> usize {
     feature = "vael-env",
     feature = "node-compat",
     feature = "vael-ansi",
-    feature = "vael-fmt"
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
 ))]
 #[derive(Clone, Default)]
 pub(crate) struct WorkerEnvStore {
@@ -300,7 +303,10 @@ pub(crate) struct WorkerEnvStore {
     feature = "vael-env",
     feature = "node-compat",
     feature = "vael-ansi",
-    feature = "vael-fmt"
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
 ))]
 #[derive(Default)]
 struct WorkerEnvData {
@@ -316,7 +322,10 @@ struct WorkerEnvData {
     feature = "vael-env",
     feature = "node-compat",
     feature = "vael-ansi",
-    feature = "vael-fmt"
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
 ))]
 impl WorkerEnvStore {
     #[cfg_attr(
@@ -333,9 +342,23 @@ impl WorkerEnvStore {
         }
     }
 
-    #[cfg(any(feature = "vael-env", feature = "vael-ansi", feature = "vael-fmt"))]
+    #[cfg(any(
+        feature = "vael-env",
+        feature = "vael-ansi",
+        feature = "vael-fmt",
+        feature = "vael-log",
+        feature = "vael-metrics",
+        feature = "vael-trace"
+    ))]
     #[cfg_attr(
-        not(any(feature = "vael-env", feature = "vael-ansi", feature = "vael-fmt")),
+        not(any(
+            feature = "vael-env",
+            feature = "vael-ansi",
+            feature = "vael-fmt",
+            feature = "vael-log",
+            feature = "vael-metrics",
+            feature = "vael-trace"
+        )),
         allow(dead_code)
     )]
     pub(crate) fn vael_get(&self, key: &str) -> Option<String> {
@@ -533,7 +556,10 @@ impl WorkerEnvStore {
     feature = "vael-env",
     feature = "node-compat",
     feature = "vael-ansi",
-    feature = "vael-fmt"
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
 ))]
 impl WorkerEnvData {
     #[cfg_attr(
@@ -858,6 +884,7 @@ pub struct RuntimeOptions {
     worker_termination: Option<WorkerTermination>,
     blocked_builtins: Vec<String>,
     telemetry_provider_lock: bool,
+    telemetry_sink: Option<crate::builtins::TelemetrySink>,
 }
 
 impl Default for RuntimeOptions {
@@ -894,6 +921,7 @@ impl Default for RuntimeOptions {
             worker_termination: None,
             blocked_builtins: Vec::new(),
             telemetry_provider_lock: false,
+            telemetry_sink: None,
         }
     }
 }
@@ -1158,23 +1186,40 @@ impl RuntimeOptions {
         self
     }
 
-    /// Overrides TTY detection (`isStdoutTty` / `node:tty` `isatty`) across
-    /// `vael:ansi`, `node:process`, and `node:tty`.
-    ///
-    /// When unset and a custom stdout/stderr sink is configured, TTY detection
-    /// defaults to `false`.
-    #[must_use]
     /// Locks the `vael:log`/`vael:trace`/`vael:metrics` default providers
     /// against replacement from JavaScript (`setDefaultProvider` and kin then
     /// throw `TelemetryError` with code `VAEL_TELEMETRY_PROVIDER_LOCKED`).
     /// Embedders use this when the host owns the telemetry pipeline, so an
     /// untrusted script cannot mute or intercept host logging. The library
     /// itself never installs a global Rust `tracing` subscriber.
+    #[must_use]
     pub fn with_telemetry_provider_lock(mut self, locked: bool) -> Self {
         self.telemetry_provider_lock = locked;
         self
     }
 
+    /// Configures a host-owned telemetry event sink invoked with
+    /// `(level, target, message)` for JavaScript telemetry records.
+    ///
+    /// Combine with [`Self::with_telemetry_provider_lock`] when the host owns
+    /// the telemetry pipeline and wants to prevent untrusted scripts from
+    /// replacing or muting default providers. Never installs a global Rust
+    /// `tracing` subscriber.
+    #[must_use]
+    pub fn with_telemetry_sink<F>(mut self, sink: F) -> Self
+    where
+        F: Fn(&str, &str, &str) + Send + Sync + 'static,
+    {
+        self.telemetry_sink = Some(crate::builtins::TelemetrySink::new(sink));
+        self
+    }
+
+    /// Overrides TTY detection (`isStdoutTty` / `node:tty` `isatty`) across
+    /// `vael:ansi`, `node:process`, and `node:tty`.
+    ///
+    /// When unset and a custom stdout/stderr sink is configured, TTY detection
+    /// defaults to `false`.
+    #[must_use]
     pub fn with_force_tty(mut self, is_tty: bool) -> Self {
         self.force_tty = Some(is_tty);
         self
@@ -1322,6 +1367,7 @@ struct HostRuntimeConfig {
     worker_termination: Option<WorkerTermination>,
     blocked_builtins: Vec<String>,
     telemetry_provider_lock: bool,
+    telemetry_sink: Option<crate::builtins::TelemetrySink>,
 }
 
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -1350,6 +1396,7 @@ impl Default for HostRuntimeConfig {
             worker_termination: None,
             blocked_builtins: Vec::new(),
             telemetry_provider_lock: false,
+            telemetry_sink: None,
         }
     }
 }
@@ -1604,6 +1651,7 @@ impl Runtime {
             worker_termination: options.worker_termination,
             blocked_builtins: options.blocked_builtins,
             telemetry_provider_lock: options.telemetry_provider_lock,
+            telemetry_sink: options.telemetry_sink,
         };
         Self::build(
             deno_core::ModuleCodeString::from_static(console_shim()),
@@ -1775,6 +1823,7 @@ impl Runtime {
             worker_termination: options.worker_termination,
             blocked_builtins: options.blocked_builtins,
             telemetry_provider_lock: options.telemetry_provider_lock,
+            telemetry_sink: options.telemetry_sink,
         };
         Self::build(
             deno_core::ModuleCodeString::from_static(console_shim()),
@@ -2038,9 +2087,20 @@ impl Runtime {
         extensions.push(crate::dotenv::vaeljs_dotenv::init());
         #[cfg(feature = "vael-env")]
         extensions.push(crate::env::vaeljs_env::init());
-        #[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]
+        #[cfg(any(
+            feature = "vael-ansi",
+            feature = "vael-fmt",
+            feature = "vael-log",
+            feature = "vael-trace",
+            feature = "vael-metrics"
+        ))]
         extensions.push(crate::ansi_fmt::vaeljs_ansi_fmt_env::init());
-        #[cfg(feature = "vael-ansi")]
+        #[cfg(any(
+            feature = "vael-ansi",
+            feature = "vael-log",
+            feature = "vael-trace",
+            feature = "vael-metrics"
+        ))]
         extensions.push(crate::ansi_fmt::vaeljs_ansi::init());
         #[cfg(feature = "vael-fmt")]
         extensions.push(crate::ansi_fmt::vaeljs_fmt::init());
@@ -2205,6 +2265,7 @@ impl Runtime {
             state.put(NativeModuleRegistry::default());
             state.put(crate::builtins::TelemetryHostState {
                 locked: host_config.telemetry_provider_lock,
+                sink: host_config.telemetry_sink,
             });
             state.put(host_config.io_sinks);
             if let Some(stdin) = host_config.stdin {
@@ -2280,6 +2341,108 @@ impl Runtime {
                             define(error, "code", { __proto__: null, value: "ERR_NOT_IMPLEMENTED" });
                             abortWasmStreaming(rid, error);
                         });
+                    })();"#,
+                ),
+            )
+            .map_err(|error| Error::Core(error.into()))?;
+            // Install the frozen promise-hook multiplexer before any guest or
+            // lazy module runs so `node:async_hooks` (`AsyncLocalStorage`) and
+            // `vael:trace` (`withSpan`) compose regardless of initialization
+            // order and cannot be replaced by guest code.
+            js.execute_script(
+                "<vaeljs:promise-hooks>",
+                deno_core::ModuleCodeString::from_static(
+                    r#"(() => {
+                        const { setPromiseHooks } = Deno.core;
+                        if (typeof setPromiseHooks !== "function") return;
+                        const registryKey = Symbol.for("vael.telemetry.promiseHooks");
+                        const define = Object.defineProperty;
+                        const freeze = Object.freeze;
+                        const create = Object.create;
+                        const WeakMapCtor = WeakMap;
+                        const weakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
+                        const weakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);
+                        const arrayPush = Function.prototype.call.bind(Array.prototype.push);
+                        const subs = [];
+                        const states = new WeakMapCtor();
+                        let stackTop = null;
+                        const registry = {
+                            __proto__: null,
+                            __vaelHookInstalled: true,
+                            register(capture, restore) {
+                                if (typeof capture !== "function" || typeof restore !== "function") return;
+                                arrayPush(subs, { __proto__: null, capture, restore });
+                            },
+                            __init(promise) {
+                                if (subs.length === 0) return;
+                                const m = create(null);
+                                for (let i = 0; i < subs.length; i += 1) {
+                                    try {
+                                        m[i] = subs[i].capture();
+                                    } catch {
+                                        m[i] = undefined;
+                                    }
+                                }
+                                try {
+                                    weakMapSet(states, promise, m);
+                                } catch {
+                                    // Non-object promises cannot carry context; ignore.
+                                }
+                            },
+                            __before(promise) {
+                                if (subs.length === 0) {
+                                    stackTop = { __proto__: null, prevs: null, count: 0, prev: stackTop };
+                                    return;
+                                }
+                                let m = null;
+                                try {
+                                    m = weakMapGet(states, promise);
+                                } catch {
+                                    m = null;
+                                }
+                                if (!m) {
+                                    stackTop = { __proto__: null, prevs: null, count: 0, prev: stackTop };
+                                    return;
+                                }
+                                const prevs = create(null);
+                                for (let i = 0; i < subs.length; i += 1) {
+                                    try {
+                                        prevs[i] = subs[i].restore(m[i]);
+                                    } catch {
+                                        prevs[i] = undefined;
+                                    }
+                                }
+                                stackTop = { __proto__: null, prevs, count: subs.length, prev: stackTop };
+                            },
+                            __after() {
+                                const node = stackTop;
+                                if (!node) return;
+                                stackTop = node.prev;
+                                const prevs = node.prevs;
+                                if (!prevs) return;
+                                for (let i = node.count - 1; i >= 0; i -= 1) {
+                                    try {
+                                        subs[i].restore(prevs[i]);
+                                    } catch {
+                                        // Isolate a failing hook from the others.
+                                    }
+                                }
+                            },
+                        };
+                        freeze(registry);
+                        define(globalThis, registryKey, {
+                            __proto__: null,
+                            value: registry,
+                            writable: false,
+                            configurable: false,
+                            enumerable: false,
+                        });
+                        setPromiseHooks(
+                            (promise) => registry.__init(promise),
+                            (promise) => registry.__before(promise),
+                            () => registry.__after(),
+                            null,
+                        );
                     })();"#,
                 ),
             )
