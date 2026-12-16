@@ -33,7 +33,9 @@ use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 ///
 /// Complete CSI, OSC, DCS/SOS/PM/APC, and two-byte ESC sequences are removed. A
 /// trailing incomplete ESC sequence at the end of the buffer is held back so a
-/// chunk split never leaks escape fragments as text.
+/// chunk split never leaks escape fragments as text. A CUF cursor-forward of
+/// one cell (`ESC[C` or `ESC[1C`) becomes a single space because ConPTY emits
+/// it instead of trailing spaces.
 fn strip_vt(bytes: &[u8]) -> String {
     let mut out = String::new();
     let mut i = 0;
@@ -49,10 +51,12 @@ fn strip_vt(bytes: &[u8]) -> String {
                     // byte 0x40..=0x7e.
                     let mut j = i + 2;
                     let mut next = None;
+                    let mut final_byte = None;
                     while j < bytes.len() {
                         let body = bytes[j];
                         if (0x40..=0x7e).contains(&body) {
                             next = Some(j + 1);
+                            final_byte = Some(body);
                             break;
                         }
                         if !(0x20..=0x3f).contains(&body) {
@@ -62,7 +66,20 @@ fn strip_vt(bytes: &[u8]) -> String {
                         j += 1;
                     }
                     match next {
-                        Some(end) => i = end,
+                        Some(end) => {
+                            if final_byte == Some(b'C') {
+                                let params = &bytes[i + 2..end - 1];
+                                let single_step = params.is_empty()
+                                    || std::str::from_utf8(params).ok().is_some_and(|text| {
+                                        text.bytes().all(|b| b.is_ascii_digit())
+                                            && text.parse::<u32>().ok() == Some(1)
+                                    });
+                                if single_step {
+                                    out.push(' ');
+                                }
+                            }
+                            i = end;
+                        }
                         None => break,
                     }
                 }
@@ -564,7 +581,7 @@ impl PtySession {
     }
 
     fn expect_prompt(&mut self) -> String {
-        self.expect_plain("> ", Duration::from_secs(15))
+        self.expect_plain(">", Duration::from_secs(15))
     }
 
     fn wait_exit(&mut self, timeout: Duration) -> i32 {
@@ -633,6 +650,16 @@ fn pty_args() -> &'static [&'static str] {
 #[test]
 fn strip_vt_keeps_text_and_drops_escape_sequences() {
     assert_eq!(strip_vt(b"\x1b[2K> \r\x1b[2C"), "> \r");
+    assert_eq!(
+        strip_vt(
+            b"\x1b[?9001h\x1b[?1004h\x1b[?2004h\x1b[?25l\x1b[2J\x1b[m\x1b[H\x1b]0;vjs.exe\x07\x1b[?25h>\x1b[K\x1b[1C"
+        ),
+        "> "
+    );
+    assert_eq!(
+        strip_vt(b"Interrupted;\x1b[1Csession\x1b[1Creset."),
+        "Interrupted; session reset."
+    );
     assert_eq!(strip_vt(b"\x1b]0;title\x07ok\x1b]8;;url\x1b\\!"), "ok!");
     assert_eq!(strip_vt(b"a\x1bPq#0\x1b\\b"), "ab");
     assert_eq!(strip_vt(b"tail\x1b["), "tail");
@@ -653,7 +680,7 @@ fn conpty_bare_entry_multiline_editing_and_exit() {
     session.expect_plain("123", Duration::from_secs(15));
     session.expect_prompt();
     session.send_str("40 +\r");
-    session.expect_plain("... ", Duration::from_secs(15));
+    session.expect_plain("...", Duration::from_secs(15));
     session.send_str("2\r");
     session.expect_plain("42", Duration::from_secs(15));
     session.expect_prompt();
@@ -681,9 +708,9 @@ fn conpty_explicit_editing_history_paste_editor_and_resize() {
     session.expect_prompt();
 
     session.send_str(".editor\r");
-    session.expect_plain("edit> ", Duration::from_secs(15));
+    session.expect_plain("edit>", Duration::from_secs(15));
     session.send_str("100 + 20\r");
-    session.expect_plain("[2] edit> ", Duration::from_secs(15));
+    session.expect_plain("[2] edit>", Duration::from_secs(15));
     session.send_str("+ 5");
     session.send(&[0x04]);
     session.expect_plain("125", Duration::from_secs(15));

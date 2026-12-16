@@ -1357,6 +1357,23 @@ impl Worker {
             let cut_limit = Self::select_cut_limit(&state, idx);
             (state.limits.max_batch_size, cut_limit)
         };
+        // Every enqueue_item() pushes into ingress_tx before releasing
+        // shared.state, and seal() acquires shared.state after all enqueues in
+        // that collection or cut. Draining ingress after reading the snapshot
+        // above therefore guarantees every admitted item belonging to the
+        // sealed collection or cut is present in self.queues[idx] before we
+        // select the batch.
+        self.drain_ingress();
+        if self.queues[idx].is_empty() {
+            return false;
+        }
+        let aborting = {
+            let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.aborting || state.phase == ExporterState::Closed
+        };
+        if aborting {
+            return false;
+        }
         let first_token = self.queues[idx]
             .front()
             .and_then(|item| item.collection.map(|t| t.token));
