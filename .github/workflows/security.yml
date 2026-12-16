@@ -12,6 +12,8 @@ on:
       - dev
       - main
     paths-ignore:
+      # deny.toml is not ignored: a license-ban change must re-run this workflow.
+      # THIRD_PARTY_NOTICES.md is covered by **/*.md; it does not change the graph.
       - "**/*.md"
       - "docs/**"
       - "LICENSE.md"
@@ -22,6 +24,7 @@ on:
       - dev
       - main
     paths-ignore:
+      # deny.toml is not ignored: a license-ban change must re-run this workflow.
       - "**/*.md"
       - "docs/**"
       - "LICENSE.md"
@@ -102,16 +105,48 @@ jobs:
         run: cargo deny --locked --workspace --all-features check advisories bans licenses sources
 
       - name: Check vaeljs-lite standalone graph
-        run: cargo deny --locked --all-features --manifest-path vaeljs-lite/Cargo.toml check -A unmatched-skip -A unnecessary-skip advisories bans licenses sources
+        run: cargo deny --locked --all-features --manifest-path vaeljs-lite/Cargo.toml check -A unmatched-skip -A unnecessary-skip -A license-exception-not-encountered advisories bans licenses sources
 
       - name: Check vaeljs-playground-wasm standalone graph
-        run: cargo deny --locked --config deny.toml --manifest-path vaeljs-playground-wasm/Cargo.toml check -A unmatched-skip -A unnecessary-skip advisories bans licenses sources
+        run: cargo deny --locked --config deny.toml --manifest-path vaeljs-playground-wasm/Cargo.toml check -A unmatched-skip -A unnecessary-skip -A license-exception-not-encountered advisories bans licenses sources
 
       - name: Check examples/embed-v8 standalone graph
         run: cargo deny --locked --config deny.toml --manifest-path examples/embed-v8/Cargo.toml check -A unmatched-skip -A unnecessary-skip advisories bans licenses sources
 
       - name: Check examples/embed-lite-tokio standalone graph
-        run: cargo deny --locked --config deny.toml --manifest-path examples/embed-lite-tokio/Cargo.toml check -A unmatched-skip -A unnecessary-skip advisories bans licenses sources
+        run: cargo deny --locked --config deny.toml --manifest-path examples/embed-lite-tokio/Cargo.toml check -A unmatched-skip -A unnecessary-skip -A license-exception-not-encountered advisories bans licenses sources
+
+      - name: Verify lite graphs have zero cooked-waker edges
+        run: |
+          set -euo pipefail
+          # --all-features so an optional feature cannot hide a cooked-waker edge.
+          # Both manifests: vaeljs-lite and the library crate it re-exports.
+          assert_no_cooked_waker_edge() {
+            local manifest="$1"
+            local label="$2"
+            local tree_out tree_rc
+            set +e
+            tree_out=$(cargo tree --locked --all-features --manifest-path "${manifest}" -i cooked-waker 2>&1)
+            tree_rc=$?
+            set -e
+            if [ "${tree_rc}" -eq 0 ]; then
+              echo "ERROR: ${label} graph contains cooked-waker:" >&2
+              printf '%s\n' "${tree_out}" >&2
+              exit 1
+            fi
+            case "${tree_out}" in
+              *"did not match any packages"*)
+                echo "${label} has zero cooked-waker edges"
+                ;;
+              *)
+                echo "ERROR: cargo tree --locked --all-features -i cooked-waker failed unexpectedly for ${label} (exit ${tree_rc}):" >&2
+                printf '%s\n' "${tree_out}" >&2
+                exit 1
+                ;;
+            esac
+          }
+          assert_no_cooked_waker_edge vaeljs-lite/Cargo.toml vaeljs-lite
+          assert_no_cooked_waker_edge vaeljs-lite-core/Cargo.toml vaeljs-lite-core
 
   gitleaks:
     name: Secret Scan (gitleaks)

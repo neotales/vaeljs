@@ -64,6 +64,7 @@ $MaxExtractedBytes = 268435456
 $MaxDownloadSeconds = 300
 $OnWindows = $false
 $script:IwrSslProtocol = $null
+$script:NoticesInstalled = $false
 
 function Write-Usage {
   Write-Host @'
@@ -81,8 +82,10 @@ Binary directory precedence (first match wins):
   2. XDG_BIN_HOME (honoured on Linux, macOS, and Windows)
   3. Platform default: $HOME/.local/bin (Linux/macOS),
      %LOCALAPPDATA%\Programs\bin (Windows)
-Supporting files (types\, LICENSE.md) go under
+Supporting files (types\, LICENSE.md, and THIRD_PARTY_NOTICES.md when the
+archive includes it) go under
 ${XDG_DATA_HOME:-<platform data default>}\vaeljs, never into the bin dir.
+Older release tags omit THIRD_PARTY_NOTICES.md; that absence is not an error.
 
 Options:
   -Version <tag>            Release tag (v0.0.0-alpha.19 or 0.0.0-alpha.19)
@@ -994,6 +997,8 @@ function Assert-TarMembers {
       $sawBin = 1
     } elseif ($normalized -eq 'LICENSE.md') {
       $sawLicense = 1
+    } elseif ($normalized -eq 'THIRD_PARTY_NOTICES.md') {
+      # Optional. Tags that predate the notice file must still install.
     } elseif ($normalized -eq 'types' -or $normalized.StartsWith('types/')) {
       $sawTypes = 1
     } else {
@@ -1054,6 +1059,41 @@ function Assert-UnixExtractSafe {
       throw 'archive expands beyond the size limit'
     }
   }
+}
+
+function Install-OptionalNotices {
+  param(
+    [Parameter(Mandatory = $true)][string]$ExtractDir,
+    [Parameter(Mandatory = $true)][string]$DataDir,
+    [switch]$UseNativeMove
+  )
+  $src = Join-Path $ExtractDir 'THIRD_PARTY_NOTICES.md'
+  if (-not (Test-Path -LiteralPath $src)) {
+    return
+  }
+  $item = Get-Item -LiteralPath $src -Force
+  $reparse = ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0
+  if ($item.PSIsContainer -or $reparse) {
+    throw 'THIRD_PARTY_NOTICES.md is not a regular file'
+  }
+  $dest = Join-Path $DataDir 'THIRD_PARTY_NOTICES.md'
+  Assert-AncestorChainSafe -LiteralPath $dest
+  if (Test-Path -LiteralPath $dest) {
+    Assert-NotReparsePoint -LiteralPath $dest
+  }
+  $tmp = Join-Path $DataDir ('.THIRD_PARTY_NOTICES.md.new.' + [guid]::NewGuid().ToString('n'))
+  try {
+    Copy-Item -LiteralPath $src -Destination $tmp -Force
+    if ($UseNativeMove) {
+      Invoke-NativeTool -Name 'mv' -ArgumentList @('-f', $tmp, $dest)
+    } else {
+      Move-Item -LiteralPath $tmp -Destination $dest -Force
+    }
+  } catch {
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+    throw
+  }
+  $script:NoticesInstalled = $true
 }
 
 function Install-UnixPayload {
@@ -1131,6 +1171,7 @@ function Install-UnixPayload {
     if (Test-Path -LiteralPath $licenseTmp) { Remove-Item -LiteralPath $licenseTmp -Force }
     throw
   }
+  Install-OptionalNotices -ExtractDir $ExtractDir -DataDir $DataDir -UseNativeMove
   return $dest
 }
 
@@ -1238,7 +1279,7 @@ function Test-ExpectedZipEntry {
     [Parameter(Mandatory = $true)][string]$BinName
   )
   $name = $EntryName.Replace('\', '/').TrimEnd('/')
-  if ($name -eq ($BinName + '.exe') -or $name -eq 'LICENSE.md') { return }
+  if ($name -eq ($BinName + '.exe') -or $name -eq 'LICENSE.md' -or $name -eq 'THIRD_PARTY_NOTICES.md') { return }
   if ($name -eq 'types' -or $name.StartsWith('types/')) { return }
   $safe = [regex]::Replace($name, '[^A-Za-z0-9._/-]', '')
   throw "unexpected zip entry: $safe"
@@ -1358,6 +1399,7 @@ function Expand-VerifiedZip {
       if (-not $isDir) { $fileKeys[$destKey] = $true }
       if ($normalized -eq ($BinName + '.exe')) { $sawBin = 1 }
       elseif ($normalized -eq 'LICENSE.md') { $sawLicense = 1 }
+      elseif ($normalized -eq 'THIRD_PARTY_NOTICES.md') { }
       elseif ($normalized -eq 'types' -or $normalized.StartsWith('types/')) { $sawTypes = 1 }
     }
     if ($sawBin -ne 1 -or $sawLicense -ne 1 -or $sawTypes -ne 1) {
@@ -1600,6 +1642,7 @@ function Install-ExtractedTree {
     if (Test-Path -LiteralPath $licenseTmp) { Remove-Item -LiteralPath $licenseTmp -Force }
     throw
   }
+  Install-OptionalNotices -ExtractDir $ExtractDir -DataDir $DataDir
   return $destExe
 }
 
@@ -1938,6 +1981,9 @@ try {
     Write-Host $text
   }
   Write-Host "license: $(Join-Path $dataDirResolved 'LICENSE.md')"
+  if ($script:NoticesInstalled) {
+    Write-Host "notices: $(Join-Path $dataDirResolved 'THIRD_PARTY_NOTICES.md')"
+  }
 
   $binDir = $binDirResolved
   if ($skipPath) {

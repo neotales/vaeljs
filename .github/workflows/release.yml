@@ -217,10 +217,42 @@ jobs:
         run: |
           set -euo pipefail
           cargo deny --locked --workspace --all-features check advisories bans licenses sources
-          cargo deny --locked --all-features --manifest-path vaeljs-lite/Cargo.toml check -A unmatched-skip -A unnecessary-skip advisories bans licenses sources
-          cargo deny --locked --config deny.toml --manifest-path vaeljs-playground-wasm/Cargo.toml check -A unmatched-skip -A unnecessary-skip advisories bans licenses sources
+          cargo deny --locked --all-features --manifest-path vaeljs-lite/Cargo.toml check -A unmatched-skip -A unnecessary-skip -A license-exception-not-encountered advisories bans licenses sources
+          cargo deny --locked --config deny.toml --manifest-path vaeljs-playground-wasm/Cargo.toml check -A unmatched-skip -A unnecessary-skip -A license-exception-not-encountered advisories bans licenses sources
           cargo deny --locked --config deny.toml --manifest-path examples/embed-v8/Cargo.toml check -A unmatched-skip -A unnecessary-skip advisories bans licenses sources
-          cargo deny --locked --config deny.toml --manifest-path examples/embed-lite-tokio/Cargo.toml check -A unmatched-skip -A unnecessary-skip advisories bans licenses sources
+          cargo deny --locked --config deny.toml --manifest-path examples/embed-lite-tokio/Cargo.toml check -A unmatched-skip -A unnecessary-skip -A license-exception-not-encountered advisories bans licenses sources
+
+      - name: Verify lite graphs have zero cooked-waker edges
+        run: |
+          set -euo pipefail
+          # --all-features so an optional feature cannot hide a cooked-waker edge.
+          # Both manifests: vaeljs-lite and the library crate it re-exports.
+          assert_no_cooked_waker_edge() {
+            local manifest="$1"
+            local label="$2"
+            local tree_out tree_rc
+            set +e
+            tree_out=$(cargo tree --locked --all-features --manifest-path "${manifest}" -i cooked-waker 2>&1)
+            tree_rc=$?
+            set -e
+            if [ "${tree_rc}" -eq 0 ]; then
+              echo "ERROR: ${label} graph contains cooked-waker:" >&2
+              printf '%s\n' "${tree_out}" >&2
+              exit 1
+            fi
+            case "${tree_out}" in
+              *"did not match any packages"*)
+                echo "${label} has zero cooked-waker edges"
+                ;;
+              *)
+                echo "ERROR: cargo tree --locked --all-features -i cooked-waker failed unexpectedly for ${label} (exit ${tree_rc}):" >&2
+                printf '%s\n' "${tree_out}" >&2
+                exit 1
+                ;;
+            esac
+          }
+          assert_no_cooked_waker_edge vaeljs-lite/Cargo.toml vaeljs-lite
+          assert_no_cooked_waker_edge vaeljs-lite-core/Cargo.toml vaeljs-lite-core
 
       - name: Download and verify pinned gitleaks binary
         run: |
@@ -517,6 +549,72 @@ jobs:
           rm -rf stage dist
           mkdir -p stage/vjs/types stage/vjs-lite/types dist
 
+          # Release binaries are strip=symbols. strings still sees linked
+          # string data; nm is enforced only when a symbol table exists.
+          # pipefail is off so grep -q's early exit is not reported as SIGPIPE.
+          # Both PIPESTATUS slots are read in one assignment: a second
+          # assignment would clear the array under `set -u`.
+          assert_no_cooked_waker() {
+            local bin="$1"
+            local nm_out nm_rc strings_rc grep_rc
+            command -v strings >/dev/null 2>&1 || {
+              echo "ERROR: strings is required to verify ${bin} ships no cooked-waker" >&2
+              exit 1
+            }
+            command -v nm >/dev/null 2>&1 || {
+              echo "ERROR: nm is required to verify ${bin} ships no cooked-waker" >&2
+              exit 1
+            }
+            set +e
+            set +o pipefail
+            strings -a "${bin}" | grep -F -e 'cooked_waker' -e 'cooked-waker' -q
+            strings_rc=${PIPESTATUS[0]} grep_rc=${PIPESTATUS[1]}
+            set -o pipefail
+            set -e
+            if [ "${strings_rc}" -ne 0 ]; then
+              echo "ERROR: strings failed on ${bin} (exit ${strings_rc})" >&2
+              exit 1
+            fi
+            if [ "${grep_rc}" -eq 0 ]; then
+              echo "ERROR: ${bin} contains cooked-waker strings" >&2
+              exit 1
+            fi
+            if [ "${grep_rc}" -gt 1 ]; then
+              echo "ERROR: grep failed while scanning ${bin} (exit ${grep_rc})" >&2
+              exit 1
+            fi
+            set +e
+            nm_out=$(nm -a "${bin}" 2>&1)
+            nm_rc=$?
+            set -e
+            if [ "${nm_rc}" -eq 0 ]; then
+              case "${nm_out}" in
+                *"no symbols"*|*"No symbols"*|*"no name list"*|*"No name list"*)
+                  ;;
+                *)
+                  set +o pipefail
+                  if printf '%s\n' "${nm_out}" | grep -F -e 'cooked_waker' -e 'cooked-waker' -q; then
+                    echo "ERROR: ${bin} contains cooked-waker symbols" >&2
+                    exit 1
+                  fi
+                  set -o pipefail
+                  ;;
+              esac
+            else
+              case "${nm_out}" in
+                *"no symbols"*|*"No symbols"*|*"no name list"*|*"No name list"*)
+                  ;;
+                *)
+                  echo "ERROR: nm failed unexpectedly on ${bin} (exit ${nm_rc})" >&2
+                  printf '%s\n' "${nm_out}" >&2
+                  exit 1
+                  ;;
+              esac
+            fi
+          }
+          assert_no_cooked_waker "target/${target}/release/vjs"
+          assert_no_cooked_waker "target/${target}/release/vjs-lite"
+
           gz_tool="gzip -n"
           if command -v pigz >/dev/null 2>&1; then
             gz_tool="pigz -n"
@@ -566,15 +664,17 @@ jobs:
 
           install -m 0755 "target/${target}/release/vjs" "stage/vjs/vjs"
           install -m 0644 LICENSE.md "stage/vjs/LICENSE.md"
+          install -m 0644 THIRD_PARTY_NOTICES.md "stage/vjs/THIRD_PARTY_NOTICES.md"
           cp -R dist-types/v8/. "stage/vjs/types/"
-          pack_tar_gz stage/vjs "dist/vjs-${tag}-${slug}.tar.gz" vjs LICENSE.md types
-          pack_tar_zst stage/vjs "dist/vjs-${tag}-${slug}.tar.zst" vjs LICENSE.md types
+          pack_tar_gz stage/vjs "dist/vjs-${tag}-${slug}.tar.gz" vjs LICENSE.md THIRD_PARTY_NOTICES.md types
+          pack_tar_zst stage/vjs "dist/vjs-${tag}-${slug}.tar.zst" vjs LICENSE.md THIRD_PARTY_NOTICES.md types
 
           install -m 0755 "target/${target}/release/vjs-lite" "stage/vjs-lite/vjs-lite"
           install -m 0644 LICENSE.md "stage/vjs-lite/LICENSE.md"
+          install -m 0644 THIRD_PARTY_NOTICES.md "stage/vjs-lite/THIRD_PARTY_NOTICES.md"
           cp -R dist-types/lite/. "stage/vjs-lite/types/"
-          pack_tar_gz stage/vjs-lite "dist/vjs-lite-${tag}-${slug}.tar.gz" vjs-lite LICENSE.md types
-          pack_tar_zst stage/vjs-lite "dist/vjs-lite-${tag}-${slug}.tar.zst" vjs-lite LICENSE.md types
+          pack_tar_gz stage/vjs-lite "dist/vjs-lite-${tag}-${slug}.tar.gz" vjs-lite LICENSE.md THIRD_PARTY_NOTICES.md types
+          pack_tar_zst stage/vjs-lite "dist/vjs-lite-${tag}-${slug}.tar.zst" vjs-lite LICENSE.md THIRD_PARTY_NOTICES.md types
 
       - name: Stage and package Windows release archives
         if: matrix.archive == 'zip'
@@ -591,12 +691,40 @@ jobs:
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue stage, dist
           New-Item -ItemType Directory -Force -Path "stage/vjs", "stage/vjs-lite", "dist" | Out-Null
 
+          # ISO-8859-1 is a 1:1 byte mapping, so IndexOf is an unaligned byte search.
+          # ASCII and UTF-8 are the same encoding for these ASCII names. UTF-16LE
+          # is searched as the raw little-endian bytes, including odd alignments.
+          function Assert-NoCookedWaker {
+            param([Parameter(Mandatory = $true)][string]$Path)
+            if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+              throw "ERROR: release binary not found: $Path"
+            }
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Path))
+            $latin1 = [System.Text.Encoding]::GetEncoding(28591)
+            $view = $latin1.GetString($bytes)
+            foreach ($needle in @('cooked_waker', 'cooked-waker')) {
+              $utf8 = [System.Text.Encoding]::UTF8.GetBytes($needle)
+              $utf16 = [System.Text.Encoding]::Unicode.GetBytes($needle)
+              if ($view.IndexOf($latin1.GetString($utf8), [System.StringComparison]::Ordinal) -ge 0) {
+                throw "ERROR: $Path contains cooked-waker bytes (ASCII/UTF-8): $needle"
+              }
+              if ($view.IndexOf($latin1.GetString($utf16), [System.StringComparison]::Ordinal) -ge 0) {
+                throw "ERROR: $Path contains cooked-waker bytes (UTF-16LE): $needle"
+              }
+            }
+            Write-Host "no cooked-waker strings in $Path"
+          }
+          Assert-NoCookedWaker "target/$target/release/vjs.exe"
+          Assert-NoCookedWaker "target/$target/release/vjs-lite.exe"
+
           Copy-Item "target/$target/release/vjs.exe" "stage/vjs/vjs.exe"
           Copy-Item "LICENSE.md" "stage/vjs/LICENSE.md"
+          Copy-Item "THIRD_PARTY_NOTICES.md" "stage/vjs/THIRD_PARTY_NOTICES.md"
           Copy-Item -Recurse "dist-types/v8" "stage/vjs/types"
 
           Copy-Item "target/$target/release/vjs-lite.exe" "stage/vjs-lite/vjs-lite.exe"
           Copy-Item "LICENSE.md" "stage/vjs-lite/LICENSE.md"
+          Copy-Item "THIRD_PARTY_NOTICES.md" "stage/vjs-lite/THIRD_PARTY_NOTICES.md"
           Copy-Item -Recurse "dist-types/lite" "stage/vjs-lite/types"
 
           $has7z = $null -ne (Get-Command 7z -ErrorAction SilentlyContinue)
@@ -646,6 +774,7 @@ jobs:
 
           for dir in "${smoke_dir}/vjs" "${smoke_dir}/vjs-lite" "${smoke_dir}/zst-vjs" "${smoke_dir}/zst-vjs-lite"; do
             test -f "${dir}/LICENSE.md"
+            test -f "${dir}/THIRD_PARTY_NOTICES.md"
             test -f "${dir}/types/index.d.ts"
           done
           test -x "${vjs_bin}"
@@ -753,6 +882,7 @@ jobs:
           zstd -dc "dist/vjs-lite-${tag}-${slug}.tar.zst" | tar -xf - -C "${smoke_dir}/zst-vjs-lite"
           for d in "${smoke_dir}/vjs" "${smoke_dir}/vjs-lite" "${smoke_dir}/zst-vjs" "${smoke_dir}/zst-vjs-lite"; do
             test -f "${d}/LICENSE.md"
+            test -f "${d}/THIRD_PARTY_NOTICES.md"
             test -f "${d}/types/index.d.ts"
           done
           test -x "${smoke_dir}/vjs/vjs"
@@ -823,6 +953,9 @@ jobs:
             foreach ($dir in @("$smokeDir/vjs", "$smokeDir/vjs-lite")) {
               if (-not (Test-Path "$dir/LICENSE.md" -PathType Leaf)) {
                 throw "Missing LICENSE.md in extracted archive: $dir"
+              }
+              if (-not (Test-Path "$dir/THIRD_PARTY_NOTICES.md" -PathType Leaf)) {
+                throw "Missing THIRD_PARTY_NOTICES.md in extracted archive: $dir"
               }
               if (-not (Test-Path "$dir/types/index.d.ts" -PathType Leaf)) {
                 throw "Missing types/index.d.ts in extracted archive: $dir"

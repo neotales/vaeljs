@@ -38,6 +38,7 @@ MAX_EXTRACTED_BYTES=268435456
 VERSION=""
 BIN="vjs"
 INSTALL_DIR=""
+NOTICES_INSTALLED=0
 LIBC=""
 BIN_DIR=""
 DATA_DIR=""
@@ -84,8 +85,10 @@ Binary directory precedence (first match wins):
   2. XDG_BIN_HOME (honoured on Linux, macOS, and Windows)
   3. Platform default: ~/.local/bin (Linux/macOS),
      %LOCALAPPDATA%\Programs\bin (Windows)
-Supporting files (types/, LICENSE.md) go under
+Supporting files (types/, LICENSE.md, and THIRD_PARTY_NOTICES.md when the
+archive includes it) go under
 ${XDG_DATA_HOME:-<platform data default>}/vaeljs, never into the bin dir.
+Older release tags omit THIRD_PARTY_NOTICES.md; that absence is not an error.
 
 Options:
   -v, --version <tag>       Release tag (v0.0.0-alpha.19 or 0.0.0-alpha.19).
@@ -947,7 +950,7 @@ assert_archive_members() {
   local bin="$2"
   local list="$3"
   local entry normalized safe verbose_line size
-  local bin_count=0 license_count=0 types_count=0 entry_count=0
+  local bin_count=0 license_count=0 notices_count=0 types_count=0 entry_count=0
   local verbose_count=0 total_bytes=0
   local verbose="${list}.verbose"
   tar -tzf "${archive}" > "${list}" || return 1
@@ -991,6 +994,9 @@ assert_archive_members() {
       LICENSE.md)
         license_count=$((license_count + 1))
         ;;
+      THIRD_PARTY_NOTICES.md)
+        notices_count=$((notices_count + 1))
+        ;;
       types|types/*)
         types_count=$((types_count + 1))
         ;;
@@ -1007,6 +1013,11 @@ assert_archive_members() {
   fi
   if [[ "${bin_count}" -ne 1 || "${license_count}" -ne 1 || "${types_count}" -lt 1 ]]; then
     printf '%s\n' 'archive is missing vjs/vjs-lite, LICENSE.md, or types/' >&2
+    return 1
+  fi
+  # Optional. Tags that predate the notice file must still install.
+  if [[ "${notices_count}" -gt 1 ]]; then
+    printf '%s\n' 'archive contains more than one THIRD_PARTY_NOTICES.md' >&2
     return 1
   fi
   return 0
@@ -1065,6 +1076,9 @@ zip_name_kind() {
     LICENSE.md)
       printf '%s' 'license'
       ;;
+    THIRD_PARTY_NOTICES.md)
+      printf '%s' 'notices'
+      ;;
     types|types/*)
       printf '%s' 'types'
       ;;
@@ -1086,7 +1100,7 @@ assert_zip_members_unzip() {
   local ziplist="${list}.ziplist"
   local line mode size name kind safe
   local -a names=() types=() size_vals=() size_names=()
-  local count=0 i=0 bin_count=0 license_count=0 types_count=0 total_bytes=0
+  local count=0 i=0 bin_count=0 license_count=0 notices_count=0 types_count=0 total_bytes=0
   local size_re='^[[:space:]]*([0-9]+)[[:space:]]+[^[:space:]]+[[:space:]]+[0-9][0-9]:[0-9][0-9][[:space:]]+(.*)$'
 
   if ! unzip -Z1 "${archive}" > "${names_file}"; then
@@ -1188,6 +1202,7 @@ assert_zip_members_unzip() {
     case "${kind}" in
       bin) bin_count=$((bin_count + 1)) ;;
       license) license_count=$((license_count + 1)) ;;
+      notices) notices_count=$((notices_count + 1)) ;;
       types) types_count=$((types_count + 1)) ;;
       *)
         printf '%s\n' 'refusing archive entry' >&2
@@ -1198,6 +1213,10 @@ assert_zip_members_unzip() {
   done
   if [[ "${bin_count}" -ne 1 || "${license_count}" -ne 1 || "${types_count}" -lt 1 ]]; then
     printf '%s\n' 'archive is missing the binary, LICENSE.md, or types/' >&2
+    return 1
+  fi
+  if [[ "${notices_count}" -gt 1 ]]; then
+    printf '%s\n' 'archive contains more than one THIRD_PARTY_NOTICES.md' >&2
     return 1
   fi
   cp -- "${names_file}" "${list}"
@@ -1211,7 +1230,7 @@ assert_zip_members_tar() {
   local list="$3"
   local verbose="${list}.verbose"
   local entry safe verbose_line size kind
-  local bin_count=0 license_count=0 types_count=0 entry_count=0
+  local bin_count=0 license_count=0 notices_count=0 types_count=0 entry_count=0
   local verbose_count=0 total_bytes=0
   if ! tar -tf "${archive}" > "${list}" 2>/dev/null; then
     printf '%s\n' 'refusing archive: cannot list zip members (need unzip, or tar with zip support)' >&2
@@ -1255,6 +1274,7 @@ assert_zip_members_tar() {
     case "${kind}" in
       bin) bin_count=$((bin_count + 1)) ;;
       license) license_count=$((license_count + 1)) ;;
+      notices) notices_count=$((notices_count + 1)) ;;
       types) types_count=$((types_count + 1)) ;;
     esac
   done < "${list}"
@@ -1264,6 +1284,10 @@ assert_zip_members_tar() {
   fi
   if [[ "${bin_count}" -ne 1 || "${license_count}" -ne 1 || "${types_count}" -lt 1 ]]; then
     printf '%s\n' 'archive is missing the binary, LICENSE.md, or types/' >&2
+    return 1
+  fi
+  if [[ "${notices_count}" -gt 1 ]]; then
+    printf '%s\n' 'archive contains more than one THIRD_PARTY_NOTICES.md' >&2
     return 1
   fi
   return 0
@@ -1637,6 +1661,12 @@ install_one() {
   dest_types="${DATA_DIR}/types/${bin}"
   install_types "${extract_dir}/types" "${dest_types}" || die "failed to install types for ${bin}"
   atomic_install "${extract_dir}/LICENSE.md" "${DATA_DIR}/LICENSE.md" 0644 || die "failed to install LICENSE.md"
+  # Absent on tags that predate this file. Present copies must be regular files.
+  if [[ -e "${extract_dir}/THIRD_PARTY_NOTICES.md" || -L "${extract_dir}/THIRD_PARTY_NOTICES.md" ]]; then
+    [[ -f "${extract_dir}/THIRD_PARTY_NOTICES.md" && ! -L "${extract_dir}/THIRD_PARTY_NOTICES.md" ]] || die "THIRD_PARTY_NOTICES.md is not a regular file"
+    atomic_install "${extract_dir}/THIRD_PARTY_NOTICES.md" "${DATA_DIR}/THIRD_PARTY_NOTICES.md" 0644 || die "failed to install THIRD_PARTY_NOTICES.md"
+    NOTICES_INSTALLED=1
+  fi
 }
 
 smoke_check() {
@@ -1910,7 +1940,7 @@ print_check() {
 # Offline checks only: synthetic SHA-256 verification and archive-entry
 # traversal rejection. Runs under TMP_DIR; never touches the network.
 run_self_test() {
-  local payload sums h got stage evil_list evil_archive
+  local payload sums h got stage evil_list evil_archive kind
   payload="${TMP_DIR}/selftest-payload"
   sums="${TMP_DIR}/selftest-SHA256SUMS.txt"
   printf 'vaeljs-self-test\n' > "${payload}"
@@ -1944,6 +1974,12 @@ run_self_test() {
   tar -czf "${TMP_DIR}/selftest-good.tar.gz" -C "${stage}" vjs LICENSE.md types
   assert_archive_members "${TMP_DIR}/selftest-good.tar.gz" vjs "${TMP_DIR}/selftest-good.list" || die "self-test: rejected a valid archive"
   printf 'self-test: tar member gate accepts a valid archive\n'
+  printf 'notices\n' > "${stage}/THIRD_PARTY_NOTICES.md"
+  tar -czf "${TMP_DIR}/selftest-notices.tar.gz" -C "${stage}" vjs LICENSE.md THIRD_PARTY_NOTICES.md types
+  assert_archive_members "${TMP_DIR}/selftest-notices.tar.gz" vjs "${TMP_DIR}/selftest-notices.list" || die "self-test: rejected an archive that includes THIRD_PARTY_NOTICES.md"
+  kind=$(zip_name_kind vjs THIRD_PARTY_NOTICES.md) || die "self-test: rejected THIRD_PARTY_NOTICES.md"
+  [[ "${kind}" == "notices" ]] || die "self-test: THIRD_PARTY_NOTICES.md kind was ${kind}"
+  printf 'self-test: THIRD_PARTY_NOTICES.md is optional and accepted\n'
   if command -v python3 >/dev/null 2>&1; then
     evil_archive="${TMP_DIR}/selftest-evil.tar.gz"
     python3 - "${evil_archive}" <<'PY'
@@ -2053,6 +2089,9 @@ main() {
     smoke_check "${BIN}"
   fi
   printf 'license: %s\n' "${DATA_DIR}/LICENSE.md"
+  if [[ "${NOTICES_INSTALLED}" -eq 1 ]]; then
+    printf 'notices: %s\n' "${DATA_DIR}/THIRD_PARTY_NOTICES.md"
+  fi
   print_path_hint
 }
 

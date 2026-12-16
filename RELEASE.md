@@ -350,7 +350,9 @@ Installers honour the shared XDG user bin location (no per-app `~/.vael/bin`):
 `VAEL_INSTALL_DIR`/`--install-dir` (binary directly into that directory) >
 `XDG_BIN_HOME` (Linux, macOS, Windows) > platform default (`~/.local/bin`, or
 `%LOCALAPPDATA%\Programs\bin` on Windows). Supporting files (`types/`,
-`LICENSE.md`) go under `${XDG_DATA_HOME:-<platform data default>}/vaeljs`.
+`LICENSE.md`, and `THIRD_PARTY_NOTICES.md` when the release archive includes
+it) go under `${XDG_DATA_HOME:-<platform data default>}/vaeljs`. Older tags
+omit `THIRD_PARTY_NOTICES.md`; the installers skip it instead of failing.
 Linux installers auto-detect glibc vs musl (`ldd` / `/lib/ld-musl-*.so.1`);
 `--libc`/`VAEL_LIBC` (PS: `-Libc`) overrides. Pinning a tag
 `<= v0.0.0-alpha.18` on glibc falls back to the legacy glibc-only
