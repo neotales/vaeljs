@@ -1350,7 +1350,15 @@ impl SharedEnvStore {
     /// `vael:config`) that need the isolated environment.
     #[cfg_attr(
         not(any(
-            feature = "vael-config",
+            all(
+                feature = "vael-config",
+                any(
+                    feature = "vael-env",
+                    feature = "node-compat",
+                    feature = "vael-ansi",
+                    feature = "vael-fmt"
+                )
+            ),
             all(feature = "vael-env", feature = "node-compat")
         )),
         allow(dead_code)
