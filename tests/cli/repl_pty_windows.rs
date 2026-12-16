@@ -202,8 +202,8 @@ impl Drop for AttrList {
 }
 
 struct PtySession {
-    hpc: OwnedPseudoConsole,
-    input_write: OwnedHandle,
+    hpc: Option<OwnedPseudoConsole>,
+    input_write: Option<OwnedHandle>,
     process: OwnedHandle,
     output: Arc<Mutex<Vec<u8>>>,
     reader: Option<JoinHandle<()>>,
@@ -371,8 +371,8 @@ impl PtySession {
         });
 
         Self {
-            hpc,
-            input_write,
+            hpc: Some(hpc),
+            input_write: Some(input_write),
             process,
             output,
             reader: Some(reader),
@@ -391,7 +391,10 @@ impl PtySession {
             let mut written = 0u32;
             let ok = unsafe {
                 WriteFile(
-                    self.input_write.get(),
+                    self.input_write
+                        .as_ref()
+                        .expect("input pipe is open")
+                        .get(),
                     bytes[offset..].as_ptr(),
                     (bytes.len() - offset) as u32,
                     &mut written,
@@ -461,7 +464,9 @@ impl PtySession {
             X: columns as i16,
             Y: rows as i16,
         };
-        let hr = unsafe { ResizePseudoConsole(self.hpc.get(), size) };
+        let hr = unsafe {
+            ResizePseudoConsole(self.hpc.as_ref().expect("pseudoconsole is open").get(), size)
+        };
         assert!(hr >= 0, "ResizePseudoConsole failed: {hr:#x}");
     }
 
@@ -478,6 +483,11 @@ impl Drop for PtySession {
                 WaitForSingleObject(self.process.get(), 5_000);
             }
         }
+        // Tear down the pseudoconsole and input pipe before joining the output
+        // reader: ClosePseudoConsole closes the ConPTY output pipe so the
+        // blocking ReadFile observes EOF instead of deadlocking the join.
+        let _ = self.hpc.take();
+        let _ = self.input_write.take();
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }

@@ -113,7 +113,8 @@ pub struct HistoryStore {
     entries: Vec<String>,
     entry_lens: Vec<usize>,
     entry_total: usize,
-    dirty: Vec<String>,
+    dirty: Vec<(String, usize)>,
+    dirty_bytes: usize,
     resolved: ResolvedHistory,
     persistence_enabled: bool,
     warning: Option<String>,
@@ -129,6 +130,7 @@ impl HistoryStore {
             entry_lens: Vec::new(),
             entry_total: 0,
             dirty: Vec::new(),
+            dirty_bytes: 0,
             resolved,
             persistence_enabled: false,
             warning: None,
@@ -256,12 +258,25 @@ impl HistoryStore {
         let encoded_len = encoded.len() + 1;
         self.push_entry(source.to_owned(), encoded_len);
         if self.persistence_enabled {
-            if self.dirty.iter().any(|existing| existing == source) {
-                self.dirty.retain(|existing| existing != source);
+            let mut removed = 0usize;
+            if self.dirty.iter().any(|(existing, _)| existing == source) {
+                self.dirty.retain(|(existing, length)| {
+                    if existing == source {
+                        removed = removed.saturating_add(*length);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                self.dirty_bytes = self.dirty_bytes.saturating_sub(removed);
             }
-            self.dirty.push(source.to_owned());
-            while self.dirty.len() > HISTORY_MAX_ENTRIES {
-                self.dirty.remove(0);
+            self.dirty.push((source.to_owned(), encoded_len));
+            self.dirty_bytes = self.dirty_bytes.saturating_add(encoded_len);
+            while self.dirty.len() > HISTORY_MAX_ENTRIES
+                || (self.dirty_bytes > HISTORY_MAX_BYTES && self.dirty.len() > 1)
+            {
+                let (_, old_len) = self.dirty.remove(0);
+                self.dirty_bytes = self.dirty_bytes.saturating_sub(old_len);
             }
             self.try_persist();
         }
@@ -323,6 +338,7 @@ impl HistoryStore {
         match self.write_merged(&path) {
             Ok(()) => {
                 self.dirty.clear();
+                self.dirty_bytes = 0;
             }
             Err(LoadError::Busy) => {
                 // Retained in the bounded dirty queue for the next submission.
@@ -389,7 +405,7 @@ impl HistoryStore {
         for entry in current {
             merged.push(entry)?;
         }
-        for entry in &self.dirty {
+        for (entry, _) in &self.dirty {
             merged.push(entry.clone())?;
         }
         let bytes = merged.render()?;
@@ -780,6 +796,30 @@ mod tests {
                 Path::new("/work"),
             ),
             ResolvedHistory::Explicit(PathBuf::from("/work/explicit.txt"))
+        );
+    }
+
+    #[test]
+    fn dirty_history_queue_is_capped_by_count_and_bytes() {
+        let env = DirEnv::mock(DirPlatform::Linux);
+        let mut store = HistoryStore::open(&env, &HistoryChoice::Disabled, Path::new("/work"));
+        // Disabled resolution makes persistence a no-op that keeps dirty entries.
+        store.persistence_enabled = true;
+        for index in 0..(HISTORY_MAX_ENTRIES + 5) {
+            store.record(&format!("line {index}"));
+        }
+        assert_eq!(store.dirty.len(), HISTORY_MAX_ENTRIES);
+        assert!(store.dirty_bytes <= HISTORY_MAX_BYTES);
+
+        let chunk = "a".repeat(32 * 1024);
+        for index in 0..64 {
+            store.record(&format!("{index}{chunk}"));
+        }
+        assert!(store.dirty.len() <= HISTORY_MAX_ENTRIES);
+        assert!(store.dirty_bytes <= HISTORY_MAX_BYTES);
+        assert_eq!(
+            store.dirty.iter().map(|(_, length)| *length).sum::<usize>(),
+            store.dirty_bytes
         );
     }
 

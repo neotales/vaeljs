@@ -252,8 +252,9 @@ pub(crate) fn load_source_file(cwd: &Path, raw_path: &Path) -> LoadOutcome {
         Ok(text) => text,
         Err(_) => return fail(format!("{REPL_LOAD}: file is not valid UTF-8: {display}")),
     };
-    while source.starts_with('\u{feff}') {
-        source.drain(..3);
+    let bom_len = source.len() - source.trim_start_matches('\u{feff}').len();
+    if bom_len > 0 {
+        source.drain(..bom_len);
     }
     if source.starts_with("#!") {
         match source.find('\n') {
@@ -546,6 +547,18 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn load_strips_all_leading_boms_linearly() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("bom.vts");
+        let source = format!("{}1 + 2\n", "\u{feff}".repeat(16));
+        fs::write(&path, source).expect("write source");
+        match load_source_file(dir.path(), Path::new("bom.vts")) {
+            LoadOutcome::Loaded(loaded) => assert_eq!(loaded.source, "1 + 2\n"),
+            LoadOutcome::Error(message) => panic!("unexpected load error: {message}"),
+        }
     }
 
     #[test]

@@ -1497,6 +1497,60 @@ mod tests {
     }
 
     #[test]
+    fn poisoned_descriptors_split_huge_indexed_and_bigint_are_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let mut session = Runtime::new().unwrap().into_repl().unwrap();
+        let _ = value_text(
+            &mut session,
+            base,
+            "globalThis.__hits = 0; Object.defineProperty(Object.prototype, \"get\", { get() { globalThis.__hits++; }, configurable: true }); Object.defineProperty(Object.prototype, \"set\", { get() { globalThis.__hits++; }, configurable: true }); String.prototype[Symbol.split] = function () { globalThis.__hits++; return []; };",
+        );
+        let _ = value_text(
+            &mut session,
+            base,
+            "const nested = { child: { alpha: 1 } };",
+        );
+        let names = session
+            .complete(&parse_completion_context("nested.child.al", 15).unwrap())
+            .unwrap();
+        assert!(names.contains(&"alpha".to_string()), "{names:?}");
+        let commands = session
+            .complete(&parse_completion_context(".he", 3).unwrap())
+            .unwrap();
+        assert_eq!(commands, vec!["help".to_string()]);
+        let rendered = value_text(&mut session, base, "nested");
+        assert!(rendered.contains("child"), "{rendered}");
+        assert_eq!(value_text(&mut session, base, "globalThis.__hits"), "0");
+
+        let _ = value_text(
+            &mut session,
+            base,
+            "const huge = new Uint8Array(1_000_000);",
+        );
+        let started = std::time::Instant::now();
+        let methods = session
+            .complete(&parse_completion_context("huge.set", 8).unwrap())
+            .unwrap();
+        assert!(methods.iter().any(|name| name == "set"), "{methods:?}");
+        let typed = value_text(&mut session, base, "huge");
+        assert!(typed.len() < 64 * 1024, "len={}", typed.len());
+        assert!(typed.contains("Uint8Array"), "{typed}");
+        assert_eq!(
+            value_text(&mut session, base, "1n << 20000n"),
+            "[BigInt (oversized)]"
+        );
+        let symbol = value_text(&mut session, base, "Symbol(\"x\".repeat(10000))");
+        assert!(symbol.len() < 512, "len={}", symbol.len());
+        assert!(symbol.starts_with("Symbol("), "{symbol}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "bounded discovery took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
     fn callable_then_export_cannot_spoof_import_namespace() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();

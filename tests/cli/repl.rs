@@ -717,6 +717,34 @@ hits
 }
 
 #[test]
+fn poisoned_prototypes_huge_indexed_values_and_bigints_stay_bounded() {
+    let dir = project();
+    let output = run_repl(
+        &dir,
+        &[],
+        "\
+globalThis.hits = 0;
+Object.defineProperty(Object.prototype, \"get\", { get() { globalThis.hits++; }, configurable: true });
+Object.defineProperty(Object.prototype, \"set\", { get() { globalThis.hits++; }, configurable: true });
+String.prototype[Symbol.split] = function () { globalThis.hits++; return []; };
+({ visible: 1, nested: { alpha: 2 } })
+new Uint8Array(1000000)
+1n << 20000n
+Symbol(\"x\".repeat(10000))
+hits
+.exit
+",
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", err(&output));
+    let stdout = out(&output);
+    assert!(stdout.contains("visible"), "{stdout}");
+    assert!(stdout.contains("Uint8Array"), "{stdout}");
+    assert!(stdout.contains("[BigInt (oversized)]"), "{stdout}");
+    assert!(stdout.lines().any(|line| line == "0"), "{stdout}");
+    assert_eq!(err(&output), "");
+}
+
+#[test]
 fn diagnostics_escape_control_and_bidi_characters() {
     let dir = project();
     let output = run_repl(

@@ -18,7 +18,6 @@ function installVaelRepl(host) {
     const strIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
     const strCharCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
     const strCodePointAt = Function.prototype.call.bind(String.prototype.codePointAt);
-    const strSplit = Function.prototype.call.bind(String.prototype.split);
     const numberToString = Function.prototype.call.bind(Number.prototype.toString);
     const reflectApply = Reflect.apply;
     const isArray = Array.isArray;
@@ -32,11 +31,18 @@ function installVaelRepl(host) {
     const mathTrunc = Math.trunc;
     const mathMin = Math.min;
     const isExtensible = Object.isExtensible;
+    function ownDescriptorField(desc, field) {
+        if (desc === null || desc === undefined) return undefined;
+        const inner = safeOwnDesc(desc, field);
+        if (inner === undefined || !hasOwn(inner, "value")) return undefined;
+        return inner.value;
+    }
     const captureGetter = function (proto, name) {
         try {
             const desc = getOwnPropertyDescriptor(proto, name);
-            if (desc != null && typeof desc.get === "function") {
-                return desc.get;
+            const getter = ownDescriptorField(desc, "get");
+            if (typeof getter === "function") {
+                return getter;
             }
         } catch (_err) {
             // Optional engine intrinsic unavailable.
@@ -51,8 +57,8 @@ function installVaelRepl(host) {
     const regexpUnicodeGet = captureGetter(RegExp.prototype, "unicode");
     const regexpStickyGet = captureGetter(RegExp.prototype, "sticky");
     const regexpHasIndicesGet = captureGetter(RegExp.prototype, "hasIndices");
-    const mapSizeGet = getOwnPropertyDescriptor(Map.prototype, "size").get;
-    const setSizeGet = getOwnPropertyDescriptor(Set.prototype, "size").get;
+    const mapSizeGet = captureGetter(Map.prototype, "size");
+    const setSizeGet = captureGetter(Set.prototype, "size");
     const mapEntriesMethod = Function.prototype.call.bind(Map.prototype.entries);
     const setValuesMethod = Function.prototype.call.bind(Set.prototype.values);
     const mapIteratorNext = getPrototypeOf(new Map().entries()).next;
@@ -63,6 +69,16 @@ function installVaelRepl(host) {
             typeof ArrayBuffer.isView === "function"
         ? ArrayBuffer.isView
         : null;
+    const typedArrayPrototype = typeof Uint8Array === "function"
+        ? getPrototypeOf(Uint8Array.prototype)
+        : null;
+    const typedArrayLengthGet = captureGetter(typedArrayPrototype, "length");
+    const typedArrayByteLengthGet = captureGetter(typedArrayPrototype, "byteLength");
+    const stringValueOfRaw = String.prototype.valueOf;
+    const symbolDescriptionGet = typeof Symbol === "function"
+        ? captureGetter(Symbol.prototype, "description")
+        : null;
+    const BIGINT_MAGNITUDE_LIMIT = 1n << 4096n;
 
     const hostIsProxy = typeof host.isProxy === "function" ? host.isProxy : function () { return false; };
     const hostIsPromise = typeof host.isPromise === "function" ? host.isPromise : function () { return false; };
@@ -313,6 +329,7 @@ function installVaelRepl(host) {
 
     function listPush(list, value) {
         defineProperty(list, numberToString(list.length), {
+            __proto__: null,
             value: value,
             writable: true,
             enumerable: true,
@@ -326,6 +343,7 @@ function installVaelRepl(host) {
         setPrototypeOf(result, null);
         for (let i = 0; i < list.length; i += 1) {
             defineProperty(result, numberToString(i), {
+                __proto__: null,
                 value: list[i],
                 writable: true,
                 enumerable: true,
@@ -355,7 +373,9 @@ function installVaelRepl(host) {
         if (t === "string") {
             return "[String]";
         }
-        if (t === "number" || t === "bigint" || t === "boolean") {
+        if (t === "bigint") return formatBigIntSafe(value);
+        if (t === "symbol") return formatSymbolSafe(value);
+        if (t === "number" || t === "boolean") {
             try {
                 return NativeString(value);
             } catch (_err) {
@@ -500,6 +520,29 @@ function installVaelRepl(host) {
         }
     }
 
+    function isTypedArrayValue(value) {
+        if (arrayBufferIsView === null || value === null || typeof value !== "object") {
+            return false;
+        }
+        let view = false;
+        try {
+            view = arrayBufferIsView(value);
+        } catch (_err) {
+            return false;
+        }
+        if (!view) return false;
+        return isBrand(typedArrayByteLengthGet, value);
+    }
+
+    function boxedStringValue(value) {
+        if (value === null || typeof value !== "object") return undefined;
+        try {
+            return reflectApply(stringValueOfRaw, value, []);
+        } catch (_err) {
+            return undefined;
+        }
+    }
+
     function quoteStringSafe(value, limit) {
         let clipped = value;
         let abbreviated = false;
@@ -558,9 +601,35 @@ function installVaelRepl(host) {
         return numberToString(value);
     }
 
+    function formatBigIntSafe(value) {
+        if (value > BIGINT_MAGNITUDE_LIMIT || value < -BIGINT_MAGNITUDE_LIMIT) {
+            return "[BigInt (oversized)]";
+        }
+        try {
+            return NativeString(value) + "n";
+        } catch (_err) {
+            return "[BigInt]";
+        }
+    }
+
+    function formatSymbolSafe(value) {
+        let description;
+        if (symbolDescriptionGet !== null) {
+            description = callGetterSafe(symbolDescriptionGet, value);
+        }
+        if (typeof description !== "string") {
+            return "Symbol()";
+        }
+        let text = description;
+        if (text.length > 128) {
+            text = strSlice(text, 0, 128) + "...";
+        }
+        return "Symbol(" + text + ")";
+    }
+
     function formatKeySafe(key) {
         if (typeof key === "symbol") {
-            return "[" + NativeString(key) + "]";
+            return "[" + formatSymbolSafe(key) + "]";
         }
         const text = NativeString(key);
         if (text.length > 256) {
@@ -606,12 +675,7 @@ function installVaelRepl(host) {
         }
     }
 
-    function renderArraySafe(value, remainingDepth, level, state, ancestors, opts) {
-        const lengthDesc = safeOwnDesc(value, "length");
-        const length = readOwnData(lengthDesc, 0);
-        if (typeof length !== "number" || length < 0 || length !== length) {
-            return emitBudget(state, "[Array]");
-        }
+    function renderIndexedSafe(value, length, remainingDepth, level, state, ancestors, opts) {
         const capped = mathTrunc(length);
         if (capped === 0) return emitBudget(state, "[]");
         const limit = opts.iterableLimit;
@@ -637,15 +701,17 @@ function installVaelRepl(host) {
             }
             if (!first) out += emitBudget(state, ", ");
             first = false;
-            let rendered;
             if (!hasOwn(desc, "value")) {
-                if (desc.get && desc.set) rendered = "[Getter/Setter]";
-                else if (desc.get) rendered = "[Getter]";
+                const getter = ownDescriptorField(desc, "get");
+                const setter = ownDescriptorField(desc, "set");
+                let rendered;
+                if (getter && setter) rendered = "[Getter/Setter]";
+                else if (getter) rendered = "[Getter]";
                 else rendered = "[Setter]";
                 out += emitBudget(state, rendered);
             } else {
                 out += renderSafe(
-                    desc.value,
+                    readOwnData(desc, undefined),
                     remainingDepth - 1,
                     level + 1,
                     state,
@@ -666,6 +732,15 @@ function installVaelRepl(host) {
         }
         out += emitBudget(state, " ]");
         return out;
+    }
+
+    function renderArraySafe(value, remainingDepth, level, state, ancestors, opts) {
+        const lengthDesc = safeOwnDesc(value, "length");
+        const length = readOwnData(lengthDesc, 0);
+        if (typeof length !== "number" || length < 0 || length !== length) {
+            return emitBudget(state, "[Array]");
+        }
+        return renderIndexedSafe(value, length, remainingDepth, level, state, ancestors, opts);
     }
 
     function iterateCollectionSafe(nextFn, iterator, state, limit, renderItem) {
@@ -706,9 +781,9 @@ function installVaelRepl(host) {
         if (value === null) return emitBudget(state, "null");
         if (t === "string") return emitBudget(state, quoteStringSafe(value, opts.strAbbreviateSize));
         if (t === "number") return emitBudget(state, formatNumberSafe(value));
-        if (t === "bigint") return emitBudget(state, NativeString(value) + "n");
+        if (t === "bigint") return emitBudget(state, formatBigIntSafe(value));
         if (t === "boolean") return emitBudget(state, value ? "true" : "false");
-        if (t === "symbol") return emitBudget(state, NativeString(value));
+        if (t === "symbol") return emitBudget(state, formatSymbolSafe(value));
         if (t === "function") {
             if (hostIsProxy(value)) return emitBudget(state, "[Proxy]");
             const name = safeOwnDataString(value, "name", 128);
@@ -822,6 +897,24 @@ function installVaelRepl(host) {
             if (isArray(value)) {
                 return renderArraySafe(value, remainingDepth, level, state, ancestors, opts);
             }
+            if (isTypedArrayValue(value)) {
+                const total = callGetterSafe(typedArrayLengthGet, value);
+                const length = typeof total === "number" && total >= 0 ? total : 0;
+                const ctor = safeConstructorName(value);
+                const prefix = (ctor !== "" ? ctor : "TypedArray") + "(" + length + ") ";
+                let out = emitBudget(state, prefix);
+                if (state.remaining <= 0) return out;
+                out += renderIndexedSafe(
+                    value,
+                    length,
+                    remainingDepth,
+                    level,
+                    state,
+                    ancestors,
+                    opts,
+                );
+                return out;
+            }
             if (arrayBufferIsView !== null) {
                 let view = false;
                 try {
@@ -830,6 +923,10 @@ function installVaelRepl(host) {
                     view = false;
                 }
                 if (view) return emitBudget(state, "[TypedArray]");
+            }
+            const boxedText = boxedStringValue(value);
+            if (boxedText !== undefined) {
+                return emitBudget(state, quoteStringSafe(boxedText, opts.strAbbreviateSize));
             }
             let keys;
             try {
@@ -854,7 +951,9 @@ function installVaelRepl(host) {
                 const key = keys[i];
                 if (typeof key !== "string") continue;
                 const desc = safeOwnDesc(value, key);
-                if (desc === undefined || desc.enumerable !== true) continue;
+                if (desc === undefined || ownDescriptorField(desc, "enumerable") !== true) {
+                    continue;
+                }
                 if (count >= opts.iterableLimit) {
                     truncatedKeys = true;
                     break;
@@ -864,12 +963,14 @@ function installVaelRepl(host) {
                 out += emitBudget(state, formatKeySafe(key));
                 out += emitBudget(state, ": ");
                 if (!hasOwn(desc, "value")) {
-                    if (desc.get && desc.set) out += emitBudget(state, "[Getter/Setter]");
-                    else if (desc.get) out += emitBudget(state, "[Getter]");
+                    const getter = ownDescriptorField(desc, "get");
+                    const setter = ownDescriptorField(desc, "set");
+                    if (getter && setter) out += emitBudget(state, "[Getter/Setter]");
+                    else if (getter) out += emitBudget(state, "[Getter]");
                     else out += emitBudget(state, "[Setter]");
                 } else {
                     out += renderSafe(
-                        desc.value,
+                        readOwnData(desc, undefined),
                         remainingDepth - 1,
                         level + 1,
                         state,
@@ -957,7 +1058,7 @@ function installVaelRepl(host) {
         if (slot == null || !slot.automatic) return;
         const desc = getOwnPropertyDescriptor(E, name);
         if (desc == null) return;
-        if (!hasOwn(desc, "get") || desc.configurable !== true) return;
+        if (!hasOwn(desc, "get") || ownDescriptorField(desc, "configurable") !== true) return;
         slot.value = value;
     }
 
@@ -1363,7 +1464,7 @@ function installVaelRepl(host) {
             }
             if (desc != null) {
                 if (!hasOwn(desc, "value")) return ACCESSOR_STOP;
-                return desc.value;
+                return readOwnData(desc, undefined);
             }
             if (prototypeHops >= 4) return undefined;
             let proto;
@@ -1403,9 +1504,10 @@ function installVaelRepl(host) {
         if (desc != null) {
             if (cellCompletable[root] !== true) return PROXY_STOP;
             try {
-                if (hasOwn(desc, "value")) return desc.value;
-                if (typeof desc.get === "function") {
-                    return reflectApply(desc.get, E, []);
+                if (hasOwn(desc, "value")) return readOwnData(desc, undefined);
+                const getter = ownDescriptorField(desc, "get");
+                if (typeof getter === "function") {
+                    return reflectApply(getter, E, []);
                 }
             } catch (_err) {
                 return PROXY_STOP;
@@ -1420,7 +1522,18 @@ function installVaelRepl(host) {
         }
         if (globalDesc == null) return undefined;
         if (!hasOwn(globalDesc, "value")) return ACCESSOR_STOP;
-        return globalDesc.value;
+        return readOwnData(globalDesc, undefined);
+    }
+
+    function hasUnboundedOwnKeys(value) {
+        if (isTypedArrayValue(value)) return true;
+        if (boxedStringValue(value) !== undefined) return true;
+        if (isArray(value)) {
+            const lengthDesc = safeOwnDesc(value, "length");
+            const length = readOwnData(lengthDesc, 0);
+            if (typeof length !== "number" || length > 4096) return true;
+        }
+        return false;
     }
 
     function enumeratePropertyNames(receiver, prefix) {
@@ -1428,38 +1541,33 @@ function installVaelRepl(host) {
         if (!isSafeReceiver(current)) return toResultArray(createList());
         if (typeof current === "string") return toResultArray(createList());
         if (hostIsProxy(current)) return toResultArray(createList());
-        if (isArray(current)) {
-            const lengthDesc = safeOwnDesc(current, "length");
-            const length = readOwnData(lengthDesc, 0);
-            if (typeof length !== "number" || length > 4096) {
-                return toResultArray(createList());
-            }
-        }
         const candidates = createList();
         const seenKeys = create(null);
         const seenProtos = createList();
         let prototypeHops = 0;
         while (current !== null && current !== undefined) {
             if (hostIsProxy(current)) return toResultArray(createList());
-            let keys;
-            try {
-                keys = getOwnPropertyNames(current);
-            } catch (_err) {
-                return toResultArray(createList());
-            }
-            const limit = keys.length > MAX_COMPLETION_KEYS ? MAX_COMPLETION_KEYS : keys.length;
-            for (let i = 0; i < limit; i += 1) {
-                const key = keys[i];
-                if (typeof key !== "string") continue;
-                if (key.length === 0 || key.length > 256) continue;
-                if (!utf8LengthAtMost(key, 256)) continue;
-                if (isIndexKey(key)) continue;
-                if (!isIdentifierName(key)) continue;
-                if (seenKeys[key] === true) continue;
-                seenKeys[key] = true;
-                if (prefix.length > 0 && !strStartsWith(key, prefix)) continue;
-                listPush(candidates, key);
-                if (candidates.length >= MAX_COMPLETION_SCAN) break;
+            if (!hasUnboundedOwnKeys(current)) {
+                let keys;
+                try {
+                    keys = getOwnPropertyNames(current);
+                } catch (_err) {
+                    return toResultArray(createList());
+                }
+                const limit = keys.length > MAX_COMPLETION_KEYS ? MAX_COMPLETION_KEYS : keys.length;
+                for (let i = 0; i < limit; i += 1) {
+                    const key = keys[i];
+                    if (typeof key !== "string") continue;
+                    if (key.length === 0 || key.length > 256) continue;
+                    if (!utf8LengthAtMost(key, 256)) continue;
+                    if (isIndexKey(key)) continue;
+                    if (!isIdentifierName(key)) continue;
+                    if (seenKeys[key] === true) continue;
+                    seenKeys[key] = true;
+                    if (prefix.length > 0 && !strStartsWith(key, prefix)) continue;
+                    listPush(candidates, key);
+                    if (candidates.length >= MAX_COMPLETION_SCAN) break;
+                }
             }
             if (prototypeHops >= 4) break;
             let proto;
@@ -1486,8 +1594,20 @@ function installVaelRepl(host) {
     }
 
     function splitSegments(segmentsJoined) {
-        if (typeof segmentsJoined !== "string" || segmentsJoined.length === 0) return [];
-        const parts = strSplit(segmentsJoined, "\u0000");
+        if (typeof segmentsJoined !== "string" || segmentsJoined.length === 0) {
+            return createList();
+        }
+        const parts = createList();
+        let start = 0;
+        for (;;) {
+            const next = strIndexOf(segmentsJoined, "\u0000", start);
+            if (next < 0) {
+                listPush(parts, strSlice(segmentsJoined, start));
+                break;
+            }
+            listPush(parts, strSlice(segmentsJoined, start, next));
+            start = next + 1;
+        }
         return parts;
     }
 

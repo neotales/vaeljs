@@ -54,6 +54,7 @@ use super::probe::Complete;
 use crate::cjs_exports::js_string_literal;
 
 const MAX_REWRITE_DEPTH: usize = 256;
+const REPL_MAX_SCRATCH_BYTES: usize = REPL_MAX_GENERATED_BYTES * 4;
 
 #[derive(Clone, Debug)]
 struct Edit {
@@ -67,7 +68,8 @@ struct ImportTarget {
     member_expr: String,
 }
 
-/// Incremental byte budget for generated source and intermediate rewrites.
+/// Incremental byte budget for intermediate rewrites, separate from the final
+/// generated-output byte limit enforced on the assembled turn source.
 struct GeneratedBudget {
     used: usize,
     limit: usize,
@@ -77,7 +79,7 @@ impl GeneratedBudget {
     fn new() -> Self {
         Self {
             used: 0,
-            limit: REPL_MAX_GENERATED_BYTES,
+            limit: REPL_MAX_SCRATCH_BYTES,
         }
     }
 
@@ -542,9 +544,12 @@ impl Visit for UnsupportedScanner {
         node.visit_children_with(self);
     }
 
-    fn visit_return_stmt(&mut self, _node: &deno_ast::swc::ast::ReturnStmt) {
+    fn visit_return_stmt(&mut self, node: &deno_ast::swc::ast::ReturnStmt) {
         // A top-level return is rejected by the parser as a module early
-        // error; nested returns are ordinary function returns.
+        // error; nested return arguments still need scanning for direct eval.
+        if let Some(arg) = &node.arg {
+            arg.visit_with(self);
+        }
     }
 }
 

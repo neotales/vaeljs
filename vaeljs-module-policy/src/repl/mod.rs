@@ -756,4 +756,46 @@ mod tests {
         assert_eq!(planner.accept(&plan).unwrap_err().code, REPL_STALE_PLAN);
         planner.accept(&second).expect("second accept");
     }
+
+    #[test]
+    fn large_valid_source_plans_with_independent_scratch_budget() {
+        let mut planner = TurnPlanner::new(1);
+        let origin = Origin::new("/tmp/[repl-1-0].vjs", SyntaxMode::JavaScript, "/tmp");
+        let Probe::Ready(first) = planner.prepare("const x = 1;", origin.clone()) else {
+            panic!("expected first plan");
+        };
+        planner.accept(&first).expect("accept first");
+        planner
+            .commit_bindings(first.new_bindings())
+            .expect("commit first binding");
+
+        let mut source = String::new();
+        let row = "x;".repeat(100);
+        for _ in 0..80 {
+            source.push_str(&row);
+            source.push('\n');
+        }
+        source.push('"');
+        source.push_str(&"a".repeat(178 * 1024));
+        source.push_str("\";\n");
+        assert!(source.len() > 190 * 1024);
+        assert!(source.len() <= REPL_MAX_SOURCE_BYTES);
+
+        let Probe::Ready(plan) = planner.prepare(&source, origin) else {
+            panic!("expected large valid source to plan");
+        };
+        assert!(plan.generated_source().len() <= REPL_MAX_GENERATED_BYTES);
+    }
+
+    #[test]
+    fn direct_eval_in_return_argument_is_unsupported() {
+        let mut planner = TurnPlanner::new(1);
+        let origin = Origin::new("/tmp/[repl-1-0].vts", SyntaxMode::TypeScript, "/tmp");
+        let Probe::Invalid(diagnostic) =
+            planner.prepare("function f() { return eval(\"1\"); }", origin)
+        else {
+            panic!("expected direct eval in return to be rejected");
+        };
+        assert_eq!(diagnostic.code, REPL_UNSUPPORTED);
+    }
 }

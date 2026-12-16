@@ -558,6 +558,38 @@ fn pty_completion_does_not_trigger_poisoned_array_setters() {
     session.send_str("globalThis.poisonHits\r");
     session.expect(b"\r\n0\r\n", Duration::from_secs(10));
     session.expect_prompt();
+
+    // Poisoned descriptor and split prototypes must stay inert for nested
+    // property completion and implicit object display.
+    session.send_str(
+        "void Object.defineProperty(Object.prototype, \"get\", { get() { globalThis.poisonHits++; }, configurable: true })\r",
+    );
+    session.expect(b"\r\nundefined\r\n", Duration::from_secs(10));
+    session.expect_prompt();
+    session.send_str(
+        "void Object.defineProperty(Object.prototype, \"set\", { get() { globalThis.poisonHits++; }, configurable: true })\r",
+    );
+    session.expect(b"\r\nundefined\r\n", Duration::from_secs(10));
+    session.expect_prompt();
+    session.send_str(
+        "void (String.prototype[Symbol.split] = function () { globalThis.poisonHits++; return []; })\r",
+    );
+    session.expect(b"\r\nundefined\r\n", Duration::from_secs(10));
+    session.expect_prompt();
+    session.send_str("const nested = { child: { alpha: 1 } }\r");
+    session.expect(b"\r\nundefined\r\n", Duration::from_secs(10));
+    session.expect_prompt();
+    session.send_str("nested.child.al\t");
+    session.expect(b"nested.child.alpha", Duration::from_secs(10));
+    session.send(&[0x03]);
+    session.expect(b"^C\r\n", Duration::from_secs(10));
+    session.expect_prompt();
+    session.send_str("nested\r");
+    session.expect(b"alpha", Duration::from_secs(10));
+    session.expect_prompt();
+    session.send_str("globalThis.poisonHits\r");
+    session.expect(b"\r\n0\r\n", Duration::from_secs(10));
+    session.expect_prompt();
     session.send_str(".exit\r");
     let status = session.wait_exit(Duration::from_secs(10));
     assert_eq!(status.code(), Some(0), "{}", session.transcript_text());
