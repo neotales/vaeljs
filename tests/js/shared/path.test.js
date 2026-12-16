@@ -338,3 +338,24 @@ test("vael:path validates arguments, error codes, cwd dialects, and resists intr
         Map.prototype.get = originalMapGet;
     }
 });
+
+test("win32 normalize and join cannot turn a relative path into a drive-qualified one", () => {
+    assert.strictEquals(win32.normalize("a/../C:/Windows"), ".\\C:\\Windows");
+    assert.strictEquals(
+        win32.normalize("uploads\\..\\C:\\Windows\\System32\\evil.exe"),
+        ".\\C:\\Windows\\System32\\evil.exe",
+    );
+    assert.strictEquals(
+        win32.join("uploads", "..", "C:\\Windows\\System32\\evil.exe"),
+        ".\\C:\\Windows\\System32\\evil.exe",
+    );
+    assert.strictEquals(
+        win32.isAbsolute(win32.join("uploads", "..", "C:\\Windows\\System32\\evil.exe")),
+        false,
+    );
+    assert.strictEquals(win32.normalize("a\\b:"), ".\\a\\b:");
+    assert.strictEquals(win32.normalize("a\\b:/x"), ".\\a\\b:\\x");
+    // Drive-qualified inputs remain unchanged.
+    assert.strictEquals(win32.normalize("C:/Windows"), "C:\\Windows");
+    assert.strictEquals(win32.normalize("C:"), "C:.");
+});

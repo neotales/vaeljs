@@ -304,3 +304,21 @@ fn command_words_handles_escaped_quotes_and_backslashes_and_validates_bounds() {
         EnvErrorCode::InvalidOption
     );
 }
+
+#[test]
+fn deeply_nested_expansion_returns_syntax_error_instead_of_overflowing_stack() {
+    let nested = format!("{}x{}", "${A:-".repeat(1800), "}".repeat(1800));
+    let mut opts = ExpandOptions::with_get(|_| None);
+    let err = expand(&nested, &mut opts).expect_err("deep nesting must fail cleanly");
+    assert_eq!(err.code(), EnvErrorCode::Syntax);
+
+    // A shallow nesting level remains accepted.
+    let mut opts = ExpandOptions::with_get(|name| {
+        if name == "B" {
+            Some("fallback".to_owned())
+        } else {
+            None
+        }
+    });
+    assert_eq!(expand("${A:-${B}}", &mut opts).unwrap(), "fallback");
+}

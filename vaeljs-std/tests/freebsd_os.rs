@@ -36,6 +36,22 @@ fn freebsd_jails_json_parser_and_validation() {
 }
 
 #[test]
+fn freebsd_jails_json_parser_large_string_is_linear_time() {
+    let long = "a".repeat(512 * 1024);
+    let fixture =
+        format!(r#"{{"jail-information":{{"jail":[{{"jid":1,"name":"web","path":"{long}"}}]}}}}"#);
+    let started = std::time::Instant::now();
+    let parsed = jails::parse_jls_json(&fixture).expect("large string parses");
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].path.as_deref(), Some(long.as_str()));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "large JSON string took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
 fn freebsd_rc_parsers_and_validation() {
     let list = rc::parse_service_list("sshd\npf\n# comment\nnginx\n");
     assert_eq!(list, vec!["sshd", "pf", "nginx"]);

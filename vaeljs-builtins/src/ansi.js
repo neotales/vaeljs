@@ -729,7 +729,11 @@ function installVaelAnsi(host) {
         return BEL;
     }
 
-    function matchAnsiAt(str, idx) {
+    function newAnsiScanState() {
+        return { oscFrom: -1, dcsFrom: -1 };
+    }
+
+    function matchAnsiAt(str, idx, scanState) {
         const len = str.length;
         const first = charCodeAt(str, idx);
         if (first === 0x9b) {
@@ -756,6 +760,9 @@ function installVaelAnsi(host) {
         }
         if (next === 0x5d) {
             // OSC terminated by BEL, ST (ESC \), or 8-bit ST (0x9C)
+            if (scanState !== undefined && scanState.oscFrom !== -1 && idx >= scanState.oscFrom) {
+                return 0;
+            }
             let j = idx + 2;
             while (j < len) {
                 const c = charCodeAt(str, j);
@@ -763,10 +770,14 @@ function installVaelAnsi(host) {
                 if (c === 0x1b && j + 1 < len && charCodeAt(str, j + 1) === 0x5c) return j + 2 - idx;
                 j++;
             }
+            if (scanState !== undefined && scanState.oscFrom === -1) scanState.oscFrom = idx;
             return 0;
         }
         if (next === 0x50 || next === 0x58 || next === 0x5e || next === 0x5f) {
             // DCS / SOS / PM / APC terminated by ST (ESC \) or 8-bit ST (0x9C)
+            if (scanState !== undefined && scanState.dcsFrom !== -1 && idx >= scanState.dcsFrom) {
+                return 0;
+            }
             let j = idx + 2;
             while (j < len) {
                 const c = charCodeAt(str, j);
@@ -774,6 +785,7 @@ function installVaelAnsi(host) {
                 if (c === 0x1b && j + 1 < len && charCodeAt(str, j + 1) === 0x5c) return j + 2 - idx;
                 j++;
             }
+            if (scanState !== undefined && scanState.dcsFrom === -1) scanState.dcsFrom = idx;
             return 0;
         }
         if (next >= 0x20 && next <= 0x2f) {
@@ -796,10 +808,11 @@ function installVaelAnsi(host) {
         assertString(input, "input");
         let out = "";
         let last = 0;
+        const scanState = newAnsiScanState();
         for (let i = 0; i < input.length; ) {
             const c = charCodeAt(input, i);
             if (c === 0x1b || c === 0x9b) {
-                const seqLen = matchAnsiAt(input, i);
+                const seqLen = matchAnsiAt(input, i, scanState);
                 if (seqLen > 0) {
                     if (i > last) out += strSlice(input, last, i);
                     i += seqLen;
@@ -1014,12 +1027,13 @@ function installVaelAnsi(host) {
         let width = 0;
         let sawSgr = false;
         const active = [];
+        const scanState = newAnsiScanState();
         let pendingAnsi = "";
         const pendingSeqs = [];
         for (let i = 0; i < str.length; ) {
             const c = charCodeAt(str, i);
             if (c === 0x1b || c === 0x9b) {
-                const seqLen = matchAnsiAt(str, i);
+                const seqLen = matchAnsiAt(str, i, scanState);
                 if (seqLen > 0) {
                     const seq = strSlice(str, i, i + seqLen);
                     pendingAnsi += seq;
@@ -1089,11 +1103,12 @@ function installVaelAnsi(host) {
 
     function tokenizeLine(line) {
         const tokens = [];
+        const scanState = newAnsiScanState();
         let i = 0;
         while (i < line.length) {
             const c = charCodeAt(line, i);
             if (c === 0x1b || c === 0x9b) {
-                const seqLen = matchAnsiAt(line, i);
+                const seqLen = matchAnsiAt(line, i, scanState);
                 if (seqLen > 0) {
                     arrayPush(tokens, { type: "ansi", value: strSlice(line, i, i + seqLen), width: 0 });
                     i += seqLen;

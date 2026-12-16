@@ -68,7 +68,7 @@ darwin-plist = []
 # macOS / Darwin Keychain, launchd, and property list cores (`vael:darwin/*`).
 darwin = ["darwin-plist", "dep:thiserror", "dep:zeroize"]
 # FreeBSD jail introspection and rc.d / sysrc cores (`vael:freebsd/*`).
-freebsd = ["dep:thiserror"]
+freebsd = ["dep:libc", "dep:thiserror"]
 # Linux libsecret, kernel keyctl keyring, systemd, and mountinfo cores (`vael:linux/*`).
 linux = ["dep:libc", "dep:thiserror", "dep:zeroize"]
 # Cross-platform OS service and credential keyring facades (`vael:os/service`, `vael:os/keyring`).

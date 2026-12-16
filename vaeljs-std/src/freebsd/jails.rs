@@ -332,6 +332,7 @@ mod json {
     }
 
     struct Parser<'a> {
+        text: &'a str,
         bytes: &'a [u8],
         pos: usize,
     }
@@ -458,14 +459,15 @@ mod json {
                         ));
                     }
                     _ => {
-                        // Copy UTF-8 scalar cleanly.
+                        // The input is already valid UTF-8 (`&str`); decode one
+                        // scalar from the current position without rescanning
+                        // the remaining suffix on every character.
                         self.pos -= 1;
-                        let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                            .map_err(|_| FreeBsdError::InvalidFormat("invalid UTF-8 in JSON"))?;
-                        let ch = rest
-                            .chars()
-                            .next()
-                            .ok_or(FreeBsdError::InvalidFormat("unexpected EOF"))?;
+                        let ch = self
+                            .text
+                            .get(self.pos..)
+                            .and_then(|rest| rest.chars().next())
+                            .ok_or(FreeBsdError::InvalidFormat("invalid UTF-8 in JSON"))?;
                         out.push(ch);
                         self.pos += ch.len_utf8();
                     }
@@ -538,6 +540,7 @@ mod json {
 
     pub(super) fn parse(input: &str) -> Result<Value, FreeBsdError> {
         let mut p = Parser {
+            text: input,
             bytes: input.as_bytes(),
             pos: 0,
         };
@@ -553,15 +556,12 @@ mod json {
 #[allow(unsafe_code)]
 mod freebsd_impl {
     use std::ffi::{CStr, c_void};
-    use std::io::Read as _;
-    use std::process::{Command, Stdio};
+    use std::process::Command;
     use std::ptr;
-    use std::time::{Duration, Instant};
 
     use super::{JailInfo, MAX_JLS_JSON_BYTES, parse_jls_json};
     use crate::freebsd::FreeBsdError;
-
-    const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+    use crate::freebsd::process::{COMMAND_TIMEOUT, run_command};
 
     pub(super) fn sysctl_i32(name: &CStr) -> Result<i32, FreeBsdError> {
         unsafe extern "C" {
@@ -592,55 +592,16 @@ mod freebsd_impl {
         }
     }
 
-    fn read_bounded<R: std::io::Read>(mut reader: R) -> Result<String, FreeBsdError> {
-        let mut buf = Vec::new();
-        (&mut reader)
-            .take((MAX_JLS_JSON_BYTES as u64) + 1)
-            .read_to_end(&mut buf)?;
-        if buf.len() > MAX_JLS_JSON_BYTES {
-            return Err(FreeBsdError::LimitExceeded("jls output exceeded 4 MiB"));
-        }
-        Ok(String::from_utf8_lossy(&buf).into_owned())
-    }
-
     fn run_jls(args: &[&str]) -> Result<(Option<i32>, String, String), FreeBsdError> {
         let mut cmd = Command::new("/usr/sbin/jls");
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn()?;
-        let out_pipe = child.stdout.take();
-        let err_pipe = child.stderr.take();
-        let out_h = std::thread::spawn(move || match out_pipe {
-            Some(r) => read_bounded(r),
-            None => Ok(String::new()),
-        });
-        let err_h = std::thread::spawn(move || match err_pipe {
-            Some(r) => read_bounded(r),
-            None => Ok(String::new()),
-        });
-        let deadline = Instant::now() + COMMAND_TIMEOUT;
-        let status = loop {
-            match child.try_wait()? {
-                Some(st) => break st,
-                None => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(FreeBsdError::Timeout("jls"));
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-        };
-        let stdout = out_h
-            .join()
-            .map_err(|_| FreeBsdError::System(std::io::Error::other("stdout reader panicked")))??;
-        let stderr = err_h
-            .join()
-            .map_err(|_| FreeBsdError::System(std::io::Error::other("stderr reader panicked")))??;
-        Ok((status.code(), stdout, stderr))
+        cmd.args(args);
+        run_command(
+            &mut cmd,
+            MAX_JLS_JSON_BYTES,
+            "jls output exceeded 4 MiB",
+            COMMAND_TIMEOUT,
+            "jls",
+        )
     }
 
     pub(super) fn list() -> Result<Vec<JailInfo>, FreeBsdError> {

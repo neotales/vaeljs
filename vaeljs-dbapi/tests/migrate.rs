@@ -113,6 +113,24 @@ fn parse_dsn_rejects_invalid_inputs_and_redacts_secrets() {
 }
 
 #[test]
+fn parse_dsn_handles_multibyte_utf8_prefix_without_panicking() {
+    for dsn in [
+        "éééé",
+        "éééé://host/db",
+        "日本語語",
+        "sqlité:./app.db",
+        "SQLite:./app.db",
+    ] {
+        let result = parse_dsn(dsn);
+        if dsn == "SQLite:./app.db" {
+            assert!(result.is_ok(), "case-insensitive sqlite prefix must parse");
+        } else {
+            assert_eq!(result.expect_err(dsn).kind(), ErrorKind::Config, "{dsn}");
+        }
+    }
+}
+
+#[test]
 fn loader_supports_paired_single_and_bindings_and_rejects_invalid_files() {
     let dir = tempdir().expect("tempdir");
     write_file(

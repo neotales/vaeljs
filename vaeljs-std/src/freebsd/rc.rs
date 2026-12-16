@@ -394,30 +394,14 @@ pub fn set_sysrc(key: &str, value: &str) -> Result<(), FreeBsdError> {
 
 #[cfg(target_os = "freebsd")]
 mod freebsd_impl {
-    use std::io::Read as _;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::process::Command;
 
     use super::{
         MAX_COMMAND_OUTPUT_BYTES, RcServiceStatus, RcVarEntry, parse_rcvar, parse_service_list,
         parse_service_status,
     };
     use crate::freebsd::FreeBsdError;
-
-    const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
-
-    fn read_bounded<R: std::io::Read>(mut reader: R) -> Result<String, FreeBsdError> {
-        let mut buf = Vec::new();
-        (&mut reader)
-            .take((MAX_COMMAND_OUTPUT_BYTES as u64) + 1)
-            .read_to_end(&mut buf)?;
-        if buf.len() > MAX_COMMAND_OUTPUT_BYTES {
-            return Err(FreeBsdError::LimitExceeded(
-                "freebsd service output exceeded 4 MiB",
-            ));
-        }
-        Ok(String::from_utf8_lossy(&buf).into_owned())
-    }
+    use crate::freebsd::process::{COMMAND_TIMEOUT, run_command};
 
     fn run_bin(
         bin: &str,
@@ -425,42 +409,14 @@ mod freebsd_impl {
         context: &'static str,
     ) -> Result<(Option<i32>, String, String), FreeBsdError> {
         let mut cmd = Command::new(bin);
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn()?;
-        let out_pipe = child.stdout.take();
-        let err_pipe = child.stderr.take();
-        let out_h = std::thread::spawn(move || match out_pipe {
-            Some(r) => read_bounded(r),
-            None => Ok(String::new()),
-        });
-        let err_h = std::thread::spawn(move || match err_pipe {
-            Some(r) => read_bounded(r),
-            None => Ok(String::new()),
-        });
-        let deadline = Instant::now() + COMMAND_TIMEOUT;
-        let status = loop {
-            match child.try_wait()? {
-                Some(st) => break st,
-                None => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(FreeBsdError::Timeout(context));
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-        };
-        let stdout = out_h
-            .join()
-            .map_err(|_| FreeBsdError::System(std::io::Error::other("stdout reader panicked")))??;
-        let stderr = err_h
-            .join()
-            .map_err(|_| FreeBsdError::System(std::io::Error::other("stderr reader panicked")))??;
-        Ok((status.code(), stdout, stderr))
+        cmd.args(args);
+        run_command(
+            &mut cmd,
+            MAX_COMMAND_OUTPUT_BYTES,
+            "freebsd service output exceeded 4 MiB",
+            COMMAND_TIMEOUT,
+            context,
+        )
     }
 
     pub(super) fn list() -> Result<Vec<String>, FreeBsdError> {

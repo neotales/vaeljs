@@ -1116,6 +1116,11 @@ pub enum TemplateNode {
     },
 }
 
+/// Maximum nesting depth for parameter-expansion operands and command
+/// substitutions within a template. Bounds the recursive-descent parser so
+/// attacker-supplied input cannot overflow the native stack.
+const MAX_TEMPLATE_DEPTH: usize = 32;
+
 /// Parses `template` into an AST of [`TemplateNode`]s.
 pub fn parse_template(
     template: &str,
@@ -1123,7 +1128,7 @@ pub fn parse_template(
     commands_enabled: bool,
 ) -> Result<Vec<TemplateNode>, StdEnvError> {
     let chars: Vec<char> = template.chars().collect();
-    parse_chars(&chars, windows_variables, commands_enabled)
+    parse_chars(&chars, windows_variables, commands_enabled, 0)
 }
 
 fn push_literal_node(nodes: &mut Vec<TemplateNode>, ch: char) {
@@ -1137,7 +1142,15 @@ fn parse_chars(
     chars: &[char],
     windows_variables: bool,
     commands_enabled: bool,
+    depth: usize,
 ) -> Result<Vec<TemplateNode>, StdEnvError> {
+    if depth > MAX_TEMPLATE_DEPTH {
+        return Err(StdEnvError::Syntax {
+            message: format!(
+                "environment expansion nesting exceeds maximum depth {MAX_TEMPLATE_DEPTH}"
+            ),
+        });
+    }
     let mut nodes = Vec::new();
     let mut i = 0;
 
@@ -1178,8 +1191,12 @@ fn parse_chars(
                             RawSegment::Literal(s) => segs.push(CommandSegment::Literal(s)),
                             RawSegment::Expandable(s) => {
                                 let inner_chars: Vec<char> = s.chars().collect();
-                                let inner_nodes =
-                                    parse_chars(&inner_chars, windows_variables, commands_enabled)?;
+                                let inner_nodes = parse_chars(
+                                    &inner_chars,
+                                    windows_variables,
+                                    commands_enabled,
+                                    depth + 1,
+                                )?;
                                 segs.push(CommandSegment::Expandable(inner_nodes));
                             }
                         }
@@ -1196,6 +1213,7 @@ fn parse_chars(
                     &token,
                     windows_variables,
                     commands_enabled,
+                    depth,
                 )?);
                 i = after;
                 continue;
@@ -1343,6 +1361,7 @@ fn parse_braced_token(
     token: &str,
     windows_variables: bool,
     commands_enabled: bool,
+    depth: usize,
 ) -> Result<TemplateNode, StdEnvError> {
     let (name, op, raw_operand) = split_braced_token(token);
     if name.is_empty() {
@@ -1359,7 +1378,7 @@ fn parse_braced_token(
         Vec::new()
     } else {
         let chars: Vec<char> = raw_operand.chars().collect();
-        parse_chars(&chars, windows_variables, commands_enabled)?
+        parse_chars(&chars, windows_variables, commands_enabled, depth + 1)?
     };
     Ok(TemplateNode::Var {
         name: name.to_owned(),

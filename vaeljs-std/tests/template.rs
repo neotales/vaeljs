@@ -2068,3 +2068,48 @@ fn regex_counts_out_of_i64_range_are_rejected_not_saturated() {
         "[a a]"
     );
 }
+
+#[test]
+fn max_nesting_depth_has_hard_ceiling_and_does_not_overflow_stack() {
+    let deep = format!(
+        "{}x{}",
+        "{{if true}}".repeat(1_000),
+        "{{end}}".repeat(1_000)
+    );
+    let opts = TemplateOptions {
+        max_nesting_depth: 100_000,
+        max_source_length: 8_000_000,
+        ..TemplateOptions::default()
+    };
+    let err = render(&deep, &json!({}), &opts).unwrap_err();
+    assert!(
+        matches!(err, TemplateError::LimitExceeded(_)),
+        "expected LimitExceeded for deeply nested template, got {err:?}"
+    );
+}
+
+#[test]
+fn large_url_and_event_handler_attribute_values_compile_in_linear_time() {
+    let opts = TemplateOptions {
+        html_escape: true,
+        ..TemplateOptions::default()
+    };
+
+    let href_src = format!("<a href=\"{}\">x</a>", "a".repeat(100_000));
+    let started = std::time::Instant::now();
+    CompiledTemplate::compile(&href_src, &opts).expect("large href compiles");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "large quoted href took {:?}",
+        started.elapsed()
+    );
+
+    let onclick_src = format!("<button onclick=alert({})>x</button>", "1".repeat(50_000));
+    let started = std::time::Instant::now();
+    CompiledTemplate::compile(&onclick_src, &opts).expect("large onclick compiles");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "large unquoted onclick took {:?}",
+        started.elapsed()
+    );
+}

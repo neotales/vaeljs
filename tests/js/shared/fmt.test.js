@@ -368,3 +368,109 @@ test("security & validation regressions: Object.prototype pollution, constructor
         assert.throws(() => formatBytes(1500, badFrac), RangeError);
     }
 });
+
+test("inspect handles sparse arrays without linear hole scanning", () => {
+    const sparse = [];
+    sparse.length = 4294967295;
+    const started = Date.now();
+    const sparseOut = inspect(sparse, { iterableLimit: Infinity });
+    const sparsePrintf = sprintf("%I", sparse);
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 100, `sparse array inspection took ${elapsed}ms`);
+    assert.ok(sparseOut.includes("empty item"), `sparse output missing holes: ${sparseOut}`);
+    assert.ok(
+        sparseOut.includes("more item(s)"),
+        `sparse output missing overflow marker: ${sparseOut}`,
+    );
+    assert.ok(sparsePrintf.length < 100000, "sparse %I output must stay bounded");
+
+    const tail = [];
+    tail.length = 4294967295;
+    tail[4294967294] = "last";
+    const tailStarted = Date.now();
+    const tailOut = inspect(tail);
+    const tailElapsed = Date.now() - tailStarted;
+    assert.ok(tailElapsed < 100, `sparse tail inspection took ${tailElapsed}ms`);
+    assert.strictEquals(tailOut, "[ <100 empty items>, ... 4294967195 more item(s) ]");
+});
+
+test("inspect renders small shared references normally and bounds 21-level diamond DAGs", () => {
+    const shared = { x: 1 };
+    assert.strictEquals(
+        inspect({ a: shared, b: shared }),
+        "{ a: { x: 1 }, b: { x: 1 } }",
+    );
+    assert.strictEquals(
+        inspect({ a: { x: 1 }, b: { x: 1 } }),
+        "{ a: { x: 1 }, b: { x: 1 } }",
+    );
+
+    let node = { v: 1 };
+    for (let i = 0; i < 21; i++) node = { l: node, r: node };
+
+    setNoColor(true);
+    try {
+        const started = Date.now();
+        const out = inspect(node, { depth: Infinity, iterableLimit: Infinity });
+        const printOut = sprintf("%I", node);
+        const elapsed = Date.now() - started;
+        assert.ok(elapsed < 100, `21-level diamond DAG took ${elapsed}ms`);
+        assert.ok(out.length < 100000, `diamond output too large: ${out.length}`);
+        assert.ok(printOut.length < 100000, `%I diamond output too large: ${printOut.length}`);
+        assert.ok(out.includes("[Ref]"), "revisited DAG nodes must collapse to [Ref]");
+    } finally {
+        setNoColor(false);
+    }
+});
+
+test("inspect and %I/%i bound DAG expansion, depth, and output budgets", () => {
+    let node = { v: 1 };
+    for (let i = 0; i < 20; i++) node = { l: node, r: node };
+
+    const started = Date.now();
+    const out = sprintf("%I", node);
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 1000, `shared DAG formatting took ${elapsed}ms`);
+    assert.ok(out.length < 100000, `shared DAG output too large: ${out.length}`);
+    assert.ok(out.includes("[Ref]"), "shared reference must be truncated with [Ref]");
+
+    let deep = 0;
+    for (let i = 0; i < 2000; i++) deep = [deep];
+    const deepOut = inspect(deep, { depth: Infinity });
+    assert.strictEquals(typeof deepOut, "string");
+    assert.ok(deepOut.length < 100000, "deep inspect output must stay bounded");
+
+    setNoColor(true);
+    try {
+        const deepPrintf = sprintf("%I", deep);
+        assert.ok(deepPrintf.length < 100000, "deep %I output must stay bounded");
+        const deepMultiline = sprintf("%i", deep);
+        assert.ok(deepMultiline.length < 100000, "deep %i output must stay bounded");
+    } finally {
+        setNoColor(false);
+    }
+});
+
+test("unterminated OSC and DCS stripping is linear-time", () => {
+    for (const unit of ["\x1b]", "\x1bP"]) {
+        const payload = unit.repeat(8192); // 16 KiB of unterminated introducers
+        const started = Date.now();
+        const stripped = stripAnsiCode(payload);
+        const elapsed = Date.now() - started;
+        assert.strictEquals(stripped.length, payload.length);
+        assert.ok(elapsed < 1000, `unterminated ANSI scan took ${elapsed}ms`);
+    }
+});
+
+test("printf width and precision are bounded and negative * is handled", () => {
+    assert.ok(sprintf("%99999999s", "x").startsWith("%!(BAD WIDTH"));
+    assert.ok(sprintf("%*s", 1e8, "x").startsWith("%!(BAD WIDTH"));
+    assert.ok(sprintf("%.2000000d", 5).startsWith("%!(BAD PREC"));
+    assert.ok(sprintf("%.*f", 5e6, 1.5).startsWith("%!(BAD PREC"));
+    assert.ok(sprintf("%.*f", NaN, 1.5).startsWith("%!(BAD PREC"));
+    assert.ok(sprintf("%.*f", 1.5, 1.5).startsWith("%!(BAD PREC"));
+
+    assert.strictEquals(sprintf("%.*f", -2, 3.14159), "%!(BAD PREC '-2')");
+    assert.strictEquals(sprintf("%.*s", -3, "hello"), "%!(BAD PREC '-3')");
+    assert.strictEquals(sprintf("%*s", -3, "hi"), "hi ");
+});

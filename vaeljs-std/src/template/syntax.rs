@@ -2005,6 +2005,18 @@ fn next_url_char(rest: &str) -> (char, usize, bool) {
     (ch, ch.len_utf8(), true)
 }
 
+/// Advances the URL scheme-prefix state over a complete attribute value run in
+/// one linear pass.
+fn advance_url_run(run: &str, url: &mut UrlPrefixState) -> Result<(), TemplateError> {
+    let mut rest = run;
+    while !rest.is_empty() {
+        let (decoded_ch, len, is_literal) = next_url_char(rest);
+        advance_url_prefix(decoded_ch, is_literal, url)?;
+        rest = &rest[len..];
+    }
+    Ok(())
+}
+
 fn starts_with_decoded_chars(rest: &str, target: &str, decode_entities: bool) -> Option<usize> {
     let mut offset = 0;
     for expected in target.chars() {
@@ -2686,11 +2698,11 @@ fn advance_before_attr_value(
         .find(|c: char| c.is_ascii_whitespace() || c == '>')
         .unwrap_or(rest.len());
     let consumed = if kind == AttrKind::Url {
-        let (decoded_ch, len, is_literal) = next_url_char(&rest[..end]);
-        advance_url_prefix(decoded_ch, is_literal, &mut url)?;
-        len
+        advance_url_run(&rest[..end], &mut url)?;
+        end
     } else if kind == AttrKind::EventHandler {
-        js.step_slice(&rest[..end], true)
+        js.advance_str(&rest[..end], true);
+        end
     } else {
         ch.len_utf8()
     };
@@ -2737,9 +2749,8 @@ fn advance_attr_value(
             rest.find(|c: char| c.is_ascii_whitespace() || c == '>')
                 .unwrap_or(rest.len())
         };
-        let (decoded_ch, len, is_literal) = next_url_char(&rest[..end]);
-        advance_url_prefix(decoded_ch, is_literal, url)?;
-        return Ok(len);
+        advance_url_run(&rest[..end], url)?;
+        return Ok(end);
     }
     if *kind == AttrKind::EventHandler {
         let end = if let Some(q) = *quote {
@@ -2748,7 +2759,8 @@ fn advance_attr_value(
             rest.find(|c: char| c.is_ascii_whitespace() || c == '>')
                 .unwrap_or(rest.len())
         };
-        return Ok(js.step_slice(&rest[..end], true));
+        js.advance_str(&rest[..end], true);
+        return Ok(end);
     }
     Ok(ch.len_utf8())
 }

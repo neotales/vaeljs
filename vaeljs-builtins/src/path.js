@@ -48,6 +48,31 @@ function createVaelPath(host) {
       return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
     }
 
+    // A `:` at the end of a component, or followed by a separator, can make
+    // Windows interpret a relative result as a drive/stream-qualified path.
+    // Guarding this prevents CVE-2024-36139-style normalization escapes.
+    function hasWin32TrailingColon(value) {
+      let index = indexOf(value, ':');
+      while (index !== -1) {
+        if (
+          index === value.length - 1 ||
+          isWin32Separator(charCodeAt(value, index + 1))
+        ) {
+          return true;
+        }
+        index = indexOf(value, ':', index + 1);
+      }
+      return false;
+    }
+
+    function startsWithWin32Drive(value) {
+      return (
+        value.length >= 2 &&
+        isDeviceRoot(charCodeAt(value, 0)) &&
+        charCodeAt(value, 1) === COLON
+      );
+    }
+
     // True when the whole path is a recognized UNC root: exactly two leading
     // separators, a non-empty server, at least one separator, a non-empty share,
     // and nothing after the share except separators. This is the same root that
@@ -496,6 +521,12 @@ function createVaelPath(host) {
 
       if (device === undefined) {
         if (absolute) return tail.length > 0 ? '\\' + tail : '\\';
+        if (
+          indexOf(path, ':') !== -1 &&
+          (startsWithWin32Drive(tail) || hasWin32TrailingColon(path))
+        ) {
+          return '.\\' + tail;
+        }
         return tail;
       }
       if (absolute) return tail.length > 0 ? device + '\\' + tail : device + '\\';
@@ -978,7 +1009,7 @@ function createVaelPath(host) {
       const path = joinArray(result, separator);
       // A destination component that starts with a drive letter and colon
       // must not turn this relative result into a drive-relative path.
-      return foldCase && isDeviceRoot(charCodeAt(path, 0)) && charCodeAt(path, 1) === COLON
+      return foldCase && (startsWithWin32Drive(path) || hasWin32TrailingColon(path))
         ? '.\\' + path : path;
     }
 

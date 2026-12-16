@@ -31,8 +31,15 @@ pub fn parse_dsn(dsn: &str) -> Result<DbConfig, Error> {
         ));
     }
 
-    if dsn.len() >= 7 && dsn[..7].eq_ignore_ascii_case("sqlite:") {
-        return parse_sqlite_dsn(&dsn[7..]);
+    if dsn
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"sqlite:"))
+    {
+        let rest = dsn
+            .get(7..)
+            .ok_or_else(|| Error::config("DSN must include a supported scheme"))?;
+        return parse_sqlite_dsn(rest);
     }
 
     let Some((scheme_raw, _rest)) = dsn.split_once("://") else {

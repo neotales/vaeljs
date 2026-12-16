@@ -148,7 +148,11 @@ function installVaelFmt(host) {
     // stripAnsiCode
     // -------------------------------------------------------------------------
 
-    function matchAnsiAt(str, idx) {
+    function newAnsiScanState() {
+        return { oscFrom: -1, dcsFrom: -1 };
+    }
+
+    function matchAnsiAt(str, idx, scanState) {
         const len = str.length;
         const first = charCodeAt(str, idx);
         if (first === 0x9b) {
@@ -173,6 +177,9 @@ function installVaelFmt(host) {
             return 0;
         }
         if (next === 0x5d) {
+            if (scanState !== undefined && scanState.oscFrom !== -1 && idx >= scanState.oscFrom) {
+                return 0;
+            }
             let j = idx + 2;
             while (j < len) {
                 const c = charCodeAt(str, j);
@@ -180,9 +187,13 @@ function installVaelFmt(host) {
                 if (c === 0x1b && j + 1 < len && charCodeAt(str, j + 1) === 0x5c) return j + 2 - idx;
                 j++;
             }
+            if (scanState !== undefined && scanState.oscFrom === -1) scanState.oscFrom = idx;
             return 0;
         }
         if (next === 0x50 || next === 0x58 || next === 0x5e || next === 0x5f) {
+            if (scanState !== undefined && scanState.dcsFrom !== -1 && idx >= scanState.dcsFrom) {
+                return 0;
+            }
             let j = idx + 2;
             while (j < len) {
                 const c = charCodeAt(str, j);
@@ -190,6 +201,7 @@ function installVaelFmt(host) {
                 if (c === 0x1b && j + 1 < len && charCodeAt(str, j + 1) === 0x5c) return j + 2 - idx;
                 j++;
             }
+            if (scanState !== undefined && scanState.dcsFrom === -1) scanState.dcsFrom = idx;
             return 0;
         }
         if (next >= 0x20 && next <= 0x2f) {
@@ -212,10 +224,11 @@ function installVaelFmt(host) {
         }
         let out = "";
         let last = 0;
+        const scanState = newAnsiScanState();
         for (let i = 0; i < input.length; ) {
             const c = charCodeAt(input, i);
             if (c === 0x1b || c === 0x9b) {
-                const seqLen = matchAnsiAt(input, i);
+                const seqLen = matchAnsiAt(input, i, scanState);
                 if (seqLen > 0) {
                     if (i > last) out += strSlice(input, last, i);
                     i += seqLen;
@@ -235,6 +248,15 @@ function installVaelFmt(host) {
     // -------------------------------------------------------------------------
 
     const IDENTIFIER_REGEXP = /^[A-Za-z_$][\w$]*$/;
+    const INSPECT_DEFAULT_DEPTH = 4;
+    const INSPECT_MAX_DEPTH = 64;
+    const INSPECT_PRINTF_DEPTH = 32;
+    const INSPECT_MAX_NODES = 100000;
+    const INSPECT_MAX_CHARS = 2 * 1024 * 1024;
+    const INSPECT_MAX_ITERABLE_LIMIT = 10000;
+    const INSPECT_SHARED_REF_NODE_THRESHOLD = 256;
+    const INSPECT_TRUNCATED_MARKER = "... (truncated)";
+    const MAX_FORMAT_WIDTH = 100000;
 
     function colorize(text, openCode, closeCode, enabled) {
         return enabled ? "\x1b[" + openCode + "m" + text + "\x1b[" + closeCode + "m" : text;
@@ -337,10 +359,40 @@ function installVaelFmt(host) {
     function inspect(value, options) {
         const opts = assertOptionsObject(options);
         const active = new makeWeakSet();
+        const seen = new makeWeakSet();
         const rawDepth = ownOpt(opts, "depth");
-        const depth = rawDepth === undefined ? 4 : rawDepth;
+        let depth = INSPECT_DEFAULT_DEPTH;
+        if (rawDepth !== undefined) {
+            const requestedDepth = toNativeNumber(rawDepth);
+            if (numberIsNaN(requestedDepth)) {
+                depth = INSPECT_DEFAULT_DEPTH;
+            } else if (requestedDepth === Infinity) {
+                depth = INSPECT_MAX_DEPTH;
+            } else if (requestedDepth < 0) {
+                depth = 0;
+            } else {
+                depth = mathMin(mathFloor(requestedDepth), INSPECT_MAX_DEPTH);
+            }
+        }
         const rawLimit = ownOpt(opts, "iterableLimit");
-        const limit = rawLimit === undefined ? 100 : rawLimit;
+        let limit = 100;
+        if (rawLimit !== undefined) {
+            const requestedLimit = toNativeNumber(rawLimit);
+            if (numberIsNaN(requestedLimit) || requestedLimit < 0) {
+                limit = 0;
+            } else if (!numberIsFinite(requestedLimit)) {
+                limit = INSPECT_MAX_ITERABLE_LIMIT;
+            } else {
+                limit = mathMin(mathFloor(requestedLimit), INSPECT_MAX_ITERABLE_LIMIT);
+            }
+        }
+        let nodeCount = 0;
+        let charCount = 0;
+        let truncated = false;
+
+        function truncatedMarker() {
+            return colorize(INSPECT_TRUNCATED_MARKER, 90, 39, useColors);
+        }
         const rawBreakLength = ownOpt(opts, "breakLength");
         const breakLength = rawBreakLength === undefined ? 80 : rawBreakLength;
         const rawEscapeSequences = ownOpt(opts, "escapeSequences");
@@ -375,16 +427,47 @@ function installVaelFmt(host) {
         }
 
         function render(current, remaining, level) {
+            if (truncated) return "";
+            nodeCount++;
+            if (nodeCount > INSPECT_MAX_NODES) {
+                truncated = true;
+                return truncatedMarker();
+            }
+            const result = renderNode(current, remaining, level);
+            charCount += result.length;
+            if (charCount > INSPECT_MAX_CHARS) {
+                truncated = true;
+            }
+            return result;
+        }
+
+        function renderNode(current, remaining, level) {
             switch (typeof current) {
                 case "undefined":
                     return colorize("undefined", 90, 39, useColors);
-                case "string":
+                case "string": {
+                    const remainingChars = INSPECT_MAX_CHARS - charCount;
+                    if (remainingChars <= 0) {
+                        truncated = true;
+                        return "";
+                    }
+                    let limit = strAbbreviateSize;
+                    if (
+                        limit === undefined ||
+                        typeof limit !== "number" ||
+                        !numberIsFinite(limit) ||
+                        limit < 0 ||
+                        limit > remainingChars
+                    ) {
+                        limit = remainingChars;
+                    }
                     return colorize(
-                        quoteString(current, strAbbreviateSize, escapeSequences),
+                        quoteString(current, limit, escapeSequences),
                         32,
                         39,
                         useColors,
                     );
+                }
                 case "boolean":
                     return colorize(toNativeString(current), 33, 39, useColors);
                 case "number": {
@@ -413,6 +496,12 @@ function installVaelFmt(host) {
 
             if (current === null) return colorize("null", 1, 22, useColors);
             if (weakSetHas(active, current)) return colorize("[Circular]", 36, 39, useColors);
+            if (
+                weakSetHas(seen, current) &&
+                nodeCount > INSPECT_SHARED_REF_NODE_THRESHOLD
+            ) {
+                return colorize("[Ref]", 36, 39, useColors);
+            }
             if (remaining < 0) {
                 if (isArray(current)) return colorize("[Array]", 36, 39, useColors);
                 if (isMapValue(current)) return colorize("[Map]", 36, 39, useColors);
@@ -421,6 +510,7 @@ function installVaelFmt(host) {
             }
 
             weakSetAdd(active, current);
+            weakSetAdd(seen, current);
             try {
                 if (isDateValue(current)) {
                     const ms = dateValueOf(current);
@@ -436,18 +526,52 @@ function installVaelFmt(host) {
 
                 if (isArray(current)) {
                     const entries = [];
+                    const length = current.length;
+                    const max = mathMin(length, limit);
+                    const ownIndices = [];
+                    const keys = ownKeys(current);
+                    for (let k = 0; k < keys.length; k++) {
+                        const key = keys[k];
+                        if (typeof key !== "string" || key.length === 0) continue;
+                        const parsedIndex = toNativeNumber(key);
+                        if (
+                            numberIsInteger(parsedIndex) &&
+                            parsedIndex >= 0 &&
+                            parsedIndex < length &&
+                            parsedIndex < 4294967295 &&
+                            numberToString(parsedIndex) === key
+                        ) {
+                            arrayPush(ownIndices, parsedIndex);
+                        }
+                    }
+                    arraySort(ownIndices, (left, right) => left - right);
                     let empty = 0;
-                    const max = mathMin(current.length, limit);
-                    for (let index = 0; index < max; index++) {
-                        if (!hasOwn(current, index)) {
-                            empty++;
-                            continue;
+                    let cursor = 0;
+                    let keyIndex = 0;
+                    while (cursor < max) {
+                        if (truncated) {
+                            arrayPush(entries, truncatedMarker());
+                            break;
+                        }
+                        if (keyIndex >= ownIndices.length || ownIndices[keyIndex] >= max) {
+                            empty += max - cursor;
+                            cursor = max;
+                            break;
+                        }
+                        const nextIndex = ownIndices[keyIndex++];
+                        if (nextIndex > cursor) {
+                            empty += nextIndex - cursor;
+                            cursor = nextIndex;
                         }
                         if (empty) {
                             arrayPush(
                                 entries,
                                 colorize(
-                                    "<" + empty + " empty item" + (empty === 1 ? "" : "s") + ">",
+                                    "<" +
+                                        empty +
+                                        " empty item" +
+                                        (empty === 1 ? "" : "s") +
+                                        ">",
                                     90,
                                     39,
                                     useColors,
@@ -455,23 +579,28 @@ function installVaelFmt(host) {
                             );
                             empty = 0;
                         }
-                        arrayPush(entries, render(current[index], remaining - 1, level + 1));
+                        arrayPush(entries, render(current[cursor], remaining - 1, level + 1));
+                        cursor++;
                     }
                     if (empty) {
                         arrayPush(
                             entries,
                             colorize(
-                                "<" + empty + " empty item" + (empty === 1 ? "" : "s") + ">",
+                                "<" +
+                                    empty +
+                                    " empty item" +
+                                    (empty === 1 ? "" : "s") +
+                                    ">",
                                 90,
                                 39,
                                 useColors,
                             ),
                         );
                     }
-                    if (current.length > limit) {
+                    if (length > limit) {
                         arrayPush(
                             entries,
-                            "... " + (current.length - limit) + " more item(s)",
+                            "... " + (length - limit) + " more item(s)",
                         );
                     }
                     return collection("[", "]", entries, level);
@@ -482,7 +611,7 @@ function installVaelFmt(host) {
                     const totalSize = mapSizeGet(current);
                     let count = 0;
                     mapForEach(current, (mapValue, mapKey) => {
-                        if (count < limit) {
+                        if (count < limit && !truncated) {
                             arrayPush(
                                 entries,
                                 render(mapKey, remaining - 1, level + 1) +
@@ -492,7 +621,9 @@ function installVaelFmt(host) {
                         }
                         count++;
                     });
-                    if (totalSize > limit) {
+                    if (truncated) {
+                        arrayPush(entries, truncatedMarker());
+                    } else if (totalSize > limit) {
                         arrayPush(entries, "... " + (totalSize - limit) + " more item(s)");
                     }
                     return "Map(" + totalSize + ") " + collection("{", "}", entries, level);
@@ -503,12 +634,14 @@ function installVaelFmt(host) {
                     const totalSize = setSizeGet(current);
                     let count = 0;
                     setForEach(current, (item) => {
-                        if (count < limit) {
+                        if (count < limit && !truncated) {
                             arrayPush(entries, render(item, remaining - 1, level + 1));
                         }
                         count++;
                     });
-                    if (totalSize > limit) {
+                    if (truncated) {
+                        arrayPush(entries, truncatedMarker());
+                    } else if (totalSize > limit) {
                         arrayPush(entries, "... " + (totalSize - limit) + " more item(s)");
                     }
                     return "Set(" + totalSize + ") " + collection("{", "}", entries, level);
@@ -524,6 +657,10 @@ function installVaelFmt(host) {
                 const entries = [];
                 const propLimit = mathMin(properties.length, limit);
                 for (let i = 0; i < propLimit; i++) {
+                    if (truncated) {
+                        arrayPush(entries, truncatedMarker());
+                        break;
+                    }
                     const property = properties[i];
                     const descriptor = getOwnPropertyDescriptor(current, property);
                     let propertyValue;
@@ -554,7 +691,7 @@ function installVaelFmt(host) {
                     }
                     arrayPush(entries, formatKey(property) + ": " + propertyValue);
                 }
-                if (properties.length > limit) {
+                if (!truncated && properties.length > limit) {
                     arrayPush(
                         entries,
                         "... " + (properties.length - limit) + " more item(s)",
@@ -568,7 +705,13 @@ function installVaelFmt(host) {
             }
         }
 
-        return render(value, depth, 0);
+        let out = render(value, depth, 0);
+        if (out.length > INSPECT_MAX_CHARS) {
+            out =
+                strSlice(out, 0, INSPECT_MAX_CHARS - INSPECT_TRUNCATED_MARKER.length) +
+                INSPECT_TRUNCATED_MARKER;
+        }
+        return out;
     }
 
     // -------------------------------------------------------------------------
@@ -762,14 +905,28 @@ function installVaelFmt(host) {
         }
         const arg = this.args[this.argNum];
         this.haveSeen[this.argNum] = true;
-        if (typeof arg === "number") {
+        const tmp = wOrP === WORP_WIDTH ? "WIDTH" : "PREC";
+        if (typeof arg === "number" && numberIsFinite(arg) && numberIsInteger(arg)) {
             if (wOrP === WORP_WIDTH) {
-                this.flags.width = arg;
+                if (arg < 0) {
+                    this.flags.dash = true;
+                    this.flags.zero = false;
+                    this.flags.width = -arg;
+                } else {
+                    this.flags.width = arg;
+                }
+                if (this.flags.width > MAX_FORMAT_WIDTH) {
+                    this.tmpError = "%!(BAD WIDTH '" + toNativeString(arg) + "')";
+                }
+            } else if (arg < 0) {
+                this.tmpError = "%!(BAD PREC '" + toNativeString(arg) + "')";
             } else {
                 this.flags.precision = arg;
+                if (arg > MAX_FORMAT_WIDTH) {
+                    this.tmpError = "%!(BAD PREC '" + toNativeString(arg) + "')";
+                }
             }
         } else {
-            const tmp = wOrP === WORP_WIDTH ? "WIDTH" : "PREC";
             this.tmpError = "%!(BAD " + tmp + " '" + toNativeString(arg) + "')";
         }
         this.argNum++;
@@ -796,9 +953,15 @@ function installVaelFmt(host) {
                                 this.state = STATE_PERCENT;
                                 return;
                             }
-                            flags.width = flags.width === -1 ? 0 : flags.width;
-                            flags.width *= 10;
-                            flags.width += val;
+                            const current = flags.width === -1 ? 0 : flags.width;
+                            const next =
+                                current > MAX_FORMAT_WIDTH ? current : current * 10 + val;
+                            if (next > MAX_FORMAT_WIDTH) {
+                                flags.width = MAX_FORMAT_WIDTH + 1;
+                                if (!this.tmpError) this.tmpError = "%!(BAD WIDTH)";
+                            } else {
+                                flags.width = next;
+                            }
                         }
                     }
                     break;
@@ -813,8 +976,16 @@ function installVaelFmt(host) {
                         this.state = STATE_PERCENT;
                         return;
                     }
-                    flags.precision *= 10;
-                    flags.precision += val;
+                    const next =
+                        flags.precision > MAX_FORMAT_WIDTH
+                            ? flags.precision
+                            : flags.precision * 10 + val;
+                    if (next > MAX_FORMAT_WIDTH) {
+                        flags.precision = MAX_FORMAT_WIDTH + 1;
+                        if (!this.tmpError) this.tmpError = "%!(BAD PREC)";
+                    } else {
+                        flags.precision = next;
+                    }
                     break;
                 }
                 default:
@@ -974,10 +1145,7 @@ function installVaelFmt(host) {
         const prec = this.flags.precision;
         if (prec !== -1) {
             this.flags.zero = false;
-            num = n === 0 && prec === 0 ? "" : num;
-            while (num.length < prec) {
-                num = "0" + num;
-            }
+            num = n === 0 && prec === 0 ? "" : strPadStart(num, prec, "0");
         }
         let prefix = "";
         if (this.flags.sharp) {
@@ -1035,6 +1203,7 @@ function installVaelFmt(host) {
         fractional,
         precision,
     ) {
+        if (precision < 0) precision = 0;
         let round = false;
         if (fractional.length > precision) {
             fractional = "1" + fractional;
@@ -1044,9 +1213,7 @@ function installVaelFmt(host) {
             round = fractional[0] === "2";
             fractional = strSlice(fractional, 1);
         } else {
-            while (fractional.length < precision) {
-                fractional += "0";
-            }
+            fractional = strPadEnd(fractional, precision, "0");
         }
         return [fractional, round];
     };
@@ -1220,7 +1387,7 @@ function installVaelFmt(host) {
         const options = create(null);
         options.colors = !noColorFlag;
         options.compact = compact;
-        options.depth = Infinity;
+        options.depth = INSPECT_PRINTF_DEPTH;
         options.iterableLimit = Infinity;
         return inspect(val, options);
     };

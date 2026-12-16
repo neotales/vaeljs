@@ -1,5 +1,10 @@
 //! Configuration and safety bounds for template parsing and rendering.
 
+/// Hard ceiling on parser/evaluation nesting depth, independent of the
+/// caller-supplied [`TemplateOptions::max_nesting_depth`]. Keeps the recursive
+/// parser well below the native stack limit.
+pub(crate) const MAX_NESTING_DEPTH: usize = 128;
+
 /// Options controlling helper registration, HTML escaping, and resource bounds.
 ///
 /// The defaults enable safe Sprig helpers (`sprig: true`), allow all safe
@@ -67,6 +72,10 @@ impl TemplateOptions {
         Self::default()
     }
 
+    pub(crate) fn effective_max_nesting_depth(&self) -> usize {
+        self.max_nesting_depth.min(MAX_NESTING_DEPTH)
+    }
+
     pub(crate) fn to_parse_options(
         &self,
         effective_max_source_length: usize,
@@ -76,7 +85,7 @@ impl TemplateOptions {
         // struct literal.
         let mut options = neotales_gotmpl::ParseOptions::default();
         options.max_source_length = effective_max_source_length;
-        options.max_nesting_depth = self.max_nesting_depth;
+        options.max_nesting_depth = self.effective_max_nesting_depth();
         options
     }
 
@@ -88,7 +97,7 @@ impl TemplateOptions {
         options.max_output_length = self.max_output_length;
         options.max_iterations = self.max_iterations;
         options.max_function_calls = self.max_function_calls;
-        options.max_nesting_depth = self.max_nesting_depth;
+        options.max_nesting_depth = self.effective_max_nesting_depth();
         options
     }
 }
