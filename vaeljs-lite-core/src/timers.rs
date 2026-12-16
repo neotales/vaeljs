@@ -16,7 +16,8 @@ use rquickjs::{Ctx, Exception, Function, Persistent, Result};
     not(any(
         feature = "vael-concurrency",
         feature = "vael-test",
-        feature = "node-compat"
+        feature = "node-compat",
+        feature = "vael-otel"
     )),
     allow(dead_code)
 )]
@@ -27,7 +28,8 @@ pub(crate) const MAX_ACTIVE_TIMERS: usize = 4096;
     not(any(
         feature = "vael-concurrency",
         feature = "vael-test",
-        feature = "node-compat"
+        feature = "node-compat",
+        feature = "vael-otel"
     )),
     allow(dead_code)
 )]
@@ -38,7 +40,8 @@ const MAX_TIMER_ID: u64 = (1u64 << 53) - 1;
     not(any(
         feature = "vael-concurrency",
         feature = "vael-test",
-        feature = "node-compat"
+        feature = "node-compat",
+        feature = "vael-otel"
     )),
     allow(dead_code)
 )]

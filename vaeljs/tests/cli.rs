@@ -1386,12 +1386,11 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
     if cfg!(feature = "vael-os-facades") {
         expected_specifiers.push("vael:os/service");
     }
-    expected_specifiers.extend([
-        "vael:os/signals",
-        "vael:os/sysinfo",
-        "vael:os/user",
-        "vael:path",
-    ]);
+    expected_specifiers.extend(["vael:os/signals", "vael:os/sysinfo", "vael:os/user"]);
+    if cfg!(all(feature = "vael-otel", not(target_arch = "wasm32"))) {
+        expected_specifiers.push("vael:otel");
+    }
+    expected_specifiers.push("vael:path");
     if cfg!(feature = "vael-redis") {
         expected_specifiers.push("vael:redis");
     }
@@ -8349,3 +8348,9 @@ fn node_globals_flag_env_eval_test_and_conflicts() {
 const B2_BIN: &str = env!("CARGO_BIN_EXE_vjs");
 #[path = "../../tests/compat_and_scripts.rs"]
 mod compat_and_scripts;
+
+#[cfg(feature = "vael-otel")]
+mod otel {
+    const BIN: &str = env!("CARGO_BIN_EXE_vjs");
+    include!("../../tests/cli/otel.rs");
+}

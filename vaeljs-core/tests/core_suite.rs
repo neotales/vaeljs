@@ -82,6 +82,9 @@ mod npm_loader_vael;
 mod os;
 #[path = "core_suite/os_dirs.rs"]
 mod os_dirs;
+#[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+#[path = "core_suite/otel.rs"]
+mod otel;
 #[path = "core_suite/path.rs"]
 mod path;
 #[cfg(feature = "test-support")]

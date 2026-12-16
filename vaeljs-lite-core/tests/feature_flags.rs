@@ -242,6 +242,9 @@ fn expected_list() -> String {
         entries.push(r#""vael:os/keyring""#);
         entries.push(r#""vael:os/service""#);
     }
+    if cfg!(all(feature = "vael-otel", not(target_arch = "wasm32"))) {
+        entries.push(r#""vael:otel""#);
+    }
     if cfg!(feature = "vael-path") {
         entries.push(r#""vael:path""#);
     }
@@ -2164,4 +2167,31 @@ if (imported) {
 }
 "#)
     .expect("s3 absent");
+}
+
+#[test]
+#[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+fn otel_present_when_enabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (!list.includes("vael:otel")) throw new Error("otel missing");
+if (Vael.getBuiltInModule("vael:otel") === undefined) throw new Error("otel registry missing");
+const ns = await import("vael:otel");
+if (ns.configureOtel === undefined) throw new Error("otel namespace missing");
+"#)
+    .unwrap();
+}
+
+#[test]
+#[cfg(not(all(feature = "vael-otel", not(target_arch = "wasm32"))))]
+fn otel_absent_when_disabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (list.includes("vael:otel")) throw new Error("otel listed");
+if (Vael.getBuiltInModule("vael:otel") !== undefined) throw new Error("otel registered");
+let imported = false;
+try { await import("vael:otel"); imported = true; } catch {}
+if (imported) throw new Error("otel importable");
+"#)
+    .unwrap();
 }

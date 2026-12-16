@@ -96,6 +96,8 @@ vael-log = ["vaeljs-core/vael-log"]
 vael-trace = ["vaeljs-core/vael-trace"]
 # Enables `vael:metrics` in `vaeljs-core`. Opt-outable with `--no-default-features`.
 vael-metrics = ["vaeljs-core/vael-metrics"]
+# Opt-in native OTLP/HTTP exporter (`vael:otel`). Never in default.
+vael-otel = ["vael-log", "vael-trace", "vael-metrics", "vaeljs-core/vael-otel"]
 # Enables `node:*` compatibility modules in `vaeljs-core`. Opt-outable with `--no-default-features`.
 node-compat = ["vaeljs-core/node-compat"]
 # Enables native `node:ffi` in `vaeljs-core`. Enabled by default on native targets.

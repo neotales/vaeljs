@@ -240,6 +240,8 @@ interface VaelBuiltInModuleMap {
   "vael:os/sysinfo": typeof import("vael:os/sysinfo");
   /** Built-in `vael:os/user` module object. @since 0.0.0-alpha.8 */
   "vael:os/user": typeof import("vael:os/user");
+  /** Opt-in built-in `vael:otel` module object (requires Cargo feature `vael-otel`). @since 0.0.0-alpha.20 */
+  "vael:otel": typeof import("vael:otel");
   /** Built-in `vael:path` module object. @since 0.0.0-alpha.0 */
   "vael:path": typeof import("vael:path");
   /** Built-in `vael:resilience` module object. @since 0.0.0-alpha.5 */

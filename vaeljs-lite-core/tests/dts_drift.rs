@@ -305,10 +305,16 @@ writeTextFile("{escaped_path}", lines.join("\n"));
     let v8_declared = parse_declared_exports(&v8_bundle);
 
     let expected_specs: Vec<&str> = expected.iter().map(|m| m.specifier).collect();
-    let expected_vael: Vec<_> = expected
+    let expected_vael_all_modules: Vec<_> = expected
         .iter()
         .zip(declared.iter())
         .filter(|(exp, _)| exp.specifier.starts_with("vael:"))
+        .collect();
+    let optional_otel = cfg!(all(feature = "vael-otel", not(target_arch = "wasm32")));
+    let expected_vael: Vec<_> = expected_vael_all_modules
+        .iter()
+        .copied()
+        .filter(|(exp, _)| exp.specifier != "vael:otel" || optional_otel)
         .collect();
     let expected_node: Vec<_> = expected
         .iter()

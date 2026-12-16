@@ -207,6 +207,8 @@ fn vael_s3_wasm_dependency_anchor() {
     let _ = serde_json::json!(null);
 }
 
+#[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+mod otel;
 #[cfg(all(feature = "vael-s3", not(target_arch = "wasm32")))]
 mod s3;
 #[cfg(feature = "vael-ssh")]

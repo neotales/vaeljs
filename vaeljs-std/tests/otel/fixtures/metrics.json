@@ -1,0 +1,209 @@
+{
+  "resourceMetrics": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "checkout"
+            }
+          },
+          {
+            "key": "service.version",
+            "value": {
+              "stringValue": "1.2.3"
+            }
+          },
+          {
+            "key": "telemetry.sdk.name",
+            "value": {
+              "stringValue": "vaeljs"
+            }
+          }
+        ]
+      },
+      "scopeMetrics": [
+        {
+          "scope": {
+            "name": "checkout"
+          },
+          "metrics": [
+            {
+              "name": "carts_checked",
+              "description": "Carts checked",
+              "unit": "1",
+              "sum": {
+                "dataPoints": [
+                  {
+                    "startTimeUnixNano": "1700000000000000000",
+                    "timeUnixNano": "1700000005000000000",
+                    "asDouble": 5.0,
+                    "attributes": [
+                      {
+                        "key": "result",
+                        "value": {
+                          "stringValue": "ok"
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "startTimeUnixNano": "1700000000000000000",
+                    "timeUnixNano": "1700000010000000000",
+                    "asDouble": 9.0,
+                    "attributes": [
+                      {
+                        "key": "result",
+                        "value": {
+                          "stringValue": "ok"
+                        }
+                      }
+                    ]
+                  }
+                ],
+                "aggregationTemporality": 2,
+                "isMonotonic": true
+              }
+            },
+            {
+              "name": "queue_depth",
+              "sum": {
+                "dataPoints": [
+                  {
+                    "startTimeUnixNano": "1700000000000000000",
+                    "timeUnixNano": "1700000005000000000",
+                    "asDouble": -2.0
+                  }
+                ],
+                "aggregationTemporality": 2
+              }
+            },
+            {
+              "name": "cpu_temp",
+              "unit": "C",
+              "gauge": {
+                "dataPoints": [
+                  {
+                    "timeUnixNano": "1700000005000000000",
+                    "asDouble": 0.0,
+                    "attributes": [
+                      {
+                        "key": "host",
+                        "value": {
+                          "stringValue": "a"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "name": "req_latency",
+              "description": "Latency",
+              "unit": "s",
+              "histogram": {
+                "dataPoints": [
+                  {
+                    "startTimeUnixNano": "1700000000000000000",
+                    "timeUnixNano": "1700000005000000000",
+                    "count": "3",
+                    "sum": 12.0,
+                    "bucketCounts": [
+                      "1",
+                      "1",
+                      "1"
+                    ],
+                    "explicitBounds": [
+                      1.0,
+                      5.0
+                    ],
+                    "attributes": [
+                      {
+                        "key": "route",
+                        "value": {
+                          "stringValue": "/x"
+                        }
+                      }
+                    ],
+                    "min": 1.0,
+                    "max": 8.0
+                  },
+                  {
+                    "startTimeUnixNano": "1700000000000000000",
+                    "timeUnixNano": "1700000010000000000",
+                    "sum": 0.0,
+                    "bucketCounts": [
+                      "0",
+                      "0",
+                      "0"
+                    ],
+                    "explicitBounds": [
+                      1.0,
+                      5.0
+                    ],
+                    "attributes": [
+                      {
+                        "key": "route",
+                        "value": {
+                          "stringValue": "/empty"
+                        }
+                      }
+                    ]
+                  }
+                ],
+                "aggregationTemporality": 2
+              }
+            },
+            {
+              "name": "temp_delta",
+              "unit": "C",
+              "histogram": {
+                "dataPoints": [
+                  {
+                    "startTimeUnixNano": "1700000000000000000",
+                    "timeUnixNano": "1700000005000000000",
+                    "count": "1",
+                    "bucketCounts": [
+                      "1"
+                    ],
+                    "min": -3.0,
+                    "max": -1.0
+                  }
+                ],
+                "aggregationTemporality": 2
+              }
+            }
+          ]
+        },
+        {
+          "scope": {
+            "name": "worker"
+          },
+          "metrics": [
+            {
+              "name": "worker_jobs",
+              "gauge": {
+                "dataPoints": [
+                  {
+                    "timeUnixNano": "1700000005000000000",
+                    "asDouble": 3.0,
+                    "attributes": [
+                      {
+                        "key": "__overflow",
+                        "value": {
+                          "stringValue": "true"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

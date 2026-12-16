@@ -3401,6 +3401,7 @@
         ["vael:os/signals", osSignals],
         ["vael:os/sysinfo", osSysinfo],
         ["vael:os/user", osUser],
+        // __VAEL_OTEL_REGISTRY_ENTRY__
         ["vael:path", null],
         // __VAEL_REDIS_REGISTRY_ENTRY__
         // __VAEL_RESILIENCE_REGISTRY_ENTRIES__
@@ -3436,9 +3437,123 @@
     const vaelFetchInstrumentationSlot = vaelObjectFacade.create(null);
     vaelFetchInstrumentationSlot.handler = null;
 
+    const primUncurry = (fn) => Function.prototype.call.bind(fn);
+    const primStringCharCodeAt = primUncurry(String.prototype.charCodeAt);
+    const primStringSlice = primUncurry(String.prototype.slice);
+    const primStringIndexOf = primUncurry(String.prototype.indexOf);
+    const primStringToLowerCase = lowerCase;
+    const primDateCtor = Date;
+    const primDateParse = Date.parse;
+    const primDateNow = Date.now;
+    const primDateToIsoString = primUncurry(Date.prototype.toISOString);
+    const primNumberIsFinite = Number.isFinite;
+    const primNumberIsInteger = Number.isInteger;
+    const primNumberIsSafeInteger = Number.isSafeInteger;
+    const primArrayIsArray = Array.isArray;
+    const primArrayPush = primUncurry(Array.prototype.push);
+    const primHasOwn = primUncurry(Object.prototype.hasOwnProperty);
+    const primMaxSafeInteger = Number.MAX_SAFE_INTEGER;
+    const primBigInt = typeof BigInt === "function" ? BigInt : undefined;
+    const primSymbolDispose = NativeSymbolCtor.dispose;
+    const primSymbolAsyncDispose = NativeSymbolCtor.asyncDispose;
+    const primPromiseResolve = Function.prototype.call.bind(Promise.resolve, Promise);
+    const primPromiseThen = promiseThen;
+    const primReflectApply = vaelReflectFacade.apply;
+    const primWeakSetAdd = weakSetAdd;
+    const primMapForEach = mapForEachEntry;
+    const primSetHas = primUncurry(Set.prototype.has);
+    const primSetAdd = primUncurry(Set.prototype.add);
+    const primSetDelete = primUncurry(Set.prototype.delete);
+    const primSetForEach = primUncurry(Set.prototype.forEach);
+    const vaelPrimordials = freeze({
+        __proto__: null,
+        objectCreate: vaelObjectFacade.create,
+        objectDefineProperty: vaelObjectFacade.defineProperty,
+        objectFreeze: vaelObjectFacade.freeze,
+        objectGetOwnPropertyDescriptor: vaelObjectFacade.getOwnPropertyDescriptor,
+        objectGetOwnPropertyNames: vaelObjectFacade.getOwnPropertyNames,
+        objectGetOwnPropertySymbols: vaelObjectFacade.getOwnPropertySymbols,
+        objectGetPrototypeOf: vaelObjectFacade.getPrototypeOf,
+        objectKeys: vaelObjectFacade.keys,
+        hasOwn: primHasOwn,
+        arrayIsArray: primArrayIsArray,
+        arrayPush: primArrayPush,
+        arraySlice: primUncurry(Array.prototype.slice),
+        arraySplice: primUncurry(Array.prototype.splice),
+        arrayFilter: primUncurry(Array.prototype.filter),
+        arrayMap: primUncurry(Array.prototype.map),
+        arraySort: primUncurry(Array.prototype.sort),
+        arrayJoin: primUncurry(Array.prototype.join),
+        arrayIncludes: primUncurry(Array.prototype.includes),
+        arrayIndexOf: primUncurry(Array.prototype.indexOf),
+        arrayFrom: Array.from,
+        arrayShift: primUncurry(Array.prototype.shift),
+        arrayReverse: primUncurry(Array.prototype.reverse),
+        jsonParse: vaelJsonFacade.parse,
+        jsonStringify: vaelJsonFacade.stringify,
+        numberIsFinite: primNumberIsFinite,
+        numberIsInteger: primNumberIsInteger,
+        numberIsSafeInteger: primNumberIsSafeInteger,
+        maxSafeInteger: primMaxSafeInteger,
+        mathFloor: vaelMathFacade.floor,
+        mathMin: vaelMathFacade.min,
+        mathMax: vaelMathFacade.max,
+        stringCharCodeAt: primStringCharCodeAt,
+        stringSlice: primStringSlice,
+        stringIndexOf: primStringIndexOf,
+        stringToLowerCase: primStringToLowerCase,
+        stringStartsWith: primUncurry(String.prototype.startsWith),
+        stringEndsWith: primUncurry(String.prototype.endsWith),
+        stringIncludes: primUncurry(String.prototype.includes),
+        stringTrim: primUncurry(String.prototype.trim),
+        stringSplit: primUncurry(String.prototype.split),
+        stringReplace: primUncurry(String.prototype.replace),
+        stringPadEnd: primUncurry(String.prototype.padEnd),
+        stringPadStart: primUncurry(String.prototype.padStart),
+        stringFromCharCode: String.fromCharCode,
+        dateNow: primDateNow,
+        Date: primDateCtor,
+        dateParse: primDateParse,
+        dateToIsoString: primDateToIsoString,
+        BigInt: primBigInt,
+        Promise: makePromise,
+        promiseThen: primPromiseThen,
+        promiseResolve: primPromiseResolve,
+        Error: makeError,
+        TypeError: makeTypeError,
+        RangeError: makeRangeError,
+        WeakMap: makeWeakMap,
+        weakMapGet,
+        weakMapSet,
+        weakMapHas,
+        weakMapDelete,
+        WeakSet,
+        weakSetAdd: primWeakSetAdd,
+        weakSetHas,
+        weakSetDelete,
+        Map,
+        Set,
+        mapGet,
+        mapSet,
+        mapHas: Function.prototype.call.bind(Map.prototype.has),
+        mapDelete,
+        mapClear: Function.prototype.call.bind(Map.prototype.clear),
+        mapForEach: primMapForEach,
+        setHas: primSetHas,
+        setAdd: primSetAdd,
+        setDelete: primSetDelete,
+        setForEach: primSetForEach,
+        Uint8Array: makeUint8Array,
+        uint8ArrayProto: makeUint8Array.prototype,
+        String,
+        reflectApply: primReflectApply,
+        symbolDispose: primSymbolDispose,
+        symbolAsyncDispose: primSymbolAsyncDispose,
+    });
     const vaelEnv = freeze({
         __proto__: null,
         fetchInstrumentation: vaelFetchInstrumentationSlot,
+        primordials: vaelPrimordials,
         Deno: bootDeno,
         ops: vaelOps,
         coreIsPromise,

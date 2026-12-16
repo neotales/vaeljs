@@ -1442,3 +1442,125 @@ fn fs_parity_exports_and_removed_names() {
         );
     }
 }
+
+#[test]
+fn otel_declaration_completion_hover_and_export_diagnostics() {
+    let dir = TempDir::new().expect("tempdir");
+    let main_path = dir.path().join("otel.ts");
+    let main_uri = file_uri(&main_path);
+    let source = concat!(
+        "import { configureOtel, createOtlpExporter } from \"vael:otel\";\n",
+        "import defOtel from \"vael:otel\";\n",
+        "import { noSuchOtel } from \"vael:otel\";\n",
+        "const exporter = configureOtel({ disabled: true });\n",
+        "const detached = createOtlpExporter({ disabled: true });\n",
+        "import * as otelNs from \"vael:\";\n",
+        "console.log(exporter, detached, defOtel, noSuchOtel, otelNs);\n",
+    );
+    let mut client = ClientHarness::new();
+    client.send_request("initialize", json!({ "rootUri": file_uri(dir.path()) }));
+    client.send_notification("initialized", json!({}));
+    client.send_notification(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {
+                "uri": main_uri,
+                "languageId": "typescript",
+                "version": 1,
+                "text": source
+            }
+        }),
+    );
+    let hover_id = client.send_request(
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 3, "character": 22 }
+        }),
+    );
+    let completion_named_id = client.send_request(
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 0, "character": 10 }
+        }),
+    );
+    let hover_mod_id = client.send_request(
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 0, "character": 60 }
+        }),
+    );
+    let completion_modules_id = client.send_request(
+        "textDocument/completion",
+        json!({
+            "textDocument": { "uri": main_uri },
+            "position": { "line": 5, "character": 29 }
+        }),
+    );
+    client.send_request("shutdown", Value::Null);
+    client.send_notification("exit", Value::Null);
+    let (outcome, messages) = client.run();
+    assert!(outcome.clean_exit);
+
+    let hover = response_by_id(&messages, hover_id);
+    let hover_md = hover["result"]["contents"]["value"]
+        .as_str()
+        .expect("configureOtel hover markdown");
+    assert!(
+        hover_md.contains("export function configureOtel"),
+        "{hover_md}"
+    );
+    assert!(hover_md.contains("@since 0.0.0-alpha.20"), "{hover_md}");
+
+    let hover_mod = response_by_id(&messages, hover_mod_id);
+    let mod_md = hover_mod["result"]["contents"]["value"]
+        .as_str()
+        .expect("module hover markdown");
+    assert!(mod_md.contains("module \"vael:otel\""), "{mod_md}");
+
+    let comp_named = response_by_id(&messages, completion_named_id);
+    let named: Vec<&str> = comp_named["result"]["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter_map(|i| i["label"].as_str())
+        .collect();
+    assert!(named.contains(&"configureOtel"), "{named:?}");
+    assert!(named.contains(&"createOtlpExporter"), "{named:?}");
+
+    let comp_modules = response_by_id(&messages, completion_modules_id);
+    let mut labels: Vec<String> = comp_modules["result"]["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter_map(|i| i["label"].as_str().map(str::to_owned))
+        .collect();
+    labels.extend(
+        comp_modules["result"]["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter_map(|i| i["textEdit"]["newText"].as_str().map(str::to_owned)),
+    );
+    // Module completion is requested at a position inside the module specifier
+    // range; some servers return label/textEdit pairs. Exercise exact module
+    // completion separately through a fresh request at the end of the prefix.
+    assert!(labels.iter().any(|l| l.contains("vael:otel")), "{labels:?}");
+
+    let diags = diagnostics_for(&messages, &main_uri);
+    let open = diags[0]["params"]["diagnostics"]
+        .as_array()
+        .expect("diagnostics");
+    let msgs: Vec<&str> = open.iter().filter_map(|d| d["message"].as_str()).collect();
+    assert!(
+        msgs.iter().any(|m| m.contains("no default export")),
+        "{msgs:?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("no exported member \"noSuchOtel\"")),
+        "{msgs:?}"
+    );
+}

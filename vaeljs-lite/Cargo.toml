@@ -79,6 +79,8 @@ vael-log = ["vaeljs-lite-core/vael-log"]
 vael-trace = ["vaeljs-lite-core/vael-trace"]
 # Enables `vael:metrics` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 vael-metrics = ["vaeljs-lite-core/vael-metrics"]
+# Opt-in native OTLP/HTTP exporter (`vael:otel`). Never in default.
+vael-otel = ["vael-log", "vael-trace", "vael-metrics", "vaeljs-lite-core/vael-otel"]
 # Enables `node:*` compatibility modules in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 node-compat = ["vaeljs-lite-core/node-compat"]
 # Enables the transport-only Phase 1 `node:quic` surface in `vaeljs-lite-core`.

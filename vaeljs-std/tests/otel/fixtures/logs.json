@@ -1,0 +1,103 @@
+{
+  "resourceLogs": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "checkout"
+            }
+          },
+          {
+            "key": "service.version",
+            "value": {
+              "stringValue": "1.2.3"
+            }
+          },
+          {
+            "key": "telemetry.sdk.name",
+            "value": {
+              "stringValue": "vaeljs"
+            }
+          }
+        ]
+      },
+      "scopeLogs": [
+        {
+          "scope": {
+            "name": "checkout.cart"
+          },
+          "logRecords": [
+            {
+              "timeUnixNano": "1700000000123000000",
+              "severityNumber": 9,
+              "severityText": "INFO",
+              "body": {
+                "stringValue": "cart checked"
+              },
+              "attributes": [
+                {
+                  "key": "bool.flag",
+                  "value": {
+                    "boolValue": true
+                  }
+                },
+                {
+                  "key": "num.int",
+                  "value": {
+                    "intValue": "2"
+                  }
+                },
+                {
+                  "key": "vael.target",
+                  "value": {
+                    "stringValue": "checkout.cart"
+                  }
+                }
+              ],
+              "droppedAttributesCount": 1,
+              "flags": 1,
+              "traceId": "0102030405060708090a0b0c0d0e0f10",
+              "spanId": "1112131415161718",
+              "observedTimeUnixNano": "1700000000123000000"
+            },
+            {
+              "timeUnixNano": "1700000000200000000",
+              "severityNumber": 13,
+              "severityText": "WARN",
+              "body": {
+                "stringValue": ""
+              },
+              "observedTimeUnixNano": "1700000000200000000"
+            }
+          ]
+        },
+        {
+          "scope": {
+            "name": "vael:log"
+          },
+          "logRecords": [
+            {
+              "timeUnixNano": "1700000000300000000",
+              "severityNumber": 17,
+              "severityText": "ERROR",
+              "body": {
+                "stringValue": "failed: token=[REDACTED]"
+              },
+              "attributes": [
+                {
+                  "key": "exception.type",
+                  "value": {
+                    "stringValue": "TypeError"
+                  }
+                }
+              ],
+              "observedTimeUnixNano": "1700000000300000000"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

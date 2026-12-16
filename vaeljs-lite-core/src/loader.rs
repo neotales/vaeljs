@@ -420,6 +420,22 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
     if name == crate::win32::SHORTCUT_SPECIFIER {
         return Some(crate::win32::SHORTCUT_SPECIFIER);
     }
+    #[cfg(feature = "vael-log")]
+    if name == vaeljs_builtins::telemetry::LOG_SPECIFIER {
+        return Some(vaeljs_builtins::telemetry::LOG_SPECIFIER);
+    }
+    #[cfg(feature = "vael-trace")]
+    if name == vaeljs_builtins::telemetry::TRACE_SPECIFIER {
+        return Some(vaeljs_builtins::telemetry::TRACE_SPECIFIER);
+    }
+    #[cfg(feature = "vael-metrics")]
+    if name == vaeljs_builtins::telemetry::METRICS_SPECIFIER {
+        return Some(vaeljs_builtins::telemetry::METRICS_SPECIFIER);
+    }
+    #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+    if name == vaeljs_builtins::telemetry::OTEL_SPECIFIER {
+        return Some(vaeljs_builtins::telemetry::OTEL_SPECIFIER);
+    }
     #[cfg(any(
         feature = "vael-ansi",
         feature = "vael-assert",
@@ -437,6 +453,12 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
         feature = "vael-uuid"
     ))]
     if let Some(builtin) = vaeljs_builtins::module(name) {
+        if matches!(
+            builtin.specifier,
+            "vael:log" | "vael:trace" | "vael:metrics" | "vael:otel"
+        ) {
+            return None;
+        }
         return Some(builtin.specifier);
     }
     let _ = name;
@@ -1272,6 +1294,7 @@ impl Resolver for FileResolver {
                     | "os/signals"
                     | "os/sysinfo"
                     | "os/user"
+                    | "otel"
                     | "s3"
                     | "ssh"
                     | "unix/rlimit"
@@ -2394,6 +2417,7 @@ impl Loader for FileLoader {
                     | "os/signals"
                     | "os/sysinfo"
                     | "os/user"
+                    | "otel"
                     | "s3"
                     | "ssh"
                     | "unix/rlimit"
@@ -2717,6 +2741,14 @@ impl Loader for FileLoader {
                         ctx.clone(),
                         name,
                         vaeljs_builtins::telemetry::METRICS_ESM_SOURCE,
+                    );
+                }
+                #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+                vaeljs_builtins::telemetry::OTEL_SPECIFIER => {
+                    return Module::declare(
+                        ctx.clone(),
+                        name,
+                        vaeljs_builtins::telemetry::OTEL_ESM_SOURCE,
                     );
                 }
                 #[cfg(feature = "vael-console")]

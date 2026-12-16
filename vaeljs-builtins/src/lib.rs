@@ -167,6 +167,8 @@ pub static MODULES: &[BuiltinModule] = &[
     telemetry::TRACE_MODULE,
     #[cfg(feature = "vael-metrics")]
     telemetry::METRICS_MODULE,
+    #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+    telemetry::OTEL_MODULE,
     #[cfg(feature = "uuid")]
     uuid::MODULE,
     #[cfg(feature = "uuid")]
@@ -328,6 +330,18 @@ mod tests {
         #[cfg(not(feature = "vael-metrics"))]
         {
             assert!(module("vael:metrics").is_none());
+        }
+        #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+        {
+            assert_eq!(module("vael:otel").map(|b| b.specifier), Some("vael:otel"));
+            assert!(module("otel").is_none());
+            assert!(module("VAEL:otel").is_none());
+            assert!(module("vael:otel?x").is_none());
+            assert_eq!(telemetry::OTEL_MODULE.backend, Backend::Ecmascript);
+        }
+        #[cfg(not(all(feature = "vael-otel", not(target_arch = "wasm32"))))]
+        {
+            assert!(module("vael:otel").is_none());
         }
 
         #[cfg(feature = "db")]
@@ -616,7 +630,8 @@ mod tests {
             feature = "uuid",
             feature = "vael-log",
             feature = "vael-trace",
-            feature = "vael-metrics"
+            feature = "vael-metrics",
+            feature = "vael-otel"
         )))]
         assert!(MODULES.is_empty());
     }
@@ -652,7 +667,8 @@ mod tests {
                 | "vael:test"
                 | "vael:log"
                 | "vael:trace"
-                | "vael:metrics" => {
+                | "vael:metrics"
+                | "vael:otel" => {
                     assert_eq!(builtin.backend, Backend::Ecmascript)
                 }
                 other => panic!("unexpected built-in module: {other}"),

@@ -118,11 +118,13 @@ const res = await router.fetch("/users/42");
 console.log(res.status, res.json());
 ```
 
+**Opt-in native OTLP/HTTP export (`vael:otel`).** Build with `cargo build --locked -p vaeljs --features vael-otel` to expose `vael:otel` (never default). Configuration is resolved once through programmatic options or an allowlisted environment; public HTTPS endpoints are default, loopback/plaintext need explicit options, and secrets stay in the native exporter. Delivery is bounded best effort with explicit `flush()`/`shutdown()`/`Symbol.dispose`; there is no implicit final flush or durable queue. Types include `vael:otel` even when the Cargo feature is disabled.
+
 ## Scope
 
 `vaeljs` (`vjs`) is the V8-backed command-line runtime wrapping [`vaeljs-core`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-core/README.md), [`vaeljs-dbapi`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-dbapi/README.md) (`vjs db migrate`), [`vaeljs-lsp`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-lsp/README.md) (`vjs lsp`), and [`vaeljs-dts`](https://github.com/neotales/vaeljs/blob/dev/vaeljs-dts/README.md) (`vjs types`).
 
-* **Built-in modules:** 123 default modules (`69 vael:*` specifiers including subpaths + `54 node:*` compatibility modules), plus 3 opt-in messaging modules (`vael:redis`, `vael:nats`, `vael:amqp`) for 126 total (`72 vael:*` + `54 node:*`). Canonical `vael:`/`node:` specifiers are never shadowed by `vael.jsonc` or `package.json`.
+* **Built-in modules:** 129 default modules (`75 vael:*` specifiers including subpaths + `54 node:*` compatibility modules), plus 3 opt-in messaging modules (`vael:redis`, `vael:nats`, `vael:amqp`) and 1 opt-in native OTLP module (`vael:otel`) for 133 declared (`79 vael:*` + `54 node:*`). Declarations include all opt-in modules; runtime inclusion requires the matching Cargo feature. Canonical `vael:`/`node:` specifiers are never shadowed by `vael.jsonc` or `package.json`.
 * **Manifest & workspaces:** Discovers `vael.jsonc` upward for `imports`, `workspaces`, and `db` migration config (`--config <path>` or `--no-config` to override).
 * **Offline-first remote & npm:** Remote loading (`https:`, `gh:`/`github:`, `jsr:`, and network `npm:` fetches) is disabled by default; pass `--allow-remote` or set `VAELJS_ALLOW_REMOTE=1` (`--no-allow-remote` overrides). `npm:` and `package.json` resolve via the verified CAS cache and `vael.lock` v2 without `node_modules` or install scripts (`--no-npm`, `--frozen-lockfile`, `--offline`).
 * **Exit codes:** `0` on clean exit or all tests passing, `1` on module/test failure (or if a test file registers no tests), and `2` on startup, argument, manifest, or glob errors.
@@ -161,6 +163,7 @@ console.log(res.status, res.json());
 | `vael-template` | Yes | `vael:template` Go `text/template` + Sprig helpers. |
 | `vael-unix` | Yes | All 3 `vael:unix/*` POSIX modules (`rlimit`, `signals`, `user`). |
 | `vael-win32` | Yes | All 8 `vael:win32/*` Windows host modules and `win32/pe`. |
+| `vael-otel` | No | Opt-in native OTLP/HTTP exporter `vael:otel` (never default; `vael:log`/`vael:trace`/`vael:metrics` required, native-only). |
 | `node-compat` | Yes | Enables `node:*` compatibility modules, extended WebCrypto, and Web/WinterCG globals such as `fetch`, Web Streams, timers, `structuredClone`, and messaging. `--no-node-compat` disables those additions but keeps native text codecs, WHATWG `URL`/`URLSearchParams`, and the native WebCrypto subset. Node-specific globals (`global`, `process`, `Buffer`, `setImmediate`, `clearImmediate`) are off by default; enable them with `--node-globals` or `VAELJS_NODE_GLOBALS`. `--no-node-globals` overrides the environment variable. |
 | `node-ffi` | Yes | Native `node:ffi` C ABI bridge backed by `vaeljs-ffi` (implies `node-compat`; native only). |
 | `node-http2` | Yes | Pure-Rust HTTP/2 client and server for `node:http2`; implies `node-compat`, but `node-compat` alone does not enable it. |

@@ -32,6 +32,12 @@ pub(crate) mod security;
 mod stream;
 mod types;
 
+#[cfg(any(feature = "otel", feature = "s3"))]
+pub(crate) mod ureq_transport;
+
+#[allow(unused_imports)]
+pub(crate) use stream::{connect_addrs, connect_addrs_with_deadline_hook};
+
 pub use client::{download_sync, download_sync_cancellable, fetch_request_sync, fetch_sync};
 pub use error::{FetchError, FetchErrorCode};
 pub use stream::{

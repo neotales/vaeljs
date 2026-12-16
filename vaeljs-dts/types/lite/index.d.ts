@@ -43,6 +43,7 @@
 /// <reference path="./vael/os/signals.d.ts" />
 /// <reference path="./vael/os/sysinfo.d.ts" />
 /// <reference path="./vael/os/user.d.ts" />
+/// <reference path="./vael/otel.d.ts" />
 /// <reference path="./vael/path.d.ts" />
 /// <reference path="./vael/resilience.d.ts" />
 /// <reference path="./vael/resilience/http.d.ts" />

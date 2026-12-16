@@ -32,9 +32,9 @@ EXCLUDED_MEMBERS: frozenset[str] = frozenset(
 FORBIDDEN_CRATE_RE = re.compile(
     # `libloading`/`libffi` are intentionally part of the default native Lite
     # graph through `vaeljs-ffi` (`node:ffi`), as are `rusqlite`/`libsqlite3-sys`
-    # through `vaeljs-sqlite` (`node:sqlite`). `vaeljs-napi`, V8, tokio, and the
-    # database crates remain forbidden.
-    r"^(?:tokio|tokio-macros|v8|deno_v8|deno_core|sqlx|neotales-dbapi|neotales-migration|vaeljs-dbapi|vaeljs-napi)(?:-|$)"
+    # through `vaeljs-sqlite` (`node:sqlite`). `vaeljs-napi`, V8, tokio, hyper,
+    # prost, and the database crates remain forbidden.
+    r"^(?:tokio|tokio-macros|v8|deno_v8|deno_core|hyper|prost|sqlx|neotales-dbapi|neotales-migration|vaeljs-dbapi|vaeljs-napi)(?:-|$)"
 )
 TOKIO_DEP_RE = re.compile(r"^(?:tokio|tokio-macros)(?:-|$)")
 
@@ -532,6 +532,24 @@ def run_self_test(root: pathlib.Path, offline: bool = False) -> int:
             lambda: assert_graph_isolated(synthetic_forbidden),
             "forbidden crate(s)",
             "forbidden crate detection",
+        )
+
+        synthetic_hyper_prost = {
+            "packages": [
+                {"id": "hyper 1.0.0", "name": "hyper"},
+                {"id": "prost-build 0.14.0", "name": "prost-build"},
+            ],
+            "resolve": {
+                "nodes": [
+                    {"id": "hyper 1.0.0", "dependencies": []},
+                    {"id": "prost-build 0.14.0", "dependencies": []},
+                ]
+            },
+        }
+        _expect_raises(
+            lambda: assert_graph_isolated(synthetic_hyper_prost),
+            "forbidden crate(s)",
+            "hyper/prost forbidden crate detection",
         )
 
         synthetic_deno_error = {

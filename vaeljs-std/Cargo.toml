@@ -81,6 +81,8 @@ win32-pe = []
 win32 = ["win32-pe", "dep:thiserror", "dep:windows-sys", "dep:zeroize"]
 # OS release metadata, user/group identity, XDG Base Directory, and .NET SpecialFolder core.
 os = ["dep:libc", "dep:thiserror", "dep:windows-sys", "win32-pe", "darwin-plist"]
+# Native OTLP/HTTP export core (`vael:otel`); never enabled in `default`.
+otel = ["fetch", "env", "dep:base64", "dep:httpdate"]
 # Synchronous S3 core for `vael:s3` (SigV4 over ureq, SSRF-guarded via fetch).
 s3 = [
     "fetch",
@@ -125,7 +127,6 @@ aes-gcm = { workspace = true, optional = true }
 bcrypt = { workspace = true, optional = true }
 blake2 = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
-brotli = { workspace = true, optional = true }
 cbc = { workspace = true, optional = true }
 dom_query = { workspace = true, optional = true }
 quick-xml = { workspace = true, optional = true }
@@ -146,16 +147,12 @@ toml = { version = "0.9", default-features = false, features = ["parse", "serde"
 saphyr = { version = "0.0.12", default-features = false, optional = true }
 neotales-ssh = { workspace = true, optional = true }
 pbkdf2 = { workspace = true, optional = true }
-rustls = { workspace = true, optional = true }
-rustls-pki-types = { workspace = true, optional = true }
 scrypt = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
-ureq = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
-webpki-roots = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 
@@ -164,6 +161,12 @@ zstd = { workspace = true, optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 neotales-keepass = { workspace = true, optional = true, features = ["otp"] }
 neotales-config-keepass = { workspace = true, optional = true }
+brotli = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
+ureq = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
+httpdate = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", optional = true, default-features = false, features = ["alloc", "fs", "process", "std"] }
@@ -262,6 +265,10 @@ required-features = ["http"]
 [[test]]
 name = "fuzz_http_router_cookies"
 required-features = ["http"]
+
+[[test]]
+name = "otel"
+required-features = ["otel"]
 
 [[test]]
 name = "os_dirs"

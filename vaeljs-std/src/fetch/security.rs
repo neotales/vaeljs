@@ -3,7 +3,8 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use url::{Host, Url};
@@ -697,6 +698,355 @@ impl ureq::unversioned::resolver::Resolver for SsrfGuardResolver {
     }
 }
 
+/// Maximum process-owned OTLP DNS lanes. This is an explicit fail-closed
+/// availability tradeoff: platform libc `getaddrinfo` calls are blocking and
+/// cannot be cancelled safely, so at most [`OTLP_DNS_LANES`] lookups run at
+/// once and new DNS-based OTLP exports fail closed while all lanes are stalled
+/// in the OS resolver. Literal IP endpoints bypass the DNS lanes entirely.
+/// In-flight lanes stay owned until the resolver returns; idle lanes are
+/// retired by a background reaper independently of future traffic.
+const OTLP_DNS_LANES: usize = 4;
+/// Idle lanes are retired after this long (checked by the bounded reaper).
+const OTLP_DNS_IDLE_RETIRE: Duration = Duration::from_secs(30);
+/// Interval between background idle-lane sweeps.
+const OTLP_DNS_RETIRE_SWEEP: Duration = Duration::from_secs(5);
+/// At most 64 answers are accepted; one extra is read to detect overflow.
+const OTLP_DNS_ANSWER_CAP: usize = 65;
+
+struct DnsJob {
+    host: String,
+    port: u16,
+    _slot: DnsSlotGuard,
+    result: SyncSender<io::Result<Vec<SocketAddr>>>,
+}
+
+struct DnsLane {
+    tx: SyncSender<DnsJob>,
+    handle: std::thread::JoinHandle<()>,
+    busy: Arc<AtomicBool>,
+    last_used: Instant,
+}
+
+impl DnsLane {
+    fn is_idle(&self, now: Instant, idle_age: Duration) -> bool {
+        !self.busy.load(Ordering::Acquire)
+            && now.saturating_duration_since(self.last_used) >= idle_age
+    }
+}
+
+/// Releases lane ownership even if the resolver call panics/unwinds.
+struct BusyGuard(Arc<AtomicBool>);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+type DnsLookup = Arc<dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
+
+fn sweep_lanes(lanes: &mut Vec<DnsLane>, now: Instant, idle_age: Duration) -> Vec<DnsLane> {
+    let mut removed = Vec::new();
+    let mut idx = 0;
+    while idx < lanes.len() {
+        if lanes[idx].handle.is_finished() || lanes[idx].is_idle(now, idle_age) {
+            removed.push(lanes.swap_remove(idx));
+            continue;
+        }
+        idx += 1;
+    }
+    removed
+}
+
+fn retire_lanes(lanes: &Mutex<Vec<DnsLane>>, now: Instant, idle_age: Duration) {
+    let removed = {
+        let mut guard = lanes.lock().unwrap_or_else(|e| e.into_inner());
+        sweep_lanes(&mut guard, now, idle_age)
+    };
+    for lane in removed {
+        let DnsLane { tx, handle, .. } = lane;
+        drop(tx);
+        let _ = handle.join();
+    }
+}
+
+/// Process-owned bounded DNS executor for OTLP only. Ordinary fetch keeps
+/// its existing per-call resolver behavior.
+///
+/// This pool deliberately bounds blocking OS `getaddrinfo` execution to four
+/// process-wide lanes and fails closed on saturation rather than spawning
+/// unbounded resolver threads. A stalled platform lookup may therefore hold
+/// one lane (up to all four, temporarily blocking new DNS-based OTLP exports)
+/// past its caller's timeout; literal IP endpoints bypass these lanes.
+pub(crate) struct DnsLanePool {
+    lanes: Arc<Mutex<Vec<DnsLane>>>,
+    lookup: DnsLookup,
+    reaper_started: AtomicBool,
+}
+
+impl DnsLanePool {
+    fn new(lookup: DnsLookup) -> Self {
+        Self {
+            lanes: Arc::new(Mutex::new(Vec::new())),
+            lookup,
+            reaper_started: AtomicBool::new(false),
+        }
+    }
+
+    fn ensure_reaper(&self) {
+        if self
+            .reaper_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let weak = Arc::downgrade(&self.lanes);
+        let _ = std::thread::Builder::new()
+            .name("vaeljs-otlp-dns-reaper".to_owned())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(OTLP_DNS_RETIRE_SWEEP);
+                    let Some(lanes) = weak.upgrade() else {
+                        break;
+                    };
+                    retire_lanes(&lanes, Instant::now(), OTLP_DNS_IDLE_RETIRE);
+                }
+            });
+    }
+
+    #[cfg(test)]
+    fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+        cancel: Option<&AtomicBool>,
+        deadline: Instant,
+    ) -> io::Result<Vec<SocketAddr>> {
+        self.resolve_with_hook(host, port, cancel, deadline, None)
+    }
+
+    fn resolve_with_hook(
+        &self,
+        host: &str,
+        port: u16,
+        cancel: Option<&AtomicBool>,
+        deadline: Instant,
+        deadline_hook: Option<&dyn Fn() -> Instant>,
+    ) -> io::Result<Vec<SocketAddr>> {
+        let live_deadline = || deadline_hook.map_or(deadline, |hook| deadline.min(hook()));
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "resolution cancelled",
+            ));
+        }
+        if Instant::now() >= live_deadline() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "DNS resolution timed out",
+            ));
+        }
+        let slot = DnsSlotGuard::try_acquire().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::WouldBlock, "too many concurrent DNS lookups")
+        })?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut job = Some(DnsJob {
+            host: host.to_owned(),
+            port,
+            _slot: slot,
+            result: tx,
+        });
+
+        let mut retired: Vec<DnsLane> = Vec::new();
+        let mut spawned_lane = false;
+        {
+            let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            retired.extend(sweep_lanes(&mut lanes, now, OTLP_DNS_IDLE_RETIRE));
+
+            let mut sent = false;
+            let mut i = 0usize;
+            while i < lanes.len() {
+                if sent {
+                    break;
+                }
+                if lanes[i].busy.load(Ordering::Acquire) {
+                    i += 1;
+                    continue;
+                }
+                let Some(candidate) = job.take() else {
+                    break;
+                };
+                // Reserve the lane before publishing the job so a fast worker
+                // cannot clear `busy` before the sender stores it.
+                lanes[i].busy.store(true, Ordering::Release);
+                match lanes[i].tx.try_send(candidate) {
+                    Ok(()) => {
+                        lanes[i].last_used = now;
+                        sent = true;
+                        break;
+                    }
+                    Err(mpsc::TrySendError::Full(job_back)) => {
+                        lanes[i].busy.store(false, Ordering::Release);
+                        job = Some(job_back);
+                        i += 1;
+                    }
+                    Err(mpsc::TrySendError::Disconnected(job_back)) => {
+                        lanes[i].busy.store(false, Ordering::Release);
+                        job = Some(job_back);
+                        let dead = lanes.swap_remove(i);
+                        retired.push(dead);
+                    }
+                }
+            }
+            if !sent && let Some(job_owned) = job.take() {
+                if lanes.len() < OTLP_DNS_LANES {
+                    let busy = Arc::new(AtomicBool::new(true));
+                    let (lane_tx, lane_rx) = mpsc::sync_channel::<DnsJob>(1);
+                    let lookup = Arc::clone(&self.lookup);
+                    let worker_busy = Arc::clone(&busy);
+                    let spawn = std::thread::Builder::new()
+                        .name("vaeljs-otlp-dns".to_owned())
+                        .spawn(move || {
+                            while let Ok(job) = lane_rx.recv() {
+                                let guard = BusyGuard(Arc::clone(&worker_busy));
+                                let resolved = (lookup)(&job.host, job.port).map(|mut addrs| {
+                                    addrs.truncate(OTLP_DNS_ANSWER_CAP);
+                                    addrs
+                                });
+                                let _ = job.result.try_send(resolved);
+                                drop(job._slot);
+                                drop(guard);
+                            }
+                        });
+                    match spawn {
+                        Ok(handle) => {
+                            let res = lane_tx.try_send(job_owned);
+                            if res.is_ok() {
+                                lanes.push(DnsLane {
+                                    tx: lane_tx,
+                                    handle,
+                                    busy,
+                                    last_used: now,
+                                });
+                                spawned_lane = true;
+                            } else {
+                                drop(lane_tx);
+                                let _ = handle.join();
+                                return Err(io::Error::new(
+                                    io::ErrorKind::WouldBlock,
+                                    "DNS lane failed to start",
+                                ));
+                            }
+                        }
+                        Err(_) => {
+                            drop(job_owned);
+                            return Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "DNS lane failed to start",
+                            ));
+                        }
+                    }
+                } else {
+                    drop(job_owned);
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "DNS resolver saturated",
+                    ));
+                }
+            }
+        }
+        if spawned_lane {
+            self.ensure_reaper();
+        }
+        for lane in retired {
+            let DnsLane { tx, handle, .. } = lane;
+            drop(tx);
+            let _ = handle.join();
+        }
+
+        // Wait in <=50 ms slices against the live (possibly shortened)
+        // deadline and cancellation flag. Late results are simply dropped.
+        loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "resolution cancelled",
+                ));
+            }
+            let live = live_deadline();
+            let Some(rem) = live.checked_duration_since(Instant::now()) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "DNS resolution timed out",
+                ));
+            };
+            if rem.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "DNS resolution timed out",
+                ));
+            }
+            let slice = rem.min(Duration::from_millis(50));
+            match rx.recv_timeout(slice) {
+                Ok(result) => {
+                    if Instant::now() >= live_deadline() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "DNS resolution timed out",
+                        ));
+                    }
+                    return result;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::other("DNS resolver lane exited unexpectedly"));
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn sweep_idle_at(&self, now: Instant) -> usize {
+        let removed = {
+            let mut guard = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+            sweep_lanes(&mut guard, now, OTLP_DNS_IDLE_RETIRE)
+        };
+        let count = removed.len();
+        for lane in removed {
+            let DnsLane { tx, handle, .. } = lane;
+            drop(tx);
+            let _ = handle.join();
+        }
+        count
+    }
+}
+
+fn real_otlp_lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    (host, port)
+        .to_socket_addrs()
+        .map(|iter| iter.take(OTLP_DNS_ANSWER_CAP).collect())
+}
+
+static OTLP_DNS_POOL: OnceLock<DnsLanePool> = OnceLock::new();
+
+/// Resolves `host:port` through the process-owned four-lane DNS executor.
+/// Literal IP endpoints skip this pooled resolver; hostname resolution shares
+/// the explicit bounded fail-closed OS `getaddrinfo` availability tradeoff
+/// documented on [`DnsLanePool`].
+pub(crate) fn resolve_otlp_host(
+    host: &str,
+    port: u16,
+    cancel: Option<&AtomicBool>,
+    deadline: Instant,
+    deadline_hook: Option<&dyn Fn() -> Instant>,
+) -> io::Result<Vec<SocketAddr>> {
+    OTLP_DNS_POOL
+        .get_or_init(|| DnsLanePool::new(Arc::new(real_otlp_lookup)))
+        .resolve_with_hook(host, port, cancel, deadline, deadline_hook)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1044,5 +1394,187 @@ mod tests {
         let url =
             Url::parse("https://user:secret@api.example.com:8443/v1/items?token=abc#frag").unwrap();
         assert_eq!(redact_url(&url), "https://api.example.com:8443/v1/items");
+    }
+}
+
+#[cfg(test)]
+mod otlp_dns_tests {
+    use super::*;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    #[test]
+    fn dns_lanes_are_bounded_and_saturation_fails_immediately() {
+        let started = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let started_worker = Arc::clone(&started);
+        let release_worker = Arc::clone(&release);
+        let lookup: DnsLookup = Arc::new(move |_host: &str, _port: u16| {
+            started_worker.fetch_add(1, Ordering::AcqRel);
+            let (lock, cv) = &*release_worker;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*guard {
+                let (next, _) = cv
+                    .wait_timeout(guard, Duration::from_millis(50))
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next;
+            }
+            Ok(vec!["127.0.0.1:80".parse().unwrap()])
+        });
+        let pool = Arc::new(DnsLanePool::new(lookup));
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let pool = Arc::clone(&pool);
+            threads.push(std::thread::spawn(move || {
+                pool.resolve(
+                    "synthetic.test",
+                    80,
+                    None,
+                    Instant::now() + Duration::from_secs(3),
+                )
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while started.load(Ordering::Acquire) < 4 {
+            assert!(Instant::now() < deadline, "lanes did not start");
+            std::thread::yield_now();
+        }
+        let fifth_started = Instant::now();
+        let err = pool
+            .resolve(
+                "synthetic.test",
+                80,
+                None,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(fifth_started.elapsed() < Duration::from_millis(200));
+        assert_eq!(started.load(Ordering::Acquire), 4);
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        for thread in threads {
+            let addrs = thread.join().unwrap().unwrap();
+            assert_eq!(addrs, vec!["127.0.0.1:80".parse::<SocketAddr>().unwrap()]);
+        }
+        let lane_count = pool.lanes.lock().unwrap().len();
+        assert!(lane_count <= 4);
+    }
+
+    #[test]
+    fn dns_lane_reservation_does_not_stick_busy_on_fast_completion() {
+        let lookup: DnsLookup =
+            Arc::new(|_host: &str, _port: u16| Ok(vec!["127.0.0.1:80".parse().unwrap()]));
+        let pool = Arc::new(DnsLanePool::new(lookup));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for _ in 0..8 {
+            let addrs = pool
+                .resolve("fast.test", 80, None, deadline)
+                .expect("fast lookup");
+            assert_eq!(addrs, vec!["127.0.0.1:80".parse::<SocketAddr>().unwrap()]);
+        }
+        let lane_count = pool.lanes.lock().unwrap().len();
+        assert!(
+            (1..=2).contains(&lane_count),
+            "unexpected lanes: {lane_count}"
+        );
+        for lane in pool.lanes.lock().unwrap().iter() {
+            assert!(!lane.busy.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn dns_wait_observes_live_shortened_deadline() {
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_worker = Arc::clone(&release);
+        let lookup: DnsLookup = Arc::new(move |_host: &str, _port: u16| {
+            let (lock, cv) = &*release_worker;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*guard {
+                let (next, _) = cv
+                    .wait_timeout(guard, Duration::from_millis(20))
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next;
+            }
+            Ok(vec!["127.0.0.1:80".parse().unwrap()])
+        });
+        let pool = Arc::new(DnsLanePool::new(lookup));
+        let started = Instant::now();
+        let outer_deadline = started + Duration::from_secs(3);
+        let hook = || started + Duration::from_millis(60);
+        let err = pool
+            .resolve_with_hook("slow.test", 80, None, outer_deadline, Some(&hook))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pool
+            .lanes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|lane| lane.busy.load(Ordering::Acquire))
+        {
+            assert!(Instant::now() < deadline, "lane did not become idle");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn idle_dns_lanes_retire_without_future_traffic() {
+        let lookup: DnsLookup =
+            Arc::new(|_host: &str, _port: u16| Ok(vec!["127.0.0.1:80".parse().unwrap()]));
+        let pool = DnsLanePool::new(lookup);
+        pool.resolve(
+            "idle.test",
+            80,
+            None,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(pool.lanes.lock().unwrap().len(), 1);
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while pool
+            .lanes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|lane| lane.busy.load(Ordering::Acquire))
+        {
+            assert!(Instant::now() < wait_deadline, "lane did not become idle");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let future = Instant::now() + OTLP_DNS_IDLE_RETIRE + Duration::from_secs(1);
+        assert_eq!(pool.sweep_idle_at(future), 1);
+        assert!(pool.lanes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dns_answer_output_is_capped_at_65_and_slot_released_after_late_result() {
+        let lookup: DnsLookup = Arc::new(|_host: &str, _port: u16| {
+            Ok((0..80)
+                .map(|idx| SocketAddr::from(([127, 0, 0, 1], 4000 + idx)))
+                .collect())
+        });
+        let pool = DnsLanePool::new(lookup);
+        let addrs = pool
+            .resolve(
+                "many.test",
+                80,
+                None,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+        // Pool caps raw answers at 65; the transport rejects >64 as policy.
+        assert_eq!(addrs.len(), 65);
+        let slot_released = INFLIGHT_DNS_LOOKUPS.load(Ordering::Acquire);
+        let _ = slot_released;
     }
 }

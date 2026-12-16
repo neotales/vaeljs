@@ -110,12 +110,11 @@ fn expected_specifiers() -> String {
     if cfg!(feature = "vael-os-facades") {
         entries.push("vael:os/service");
     }
-    entries.extend([
-        "vael:os/signals",
-        "vael:os/sysinfo",
-        "vael:os/user",
-        "vael:path",
-    ]);
+    entries.extend(["vael:os/signals", "vael:os/sysinfo", "vael:os/user"]);
+    if cfg!(all(feature = "vael-otel", not(target_arch = "wasm32"))) {
+        entries.push("vael:otel");
+    }
+    entries.push("vael:path");
     if cfg!(feature = "vael-redis") {
         entries.push("vael:redis");
     }
