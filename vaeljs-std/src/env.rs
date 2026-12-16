@@ -33,9 +33,6 @@ use thiserror::Error;
 /// Canonical module specifier for `vael:env`.
 pub const SPECIFIER: &str = "vael:env";
 
-/// Maximum nesting depth for `${...}` / command expansion templates.
-const MAX_TEMPLATE_DEPTH: usize = 64;
-
 /// Default command-substitution output size cap (1 MiB).
 pub const DEFAULT_COMMAND_MAX_SIZE: usize = 1024 * 1024;
 
@@ -1146,6 +1143,11 @@ pub enum TemplateNode {
     },
 }
 
+/// Maximum nesting depth for parameter-expansion operands and command
+/// substitutions within a template. Bounds the recursive-descent parser so
+/// attacker-supplied input cannot overflow the native stack.
+const MAX_TEMPLATE_DEPTH: usize = 32;
+
 /// Parses `template` into an AST of [`TemplateNode`]s.
 pub fn parse_template(
     template: &str,
@@ -1172,7 +1174,7 @@ fn parse_chars(
     if depth > MAX_TEMPLATE_DEPTH {
         return Err(StdEnvError::Syntax {
             message: format!(
-                "template expansion nesting exceeds maximum depth of {MAX_TEMPLATE_DEPTH}"
+                "environment expansion nesting exceeds maximum depth {MAX_TEMPLATE_DEPTH}"
             ),
         });
     }

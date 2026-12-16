@@ -2068,3 +2068,138 @@ fn regex_counts_out_of_i64_range_are_rejected_not_saturated() {
         "[a a]"
     );
 }
+
+#[test]
+fn max_nesting_depth_has_hard_ceiling_and_does_not_overflow_stack() {
+    let deep = format!(
+        "{}x{}",
+        "{{if true}}".repeat(1_000),
+        "{{end}}".repeat(1_000)
+    );
+    let opts = TemplateOptions {
+        max_nesting_depth: 100_000,
+        max_source_length: 8_000_000,
+        ..TemplateOptions::default()
+    };
+    let err = render(&deep, &json!({}), &opts).unwrap_err();
+    assert!(
+        matches!(err, TemplateError::LimitExceeded(_)),
+        "expected LimitExceeded for deeply nested template, got {err:?}"
+    );
+}
+
+#[test]
+fn many_sibling_branches_after_long_tag_name_compile_in_linear_time() {
+    let opts = TemplateOptions {
+        html_escape: true,
+        max_source_length: 4_000_000,
+        ..TemplateOptions::default()
+    };
+    let tag = "a".repeat(100_000);
+    let mut source = format!("<{tag} data-x=\"");
+    source.push_str("{{if .b0}}x");
+    for i in 1..2000 {
+        source.push_str(&format!("{{{{else if .b{i}}}}}x"));
+    }
+    source.push_str("{{end}}\">x</a>");
+
+    let started = std::time::Instant::now();
+    CompiledTemplate::compile(&source, &opts).expect("branchy long-tag template compiles");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "branchy long-tag template took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn many_sibling_branches_after_long_url_prefix_compile_in_linear_time() {
+    let opts = TemplateOptions {
+        html_escape: true,
+        max_source_length: 4_000_000,
+        ..TemplateOptions::default()
+    };
+    let prefix = "a".repeat(100_000);
+    let mut source = format!("<a href=\"{prefix}");
+    source.push_str("{{if .b0}}x");
+    for i in 1..2000 {
+        source.push_str(&format!("{{{{else if .b{i}}}}}x"));
+    }
+    source.push_str("{{end}}\">x</a>");
+
+    let started = std::time::Instant::now();
+    CompiledTemplate::compile(&source, &opts).expect("branchy long-prefix URL compiles");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "branchy long-prefix URL took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn large_url_and_event_handler_attribute_values_compile_in_linear_time() {
+    let opts = TemplateOptions {
+        html_escape: true,
+        ..TemplateOptions::default()
+    };
+
+    let href_src = format!("<a href=\"{}\">x</a>", "a".repeat(100_000));
+    let started = std::time::Instant::now();
+    CompiledTemplate::compile(&href_src, &opts).expect("large href compiles");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "large quoted href took {:?}",
+        started.elapsed()
+    );
+
+    let onclick_src = format!("<button onclick=alert({})>x</button>", "1".repeat(50_000));
+    let started = std::time::Instant::now();
+    CompiledTemplate::compile(&onclick_src, &opts).expect("large onclick compiles");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "large unquoted onclick took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn many_sibling_branches_after_long_js_identifier_compile_in_linear_time() {
+    let opts = TemplateOptions {
+        html_escape: true,
+        max_source_length: 4_000_000,
+        ..TemplateOptions::default()
+    };
+    let ident = "a".repeat(100_000);
+    let mut source = format!("<script>var {ident}");
+    source.push_str("{{if .b0}}x");
+    for i in 1..2000 {
+        source.push_str(&format!("{{{{else if .b{i}}}}}x"));
+    }
+    source.push_str("{{end}}</script>");
+
+    let started = std::time::Instant::now();
+    CompiledTemplate::compile(&source, &opts).expect("branchy long-identifier script compiles");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "branchy long-identifier script took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn excessive_js_template_literal_nesting_is_rejected() {
+    let opts = TemplateOptions {
+        html_escape: true,
+        ..TemplateOptions::default()
+    };
+    let mut source = String::from("<script>");
+    source.push_str(&"`${".repeat(65));
+    source.push_str(&"}`".repeat(65));
+    source.push_str("</script>");
+
+    let err = CompiledTemplate::compile(&source, &opts).unwrap_err();
+    assert!(
+        matches!(err, TemplateError::Parse(_)),
+        "expected Parse error for excessive template nesting, got {err:?}"
+    );
+}

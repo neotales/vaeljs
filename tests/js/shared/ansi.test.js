@@ -607,3 +607,20 @@ test("security & edge-case regressions: TOCTOU getters, sparse arrays, wrap SGR,
     assert.strictEquals(visibleWidth("\t"), 0);
     assert.strictEquals(wrap("a\tb", 2), "a\tb");
 });
+
+test("unterminated OSC and DCS sequences are scanned in linear time", () => {
+    for (const unit of ["\x1b]", "\x1bP"]) {
+        const payload = unit.repeat(8192); // 16 KiB
+        const started = Date.now();
+        const stripped = stripAnsi(payload);
+        const width = visibleWidth(payload);
+        const cut = truncate(payload, 40);
+        const wrapped = wrap(payload, 40);
+        const elapsed = Date.now() - started;
+        assert.strictEquals(stripped.length, payload.length);
+        assert.ok(width >= 0);
+        assert.strictEquals(typeof cut, "string");
+        assert.strictEquals(typeof wrapped, "string");
+        assert.ok(elapsed < 1000, `unterminated ANSI scan took ${elapsed}ms`);
+    }
+});

@@ -84,7 +84,7 @@ impl CompiledTemplate {
             )));
         }
 
-        let lowered = lower_standalone(source, options.max_nesting_depth)?;
+        let lowered = lower_standalone(source, options.effective_max_nesting_depth())?;
         let effective = if options.html_escape {
             rewrite_html_escape(&lowered)?
         } else {

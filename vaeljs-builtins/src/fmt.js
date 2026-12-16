@@ -32,6 +32,14 @@ function installVaelFmt(host) {
     const numberToPrecision = Function.prototype.call.bind(Number.prototype.toPrecision);
     const numberToFixed = Function.prototype.call.bind(Number.prototype.toFixed);
     const numberToLocaleString = Function.prototype.call.bind(Number.prototype.toLocaleString);
+    const numberValueOf = Function.prototype.call.bind(Number.prototype.valueOf);
+    const stringValueOf = Function.prototype.call.bind(String.prototype.valueOf);
+    const booleanValueOf = Function.prototype.call.bind(Boolean.prototype.valueOf);
+    const NativeBigInt = typeof BigInt === "function" ? BigInt : undefined;
+    const bigintValueOf =
+        NativeBigInt === undefined
+            ? undefined
+            : Function.prototype.call.bind(NativeBigInt.prototype.valueOf);
     const mathMin = Math.min;
     const mathAbs = Math.abs;
     const mathRound = Math.round;
@@ -54,6 +62,15 @@ function installVaelFmt(host) {
     const regexpExec = Function.prototype.call.bind(RegExp.prototype.exec);
     const regexpToString = Function.prototype.call.bind(RegExp.prototype.toString);
     const NativeRegExp = RegExp;
+    const SymbolCtor = typeof Symbol === "function" ? Symbol : undefined;
+    const symbolDescriptionDescriptor =
+        SymbolCtor === undefined
+            ? undefined
+            : getOwnPropertyDescriptor(SymbolCtor.prototype, "description");
+    const symbolDescriptionGet =
+        symbolDescriptionDescriptor && symbolDescriptionDescriptor.get
+            ? Function.prototype.call.bind(symbolDescriptionDescriptor.get)
+            : undefined;
     const objectToString = Function.prototype.call.bind(Object.prototype.toString);
     const jsonStringify = JSON.stringify;
     const makeWeakSet = WeakSet;
@@ -148,7 +165,11 @@ function installVaelFmt(host) {
     // stripAnsiCode
     // -------------------------------------------------------------------------
 
-    function matchAnsiAt(str, idx) {
+    function newAnsiScanState() {
+        return { oscFrom: -1, dcsFrom: -1 };
+    }
+
+    function matchAnsiAt(str, idx, scanState) {
         const len = str.length;
         const first = charCodeAt(str, idx);
         if (first === 0x9b) {
@@ -173,6 +194,9 @@ function installVaelFmt(host) {
             return 0;
         }
         if (next === 0x5d) {
+            if (scanState !== undefined && scanState.oscFrom !== -1 && idx >= scanState.oscFrom) {
+                return 0;
+            }
             let j = idx + 2;
             while (j < len) {
                 const c = charCodeAt(str, j);
@@ -180,9 +204,13 @@ function installVaelFmt(host) {
                 if (c === 0x1b && j + 1 < len && charCodeAt(str, j + 1) === 0x5c) return j + 2 - idx;
                 j++;
             }
+            if (scanState !== undefined && scanState.oscFrom === -1) scanState.oscFrom = idx;
             return 0;
         }
         if (next === 0x50 || next === 0x58 || next === 0x5e || next === 0x5f) {
+            if (scanState !== undefined && scanState.dcsFrom !== -1 && idx >= scanState.dcsFrom) {
+                return 0;
+            }
             let j = idx + 2;
             while (j < len) {
                 const c = charCodeAt(str, j);
@@ -190,6 +218,7 @@ function installVaelFmt(host) {
                 if (c === 0x1b && j + 1 < len && charCodeAt(str, j + 1) === 0x5c) return j + 2 - idx;
                 j++;
             }
+            if (scanState !== undefined && scanState.dcsFrom === -1) scanState.dcsFrom = idx;
             return 0;
         }
         if (next >= 0x20 && next <= 0x2f) {
@@ -212,10 +241,11 @@ function installVaelFmt(host) {
         }
         let out = "";
         let last = 0;
+        const scanState = newAnsiScanState();
         for (let i = 0; i < input.length; ) {
             const c = charCodeAt(input, i);
             if (c === 0x1b || c === 0x9b) {
-                const seqLen = matchAnsiAt(input, i);
+                const seqLen = matchAnsiAt(input, i, scanState);
                 if (seqLen > 0) {
                     if (i > last) out += strSlice(input, last, i);
                     i += seqLen;
@@ -235,15 +265,36 @@ function installVaelFmt(host) {
     // -------------------------------------------------------------------------
 
     const IDENTIFIER_REGEXP = /^[A-Za-z_$][\w$]*$/;
+    const INSPECT_DEFAULT_DEPTH = 4;
+    const INSPECT_MAX_DEPTH = 64;
+    const INSPECT_PRINTF_DEPTH = 32;
+    const INSPECT_MAX_NODES = 100000;
+    const INSPECT_MAX_CHARS = 2 * 1024 * 1024;
+    const INSPECT_MAX_ITERABLE_LIMIT = 10000;
+    const INSPECT_SHARED_REF_NODE_THRESHOLD = 256;
+    const INSPECT_TRUNCATED_MARKER = "... (truncated)";
+    const INSPECT_MAX_BIGINT_DIGITS = 4096;
+    const INSPECT_BIGINT_LIMIT =
+        NativeBigInt === undefined
+            ? undefined
+            : NativeBigInt("1" + strRepeat("0", INSPECT_MAX_BIGINT_DIGITS));
+    const INSPECT_BIGINT_NEG_LIMIT =
+        INSPECT_BIGINT_LIMIT === undefined ? undefined : -INSPECT_BIGINT_LIMIT;
+    const MAX_SYMBOL_SORT_KEY_CHARS = 256;
+    const MAX_FORMAT_WIDTH = 100000;
+    const MAX_PRINTF_ARRAY_ITEMS = 10000;
+    const PRINTF_ARRAY_MARKER_RESERVE = 48;
 
     function colorize(text, openCode, closeCode, enabled) {
         return enabled ? "\x1b[" + openCode + "m" + text + "\x1b[" + closeCode + "m" : text;
     }
 
-    function quoteString(value, limit, escapeSequences) {
+    function quoteString(value, limit, escapeSequences, maxChars, overflow) {
         if (limit !== undefined && value.length > limit) {
             value = strSlice(value, 0, limit) + "...";
         }
+        const contentBudget =
+            maxChars === undefined ? Infinity : maxChars > 2 ? maxChars - 2 : 0;
         let result = "";
         for (let i = 0; i < value.length; ) {
             const cp = codePointAt(value, i);
@@ -251,52 +302,117 @@ function installVaelFmt(host) {
             const ch = strSlice(value, i, i + charLen);
             i += charLen;
 
+            let piece;
             if (ch !== "'" && ch !== "\\" && (!escapeSequences || cp >= 32)) {
-                result += ch;
-                continue;
+                piece = ch;
+            } else {
+                switch (ch) {
+                    case "'":
+                        piece = "\\'";
+                        break;
+                    case "\\":
+                        piece = "\\\\";
+                        break;
+                    case "\b":
+                        piece = "\\b";
+                        break;
+                    case "\f":
+                        piece = "\\f";
+                        break;
+                    case "\n":
+                        piece = "\\n";
+                        break;
+                    case "\r":
+                        piece = "\\r";
+                        break;
+                    case "\t":
+                        piece = "\\t";
+                        break;
+                    case "\v":
+                        piece = "\\v";
+                        break;
+                    default:
+                        piece = "\\x" + strPadStart(numberToString(cp, 16), 2, "0");
+                        break;
+                }
             }
-
-            switch (ch) {
-                case "'":
-                    result += "\\'";
-                    break;
-                case "\\":
-                    result += "\\\\";
-                    break;
-                case "\b":
-                    result += "\\b";
-                    break;
-                case "\f":
-                    result += "\\f";
-                    break;
-                case "\n":
-                    result += "\\n";
-                    break;
-                case "\r":
-                    result += "\\r";
-                    break;
-                case "\t":
-                    result += "\\t";
-                    break;
-                case "\v":
-                    result += "\\v";
-                    break;
-                default:
-                    result += "\\x" + strPadStart(numberToString(cp, 16), 2, "0");
-                    break;
+            if (result.length + piece.length > contentBudget) {
+                if (overflow !== undefined) overflow.value = true;
+                break;
             }
+            result += piece;
         }
         return "'" + result + "'";
     }
 
-    function formatKey(propKey) {
+    function symbolLabel(symbol, maxChars, overflow) {
+        if (maxChars !== undefined && maxChars <= 0) {
+            if (overflow !== undefined) overflow.value = true;
+            return "";
+        }
+        if (symbolDescriptionGet === undefined) {
+            const raw = toNativeString(symbol);
+            if (maxChars === undefined || raw.length <= maxChars) return raw;
+            if (overflow !== undefined) overflow.value = true;
+            return strSlice(raw, 0, maxChars);
+        }
+        const desc = symbolDescriptionGet(symbol);
+        if (desc === undefined) {
+            const base = "Symbol()";
+            if (maxChars === undefined || base.length <= maxChars) return base;
+            if (overflow !== undefined) overflow.value = true;
+            return strSlice(base, 0, maxChars);
+        }
+        const prefix = "Symbol(";
+        const suffix = ")";
+        if (maxChars === undefined) return prefix + desc + suffix;
+        if (prefix.length + desc.length + suffix.length <= maxChars) {
+            return prefix + desc + suffix;
+        }
+        if (overflow !== undefined) overflow.value = true;
+        if (maxChars <= prefix.length) return strSlice(prefix, 0, maxChars);
+        const descBudget = maxChars - prefix.length - suffix.length;
+        if (descBudget <= 0) return strSlice(prefix, 0, maxChars);
+        return prefix + strSlice(desc, 0, descBudget) + suffix;
+    }
+
+    function symbolSortKey(symbol) {
+        if (symbolDescriptionGet === undefined) return "";
+        const desc = symbolDescriptionGet(symbol);
+        if (desc === undefined) return "";
+        return desc.length > MAX_SYMBOL_SORT_KEY_CHARS
+            ? strSlice(desc, 0, MAX_SYMBOL_SORT_KEY_CHARS)
+            : desc;
+    }
+
+    function formatSortKey(propKey) {
+        if (typeof propKey === "symbol") return "Symbol(" + symbolSortKey(propKey) + ")";
+        return typeof propKey === "string" ? propKey : "";
+    }
+
+    function formatKey(propKey, maxChars, overflow) {
         if (typeof propKey === "symbol") {
-            return "[" + toNativeString(propKey) + "]";
+            if (maxChars === undefined) {
+                return "[" + symbolLabel(propKey, undefined, undefined) + "]";
+            }
+            if (maxChars <= 0) {
+                if (overflow !== undefined) overflow.value = true;
+                return "";
+            }
+            if (maxChars === 1) {
+                if (overflow !== undefined) overflow.value = true;
+                return "[";
+            }
+            return "[" + symbolLabel(propKey, maxChars - 2, overflow) + "]";
         }
         const text = toNativeString(propKey);
-        return regexpExec(IDENTIFIER_REGEXP, text) !== null
-            ? text
-            : quoteString(text, undefined, true);
+        if (
+            (maxChars === undefined || text.length <= maxChars) &&
+            regexpExec(IDENTIFIER_REGEXP, text) !== null
+        ) {
+            return text;
+        }
+        return quoteString(text, undefined, true, maxChars, overflow);
     }
 
     function isMapValue(val) {
@@ -337,10 +453,41 @@ function installVaelFmt(host) {
     function inspect(value, options) {
         const opts = assertOptionsObject(options);
         const active = new makeWeakSet();
+        const seen = new makeWeakSet();
         const rawDepth = ownOpt(opts, "depth");
-        const depth = rawDepth === undefined ? 4 : rawDepth;
+        let depth = INSPECT_DEFAULT_DEPTH;
+        if (rawDepth !== undefined) {
+            const requestedDepth = toNativeNumber(rawDepth);
+            if (numberIsNaN(requestedDepth)) {
+                depth = INSPECT_DEFAULT_DEPTH;
+            } else if (requestedDepth === Infinity) {
+                depth = INSPECT_MAX_DEPTH;
+            } else if (requestedDepth < 0) {
+                depth = 0;
+            } else {
+                depth = mathMin(mathFloor(requestedDepth), INSPECT_MAX_DEPTH);
+            }
+        }
         const rawLimit = ownOpt(opts, "iterableLimit");
-        const limit = rawLimit === undefined ? 100 : rawLimit;
+        let limit = 100;
+        if (rawLimit !== undefined) {
+            const requestedLimit = toNativeNumber(rawLimit);
+            if (numberIsNaN(requestedLimit) || requestedLimit < 0) {
+                limit = 0;
+            } else if (!numberIsFinite(requestedLimit)) {
+                limit = INSPECT_MAX_ITERABLE_LIMIT;
+            } else {
+                limit = mathMin(mathFloor(requestedLimit), INSPECT_MAX_ITERABLE_LIMIT);
+            }
+        }
+        let nodeCount = 0;
+        let charCount = 0;
+        let truncated = false;
+        const quoteOverflow = { value: false };
+
+        function truncatedMarker() {
+            return colorize(INSPECT_TRUNCATED_MARKER, 90, 39, useColors);
+        }
         const rawBreakLength = ownOpt(opts, "breakLength");
         const breakLength = rawBreakLength === undefined ? 80 : rawBreakLength;
         const rawEscapeSequences = ownOpt(opts, "escapeSequences");
@@ -354,14 +501,108 @@ function installVaelFmt(host) {
         const getters = toNativeBoolean(ownOpt(opts, "getters"));
         const indent = "  ";
 
+        function budgetRemaining() {
+            return INSPECT_MAX_CHARS - charCount;
+        }
+
+        function chargeRaw(count) {
+            if (count <= 0) return;
+            charCount += count;
+            if (charCount > INSPECT_MAX_CHARS) {
+                charCount = INSPECT_MAX_CHARS;
+                truncated = true;
+            }
+        }
+
+        function chargeText(text) {
+            if (truncated) return "";
+            const remaining = INSPECT_MAX_CHARS - charCount;
+            if (remaining <= 0) {
+                truncated = true;
+                return "";
+            }
+            if (text.length > remaining) {
+                charCount = INSPECT_MAX_CHARS;
+                truncated = true;
+                return strSlice(text, 0, remaining);
+            }
+            charCount += text.length;
+            return text;
+        }
+
+        // Charges `prefix + parts.join("") + suffix` against the remaining
+        // output budget without ever concatenating an oversized piece first.
+        function chargeBounded(parts, prefix, suffix) {
+            if (truncated) return "";
+            const overhead = prefix.length + suffix.length;
+            const remaining = INSPECT_MAX_CHARS - charCount;
+            if (remaining <= overhead) {
+                truncated = true;
+                return "";
+            }
+            const contentBudget = remaining - overhead;
+            let content = "";
+            let used = 0;
+            let cut = false;
+            for (let p = 0; p < parts.length; p++) {
+                const piece = parts[p];
+                if (piece.length === 0) continue;
+                const left = contentBudget - used;
+                if (piece.length <= left) {
+                    content += piece;
+                    used += piece.length;
+                } else {
+                    if (left > 0) content += strSlice(piece, 0, left);
+                    used = contentBudget;
+                    cut = true;
+                    break;
+                }
+            }
+            if (cut) {
+                charCount = INSPECT_MAX_CHARS;
+                truncated = true;
+            } else {
+                charCount += overhead + used;
+            }
+            return prefix + content + suffix;
+        }
+
+        function chargeColorized(parts, openCode, closeCode) {
+            const prefix = useColors ? "\x1b[" + openCode + "m" : "";
+            const suffix = useColors ? "\x1b[" + closeCode + "m" : "";
+            return chargeBounded(parts, prefix, suffix);
+        }
+
         function collection(open, close, entries, level) {
-            if (entries.length === 0) return open + close;
-            const inline = open + " " + arrayJoin(entries, ", ") + " " + close;
+            if (entries.length === 0) return chargeText(open + close);
+            let entriesLen = 0;
+            for (let i = 0; i < entries.length; i++) entriesLen += entries[i].length;
+            const inlineLen =
+                open.length + close.length + 2 + entriesLen + (entries.length - 1) * 2;
             const multiline =
-                compact === false || (compact !== true && inline.length > breakLength);
-            if (!multiline) return inline;
-            const padding = strRepeat(indent, level + 1);
-            const suffix = trailingComma ? "," : "";
+                compact === false || (compact !== true && inlineLen > breakLength);
+            const padding = multiline ? strRepeat(indent, level + 1) : "";
+            const suffix = multiline && trailingComma ? "," : "";
+            const closingIndent = multiline ? strRepeat(indent, level) : "";
+            const structural = multiline
+                ? open.length +
+                  close.length +
+                  1 +
+                  padding.length +
+                  (entries.length - 1) * (2 + padding.length) +
+                  suffix.length +
+                  1 +
+                  closingIndent.length
+                : open.length + close.length + 2 + (entries.length - 1) * 2;
+            if (structural > budgetRemaining()) {
+                charCount = INSPECT_MAX_CHARS;
+                truncated = true;
+                return truncatedMarker();
+            }
+            chargeRaw(structural);
+            if (!multiline) {
+                return open + " " + arrayJoin(entries, ", ") + " " + close;
+            }
             return (
                 open +
                 "\n" +
@@ -369,24 +610,56 @@ function installVaelFmt(host) {
                 arrayJoin(entries, ",\n" + padding) +
                 suffix +
                 "\n" +
-                strRepeat(indent, level) +
+                closingIndent +
                 close
             );
         }
 
         function render(current, remaining, level) {
+            if (truncated) return "";
+            nodeCount++;
+            if (nodeCount > INSPECT_MAX_NODES) {
+                truncated = true;
+                return truncatedMarker();
+            }
+            return renderNode(current, remaining, level);
+        }
+
+        function renderNode(current, remaining, level) {
             switch (typeof current) {
                 case "undefined":
-                    return colorize("undefined", 90, 39, useColors);
-                case "string":
-                    return colorize(
-                        quoteString(current, strAbbreviateSize, escapeSequences),
-                        32,
-                        39,
-                        useColors,
+                    return chargeText(colorize("undefined", 90, 39, useColors));
+                case "string": {
+                    const remainingChars = budgetRemaining();
+                    if (remainingChars <= 1) {
+                        truncated = true;
+                        return "";
+                    }
+                    let limit = strAbbreviateSize;
+                    if (
+                        limit === undefined ||
+                        typeof limit !== "number" ||
+                        !numberIsFinite(limit) ||
+                        limit < 0 ||
+                        limit > remainingChars
+                    ) {
+                        limit = remainingChars;
+                    }
+                    quoteOverflow.value = false;
+                    const quoted = quoteString(
+                        current,
+                        limit,
+                        escapeSequences,
+                        remainingChars,
+                        quoteOverflow,
                     );
+                    const wrapped = colorize(quoted, 32, 39, useColors);
+                    const charged = chargeText(wrapped);
+                    if (quoteOverflow.value) truncated = true;
+                    return charged;
+                }
                 case "boolean":
-                    return colorize(toNativeString(current), 33, 39, useColors);
+                    return chargeText(colorize(toNativeString(current), 33, 39, useColors));
                 case "number": {
                     let numText;
                     if (numberIsNaN(current)) numText = "NaN";
@@ -394,51 +667,103 @@ function installVaelFmt(host) {
                     else if (current === -Infinity) numText = "-Infinity";
                     else if (objectIs(current, -0)) numText = "-0";
                     else numText = toNativeString(current);
-                    return colorize(numText, 33, 39, useColors);
+                    return chargeText(colorize(numText, 33, 39, useColors));
                 }
-                case "bigint":
-                    return colorize(toNativeString(current) + "n", 33, 39, useColors);
-                case "symbol":
-                    return colorize(toNativeString(current), 32, 39, useColors);
-                case "function":
-                    return colorize(
-                        current.name ? "[Function: " + current.name + "]" : "[Function]",
-                        36,
-                        39,
-                        useColors,
+                case "bigint": {
+                    if (
+                        INSPECT_BIGINT_LIMIT !== undefined &&
+                        (current >= INSPECT_BIGINT_LIMIT ||
+                            current <= INSPECT_BIGINT_NEG_LIMIT)
+                    ) {
+                        truncated = true;
+                        return truncatedMarker();
+                    }
+                    return chargeText(
+                        colorize(toNativeString(current) + "n", 33, 39, useColors),
                     );
+                }
+                case "symbol": {
+                    quoteOverflow.value = false;
+                    const label = symbolLabel(current, budgetRemaining(), quoteOverflow);
+                    const rendered = chargeColorized([label], 32, 39);
+                    if (quoteOverflow.value) truncated = true;
+                    return rendered;
+                }
+                case "function": {
+                    const fnName = current.name;
+                    if (typeof fnName === "string" && fnName.length > 0) {
+                        return chargeColorized(["[Function: ", fnName, "]"], 36, 39);
+                    }
+                    return chargeColorized(["[Function]"], 36, 39);
+                }
                 case "object":
                     break;
             }
 
-            if (current === null) return colorize("null", 1, 22, useColors);
-            if (weakSetHas(active, current)) return colorize("[Circular]", 36, 39, useColors);
+            if (current === null) return chargeText(colorize("null", 1, 22, useColors));
+            if (weakSetHas(active, current)) {
+                return chargeText(colorize("[Circular]", 36, 39, useColors));
+            }
+            if (
+                weakSetHas(seen, current) &&
+                nodeCount > INSPECT_SHARED_REF_NODE_THRESHOLD
+            ) {
+                return chargeText(colorize("[Ref]", 36, 39, useColors));
+            }
             if (remaining < 0) {
-                if (isArray(current)) return colorize("[Array]", 36, 39, useColors);
-                if (isMapValue(current)) return colorize("[Map]", 36, 39, useColors);
-                if (isSetValue(current)) return colorize("[Set]", 36, 39, useColors);
-                return colorize("[Object]", 36, 39, useColors);
+                if (isArray(current)) {
+                    return chargeText(colorize("[Array]", 36, 39, useColors));
+                }
+                if (isMapValue(current)) {
+                    return chargeText(colorize("[Map]", 36, 39, useColors));
+                }
+                if (isSetValue(current)) {
+                    return chargeText(colorize("[Set]", 36, 39, useColors));
+                }
+                return chargeText(colorize("[Object]", 36, 39, useColors));
             }
 
             weakSetAdd(active, current);
+            weakSetAdd(seen, current);
             try {
                 if (isDateValue(current)) {
                     const ms = dateValueOf(current);
                     const dateStr = numberIsNaN(ms) ? "Invalid Date" : dateToISOString(current);
-                    return colorize(dateStr, 35, 39, useColors);
+                    return chargeText(colorize(dateStr, 35, 39, useColors));
                 }
                 if (isRegExpValue(current)) {
-                    return colorize(regexpToString(current), 31, 39, useColors);
+                    return chargeText(colorize(regexpToString(current), 31, 39, useColors));
                 }
                 if (isErrorValue(current)) {
-                    return current.name + ": " + current.message;
+                    const nameField = current.name;
+                    const messageField = current.message;
+                    let out = "";
+                    if (typeof nameField === "string") {
+                        out += chargeText(nameField);
+                    } else {
+                        out += render(nameField, remaining - 1, level + 1);
+                    }
+                    if (!truncated) out += chargeText(": ");
+                    if (!truncated) {
+                        if (typeof messageField === "string") {
+                            out += chargeText(messageField);
+                        } else {
+                            out += render(messageField, remaining - 1, level + 1);
+                        }
+                    }
+                    return out;
                 }
 
                 if (isArray(current)) {
                     const entries = [];
+                    const length = current.length;
+                    const max = mathMin(length, limit);
                     let empty = 0;
-                    const max = mathMin(current.length, limit);
                     for (let index = 0; index < max; index++) {
+                        if (truncated) {
+                            arrayPush(entries, truncatedMarker());
+                            break;
+                        }
                         if (!hasOwn(current, index)) {
                             empty++;
                             continue;
@@ -446,32 +771,44 @@ function installVaelFmt(host) {
                         if (empty) {
                             arrayPush(
                                 entries,
-                                colorize(
-                                    "<" + empty + " empty item" + (empty === 1 ? "" : "s") + ">",
-                                    90,
-                                    39,
-                                    useColors,
+                                chargeText(
+                                    colorize(
+                                        "<" +
+                                            empty +
+                                            " empty item" +
+                                            (empty === 1 ? "" : "s") +
+                                            ">",
+                                        90,
+                                        39,
+                                        useColors,
+                                    ),
                                 ),
                             );
                             empty = 0;
                         }
                         arrayPush(entries, render(current[index], remaining - 1, level + 1));
                     }
-                    if (empty) {
+                    if (empty && !truncated) {
                         arrayPush(
                             entries,
-                            colorize(
-                                "<" + empty + " empty item" + (empty === 1 ? "" : "s") + ">",
-                                90,
-                                39,
-                                useColors,
+                            chargeText(
+                                colorize(
+                                    "<" +
+                                        empty +
+                                        " empty item" +
+                                        (empty === 1 ? "" : "s") +
+                                        ">",
+                                    90,
+                                    39,
+                                    useColors,
+                                ),
                             ),
                         );
                     }
-                    if (current.length > limit) {
+                    if (length > limit && !truncated) {
                         arrayPush(
                             entries,
-                            "... " + (current.length - limit) + " more item(s)",
+                            chargeText("... " + (length - limit) + " more item(s)"),
                         );
                     }
                     return collection("[", "]", entries, level);
@@ -482,20 +819,25 @@ function installVaelFmt(host) {
                     const totalSize = mapSizeGet(current);
                     let count = 0;
                     mapForEach(current, (mapValue, mapKey) => {
-                        if (count < limit) {
-                            arrayPush(
-                                entries,
-                                render(mapKey, remaining - 1, level + 1) +
-                                    " => " +
-                                    render(mapValue, remaining - 1, level + 1),
-                            );
+                        if (count < limit && !truncated) {
+                            const keyText = render(mapKey, remaining - 1, level + 1);
+                            const valueText = render(mapValue, remaining - 1, level + 1);
+                            if (!truncated) chargeRaw(3);
+                            arrayPush(entries, keyText + " => " + valueText);
                         }
                         count++;
                     });
-                    if (totalSize > limit) {
-                        arrayPush(entries, "... " + (totalSize - limit) + " more item(s)");
+                    if (truncated) {
+                        arrayPush(entries, truncatedMarker());
+                    } else if (totalSize > limit) {
+                        arrayPush(
+                            entries,
+                            chargeText("... " + (totalSize - limit) + " more item(s)"),
+                        );
                     }
-                    return "Map(" + totalSize + ") " + collection("{", "}", entries, level);
+                    const label = "Map(" + totalSize + ") ";
+                    chargeRaw(label.length);
+                    return label + collection("{", "}", entries, level);
                 }
 
                 if (isSetValue(current)) {
@@ -503,32 +845,60 @@ function installVaelFmt(host) {
                     const totalSize = setSizeGet(current);
                     let count = 0;
                     setForEach(current, (item) => {
-                        if (count < limit) {
+                        if (count < limit && !truncated) {
                             arrayPush(entries, render(item, remaining - 1, level + 1));
                         }
                         count++;
                     });
-                    if (totalSize > limit) {
-                        arrayPush(entries, "... " + (totalSize - limit) + " more item(s)");
+                    if (truncated) {
+                        arrayPush(entries, truncatedMarker());
+                    } else if (totalSize > limit) {
+                        arrayPush(
+                            entries,
+                            chargeText("... " + (totalSize - limit) + " more item(s)"),
+                        );
                     }
-                    return "Set(" + totalSize + ") " + collection("{", "}", entries, level);
+                    const label = "Set(" + totalSize + ") ";
+                    chargeRaw(label.length);
+                    return label + collection("{", "}", entries, level);
                 }
 
                 let properties = showHidden ? ownKeys(current) : objectKeys(current);
                 if (sorted) {
                     properties = arraySort(arraySlice(properties), (left, right) =>
-                        strLocaleCompare(toNativeString(left), toNativeString(right)),
+                        strLocaleCompare(formatSortKey(left), formatSortKey(right)),
                     );
                 }
 
                 const entries = [];
                 const propLimit = mathMin(properties.length, limit);
                 for (let i = 0; i < propLimit; i++) {
+                    if (truncated) {
+                        arrayPush(entries, truncatedMarker());
+                        break;
+                    }
                     const property = properties[i];
+                    const remainingForProp = budgetRemaining();
+                    if (remainingForProp <= 0) {
+                        truncated = true;
+                        arrayPush(entries, truncatedMarker());
+                        break;
+                    }
+                    quoteOverflow.value = false;
+                    const keyText = formatKey(property, remainingForProp, quoteOverflow);
+                    const chargedKey = chargeText(keyText);
+                    if (quoteOverflow.value || truncated) {
+                        if (chargedKey !== "") arrayPush(entries, chargedKey);
+                        truncated = true;
+                        arrayPush(entries, truncatedMarker());
+                        break;
+                    }
                     const descriptor = getOwnPropertyDescriptor(current, property);
                     let propertyValue;
                     if (!descriptor) {
-                        propertyValue = colorize("undefined", 90, 39, useColors);
+                        propertyValue = chargeText(
+                            colorize("undefined", 90, 39, useColors),
+                        );
                     } else if (descriptor.get || descriptor.set) {
                         if (getters && descriptor.get) {
                             try {
@@ -538,7 +908,9 @@ function installVaelFmt(host) {
                                     level + 1,
                                 );
                             } catch {
-                                propertyValue = colorize("[Getter: threw]", 36, 39, useColors);
+                                propertyValue = chargeText(
+                                    colorize("[Getter: threw]", 36, 39, useColors),
+                                );
                             }
                         } else {
                             const getterText =
@@ -547,28 +919,45 @@ function installVaelFmt(host) {
                                     : descriptor.get
                                       ? "[Getter]"
                                       : "[Setter]";
-                            propertyValue = colorize(getterText, 36, 39, useColors);
+                            propertyValue = chargeText(
+                                colorize(getterText, 36, 39, useColors),
+                            );
                         }
                     } else {
                         propertyValue = render(descriptor.value, remaining - 1, level + 1);
                     }
-                    arrayPush(entries, formatKey(property) + ": " + propertyValue);
+                    if (!truncated) chargeRaw(2);
+                    arrayPush(entries, chargedKey + ": " + propertyValue);
                 }
-                if (properties.length > limit) {
+                if (!truncated && properties.length > limit) {
                     arrayPush(
                         entries,
-                        "... " + (properties.length - limit) + " more item(s)",
+                        chargeText("... " + (properties.length - limit) + " more item(s)"),
                     );
                 }
                 const ctorName = getSafeConstructorName(current);
-                const prefix = ctorName && ctorName !== "Object" ? ctorName + " " : "";
+                const prefix =
+                    ctorName && ctorName !== "Object" && !truncated
+                        ? chargeBounded([ctorName, " "], "", "")
+                        : "";
                 return prefix + collection("{", "}", entries, level);
             } finally {
                 weakSetDelete(active, current);
             }
         }
 
-        return render(value, depth, 0);
+        let out = render(value, depth, 0);
+        if (truncated && strIndexOf(out, INSPECT_TRUNCATED_MARKER) === -1) {
+            const limit = INSPECT_MAX_CHARS - INSPECT_TRUNCATED_MARKER.length;
+            out =
+                (out.length > limit ? strSlice(out, 0, limit) : out) +
+                INSPECT_TRUNCATED_MARKER;
+        } else if (out.length > INSPECT_MAX_CHARS) {
+            out =
+                strSlice(out, 0, INSPECT_MAX_CHARS - INSPECT_TRUNCATED_MARKER.length) +
+                INSPECT_TRUNCATED_MARKER;
+        }
+        return out;
     }
 
     // -------------------------------------------------------------------------
@@ -652,6 +1041,7 @@ function installVaelFmt(host) {
         this.argNum = 0;
         this.flags = createFlags();
         this.tmpError = undefined;
+        this.verbTruncated = false;
     }
 
     Printf.prototype.doPrintf = function doPrintf() {
@@ -762,14 +1152,28 @@ function installVaelFmt(host) {
         }
         const arg = this.args[this.argNum];
         this.haveSeen[this.argNum] = true;
-        if (typeof arg === "number") {
+        const tmp = wOrP === WORP_WIDTH ? "WIDTH" : "PREC";
+        if (typeof arg === "number" && numberIsFinite(arg) && numberIsInteger(arg)) {
             if (wOrP === WORP_WIDTH) {
-                this.flags.width = arg;
+                if (arg < 0) {
+                    this.flags.dash = true;
+                    this.flags.zero = false;
+                    this.flags.width = -arg;
+                } else {
+                    this.flags.width = arg;
+                }
+                if (this.flags.width > MAX_FORMAT_WIDTH) {
+                    this.tmpError = "%!(BAD WIDTH '" + toNativeString(arg) + "')";
+                }
+            } else if (arg < 0) {
+                this.tmpError = "%!(BAD PREC '" + toNativeString(arg) + "')";
             } else {
                 this.flags.precision = arg;
+                if (arg > MAX_FORMAT_WIDTH) {
+                    this.tmpError = "%!(BAD PREC '" + toNativeString(arg) + "')";
+                }
             }
         } else {
-            const tmp = wOrP === WORP_WIDTH ? "WIDTH" : "PREC";
             this.tmpError = "%!(BAD " + tmp + " '" + toNativeString(arg) + "')";
         }
         this.argNum++;
@@ -796,9 +1200,15 @@ function installVaelFmt(host) {
                                 this.state = STATE_PERCENT;
                                 return;
                             }
-                            flags.width = flags.width === -1 ? 0 : flags.width;
-                            flags.width *= 10;
-                            flags.width += val;
+                            const current = flags.width === -1 ? 0 : flags.width;
+                            const next =
+                                current > MAX_FORMAT_WIDTH ? current : current * 10 + val;
+                            if (next > MAX_FORMAT_WIDTH) {
+                                flags.width = MAX_FORMAT_WIDTH + 1;
+                                if (!this.tmpError) this.tmpError = "%!(BAD WIDTH)";
+                            } else {
+                                flags.width = next;
+                            }
                         }
                     }
                     break;
@@ -813,8 +1223,16 @@ function installVaelFmt(host) {
                         this.state = STATE_PERCENT;
                         return;
                     }
-                    flags.precision *= 10;
-                    flags.precision += val;
+                    const next =
+                        flags.precision > MAX_FORMAT_WIDTH
+                            ? flags.precision
+                            : flags.precision * 10 + val;
+                    if (next > MAX_FORMAT_WIDTH) {
+                        flags.precision = MAX_FORMAT_WIDTH + 1;
+                        if (!this.tmpError) this.tmpError = "%!(BAD PREC)";
+                    } else {
+                        flags.precision = next;
+                    }
                     break;
                 }
                 default:
@@ -855,10 +1273,41 @@ function installVaelFmt(host) {
         if (!isArray(arg)) {
             throw new NativeError("Cannot handle less than '<' flag: 'arg' is not an array");
         }
+        const length = arg.length;
+        const denseLimit = mathMin(length, MAX_PRINTF_ARRAY_ITEMS);
+        const scanPopulated = length > MAX_PRINTF_ARRAY_ITEMS;
+        const itemBudget = MAX_FORMAT_WIDTH - PRINTF_ARRAY_MARKER_RESERVE;
         let str = "[ ";
-        for (let i = 0; i !== arg.length; ++i) {
-            if (i !== 0) str += ", ";
-            str += this.formatVerb(arg[i]);
+        let appended = 0;
+        let truncated = false;
+        let stoppedAt = denseLimit;
+        for (let i = 0; i < denseLimit; ++i) {
+            if (scanPopulated && !hasOwn(arg, i)) continue;
+            const separator = appended === 0 ? "" : ", ";
+            const remaining = itemBudget - str.length - separator.length;
+            if (remaining <= 0) {
+                truncated = true;
+                stoppedAt = i;
+                break;
+            }
+            this.verbTruncated = false;
+            const item = this.formatVerbLimited(arg[i], remaining);
+            if (this.verbTruncated || str.length + separator.length + item.length > itemBudget) {
+                truncated = true;
+                stoppedAt = i;
+                break;
+            }
+            str += separator;
+            str += item;
+            appended++;
+        }
+        if (!truncated && length > denseLimit) {
+            truncated = true;
+            stoppedAt = denseLimit;
+        }
+        if (truncated) {
+            if (appended !== 0) str += ", ";
+            str += "... " + (length - stoppedAt) + " more item(s)";
         }
         return str + " ]";
     };
@@ -885,6 +1334,38 @@ function installVaelFmt(host) {
         }
         this.argNum++;
         this.state = STATE_PASSTHROUGH;
+    };
+
+    Printf.prototype.formatVerbLimited = function formatVerbLimited(arg, maxChars) {
+        if (maxChars <= 0) {
+            this.verbTruncated = true;
+            return "";
+        }
+        switch (this.verb) {
+            case "s":
+            case "T":
+                return this.fmtStringLimited(this.verb === "T" ? typeof arg : arg, maxChars);
+            case "v":
+                return this.fmtVLimited(arg, maxChars);
+            case "i":
+                return this.fmtILimited(arg, false, maxChars);
+            case "I":
+                return this.fmtILimited(arg, true, maxChars);
+            case "j":
+                return this.fmtJLimited(arg, maxChars);
+            case "x":
+                return this.fmtHexLimited(arg, false, maxChars);
+            case "X":
+                return this.fmtHexLimited(arg, true, maxChars);
+            default: {
+                const text = this.formatVerb(arg);
+                if (text.length > maxChars) {
+                    this.verbTruncated = true;
+                    return "";
+                }
+                return text;
+            }
+        }
     };
 
     Printf.prototype.formatVerb = function formatVerb(arg) {
@@ -974,10 +1455,7 @@ function installVaelFmt(host) {
         const prec = this.flags.precision;
         if (prec !== -1) {
             this.flags.zero = false;
-            num = n === 0 && prec === 0 ? "" : num;
-            while (num.length < prec) {
-                num = "0" + num;
-            }
+            num = n === 0 && prec === 0 ? "" : strPadStart(num, prec, "0");
         }
         let prefix = "";
         if (this.flags.sharp) {
@@ -1035,6 +1513,7 @@ function installVaelFmt(host) {
         fractional,
         precision,
     ) {
+        if (precision < 0) precision = 0;
         let round = false;
         if (fractional.length > precision) {
             fractional = "1" + fractional;
@@ -1044,9 +1523,7 @@ function installVaelFmt(host) {
             round = fractional[0] === "2";
             fractional = strSlice(fractional, 1);
         } else {
-            while (fractional.length < precision) {
-                fractional += "0";
-            }
+            fractional = strPadEnd(fractional, precision, "0");
         }
         return [fractional, round];
     };
@@ -1169,6 +1646,26 @@ function installVaelFmt(host) {
         return this.pad(str);
     };
 
+    Printf.prototype.fmtStringLimited = function fmtStringLimited(s, maxChars) {
+        let str = typeof s === "string" ? s : toNativeString(s);
+        if (this.flags.precision !== -1) {
+            str = strSlice(str, 0, this.flags.precision);
+        }
+        if (str.length > maxChars || this.flags.width > maxChars) {
+            this.verbTruncated = true;
+            return "";
+        }
+        const sac = stripAnsiCode(str);
+        if (sac.length !== str.length) {
+            this.flags.width += str.length - sac.length;
+        }
+        if (this.flags.width > maxChars) {
+            this.verbTruncated = true;
+            return "";
+        }
+        return this.pad(str);
+    };
+
     Printf.prototype.fmtHex = function fmtHex(val, upper) {
         switch (typeof val) {
             case "number":
@@ -1199,6 +1696,46 @@ function installVaelFmt(host) {
         }
     };
 
+    Printf.prototype.fmtHexLimited = function fmtHexLimited(val, upper, maxChars) {
+        switch (typeof val) {
+            case "number": {
+                const text = this.fmtNumber(val, 16, upper);
+                if (text.length > maxChars) {
+                    this.verbTruncated = true;
+                    return "";
+                }
+                return text;
+            }
+            case "string": {
+                const sharp = this.flags.sharp && val.length !== 0;
+                const prefixLen = sharp ? 2 : 0;
+                const prec = this.flags.precision;
+                const end = prec !== -1 ? mathMin(prec, val.length) : val.length;
+                const sepLen = this.flags.space ? (sharp ? 3 : 1) : 0;
+                const encodedLen =
+                    prefixLen + end * 2 + (end > 1 ? (end - 1) * sepLen : 0);
+                if (encodedLen > maxChars || this.flags.width > maxChars) {
+                    this.verbTruncated = true;
+                    return "";
+                }
+                let hex = sharp ? "0x" : "";
+                for (let i = 0; i !== end; ++i) {
+                    if (i !== 0 && this.flags.space) {
+                        hex += sharp ? " 0x" : " ";
+                    }
+                    const c = numberToString(charCodeAt(val, i) & 0xff, 16);
+                    hex += c.length === 1 ? "0" + c : c;
+                }
+                if (upper) {
+                    hex = strToUpperCase(hex);
+                }
+                return this.pad(hex);
+            }
+            default:
+                return this.fmtHex(val, upper);
+        }
+    };
+
     Printf.prototype.fmtV = function fmtV(val) {
         if (this.flags.sharp) {
             const options = create(null);
@@ -1212,17 +1749,284 @@ function installVaelFmt(host) {
         return p === -1 ? text : strSlice(text, 0, p);
     };
 
+    Printf.prototype.fmtVLimited = function fmtVLimited(val, maxChars) {
+        if (this.flags.sharp) {
+            const options = create(null);
+            if (this.flags.precision !== -1) {
+                options.depth = this.flags.precision;
+            }
+            const text = inspect(val, options);
+            if (text.length > maxChars || this.flags.width > maxChars) {
+                this.verbTruncated = true;
+                return "";
+            }
+            return this.pad(text);
+        }
+        const p = this.flags.precision;
+        let text = toNativeString(val);
+        if (p !== -1) text = strSlice(text, 0, p);
+        if (text.length > maxChars) {
+            this.verbTruncated = true;
+            return "";
+        }
+        return text;
+    };
+
     Printf.prototype.fmtJ = function fmtJ(val) {
         return jsonStringify(val);
+    };
+
+    const MAX_BOUNDED_JSON_DEPTH = 64;
+    const MAX_JSON_PROP_VISITS = 4096;
+    const JSON_VALUE_APPENDED = 0;
+    const JSON_VALUE_SKIPPED = 1;
+    const JSON_VALUE_TRUNCATED = 2;
+    const JSON_VALUE_NOT_BOXED = 3;
+
+    function jsonResolveValue(value, key) {
+        if (
+            value !== null &&
+            (typeof value === "object" ||
+                typeof value === "function" ||
+                typeof value === "bigint")
+        ) {
+            const toJSON = value.toJSON;
+            if (typeof toJSON === "function") {
+                return fnCall(toJSON, value, key);
+            }
+        }
+        return value;
+    }
+
+    function jsonIsOmittable(value) {
+        const kind = typeof value;
+        return value === undefined || kind === "function" || kind === "symbol";
+    }
+
+    function jsonAppend(state, text) {
+        if (text.length > state.remaining) return false;
+        if (text.length !== 0) {
+            arrayPush(state.parts, text);
+            state.remaining -= text.length;
+        }
+        return true;
+    }
+
+    function jsonChargeVisit(state) {
+        if (state.propVisits >= MAX_JSON_PROP_VISITS) return false;
+        state.propVisits++;
+        return true;
+    }
+
+    function jsonAppendString(state, value) {
+        if (value.length + 2 > state.remaining) return false;
+        if (!jsonAppend(state, '"')) return false;
+        let segmentStart = 0;
+        for (let i = 0; i < value.length; ++i) {
+            const code = charCodeAt(value, i);
+            let escaped;
+            if (code === 0x22) escaped = '\\"';
+            else if (code === 0x5c) escaped = "\\\\";
+            else if (code === 0x08) escaped = "\\b";
+            else if (code === 0x0c) escaped = "\\f";
+            else if (code === 0x0a) escaped = "\\n";
+            else if (code === 0x0d) escaped = "\\r";
+            else if (code === 0x09) escaped = "\\t";
+            else if (code < 0x20) {
+                escaped = "\\u00" + (code < 0x10 ? "0" : "") + numberToString(code, 16);
+            } else if (code >= 0xd800 && code <= 0xdbff) {
+                const next = i + 1 < value.length ? charCodeAt(value, i + 1) : 0;
+                if (next >= 0xdc00 && next <= 0xdfff) {
+                    i++;
+                    continue;
+                }
+                escaped = "\\u" + numberToString(code, 16);
+            } else if (code >= 0xdc00 && code <= 0xdfff) {
+                escaped = "\\u" + numberToString(code, 16);
+            } else {
+                continue;
+            }
+            if (i > segmentStart && !jsonAppend(state, strSlice(value, segmentStart, i))) {
+                return false;
+            }
+            if (!jsonAppend(state, escaped)) return false;
+            segmentStart = i + 1;
+        }
+        if (
+            segmentStart < value.length &&
+            !jsonAppend(state, strSlice(value, segmentStart, value.length))
+        ) {
+            return false;
+        }
+        return jsonAppend(state, '"');
+    }
+
+    function jsonAppendNumber(state, value) {
+        const text = numberIsFinite(value)
+            ? objectIs(value, -0)
+                ? "0"
+                : toNativeString(value)
+            : "null";
+        return jsonAppend(state, text) ? JSON_VALUE_APPENDED : JSON_VALUE_TRUNCATED;
+    }
+
+    function jsonBrandValueOf(valueOf, value) {
+        if (valueOf === undefined) return undefined;
+        try {
+            return valueOf(value);
+        } catch {
+            return undefined;
+        }
+    }
+
+    function jsonAppendUnboxed(state, value) {
+        const unboxedNumber = jsonBrandValueOf(numberValueOf, value);
+        if (unboxedNumber !== undefined) {
+            // ECMA-262 SerializeJSONProperty step 4: boxed Number values are
+            // coerced with ToNumber, invoking any custom valueOf/toString.
+            const coercedNumber = +value;
+            return jsonAppendNumber(state, coercedNumber);
+        }
+        const unboxedString = jsonBrandValueOf(stringValueOf, value);
+        if (unboxedString !== undefined) {
+            // ECMA-262 SerializeJSONProperty step 4: boxed String values are
+            // coerced with ToString, invoking any custom toString/valueOf.
+            const coercedString = toNativeString(value);
+            return jsonAppendString(state, coercedString)
+                ? JSON_VALUE_APPENDED
+                : JSON_VALUE_TRUNCATED;
+        }
+        const unboxedBoolean = jsonBrandValueOf(booleanValueOf, value);
+        if (unboxedBoolean !== undefined) {
+            return jsonAppend(state, unboxedBoolean ? "true" : "false")
+                ? JSON_VALUE_APPENDED
+                : JSON_VALUE_TRUNCATED;
+        }
+        if (jsonBrandValueOf(bigintValueOf, value) !== undefined) {
+            throw new NativeTypeError("Do not know how to serialize a BigInt");
+        }
+        return JSON_VALUE_NOT_BOXED;
+    }
+
+    function jsonAppendResolved(state, value, depth) {
+        if (jsonIsOmittable(value)) return JSON_VALUE_SKIPPED;
+        const kind = typeof value;
+        if (kind === "string") {
+            return jsonAppendString(state, value)
+                ? JSON_VALUE_APPENDED
+                : JSON_VALUE_TRUNCATED;
+        }
+        if (kind === "number") return jsonAppendNumber(state, value);
+        if (kind === "boolean") {
+            return jsonAppend(state, value ? "true" : "false")
+                ? JSON_VALUE_APPENDED
+                : JSON_VALUE_TRUNCATED;
+        }
+        if (kind === "bigint") {
+            throw new NativeTypeError("Do not know how to serialize a BigInt");
+        }
+        if (value === null) {
+            return jsonAppend(state, "null") ? JSON_VALUE_APPENDED : JSON_VALUE_TRUNCATED;
+        }
+        if (isArray(value)) {
+            if (depth >= MAX_BOUNDED_JSON_DEPTH) return JSON_VALUE_TRUNCATED;
+            if (weakSetHas(state.active, value)) {
+                throw new NativeTypeError("Converting circular structure to JSON");
+            }
+            weakSetAdd(state.active, value);
+            try {
+                if (!jsonAppend(state, "[")) return JSON_VALUE_TRUNCATED;
+                const length = value.length;
+                for (let i = 0; i < length; ++i) {
+                    if (!jsonChargeVisit(state)) return JSON_VALUE_TRUNCATED;
+                    if (i > 0 && !jsonAppend(state, ",")) return JSON_VALUE_TRUNCATED;
+                    const resolved = jsonResolveValue(value[i], toNativeString(i));
+                    const status = jsonAppendResolved(state, resolved, depth + 1);
+                    if (status === JSON_VALUE_TRUNCATED) return JSON_VALUE_TRUNCATED;
+                    if (status === JSON_VALUE_SKIPPED) {
+                        if (!jsonAppend(state, "null")) return JSON_VALUE_TRUNCATED;
+                    }
+                }
+                return jsonAppend(state, "]")
+                    ? JSON_VALUE_APPENDED
+                    : JSON_VALUE_TRUNCATED;
+            } finally {
+                weakSetDelete(state.active, value);
+            }
+        }
+        const boxedStatus = jsonAppendUnboxed(state, value);
+        if (boxedStatus !== JSON_VALUE_NOT_BOXED) return boxedStatus;
+        if (depth >= MAX_BOUNDED_JSON_DEPTH) return JSON_VALUE_TRUNCATED;
+        if (weakSetHas(state.active, value)) {
+            throw new NativeTypeError("Converting circular structure to JSON");
+        }
+        weakSetAdd(state.active, value);
+        try {
+            if (!jsonAppend(state, "{")) return JSON_VALUE_TRUNCATED;
+            let appended = 0;
+            for (const propKey in value) {
+                if (!jsonChargeVisit(state)) return JSON_VALUE_TRUNCATED;
+                if (!hasOwn(value, propKey)) continue;
+                const propValue = jsonResolveValue(value[propKey], propKey);
+                if (jsonIsOmittable(propValue)) continue;
+                if (appended !== 0 && !jsonAppend(state, ",")) {
+                    return JSON_VALUE_TRUNCATED;
+                }
+                if (!jsonAppendString(state, propKey)) return JSON_VALUE_TRUNCATED;
+                if (!jsonAppend(state, ":")) return JSON_VALUE_TRUNCATED;
+                const status = jsonAppendResolved(state, propValue, depth + 1);
+                if (status !== JSON_VALUE_APPENDED) return JSON_VALUE_TRUNCATED;
+                appended++;
+            }
+            return jsonAppend(state, "}") ? JSON_VALUE_APPENDED : JSON_VALUE_TRUNCATED;
+        } finally {
+            weakSetDelete(state.active, value);
+        }
+    }
+
+    Printf.prototype.fmtJLimited = function fmtJLimited(val, maxChars) {
+        const resolved = jsonResolveValue(val, "");
+        if (jsonIsOmittable(resolved)) {
+            if (maxChars < 9) {
+                this.verbTruncated = true;
+                return "";
+            }
+            return "undefined";
+        }
+        const state = {
+            parts: [],
+            remaining: maxChars,
+            active: new makeWeakSet(),
+            propVisits: 0,
+        };
+        if (jsonAppendResolved(state, resolved, 0) !== JSON_VALUE_APPENDED) {
+            this.verbTruncated = true;
+            return "";
+        }
+        return arrayJoin(state.parts, "");
     };
 
     Printf.prototype.fmtI = function fmtI(val, compact) {
         const options = create(null);
         options.colors = !noColorFlag;
         options.compact = compact;
-        options.depth = Infinity;
+        options.depth = INSPECT_PRINTF_DEPTH;
         options.iterableLimit = Infinity;
         return inspect(val, options);
+    };
+
+    Printf.prototype.fmtILimited = function fmtILimited(val, compact, maxChars) {
+        const options = create(null);
+        options.colors = !noColorFlag;
+        options.compact = compact;
+        options.depth = INSPECT_PRINTF_DEPTH;
+        options.iterableLimit = Infinity;
+        const text = inspect(val, options);
+        if (text.length > maxChars) {
+            this.verbTruncated = true;
+            return "";
+        }
+        return text;
     };
 
     function sprintf(format) {

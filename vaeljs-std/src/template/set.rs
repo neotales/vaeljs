@@ -120,14 +120,17 @@ impl TemplateSet {
         }
 
         // Validate full syntax, nesting depth, and self-recursion immediately.
-        let standalone =
-            crate::template::syntax::lower_standalone(source, self.options.max_nesting_depth)?;
+        let standalone = crate::template::syntax::lower_standalone(
+            source,
+            self.options.effective_max_nesting_depth(),
+        )?;
         let parse_opts = self
             .options
             .to_parse_options(standalone.len().max(self.options.max_source_length));
         neotales_gotmpl::Template::parse_with_options(&standalone, parse_opts)?;
 
-        let decomposed = decompose_template(source, true, self.options.max_nesting_depth)?;
+        let decomposed =
+            decompose_template(source, true, self.options.effective_max_nesting_depth())?;
         if self.options.html_escape {
             rewrite_html_escape(&decomposed.main_body)?;
             for part in decomposed.defines.values() {

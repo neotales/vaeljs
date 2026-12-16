@@ -19,7 +19,7 @@ impl SprigLimits {
         Self {
             output_length: options.max_output_length,
             iterations: options.max_iterations,
-            nesting_depth: options.max_nesting_depth,
+            nesting_depth: options.effective_max_nesting_depth(),
         }
     }
 }

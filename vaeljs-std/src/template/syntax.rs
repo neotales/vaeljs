@@ -1139,7 +1139,7 @@ fn is_template_or_block_call(body: &str) -> bool {
 enum BlockOrigin {
     Conditional {
         entry: HtmlState,
-        branches: Vec<HtmlState>,
+        converged: Option<HtmlState>,
         has_bare_else: bool,
     },
     Define(HtmlState),
@@ -1156,26 +1156,34 @@ fn update_block_stack(
     {
         block_stack.push(BlockOrigin::Conditional {
             entry: scanner.state.clone(),
-            branches: Vec::new(),
+            converged: None,
             has_bare_else: false,
         });
     } else if body == "else" {
         if let Some(BlockOrigin::Conditional {
             entry,
-            branches,
+            converged,
             has_bare_else,
         }) = block_stack.last_mut()
         {
-            branches.push(scanner.state.clone());
+            let branch_state = scanner.state.clone();
+            *converged = Some(match converged.take() {
+                Some(previous) => converge_html_states(&previous, &branch_state)?,
+                None => branch_state,
+            });
             *has_bare_else = true;
             scanner.state = entry.clone();
         }
     } else if control_expression(body, "else").is_some() {
         if let Some(BlockOrigin::Conditional {
-            entry, branches, ..
+            entry, converged, ..
         }) = block_stack.last_mut()
         {
-            branches.push(scanner.state.clone());
+            let branch_state = scanner.state.clone();
+            *converged = Some(match converged.take() {
+                Some(previous) => converge_html_states(&previous, &branch_state)?,
+                None => branch_state,
+            });
             scanner.state = entry.clone();
         }
     } else if control_expression(body, "define").is_some() {
@@ -1187,16 +1195,16 @@ fn update_block_stack(
         match origin {
             BlockOrigin::Conditional {
                 entry,
-                mut branches,
+                converged,
                 has_bare_else,
             } => {
-                branches.push(scanner.state.clone());
+                let final_state = scanner.state.clone();
+                let mut converged = match converged {
+                    Some(previous) => converge_html_states(&previous, &final_state)?,
+                    None => final_state,
+                };
                 if !has_bare_else {
-                    branches.push(entry);
-                }
-                let mut converged = branches[0].clone();
-                for branch_state in &branches[1..] {
-                    converged = converge_html_states(&converged, branch_state)?;
+                    converged = converge_html_states(&converged, &entry)?;
                 }
                 scanner.state = converged;
             }
@@ -1492,6 +1500,10 @@ fn is_js_ident_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_' || ch == '$' || matches!(ch, '\u{200C}' | '\u{200D}')
 }
 
+/// Maximum number of nested JavaScript template-literal `${…}` expressions
+/// retained by scanner state.
+const MAX_JS_TEMPLATE_BRACE_DEPTH: usize = 64;
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct JsState {
     mode: JsLexMode,
@@ -1503,6 +1515,7 @@ struct JsState {
     consecutive_dots: u8,
     stmt_asi: StmtAsiState,
     prev_sign: Option<char>,
+    template_depth_exceeded: bool,
 }
 
 impl JsState {
@@ -1547,6 +1560,7 @@ impl JsState {
             && self.prev_sign == other.prev_sign
             && self.template_braces == other.template_braces
             && ident_buffers_equivalent(&self.ident_buf, &other.ident_buf)
+            && self.template_depth_exceeded == other.template_depth_exceeded
     }
 
     fn join(&self, other: &Self) -> Self {
@@ -1568,7 +1582,17 @@ impl JsState {
             consecutive_dots: self.consecutive_dots,
             stmt_asi: self.stmt_asi,
             prev_sign: self.prev_sign,
+            template_depth_exceeded: self.template_depth_exceeded || other.template_depth_exceeded,
         }
+    }
+
+    fn push_template_brace(&mut self) -> bool {
+        if self.template_braces.len() >= MAX_JS_TEMPLATE_BRACE_DEPTH {
+            self.template_depth_exceeded = true;
+            return false;
+        }
+        self.template_braces.push(1);
+        true
     }
 
     fn finish_ident(&mut self) {
@@ -1595,16 +1619,23 @@ impl JsState {
         self.dot_state = DotState::None;
     }
 
-    fn advance_str(&mut self, text: &str, decode_entities: bool) {
+    fn advance_str(&mut self, text: &str, decode_entities: bool) -> Result<(), TemplateError> {
         let mut i = 0;
         while i < text.len() {
-            i += self.step_slice(&text[i..], decode_entities);
+            i += self.step_slice(&text[i..], decode_entities)?;
         }
+        Ok(())
     }
 
-    fn step_slice(&mut self, rest: &str, decode_entities: bool) -> usize {
+    fn step_slice(&mut self, rest: &str, decode_entities: bool) -> Result<usize, TemplateError> {
         let (ch, len) = next_js_char(rest, decode_entities);
-        self.step(rest, ch, len, decode_entities)
+        let consumed = self.step(rest, ch, len, decode_entities);
+        if self.template_depth_exceeded {
+            return Err(TemplateError::Parse(
+                "JavaScript template literal nesting exceeds depth limit".to_owned(),
+            ));
+        }
+        Ok(consumed)
     }
 
     fn step(&mut self, rest: &str, ch: char, len: usize, decode_entities: bool) -> usize {
@@ -1715,18 +1746,20 @@ impl JsState {
                     escaped = false;
                     after_dollar = false;
                 } else if after_dollar && ch == '{' {
-                    self.template_braces.push(1);
-                    self.mode = JsLexMode::Code;
-                    self.transition_code_token(JsSlashContext::RegexAllowed);
+                    if self.push_template_brace() {
+                        self.mode = JsLexMode::Code;
+                        self.transition_code_token(JsSlashContext::RegexAllowed);
+                    }
                     return len;
                 } else if ch == '\\' {
                     escaped = true;
                     after_dollar = false;
                 } else if ch == '$' && next_ch == Some('{') {
                     let (_, brace_len) = next_js_char(after, decode_entities);
-                    self.template_braces.push(1);
-                    self.mode = JsLexMode::Code;
-                    self.transition_code_token(JsSlashContext::RegexAllowed);
+                    if self.push_template_brace() {
+                        self.mode = JsLexMode::Code;
+                        self.transition_code_token(JsSlashContext::RegexAllowed);
+                    }
                     return len + brace_len;
                 } else if ch == '$' {
                     after_dollar = true;
@@ -1955,7 +1988,9 @@ impl JsState {
                 if self.slash_ctx == JsSlashContext::AfterAmbiguousCloser {
                     self.slash_ctx = JsSlashContext::DivisionOnly;
                 }
-                self.ident_buf.push(c);
+                if self.ident_buf.len() + c.len_utf8() <= MAX_SCANNER_NAME_BYTES {
+                    self.ident_buf.push(c);
+                }
                 self.at_line_start = LineStartState::False;
                 self.consecutive_dots = 0;
                 self.prev_sign = None;
@@ -2003,6 +2038,18 @@ fn next_url_char(rest: &str) -> (char, usize, bool) {
     }
     let ch = rest.chars().next().expect("non-empty slice");
     (ch, ch.len_utf8(), true)
+}
+
+/// Advances the URL scheme-prefix state over a complete attribute value run in
+/// one linear pass.
+fn advance_url_run(run: &str, url: &mut UrlPrefixState) -> Result<(), TemplateError> {
+    let mut rest = run;
+    while !rest.is_empty() {
+        let (decoded_ch, len, is_literal) = next_url_char(rest);
+        advance_url_prefix(decoded_ch, is_literal, url)?;
+        rest = &rest[len..];
+    }
+    Ok(())
 }
 
 fn starts_with_decoded_chars(rest: &str, target: &str, decode_entities: bool) -> Option<usize> {
@@ -2239,7 +2286,7 @@ impl HtmlScanner {
                     i += self.advance_bogus_comment(rest);
                 }
                 HtmlState::Script { .. } => {
-                    i += self.advance_script(rest);
+                    i += self.advance_script(rest)?;
                 }
                 HtmlState::Style { .. } => {
                     i += self.advance_raw_or_rcdata(rest, "style", false);
@@ -2387,7 +2434,7 @@ impl HtmlScanner {
         };
     }
 
-    fn advance_script(&mut self, rest: &str) -> usize {
+    fn advance_script(&mut self, rest: &str) -> Result<usize, TemplateError> {
         let first_ch = rest.chars().next().expect("non-empty rest");
         let HtmlState::Script {
             script_escape,
@@ -2403,7 +2450,7 @@ impl HtmlScanner {
             match *script_escape {
                 ScriptEscapeState::Data | ScriptEscapeState::Escaped => {
                     self.enter_script_end_tag();
-                    return 0;
+                    return Ok(0);
                 }
                 ScriptEscapeState::DoubleEscaped => {
                     *script_escape = ScriptEscapeState::Escaped;
@@ -2424,21 +2471,21 @@ impl HtmlScanner {
             && let Some(tag_len) = starts_with_end_tag_ci(rest, "script")
         {
             self.enter_script_end_tag();
-            return tag_len;
+            return Ok(tag_len);
         }
         if *script_escape == ScriptEscapeState::Data && rest.starts_with("<!--") {
             *script_escape = ScriptEscapeState::Escaped;
             *end_tag_match = 0;
             *open_script_match = 0;
-            js.advance_str("<!--", false);
-            return 4;
+            js.advance_str("<!--", false)?;
+            return Ok(4);
         }
         if *script_escape != ScriptEscapeState::Data && rest.starts_with("-->") {
             *script_escape = ScriptEscapeState::Data;
             *end_tag_match = 0;
             *open_script_match = 0;
-            js.advance_str("-->", false);
-            return 3;
+            js.advance_str("-->", false)?;
+            return Ok(3);
         }
         if *script_escape == ScriptEscapeState::Escaped
             && let Some(tag_len) = starts_with_open_tag_ci(rest, "script")
@@ -2446,8 +2493,8 @@ impl HtmlScanner {
             *script_escape = ScriptEscapeState::DoubleEscaped;
             *end_tag_match = 0;
             *open_script_match = 0;
-            js.advance_str(&rest[..tag_len], false);
-            return tag_len;
+            js.advance_str(&rest[..tag_len], false)?;
+            return Ok(tag_len);
         }
         if *script_escape == ScriptEscapeState::DoubleEscaped
             && let Some(tag_len) = starts_with_end_tag_ci(rest, "script")
@@ -2455,11 +2502,11 @@ impl HtmlScanner {
             *script_escape = ScriptEscapeState::Escaped;
             *end_tag_match = 0;
             *open_script_match = 0;
-            js.advance_str(&rest[..tag_len], false);
-            return tag_len;
+            js.advance_str(&rest[..tag_len], false)?;
+            return Ok(tag_len);
         }
 
-        let consumed = js.step_slice(rest, false);
+        let consumed = js.step_slice(rest, false)?;
         for c in rest[..consumed].chars() {
             *end_tag_match = update_end_tag_match(*end_tag_match, c, "script");
             *open_script_match = if *script_escape == ScriptEscapeState::Escaped {
@@ -2468,7 +2515,7 @@ impl HtmlScanner {
                 0
             };
         }
-        consumed
+        Ok(consumed)
     }
 
     fn advance_tag(&mut self, rest: &str) -> Result<usize, TemplateError> {
@@ -2495,7 +2542,7 @@ impl HtmlScanner {
                 } else if ch == '>' {
                     next_state = Some(HtmlState::Text);
                 } else if ch.is_ascii_alphabetic() {
-                    tag_name.push(ch.to_ascii_lowercase());
+                    push_ascii_lower_bounded(tag_name, ch, MAX_SCANNER_NAME_BYTES);
                     *sub = TagSubState::TagName;
                 } else {
                     next_state = Some(HtmlState::Text);
@@ -2506,7 +2553,7 @@ impl HtmlScanner {
                 if ch == '>' {
                     next_state = Some(HtmlState::Text);
                 } else if ch.is_ascii_alphabetic() {
-                    tag_name.push(ch.to_ascii_lowercase());
+                    push_ascii_lower_bounded(tag_name, ch, MAX_SCANNER_NAME_BYTES);
                     *sub = TagSubState::TagName;
                 } else {
                     next_state = Some(HtmlState::BogusComment(BogusCommentPrefix::Other));
@@ -2519,7 +2566,7 @@ impl HtmlScanner {
                 } else if ch.is_ascii_whitespace() || ch == '/' {
                     *sub = TagSubState::BeforeAttrName;
                 } else {
-                    tag_name.push(ch.to_ascii_lowercase());
+                    push_ascii_lower_bounded(tag_name, ch, MAX_SCANNER_NAME_BYTES);
                 }
                 ch.len_utf8()
             }
@@ -2620,7 +2667,7 @@ fn advance_tag_attr_name(
         TagSubState::BeforeAttrName => {
             if !ch.is_ascii_whitespace() && ch != '/' {
                 attr_name.clear();
-                attr_name.push(ch.to_ascii_lowercase());
+                push_ascii_lower_bounded(attr_name, ch, MAX_SCANNER_NAME_BYTES);
                 *sub = TagSubState::AttrName;
             }
         }
@@ -2633,7 +2680,7 @@ fn advance_tag_attr_name(
                 attr_name.clear();
                 *sub = TagSubState::BeforeAttrName;
             } else {
-                attr_name.push(ch.to_ascii_lowercase());
+                push_ascii_lower_bounded(attr_name, ch, MAX_SCANNER_NAME_BYTES);
             }
         }
         TagSubState::AfterAttrName => {
@@ -2644,13 +2691,29 @@ fn advance_tag_attr_name(
                 *sub = TagSubState::BeforeAttrName;
             } else if !ch.is_ascii_whitespace() {
                 attr_name.clear();
-                attr_name.push(ch.to_ascii_lowercase());
+                push_ascii_lower_bounded(attr_name, ch, MAX_SCANNER_NAME_BYTES);
                 *sub = TagSubState::AttrName;
             }
         }
         _ => unreachable!(),
     }
     ch.len_utf8()
+}
+
+/// Maximum retained bytes of a tag or attribute name in scanner state.
+///
+/// Every HTML special element name (`script`, `style`, `title`, `textarea`,
+/// `iframe`, `noembed`, `noframes`, `xmp`, `noscript`) and every classified
+/// attribute name is well under 32 ASCII bytes. Longer names can only classify
+/// as ordinary text, so retaining more would only amplify branch-state cloning
+/// and comparison.
+const MAX_SCANNER_NAME_BYTES: usize = 32;
+
+fn push_ascii_lower_bounded(target: &mut String, ch: char, max_bytes: usize) {
+    let lower = ch.to_ascii_lowercase();
+    if target.len() + lower.len_utf8() <= max_bytes {
+        target.push(lower);
+    }
 }
 
 fn advance_before_attr_value(
@@ -2686,11 +2749,11 @@ fn advance_before_attr_value(
         .find(|c: char| c.is_ascii_whitespace() || c == '>')
         .unwrap_or(rest.len());
     let consumed = if kind == AttrKind::Url {
-        let (decoded_ch, len, is_literal) = next_url_char(&rest[..end]);
-        advance_url_prefix(decoded_ch, is_literal, &mut url)?;
-        len
+        advance_url_run(&rest[..end], &mut url)?;
+        end
     } else if kind == AttrKind::EventHandler {
-        js.step_slice(&rest[..end], true)
+        js.advance_str(&rest[..end], true)?;
+        end
     } else {
         ch.len_utf8()
     };
@@ -2737,9 +2800,8 @@ fn advance_attr_value(
             rest.find(|c: char| c.is_ascii_whitespace() || c == '>')
                 .unwrap_or(rest.len())
         };
-        let (decoded_ch, len, is_literal) = next_url_char(&rest[..end]);
-        advance_url_prefix(decoded_ch, is_literal, url)?;
-        return Ok(len);
+        advance_url_run(&rest[..end], url)?;
+        return Ok(end);
     }
     if *kind == AttrKind::EventHandler {
         let end = if let Some(q) = *quote {
@@ -2748,7 +2810,8 @@ fn advance_attr_value(
             rest.find(|c: char| c.is_ascii_whitespace() || c == '>')
                 .unwrap_or(rest.len())
         };
-        return Ok(js.step_slice(&rest[..end], true));
+        js.advance_str(&rest[..end], true)?;
+        return Ok(end);
     }
     Ok(ch.len_utf8())
 }
@@ -2869,6 +2932,11 @@ fn is_url_leading_ws_or_control(ch: char) -> bool {
     ch.is_ascii_whitespace() || ch.is_ascii_control()
 }
 
+/// Maximum retained bytes of a literal URL scheme prefix. A safe scheme is at
+/// most `"mailto"`/`"https"` (6 bytes); anything longer can only classify as
+/// `UnsafeScheme` at `':'`, so retaining more would only amplify branch state.
+const MAX_URL_PREFIX_BYTES: usize = 64;
+
 fn advance_url_prefix(
     ch: char,
     is_literal: bool,
@@ -2890,18 +2958,20 @@ fn advance_url_prefix(
             if is_literal && matches!(ch, '/' | '?' | '#') {
                 *state = UrlPrefixState::Safe;
             } else if ch == ':' {
-                let trimmed = prefix.trim_start_matches(is_url_leading_ws_or_control);
-                let is_safe_scheme = !trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F)
-                    && (trimmed.eq_ignore_ascii_case("http")
-                        || trimmed.eq_ignore_ascii_case("https")
-                        || trimmed.eq_ignore_ascii_case("mailto")
-                        || trimmed.eq_ignore_ascii_case("tel"));
+                let is_safe_scheme = !prefix.bytes().any(|b| b <= 0x20 || b == 0x7F)
+                    && (prefix.eq_ignore_ascii_case("http")
+                        || prefix.eq_ignore_ascii_case("https")
+                        || prefix.eq_ignore_ascii_case("mailto")
+                        || prefix.eq_ignore_ascii_case("tel"));
                 *state = if is_safe_scheme {
                     UrlPrefixState::Safe
                 } else {
                     UrlPrefixState::UnsafeScheme
                 };
-            } else {
+            } else if prefix.is_empty() && is_url_leading_ws_or_control(ch) {
+                // Leading whitespace/control is trimmed before scheme
+                // classification, so never retain it in branch state.
+            } else if prefix.len() + ch.len_utf8() <= MAX_URL_PREFIX_BYTES {
                 prefix.push(ch);
             }
         }

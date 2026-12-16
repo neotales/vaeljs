@@ -394,77 +394,40 @@ pub fn set_sysrc(key: &str, value: &str) -> Result<(), FreeBsdError> {
 
 #[cfg(target_os = "freebsd")]
 mod freebsd_impl {
-    use std::io::Read as _;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::process::Command;
 
     use super::{
         MAX_COMMAND_OUTPUT_BYTES, RcServiceStatus, RcVarEntry, parse_rcvar, parse_service_list,
         parse_service_status,
     };
     use crate::freebsd::FreeBsdError;
-
-    const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
-
-    fn read_bounded<R: std::io::Read>(mut reader: R) -> Result<String, FreeBsdError> {
-        let mut buf = Vec::new();
-        (&mut reader)
-            .take((MAX_COMMAND_OUTPUT_BYTES as u64) + 1)
-            .read_to_end(&mut buf)?;
-        if buf.len() > MAX_COMMAND_OUTPUT_BYTES {
-            return Err(FreeBsdError::LimitExceeded(
-                "freebsd service output exceeded 4 MiB",
-            ));
-        }
-        Ok(String::from_utf8_lossy(&buf).into_owned())
-    }
+    use crate::freebsd::process::{COMMAND_TIMEOUT, PostExitPolicy, run_command};
 
     fn run_bin(
         bin: &str,
         args: &[&str],
         context: &'static str,
+        post_exit: PostExitPolicy,
     ) -> Result<(Option<i32>, String, String), FreeBsdError> {
         let mut cmd = Command::new(bin);
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn()?;
-        let out_pipe = child.stdout.take();
-        let err_pipe = child.stderr.take();
-        let out_h = std::thread::spawn(move || match out_pipe {
-            Some(r) => read_bounded(r),
-            None => Ok(String::new()),
-        });
-        let err_h = std::thread::spawn(move || match err_pipe {
-            Some(r) => read_bounded(r),
-            None => Ok(String::new()),
-        });
-        let deadline = Instant::now() + COMMAND_TIMEOUT;
-        let status = loop {
-            match child.try_wait()? {
-                Some(st) => break st,
-                None => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(FreeBsdError::Timeout(context));
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-        };
-        let stdout = out_h
-            .join()
-            .map_err(|_| FreeBsdError::System(std::io::Error::other("stdout reader panicked")))??;
-        let stderr = err_h
-            .join()
-            .map_err(|_| FreeBsdError::System(std::io::Error::other("stderr reader panicked")))??;
-        Ok((status.code(), stdout, stderr))
+        cmd.args(args);
+        run_command(
+            &mut cmd,
+            MAX_COMMAND_OUTPUT_BYTES,
+            "freebsd service output exceeded 4 MiB",
+            COMMAND_TIMEOUT,
+            context,
+            post_exit,
+        )
     }
 
     pub(super) fn list() -> Result<Vec<String>, FreeBsdError> {
-        let (code, stdout, _) = run_bin("/usr/sbin/service", &["-l"], "service -l")?;
+        let (code, stdout, _) = run_bin(
+            "/usr/sbin/service",
+            &["-l"],
+            "service -l",
+            PostExitPolicy::FailOnLingeringPipes,
+        )?;
         if code != Some(0) {
             return Err(FreeBsdError::CommandFailed {
                 context: "service -l",
@@ -475,8 +438,12 @@ mod freebsd_impl {
     }
 
     pub(super) fn status(service: &str) -> Result<RcServiceStatus, FreeBsdError> {
-        let (code, stdout, stderr) =
-            run_bin("/usr/sbin/service", &[service, "status"], "service status")?;
+        let (code, stdout, stderr) = run_bin(
+            "/usr/sbin/service",
+            &[service, "status"],
+            "service status",
+            PostExitPolicy::FailOnLingeringPipes,
+        )?;
         let lower_err = stderr.to_ascii_lowercase();
         if lower_err.contains("does not exist in") {
             return Err(FreeBsdError::NotFound);
@@ -490,7 +457,12 @@ mod freebsd_impl {
     }
 
     pub(super) fn service_verb(service: &str, verb: &'static str) -> Result<(), FreeBsdError> {
-        let (code, _, stderr) = run_bin("/usr/sbin/service", &[service, verb], "service action")?;
+        let (code, _, stderr) = run_bin(
+            "/usr/sbin/service",
+            &[service, verb],
+            "service action",
+            PostExitPolicy::CloseLingeringPipes,
+        )?;
         if code == Some(0) {
             Ok(())
         } else {
@@ -509,8 +481,12 @@ mod freebsd_impl {
     }
 
     pub(super) fn rcvar(service: &str) -> Result<Vec<RcVarEntry>, FreeBsdError> {
-        let (code, stdout, stderr) =
-            run_bin("/usr/sbin/service", &[service, "rcvar"], "service rcvar")?;
+        let (code, stdout, stderr) = run_bin(
+            "/usr/sbin/service",
+            &[service, "rcvar"],
+            "service rcvar",
+            PostExitPolicy::FailOnLingeringPipes,
+        )?;
         if code != Some(0) {
             let lower = stderr.to_ascii_lowercase();
             if lower.contains("does not exist in") {
@@ -525,7 +501,12 @@ mod freebsd_impl {
     }
 
     pub(super) fn get_sysrc(key: &str) -> Result<Option<String>, FreeBsdError> {
-        let (code, stdout, stderr) = run_bin("/usr/sbin/sysrc", &["-n", key], "sysrc -n")?;
+        let (code, stdout, stderr) = run_bin(
+            "/usr/sbin/sysrc",
+            &["-n", key],
+            "sysrc -n",
+            PostExitPolicy::FailOnLingeringPipes,
+        )?;
         if code == Some(0) {
             Ok(Some(stdout.trim().to_owned()))
         } else {
@@ -542,7 +523,12 @@ mod freebsd_impl {
 
     pub(super) fn set_sysrc(key: &str, value: &str) -> Result<(), FreeBsdError> {
         let assignment = format!("{key}={value}");
-        let (code, _, stderr) = run_bin("/usr/sbin/sysrc", &[&assignment], "sysrc set")?;
+        let (code, _, stderr) = run_bin(
+            "/usr/sbin/sysrc",
+            &[&assignment],
+            "sysrc set",
+            PostExitPolicy::FailOnLingeringPipes,
+        )?;
         if code == Some(0) {
             Ok(())
         } else {
