@@ -19,6 +19,7 @@ use vaeljs_remote::diagnostic_url;
 ///
 /// Used by the REPL private exception path, which catches guest values outside
 /// the ordinary V8 error pipeline but must keep the same remote redactions.
+#[cfg(all(feature = "repl", not(target_arch = "wasm32")))]
 pub(crate) fn redact_known_text(text: &str, redactions: &Redactions) -> String {
     let urls = redactions
         .lock()

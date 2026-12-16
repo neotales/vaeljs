@@ -3,7 +3,10 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc;
+#[cfg(feature = "otel")]
+use std::sync::mpsc::SyncSender;
+#[cfg(feature = "otel")]
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -705,14 +708,19 @@ impl ureq::unversioned::resolver::Resolver for SsrfGuardResolver {
 /// in the OS resolver. Literal IP endpoints bypass the DNS lanes entirely.
 /// In-flight lanes stay owned until the resolver returns; idle lanes are
 /// retired by a background reaper independently of future traffic.
+#[cfg(feature = "otel")]
 const OTLP_DNS_LANES: usize = 4;
 /// Idle lanes are retired after this long (checked by the bounded reaper).
+#[cfg(feature = "otel")]
 const OTLP_DNS_IDLE_RETIRE: Duration = Duration::from_secs(30);
 /// Interval between background idle-lane sweeps.
+#[cfg(feature = "otel")]
 const OTLP_DNS_RETIRE_SWEEP: Duration = Duration::from_secs(5);
 /// At most 64 answers are accepted; one extra is read to detect overflow.
+#[cfg(feature = "otel")]
 const OTLP_DNS_ANSWER_CAP: usize = 65;
 
+#[cfg(feature = "otel")]
 struct DnsJob {
     host: String,
     port: u16,
@@ -720,6 +728,7 @@ struct DnsJob {
     result: SyncSender<io::Result<Vec<SocketAddr>>>,
 }
 
+#[cfg(feature = "otel")]
 struct DnsLane {
     tx: SyncSender<DnsJob>,
     handle: std::thread::JoinHandle<()>,
@@ -727,6 +736,7 @@ struct DnsLane {
     last_used: Instant,
 }
 
+#[cfg(feature = "otel")]
 impl DnsLane {
     fn is_idle(&self, now: Instant, idle_age: Duration) -> bool {
         !self.busy.load(Ordering::Acquire)
@@ -735,16 +745,20 @@ impl DnsLane {
 }
 
 /// Releases lane ownership even if the resolver call panics/unwinds.
+#[cfg(feature = "otel")]
 struct BusyGuard(Arc<AtomicBool>);
 
+#[cfg(feature = "otel")]
 impl Drop for BusyGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
 }
 
+#[cfg(feature = "otel")]
 type DnsLookup = Arc<dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
 
+#[cfg(feature = "otel")]
 fn sweep_lanes(lanes: &mut Vec<DnsLane>, now: Instant, idle_age: Duration) -> Vec<DnsLane> {
     let mut removed = Vec::new();
     let mut idx = 0;
@@ -758,6 +772,7 @@ fn sweep_lanes(lanes: &mut Vec<DnsLane>, now: Instant, idle_age: Duration) -> Ve
     removed
 }
 
+#[cfg(feature = "otel")]
 fn retire_lanes(lanes: &Mutex<Vec<DnsLane>>, now: Instant, idle_age: Duration) {
     let removed = {
         let mut guard = lanes.lock().unwrap_or_else(|e| e.into_inner());
@@ -778,12 +793,14 @@ fn retire_lanes(lanes: &Mutex<Vec<DnsLane>>, now: Instant, idle_age: Duration) {
 /// unbounded resolver threads. A stalled platform lookup may therefore hold
 /// one lane (up to all four, temporarily blocking new DNS-based OTLP exports)
 /// past its caller's timeout; literal IP endpoints bypass these lanes.
+#[cfg(feature = "otel")]
 pub(crate) struct DnsLanePool {
     lanes: Arc<Mutex<Vec<DnsLane>>>,
     lookup: DnsLookup,
     reaper_started: AtomicBool,
 }
 
+#[cfg(feature = "otel")]
 impl DnsLanePool {
     fn new(lookup: DnsLookup) -> Self {
         Self {
@@ -1023,18 +1040,21 @@ impl DnsLanePool {
     }
 }
 
+#[cfg(feature = "otel")]
 fn real_otlp_lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     (host, port)
         .to_socket_addrs()
         .map(|iter| iter.take(OTLP_DNS_ANSWER_CAP).collect())
 }
 
+#[cfg(feature = "otel")]
 static OTLP_DNS_POOL: OnceLock<DnsLanePool> = OnceLock::new();
 
 /// Resolves `host:port` through the process-owned four-lane DNS executor.
 /// Literal IP endpoints skip this pooled resolver; hostname resolution shares
 /// the explicit bounded fail-closed OS `getaddrinfo` availability tradeoff
 /// documented on [`DnsLanePool`].
+#[cfg(feature = "otel")]
 pub(crate) fn resolve_otlp_host(
     host: &str,
     port: u16,
@@ -1397,7 +1417,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "otel"))]
 mod otlp_dns_tests {
     use super::*;
     use std::sync::{Arc, Condvar, Mutex};

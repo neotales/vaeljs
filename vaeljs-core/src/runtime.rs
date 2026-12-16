@@ -1982,24 +1982,26 @@ impl Runtime {
         host_config: HostRuntimeConfig,
     ) -> Result<Self, Error> {
         let host_table = HostModuleTable::from_modules(&host_config.host_modules);
-        let mut inherited_blocked_builtins = host_config.blocked_builtins.clone();
+        let inherited_blocked_builtins = host_config.blocked_builtins.clone();
         #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
-        {
+        let inherited_blocked_builtins = {
+            let mut blocked = inherited_blocked_builtins;
             let is_dep = |name: &str| {
                 matches!(
                     name,
                     "vael:fetch" | "vael:log" | "vael:trace" | "vael:metrics"
                 )
             };
-            let blocked_dep = inherited_blocked_builtins.iter().any(|name| is_dep(name))
+            let blocked_dep = blocked.iter().any(|name| is_dep(name))
                 || host_table
                     .overridden_builtins()
                     .iter()
                     .any(|name| is_dep(name));
-            if blocked_dep && !inherited_blocked_builtins.iter().any(|n| n == "vael:otel") {
-                inherited_blocked_builtins.push("vael:otel".to_owned());
+            if blocked_dep && !blocked.iter().any(|n| n == "vael:otel") {
+                blocked.push("vael:otel".to_owned());
             }
-        }
+            blocked
+        };
         #[cfg(feature = "npm")]
         let files = {
             let mut loader = FileModuleLoader::with_npm(
@@ -2088,45 +2090,37 @@ impl Runtime {
         >,
         host_config: HostRuntimeConfig,
     ) -> Result<Self, Error> {
-        let overridden_builtins =
-            HostModuleTable::from_modules(&host_config.host_modules).overridden_builtins();
-        let mut effective_blocked_builtins = host_config.blocked_builtins.clone();
-        let otel_allowed = {
-            #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
-            {
-                let is_dep = |name: &str| {
-                    matches!(
-                        name,
-                        "vael:fetch" | "vael:log" | "vael:trace" | "vael:metrics"
-                    )
-                };
-                let blocked_dep = effective_blocked_builtins.iter().any(|name| is_dep(name))
-                    || overridden_builtins.iter().any(|name| is_dep(name));
-                if blocked_dep
-                    && !effective_blocked_builtins
-                        .iter()
-                        .any(|name| name == "vael:otel")
-                {
-                    effective_blocked_builtins.push("vael:otel".to_owned());
-                }
-                let denied = effective_blocked_builtins
-                    .iter()
-                    .any(|name| name == "vael:otel" || is_dep(name))
-                    || overridden_builtins.iter().any(|name| {
-                        name == "vael:otel"
-                            || matches!(
-                                name.as_str(),
-                                "vael:fetch" | "vael:log" | "vael:trace" | "vael:metrics"
-                            )
-                    });
-                !denied
+        let effective_blocked_builtins = host_config.blocked_builtins.clone();
+        #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+        let (effective_blocked_builtins, otel_allowed) = {
+            let overridden_builtins =
+                HostModuleTable::from_modules(&host_config.host_modules).overridden_builtins();
+            let mut blocked = effective_blocked_builtins;
+            let is_dep = |name: &str| {
+                matches!(
+                    name,
+                    "vael:fetch" | "vael:log" | "vael:trace" | "vael:metrics"
+                )
+            };
+            let blocked_dep = blocked.iter().any(|name| is_dep(name))
+                || overridden_builtins.iter().any(|name| is_dep(name));
+            if blocked_dep && !blocked.iter().any(|name| name == "vael:otel") {
+                blocked.push("vael:otel".to_owned());
             }
-            #[cfg(not(all(feature = "vael-otel", not(target_arch = "wasm32"))))]
-            {
-                let _ = &overridden_builtins;
-                false
-            }
+            let denied = blocked
+                .iter()
+                .any(|name| name == "vael:otel" || is_dep(name))
+                || overridden_builtins.iter().any(|name| {
+                    name == "vael:otel"
+                        || matches!(
+                            name.as_str(),
+                            "vael:fetch" | "vael:log" | "vael:trace" | "vael:metrics"
+                        )
+                });
+            (blocked, !denied)
         };
+        #[cfg(not(all(feature = "vael-otel", not(target_arch = "wasm32"))))]
+        let otel_allowed = false;
         let mut driver_builder = tokio::runtime::Builder::new_multi_thread();
         driver_builder
             .worker_threads(1)
