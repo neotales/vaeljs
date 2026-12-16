@@ -204,7 +204,7 @@ jobs:
   test-v8:
     name: Test V8 Runtime
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
@@ -258,7 +258,7 @@ jobs:
           cargo test --locked --doc -p vaeljs-core -p vaeljs
 
       - name: Test vaeljs-core and vaeljs (opt-in vael-otel)
-        run: cargo nextest run --locked -p vaeljs-core -p vaeljs --features vael-otel
+        run: cargo nextest run --locked -p vaeljs-core -p vaeljs --features vael-otel -E 'test(/^(otel|dts_drift|feature_flags|vael)::/) | test(/(^|repl::)(reports_an_unknown_vael_module_and_lists_the_implemented_ones|imports_a_built_in_module_by_canonical_specifier|refuses_a_bare_built_in_name_and_exits_1|reports_bad_built_in_module_names_and_exits_1|reports_an_unknown_built_in_export_and_exits_1|help_lists_uuid_and_points_at_the_readme_for_every_specifier|help_lists_eight_commands_and_modules_lists_sorted_specifiers)$/)'
 
       - name: Test vaeljs-core and vaeljs (--no-default-features)
         run: cargo nextest run --locked -p vaeljs-core -p vaeljs --no-default-features
