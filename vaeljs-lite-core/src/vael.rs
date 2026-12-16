@@ -527,19 +527,9 @@ unsafe impl<'js> JsLifetime<'js> for VaelState {
 /// non-configurable. The registry returns the same object for every lookup and
 /// `undefined` for every other string; a non-string name throws the intrinsic
 /// `TypeError`.
-#[cfg_attr(
-    any(
-        all(feature = "virtual-fs", feature = "vael-test"),
-        all(
-            feature = "vael-stdio",
-            not(target_arch = "wasm32"),
-            any(feature = "virtual-fs", feature = "vael-test")
-        )
-    ),
-    expect(
-        clippy::too_many_arguments,
-        reason = "independent optional bootstrap inputs coexist in this feature union"
-    )
+#[allow(
+    clippy::too_many_arguments,
+    reason = "independent optional bootstrap inputs coexist in this feature union"
 )]
 pub(super) fn install<'js>(
     ctx: &Ctx<'js>,
@@ -3343,6 +3333,14 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
     specs.push(vaeljs_builtins::chars::SPECIFIER);
     #[cfg(feature = "vael-concurrency")]
     specs.push(vaeljs_builtins::concurrency::SPECIFIER);
+    #[cfg(feature = "vael-config")]
+    specs.push(super::config::SPECIFIER);
+    #[cfg(all(
+        feature = "vael-config",
+        feature = "config-keepass",
+        not(target_arch = "wasm32")
+    ))]
+    specs.push(super::config::KEEPASS_SPECIFIER);
     #[cfg(feature = "vael-console")]
     specs.push(vaeljs_builtins::console::SPECIFIER);
     #[cfg(feature = "vael-crypto")]
@@ -3359,14 +3357,6 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
         specs.push(vaeljs_builtins::db::SPECIFIER);
         specs.push(vaeljs_builtins::db::MIGRATE_SPECIFIER);
     }
-    #[cfg(feature = "vael-config")]
-    specs.push(super::config::SPECIFIER);
-    #[cfg(all(
-        feature = "vael-config",
-        feature = "config-keepass",
-        not(target_arch = "wasm32")
-    ))]
-    specs.push(super::config::KEEPASS_SPECIFIER);
     #[cfg(feature = "vael-dotenv")]
     specs.push(super::dotenv::SPECIFIER);
     #[cfg(feature = "vael-env")]
@@ -3464,12 +3454,12 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
     }
     #[cfg(feature = "vael-results")]
     specs.push(vaeljs_builtins::results::SPECIFIER);
-    #[cfg(feature = "vael-slices")]
-    specs.push(vaeljs_builtins::slices::SPECIFIER);
     #[cfg(all(feature = "vael-s3", not(target_arch = "wasm32")))]
     if !in_virtual_fs {
         specs.push(super::s3::SPECIFIER);
     }
+    #[cfg(feature = "vael-slices")]
+    specs.push(vaeljs_builtins::slices::SPECIFIER);
     #[cfg(feature = "vael-ssh")]
     if !in_virtual_fs {
         specs.push(vaeljs_std::ssh::SPECIFIER);

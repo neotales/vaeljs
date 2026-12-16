@@ -121,6 +121,10 @@ fn expected_list() -> (String, usize) {
     if cfg!(feature = "vael-concurrency") {
         entries.push(r#""vael:concurrency""#);
     }
+    if cfg!(feature = "vael-config") {
+        entries.push(r#""vael:config""#);
+        entries.push(r#""vael:config/keepass""#);
+    }
     if cfg!(feature = "vael-console") {
         entries.push(r#""vael:console""#);
     }
@@ -137,10 +141,6 @@ fn expected_list() -> (String, usize) {
     if cfg!(feature = "vael-db") {
         entries.push(r#""vael:db""#);
         entries.push(r#""vael:db/migrate""#);
-    }
-    if cfg!(feature = "vael-config") {
-        entries.push(r#""vael:config""#);
-        entries.push(r#""vael:config/keepass""#);
     }
     if cfg!(feature = "vael-dotenv") {
         entries.push(r#""vael:dotenv""#);
@@ -229,11 +229,11 @@ fn expected_list() -> (String, usize) {
     if cfg!(feature = "vael-results") {
         entries.push(r#""vael:results""#);
     }
-    if cfg!(feature = "vael-slices") {
-        entries.push(r#""vael:slices""#);
-    }
     if cfg!(feature = "vael-s3") {
         entries.push(r#""vael:s3""#);
+    }
+    if cfg!(feature = "vael-slices") {
+        entries.push(r#""vael:slices""#);
     }
     if cfg!(feature = "vael-ssh") {
         entries.push(r#""vael:ssh""#);

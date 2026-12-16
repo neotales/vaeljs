@@ -132,6 +132,12 @@ console.log(typeof Vael.getBuiltInModule("vael:win32/registry"));
 console.log(typeof Vael.getBuiltInModule("vael:win32/scheduler"));
 console.log(typeof Vael.getBuiltInModule("vael:win32/service"));
 console.log(typeof Vael.getBuiltInModule("vael:win32/shortcut"));
+console.log(typeof Vael.getBuiltInModule("vael:config"));
+console.log(typeof Vael.getBuiltInModule("vael:config/keepass"));
+console.log(typeof Vael.getBuiltInModule("vael:log"));
+console.log(typeof Vael.getBuiltInModule("vael:metrics"));
+console.log(typeof Vael.getBuiltInModule("vael:s3"));
+console.log(typeof Vael.getBuiltInModule("vael:trace"));
 "#,
     );
     let file = dir.path().join("main.js");
@@ -168,7 +174,17 @@ console.log(typeof Vael.getBuiltInModule("vael:win32/shortcut"));
         } else {
             usize::from(cfg!(feature = "vael-win32-pe"))
         }
-        + 2 * usize::from(cfg!(feature = "vael-db"));
+        + 2 * usize::from(cfg!(feature = "vael-db"))
+        + usize::from(cfg!(feature = "vael-config"))
+        + usize::from(cfg!(all(
+            feature = "vael-config",
+            feature = "config-keepass",
+            not(target_arch = "wasm32")
+        )))
+        + usize::from(cfg!(feature = "vael-log"))
+        + usize::from(cfg!(feature = "vael-metrics"))
+        + usize::from(cfg!(all(feature = "vael-s3", not(target_arch = "wasm32"))))
+        + usize::from(cfg!(feature = "vael-trace"));
     let expected_ansi = if cfg!(feature = "vael-ansi") {
         "object"
     } else {
@@ -260,8 +276,42 @@ console.log(typeof Vael.getBuiltInModule("vael:win32/shortcut"));
     } else {
         "undefined"
     };
+    let expected_config = if cfg!(feature = "vael-config") {
+        "object"
+    } else {
+        "undefined"
+    };
+    let expected_config_keepass = if cfg!(all(
+        feature = "vael-config",
+        feature = "config-keepass",
+        not(target_arch = "wasm32")
+    )) {
+        "object"
+    } else {
+        "undefined"
+    };
+    let expected_log = if cfg!(feature = "vael-log") {
+        "object"
+    } else {
+        "undefined"
+    };
+    let expected_metrics = if cfg!(feature = "vael-metrics") {
+        "object"
+    } else {
+        "undefined"
+    };
+    let expected_s3 = if cfg!(all(feature = "vael-s3", not(target_arch = "wasm32"))) {
+        "object"
+    } else {
+        "undefined"
+    };
+    let expected_trace = if cfg!(feature = "vael-trace") {
+        "object"
+    } else {
+        "undefined"
+    };
     let expected = format!(
-        "vael-lite\n{expected_count}\ntrue\nundefined\nundefined\n{expected_ansi}\n{expected_archive}\nobject\nobject\nobject\n{expected_dotenv}\n{expected_env}\n{expected_exec}\n{expected_fetch}\n{expected_fmt}\nobject\nobject\n{expected_html}\n{expected_keepass}\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\n{expected_template}\nobject\n{expected_darwin_host}\n{expected_darwin_host}\n{expected_darwin_plist}\n{expected_freebsd}\n{expected_freebsd}\n{expected_linux}\n{expected_linux}\n{expected_linux}\n{expected_linux}\n{expected_os_facades}\n{expected_os_facades}\n{expected_unix}\n{expected_unix}\n{expected_unix}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_pe}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n"
+        "vael-lite\n{expected_count}\ntrue\nundefined\nundefined\n{expected_ansi}\n{expected_archive}\nobject\nobject\nobject\n{expected_dotenv}\n{expected_env}\n{expected_exec}\n{expected_fetch}\n{expected_fmt}\nobject\nobject\n{expected_html}\n{expected_keepass}\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\nobject\n{expected_template}\nobject\n{expected_darwin_host}\n{expected_darwin_host}\n{expected_darwin_plist}\n{expected_freebsd}\n{expected_freebsd}\n{expected_linux}\n{expected_linux}\n{expected_linux}\n{expected_linux}\n{expected_os_facades}\n{expected_os_facades}\n{expected_unix}\n{expected_unix}\n{expected_unix}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_pe}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n{expected_win32_host}\n{expected_config}\n{expected_config_keepass}\n{expected_log}\n{expected_metrics}\n{expected_s3}\n{expected_trace}\n"
     );
     assert_eq!(stdout(&output), expected);
     assert_eq!(stderr(&output), "");

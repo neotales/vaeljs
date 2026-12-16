@@ -31,6 +31,10 @@ fn expected_specifiers() -> String {
     if cfg!(feature = "vael-concurrency") {
         entries.push("vael:concurrency");
     }
+    if cfg!(feature = "vael-config") {
+        entries.push("vael:config");
+        entries.push("vael:config/keepass");
+    }
     entries.extend(["vael:console", "vael:cron", "vael:crypto"]);
     if cfg!(feature = "vael-darwin") {
         entries.extend([
@@ -42,10 +46,6 @@ fn expected_specifiers() -> String {
     if cfg!(feature = "vael-db") {
         entries.push("vael:db");
         entries.push("vael:db/migrate");
-    }
-    if cfg!(feature = "vael-config") {
-        entries.push("vael:config");
-        entries.push("vael:config/keepass");
     }
     if cfg!(feature = "vael-dotenv") {
         entries.push("vael:dotenv");
@@ -125,11 +125,11 @@ fn expected_specifiers() -> String {
     if cfg!(feature = "vael-results") {
         entries.push("vael:results");
     }
-    if cfg!(feature = "vael-slices") {
-        entries.push("vael:slices");
-    }
     if cfg!(feature = "vael-s3") {
         entries.push("vael:s3");
+    }
+    if cfg!(feature = "vael-slices") {
+        entries.push("vael:slices");
     }
     entries.extend(["vael:ssh", "vael:stdio"]);
     if cfg!(feature = "vael-strings") {

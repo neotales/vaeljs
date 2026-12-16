@@ -10,13 +10,13 @@
 //! # Profiles
 //!
 //! * [`Profile::V8`] targets the full `vjs` (`vaeljs`) binary (`Vael.engine === "vael"`,
-//!   `console.{log,debug,info,warn,error}`, 72 `vael:*` built-in modules — 69 default
+//!   `console.{log,debug,info,warn,error}`, 78 `vael:*` built-in modules — 75 default
 //!   plus 3 opt-in messaging modules — and 54 `node:*` compatibility modules —
-//!   126 modules total).
+//!   132 modules total).
 //! * [`Profile::Lite`] targets the `vjs-lite` (`vaeljs-lite`) binary
 //!   (`Vael.engine === "vael-lite"`, `console.{log,debug,info,warn,error}`,
-//!   64 `vael:*` built-in modules, and 54 `node:*` compatibility modules —
-//!   118 default native modules. `node:http2` uses the native zero-Tokio `simoom-h2` transport when the default `node-http2` feature is enabled, and
+//!   70 `vael:*` built-in modules, and 54 `node:*` compatibility modules —
+//!   124 default native modules. `node:http2` uses the native zero-Tokio `simoom-h2` transport when the default `node-http2` feature is enabled, and
 //!   `node:quic`, `node:ffi` and `node:repl` are native-only, excluded with
 //!   `node:vm` on `wasm32`).
 
@@ -49,12 +49,12 @@ use std::path::{Component, Path, PathBuf};
 #[non_exhaustive]
 pub enum Profile {
     /// Full V8-backed `vjs` (`vaeljs`) runtime (`engine: "vael"`, 5 `console`
-    /// methods, 72 `vael:*` built-ins — 69 default + 3 opt-in messaging — and
-    /// 54 `node:*` compatibility modules — 126 modules total).
+    /// methods, 78 `vael:*` built-ins — 75 default + 3 opt-in messaging — and
+    /// 54 `node:*` compatibility modules — 132 modules total).
     V8,
     /// QuickJS-backed `vjs-lite` (`vaeljs-lite`) runtime (`engine: "vael-lite"`,
-    /// `console.{log,debug,info,warn,error}`, 64 `vael:*` built-ins, and 54
-    /// `node:*` compatibility modules — 118 default native modules).
+    /// `console.{log,debug,info,warn,error}`, 70 `vael:*` built-ins, and 54
+    /// `node:*` compatibility modules — 124 default native modules).
     Lite,
 }
 
@@ -379,6 +379,16 @@ const V8_FILES: &[DtsFile] = &[
         content: VAEL_CONCURRENCY_DTS,
     },
     DtsFile {
+        path: "vael/config.d.ts",
+        specifier: Some("vael:config"),
+        content: VAEL_CONFIG_DTS,
+    },
+    DtsFile {
+        path: "vael/config/keepass.d.ts",
+        specifier: Some("vael:config/keepass"),
+        content: VAEL_CONFIG_KEEPASS_DTS,
+    },
+    DtsFile {
         path: "vael/console.d.ts",
         specifier: Some("vael:console"),
         content: VAEL_CONSOLE_DTS,
@@ -417,16 +427,6 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/db/migrate.d.ts",
         specifier: Some("vael:db/migrate"),
         content: VAEL_DB_MIGRATE_DTS,
-    },
-    DtsFile {
-        path: "vael/config.d.ts",
-        specifier: Some("vael:config"),
-        content: VAEL_CONFIG_DTS,
-    },
-    DtsFile {
-        path: "vael/config/keepass.d.ts",
-        specifier: Some("vael:config/keepass"),
-        content: VAEL_CONFIG_KEEPASS_DTS,
     },
     DtsFile {
         path: "vael/dotenv.d.ts",
@@ -624,14 +624,14 @@ const V8_FILES: &[DtsFile] = &[
         content: VAEL_RESULTS_DTS,
     },
     DtsFile {
-        path: "vael/slices.d.ts",
-        specifier: Some("vael:slices"),
-        content: VAEL_SLICES_DTS,
-    },
-    DtsFile {
         path: "vael/s3.d.ts",
         specifier: Some("vael:s3"),
         content: VAEL_S3_DTS,
+    },
+    DtsFile {
+        path: "vael/slices.d.ts",
+        specifier: Some("vael:slices"),
+        content: VAEL_SLICES_DTS,
     },
     DtsFile {
         path: "vael/ssh.d.ts",
@@ -1042,6 +1042,16 @@ const LITE_FILES: &[DtsFile] = &[
         content: VAEL_CONCURRENCY_DTS,
     },
     DtsFile {
+        path: "vael/config.d.ts",
+        specifier: Some("vael:config"),
+        content: VAEL_CONFIG_DTS,
+    },
+    DtsFile {
+        path: "vael/config/keepass.d.ts",
+        specifier: Some("vael:config/keepass"),
+        content: VAEL_CONFIG_KEEPASS_DTS,
+    },
+    DtsFile {
         path: "vael/console.d.ts",
         specifier: Some("vael:console"),
         content: VAEL_CONSOLE_DTS,
@@ -1065,16 +1075,6 @@ const LITE_FILES: &[DtsFile] = &[
         path: "vael/darwin/plist.d.ts",
         specifier: Some("vael:darwin/plist"),
         content: VAEL_DARWIN_PLIST_DTS,
-    },
-    DtsFile {
-        path: "vael/config.d.ts",
-        specifier: Some("vael:config"),
-        content: VAEL_CONFIG_DTS,
-    },
-    DtsFile {
-        path: "vael/config/keepass.d.ts",
-        specifier: Some("vael:config/keepass"),
-        content: VAEL_CONFIG_KEEPASS_DTS,
     },
     DtsFile {
         path: "vael/dotenv.d.ts",
@@ -1257,14 +1257,14 @@ const LITE_FILES: &[DtsFile] = &[
         content: VAEL_RESULTS_DTS,
     },
     DtsFile {
-        path: "vael/slices.d.ts",
-        specifier: Some("vael:slices"),
-        content: VAEL_SLICES_DTS,
-    },
-    DtsFile {
         path: "vael/s3.d.ts",
         specifier: Some("vael:s3"),
         content: VAEL_S3_DTS,
+    },
+    DtsFile {
+        path: "vael/slices.d.ts",
+        specifier: Some("vael:slices"),
+        content: VAEL_SLICES_DTS,
     },
     DtsFile {
         path: "vael/ssh.d.ts",
@@ -4354,6 +4354,8 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     ASSERT_EXPORTS,
     CHARS_EXPORTS,
     CONCURRENCY_EXPORTS,
+    CONFIG_EXPORTS,
+    CONFIG_KEEPASS_EXPORTS,
     CONSOLE_EXPORTS,
     CRON_EXPORTS,
     CRYPTO_EXPORTS,
@@ -4362,8 +4364,6 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     DARWIN_PLIST_EXPORTS,
     DB_EXPORTS,
     DB_MIGRATE_EXPORTS,
-    CONFIG_EXPORTS,
-    CONFIG_KEEPASS_EXPORTS,
     DOTENV_EXPORTS,
     ENV_EXPORTS,
     ERROR_EXPORTS,
@@ -4403,8 +4403,8 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     RESILIENCE_EXPORTS,
     RESILIENCE_HTTP_EXPORTS,
     RESULTS_EXPORTS,
-    SLICES_EXPORTS,
     S3_EXPORTS,
+    SLICES_EXPORTS,
     SSH_EXPORTS,
     STDIO_EXPORTS,
     STRINGS_EXPORTS,
@@ -4487,13 +4487,13 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     ASSERT_EXPORTS,
     CHARS_EXPORTS,
     CONCURRENCY_EXPORTS,
+    CONFIG_EXPORTS,
+    CONFIG_KEEPASS_EXPORTS,
     CONSOLE_EXPORTS,
     CRYPTO_EXPORTS,
     DARWIN_KEYCHAIN_EXPORTS,
     DARWIN_LAUNCHD_EXPORTS,
     DARWIN_PLIST_EXPORTS,
-    CONFIG_EXPORTS,
-    CONFIG_KEEPASS_EXPORTS,
     DOTENV_EXPORTS,
     ENV_EXPORTS,
     ERROR_EXPORTS,
@@ -4530,8 +4530,8 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     RESILIENCE_EXPORTS,
     RESILIENCE_HTTP_EXPORTS,
     RESULTS_EXPORTS,
-    SLICES_EXPORTS,
     S3_EXPORTS,
+    SLICES_EXPORTS,
     SSH_EXPORTS,
     STDIO_EXPORTS,
     STRINGS_EXPORTS,

@@ -3370,12 +3370,12 @@
         ["vael:assert", null],
         // __VAEL_NATIVE_ENTRIES__
         // __VAEL_CONCURRENCY_REGISTRY_ENTRY__
+        // __VAEL_CONFIG_REGISTRY_ENTRIES__
         ["vael:console", consoleModule],
         ["vael:cron", cron],
         ["vael:crypto", crypto],
         // __VAEL_DARWIN_REGISTRY_ENTRIES__
         // __VAEL_DB_REGISTRY_ENTRY__
-        // __VAEL_CONFIG_REGISTRY_ENTRIES__
         // __VAEL_DOTENV_REGISTRY_ENTRY__
         // __VAEL_ENV_REGISTRY_ENTRY__
         // __VAEL_ERROR_REGISTRY_ENTRY__
@@ -3405,8 +3405,8 @@
         // __VAEL_REDIS_REGISTRY_ENTRY__
         // __VAEL_RESILIENCE_REGISTRY_ENTRIES__
         // __VAEL_RESULTS_REGISTRY_ENTRY__
-        // __VAEL_SLICES_REGISTRY_ENTRY__
         // __VAEL_S3_REGISTRY_ENTRY__
+        // __VAEL_SLICES_REGISTRY_ENTRY__
         ["vael:ssh", ssh],
         ["vael:stdio", stdio],
         // __VAEL_NATIVE_STRINGS_ENTRY__

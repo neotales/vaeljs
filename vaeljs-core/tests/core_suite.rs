@@ -93,6 +93,7 @@ mod runtime;
 #[cfg(feature = "vael-s3")]
 #[path = "core_suite/s3.rs"]
 mod s3;
+#[cfg(feature = "vael-slices")]
 #[path = "core_suite/slices.rs"]
 mod slices;
 #[path = "core_suite/ssh.rs"]

@@ -1387,7 +1387,7 @@ impl HostReactor {
     /// (e.g. virtual-fs config loads) that must not block the JS thread
     /// even when host workers are otherwise disabled. Still fails with
     /// [`WorkerDispatchError::Closed`] when no pool can be created.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "vael-config", not(target_arch = "wasm32")))]
     pub(crate) fn spawn_worker_forced(
         &mut self,
         job: WorkerJob,

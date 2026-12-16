@@ -299,12 +299,6 @@
         unsubscribe: dcUnsubscribe,
         tracingChannel,
     });
-    try {
-        Object.defineProperty(globalThis, Symbol.for("vael.diagnosticsChannelModule"), {
-            value: diagnosticsChannelMod,
-            configurable: true,
-            writable: true,
-        });
-    } catch {
-        // The telemetry auto-instrumentation fallback simply stays disabled.
-    }
+    // Telemetry auto-instrumentation reaches this module through the host
+    // provider (`host.getDiagnosticsChannelModule`), never through a stash
+    // on the global object: factory sources must not touch globals.

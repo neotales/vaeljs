@@ -582,7 +582,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(any(feature = "vael-log", feature = "vael-trace", feature = "vael-metrics"))]
         "telemetry" => Some(cached_lazy_vael!(format!(
-            "const telemetry = (\n{}\n)(makeBag({{ __proto__: null, print, getEnv: ops.op_vael_ansi_fmt_get_env, isStdoutTty: ops.op_vael_ansi_is_stdout_tty, setPromiseHooks: Deno.core.setPromiseHooks, hostLocked: ops.op_vael_telemetry_host_locked(), emitTracing: ops.op_vael_telemetry_emit_tracing, hostSink: ops.op_vael_telemetry_has_host_sink() ? ops.op_vael_telemetry_host_sink : undefined, fetchInstrumentation }}));\nreturn makeBag({{ __proto__: null, \"vael:log\": telemetry.log, \"vael:trace\": telemetry.trace, \"vael:metrics\": telemetry.metrics }});",
+            "const telemetry = (\n{}\n)(makeBag({{ __proto__: null, print, getEnv: ops.op_vael_ansi_fmt_get_env, isStdoutTty: ops.op_vael_ansi_is_stdout_tty, setPromiseHooks: Deno.core.setPromiseHooks, hostLocked: ops.op_vael_telemetry_host_locked(), emitTracing: ops.op_vael_telemetry_emit_tracing, hostSink: ops.op_vael_telemetry_has_host_sink() ? ops.op_vael_telemetry_host_sink : undefined, getDiagnosticsChannelModule: () => getBuiltIn(\"node:diagnostics_channel\"), fetchInstrumentation }}));\nreturn makeBag({{ __proto__: null, \"vael:log\": telemetry.log, \"vael:trace\": telemetry.trace, \"vael:metrics\": telemetry.metrics }});",
             vaeljs_builtins::telemetry::INSTALLER_SOURCE
         ))),
         #[cfg(feature = "vael-resilience")]
@@ -1865,6 +1865,14 @@ const BUILTINS: &[(&str, &str)] = &[
     ("chars", CHARS_SPECIFIER),
     #[cfg(feature = "vael-concurrency")]
     ("concurrency", CONCURRENCY_SPECIFIER),
+    #[cfg(feature = "vael-config")]
+    ("config", CONFIG_SPECIFIER),
+    #[cfg(all(
+        feature = "vael-config",
+        feature = "config-keepass",
+        not(target_arch = "wasm32")
+    ))]
+    ("config/keepass", CONFIG_KEEPASS_SPECIFIER),
     ("console", CONSOLE_SPECIFIER),
     ("cron", CRON_SPECIFIER),
     ("crypto", CRYPTO_SPECIFIER),
@@ -1878,14 +1886,6 @@ const BUILTINS: &[(&str, &str)] = &[
     ("db", DB_SPECIFIER),
     #[cfg(feature = "vael-db")]
     ("db/migrate", DB_MIGRATE_SPECIFIER),
-    #[cfg(feature = "vael-config")]
-    ("config", CONFIG_SPECIFIER),
-    #[cfg(all(
-        feature = "vael-config",
-        feature = "config-keepass",
-        not(target_arch = "wasm32")
-    ))]
-    ("config/keepass", CONFIG_KEEPASS_SPECIFIER),
     #[cfg(feature = "vael-dotenv")]
     ("dotenv", DOTENV_SPECIFIER),
     #[cfg(feature = "vael-env")]
@@ -1896,8 +1896,6 @@ const BUILTINS: &[(&str, &str)] = &[
     ("exec", EXEC_SPECIFIER),
     #[cfg(feature = "vael-fetch")]
     ("fetch", FETCH_SPECIFIER),
-    #[cfg(feature = "vael-s3")]
-    ("s3", S3_SPECIFIER),
     #[cfg(feature = "vael-fmt")]
     ("fmt", FMT_SPECIFIER),
     #[cfg(feature = "vael-fmt")]
@@ -1956,6 +1954,8 @@ const BUILTINS: &[(&str, &str)] = &[
     ("resilience/http", RESILIENCE_HTTP_SPECIFIER),
     #[cfg(feature = "vael-results")]
     ("results", RESULTS_SPECIFIER),
+    #[cfg(feature = "vael-s3")]
+    ("s3", S3_SPECIFIER),
     #[cfg(feature = "vael-slices")]
     ("slices", SLICES_SPECIFIER),
     ("ssh", SSH_SPECIFIER),
@@ -1964,9 +1964,9 @@ const BUILTINS: &[(&str, &str)] = &[
     ("strings", STRINGS_SPECIFIER),
     #[cfg(feature = "vael-template")]
     ("template", TEMPLATE_SPECIFIER),
+    ("test", TEST_SPECIFIER),
     #[cfg(feature = "vael-trace")]
     ("trace", TRACE_SPECIFIER),
-    ("test", TEST_SPECIFIER),
     #[cfg(feature = "vael-unix")]
     ("unix/rlimit", UNIX_RLIMIT_SPECIFIER),
     #[cfg(feature = "vael-unix")]

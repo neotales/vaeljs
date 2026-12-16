@@ -1289,6 +1289,9 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
     assert!(message.contains("vael:nope"), "{message}");
     assert!(message.contains("not implemented"), "{message}");
     let mut expected_specifiers = vec!["vael:age"];
+    if cfg!(feature = "vael-amqp") {
+        expected_specifiers.push("vael:amqp");
+    }
     if cfg!(feature = "vael-ansi") {
         expected_specifiers.push("vael:ansi");
     }
@@ -1298,6 +1301,16 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
     expected_specifiers.extend(["vael:assert", "vael:chars"]);
     if cfg!(feature = "vael-concurrency") {
         expected_specifiers.push("vael:concurrency");
+    }
+    if cfg!(feature = "vael-config") {
+        expected_specifiers.push("vael:config");
+    }
+    if cfg!(all(
+        feature = "vael-config",
+        feature = "config-keepass",
+        not(target_arch = "wasm32")
+    )) {
+        expected_specifiers.push("vael:config/keepass");
     }
     expected_specifiers.extend(["vael:console", "vael:cron", "vael:crypto"]);
     if cfg!(feature = "vael-darwin") {
@@ -1356,6 +1369,15 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
             "vael:linux/systemd",
         ]);
     }
+    if cfg!(feature = "vael-log") {
+        expected_specifiers.push("vael:log");
+    }
+    if cfg!(feature = "vael-metrics") {
+        expected_specifiers.push("vael:metrics");
+    }
+    if cfg!(feature = "vael-nats") {
+        expected_specifiers.push("vael:nats");
+    }
     expected_specifiers.extend(["vael:os", "vael:os/dirs"]);
     if cfg!(feature = "vael-os-facades") {
         expected_specifiers.push("vael:os/keyring");
@@ -1370,17 +1392,26 @@ fn reports_an_unknown_vael_module_and_lists_the_implemented_ones() {
         "vael:os/user",
         "vael:path",
     ]);
+    if cfg!(feature = "vael-redis") {
+        expected_specifiers.push("vael:redis");
+    }
     if cfg!(feature = "vael-resilience") {
         expected_specifiers.extend(["vael:resilience", "vael:resilience/http"]);
     }
     if cfg!(feature = "vael-results") {
         expected_specifiers.push("vael:results");
     }
+    if cfg!(feature = "vael-s3") {
+        expected_specifiers.push("vael:s3");
+    }
     expected_specifiers.extend(["vael:slices", "vael:ssh", "vael:stdio", "vael:strings"]);
     if cfg!(feature = "vael-template") {
         expected_specifiers.push("vael:template");
     }
     expected_specifiers.push("vael:test");
+    if cfg!(feature = "vael-trace") {
+        expected_specifiers.push("vael:trace");
+    }
     if cfg!(feature = "vael-unix") {
         expected_specifiers.extend(["vael:unix/rlimit", "vael:unix/signals", "vael:unix/user"]);
     }
