@@ -2005,6 +2005,8 @@ const CONFIG_EXPORTS: ModuleExports = ModuleExports {
         "ConfigError",
         "SecretValue",
         "ConfigSnapshot",
+        "ConfigBuilder",
+        "createBuilder",
         "loadConfig",
         "loadConfigSync",
         "mapSource",

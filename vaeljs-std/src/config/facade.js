@@ -1,20 +1,36 @@
 function createVaelConfig(host) {
   "use strict";
   const loadNative = host.loadNative;
+  const loadNativeAsync = typeof host.loadNativeAsync === "function" ? host.loadNativeAsync : null;
   const enabledProviders = typeof host.enabledProviders === "string"
     ? JSON.parse(host.enabledProviders)
     : (host.enabledProviders ?? []);
   const jsonParse = host.jsonParse ?? JSON.parse;
   const jsonStringify = host.jsonStringify ?? JSON.stringify;
-  const freeze = host.objectFreeze ?? Object.freeze;
+  // Captured intrinsics: function objects are captured once at facade
+  // creation so later prototype tampering cannot redirect them.
+  const OBJ_FREEZE = host.objectFreeze ?? Object.freeze;
+  const freeze = OBJ_FREEZE;
   const defineProperty = host.objectDefineProperty ?? Object.defineProperty;
   const createObj = host.objectCreate ?? Object.create;
   const WeakMapCtor = host.WeakMap ?? WeakMap;
   const PromiseCtor = host.Promise ?? Promise;
+  const isProxyFn = typeof host.isProxy === "function" ? host.isProxy : null;
+  const wmGetFn = WeakMap.prototype.get;
+  const wmSetFn = WeakMap.prototype.set;
+  const wmHasFn = WeakMap.prototype.has;
+  const wmDeleteFn = WeakMap.prototype.delete;
+  const wmGet = host.weakMapGet ?? ((m, k) => wmGetFn.call(m, k));
+  const wmSet = host.weakMapSet ?? ((m, k, v) => wmSetFn.call(m, k, v));
+  const wmHas = host.weakMapHas ?? ((m, k) => wmHasFn.call(m, k));
+  const wmDelete = host.weakMapDelete ?? ((m, k) => wmDeleteFn.call(m, k));
+  const getProtoOf = Object.getPrototypeOf;
+  const hasOwnFn = Object.prototype.hasOwnProperty;
   const inspectSym = Symbol.for("nodejs.util.inspect.custom");
 
   const DANGEROUS = new Set(["__proto__", "constructor", "prototype"]);
   const BUILTIN_KINDS = new Set(["map", "env", "dotenv", "json", "jsonc", "toml", "yaml", "keepass"]);
+  const FILE_KINDS = new Set(["dotenv", "json", "jsonc", "toml", "yaml", "keepass"]);
 
   class ConfigError extends Error {
     constructor(code, message, sourceName) {
@@ -33,12 +49,12 @@ function createVaelConfig(host) {
       if (value === undefined || (value !== null && typeof value === "object")) {
         throw invalid("SecretValue requires a scalar value");
       }
-      secretText.set(this, value === null ? "" : String(value));
+      wmSet(secretText, this, value === null ? "" : String(value));
       freeze(this);
     }
     expose() {
-      if (!secretText.has(this)) throw invalid("SecretValue branding check failed");
-      return secretText.get(this);
+      if (!wmHas(secretText, this)) throw invalid("SecretValue branding check failed");
+      return wmGet(secretText, this);
     }
     reveal() { return this.expose(); }
     toString() { return "[REDACTED]"; }
@@ -46,16 +62,34 @@ function createVaelConfig(host) {
     [inspectSym]() { return "[REDACTED]"; }
   }
   function makeSecret(value) {
-    const sv = Object.create(SecretValue.prototype);
-    secretText.set(sv, value === null ? "" : String(value));
+    const sv = createObj(SecretValue.prototype);
+    wmSet(secretText, sv, value === null ? "" : String(value));
     return freeze(sv);
   }
-  function isSecret(v) { return secretText.has(v); }
+  function isSecretValue(v) {
+    return (v !== null && (typeof v === "object" || typeof v === "function")) && wmHas(secretText, v);
+  }
 
+  function isProxyValue(v) {
+    try { return isProxyFn ? !!isProxyFn(v) : false; } catch { return true; }
+  }
   function isPlainObject(v) {
     if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
-    const proto = Object.getPrototypeOf(v);
+    if (isProxyValue(v)) return false;
+    const proto = getProtoOf(v);
     return proto === Object.prototype || proto === null;
+  }
+  // Copies own enumerable data properties only; accessor properties (which
+  // would run user getters) are rejected instead of invoked.
+  const getOwnDesc = globalThis.Object?.getOwnPropertyDescriptor ?? Object.getOwnPropertyDescriptor;
+  function ownDataProps(v) {
+    const out = createObj(null);
+    for (const k of Object.keys(v)) {
+      const d = getOwnDesc ? getOwnDesc(v, k) : null;
+      if (d && !("value" in d)) throw invalid("accessor properties are not allowed in config options");
+      out[k] = d ? d.value : v[k];
+    }
+    return out;
   }
   function sanitizeData(value, seen) {
     if (value === null || typeof value === "string" || typeof value === "boolean") return value;
@@ -64,10 +98,17 @@ function createVaelConfig(host) {
       return value;
     }
     if (typeof value === "bigint") return { $vael_i128: value.toString() };
+    if (isProxyValue(value)) throw invalid("proxies are not allowed in config data");
     if (Array.isArray(value)) {
       if (seen.has(value)) throw invalid("circular config data");
       seen.add(value);
-      const out = value.map((item) => item === undefined ? null : sanitizeData(item, seen));
+      const out = [];
+      for (let i = 0; i < value.length; i += 1) {
+        const d = getOwnDesc ? getOwnDesc(value, String(i)) : null;
+        const item = d && "value" in d ? d.value : undefined;
+        if (item === undefined && !(d && "value" in d)) throw invalid("accessor properties are not allowed in config data");
+        out.push(item === undefined ? null : sanitizeData(item, seen));
+      }
       seen.delete(value);
       return out;
     }
@@ -75,9 +116,10 @@ function createVaelConfig(host) {
       if (seen.has(value)) throw invalid("circular config data");
       seen.add(value);
       const out = createObj(null);
-      for (const key of Object.keys(value)) {
+      const props = ownDataProps(value);
+      for (const key of Object.keys(props)) {
         if (DANGEROUS.has(key)) throw invalid(`key '${key}' is not allowed`);
-        const item = value[key];
+        const item = props[key];
         if (item === undefined) continue;
         out[key] = sanitizeData(item, seen);
       }
@@ -86,26 +128,42 @@ function createVaelConfig(host) {
     }
     throw invalid("config data must contain only plain objects, arrays, and scalars");
   }
-  function decodeValue(v) {
-    if (Array.isArray(v)) return v.map(decodeValue);
-    if (v !== null && typeof v === "object") {
-      const keys = Object.keys(v);
-      if (keys.length === 1 && keys[0] === "$vael_i128") return BigInt(v.$vael_i128);
-      if (keys.length === 1 && keys[0] === "$vael_datetime") return v.$vael_datetime;
-      const out = createObj(null);
-      for (const k of keys) out[k] = decodeValue(v[k]);
-      return out;
+
+  // --- Structured-node tree handling -------------------------------------
+  // Nodes are {kind, value, secret, origin?}; map values are [key, node]
+  // pairs; int/uint values are exact decimal strings.
+  function scalarJS(node) {
+    switch (node.kind) {
+      case "null": return null;
+      case "bool": return node.value;
+      case "int":
+      case "uint": {
+        const b = BigInt(node.value);
+        return b >= BigInt(Number.MIN_SAFE_INTEGER) && b <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(b) : b;
+      }
+      case "float": return node.value;
+      case "string": return node.value;
+      case "datetime": return node.value;
+      default: throw invalid("not a scalar node");
     }
-    return v;
   }
-  function typeNameOf(v) {
-    if (v === null) return "null";
-    if (Array.isArray(v)) return "array";
-    const t = typeof v;
-    if (t === "object") return "map";
-    if (t === "number") return Number.isInteger(v) ? "int" : "float";
-    if (t === "boolean") return "bool";
-    return t;
+  function isScalarKind(kind) {
+    return kind !== "array" && kind !== "map";
+  }
+  function lookupNode(root, parts) {
+    let cur = root;
+    let secretAbove = false;
+    for (const seg of parts) {
+      if (!cur || cur.kind !== "map") return { found: false };
+      if (cur.secret) secretAbove = true;
+      let next;
+      for (const pair of cur.value) {
+        if (pair[0] === seg) { next = pair[1]; break; }
+      }
+      if (next === undefined) return { found: false };
+      cur = next;
+    }
+    return { found: true, node: cur, secretAbove, secret: secretAbove || (cur ? !!cur.secret : false) };
   }
   function splitPath(path) {
     if (typeof path !== "string" || path.length === 0) throw invalid("path must be a non-empty string");
@@ -113,166 +171,248 @@ function createVaelConfig(host) {
     if (parts.some((p) => p.length === 0)) throw invalid("path must not contain empty segments");
     return parts;
   }
-  function lookupRaw(root, parts) {
-    let cur = root;
-    for (const seg of parts) {
-      if (cur === null || typeof cur !== "object" || Array.isArray(cur)) return { found: false };
-      if (!Object.prototype.hasOwnProperty.call(cur, seg)) return { found: false };
-      cur = cur[seg];
+  function collectSecretInfo(node, segs, secretSegs, secretValues) {
+    const secret = !!node.secret;
+    if (secret && segs.length > 0) secretSegs.push(segs.join("\u0000"));
+    if (secret && isScalarKind(node.kind)) {
+      const v = scalarJS(node);
+      if (typeof v === "string" && v.length > 0) secretValues.push(v);
+      else if (typeof v === "bigint") secretValues.push(v.toString());
     }
-    return { found: true, value: cur };
+    if (node.kind === "array") {
+      for (const item of node.value) collectSecretInfo(item, segs, secretSegs, secretValues);
+    } else if (node.kind === "map") {
+      for (const pair of node.value) collectSecretInfo(pair[1], [...segs, pair[0]], secretSegs, secretValues);
+    }
   }
 
   const snapState = new WeakMapCtor();
+  function stateOf(self) {
+    const st = wmGet(snapState, self);
+    if (!st) throw invalid("ConfigSnapshot branding check failed");
+    return st;
+  }
   class ConfigSnapshot {
     constructor() { throw invalid("ConfigSnapshot instances are created by loadConfig"); }
     get(path, fallback) {
-      const st = snapState.get(this);
-      if (!st) throw invalid("ConfigSnapshot branding check failed");
-      const parts = splitPath(path);
-      const hit = lookupRaw(st.value, parts);
+      const st = stateOf(this);
+      const hit = lookupNode(st.root, splitPath(path));
       if (!hit.found) return arguments.length >= 2 ? fallback : undefined;
-      return st.materialize(parts.join("."), hit.value, true);
+      // Secrecy is checked before descending: a secret node never exposes
+      // its structure through get() either (leaves become SecretValues).
+      return st.materializeNode(hit.node, true, hit.secretAbove);
     }
     require(path) {
-      const st = snapState.get(this);
-      if (!st) throw invalid("ConfigSnapshot branding check failed");
-      const parts = splitPath(path);
-      const hit = lookupRaw(st.value, parts);
+      const st = stateOf(this);
+      const hit = lookupNode(st.root, splitPath(path));
       if (!hit.found) throw cfgError("VAEL_CONFIG_NOT_FOUND", `no config value at '${path}'`);
-      return st.materialize(path, hit.value, true);
+      return st.materializeNode(hit.node, true, hit.secretAbove);
     }
     has(path) {
-      const st = snapState.get(this);
-      if (!st) throw invalid("ConfigSnapshot branding check failed");
-      return lookupRaw(st.value, splitPath(path)).found;
+      const st = stateOf(this);
+      return lookupNode(st.root, splitPath(path)).found;
     }
-    _scalar(path, kind) {
-      const st = snapState.get(this);
-      if (!st) throw invalid("ConfigSnapshot branding check failed");
-      const hit = lookupRaw(st.value, splitPath(path));
+    _hit(path) {
+      const st = stateOf(this);
+      const hit = lookupNode(st.root, splitPath(path));
       if (!hit.found) throw cfgError("VAEL_CONFIG_NOT_FOUND", `no config value at '${path}'`);
-      if (st.secretPaths.has(path)) throw cfgError("VAEL_CONFIG_TYPE_ERROR", `config value at '${path}' is secret; use getSecret()`);
-      return hit.value;
+      if (hit.secret) throw cfgError("VAEL_CONFIG_TYPE_ERROR", `config value at '${path}' is secret; use getSecret()`);
+      return hit;
     }
     getString(path) {
-      const v = this._scalar(path, "string");
-      if (typeof v !== "string") throw cfgError("VAEL_CONFIG_TYPE_ERROR", `config value at '${path}' is not a string`);
-      return v;
+      const hit = this._hit(path);
+      if (hit.node.kind !== "string" && hit.node.kind !== "datetime") throw cfgError("VAEL_CONFIG_TYPE_ERROR", `config value at '${path}' is not a string`);
+      return hit.node.value;
     }
     getNumber(path) {
-      const v = this._scalar(path, "number");
-      if (typeof v === "number") return v;
-      if (typeof v === "bigint" && v >= BigInt(Number.MIN_SAFE_INTEGER) && v <= BigInt(Number.MAX_SAFE_INTEGER)) return Number(v);
+      const hit = this._hit(path);
+      if (hit.node.kind === "float") return hit.node.value;
+      if (hit.node.kind === "int" || hit.node.kind === "uint") {
+        const b = BigInt(hit.node.value);
+        if (b < BigInt(Number.MIN_SAFE_INTEGER) || b > BigInt(Number.MAX_SAFE_INTEGER)) {
+          throw cfgError("VAEL_CONFIG_TYPE_ERROR", `config value at '${path}' is outside the safe range for getNumber(); use getBigInt()`);
+        }
+        return Number(b);
+      }
       throw cfgError("VAEL_CONFIG_TYPE_ERROR", `config value at '${path}' is not a number`);
     }
+    getBigInt(path) {
+      const hit = this._hit(path);
+      if (hit.node.kind !== "int" && hit.node.kind !== "uint") throw cfgError("VAEL_CONFIG_TYPE_ERROR", `config value at '${path}' is not an integer`);
+      return BigInt(hit.node.value);
+    }
     getBoolean(path) {
-      const v = this._scalar(path, "boolean");
-      if (typeof v !== "boolean") throw cfgError("VAEL_CONFIG_TYPE_ERROR", `config value at '${path}' is not a boolean`);
-      return v;
+      const hit = this._hit(path);
+      if (hit.node.kind !== "bool") throw cfgError("VAEL_CONFIG_TYPE_ERROR", `config value at '${path}' is not a boolean`);
+      return hit.node.value;
     }
     getBool(path) { return this.getBoolean(path); }
     getSecret(path) {
-      const st = snapState.get(this);
-      if (!st) throw invalid("ConfigSnapshot branding check failed");
-      const hit = lookupRaw(st.value, splitPath(path));
+      const st = stateOf(this);
+      const hit = lookupNode(st.root, splitPath(path));
       if (!hit.found) throw cfgError("VAEL_CONFIG_NOT_FOUND", `no config value at '${path}'`);
-      const v = hit.value;
-      if (v !== null && typeof v === "object") throw cfgError("VAEL_CONFIG_TYPE_ERROR", `config value at '${path}' is not a scalar secret`);
-      return makeSecret(v);
+      if (!isScalarKind(hit.node.kind)) throw cfgError("VAEL_CONFIG_TYPE_ERROR", `config value at '${path}' is not a scalar secret`);
+      return makeSecret(scalarJS(hit.node));
     }
     keys(prefix) {
-      const st = snapState.get(this);
-      if (!st) throw invalid("ConfigSnapshot branding check failed");
-      let node = st.value;
-      if (prefix !== undefined) {
-        const hit = lookupRaw(st.value, splitPath(prefix));
-        if (!hit.found) throw cfgError("VAEL_CONFIG_NOT_FOUND", `no config value at '${prefix}'`);
-        node = hit.value;
-      }
-      if (node === null || typeof node !== "object" || Array.isArray(node)) throw cfgError("VAEL_CONFIG_TYPE_ERROR", "keys() requires a map");
-      return freeze(Object.keys(node));
+      const st = stateOf(this);
+      const hit = prefix === undefined ? { found: true, node: st.root } : lookupNode(st.root, splitPath(prefix));
+      if (!hit.found) throw cfgError("VAEL_CONFIG_NOT_FOUND", `no config value at '${prefix}'`);
+      if (!hit.node || hit.node.kind !== "map") throw cfgError("VAEL_CONFIG_TYPE_ERROR", "keys() requires a map");
+      return freeze(hit.node.value.map((pair) => pair[0]));
+    }
+    origin(path) {
+      const st = stateOf(this);
+      const hit = lookupNode(st.root, splitPath(path));
+      if (!hit.found) return undefined;
+      return hit.node.origin;
+    }
+    child(prefix) {
+      const st = stateOf(this);
+      const parts = splitPath(prefix);
+      const hit = lookupNode(st.root, parts);
+      if (!hit.found) throw cfgError("VAEL_CONFIG_NOT_FOUND", `no config value at '${prefix}'`);
+      if (hit.node.kind !== "map") throw cfgError("VAEL_CONFIG_TYPE_ERROR", `config value at '${prefix}' is not a map`);
+      const self = this;
+      const join = (p) => (p === undefined ? prefix : `${prefix}.${p}`);
+      return freeze({
+        get: (p, fb) => (p === undefined ? foreignMaterialize(st, hit) : self.get(join(p), fb)),
+        require: (p) => self.require(join(p)),
+        has: (p) => self.has(join(p)),
+        getString: (p) => self.getString(join(p)),
+        getNumber: (p) => self.getNumber(join(p)),
+        getBigInt: (p) => self.getBigInt(join(p)),
+        getBoolean: (p) => self.getBoolean(join(p)),
+        getBool: (p) => self.getBoolean(join(p)),
+        getSecret: (p) => self.getSecret(join(p)),
+        keys: (p) => (p === undefined ? self.keys(prefix) : self.keys(join(p))),
+        origin: (p) => self.origin(join(p)),
+        explain: (p) => self.explain(join(p)),
+        child: (p) => self.child(join(p)),
+        toObject: () => st.materializeNode(hit.node, false, hit.secretAbove),
+        toJSON: () => st.materializeNode(hit.node, false, hit.secretAbove),
+        validate: (schema) => runSchema(schema, st.materializeNode(hit.node, true, hit.secretAbove), st),
+      });
     }
     toObject() {
-      const st = snapState.get(this);
-      if (!st) throw invalid("ConfigSnapshot branding check failed");
-      return st.materialize("", st.value, false);
+      const st = stateOf(this);
+      return st.materializeNode(st.root, false, false);
     }
     toJSON() { return this.toObject(); }
     explain(path) {
-      const st = snapState.get(this);
-      if (!st) throw invalid("ConfigSnapshot branding check failed");
+      const st = stateOf(this);
       const parts = splitPath(path);
-      const hit = lookupRaw(st.value, parts);
+      const hit = lookupNode(st.root, parts);
       const layers = [];
-      let origin;
       for (let i = 0; i < st.layers.length; i += 1) {
         const layer = st.layers[i];
-        const lhit = lookupRaw(layer.value, parts);
+        const lhit = lookupNode(layer.root, parts);
         if (!lhit.found) continue;
-        const raw = lhit.value;
-        const isMarker = raw !== null && typeof raw === "object" && !Array.isArray(raw) && raw.$vael_secret === true && Object.keys(raw).length === 1;
-        const secret = isMarker || pathMatchesSecret(path, layer.secretPaths, layer.secret);
-        origin = layer.name;
-        let preview;
-        if (secret) preview = "[REDACTED]";
-        else if (raw !== null && typeof raw !== "object") preview = String(raw).slice(0, 64);
+        const secret = lhit.secret || layer.secret || pathMatchesSecret(path, layer.secretPaths);
+        const active = hit.found && hit.node.origin === layer.name;
         const entry = createObj(null);
         entry.source = layer.name; entry.name = layer.name;
         entry.sourceIndex = i; entry.index = i;
-        entry.active = false;
+        entry.active = active;
         entry.secret = secret;
-        entry.valueType = isMarker ? "string" : typeNameOf(raw);
-        entry.preview = preview;
-        layers.push(entry);
+        entry.valueType = lhit.node.kind;
+        if (secret) entry.preview = "[REDACTED]";
+        else if (isScalarKind(lhit.node.kind)) entry.preview = String(scalarJS(lhit.node)).slice(0, 64);
+        layers.push(freeze(entry));
       }
-      // Mark the winning (last matching) layer active.
-      if (layers.length > 0) layers[layers.length - 1].active = true;
-      for (const l of layers) freeze(l);
-      return freeze({
-        path, exists: hit.found,
-        ...(origin !== undefined ? { origin } : {}),
-        secret: st.secretPaths.has(path),
-        valueType: hit.found ? typeNameOf(hit.value) : undefined,
-        layers: freeze(layers),
-      });
+      const exists = hit.found;
+      const origin = exists ? hit.node.origin : undefined;
+      const out = createObj(null);
+      out.path = path;
+      out.exists = exists;
+      if (origin !== undefined) out.origin = origin;
+      out.secret = exists ? hit.secret : false;
+      if (exists) out.valueType = hit.node.kind;
+      out.layers = freeze(layers);
+      return freeze(out);
     }
     validate(schema) {
-      const st = snapState.get(this);
-      if (!st) throw invalid("ConfigSnapshot branding check failed");
-      return runSchema(schema, snapshotView(this, st));
+      const st = stateOf(this);
+      return runSchema(schema, st.materializeNode(st.root, true, false), st);
     }
     [inspectSym]() { return "[ConfigSnapshot redacted]"; }
   }
-  function pathMatchesSecret(path, patterns, all) {
-    if (all) return true;
+  function foreignMaterialize(st, hit) {
+    return st.materializeNode(hit.node, true, hit.secretAbove);
+  }
+  function pathMatchesSecret(path, patterns) {
     for (const p of patterns ?? []) {
       if (p.endsWith(".*")) { const pre = p.slice(0, -2); if (path === pre || path.startsWith(pre + ".")) return true; }
       else if (path === p) return true;
     }
     return false;
   }
-  function snapshotView(snap, st) {
-    return st.materialize("", st.value, true);
+
+  // --- Schema validation with secret-safe messages -----------------------
+  function issueSegs(pathVal) {
+    if (!Array.isArray(pathVal)) return pathVal === undefined || pathVal === "" ? [] : [String(pathVal)];
+    return pathVal.map((seg) => {
+      if (seg !== null && typeof seg === "object") return String(seg.key ?? "");
+      return String(seg);
+    });
   }
-  function runSchema(schema, value) {
+  function isPrefix(a, b) {
+    if (a.length > b.length) return false;
+    return a.every((s, i) => s === b[i]);
+  }
+  function issueTouchesSecret(st, segs) {
+    if (!st || !st.secretSegs) return false;
+    for (const joined of st.secretSegs) {
+      const secretSegs = joined.split("\u0000");
+      if (isPrefix(segs, secretSegs) || isPrefix(secretSegs, segs)) return true;
+    }
+    return false;
+  }
+  function scrubMessage(message, st) {
+    let out = String(message);
+    if (st && st.secretValues) {
+      for (const v of st.secretValues) {
+        if (v && out.includes(v)) out = out.split(v).join("[REDACTED]");
+      }
+    }
+    return out;
+  }
+  function sanitizeConfigError(e, st) {
+    const err = cfgError(e.code ?? "VAEL_CONFIG_VALIDATION_ERROR", scrubMessage(e.message ?? "config error", st), e.sourceName);
+    if (Array.isArray(e.issues)) {
+      err.issues = freeze(e.issues.map((i) => freeze({
+        path: Array.isArray(i.path) ? i.path.map(String).join(".") : String(i.path ?? ""),
+        message: scrubMessage(String(i.message ?? "invalid"), st),
+      })));
+    }
+    return err;
+  }
+  function runSchema(schema, value, st) {
     if (typeof schema === "function") {
       try { return schema(value); } catch (e) {
-        if (e instanceof ConfigError) throw e;
+        if (e instanceof ConfigError) throw sanitizeConfigError(e, st);
         throw cfgError("VAEL_CONFIG_VALIDATION_ERROR", "schema validation failed");
       }
     }
     const std = schema !== null && typeof schema === "object" ? schema["~standard"] : undefined;
     if (!std || typeof std.validate !== "function") throw invalid("schema must be a Standard Schema v1 object or a function");
-    const result = std.validate(value);
+    let result;
+    try { result = std.validate(value); } catch (e) {
+      if (e instanceof ConfigError) throw sanitizeConfigError(e, st);
+      throw cfgError("VAEL_CONFIG_VALIDATION_ERROR", "schema validation failed");
+    }
     if (result !== null && typeof result === "object" && typeof result.then === "function") {
       throw cfgError("VAEL_CONFIG_VALIDATION_ERROR", "async Standard Schema validation is not supported by synchronous validate()");
     }
     if (result && Array.isArray(result.issues) && result.issues.length > 0) {
-      const issues = result.issues.map((i) => freeze({
-        path: Array.isArray(i.path) ? i.path.map(String).join(".") : String(i.path ?? ""),
-        message: String(i.message ?? "invalid"),
-      }));
+      const issues = result.issues.map((i) => {
+        const segs = issueSegs(i.path);
+        const secret = issueTouchesSecret(st, segs);
+        return freeze({
+          path: segs.join("."),
+          message: secret ? "[REDACTED]" : scrubMessage(String(i.message ?? "invalid"), st),
+        });
+      });
       const err = cfgError("VAEL_CONFIG_VALIDATION_ERROR", "config validation failed");
       err.issues = freeze(issues);
       throw err;
@@ -281,99 +421,190 @@ function createVaelConfig(host) {
   }
 
   function makeSnapshot(envelope) {
-    const rawValue = decodeValue(envelope.value ?? {});
-    const secretPaths = new Set(envelope.secretPaths ?? []);
+    const root = envelope.value ?? { kind: "map", value: [], secret: false };
     const layers = (envelope.layers ?? []).map((l) => ({
-      name: l.name, secret: !!l.secret, secretPaths: l.secretPaths ?? [], value: decodeValue(l.value ?? {}),
+      name: l.name, secret: !!l.secret, secretPaths: l.secretPaths ?? [], root: l.value,
     }));
-    function materialize(prefix, v, withSecrets) {
-      if (Array.isArray(v)) return freeze(v.map((item, idx) => materialize(prefix, item, withSecrets)));
-      if (v !== null && typeof v === "object") {
+    const secretSegs = [];
+    const secretValues = [];
+    collectSecretInfo(root, [], secretSegs, secretValues);
+    function materializeNode(node, withSecrets, forceSecret) {
+      const secret = forceSecret || !!node.secret;
+      // Secrecy is checked BEFORE descending into arrays/scalars: a
+      // secret array or scalar is replaced wholesale. A secret map
+      // container carries no scalar value itself, and every descendant
+      // inherits its secrecy in the wire tree, so descending into it is
+      // safe — each child is checked before its own descent.
+      if (secret && !withSecrets && node.kind !== "map") return "[REDACTED]";
+      if (node.kind === "array") {
+        return freeze(node.value.map((item) => materializeNode(item, withSecrets, secret)));
+      }
+      if (node.kind === "map") {
         const out = createObj(null);
-        for (const k of Object.keys(v)) {
-          const childPath = prefix ? `${prefix}.${k}` : k;
-          out[k] = materialize(childPath, v[k], withSecrets);
-        }
+        for (const pair of node.value) out[pair[0]] = materializeNode(pair[1], withSecrets, secret);
         return freeze(out);
       }
-      if (prefix && secretPaths.has(prefix)) {
-        return withSecrets ? makeSecret(v) : "[REDACTED]";
-      }
+      const v = scalarJS(node);
+      if (secret) return withSecrets ? makeSecret(v) : "[REDACTED]";
       return v;
     }
-    const snap = Object.create(ConfigSnapshot.prototype);
-    snapState.set(snap, { value: rawValue, secretPaths, layers, materialize });
+    const snap = createObj(ConfigSnapshot.prototype);
+    wmSet(snapState, snap, { root, layers, secretSegs, secretValues, materializeNode });
     return freeze(snap);
   }
 
-  function validateProvider(spec) {
-    if (!isPlainObject(spec) && (spec === null || typeof spec !== "object")) throw invalid("provider must be an object");
-    if (typeof spec.name !== "string" || spec.name.length === 0) throw invalid("provider.name must be a non-empty string");
-    const hasLoad = typeof spec.load === "function";
-    const hasSync = typeof spec.loadSync === "function";
-    if (!hasLoad && !hasSync) throw invalid("provider must implement load() and/or loadSync()");
-    if (spec.secretPaths !== undefined && (!Array.isArray(spec.secretPaths) || spec.secretPaths.some((s) => typeof s !== "string"))) throw invalid("provider.secretPaths must be an array of strings");
-    if (spec.optional !== undefined && typeof spec.optional !== "boolean") throw invalid("provider.optional must be a boolean");
-    return freeze({
-      name: spec.name,
-      ...(hasLoad ? { load: spec.load } : {}),
-      ...(hasSync ? { loadSync: spec.loadSync } : {}),
-      ...(spec.secretPaths ? { secretPaths: freeze([...spec.secretPaths]) } : {}),
-      ...(spec.optional !== undefined ? { optional: spec.optional } : {}),
-    });
+  // --- Option validation (strict, fail-closed) ---------------------------
+  function boolOpt(v, what) {
+    if (v !== undefined && typeof v !== "boolean") throw invalid(`${what} must be a boolean`);
+    return v;
   }
-  function defineProvider(spec) { return validateProvider(spec); }
-
+  function strsOpt(v, what) {
+    if (v === undefined) return undefined;
+    if (!Array.isArray(v) || isProxyValue(v) || v.some((s) => typeof s !== "string" || s.length === 0)) {
+      throw invalid(`${what} must be an array of non-empty strings`);
+    }
+    return [...v];
+  }
+  function strOpt(v, what) {
+    if (v !== undefined && typeof v !== "string") throw invalid(`${what} must be a string`);
+    return v;
+  }
+  function nameOpt(v, fallback) {
+    if (v === undefined) return fallback;
+    if (typeof v !== "string" || v.length === 0) throw invalid("name must be a non-empty string");
+    return v;
+  }
+  function stringVars(v, what) {
+    if (v === undefined) return undefined;
+    if (!isPlainObject(v)) throw invalid(`${what} must be a plain object`);
+    const props = ownDataProps(v);
+    for (const k of Object.keys(props)) {
+      if (typeof props[k] !== "string") throw invalid(`${what} values must be strings`);
+    }
+    return sanitizeData(props, new Set());
+  }
   function checkOptionsObject(opts, allowed, what) {
-    if (opts === undefined) return {};
+    if (opts === undefined) return createObj(null);
     if (!isPlainObject(opts)) throw invalid(`${what} options must be a plain object`);
-    for (const k of Object.keys(opts)) if (!allowed.includes(k)) throw invalid(`${what}: unknown option '${k}'`);
-    return opts;
+    const props = ownDataProps(opts);
+    for (const k of Object.keys(props)) if (!allowed.includes(k)) throw invalid(`${what}: unknown option '${k}'`);
+    return props;
+  }
+  function securityFields(o) {
+    const out = {};
+    const secret = boolOpt(o.secret, "secret");
+    if (secret !== undefined) out.secret = secret;
+    const sp = strsOpt(o.secretPaths, "secretPaths");
+    if (sp !== undefined) out.secretPaths = sp;
+    const optional = boolOpt(o.optional, "optional");
+    if (optional !== undefined) out.optional = optional;
+    if (o.maxBytes !== undefined) {
+      if (typeof o.maxBytes !== "number" || !Number.isFinite(o.maxBytes) || o.maxBytes <= 0) throw invalid("maxBytes must be a positive number");
+      out.maxBytes = o.maxBytes;
+    }
+    return out;
   }
   function commonOpts(opts, what) {
-    const o = checkOptionsObject(opts, ["name", "secret", "secretPaths", "optional", "maxBytes"], what);
-    return o;
-  }
-  function strOpt(v, what) { if (v !== undefined && typeof v !== "string") throw invalid(`${what} must be a string`); return v; }
-  function fileDescriptor(kind, opts, what) {
-    const o = checkOptionsObject(opts, ["name", "path", "optional", "maxBytes", "secret", "secretPaths", "prefix", "separator", "flat", "case", "vars", "env", "allow", "allowlist", "noInterpolate"], what);
-    if (typeof o.path !== "string" || o.path.length === 0) throw invalid(`${what} requires a string path`);
-    return freeze({ kind, ...o });
+    return checkOptionsObject(opts, ["name", "secret", "secretPaths", "optional", "maxBytes"], what);
   }
   function mapSource(data, opts) {
     const o = commonOpts(opts, "mapSource");
     if (!isPlainObject(data)) throw invalid("mapSource data must be a plain object");
-    return freeze({ kind: "map", name: o.name ?? "map", data: sanitizeData(data, new Set()), ...(o.secret !== undefined ? { secret: o.secret } : {}), ...(o.secretPaths ? { secretPaths: [...o.secretPaths] } : {}) });
+    return freeze({ kind: "map", name: nameOpt(o.name, "map"), data: sanitizeData(data, new Set()), ...securityFields(o) });
   }
   function envSource(opts) {
     const o = checkOptionsObject(opts, ["name", "prefix", "separator", "flat", "case", "vars", "allow", "allowlist", "secret", "secretPaths"], "envSource");
-    const allow = o.allow ?? o.allowlist;
-    if (o.vars !== undefined && !isPlainObject(o.vars)) throw invalid("envSource vars must be a plain object");
-    if (allow !== undefined && (!Array.isArray(allow) || allow.some((s) => typeof s !== "string"))) throw invalid("envSource allow must be an array of strings");
-    return freeze({ kind: "env", name: o.name ?? "env", ...(o.prefix !== undefined ? { prefix: strOpt(o.prefix, "prefix") } : {}), ...(o.separator !== undefined ? { separator: o.separator } : {}), ...(o.flat !== undefined ? { flat: !!o.flat } : {}), ...(o.case !== undefined ? { case: o.case } : {}), ...(o.vars ? { vars: sanitizeData(o.vars, new Set()) } : {}), ...(allow ? { allow } : {}), ...(o.secret !== undefined ? { secret: o.secret } : {}), ...(o.secretPaths ? { secretPaths: [...o.secretPaths] } : {}) });
+    if (o.allow !== undefined && o.allowlist !== undefined) {
+      const a = strsOpt(o.allow, "allow");
+      const b = strsOpt(o.allowlist, "allowlist");
+      if (a.length !== b.length || a.some((v, i) => v !== b[i])) throw invalid("envSource allow and allowlist disagree");
+    }
+    const allow = o.allow !== undefined ? strsOpt(o.allow, "allow") : strsOpt(o.allowlist, "allowlist");
+    const d = { kind: "env", name: nameOpt(o.name, "env"), ...securityFields(o) };
+    if (o.prefix !== undefined) d.prefix = strOpt(o.prefix, "prefix");
+    if (o.separator !== undefined) d.separator = strOpt(o.separator, "separator");
+    const flat = boolOpt(o.flat, "flat");
+    if (flat !== undefined) d.flat = flat;
+    if (o.case !== undefined) {
+      if (!["preserve", "lower", "upper"].includes(o.case)) throw invalid("envSource case must be preserve, lower, or upper");
+      d.case = o.case;
+    }
+    const vars = stringVars(o.vars, "envSource vars");
+    if (vars !== undefined) d.vars = vars;
+    // An explicit empty allow list denies ALL variables and is preserved.
+    if (allow !== undefined) d.allow = allow;
+    return freeze(d);
   }
   function dotenvSource(opts) {
     const o = checkOptionsObject(opts, ["name", "path", "prefix", "separator", "flat", "optional", "maxBytes", "secret", "secretPaths", "env", "vars", "noInterpolate", "interpolate"], "dotenvSource");
     if (typeof o.path !== "string" || o.path.length === 0) throw invalid("dotenvSource requires a string path");
-    const d = { kind: "dotenv", name: o.name ?? "dotenv", path: o.path, ...(o.prefix !== undefined ? { prefix: o.prefix } : {}), ...(o.separator !== undefined ? { separator: o.separator } : {}), ...(o.flat !== undefined ? { flat: !!o.flat } : {}), ...(o.optional !== undefined ? { optional: !!o.optional } : {}), ...(o.maxBytes !== undefined ? { maxBytes: o.maxBytes } : {}), ...(o.secret !== undefined ? { secret: o.secret } : {}), ...(o.secretPaths ? { secretPaths: [...o.secretPaths] } : {}), ...(o.interpolate === false ? { noInterpolate: true } : {}) };
-    const envv = o.env ?? o.vars;
-    if (envv !== undefined) d.env = sanitizeData(envv, new Set());
+    const interpolate = boolOpt(o.interpolate, "interpolate");
+    const noInterpolate = boolOpt(o.noInterpolate, "noInterpolate");
+    if ((interpolate === true && noInterpolate === true) || (interpolate === false && noInterpolate === false)) {
+      throw invalid("dotenvSource interpolate and noInterpolate conflict");
+    }
+    const envv = stringVars(o.env, "dotenvSource env");
+    const varsv = stringVars(o.vars, "dotenvSource vars");
+    if (envv !== undefined && varsv !== undefined && jsonStringify(envv) !== jsonStringify(varsv)) {
+      throw invalid("dotenvSource env and vars disagree");
+    }
+    const d = { kind: "dotenv", name: nameOpt(o.name, "dotenv"), path: o.path, ...securityFields(o) };
+    if (o.prefix !== undefined) d.prefix = strOpt(o.prefix, "prefix");
+    if (o.separator !== undefined) d.separator = strOpt(o.separator, "separator");
+    const flat = boolOpt(o.flat, "flat");
+    if (flat !== undefined) d.flat = flat;
+    if (interpolate === false || noInterpolate === true) d.noInterpolate = true;
+    else if (interpolate !== undefined) d.interpolate = interpolate;
+    else if (noInterpolate !== undefined) d.noInterpolate = noInterpolate;
+    const envChosen = envv ?? varsv;
+    if (envChosen !== undefined) d.env = envChosen;
     return freeze(d);
   }
-  function jsonSource(opts) { return freeze({ ...fileDescriptor("json", typeof opts === "string" ? { path: opts } : opts, "jsonSource") }); }
-  function jsoncSource(opts) { return freeze({ ...fileDescriptor("jsonc", typeof opts === "string" ? { path: opts } : opts, "jsoncSource") }); }
-  function tomlSource(opts) { return freeze({ ...fileDescriptor("toml", typeof opts === "string" ? { path: opts } : opts, "tomlSource") }); }
-  function yamlSource(opts) { return freeze({ ...fileDescriptor("yaml", typeof opts === "string" ? { path: opts } : opts, "yamlSource") }); }
+  function fileDescriptor(kind, opts, what) {
+    const o = checkOptionsObject(opts, ["name", "path", "optional", "maxBytes", "secret", "secretPaths"], what);
+    if (typeof o.path !== "string" || o.path.length === 0) throw invalid(`${what} requires a string path`);
+    return freeze({ kind, name: nameOpt(o.name, kind), path: o.path, ...securityFields(o) });
+  }
+  function jsonSource(opts) { return fileDescriptor("json", typeof opts === "string" ? { path: opts } : opts, "jsonSource"); }
+  function jsoncSource(opts) { return fileDescriptor("jsonc", typeof opts === "string" ? { path: opts } : opts, "jsoncSource"); }
+  function tomlSource(opts) { return fileDescriptor("toml", typeof opts === "string" ? { path: opts } : opts, "tomlSource"); }
+  function yamlSource(opts) { return fileDescriptor("yaml", typeof opts === "string" ? { path: opts } : opts, "yamlSource"); }
+
+  function validateProvider(spec) {
+    if (!isPlainObject(spec)) throw invalid("provider must be a plain object");
+    const props = ownDataProps(spec);
+    if (typeof props.name !== "string" || props.name.length === 0) throw invalid("provider.name must be a non-empty string");
+    if (props.load !== undefined && typeof props.load !== "function") throw invalid("provider.load must be a function");
+    if (props.loadSync !== undefined && typeof props.loadSync !== "function") throw invalid("provider.loadSync must be a function");
+    if (props.load === undefined && props.loadSync === undefined) throw invalid("provider must implement load() and/or loadSync()");
+    const secret = boolOpt(props.secret, "provider.secret");
+    const secretPaths = strsOpt(props.secretPaths, "provider.secretPaths");
+    const optional = boolOpt(props.optional, "provider.optional");
+    return freeze({
+      name: props.name,
+      ...(props.load ? { load: props.load } : {}),
+      ...(props.loadSync ? { loadSync: props.loadSync } : {}),
+      ...(secret !== undefined ? { secret } : {}),
+      ...(secretPaths ? { secretPaths: freeze(secretPaths) } : {}),
+      ...(optional !== undefined ? { optional } : {}),
+    });
+  }
+  function defineProvider(spec) { return validateProvider(spec); }
 
   function normalizeOptions(options) {
-    if (Array.isArray(options)) return { sources: options };
+    if (Array.isArray(options)) {
+      if (isProxyValue(options)) throw invalid("loadConfig options must not be a proxy");
+      return { sources: options };
+    }
     if (!isPlainObject(options)) throw invalid("loadConfig requires an options object with sources");
-    for (const k of Object.keys(options)) if (!["sources", "secretPaths", "schema"].includes(k)) throw invalid(`loadConfig: unknown option '${k}'`);
-    if (!Array.isArray(options.sources)) throw invalid("loadConfig requires sources array");
-    return options;
+    const props = ownDataProps(options);
+    for (const k of Object.keys(props)) if (!["sources", "secretPaths", "schema", "maxBytes"].includes(k)) throw invalid(`loadConfig: unknown option '${k}'`);
+    if (!Array.isArray(props.sources) || isProxyValue(props.sources)) throw invalid("loadConfig requires sources array");
+    const secretPaths = strsOpt(props.secretPaths, "secretPaths");
+    return { sources: props.sources, ...(secretPaths !== undefined ? { secretPaths } : {}), ...(props.schema !== undefined ? { schema: props.schema } : {}), ...(props.maxBytes !== undefined ? { maxBytes: props.maxBytes } : {}) };
   }
   function isCustomProvider(s) {
-    return s !== null && typeof s === "object" && !BUILTIN_KINDS.has(s.kind) && (typeof s.load === "function" || typeof s.loadSync === "function");
+    return isPlainObject(s) && !BUILTIN_KINDS.has(s.kind) && (typeof s.load === "function" || typeof s.loadSync === "function");
   }
   function checkEnabled(kind, name) {
     if (kind === "map") return;
@@ -381,28 +612,87 @@ function createVaelConfig(host) {
       throw cfgError("VAEL_CONFIG_PROVIDER_DISABLED", `provider '${kind}' (${name}) requires Cargo feature 'config-${kind}', which is not compiled in`);
     }
   }
+
+  // KeePass credentials live in a WeakMap shared by the config and
+  // config/keepass facades of this realm, never on the descriptor object,
+  // so JSON.stringify/console.log of a descriptor cannot expose them.
+  function keepassCredsMap() {
+    const key = Symbol.for("vael.config.keepassCredentials");
+    let m = globalThis[key];
+    if (!m) {
+      m = new WeakMapCtor();
+      try { defineProperty(globalThis, key, { value: m, configurable: false, enumerable: false }); }
+      catch { globalThis[key] = m; }
+    }
+    return m;
+  }
+
   function toDescriptor(s, index) {
-    if (isCustomProvider(s)) return null; // resolved by caller
-    if (s === null || typeof s !== "object" || typeof s.kind !== "string" || !BUILTIN_KINDS.has(s.kind)) {
+    if (s === null || typeof s !== "object" || isProxyValue(s) || typeof s.kind !== "string" || !BUILTIN_KINDS.has(s.kind)) {
       throw invalid(`sources[${index}] must be a source descriptor or a custom provider`);
     }
-    checkEnabled(s.kind, s.name ?? s.kind);
-    const d = { kind: s.kind, name: s.name ?? `${s.kind}-${index}` };
-    for (const k of ["path", "prefix", "separator", "flat", "case", "vars", "env", "allow", "optional", "maxBytes", "secret", "secretPaths", "data", "password", "keyFile", "keyFilePath", "rootGroup", "includePaths", "includeFields", "allowFields", "includeRecycleBin", "mappings", "noInterpolate"]) {
-      if (s[k] !== undefined) d[k] = s[k];
+    const props = isPlainObject(s) ? ownDataProps(s) : s;
+    checkEnabled(s.kind, props.name ?? s.kind);
+    const d = { kind: s.kind, name: props.name ?? `${s.kind}-${index}` };
+    // Fail-closed validation of security-sensitive fields on raw descriptors.
+    const secret = boolOpt(props.secret, "secret");
+    if (secret !== undefined) d.secret = secret;
+    const secretPaths = strsOpt(props.secretPaths, "secretPaths");
+    if (secretPaths !== undefined) d.secretPaths = secretPaths;
+    const optional = boolOpt(props.optional, "optional");
+    if (optional !== undefined) d.optional = optional;
+    for (const k of ["path", "prefix", "separator", "flat", "case", "vars", "env", "allow", "allowlist", "maxBytes", "data", "password", "keyFile", "keyFilePath", "rootGroup", "includePaths", "includeFields", "allowFields", "includeRecycleBin", "mappings", "noInterpolate", "interpolate"]) {
+      if (props[k] !== undefined) d[k] = props[k];
+    }
+    if (s.kind === "keepass") {
+      // Prefer opaque WeakMap credentials over any enumerable fields.
+      const creds = wmGet(keepassCredsMap(), s);
+      if (creds) {
+        if (creds.password !== undefined) d.password = creds.password;
+        if (creds.keyFile !== undefined) d.keyFile = creds.keyFile;
+        if (creds.keyFilePath !== undefined) d.keyFilePath = creds.keyFilePath;
+      }
     }
     return d;
   }
-  function callNative(descriptors, secretPaths) {
-    const envelope = jsonParse(loadNative(jsonStringify({ sources: descriptors, secretPaths: secretPaths ?? [] })));
+  function snapshotFromEnvelopeText(text) {
+    const envelope = jsonParse(text);
     if (!envelope || envelope.ok !== true) {
       throw cfgError(envelope?.code ?? "VAEL_CONFIG_PROVIDER_ERROR", envelope?.message ?? "config load failed", envelope?.sourceName);
     }
     return makeSnapshot(envelope);
   }
+  function callNative(descriptors, secretPaths) {
+    return snapshotFromEnvelopeText(loadNative(jsonStringify({ sources: descriptors, secretPaths: secretPaths ?? [] })));
+  }
+  async function callNativeAsync(descriptors, secretPaths) {
+    const input = jsonStringify({ sources: descriptors, secretPaths: secretPaths ?? [] });
+    if (loadNativeAsync) return snapshotFromEnvelopeText(await loadNativeAsync(input));
+    return snapshotFromEnvelopeText(loadNative(input));
+  }
   function finishSchema(snap, schema) {
-    if (schema !== undefined) runSchema(schema, snapshotView(snap, snapState.get(snap)));
+    if (schema !== undefined) {
+      const st = wmGet(snapState, snap);
+      runSchema(schema, st.materializeNode(st.root, true, false), st);
+    }
     return snap;
+  }
+  function providerDescriptor(provider, data, i) {
+    if (!isPlainObject(data)) throw cfgError("VAEL_CONFIG_PROVIDER_ERROR", `custom provider '${provider.name}' must return a plain object`, provider.name);
+    const d = { kind: "map", name: provider.name, data: sanitizeData(data, new Set()) };
+    if (provider.secretPaths) d.secretPaths = [...provider.secretPaths];
+    if (provider.secret !== undefined) d.secret = provider.secret;
+    if (provider.optional) d.optional = true;
+    void i;
+    return d;
+  }
+  function applyMaxBytes(descriptor, maxBytes) {
+    if (maxBytes === undefined || !descriptor || typeof descriptor !== "object") return descriptor;
+    if (!FILE_KINDS.has(descriptor.kind) || descriptor.maxBytes !== undefined) return descriptor;
+    const copy = { ...descriptor, maxBytes };
+    const creds = wmGet(keepassCredsMap(), descriptor);
+    if (creds) wmSet(keepassCredsMap(), copy, creds);
+    return freeze(copy);
   }
 
   async function loadConfig(options) {
@@ -418,18 +708,17 @@ function createVaelConfig(host) {
           if (typeof provider.load === "function") data = await provider.load(ctx);
           else data = provider.loadSync(ctx);
         } catch (e) {
-          if (provider.optional) { data = {}; }
-          else if (e instanceof ConfigError) throw e;
+          if (provider.optional && !(e instanceof ConfigError)) data = {};
+          else if (e instanceof ConfigError) throw sanitizeConfigError(e, null);
           else throw cfgError("VAEL_CONFIG_PROVIDER_ERROR", `custom provider '${provider.name}' failed`, provider.name);
         }
         if (data === undefined || data === null) data = {};
-        if (!isPlainObject(data)) throw cfgError("VAEL_CONFIG_PROVIDER_ERROR", `custom provider '${provider.name}' must return a plain object`, provider.name);
-        descriptors.push({ kind: "map", name: provider.name, data: sanitizeData(data, new Set()), ...(provider.secretPaths ? { secretPaths: [...provider.secretPaths] } : {}), ...(provider.optional ? { optional: true } : {}) });
+        descriptors.push(providerDescriptor(provider, data, i));
       } else {
-        descriptors.push(toDescriptor(s, i));
+        descriptors.push(applyMaxBytes(toDescriptor(s, i), opts.maxBytes));
       }
     }
-    const snap = callNative(descriptors, opts.secretPaths);
+    const snap = await callNativeAsync(descriptors, opts.secretPaths);
     return finishSchema(snap, opts.schema);
   }
 
@@ -440,35 +729,87 @@ function createVaelConfig(host) {
       const s = opts.sources[i];
       if (isCustomProvider(s)) {
         const provider = validateProvider(s);
+        // Require an explicit synchronous capability up front: never
+        // invoke async load() on a sync call (zero side effects).
+        if (typeof provider.loadSync !== "function") {
+          throw cfgError("VAEL_CONFIG_ASYNC_PROVIDER", `custom provider '${provider.name}' is async; use loadConfig() or implement loadSync()`, provider.name);
+        }
         const ctx = freeze({ name: provider.name, index: i, sourceIndex: i });
         let data;
         try {
-          if (typeof provider.loadSync === "function") data = provider.loadSync(ctx);
-          else {
-            data = provider.load(ctx);
-            if (data !== null && typeof data === "object" && typeof data.then === "function") {
-              data.then(() => {}, () => {});
-              throw cfgError("VAEL_CONFIG_ASYNC_PROVIDER", `custom provider '${provider.name}' is async; use loadConfig() or implement loadSync()`, provider.name);
-            }
-          }
+          data = provider.loadSync(ctx);
         } catch (e) {
-          if (e instanceof ConfigError) throw e;
+          if (e instanceof ConfigError) throw sanitizeConfigError(e, null);
           if (provider.optional) data = {};
           else throw cfgError("VAEL_CONFIG_PROVIDER_ERROR", `custom provider '${provider.name}' failed`, provider.name);
         }
+        if (data !== null && typeof data === "object" && typeof data.then === "function") {
+          throw cfgError("VAEL_CONFIG_PROVIDER_ERROR", `custom provider '${provider.name}' loadSync returned a promise`, provider.name);
+        }
         if (data === undefined || data === null) data = {};
-        if (!isPlainObject(data)) throw cfgError("VAEL_CONFIG_PROVIDER_ERROR", `custom provider '${provider.name}' must return a plain object`, provider.name);
-        descriptors.push({ kind: "map", name: provider.name, data: sanitizeData(data, new Set()), ...(provider.secretPaths ? { secretPaths: [...provider.secretPaths] } : {}) });
+        descriptors.push(providerDescriptor(provider, data, i));
       } else {
-        descriptors.push(toDescriptor(s, i));
+        descriptors.push(applyMaxBytes(toDescriptor(s, i), opts.maxBytes));
       }
     }
     const snap = callNative(descriptors, opts.secretPaths);
     return finishSchema(snap, opts.schema);
   }
 
+  // --- ConfigBuilder -------------------------------------------------------
+  const builderState = new WeakMapCtor();
+  class ConfigBuilder {
+    constructor() {
+      wmSet(builderState, this, { sources: [], secretPaths: [], schema: undefined, maxBytes: undefined });
+      freeze(this);
+    }
+    _st() {
+      const st = wmGet(builderState, this);
+      if (!st) throw invalid("ConfigBuilder branding check failed");
+      return st;
+    }
+    add(source) { this._st().sources.push(source); return this; }
+    addMap(data, opts) { return this.add(mapSource(data, opts)); }
+    addEnv(opts) { return this.add(envSource(opts)); }
+    addDotenv(opts) { return this.add(dotenvSource(opts)); }
+    addJson(opts) { return this.add(jsonSource(opts)); }
+    addJsonc(opts) { return this.add(jsoncSource(opts)); }
+    addToml(opts) { return this.add(tomlSource(opts)); }
+    addYaml(opts) { return this.add(yamlSource(opts)); }
+    addProvider(spec) { return this.add(defineProvider(spec)); }
+    secretPaths(paths) {
+      const v = strsOpt(paths, "secretPaths");
+      if (v === undefined) throw invalid("secretPaths must be an array of non-empty strings");
+      this._st().secretPaths = v;
+      return this;
+    }
+    schema(s) { this._st().schema = s; return this; }
+    maxBytes(n) {
+      if (typeof n !== "number" || !Number.isFinite(n) || n <= 0) throw invalid("maxBytes must be a positive number");
+      this._st().maxBytes = n;
+      return this;
+    }
+    _options() {
+      const st = this._st();
+      const options = { sources: [...st.sources] };
+      if (st.secretPaths.length > 0) options.secretPaths = [...st.secretPaths];
+      if (st.schema !== undefined) options.schema = st.schema;
+      if (st.maxBytes !== undefined) options.maxBytes = st.maxBytes;
+      return options;
+    }
+    load() { return loadConfig(this._options()); }
+    loadSync() { return loadConfigSync(this._options()); }
+  }
+  function createBuilder() { return new ConfigBuilder(); }
+
+  // Class hardening: exported classes and prototypes are immutable.
+  freeze(ConfigError); freeze(ConfigError.prototype);
+  freeze(SecretValue); freeze(SecretValue.prototype);
+  freeze(ConfigSnapshot); freeze(ConfigSnapshot.prototype);
+  freeze(ConfigBuilder); freeze(ConfigBuilder.prototype);
+
   return freeze({
-    ConfigError, SecretValue, ConfigSnapshot,
+    ConfigError, SecretValue, ConfigSnapshot, ConfigBuilder, createBuilder,
     loadConfig, loadConfigSync,
     mapSource, envSource, dotenvSource, jsonSource, jsoncSource, tomlSource, yamlSource,
     defineProvider,

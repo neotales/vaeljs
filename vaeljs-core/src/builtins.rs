@@ -463,10 +463,14 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(feature = "vael-config")]
         "config" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:config\": ((\n{}\n))(makeBag({{ __proto__: null, loadNative: ops.op_vael_config_load, enabledProviders: ops.op_vael_config_providers(), jsonParse: JSON.parse, jsonStringify: JSON.stringify, objectFreeze: freeze, objectDefineProperty: defineProperty, objectCreate: Object.create, WeakMap, Promise }})) }});",
+            "return makeBag({{ __proto__: null, \"vael:config\": ((\n{}\n))(makeBag({{ __proto__: null, loadNative: ops.op_vael_config_load, loadNativeAsync: ops.op_vael_config_load_async, isProxy: ops.op_vael_config_is_proxy, enabledProviders: ops.op_vael_config_providers(), jsonParse: JSON.parse, jsonStringify: JSON.stringify, objectFreeze: freeze, objectDefineProperty: defineProperty, objectCreate: Object.create, WeakMap, weakMapGet, weakMapSet, weakMapHas, weakMapDelete, Promise }})) }});",
             vaeljs_std::config::JS_FACADE
         ))),
-        #[cfg(feature = "vael-config")]
+        #[cfg(all(
+            feature = "vael-config",
+            feature = "config-keepass",
+            not(target_arch = "wasm32")
+        ))]
         "config_keepass" => Some(cached_lazy_vael!(format!(
             "return makeBag({{ __proto__: null, \"vael:config/keepass\": ((\n{}\n))(makeBag({{ __proto__: null, objectFreeze: freeze }})) }});",
             vaeljs_std::config::JS_KEEPASS_FACADE
@@ -611,6 +615,12 @@ fn build_lazy_factories_init() -> String {
     }
     if cfg!(feature = "vael-config") {
         out.push_str("        registerLazy(\"config\", [\"vael:config\"]);\n");
+    }
+    if cfg!(all(
+        feature = "vael-config",
+        feature = "config-keepass",
+        not(target_arch = "wasm32")
+    )) {
         out.push_str("        registerLazy(\"config_keepass\", [\"vael:config/keepass\"]);\n");
     }
     if cfg!(feature = "vael-exec") {
@@ -1168,10 +1178,18 @@ pub(crate) const CONFIG_SPECIFIER: &str = vaeljs_std::config::SPECIFIER;
 #[cfg(feature = "vael-config")]
 const CONFIG_MODULE: &str = include_str!("builtins/config.esm.js");
 /// The canonical module specifier for the `config/keepass` built-in.
-#[cfg(feature = "vael-config")]
+#[cfg(all(
+    feature = "vael-config",
+    feature = "config-keepass",
+    not(target_arch = "wasm32")
+))]
 pub(crate) const CONFIG_KEEPASS_SPECIFIER: &str = vaeljs_std::config::KEEPASS_SPECIFIER;
 /// The ECMAScript module source served for [`CONFIG_KEEPASS_SPECIFIER`].
-#[cfg(feature = "vael-config")]
+#[cfg(all(
+    feature = "vael-config",
+    feature = "config-keepass",
+    not(target_arch = "wasm32")
+))]
 const CONFIG_KEEPASS_MODULE: &str = include_str!("builtins/config-keepass.esm.js");
 
 /// The canonical module specifier for the `env` built-in.
@@ -1661,7 +1679,11 @@ const BUILTINS: &[(&str, &str)] = &[
     ("db/migrate", DB_MIGRATE_SPECIFIER),
     #[cfg(feature = "vael-config")]
     ("config", CONFIG_SPECIFIER),
-    #[cfg(feature = "vael-config")]
+    #[cfg(all(
+        feature = "vael-config",
+        feature = "config-keepass",
+        not(target_arch = "wasm32")
+    ))]
     ("config/keepass", CONFIG_KEEPASS_SPECIFIER),
     #[cfg(feature = "vael-dotenv")]
     ("dotenv", DOTENV_SPECIFIER),
@@ -1830,7 +1852,11 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         DB_MIGRATE_SPECIFIER => Some(DB_MIGRATE_MODULE),
         #[cfg(feature = "vael-config")]
         CONFIG_SPECIFIER => Some(CONFIG_MODULE),
-        #[cfg(feature = "vael-config")]
+        #[cfg(all(
+            feature = "vael-config",
+            feature = "config-keepass",
+            not(target_arch = "wasm32")
+        ))]
         CONFIG_KEEPASS_SPECIFIER => Some(CONFIG_KEEPASS_MODULE),
         #[cfg(feature = "vael-dotenv")]
         DOTENV_SPECIFIER => Some(DOTENV_MODULE),

@@ -256,7 +256,11 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
     if name == crate::config::SPECIFIER {
         return Some(crate::config::SPECIFIER);
     }
-    #[cfg(feature = "vael-config")]
+    #[cfg(all(
+        feature = "vael-config",
+        feature = "config-keepass",
+        not(target_arch = "wasm32")
+    ))]
     if name == crate::config::KEEPASS_SPECIFIER {
         return Some(crate::config::KEEPASS_SPECIFIER);
     }
@@ -2427,7 +2431,11 @@ impl Loader for FileLoader {
         if name == crate::config::SPECIFIER {
             return Module::declare_def::<crate::config::ConfigModule, _>(ctx.clone(), name);
         }
-        #[cfg(feature = "vael-config")]
+        #[cfg(all(
+            feature = "vael-config",
+            feature = "config-keepass",
+            not(target_arch = "wasm32")
+        ))]
         if name == crate::config::KEEPASS_SPECIFIER {
             return Module::declare_def::<crate::config::ConfigKeepassModule, _>(ctx.clone(), name);
         }

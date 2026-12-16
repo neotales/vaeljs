@@ -11,6 +11,9 @@
  *
  * Available in `vjs` (`vaeljs`) and `vjs-lite` (`vaeljs-lite`).
  *
+ * Reload/watch support is a post-alpha.19 follow-up; snapshots are
+ * immutable once loaded.
+ *
  * @example
  * ```ts
  * import { loadConfigSync, mapSource } from "vael:config";
@@ -255,6 +258,10 @@ declare module "vael:config" {
     readonly env?: Record<string, string>;
     /** Alias of `env`. @since 0.0.0-alpha.19 */
     readonly vars?: Record<string, string>;
+    /** Expand `${VAR}` references in values (default `true`). Conflicts with `noInterpolate`. @since 0.0.0-alpha.19 */
+    readonly interpolate?: boolean;
+    /** Disable `${VAR}` expansion entirely. Conflicts with `interpolate`. @since 0.0.0-alpha.19 */
+    readonly noInterpolate?: boolean;
   }
 
   /** A built-in source descriptor or a custom provider. @since 0.0.0-alpha.19 */
@@ -277,6 +284,8 @@ declare module "vael:config" {
     readonly secretPaths?: readonly string[];
     /** Standard Schema v1 validator applied to the snapshot. @since 0.0.0-alpha.19 */
     readonly schema?: StandardSchemaV1<unknown, unknown> | ((value: Record<string, unknown>) => unknown);
+    /** Default per-source byte ceiling applied to file sources lacking one. @since 0.0.0-alpha.19 */
+    readonly maxBytes?: number;
   }
 
   /** Minimal Standard Schema v1 shape (Zod, Valibot, ArkType, …). @since 0.0.0-alpha.19 */
@@ -324,6 +333,192 @@ declare module "vael:config" {
     readonly valueType?: string;
     /** Per-source layers in precedence order. @since 0.0.0-alpha.19 */
     readonly layers: readonly ConfigLayerTrace[];
+  }
+
+  /**
+   * A prefixed view of a snapshot subtree, returned by `child(prefix)`.
+   * All reads are relative to the prefix; secrecy and provenance are
+   * inherited from the parent snapshot.
+   *
+   * @since 0.0.0-alpha.19
+   */
+  export interface ConfigSnapshotChild {
+  /**
+   * Read a relative dot path, with optional fallback.
+   *
+   * @example
+   * ```ts
+   * cfg.child("server").get("host");
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    get(path: string, fallback?: unknown): unknown;
+  /**
+   * Read a relative dot path or throw `VAEL_CONFIG_NOT_FOUND`.
+   *
+   * @example
+   * ```ts
+   * cfg.child("server").require("host");
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    require(path: string): unknown;
+  /**
+   * Whether a relative dot path exists.
+   *
+   * @example
+   * ```ts
+   * cfg.child("server").has("host");
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    has(path: string): boolean;
+  /**
+   * Strict string read.
+   *
+   * @example
+   * ```ts
+   * cfg.child("server").getString("host");
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    getString(path: string): string;
+  /**
+   * Strict number read (safe-range integers and floats).
+   *
+   * @example
+   * ```ts
+   * cfg.child("server").getNumber("port");
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    getNumber(path: string): number;
+  /**
+   * Strict bigint read for integer values, exact at any magnitude.
+   *
+   * @example
+   * ```ts
+   * cfg.child("server").getBigInt("port");
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    getBigInt(path: string): bigint;
+  /**
+   * Strict boolean read.
+   *
+   * @example
+   * ```ts
+   * cfg.child("server").getBoolean("enabled");
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    getBoolean(path: string): boolean;
+  /**
+   * Alias of `getBoolean`.
+   *
+   * @example
+   * ```ts
+   * cfg.child("server").getBool("enabled");
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    getBool(path: string): boolean;
+  /**
+   * Read a relative path as a branded `SecretValue`.
+   *
+   * @example
+   * ```ts
+   * cfg.child("server").getSecret("password").expose();
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    getSecret(path: string): SecretValue;
+  /**
+   * Keys under a relative prefix (or this child).
+   *
+   * @example
+   * ```ts
+   * cfg.child("server").keys();
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    keys(prefix?: string): string[];
+  /**
+   * Winning source name for a relative path, when present.
+   *
+   * @example
+   * ```ts
+   * cfg.child("server").origin("host");
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    origin(path: string): string | undefined;
+  /**
+   * Provenance for a relative path.
+   *
+   * @example
+   * ```ts
+   * cfg.child("server").explain("host").origin;
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    explain(path: string): KeyExplanation;
+  /**
+   * Deeper prefixed view.
+   *
+   * @example
+   * ```ts
+   * cfg.child("server").child("tls").getString("cert");
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    child(path: string): ConfigSnapshotChild;
+  /**
+   * Redacted plain object for this subtree.
+   *
+   * @example
+   * ```ts
+   * cfg.child("server").toObject();
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    toObject(): Record<string, unknown>;
+  /**
+   * Redacted JSON-safe subtree (same as `toObject()`).
+   *
+   * @example
+   * ```ts
+   * JSON.stringify(cfg.child("server").toJSON());
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    toJSON(): Record<string, unknown>;
+  /**
+   * Validate this subtree with a Standard Schema v1 schema.
+   *
+   * @example
+   * ```ts
+   * cfg.child("server").validate(schema);
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    validate<T>(schema: StandardSchemaV1<unknown, T> | ((value: Record<string, unknown>) => T)): T;
   }
 
   /**
@@ -496,6 +691,34 @@ declare module "vael:config" {
      */
     explain(path: string): KeyExplanation;
     /**
+     * Prefixed view of a subtree; all reads delegate with the prefix.
+     *
+     * @example
+     * ```ts
+     * import { loadConfigSync, mapSource } from "vael:config";
+     * const cfg = loadConfigSync({ sources: [mapSource({ server: { host: "localhost" } })] });
+     * console.log(cfg.child("server").getString("host"));
+     * ```
+     *
+     * @since 0.0.0-alpha.19
+     */
+    child(prefix: string): ConfigSnapshotChild;
+    /**
+     * Winning source name for a dot path in the merged tree, or
+     * `undefined` when the path does not exist (including when an
+     * ancestor replacement shadows it).
+     *
+     * @example
+     * ```ts
+     * import { loadConfigSync, mapSource } from "vael:config";
+     * const cfg = loadConfigSync({ sources: [mapSource({ a: 1 }, { name: "base" })] });
+     * console.log(cfg.origin("a"));
+     * ```
+     *
+     * @since 0.0.0-alpha.19
+     */
+    origin(path: string): string | undefined;
+    /**
      * Validate this snapshot with a Standard Schema v1 schema (or a
      * plain validator function), returning the validated value.
      *
@@ -645,4 +868,186 @@ declare module "vael:config" {
    * @since 0.0.0-alpha.19
    */
   export function loadConfigSync(options: LoadConfigOptions | readonly ConfigSource[]): ConfigSnapshot;
+  /**
+   * Fluent builder for layered configuration loads.
+   *
+   * @example
+   * ```ts
+   * import { createBuilder } from "vael:config";
+   * const cfg = createBuilder()
+   *   .addMap({ server: { port: 8080 } }, { name: "base" })
+   *   .loadSync();
+   * console.log(cfg.require("server.port"));
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+  export class ConfigBuilder {
+  /**
+   * Add an already-built source descriptor or custom provider.
+   *
+   * @example
+   * ```ts
+   * createBuilder().add(mapSource({ a: 1 }));
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    add(source: ConfigSource): this;
+  /**
+   * Add an in-memory map source.
+   *
+   * @example
+   * ```ts
+   * createBuilder().addMap({ a: 1 });
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    addMap(data: Record<string, unknown>, opts?: MapSourceOptions): this;
+  /**
+   * Add an environment source.
+   *
+   * @example
+   * ```ts
+   * createBuilder().addEnv({ prefix: "APP_" });
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    addEnv(opts?: EnvSourceOptions): this;
+  /**
+   * Add a dotenv file source.
+   *
+   * @example
+   * ```ts
+   * createBuilder().addDotenv({ path: ".env" });
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    addDotenv(opts: DotenvSourceOptions): this;
+  /**
+   * Add a JSON file source.
+   *
+   * @example
+   * ```ts
+   * createBuilder().addJson({ path: "config.json" });
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    addJson(opts: FileSourceOptions | string): this;
+  /**
+   * Add a JSONC file source.
+   *
+   * @example
+   * ```ts
+   * createBuilder().addJsonc({ path: "config.jsonc" });
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    addJsonc(opts: FileSourceOptions | string): this;
+  /**
+   * Add a TOML file source.
+   *
+   * @example
+   * ```ts
+   * createBuilder().addToml({ path: "config.toml" });
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    addToml(opts: FileSourceOptions | string): this;
+  /**
+   * Add a YAML file source.
+   *
+   * @example
+   * ```ts
+   * createBuilder().addYaml({ path: "config.yaml" });
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    addYaml(opts: FileSourceOptions | string): this;
+  /**
+   * Add a custom provider (validated via `defineProvider`).
+   *
+   * @example
+   * ```ts
+   * createBuilder().addProvider({ name: "p", loadSync: () => ({}) });
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    addProvider(spec: ConfigProvider): this;
+  /**
+   * Set global secret dot paths (or `prefix.*` patterns).
+   *
+   * @example
+   * ```ts
+   * createBuilder().secretPaths(["password"]);
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    secretPaths(paths: readonly string[]): this;
+  /**
+   * Set a Standard Schema v1 (or function) validator applied on load.
+   *
+   * @example
+   * ```ts
+   * createBuilder().schema(mySchema);
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    schema(schema: StandardSchemaV1<unknown, unknown> | ((value: Record<string, unknown>) => unknown)): this;
+  /**
+   * Set the default per-source byte ceiling for file sources.
+   *
+   * @example
+   * ```ts
+   * createBuilder().maxBytes(1024 * 1024);
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    maxBytes(n: number): this;
+  /**
+   * Asynchronously load the configured sources.
+   *
+   * @example
+   * ```ts
+   * await createBuilder().addMap({ a: 1 }).load();
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    load(): Promise<ConfigSnapshot>;
+  /**
+   * Synchronously load the configured sources.
+   *
+   * @example
+   * ```ts
+   * createBuilder().addMap({ a: 1 }).loadSync();
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+    loadSync(): ConfigSnapshot;
+  }
+  /**
+   * Create a new `ConfigBuilder`.
+   *
+   * @example
+   * ```ts
+   * import { createBuilder } from "vael:config";
+   * console.log(typeof createBuilder().loadSync);
+   * ```
+   *
+   * @since 0.0.0-alpha.19
+   */
+  export function createBuilder(): ConfigBuilder;
 }

@@ -8,7 +8,18 @@ use vaeljs_std::config::{enabled_providers, load_from_json};
 fn map_merge_and_explain_layers() {
     let req = r#"{"sources":[{"kind":"map","name":"a","data":{"x":1}},{"kind":"map","name":"b","data":{"x":2}}]}"#;
     let out = load_from_json(req).expect("loads");
-    assert_eq!(out["value"]["x"], serde_json::json!(2));
+    // Structured-node wire protocol: the root is a map node whose value is
+    // [key, node] pairs; integers are exact decimal strings.
+    assert_eq!(out["value"]["kind"], "map");
+    let x = out["value"]["value"]
+        .as_array()
+        .expect("map entries")
+        .iter()
+        .find(|pair| pair[0] == "x")
+        .expect("x entry");
+    assert_eq!(x[1]["kind"], "int");
+    assert_eq!(x[1]["value"], "2");
+    assert_eq!(x[1]["origin"], "b");
     assert_eq!(out["layers"][1]["name"], "b");
 }
 

@@ -1,24 +1,131 @@
 //! Native `vael:config` / `vael:config/keepass` bindings for QuickJS.
 //!
 //! The shared JS facade (in `vaeljs-std`) resolves custom JS providers and
-//! passes one JSON descriptor string to the native load host function; all
+//! passes one JSON descriptor string to the native load host functions; all
 //! loading lives in [`vaeljs_std::config`] (zero Tokio).
+//!
+//! Isolation: each host call captures a
+//! [`vaeljs_std::config::ConfigRuntime`] from the QuickJS context — the
+//! per-runtime environment store snapshot when this is a worker or a
+//! virtual-fs runtime, and the virtual-fs contents when virtual-fs is
+//! active. Isolated ports are authoritative: env/dotenv interpolation
+//! never falls back to the host process, and file sources never bypass
+//! the virtual filesystem into host paths.
+//!
+//! The async host dispatches native loading onto the `HostReactor`
+//! worker pool (zero Tokio); when host workers are unavailable
+//! (virtual-fs mode, wasm32) it resolves immediately with the
+//! synchronously computed envelope.
 
-use rquickjs::{Array, Ctx, Function, Object, Result, Value, function::Rest, module::ModuleDef};
+#[cfg(feature = "virtual-fs")]
+use std::sync::Arc;
+
+use rquickjs::{
+    Array, Ctx, Function, Object, Promise, Result, String as JsString, Value, function::Rest,
+    module::ModuleDef,
+};
 
 use crate::native::{define_own_prop, freeze_native, new_null_proto_object};
 
 /// Canonical specifier for `vael:config`.
 pub(super) const SPECIFIER: &str = vaeljs_std::config::SPECIFIER;
 /// Canonical specifier for `vael:config/keepass`.
+#[cfg(all(
+    feature = "vael-config",
+    feature = "config-keepass",
+    not(target_arch = "wasm32")
+))]
 pub(super) const KEEPASS_SPECIFIER: &str = vaeljs_std::config::KEEPASS_SPECIFIER;
 
-fn host_load<'js>(_ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<String> {
+/// Captures the runtime isolation ports from the QuickJS context.
+fn capture_runtime(ctx: &Ctx<'_>) -> vaeljs_std::config::ConfigRuntime {
+    #[allow(unused_mut, reason = "ports are feature-gated")]
+    let mut runtime = vaeljs_std::config::ConfigRuntime::process();
+    let Some(state) = ctx.userdata::<crate::vael::VaelState>() else {
+        return runtime;
+    };
+    let isolated_env = state.is_worker || state.in_virtual_fs;
+    #[cfg(any(
+        feature = "vael-env",
+        feature = "node-compat",
+        feature = "vael-ansi",
+        feature = "vael-fmt"
+    ))]
+    if isolated_env {
+        runtime.env = Some(state.env_store.borrow().entries_snapshot());
+    }
+    let _ = isolated_env;
+    #[cfg(feature = "virtual-fs")]
+    if let Some(vfs) = &state.virtual_fs {
+        let snapshot = vfs.borrow().snapshot();
+        runtime.files = Some(Arc::new(snapshot));
+    }
+    runtime
+}
+
+fn host_load<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<String> {
     let Some(input) = args.0.first().and_then(|v| v.as_string()) else {
         return Ok("{\"ok\":false,\"code\":\"VAEL_CONFIG_INVALID_OPTION\",\"message\":\"config load input must be a string\"}".to_owned());
     };
     let text = input.to_string()?;
-    Ok(vaeljs_std::config::load_envelope(&text))
+    let runtime = capture_runtime(&ctx);
+    Ok(vaeljs_std::config::load_envelope_with_runtime(
+        &text, &runtime,
+    ))
+}
+
+fn host_load_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    let Some(input) = args.0.first().and_then(|v| v.as_string()) else {
+        let (promise, resolve, _reject) = Promise::new(&ctx)?;
+        let msg = JsString::from_str(
+            ctx.clone(),
+            "{\"ok\":false,\"code\":\"VAEL_CONFIG_INVALID_OPTION\",\"message\":\"config load input must be a string\"}",
+        )?
+        .into_value();
+        resolve.call::<_, ()>((msg,))?;
+        return Ok(promise.into_value());
+    };
+    let text = input.to_string()?;
+    let runtime = capture_runtime(&ctx);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let out = vaeljs_std::config::load_envelope_with_runtime(&text, &runtime);
+        let (promise, resolve, _reject) = Promise::new(&ctx)?;
+        resolve.call::<_, ()>((JsString::from_str(ctx.clone(), &out)?.into_value(),))?;
+        return Ok(promise.into_value());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let state = ctx
+            .userdata::<crate::vael::VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        let mut reactor = state.reactor.borrow_mut();
+        let completions = reactor.completions_handle();
+        let (op_id, promise) = reactor.create_promise(&ctx, false, None)?;
+        let job_text = text.clone();
+        let job_runtime = runtime.clone();
+        let job = Box::new(move || {
+            let serialized =
+                vaeljs_std::config::load_envelope_with_runtime(&job_text, &job_runtime);
+            completions.push_resolve(
+                op_id,
+                Box::new(move |ctx| {
+                    let s = JsString::from_str(ctx.clone(), &serialized)?.into_value();
+                    Ok(crate::reactor::JsOutcome::Resolve(s))
+                }),
+            );
+        });
+        if reactor.spawn_worker(job).is_err() {
+            // Host workers unavailable (e.g. virtual-fs mode): compute
+            // synchronously and resolve the promise immediately.
+            let _ = reactor.cancel_op(op_id);
+            let out = vaeljs_std::config::load_envelope_with_runtime(&text, &runtime);
+            let (p2, resolve, _reject) = Promise::new(&ctx)?;
+            resolve.call::<_, ()>((JsString::from_str(ctx.clone(), &out)?.into_value(),))?;
+            return Ok(p2.into_value());
+        }
+        Ok(promise.into_value())
+    }
 }
 
 fn host_providers<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
@@ -34,6 +141,18 @@ fn eval_factory<'js>(ctx: &Ctx<'js>, source: &str) -> Result<Function<'js>> {
     ctx.eval(wrapped.as_str())
 }
 
+/// Defines the bootstrap-captured bound intrinsics on a host bag.
+fn define_intrinsics<'js>(ctx: &Ctx<'js>, host: &Object<'js>) -> Result<()> {
+    if let Ok(bag) = super::vael::captured_boot_intrinsics(ctx) {
+        for name in ["weakMapGet", "weakMapSet", "weakMapHas", "weakMapDelete"] {
+            if let Ok(v) = bag.get::<_, Value<'js>>(name) {
+                define_own_prop(ctx, host, name, v)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Creates the frozen public registry object for `vael:config`.
 pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let factory = eval_factory(ctx, vaeljs_std::config::JS_FACADE)?;
@@ -43,6 +162,18 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         &host,
         "loadNative",
         Function::new(ctx.clone(), host_load)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "loadNativeAsync",
+        Function::new(ctx.clone(), host_load_async)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "isProxy",
+        Function::new(ctx.clone(), |v: Value<'_>| v.is_proxy())?,
     )?;
     define_own_prop(
         ctx,
@@ -68,6 +199,7 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         "objectFreeze",
         super::vael::captured_object_freeze(ctx)?,
     )?;
+    define_intrinsics(ctx, &host)?;
     let globals = ctx.globals();
     if let Ok(weak_map) = globals.get::<_, Value<'js>>("WeakMap") {
         define_own_prop(ctx, &host, "WeakMap", weak_map)?;
@@ -92,6 +224,11 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
 }
 
 /// Creates the frozen public registry object for `vael:config/keepass`.
+#[cfg(all(
+    feature = "vael-config",
+    feature = "config-keepass",
+    not(target_arch = "wasm32")
+))]
 pub(super) fn keepass_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let factory = eval_factory(ctx, vaeljs_std::config::JS_KEEPASS_FACADE)?;
     let host = new_null_proto_object(ctx)?;
@@ -101,6 +238,16 @@ pub(super) fn keepass_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         "objectFreeze",
         super::vael::captured_object_freeze(ctx)?,
     )?;
+    define_own_prop(
+        ctx,
+        &host,
+        "isProxy",
+        Function::new(ctx.clone(), |v: Value<'_>| v.is_proxy())?,
+    )?;
+    define_intrinsics(ctx, &host)?;
+    if let Ok(weak_map) = ctx.globals().get::<_, Value<'js>>("WeakMap") {
+        define_own_prop(ctx, &host, "WeakMap", weak_map)?;
+    }
     freeze_native(ctx, &host)?;
     let module: Object<'js> = factory.call((host,))?;
     freeze_native(ctx, &module)?;
@@ -123,8 +270,18 @@ impl ModuleDef for ConfigModule {
 }
 
 /// Native QuickJS module served for `vael:config/keepass`.
+#[cfg(all(
+    feature = "vael-config",
+    feature = "config-keepass",
+    not(target_arch = "wasm32")
+))]
 pub(super) struct ConfigKeepassModule;
 
+#[cfg(all(
+    feature = "vael-config",
+    feature = "config-keepass",
+    not(target_arch = "wasm32")
+))]
 impl ModuleDef for ConfigKeepassModule {
     fn declare(declarations: &rquickjs::module::Declarations<'_>) -> Result<()> {
         for name in vaeljs_std::config::KEEPASS_EXPORTS {

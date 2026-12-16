@@ -5,6 +5,8 @@ import { platform } from "vael:os";
 import {
   ConfigError,
   ConfigSnapshot,
+  ConfigBuilder,
+  createBuilder,
   SecretValue,
   loadConfig,
   loadConfigSync,
@@ -224,5 +226,162 @@ test("vael:config/keepass roundtrip via vael:keepass-created vault", () => {
     assert.strictEquals(cfg.toObject().database.primary, "[REDACTED]");
     assert.ok(!JSON.stringify(cfg.explain("database.primary")).includes("s3cr3t"));
     throwsCode(() => cfg.getString("database.primary"), "VAEL_CONFIG_TYPE_ERROR");
+  });
+});
+
+test("secret arrays of objects are redacted before descending", () => {
+  const cfg = loadConfigSync({ sources: [
+    mapSource({ tokens: [{ password: "TOPSECRET" }] }, { name: "m", secretPaths: ["tokens"] }),
+  ]});
+  assert.strictEquals(cfg.toObject().tokens, "[REDACTED]");
+  assert.ok(!JSON.stringify(cfg.toJSON()).includes("TOPSECRET"), "toJSON must not leak secret array elements");
+  assert.ok(!JSON.stringify(cfg.explain("tokens")).includes("TOPSECRET"), "explain must not leak secret array elements");
+  // get() materializes secret leaves as SecretValue, never plaintext.
+  const got = cfg.get("tokens");
+  assert.strictEquals(got[0].password instanceof SecretValue, true);
+  assert.strictEquals(got[0].password.expose(), "TOPSECRET");
+  assert.ok(!JSON.stringify(cfg.get("tokens")).includes("TOPSECRET"), "get() must not serialize secret array elements in plaintext");
+  throwsCode(() => cfg.getString("tokens"), "VAEL_CONFIG_TYPE_ERROR");
+});
+
+test("wire protocol tags cannot collide with ordinary data keys", () => {
+  const cfg = loadConfigSync({ sources: [
+    mapSource({ "$vael_datetime": "not-a-date", "$vael_i128": "not-an-int", nested: { "$vael_secret": true } }, { name: "m" }),
+  ]});
+  assert.strictEquals(cfg.getString("$vael_datetime"), "not-a-date");
+  assert.strictEquals(cfg.getString("$vael_i128"), "not-an-int");
+  assert.strictEquals(cfg.getBoolean("nested.$vael_secret"), true);
+  assert.strictEquals(cfg.toObject()["$vael_datetime"], "not-a-date");
+  // Literal dotted keys stay one segment end-to-end.
+  const dotted = loadConfigSync({ sources: [
+    mapSource({ "a.b": "flat", a: { b: "nested" } }, { name: "m" }),
+  ]});
+  assert.strictEquals(dotted.toObject()["a.b"], "flat");
+  assert.strictEquals(dotted.getString("a.b"), "nested");
+});
+
+test("bigint roundtrip and getNumber safe-range rejection", () => {
+  const cfg = loadConfigSync({ sources: [
+    mapSource({ big: 9007199254740993n, small: 42n, neg: -9007199254740993n }, { name: "m" }),
+  ]});
+  assert.strictEquals(cfg.getBigInt("big"), 9007199254740993n);
+  assert.strictEquals(cfg.getBigInt("neg"), -9007199254740993n);
+  assert.strictEquals(cfg.getNumber("small"), 42);
+  throwsCode(() => cfg.getNumber("big"), "VAEL_CONFIG_TYPE_ERROR");
+  throwsCode(() => cfg.getNumber("neg"), "VAEL_CONFIG_TYPE_ERROR");
+  assert.strictEquals(cfg.toObject().big, 9007199254740993n);
+});
+
+test("explain resolves shadowed paths against the merged tree", () => {
+  const shadowed = loadConfigSync({ sources: [
+    mapSource({ a: { b: "old" } }, { name: "low" }),
+    mapSource({ a: 3 }, { name: "high" }),
+  ]});
+  const ex = shadowed.explain("a.b");
+  assert.strictEquals(ex.exists, false);
+  assert.strictEquals(ex.origin, undefined);
+  assert.ok(ex.layers.every((l) => l.active === false), "shadowed path must have no active layer");
+  const reversed = loadConfigSync({ sources: [
+    mapSource({ a: 3 }, { name: "low" }),
+    mapSource({ a: { b: "new" } }, { name: "high" }),
+  ]});
+  const ex2 = reversed.explain("a.b");
+  assert.strictEquals(ex2.exists, true);
+  assert.strictEquals(ex2.origin, "high");
+  assert.strictEquals(ex2.layers.find((l) => l.source === "high").active, true);
+  assert.strictEquals(reversed.origin("a.b"), "high");
+  assert.strictEquals(shadowed.origin("a.b"), undefined);
+});
+
+test("strict option validation fails closed", () => {
+  throwsCode(() => mapSource({ x: 1 }, { secret: "false" }), "VAEL_CONFIG_INVALID_OPTION");
+  throwsCode(() => mapSource({ x: 1 }, { secretPaths: "pw" }), "VAEL_CONFIG_INVALID_OPTION");
+  throwsCode(() => mapSource({ x: 1 }, { secretPaths: [""] }), "VAEL_CONFIG_INVALID_OPTION");
+  throwsCode(() => mapSource({ x: 1 }, { secretPaths: [42] }), "VAEL_CONFIG_INVALID_OPTION");
+  throwsCode(() => envSource({ allow: "A" }), "VAEL_CONFIG_INVALID_OPTION");
+  throwsCode(() => loadConfigSync({ sources: [{ kind: "map", name: "raw", secret: "false", data: { x: 1 } }] }), "VAEL_CONFIG_INVALID_OPTION");
+  // allow: [] denies every environment variable (distinguished from omitted).
+  const denied = loadConfigSync({ sources: [envSource({ name: "e", vars: { A: "1" }, allow: [] })] });
+  assert.strictEquals(denied.has("A"), false);
+  // Proxy option objects are rejected without running traps-as-validation.
+  throwsCode(() => mapSource({ x: 1 }, new Proxy({}, {})), "VAEL_CONFIG_INVALID_OPTION");
+});
+
+test("dotenv interpolation flags are honored or rejected, never ignored", () => {
+  withTempDir((dir) => {
+    const p = join(dir, "app.env");
+    fs.writeTextFileSync(p, "BASE=hello\nDERIVED=${BASE}-world\n");
+    const plain = loadConfigSync({ sources: [dotenvSource({ name: "d", path: p, noInterpolate: true })] });
+    assert.strictEquals(plain.getString("DERIVED"), "${BASE}-world");
+    const interp = loadConfigSync({ sources: [dotenvSource({ name: "d2", path: p })] });
+    assert.strictEquals(interp.getString("DERIVED"), "hello-world");
+    throwsCode(() => dotenvSource({ path: p, interpolate: true, noInterpolate: true }), "VAEL_CONFIG_INVALID_OPTION");
+    throwsCode(() => dotenvSource({ path: p, interpolate: "false" }), "VAEL_CONFIG_INVALID_OPTION");
+  });
+});
+
+test("loadConfigSync never invokes async providers", () => {
+  let calls = 0;
+  const asyncOnly = { name: "async-only", load: async () => { calls += 1; return { a: 1 }; } };
+  throwsCode(() => loadConfigSync({ sources: [asyncOnly] }), "VAEL_CONFIG_ASYNC_PROVIDER");
+  assert.strictEquals(calls, 0);
+});
+
+test("echoing Standard Schema validator cannot leak secrets in issues", () => {
+  const cfg = loadConfigSync({ sources: [
+    mapSource({ pw: "TOPSECRET", port: 1 }, { name: "m", secretPaths: ["pw"] }),
+  ]});
+  const schema = {
+    "~standard": {
+      version: 1, vendor: "test",
+      validate(value) {
+        return { issues: [{ message: `pw is ${value.pw && value.pw.expose ? value.pw.expose() : value.pw}`, path: ["pw"] }] };
+      },
+    },
+  };
+  let err;
+  try { cfg.validate(schema); } catch (e) { err = e; }
+  assert.ok(err instanceof ConfigError);
+  assert.ok(!JSON.stringify(err.issues).includes("TOPSECRET"), "validator issue must be sanitized");
+  // Function validators throwing ConfigError see messages scrubbed too.
+  let err2;
+  try {
+    cfg.validate(() => { throw new ConfigError("VAEL_CONFIG_VALIDATION_ERROR", "bad pw TOPSECRET"); });
+  } catch (e) { err2 = e; }
+  assert.ok(err2 instanceof ConfigError);
+  assert.ok(!String(err2.message).includes("TOPSECRET"), "function validator message must be scrubbed");
+});
+
+test("ConfigBuilder, child(), and origin() ergonomie surface", async () => {
+  const cfg = createBuilder()
+    .addMap({ server: { host: "localhost", port: 8080 } }, { name: "base" })
+    .addEnv({ name: "env", vars: { APP_MODE: "prod" } })
+    .addProvider({ name: "extra", loadSync: () => ({ extra: true }) })
+    .loadSync();
+  assert.strictEquals(cfg.getString("server.host"), "localhost");
+  assert.strictEquals(cfg.child("server").getString("host"), "localhost");
+  assert.strictEquals(cfg.child("server").getNumber("port"), 8080);
+  assert.strictEquals(cfg.origin("server.host"), "base");
+  const asyncCfg = await createBuilder().addMap({ n: 5 }, { name: "m" }).load();
+  assert.strictEquals(asyncCfg.getNumber("n"), 5);
+  assert.ok(Object.isFrozen(ConfigBuilder.prototype), "builder prototype frozen");
+  assert.ok(Object.isFrozen(ConfigSnapshot.prototype), "snapshot prototype frozen");
+});
+
+test("dangerous keys rejected from JSON file sources too", () => {
+  withTempDir((dir) => {
+    const p = join(dir, "evil.json");
+    fs.writeTextFileSync(p, '{"__proto__": {"polluted": true}}');
+    throwsCode(() => loadConfigSync({ sources: [jsonSource({ name: "j", path: p })] }), "VAEL_CONFIG_PARSE_ERROR");
+    assert.strictEquals({}.polluted, undefined);
+  });
+});
+
+test("keepass descriptor never exposes credentials", () => {
+  withTempDir((dir) => {
+    const src = keepassSource({ name: "vault", path: join(dir, "v.kdbx"), password: "master-hunter2" });
+    assert.ok(!("password" in src), "password must not be an own property");
+    assert.ok(!JSON.stringify(src).includes("master-hunter2"), "JSON.stringify must not leak password");
+    assert.ok(!String(src).includes("master-hunter2"));
   });
 });

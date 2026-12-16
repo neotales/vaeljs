@@ -63,9 +63,17 @@ declare module "vael:config/keepass" {
     readonly secretPaths?: readonly string[];
     /** Defaults to `true`: KeePass entries are always secret. @since 0.0.0-alpha.19 */
     readonly secret?: boolean;
+    /** Per-source byte ceiling for the vault and keyfile (default 4 MiB, max 16 MiB). @since 0.0.0-alpha.19 */
+    readonly maxBytes?: number;
   }
 
-  /** Descriptor returned by `keepassSource`. @since 0.0.0-alpha.19 */
+  /**
+   * Descriptor returned by `keepassSource`. Credentials are stored in an
+   * opaque WeakMap handle and never appear as properties of this object,
+   * so serializing or logging the descriptor cannot expose them.
+   *
+   * @since 0.0.0-alpha.19
+   */
   export interface KeepassSourceDescriptor {
     readonly kind: "keepass";
     readonly name: string;

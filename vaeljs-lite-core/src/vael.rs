@@ -113,7 +113,11 @@ pub(super) struct VaelState {
     #[cfg(feature = "vael-config")]
     pub(super) config: RefCell<Option<Persistent<Object<'static>>>>,
     /// The frozen public `vael:config/keepass` object, when selected.
-    #[cfg(feature = "vael-config")]
+    #[cfg(all(
+        feature = "vael-config",
+        feature = "config-keepass",
+        not(target_arch = "wasm32")
+    ))]
     pub(super) config_keepass: RefCell<Option<Persistent<Object<'static>>>>,
     /// The frozen public `vael:env` object, when the feature is selected.
     #[cfg(feature = "vael-env")]
@@ -760,7 +764,11 @@ pub(super) fn install<'js>(
         dotenv: RefCell::new(None),
         #[cfg(feature = "vael-config")]
         config: RefCell::new(None),
-        #[cfg(feature = "vael-config")]
+        #[cfg(all(
+            feature = "vael-config",
+            feature = "config-keepass",
+            not(target_arch = "wasm32")
+        ))]
         config_keepass: RefCell::new(None),
         #[cfg(feature = "vael-env")]
         env: RefCell::new(None),
@@ -1150,6 +1158,38 @@ impl SharedEnvStore {
 
     #[cfg(feature = "node-compat")]
     pub(super) fn process_entries(&self) -> Vec<(String, String)> {
+        let mut entries: Vec<(String, String)> = {
+            #[cfg(feature = "vael-env")]
+            {
+                self.memory
+                    .entries()
+                    .iter()
+                    .chain(self.extra.iter())
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            }
+            #[cfg(not(feature = "vael-env"))]
+            {
+                self.vars
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            }
+        };
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        entries
+    }
+
+    /// Full snapshot of the store as owned pairs, for consumers (e.g.
+    /// `vael:config`) that need the isolated environment.
+    #[cfg_attr(
+        not(any(
+            feature = "vael-config",
+            all(feature = "vael-env", feature = "node-compat")
+        )),
+        allow(dead_code)
+    )]
+    pub(super) fn entries_snapshot(&self) -> Vec<(String, String)> {
         let mut entries: Vec<(String, String)> = {
             #[cfg(feature = "vael-env")]
             {
@@ -2266,7 +2306,11 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         let obj = get_or_init_obj(ctx, |s| &s.config, super::config::object)?;
         return Ok(Some(obj.into_value()));
     }
-    #[cfg(feature = "vael-config")]
+    #[cfg(all(
+        feature = "vael-config",
+        feature = "config-keepass",
+        not(target_arch = "wasm32")
+    ))]
     if name == super::config::KEEPASS_SPECIFIER {
         let obj = get_or_init_obj(ctx, |s| &s.config_keepass, super::config::keepass_object)?;
         return Ok(Some(obj.into_value()));
@@ -2847,10 +2891,13 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
         specs.push(vaeljs_builtins::db::MIGRATE_SPECIFIER);
     }
     #[cfg(feature = "vael-config")]
-    {
-        specs.push(super::config::SPECIFIER);
-        specs.push(super::config::KEEPASS_SPECIFIER);
-    }
+    specs.push(super::config::SPECIFIER);
+    #[cfg(all(
+        feature = "vael-config",
+        feature = "config-keepass",
+        not(target_arch = "wasm32")
+    ))]
+    specs.push(super::config::KEEPASS_SPECIFIER);
     #[cfg(feature = "vael-dotenv")]
     specs.push(super::dotenv::SPECIFIER);
     #[cfg(feature = "vael-env")]
