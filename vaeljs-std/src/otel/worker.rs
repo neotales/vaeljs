@@ -1728,6 +1728,29 @@ impl Worker {
         state.reserved_items = state.reserved_items.saturating_sub(item_total);
         state.reserved_bytes = state.reserved_bytes.saturating_sub(reserved_bytes);
         state.settled[idx] = state.settled[idx].saturating_add(item_total);
+        let shutdown_expired = state.phase == ExporterState::Closing
+            && state
+                .closing_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline);
+        let mut trigger_abort = false;
+        if shutdown_expired && !state.aborting {
+            let err = OtelError::new(ErrorCode::Timeout, "shutdown timed out");
+            let stats = snapshot_state(&state);
+            for ticket in state.tickets.values_mut() {
+                if ticket.result.is_none() {
+                    ticket.result = Some(Completion {
+                        result: Err(err.clone()),
+                        stats: stats.clone(),
+                    });
+                }
+            }
+            state.aborting = true;
+            if state.abort_error.is_none() {
+                state.abort_error = Some(err);
+            }
+            state.open_collection = None;
+            trigger_abort = true;
+        }
         let aborting = state.aborting;
         match report.result {
             Ok(SendOutcome::Accepted { warnings }) => {
@@ -1761,6 +1784,11 @@ impl Worker {
             // Abort takes precedence over later signal processing.
         }
         maybe_complete_tickets(&mut state);
+        drop(state);
+        if trigger_abort {
+            self.shared.cancel.cancel();
+            self.shared.backoff.notify_all();
+        }
         true
     }
 

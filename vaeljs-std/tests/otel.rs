@@ -1663,8 +1663,8 @@ fn note_drop_latches_and_sampled_out() {
 #[test]
 fn shutdown_timeout_aborts_and_reaps() {
     let (stalled, stall) = ResponseSpec::protobuf_ok().with_stall();
-    let stall = StallGuard(stall);
     let collector = MockCollector::start(vec![stalled]);
+    let stall = StallGuard(stall);
     let table = ExporterTable::new();
     let id = prepare_local(
         &table,
@@ -1700,7 +1700,10 @@ fn shutdown_timeout_aborts_and_reaps() {
         ErrorCode::Timeout
     );
     let stats = wait_for_state(&table, id, ExporterState::Closed, Duration::from_secs(3));
-    assert!(stats.logs.dropped >= 1);
+    assert!(
+        stats.logs.dropped >= 1,
+        "expected dropped >= 1, got {stats:?}"
+    );
     stall.release();
     table.close_all().unwrap();
 }
