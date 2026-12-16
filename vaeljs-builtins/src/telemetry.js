@@ -24,6 +24,18 @@ function installVaelTelemetry(host) {
         return target;
     }
     const hasOwn = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
+    // Boot-captured promise intrinsics for the QuickJS restore-reaction
+    // injection in `__init` below. Capturing them at factory evaluation
+    // (before any user code can run) keeps injection working when guest
+    // code later replaces `Promise.prototype.then`, `promise.then`,
+    // `promise.catch`, or `globalThis.queueMicrotask` with throwing stubs:
+    // subscribing through these captured functions never re-reads a
+    // mutable prototype slot.
+    const bootPromiseThen = Function.prototype.call.bind(Promise.prototype.then);
+    const bootQueueMicrotask = typeof globalThis.queueMicrotask === "function"
+        ? globalThis.queueMicrotask
+        : null;
+    const bootResolvedPromise = Promise.resolve();
     const arrayPush = Function.prototype.call.bind(Array.prototype.push);
     const arraySlice = Function.prototype.call.bind(Array.prototype.slice);
     const arraySplice = Function.prototype.call.bind(Array.prototype.splice);
@@ -225,10 +237,10 @@ function installVaelTelemetry(host) {
                     if (active) anyActive = true;
                 }
                 if (anyActive && quickjsInject && !registry.__vaelInjecting
-                    && promise && typeof promise.then === "function") {
+                    && promise && bootPromiseThen) {
                     registry.__vaelInjecting = true;
                     try {
-                        const derived = promise.then(() => {
+                        const restoreReaction = () => {
                             const prevs = create(null);
                             for (let i = 0; i < subs.length; i += 1) {
                                 try { prevs[i] = subs[i].restore(m[i]); } catch { prevs[i] = undefined; }
@@ -244,13 +256,23 @@ function installVaelTelemetry(host) {
                                     } catch { /* best effort unwind */ }
                                 }
                             };
-                            if (typeof globalThis.queueMicrotask === "function") {
-                                globalThis.queueMicrotask(reset);
+                            if (bootQueueMicrotask) {
+                                bootQueueMicrotask(reset);
                             } else {
-                                Promise.resolve().then(reset);
+                                bootPromiseThen(bootResolvedPromise, reset);
                             }
+                        };
+                        // Mark the restore reaction so the node:async_hooks
+                        // `then` snapshot patch on Lite leaves it unwrapped:
+                        // wrapping it would restore the pre-job ALS context in
+                        // the wrapper's `finally`, clobbering this injection's
+                        // restore before queued user jobs/await resumes run
+                        // (the guarded `reset` microtask above owns unwinding).
+                        defineProperty(restoreReaction, Symbol.for("vael.telemetry.restoreReaction"), {
+                            value: true,
                         });
-                        if (derived && typeof derived.catch === "function") derived.catch(() => {});
+                        const derived = bootPromiseThen(promise, restoreReaction);
+                        if (derived) bootPromiseThen(derived, undefined, () => {});
                     } catch {
                         // Injection is best-effort context propagation.
                     } finally {

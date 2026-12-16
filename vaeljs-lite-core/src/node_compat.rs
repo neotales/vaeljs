@@ -7236,6 +7236,15 @@ pub(super) fn install<'js>(
         // compose across await in either load order. When the multiplexer
         // does not exist yet (ALS loaded first), queue the pair in a pending
         // holder that the telemetry factory drains at install time.
+        //
+        // The multiplexer is only created when a telemetry module is
+        // imported, so on Lite `node:async_hooks` additionally installs its
+        // pre-telemetry `Promise.prototype.then` snapshot fallback (see
+        // `js/async_hooks.js`): the fallback alone covers ALS when
+        // telemetry is absent and when guest code mutates
+        // `Promise.prototype.then`/`constructor`/`Symbol.species`, while
+        // the multiplexer covers native `await` continuations (which the
+        // `then` patch cannot observe) when telemetry is present.
         let _: rquickjs::Result<()> = (|| {
             let define = ctx.eval::<Function<'_>, _>("Object.defineProperty".to_string());
             let _ = define;

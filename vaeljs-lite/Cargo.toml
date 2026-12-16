@@ -132,9 +132,6 @@ vaeljs-lite-core = { workspace = true, default-features = false, features = [
     "vael-strings",
     "vael-test",
     "vael-uuid",
-    "vael-log",
-    "vael-trace",
-    "vael-metrics",
     "typescript",
 ] }
 vaeljs-dts.workspace = true

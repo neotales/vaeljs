@@ -570,7 +570,11 @@ impl WorkerEnvStore {
         }
         #[cfg(not(feature = "vael-env"))]
         {
-            let mut out: Vec<(String, String)> = guard.vars.iter().cloned().collect();
+            let mut out: Vec<(String, String)> = guard
+                .vars
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             out.sort();
             out
         }

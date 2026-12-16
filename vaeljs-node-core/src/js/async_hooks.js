@@ -30,6 +30,14 @@
 
         function wrapCallbackWithContext(fn) {
             if (typeof fn !== "function") return fn;
+            // Telemetry restore reactions must stay unwrapped (see the
+            // `then` patch below): their job is to *set* the ALS context
+            // for already-queued jobs, and the wrapper's finally-restore
+            // of the pre-job context would clobber that before await
+            // resumes run. The registry's guarded reset owns unwinding.
+            try {
+                if (fn[Symbol.for("vael.telemetry.restoreReaction")] === true) return fn;
+            } catch { /* fall through to the normal snapshot wrap */ }
             const snapshot = currentAsyncContext;
             const trigId = currentExecutionAsyncId;
             const execId = nextAsyncResourceId++;
@@ -43,7 +51,18 @@
 
         // Wire native V8 Promise/continuation hook if host provides one; otherwise
         // wrap Promise.prototype.then once so Promise chains preserve context.
-        if (typeof host.asyncContextHook === "function") {
+        // On QuickJS (Lite) BOTH mechanisms are installed: the host hook feeds
+        // the telemetry promise-hook multiplexer, whose restore-reaction
+        // injection is the only thing that can restore context for native
+        // `await` continuations, but that multiplexer only exists once a
+        // telemetry module has been imported and its injection consults
+        // guest-visible `promise.then`/`constructor`/`Symbol.species`. The
+        // `then` snapshot patch below (the pre-telemetry fallback) covers
+        // ALS whenever telemetry is absent and whenever those prototype
+        // slots were mutated after this module loaded, because subscribers
+        // capture the patched `then` (and its boot-time original) here.
+        const hasAsyncContextHook = typeof host.asyncContextHook === "function";
+        if (hasAsyncContextHook) {
             host.asyncContextHook({
                 capture() {
                     return {
@@ -66,7 +85,8 @@
                     return prev;
                 },
             });
-        } else {
+        }
+        if (!hasAsyncContextHook || host.isV8 !== true) {
             const origPromiseThen = Promise.prototype.then;
             objectDefineProperty(Promise.prototype, "then", {
                 configurable: true,
