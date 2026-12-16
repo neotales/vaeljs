@@ -723,7 +723,7 @@ impl ExporterTable {
             }
             slot.shared.clone().expect("checked shared")
         };
-        worker::request_abort(
+        worker::request_cancel(
             &shared,
             OtelError::new(ErrorCode::Closed, "exporter cancelled"),
         );
@@ -771,9 +771,8 @@ impl ExporterTable {
             let ids: Vec<u64> = slots
                 .iter()
                 .filter(|(_, slot)| {
-                    slot.shared.as_ref().is_some_and(|shared| {
-                        matches!(worker::phase(shared), ExporterState::Closed)
-                    }) && slot.owner.as_ref().is_some_and(|owner| owner.is_finished())
+                    slot.shared.as_ref().is_some_and(worker::can_reap)
+                        && slot.owner.as_ref().is_some_and(|owner| owner.is_finished())
                 })
                 .map(|(id, _)| *id)
                 .collect();

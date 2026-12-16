@@ -597,6 +597,20 @@ fn gunzip(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+struct StallGuard(collector::Stall);
+
+impl StallGuard {
+    fn release(&self) {
+        self.0.release();
+    }
+}
+
+impl Drop for StallGuard {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 #[test]
 fn protobuf_gzip_end_to_end_flush_and_shutdown() {
     let collector = MockCollector::start(vec![
@@ -1649,6 +1663,7 @@ fn note_drop_latches_and_sampled_out() {
 #[test]
 fn shutdown_timeout_aborts_and_reaps() {
     let (stalled, stall) = ResponseSpec::protobuf_ok().with_stall();
+    let stall = StallGuard(stall);
     let collector = MockCollector::start(vec![stalled]);
     let table = ExporterTable::new();
     let id = prepare_local(
@@ -1684,10 +1699,41 @@ fn shutdown_timeout_aborts_and_reaps() {
         flush_completion.result.unwrap_err().code(),
         ErrorCode::Timeout
     );
-    stall.release();
     let stats = wait_for_state(&table, id, ExporterState::Closed, Duration::from_secs(3));
     assert!(stats.logs.dropped >= 1);
+    stall.release();
     table.close_all().unwrap();
+}
+
+#[test]
+fn reap_finished_preserves_unconsumed_shutdown_ticket() {
+    let collector = MockCollector::start(vec![]);
+    let table = ExporterTable::new();
+    let id = prepare_local(
+        &table,
+        &collector.endpoint_base(),
+        "http/protobuf",
+        "none",
+        json!({"scheduleDelayMs": 600000}),
+    );
+    let shutdown = table.begin(id, ControlKind::Shutdown, 5000).unwrap();
+    table.seal(shutdown).unwrap();
+    let stats = wait_for_state(&table, id, ExporterState::Closed, Duration::from_secs(3));
+    assert_eq!(stats.logs.dropped, 0);
+    // Let the worker thread finish so an incorrect reaper would remove the
+    // slot while its shutdown ticket is still unconsumed.
+    std::thread::sleep(Duration::from_millis(50));
+    for _ in 0..20 {
+        table.reap_finished();
+        assert!(
+            table.stats(id).is_ok(),
+            "reaper removed slot before shutdown ticket was consumed"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let completion = poll_ready(&table, shutdown);
+    assert_eq!(completion.result, Ok(()));
+    assert!(table.stats(id).is_err());
 }
 
 #[test]

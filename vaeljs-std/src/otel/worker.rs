@@ -111,6 +111,7 @@ pub(crate) struct State {
     open_collection: Option<u64>,
     pub(crate) aborting: bool,
     abort_error: Option<OtelError>,
+    cancelled_by_host: bool,
     closing_deadline: Option<Instant>,
     pending_drops: [u64; 3],
     latches: [Option<Latch>; 3],
@@ -133,6 +134,7 @@ impl State {
             open_collection: None,
             aborting: false,
             abort_error: None,
+            cancelled_by_host: false,
             closing_deadline: None,
             pending_drops: [0; 3],
             latches: [None, None, None],
@@ -248,6 +250,26 @@ pub(crate) fn snapshot_stats(shared: &Arc<Shared>) -> Stats {
 pub(crate) fn phase(shared: &Arc<Shared>) -> ExporterState {
     let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
     state.phase
+}
+
+/// Returns whether a closed exporter slot may be reaped without losing an
+/// unconsumed shutdown ticket. A host-initiated cancellation does not need a
+/// shutdown result, so it may always be reaped once closed.
+pub(crate) fn can_reap(shared: &Arc<Shared>) -> bool {
+    let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    if state.phase != ExporterState::Closed {
+        return false;
+    }
+    if !state.cancelled_by_host
+        && let Some(token) = state.shutdown_ticket
+        && state
+            .tickets
+            .get(&token)
+            .is_some_and(|ticket| !ticket.consumed)
+    {
+        return false;
+    }
+    true
 }
 
 fn record_failure_latched(state: &mut State, signal: Signal, seq: u64, error: OtelError) {
@@ -382,6 +404,19 @@ fn apply_abort_state(state: &mut State, error: OtelError) {
 pub(crate) fn request_abort(shared: &Arc<Shared>, error: OtelError) {
     {
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.aborting {
+            apply_abort_state(&mut state, error);
+        }
+    }
+    shared.cancel.cancel();
+    shared.backoff.notify_all();
+    shared.unpark();
+}
+
+pub(crate) fn request_cancel(shared: &Arc<Shared>, error: OtelError) {
+    {
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.cancelled_by_host = true;
         if !state.aborting {
             apply_abort_state(&mut state, error);
         }
