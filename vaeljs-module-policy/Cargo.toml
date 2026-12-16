@@ -27,9 +27,14 @@ typescript = ["dep:deno_ast", "dep:url"]
 # `swc_ecma_visit` directly instead of enabling deno_ast's `visit` feature
 # (deno_ast 0.54 exact-pins `swc_visit` =2.0.2, matching the locked graph).
 cjs-exports = ["dep:deno_ast", "dep:swc_ecma_visit"]
+# Interactive REPL syntax probe and turn planner. Reuses the locked SWC resolver
+# already present in the deno_ast graph; no new package identities.
+repl = ["typescript", "cjs-exports", "dep:swc_ecma_transforms_base"]
 
 [dependencies]
 deno_ast = { workspace = true, optional = true }
 swc_ecma_visit = { version = "=30.0.0", optional = true }
+# Direct optional pin matching the resolver already locked via deno_ast 0.54.
+swc_ecma_transforms_base = { version = "=51.0.3", optional = true }
 glob = { workspace = true, optional = true }
 url = { workspace = true, optional = true }

@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Added opt-in native `vael:otel` OTLP/HTTP export for logs, traces, and metrics in both `vjs` and `vjs-lite` behind the `vael-otel` Cargo feature (never default, native-only, no new packages or policy exemptions): strict allowlisted config/env resolution with SSRF/loopback policy, protobuf and JSON codecs with gzip/none, bounded retry/queue/worker lifecycle, explicit flush/shutdown/disposal, metric reader/visitor integration, TypeScript declarations and LSP indexing, and real-binary loopback collector E2E tests.
+- Added the first-party interactive REPL shell to both `vjs` and `vjs-lite` (`repl` subcommand, plus bare no-argument entry on a TTY with the legacy non-TTY error preserved). Shared native terminal controller, raw/cooked/batch modes, escape decoder and grapheme-aware line editor, bracketed paste, Tab completion, reverse history search, bounded XDG history (`0600`, lock/merge/atomic replace, `--no-history` / `--history-file` / `VAEL_REPL_HISTORY`), `.help`/`.exit`/`.clear`/`.break`/`.editor`/`.load`/`.save`/`.modules`, source transcript, and Ctrl+C interrupt with realm reset; V8 and Lite consume `Runtime::into_repl()` through the shared `vaeljs-std/repl` controller. Added piped and real Unix `openpty`/Windows ConPTY integration corpora for both binaries plus `repl`-only CI feature and engine-isolation checks.
 
 ## [0.0.0-alpha.20] - 2026-12-16
 

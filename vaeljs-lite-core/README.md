@@ -44,6 +44,8 @@ fn main() -> Result<(), vaeljs_lite_core::Error> {
 }
 ```
 
+**Consume a runtime into an interactive REPL session (`repl` feature).** The opt-in `repl` feature (forwards `typescript` and `timers`, with no implicit `node-compat`, `remote`, `npm`, or `tokio-reactor`) re-exports `ReplSession` and adds `Runtime::into_repl(self) -> Result<ReplSession, Error>`. It consumes a fresh QuickJS runtime, keeps lexical cells, closures, module identities, await, and timers in one owner-thread context, and returns ordinary thrown values as turn dispositions. The same parser turn planner, 256 KiB/4096-line turn bounds, 4,096-module/16 MiB/8,192-name generation limits, and hard-interrupt realm discard apply; only an `InterruptHandle` clone crosses threads and no Tokio or V8 dependency is added.
+
 **Embed host plugins (`HostModule`) and multi-turn sessions with zero Tokio.** Register sync and async Rust ops, capture `JsFunctionHandle` callbacks, wrap native ops in an ESM facade, and invoke exports or callbacks across turns — matching [`vaeljs-core`](../vaeljs-core/README.md) using QuickJS and the zero-Tokio `HostReactor`. See [`../EMBEDDING.md`](../EMBEDDING.md).
 
 ```rust,no_run

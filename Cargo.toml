@@ -234,6 +234,9 @@ tracing = "0.1"
 # `Intl.Segmenter`. MIT OR Apache-2.0, no transitive dependencies, `no_std`
 # compatible, and safe on `wasm32`.
 unicode-segmentation = "1.14.0"
+# Terminal display-cell width for the interactive REPL line editor. Already
+# locked at 0.2.3 via deno_ast; pinned to that reviewed version.
+unicode-width = "0.2.3"
 # Stay on the 0.23 line. `0.24.0-dev.*` is a prerelease, not a compatible bump.
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1.16.0"

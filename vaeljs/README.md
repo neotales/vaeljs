@@ -69,6 +69,14 @@ Put options before `run` or the task name:
 vjs tasks --config vael.json run MODE=prod build --watch
 ```
 
+**Use the interactive REPL shell.** Start `vjs` with no arguments on a terminal or run `vjs repl [options]`. Turns are erasable TypeScript/ES modules in one persisted realm with live lexical cells, static/dynamic imports, top-level await, timers, and the private `vael:fmt`/`vael:ansi` renderer. The shell supports a raw line editor (arrows, Home/End, Ctrl+A/E/B/F/K/U/W/Y/L, Ctrl+Left/Right, grapheme/CJK widths, bracketed paste), Up/Down history and Ctrl+R search, getter-free Tab completion, `.help`/`.exit`/`.clear`/`.break`/`.editor`/`.load`/`.save`/`.modules`, and Ctrl+C cancellation that discards the realm and prints `Interrupted; session reset.`. Piped `repl` is a prompt-free batch session with no disk history; persistent history is plaintext at `$XDG_STATE_HOME/vaeljs/repl_history` and can be disabled with `--no-history` or `VAEL_REPL_HISTORY=""`. `--no-color`, `--history-file`, `--no-node-compat`, `--config`, npm, remote, and `--allow-native` policy follow the normal CLI rules; `vjs repl --help` lists build-specific flags. The reserved `repl` name is a subcommand; use `./repl` or `-- repl` for a file and `app.vts repl` for a script argument.
+
+```sh
+vjs repl --no-config
+vjs repl --help
+printf 'let n = 1; n + 1\n' | vjs repl --no-history
+```
+
 **Run async-first SSH commands and SFTP transfers (`vael:ssh`).** `vjs` provides both async worker-pool methods (`connect`, `conn.exec`, `conn.sftp.*`, `await using`) and `*Sync` counterparts with mandatory `hostKey` or `knownHosts` verification:
 
 ```ts

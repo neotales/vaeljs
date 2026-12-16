@@ -45,6 +45,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+**Drive a native interactive shell (`repl` feature).** `vaeljs_std::repl` generally owns the single-owner-thread terminal controller, raw/cooked/batch modes, line editor and VT decoder, bracketed paste, reverse search, getter-free completion UI, bounded XDG history, `.help`/`.exit`/`.clear`/`.break`/`.editor`/`.load`/`.save`/`.modules`, and source transcript. It uses no JavaScript engine or async runtime; both CLIs pass a fallible session factory. History is plaintext JSONL under `$XDG_STATE_HOME/vaeljs/repl_history` (private directories/files, lock/merge/atomic replace, 1,000 entries/1 MiB), disabled by `--no-history` or `VAEL_REPL_HISTORY=""`. A hard interrupt prints `Interrupted; session reset.` and recreates the realm; batch mode never reads or writes disk history.
+
+```rust
+use std::path::Path;
+use vaeljs_std::os::dirs::{DirEnv, DirPlatform};
+use vaeljs_std::repl::{HistoryChoice, resolve_history_path};
+
+let env = DirEnv::mock(DirPlatform::Linux).with_var("XDG_STATE_HOME", "/state");
+assert_eq!(
+    resolve_history_path(&env, &HistoryChoice::Default, Path::new("/work")),
+    Some("/state/vaeljs/repl_history".into())
+);
+assert_eq!(
+    resolve_history_path(&env, &HistoryChoice::Disabled, Path::new("/work")),
+    None
+);
+```
+
 **Bounded Go `text/template` and Sprig rendering (`template` feature).** Compile once and render with finite source, nesting, output, and iteration limits plus optional HTML auto-escaping or hermetic mode.
 
 ```rust

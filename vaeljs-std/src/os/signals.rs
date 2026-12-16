@@ -1021,7 +1021,9 @@ mod platform {
         if !has_consumer {
             return 0;
         }
-        guard.pending_signals.push(sig);
+        if !guard.pending_signals.contains(&sig) && guard.pending_signals.len() < 64 {
+            guard.pending_signals.push(sig);
+        }
         drop(guard);
         dispatcher.condvar.notify_one();
         1

@@ -56,6 +56,8 @@ assert!(is_path_specifier("./mod.ts"));
 assert!(!is_path_specifier("vael:fs"));
 ```
 
+**Drive engine-neutral interactive REPL turns (`repl` feature).** Enabling `repl` (which implies `typescript` and `cjs-exports` and pins the already-locked SWC resolver) exposes a pure, parser-authoritative completeness probe, AST-aware turn planner and source rewriter, import prologue lowering, lexical completion context, and the synchronous `Session`/`TurnPlanner` port used by both engines. The default build remains dependency-free and `forbid(unsafe_code)`; the feature has no JavaScript engine, I/O, or terminal dependency.
+
 **Define and validate engine-neutral embedder host modules (`host` module, zero dependencies, `wasm32`-compatible).** Both `vaeljs-core` (V8) and `vaeljs-lite-core` (QuickJS) re-export `vaeljs_module_policy::host` (`HostModule`, `HostValue`, `HostBigInt`, `HostError`, `HostCallContext`, `HostMarshalLimits`, `JsFunctionHandle`) so host plugins compile identically against either runtime with zero extra dependencies:
 
 ```rust

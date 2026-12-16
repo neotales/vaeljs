@@ -108,7 +108,16 @@ impl DirEnv {
         matches!(self.source, EnvSource::Host)
     }
 
-    fn var(&self, name: &str) -> Option<String> {
+    /// Reads an environment variable from the live host or mock environment.
+    ///
+    /// Windows lookups are case-insensitive, matching the platform. Host
+    /// lookups return `None` for names whose value is not valid UTF-8.
+    #[must_use]
+    pub fn var(&self, name: &str) -> Option<String> {
+        self.lookup_var(name)
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<String> {
         match &self.source {
             EnvSource::Host => std::env::var(name).ok(),
             EnvSource::Mock(map) => {
@@ -127,7 +136,7 @@ impl DirEnv {
     }
 
     fn abs_var(&self, name: &str) -> Option<PathBuf> {
-        let raw = self.var(name)?;
+        let raw = self.lookup_var(name)?;
         if is_valid_abs_path(self.platform, &raw) {
             Some(PathBuf::from(raw))
         } else {
@@ -298,7 +307,9 @@ pub fn home_dir_with(env: &DirEnv) -> Option<PathBuf> {
             if let Some(profile) = env.abs_var("USERPROFILE") {
                 return Some(profile);
             }
-            if let (Some(drive), Some(path)) = (env.var("HOMEDRIVE"), env.var("HOMEPATH")) {
+            if let (Some(drive), Some(path)) =
+                (env.lookup_var("HOMEDRIVE"), env.lookup_var("HOMEPATH"))
+            {
                 let combined = format!("{drive}{path}");
                 if is_valid_abs_path(DirPlatform::Windows, &combined) {
                     return Some(PathBuf::from(combined));
@@ -592,12 +603,12 @@ pub fn xdg_dirs_with(env: &DirEnv) -> XdgDirs {
 
     let data_dirs = parse_xdg_path_list(
         env.platform,
-        env.var("XDG_DATA_DIRS").as_deref(),
+        env.lookup_var("XDG_DATA_DIRS").as_deref(),
         &["/usr/local/share", "/usr/share"],
     );
     let config_dirs = parse_xdg_path_list(
         env.platform,
-        env.var("XDG_CONFIG_DIRS").as_deref(),
+        env.lookup_var("XDG_CONFIG_DIRS").as_deref(),
         &["/etc/xdg"],
     );
 

@@ -63,6 +63,8 @@ path = []
 # and zero I/O; depends on `error`, `results`, and `concurrency`, with an
 # optional monotonic `nowMs` host hook.
 resilience = ["error", "results", "concurrency"]
+# Private interactive REPL realm helper (no public `vael:repl` module).
+repl = ["fmt", "ansi"]
 # The shared `vael:results` ECMAScript installer, ESM wrapper, and descriptor.
 # Zero engine dependencies and zero I/O; depends on `error` for `Panic`,
 # `UnhandledError`, `CancelledError`, and `isTaggedError`.

@@ -166,6 +166,9 @@ npm = ["dep:vaeljs-npm", "cjs-exports"]
 # Static CommonJS named-export walk. Facade rendering does not need it, so
 # `--no-default-features` still compiles with default-only facades.
 cjs-exports = ["vaeljs-module-policy/cjs-exports"]
+# Interactive REPL session adapter (private realm helper + AST turn planner).
+# Nondefault; no implicit node-compat, remote, npm, or vael-db features.
+repl = ["vaeljs-module-policy/repl", "vaeljs-builtins/repl"]
 # Test-only fault injection for the peer-close reply branch. Never enabled by a
 # normal build; `vaeljs` enables it only for its own dev/test targets.
 test-support = ["vaeljs-remote/test-support", "vaeljs-std/test-support"]

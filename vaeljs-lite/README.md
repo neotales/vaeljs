@@ -52,6 +52,14 @@ Put options before `run` or the task name:
 vjs-lite tasks --config vael.json run MODE=prod build --watch
 ```
 
+**Use the interactive REPL shell.** Start `vjs-lite` with no arguments on a terminal or run `vjs-lite repl [options]`. The shared `vaeljs-std` shell uses the zero-Tokio QuickJS session adapter (`Runtime::into_repl()`), keeping lexical cells, closures, classes, module identities, await, and timers in one realm until `.clear` or a hard interrupt. It provides the raw line editor, bracketed paste, getter-free Tab completion, Up/Down and Ctrl+R history, `.help`/`.exit`/`.clear`/`.break`/`.editor`/`.load`/`.save`/`.modules`, and plaintext bounded history (`--no-history`, `--history-file`, `VAEL_REPL_HISTORY`). Batch mode (`repl` with piped stdin) emits no prompts, writes no disk history, and returns 0 or 1 with sticky turn errors; `vjs-lite repl --help` shows only flags available in the current build. `--no-node-compat` still supports TypeScript stripping, `vael:*` imports, and dot-commands.
+
+```sh
+vjs-lite repl --no-config
+vjs-lite repl --help
+printf 'await Promise.resolve(42)\n' | vjs-lite repl --no-history
+```
+
 **Run async and synchronous SSH commands and SFTP transfers (`vael:ssh`).** `vjs-lite` provides both async (`await connect` / `await conn.exec` / `conn.sftp.*`, `[Symbol.asyncDispose]()`) via the zero-Tokio `HostReactor` and synchronous (`connectSync` / `execSync` / `conn.sftp.*Sync`, `[Symbol.dispose]()`) surfaces with mandatory `hostKey` or `knownHosts` verification:
 
 ```ts

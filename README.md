@@ -12,6 +12,14 @@ By [NeoTales](https://github.com/neotales) and [x0craft](https://github.com/x0cr
 - **Default Web/WinterCG globals & opt-outable `node:*` compatibility:** Native `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, and a WebCrypto subset work without Node compatibility (including on `wasm32`). The default Node-compatibility profile adds 54 `node:*` modules in `vjs` and 54 in `vjs-lite` (52 without Lite's `timers` Cargo feature), extended WebCrypto, Web Streams, `fetch`, timers, and other WinterCG globals. Global `fetch()` permits loopback/private endpoints (unlike SSRF-hardened `vael:fetch`). Node-specific globals (`global`, `process`, `Buffer`, `setImmediate`, `clearImmediate`) are off by default. Enable them with `compat.nodeGlobals` in `vael.jsonc`, `VAELJS_NODE_GLOBALS`, or `--node-globals`; `--no-node-globals` overrides project and environment settings, and `--no-node-compat` disables them.
 - **Go-style frameworkless web apps:** Immutable `(req, ctx) => Response` handlers over `vael:http` `ServeMux`, SQLite via `vael:db`, and XSS-safe `vael:template`.
 
+**Interactive REPL shell:** `vjs repl` and `vjs-lite repl` (or bare `vjs`/`vjs-lite` on a terminal) share the same first-party line editor, bounded history, dot-commands, and private realm helper on both engines. Turns are erasable TypeScript/ES modules in one persisted realm with lexical cells, imports, await, and timers; `.clear` or a hard Ctrl+C discards the realm. Piped `repl` is a prompt-free batch session with no disk history, and `.save` writes a source transcript rather than a state snapshot. History is plaintext at `$XDG_STATE_HOME/vaeljs/repl_history` (`--no-history`, `--history-file <path>`, or `VAEL_REPL_HISTORY=""` opt out).
+
+```sh
+vjs repl
+vjs-lite repl --no-config --no-history
+printf 'const x: number = await Promise.resolve(42);\nx + 1\n' | vjs repl
+```
+
 ## Install
 
 Linux, macOS, and Windows Git Bash, MSYS2, and Cygwin (`install.sh`; HTTPS, TLS 1.2+, SHA-256 checked against `SHA256SUMS.txt` before extract; shell profiles are never modified):

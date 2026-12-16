@@ -248,6 +248,9 @@ pub mod host {
 
 #[cfg(feature = "npm")]
 pub use npm_loader::NpmOptions;
+#[cfg(all(feature = "repl", not(target_arch = "wasm32")))]
+pub use runtime::{Error, LoadedModule, ReplSession, Runtime, RuntimeOptions, TestReport};
+#[cfg(not(all(feature = "repl", not(target_arch = "wasm32"))))]
 pub use runtime::{Error, LoadedModule, Runtime, RuntimeOptions, TestReport};
 
 /// Canonical `node:*` specifiers that resolve on native Lite but are excluded on

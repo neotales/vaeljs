@@ -133,6 +133,12 @@ jobs:
       - name: Clippy vaeljs-std (all features)
         run: cargo clippy --locked -p vaeljs-std --all-features --all-targets -- -D warnings
 
+      - name: Clippy vaeljs-std (repl only)
+        run: cargo clippy --locked -p vaeljs-std --no-default-features --features repl --all-targets -- -D warnings
+
+      - name: Clippy vaeljs-lite-core (repl only)
+        run: cargo clippy --locked -p vaeljs-lite-core --no-default-features --features repl --all-targets -- -D warnings
+
       - name: Clippy vaeljs-sqlite (default features)
         run: cargo clippy --locked -p vaeljs-sqlite --all-targets -- -D warnings
 
@@ -257,6 +263,12 @@ jobs:
       - name: Test vaeljs-core and vaeljs (--no-default-features)
         run: cargo nextest run --locked -p vaeljs-core -p vaeljs --no-default-features
 
+      - name: Test vaeljs-core REPL feature
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked -p vaeljs-core --features repl --lib
+          cargo check --locked -p vaeljs-core --no-default-features --features repl
+
       - name: Execute real Node-API shared objects on Linux
         run: |
           set -euo pipefail
@@ -342,6 +354,7 @@ jobs:
           set -euo pipefail
           cargo nextest run --locked -p vaeljs-builtins --all-features
           cargo nextest run --locked -p vaeljs-builtins --no-default-features
+          cargo nextest run --locked -p vaeljs-builtins --features repl
           cargo test --locked --doc -p vaeljs-builtins --all-features
 
       - name: Test vaeljs-std (all features, no default, doctests, fuzz harnesses, and solo-feature clippy)
@@ -350,8 +363,9 @@ jobs:
           cargo test --locked -p vaeljs-std --all-features
           cargo test --locked -p vaeljs-std --no-default-features
           cargo test --locked -p vaeljs-std --no-default-features --features otel
-          cargo test --locked -p vaeljs-std --features otel,s3 --test fetch --test s3 --test otel
-          for feat in archive crypto exec fetch fs http os ssh template env dotenv win32-pe win32 darwin-plist darwin unix linux freebsd platform-facades html otel; do
+          cargo test --locked -p vaeljs-std --features repl
+          cargo test --locked -p vaeljs-std --features otel,s3,repl --test fetch --test s3 --test otel --test repl_editor --test repl_history
+          for feat in archive crypto exec fetch fs http os ssh template env dotenv win32-pe win32 darwin-plist darwin unix linux freebsd platform-facades html repl otel; do
             cargo clippy --locked -p vaeljs-std --no-default-features --features "${feat}" --all-targets -- -D warnings
           done
 
@@ -371,6 +385,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo nextest run --locked -p vaeljs-module-policy --no-default-features
+          cargo nextest run --locked -p vaeljs-module-policy --features repl
           cargo nextest run --locked -p vaeljs-module-policy --all-features
           cargo test --locked --doc -p vaeljs-module-policy --all-features
 
@@ -464,10 +479,16 @@ jobs:
       - name: Test vaeljs-lite-core (manifest feature)
         run: cargo nextest run --locked -p vaeljs-lite-core --features manifest --test manifest --test embedder_host --test remote_npm
 
+      - name: Test vaeljs-lite-core (repl feature)
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked -p vaeljs-lite-core --features repl --lib
+          cargo check --locked -p vaeljs-lite-core --no-default-features --features repl
+
       - name: Verify vaeljs-lite-core solo-feature clippy
         run: |
           set -euo pipefail
-          for feat in vael-fs node-compat vael-archive vael-os vael-crypto vael-ssh vael-error vael-results vael-concurrency vael-resilience timers vael-env vael-dotenv vael-win32 vael-unix vael-linux vael-darwin vael-freebsd vael-os-facades vael-html vael-win32-pe vael-darwin-plist vael-otel; do
+          for feat in vael-fs node-compat vael-archive vael-os vael-crypto vael-ssh vael-error vael-results vael-concurrency vael-resilience timers vael-env vael-dotenv vael-win32 vael-unix vael-linux vael-darwin vael-freebsd vael-os-facades vael-html vael-win32-pe vael-darwin-plist vael-otel repl; do
             cargo clippy --locked -p vaeljs-lite-core --no-default-features --features "${feat}" --all-targets -- -D warnings
           done
 
@@ -862,6 +883,46 @@ jobs:
               exit 1
             fi
           done
+
+      - name: Verify REPL-only graphs stay isolated
+        run: |
+          set -euo pipefail
+          forbidden="^(tokio|hyper|v8|deno_v8|deno_core|vaeljs-core|vaeljs-napi|vaeljs-lsp|vaeljs-messaging-core|vaeljs-dbapi|tar)(-| v)"
+          quickjs="^(${QUICKJS_PACKAGES}) v"
+          for spec in \
+            "vaeljs-lite|--no-default-features" \
+            "vaeljs-lite-core|--features repl" \
+            "vaeljs-lite-core|--no-default-features --features repl" \
+            "vaeljs-std|--no-default-features --features repl"; do
+            pkg="${spec%%|*}"
+            flags="${spec#*|}"
+            # shellcheck disable=SC2086
+            tree=$(cargo tree --locked -e normal -p "${pkg}" ${flags} --prefix none)
+            if grep -Eq "${forbidden}" <<<"${tree}"; then
+              echo "ERROR: ${pkg} ${flags} normal graph contains a forbidden engine/tokio/hyper crate" >&2
+              grep -E "${forbidden}" <<<"${tree}" >&2
+              exit 1
+            fi
+            if [ "${pkg}" = "vaeljs-std" ] && grep -Eq "${quickjs}" <<<"${tree}"; then
+              echo "ERROR: vaeljs-std REPL graph contains QuickJS" >&2
+              exit 1
+            fi
+            if [ "${pkg}" != "vaeljs-std" ] && grep -Eq '^rquickjs-sys v' <<<"${tree}" && grep -Eq '^vaeljs-quickjs-sys v' <<<"${tree}"; then
+              echo "ERROR: ${pkg} ${flags} mixes stock and forked QuickJS" >&2
+              exit 1
+            fi
+          done
+          minimal_core=$(cargo tree --locked -e normal -p vaeljs-lite-core --no-default-features --prefix none)
+          if grep -Eq '^(vaeljs-std|deno_ast) v' <<<"${minimal_core}"; then
+            echo "ERROR: vaeljs-lite-core --no-default-features unexpectedly reaches std/deno_ast/builtins" >&2
+            grep -E '^(vaeljs-std|deno_ast) v' <<<"${minimal_core}" >&2
+            exit 1
+          fi
+          vaeljs_tree=$(cargo tree --locked -e normal -p vaeljs --prefix none)
+          if grep -Eq '^(${QUICKJS_PACKAGES}) v' <<<"${vaeljs_tree}"; then
+            echo "ERROR: vaeljs REPL CLI graph contains QuickJS" >&2
+            exit 1
+          fi
 
   size-gate:
     name: Size Tracker Gate
