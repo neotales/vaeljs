@@ -32,6 +32,15 @@ fn probe_embedder_slots() {
     unsafe extern "C" {
         fn v8__Context__GetNumberOfEmbedderDataFields(context: *const v8::Context) -> u32;
     }
+    // Deno's V8 runtime may post delayed tasks while bootstrapping. Enter a
+    // current-thread tokio runtime first so the V8 embedder always has runtime
+    // context. `runtime` is declared after the guard, so it drops before the
+    // guard leaves the tokio context.
+    let tokio_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime for v8 probe");
+    let _tokio_guard = tokio_rt.enter();
     let mut runtime = deno_core::JsRuntime::new(Default::default());
     let main = runtime.main_context();
     v8::scope!(let scope, runtime.v8_isolate());

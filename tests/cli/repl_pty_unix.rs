@@ -26,10 +26,15 @@ struct TermiosSnapshot {
     cc: Vec<libc::cc_t>,
 }
 
-fn snapshot_termios(fd: RawFd) -> TermiosSnapshot {
+fn snapshot_termios(fd: RawFd, stage: &str) -> TermiosSnapshot {
     let mut term = unsafe { std::mem::zeroed::<libc::termios>() };
     let result = unsafe { libc::tcgetattr(fd, &mut term) };
-    assert_eq!(result, 0, "tcgetattr failed: {}", std::io::Error::last_os_error());
+    assert_eq!(
+        result,
+        0,
+        "{stage}: tcgetattr failed: {}",
+        std::io::Error::last_os_error()
+    );
     TermiosSnapshot {
         iflag: term.c_iflag,
         oflag: term.c_oflag,
@@ -151,7 +156,7 @@ impl PtySession {
         let master = unsafe { OwnedFd::from_raw_fd(master) };
         let slave = unsafe { OwnedFd::from_raw_fd(slave) };
         set_winsize(master.as_raw_fd(), columns, 24);
-        let original_termios = snapshot_termios(slave.as_raw_fd());
+        let original_termios = snapshot_termios(slave.as_raw_fd(), "original");
         let child_stdin = stdio_from_fd(slave.as_raw_fd());
         let child_stdout = stdio_from_fd(slave.as_raw_fd());
         let child_stderr = stdio_from_fd(slave.as_raw_fd());
@@ -166,10 +171,13 @@ impl PtySession {
         }
         unsafe {
             command.pre_exec(|| {
+                // Detach from the test runner's controlling terminal. Raw mode
+                // disables ISIG and reads 0x03 directly; signals and resize
+                // target the child PID. Omitting TIOCSCTTY keeps the child from
+                // becoming a session leader with a controlling tty, avoiding
+                // macOS XNU vnode_revoke() invalidating the parent's retained
+                // slave fd on child exit.
                 if libc::setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
@@ -293,7 +301,7 @@ impl PtySession {
     }
 
     fn assert_termios_restored(&self) {
-        let after = snapshot_termios(self.slave.as_raw_fd());
+        let after = snapshot_termios(self.slave.as_raw_fd(), "restored");
         if after != self.original_termios {
             panic!(
                 "{}: terminal state not restored: before={:?} after={:?}",

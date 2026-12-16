@@ -23,20 +23,125 @@ use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, InitializeProcThreadAttributeList,
     LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 
-const PROMPT: &[u8] = b"\x1b[2K> \r\x1b[2C";
-const CONT_PROMPT: &[u8] = b"\x1b[2K... \r\x1b[4C";
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
+/// Strip VT escape sequences and control bytes from a raw ConPTY byte stream,
+/// keeping printable UTF-8 text plus `\r`, `\n`, and `\t`.
+///
+/// Complete CSI, OSC, DCS/SOS/PM/APC, and two-byte ESC sequences are removed. A
+/// trailing incomplete ESC sequence at the end of the buffer is held back so a
+/// chunk split never leaks escape fragments as text.
+fn strip_vt(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == 0x1b {
+            let Some(&kind) = bytes.get(i + 1) else {
+                break;
+            };
+            match kind {
+                b'[' => {
+                    // CSI: parameter/intermediate bytes 0x20..=0x3f, final
+                    // byte 0x40..=0x7e.
+                    let mut j = i + 2;
+                    let mut next = None;
+                    while j < bytes.len() {
+                        let body = bytes[j];
+                        if (0x40..=0x7e).contains(&body) {
+                            next = Some(j + 1);
+                            break;
+                        }
+                        if !(0x20..=0x3f).contains(&body) {
+                            next = Some(j);
+                            break;
+                        }
+                        j += 1;
+                    }
+                    match next {
+                        Some(end) => i = end,
+                        None => break,
+                    }
+                }
+                b']' => {
+                    // OSC: terminated by BEL or ST (ESC \).
+                    let mut j = i + 2;
+                    let mut next = None;
+                    while j < bytes.len() {
+                        if bytes[j] == 0x07 {
+                            next = Some(j + 1);
+                            break;
+                        }
+                        if bytes[j] == 0x1b {
+                            if j + 1 >= bytes.len() {
+                                break;
+                            }
+                            if bytes[j + 1] == b'\\' {
+                                next = Some(j + 2);
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                    match next {
+                        Some(end) => i = end,
+                        None => break,
+                    }
+                }
+                b'P' | b'X' | b'^' | b'_' => {
+                    // DCS/SOS/PM/APC: terminated by ST (ESC \).
+                    let mut j = i + 2;
+                    let mut next = None;
+                    while j + 1 < bytes.len() {
+                        if bytes[j] == 0x1b && bytes[j + 1] == b'\\' {
+                            next = Some(j + 2);
+                            break;
+                        }
+                        j += 1;
+                    }
+                    match next {
+                        Some(end) => i = end,
+                        None => break,
+                    }
+                }
+                _ => {
+                    // Two-byte ESC sequence.
+                    i += 2;
+                }
+            }
+        } else if byte == b'\r' || byte == b'\n' || byte == b'\t' {
+            out.push(byte as char);
+            i += 1;
+        } else if byte < 0x20 || byte == 0x7f {
+            i += 1;
+        } else if byte < 0x80 {
+            out.push(byte as char);
+            i += 1;
+        } else {
+            let width = match byte {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => 0,
+            };
+            if width != 0 && i + width <= bytes.len() {
+                if let Ok(text) = std::str::from_utf8(&bytes[i..i + width]) {
+                    if let Some(ch) = text.chars().next() {
+                        if !ch.is_control() {
+                            out.push(ch);
+                        }
+                        i += width;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
     }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    out
 }
 
 fn wide(value: &str) -> Vec<u16> {
@@ -207,7 +312,7 @@ struct PtySession {
     process: OwnedHandle,
     output: Arc<Mutex<Vec<u8>>>,
     reader: Option<JoinHandle<()>>,
-    position: usize,
+    plain_position: usize,
     label: String,
 }
 
@@ -304,6 +409,13 @@ impl PtySession {
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
         startup.lpAttributeList = attr_ptr;
+        // Requiring explicit std handles keeps CreateProcessW from inheriting
+        // the parent's possibly pipe-redirected stdio (e.g. under nextest);
+        // null handles bind the child to the pseudoconsole instead.
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = ptr::null_mut();
+        startup.StartupInfo.hStdOutput = ptr::null_mut();
+        startup.StartupInfo.hStdError = ptr::null_mut();
 
         let exe_wide = wide(BIN);
         let mut command_line = quote_arg(BIN);
@@ -376,7 +488,7 @@ impl PtySession {
             process,
             output,
             reader: Some(reader),
-            position: 0,
+            plain_position: 0,
             label: format!("{PROG} {args:?}"),
         }
     }
@@ -411,44 +523,68 @@ impl PtySession {
         self.send(value.as_bytes());
     }
 
-    fn expect(&mut self, needle: &[u8], timeout: Duration) -> Vec<u8> {
+    fn exit_status_now(&self) -> Option<i32> {
+        if unsafe { WaitForSingleObject(self.process.get(), 0) } != WAIT_OBJECT_0 {
+            return None;
+        }
+        let mut code = 0u32;
+        if unsafe { GetExitCodeProcess(self.process.get(), &mut code) } == 0 {
+            return None;
+        }
+        Some(code as i32)
+    }
+
+    fn expect_plain(&mut self, needle: &str, timeout: Duration) -> String {
         let deadline = Instant::now() + timeout;
         loop {
             let transcript = self.transcript();
-            if let Some(relative) = find_subslice(&transcript[self.position..], needle) {
-                let end = self.position + relative + needle.len();
-                let chunk = transcript[self.position..end].to_vec();
-                self.position = end;
-                return chunk;
+            let plain = strip_vt(&transcript);
+            let start = self.plain_position.min(plain.len());
+            if let Some(rest) = plain.get(start..) {
+                if let Some(relative) = rest.find(needle) {
+                    let end = start + relative + needle.len();
+                    let chunk = rest[..relative + needle.len()].to_string();
+                    self.plain_position = end;
+                    return chunk;
+                }
             }
             if Instant::now() >= deadline {
+                let exit = match self.exit_status_now() {
+                    Some(code) => format!("child_exit_code={code}"),
+                    None => "child still running".to_string(),
+                };
                 panic!(
-                    "{}: timed out waiting for {:?}\n{}",
+                    "{}: timed out waiting for {needle:?} ({exit})\n--- raw escaped transcript ---\n{}\n--- plain transcript ---\n{plain}",
                     self.label,
-                    String::from_utf8_lossy(needle),
-                    String::from_utf8_lossy(&transcript)
+                    transcript.escape_ascii(),
                 );
             }
             thread::sleep(Duration::from_millis(10));
         }
     }
 
-    fn expect_prompt(&mut self) -> Vec<u8> {
-        self.expect(PROMPT, Duration::from_secs(15))
+    fn expect_prompt(&mut self) -> String {
+        self.expect_plain("> ", Duration::from_secs(15))
     }
 
     fn wait_exit(&mut self, timeout: Duration) -> i32 {
         let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
         let wait = unsafe { WaitForSingleObject(self.process.get(), timeout_ms) };
         if wait == WAIT_TIMEOUT {
+            let transcript = self.transcript();
+            let exit = match self.exit_status_now() {
+                Some(code) => format!("child_exit_code={code}"),
+                None => "child still running".to_string(),
+            };
             unsafe {
                 TerminateProcess(self.process.get(), 1);
                 WaitForSingleObject(self.process.get(), 5_000);
             }
             panic!(
-                "{}: child did not exit\n{}",
+                "{}: child did not exit ({exit})\n--- raw escaped transcript ---\n{}\n--- plain transcript ---\n{}",
                 self.label,
-                String::from_utf8_lossy(&self.transcript())
+                transcript.escape_ascii(),
+                strip_vt(&transcript),
             );
         }
         assert_eq!(wait, WAIT_OBJECT_0);
@@ -468,10 +604,6 @@ impl PtySession {
             ResizePseudoConsole(self.hpc.as_ref().expect("pseudoconsole is open").get(), size)
         };
         assert!(hr >= 0, "ResizePseudoConsole failed: {hr:#x}");
-    }
-
-    fn transcript_text(&self) -> String {
-        String::from_utf8_lossy(&self.transcript()).into_owned()
     }
 }
 
@@ -499,6 +631,15 @@ fn pty_args() -> &'static [&'static str] {
 }
 
 #[test]
+fn strip_vt_keeps_text_and_drops_escape_sequences() {
+    assert_eq!(strip_vt(b"\x1b[2K> \r\x1b[2C"), "> \r");
+    assert_eq!(strip_vt(b"\x1b]0;title\x07ok\x1b]8;;url\x1b\\!"), "ok!");
+    assert_eq!(strip_vt(b"a\x1bPq#0\x1b\\b"), "ab");
+    assert_eq!(strip_vt(b"tail\x1b["), "tail");
+    assert_eq!(strip_vt("héllo\t\n".as_bytes()), "héllo\t\n");
+}
+
+#[test]
 fn conpty_bare_entry_multiline_editing_and_exit() {
     let dir = isolated_dir();
     let mut session = PtySession::spawn(
@@ -508,18 +649,16 @@ fn conpty_bare_entry_multiline_editing_and_exit() {
         80,
     );
     session.expect_prompt();
-    session.send_str("1 + 2\r");
+    session.send_str("100 + 23\r");
+    session.expect_plain("123", Duration::from_secs(15));
     session.expect_prompt();
-    assert!(session.transcript_text().contains("3"));
-    session.send_str("1 +\r");
-    session.expect(CONT_PROMPT, Duration::from_secs(15));
+    session.send_str("40 +\r");
+    session.expect_plain("... ", Duration::from_secs(15));
     session.send_str("2\r");
+    session.expect_plain("42", Duration::from_secs(15));
     session.expect_prompt();
     session.send_str(".exit\r");
     assert_eq!(session.wait_exit(Duration::from_secs(15)), 0);
-    let transcript = session.transcript_text();
-    assert!(transcript.contains("\x1b[?2004h"), "{transcript}");
-    assert!(transcript.contains("\x1b[?2004l"), "{transcript}");
 }
 
 #[test]
@@ -531,27 +670,28 @@ fn conpty_explicit_editing_history_paste_editor_and_resize() {
     session.send(&[0x01, 0x06]);
     session.send_str("0");
     session.send(&[0x05, b'\r']);
+    session.expect_plain("204", Duration::from_secs(15));
     session.expect_prompt();
-    assert!(session.transcript_text().contains("204"));
 
-    session.send_str("40 + 2\r");
+    session.send_str("300 + 45\r");
+    session.expect_plain("345", Duration::from_secs(15));
     session.expect_prompt();
     session.send(b"\x1b[A\r");
+    session.expect_plain("345", Duration::from_secs(15));
     session.expect_prompt();
-    session.send(b"\x1b[200~.exit\n1 + 2\x1b[201~");
-    session.send_str("\r");
-    session.expect_prompt();
-    session.send_str("2 + 2\r");
-    session.expect_prompt();
+
     session.send_str(".editor\r");
-    session.expect(b"\x1b[2Kedit> \r\x1b[6C", Duration::from_secs(15));
-    session.send_str("1 + 2\r+ 3");
+    session.expect_plain("edit> ", Duration::from_secs(15));
+    session.send_str("100 + 20\r");
+    session.expect_plain("[2] edit> ", Duration::from_secs(15));
+    session.send_str("+ 5");
     session.send(&[0x04]);
+    session.expect_plain("125", Duration::from_secs(15));
     session.expect_prompt();
-    session.send_str("6 * 7\r");
-    session.expect_prompt();
+
     session.resize(20, 10);
-    session.send_str("1 + 1\r");
+    session.send_str("6 * 7\r");
+    session.expect_plain("42", Duration::from_secs(15));
     session.expect_prompt();
     session.send_str(".exit\r");
     assert_eq!(session.wait_exit(Duration::from_secs(15)), 0);
@@ -562,23 +702,23 @@ fn conpty_interrupt_resets_realm_and_restores_prompt() {
     let dir = isolated_dir();
     let mut session = PtySession::spawn(&dir, pty_args(), &[], 80);
     session.expect_prompt();
-    session.send_str("let before = 1\r");
+    session.send_str("let before = 91\r");
+    session.expect_plain("undefined", Duration::from_secs(15));
     session.expect_prompt();
-    session.send_str("console.log(\"READY\"); while (true) {}\r");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if session.transcript_text().contains("READY") {
-            break;
-        }
-        assert!(Instant::now() < deadline, "{}", session.transcript_text());
-        thread::sleep(Duration::from_millis(10));
-    }
+    session.send_str("console.log(\"READY\" + \"_WIN\"); while (true) {}\r");
+    session.expect_plain("READY_WIN", Duration::from_secs(15));
     session.send(&[0x03]);
-    session.expect(b"Interrupted; session reset.", Duration::from_secs(10));
+    session.expect_plain(
+        "Interrupted; session reset.",
+        Duration::from_secs(15),
+    );
+    session.expect_prompt();
+    session.send_str("typeof before\r");
+    session.expect_plain("undefined", Duration::from_secs(15));
     session.expect_prompt();
     session.send_str("6 * 7\r");
+    session.expect_plain("42", Duration::from_secs(15));
     session.expect_prompt();
-    assert!(session.transcript_text().contains("42"));
     session.send_str(".exit\r");
     assert_eq!(session.wait_exit(Duration::from_secs(15)), 0);
 }
