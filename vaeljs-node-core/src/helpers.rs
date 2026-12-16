@@ -360,7 +360,7 @@ macro_rules! lazy_group_factory {
         objectDefineProperty, objectFreeze, objectKeys, osMeta, osMod, ownOpt, pathMod,
         processMod, promiseThen, bootPromiseThen, bootArraySort, setForEach, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
         scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
-        stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
+        stringCoerce, stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
         stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim,
         stringToLowerCase, stringReplace, stringReplaceAll, bootStringCharCodeAt,
         bootDecodeURIComponent, reflectOwnKeys,
@@ -593,7 +593,7 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         objectDefineProperty, objectFreeze, objectKeys, osMeta, osMod, ownOpt, pathMod,
         processMod, nativeDlopen, promiseThen, bootPromiseThen, bootArraySort, setForEach: bootSetForEach, reflectApplyIntrinsic, readViewSlice, sabByteLengthOf,
         scheduleMicrotask, setAdd, setHas, snapshotProcessEnv, socketReadableEof,
-        stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
+        stringCoerce, stringFromCharCode, taBufferOf, taByteLengthOf, taByteOffsetOf, taTagOf,
         stringIndexOf, stringSlice, stringStartsWith, stringEndsWith, stringTrim,
         stringToLowerCase, stringReplace, stringReplaceAll, bootStringCharCodeAt,
         bootDecodeURIComponent, reflectOwnKeys,
@@ -960,7 +960,7 @@ const LAZY_GROUP_TLS_SOURCE: &str = lazy_group_factory!(
     r#"    const netMod = deps._getBuiltin("node:net");
     const { Duplex } = deps._getBuiltin("node:stream");"#,
     include_str!("js/tls.js"),
-    r#"{ modules: { "node:tls": tlsMod }, internal: { tlsHttp1Only } }"#
+    r#"{ modules: { "node:tls": tlsMod }, internal: { tlsHttp1Only, isGenuineTlsSocket } }"#
 );
 
 const LAZY_GROUP_DNS_SOURCE: &str = lazy_group_factory!(
@@ -972,7 +972,7 @@ const LAZY_GROUP_DNS_SOURCE: &str = lazy_group_factory!(
 const LAZY_GROUP_HTTP_SOURCE: &str = lazy_group_factory!(
     r#"    const netMod = deps._getBuiltin("node:net");
     const tlsMod = deps._getBuiltin("node:tls");
-    const { tlsHttp1Only } = deps._getInternal("tls");
+    const { tlsHttp1Only, isGenuineTlsSocket } = deps._getInternal("tls");
     const { Readable, Writable } = deps._getBuiltin("node:stream");"#,
     concat!(
         include_str!("js/http.js"),

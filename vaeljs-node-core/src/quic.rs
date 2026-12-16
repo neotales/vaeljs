@@ -11,10 +11,19 @@
 //!
 //! * at most [`MAX_ENDPOINTS`] endpoints,
 //! * at most [`MAX_SESSIONS_PER_ENDPOINT`] sessions per endpoint,
-//! * at most [`MAX_STREAMS_PER_SESSION`] tracked streams per session,
-//! * a bounded pending event queue per endpoint, and
+//! * at most [`MAX_STREAMS_PER_SESSION`] tracked streams per session, with at
+//!   most [`MAX_CONCURRENT_REMOTE_BIDI_STREAMS`] +
+//!   [`MAX_CONCURRENT_REMOTE_UNI_STREAMS`] +
+//!   [`MAX_CONCURRENT_LOCAL_BIDI_STREAMS`] (24) concurrent receive-capable
+//!   streams per session,
+//! * a bounded pending event queue per endpoint,
+//! * a shared [`MAX_ENDPOINT_RECEIVE_BUFFER`] (64 MiB) aggregate receive
+//!   budget covering configured transport flow-control receive windows,
+//!   per-session datagram receive buffers, and datagrams queued in the
+//!   undrained event queue. It does not cap third-party Quinn internal
+//!   assembler allocations, and
 //! * at most [`MAX_STREAM_BUFFER`] bytes of application write backlog per
-//!   stream, with datagram buffers capped at [`MAX_DATAGRAM_BUFFER`].
+//!   stream, with datagram send buffers capped at [`MAX_DATAGRAM_BUFFER`].
 //!
 //! Closed sessions and finished streams are removed as soon as both directions
 //! complete, so a long-lived session can carry an unbounded number of
@@ -35,7 +44,7 @@
 //! ```
 
 use std::any::Any;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -59,9 +68,34 @@ use crate::buffer::{Encoding, decode as decode_bytes};
 /// Maximum concurrently tracked endpoints per runtime.
 pub const MAX_ENDPOINTS: usize = 16;
 /// Maximum sessions multiplexed on one endpoint.
-pub const MAX_SESSIONS_PER_ENDPOINT: usize = 64;
+///
+/// Sized so the configured per-session flow-control windows, datagram receive
+/// buffers, and queued datagram events fit in the 64 MiB endpoint budget. It
+/// is not a cap on Quinn's internal allocator or assembler overhead.
+pub const MAX_SESSIONS_PER_ENDPOINT: usize = 32;
 /// Maximum tracked streams (both directions) on one session.
 pub const MAX_STREAMS_PER_SESSION: usize = 256;
+/// Maximum concurrently open peer-initiated bidirectional streams per session.
+pub const MAX_CONCURRENT_REMOTE_BIDI_STREAMS: usize = 8;
+/// Maximum concurrently open peer-initiated unidirectional streams per session.
+pub const MAX_CONCURRENT_REMOTE_UNI_STREAMS: usize = 8;
+/// Maximum concurrently open locally initiated bidirectional streams per
+/// session.
+///
+/// Locally initiated bidirectional streams also have a receive half, so they
+/// count toward the per-session receive-capable stream budget alongside the
+/// peer-initiated bidirectional and unidirectional streams.
+pub const MAX_CONCURRENT_LOCAL_BIDI_STREAMS: usize = 8;
+/// Alias for [`MAX_CONCURRENT_REMOTE_BIDI_STREAMS`].
+pub const MAX_CONCURRENT_BIDI_STREAMS: usize = MAX_CONCURRENT_REMOTE_BIDI_STREAMS;
+/// Alias for [`MAX_CONCURRENT_REMOTE_UNI_STREAMS`].
+pub const MAX_CONCURRENT_UNI_STREAMS: usize = MAX_CONCURRENT_REMOTE_UNI_STREAMS;
+/// Maximum receive-capable streams that can be open at once on one session:
+/// peer bidi + peer uni + local bidi = 8 + 8 + 8 = 24. Locally initiated
+/// unidirectional streams have no receive half and do not count here.
+const MAX_RECEIVE_CAPABLE_STREAMS: usize = MAX_CONCURRENT_REMOTE_BIDI_STREAMS
+    + MAX_CONCURRENT_REMOTE_UNI_STREAMS
+    + MAX_CONCURRENT_LOCAL_BIDI_STREAMS;
 /// Maximum datagrams drained from a session before yielding to the driver.
 pub const MAX_DATAGRAMS_PER_POLL: usize = 256;
 /// Maximum queued events per endpoint; polling pauses when the queue is full.
@@ -71,8 +105,90 @@ pub const MAX_PENDING_EVENTS: usize = 1024;
 pub const MAX_EVENTS_PER_SESSION_POLL: usize = 128;
 /// Maximum application write backlog per stream (16 MiB).
 pub const MAX_STREAM_BUFFER: usize = 16 * 1024 * 1024;
-/// Datagram send and receive buffers (16 MiB).
+/// Datagram send buffer (16 MiB).
 pub const MAX_DATAGRAM_BUFFER: usize = 16 * 1024 * 1024;
+/// Maximum aggregate QUIC receive budget per endpoint (64 MiB).
+///
+/// The budget bounds configured transport flow-control receive windows,
+/// per-session datagram receive buffers, stream reassembly headroom, and
+/// received datagrams copied into the endpoint's undrained event queue.
+/// It excludes third-party allocator overhead and Quinn's internal chunk
+/// metadata.
+pub const MAX_ENDPOINT_RECEIVE_BUFFER: usize = 64 * 1024 * 1024;
+/// Alias kept for callers that describe the cap as buffered bytes.
+pub const MAX_ENDPOINT_BUFFERED_BYTES: usize = MAX_ENDPOINT_RECEIVE_BUFFER;
+/// Share of the endpoint receive budget reserved for datagrams queued in the
+/// endpoint event queue. Datagrams beyond this are dropped (unreliable).
+pub const MAX_ENDPOINT_QUEUED_DATAGRAM_BYTES: usize = 8 * 1024 * 1024;
+/// Alias kept for callers that describe the same queued-datagram budget.
+pub const MAX_ENDPOINT_EVENT_DATAGRAM_BUDGET: usize = MAX_ENDPOINT_QUEUED_DATAGRAM_BYTES;
+/// Quinn's minimum assembler compaction threshold (32 KiB).
+///
+/// Documents Quinn's compaction floor only. It is not a bound on retained
+/// assembler capacity, allocator overhead, or internal chunk metadata. The
+/// endpoint budget charges configured [`MAX_STREAM_RECEIVE_WINDOW`] values
+/// and queued datagram events; it does not cap third-party Quinn allocations.
+pub const QUINN_STREAM_ASSEMBLER_OVERHEAD: usize = 32 * 1024;
+/// Per-session share of the endpoint receive budget after reserving the
+/// endpoint-wide queued-datagram budget.
+///
+/// `(64 MiB - 8 MiB) / 32 sessions = 1.75 MiB` per session.
+const MAX_SESSION_RECEIVE_SHARE: usize =
+    (MAX_ENDPOINT_RECEIVE_BUFFER - MAX_ENDPOINT_QUEUED_DATAGRAM_BYTES) / MAX_SESSIONS_PER_ENDPOINT;
+/// Datagram receive buffer cap (64 KiB per session); unreliable datagrams are
+/// dropped on pressure. Bounds both the configured Quinn transport datagram
+/// receive buffer and per-session datagrams queued as adapter events. This is
+/// independent of the 16 MiB datagram *send* buffer ([`MAX_DATAGRAM_BUFFER`]).
+pub const MAX_DATAGRAM_RECEIVE_BUFFER: usize = 64 * 1024;
+/// Connection-wide stream receive window.
+///
+/// [`MAX_ENDPOINT_RECEIVE_BUFFER`] (64 MiB) bounds configured transport
+/// flow-control receive windows, per-session datagram receive buffers, and
+/// datagram events queued for the adapter. It does not cap third-party Quinn
+/// internal assembler allocations.
+///
+/// The configured per-session windows are:
+///
+/// ```text
+///   connection_receive_window
+/// + datagram_receive_buffer
+/// + (remote_bidi + remote_uni + local_bidi) * stream_receive_window
+/// = C + 64 KiB + 24 * W
+/// ```
+///
+/// Quinn's configured connection flow-control window (`receive_window`) limits
+/// how much stream data the transport will accept, and each receive-capable
+/// stream is given its own configured `stream_receive_window`. With
+/// `W = C / 8` and 24 receive-capable streams, one session's configured share
+/// is `C + 64 KiB + 3C = 4C + 64 KiB`. Solving for the 1.75 MiB per-session
+/// share gives `C = (1.75 MiB - 64 KiB) / 4 = 442,368 bytes` (432 KiB) and
+/// `W = 55,296 bytes` (54 KiB).
+///
+/// Those configured windows, across 32 sessions, plus the 8 MiB queued-datagram
+/// budget, equal the 64 MiB endpoint cap:
+///
+/// ```text
+///   32 * (442,368 + 65,536 + 24 * 55,296) + 8 MiB = 64 MiB
+/// ```
+pub const MAX_CONNECTION_RECEIVE_WINDOW: usize =
+    (MAX_SESSION_RECEIVE_SHARE - MAX_DATAGRAM_RECEIVE_BUFFER) / 4;
+/// Per-stream receive window (one eighth of the connection window).
+///
+/// This is the configured flow-control window advertised for one
+/// receive-capable stream. It is not a cap on Quinn's internal assembler
+/// allocations.
+pub const MAX_STREAM_RECEIVE_WINDOW: usize = MAX_CONNECTION_RECEIVE_WINDOW / 8;
+/// Total stream receive/assembler headroom reserved across the maximum number
+/// of concurrent receive-capable streams on one session.
+pub const MAX_STREAM_REASSEMBLY_HEADROOM: usize =
+    MAX_RECEIVE_CAPABLE_STREAMS * MAX_STREAM_RECEIVE_WINDOW;
+/// Per-session receive-memory reservation: the connection receive window plus
+/// the datagram receive buffer plus one per-stream receive window for each of
+/// the 24 receive-capable streams (remote bidi, remote uni, local bidi).
+pub const MAX_SESSION_RECEIVE_MEMORY: usize =
+    MAX_CONNECTION_RECEIVE_WINDOW + MAX_DATAGRAM_RECEIVE_BUFFER + MAX_STREAM_REASSEMBLY_HEADROOM;
+/// Alias kept for callers that used the previous per-session budget name.
+pub const MAX_SESSION_RECEIVE_BUFFER: usize = MAX_SESSION_RECEIVE_MEMORY;
 /// Default QUIC idle timeout (30 s), matching RFC 9308 guidance.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default handshake timeout (10 s).
@@ -176,6 +292,8 @@ pub struct Options {
     pub max_streams_bidi: Option<u64>,
     /// Maximum concurrent peer-initiated unidirectional streams.
     pub max_streams_uni: Option<u64>,
+    // Locally initiated bidirectional streams are capped separately by
+    // `MAX_CONCURRENT_LOCAL_BIDI_STREAMS`.
     /// Handshake timeout in milliseconds (default 10 000).
     pub handshake_timeout: Option<u64>,
 }
@@ -377,12 +495,12 @@ fn transport_config(options: &Options) -> Result<TransportConfig, QuicError> {
     let mut config = TransportConfig::default();
     let bidi = options
         .max_streams_bidi
-        .unwrap_or(MAX_STREAMS_PER_SESSION as u64)
-        .clamp(1, MAX_STREAMS_PER_SESSION as u64);
+        .unwrap_or(MAX_CONCURRENT_REMOTE_BIDI_STREAMS as u64)
+        .clamp(1, MAX_CONCURRENT_REMOTE_BIDI_STREAMS as u64);
     let uni = options
         .max_streams_uni
-        .unwrap_or(MAX_STREAMS_PER_SESSION as u64)
-        .clamp(1, MAX_STREAMS_PER_SESSION as u64);
+        .unwrap_or(MAX_CONCURRENT_REMOTE_UNI_STREAMS as u64)
+        .clamp(1, MAX_CONCURRENT_REMOTE_UNI_STREAMS as u64);
     config
         .max_concurrent_bidi_streams(
             VarInt::from_u64(bidi)
@@ -399,9 +517,9 @@ fn transport_config(options: &Options) -> Result<TransportConfig, QuicError> {
             })
             .map_err(|_| QuicError::invalid("maxIdleTimeout is out of range"))?,
         ))
-        .stream_receive_window(VarInt::from_u32(MAX_STREAM_BUFFER as u32))
-        .receive_window(VarInt::from_u32(MAX_STREAM_BUFFER as u32))
-        .datagram_receive_buffer_size(Some(MAX_DATAGRAM_BUFFER))
+        .stream_receive_window(VarInt::from_u32(MAX_STREAM_RECEIVE_WINDOW as u32))
+        .receive_window(VarInt::from_u32(MAX_CONNECTION_RECEIVE_WINDOW as u32))
+        .datagram_receive_buffer_size(Some(MAX_DATAGRAM_RECEIVE_BUFFER))
         .datagram_send_buffer_size(MAX_DATAGRAM_BUFFER)
         .congestion_controller_factory(congestion_factory(options.cc.as_deref())?);
     Ok(config)
@@ -580,6 +698,28 @@ struct SessionSlot {
     handshake_deadline: Option<Instant>,
     timeout: Option<Instant>,
     datagram_backlog: bool,
+    /// Payload bytes admitted since the last quiet period. Stops a paced burst
+    /// from refilling the 64 KiB cap while the application is still draining.
+    datagram_admitted: usize,
+    /// Earliest time a new datagram may be admitted after the cap was hit.
+    datagram_resume_at: Option<Instant>,
+    /// Stop codes for streams retired on `STOP_SENDING` while a read was parked.
+    ///
+    /// Streams with no parked read are not inserted, so repeated open/stop
+    /// cycles cannot grow this map. Not a live stream slot: it does not count
+    /// toward [`MAX_STREAMS_PER_SESSION`] and holds no receive buffer.
+    retired_stops: HashMap<u64, u64>,
+    /// Streams with a caller parked in [`Engine::read_stream`].
+    pending_reads: HashSet<u64>,
+    /// Set when this session closed or was lost and adapters have not yet
+    /// drained the notice. Independent of the event queue.
+    close_notice: bool,
+    /// Set once a close has been recorded for [`Engine::drain_closed_sessions`].
+    ///
+    /// Stays set after that drain so a later poll does not report the same
+    /// close again. Distinct from [`SessionSlot::lost_emitted`], which is set
+    /// only when `ConnectionLost` itself fits in the event queue.
+    close_latched: bool,
     created_at: Instant,
 }
 
@@ -590,6 +730,18 @@ struct EndpointSlot {
     sessions: HashMap<u32, SessionSlot>,
     by_handle: HashMap<usize, u32>,
     events: VecDeque<EngineEvent>,
+    /// Sessions closed or lost since the adapter last drained them.
+    ///
+    /// Independent of `events`, so a full adapter FIFO cannot delay datagram
+    /// purge. [`Engine::drain_closed_sessions`] takes the list.
+    closed_sessions: Vec<u32>,
+    queued_datagram_bytes: usize,
+    /// Per-session bytes charged for datagram events still in `events`.
+    session_datagram_bytes: HashMap<u32, usize>,
+    /// Bytes the adapter already holds for each session. Ingress will not queue
+    /// a datagram that would make `hold + queued + len` exceed
+    /// [`MAX_DATAGRAM_RECEIVE_BUFFER`].
+    session_datagram_hold: HashMap<u32, usize>,
     scratch: Vec<u8>,
     closed: bool,
     draining: bool,
@@ -919,6 +1071,10 @@ impl Engine {
                 sessions: HashMap::new(),
                 by_handle: HashMap::new(),
                 events: VecDeque::new(),
+                closed_sessions: Vec::new(),
+                queued_datagram_bytes: 0,
+                session_datagram_bytes: HashMap::new(),
+                session_datagram_hold: HashMap::new(),
                 scratch: Vec::with_capacity(2048),
                 closed: false,
                 draining: false,
@@ -1011,6 +1167,228 @@ impl Engine {
             .map_or(0, |entry| entry.sessions.len())
     }
 
+    /// Receive-buffer bytes reserved by an endpoint's live sessions plus
+    /// datagrams still queued in its event queue.
+    ///
+    /// Each session reserves [`MAX_SESSION_RECEIVE_MEMORY`] (connection
+    /// receive window, datagram receive buffer, and one per-stream receive
+    /// window per receive-capable stream), and queued datagrams are charged up
+    /// to [`MAX_ENDPOINT_QUEUED_DATAGRAM_BYTES`], so the total never exceeds
+    /// [`MAX_ENDPOINT_RECEIVE_BUFFER`].
+    pub fn endpoint_receive_budget_used(&self, endpoint: u32) -> usize {
+        self.endpoints.get(&endpoint).map_or(0, |entry| {
+            entry
+                .sessions
+                .len()
+                .saturating_mul(MAX_SESSION_RECEIVE_MEMORY)
+                .saturating_add(entry.queued_datagram_bytes)
+        })
+    }
+
+    /// Bytes currently charged for datagrams queued in an endpoint event queue.
+    pub fn endpoint_queued_datagram_bytes(&self, endpoint: u32) -> usize {
+        self.endpoints
+            .get(&endpoint)
+            .map_or(0, |entry| entry.queued_datagram_bytes)
+    }
+
+    /// Bytes of datagram events still queued for one session.
+    ///
+    /// Adapters share this charge with their own undrained queue. A datagram may
+    /// be buffered only when `adapter_used + this + len` stays within
+    /// [`MAX_DATAGRAM_RECEIVE_BUFFER`]. Call [`Engine::set_session_datagram_hold`]
+    /// before ingress so the engine reserves bytes the adapter already holds.
+    pub fn session_queued_datagram_bytes(&self, endpoint: u32, session: u32) -> usize {
+        self.endpoints
+            .get(&endpoint)
+            .and_then(|entry| entry.session_datagram_bytes.get(&session))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Reserves bytes an adapter already holds so ingress shares the 64 KiB cap.
+    ///
+    /// `bytes == 0` clears the reservation. Adapters must set this before
+    /// [`Engine::handle_datagram`] / [`Engine::poll`] and before test helpers
+    /// that enqueue datagrams, or the engine will treat the whole 64 KiB as free.
+    pub fn set_session_datagram_hold(&mut self, endpoint: u32, session: u32, bytes: usize) {
+        let Some(entry) = self.endpoints.get_mut(&endpoint) else {
+            return;
+        };
+        if bytes == 0 {
+            entry.session_datagram_hold.remove(&session);
+        } else {
+            entry.session_datagram_hold.insert(session, bytes);
+        }
+    }
+
+    /// Clears every adapter hold on an endpoint.
+    pub fn clear_session_datagram_holds(&mut self, endpoint: u32) {
+        if let Some(entry) = self.endpoints.get_mut(&endpoint) {
+            entry.session_datagram_hold.clear();
+        }
+    }
+
+    /// Drops queued datagram events for `session` and releases their charges.
+    ///
+    /// Local close, destroy, and peer connection loss all call this so undrained
+    /// datagrams cannot outlive the session. Safe when the session is already
+    /// gone: any leftover events are still released.
+    fn release_session_datagrams(&mut self, session: u32) {
+        for entry in self.endpoints.values_mut() {
+            entry.session_datagram_hold.remove(&session);
+            purge_session_datagram_events(
+                &mut entry.events,
+                &mut entry.session_datagram_bytes,
+                &mut entry.queued_datagram_bytes,
+                session,
+            );
+        }
+    }
+
+    /// Queues a datagram event under the same caps as a received datagram.
+    ///
+    /// Returns `false` when the endpoint is missing or the datagram is dropped.
+    /// Production ingress applies the same charge in `drain_datagrams`. Exposed
+    /// so adapter tests can fill the queue without depending on UDP loss.
+    #[doc(hidden)]
+    pub fn testing_enqueue_datagram(&mut self, endpoint: u32, session: u32, data: Vec<u8>) -> bool {
+        let Some(entry) = self.endpoints.get_mut(&endpoint) else {
+            return false;
+        };
+        if !charge_session_datagram(
+            &mut entry.session_datagram_bytes,
+            &entry.session_datagram_hold,
+            &mut entry.queued_datagram_bytes,
+            session,
+            data.len(),
+        ) {
+            return false;
+        }
+        entry.events.push_back(EngineEvent::Datagram {
+            endpoint,
+            session,
+            data,
+        });
+        true
+    }
+
+    /// Records a peer close and drops that session's queued datagrams.
+    ///
+    /// Mirrors the production `ConnectionLost` purge so adapter tests can
+    /// observe cleanup without a live handshake. Returns `false` when the
+    /// endpoint is missing.
+    #[doc(hidden)]
+    pub fn testing_push_connection_lost(&mut self, endpoint: u32, session: u32) -> bool {
+        self.release_session_datagrams(session);
+        let Some(entry) = self.endpoints.get_mut(&endpoint) else {
+            return false;
+        };
+        remember_closed(&mut entry.closed_sessions, session);
+        entry.events.push_back(EngineEvent::ConnectionLost {
+            endpoint,
+            session,
+            code: "ERR_QUIC_APPLICATION_CLOSED",
+            message: "peer closed".to_owned(),
+            error_code: 0,
+            remote: true,
+        });
+        true
+    }
+
+    /// Appends non-datagram padding until the endpoint event queue reaches `len`.
+    ///
+    /// Returns the resulting queue length. Padding is not a datagram and is not
+    /// charged against the receive budget, so tests can hold the queue at
+    /// [`MAX_PENDING_EVENTS`] while a real peer close is processed.
+    #[doc(hidden)]
+    pub fn testing_fill_event_queue(&mut self, endpoint: u32, len: usize) -> usize {
+        let Some(entry) = self.endpoints.get_mut(&endpoint) else {
+            return 0;
+        };
+        while entry.events.len() < len {
+            entry.events.push_back(EngineEvent::Writable {
+                endpoint,
+                session: 0,
+                stream: 0,
+                buffered: 0,
+            });
+        }
+        entry.events.len()
+    }
+
+    /// Number of events currently queued for an endpoint.
+    #[doc(hidden)]
+    pub fn testing_pending_event_count(&self, endpoint: u32) -> usize {
+        self.endpoints
+            .get(&endpoint)
+            .map(|entry| entry.events.len())
+            .unwrap_or(0)
+    }
+
+    /// Session ids closed or lost since the last drain.
+    ///
+    /// Adapters must call this before consulting their event FIFO. The ids are
+    /// recorded when Quinn reports the connection closed, including when the
+    /// engine event queue is already full and `ConnectionLost` cannot be
+    /// queued. A full adapter queue cannot delay datagram purge either. Each
+    /// id is returned once.
+    pub fn drain_closed_sessions(&mut self, endpoint: u32) -> Vec<u32> {
+        let Some(entry) = self.endpoints.get_mut(&endpoint) else {
+            return Vec::new();
+        };
+        let mut closed = std::mem::take(&mut entry.closed_sessions);
+        for (id, slot) in entry.sessions.iter_mut() {
+            if slot.close_notice {
+                slot.close_notice = false;
+                remember_closed(&mut closed, *id);
+            }
+        }
+        closed
+    }
+
+    /// Marks `stream` as having a caller parked in [`Engine::read_stream`].
+    ///
+    /// A later `STOP_SENDING` retains its error code only while this mark is
+    /// set, so the parked read can still observe [`ReadResult::Stopped`].
+    /// Streams with no parked reader are retired without growing the stop-code
+    /// map. Calling again is idempotent.
+    pub fn note_pending_read(&mut self, session: u32, stream: u64) {
+        if let Some(slot) = self.session_mut(session) {
+            slot.pending_reads.insert(stream);
+        }
+    }
+
+    /// Clears a parked-read mark.
+    ///
+    /// Does not discard a stop code already retained for that read.
+    /// [`Engine::read_stream`] consumes the code.
+    pub fn clear_pending_read(&mut self, session: u32, stream: u64) {
+        if let Some(slot) = self.session_mut(session) {
+            slot.pending_reads.remove(&stream);
+        }
+    }
+
+    /// Drops a parked-read mark and any stop code retained only for that read.
+    ///
+    /// Used when the parked read is cancelled before it observes `STOP_SENDING`.
+    pub fn abandon_pending_read(&mut self, session: u32, stream: u64) {
+        if let Some(slot) = self.session_mut(session) {
+            slot.pending_reads.remove(&stream);
+            slot.retired_stops.remove(&stream);
+        }
+    }
+
+    /// Number of stop codes retained for parked reads on `session`.
+    #[doc(hidden)]
+    pub fn testing_retired_stop_count(&self, session: u32) -> usize {
+        self.endpoints
+            .values()
+            .find_map(|entry| entry.sessions.get(&session))
+            .map(|slot| slot.retired_stops.len())
+            .unwrap_or(0)
+    }
+
     /// Number of tracked streams on a session.
     pub fn stream_count(&self, session: u32) -> usize {
         self.endpoints
@@ -1045,7 +1423,15 @@ impl Engine {
             ..
         } = self;
         let entry = endpoints.get_mut(&endpoint).ok_or_else(QuicError::closed)?;
-        if entry.sessions.len() >= MAX_SESSIONS_PER_ENDPOINT {
+        if entry.sessions.len() >= MAX_SESSIONS_PER_ENDPOINT
+            || entry.queued_datagram_bytes.saturating_add(
+                entry
+                    .sessions
+                    .len()
+                    .saturating_add(1)
+                    .saturating_mul(MAX_SESSION_RECEIVE_MEMORY),
+            ) > MAX_ENDPOINT_RECEIVE_BUFFER
+        {
             return Err(QuicError::new(
                 "ERR_QUIC_SESSION_LIMIT",
                 "Too many QUIC sessions on this endpoint",
@@ -1073,6 +1459,12 @@ impl Engine {
                 handshake_deadline: None,
                 timeout: None,
                 datagram_backlog: false,
+                datagram_admitted: 0,
+                datagram_resume_at: None,
+                retired_stops: HashMap::new(),
+                pending_reads: HashSet::new(),
+                close_notice: false,
+                close_latched: false,
                 created_at: now,
             },
         );
@@ -1118,8 +1510,12 @@ impl Engine {
             sessions,
             by_handle,
             events,
+            queued_datagram_bytes,
+            session_datagram_bytes,
+            session_datagram_hold,
             scratch,
             server_sessions,
+            closed_sessions,
             ..
         } = entry;
         let event = quinn_endpoint.handle(
@@ -1144,7 +1540,20 @@ impl Engine {
                     && let Some(slot) = sessions.get_mut(&session)
                 {
                     slot.conn.handle_event(event);
-                    poll_session(endpoint, session, quinn_endpoint, slot, events, now);
+                    poll_session(
+                        endpoint,
+                        session,
+                        quinn_endpoint,
+                        slot,
+                        events,
+                        &mut DatagramBudget {
+                            endpoint_bytes: queued_datagram_bytes,
+                            session_bytes: session_datagram_bytes,
+                            holds: session_datagram_hold,
+                            closed_sessions,
+                        },
+                        now,
+                    );
                 }
             }
             Some(DatagramEvent::NewConnection(incoming)) => {
@@ -1155,7 +1564,14 @@ impl Engine {
                     quinn_endpoint.ignore(incoming);
                     return Ok(out);
                 };
-                if sessions.len() >= MAX_SESSIONS_PER_ENDPOINT {
+                if sessions.len() >= MAX_SESSIONS_PER_ENDPOINT
+                    || queued_datagram_bytes.saturating_add(
+                        sessions
+                            .len()
+                            .saturating_add(1)
+                            .saturating_mul(MAX_SESSION_RECEIVE_MEMORY),
+                    ) > MAX_ENDPOINT_RECEIVE_BUFFER
+                {
                     quinn_endpoint.ignore(incoming);
                     return Ok(out);
                 }
@@ -1183,6 +1599,12 @@ impl Engine {
                                 handshake_deadline: Some(now + *handshake_timeout),
                                 timeout: None,
                                 datagram_backlog: false,
+                                datagram_admitted: 0,
+                                datagram_resume_at: None,
+                                retired_stops: HashMap::new(),
+                                pending_reads: HashSet::new(),
+                                close_notice: false,
+                                close_latched: false,
                                 created_at: now,
                             },
                         );
@@ -1193,7 +1615,20 @@ impl Engine {
                             protocol,
                         });
                         if let Some(slot) = sessions.get_mut(&session) {
-                            poll_session(endpoint, session, quinn_endpoint, slot, events, now);
+                            poll_session(
+                                endpoint,
+                                session,
+                                quinn_endpoint,
+                                slot,
+                                events,
+                                &mut DatagramBudget {
+                                    endpoint_bytes: queued_datagram_bytes,
+                                    session_bytes: session_datagram_bytes,
+                                    holds: session_datagram_hold,
+                                    closed_sessions,
+                                },
+                                now,
+                            );
                         }
                     }
                     Err(error) => {
@@ -1227,8 +1662,12 @@ impl Engine {
             sessions,
             by_handle,
             events,
+            queued_datagram_bytes,
+            session_datagram_bytes,
+            session_datagram_hold,
             scratch,
             poll_cursor,
+            closed_sessions,
             ..
         } = entry;
 
@@ -1257,6 +1696,8 @@ impl Engine {
                 slot.handshake_deadline = None;
                 if !slot.lost_emitted {
                     slot.lost_emitted = true;
+                    slot.close_notice = true;
+                    slot.close_latched = true;
                     events.push_back(EngineEvent::ConnectionLost {
                         endpoint,
                         session: id,
@@ -1270,7 +1711,20 @@ impl Engine {
             if slot.timeout.is_some_and(|deadline| deadline <= now) {
                 slot.conn.handle_timeout(now);
             }
-            poll_session(endpoint, id, quinn_endpoint, slot, events, now);
+            poll_session(
+                endpoint,
+                id,
+                quinn_endpoint,
+                slot,
+                events,
+                &mut DatagramBudget {
+                    endpoint_bytes: queued_datagram_bytes,
+                    session_bytes: session_datagram_bytes,
+                    holds: session_datagram_hold,
+                    closed_sessions,
+                },
+                now,
+            );
             flush_all_writes(endpoint, id, slot, events);
             poll_transmits(slot, scratch, &mut out, now);
             slot.timeout = slot.conn.poll_timeout();
@@ -1282,7 +1736,20 @@ impl Engine {
             if slot.conn.is_drained() {
                 slot.closed_at.get_or_insert(now);
             }
-            if slot.conn.is_closed() {
+            // Quinn can be closed before `ConnectionLost` fits in the event
+            // FIFO. Record the close and drop datagrams here, not only inside
+            // `poll_session`, so a full queue cannot hide the peer close.
+            if slot.conn.is_closed() && slot.closed_at.is_none() {
+                observe_closed_session(
+                    slot,
+                    closed_sessions,
+                    events,
+                    session_datagram_bytes,
+                    queued_datagram_bytes,
+                    id,
+                    now,
+                );
+            } else if slot.conn.is_closed() {
                 slot.closed_at.get_or_insert(now);
             }
         }
@@ -1299,6 +1766,17 @@ impl Engine {
             .map(|(&id, _)| id)
             .collect();
         for id in remove {
+            if sessions.get(&id).is_some_and(|slot| {
+                slot.close_notice || slot.lost_emitted || slot.closed_at.is_some()
+            }) {
+                remember_closed(closed_sessions, id);
+            }
+            purge_session_datagram_events(
+                events,
+                session_datagram_bytes,
+                queued_datagram_bytes,
+                id,
+            );
             if let Some(slot) = sessions.remove(&id) {
                 by_handle.remove(&slot.handle);
                 // `quinn-proto` only releases connection/CID/address state on
@@ -1328,9 +1806,20 @@ impl Engine {
         next
     }
 
-    /// Pops the next queued event for an endpoint.
+    /// Pops the next queued event for an endpoint, releasing any datagram byte
+    /// charge held in the endpoint receive budget.
     pub fn take_event(&mut self, endpoint: u32) -> Option<EngineEvent> {
-        self.endpoints.get_mut(&endpoint)?.events.pop_front()
+        let entry = self.endpoints.get_mut(&endpoint)?;
+        let event = entry.events.pop_front()?;
+        if let EngineEvent::Datagram { session, data, .. } = &event {
+            release_session_datagram_charge(
+                &mut entry.session_datagram_bytes,
+                &mut entry.queued_datagram_bytes,
+                *session,
+                data.len(),
+            );
+        }
+        Some(event)
     }
 
     /// Whether an endpoint has queued events.
@@ -1361,6 +1850,19 @@ impl Engine {
                 "ERR_QUIC_STREAM_LIMIT",
                 "Too many open streams on this session",
             ));
+        }
+        if bidi {
+            let active_local_bidi = slot
+                .streams
+                .values()
+                .filter(|state| state.bidi && state.local)
+                .count();
+            if active_local_bidi >= MAX_CONCURRENT_LOCAL_BIDI_STREAMS {
+                return Err(QuicError::new(
+                    "ERR_QUIC_STREAM_LIMIT",
+                    "Too many locally opened bidirectional streams on this session",
+                ));
+            }
         }
         let dir = if bidi { Dir::Bi } else { Dir::Uni };
         let id =
@@ -1490,6 +1992,14 @@ impl Engine {
         let Some(slot) = self.session_mut(session) else {
             return Err(QuicError::closed());
         };
+        if !slot.streams.contains_key(&stream)
+            && let Some(code) = slot.retired_stops.remove(&stream)
+        {
+            // The native slot was retired when STOP_SENDING arrived, before
+            // this parked read ran. Deliver the stop once, without retaining
+            // a stream slot or a Quinn receive buffer.
+            return Ok(ReadResult::Stopped(code));
+        }
         let Some(state) = slot.streams.get_mut(&stream) else {
             return Err(QuicError::new("ERR_QUIC_STREAM_CLOSED", "Stream is closed"));
         };
@@ -1503,10 +2013,16 @@ impl Engine {
             return Ok(ReadResult::Reset(code));
         }
         // A peer STOP_SENDING errors the stream: settle parked reads instead of
-        // leaving them waiting for data that can never arrive.
+        // leaving them waiting for data that can never arrive. STOP_SENDING
+        // only covers our send half, so explicitly stop Quinn's receive half
+        // too: the local slot retires as soon as `fin_read` is set, and an
+        // unstopped receive half would keep accepting and buffering peer data
+        // with no caller left to read it.
         if let Some(code) = state.stopped {
             state.fin_read = true;
             state.reset_received = Some(code);
+            let id = stream_id(stream);
+            let _ = slot.conn.recv_stream(id).stop(VarInt::from_u32(0));
             return Ok(ReadResult::Stopped(code));
         }
         state.readable_signaled = false;
@@ -1653,6 +2169,8 @@ impl Engine {
         reason: &str,
         now: Instant,
     ) -> Result<(), QuicError> {
+        // Release queued datagrams even when the session is already gone.
+        self.release_session_datagrams(session);
         let Some(slot) = self.session_mut(session) else {
             return Err(QuicError::closed());
         };
@@ -1662,13 +2180,19 @@ impl Engine {
             Bytes::copy_from_slice(reason.as_bytes()),
         );
         slot.closed_at = Some(now);
+        // Adapters drain this notice even when their event FIFO is full.
+        slot.close_notice = true;
+        slot.close_latched = true;
+        discard_quinn_datagrams(slot);
         Ok(())
     }
 
     /// Immediately destroys a session and its stream state.
     pub fn destroy_session(&mut self, session: u32) -> bool {
+        self.release_session_datagrams(session);
         for entry in self.endpoints.values_mut() {
             if let Some(slot) = entry.sessions.remove(&session) {
+                remember_closed(&mut entry.closed_sessions, session);
                 entry.by_handle.remove(&slot.handle);
                 entry
                     .endpoint
@@ -1840,14 +2364,38 @@ fn connection_lost(event: &ConnectionError) -> (&'static str, String, u64, bool)
     }
 }
 
+struct DatagramBudget<'a> {
+    endpoint_bytes: &'a mut usize,
+    session_bytes: &'a mut HashMap<u32, usize>,
+    holds: &'a HashMap<u32, usize>,
+    /// Close notices recorded even when the event FIFO cannot accept
+    /// `ConnectionLost`.
+    closed_sessions: &'a mut Vec<u32>,
+}
+
 fn poll_session(
     endpoint: u32,
     session: u32,
     quinn_endpoint: &mut Endpoint,
     slot: &mut SessionSlot,
     events: &mut VecDeque<EngineEvent>,
+    datagrams: &mut DatagramBudget<'_>,
     now: Instant,
 ) {
+    // A full event FIFO must not delay datagram purge or the close side
+    // channel. Quinn may already be closed before `ConnectionLost` can be
+    // polled into `events`.
+    if slot.conn.is_closed() {
+        observe_closed_session(
+            slot,
+            datagrams.closed_sessions,
+            events,
+            datagrams.session_bytes,
+            datagrams.endpoint_bytes,
+            session,
+            now,
+        );
+    }
     // Propagate connection-level identifier events back to the endpoint.
     while let Some(update) = slot.conn.poll_endpoint_events() {
         if let Some(event) = quinn_endpoint.handle_event(ConnectionHandle(slot.handle), update) {
@@ -1882,6 +2430,8 @@ fn poll_session(
                     slot.lost_emitted = true;
                     slot.closed_at = Some(now);
                     let (code, message, error_code, remote) = connection_lost(&reason);
+                    slot.close_notice = true;
+                    slot.close_latched = true;
                     events.push_back(EngineEvent::ConnectionLost {
                         endpoint,
                         session,
@@ -2019,19 +2569,11 @@ fn poll_session(
             quinn_proto::Event::Stream(StreamEvent::Stopped { id, error_code }) => {
                 let key = u64::from(id);
                 let code = error_code.into_inner();
-                if let Some(state) = slot.streams.get_mut(&key) {
-                    state.stopped = Some(code);
-                    state.reset_sent = true;
-                    state.pending.clear();
-                    state.pending_bytes = 0;
-                }
-                // A peer STOP_SENDING only releases the receive half in quinn;
-                // reset the send half so the stream slot actually retires and
-                // the flow-control credit is reclaimed.
-                let _ = slot
-                    .conn
-                    .send_stream(id)
-                    .reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
+                // STOP_SENDING only covers our send half. JS retires the wrapper
+                // on this event even when no read is pending, so stop Quinn's
+                // receive half here and mark the local slot done. Otherwise the
+                // receive half keeps accepting data and the native slot leaks.
+                retire_stopped_stream(slot, key, code);
                 events.push_back(EngineEvent::Stopped {
                     endpoint,
                     session,
@@ -2047,7 +2589,23 @@ fn poll_session(
             quinn_proto::Event::HandshakeDataReady => {}
         }
     }
-    drain_datagrams(endpoint, session, slot, events);
+    if slot.conn.is_closed() || slot.lost_emitted || slot.closed_at.is_some() {
+        // A closed session must not keep unreliable datagrams, including ones
+        // already copied into the event queue before the close was observed.
+        // This runs even when the event FIFO is full and `ConnectionLost` was
+        // not polled above.
+        observe_closed_session(
+            slot,
+            datagrams.closed_sessions,
+            events,
+            datagrams.session_bytes,
+            datagrams.endpoint_bytes,
+            session,
+            now,
+        );
+    } else {
+        drain_datagrams(endpoint, session, slot, events, datagrams, now);
+    }
     slot.streams.retain(|_, state| !state.done());
 }
 
@@ -2056,7 +2614,23 @@ fn drain_datagrams(
     session: u32,
     slot: &mut SessionSlot,
     events: &mut VecDeque<EngineEvent>,
+    datagrams: &mut DatagramBudget<'_>,
+    now: Instant,
 ) {
+    let held = datagrams.holds.get(&session).copied().unwrap_or(0);
+    let queued = datagrams.session_bytes.get(&session).copied().unwrap_or(0);
+    let resume = slot
+        .datagram_resume_at
+        .is_some_and(|deadline| now >= deadline);
+    if resume && held == 0 && queued == 0 {
+        slot.datagram_resume_at = None;
+        slot.datagram_admitted = 0;
+    }
+    if slot.datagram_resume_at.is_some() {
+        while slot.conn.datagrams().recv().is_some() {}
+        slot.datagram_backlog = false;
+        return;
+    }
     if !slot.datagram_backlog || events.len() >= MAX_PENDING_EVENTS {
         return;
     }
@@ -2066,13 +2640,169 @@ fn drain_datagrams(
             slot.datagram_backlog = false;
             return;
         };
+        drained += 1;
+        let len = data.len();
+        let over_admitted =
+            slot.datagram_admitted.saturating_add(len) > MAX_DATAGRAM_RECEIVE_BUFFER;
+        if over_admitted
+            || !charge_session_datagram(
+                datagrams.session_bytes,
+                datagrams.holds,
+                datagrams.endpoint_bytes,
+                session,
+                len,
+            )
+        {
+            // Unreliable datagrams beyond the per-session receive buffer or
+            // the endpoint queued-event budget are dropped. Hold the drop
+            // across later polls so a paced burst cannot refill while the
+            // application is still draining.
+            slot.datagram_resume_at = Some(now + Duration::from_millis(200));
+            continue;
+        }
+        slot.datagram_admitted = slot.datagram_admitted.saturating_add(len);
         events.push_back(EngineEvent::Datagram {
             endpoint,
             session,
             data: data.to_vec(),
         });
-        drained += 1;
     }
+}
+
+/// Charges one datagram against the per-session 64 KiB cap and the endpoint
+/// queued-datagram budget. Returns `false` when the datagram must be dropped.
+fn charge_session_datagram(
+    session_bytes: &mut HashMap<u32, usize>,
+    holds: &HashMap<u32, usize>,
+    endpoint_bytes: &mut usize,
+    session: u32,
+    len: usize,
+) -> bool {
+    let used = session_bytes.get(&session).copied().unwrap_or(0);
+    let hold = holds.get(&session).copied().unwrap_or(0);
+    if hold.saturating_add(used).saturating_add(len) > MAX_DATAGRAM_RECEIVE_BUFFER
+        || endpoint_bytes.saturating_add(len) > MAX_ENDPOINT_QUEUED_DATAGRAM_BYTES
+    {
+        return false;
+    }
+    session_bytes.insert(session, used.saturating_add(len));
+    *endpoint_bytes = endpoint_bytes.saturating_add(len);
+    true
+}
+
+fn release_session_datagram_charge(
+    session_bytes: &mut HashMap<u32, usize>,
+    endpoint_bytes: &mut usize,
+    session: u32,
+    len: usize,
+) {
+    *endpoint_bytes = endpoint_bytes.saturating_sub(len);
+    let remove = if let Some(total) = session_bytes.get_mut(&session) {
+        *total = total.saturating_sub(len);
+        *total == 0
+    } else {
+        false
+    };
+    if remove {
+        session_bytes.remove(&session);
+    }
+}
+
+/// Removes queued datagram events for `session` and releases both the
+/// per-session and endpoint byte charges.
+fn purge_session_datagram_events(
+    events: &mut VecDeque<EngineEvent>,
+    session_bytes: &mut HashMap<u32, usize>,
+    endpoint_bytes: &mut usize,
+    session: u32,
+) {
+    let charged = session_bytes.remove(&session).unwrap_or(0);
+    let mut released = 0usize;
+    events.retain(|event| match event {
+        EngineEvent::Datagram {
+            session: queued,
+            data,
+            ..
+        } if *queued == session => {
+            released = released.saturating_add(data.len());
+            false
+        }
+        _ => true,
+    });
+    *endpoint_bytes = endpoint_bytes.saturating_sub(charged.max(released));
+}
+
+fn remember_closed(closed_sessions: &mut Vec<u32>, session: u32) {
+    if !closed_sessions.contains(&session) {
+        closed_sessions.push(session);
+    }
+}
+
+/// Records a Quinn-closed session and drops its datagrams.
+///
+/// Independent of [`MAX_PENDING_EVENTS`]: `ConnectionLost` may stay buffered
+/// in Quinn until the event FIFO has room, but adapters must still observe
+/// the close and must not deliver datagrams queued before it.
+fn observe_closed_session(
+    slot: &mut SessionSlot,
+    closed_sessions: &mut Vec<u32>,
+    events: &mut VecDeque<EngineEvent>,
+    session_bytes: &mut HashMap<u32, usize>,
+    endpoint_bytes: &mut usize,
+    session: u32,
+    now: Instant,
+) {
+    slot.closed_at.get_or_insert(now);
+    if !slot.close_latched {
+        slot.close_latched = true;
+        slot.close_notice = true;
+        remember_closed(closed_sessions, session);
+    }
+    discard_quinn_datagrams(slot);
+    purge_session_datagram_events(events, session_bytes, endpoint_bytes, session);
+}
+
+fn discard_quinn_datagrams(slot: &mut SessionSlot) {
+    while slot.conn.datagrams().recv().is_some() {}
+    slot.datagram_backlog = false;
+}
+
+/// Stops both halves after peer `STOP_SENDING` so the native slot can retire
+/// without a pending read.
+///
+/// `STOP_SENDING` only finishes the send half. The receive half is stopped
+/// explicitly; otherwise Quinn keeps accepting peer data after JavaScript has
+/// retired the wrapper.
+fn retire_stopped_stream(slot: &mut SessionSlot, stream: u64, code: u64) {
+    let has_recv = slot
+        .streams
+        .get(&stream)
+        .is_some_and(|state| state.bidi || !state.local);
+    if let Some(state) = slot.streams.get_mut(&stream) {
+        state.stopped = Some(code);
+        state.reset_sent = true;
+        state.pending.clear();
+        state.pending_bytes = 0;
+        if has_recv {
+            state.fin_read = true;
+        }
+    }
+    if has_recv {
+        // Retain the code only for a read that is already parked. A later
+        // read that has not started is settled by the Stopped event, not by
+        // an unbounded map entry.
+        if slot.pending_reads.contains(&stream) {
+            slot.retired_stops.insert(stream, code);
+        }
+        let _ = slot
+            .conn
+            .recv_stream(stream_id(stream))
+            .stop(VarInt::from_u32(0));
+    }
+    let _ = slot
+        .conn
+        .send_stream(stream_id(stream))
+        .reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
 }
 
 fn flush_stream(
@@ -2082,70 +2812,73 @@ fn flush_stream(
     stream: u64,
     events: &mut VecDeque<EngineEvent>,
 ) {
-    let Some(state) = slot.streams.get_mut(&stream) else {
-        return;
-    };
-    let had_pending = state.pending_bytes > 0;
     let id = stream_id(stream);
-    while let Some(front) = state.pending.front_mut() {
-        let result = {
-            let mut send = slot.conn.send_stream(id);
-            send.write(front)
+    let (had_pending, stopped_code) = {
+        let Some(state) = slot.streams.get_mut(&stream) else {
+            return;
         };
-        match result {
-            Ok(0) => break,
-            Ok(written) => {
-                state.bytes_sent = state.bytes_sent.saturating_add(written as u64);
-                state.pending_bytes -= written;
-                if written == front.len() {
-                    state.pending.pop_front();
-                } else {
-                    front.drain(..written);
+        let had_pending = state.pending_bytes > 0;
+        let mut stopped_code = None;
+        while let Some(front) = state.pending.front_mut() {
+            let result = {
+                let mut send = slot.conn.send_stream(id);
+                send.write(front)
+            };
+            match result {
+                Ok(0) => break,
+                Ok(written) => {
+                    state.bytes_sent = state.bytes_sent.saturating_add(written as u64);
+                    state.pending_bytes -= written;
+                    if written == front.len() {
+                        state.pending.pop_front();
+                    } else {
+                        front.drain(..written);
+                    }
+                }
+                Err(quinn_proto::WriteError::Blocked) => break,
+                Err(quinn_proto::WriteError::Stopped(code)) => {
+                    stopped_code = Some(code.into_inner());
+                    state.pending.clear();
+                    state.pending_bytes = 0;
+                    break;
+                }
+                Err(_) => {
+                    state.reset_sent = true;
+                    state.pending.clear();
+                    state.pending_bytes = 0;
+                    return;
                 }
             }
-            Err(quinn_proto::WriteError::Blocked) => break,
-            Err(quinn_proto::WriteError::Stopped(code)) => {
-                let code = code.into_inner();
-                state.stopped = Some(code);
-                state.reset_sent = true;
-                state.pending.clear();
-                state.pending_bytes = 0;
-                let _ = slot
-                    .conn
-                    .send_stream(id)
-                    .reset(VarInt::from_u64(code).unwrap_or(VarInt::MAX));
-                events.push_back(EngineEvent::Stopped {
-                    endpoint,
-                    session,
-                    stream,
-                    error_code: code,
-                });
-                return;
-            }
-            Err(_) => {
-                state.reset_sent = true;
-                state.pending.clear();
-                state.pending_bytes = 0;
-                return;
+        }
+        if stopped_code.is_none()
+            && state.pending_bytes == 0
+            && state.end_requested
+            && !state.send_finished
+            && !state.reset_sent
+            && state.stopped.is_none()
+        {
+            match slot.conn.send_stream(id).finish() {
+                Ok(()) => state.send_finished = true,
+                Err(quinn_proto::FinishError::Stopped(code)) => {
+                    stopped_code = Some(code.into_inner());
+                }
+                Err(quinn_proto::FinishError::ClosedStream) => state.reset_sent = true,
             }
         }
+        let pending_done = state.pending_bytes == 0;
+        (had_pending && pending_done, stopped_code)
+    };
+    if let Some(code) = stopped_code {
+        retire_stopped_stream(slot, stream, code);
+        events.push_back(EngineEvent::Stopped {
+            endpoint,
+            session,
+            stream,
+            error_code: code,
+        });
+        return;
     }
-    if state.pending_bytes == 0
-        && state.end_requested
-        && !state.send_finished
-        && !state.reset_sent
-        && state.stopped.is_none()
-    {
-        match slot.conn.send_stream(id).finish() {
-            Ok(()) => state.send_finished = true,
-            Err(quinn_proto::FinishError::Stopped(code)) => {
-                state.stopped = Some(code.into_inner());
-                state.reset_sent = true;
-            }
-            Err(quinn_proto::FinishError::ClosedStream) => state.reset_sent = true,
-        }
-    }
-    if had_pending && state.pending_bytes == 0 && events.len() < MAX_PENDING_EVENTS {
+    if had_pending && events.len() < MAX_PENDING_EVENTS {
         events.push_back(EngineEvent::Writable {
             endpoint,
             session,
@@ -2336,8 +3069,7 @@ mod tests {
             }
         }
 
-        fn pump(&mut self) {
-            self.now += Duration::from_millis(1);
+        fn exchange(&mut self) {
             let client_out = self
                 .client
                 .poll(self.client_ep, self.now)
@@ -2390,6 +3122,11 @@ mod tests {
                         .expect("server receive reply");
                 }
             }
+        }
+
+        fn pump(&mut self) {
+            self.now += Duration::from_millis(1);
+            self.exchange();
             self.drain();
         }
 
@@ -2688,6 +3425,503 @@ mod tests {
     }
 
     #[test]
+    fn stopped_stream_reading_stops_quinn_receive_half() {
+        let pki = pki();
+        let server =
+            server_config(&server_options(&pki, &["vael-quic-test"])).expect("server config");
+        let (client, _) = client_config(&client_options(&pki, &["vael-quic-test"], true, false))
+            .expect("client config");
+        let mut harness = Harness::new(server, client);
+        harness.handshake();
+        let session = harness.client_session;
+        let server_session = harness.server_session.expect("server session");
+        let stream = harness
+            .client
+            .open_stream(session, true, harness.now)
+            .expect("open bidi");
+        harness
+            .client
+            .write_stream(session, stream, b"hello")
+            .expect("client write");
+        harness.await_event(
+            |event| matches!(event, EngineEvent::StreamOpened { stream: id, .. } if *id == stream),
+            "server stream",
+        );
+
+        // A read is already parked, so the stop code must be retained until
+        // that read observes it.
+        harness.client.note_pending_read(session, stream);
+        // Peer STOP_SENDING stops the client's send half.
+        harness
+            .server
+            .stop_stream(server_session, stream, 7, harness.now)
+            .expect("server stop");
+        harness.await_event(
+            |event| matches!(event, EngineEvent::Stopped { stream: id, error_code: 7, .. } if *id == stream),
+            "client stopped",
+        );
+        match harness
+            .client
+            .read_stream(session, stream, 1024)
+            .expect("client read")
+        {
+            ReadResult::Stopped(7) => {}
+            other => panic!("expected Stopped(7), got {other:?}"),
+        }
+        assert_eq!(
+            harness.client.testing_retired_stop_count(session),
+            0,
+            "the parked read must consume the retained stop code"
+        );
+
+        // The client's receive half must be explicitly stopped too, or Quinn
+        // would keep accepting data for a slot that is about to retire. A
+        // later server write must therefore produce STOP_SENDING back to it.
+        harness
+            .server
+            .write_stream(server_session, stream, b"late data")
+            .expect("server late write");
+        harness
+            .server
+            .end_stream(server_session, stream, harness.now)
+            .expect("server late end");
+        harness.await_event(
+            |event| matches!(event, EngineEvent::Stopped { stream: id, error_code: 0, .. } if *id == stream),
+            "server sees STOP_SENDING",
+        );
+        harness.pump();
+        assert_eq!(
+            harness.client.stream_count(session),
+            0,
+            "local stream slot must retire after both halves finish"
+        );
+    }
+
+    #[test]
+    fn stopped_stream_without_pending_read_releases_native_slot() {
+        let pki = pki();
+        let server =
+            server_config(&server_options(&pki, &["vael-quic-test"])).expect("server config");
+        let (client, _) = client_config(&client_options(&pki, &["vael-quic-test"], true, false))
+            .expect("client config");
+        let mut harness = Harness::new(server, client);
+        harness.handshake();
+        let session = harness.client_session;
+        let server_session = harness.server_session.expect("server session");
+        let stream = harness
+            .client
+            .open_stream(session, true, harness.now)
+            .expect("open bidi");
+        harness
+            .client
+            .write_stream(session, stream, b"hello")
+            .expect("client write");
+        harness.await_event(
+            |event| matches!(event, EngineEvent::StreamOpened { stream: id, .. } if *id == stream),
+            "server stream",
+        );
+        assert_eq!(harness.client.stream_count(session), 1);
+
+        harness
+            .server
+            .stop_stream(server_session, stream, 9, harness.now)
+            .expect("server stop");
+        harness.await_event(
+            |event| {
+                matches!(event, EngineEvent::Stopped { stream: id, error_code: 9, .. } if *id == stream)
+            },
+            "client stopped",
+        );
+        // No read is pending. The native slot must already be gone, and Quinn's
+        // receive half must have been stopped so a later peer write is rejected.
+        assert_eq!(
+            harness.client.stream_count(session),
+            0,
+            "STOP_SENDING must release the native slot without a pending read"
+        );
+        harness
+            .server
+            .write_stream(server_session, stream, b"late data")
+            .expect("server late write");
+        harness.await_event(
+            |event| matches!(event, EngineEvent::Stopped { stream: id, .. } if *id == stream),
+            "server sees STOP_SENDING",
+        );
+        assert_eq!(harness.client.stream_count(session), 0);
+        assert_eq!(
+            harness.client.testing_retired_stop_count(session),
+            0,
+            "STOP_SENDING with no parked read must not retain a stop code"
+        );
+
+        // Repeated open + peer STOP_SENDING with no parked read must leave the
+        // session map empty. Quinn may briefly refuse a new stream until the
+        // previous one is acknowledged, so pump between attempts.
+        for index in 0..8 {
+            let stream = {
+                let started = harness.now;
+                loop {
+                    match harness.client.open_stream(session, true, harness.now) {
+                        Ok(stream) => break stream,
+                        Err(_) => {
+                            assert!(
+                                harness.now.duration_since(started) < Duration::from_secs(2),
+                                "could not reopen a stream after STOP_SENDING ({index})"
+                            );
+                            harness.pump();
+                        }
+                    }
+                }
+            };
+            harness
+                .client
+                .write_stream(session, stream, b"again")
+                .expect("write");
+            harness.await_event(
+                |event| {
+                    matches!(event, EngineEvent::StreamOpened { stream: id, .. } if *id == stream)
+                },
+                "server stream",
+            );
+            harness
+                .server
+                .stop_stream(server_session, stream, 3, harness.now)
+                .expect("stop");
+            harness.await_event(
+                |event| matches!(event, EngineEvent::Stopped { stream: id, .. } if *id == stream),
+                "client stopped",
+            );
+            harness.pump();
+            assert_eq!(
+                harness.client.testing_retired_stop_count(session),
+                0,
+                "cycle {index} retained a stop code with no parked read"
+            );
+            assert_eq!(harness.client.stream_count(session), 0);
+        }
+    }
+
+    #[test]
+    fn datagram_queue_cap_dequeue_and_close_are_deterministic() {
+        let pki = pki();
+        let server =
+            server_config(&server_options(&pki, &["vael-quic-test"])).expect("server config");
+        let (client, _) = client_config(&client_options(&pki, &["vael-quic-test"], true, false))
+            .expect("client config");
+        let mut harness = Harness::new(server, client);
+        harness.handshake();
+        let session = harness.client_session;
+        let server_session = harness.server_session.expect("server session");
+        let payload = vec![0x5au8; 1000];
+        let mut accepted = 0usize;
+        for _ in 0..70 {
+            if harness
+                .client
+                .testing_enqueue_datagram(harness.client_ep, session, payload.clone())
+            {
+                accepted += 1;
+            }
+        }
+        assert!(accepted < 70, "70 x 1000B must exceed the 64 KiB cap");
+        assert!(accepted > 0);
+        let queued = harness
+            .client
+            .session_queued_datagram_bytes(harness.client_ep, session);
+        assert_eq!(queued, accepted * 1000);
+        assert!(queued <= MAX_DATAGRAM_RECEIVE_BUFFER);
+        assert_eq!(
+            harness
+                .client
+                .endpoint_queued_datagram_bytes(harness.client_ep),
+            queued
+        );
+
+        let event = harness
+            .client
+            .take_event(harness.client_ep)
+            .expect("queued datagram");
+        assert!(matches!(event, EngineEvent::Datagram { data, .. } if data.len() == 1000));
+        assert_eq!(
+            harness
+                .client
+                .session_queued_datagram_bytes(harness.client_ep, session),
+            queued - 1000
+        );
+        assert!(
+            harness
+                .client
+                .testing_enqueue_datagram(harness.client_ep, session, payload.clone()),
+            "dequeue must free room for a subsequent datagram"
+        );
+
+        harness
+            .client
+            .close_session(session, 0, "done", harness.now)
+            .expect("local close");
+        assert_eq!(
+            harness
+                .client
+                .session_queued_datagram_bytes(harness.client_ep, session),
+            0
+        );
+        assert_eq!(
+            harness
+                .client
+                .endpoint_queued_datagram_bytes(harness.client_ep),
+            0
+        );
+        assert!(
+            !harness.client.has_events(harness.client_ep),
+            "local close must purge queued datagrams"
+        );
+
+        let mut server_accepted = 0usize;
+        for _ in 0..70 {
+            if harness.server.testing_enqueue_datagram(
+                harness.server_ep,
+                server_session,
+                payload.clone(),
+            ) {
+                server_accepted += 1;
+            }
+        }
+        assert!(server_accepted > 0);
+        assert!(
+            harness
+                .server
+                .session_queued_datagram_bytes(harness.server_ep, server_session)
+                <= MAX_DATAGRAM_RECEIVE_BUFFER
+        );
+        harness.server.destroy_session(server_session);
+        assert_eq!(
+            harness
+                .server
+                .session_queued_datagram_bytes(harness.server_ep, server_session),
+            0
+        );
+        assert_eq!(
+            harness
+                .server
+                .endpoint_queued_datagram_bytes(harness.server_ep),
+            0
+        );
+
+        // Peer close: re-handshake so a live server session can observe
+        // ConnectionLost without the test draining datagrams first.
+        let server = server_config(&server_options(&pki, &["vael-quic-test"])).expect("server");
+        let (client, _) =
+            client_config(&client_options(&pki, &["vael-quic-test"], true, false)).expect("client");
+        let mut harness = Harness::new(server, client);
+        harness.handshake();
+        let server_session = harness.server_session.expect("server session");
+        let mut peer_accepted = 0usize;
+        for _ in 0..70 {
+            if harness.server.testing_enqueue_datagram(
+                harness.server_ep,
+                server_session,
+                payload.clone(),
+            ) {
+                peer_accepted += 1;
+            }
+        }
+        assert!(peer_accepted > 0);
+        assert!(
+            harness
+                .server
+                .session_queued_datagram_bytes(harness.server_ep, server_session)
+                > 0
+        );
+        harness
+            .client
+            .close_session(harness.client_session, 0, "peer close", harness.now)
+            .expect("client close");
+        let started = harness.now;
+        loop {
+            harness.now += Duration::from_millis(1);
+            harness.exchange();
+            let queued = harness
+                .server
+                .session_queued_datagram_bytes(harness.server_ep, server_session);
+            if queued == 0 && harness.server.has_events(harness.server_ep) {
+                break;
+            }
+            if harness.now.duration_since(started) > Duration::from_secs(5) {
+                panic!("peer close did not purge queued datagrams");
+            }
+        }
+        assert_eq!(
+            harness
+                .server
+                .endpoint_queued_datagram_bytes(harness.server_ep),
+            0
+        );
+        let mut saw_close = false;
+        let mut saw_datagram = false;
+        while let Some(event) = harness.server.take_event(harness.server_ep) {
+            match event {
+                EngineEvent::ConnectionLost { remote: true, .. } => saw_close = true,
+                EngineEvent::Datagram { .. } => saw_datagram = true,
+                _ => {}
+            }
+        }
+        assert!(saw_close, "peer close must be observable");
+        assert!(!saw_datagram, "peer close must purge queued datagrams");
+    }
+
+    #[test]
+    fn undrained_datagram_event_queue_stays_within_receive_budget() {
+        let pki = pki();
+        let server =
+            server_config(&server_options(&pki, &["vael-quic-test"])).expect("server config");
+        let (client, _) = client_config(&client_options(&pki, &["vael-quic-test"], true, false))
+            .expect("client config");
+        let mut harness = Harness::new(server, client);
+        harness.handshake();
+        let session = harness.client_session;
+        let payload = vec![0x5au8; 1024];
+        for _ in 0..120 {
+            for _ in 0..32 {
+                if harness.client.send_datagram(session, &payload).is_err() {
+                    break;
+                }
+            }
+            harness.now += Duration::from_millis(1);
+            let client_out = harness
+                .client
+                .poll(harness.client_ep, harness.now)
+                .expect("client poll");
+            harness
+                .client
+                .note_transmits(harness.client_ep, &client_out);
+            for transmit in client_out {
+                let replies = harness
+                    .server
+                    .handle_datagram(
+                        harness.server_ep,
+                        transmit.data,
+                        CLIENT_ADDR.parse().unwrap(),
+                        harness.now,
+                    )
+                    .expect("server receive");
+                for reply in replies {
+                    harness
+                        .client
+                        .handle_datagram(
+                            harness.client_ep,
+                            reply.data,
+                            SERVER_ADDR.parse().unwrap(),
+                            harness.now,
+                        )
+                        .expect("client receive reply");
+                }
+            }
+            let server_out = harness
+                .server
+                .poll(harness.server_ep, harness.now)
+                .expect("server poll");
+            harness
+                .server
+                .note_transmits(harness.server_ep, &server_out);
+            for transmit in server_out {
+                let replies = harness
+                    .client
+                    .handle_datagram(
+                        harness.client_ep,
+                        transmit.data,
+                        SERVER_ADDR.parse().unwrap(),
+                        harness.now,
+                    )
+                    .expect("client receive");
+                for reply in replies {
+                    harness
+                        .server
+                        .handle_datagram(
+                            harness.server_ep,
+                            reply.data,
+                            CLIENT_ADDR.parse().unwrap(),
+                            harness.now,
+                        )
+                        .expect("server receive reply");
+                }
+            }
+            // Drain only client events; the server event queue stays undrained.
+            while let Some(event) = harness.client.take_event(harness.client_ep) {
+                harness.client_events.push(event);
+            }
+            assert!(
+                harness
+                    .server
+                    .endpoint_receive_budget_used(harness.server_ep)
+                    <= MAX_ENDPOINT_RECEIVE_BUFFER
+            );
+        }
+        let queued = harness
+            .server
+            .endpoint_queued_datagram_bytes(harness.server_ep);
+        let sessions = harness.server.session_count(harness.server_ep);
+        assert!(
+            queued > 0,
+            "expected queued datagrams while events are undrained"
+        );
+        assert_eq!(
+            harness
+                .server
+                .endpoint_receive_budget_used(harness.server_ep),
+            sessions.saturating_mul(MAX_SESSION_RECEIVE_MEMORY) + queued
+        );
+        assert!(
+            harness
+                .server
+                .endpoint_receive_budget_used(harness.server_ep)
+                <= MAX_ENDPOINT_RECEIVE_BUFFER
+        );
+        let event = harness
+            .server
+            .take_event(harness.server_ep)
+            .expect("server event");
+        match event {
+            EngineEvent::Datagram { data, .. } => {
+                assert_eq!(
+                    harness
+                        .server
+                        .endpoint_queued_datagram_bytes(harness.server_ep),
+                    queued.saturating_sub(data.len())
+                );
+            }
+            other => panic!("expected datagram event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn local_bidi_receive_streams_are_capped_per_session() {
+        let pki = pki();
+        let server =
+            server_config(&server_options(&pki, &["vael-quic-test"])).expect("server config");
+        let (client, _) = client_config(&client_options(&pki, &["vael-quic-test"], true, false))
+            .expect("client config");
+        let mut harness = Harness::new(server, client);
+        harness.handshake();
+        for _ in 0..MAX_CONCURRENT_LOCAL_BIDI_STREAMS {
+            harness
+                .client
+                .open_stream(harness.client_session, true, harness.now)
+                .expect("local bidi stream within cap");
+        }
+        let error = harness
+            .client
+            .open_stream(harness.client_session, true, harness.now)
+            .expect_err("local bidi stream beyond cap must fail");
+        assert_eq!(error.code, "ERR_QUIC_STREAM_LIMIT");
+        assert!(error.message.contains("locally opened"));
+        // Locally initiated unidirectional streams have no receive half and
+        // remain independently available.
+        harness
+            .client
+            .open_stream(harness.client_session, false, harness.now)
+            .expect("local uni stream still allowed");
+    }
+
+    #[test]
     fn closed_sessions_are_removed() {
         let pki = pki();
         let server =
@@ -2718,9 +3952,54 @@ mod tests {
     #[test]
     fn resource_limits_and_bounds_are_enforced() {
         assert_eq!(MAX_ENDPOINTS, 16);
-        assert_eq!(MAX_SESSIONS_PER_ENDPOINT, 64);
+        assert_eq!(MAX_SESSIONS_PER_ENDPOINT, 32);
         assert_eq!(MAX_STREAMS_PER_SESSION, 256);
+        assert_eq!(MAX_CONCURRENT_REMOTE_BIDI_STREAMS, 8);
+        assert_eq!(MAX_CONCURRENT_REMOTE_UNI_STREAMS, 8);
+        assert_eq!(MAX_CONCURRENT_LOCAL_BIDI_STREAMS, 8);
+        assert_eq!(MAX_CONCURRENT_BIDI_STREAMS, 8);
+        assert_eq!(MAX_CONCURRENT_UNI_STREAMS, 8);
+        assert_eq!(MAX_RECEIVE_CAPABLE_STREAMS, 24);
+        assert_eq!(QUINN_STREAM_ASSEMBLER_OVERHEAD, 32 * 1024);
         assert_eq!(MAX_STREAM_BUFFER, 16 * 1024 * 1024);
+        assert_eq!(MAX_DATAGRAM_BUFFER, 16 * 1024 * 1024);
+        assert_eq!(MAX_DATAGRAM_RECEIVE_BUFFER, 64 * 1024);
+        assert_eq!(MAX_ENDPOINT_RECEIVE_BUFFER, 64 * 1024 * 1024);
+        const {
+            assert!(
+                MAX_CONCURRENT_REMOTE_BIDI_STREAMS
+                    + MAX_CONCURRENT_REMOTE_UNI_STREAMS
+                    + MAX_CONCURRENT_LOCAL_BIDI_STREAMS
+                    == 24
+            );
+            assert!(
+                MAX_SESSIONS_PER_ENDPOINT * MAX_SESSION_RECEIVE_MEMORY
+                    + MAX_ENDPOINT_QUEUED_DATAGRAM_BYTES
+                    <= 64 * 1024 * 1024
+            );
+            assert!(
+                MAX_SESSION_RECEIVE_MEMORY
+                    == MAX_CONNECTION_RECEIVE_WINDOW
+                        + MAX_DATAGRAM_RECEIVE_BUFFER
+                        + MAX_RECEIVE_CAPABLE_STREAMS * MAX_STREAM_RECEIVE_WINDOW
+            );
+            assert!(
+                MAX_STREAM_REASSEMBLY_HEADROOM
+                    == MAX_RECEIVE_CAPABLE_STREAMS * MAX_STREAM_RECEIVE_WINDOW
+            );
+            assert!(MAX_SESSION_RECEIVE_MEMORY == MAX_SESSION_RECEIVE_BUFFER);
+            assert!(MAX_SESSION_RECEIVE_MEMORY == MAX_SESSION_RECEIVE_SHARE);
+            assert!(MAX_CONNECTION_RECEIVE_WINDOW == 442_368);
+            assert!(MAX_STREAM_RECEIVE_WINDOW == 55_296);
+            assert!(
+                MAX_SESSION_RECEIVE_MEMORY
+                    == MAX_CONNECTION_RECEIVE_WINDOW
+                        + MAX_DATAGRAM_RECEIVE_BUFFER
+                        + MAX_STREAM_REASSEMBLY_HEADROOM
+            );
+            assert!(MAX_STREAM_RECEIVE_WINDOW > QUINN_STREAM_ASSEMBLER_OVERHEAD);
+            assert!(MAX_STREAM_RECEIVE_WINDOW < MAX_CONNECTION_RECEIVE_WINDOW);
+        }
         let options = Options::default();
         assert_eq!(
             options.alpn_protocols().unwrap(),
@@ -2732,5 +4011,89 @@ mod tests {
         assert!(congestion_factory(Some("cubic")).is_ok());
         assert!(congestion_factory(Some("bbr")).is_ok());
         assert!(congestion_factory(Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn peer_close_purges_datagrams_when_engine_fifo_is_full() {
+        let pki = pki();
+        let server =
+            server_config(&server_options(&pki, &["vael-quic-test"])).expect("server config");
+        let (client, _) = client_config(&client_options(&pki, &["vael-quic-test"], true, false))
+            .expect("client config");
+        let mut harness = Harness::new(server, client);
+        harness.handshake();
+        let session = harness.client_session;
+        let server_session = harness.server_session.expect("server session");
+        while harness.client.take_event(harness.client_ep).is_some() {}
+        assert_eq!(
+            harness
+                .client
+                .testing_fill_event_queue(harness.client_ep, MAX_PENDING_EVENTS),
+            MAX_PENDING_EVENTS,
+            "engine FIFO must be exactly full before the datagram"
+        );
+        assert!(
+            harness
+                .client
+                .testing_enqueue_datagram(harness.client_ep, session, vec![0xab]),
+            "one datagram must sit behind the full event FIFO"
+        );
+        assert_eq!(
+            harness
+                .client
+                .testing_pending_event_count(harness.client_ep),
+            MAX_PENDING_EVENTS + 1
+        );
+        assert_eq!(
+            harness
+                .client
+                .session_queued_datagram_bytes(harness.client_ep, session),
+            1
+        );
+
+        harness
+            .server
+            .close_session(server_session, 9, "peer", harness.now)
+            .expect("peer close_session");
+        let started = harness.now;
+        loop {
+            // Exchange only. `pump` would drain the FIFO and hide the bug.
+            harness.exchange();
+            harness.now += Duration::from_millis(1);
+            if harness
+                .client
+                .session_queued_datagram_bytes(harness.client_ep, session)
+                == 0
+            {
+                break;
+            }
+            assert!(
+                harness.now.duration_since(started) < Duration::from_secs(2),
+                "peer close packet was not applied while the engine FIFO was full"
+            );
+        }
+        assert_eq!(
+            harness
+                .client
+                .testing_pending_event_count(harness.client_ep),
+            MAX_PENDING_EVENTS,
+            "ConnectionLost must not be required; the FIFO stays full of padding"
+        );
+        let closed = harness.client.drain_closed_sessions(harness.client_ep);
+        assert!(
+            closed.contains(&session),
+            "drain_closed_sessions must report {session} while the engine FIFO is full, got {closed:?}"
+        );
+        assert_eq!(
+            harness
+                .client
+                .session_queued_datagram_bytes(harness.client_ep, session),
+            0
+        );
+        while let Some(event) = harness.client.take_event(harness.client_ep) {
+            if let EngineEvent::Datagram { session: id, .. } = event {
+                panic!("stale datagram delivered for closed session {id}");
+            }
+        }
     }
 }

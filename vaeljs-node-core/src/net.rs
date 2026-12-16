@@ -13,6 +13,28 @@ use crate::error::NodeCoreError;
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 
+/// Encodes one DER certificate as a PEM certificate block.
+pub fn certificate_der_to_pem(der: &[u8]) -> String {
+    let b64 = crate::buffer::encode(der, crate::buffer::Encoding::Base64);
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        if let Ok(line) = std::str::from_utf8(chunk) {
+            pem.push_str(line);
+            pem.push('\n');
+        }
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    pem
+}
+
+/// Returns the real Mozilla WebPKI root certificates as PEM blocks.
+pub fn tls_root_certificates_pem() -> Vec<String> {
+    webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .map(|cert| certificate_der_to_pem(cert.as_ref()))
+        .collect()
+}
+
 /// Snapshot of the local and peer endpoints of a TCP socket.
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]

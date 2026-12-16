@@ -194,7 +194,6 @@ const options = {port: server.address().port, host: "127.0.0.1", ca: [bytes]};
 for (const [overrides, code] of [
     [{servername: "wrong.invalid"}, "ERR_TLS_CERT_ALTNAME_INVALID"],
     [{ca: undefined}, "UNABLE_TO_VERIFY_LEAF_SIGNATURE"],
-    [{rejectUnauthorized: false}, "ERR_NOT_IMPLEMENTED"],
     [{ciphers: "anything"}, "ERR_NOT_IMPLEMENTED"],
 ]) {
     await rejects(once(tls.connect({...options, ...overrides}), "secureConnect"), {code});
@@ -217,7 +216,8 @@ strictEqual(body, "verified");
 client.destroy();
 serverSocket.destroy();
 await new Promise(resolve => server.close(resolve));
-strictEqual(tls.rootCertificates.length, 0);
+ok(Array.isArray(tls.rootCertificates) && tls.rootCertificates.length > 50);
+ok(tls.rootCertificates[0].includes("BEGIN CERTIFICATE"));
 "#,
     ));
 }

@@ -34,6 +34,7 @@
                 super(options);
                 this.defaultPort = 443;
                 this.protocol = "https:";
+                httpAgentTransports.set(this, "https:");
                 this._tlsOptions = options && typeof options === "object" ? options : {};
             }
 
@@ -98,9 +99,12 @@
                 }
                 super(host.tlsAcceptsByteViews === true ? { ...opts, ALPNProtocols: ["http/1.1"] } : opts);
                 this.timeout = 0;
-                this.keepAliveTimeout = 5000;
-                this.headersTimeout = 60000;
-                this.requestTimeout = 300000;
+                const keepAliveTimeout = ownOpt(opts, "keepAliveTimeout");
+                const headersTimeout = ownOpt(opts, "headersTimeout");
+                const requestTimeout = ownOpt(opts, "requestTimeout");
+                this.keepAliveTimeout = keepAliveTimeout === undefined ? 5000 : Number(keepAliveTimeout);
+                this.headersTimeout = headersTimeout === undefined ? 60000 : Number(headersTimeout);
+                this.requestTimeout = requestTimeout === undefined ? 300000 : Number(requestTimeout);
                 if (typeof listener === "function") {
                     this.on("request", listener);
                 }
@@ -114,11 +118,25 @@
                 if (typeof callback === "function") {
                     this.on("timeout", callback);
                 }
+                if (this._connections) {
+                    for (const socket of this._connections) {
+                        if (socket && typeof socket.setTimeout === "function") {
+                            socket.setTimeout(msecs);
+                        }
+                    }
+                }
                 return this;
             }
 
             closeAllConnections() {
                 closeAllHttpConnections(this);
+            }
+
+            close(cb) {
+                for (const socket of this._connections) {
+                    if (socket._httpIdle) socket.destroy();
+                }
+                return super.close(cb);
             }
         }
 

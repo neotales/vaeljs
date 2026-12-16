@@ -54,10 +54,110 @@ fn pem_shape(bytes: &[u8], labels: &[&[u8]]) -> bool {
     found
 }
 
+#[derive(Debug, Default, Clone)]
+pub(crate) struct VerifyOutcome {
+    pub(crate) authorized: bool,
+    pub(crate) authorization_error: Option<String>,
+}
+
+/// Records the real WebPKI verification result while optionally letting the
+/// handshake continue when `rejectUnauthorized: false` was requested.
+#[derive(Debug)]
+struct RecordingVerifier {
+    inner: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+    allow_invalid: bool,
+    outcome: Arc<Mutex<VerifyOutcome>>,
+}
+
+impl RecordingVerifier {
+    fn record(&self, authorized: bool, error: Option<&rustls::Error>) {
+        if let Ok(mut outcome) = self.outcome.lock() {
+            outcome.authorized = authorized;
+            outcome.authorization_error = error.map(|err| authorization_error_code(err).to_owned());
+        }
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for RecordingVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        match self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            Ok(verified) => {
+                self.record(true, None);
+                Ok(verified)
+            }
+            Err(err) => {
+                self.record(false, Some(&err));
+                if self.allow_invalid {
+                    Ok(rustls::client::danger::ServerCertVerified::assertion())
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+fn authorization_error_code(err: &rustls::Error) -> &'static str {
+    use rustls::{CertificateError, Error};
+    match err {
+        Error::InvalidCertificate(
+            CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
+        ) => "ERR_TLS_CERT_ALTNAME_INVALID",
+        Error::InvalidCertificate(CertificateError::UnknownIssuer) => {
+            "UNABLE_TO_VERIFY_LEAF_SIGNATURE"
+        }
+        Error::InvalidCertificate(
+            CertificateError::Expired | CertificateError::ExpiredContext { .. },
+        ) => "CERT_HAS_EXPIRED",
+        Error::InvalidCertificate(
+            CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. },
+        ) => "CERT_NOT_YET_VALID",
+        Error::InvalidCertificate(CertificateError::Revoked) => "CERT_REVOKED",
+        Error::InvalidCertificate(_) => "ERR_TLS_CERT_INVALID",
+        _ => "ERR_TLS_HANDSHAKE_FAILED",
+    }
+}
+
 pub(crate) struct Client {
     config: Arc<rustls::ClientConfig>,
     name: Option<ServerName<'static>>,
     bytes: Arc<Vec<ByteReservation>>,
+    outcome: Arc<Mutex<VerifyOutcome>>,
 }
 
 pub(crate) struct Server {
@@ -71,6 +171,13 @@ pub(crate) enum Side<'a> {
 }
 
 impl Side<'_> {
+    pub(crate) fn auth_outcome(&self) -> Option<Arc<Mutex<VerifyOutcome>>> {
+        match self {
+            Self::Client(client, _) => Some(client.outcome.clone()),
+            Self::Server(_) => None,
+        }
+    }
+
     pub(crate) fn connection(
         self,
         tcp: &TcpStream,
@@ -347,11 +454,10 @@ impl Client {
         alpn: Option<Vec<Vec<u8>>>,
     ) -> Result<Self> {
         let ctx = &opts.0;
-        if opts.get::<bool>("rejectUnauthorized")? == Some(false)
-            || !absent(&opts.value("ciphers")?)
-        {
+        if !absent(&opts.value("ciphers")?) {
             return Err(UNSUPPORTED.throw(ctx));
         }
+        let reject_unauthorized = opts.get::<bool>("rejectUnauthorized")? != Some(false);
         let sni = opts.text("servername", 253)?;
         let name = opts
             .text("peerIdentity", 253)?
@@ -360,10 +466,24 @@ impl Client {
             .transpose()
             .map_err(|_| INVALID.throw(ctx))?;
         let mut material = Material::new(control);
-        let builder = rustls::ClientConfig::builder_with_provider(provider())
+        let provider = provider();
+        let roots = Arc::new(material.roots(opts)?);
+        let native =
+            rustls::client::WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
+                .build()
+                .map_err(|_| BAD_CERT.throw(ctx))?;
+        let outcome = Arc::new(Mutex::new(VerifyOutcome::default()));
+        let inner: Arc<dyn rustls::client::danger::ServerCertVerifier> = native;
+        let verifier = Arc::new(RecordingVerifier {
+            inner,
+            allow_invalid: !reject_unauthorized,
+            outcome: outcome.clone(),
+        });
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(versions(opts)?)
             .map_err(|_| BAD_VERSION.throw(ctx))?
-            .with_root_certificates(material.roots(opts)?);
+            .dangerous()
+            .with_custom_certificate_verifier(verifier);
         let mut config = if let Some((certs, key)) = material.identity(opts)? {
             builder
                 .with_client_auth_cert(certs, key)
@@ -381,6 +501,7 @@ impl Client {
             config: Arc::new(config),
             name,
             bytes: Arc::new(material.held),
+            outcome,
         })
     }
 }

@@ -928,6 +928,21 @@ fn normalize_win32(path: &str) -> String {
     if !tail.is_empty() && is_win32_sep(bytes[len - 1]) {
         tail.push('\\');
     }
+    if !absolute && device.is_none() && path.contains(':') {
+        // CVE-2024-36139 parity: a relative input must never normalize into a
+        // drive-rooted/absolute path.
+        let tail_bytes = tail.as_bytes();
+        if tail_bytes.len() >= 2 && is_device_root(tail_bytes[0]) && tail_bytes[1] == b':' {
+            return format!(".\\{tail}");
+        }
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            if bytes[idx] == b':' && (idx == len - 1 || is_win32_sep(bytes[idx + 1])) {
+                return format!(".\\{tail}");
+            }
+            idx += 1;
+        }
+    }
 
     match device {
         None => {
@@ -2018,6 +2033,41 @@ mod tests {
         );
         assert!(is_absolute(Style::Win32, "C:/foo").unwrap());
         assert!(!is_absolute(Style::Win32, "C:foo").unwrap());
+    }
+
+    #[test]
+    fn win32_relative_colon_paths_never_become_rooted() {
+        assert_eq!(
+            normalize(Style::Win32, "test/../C:/Windows").unwrap(),
+            ".\\C:\\Windows"
+        );
+        assert_eq!(
+            normalize(Style::Win32, "a\\..\\C:\\Windows\\System32").unwrap(),
+            ".\\C:\\Windows\\System32"
+        );
+        assert_eq!(
+            join(Style::Win32, &["./upload", "/../C:/Windows"]).unwrap(),
+            ".\\C:\\Windows"
+        );
+        assert_eq!(
+            normalize(Style::Win32, "C:\\Windows").unwrap(),
+            "C:\\Windows"
+        );
+        assert_eq!(normalize(Style::Win32, "a\\b").unwrap(), "a\\b");
+    }
+
+    #[test]
+    fn win32_join_bare_drive_matches_node() {
+        assert_eq!(join(Style::Win32, &["C:", "foo"]).unwrap(), "C:\\foo");
+        assert_eq!(join(Style::Win32, &["C:", "\\foo"]).unwrap(), "C:\\foo");
+        assert_eq!(
+            join(Style::Win32, &["C:", "/foo/bar"]).unwrap(),
+            "C:\\foo\\bar"
+        );
+        assert_eq!(join(Style::Win32, &["C:", ".."]).unwrap(), "C:\\");
+        assert_eq!(join(Style::Win32, &["C:", ".", "foo"]).unwrap(), "C:\\foo");
+        assert_eq!(join(Style::Win32, &["C:", ""]).unwrap(), "C:.");
+        assert_eq!(normalize(Style::Win32, "C:foo").unwrap(), "C:foo");
     }
 
     #[test]

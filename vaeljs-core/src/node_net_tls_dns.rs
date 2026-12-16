@@ -8,12 +8,12 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
 use deno_core::OpState;
@@ -42,6 +42,9 @@ use vaeljs_node_core::net::{
 };
 use vaeljs_node_core::tty::isatty;
 
+/// Socket identifiers stay in the low half of `u32`; pending-dial cancel
+/// tokens use the high-bit namespace so the two can never collide.
+const CANCEL_TOKEN_NAMESPACE: u32 = 0x8000_0000;
 const MAX_OPEN_SOCKETS: usize = 512;
 const MAX_OPEN_SERVERS: usize = 64;
 const MAX_OPEN_TLS_SOCKETS: usize = 512;
@@ -51,6 +54,7 @@ const MAX_WRITE_CHUNK: usize = 16 * 1024 * 1024;
 const MAX_DNS_PACKET_BYTES: usize = 4096;
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONCURRENT_DNS_LOOKUPS: usize = 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(not(windows))]
 const MAX_RESOLV_CONF_BYTES: usize = 16 * 1024;
@@ -114,13 +118,58 @@ struct TlsSocketEntry {
     protocol: Option<String>,
     peer_cert_der: Option<Vec<u8>>,
     authorized: bool,
+    authorization_error: Option<String>,
     cancel: watch::Sender<bool>,
     _fallback_admission: Option<Arc<OwnedSemaphorePermit>>,
 }
 
 enum TlsAcceptEvent {
-    Stream(u32),
+    Stream(QueuedTlsSocket),
     Error(NetOpError),
+}
+
+/// RAII guard for an accepted TLS socket queued for delivery to JS `accept`.
+///
+/// The socket is registered in the global table before it enters the accept
+/// channel. If the event is dropped without being delivered (listener closed,
+/// receiver dropped, channel send failed, or the accept caller observed a
+/// concurrent cancellation), `Drop` removes the socket and signals its
+/// cancellation token so the socket cannot leak in the table.
+///
+/// The back-reference to [`NetInner`] is weak: the listener holds the accept
+/// channel, which holds queued guards, so a strong reference here would form a
+/// cycle (`NetInner` -> listener channel -> guard -> `NetInner`) and prevent
+/// both the guard's `Drop` and [`NodeNetState`] teardown from running.
+struct QueuedTlsSocket {
+    inner: Weak<NetInner>,
+    tls_id: u32,
+    delivered: bool,
+}
+
+impl QueuedTlsSocket {
+    fn new(inner: Arc<NetInner>, tls_id: u32) -> Self {
+        Self {
+            inner: Arc::downgrade(&inner),
+            tls_id,
+            delivered: false,
+        }
+    }
+
+    /// Transfers ownership to JS as a live socket ID; disarms cleanup.
+    fn deliver(mut self) -> u32 {
+        self.delivered = true;
+        self.tls_id
+    }
+}
+
+impl Drop for QueuedTlsSocket {
+    fn drop(&mut self) {
+        if !self.delivered
+            && let Some(inner) = self.inner.upgrade()
+        {
+            close_tls_socket(&inner, self.tls_id);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -130,19 +179,39 @@ struct TlsServerEntry {
     cancel: watch::Sender<bool>,
 }
 
-#[derive(Default)]
 struct NetInner {
     next_id: AtomicU32,
     sockets: StdMutex<HashMap<u32, NetSocketEntry>>,
     servers: StdMutex<HashMap<u32, NetServerEntry>>,
     tls_sockets: StdMutex<HashMap<u32, TlsSocketEntry>>,
     tls_servers: StdMutex<HashMap<u32, TlsServerEntry>>,
+    pending_dials: AtomicU32,
+    dial_cancels: StdMutex<HashMap<u32, watch::Sender<bool>>>,
+    cancelled_dials: StdMutex<HashSet<u32>>,
+    dns_lookups: Arc<Semaphore>,
+}
+
+impl Default for NetInner {
+    fn default() -> Self {
+        Self {
+            next_id: AtomicU32::new(0),
+            sockets: StdMutex::new(HashMap::new()),
+            servers: StdMutex::new(HashMap::new()),
+            tls_sockets: StdMutex::new(HashMap::new()),
+            tls_servers: StdMutex::new(HashMap::new()),
+            pending_dials: AtomicU32::new(0),
+            dial_cancels: StdMutex::new(HashMap::new()),
+            cancelled_dials: StdMutex::new(HashSet::new()),
+            dns_lookups: Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS)),
+        }
+    }
 }
 
 impl NetInner {
     fn alloc_id(&self) -> u32 {
         loop {
-            let id = self.next_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            let raw = self.next_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            let id = raw & !CANCEL_TOKEN_NAMESPACE;
             if id != 0 {
                 return id;
             }
@@ -258,7 +327,25 @@ pub(crate) fn node_err(code: &'static str, message: impl Into<String>) -> NetOpE
     NetOpError::new(class, code, message)
 }
 
+fn os_limit_code(err: &io::Error) -> Option<&'static str> {
+    // Values match the common Unix targets (Linux/BSD/macOS) and Winsock.
+    match err.raw_os_error() {
+        #[cfg(unix)]
+        Some(24) => Some("EMFILE"),
+        #[cfg(unix)]
+        Some(23) => Some("ENFILE"),
+        #[cfg(windows)]
+        Some(10024) => Some("EMFILE"),
+        #[cfg(windows)]
+        Some(10023) => Some("ENFILE"),
+        _ => None,
+    }
+}
+
 fn io_err(context: &str, err: &io::Error) -> NetOpError {
+    if let Some(code) = os_limit_code(err) {
+        return NetOpError::new("Error", code, format!("{context} ({code})"));
+    }
     let code = match err.kind() {
         io::ErrorKind::ConnectionRefused => "ECONNREFUSED",
         io::ErrorKind::ConnectionReset => "ECONNRESET",
@@ -344,18 +431,86 @@ async fn read_with_cancel<R: AsyncRead + Unpin>(
     }
 }
 
+async fn wait_for_watch_cancel(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Locks a writer half and shuts it down, racing both the lock acquisition and
+/// the shutdown flush against socket cancellation.
+///
+/// If cancellation wins while the half holds the lock (for example a stalled
+/// TLS `close_notify` flush), the writer half is dropped immediately so a
+/// concurrent destroy can never leave the socket pinned open by this task.
+async fn shutdown_writer_with_cancel<W: AsyncWrite + Unpin>(
+    writer: &AsyncMutex<Option<W>>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    let mut guard = tokio::select! {
+        biased;
+        _ = wait_for_watch_cancel(cancel_rx) => return,
+        guard = writer.lock() => guard,
+    };
+    let cancelled = match *guard {
+        Some(ref mut half) => {
+            let shutdown = half.shutdown();
+            tokio::pin!(shutdown);
+            tokio::select! {
+                biased;
+                _ = wait_for_watch_cancel(cancel_rx) => true,
+                _ = &mut shutdown => false,
+            }
+        }
+        None => false,
+    };
+    if cancelled || *cancel_rx.borrow() {
+        let _ = guard.take();
+    }
+}
+
 async fn write_all_stream<W: AsyncWrite + Unpin>(
     writer: &mut W,
     data: &[u8],
+    cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<u32, NetOpError> {
-    writer
-        .write_all(data)
-        .await
-        .map_err(|e| io_err("socket write failed", &e))?;
-    writer
-        .flush()
-        .await
-        .map_err(|e| io_err("socket flush failed", &e))?;
+    if *cancel_rx.borrow() {
+        return Err(node_err("ERR_STREAM_DESTROYED", "Socket is closed"));
+    }
+    {
+        let write = writer.write_all(data);
+        tokio::pin!(write);
+        tokio::select! {
+            biased;
+            _ = wait_for_watch_cancel(cancel_rx) => {
+                return Err(node_err("ERR_STREAM_DESTROYED", "Socket is closed"));
+            }
+            res = &mut write => {
+                res.map_err(|e| io_err("socket write failed", &e))?;
+            }
+        }
+    }
+    {
+        let flush = writer.flush();
+        tokio::pin!(flush);
+        tokio::select! {
+            biased;
+            _ = wait_for_watch_cancel(cancel_rx) => {
+                return Err(node_err("ERR_STREAM_DESTROYED", "Socket is closed"));
+            }
+            res = &mut flush => {
+                res.map_err(|e| io_err("socket flush failed", &e))?;
+            }
+        }
+    }
     u32::try_from(data.len()).map_err(|_| node_err("ERR_OUT_OF_RANGE", "write length exceeds u32"))
 }
 
@@ -422,6 +577,8 @@ pub(crate) fn op_node_net_ip_in_range(
 pub(crate) struct NetConnectOpts {
     #[serde(default)]
     family: Option<u8>,
+    #[serde(default)]
+    cancel_token: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -432,7 +589,11 @@ pub(crate) struct NetListenOpts {
     ipv6_only: Option<bool>,
 }
 
-fn insert_tcp_socket(inner: &Arc<NetInner>, stream: TcpStream) -> Result<u32, NetOpError> {
+fn insert_tcp_socket(
+    inner: &Arc<NetInner>,
+    stream: TcpStream,
+    reserved: bool,
+) -> Result<u32, NetOpError> {
     // Match `node:net`: Nagle's algorithm remains enabled unless requested.
     let _ = stream.set_nodelay(false);
     let addr = tcp_socket_addr_info(&stream);
@@ -455,10 +616,18 @@ fn insert_tcp_socket(inner: &Arc<NetInner>, stream: TcpStream) -> Result<u32, Ne
         .sockets
         .lock()
         .map_err(|_| node_err("EIO", "socket table poisoned"))?;
-    if map.len() >= MAX_OPEN_SOCKETS {
+    let pending = inner.pending_dials.load(Ordering::Acquire) as usize;
+    let total = map.len().saturating_add(pending);
+    // A reserved dial already owns a slot in `pending_dials`, so insertion
+    // merely converts it to an open socket; an accepted socket must still fit.
+    if (reserved && total > MAX_OPEN_SOCKETS) || (!reserved && total >= MAX_OPEN_SOCKETS) {
         return Err(node_err("EMFILE", "maximum open sockets reached"));
     }
     map.insert(id, entry);
+    if reserved {
+        // The reservation is now represented by the open socket entry.
+        inner.pending_dials.fetch_sub(1, Ordering::Release);
+    }
     Ok(id)
 }
 
@@ -508,6 +677,179 @@ fn check_table_cap<T>(
     Ok(())
 }
 
+/// Reserves one slot against the global socket cap before a dial starts so
+/// thousands of in-flight connects cannot exhaust process file descriptors.
+struct SocketReservation {
+    inner: Arc<NetInner>,
+    committed: bool,
+}
+
+impl SocketReservation {
+    /// Converts the in-flight dial slot into the open socket that now holds it.
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for SocketReservation {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.inner.pending_dials.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+fn reserve_socket_slot(inner: &Arc<NetInner>) -> Result<SocketReservation, NetOpError> {
+    let map = inner
+        .sockets
+        .lock()
+        .map_err(|_| node_err("EIO", "socket table poisoned"))?;
+    let pending = inner.pending_dials.load(Ordering::Acquire) as usize;
+    if map.len().saturating_add(pending) >= MAX_OPEN_SOCKETS {
+        return Err(node_err("EMFILE", "maximum open sockets reached"));
+    }
+    inner.pending_dials.fetch_add(1, Ordering::Release);
+    Ok(SocketReservation {
+        inner: Arc::clone(inner),
+        committed: false,
+    })
+}
+
+struct DialCancelGuard {
+    inner: Arc<NetInner>,
+    token: Option<u32>,
+}
+
+impl Drop for DialCancelGuard {
+    fn drop(&mut self) {
+        if let Some(token) = self.token {
+            if let Ok(mut map) = self.inner.dial_cancels.lock() {
+                map.remove(&token);
+            }
+            if let Ok(mut set) = self.inner.cancelled_dials.lock() {
+                set.remove(&token);
+            }
+        }
+    }
+}
+
+fn register_dial_cancel(
+    inner: &Arc<NetInner>,
+    token: Option<u32>,
+) -> Result<(DialCancelGuard, Option<watch::Receiver<bool>>), NetOpError> {
+    let Some(token) = token.filter(|token| *token >= CANCEL_TOKEN_NAMESPACE) else {
+        return Ok((
+            DialCancelGuard {
+                inner: Arc::clone(inner),
+                token: None,
+            },
+            None,
+        ));
+    };
+    let already_cancelled = inner
+        .cancelled_dials
+        .lock()
+        .map_err(|_| node_err("EIO", "dial cancel table poisoned"))?
+        .remove(&token);
+    if already_cancelled {
+        let (tx, rx) = watch::channel(true);
+        drop(tx);
+        return Ok((
+            DialCancelGuard {
+                inner: Arc::clone(inner),
+                token: None,
+            },
+            Some(rx),
+        ));
+    }
+    let (tx, rx) = watch::channel(false);
+    let mut map = inner
+        .dial_cancels
+        .lock()
+        .map_err(|_| node_err("EIO", "dial cancel table poisoned"))?;
+    if map.len() >= 4096 {
+        return Ok((
+            DialCancelGuard {
+                inner: Arc::clone(inner),
+                token: None,
+            },
+            None,
+        ));
+    }
+    map.insert(token, tx);
+    Ok((
+        DialCancelGuard {
+            inner: Arc::clone(inner),
+            token: Some(token),
+        },
+        Some(rx),
+    ))
+}
+
+fn cancel_pending_dial(inner: &Arc<NetInner>, token: u32) {
+    if token < CANCEL_TOKEN_NAMESPACE {
+        return;
+    }
+    let sender = inner
+        .dial_cancels
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&token).cloned());
+    if let Some(sender) = sender {
+        let _ = sender.send(true);
+    } else if let Ok(mut set) = inner.cancelled_dials.lock()
+        && set.len() < 4096
+    {
+        set.insert(token);
+    }
+}
+
+async fn wait_for_dial_cancel(rx: &mut Option<watch::Receiver<bool>>) {
+    if let Some(rx) = rx {
+        wait_for_watch_cancel(rx).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn resolve_host_bounded(
+    inner: &Arc<NetInner>,
+    host: String,
+    port: u16,
+    cancel_rx: &mut Option<watch::Receiver<bool>>,
+) -> Result<Vec<SocketAddr>, NetOpError> {
+    let cancelled = || node_err("ECONNABORTED", "connect cancelled");
+    let permit = tokio::select! {
+        biased;
+        _ = wait_for_dial_cancel(cancel_rx) => return Err(cancelled()),
+        permit = inner.dns_lookups.clone().acquire_owned() => {
+            permit.map_err(|_| node_err("EIO", "DNS resolver is unavailable"))?
+        }
+    };
+    let join = tokio::task::spawn_blocking(move || {
+        // The permit lives inside the blocking job: cancelling or timing out
+        // the awaiting connect cannot release the slot while getaddrinfo is
+        // still running on a blocking worker thread.
+        let _permit = permit;
+        use std::net::ToSocketAddrs as _;
+        (host.as_str(), port)
+            .to_socket_addrs()
+            .map(|addrs| addrs.collect::<Vec<SocketAddr>>())
+    });
+    let lookup = tokio::time::timeout(DNS_LOOKUP_TIMEOUT, join);
+    let resolved = tokio::select! {
+        biased;
+        _ = wait_for_dial_cancel(cancel_rx) => return Err(cancelled()),
+        res = lookup => res,
+    };
+    match resolved {
+        Err(_) => Err(node_err("ETIMEDOUT", "DNS lookup timed out")),
+        Ok(Err(_)) => Err(node_err("EIO", "DNS lookup task failed")),
+        Ok(Ok(Err(e))) => Err(io_err("getaddrinfo ENOTFOUND", &e)),
+        Ok(Ok(Ok(addrs))) => Ok(addrs),
+    }
+}
+
 #[op2]
 pub(crate) async fn op_node_net_tcp_connect(
     state: Rc<RefCell<OpState>>,
@@ -516,39 +858,51 @@ pub(crate) async fn op_node_net_tcp_connect(
     #[serde] opts: Option<NetConnectOpts>,
 ) -> Result<u32, NetOpError> {
     let inner = net_state(&state);
-    check_table_cap(
-        &inner.sockets,
-        MAX_OPEN_SOCKETS,
-        "maximum open sockets reached",
-    )?;
+    let reservation = reserve_socket_slot(&inner)?;
     if port == 0 {
         return Err(node_err(
             "ERR_SOCKET_BAD_PORT",
             "Port should be > 0 and < 65536",
         ));
     }
-    let family = opts.and_then(|o| o.family);
-    let addrs: Vec<SocketAddr> = tokio::time::timeout(
-        DNS_LOOKUP_TIMEOUT,
-        tokio::net::lookup_host((host.as_str(), port)),
-    )
-    .await
-    .map_err(|_| node_err("ETIMEDOUT", "DNS lookup timed out"))?
-    .map_err(|e| io_err("getaddrinfo ENOTFOUND", &e))?
-    .filter(|a| match family {
-        Some(4) => a.is_ipv4(),
-        Some(6) => a.is_ipv6(),
-        _ => true,
-    })
-    .collect();
+    let (family, cancel_token) = match &opts {
+        Some(o) => (o.family, o.cancel_token),
+        None => (None, None),
+    };
+    let (_cancel_guard, mut cancel_rx) = register_dial_cancel(&inner, cancel_token)?;
+    let cancelled = || node_err("ECONNABORTED", "connect cancelled");
+    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Err(cancelled());
+    }
+    let addrs: Vec<SocketAddr> = resolve_host_bounded(&inner, host, port, &mut cancel_rx)
+        .await?
+        .into_iter()
+        .filter(|a| match family {
+            Some(4) => a.is_ipv4(),
+            Some(6) => a.is_ipv6(),
+            _ => true,
+        })
+        .collect();
     if addrs.is_empty() {
         return Err(node_err("ENOTFOUND", "getaddrinfo ENOTFOUND"));
     }
 
     let mut last_err = None;
     for addr in addrs {
-        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
-            Ok(Ok(stream)) => return insert_tcp_socket(&inner, stream),
+        let attempt = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr));
+        let result = tokio::select! {
+            biased;
+            _ = wait_for_dial_cancel(&mut cancel_rx) => return Err(cancelled()),
+            res = attempt => res,
+        };
+        match result {
+            Ok(Ok(stream)) => {
+                let id = insert_tcp_socket(&inner, stream, true)?;
+                // Convert the pending-dial reservation into this open socket
+                // slot before the guard releases it.
+                reservation.commit();
+                return Ok(id);
+            }
             Ok(Err(e)) => last_err = Some(io_err("TCP connect failed", &e)),
             Err(_) => last_err = Some(node_err("ETIMEDOUT", "TCP connect timed out")),
         }
@@ -557,21 +911,11 @@ pub(crate) async fn op_node_net_tcp_connect(
 }
 
 #[cfg(unix)]
-#[op2]
-pub(crate) async fn op_node_net_unix_connect(
-    state: Rc<RefCell<OpState>>,
-    #[string] path: String,
+fn insert_unix_stream(
+    inner: &Arc<NetInner>,
+    stream: UnixStream,
+    reserved: bool,
 ) -> Result<u32, NetOpError> {
-    let inner = net_state(&state);
-    check_table_cap(
-        &inner.sockets,
-        MAX_OPEN_SOCKETS,
-        "maximum open sockets reached",
-    )?;
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&path))
-        .await
-        .map_err(|_| node_err("ETIMEDOUT", "Unix socket connect timed out"))?
-        .map_err(|e| io_err("Unix socket connect failed", &e))?;
     let (r, w) = tokio::io::split(stream);
     let (cancel, _) = watch::channel(false);
     let id = inner.alloc_id();
@@ -586,10 +930,32 @@ pub(crate) async fn op_node_net_unix_connect(
         .sockets
         .lock()
         .map_err(|_| node_err("EIO", "socket table poisoned"))?;
-    if map.len() >= MAX_OPEN_SOCKETS {
+    let pending = inner.pending_dials.load(Ordering::Acquire) as usize;
+    let total = map.len().saturating_add(pending);
+    if (reserved && total > MAX_OPEN_SOCKETS) || (!reserved && total >= MAX_OPEN_SOCKETS) {
         return Err(node_err("EMFILE", "maximum open sockets reached"));
     }
     map.insert(id, entry);
+    if reserved {
+        inner.pending_dials.fetch_sub(1, Ordering::Release);
+    }
+    Ok(id)
+}
+
+#[cfg(unix)]
+#[op2]
+pub(crate) async fn op_node_net_unix_connect(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+) -> Result<u32, NetOpError> {
+    let inner = net_state(&state);
+    let reservation = reserve_socket_slot(&inner)?;
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&path))
+        .await
+        .map_err(|_| node_err("ETIMEDOUT", "Unix socket connect timed out"))?
+        .map_err(|e| io_err("Unix socket connect failed", &e))?;
+    let id = insert_unix_stream(&inner, stream, true)?;
+    reservation.commit();
     Ok(id)
 }
 
@@ -633,6 +999,24 @@ pub(crate) async fn op_node_net_socket_read(
     }
 }
 
+fn drop_net_socket_halves(entry: &NetSocketEntry) {
+    if let Ok(mut guard) = entry.writer.try_lock() {
+        let _ = guard.take();
+    }
+    if let Ok(mut guard) = entry.reader.try_lock() {
+        let _ = guard.take();
+    }
+}
+
+fn drop_tls_socket_halves(entry: &TlsSocketEntry) {
+    if let Ok(mut guard) = entry.writer.try_lock() {
+        let _ = guard.take();
+    }
+    if let Ok(mut guard) = entry.reader.try_lock() {
+        let _ = guard.take();
+    }
+}
+
 #[op2]
 pub(crate) async fn op_node_net_socket_write(
     state: Rc<RefCell<OpState>>,
@@ -656,21 +1040,37 @@ pub(crate) async fn op_node_net_socket_write(
     let Some(entry) = entry else {
         return Err(node_err("ERR_STREAM_DESTROYED", "Socket is closed"));
     };
-    let mut writer_guard = entry.writer.lock().await;
-    let Some(ref mut half) = *writer_guard else {
-        return Err(node_err(
-            "ERR_STREAM_DESTROYED",
-            "Socket write half is closed",
-        ));
-    };
-    match half {
-        NetWriteHalf::Tcp(w) => {
-            apply_pending_nodelay(&entry, w.as_ref());
-            write_all_stream(w, &bytes).await
-        }
-        #[cfg(unix)]
-        NetWriteHalf::Unix(w) => write_all_stream(w, &bytes).await,
+    let mut cancel_rx = entry.cancel.subscribe();
+    if *cancel_rx.borrow() {
+        return Err(node_err("ERR_STREAM_DESTROYED", "Socket is closed"));
     }
+    let mut writer_guard = tokio::select! {
+        biased;
+        _ = wait_for_watch_cancel(&mut cancel_rx) => {
+            return Err(node_err("ERR_STREAM_DESTROYED", "Socket is closed"));
+        }
+        guard = entry.writer.lock() => guard,
+    };
+    let result = {
+        let Some(ref mut half) = *writer_guard else {
+            return Err(node_err(
+                "ERR_STREAM_DESTROYED",
+                "Socket write half is closed",
+            ));
+        };
+        match half {
+            NetWriteHalf::Tcp(w) => {
+                apply_pending_nodelay(&entry, w.as_ref());
+                write_all_stream(w, &bytes, &mut cancel_rx).await
+            }
+            #[cfg(unix)]
+            NetWriteHalf::Unix(w) => write_all_stream(w, &bytes, &mut cancel_rx).await,
+        }
+    };
+    if result.is_err() && *cancel_rx.borrow() {
+        let _ = writer_guard.take();
+    }
+    result
 }
 
 #[op2]
@@ -707,10 +1107,18 @@ pub(crate) async fn op_node_net_socket_end(
 #[op2(fast)]
 pub(crate) fn op_node_net_socket_destroy(state: &mut OpState, socket_id: u32) {
     let inner = state.borrow::<NodeNetState>().inner.clone();
-    if let Ok(mut map) = inner.sockets.lock()
-        && let Some(entry) = map.remove(&socket_id)
-    {
+    let removed = inner
+        .sockets
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&socket_id));
+    if let Some(entry) = removed {
         let _ = entry.cancel.send(true);
+        drop_net_socket_halves(&entry);
+    } else if socket_id >= 0x8000_0000 {
+        // JS uses the high-bit dial-token namespace while connecting, before a
+        // socket id exists, to cancel an in-flight dial through this op.
+        cancel_pending_dial(&inner, socket_id);
     }
 }
 
@@ -876,7 +1284,7 @@ pub(crate) async fn op_node_net_server_accept(
                 _ = rx.changed() => Ok(None),
                 res = guard.accept() => {
                     let (stream, _) = res.map_err(|e| io_err("TCP accept failed", &e))?;
-                    let sock_id = insert_tcp_socket(&inner, stream)?;
+                    let sock_id = insert_tcp_socket(&inner, stream, false)?;
                     Ok(Some(sock_id))
                 }
             }
@@ -892,24 +1300,7 @@ pub(crate) async fn op_node_net_server_accept(
                 _ = rx.changed() => Ok(None),
                 res = guard.accept() => {
                     let (stream, _) = res.map_err(|e| io_err("Unix accept failed", &e))?;
-                    let (r, w) = tokio::io::split(stream);
-                    let (cancel, _) = watch::channel(false);
-                    let sock_id = inner.alloc_id();
-                    let sock_entry = NetSocketEntry {
-                        reader: Arc::new(AsyncMutex::new(Some(NetReadHalf::Unix(r)))),
-                        writer: Arc::new(AsyncMutex::new(Some(NetWriteHalf::Unix(w)))),
-                        tcp_ctrl: None,
-                        addr: SocketAddressInfo::default(),
-                        cancel,
-                    };
-                    let mut map = inner
-                        .sockets
-                        .lock()
-                        .map_err(|_| node_err("EIO", "socket table poisoned"))?;
-                    if map.len() >= MAX_OPEN_SOCKETS {
-                        return Err(node_err("EMFILE", "maximum open sockets reached"));
-                    }
-                    map.insert(sock_id, sock_entry);
+                    let sock_id = insert_unix_stream(&inner, stream, false)?;
                     Ok(Some(sock_id))
                 }
             }
@@ -953,44 +1344,102 @@ pub(crate) fn op_node_net_server_address(
 // `node:tls` (rustls ring + webpki-roots, fail-closed by default)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
-struct InsecureNoVerify;
+#[derive(Debug, Default, Clone)]
+struct VerifyOutcome {
+    authorized: bool,
+    authorization_error: Option<String>,
+}
 
-impl ServerCertVerifier for InsecureNoVerify {
+/// Records the real WebPKI verification result while optionally letting the
+/// handshake continue when `rejectUnauthorized: false` was requested.
+#[derive(Debug)]
+struct RecordingVerifier {
+    inner: Arc<dyn ServerCertVerifier>,
+    allow_invalid: bool,
+    outcome: Arc<StdMutex<VerifyOutcome>>,
+}
+
+impl RecordingVerifier {
+    fn record(&self, authorized: bool, error: Option<&rustls::Error>) {
+        if let Ok(mut outcome) = self.outcome.lock() {
+            outcome.authorized = authorized;
+            outcome.authorization_error = error.map(|err| authorization_error_code(err).to_owned());
+        }
+    }
+}
+
+impl ServerCertVerifier for RecordingVerifier {
     fn verify_server_cert(
         &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
+        match self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            Ok(verified) => {
+                self.record(true, None);
+                Ok(verified)
+            }
+            Err(err) => {
+                self.record(false, Some(&err));
+                if self.allow_invalid {
+                    Ok(ServerCertVerified::assertion())
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        self.inner.verify_tls12_signature(message, cert, dss)
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        self.inner.verify_tls13_signature(message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        #[allow(deprecated)]
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        self.inner.supported_verify_schemes()
+    }
+}
+
+fn authorization_error_code(err: &rustls::Error) -> &'static str {
+    use rustls::{CertificateError, Error};
+    match err {
+        Error::InvalidCertificate(
+            CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
+        ) => "ERR_TLS_CERT_ALTNAME_INVALID",
+        Error::InvalidCertificate(CertificateError::UnknownIssuer) => {
+            "UNABLE_TO_VERIFY_LEAF_SIGNATURE"
+        }
+        Error::InvalidCertificate(
+            CertificateError::Expired | CertificateError::ExpiredContext { .. },
+        ) => "CERT_HAS_EXPIRED",
+        Error::InvalidCertificate(
+            CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. },
+        ) => "CERT_NOT_YET_VALID",
+        Error::InvalidCertificate(CertificateError::Revoked) => "CERT_REVOKED",
+        Error::InvalidCertificate(_) => "ERR_TLS_CERT_INVALID",
+        _ => "ERR_TLS_HANDSHAKE_FAILED",
     }
 }
 
@@ -1133,9 +1582,9 @@ fn select_protocol_versions(
     }
 }
 
-pub(crate) fn build_tls_client_config(
+fn build_tls_client_config_with_outcome(
     opts: &TlsConnectOpts,
-) -> Result<Arc<rustls::ClientConfig>, NetOpError> {
+) -> Result<(Arc<rustls::ClientConfig>, Arc<StdMutex<VerifyOutcome>>), NetOpError> {
     if opts.ciphers.is_some() {
         return Err(node_err(
             "ERR_NOT_IMPLEMENTED",
@@ -1149,6 +1598,35 @@ pub(crate) fn build_tls_client_config(
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let reject_unauth = opts.reject_unauthorized.unwrap_or(true);
 
+    let mut roots = rustls::RootCertStore::empty();
+    if let Some(ref ca) = opts.ca {
+        for cert in parse_pem_option(ca)? {
+            roots
+                .add(cert)
+                .map_err(|_| node_err("ERR_TLS_CERT_ALTNAME_INVALID", "Invalid CA cert"))?;
+        }
+    } else {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    let native_verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        Arc::new(roots),
+        Arc::clone(&provider),
+    )
+    .build()
+    .map_err(|_| {
+        node_err(
+            "ERR_TLS_CERT_ALTNAME_INVALID",
+            "Failed to build TLS certificate verifier",
+        )
+    })?;
+    let outcome = Arc::new(StdMutex::new(VerifyOutcome::default()));
+    let inner: Arc<dyn ServerCertVerifier> = native_verifier;
+    let verifier = Arc::new(RecordingVerifier {
+        inner,
+        allow_invalid: !reject_unauth,
+        outcome: Arc::clone(&outcome),
+    });
+
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)
         .map_err(|_| {
@@ -1157,66 +1635,43 @@ pub(crate) fn build_tls_client_config(
                 "Failed TLS version setup",
             )
         })?;
-
-    let mut config = if !reject_unauth {
-        let cfg = builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(InsecureNoVerify));
-        if let (Some(cert_pems), Some(key_pem)) = (&opts.cert, &opts.key) {
-            if key_pem.len() > MAX_PEM_INPUT_BYTES {
-                return Err(node_err(
-                    "ERR_OUT_OF_RANGE",
-                    "PEM key input exceeds 1 MiB limit",
-                ));
-            }
-            let certs = parse_pem_option(cert_pems)?;
-            let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
-                .map_err(|_| node_err("ERR_OSSL_EVP_BAD_DECRYPT", "Invalid client private key"))?;
-            cfg.with_client_auth_cert(certs, key)
-                .map_err(|_| node_err("ERR_TLS_CERT_ALTNAME_INVALID", "Invalid client cert/key"))?
-        } else {
-            cfg.with_no_client_auth()
+    let cfg = builder
+        .dangerous()
+        .with_custom_certificate_verifier(verifier);
+    let mut config = if let (Some(cert_pems), Some(key_pem)) = (&opts.cert, &opts.key) {
+        if key_pem.len() > MAX_PEM_INPUT_BYTES {
+            return Err(node_err(
+                "ERR_OUT_OF_RANGE",
+                "PEM key input exceeds 1 MiB limit",
+            ));
         }
+        let certs = parse_pem_option(cert_pems)?;
+        let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+            .map_err(|_| node_err("ERR_OSSL_EVP_BAD_DECRYPT", "Invalid client private key"))?;
+        cfg.with_client_auth_cert(certs, key)
+            .map_err(|_| node_err("ERR_TLS_CERT_ALTNAME_INVALID", "Invalid client cert/key"))?
     } else {
-        let mut roots = rustls::RootCertStore::empty();
-        if let Some(ref ca) = opts.ca {
-            for cert in parse_pem_option(ca)? {
-                roots
-                    .add(cert)
-                    .map_err(|_| node_err("ERR_TLS_CERT_ALTNAME_INVALID", "Invalid CA cert"))?;
-            }
-        } else {
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        }
-        let cfg = builder.with_root_certificates(roots);
-        if let (Some(cert_pems), Some(key_pem)) = (&opts.cert, &opts.key) {
-            if key_pem.len() > MAX_PEM_INPUT_BYTES {
-                return Err(node_err(
-                    "ERR_OUT_OF_RANGE",
-                    "PEM key input exceeds 1 MiB limit",
-                ));
-            }
-            let certs = parse_pem_option(cert_pems)?;
-            let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
-                .map_err(|_| node_err("ERR_OSSL_EVP_BAD_DECRYPT", "Invalid client private key"))?;
-            cfg.with_client_auth_cert(certs, key)
-                .map_err(|_| node_err("ERR_TLS_CERT_ALTNAME_INVALID", "Invalid client cert/key"))?
-        } else {
-            cfg.with_no_client_auth()
-        }
+        cfg.with_no_client_auth()
     };
 
     if let Some(ref alpns) = opts.alpn_protocols {
         config.alpn_protocols = alpns.iter().map(|s| s.as_bytes().to_vec()).collect();
     }
     config.enable_sni = opts.servername.as_deref() != Some("");
-    Ok(Arc::new(config))
+    Ok((Arc::new(config), outcome))
+}
+
+pub(crate) fn build_tls_client_config(
+    opts: &TlsConnectOpts,
+) -> Result<Arc<rustls::ClientConfig>, NetOpError> {
+    build_tls_client_config_with_outcome(opts).map(|(config, _)| config)
 }
 
 fn insert_tls_stream(
     inner: &Arc<NetInner>,
     tls_stream: TlsStream<TcpStream>,
     fallback_admission: Option<OwnedSemaphorePermit>,
+    client_outcome: Option<Arc<StdMutex<VerifyOutcome>>>,
 ) -> Result<u32, NetOpError> {
     let (tcp_ref, conn) = tls_stream.get_ref();
     let addr = tcp_socket_addr_info(tcp_ref);
@@ -1233,8 +1688,17 @@ fn insert_tls_stream(
         .peer_certificates()
         .and_then(|c| c.first())
         .map(|d| d.as_ref().to_vec());
-    // The server only receives a peer cert through its client verifier.
-    let authorized = matches!(tls_stream, TlsStream::Server(_)) && peer_cert_der.is_some();
+    // A server peer certificate only reaches us through the configured client
+    // verifier; a client reports the actual WebPKI outcome recorded during the
+    // handshake, including when verification was optional.
+    let (authorized, authorization_error) = match &tls_stream {
+        TlsStream::Server(_) => (peer_cert_der.is_some(), None),
+        TlsStream::Client(_) => client_outcome
+            .as_ref()
+            .and_then(|outcome| outcome.lock().ok().map(|state| state.clone()))
+            .map(|state| (state.authorized, state.authorization_error))
+            .unwrap_or((false, None)),
+    };
 
     let (r, w) = tokio::io::split(tls_stream);
     let (cancel, _) = watch::channel(false);
@@ -1247,6 +1711,7 @@ fn insert_tls_stream(
         protocol,
         peer_cert_der,
         authorized,
+        authorization_error,
         cancel,
         _fallback_admission: fallback_admission.map(Arc::new),
     };
@@ -1271,6 +1736,7 @@ pub(crate) fn register_accepted_tls_stream(
         &net_state(state),
         TlsStream::Server(stream),
         Some(admission),
+        None,
     )
 }
 
@@ -1306,7 +1772,7 @@ pub(crate) async fn op_node_tls_connect(
             "Port should be > 0 and < 65536",
         ));
     }
-    let config = build_tls_client_config(&opts)?;
+    let (config, outcome) = build_tls_client_config_with_outcome(&opts)?;
     let identity = opts
         .peer_identity
         .or_else(|| opts.servername.filter(|name| !name.is_empty()));
@@ -1328,7 +1794,7 @@ pub(crate) async fn op_node_tls_connect(
             )
         })?;
 
-    insert_tls_stream(&inner, TlsStream::Client(tls), None)
+    insert_tls_stream(&inner, TlsStream::Client(tls), None, Some(outcome))
 }
 
 #[op2]
@@ -1343,7 +1809,7 @@ pub(crate) async fn op_node_tls_upgrade(
         MAX_OPEN_TLS_SOCKETS,
         "maximum open TLS sockets reached",
     )?;
-    let config = build_tls_client_config(&opts)?;
+    let (config, outcome) = build_tls_client_config_with_outcome(&opts)?;
     let (r, w, server_name) = {
         let mut map = inner
             .sockets
@@ -1393,7 +1859,7 @@ pub(crate) async fn op_node_tls_upgrade(
                 format!("TLS handshake failed: {e}"),
             )
         })?;
-    insert_tls_stream(&inner, TlsStream::Client(tls), None)
+    insert_tls_stream(&inner, TlsStream::Client(tls), None, Some(outcome))
 }
 
 pub(crate) fn build_tls_server_config(
@@ -1554,7 +2020,20 @@ pub(crate) async fn op_node_tls_listen(
                 res = listener.accept() => match res {
                     Ok((s, _)) => s,
                     Err(e) => {
-                        let _ = accepted_tx.try_send(TlsAcceptEvent::Error(io_err("TLS accept failed", &e)));
+                        let err = io_err("TLS accept failed", &e);
+                        let capacity_limited = matches!(err.code, "EMFILE" | "ENFILE");
+                        let _ = accepted_tx.try_send(TlsAcceptEvent::Error(err));
+                        if capacity_limited {
+                            // Descriptor exhaustion is transient: keep the
+                            // accept loop alive like Node's TCP loop instead of
+                            // exiting permanently, with a short backoff.
+                            tokio::select! {
+                                biased;
+                                _ = cancel_rx.changed() => break,
+                                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                            }
+                            continue;
+                        }
                         break;
                     }
                 }
@@ -1572,8 +2051,11 @@ pub(crate) async fn op_node_tls_listen(
                     biased;
                     _ = hs_cancel.changed() => return,
                     res = tokio::time::timeout(CONNECT_TIMEOUT, acc.accept(stream)) => match res {
-                        Ok(Ok(tls)) => match insert_tls_stream(&inner_hs, TlsStream::Server(tls), None) {
-                            Ok(tls_id) => TlsAcceptEvent::Stream(tls_id),
+                        Ok(Ok(tls)) => match insert_tls_stream(&inner_hs, TlsStream::Server(tls), None, None) {
+                            Ok(tls_id) => TlsAcceptEvent::Stream(QueuedTlsSocket::new(
+                                Arc::clone(&inner_hs),
+                                tls_id,
+                            )),
                             Err(e) => TlsAcceptEvent::Error(e),
                         },
                         Ok(Err(e)) => TlsAcceptEvent::Error(node_err(
@@ -1586,34 +2068,41 @@ pub(crate) async fn op_node_tls_listen(
                         )),
                     }
                 };
-                let cleanup_id = match &ev {
-                    TlsAcceptEvent::Stream(tls_id) => Some(*tls_id),
-                    TlsAcceptEvent::Error(_) => None,
-                };
                 tokio::select! {
                     biased;
-                    _ = hs_cancel.changed() => {
-                        if let Some(tid) = cleanup_id
-                            && let Ok(mut m) = inner_hs.tls_sockets.lock()
-                            && let Some(removed) = m.remove(&tid)
-                        {
-                            let _ = removed.cancel.send(true);
-                        }
-                    }
+                    // Dropping the pending send future drops `ev`; a queued
+                    // socket guard removes and cancels the socket on drop.
+                    _ = hs_cancel.changed() => {}
+                    // On a closed receiver `SendError` owns and drops `ev`,
+                    // so the same guard performs cleanup in every failure path.
                     res = tx.send(ev) => {
-                        if res.is_err()
-                            && let Some(tid) = cleanup_id
-                            && let Ok(mut m) = inner_hs.tls_sockets.lock()
-                            && let Some(removed) = m.remove(&tid)
-                        {
-                            let _ = removed.cancel.send(true);
-                        }
+                        let _ = res;
                     }
                 }
             });
         }
     });
     Ok(id)
+}
+
+fn close_tls_socket(inner: &Arc<NetInner>, tls_id: u32) {
+    if let Ok(mut map) = inner.tls_sockets.lock()
+        && let Some(entry) = map.remove(&tls_id)
+    {
+        let _ = entry.cancel.send(true);
+    }
+}
+
+fn drain_tls_accept_queue(_inner: &Arc<NetInner>, rx: &mut mpsc::Receiver<TlsAcceptEvent>) {
+    // Close the receiver first so a concurrent handshake task cannot publish a
+    // new event after this drain (a pending send fails or is cancelled). Every
+    // queued socket is an RAII guard, so dropping each event removes it from
+    // the table; a permit holder that wins a multithreaded race still drops
+    // its event with the receiver/channel and cleans up the same way.
+    rx.close();
+    while let Ok(event) = rx.try_recv() {
+        drop(event);
+    }
 }
 
 #[op2]
@@ -1635,16 +2124,28 @@ pub(crate) async fn op_node_tls_accept(
     let mut rx = entry.cancel.subscribe();
     let mut rx_guard = entry.accepted_rx.lock().await;
     if *rx.borrow() {
+        drain_tls_accept_queue(&inner, &mut rx_guard);
         return Ok(None);
     }
-    tokio::select! {
+    let result = tokio::select! {
         biased;
         _ = rx.changed() => Ok(None),
         ev = rx_guard.recv() => match ev {
-            Some(TlsAcceptEvent::Stream(tls_id)) => Ok(Some(tls_id)),
+            Some(TlsAcceptEvent::Stream(socket)) => Ok(Some(socket)),
             Some(TlsAcceptEvent::Error(err)) => Err(err),
             None => Ok(None),
-        }
+        },
+    };
+    if *rx.borrow() {
+        // Dropping an undelivered `QueuedTlsSocket` removes and cancels it.
+        drop(result);
+        drain_tls_accept_queue(&inner, &mut rx_guard);
+        return Ok(None);
+    }
+    match result {
+        Ok(Some(socket)) => Ok(Some(socket.deliver())),
+        Ok(None) => Ok(None),
+        Err(err) => Err(err),
     }
 }
 
@@ -1695,11 +2196,27 @@ pub(crate) async fn op_node_tls_write(
     let Some(entry) = entry else {
         return Err(node_err("ERR_STREAM_DESTROYED", "TLS socket is closed"));
     };
-    let mut writer_guard = entry.writer.lock().await;
-    let Some(ref mut half) = *writer_guard else {
-        return Err(node_err("ERR_STREAM_DESTROYED", "TLS writer is closed"));
+    let mut cancel_rx = entry.cancel.subscribe();
+    if *cancel_rx.borrow() {
+        return Err(node_err("ERR_STREAM_DESTROYED", "TLS socket is closed"));
+    }
+    let mut writer_guard = tokio::select! {
+        biased;
+        _ = wait_for_watch_cancel(&mut cancel_rx) => {
+            return Err(node_err("ERR_STREAM_DESTROYED", "TLS socket is closed"));
+        }
+        guard = entry.writer.lock() => guard,
     };
-    write_all_stream(half, &bytes).await
+    let result = {
+        let Some(ref mut half) = *writer_guard else {
+            return Err(node_err("ERR_STREAM_DESTROYED", "TLS writer is closed"));
+        };
+        write_all_stream(half, &bytes, &mut cancel_rx).await
+    };
+    if result.is_err() && *cancel_rx.borrow() {
+        let _ = writer_guard.take();
+    }
+    result
 }
 
 #[op2]
@@ -1718,10 +2235,8 @@ pub(crate) async fn op_node_tls_end(
     let Some(entry) = entry else {
         return Ok(());
     };
-    let mut writer_guard = entry.writer.lock().await;
-    if let Some(ref mut half) = *writer_guard {
-        let _ = half.shutdown().await;
-    }
+    let mut cancel_rx = entry.cancel.subscribe();
+    shutdown_writer_with_cancel(&entry.writer, &mut cancel_rx).await;
     Ok(())
 }
 
@@ -1732,16 +2247,25 @@ pub(crate) fn op_node_tls_close(state: &mut OpState, tls_id: u32) {
         && let Some(entry) = map.remove(&tls_id)
     {
         let _ = entry.cancel.send(true);
+        drop_tls_socket_halves(&entry);
     }
 }
 
 #[op2(fast)]
 pub(crate) fn op_node_tls_server_close(state: &mut OpState, server_id: u32) {
     let inner = state.borrow::<NodeNetState>().inner.clone();
-    if let Ok(mut map) = inner.tls_servers.lock()
-        && let Some(entry) = map.remove(&server_id)
-    {
+    let removed = inner
+        .tls_servers
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&server_id));
+    if let Some(entry) = removed {
         let _ = entry.cancel.send(true);
+        // Accepted TLS sockets already queued in the channel must be
+        // removed from the global table after the server is gone.
+        if let Ok(mut rx) = entry.accepted_rx.try_lock() {
+            drain_tls_accept_queue(&inner, &mut rx);
+        }
     }
 }
 
@@ -1810,108 +2334,38 @@ pub(crate) fn op_node_tls_get_peer_certificate(
     Some(extract_peer_cert_metadata(&der))
 }
 
-#[op2(fast)]
-pub(crate) fn op_node_tls_get_authorized(state: &mut OpState, tls_id: u32) -> bool {
+/// TLS verification result exposed to the `node:tls` socket facade.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TlsAuthorizationInfo {
+    authorized: bool,
+    authorization_error: Option<String>,
+}
+
+#[op2]
+#[serde]
+pub(crate) fn op_node_tls_get_authorized(
+    state: &mut OpState,
+    tls_id: u32,
+) -> Option<TlsAuthorizationInfo> {
     state
         .borrow::<NodeNetState>()
         .inner
         .tls_sockets
         .lock()
         .ok()
-        .and_then(|sockets| sockets.get(&tls_id).map(|entry| entry.authorized))
-        .unwrap_or(false)
+        .and_then(|sockets| {
+            sockets.get(&tls_id).map(|entry| TlsAuthorizationInfo {
+                authorized: entry.authorized,
+                authorization_error: entry.authorization_error.clone(),
+            })
+        })
 }
 
 #[op2]
 #[serde]
 pub(crate) fn op_node_tls_root_certificates() -> Vec<String> {
-    webpki_roots::TLS_SERVER_ROOTS
-        .iter()
-        .map(|ta| {
-            wrap_trust_anchor_as_pem(ta.subject.as_ref(), ta.subject_public_key_info.as_ref())
-        })
-        .collect()
-}
-
-// ---------------------------------------------------------------------------
-// Minimal Bounded ASN.1 DER X.509 Metadata & PEM Helpers
-// ---------------------------------------------------------------------------
-
-fn encode_der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + body.len());
-    out.push(tag);
-    let len = body.len();
-    if len < 0x80 {
-        out.push(len as u8);
-    } else if len <= 0xff {
-        out.push(0x81);
-        out.push(len as u8);
-    } else {
-        out.push(0x82);
-        out.extend_from_slice(&(len as u16).to_be_bytes());
-    }
-    out.extend_from_slice(body);
-    out
-}
-
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
-        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(char::from(TABLE[((n >> 18) & 63) as usize]));
-        out.push(char::from(TABLE[((n >> 12) & 63) as usize]));
-        out.push(if chunk.len() > 1 {
-            char::from(TABLE[((n >> 6) & 63) as usize])
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            char::from(TABLE[(n & 63) as usize])
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-fn wrap_trust_anchor_as_pem(subject_der: &[u8], spki_der: &[u8]) -> String {
-    // TrustAnchor subject/spki are raw inner content or full TLV; wrap cleanly as an X.509 Cert DER.
-    let alg_id = [0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70]; // Ed25519 OID stub
-    let subject_seq = encode_der_tlv(0x30, subject_der);
-    let validity = [
-        0x30, 0x1e, 0x17, 0x0d, b'2', b'0', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0',
-        b'0', b'Z', 0x17, 0x0d, b'4', b'0', b'0', b'1', b'0', b'1', b'0', b'0', b'0', b'0', b'0',
-        b'0', b'Z',
-    ];
-    let spki_seq = encode_der_tlv(0x30, spki_der);
-    let mut tbs = Vec::new();
-    tbs.extend_from_slice(&[0xa0, 0x03, 0x02, 0x01, 0x02]); // v3
-    tbs.extend_from_slice(&[0x02, 0x01, 0x01]); // serial 1
-    tbs.extend_from_slice(&alg_id);
-    tbs.extend_from_slice(&subject_seq);
-    tbs.extend_from_slice(&validity);
-    tbs.extend_from_slice(&subject_seq);
-    tbs.extend_from_slice(&spki_seq);
-    let tbs_seq = encode_der_tlv(0x30, &tbs);
-    let mut cert = Vec::new();
-    cert.extend_from_slice(&tbs_seq);
-    cert.extend_from_slice(&alg_id);
-    cert.extend_from_slice(&[0x03, 0x02, 0x00, 0x00]);
-    let cert_der = encode_der_tlv(0x30, &cert);
-    let b64 = base64_encode(&cert_der);
-    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
-    for chunk in b64.as_bytes().chunks(64) {
-        if let Ok(line) = std::str::from_utf8(chunk) {
-            pem.push_str(line);
-            pem.push('\n');
-        }
-    }
-    pem.push_str("-----END CERTIFICATE-----\n");
-    pem
+    vaeljs_node_core::net::tls_root_certificates_pem()
 }
 
 // ---------------------------------------------------------------------------
@@ -2165,6 +2619,353 @@ pub(crate) async fn op_node_dns_udp_query(
 mod tests {
     use super::*;
 
+    #[test]
+    fn in_flight_dial_slots_are_capped_and_reusable() {
+        let inner = Arc::new(NetInner::default());
+        let mut reservations = Vec::new();
+        for _ in 0..MAX_OPEN_SOCKETS {
+            reservations.push(reserve_socket_slot(&inner).expect("slot within cap"));
+        }
+        let err = match reserve_socket_slot(&inner) {
+            Ok(_) => panic!("slot beyond cap must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, "EMFILE");
+        reservations.pop();
+        let extra = reserve_socket_slot(&inner).expect("slot freed after drop");
+        drop(extra);
+    }
+
+    #[tokio::test]
+    async fn accepted_sockets_share_cap_with_pending_dials() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let inner = Arc::new(NetInner::default());
+        let mut reservations = Vec::new();
+        for _ in 0..(MAX_OPEN_SOCKETS - 1) {
+            reservations.push(reserve_socket_slot(&inner).expect("slot within cap"));
+        }
+        let peer = TcpStream::connect(addr).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let id = insert_tcp_socket(&inner, stream, false).expect("last shared slot accepted");
+        assert_eq!(
+            inner.pending_dials.load(Ordering::Acquire),
+            (MAX_OPEN_SOCKETS - 1) as u32
+        );
+        let peer2 = TcpStream::connect(addr).await.unwrap();
+        let (stream2, _) = listener.accept().await.unwrap();
+        let err = match insert_tcp_socket(&inner, stream2, false) {
+            Ok(_) => panic!("accepted socket must respect pending dials"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, "EMFILE");
+        drop(reservations);
+        let peer3 = TcpStream::connect(addr).await.unwrap();
+        let (stream3, _) = listener.accept().await.unwrap();
+        let id3 =
+            insert_tcp_socket(&inner, stream3, false).expect("slot recovered after dials end");
+        assert_ne!(id, id3);
+        drop((peer, peer2, peer3));
+    }
+
+    #[tokio::test]
+    async fn dial_reservation_converts_to_open_socket_without_leaking_a_slot() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let inner = Arc::new(NetInner::default());
+        let reservation = reserve_socket_slot(&inner).expect("reserve dial");
+        assert_eq!(inner.pending_dials.load(Ordering::Acquire), 1);
+        let id = insert_tcp_socket(&inner, stream, true).expect("dial insert");
+        reservation.commit();
+        assert_eq!(inner.pending_dials.load(Ordering::Acquire), 0);
+        assert!(inner.sockets.lock().unwrap().contains_key(&id));
+        let mut reservations = Vec::new();
+        for _ in 0..(MAX_OPEN_SOCKETS - 1) {
+            reservations.push(reserve_socket_slot(&inner).expect("remaining slot"));
+        }
+        assert!(reserve_socket_slot(&inner).is_err());
+        drop(peer);
+    }
+
+    #[tokio::test]
+    async fn pending_dial_cancellation_is_observable_before_and_after_registration() {
+        let inner = Arc::new(NetInner::default());
+        let low = CANCEL_TOKEN_NAMESPACE - 1;
+        let (guard, rx) = register_dial_cancel(&inner, Some(low)).expect("register");
+        assert!(
+            rx.is_none(),
+            "low-bit socket namespace cannot be a cancel token"
+        );
+        drop(guard);
+
+        let first = CANCEL_TOKEN_NAMESPACE + 41;
+        cancel_pending_dial(&inner, first);
+        let (guard, rx) = register_dial_cancel(&inner, Some(first)).expect("register");
+        assert!(rx.as_ref().is_some_and(|rx| *rx.borrow()));
+        drop(guard);
+
+        let second = CANCEL_TOKEN_NAMESPACE + 42;
+        let (guard, mut rx) = register_dial_cancel(&inner, Some(second)).expect("register");
+        cancel_pending_dial(&inner, second);
+        tokio::time::timeout(Duration::from_secs(1), wait_for_dial_cancel(&mut rx))
+            .await
+            .expect("cancellation observed");
+        drop(guard);
+    }
+
+    #[test]
+    fn socket_ids_never_enter_the_cancel_token_namespace() {
+        let inner = Arc::new(NetInner::default());
+        inner.next_id.store(0x7fff_fffe, Ordering::Relaxed);
+        let last_low = inner.alloc_id();
+        assert_eq!(last_low, 0x7fff_ffff);
+        let wrapped = inner.alloc_id();
+        assert_eq!(wrapped, 1);
+        assert!(wrapped < CANCEL_TOKEN_NAMESPACE);
+    }
+
+    #[test]
+    fn os_descriptor_exhaustion_maps_to_emfile_or_enfile() {
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                io_err("accept failed", &io::Error::from_raw_os_error(24)).code,
+                "EMFILE"
+            );
+            assert_eq!(
+                io_err("accept failed", &io::Error::from_raw_os_error(23)).code,
+                "ENFILE"
+            );
+        }
+        assert_eq!(
+            io_err("other", &io::Error::from_raw_os_error(0)).code,
+            "EIO"
+        );
+    }
+
+    fn insert_fake_tls_socket(inner: &Arc<NetInner>, id: u32) -> watch::Receiver<bool> {
+        let (cancel, cancel_rx) = watch::channel(false);
+        inner.tls_sockets.lock().unwrap().insert(
+            id,
+            TlsSocketEntry {
+                reader: Arc::new(AsyncMutex::new(None)),
+                writer: Arc::new(AsyncMutex::new(None)),
+                addr: SocketAddressInfo::default(),
+                alpn: None,
+                protocol: None,
+                peer_cert_der: None,
+                authorized: false,
+                authorization_error: None,
+                cancel,
+                _fallback_admission: None,
+            },
+        );
+        cancel_rx
+    }
+
+    #[test]
+    fn closing_tls_listener_drains_queued_accepts_and_rejects_late_sends() {
+        let inner = Arc::new(NetInner::default());
+        let id = inner.alloc_id();
+        let mut cancel_rx = insert_fake_tls_socket(&inner, id);
+        let (tx, mut rx) = mpsc::channel(2);
+        tx.try_send(TlsAcceptEvent::Stream(QueuedTlsSocket::new(
+            Arc::clone(&inner),
+            id,
+        )))
+        .unwrap();
+        tx.try_send(TlsAcceptEvent::Error(node_err("EMFILE", "limit")))
+            .unwrap();
+        drain_tls_accept_queue(&inner, &mut rx);
+        assert!(!inner.tls_sockets.lock().unwrap().contains_key(&id));
+        assert!(*cancel_rx.borrow_and_update());
+        let late = inner.alloc_id();
+        let _late_cancel = insert_fake_tls_socket(&inner, late);
+        assert!(matches!(
+            tx.try_send(TlsAcceptEvent::Stream(QueuedTlsSocket::new(
+                Arc::clone(&inner),
+                late,
+            ))),
+            Err(mpsc::error::TrySendError::Closed(_))
+        ));
+        // The rejected send error dropped the guard, which cleaned up `late`.
+        assert!(!inner.tls_sockets.lock().unwrap().contains_key(&late));
+    }
+
+    #[test]
+    fn dropping_net_state_with_queued_tls_socket_breaks_arc_cycle() {
+        let inner = Arc::new(NetInner::default());
+        let weak = Arc::downgrade(&inner);
+        let tls_id = inner.alloc_id();
+        let mut cancel_rx = insert_fake_tls_socket(&inner, tls_id);
+
+        // Mirror the real listener layout: `NetInner::tls_servers` owns the
+        // receiver whose channel holds the undelivered `QueuedTlsSocket`.
+        let (tx, rx) = mpsc::channel(2);
+        let (server_cancel, _server_cancel_rx) = watch::channel(false);
+        inner.tls_servers.lock().unwrap().insert(
+            1,
+            TlsServerEntry {
+                accepted_rx: Arc::new(AsyncMutex::new(rx)),
+                addr: SocketAddr::from(([127, 0, 0, 1], 0)).into(),
+                cancel: server_cancel,
+            },
+        );
+        tx.try_send(TlsAcceptEvent::Stream(QueuedTlsSocket::new(
+            Arc::clone(&inner),
+            tls_id,
+        )))
+        .unwrap();
+        drop(tx);
+
+        let state = NodeNetState {
+            inner: Arc::clone(&inner),
+        };
+        drop(inner);
+        assert_eq!(
+            weak.strong_count(),
+            1,
+            "queued guard must not strongly own NetInner"
+        );
+        drop(state);
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "dropping NodeNetState must release NetInner despite the queued accept"
+        );
+        assert!(*cancel_rx.borrow_and_update());
+    }
+
+    #[test]
+    fn queued_tls_socket_guard_cleans_up_undelivered_and_disarms_when_delivered() {
+        let inner = Arc::new(NetInner::default());
+        let undelivered = inner.alloc_id();
+        let mut undelivered_cancel = insert_fake_tls_socket(&inner, undelivered);
+        drop(QueuedTlsSocket::new(Arc::clone(&inner), undelivered));
+        assert!(!inner.tls_sockets.lock().unwrap().contains_key(&undelivered));
+        assert!(*undelivered_cancel.borrow_and_update());
+
+        let delivered = inner.alloc_id();
+        let delivered_cancel = insert_fake_tls_socket(&inner, delivered);
+        let guard = QueuedTlsSocket::new(Arc::clone(&inner), delivered);
+        assert_eq!(guard.deliver(), delivered);
+        assert!(inner.tls_sockets.lock().unwrap().contains_key(&delivered));
+        assert!(!*delivered_cancel.borrow());
+    }
+
+    #[test]
+    fn root_certificates_are_real_pem_certificates() {
+        let roots = vaeljs_node_core::net::tls_root_certificates_pem();
+        assert!(roots.len() > 50);
+        for pem in roots.iter().take(8) {
+            assert!(pem.starts_with("-----BEGIN CERTIFICATE-----\n"));
+            assert!(
+                CertificateDer::pem_slice_iter(pem.as_bytes())
+                    .next()
+                    .is_some_and(|cert| cert.is_ok())
+            );
+        }
+    }
+
+    struct StalledShutdown;
+
+    impl AsyncWrite for StalledShutdown {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_tls_shutdown_drops_locked_writer_promptly() {
+        let writer = Arc::new(AsyncMutex::new(Some(StalledShutdown)));
+        let task_writer = Arc::clone(&writer);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            shutdown_writer_with_cancel(&task_writer, &mut cancel_rx).await;
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        cancel_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("cancelled shutdown must return promptly")
+            .expect("shutdown task join");
+        assert!(
+            writer.lock().await.is_none(),
+            "cancelled shutdown must drop the locked writer half"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_write_returns_promptly_instead_of_stalling() {
+        let (mut writer, _reader) = tokio::io::duplex(8);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let data = vec![0x7au8; 1024 * 1024];
+        let task =
+            tokio::spawn(async move { write_all_stream(&mut writer, &data, &mut cancel_rx).await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        cancel_tx.send(true).unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("cancelled write must return promptly")
+            .expect("task join");
+        let err = outcome.expect_err("cancelled write should fail");
+        assert_eq!(err.code, "ERR_STREAM_DESTROYED");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_dial_reservation_shares_open_socket_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let peer = UnixStream::connect(&path).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let inner = Arc::new(NetInner::default());
+        let mut reservations = Vec::new();
+        for _ in 0..(MAX_OPEN_SOCKETS - 1) {
+            reservations.push(reserve_socket_slot(&inner).expect("slot within cap"));
+        }
+        let reservation = reserve_socket_slot(&inner).expect("last shared slot");
+        let id = insert_unix_stream(&inner, stream, true).expect("reserved unix dial insert");
+        reservation.commit();
+        assert!(inner.sockets.lock().unwrap().contains_key(&id));
+        assert_eq!(
+            inner.pending_dials.load(Ordering::Acquire),
+            (MAX_OPEN_SOCKETS - 1) as u32
+        );
+        let peer2 = UnixStream::connect(&path).await.unwrap();
+        let (stream2, _) = listener.accept().await.unwrap();
+        let err = match insert_unix_stream(&inner, stream2, false) {
+            Ok(_) => panic!("accepted unix socket must respect cap"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, "EMFILE");
+        drop(reservations);
+        drop(peer);
+        drop(peer2);
+    }
+
     #[tokio::test]
     async fn tcp_set_nodelay_applies_while_reader_is_parked() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2173,7 +2974,7 @@ mod tests {
             .unwrap();
         let (stream, _) = listener.accept().await.unwrap();
         let inner = Arc::new(NetInner::default());
-        let id = insert_tcp_socket(&inner, stream).unwrap();
+        let id = insert_tcp_socket(&inner, stream, false).unwrap();
         let entry = inner.sockets.lock().unwrap().get(&id).unwrap().clone();
         let reader = entry.reader.lock().await;
         for value in [true, false, true] {
@@ -2195,7 +2996,7 @@ mod tests {
             .unwrap();
         let (stream, _) = listener.accept().await.unwrap();
         let inner = Arc::new(NetInner::default());
-        let id = insert_tcp_socket(&inner, stream).unwrap();
+        let id = insert_tcp_socket(&inner, stream, false).unwrap();
         let entry = inner.sockets.lock().unwrap().get(&id).unwrap().clone();
         let reader = entry.reader.lock().await;
         let writer = entry.writer.lock().await;

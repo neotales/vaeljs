@@ -15,6 +15,15 @@
     SLASHED_PROTOCOLS["ws:"] = true;
     SLASHED_PROTOCOLS["wss:"] = true;
 
+    // WHATWG special schemes except `file:`. Legacy parsing recognizes their
+    // authority with zero, one, or many leading slashes, matching `new URL`.
+    const SPECIAL_AUTHORITY_PROTOCOLS = objectCreate(null);
+    SPECIAL_AUTHORITY_PROTOCOLS["http:"] = true;
+    SPECIAL_AUTHORITY_PROTOCOLS["https:"] = true;
+    SPECIAL_AUTHORITY_PROTOCOLS["ftp:"] = true;
+    SPECIAL_AUTHORITY_PROTOCOLS["ws:"] = true;
+    SPECIAL_AUTHORITY_PROTOCOLS["wss:"] = true;
+
     function Url() {
         this.protocol = null;
         this.slashes = null;
@@ -94,9 +103,68 @@
         out.port = port === "" ? null : port;
     }
 
+    function looksLikeWindowsDriveAuthority(afterSlashes) {
+        if (afterSlashes.length < 2) return false;
+        const first = afterSlashes.charCodeAt(0);
+        const second = afterSlashes.charCodeAt(1);
+        if (!((first >= 0x41 && first <= 0x5a) || (first >= 0x61 && first <= 0x7a))) return false;
+        if (second !== 58 && second !== 124) return false;
+        return afterSlashes.length === 2
+            || afterSlashes.charAt(2) === "/"
+            || afterSlashes.charAt(2) === "\\";
+    }
+
     function joinPathAndSearch(pathname, search) {
         if (pathname === null && (search === null || search === undefined || search === "")) return null;
         return `${pathname || ""}${search || ""}`;
+    }
+
+    function isLegacyAuthByteSafe(code) {
+        return (code >= 0x30 && code <= 0x39)
+            || (code >= 0x41 && code <= 0x5a)
+            || (code >= 0x61 && code <= 0x7a)
+            || code === 0x21 || code === 0x27 || code === 0x28 || code === 0x29
+            || code === 0x2a || code === 0x2d || code === 0x2e || code === 0x5f
+            || code === 0x7e || code === 0x3a;
+    }
+
+    // Node's `noEscapeAuth` table: percent-encode every byte outside the
+    // unreserved + sub-delims + ':' set so auth cannot inject a host delimiter.
+    function encodeLegacyAuth(auth) {
+        const bytes = host.bufferDecode(auth, "utf8");
+        const hex = "0123456789ABCDEF";
+        let out = "";
+        for (let i = 0; i < bytes.length; i++) {
+            const b = bytes[i];
+            if (isLegacyAuthByteSafe(b)) {
+                out += stringFromCharCode(b);
+            } else {
+                out += `%${hex[(b >> 4) & 0x0f]}${hex[b & 0x0f]}`;
+            }
+        }
+        return out;
+    }
+
+    function escapeLegacyPathname(pathname) {
+        if (pathname.indexOf("#") === -1 && pathname.indexOf("?") === -1) return pathname;
+        let out = "";
+        for (let i = 0; i < pathname.length; i++) {
+            const code = pathname.charCodeAt(i);
+            if (code === 35) out += "%23";
+            else if (code === 63) out += "%3F";
+            else out += pathname.charAt(i);
+        }
+        return out;
+    }
+
+    function escapeLegacySearch(search) {
+        if (search.indexOf("#") === -1) return search;
+        let out = "";
+        for (let i = 0; i < search.length; i++) {
+            const code = search.charCodeAt(i);
+            out += code === 35 ? "%23" : search.charAt(i);
+        }
+        return out;
     }
 
     function formatLegacy(urlObject) {
@@ -110,7 +178,8 @@
 
         const slashesOwn = ownUrlField(urlObject, "slashes");
         const authRaw = ownUrlField(urlObject, "auth");
-        const auth = authRaw ? `${authRaw}@` : "";
+        const authText = authRaw === undefined || authRaw === null ? "" : String(authRaw);
+        const auth = authText ? `${encodeLegacyAuth(authText)}@` : "";
 
         let host = ownUrlField(urlObject, "host");
         if (host === undefined || host === null || host === "") {
@@ -144,6 +213,7 @@
         if (!pathname && protocol === "file:" && slashes) {
             pathname = "/";
         }
+        pathname = escapeLegacyPathname(pathname);
 
         let search = ownUrlField(urlObject, "search");
         if (search === undefined || search === null || search === "") {
@@ -157,6 +227,7 @@
         } else {
             search = ensureLeading(search, "?");
         }
+        search = escapeLegacySearch(search);
 
         let hash = ownUrlField(urlObject, "hash");
         hash = hash === undefined || hash === null || hash === "" ? "" : ensureLeading(hash, "#");
@@ -223,7 +294,23 @@
                 `The "url" argument must be <= ${MAX_URL_LENGTH} characters`,
             );
         }
-        const raw = rawInput.trim();
+        // WHATWG URL preprocessing removes ASCII tab/LF/CR anywhere before
+        // trimming, so legacy parsing cannot smuggle a scheme past them.
+        let tabStripped = "";
+        for (let i = 0; i < rawInput.length; i++) {
+            const code = rawInput.charCodeAt(i);
+            if (code !== 9 && code !== 10 && code !== 13) tabStripped += rawInput.charAt(i);
+        }
+        const trimmed = tabStripped.trim();
+        // Match Node's pre-pass: backslashes before the query/fragment are
+        // treated as path separators, so '\' can never appear in an authority.
+        let raw = "";
+        let splitSeen = false;
+        for (let i = 0; i < trimmed.length; i++) {
+            const code = trimmed.charCodeAt(i);
+            if (!splitSeen && (code === 63 || code === 35)) splitSeen = true;
+            raw += !splitSeen && code === 92 ? "/" : trimmed.charAt(i);
+        }
         const out = new Url();
         let rest = raw;
 
@@ -251,10 +338,9 @@
 
         const denote = Boolean(slashesDenoteHost);
         const slashed = Boolean(out.protocol && SLASHED_PROTOCOLS[out.protocol]);
+        const specialAuthority = Boolean(out.protocol && SPECIAL_AUTHORITY_PROTOCOLS[out.protocol]);
         const hasSlashSlash = rest.startsWith("//");
-        if (hasSlashSlash && (slashed || denote)) {
-            out.slashes = true;
-            rest = rest.slice(2);
+        const parseAuthority = () => {
             const slashAt = rest.indexOf("/");
             const authority = slashAt === -1 ? rest : rest.slice(0, slashAt);
             rest = slashAt === -1 ? "" : rest.slice(slashAt);
@@ -263,6 +349,41 @@
             if (at !== -1) out.auth = authority.slice(0, at);
             if (hostPart || out.protocol === "file:") {
                 parseHostInto(out, hostPart);
+            }
+        };
+        if (specialAuthority) {
+            // Backslashes were already folded to '/' before the query/fragment
+            // split. Zero or more leading slashes precede the authority.
+            let start = 0;
+            while (start < rest.length && rest.charAt(start) === "/") start += 1;
+            if (start > 0 || rest.length > 0) {
+                out.slashes = true;
+                rest = rest.slice(start);
+                parseAuthority();
+            }
+        } else if (out.protocol === "file:" && hasSlashSlash && looksLikeWindowsDriveAuthority(rest.slice(2))) {
+            // WHATWG treats `file://C:/docs` as an empty authority with the
+            // drive letter in an absolute path: host "" / pathname "/C:/docs".
+            out.slashes = true;
+            out.host = "";
+            out.hostname = "";
+            let afterSlashes = rest.slice(2);
+            if (afterSlashes.length >= 2 && afterSlashes.charCodeAt(1) === 124) {
+                afterSlashes = `${afterSlashes.charAt(0)}:${afterSlashes.slice(2)}`;
+            }
+            rest = `/${afterSlashes}`;
+        } else if (hasSlashSlash && (slashed || denote)) {
+            out.slashes = true;
+            rest = rest.slice(2);
+            parseAuthority();
+        } else if (out.protocol === "file:") {
+            // A `file:` URL without `//` has no authority: WHATWG reports an
+            // empty host and an absolute path.
+            out.slashes = true;
+            out.host = "";
+            out.hostname = "";
+            if (rest.length > 0 && rest.charAt(0) !== "/") {
+                rest = `/${rest}`;
             }
         } else if (out.protocol === "mailto:") {
             const at = rest.indexOf("@");

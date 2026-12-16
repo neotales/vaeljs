@@ -242,6 +242,8 @@ rustls = { version = "0.23.49", default-features = false, features = ["ring", "s
 rustls-pki-types = "1.16.0"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1.0.12"
+# Real Mozilla root CA certificates in DER/PEM form for `tls.rootCertificates`.
+webpki-root-certs = "1.0.12"
 tempfile = "3"
 # RFC 9562 UUID layout, version/variant bit setting, and canonical formatting.
 # The crate's own `new_v4` and `now_v7` helpers panic when the operating system
