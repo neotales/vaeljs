@@ -91,11 +91,11 @@ keepass = ["dep:getrandom", "dep:libc", "dep:neotales-keepass", "dep:thiserror",
 # `config-yaml` to align with whether `vael:toml` / `vael:yaml` are embedded.
 config = ["dep:neotales-config", "dep:serde", "dep:serde_json"]
 config-env = ["config", "neotales-config/environment"]
-config-dotenv = ["config", "neotales-config/dotenv"]
+config-dotenv = ["config", "neotales-config/dotenv", "dep:neotales-dotenv", "dep:neotales-env"]
 config-json = ["config", "neotales-config/json"]
 config-jsonc = ["config", "neotales-config/jsonc"]
-config-toml = ["config", "neotales-config/toml"]
-config-yaml = ["config", "neotales-config/yaml"]
+config-toml = ["config", "neotales-config/toml", "dep:toml"]
+config-yaml = ["config", "neotales-config/yaml", "dep:saphyr"]
 config-keepass = ["config", "dep:neotales-config-keepass", "dep:neotales-keepass", "dep:zeroize"]
 # Go `text/template` and deterministic Sprig core for `vael:template`.
 template = ["dep:neotales-gotmpl", "dep:neotales-sprig", "dep:serde_json", "dep:thiserror"]
@@ -123,6 +123,8 @@ neotales-env = { workspace = true, optional = true }
 neotales-gotmpl = { workspace = true, optional = true }
 neotales-sprig = { workspace = true, optional = true }
 neotales-config = { workspace = true, optional = true }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"], optional = true }
+saphyr = { version = "0.0.12", default-features = false, optional = true }
 neotales-ssh = { workspace = true, optional = true }
 pbkdf2 = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }

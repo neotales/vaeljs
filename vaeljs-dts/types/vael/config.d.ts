@@ -195,7 +195,7 @@ declare module "vael:config" {
      */
     loadSync?(ctx: ConfigProviderContext): Record<string, unknown>;
     /** Dot paths (or `prefix.*` patterns) from this provider to mark secret. @since 0.0.0-alpha.19 */
-    readonly secretPaths?: readonly string[];
+    readonly secretPaths?: readonly (string | readonly string[])[];
     /** When true, a failing provider contributes an empty source. @since 0.0.0-alpha.19 */
     readonly optional?: boolean;
   }
@@ -205,7 +205,7 @@ declare module "vael:config" {
     /** Mark every leaf from this source as secret. @since 0.0.0-alpha.19 */
     readonly secret?: boolean;
     /** Dot paths (or `prefix.*` patterns) to mark secret. @since 0.0.0-alpha.19 */
-    readonly secretPaths?: readonly string[];
+    readonly secretPaths?: readonly (string | readonly string[])[];
   }
 
   /** Options for `mapSource`. @since 0.0.0-alpha.19 */
@@ -281,7 +281,7 @@ declare module "vael:config" {
     /** Sources in ascending precedence (later wins). @since 0.0.0-alpha.19 */
     readonly sources: readonly ConfigSource[];
     /** Dot paths (or `prefix.*` patterns) across all sources to mark secret. @since 0.0.0-alpha.19 */
-    readonly secretPaths?: readonly string[];
+    readonly secretPaths?: readonly (string | readonly string[])[];
     /** Standard Schema v1 validator applied to the snapshot. @since 0.0.0-alpha.19 */
     readonly schema?: StandardSchemaV1<unknown, unknown> | ((value: Record<string, unknown>) => unknown);
     /** Default per-source byte ceiling applied to file sources lacking one. @since 0.0.0-alpha.19 */
@@ -992,7 +992,7 @@ declare module "vael:config" {
    *
    * @since 0.0.0-alpha.19
    */
-    secretPaths(paths: readonly string[]): this;
+    secretPaths(paths: readonly (string | readonly string[])[]): this;
   /**
    * Set a Standard Schema v1 (or function) validator applied on load.
    *

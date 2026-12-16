@@ -1382,6 +1382,26 @@ impl HostReactor {
         }
     }
 
+    /// Like [`Self::spawn_worker`] but ignores the `allow_host_workers`
+    /// gate: used for work over already-captured in-memory snapshots
+    /// (e.g. virtual-fs config loads) that must not block the JS thread
+    /// even when host workers are otherwise disabled. Still fails with
+    /// [`WorkerDispatchError::Closed`] when no pool can be created.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn spawn_worker_forced(
+        &mut self,
+        job: WorkerJob,
+    ) -> std::result::Result<(), WorkerDispatchError> {
+        if self.workers.is_none() {
+            let pool = WorkerPool::spawn_pool().map_err(|_| WorkerDispatchError::Closed)?;
+            self.workers = Some(pool);
+        }
+        match self.workers.as_ref() {
+            Some(pool) => pool.submit(job),
+            None => Err(WorkerDispatchError::Closed),
+        }
+    }
+
     /// Cancels an active operation by [`OpId`], firing its [`CancelHandle`],
     /// dropping any stream callback root, and returning its [`PendingPromise`]
     /// if it had not yet settled.

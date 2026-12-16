@@ -1330,7 +1330,7 @@ fn virtual_fs_config_reads_only_virtual_files_and_env() {
     );
     let source = format!(
         r##"
-import {{ loadConfigSync, jsonSource, dotenvSource, envSource }} from "vael:config";
+import {{ loadConfig, loadConfigSync, jsonSource, dotenvSource, envSource }} from "vael:config";
 function check(ok, message) {{ if (!ok) throw new Error(message); }}
 const cfg = loadConfigSync({{ sources: [
   jsonSource({{ name: "json", path: "/cfg/app.json" }}),
@@ -1348,6 +1348,10 @@ check(code === "VAEL_CONFIG_NOT_FOUND", "host file leaked into virtual-fs config
 // PATH exists in the host process but must never fall back to it.
 const envCfg = loadConfigSync({{ sources: [envSource({{ name: "env" }})] }});
 check(envCfg.has("PATH") === false, "host PATH leaked into isolated config env");
+// Async loading dispatches the captured VFS snapshot off-thread (no
+// synchronous JS-thread fallback, no hang).
+const asyncCfg = await loadConfig({{ sources: [jsonSource({{ name: "asyncjson", path: "/cfg/app.json" }})] }});
+check(asyncCfg.getString("from") === "vfs", "async virtual json not read");
 "##
     );
     let result = Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files))

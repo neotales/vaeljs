@@ -3,10 +3,15 @@ function createVaelConfigKeepass(host) {
   const freeze = host.objectFreeze ?? Object.freeze;
   const defineProperty = host.objectDefineProperty ?? Object.defineProperty;
   const WeakMapCtor = host.WeakMap ?? WeakMap;
-  const wmGetFn = WeakMap.prototype.get;
-  const wmSetFn = WeakMap.prototype.set;
+  const wmGetFn = WeakMapCtor.prototype.get;
+  const wmSetFn = WeakMapCtor.prototype.set;
+  const wmHasFn = WeakMapCtor.prototype.has;
+  const wmDeleteFn = WeakMapCtor.prototype.delete;
   const wmGet = host.weakMapGet ?? ((m, k) => wmGetFn.call(m, k));
   const wmSet = host.weakMapSet ?? ((m, k, v) => wmSetFn.call(m, k, v));
+  const wmHas = host.weakMapHas ?? ((m, k) => wmHasFn.call(m, k));
+  const wmDelete = host.weakMapDelete ?? ((m, k) => wmDeleteFn.call(m, k));
+  void wmHas; void wmDelete;
   const getProtoOf = Object.getPrototypeOf;
 
   function invalid(message) {
@@ -45,19 +50,38 @@ function createVaelConfigKeepass(host) {
     return v;
   }
 
-  // Credentials are kept in a realm-shared WeakMap keyed by the returned
-  // descriptor — never as enumerable properties — so JSON.stringify(src)
-  // and console.log(src) cannot expose the master password or key path.
-  // The vael:config facade reads the same map via the Symbol.for key.
+  // Credentials are kept in a WeakMap keyed by the returned descriptor —
+  // never as enumerable properties — so JSON.stringify(src) and
+  // console.log(src) cannot expose the master password or key path. The
+  // map is shared privately through the internal bootstrap bridge
+  // (host.keepassCreds) with the vael:config facade, never via a public
+  // realm-global registry. Without a bridge this facade keeps a
+  // closure-local map.
+  const keepassCredsBridge = host.keepassCreds ?? null;
+  let localCredsMap = null;
   function credsMap() {
-    const key = Symbol.for("vael.config.keepassCredentials");
-    let m = globalThis[key];
-    if (!m) {
-      m = new WeakMapCtor();
-      try { defineProperty(globalThis, key, { value: m, configurable: false, enumerable: false }); }
-      catch { globalThis[key] = m; }
+    if (keepassCredsBridge) return keepassCredsBridge;
+    if (!localCredsMap) localCredsMap = new WeakMapCtor();
+    return localCredsMap;
+  }
+  function secretPathsOpt(v, what) {
+    if (!Array.isArray(v) || isProxyValue(v)) throw invalid(`${what} must be an array`);
+    const out = [];
+    for (const entry of v) {
+      if (typeof entry === "string") {
+        if (entry.length === 0) throw invalid(`${what} entries must not be empty`);
+        out.push(entry);
+      } else if (Array.isArray(entry) && !isProxyValue(entry)) {
+        if (entry.length === 0) throw invalid(`${what} segment entries must not be empty`);
+        for (const seg of entry) {
+          if (typeof seg !== "string") throw invalid(`${what} segments must be strings`);
+        }
+        out.push(freeze([...entry]));
+      } else {
+        throw invalid(`${what} entries must be strings or segment arrays`);
+      }
     }
-    return m;
+    return freeze(out);
   }
 
   /**
@@ -119,7 +143,7 @@ function createVaelConfigKeepass(host) {
       ...(o.allowFields !== undefined ? { allowFields: freeze(strArray(o.allowFields, "allowFields")) } : {}),
       ...(includeRecycleBin !== undefined ? { includeRecycleBin } : {}),
       ...(mappings !== undefined ? { mappings: freeze(mappings) } : {}),
-      ...(o.secretPaths !== undefined ? { secretPaths: freeze(strArray(o.secretPaths, "secretPaths")) } : {}),
+      ...(o.secretPaths !== undefined ? { secretPaths: secretPathsOpt(o.secretPaths, "secretPaths") } : {}),
       ...(o.maxBytes !== undefined ? { maxBytes: o.maxBytes } : {}),
       // KeePass entries are always secret, regardless of the flag value.
       secret: true,

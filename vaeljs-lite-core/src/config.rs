@@ -13,9 +13,8 @@
 //! the virtual filesystem into host paths.
 //!
 //! The async host dispatches native loading onto the `HostReactor`
-//! worker pool (zero Tokio); when host workers are unavailable
-//! (virtual-fs mode, wasm32) it resolves immediately with the
-//! synchronously computed envelope.
+//! worker pool (zero Tokio), including for captured virtual-fs
+//! snapshots, so parsing never blocks the JS thread on native builds.
 
 #[cfg(feature = "virtual-fs")]
 use std::sync::Arc;
@@ -44,7 +43,15 @@ fn capture_runtime(ctx: &Ctx<'_>) -> vaeljs_std::config::ConfigRuntime {
     let Some(state) = ctx.userdata::<crate::vael::VaelState>() else {
         return runtime;
     };
-    let isolated_env = state.is_worker || state.in_virtual_fs;
+    #[allow(unused_mut, reason = "virtual-fs detection is feature-gated")]
+    let mut isolated_env = state.is_worker || state.in_virtual_fs;
+    #[cfg(feature = "virtual-fs")]
+    if state.virtual_fs.is_some() {
+        isolated_env = true;
+    }
+    // Whenever isolation is active the env port is authoritative — even
+    // in minimal builds with no env-store feature compiled in, where it
+    // defaults to an empty map so host variables can never leak through.
     #[cfg(any(
         feature = "vael-env",
         feature = "node-compat",
@@ -53,6 +60,15 @@ fn capture_runtime(ctx: &Ctx<'_>) -> vaeljs_std::config::ConfigRuntime {
     ))]
     if isolated_env {
         runtime.env = Some(state.env_store.borrow().entries_snapshot());
+    }
+    #[cfg(not(any(
+        feature = "vael-env",
+        feature = "node-compat",
+        feature = "vael-ansi",
+        feature = "vael-fmt"
+    )))]
+    if isolated_env {
+        runtime.env = Some(Vec::new());
     }
     let _ = isolated_env;
     #[cfg(feature = "virtual-fs")]
@@ -115,13 +131,16 @@ fn host_load_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'
                 }),
             );
         });
-        if reactor.spawn_worker(job).is_err() {
-            // Host workers unavailable (e.g. virtual-fs mode): compute
-            // synchronously and resolve the promise immediately.
+        // Dispatch off-thread even for captured virtual-fs snapshots:
+        // worker dispatch is forced past the allow-host-workers gate so
+        // parsing/KDF work never falls back to blocking the JS thread.
+        // If no pool can be created at all, resolve with a sanitized
+        // error envelope instead of computing synchronously.
+        if reactor.spawn_worker_forced(job).is_err() {
             let _ = reactor.cancel_op(op_id);
-            let out = vaeljs_std::config::load_envelope_with_runtime(&text, &runtime);
+            let out = "{\"ok\":false,\"code\":\"VAEL_CONFIG_PROVIDER_ERROR\",\"message\":\"config load worker unavailable\"}";
             let (p2, resolve, _reject) = Promise::new(&ctx)?;
-            resolve.call::<_, ()>((JsString::from_str(ctx.clone(), &out)?.into_value(),))?;
+            resolve.call::<_, ()>((JsString::from_str(ctx.clone(), out)?.into_value(),))?;
             return Ok(p2.into_value());
         }
         Ok(promise.into_value())
@@ -151,6 +170,34 @@ fn define_intrinsics<'js>(ctx: &Ctx<'js>, host: &Object<'js>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Returns the private shared KeePass credential bridge (a `WeakMap`)
+/// for this runtime, creating it on first use. The same map is handed to
+/// both the `vael:config` and `vael:config/keepass` facade host bags at
+/// bootstrap; it is never reachable from user code.
+#[cfg(all(
+    feature = "vael-config",
+    feature = "config-keepass",
+    not(target_arch = "wasm32")
+))]
+fn keepass_creds_value<'js>(ctx: &Ctx<'js>) -> Result<Value<'js>> {
+    use rquickjs::Persistent;
+    let state = ctx
+        .userdata::<crate::vael::VaelState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    if let Some(existing) = state.config_keepass_creds.borrow().as_ref() {
+        return Ok(existing.clone().restore(ctx)?.into_value());
+    }
+    let ctor_val: Value<'_> = ctx.globals().get("WeakMap")?;
+    let ctor = ctor_val.as_constructor().ok_or(rquickjs::Error::Unknown)?;
+    let obj: Object<'_> = ctor.construct(())?;
+    let mut guard = state.config_keepass_creds.borrow_mut();
+    if let Some(existing) = guard.as_ref() {
+        return Ok(existing.clone().restore(ctx)?.into_value());
+    }
+    *guard = Some(Persistent::save(ctx, obj.clone()));
+    Ok(obj.into_value())
 }
 
 /// Creates the frozen public registry object for `vael:config`.
@@ -200,6 +247,12 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         super::vael::captured_object_freeze(ctx)?,
     )?;
     define_intrinsics(ctx, &host)?;
+    #[cfg(all(
+        feature = "vael-config",
+        feature = "config-keepass",
+        not(target_arch = "wasm32")
+    ))]
+    define_own_prop(ctx, &host, "keepassCreds", keepass_creds_value(ctx)?)?;
     let globals = ctx.globals();
     if let Ok(weak_map) = globals.get::<_, Value<'js>>("WeakMap") {
         define_own_prop(ctx, &host, "WeakMap", weak_map)?;
@@ -245,6 +298,17 @@ pub(super) fn keepass_object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         Function::new(ctx.clone(), |v: Value<'_>| v.is_proxy())?,
     )?;
     define_intrinsics(ctx, &host)?;
+    define_own_prop(ctx, &host, "keepassCreds", keepass_creds_value(ctx)?)?;
+    if let Ok(obj) = ctx.globals().get::<_, Value<'js>>("Object")
+        && let Some(obj_val) = obj.into_object()
+    {
+        if let Ok(create) = obj_val.get::<_, Value<'js>>("create") {
+            define_own_prop(ctx, &host, "objectCreate", create)?;
+        }
+        if let Ok(dp) = obj_val.get::<_, Value<'js>>("defineProperty") {
+            define_own_prop(ctx, &host, "objectDefineProperty", dp)?;
+        }
+    }
     if let Ok(weak_map) = ctx.globals().get::<_, Value<'js>>("WeakMap") {
         define_own_prop(ctx, &host, "WeakMap", weak_map)?;
     }

@@ -60,7 +60,7 @@ declare module "vael:config/keepass" {
     /** Explicit UUID mappings; when present, tree mode is not used. @since 0.0.0-alpha.19 */
     readonly mappings?: readonly KeePassMapping[];
     /** Additional secret dot paths. @since 0.0.0-alpha.19 */
-    readonly secretPaths?: readonly string[];
+    readonly secretPaths?: readonly (string | readonly string[])[];
     /** Defaults to `true`: KeePass entries are always secret. @since 0.0.0-alpha.19 */
     readonly secret?: boolean;
     /** Per-source byte ceiling for the vault and keyfile (default 4 MiB, max 16 MiB). @since 0.0.0-alpha.19 */

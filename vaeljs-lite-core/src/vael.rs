@@ -119,6 +119,14 @@ pub(super) struct VaelState {
         not(target_arch = "wasm32")
     ))]
     pub(super) config_keepass: RefCell<Option<Persistent<Object<'static>>>>,
+    /// The private shared KeePass credential bridge (a `WeakMap`) handed
+    /// to both config facades at bootstrap; never exposed to user code.
+    #[cfg(all(
+        feature = "vael-config",
+        feature = "config-keepass",
+        not(target_arch = "wasm32")
+    ))]
+    pub(super) config_keepass_creds: RefCell<Option<Persistent<Object<'static>>>>,
     /// The frozen public `vael:env` object, when the feature is selected.
     #[cfg(feature = "vael-env")]
     pub(super) env: RefCell<Option<Persistent<Object<'static>>>>,
@@ -770,6 +778,12 @@ pub(super) fn install<'js>(
             not(target_arch = "wasm32")
         ))]
         config_keepass: RefCell::new(None),
+        #[cfg(all(
+            feature = "vael-config",
+            feature = "config-keepass",
+            not(target_arch = "wasm32")
+        ))]
+        config_keepass_creds: RefCell::new(None),
         #[cfg(feature = "vael-env")]
         env: RefCell::new(None),
         #[cfg(any(

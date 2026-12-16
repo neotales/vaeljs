@@ -462,19 +462,23 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
             "return makeBag({{ __proto__: null, \"vael:env\": (\n{ENV_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }})) }});"
         ))),
         #[cfg(feature = "vael-config")]
-        "config" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:config\": ((\n{}\n))(makeBag({{ __proto__: null, loadNative: ops.op_vael_config_load, loadNativeAsync: ops.op_vael_config_load_async, isProxy: ops.op_vael_config_is_proxy, enabledProviders: ops.op_vael_config_providers(), jsonParse: JSON.parse, jsonStringify: JSON.stringify, objectFreeze: freeze, objectDefineProperty: defineProperty, objectCreate: Object.create, WeakMap, weakMapGet, weakMapSet, weakMapHas, weakMapDelete, Promise }})) }});",
-            vaeljs_std::config::JS_FACADE
-        ))),
-        #[cfg(all(
-            feature = "vael-config",
-            feature = "config-keepass",
-            not(target_arch = "wasm32")
-        ))]
-        "config_keepass" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:config/keepass\": ((\n{}\n))(makeBag({{ __proto__: null, objectFreeze: freeze }})) }});",
-            vaeljs_std::config::JS_KEEPASS_FACADE
-        ))),
+        "config" => Some(cached_lazy_vael!({
+            // Both facades are created in this one factory so they can
+            // share a private credential WeakMap through the bootstrap
+            // bridge closure — never a public realm-global registry.
+            let kp = if cfg!(all(feature = "config-keepass", not(target_arch = "wasm32"))) {
+                format!(
+                    ", \"vael:config/keepass\": ((\n{}\n))(makeBag({{ __proto__: null, objectFreeze: freeze, objectDefineProperty: defineProperty, objectCreate: Object.create, WeakMap, weakMapGet, weakMapSet, weakMapHas, weakMapDelete, isProxy: ops.op_vael_config_is_proxy, keepassCreds }}))",
+                    vaeljs_std::config::JS_KEEPASS_FACADE
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "const keepassCreds = new WeakMap();\nreturn makeBag({{ __proto__: null, \"vael:config\": ((\n{}\n))(makeBag({{ __proto__: null, loadNative: ops.op_vael_config_load, loadNativeAsync: ops.op_vael_config_load_async, isProxy: ops.op_vael_config_is_proxy, enabledProviders: ops.op_vael_config_providers(), jsonParse: JSON.parse, jsonStringify: JSON.stringify, objectFreeze: freeze, objectDefineProperty: defineProperty, objectCreate: Object.create, WeakMap, weakMapGet, weakMapSet, weakMapHas, weakMapDelete, Promise, keepassCreds }})){kp} }});",
+                vaeljs_std::config::JS_FACADE
+            )
+        })),
         #[cfg(feature = "vael-dotenv")]
         "dotenv" => Some(cached_lazy_vael!(format!(
             "return makeBag({{ __proto__: null, \"vael:dotenv\": (\n{DOTENV_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, env: {} }})) }});",
@@ -614,14 +618,13 @@ fn build_lazy_factories_init() -> String {
         out.push_str("        registerLazy(\"dotenv\", [\"vael:dotenv\"]);\n");
     }
     if cfg!(feature = "vael-config") {
-        out.push_str("        registerLazy(\"config\", [\"vael:config\"]);\n");
-    }
-    if cfg!(all(
-        feature = "vael-config",
-        feature = "config-keepass",
-        not(target_arch = "wasm32")
-    )) {
-        out.push_str("        registerLazy(\"config_keepass\", [\"vael:config/keepass\"]);\n");
+        if cfg!(all(feature = "config-keepass", not(target_arch = "wasm32"))) {
+            out.push_str(
+                "        registerLazy(\"config\", [\"vael:config\", \"vael:config/keepass\"]);\n",
+            );
+        } else {
+            out.push_str("        registerLazy(\"config\", [\"vael:config\"]);\n");
+        }
     }
     if cfg!(feature = "vael-exec") {
         out.push_str("        registerLazy(\"exec\", [\"vael:exec\"]);\n");

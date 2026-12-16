@@ -385,3 +385,103 @@ test("keepass descriptor never exposes credentials", () => {
     assert.ok(!String(src).includes("master-hunter2"));
   });
 });
+
+test("typed node input encoding: literal $vael_i128 map never becomes bigint", () => {
+  const cfg = loadConfigSync({ sources: [
+    mapSource({ "$vael_i128": "42", real: 42n }, { name: "m" }),
+  ]});
+  assert.strictEquals(cfg.getString("$vael_i128"), "42");
+  assert.strictEquals(cfg.getBigInt("real"), 42n);
+  throwsCode(() => loadConfigSync({ sources: [
+    mapSource({ big: 2n ** 200n }, { name: "m2" }),
+  ]}), "VAEL_CONFIG_INVALID_OPTION");
+});
+
+test("explain marks only the true winner active for duplicate default names", () => {
+  const cfg = loadConfigSync({ sources: [
+    mapSource({ a: 1 }),
+    mapSource({ a: 2 }),
+  ]});
+  const ex = cfg.explain("a");
+  assert.strictEquals(ex.layers.length, 2);
+  assert.strictEquals(ex.layers[0].source, "map");
+  assert.strictEquals(ex.layers[1].source, "map");
+  assert.strictEquals(ex.layers[0].active, false);
+  assert.strictEquals(ex.layers[1].active, true);
+  assert.strictEquals(ex.originIndex, 1);
+});
+
+test("ConfigSnapshot exposes no raw-node lookup (_hit removed)", () => {
+  assert.strictEquals(("_hit" in ConfigSnapshot.prototype), false);
+  const cfg = loadConfigSync({ sources: [mapSource({ a: 1 }, { name: "m" })] });
+  assert.strictEquals(("_hit" in cfg), false);
+  assert.strictEquals(cfg._hit, undefined);
+});
+
+test("segment-array secretPaths mark a literal dotted key secret only", () => {
+  const cfg = loadConfigSync({ sources: [
+    mapSource({ "a.b": "flat-secret", a: { b: "nested" } }, { name: "m", secretPaths: [["a.b"]] }),
+  ]});
+  assert.strictEquals(cfg.toObject()["a.b"], "[REDACTED]");
+  assert.strictEquals(cfg.toObject().a.b, "nested");
+});
+
+test("child validate() matches secret paths relative to the child prefix", () => {
+  const cfg = loadConfigSync({ sources: [
+    mapSource({ sub: { pw: 424242, port: 1 } }, { name: "m", secretPaths: ["sub.pw"] }),
+  ]});
+  const child = cfg.child("sub");
+  const schema = {
+    "~standard": {
+      version: 1, vendor: "test",
+      validate(value) {
+        return { issues: [{ message: "bad pw 424242", path: ["pw"] }] };
+      },
+    },
+  };
+  let err;
+  try { child.validate(schema); } catch (e) { err = e; }
+  assert.ok(err instanceof ConfigError);
+  assert.ok(!JSON.stringify(err.issues).includes("424242"), "child numeric secret must be scrubbed");
+  assert.strictEquals(err.issues[0].message, "[REDACTED]");
+});
+
+test("async schema validators are awaited by loadConfig and rejected by loadConfigSync", async () => {
+  const asyncSchema = {
+    "~standard": {
+      version: 1, vendor: "test",
+      async validate(value) {
+        return { issues: [{ message: "nope", path: ["a"] }] };
+      },
+    },
+  };
+  let err;
+  try {
+    await loadConfig({ sources: [mapSource({ a: 1 }, { name: "m" })], schema: asyncSchema });
+  } catch (e) { err = e; }
+  assert.ok(err instanceof ConfigError, "async schema issue must surface from loadConfig");
+  assert.strictEquals(err.code, "VAEL_CONFIG_VALIDATION_ERROR");
+  throwsCode(
+    () => loadConfigSync({ sources: [mapSource({ a: 1 }, { name: "m" })], schema: asyncSchema }),
+    "VAEL_CONFIG_ASYNC_PROVIDER",
+  );
+  const okAsync = await loadConfig({
+    sources: [mapSource({ a: 1 }, { name: "m" })],
+    schema: async (value) => value,
+  });
+  assert.strictEquals(okAsync.getNumber("a"), 1);
+});
+
+test("explicit null on allow/interpolate is rejected at the JS boundary", () => {
+  throwsCode(() => loadConfigSync({ sources: [
+    { kind: "env", name: "e", vars: { A: "1" }, allow: null },
+  ]}), "VAEL_CONFIG_INVALID_OPTION");
+  throwsCode(() => dotenvSource({ path: "/tmp/x.env", interpolate: null }), "VAEL_CONFIG_INVALID_OPTION");
+  throwsCode(() => envSource({ allow: null }), "VAEL_CONFIG_INVALID_OPTION");
+});
+
+test("keepass credentials are not reachable via any global registry", () => {
+  const src = keepassSource({ name: "vault", path: "/tmp/v.kdbx", password: "hunter2" });
+  assert.strictEquals(globalThis[Symbol.for("vael.config.keepassCredentials")], undefined);
+  assert.ok(!JSON.stringify(src).includes("hunter2"));
+});
