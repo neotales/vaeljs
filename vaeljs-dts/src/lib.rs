@@ -204,6 +204,8 @@ const VAEL_ASSERT_DTS: &str = include_str!("../types/vael/assert.d.ts");
 const VAEL_CHARS_DTS: &str = include_str!("../types/vael/chars.d.ts");
 const VAEL_CONCURRENCY_DTS: &str = include_str!("../types/vael/concurrency.d.ts");
 const VAEL_CONSOLE_DTS: &str = include_str!("../types/vael/console.d.ts");
+const VAEL_CONFIG_DTS: &str = include_str!("../types/vael/config.d.ts");
+const VAEL_CONFIG_KEEPASS_DTS: &str = include_str!("../types/vael/config/keepass.d.ts");
 const VAEL_CRON_DTS: &str = include_str!("../types/vael/cron.d.ts");
 const VAEL_CRYPTO_DTS: &str = include_str!("../types/vael/crypto.d.ts");
 const VAEL_DARWIN_KEYCHAIN_DTS: &str = include_str!("../types/vael/darwin/keychain.d.ts");
@@ -411,6 +413,16 @@ const V8_FILES: &[DtsFile] = &[
         path: "vael/db/migrate.d.ts",
         specifier: Some("vael:db/migrate"),
         content: VAEL_DB_MIGRATE_DTS,
+    },
+    DtsFile {
+        path: "vael/config.d.ts",
+        specifier: Some("vael:config"),
+        content: VAEL_CONFIG_DTS,
+    },
+    DtsFile {
+        path: "vael/config/keepass.d.ts",
+        specifier: Some("vael:config/keepass"),
+        content: VAEL_CONFIG_KEEPASS_DTS,
     },
     DtsFile {
         path: "vael/dotenv.d.ts",
@@ -1029,6 +1041,16 @@ const LITE_FILES: &[DtsFile] = &[
         path: "vael/darwin/plist.d.ts",
         specifier: Some("vael:darwin/plist"),
         content: VAEL_DARWIN_PLIST_DTS,
+    },
+    DtsFile {
+        path: "vael/config.d.ts",
+        specifier: Some("vael:config"),
+        content: VAEL_CONFIG_DTS,
+    },
+    DtsFile {
+        path: "vael/config/keepass.d.ts",
+        specifier: Some("vael:config/keepass"),
+        content: VAEL_CONFIG_KEEPASS_DTS,
     },
     DtsFile {
         path: "vael/dotenv.d.ts",
@@ -1974,6 +1996,32 @@ const FMT_PRINTF_EXPORTS: ModuleExports = ModuleExports {
 const FMT_STRIP_ANSI_CODE_EXPORTS: ModuleExports = ModuleExports {
     specifier: "vael:fmt/strip-ansi-code",
     exports: &["stripAnsiCode"],
+    has_default: false,
+};
+
+const CONFIG_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:config",
+    exports: &[
+        "ConfigError",
+        "SecretValue",
+        "ConfigSnapshot",
+        "loadConfig",
+        "loadConfigSync",
+        "mapSource",
+        "envSource",
+        "dotenvSource",
+        "jsonSource",
+        "jsoncSource",
+        "tomlSource",
+        "yamlSource",
+        "defineProvider",
+    ],
+    has_default: false,
+};
+
+const CONFIG_KEEPASS_EXPORTS: ModuleExports = ModuleExports {
+    specifier: "vael:config/keepass",
+    exports: &["keepassSource"],
     has_default: false,
 };
 
@@ -4192,6 +4240,8 @@ const V8_EXPECTED_EXPORTS: &[ModuleExports] = &[
     DARWIN_PLIST_EXPORTS,
     DB_EXPORTS,
     DB_MIGRATE_EXPORTS,
+    CONFIG_EXPORTS,
+    CONFIG_KEEPASS_EXPORTS,
     DOTENV_EXPORTS,
     ENV_EXPORTS,
     ERROR_EXPORTS,
@@ -4316,6 +4366,8 @@ const LITE_EXPECTED_EXPORTS: &[ModuleExports] = &[
     DARWIN_KEYCHAIN_EXPORTS,
     DARWIN_LAUNCHD_EXPORTS,
     DARWIN_PLIST_EXPORTS,
+    CONFIG_EXPORTS,
+    CONFIG_KEEPASS_EXPORTS,
     DOTENV_EXPORTS,
     ENV_EXPORTS,
     ERROR_EXPORTS,

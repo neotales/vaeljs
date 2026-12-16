@@ -209,6 +209,11 @@ neotales-retry = "0.1.0"
 # Pure environment and dotenv primitives used by `vael:env` and `vael:dotenv`.
 neotales-dotenv = "0.1.0"
 neotales-env = "0.1.0"
+# Layered configuration core for `vael:config` (published 0.1.0, MSRV 1.100).
+# Default features stay off: each provider is forwarded by its own
+# `config-*` feature in `vaeljs-std`.
+neotales-config = { version = "0.1.0", default-features = false }
+neotales-config-keepass = { version = "0.1.0", default-features = false }
 # Script runner for `vjs tasks`, at the latest 0.1.x patch release.
 neotales-exec-script = "0.1.2"
 neotales-exec = "0.1.2"

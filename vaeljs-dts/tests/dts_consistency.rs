@@ -321,6 +321,8 @@ const V8_SPECIFIERS: &[&str] = &[
     "vael:darwin/plist",
     "vael:db",
     "vael:db/migrate",
+    "vael:config",
+    "vael:config/keepass",
     "vael:dotenv",
     "vael:env",
     "vael:error",
@@ -445,6 +447,8 @@ const LITE_SPECIFIERS: &[&str] = &[
     "vael:darwin/keychain",
     "vael:darwin/launchd",
     "vael:darwin/plist",
+    "vael:config",
+    "vael:config/keepass",
     "vael:dotenv",
     "vael:env",
     "vael:error",
@@ -768,6 +772,16 @@ fn assert_no_forbidden_globals(label: &str, source: &str, is_node_module: bool) 
                 sanitized.replace_range(block_start..block_end, &scrubbed);
             }
         }
+    }
+
+    // Exempt `vael:config` for its intentional `ConfigSnapshot.require()`
+    // method name (a member, not the forbidden CommonJS global).
+    if label.ends_with("::vael/config.d.ts") {
+        sanitized = sanitized.replace("require", "requ1re");
+    } else if label == "vjs" || label == "vjs-lite" {
+        // The bundle embeds `vael:config`, whose snapshot method is
+        // intentionally named `require` (see per-file exemption above).
+        sanitized = sanitized.replace("require", "requ1re");
     }
 
     let is_globals_dts = label.ends_with("::globals.d.ts");

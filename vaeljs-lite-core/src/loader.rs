@@ -252,6 +252,14 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
     if name == vaeljs_builtins::db::MIGRATE_SPECIFIER {
         return Some(vaeljs_builtins::db::MIGRATE_SPECIFIER);
     }
+    #[cfg(feature = "vael-config")]
+    if name == crate::config::SPECIFIER {
+        return Some(crate::config::SPECIFIER);
+    }
+    #[cfg(feature = "vael-config")]
+    if name == crate::config::KEEPASS_SPECIFIER {
+        return Some(crate::config::KEEPASS_SPECIFIER);
+    }
     #[cfg(feature = "vael-dotenv")]
     if name == crate::dotenv::SPECIFIER {
         return Some(crate::dotenv::SPECIFIER);
@@ -2414,6 +2422,14 @@ impl Loader for FileLoader {
         #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]
         if name == vaeljs_builtins::db::MIGRATE_SPECIFIER {
             return Module::declare(ctx.clone(), name, vaeljs_builtins::db::MIGRATE_ESM_SOURCE);
+        }
+        #[cfg(feature = "vael-config")]
+        if name == crate::config::SPECIFIER {
+            return Module::declare_def::<crate::config::ConfigModule, _>(ctx.clone(), name);
+        }
+        #[cfg(feature = "vael-config")]
+        if name == crate::config::KEEPASS_SPECIFIER {
+            return Module::declare_def::<crate::config::ConfigKeepassModule, _>(ctx.clone(), name);
         }
         #[cfg(feature = "vael-dotenv")]
         if name == crate::dotenv::SPECIFIER {

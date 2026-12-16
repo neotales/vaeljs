@@ -2019,6 +2019,8 @@ impl Runtime {
         extensions.push(vaeljs_db_migrate::init());
         #[cfg(feature = "vael-dotenv")]
         extensions.push(crate::dotenv::vaeljs_dotenv::init());
+        #[cfg(feature = "vael-config")]
+        extensions.push(crate::config::vaeljs_config::init());
         #[cfg(feature = "vael-env")]
         extensions.push(crate::env::vaeljs_env::init());
         #[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]

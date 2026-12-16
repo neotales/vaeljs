@@ -109,6 +109,12 @@ pub(super) struct VaelState {
     /// The frozen public `vael:dotenv` object, when the feature is selected.
     #[cfg(feature = "vael-dotenv")]
     pub(super) dotenv: RefCell<Option<Persistent<Object<'static>>>>,
+    /// The frozen public `vael:config` object, when the feature is selected.
+    #[cfg(feature = "vael-config")]
+    pub(super) config: RefCell<Option<Persistent<Object<'static>>>>,
+    /// The frozen public `vael:config/keepass` object, when selected.
+    #[cfg(feature = "vael-config")]
+    pub(super) config_keepass: RefCell<Option<Persistent<Object<'static>>>>,
     /// The frozen public `vael:env` object, when the feature is selected.
     #[cfg(feature = "vael-env")]
     pub(super) env: RefCell<Option<Persistent<Object<'static>>>>,
@@ -752,6 +758,10 @@ pub(super) fn install<'js>(
         db_state: RefCell::new(db_state),
         #[cfg(feature = "vael-dotenv")]
         dotenv: RefCell::new(None),
+        #[cfg(feature = "vael-config")]
+        config: RefCell::new(None),
+        #[cfg(feature = "vael-config")]
+        config_keepass: RefCell::new(None),
         #[cfg(feature = "vael-env")]
         env: RefCell::new(None),
         #[cfg(any(
@@ -2251,6 +2261,16 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
     if name == vaeljs_builtins::db::MIGRATE_SPECIFIER {
         return Ok(ensure_db(ctx, true)?.map(Object::into_value));
     }
+    #[cfg(feature = "vael-config")]
+    if name == super::config::SPECIFIER {
+        let obj = get_or_init_obj(ctx, |s| &s.config, super::config::object)?;
+        return Ok(Some(obj.into_value()));
+    }
+    #[cfg(feature = "vael-config")]
+    if name == super::config::KEEPASS_SPECIFIER {
+        let obj = get_or_init_obj(ctx, |s| &s.config_keepass, super::config::keepass_object)?;
+        return Ok(Some(obj.into_value()));
+    }
     #[cfg(feature = "vael-dotenv")]
     if name == super::dotenv::SPECIFIER {
         {
@@ -2825,6 +2845,11 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
     if !in_virtual_fs {
         specs.push(vaeljs_builtins::db::SPECIFIER);
         specs.push(vaeljs_builtins::db::MIGRATE_SPECIFIER);
+    }
+    #[cfg(feature = "vael-config")]
+    {
+        specs.push(super::config::SPECIFIER);
+        specs.push(super::config::KEEPASS_SPECIFIER);
     }
     #[cfg(feature = "vael-dotenv")]
     specs.push(super::dotenv::SPECIFIER);
