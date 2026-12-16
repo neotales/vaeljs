@@ -27,12 +27,15 @@ pub mod cjs_exports;
 pub mod esm_static;
 pub mod host;
 pub mod import_attr;
+pub mod permissions;
 #[cfg(feature = "repl")]
 pub mod repl;
 #[cfg(feature = "test-glob")]
 pub mod test_glob;
 #[cfg(feature = "typescript")]
 pub mod typescript;
+
+pub use permissions::*;
 
 #[cfg(feature = "cjs-exports")]
 pub use cjs_exports::{

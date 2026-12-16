@@ -92,6 +92,8 @@ pub use manifest::MANIFEST_FILE_NAMES;
 pub use manifest::MANIFEST_JSON_FILE_NAME;
 pub use manifest::MAX_MANIFEST_BYTES;
 pub use manifest::Manifest;
+pub use manifest::ManifestPermissionRule;
+pub use manifest::ManifestPermissions;
 pub use manifest::PackageName;
 pub use manifest::Pattern;
 pub use manifest::read_regular_utf8;
