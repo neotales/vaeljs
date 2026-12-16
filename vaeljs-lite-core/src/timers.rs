@@ -311,8 +311,20 @@ impl TimerQueue {
     }
 
     /// Returns `true` if at least one immediate callback is queued.
+    #[allow(dead_code)]
     pub(crate) fn has_immediates(&self) -> bool {
         !self.immediates.is_empty()
+    }
+
+    /// Returns the newest queued immediate ID, marking the boundary of the
+    /// current check-phase turn.
+    ///
+    /// Immediate IDs increase monotonically, so callbacks scheduled after this
+    /// snapshot carry larger IDs and run on the next turn. Callbacks already
+    /// within the boundary stay in the live queue and remain cancellable via
+    /// [`TimerQueue::cancel`] until popped.
+    pub(crate) fn immediate_turn_boundary(&self) -> Option<u64> {
+        self.immediates.back().map(|entry| entry.id)
     }
 
     /// Pops the next queued immediate callback in FIFO order.
@@ -322,6 +334,21 @@ impl TimerQueue {
             self.refed_count = self.refed_count.saturating_sub(1);
         }
         Some(entry.callback)
+    }
+
+    /// Pops the next queued immediate callback if its ID is at or before
+    /// `boundary`.
+    ///
+    /// Returns `None` once only callbacks scheduled after the boundary remain,
+    /// leaving them queued for the next turn.
+    pub(crate) fn pop_next_immediate_up_to(
+        &mut self,
+        boundary: u64,
+    ) -> Option<Persistent<Function<'static>>> {
+        if self.immediates.front()?.id > boundary {
+            return None;
+        }
+        self.pop_next_immediate()
     }
 
     /// Pops any cancelled/stale tombstones from the top of the heap and returns
@@ -581,6 +608,46 @@ mod tests {
             assert!(queue.pop_next_immediate().is_none());
             assert!(!queue.has_immediates());
             assert!(!queue.has_active_refed());
+            queue.clear();
+        });
+    }
+
+    #[test]
+    fn immediate_turn_boundary_excludes_later_callbacks_and_honors_cancel() {
+        let rt = Runtime::new().expect("runtime");
+        let ctx = Context::full(&rt).expect("context");
+        ctx.with(|ctx| {
+            let mut queue = TimerQueue::new();
+            let f1: Function<'_> = ctx.eval("() => 1").expect("fn1");
+            let f2: Function<'_> = ctx.eval("() => 2").expect("fn2");
+            let f3: Function<'_> = ctx.eval("() => 3").expect("fn3");
+            let f4: Function<'_> = ctx.eval("() => 4").expect("fn4");
+
+            let id1 = queue.schedule_immediate(&ctx, f1, false).expect("imm1");
+            let id2 = queue.schedule_immediate(&ctx, f2, false).expect("imm2");
+            let id3 = queue.schedule_immediate(&ctx, f3, false).expect("imm3");
+            let boundary = queue.immediate_turn_boundary().expect("boundary");
+            assert_eq!(boundary, id3 as u64);
+            assert!(queue.cancel(id2));
+
+            let p1 = queue
+                .pop_next_immediate_up_to(boundary)
+                .expect("pop boundary 1");
+            assert_eq!(p1.restore(&ctx).unwrap().call::<_, i32>(()).unwrap(), 1);
+            let p3 = queue
+                .pop_next_immediate_up_to(boundary)
+                .expect("pop boundary 3");
+            assert_eq!(p3.restore(&ctx).unwrap().call::<_, i32>(()).unwrap(), 3);
+            assert!(queue.pop_next_immediate_up_to(boundary).is_none());
+
+            let id4 = queue.schedule_immediate(&ctx, f4, false).expect("imm4");
+            assert!(queue.pop_next_immediate_up_to(boundary).is_none());
+            let p4 = queue
+                .pop_next_immediate_up_to(id4 as u64)
+                .expect("pop next turn 4");
+            assert_eq!(p4.restore(&ctx).unwrap().call::<_, i32>(()).unwrap(), 4);
+            assert!(!queue.has_immediates());
+            assert_eq!(id1, 1.0);
             queue.clear();
         });
     }

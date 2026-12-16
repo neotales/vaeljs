@@ -50,6 +50,12 @@ impl EnvState {
     }
 }
 
+fn unavailable_store_error() -> EnvBindingError {
+    EnvBindingError::Env(StdEnvError::UnsupportedPlatform {
+        message: "runtime environment store is unavailable".to_owned(),
+    })
+}
+
 #[derive(Debug)]
 enum EnvBindingError {
     Type(&'static str),
@@ -358,10 +364,10 @@ fn op_vael_env_set<'s, 'i>(
     let res = (|| {
         let key = read_strict_string(scope, key, "key must be a string")?;
         let value = read_strict_string(scope, value, "value must be a string")?;
-        match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
-            Some(store) => store.vael_set(&key, &value)?,
-            None => process::set(&key, &value)?,
-        }
+        let store = state
+            .try_borrow::<crate::runtime::WorkerEnvStore>()
+            .ok_or_else(unavailable_store_error)?;
+        store.vael_set(&key, &value)?;
         Ok(())
     })();
     outcome_unit(scope, res)
@@ -392,10 +398,10 @@ fn op_vael_env_remove<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let key = read_strict_string(scope, key, "key must be a string")?;
-        match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
-            Some(store) => store.vael_remove(&key)?,
-            None => process::remove(&key)?,
-        }
+        let store = state
+            .try_borrow::<crate::runtime::WorkerEnvStore>()
+            .ok_or_else(unavailable_store_error)?;
+        store.vael_remove(&key)?;
         Ok(())
     })();
     outcome_unit(scope, res)
@@ -437,10 +443,10 @@ fn op_vael_env_merge<'s, 'i>(
         let json_str = read_strict_string(scope, entries_json, "entries must be valid")?;
         let entries: Vec<(String, Option<String>)> = serde_json::from_str(&json_str)
             .map_err(|_| EnvBindingError::Type("invalid merge entries"))?;
-        match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
-            Some(store) => store.vael_merge(&entries)?,
-            None => process::merge(&entries)?,
-        }
+        let store = state
+            .try_borrow::<crate::runtime::WorkerEnvStore>()
+            .ok_or_else(unavailable_store_error)?;
+        store.vael_merge(&entries)?;
         Ok(())
     })();
     outcome_unit(scope, res)
@@ -456,10 +462,10 @@ fn op_vael_env_union<'s, 'i>(
         let json_str = read_strict_string(scope, entries_json, "entries must be valid")?;
         let entries: Vec<(String, Option<String>)> = serde_json::from_str(&json_str)
             .map_err(|_| EnvBindingError::Type("invalid union entries"))?;
-        match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
-            Some(store) => store.vael_union(&entries)?,
-            None => process::union(&entries)?,
-        }
+        let store = state
+            .try_borrow::<crate::runtime::WorkerEnvStore>()
+            .ok_or_else(unavailable_store_error)?;
+        store.vael_union(&entries)?;
         Ok(())
     })();
     outcome_unit(scope, res)
@@ -551,10 +557,10 @@ fn op_vael_env_set_path<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let value = read_strict_string(scope, value, "value must be a string")?;
-        match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
-            Some(store) => store.vael_with_memory_mut(|m| m.set_path(&value))?,
-            None => process::set_path(&value)?,
-        }
+        let store = state
+            .try_borrow::<crate::runtime::WorkerEnvStore>()
+            .ok_or_else(unavailable_store_error)?;
+        store.vael_with_memory_mut(|m| m.set_path(&value))?;
         Ok(())
     })();
     outcome_unit(scope, res)
@@ -623,10 +629,10 @@ fn op_vael_env_prepend_path<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let entry = read_strict_string(scope, entry, "entry must be a string")?;
-        match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
-            Some(store) => store.vael_with_memory_mut(|m| m.prepend_path(&entry))?,
-            None => process::prepend_path(&entry)?,
-        }
+        let store = state
+            .try_borrow::<crate::runtime::WorkerEnvStore>()
+            .ok_or_else(unavailable_store_error)?;
+        store.vael_with_memory_mut(|m| m.prepend_path(&entry))?;
         Ok(())
     })();
     outcome_unit(scope, res)
@@ -640,10 +646,10 @@ fn op_vael_env_append_path<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let entry = read_strict_string(scope, entry, "entry must be a string")?;
-        match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
-            Some(store) => store.vael_with_memory_mut(|m| m.append_path(&entry))?,
-            None => process::append_path(&entry)?,
-        }
+        let store = state
+            .try_borrow::<crate::runtime::WorkerEnvStore>()
+            .ok_or_else(unavailable_store_error)?;
+        store.vael_with_memory_mut(|m| m.append_path(&entry))?;
         Ok(())
     })();
     outcome_unit(scope, res)
@@ -674,10 +680,10 @@ fn op_vael_env_remove_path<'s, 'i>(
 ) -> v8::Local<'s, v8::Value> {
     let res = (|| {
         let entry = read_strict_string(scope, entry, "entry must be a string")?;
-        match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
-            Some(store) => store.vael_with_memory_mut(|m| m.remove_path(&entry))?,
-            None => process::remove_path(&entry)?,
-        }
+        let store = state
+            .try_borrow::<crate::runtime::WorkerEnvStore>()
+            .ok_or_else(unavailable_store_error)?;
+        store.vael_with_memory_mut(|m| m.remove_path(&entry))?;
         Ok(())
     })();
     outcome_unit(scope, res)
@@ -693,12 +699,10 @@ fn op_vael_env_replace_path<'s, 'i>(
     let res = (|| {
         let old_entry = read_strict_string(scope, old_entry, "oldEntry must be a string")?;
         let new_entry = read_strict_string(scope, new_entry, "newEntry must be a string")?;
-        match state.try_borrow::<crate::runtime::WorkerEnvStore>() {
-            Some(store) => {
-                store.vael_with_memory_mut(|m| m.replace_path(&old_entry, &new_entry))?
-            }
-            None => process::replace_path(&old_entry, &new_entry)?,
-        }
+        let store = state
+            .try_borrow::<crate::runtime::WorkerEnvStore>()
+            .ok_or_else(unavailable_store_error)?;
+        store.vael_with_memory_mut(|m| m.replace_path(&old_entry, &new_entry))?;
         Ok(())
     })();
     outcome_unit(scope, res)

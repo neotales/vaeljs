@@ -242,6 +242,16 @@ pub fn hostname() -> Result<String, NodeCoreError> {
             reason: "system hostname could not be determined",
         })
     }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        if let Some(name) = non_empty_env_utf8("HOSTNAME")? {
+            return Ok(name);
+        }
+        Err(NodeCoreError::Unavailable {
+            reason: "system hostname could not be determined",
+        })
+    }
 }
 
 #[cfg(unix)]
@@ -361,6 +371,11 @@ pub fn release() -> String {
                 return rest[..end].trim().to_owned();
             }
         }
+        String::new()
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
         String::new()
     }
 }

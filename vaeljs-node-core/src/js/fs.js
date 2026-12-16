@@ -534,6 +534,14 @@
         constructor(raw) {
             defineDataProp(this, "size", ownOpt(raw, "size") ?? 0);
             defineDataProp(this, "mode", ownOpt(raw, "mode") ?? 0);
+            defineDataProp(this, "uid", ownOpt(raw, "uid") ?? 0);
+            defineDataProp(this, "gid", ownOpt(raw, "gid") ?? 0);
+            defineDataProp(this, "dev", ownOpt(raw, "dev") ?? 0);
+            defineDataProp(this, "ino", ownOpt(raw, "ino") ?? 0);
+            defineDataProp(this, "nlink", ownOpt(raw, "nlink") ?? 0);
+            defineDataProp(this, "rdev", ownOpt(raw, "rdev") ?? 0);
+            defineDataProp(this, "blksize", ownOpt(raw, "blksize") ?? 0);
+            defineDataProp(this, "blocks", ownOpt(raw, "blocks") ?? 0);
             const times = ["atime", "mtime", "ctime", "birthtime"];
             for (let i = 0; i < times.length; i++) {
                 const key = times[i];

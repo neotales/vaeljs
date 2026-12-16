@@ -170,6 +170,22 @@ pub struct FileInfo {
     pub is_block_device: bool,
     /// Whether the entry is a character device.
     pub is_char_device: bool,
+    /// Owning user ID on Unix; `0` on Windows (matching Node.js).
+    pub uid: u32,
+    /// Owning group ID on Unix; `0` on Windows (matching Node.js).
+    pub gid: u32,
+    /// Device identifier; `0` when unavailable.
+    pub dev: u64,
+    /// Inode number on Unix; `0` on Windows.
+    pub ino: u64,
+    /// Hard-link count on Unix; `0` on Windows.
+    pub nlink: u64,
+    /// Device-special ID on Unix; `0` on Windows.
+    pub rdev: u64,
+    /// Preferred block size on Unix; `0` on Windows.
+    pub blksize: u64,
+    /// Allocated block count on Unix; `0` on Windows.
+    pub blocks: u64,
 }
 
 /// Type alias for [`FileInfo`] for `node:fs` stat/fstat callers.

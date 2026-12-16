@@ -216,17 +216,7 @@ pub(super) struct VaelState {
     )]
     pub(super) env_store: Rc<RefCell<SharedEnvStore>>,
     /// Whether this runtime is a `node:worker_threads` worker.
-    #[cfg_attr(
-        not(any(
-            feature = "vael-env",
-            feature = "vael-ansi",
-            feature = "vael-fmt",
-            feature = "vael-log",
-            feature = "vael-metrics",
-            feature = "vael-trace"
-        )),
-        allow(dead_code)
-    )]
+    #[allow(dead_code)]
     pub(super) is_worker: bool,
     /// The frozen public `vael:error` object, when selected.
     #[cfg(feature = "vael-error")]
@@ -558,6 +548,10 @@ pub(super) fn install<'js>(
     shared_env_store: Option<&Rc<RefCell<SharedEnvStore>>>,
 ) -> Result<()> {
     let is_worker = worker_env.is_some();
+    #[cfg(feature = "virtual-fs")]
+    let in_virtual_fs = virtual_fs.is_some();
+    #[cfg(not(feature = "virtual-fs"))]
+    let in_virtual_fs = false;
     #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
     let stdio = Persistent::save(ctx, crate::stdio::install(ctx, stdin, stdout, stderr)?);
     #[cfg(any(
@@ -573,7 +567,11 @@ pub(super) fn install<'js>(
         Some(snapshot) => Rc::new(RefCell::new(SharedEnvStore::from_snapshot(snapshot))),
         None => match shared_env_store {
             Some(shared) => Rc::clone(shared),
-            None => Rc::new(RefCell::new(SharedEnvStore::default())),
+            None => Rc::new(RefCell::new(if in_virtual_fs {
+                SharedEnvStore::default()
+            } else {
+                SharedEnvStore::from_host_env()
+            })),
         },
     };
     #[cfg(not(any(
@@ -617,10 +615,6 @@ pub(super) fn install<'js>(
         not(any(feature = "vael-concurrency", feature = "vael-test"))
     ))]
     let _ = reactor;
-    #[cfg(feature = "virtual-fs")]
-    let in_virtual_fs = virtual_fs.is_some();
-    #[cfg(not(feature = "virtual-fs"))]
-    let in_virtual_fs = false;
     let object_freeze: Persistent<Function<'static>> = {
         let object_constructor: Object<'js> = ctx.globals().get("Object")?;
         let freeze_fn: Function<'js> = object_constructor.get("freeze")?;
@@ -1225,6 +1219,133 @@ pub(super) struct SharedEnvStore {
     feature = "vael-metrics",
     feature = "vael-trace"
 ))]
+fn process_env_key_valid(key: &str) -> bool {
+    !key.is_empty() && !key.contains('=') && !key.contains('\0')
+}
+
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+fn process_env_value_valid(value: &str) -> bool {
+    !value.contains('\0')
+}
+
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+fn process_env_keys_equal(candidate: &str, key: &str) -> bool {
+    #[cfg(windows)]
+    {
+        candidate.to_uppercase() == key.to_uppercase()
+    }
+    #[cfg(not(windows))]
+    {
+        candidate == key
+    }
+}
+
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+fn process_env_map_get(
+    map: &std::collections::HashMap<String, String>,
+    key: &str,
+) -> Option<String> {
+    if !process_env_key_valid(key) {
+        return None;
+    }
+    if cfg!(windows) {
+        map.iter()
+            .find(|(candidate, _)| process_env_keys_equal(candidate, key))
+            .map(|(_, value)| value.clone())
+    } else {
+        map.get(key).cloned()
+    }
+}
+
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+#[allow(dead_code)]
+fn process_env_map_remove(map: &mut std::collections::HashMap<String, String>, key: &str) {
+    if !process_env_key_valid(key) {
+        return;
+    }
+    if cfg!(windows) {
+        if let Some(actual) = map
+            .keys()
+            .find(|candidate| process_env_keys_equal(candidate, key))
+            .cloned()
+        {
+            map.remove(&actual);
+        }
+    } else {
+        map.remove(key);
+    }
+}
+
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+fn process_env_map_insert(
+    map: &mut std::collections::HashMap<String, String>,
+    key: &str,
+    value: &str,
+) {
+    if !process_env_key_valid(key) || !process_env_value_valid(value) {
+        return;
+    }
+    if cfg!(windows)
+        && let Some(actual) = map
+            .keys()
+            .find(|candidate| process_env_keys_equal(candidate, key))
+            .cloned()
+    {
+        map.insert(actual, value.to_owned());
+        return;
+    }
+    map.insert(key.to_owned(), value.to_owned());
+}
+
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
 impl SharedEnvStore {
     pub(super) fn from_snapshot(snapshot: &std::collections::HashMap<String, String>) -> Self {
         let mut store = Self::default();
@@ -1234,19 +1355,41 @@ impl SharedEnvStore {
         store
     }
 
+    /// Creates the per-runtime overlay store seeded from the host process
+    /// environment snapshot. On `wasm32` the base snapshot is empty and the
+    /// store is a pure in-memory environment.
+    #[allow(unused_mut)]
+    pub(super) fn from_host_env() -> Self {
+        let mut store = Self::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        for (key, value) in std::env::vars_os() {
+            let (Ok(key), Ok(value)) = (key.into_string(), value.into_string()) else {
+                continue;
+            };
+            if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
+                continue;
+            }
+            store.insert_raw(&key, &value);
+        }
+        store
+    }
+
     pub(super) fn insert_raw(&mut self, key: &str, value: &str) {
+        if !process_env_key_valid(key) || !process_env_value_valid(value) {
+            return;
+        }
         #[cfg(feature = "vael-env")]
         {
             if self.memory.set(key, value).is_ok() {
-                self.extra.remove(key);
+                process_env_map_remove(&mut self.extra, key);
             } else {
                 let _ = self.memory.remove(key);
-                self.extra.insert(key.to_owned(), value.to_owned());
+                process_env_map_insert(&mut self.extra, key, value);
             }
         }
         #[cfg(not(feature = "vael-env"))]
         {
-            self.vars.insert(key.to_owned(), value.to_owned());
+            process_env_map_insert(&mut self.vars, key, value);
         }
     }
 
@@ -1262,11 +1405,11 @@ impl SharedEnvStore {
         {
             self.memory
                 .get(key)
-                .or_else(|| self.extra.get(key).cloned())
+                .or_else(|| process_env_map_get(&self.extra, key))
         }
         #[cfg(not(feature = "vael-env"))]
         {
-            self.vars.get(key).cloned()
+            process_env_map_get(&self.vars, key)
         }
     }
 
@@ -1281,11 +1424,11 @@ impl SharedEnvStore {
         {
             self.memory
                 .get(key)
-                .or_else(|| self.extra.get(key).cloned())
+                .or_else(|| process_env_map_get(&self.extra, key))
         }
         #[cfg(not(feature = "vael-env"))]
         {
-            self.vars.get(key).cloned()
+            process_env_map_get(&self.vars, key)
         }
     }
 
@@ -1301,7 +1444,7 @@ impl SharedEnvStore {
         value: &str,
     ) -> std::result::Result<(), vaeljs_std::env::StdEnvError> {
         self.memory.set(key, value)?;
-        self.extra.remove(key);
+        process_env_map_remove(&mut self.extra, key);
         Ok(())
     }
 
@@ -1311,7 +1454,7 @@ impl SharedEnvStore {
         key: &str,
     ) -> std::result::Result<(), vaeljs_std::env::StdEnvError> {
         self.memory.remove(key)?;
-        self.extra.remove(key);
+        process_env_map_remove(&mut self.extra, key);
         Ok(())
     }
 
@@ -1349,7 +1492,7 @@ impl SharedEnvStore {
             if let Some(v) = val {
                 vaeljs_std::env::validate_key(key)?;
                 vaeljs_std::env::validate_value(v)?;
-                if !self.memory.has(key) && !self.extra.contains_key(key) {
+                if !self.memory.has(key) && process_env_map_get(&self.extra, key).is_none() {
                     self.set_vael(key, v)?;
                 }
             } else {
@@ -1371,15 +1514,18 @@ impl SharedEnvStore {
 
     #[cfg(feature = "node-compat")]
     pub(super) fn process_get(&self, key: &str) -> Option<String> {
+        if !process_env_key_valid(key) {
+            return None;
+        }
         #[cfg(feature = "vael-env")]
         {
             self.memory
                 .get(key)
-                .or_else(|| self.extra.get(key).cloned())
+                .or_else(|| process_env_map_get(&self.extra, key))
         }
         #[cfg(not(feature = "vael-env"))]
         {
-            self.vars.get(key).cloned()
+            process_env_map_get(&self.vars, key)
         }
     }
 
@@ -1390,14 +1536,17 @@ impl SharedEnvStore {
 
     #[cfg(feature = "node-compat")]
     pub(super) fn process_delete(&mut self, key: &str) {
+        if !process_env_key_valid(key) {
+            return;
+        }
         #[cfg(feature = "vael-env")]
         {
             let _ = self.memory.remove(key);
-            self.extra.remove(key);
+            process_env_map_remove(&mut self.extra, key);
         }
         #[cfg(not(feature = "vael-env"))]
         {
-            self.vars.remove(key);
+            process_env_map_remove(&mut self.vars, key);
         }
     }
 
@@ -1486,22 +1635,12 @@ fn host_get_env<'js>(ctx: Ctx<'js>, name: Opt<Value<'js>>) -> Result<Value<'js>>
     if name.is_empty() || name.contains('=') || name.contains('\0') {
         return Ok(Value::new_undefined(ctx));
     }
-    let use_memory = cfg!(target_arch = "wasm32")
-        || ctx
-            .userdata::<VaelState>()
-            .is_some_and(|s| s.in_virtual_fs || s.is_worker);
-    if use_memory {
-        let found = ctx
-            .userdata::<VaelState>()
-            .and_then(|s| s.env_store.borrow().get_vael(&name));
-        return match found {
-            Some(val) => Ok(JsString::from_str(ctx, &val)?.into_value()),
-            None => Ok(Value::new_undefined(ctx)),
-        };
-    }
-    match std::env::var(&name) {
-        Ok(val) => Ok(JsString::from_str(ctx, &val)?.into_value()),
-        Err(_) => Ok(Value::new_undefined(ctx)),
+    let found = ctx
+        .userdata::<VaelState>()
+        .and_then(|s| s.env_store.borrow().get_vael(&name));
+    match found {
+        Some(val) => Ok(JsString::from_str(ctx, &val)?.into_value()),
+        None => Ok(Value::new_undefined(ctx)),
     }
 }
 
@@ -2768,8 +2907,10 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
             .userdata::<VaelState>()
             .ok_or(rquickjs::Error::Unknown)?;
         let blocked = state.blocked_builtins.borrow();
-        if blocked.contains(name)
-            || super::loader::resolve_vael_builtin(name).is_some_and(|c| blocked.contains(c))
+        let blocked_iter = || blocked.iter().map(String::as_str);
+        if vaeljs_module_policy::is_builtin_blocked(name, blocked_iter())
+            || super::loader::resolve_vael_builtin(name)
+                .is_some_and(|c| vaeljs_module_policy::is_builtin_blocked(c, blocked_iter()))
         {
             return Ok(None);
         }
@@ -3733,17 +3874,23 @@ pub(super) fn disable_builtins<'js>(ctx: &Ctx<'js>, blocked: &[String]) -> Resul
     let mut entries = state.list_entries.borrow_mut();
     for spec in blocked {
         blocked_set.insert(spec.clone());
-        let before = entries.len();
-        entries.retain(|existing| {
-            let is_blocked = existing == spec;
+    }
+    let before = entries.len();
+    entries.retain(|existing| {
+        let canonical = {
             #[cfg(feature = "node-compat")]
-            let is_blocked = is_blocked
-                || crate::node_compat::resolve_specifier(existing) == Some(spec.as_str());
-            !is_blocked
-        });
-        if entries.len() != before {
-            changed = true;
-        }
+            {
+                crate::node_compat::resolve_specifier(existing).unwrap_or(existing.as_str())
+            }
+            #[cfg(not(feature = "node-compat"))]
+            {
+                existing.as_str()
+            }
+        };
+        !vaeljs_module_policy::is_builtin_blocked(canonical, blocked_set.iter().map(String::as_str))
+    });
+    if entries.len() != before {
+        changed = true;
     }
     drop(blocked_set);
     drop(entries);

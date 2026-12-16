@@ -172,6 +172,91 @@ declare module "node:process" {
    */
   export const pid: number;
   /**
+   * Return the numeric real user ID of the current process on Unix.
+   *
+   * On Windows this API is unavailable (`undefined`), matching Node.js.
+   *
+   * @returns Numeric user ID, or `undefined` when unavailable.
+   * @example
+   * ```ts
+   * import { getuid } from "node:process";
+   *
+   * if (typeof getuid === "function") {
+   *   console.log(getuid());
+   * }
+   * ```
+   * @since 0.0.0-alpha.21
+   */
+  export const getuid: (() => number) | undefined;
+  /**
+   * Return the numeric effective user ID of the current process on Unix.
+   *
+   * On Windows this API is unavailable (`undefined`), matching Node.js.
+   *
+   * @returns Numeric effective user ID, or `undefined` when unavailable.
+   * @example
+   * ```ts
+   * import { geteuid } from "node:process";
+   *
+   * if (typeof geteuid === "function") {
+   *   console.log(geteuid());
+   * }
+   * ```
+   * @since 0.0.0-alpha.21
+   */
+  export const geteuid: (() => number) | undefined;
+  /**
+   * Return the numeric real group ID of the current process on Unix.
+   *
+   * On Windows this API is unavailable (`undefined`), matching Node.js.
+   *
+   * @returns Numeric group ID, or `undefined` when unavailable.
+   * @example
+   * ```ts
+   * import { getgid } from "node:process";
+   *
+   * if (typeof getgid === "function") {
+   *   console.log(getgid());
+   * }
+   * ```
+   * @since 0.0.0-alpha.21
+   */
+  export const getgid: (() => number) | undefined;
+  /**
+   * Return the numeric effective group ID of the current process on Unix.
+   *
+   * On Windows this API is unavailable (`undefined`), matching Node.js.
+   *
+   * @returns Numeric effective group ID, or `undefined` when unavailable.
+   * @example
+   * ```ts
+   * import { getegid } from "node:process";
+   *
+   * if (typeof getegid === "function") {
+   *   console.log(getegid());
+   * }
+   * ```
+   * @since 0.0.0-alpha.21
+   */
+  export const getegid: (() => number) | undefined;
+  /**
+   * Return the supplementary group IDs of the current process on Unix.
+   *
+   * On Windows this API is unavailable (`undefined`), matching Node.js.
+   *
+   * @returns Array of numeric supplementary group IDs, or `undefined` when unavailable.
+   * @example
+   * ```ts
+   * import { getgroups } from "node:process";
+   *
+   * if (typeof getgroups === "function") {
+   *   console.log(getgroups());
+   * }
+   * ```
+   * @since 0.0.0-alpha.21
+   */
+  export const getgroups: (() => number[]) | undefined;
+  /**
    * Runtime Node-compatibility version string (for example `"v22.0.0"`).
    *
    * @since 0.0.0-alpha.0
@@ -528,6 +613,16 @@ declare module "node:process" {
     readonly arch: typeof arch;
     /** Current process ID. @since 0.0.0-alpha.0 */
     readonly pid: typeof pid;
+    /** Return the numeric real user ID on Unix (`undefined` on Windows). @since 0.0.0-alpha.21 */
+    getuid?: () => number;
+    /** Return the numeric effective user ID on Unix (`undefined` on Windows). @since 0.0.0-alpha.21 */
+    geteuid?: () => number;
+    /** Return the numeric real group ID on Unix (`undefined` on Windows). @since 0.0.0-alpha.21 */
+    getgid?: () => number;
+    /** Return the numeric effective group ID on Unix (`undefined` on Windows). @since 0.0.0-alpha.21 */
+    getegid?: () => number;
+    /** Return supplementary group IDs on Unix (`undefined` on Windows). @since 0.0.0-alpha.21 */
+    getgroups?: () => number[];
     /** Runtime Node-compatibility version string. @since 0.0.0-alpha.0 */
     readonly version: typeof version;
     /** Runtime component version map. @since 0.0.0-alpha.0 */

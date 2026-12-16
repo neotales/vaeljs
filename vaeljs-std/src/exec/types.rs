@@ -1,5 +1,6 @@
 //! Configuration, builder, signal, and result types for `vael:exec`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -125,6 +126,7 @@ pub struct CommandSpec {
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) clear_env: bool,
     pub(crate) env_ops: Vec<EnvOp>,
+    pub(crate) env_base: Option<BTreeMap<String, String>>,
     pub(crate) stdin: Option<StdioMode>,
     pub(crate) stdout: Option<StdioMode>,
     pub(crate) stderr: Option<StdioMode>,
@@ -157,6 +159,7 @@ impl CommandSpec {
             cwd: None,
             clear_env: false,
             env_ops: Vec::new(),
+            env_base: None,
             stdin: None,
             stdout: None,
             stderr: None,
@@ -248,11 +251,49 @@ impl CommandSpec {
         Ok(self)
     }
 
+    /// Sets the complete inherited environment block for the child.
+    ///
+    /// Every entry is validated and applied only when the child spawns: the
+    /// host process environment is never mutated. Rejects empty keys, keys
+    /// containing `'='` or NUL, and values containing NUL with
+    /// [`ExecError::InvalidArgument`].
+    ///
+    /// Later [`CommandSpec::env`] and [`CommandSpec::env_remove`] operations
+    /// override or remove entries from this base.
+    pub fn env_base<I, K, V>(mut self, entries: I) -> Result<Self, ExecError>
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        let mut base = BTreeMap::new();
+        for (key, value) in entries {
+            let key = key.into();
+            let value = value.into();
+            validate_env_key(&key)?;
+            if value.contains('\0') {
+                return Err(ExecError::InvalidArgument {
+                    reason: "environment variable value must not contain a NUL byte",
+                });
+            }
+            base.insert(key, value);
+        }
+        self.env_base = Some(base);
+        Ok(self)
+    }
+
+    /// Returns whether a complete inherited environment block is configured.
+    #[must_use]
+    pub fn has_env_base(&self) -> bool {
+        self.env_base.is_some()
+    }
+
     /// Clears all inherited and previously configured environment variables.
     #[must_use]
     pub fn env_clear(mut self) -> Self {
         self.clear_env = true;
         self.env_ops.clear();
+        self.env_base = None;
         self
     }
 

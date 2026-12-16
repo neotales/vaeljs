@@ -304,3 +304,49 @@ fn command_words_handles_escaped_quotes_and_backslashes_and_validates_bounds() {
         EnvErrorCode::InvalidOption
     );
 }
+
+#[test]
+fn expand_bounds_nested_template_depth() {
+    let mut opts = ExpandOptions::with_get(|_| None);
+    let depth = 512;
+    let template = format!("{}x{}", "${A:-".repeat(depth), "}".repeat(depth));
+    let err = expand(&template, &mut opts).expect_err("deep nesting must fail");
+    assert_eq!(err.code(), EnvErrorCode::Syntax);
+
+    let mut shallow = ExpandOptions::with_get(|_| None);
+    assert_eq!(
+        expand("${A:-${B:-ok}}", &mut shallow).expect("shallow nesting"),
+        "ok"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn expand_process_options_are_read_only() {
+    const KEY: &str = "VAELJS_STD_EXPAND_PROCESS_READ_ONLY_TEST_VAR_928374";
+    let mut options = ExpandOptions::process();
+    assert_eq!(
+        expand(&format!("${{{KEY}:=fallback}}"), &mut options).expect("assignment disabled"),
+        "fallback"
+    );
+    let set_result = (options.set)(KEY, "written");
+    assert!(set_result.is_err(), "host setter must reject writes");
+    assert!(
+        std::env::var_os(KEY).is_none(),
+        "host environment was mutated"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn process_env_writers_validate_before_host_mutation() {
+    // SAFETY: these inputs fail validation and return before touching the host
+    // environment, so no concurrent environment access can occur.
+    let invalid_key = unsafe { vaeljs_std::env::process::set("BAD=KEY", "x") }
+        .expect_err("invalid key must be rejected");
+    assert_eq!(invalid_key.code(), EnvErrorCode::InvalidKey);
+    // SAFETY: the NUL value is rejected before `std::env::set_var` is called.
+    let nul_value = unsafe { vaeljs_std::env::process::set("GOOD_KEY", "x\0y") }
+        .expect_err("NUL value must be rejected");
+    assert_eq!(nul_value.code(), EnvErrorCode::NulValue);
+}

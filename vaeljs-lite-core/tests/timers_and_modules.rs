@@ -498,3 +498,299 @@ await limiter.acquire();
         start.elapsed()
     );
 }
+
+#[cfg(all(
+    feature = "timers",
+    feature = "node-compat",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn lite_timer_turns_reset_job_budget_across_parks() {
+    let mut runtime = vaeljs_lite_core::Runtime::new().expect("runtime");
+    runtime
+        .run_source(
+            "timers-long-running.js",
+            r#"
+import { setImmediate, setTimeout } from "node:timers";
+
+const batch = 4_000;
+const batches = 26;
+let ran = 0;
+let startedBatches = 0;
+await new Promise((resolve) => {
+    function scheduleBatch() {
+        startedBatches++;
+        setTimeout(() => {
+            let remaining = batch;
+            for (let i = 0; i < batch; i++) {
+                setImmediate(() => {
+                    ran++;
+                    if (--remaining === 0) {
+                        if (startedBatches >= batches) resolve();
+                        else scheduleBatch();
+                    }
+                });
+            }
+        }, 10);
+    }
+    scheduleBatch();
+});
+if (ran !== batch * batches) {
+    throw new Error(`expected ${batch * batches} callbacks, ran ${ran}`);
+}
+"#,
+        )
+        .expect("long-running batched timer work must not exhaust the job budget");
+}
+
+#[cfg(all(
+    feature = "timers",
+    feature = "node-compat",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn lite_immediates_do_not_starve_interval_timers() {
+    let start = std::time::Instant::now();
+    let mut runtime = vaeljs_lite_core::Runtime::new().expect("runtime");
+    runtime
+        .run_source(
+            "timers-immediate-fairness.js",
+            r#"
+import { clearInterval, setImmediate, setInterval } from "node:timers";
+
+let ticks = 0;
+const result = await new Promise((resolve) => {
+    const handle = setInterval(() => {
+        ticks++;
+        if (ticks >= 3) {
+            clearInterval(handle);
+            resolve(ticks);
+        }
+    }, 1);
+    function loop() {
+        if (ticks >= 3) return;
+        setImmediate(loop);
+    }
+    loop();
+});
+if (result !== 3) throw new Error(`expected 3 interval ticks, got ${result}`);
+"#,
+        )
+        .expect("setImmediate loops must not starve interval timers");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(3),
+        "immediate/timer fairness test took {:?}",
+        start.elapsed()
+    );
+}
+
+#[cfg(all(
+    feature = "timers",
+    feature = "node-compat",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn lite_clear_immediate_during_batch_cancels_queued_sibling() {
+    let mut runtime = vaeljs_lite_core::Runtime::new().expect("runtime");
+    runtime
+        .run_source(
+            "timers-clear-immediate-batch.js",
+            r#"
+import { clearImmediate, setImmediate } from "node:timers";
+
+const events = [];
+await new Promise((resolve) => {
+    let second;
+    setImmediate(() => {
+        events.push("first");
+        clearImmediate(second);
+    });
+    second = setImmediate(() => {
+        events.push("second");
+        throw new Error("cancelled immediate ran");
+    });
+    setImmediate(() => {
+        events.push("third");
+        resolve();
+    });
+});
+if (events.join(",") !== "first,third") {
+    throw new Error(`unexpected immediate order: ${events.join(",")}`);
+}
+"#,
+        )
+        .expect("clearImmediate must cancel a queued sibling in the same batch");
+}
+
+#[cfg(all(
+    feature = "timers",
+    feature = "node-compat",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn lite_continuously_ready_async_turns_reset_job_budget_without_parking() {
+    const ROUNDS: usize = 420;
+    const PER_ROUND: usize = 250;
+    let mut runtime = vaeljs_lite_core::Runtime::new().expect("runtime");
+    runtime
+        .run_source(
+            "timers-continuously-ready-budget.js",
+            &format!(
+                r#"
+import {{ setImmediate, setTimeout }} from "node:timers";
+
+const rounds = {ROUNDS};
+const perRound = {PER_ROUND};
+let immediates = 0;
+let timers = 0;
+
+await new Promise((resolve) => {{
+    function round(remaining) {{
+        timers++;
+        for (let i = 0; i < perRound; i++) {{
+            setImmediate(() => {{
+                immediates++;
+            }});
+        }}
+        if (remaining > 1) {{
+            setTimeout(() => round(remaining - 1), 0);
+        }} else {{
+            setTimeout(() => resolve(), 0);
+        }}
+    }}
+    round(rounds);
+}});
+
+if (immediates !== rounds * perRound) {{
+    throw new Error(`unexpected immediate count: ${{immediates}}`);
+}}
+if (timers !== rounds) {{
+    throw new Error(`unexpected timer count: ${{timers}}`);
+}}
+"#
+            ),
+        )
+        .expect("continuously ready async callbacks must not exhaust the job budget");
+}
+
+#[cfg(all(
+    feature = "timers",
+    feature = "node-compat",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn lite_synchronous_promise_chain_still_hits_non_converging_jobs() {
+    let mut runtime = vaeljs_lite_core::Runtime::new().expect("runtime");
+    let error = runtime
+        .run_source(
+            "timers-sync-job-budget.js",
+            "function again() { Promise.resolve().then(again); } again();",
+        )
+        .expect_err("synchronous microtask chain must fail closed");
+    assert!(
+        matches!(
+            error,
+            vaeljs_lite_core::Error::NonConvergingJobs { jobs, .. } if jobs == 100_000
+        ),
+        "{error:?}"
+    );
+}
+
+#[cfg(all(
+    feature = "timers",
+    feature = "node-compat",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn lite_reactor_completion_batch_resets_job_budget_per_completion() {
+    const COMPLETIONS: usize = 200;
+    const MICROTASKS_PER_COMPLETION: usize = 1_500;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("batch.txt");
+    std::fs::write(&file, "batch").expect("write fixture");
+    let file_json = serde_json::to_string(file.to_str().expect("utf8 path")).expect("json path");
+    let mut runtime = vaeljs_lite_core::Runtime::new().expect("runtime");
+    runtime
+        .run_source(
+            "reactor-completion-batch-budget.js",
+            &format!(
+                r#"
+import fsp from "node:fs/promises";
+
+const file = {file_json};
+const completions = {COMPLETIONS};
+const microtasksPerCompletion = {MICROTASKS_PER_COMPLETION};
+let completed = 0;
+
+const work = [];
+for (let i = 0; i < completions; i++) {{
+    work.push(
+        fsp.readFile(file).then(() => {{
+            completed++;
+            return new Promise((resolve) => {{
+                let remaining = microtasksPerCompletion;
+                function tick() {{
+                    if (--remaining <= 0) resolve();
+                    else Promise.resolve().then(tick);
+                }}
+                Promise.resolve().then(tick);
+            }});
+        }}),
+    );
+}}
+
+// Keep the JS thread busy while the host pool finishes every read so all
+// completions land in one reactor batch before the first settlement drains.
+const until = Date.now() + 250;
+while (Date.now() < until) {{}}
+
+await Promise.all(work);
+if (completed !== completions) {{
+    throw new Error(`expected ${{completions}} completions, got ${{completed}}`);
+}}
+"#
+            ),
+        )
+        .expect("each reactor completion must get its own microtask turn budget");
+}
+
+#[cfg(all(
+    feature = "timers",
+    feature = "node-compat",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn lite_reactor_single_completion_infinite_microtask_chain_fails_closed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("single.txt");
+    std::fs::write(&file, "single").expect("write fixture");
+    let file_json = serde_json::to_string(file.to_str().expect("utf8 path")).expect("json path");
+    let mut runtime = vaeljs_lite_core::Runtime::new().expect("runtime");
+    let error = runtime
+        .run_source(
+            "reactor-completion-infinite-chain.js",
+            &format!(
+                r#"
+import fsp from "node:fs/promises";
+
+const file = {file_json};
+function again() {{
+    Promise.resolve().then(again);
+}}
+const never = new Promise(() => {{}});
+await fsp.readFile(file).then(() => {{
+    again();
+    return never;
+}});
+"#
+            ),
+        )
+        .expect_err("a single completion spawning an infinite chain must fail closed");
+    assert!(
+        matches!(
+            error,
+            vaeljs_lite_core::Error::NonConvergingJobs { jobs, .. } if jobs == 100_000
+        ),
+        "{error:?}"
+    );
+}

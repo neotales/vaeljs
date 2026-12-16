@@ -572,6 +572,7 @@ assert.strictEqual(fst.isFile(), true);
 assert.strictEqual(fst.size, 11);
 assert.strictEqual(typeof fst.mode, "number");
 assert.strictEqual(typeof fst.atimeMs, "number");
+assert.strictEqual(typeof fst.mtimeMs, "number");
 assert.strictEqual(typeof fst.ctimeMs, "number");
 assert.strictEqual(typeof fst.birthtimeMs, "number");
 assert.strictEqual(fst.isFIFO(), false);
@@ -1408,4 +1409,392 @@ if (error === null) throw new Error("node:quic must be denied in virtual-fs");
     runtime
         .run_source("/main.mjs", source)
         .expect("node:quic denied in virtual-fs");
+}
+
+#[cfg(all(feature = "vael-env", feature = "vael-exec", unix))]
+#[test]
+fn lite_env_overlay_is_shared_with_process_env_exec_and_children() {
+    run(r#"
+import * as env from "vael:env";
+import process from "node:process";
+import { execSync } from "vael:exec";
+import { spawnSync } from "node:child_process";
+
+const KEY = "VAEL_ENV_OVERLAY_TEST_KEY";
+env.set(KEY, "from-env");
+if (process.env[KEY] !== "from-env") throw new Error("process.env did not see vael:env.set");
+if (env.get(KEY) !== "from-env") throw new Error("vael:env did not see its own set");
+if (env.expand(`\${${KEY}}`) !== "from-env") throw new Error("expand did not see the overlay store");
+
+process.env[KEY] = "from-process";
+if (env.get(KEY) !== "from-process") throw new Error("vael:env did not see process.env write");
+
+const execOut = execSync("/bin/sh", ["-c", 'printf %s "$VAEL_ENV_OVERLAY_TEST_KEY"']);
+if (execOut.text() !== "from-process") {
+    throw new Error(`vael:exec child env mismatch: ${JSON.stringify(execOut.text())}`);
+}
+const child = spawnSync("/bin/sh", ["-c", 'printf %s "$VAEL_ENV_OVERLAY_TEST_KEY"'], { encoding: "utf8" });
+if (child.status !== 0 || child.stdout !== "from-process") {
+    throw new Error(`node:child_process env mismatch: ${JSON.stringify(child)}`);
+}
+
+env.remove(KEY);
+if (process.env[KEY] !== undefined) throw new Error("process.env still has removed key");
+if (env.has(KEY)) throw new Error("vael:env still has removed key");
+const scrubbed = spawnSync("/bin/sh", ["-c", 'printf "%s" "${VAEL_ENV_OVERLAY_TEST_KEY-unset}"'], { encoding: "utf8" });
+if (scrubbed.stdout !== "unset") {
+    throw new Error(`removed key leaked to node:child_process child: ${JSON.stringify(scrubbed.stdout)}`);
+}
+const scrubbedExec = execSync("/bin/sh", ["-c", 'printf "%s" "${VAEL_ENV_OVERLAY_TEST_KEY-unset}"']);
+if (scrubbedExec.text() !== "unset") {
+    throw new Error(`removed key leaked to vael:exec child: ${JSON.stringify(scrubbedExec.text())}`);
+}
+
+process.env[KEY] = "temporary";
+delete process.env[KEY];
+if (env.has(KEY)) throw new Error("delete process.env did not remove from overlay store");
+"#)
+    .expect("env overlay shared");
+}
+
+#[cfg(feature = "vael-env")]
+#[test]
+fn lite_env_expand_bounds_recursion_depth() {
+    run(r#"
+import * as env from "vael:env";
+
+const shallow = env.expand("${A:-${B:-fine}}", { get: () => undefined });
+if (shallow !== "fine") throw new Error(`unexpected shallow expand: ${shallow}`);
+
+const depth = 512;
+const template = "${A:-".repeat(depth) + "x" + "}".repeat(depth);
+let caught = null;
+try {
+    env.expand(template, { get: () => undefined });
+} catch (err) {
+    caught = err;
+}
+if (caught === null || caught.code !== "VAEL_ENV_SYNTAX") {
+    throw new Error(`deep expand must fail with VAEL_ENV_SYNTAX, got ${caught}`);
+}
+"#)
+    .expect("expand depth bounded");
+}
+
+#[cfg(all(feature = "node-compat", feature = "vael-fs", unix))]
+#[test]
+fn lite_process_identity_and_fs_stat_uid_gid() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("identity.txt");
+    fs::write(&file, "x").expect("write file");
+    let path_lit = serde_json::to_string(file.to_str().unwrap()).unwrap();
+    let source = format!(
+        r#"
+import process from "node:process";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+
+const file = {path_lit};
+if (process.platform === "win32") {{
+    for (const name of ["getuid", "geteuid", "getgid", "getegid", "getgroups"]) {{
+        if (process[name] !== undefined) throw new Error(`process.${{name}} must be undefined on Windows`);
+    }}
+    const st = fs.statSync(file);
+    if (st.uid !== 0 || st.gid !== 0) throw new Error("Windows uid/gid must be 0");
+}} else {{
+    for (const name of ["getuid", "geteuid", "getgid", "getegid"]) {{
+        if (typeof process[name] !== "function") throw new Error(`process.${{name}} missing`);
+        const value = process[name]();
+        if (!Number.isInteger(value) || value < 0) throw new Error(`process.${{name}} invalid: ${{value}}`);
+    }}
+    const groups = process.getgroups();
+    if (!Array.isArray(groups) || !groups.every((g) => Number.isInteger(g) && g >= 0)) {{
+        throw new Error(`process.getgroups invalid: ${{JSON.stringify(groups)}}`);
+    }}
+    if (!groups.includes(process.getegid())) {{
+        throw new Error(`process.getgroups missing effective gid: ${{JSON.stringify(groups)}}`);
+    }}
+    const uid = process.getuid();
+    const gid = process.getgid();
+    const st = fs.statSync(file);
+    const lst = fs.lstatSync(file);
+    if (st.uid !== uid || st.gid !== gid) throw new Error("statSync uid/gid mismatch");
+    if (lst.uid !== uid || lst.gid !== gid) throw new Error("lstatSync uid/gid mismatch");
+    for (const key of ["size", "dev", "ino", "nlink", "rdev", "blksize", "blocks", "uid", "gid"]) {{
+        if (typeof st[key] !== "number" || !Number.isInteger(st[key])) {{
+            throw new Error(`statSync ${{key}} is not a safe JS number: ${{typeof st[key]}}`);
+        }}
+    }}
+    const fd = fs.openSync(file, "r");
+    let fst;
+    try {{ fst = fs.fstatSync(fd); }} finally {{ fs.closeSync(fd); }}
+    if (fst.uid !== uid || fst.gid !== gid) throw new Error("fstatSync uid/gid mismatch");
+
+    const pst = await fsp.stat(file);
+    const plst = await fsp.lstat(file);
+    if (pst.uid !== uid || pst.gid !== gid) throw new Error("fs.promises.stat uid/gid mismatch");
+    if (plst.uid !== uid || plst.gid !== gid) throw new Error("fs.promises.lstat uid/gid mismatch");
+
+    const cbStat = await new Promise((resolve, reject) => fs.stat(file, (e, s) => e ? reject(e) : resolve(s)));
+    if (cbStat.uid !== uid || cbStat.gid !== gid) throw new Error("fs.stat callback uid/gid mismatch");
+    const cbLstat = await new Promise((resolve, reject) => fs.lstat(file, (e, s) => e ? reject(e) : resolve(s)));
+    if (cbLstat.uid !== uid || cbLstat.gid !== gid) throw new Error("fs.lstat callback uid/gid mismatch");
+    await new Promise((resolve, reject) => {{
+        const cbFd = fs.openSync(file, "r");
+        fs.fstat(cbFd, (e, s) => {{
+            fs.closeSync(cbFd);
+            if (e) return reject(e);
+            if (s.uid !== uid || s.gid !== gid) return reject(new Error("fs.fstat callback uid/gid mismatch"));
+            resolve();
+        }});
+    }});
+}}
+"#
+    );
+    run(&source).expect("process identity and fs stat identity");
+}
+
+#[cfg(all(feature = "node-compat", feature = "vael-env", feature = "vael-fs"))]
+#[test]
+fn lite_blocked_builtins_normalizes_parent_prefix_subpaths_and_bare_resolver() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let main = dir.path().join("main.mjs");
+    fs::write(
+        &main,
+        r#"
+import process from "node:process";
+
+const blocked = [
+    "node:fs/promises",
+    "node:stream/promises",
+    "node:stream/consumers",
+    "node:stream/web",
+    "node:path/posix",
+    "node:path/win32",
+    "node:timers/promises",
+    "node:dns/promises",
+    "node:readline/promises",
+    "node:assert/strict",
+    "node:test/reporters",
+    "node:util/types",
+    "node:sys",
+    "vael:fs/acl",
+];
+for (const name of blocked) {
+    if (Vael.getBuiltInModule(name) !== undefined) throw new Error(`Vael registry leaked ${name}`);
+    if (process.getBuiltinModule(name) !== undefined) throw new Error(`process leaked ${name}`);
+    let loaded = false;
+    try { await import(name); loaded = true; } catch {}
+    if (loaded) throw new Error(`import leaked ${name}`);
+}
+for (const bare of ["path", "path/posix", "readline", "readline/promises", "fs/promises"]) {
+    let loaded = false;
+    try { await import(bare); loaded = true; } catch {}
+    if (loaded) throw new Error(`bare specifier leaked ${bare}`);
+}
+const osMod = await import("os");
+if (typeof (osMod.platform ?? osMod.default?.platform) !== "function") {
+    throw new Error("allowed bare specifier os did not resolve");
+}
+"#,
+    )
+    .expect("write main");
+    vaeljs_lite_core::Runtime::with_options(
+        vaeljs_lite_core::RuntimeOptions::new()
+            .with_bare_node_specifiers(true)
+            .with_blocked_builtins(vec![
+                "node:fs".into(),
+                "node:stream".into(),
+                "node:path".into(),
+                "node:timers".into(),
+                "node:dns".into(),
+                "node:readline".into(),
+                "node:assert".into(),
+                "node:test".into(),
+                "node:util".into(),
+                "vael:fs".into(),
+            ]),
+    )
+    .expect("runtime")
+    .run_file(&main)
+    .expect("blocked builtins normalized");
+}
+
+#[cfg(all(
+    feature = "node-compat",
+    feature = "vael-env",
+    feature = "vael-exec",
+    unix
+))]
+#[test]
+fn lite_worker_env_scrubbing_applies_to_spawned_children() {
+    let worker_source = r#"
+import process from "node:process";
+import * as env from "vael:env";
+import { parentPort } from "node:worker_threads";
+import { spawnSync } from "node:child_process";
+import { execSync } from "vael:exec";
+
+env.remove("VAEL_WORKER_SECRET_TEST");
+const hasLine = (text) => text.split("\n").some((line) => line.startsWith("VAEL_WORKER_SECRET_TEST="));
+const child = spawnSync("/bin/sh", ["-c", "env"], { encoding: "utf8" });
+const execOut = execSync("/bin/sh", ["-c", "env"]);
+parentPort.postMessage({
+    processValue: process.env.VAEL_WORKER_SECRET_TEST,
+    envValue: env.get("VAEL_WORKER_SECRET_TEST"),
+    childHasSecret: hasLine(child.stdout),
+    execHasSecret: hasLine(execOut.text()),
+});
+"#;
+    let worker_lit = serde_json::to_string(worker_source).expect("worker source literal");
+    let source = r#"
+import process from "node:process";
+import * as env from "vael:env";
+import { Worker } from "node:worker_threads";
+
+const KEY = "VAEL_WORKER_SECRET_TEST";
+env.set(KEY, "topsecret");
+const workerSource = __WORKER_LIT__;
+const worker = new Worker(workerSource, { eval: true });
+const result = await new Promise((resolve, reject) => {
+    worker.once("message", resolve);
+    worker.once("error", reject);
+});
+await new Promise((resolve) => worker.once("exit", resolve));
+if (result.processValue !== undefined || result.envValue !== undefined
+    || result.childHasSecret || result.execHasSecret) {
+    throw new Error("worker secret leaked to child: " + JSON.stringify(result));
+}
+env.remove(KEY);
+"#
+    .replace("__WORKER_LIT__", &worker_lit);
+    vaeljs_lite_core::Runtime::with_options(
+        vaeljs_lite_core::RuntimeOptions::new().with_worker_host(true),
+    )
+    .expect("runtime")
+    .run_source("worker-env-scrub.js", &source)
+    .expect("worker env scrubbing applies to children");
+}
+
+#[cfg(all(
+    feature = "node-compat",
+    feature = "node-sqlite",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn lite_sqlite_confinement_follows_bare_and_noncanonical_fs_blocks() {
+    for entry in ["fs", "node:fs", "Node:FS/"] {
+        let source = format!(
+            r#"
+import {{ DatabaseSync }} from "node:sqlite";
+import process from "node:process";
+if (process.getBuiltinModule("node:fs") !== undefined) throw new Error("blocked node:fs leaked");
+const db = new DatabaseSync(":memory:");
+db.exec("CREATE TABLE items (id INTEGER)");
+db.close();
+let denied = false;
+try {{ new DatabaseSync("/tmp/vaeljs-lite-blocked-sqlite-{entry}.db"); }}
+catch (error) {{ denied = error.code === "ERR_INVALID_STATE"; }}
+if (!denied) throw new Error("filesystem access was not confined for blocked entry");
+"#
+        );
+        vaeljs_lite_core::Runtime::with_options(
+            vaeljs_lite_core::RuntimeOptions::new().with_blocked_builtins(vec![entry.to_owned()]),
+        )
+        .unwrap_or_else(|error| panic!("blocked entry `{entry}`: {error}"))
+        .run_source("/sqlite-confined.mjs", &source)
+        .unwrap_or_else(|error| panic!("blocked entry `{entry}`: {error}"));
+    }
+}
+
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+#[test]
+fn lite_blocked_builtins_normalize_case_and_trailing_slashes() {
+    for entry in ["Node:FS/", "fs/", "FS//"] {
+        let source = r#"
+import process from "node:process";
+if (process.getBuiltinModule("node:fs") !== undefined) throw new Error("blocked node:fs leaked");
+if (Vael.getBuiltInModule("node:fs") !== undefined) throw new Error("Vael leaked node:fs");
+let loaded = false;
+try { await import("node:fs"); loaded = true; } catch {}
+if (loaded) throw new Error("import leaked node:fs");
+if (process.getBuiltinModule("node:path") === undefined) throw new Error("unrelated builtin blocked");
+"#;
+        vaeljs_lite_core::Runtime::with_options(
+            vaeljs_lite_core::RuntimeOptions::new().with_blocked_builtins(vec![entry.to_owned()]),
+        )
+        .unwrap_or_else(|error| panic!("blocked entry `{entry}`: {error}"))
+        .run_source("/blocked-normalized.mjs", source)
+        .unwrap_or_else(|error| panic!("blocked entry `{entry}`: {error}"));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn lite_web_crypto_respects_noncanonical_node_crypto_block() {
+    for node_compat in [false, true] {
+        for entry in ["Node:Crypto/", "NODE:CRYPTO//"] {
+            let source = r#"
+for (const name of ["crypto", "Crypto", "CryptoKey", "SubtleCrypto"]) {
+    if (name in globalThis) throw new Error(`${name} escaped the blocklist`);
+}
+"#;
+            vaeljs_lite_core::Runtime::with_options(
+                vaeljs_lite_core::RuntimeOptions::new()
+                    .with_node_compat(node_compat)
+                    .with_blocked_builtins(vec![entry.to_owned()]),
+            )
+            .unwrap_or_else(|error| panic!("node_compat={node_compat} entry `{entry}`: {error}"))
+            .run_source("/blocked-web-crypto.mjs", source)
+            .unwrap_or_else(|error| panic!("node_compat={node_compat} entry `{entry}`: {error}"));
+        }
+    }
+}
+
+#[cfg(all(feature = "node-compat", feature = "vael-env", unix))]
+#[test]
+fn lite_process_env_writes_validate_keys_and_values() {
+    run(r#"
+import process from "node:process";
+import { spawnSync } from "node:child_process";
+
+for (const key of ["", "A=B", "A\0B"]) {
+    process.env[key] = "invalid";
+    if (process.env[key] !== undefined) throw new Error(`invalid key accepted: ${JSON.stringify(key)}`);
+}
+process.env.NUL_VALUE = "x\0y";
+if (process.env.NUL_VALUE !== undefined) throw new Error("NUL value accepted");
+delete process.env["A=B"];
+
+process.env.VAEL_ENV_VALID = "ok";
+if (process.env.VAEL_ENV_VALID !== "ok") throw new Error("valid key rejected");
+for (const key of Object.keys(process.env)) {
+    if (key.length === 0 || key.includes("=") || key.includes("\0")) {
+        throw new Error(`invalid key leaked into process.env: ${JSON.stringify(key)}`);
+    }
+}
+const child = spawnSync("/bin/sh", ["-c", 'printf "%s|%s" "${VAEL_ENV_VALID-unset}" "${VAEL_ENV_INVALID-unset}"'], { encoding: "utf8" });
+if (child.status !== 0 || child.stdout !== "ok|unset") {
+    throw new Error(`invalid env poisoned child: ${JSON.stringify(child)}`);
+}
+"#)
+    .expect("process.env validation");
+}
+
+#[cfg(all(feature = "node-compat", feature = "vael-env", windows))]
+#[test]
+fn lite_process_env_windows_keys_are_case_insensitive() {
+    run(r#"
+import process from "node:process";
+process.env["VaelCaseKey"] = "one";
+if (process.env["VAELCASEKEY"] !== "one") throw new Error("case-insensitive lookup failed");
+process.env["VAELCASEKEY"] = "two";
+if (process.env["VaelCaseKey"] !== "two") throw new Error("case-insensitive update failed");
+delete process.env["vaelcasekey"];
+if (process.env["VAELCASEKEY"] !== undefined) throw new Error("case-insensitive delete failed");
+for (const key of Object.keys(process.env)) {
+    if (key.toLowerCase() === "vaelcasekey") throw new Error("old casing survived delete");
+}
+"#)
+    .expect("windows env casing");
 }

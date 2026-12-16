@@ -107,6 +107,54 @@ declare module "node:fs" {
      */
     readonly mode: number;
     /**
+     * Owning user ID on Unix; `0` on Windows.
+     *
+     * @since 0.0.0-alpha.21
+     */
+    readonly uid: number;
+    /**
+     * Owning group ID on Unix; `0` on Windows.
+     *
+     * @since 0.0.0-alpha.21
+     */
+    readonly gid: number;
+    /**
+     * Device identifier; `0` when unavailable.
+     *
+     * @since 0.0.0-alpha.21
+     */
+    readonly dev: number;
+    /**
+     * Inode number on Unix; `0` on Windows.
+     *
+     * @since 0.0.0-alpha.21
+     */
+    readonly ino: number;
+    /**
+     * Hard-link count on Unix; `0` on Windows.
+     *
+     * @since 0.0.0-alpha.21
+     */
+    readonly nlink: number;
+    /**
+     * Device-special ID on Unix; `0` on Windows.
+     *
+     * @since 0.0.0-alpha.21
+     */
+    readonly rdev: number;
+    /**
+     * Preferred block size on Unix; `0` on Windows.
+     *
+     * @since 0.0.0-alpha.21
+     */
+    readonly blksize: number;
+    /**
+     * Allocated block count on Unix; `0` on Windows.
+     *
+     * @since 0.0.0-alpha.21
+     */
+    readonly blocks: number;
+    /**
      * Last access timestamp in milliseconds since the Unix epoch.
      *
      * @since 0.0.0-alpha.2

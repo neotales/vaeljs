@@ -247,11 +247,14 @@ pub fn file_url_to_path(url_str: &str) -> Result<PathBuf, NodeCoreError> {
         }
     }
 
+    #[cfg(any(unix, windows))]
     let path = parsed
         .to_file_path()
         .map_err(|()| NodeCoreError::InvalidUrl {
             reason: "file URL could not be converted to a local filesystem path",
         })?;
+    #[cfg(not(any(unix, windows)))]
+    let path = PathBuf::from(percent_decode_file_path(parsed.path())?);
 
     if !path.is_absolute() {
         return Err(NodeCoreError::InvalidUrl {
@@ -309,10 +312,61 @@ pub fn path_to_file_url(path: impl AsRef<Path>) -> Result<String, NodeCoreError>
         });
     }
 
-    let url = Url::from_file_path(path).map_err(|()| NodeCoreError::InvalidPath {
-        reason: "path could not be represented as a file URL",
-    })?;
-    Ok(url.into())
+    #[cfg(any(unix, windows))]
+    {
+        let url = Url::from_file_path(path).map_err(|()| NodeCoreError::InvalidPath {
+            reason: "path could not be represented as a file URL",
+        })?;
+        Ok(url.into())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let raw = path.to_str().ok_or_else(|| NodeCoreError::InvalidPath {
+            reason: "path must be valid UTF-8 on this platform",
+        })?;
+        let mut out = String::from("file://");
+        for byte in raw.bytes() {
+            if byte.is_ascii_alphanumeric()
+                || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':')
+            {
+                out.push(char::from(byte));
+            } else {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn percent_decode_file_path(raw: &str) -> Result<String, NodeCoreError> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            let Some(hi) = hi else {
+                return Err(NodeCoreError::InvalidUrl {
+                    reason: "file URL contains an invalid percent escape",
+                });
+            };
+            let Some(lo) = lo else {
+                return Err(NodeCoreError::InvalidUrl {
+                    reason: "file URL contains an invalid percent escape",
+                });
+            };
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| NodeCoreError::InvalidUrl {
+        reason: "file URL path is not valid UTF-8",
+    })
 }
 
 /// Virtual POSIX path for a canonical `npm://` package URL.

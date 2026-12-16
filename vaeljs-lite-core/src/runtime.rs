@@ -1969,14 +1969,21 @@ impl Runtime {
         let node_compat = node_compat && !in_virtual_fs;
         #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
         let _ = ffi_allowed;
+        let allow_web_crypto = !["vael:crypto", "node:crypto"].iter().any(|name| {
+            vaeljs_module_policy::is_builtin_blocked(
+                name,
+                blocked_builtins.iter().map(String::as_str),
+            )
+        });
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
-        let allow_web_crypto = !blocked_builtins.iter().any(|name| name == "vael:crypto");
-        #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
-        let allow_web_crypto = true;
-        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
-        let sqlite_memory_only = blocked_builtins
+        let sqlite_memory_only = ["node:fs", "node:fs/promises", "vael:fs"]
             .iter()
-            .any(|name| matches!(name.as_str(), "node:fs" | "node:fs/promises" | "vael:fs"));
+            .any(|name| {
+                vaeljs_module_policy::is_builtin_blocked(
+                    name,
+                    blocked_builtins.iter().map(String::as_str),
+                )
+            });
         #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
         let sqlite_memory_only = false;
         #[cfg(not(feature = "node-compat"))]
@@ -2138,9 +2145,20 @@ impl Runtime {
             feature = "vael-env",
             feature = "node-compat",
             feature = "vael-ansi",
-            feature = "vael-fmt"
+            feature = "vael-fmt",
+            feature = "vael-log",
+            feature = "vael-metrics",
+            feature = "vael-trace"
         ))]
-        let shared_env_store = Rc::new(RefCell::new(crate::vael::SharedEnvStore::default()));
+        let shared_env_store = Rc::new(RefCell::new(if in_virtual_fs {
+            // Virtual-fs runtimes are isolated from the host process: never
+            // seed their environment overlay from `std::env`, which may hold
+            // host secrets. The store starts empty and only contains values
+            // set inside the sandbox.
+            crate::vael::SharedEnvStore::default()
+        } else {
+            crate::vael::SharedEnvStore::from_host_env()
+        }));
         let reactor = {
             #[cfg(not(target_arch = "wasm32"))]
             let r = {
@@ -2395,14 +2413,20 @@ impl Runtime {
                         feature = "vael-env",
                         feature = "node-compat",
                         feature = "vael-ansi",
-                        feature = "vael-fmt"
+                        feature = "vael-fmt",
+                        feature = "vael-log",
+                        feature = "vael-metrics",
+                        feature = "vael-trace"
                     ))]
                     Some(&shared_env_store),
                     #[cfg(not(any(
                         feature = "vael-env",
                         feature = "node-compat",
                         feature = "vael-ansi",
-                        feature = "vael-fmt"
+                        feature = "vael-fmt",
+                        feature = "vael-log",
+                        feature = "vael-metrics",
+                        feature = "vael-trace"
                     )))]
                     None,
                 )?;
@@ -5039,6 +5063,11 @@ fn step_drive_promise<'js>(
                         }
                         break;
                     }
+                    // Each reactor completion is a fresh asynchronous turn,
+                    // so the synchronous job budget resets here and its
+                    // microtasks are drained before the next completion is
+                    // settled, rather than all completions sharing one turn.
+                    *jobs = 0;
                     match event.kind {
                         crate::reactor::CompletionKind::Resolve(converter) => {
                             let Some(pending) =
@@ -5046,12 +5075,6 @@ fn step_drive_promise<'js>(
                             else {
                                 continue;
                             };
-                            if *jobs >= JOB_BUDGET {
-                                return Err(Error::NonConvergingJobs {
-                                    module: module.to_owned(),
-                                    jobs: *jobs,
-                                });
-                            }
                             *jobs += 1;
                             let outcome = converter(ctx).map_err(|error| {
                                 map_module_error(
@@ -5107,12 +5130,6 @@ fn step_drive_promise<'js>(
                             else {
                                 continue;
                             };
-                            if *jobs >= JOB_BUDGET {
-                                return Err(Error::NonConvergingJobs {
-                                    module: module.to_owned(),
-                                    jobs: *jobs,
-                                });
-                            }
                             *jobs += 1;
                             let cb = cb_root.restore(ctx).map_err(|error| {
                                 map_module_error(
@@ -5189,54 +5206,95 @@ fn step_drive_promise<'js>(
                             }
                         }
                     }
+                    while is_job_pending(ctx) {
+                        step_job(
+                            ctx,
+                            module,
+                            jobs,
+                            memory_limited,
+                            oom_flag,
+                            #[cfg(feature = "remote")]
+                            redactions,
+                        )?;
+                        if exit_state.borrow().exited {
+                            break;
+                        }
+                    }
                 }
                 continue;
             }
         }
 
         #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
-        if reactor.borrow().has_immediates() {
-            let next_immediate = reactor.borrow_mut().pop_next_immediate();
-            if let Some(callback) = next_immediate {
-                if *jobs >= JOB_BUDGET {
-                    return Err(Error::NonConvergingJobs {
-                        module: module.to_owned(),
-                        jobs: *jobs,
-                    });
-                }
-                *jobs += 1;
-                let func = callback.restore(ctx).map_err(|error| {
-                    map_module_error(
-                        ctx,
-                        module,
-                        error,
-                        memory_limited,
-                        oom_flag,
-                        #[cfg(feature = "remote")]
-                        redactions,
-                    )
-                })?;
-                if let Err(error) = func.call::<_, Value<'js>>(())
-                    && !exit_state.borrow().exited
-                {
-                    let mapped = map_module_error(
-                        ctx,
-                        module,
-                        error,
-                        memory_limited,
-                        oom_flag,
-                        #[cfg(feature = "remote")]
-                        redactions,
-                    );
-                    return Err(match mapped {
-                        Error::Module { module, message } => Error::Module {
+        let mut ran_immediate_batch = false;
+        #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+        {
+            // Snapshot the boundary of the immediates queued at the start of
+            // this check phase, then pop one at a time so a callback can cancel
+            // later siblings with clearImmediate. Immediates scheduled from
+            // inside a callback get larger IDs and wait for the next turn, so
+            // the timer phase below still runs.
+            let boundary = reactor.borrow().immediate_turn_boundary();
+            if let Some(boundary) = boundary {
+                loop {
+                    let next_immediate = reactor.borrow_mut().pop_next_immediate_up_to(boundary);
+                    let Some(callback) = next_immediate else {
+                        break;
+                    };
+                    if exit_state.borrow().exited {
+                        break;
+                    }
+                    ran_immediate_batch = true;
+                    // Each immediate callback is a fresh asynchronous turn.
+                    *jobs = 1;
+                    let func = callback.restore(ctx).map_err(|error| {
+                        map_module_error(
+                            ctx,
                             module,
-                            message: format!("uncaught exception in immediate callback: {message}"),
-                        },
-                        other => other,
-                    });
+                            error,
+                            memory_limited,
+                            oom_flag,
+                            #[cfg(feature = "remote")]
+                            redactions,
+                        )
+                    })?;
+                    if let Err(error) = func.call::<_, Value<'js>>(())
+                        && !exit_state.borrow().exited
+                    {
+                        let mapped = map_module_error(
+                            ctx,
+                            module,
+                            error,
+                            memory_limited,
+                            oom_flag,
+                            #[cfg(feature = "remote")]
+                            redactions,
+                        );
+                        return Err(match mapped {
+                            Error::Module { module, message } => Error::Module {
+                                module,
+                                message: format!(
+                                    "uncaught exception in immediate callback: {message}"
+                                ),
+                            },
+                            other => other,
+                        });
+                    }
+                    while is_job_pending(ctx) {
+                        step_job(
+                            ctx,
+                            module,
+                            jobs,
+                            memory_limited,
+                            oom_flag,
+                            #[cfg(feature = "remote")]
+                            redactions,
+                        )?;
+                        if exit_state.borrow().exited {
+                            break;
+                        }
+                    }
                 }
-                continue;
             }
         }
 
@@ -5246,13 +5304,8 @@ fn step_drive_promise<'js>(
                 .borrow_mut()
                 .pop_next_due_timer(std::time::Instant::now());
             if let Some(callback) = next_callback {
-                if *jobs >= JOB_BUDGET {
-                    return Err(Error::NonConvergingJobs {
-                        module: module.to_owned(),
-                        jobs: *jobs,
-                    });
-                }
-                *jobs += 1;
+                // Each due timer callback is a fresh asynchronous turn.
+                *jobs = 1;
                 let func = callback.restore(ctx).map_err(|error| {
                     map_module_error(
                         ctx,
@@ -5287,6 +5340,12 @@ fn step_drive_promise<'js>(
                 continue;
             }
         }
+        #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+        if ran_immediate_batch {
+            // Loop back so queued promise jobs and settlement are observed on
+            // the next turn after both check and timer phases ran once.
+            continue;
+        }
 
         if let Some(output) = settled_output.take() {
             #[cfg(not(target_arch = "wasm32"))]
@@ -5313,9 +5372,13 @@ fn step_drive_promise<'js>(
                         slice = remaining;
                     }
                 }
+                // Yielding to the event loop is a fresh turn boundary for the
+                // synchronous job budget.
+                *jobs = 0;
                 reactor.borrow_mut().park_until_next_event(slice);
                 continue;
             }
+            *jobs = 0;
             return Ok(DriveStep::Wait);
         }
 
@@ -5329,9 +5392,11 @@ fn step_drive_promise<'js>(
                         slice = remaining;
                     }
                 }
+                *jobs = 0;
                 reactor.borrow_mut().park_until_next_event(slice);
                 continue;
             }
+            *jobs = 0;
             return Ok(DriveStep::Wait);
         }
 

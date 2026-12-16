@@ -1360,3 +1360,48 @@ check(asyncCfg.getString("from") === "vfs", "async virtual json not read");
     let _ = std::fs::remove_dir_all(&host_dir);
     result.expect("virtual-fs config isolation");
 }
+
+#[cfg(all(
+    feature = "virtual-fs",
+    feature = "vael-log",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn virtual_fs_telemetry_env_never_seeds_from_host() {
+    const CHILD_MARKER: &str = "VAEL_VIRTUAL_FS_TELEMETRY_TEST_CHILD";
+    if std::env::var_os(CHILD_MARKER).is_some() {
+        let result = Runtime::with_options(
+            RuntimeOptions::new().with_virtual_fs(std::collections::BTreeMap::new()),
+        )
+        .unwrap()
+        .run_source(
+            "/telemetry-env.js",
+            r#"
+import * as log from "vael:log";
+const provider = new log.ConsoleProvider();
+if (provider.level !== "info") {
+    throw new Error(`virtual-fs telemetry env leaked host VAEL_LOG: ${provider.level}`);
+}
+"#,
+        );
+        result.expect("virtual-fs telemetry env isolated");
+        return;
+    }
+    let exe = std::env::current_exe().expect("current test executable");
+    let output = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "virtual_fs_telemetry_env_never_seeds_from_host",
+            "--nocapture",
+        ])
+        .env(CHILD_MARKER, "1")
+        .env("VAEL_LOG", "debug")
+        .output()
+        .expect("run child test process");
+    assert!(
+        output.status.success(),
+        "child telemetry isolation check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

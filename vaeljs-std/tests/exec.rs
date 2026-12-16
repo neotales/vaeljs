@@ -369,3 +369,25 @@ fn grandchild_holding_stdout_does_not_hang_past_timeout() {
     );
     assert!(out2.text().contains("spawned-done"));
 }
+
+#[test]
+fn command_spec_env_base_validates_entries() {
+    use vaeljs_std::exec::CommandSpec;
+    let spec = CommandSpec::new("program")
+        .unwrap()
+        .env_base([("VALID", "value")])
+        .expect("valid env base");
+    assert!(spec.has_env_base());
+    for (key, value) in [
+        ("", "value"),
+        ("A=B", "value"),
+        ("A\0B", "value"),
+        ("VALID", "x\0y"),
+    ] {
+        let err = CommandSpec::new("program")
+            .unwrap()
+            .env_base([(key, value)])
+            .unwrap_err();
+        assert_eq!(err.code(), ExecErrorCode::InvalidArgument);
+    }
+}

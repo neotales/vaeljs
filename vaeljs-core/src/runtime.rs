@@ -272,6 +272,8 @@ pub(crate) struct ProcessExitState {
     pub(crate) node_test_managed: bool,
     pub(crate) node_test_entry_active: bool,
     pub(crate) node_test_entry_done: Option<v8::Global<v8::Function>>,
+    /// Wakes any in-flight event-loop await when `process.exit()` is called.
+    pub(crate) exit_notify: Arc<tokio::sync::Notify>,
 }
 
 /// Minimum V8 heap limit enforced when [`RuntimeOptions::with_memory_limit`] is
@@ -332,6 +334,126 @@ struct WorkerEnvData {
     feature = "vael-metrics",
     feature = "vael-trace"
 ))]
+fn process_env_key_valid(key: &str) -> bool {
+    !key.is_empty() && !key.contains('=') && !key.contains('\0')
+}
+
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+fn process_env_value_valid(value: &str) -> bool {
+    !value.contains('\0')
+}
+
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+fn process_env_keys_equal(candidate: &str, key: &str) -> bool {
+    #[cfg(windows)]
+    {
+        candidate.to_uppercase() == key.to_uppercase()
+    }
+    #[cfg(not(windows))]
+    {
+        candidate == key
+    }
+}
+
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+fn process_env_map_get(map: &HashMap<String, String>, key: &str) -> Option<String> {
+    if !process_env_key_valid(key) {
+        return None;
+    }
+    if cfg!(windows) {
+        map.iter()
+            .find(|(candidate, _)| process_env_keys_equal(candidate, key))
+            .map(|(_, value)| value.clone())
+    } else {
+        map.get(key).cloned()
+    }
+}
+
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+#[allow(dead_code)]
+fn process_env_map_remove(map: &mut HashMap<String, String>, key: &str) {
+    if !process_env_key_valid(key) {
+        return;
+    }
+    if cfg!(windows) {
+        if let Some(actual) = map
+            .keys()
+            .find(|candidate| process_env_keys_equal(candidate, key))
+            .cloned()
+        {
+            map.remove(&actual);
+        }
+    } else {
+        map.remove(key);
+    }
+}
+
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+fn process_env_map_insert(map: &mut HashMap<String, String>, key: &str, value: &str) {
+    if !process_env_key_valid(key) || !process_env_value_valid(value) {
+        return;
+    }
+    if cfg!(windows)
+        && let Some(actual) = map
+            .keys()
+            .find(|candidate| process_env_keys_equal(candidate, key))
+            .cloned()
+    {
+        map.insert(actual, value.to_owned());
+        return;
+    }
+    map.insert(key.to_owned(), value.to_owned());
+}
+
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
 impl WorkerEnvStore {
     #[cfg_attr(
         not(all(feature = "node-compat", not(target_arch = "wasm32"))),
@@ -341,6 +463,37 @@ impl WorkerEnvStore {
         let mut data = WorkerEnvData::default();
         for (k, v) in snapshot {
             data.insert_raw(k, v);
+        }
+        Self {
+            inner: Arc::new(Mutex::new(data)),
+        }
+    }
+
+    /// Creates the per-runtime overlay store seeded from the host process
+    /// environment snapshot. On `wasm32` the base snapshot is empty and the
+    /// store is a pure in-memory environment.
+    #[cfg_attr(
+        not(any(
+            feature = "vael-env",
+            feature = "vael-ansi",
+            feature = "vael-fmt",
+            feature = "vael-log",
+            feature = "vael-metrics",
+            feature = "vael-trace"
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn from_host_env() -> Self {
+        let mut data = WorkerEnvData::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        for (key, value) in std::env::vars_os() {
+            let (Ok(key), Ok(value)) = (key.into_string(), value.into_string()) else {
+                continue;
+            };
+            if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
+                continue;
+            }
+            data.insert_raw(&key, &value);
         }
         Self {
             inner: Arc::new(Mutex::new(data)),
@@ -376,11 +529,11 @@ impl WorkerEnvStore {
             guard
                 .memory
                 .get(key)
-                .or_else(|| guard.extra.get(key).cloned())
+                .or_else(|| process_env_map_get(&guard.extra, key))
         }
         #[cfg(not(feature = "vael-env"))]
         {
-            guard.vars.get(key).cloned()
+            process_env_map_get(&guard.vars, key)
         }
     }
 
@@ -397,11 +550,11 @@ impl WorkerEnvStore {
             guard
                 .memory
                 .get(key)
-                .or_else(|| guard.extra.get(key).cloned())
+                .or_else(|| process_env_map_get(&guard.extra, key))
         }
         #[cfg(not(feature = "vael-env"))]
         {
-            guard.vars.get(key).cloned()
+            process_env_map_get(&guard.vars, key)
         }
     }
 
@@ -413,7 +566,7 @@ impl WorkerEnvStore {
     ) -> Result<(), vaeljs_std::env::StdEnvError> {
         let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         guard.memory.set(key, value)?;
-        guard.extra.remove(key);
+        process_env_map_remove(&mut guard.extra, key);
         Ok(())
     }
 
@@ -426,7 +579,7 @@ impl WorkerEnvStore {
     pub(crate) fn vael_remove(&self, key: &str) -> Result<(), vaeljs_std::env::StdEnvError> {
         let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         guard.memory.remove(key)?;
-        guard.extra.remove(key);
+        process_env_map_remove(&mut guard.extra, key);
         Ok(())
     }
 
@@ -452,11 +605,11 @@ impl WorkerEnvStore {
             match val {
                 Some(v) => {
                     guard.memory.set(key, v)?;
-                    guard.extra.remove(key);
+                    process_env_map_remove(&mut guard.extra, key);
                 }
                 None => {
                     guard.memory.remove(key)?;
-                    guard.extra.remove(key);
+                    process_env_map_remove(&mut guard.extra, key);
                 }
             }
         }
@@ -473,9 +626,9 @@ impl WorkerEnvStore {
             if let Some(v) = val {
                 vaeljs_std::env::validate_key(key)?;
                 vaeljs_std::env::validate_value(v)?;
-                if !guard.memory.has(key) && !guard.extra.contains_key(key) {
+                if !guard.memory.has(key) && process_env_map_get(&guard.extra, key).is_none() {
                     guard.memory.set(key, v)?;
-                    guard.extra.remove(key);
+                    process_env_map_remove(&mut guard.extra, key);
                 }
             } else {
                 vaeljs_std::env::validate_key(key)?;
@@ -516,17 +669,20 @@ impl WorkerEnvStore {
 
     #[cfg(feature = "node-compat")]
     pub(crate) fn process_get(&self, key: &str) -> Option<String> {
+        if !process_env_key_valid(key) {
+            return None;
+        }
         let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         #[cfg(feature = "vael-env")]
         {
             guard
                 .memory
                 .get(key)
-                .or_else(|| guard.extra.get(key).cloned())
+                .or_else(|| process_env_map_get(&guard.extra, key))
         }
         #[cfg(not(feature = "vael-env"))]
         {
-            guard.vars.get(key).cloned()
+            process_env_map_get(&guard.vars, key)
         }
     }
 
@@ -538,15 +694,18 @@ impl WorkerEnvStore {
 
     #[cfg(feature = "node-compat")]
     pub(crate) fn process_delete(&self, key: &str) {
+        if !process_env_key_valid(key) {
+            return;
+        }
         let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         #[cfg(feature = "vael-env")]
         {
             let _ = guard.memory.remove(key);
-            guard.extra.remove(key);
+            process_env_map_remove(&mut guard.extra, key);
         }
         #[cfg(not(feature = "vael-env"))]
         {
-            guard.vars.remove(key);
+            process_env_map_remove(&mut guard.vars, key);
         }
     }
 
@@ -628,18 +787,21 @@ impl WorkerEnvData {
         allow(dead_code)
     )]
     fn insert_raw(&mut self, key: &str, value: &str) {
+        if !process_env_key_valid(key) || !process_env_value_valid(value) {
+            return;
+        }
         #[cfg(feature = "vael-env")]
         {
             if self.memory.set(key, value).is_ok() {
-                self.extra.remove(key);
+                process_env_map_remove(&mut self.extra, key);
             } else {
                 let _ = self.memory.remove(key);
-                self.extra.insert(key.to_owned(), value.to_owned());
+                process_env_map_insert(&mut self.extra, key, value);
             }
         }
         #[cfg(not(feature = "vael-env"))]
         {
-            self.vars.insert(key.to_owned(), value.to_owned());
+            process_env_map_insert(&mut self.vars, key, value);
         }
     }
 }
@@ -2412,20 +2574,26 @@ impl Runtime {
             }
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             state.put(Rc::clone(&cjs_policy));
-            #[cfg(all(
+            #[cfg(any(
+                feature = "vael-env",
                 feature = "node-compat",
-                not(target_arch = "wasm32"),
-                any(
-                    feature = "vael-env",
-                    feature = "node-compat",
-                    feature = "vael-ansi",
-                    feature = "vael-fmt"
-                )
+                feature = "vael-ansi",
+                feature = "vael-fmt",
+                feature = "vael-log",
+                feature = "vael-metrics",
+                feature = "vael-trace"
             ))]
-            if crate::worker_threads::is_worker() {
-                state.put(WorkerEnvStore::from_snapshot(
-                    &crate::worker_threads::current_process_env(),
-                ));
+            {
+                #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+                if crate::worker_threads::is_worker() {
+                    state.put(WorkerEnvStore::from_snapshot(
+                        &crate::worker_threads::current_process_env(),
+                    ));
+                } else {
+                    state.put(WorkerEnvStore::from_host_env());
+                }
+                #[cfg(not(all(feature = "node-compat", not(target_arch = "wasm32"))))]
+                state.put(WorkerEnvStore::from_host_env());
             }
         }
         js.v8_isolate().set_slot(callbacks);
@@ -2616,10 +2784,12 @@ impl Runtime {
             host_reg_result?;
             disable_result?;
             if !cfg!(feature = "node-compat") || !node_compat {
-                let allow_crypto = !host_config
-                    .blocked_builtins
-                    .iter()
-                    .any(|name| name == "vael:crypto");
+                let allow_crypto = !["vael:crypto", "node:crypto"].iter().any(|name| {
+                    vaeljs_module_policy::is_builtin_blocked(
+                        name,
+                        host_config.blocked_builtins.iter().map(String::as_str),
+                    )
+                });
                 crate::web_platform::install(js, allow_crypto).map_err(Error::NativeBuiltins)?;
             }
             #[cfg(feature = "node-compat")]
@@ -2677,9 +2847,14 @@ impl Runtime {
                 #[cfg(all(feature = "node-sqlite", not(target_arch = "wasm32")))]
                 crate::node_compat::configure_sqlite(
                     js,
-                    effective_blocked_builtins.iter().any(|name| {
-                        matches!(name.as_str(), "node:fs" | "node:fs/promises" | "vael:fs")
-                    }),
+                    ["node:fs", "node:fs/promises", "vael:fs"]
+                        .iter()
+                        .any(|name| {
+                            vaeljs_module_policy::is_builtin_blocked(
+                                name,
+                                effective_blocked_builtins.iter().map(String::as_str),
+                            )
+                        }),
                 );
             }
             remove_builtin_registry_hooks(js);
@@ -2825,13 +3000,16 @@ impl Runtime {
         let path_buf = path.to_path_buf();
         let (id, dirname) = self.authorize_local_cjs_entry(&path_buf)?;
         self.lifecycle = LifecycleState::SingleShotConsumed;
+        let exit_state = Rc::clone(&self.exit_state);
+        let oom_flag = Arc::clone(&self.oom_flag);
         let js = self.js.as_mut().expect("the isolate is present until Drop");
-        crate::npm_cjs::call_run_local_cjs_file(js, &id, &dirname).map_err(|reason| {
+        let result = crate::npm_cjs::call_run_local_cjs_file(js, &id, &dirname).map_err(|reason| {
             Error::UnsupportedEntry {
                 path: path_buf,
                 reason,
             }
-        })
+        });
+        handle_unit_run_result(js, &exit_state, &oom_flag, result)
     }
 
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -3137,6 +3315,7 @@ impl Runtime {
         }
         self.lifecycle = LifecycleState::SessionActive;
         let redactions = self.redactions.clone();
+        let exit_state = self.exit_state.clone();
         let js = self.js.as_mut().expect("the isolate is present until Drop");
         let res = async {
             let mod_id = js
@@ -3144,9 +3323,15 @@ impl Runtime {
                 .await
                 .map_err(Error::Core)?;
             let eval_fut = js.mod_evaluate(mod_id);
-            js.with_event_loop_promise(eval_fut, PollEventLoopOptions::default())
-                .await
-                .map_err(Error::Core)?;
+            if await_or_exit(
+                Some(&exit_state),
+                js.with_event_loop_promise(eval_fut, PollEventLoopOptions::default()),
+            )
+            .await?
+            .is_none()
+            {
+                js.v8_isolate().cancel_terminate_execution();
+            }
             Ok::<deno_core::ModuleId, Error>(mod_id)
         }
         .await
@@ -3317,12 +3502,21 @@ impl Runtime {
             return Ok(HostValue::Undefined);
         };
         let redactions = self.redactions.clone();
+        let exit_state = self.exit_state.clone();
         let call_fut = js.call_with_args(func_global, &v8_args);
-        let res = js
-            .with_event_loop_promise(call_fut, PollEventLoopOptions::default())
-            .await
-            .map_err(Error::Core)
-            .map_err(|error| redact_error(error, redactions.as_ref()));
+        let call_res = await_or_exit(
+            Some(&exit_state),
+            js.with_event_loop_promise(call_fut, PollEventLoopOptions::default()),
+        )
+        .await;
+        let res = match call_res {
+            Ok(None) => {
+                js.v8_isolate().cancel_terminate_execution();
+                return Ok(HostValue::Undefined);
+            }
+            Ok(Some(settled)) => Ok(settled),
+            Err(error) => Err(redact_error(error, redactions.as_ref())),
+        };
 
         let Some(settled) = handle_value_result(js, &self.exit_state, &self.oom_flag, res)? else {
             return Ok(HostValue::Undefined);
@@ -3660,11 +3854,19 @@ fn install_vael_host_modules(js: &mut JsRuntime, modules: &[HostModule]) -> Resu
 /// overrode those built-ins, so children cannot restore overridden originals via
 /// `Vael.getBuiltInModule`.
 fn disable_vael_builtins(js: &mut JsRuntime, blocked: &[String]) -> Result<(), Error> {
-    let vael_specs: Vec<&str> = blocked
+    let blocked_iter = || blocked.iter().map(String::as_str);
+    let mut vael_specs: Vec<&str> = blocked
         .iter()
         .map(String::as_str)
         .filter(|spec| spec.starts_with("vael:"))
         .collect();
+    for spec in crate::builtins::active_specifiers() {
+        if vaeljs_module_policy::is_builtin_blocked(spec, blocked_iter())
+            && !vael_specs.contains(&spec)
+        {
+            vael_specs.push(spec);
+        }
+    }
     if vael_specs.is_empty() {
         return Ok(());
     }
@@ -3912,6 +4114,35 @@ async fn finish_entry(js: &mut JsRuntime, module: deno_core::ModuleId) -> Result
     evaluate_and_drain_entry(js, module).await
 }
 
+/// Awaits `fut` unless `process.exit()` is signaled first.
+///
+/// Returns `Ok(None)` as soon as the runtime records an exit, dropping `fut`
+/// so pending timers, async ops, and event-loop work cannot keep running.
+async fn await_or_exit<F, T, E>(
+    exit_state: Option<&Rc<RefCell<ProcessExitState>>>,
+    fut: F,
+) -> Result<Option<T>, Error>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+    Error: From<E>,
+{
+    let Some(state) = exit_state else {
+        return fut.await.map(Some).map_err(Error::from);
+    };
+    if state.borrow().exited {
+        return Ok(None);
+    }
+    let notify = Arc::clone(&state.borrow().exit_notify);
+    tokio::pin!(fut);
+    let notified = notify.notified();
+    tokio::pin!(notified);
+    tokio::select! {
+        biased;
+        () = &mut notified => Ok(None),
+        res = &mut fut => res.map(Some).map_err(Error::from),
+    }
+}
+
 async fn evaluate_and_drain_entry(
     js: &mut JsRuntime,
     module: deno_core::ModuleId,
@@ -3924,23 +4155,80 @@ async fn evaluate_and_drain_entry(
     if let Some(state) = &exit_state {
         state.borrow_mut().node_test_entry_active = true;
     }
+    let exited = || {
+        exit_state
+            .as_ref()
+            .is_some_and(|state| state.borrow().exited)
+    };
     // Separate completion of top-level await from draining detached work:
     // node:test can run root teardown after registration even if that teardown
     // is what clears a ref'ed timer.
     let evaluation = js.mod_evaluate(module);
-    let result = js
-        .with_event_loop_promise(evaluation, PollEventLoopOptions::default())
-        .await;
-    let done = exit_state.and_then(|state| {
+    let result = await_or_exit(
+        exit_state.as_ref(),
+        js.with_event_loop_promise(evaluation, PollEventLoopOptions::default()),
+    )
+    .await;
+    let done = exit_state.as_ref().and_then(|state| {
         let mut state = state.borrow_mut();
         state.node_test_entry_active = false;
-        state.node_test_entry_done.take()
+        if state.exited {
+            state.node_test_entry_done = None;
+            None
+        } else {
+            state.node_test_entry_done.take()
+        }
     });
-    result?;
+    match result {
+        Ok(None) => return Ok(()),
+        Ok(Some(_)) => {}
+        Err(err) => {
+            if exited() {
+                return Ok(());
+            }
+            return Err(err);
+        }
+    }
+    if exited() {
+        return Ok(());
+    }
     if let Some(done) = done {
         let call = js.call(&done);
-        js.with_event_loop_promise(call, PollEventLoopOptions::default())
-            .await?;
+        match await_or_exit(
+            exit_state.as_ref(),
+            js.with_event_loop_promise(call, PollEventLoopOptions::default()),
+        )
+        .await
+        {
+            Ok(None) => return Ok(()),
+            Ok(Some(_)) => {}
+            Err(err) => {
+                if exited() {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        }
+    }
+    if exited() {
+        return Ok(());
+    }
+    if exit_state.is_some() {
+        match await_or_exit(
+            exit_state.as_ref(),
+            js.run_event_loop(PollEventLoopOptions::default()),
+        )
+        .await
+        {
+            Ok(None) => return Ok(()),
+            Ok(Some(())) => return Ok(()),
+            Err(err) => {
+                if exited() {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        }
     }
     Ok(js.run_event_loop(PollEventLoopOptions::default()).await?)
 }

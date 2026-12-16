@@ -12,6 +12,29 @@ use crate::error::{NodeCoreError, map_io_error};
 
 static HRTIME_EPOCH: OnceLock<Instant> = OnceLock::new();
 
+fn map_unix_error(context: &'static str, err: vaeljs_std::unix::UnixError) -> NodeCoreError {
+    use vaeljs_std::unix::UnixError;
+    match err {
+        UnixError::UnsupportedPlatform => NodeCoreError::Unavailable {
+            reason: "process identity query is not supported on this platform",
+        },
+        UnixError::InvalidInput(_) => NodeCoreError::InvalidInput {
+            reason: "process identity query argument was rejected",
+        },
+        UnixError::NotFound => NodeCoreError::Unavailable {
+            reason: "process identity query returned no result",
+        },
+        UnixError::PermissionDenied(source) => NodeCoreError::PermissionDenied { source },
+        UnixError::LimitExceeded => NodeCoreError::Unavailable {
+            reason: "process identity query exceeded safety limits",
+        },
+        UnixError::System(source) => NodeCoreError::Io { context, source },
+        _ => NodeCoreError::Unavailable {
+            reason: "process identity query failed",
+        },
+    }
+}
+
 /// Returns the current working directory of the process.
 ///
 /// # Example
@@ -124,6 +147,126 @@ pub fn env_get(key: &str) -> Result<Option<String>, NodeCoreError> {
                 reason: "environment variable value is not valid UTF-8",
             }),
     }
+}
+
+/// Returns whether the host provides POSIX user and group identity queries.
+///
+/// This is `true` only on Unix targets where `getuid`/`geteuid`/`getgid`/
+/// `getegid`/`getgroups` are actually available. It is `false` on Windows and
+/// on `wasm32`, so callers can omit the corresponding `process` properties
+/// instead of exposing functions that return `undefined`.
+///
+/// # Example
+///
+/// ```
+/// use vaeljs_node_core::process::identity_available;
+///
+/// #[cfg(unix)]
+/// assert!(identity_available());
+/// ```
+#[must_use]
+pub fn identity_available() -> bool {
+    vaeljs_std::unix::user::is_available()
+}
+
+/// Returns the real user ID of the current process on Unix.
+///
+/// Returns `None` on non-Unix targets (matching Node.js, where
+/// `process.getuid` is unavailable on Windows).
+///
+/// # Example
+///
+/// ```
+/// use vaeljs_node_core::process::uid;
+///
+/// #[cfg(unix)]
+/// assert!(uid().is_some());
+/// ```
+#[must_use]
+pub fn uid() -> Option<u32> {
+    vaeljs_std::unix::user::uid().ok()
+}
+
+/// Returns the effective user ID of the current process on Unix.
+///
+/// Returns `None` on non-Unix targets.
+///
+/// # Example
+///
+/// ```
+/// use vaeljs_node_core::process::euid;
+///
+/// #[cfg(unix)]
+/// assert!(euid().is_some());
+/// ```
+#[must_use]
+pub fn euid() -> Option<u32> {
+    vaeljs_std::unix::user::euid().ok()
+}
+
+/// Returns the real group ID of the current process on Unix.
+///
+/// Returns `None` on non-Unix targets.
+///
+/// # Example
+///
+/// ```
+/// use vaeljs_node_core::process::gid;
+///
+/// #[cfg(unix)]
+/// assert!(gid().is_some());
+/// ```
+#[must_use]
+pub fn gid() -> Option<u32> {
+    vaeljs_std::unix::user::gid().ok()
+}
+
+/// Returns the effective group ID of the current process on Unix.
+///
+/// Returns `None` on non-Unix targets.
+///
+/// # Example
+///
+/// ```
+/// use vaeljs_node_core::process::egid;
+///
+/// #[cfg(unix)]
+/// assert!(egid().is_some());
+/// ```
+#[must_use]
+pub fn egid() -> Option<u32> {
+    vaeljs_std::unix::user::egid().ok()
+}
+
+/// Returns the supplementary group IDs of the current process on Unix,
+/// including the effective group ID (matching Node.js `process.getgroups()`).
+///
+/// # Errors
+///
+/// Returns a [`NodeCoreError`] when the OS group query fails, or
+/// [`NodeCoreError::Unavailable`] on non-Unix targets.
+///
+/// # Example
+///
+/// ```
+/// use vaeljs_node_core::process::{egid, groups};
+///
+/// #[cfg(unix)]
+/// {
+///     let groups = groups().unwrap();
+///     let egid = egid().unwrap();
+///     assert!(groups.contains(&egid));
+/// }
+/// ```
+pub fn groups() -> Result<Vec<u32>, NodeCoreError> {
+    let mut groups = vaeljs_std::unix::user::groups()
+        .map_err(|err| map_unix_error("query supplementary groups", err))?;
+    let egid = vaeljs_std::unix::user::egid()
+        .map_err(|err| map_unix_error("query effective group ID", err))?;
+    if !groups.contains(&egid) {
+        groups.push(egid);
+    }
+    Ok(groups)
 }
 
 /// Returns the operating-system process identifier of the current process.

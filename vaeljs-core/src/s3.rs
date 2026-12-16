@@ -462,13 +462,8 @@ fn op_vael_s3_env_get(state: Rc<RefCell<OpState>>, #[string] name: String) -> Op
     // Exclusive: only the runtime's configured env store is consulted.
     // When no store is installed the configured environment is empty;
     // the host process environment is never read for vael:s3.
-    #[cfg(any(
-        feature = "vael-env",
-        feature = "node-compat",
-        feature = "vael-ansi",
-        feature = "vael-fmt"
-    ))]
-    {
+    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+    if crate::worker_threads::is_worker() {
         let borrowed = state.borrow();
         if let Some(store) = borrowed.try_borrow::<crate::runtime::WorkerEnvStore>() {
             return store.s3_get(&name);

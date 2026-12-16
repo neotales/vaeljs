@@ -110,6 +110,14 @@ fn rich_metadata_and_legacy_struct_literals() {
         is_socket: false,
         is_block_device: false,
         is_char_device: false,
+        uid: 0,
+        gid: 0,
+        dev: 0,
+        ino: 0,
+        nlink: 0,
+        rdev: 0,
+        blksize: 0,
+        blocks: 0,
     };
     let _ = ReadOptions { max_bytes: None };
     let _ = WriteOptions {
