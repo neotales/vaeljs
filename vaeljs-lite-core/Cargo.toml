@@ -134,7 +134,7 @@ vael-slices = ["vaeljs-builtins/slices", "vael-chars"]
 # The shared `s3` (`vael:s3`) sync and `HostReactor`-backed async object-storage
 # module backed by `vaeljs-std/s3` (zero Tokio/hyper). `--no-default-features`
 # keeps it and `ureq`/`rustls` out.
-vael-s3 = ["dep:vaeljs-std", "vaeljs-std/s3", "dep:serde_json"]
+vael-s3 = ["dep:vaeljs-std", "dep:serde_json"]
 # The shared `ssh` (`vael:ssh`) sync and `HostReactor`-backed async SSH/SFTP
 # client, native registry object, native module declaration, and introspection
 # list entry. This enables `vaeljs-std/ssh` (and `neotales-ssh`);
@@ -250,6 +250,7 @@ url.workspace = true
 zeroize = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+vaeljs-std = { workspace = true, features = ["s3"], optional = true }
 vaeljs-ffi = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 simoom-h2 = { workspace = true, optional = true }

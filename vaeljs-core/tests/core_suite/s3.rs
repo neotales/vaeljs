@@ -372,3 +372,34 @@ if (closedCode !== "VAEL_S3_CLOSED") throw new Error("expected CLOSED got " + cl
 "#
     ));
 }
+
+#[test]
+fn from_env_never_reads_host_process_environment() {
+    // Host process env must never leak into an isolated runtime's
+    // S3Client.fromEnv(): the configured env store is empty here, so
+    // credentials are missing and the call fails closed.
+    unsafe { std::env::set_var("AWS_ACCESS_KEY_ID", "HOSTKEYMUSTNOTLEAK") } // SAFETY: test-local vars, restored below
+    unsafe { std::env::set_var("AWS_SECRET_ACCESS_KEY", "HOSTSECRET-MUST-NOT-LEAK") }
+    let endpoint = start_mock();
+    run_js(&format!(
+        r#"
+import {{ S3Client, S3Error }} from "vael:s3";
+let err;
+try {{
+    S3Client.fromEnv({{
+        endpoint: {endpoint:?},
+        bucket: "testbucket",
+        region: "us-east-1",
+        allowInsecureHttp: true,
+        allowPrivateIps: true,
+    }}).textSync("k.txt");
+}} catch (e) {{ err = e; }}
+if (!err) throw new Error("fromEnv unexpectedly succeeded from host env");
+if (!(err instanceof S3Error)) throw new Error("expected S3Error, got " + err);
+if (err.code !== "VAEL_S3_INVALID_OPTION") throw new Error("expected VAEL_S3_INVALID_OPTION got " + err.code);
+if (String(err.message).includes("HOSTSECRET")) throw new Error("host secret leaked into error");
+"#
+    ));
+    unsafe { std::env::remove_var("AWS_ACCESS_KEY_ID") }
+    unsafe { std::env::remove_var("AWS_SECRET_ACCESS_KEY") }
+}

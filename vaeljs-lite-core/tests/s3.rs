@@ -12,32 +12,6 @@ fn run_js(source: &str) {
         .expect("s3 test module");
 }
 
-#[cfg(not(feature = "vael-s3"))]
-#[test]
-fn feature_off_rejects_vael_s3_import_and_registry() {
-    run_js(
-        r#"
-const list = Vael.getBuiltInModulesList();
-if (list.includes("vael:s3")) {
-    throw new Error(`vael:s3 leaked into module list: ${JSON.stringify(list)}`);
-}
-if (Vael.getBuiltInModule("vael:s3") !== undefined) {
-    throw new Error("Vael.getBuiltInModule('vael:s3') must be undefined when disabled");
-}
-let imported = false;
-try {
-    await import("vael:s3");
-    imported = true;
-} catch {
-    // Expected when vael-s3 is disabled.
-}
-if (imported) {
-    throw new Error("import('vael:s3') succeeded while vael-s3 feature was disabled");
-}
-"#,
-    );
-}
-
 #[cfg(feature = "vael-s3")]
 mod enabled {
     use std::collections::HashMap;
@@ -320,5 +294,62 @@ try {
 if (!proxyThrew) throw new Error("expected TypeError for Proxy options");
 "#,
         );
+    }
+    #[test]
+    fn from_env_reads_only_the_configured_env_store() {
+        unsafe { std::env::set_var("AWS_ACCESS_KEY_ID", "HOSTKEYMUSTNOTLEAK") } // SAFETY: test-local vars, restored below
+        unsafe { std::env::set_var("AWS_SECRET_ACCESS_KEY", "HOSTSECRET-MUST-NOT-LEAK") }
+        run_js(
+            r#"
+import { S3Client, S3Error } from "vael:s3";
+let err;
+try {
+    S3Client.fromEnv({
+        endpoint: "http://127.0.0.1:9",
+        bucket: "testbucket",
+        region: "us-east-1",
+        allowInsecureHttp: true,
+        allowPrivateIps: true,
+    }).textSync("k.txt");
+} catch (e) { err = e; }
+if (!err || !(err instanceof S3Error)) throw new Error("expected S3Error, got " + err);
+if (err.code !== "VAEL_S3_INVALID_OPTION") throw new Error("expected VAEL_S3_INVALID_OPTION got " + err.code);
+if (String(err.message).includes("HOSTSECRET")) throw new Error("host secret leaked into error");
+"#,
+        );
+        unsafe { std::env::remove_var("AWS_ACCESS_KEY_ID") }
+        unsafe { std::env::remove_var("AWS_SECRET_ACCESS_KEY") }
+    }
+
+    #[test]
+    fn from_env_merges_overrides_over_store() {
+        let endpoint = start_mock();
+        run_js(&format!(
+            r#"
+import {{ S3Client }} from "vael:s3";
+const explicit = new S3Client({{
+    bucket: "testbucket",
+    endpoint: {endpoint:?},
+    region: "us-east-1",
+    accessKeyId: "AKIDEXAMPLE",
+    secretAccessKey: "test-secret",
+    allowInsecureHttp: true,
+    allowPrivateIps: true,
+}});
+explicit.writeSync("env.txt", "from-store");
+const fromEnv = S3Client.fromEnv({{
+    endpoint: {endpoint:?},
+    bucket: "testbucket",
+    region: "us-east-1",
+    accessKeyId: "AKIDEXAMPLE",
+    secretAccessKey: "test-secret",
+    allowInsecureHttp: true,
+    allowPrivateIps: true,
+}});
+if (fromEnv.textSync("env.txt") !== "from-store") throw new Error("fromEnv roundtrip mismatch");
+fromEnv.close();
+explicit.close();
+"#
+        ));
     }
 }

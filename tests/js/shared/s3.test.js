@@ -180,3 +180,325 @@ test("vael:s3 error codes, SSRF fail-closed defaults, and prototype-pollution gu
         mock.close();
     }
 });
+
+async function mockControl(endpoint, path, body) {
+    const res = await fetch(`${endpoint}${path}`, {
+        method: body === undefined ? "GET" : "POST",
+        body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await res.text();
+    return text ? JSON.parse(text) : null;
+}
+async function resetMock(endpoint) {
+    await mockControl(endpoint, "/__reset__", {});
+}
+async function capturesOf(endpoint) {
+    return mockControl(endpoint, "/__captures__");
+}
+
+test("vael:s3 versioned ops, preconditions, sliced composition, requestPayer", async () => {
+    const mock = await startMockS3();
+    try {
+        const { endpoint } = mock;
+        const client = makeClient(endpoint);
+        const payload = new Uint8Array(300);
+        for (let i = 0; i < payload.length; i++) payload[i] = i % 251;
+        client.writeSync("v.bin", payload);
+        await resetMock(endpoint);
+
+        // Chained slices compose and clamp.
+        const chained = client.file("v.bin").slice(100, 200).slice(10, 20).bytesSync();
+        assert.strictEquals(chained.length, 10);
+        for (let i = 0; i < 10; i++) assert.strictEquals(chained[i], payload[110 + i]);
+        const clamped = client.file("v.bin").slice(0, 10).slice(5, 500).bytesSync();
+        assert.strictEquals(clamped.length, 5);
+        for (let i = 0; i < 5; i++) assert.strictEquals(clamped[i], payload[5 + i]);
+
+        // Empty slice returns empty bytes without any Range request.
+        const beforeEmpty = (await capturesOf(endpoint)).length;
+        const empty = client.file("v.bin").slice(7, 7).bytesSync();
+        assert.strictEquals(empty.length, 0);
+        const afterEmpty = (await capturesOf(endpoint)).length;
+        assert.strictEquals(afterEmpty, beforeEmpty);
+
+        // Versioned stat/get + read preconditions + requester-pays reach the wire.
+        const st = client.statSync("v.bin", { versionId: "v-1", requestPayer: "requester" });
+        assert.strictEquals(st.size, 300);
+        const got = client.bytesSync("v.bin", {
+            versionId: "v-2",
+            ifMatch: '"etag"',
+            ifModifiedSince: "Wed, 21 Oct 2015 07:28:00 GMT",
+            ifUnmodifiedSince: "Wed, 21 Oct 2015 07:28:00 GMT",
+            requestPayer: "requester",
+        });
+        assert.strictEquals(got.length, 300);
+        let caps = await capturesOf(endpoint);
+        const head = caps.find((c) => c.method === "HEAD");
+        assert.ok(head && head.url.includes("versionId=v-1"), `HEAD versioned: ${head && head.url}`);
+        assert.strictEquals(head.headers["x-amz-request-payer"], "requester");
+        const getCap = caps.find((c) => c.method === "GET" && c.url.includes("v-2"));
+        assert.ok(getCap, "versioned GET captured");
+        assert.strictEquals(getCap.headers["if-match"], '"etag"');
+        assert.strictEquals(getCap.headers["if-modified-since"], "Wed, 21 Oct 2015 07:28:00 GMT");
+        assert.strictEquals(getCap.headers["if-unmodified-since"], "Wed, 21 Oct 2015 07:28:00 GMT");
+        assert.strictEquals(getCap.headers["x-amz-request-payer"], "requester");
+
+        // Versioned single delete and deleteMany (<VersionId> in XML).
+        client.writeSync("dv.bin", "x");
+        await resetMock(endpoint);
+        client.deleteSync("dv.bin", { versionId: "v-del" });
+        caps = await capturesOf(endpoint);
+        const del = caps.find((c) => c.method === "DELETE");
+        assert.ok(del && del.url.includes("versionId=v-del"), `DELETE versioned: ${del && del.url}`);
+
+        client.writeSync("dm1.bin", "x");
+        client.writeSync("dm2.bin", "x");
+        await resetMock(endpoint);
+        const delMany = client.deleteManySync(
+            [{ key: "dm1.bin", versionId: "vm-1" }, "dm2.bin"],
+            {},
+        );
+        assert.strictEquals(delMany.deleted.length, 2);
+        caps = await capturesOf(endpoint);
+        const batch = caps.find((c) => c.method === "POST" && c.body.includes("<VersionId>"));
+        assert.ok(batch, `DeleteObjects XML carries VersionId: ${JSON.stringify(caps.map((c) => c.body))}`);
+        assert.ok(batch.body.includes("<VersionId>vm-1</VersionId>"));
+
+        // Sequential fallback forwards versionId per object.
+        client.writeSync("dm3.bin", "x");
+        await resetMock(endpoint);
+        client.deleteManySync([{ key: "dm3.bin", versionId: "vm-seq" }], { sequentialFallback: true });
+        caps = await capturesOf(endpoint);
+        assert.ok(
+            caps.some((c) => c.method === "DELETE" && c.url.includes("versionId=vm-seq")),
+            `sequential versioned delete: ${JSON.stringify(caps.map((c) => c.url))}`,
+        );
+
+        // Control characters in versionId are rejected client-side.
+        let badCode;
+        try { client.bytesSync("v.bin", { versionId: "a\r\nb" }); } catch (e) { badCode = e.code; }
+        assert.strictEquals(badCode, "VAEL_S3_INVALID_OPTION");
+        client.close();
+    } finally {
+        mock.close();
+    }
+});
+
+test("vael:s3 multipart path, conditional complete, embedded 200 errors, abort cleanup", async () => {
+    const mock = await startMockS3();
+    try {
+        const { endpoint } = mock;
+        const client = makeClient(endpoint);
+
+        // Initiation goes to the OBJECT path; complete forwards conditions.
+        await resetMock(endpoint);
+        const w = client.file("cond.bin").writer({ partSize: 1024, ifNoneMatch: "*" });
+        await w.write(new Uint8Array(1500).fill(5));
+        await w.end();
+        let caps = await capturesOf(endpoint);
+        const init = caps.find((c) => c.method === "POST" && c.url.includes("uploads"));
+        assert.ok(init, "initiation captured");
+        const initUrl = new URL(init.url, endpoint);
+        assert.strictEquals(initUrl.pathname, "/testbucket/cond.bin");
+        assert.ok(initUrl.searchParams.has("uploads"));
+        assert.ok(!initUrl.searchParams.has("key"), "key must not be a query param");
+        const complete = caps.find((c) => c.method === "POST" && c.url.includes("uploadId="));
+        assert.ok(complete, "complete captured");
+        assert.strictEquals(complete.headers["if-none-match"], "*");
+
+        // HTTP 200 with root <Error> on copy is VAEL_S3_SERVICE, not success.
+        client.writeSync("csrc.bin", "data");
+        await resetMock(endpoint);
+        await mockControl(endpoint, "/__control__", { embeddedErrorCopy: true });
+        let copyErr;
+        try { client.copyObjectSync({ bucket: "testbucket", key: "csrc.bin" }, { bucket: "testbucket", key: "cdst.bin" }); }
+        catch (e) { copyErr = e; }
+        assert.ok(copyErr instanceof S3Error, "copy error type");
+        assert.strictEquals(copyErr.code, "VAEL_S3_SERVICE");
+        assert.strictEquals(copyErr.s3Code, "AccessDenied");
+        assert.strictEquals(copyErr.requestId, "REQ-C");
+
+        // HTTP 200 root <Error> on complete + abort cleanup.
+        await mockControl(endpoint, "/__control__", { embeddedErrorCopy: false, embeddedErrorComplete: true });
+        await resetMock(endpoint);
+        await mockControl(endpoint, "/__control__", { embeddedErrorComplete: true });
+        const w2 = client.file("cfail.bin").writer({ partSize: 1024 });
+        await w2.write(new Uint8Array(1500).fill(6));
+        let compErr;
+        try { await w2.end(); } catch (e) { compErr = e; }
+        assert.ok(compErr instanceof S3Error, "complete error type");
+        assert.strictEquals(compErr.code, "VAEL_S3_SERVICE");
+        assert.strictEquals(compErr.s3Code, "InternalError");
+        caps = await capturesOf(endpoint);
+        assert.ok(
+            caps.some((c) => c.method === "DELETE" && c.url.includes("uploadId=")),
+            "completion failure aborts the upload",
+        );
+
+        // Part failure aborts without masking the original error.
+        await resetMock(endpoint);
+        await mockControl(endpoint, "/__control__", { failPartNumber: 1 });
+        const w3 = client.file("pfail.bin").writer({ partSize: 1024 });
+        let partErr;
+        try { await w3.write(new Uint8Array(1500).fill(7)); } catch (e) { partErr = e; }
+        assert.ok(partErr instanceof S3Error, "part error type");
+        assert.strictEquals(partErr.s3Code, "InternalError");
+        caps = await capturesOf(endpoint);
+        assert.ok(
+            caps.some((c) => c.method === "DELETE" && c.url.includes("uploadId=")),
+            "part failure aborts the upload",
+        );
+        // Dispose before completion also aborts.
+        await resetMock(endpoint);
+        const w4 = client.file("disp.bin").writer({ partSize: 1024 });
+        await w4.write(new Uint8Array(1200).fill(1));
+        await w4[Symbol.asyncDispose]();
+        caps = await capturesOf(endpoint);
+        assert.ok(
+            caps.some((c) => c.method === "DELETE" && c.url.includes("uploadId=")),
+            "asyncDispose aborts unfinished upload",
+        );
+        client.close();
+    } finally {
+        mock.close();
+    }
+});
+
+test("vael:s3 in-flight AbortSignal, native streaming beyond cap, reader cancel", async () => {
+    const mock = await startMockS3();
+    try {
+        const { endpoint } = mock;
+        const client = makeClient(endpoint);
+        const big = new Uint8Array(5000);
+        for (let i = 0; i < big.length; i++) big[i] = i % 251;
+        client.writeSync("stream.bin", big);
+
+        // Streaming is not constrained by maxReadBytes: tiny cap, full body.
+        const smallCap = new S3Client({
+            bucket: "testbucket",
+            endpoint,
+            region: "us-east-1",
+            accessKeyId: "AKIDEXAMPLE",
+            secretAccessKey: "test-secret",
+            allowInsecureHttp: true,
+            allowPrivateIps: true,
+            maxReadBytes: 16,
+        });
+        let capErr;
+        try { smallCap.bytesSync("stream.bin"); } catch (e) { capErr = e; }
+        assert.strictEquals(capErr.code, "VAEL_S3_BODY_TOO_LARGE");
+        const reader = smallCap.file("stream.bin").stream().getReader();
+        let total = 0;
+        const got = [];
+        for (;;) {
+            const step = await reader.read();
+            if (step.done) break;
+            got.push(step.value);
+            total += step.value.length;
+        }
+        assert.strictEquals(total, 5000);
+        smallCap.close();
+
+        // In-flight abort of a slow-drip download.
+        await mockControl(endpoint, "/__control__", { drip: true });
+        const controller = new AbortController();
+        const started = Date.now();
+        const pending = client.bytes("slow.bin", { signal: controller.signal });
+        setTimeout(() => controller.abort(), 150);
+        let abortErr;
+        try { await pending; } catch (e) { abortErr = e; }
+        assert.ok(abortErr instanceof S3Error, "abort error type");
+        assert.strictEquals(abortErr.code, "VAEL_S3_ABORTED");
+        assert.ok(Date.now() - started < 4000, "abort settled promptly");
+
+        // reader.cancel() drops the native stream immediately.
+        const r2 = client.file("slow.bin").stream().getReader();
+        const first = await r2.read();
+        assert.ok(!first.done);
+        await r2.cancel();
+        const after = await r2.read();
+        assert.ok(after.done);
+        await mockControl(endpoint, "/__control__", { drip: false });
+        client.close();
+    } finally {
+        mock.close();
+    }
+});
+
+test("vael:s3 refreshing credential providers (sync, async, caching, Promise-in-sync)", async () => {
+    const mock = await startMockS3();
+    try {
+        const { endpoint } = mock;
+        const base = {
+            bucket: "testbucket",
+            endpoint,
+            region: "us-east-1",
+            allowInsecureHttp: true,
+            allowPrivateIps: true,
+        };
+        client0: {
+            // Sync provider works with sync methods.
+            const syncClient = new S3Client({
+                ...base,
+                credentials: () => ({
+                    accessKeyId: "AKIDEXAMPLE",
+                    secretAccessKey: "test-secret",
+                }),
+            });
+            syncClient.writeSync("cred.bin", "via-sync-provider");
+            assert.strictEquals(syncClient.textSync("cred.bin"), "via-sync-provider");
+            syncClient.close();
+        }
+        // Async provider with future expiry is cached across calls.
+        let calls = 0;
+        const cached = new S3Client({
+            ...base,
+            credentials: async () => {
+                calls += 1;
+                return {
+                    accessKeyId: "AKIDEXAMPLE",
+                    secretAccessKey: "test-secret",
+                    expiresAt: Date.now() + 3600000,
+                };
+            },
+        });
+        assert.strictEquals(await cached.text("cred.bin"), "via-sync-provider");
+        assert.strictEquals(await cached.text("cred.bin"), "via-sync-provider");
+        assert.strictEquals(calls, 1);
+        cached.close();
+        // Expired provider is re-invoked (refresh).
+        let calls2 = 0;
+        const refreshing = new S3Client({
+            ...base,
+            credentials: async () => {
+                calls2 += 1;
+                return {
+                    accessKeyId: "AKIDEXAMPLE",
+                    secretAccessKey: "test-secret",
+                    expiresAt: Date.now() - 1000,
+                };
+            },
+        });
+        await refreshing.text("cred.bin");
+        await refreshing.text("cred.bin");
+        assert.strictEquals(calls2, 2);
+        refreshing.close();
+        // Promise-returning provider in a *Sync method is VAEL_S3_INVALID_OPTION.
+        const asyncOnly = new S3Client({
+            ...base,
+            credentials: async () => ({
+                accessKeyId: "AKIDEXAMPLE",
+                secretAccessKey: "test-secret",
+            }),
+        });
+        let syncErr;
+        try { asyncOnly.textSync("cred.bin"); } catch (e) { syncErr = e; }
+        assert.ok(syncErr instanceof S3Error, "sync provider error type");
+        assert.strictEquals(syncErr.code, "VAEL_S3_INVALID_OPTION");
+        // ...but the async method works.
+        assert.strictEquals(await asyncOnly.text("cred.bin"), "via-sync-provider");
+        asyncOnly.close();
+    } finally {
+        mock.close();
+    }
+});

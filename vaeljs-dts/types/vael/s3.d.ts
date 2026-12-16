@@ -28,6 +28,27 @@
  * await client.write("hello.txt", "hello from VaelJS");
  * const text = await client.file("hello.txt").text();
  * const url = client.presign("hello.txt", { expiresIn: 3600 });
+ *
+ * // Cancellation: pass an AbortSignal; in-flight reads/writes abort
+ * // with VAEL_S3_ABORTED.
+ * const controller = new AbortController();
+ * const pending = client.bytes("hello.txt", { signal: controller.signal });
+ * controller.abort();
+ * await pending.catch(() => undefined);
+ *
+ * // Streaming reads are incremental and not bounded by maxReadBytes;
+ * // cancelling the reader drops the native stream immediately.
+ * const reader = client.file("hello.txt").stream().getReader();
+ * for (;;) {
+ *   const { done, value } = await reader.read();
+ *   if (done) break;
+ * }
+ *
+ * // Multipart writer: parts flush as they fill; on any failure before
+ * // end() succeeds the upload is aborted server-side (best-effort).
+ * await using writer = client.file("big.bin").writer({ partSize: 1024 });
+ * await writer.write(new Uint8Array([104, 105]));
+ * await writer.end();
  * ```
  *
  * @since 0.0.0-alpha.19
@@ -103,7 +124,7 @@ declare module "vael:s3" {
     /**
      * @example
      * ```ts
-     * constructor(...);
+     * const error = new S3Error("VAEL_S3_NOT_FOUND", "missing key");
      * ```
      */
     constructor(code: S3ErrorCode, message: string);
@@ -141,26 +162,36 @@ declare module "vael:s3" {
   /** A secret string or a redacted secret holder that can reveal one. */
   export type S3Secret = string | { reveal(): string };
 
-  /** Static credentials accepted by `S3ClientOptions.credentials`. */
+  /** Credentials returned by a static object or a refreshing provider. */
   export interface S3Credentials {
     readonly accessKeyId: S3Secret;
     readonly secretAccessKey: S3Secret;
     readonly sessionToken?: S3Secret;
+    /** Expiry (epoch ms, `Date`, or ISO string); cached results are refreshed before expiry (30s skew). */
+    readonly expiresAt?: number | Date | string;
   }
+
+  /**
+   * Refreshing credential provider. May be sync or async; async results
+   * are awaited by async methods. Synchronous (`*Sync`) methods call the
+   * provider directly and throw `VAEL_S3_INVALID_OPTION` if it returns a
+   * Promise.
+   */
+  export type S3CredentialsProvider = () => S3Credentials | Promise<S3Credentials>;
 
   /** Minimal structural shape of a `vael:config` snapshot for `fromConfig`. */
   export interface S3ConfigSnapshotLike {
     /**
      * @example
      * ```ts
-     * get(...);
+     * const bucket = snapshot.get("bucket");
      * ```
      */
     get(key: string): unknown;
     /**
      * @example
      * ```ts
-     * getSecret(...);
+     * const secret = snapshot.getSecret("secretAccessKey");
      * ```
      */
     getSecret?(key: string): unknown;
@@ -177,8 +208,8 @@ declare module "vael:s3" {
     readonly accessKeyId?: S3Secret;
     readonly secretAccessKey?: S3Secret;
     readonly sessionToken?: S3Secret;
-    /** Static credentials object. */
-    readonly credentials?: S3Credentials;
+    /** Static credentials object or refreshing provider function. */
+    readonly credentials?: S3Credentials | S3CredentialsProvider;
     /** Explicit unauthenticated public-bucket mode. */
     readonly anonymous?: boolean;
     /** `"auto"` (default): virtual-hosted on AWS, path-style on custom endpoints. */
@@ -200,7 +231,7 @@ declare module "vael:s3" {
     readonly allowPrivateIps?: boolean;
     /** Per-request timeout in milliseconds (default `30_000`). */
     readonly timeoutMs?: number;
-    /** Reserved connect-timeout knob in milliseconds. */
+    /** Connect timeout in milliseconds, applied to the transport connect timeout. */
     readonly connectTimeoutMs?: number;
     /** Buffered-read limit in bytes (default `67_108_864`). */
     readonly maxReadBytes?: number;
@@ -227,6 +258,10 @@ declare module "vael:s3" {
     readonly maxBytes?: number;
     readonly ifMatch?: string;
     readonly ifNoneMatch?: string;
+    /** `If-Modified-Since` precondition (HTTP-date string). */
+    readonly ifModifiedSince?: string;
+    /** `If-Unmodified-Since` precondition (HTTP-date string). */
+    readonly ifUnmodifiedSince?: string;
   }
 
   /** Options for writes. */
@@ -380,35 +415,35 @@ declare module "vael:s3" {
     /**
      * @example
      * ```ts
-     * write(...);
+     * await file.write("hello");
      * ```
      */
     write(chunk: string | Uint8Array | ArrayBuffer): Promise<void>;
     /**
      * @example
      * ```ts
-     * flush(...);
+     * await writer.flush();
      * ```
      */
     flush(): Promise<void>;
     /**
      * @example
      * ```ts
-     * end(...);
+     * const result = await writer.end();
      * ```
      */
     end(): Promise<S3WriteResult>;
     /**
      * @example
      * ```ts
-     * abort(...);
+     * await writer.abort();
      * ```
      */
     abort(): Promise<void>;
     /**
      * @example
      * ```ts
-     * Symbol.asyncDispose(...);
+     * await writer[Symbol.asyncDispose]();
      * ```
      */
     [Symbol.asyncDispose](): Promise<void>;
@@ -422,140 +457,140 @@ declare module "vael:s3" {
     /**
      * @example
      * ```ts
-     * text(...);
+     * const text = await file.text();
      * ```
      */
     text(options?: S3ReadOptions): Promise<string>;
     /**
      * @example
      * ```ts
-     * textSync(...);
+     * const text = file.textSync();
      * ```
      */
     textSync(options?: S3ReadOptions): string;
     /**
      * @example
      * ```ts
-     * json(...);
+     * const value = await file.json();
      * ```
      */
     json<T = unknown>(options?: S3ReadOptions): Promise<T>;
     /**
      * @example
      * ```ts
-     * jsonSync(...);
+     * const value = file.jsonSync();
      * ```
      */
     jsonSync<T = unknown>(options?: S3ReadOptions): T;
     /**
      * @example
      * ```ts
-     * bytes(...);
+     * const bytes = await file.bytes();
      * ```
      */
     bytes(options?: S3ReadOptions): Promise<Uint8Array>;
     /**
      * @example
      * ```ts
-     * bytesSync(...);
+     * const bytes = file.bytesSync();
      * ```
      */
     bytesSync(options?: S3ReadOptions): Uint8Array;
     /**
      * @example
      * ```ts
-     * arrayBuffer(...);
+     * const buffer = await file.arrayBuffer();
      * ```
      */
     arrayBuffer(options?: S3ReadOptions): Promise<ArrayBuffer>;
     /**
      * @example
      * ```ts
-     * arrayBufferSync(...);
+     * const buffer = file.arrayBufferSync();
      * ```
      */
     arrayBufferSync(options?: S3ReadOptions): ArrayBuffer;
     /**
      * @example
      * ```ts
-     * stream(...);
+     * const stream = file.stream();
      * ```
      */
     stream(options?: S3ReadOptions): ReadableStream<Uint8Array>;
     /**
      * @example
      * ```ts
-     * slice(...);
+     * const part = file.slice(0, 10);
      * ```
      */
     slice(start?: number, end?: number, options?: { type?: string }): S3File;
     /**
      * @example
      * ```ts
-     * stat(...);
+     * const stat = await file.stat();
      * ```
      */
     stat(options?: S3CallOptions): Promise<S3Stat>;
     /**
      * @example
      * ```ts
-     * statSync(...);
+     * const stat = file.statSync();
      * ```
      */
     statSync(options?: S3CallOptions): S3Stat;
     /**
      * @example
      * ```ts
-     * exists(...);
+     * const found = await file.exists();
      * ```
      */
     exists(options?: S3CallOptions): Promise<boolean>;
     /**
      * @example
      * ```ts
-     * existsSync(...);
+     * const found = file.existsSync();
      * ```
      */
     existsSync(options?: S3CallOptions): boolean;
     /**
      * @example
      * ```ts
-     * write(...);
+     * await file.write("hello");
      * ```
      */
     write(data: S3WriteInput, options?: S3WriteOptions): Promise<S3WriteResult>;
     /**
      * @example
      * ```ts
-     * writeSync(...);
+     * file.writeSync("hello");
      * ```
      */
     writeSync(data: S3WriteInput, options?: S3WriteOptions): S3WriteResult;
     /**
      * @example
      * ```ts
-     * writer(...);
+     * const writer = file.writer({ partSize: 1024 });
      * ```
      */
     writer(options?: S3WriterOptions): S3MultipartWriter;
     /**
      * @example
      * ```ts
-     * delete(...);
+     * await client.delete("a.txt");
      * ```
      */
     delete(options?: S3CallOptions): Promise<void>;
     /**
      * @example
      * ```ts
-     * deleteSync(...);
+     * client.deleteSync("a.txt");
      * ```
      */
     deleteSync(options?: S3CallOptions): void;
     /**
      * @example
      * ```ts
-     * copyTo(...);
+     * await file.copyTo("copy.txt");
      * ```
      */
     copyTo(
@@ -565,7 +600,7 @@ declare module "vael:s3" {
     /**
      * @example
      * ```ts
-     * copyToSync(...);
+     * file.copyToSync("copy.txt");
      * ```
      */
     copyToSync(
@@ -574,7 +609,7 @@ declare module "vael:s3" {
     ): S3CopyResult;
      * @example
      * ```ts
-     * presign(...);
+     * const url = client.presign("hello.txt", { expiresIn: 3600 });
      * ```
     /** Pure local SigV4 presigned URL (zero network I/O). Synchronous. */
     presign(options?: S3PresignOptions): string;
@@ -589,159 +624,159 @@ declare module "vael:s3" {
     /**
      * @example
      * ```ts
-     * constructor(...);
+     * const error = new S3Error("VAEL_S3_NOT_FOUND", "missing key");
      * ```
      */
     constructor(options: S3ClientOptions);
      * @example
      * ```ts
-     * fromEnv(...);
+     * const client = S3Client.fromEnv({ bucket: "my-bucket" });
      * ```
     /** Build from `S3_*` / `AWS_*` environment variables plus overrides. */
     static fromEnv(overrides?: Partial<S3ClientOptions>): S3Client;
      * @example
      * ```ts
-     * fromConfig(...);
+     * const client = S3Client.fromConfig(snapshot, "s3.");
      * ```
     /** Build from a `vael:config`-style snapshot under `prefix`. */
     static fromConfig(config: S3ConfigSnapshotLike, prefix?: string): S3Client;
     /**
      * @example
      * ```ts
-     * file(...);
+     * const file = client.file("hello.txt");
      * ```
      */
     file(key: string, options?: { readonly bucket?: string; readonly type?: string }): S3File;
     /**
      * @example
      * ```ts
-     * text(...);
+     * const text = await file.text();
      * ```
      */
     text(key: string, options?: S3ReadOptions): Promise<string>;
     /**
      * @example
      * ```ts
-     * textSync(...);
+     * const text = file.textSync();
      * ```
      */
     textSync(key: string, options?: S3ReadOptions): string;
     /**
      * @example
      * ```ts
-     * json(...);
+     * const value = await file.json();
      * ```
      */
     json<T = unknown>(key: string, options?: S3ReadOptions): Promise<T>;
     /**
      * @example
      * ```ts
-     * jsonSync(...);
+     * const value = file.jsonSync();
      * ```
      */
     jsonSync<T = unknown>(key: string, options?: S3ReadOptions): T;
     /**
      * @example
      * ```ts
-     * bytes(...);
+     * const bytes = await file.bytes();
      * ```
      */
     bytes(key: string, options?: S3ReadOptions): Promise<Uint8Array>;
     /**
      * @example
      * ```ts
-     * bytesSync(...);
+     * const bytes = file.bytesSync();
      * ```
      */
     bytesSync(key: string, options?: S3ReadOptions): Uint8Array;
     /**
      * @example
      * ```ts
-     * arrayBuffer(...);
+     * const buffer = await file.arrayBuffer();
      * ```
      */
     arrayBuffer(key: string, options?: S3ReadOptions): Promise<ArrayBuffer>;
     /**
      * @example
      * ```ts
-     * arrayBufferSync(...);
+     * const buffer = file.arrayBufferSync();
      * ```
      */
     arrayBufferSync(key: string, options?: S3ReadOptions): ArrayBuffer;
     /**
      * @example
      * ```ts
-     * stream(...);
+     * const stream = file.stream();
      * ```
      */
     stream(key: string, options?: S3ReadOptions): ReadableStream<Uint8Array>;
     /**
      * @example
      * ```ts
-     * stat(...);
+     * const stat = await file.stat();
      * ```
      */
     stat(key: string, options?: S3CallOptions): Promise<S3Stat>;
     /**
      * @example
      * ```ts
-     * statSync(...);
+     * const stat = file.statSync();
      * ```
      */
     statSync(key: string, options?: S3CallOptions): S3Stat;
     /**
      * @example
      * ```ts
-     * exists(...);
+     * const found = await file.exists();
      * ```
      */
     exists(key: string, options?: S3CallOptions): Promise<boolean>;
     /**
      * @example
      * ```ts
-     * existsSync(...);
+     * const found = file.existsSync();
      * ```
      */
     existsSync(key: string, options?: S3CallOptions): boolean;
     /**
      * @example
      * ```ts
-     * write(...);
+     * await file.write("hello");
      * ```
      */
     write(key: string, data: S3WriteInput, options?: S3WriteOptions): Promise<S3WriteResult>;
     /**
      * @example
      * ```ts
-     * writeSync(...);
+     * file.writeSync("hello");
      * ```
      */
     writeSync(key: string, data: S3WriteInput, options?: S3WriteOptions): S3WriteResult;
     /**
      * @example
      * ```ts
-     * writer(...);
+     * const writer = file.writer({ partSize: 1024 });
      * ```
      */
     writer(key: string, options?: S3WriterOptions): S3MultipartWriter;
     /**
      * @example
      * ```ts
-     * delete(...);
+     * await client.delete("a.txt");
      * ```
      */
     delete(key: string, options?: S3CallOptions): Promise<void>;
     /**
      * @example
      * ```ts
-     * deleteSync(...);
+     * client.deleteSync("a.txt");
      * ```
      */
     deleteSync(key: string, options?: S3CallOptions): void;
     /**
      * @example
      * ```ts
-     * deleteMany(...);
+     * await client.deleteMany(["a.txt", "b.txt"]);
      * ```
      */
     deleteMany(
@@ -751,7 +786,7 @@ declare module "vael:s3" {
     /**
      * @example
      * ```ts
-     * deleteManySync(...);
+     * client.deleteManySync(["a.txt", "b.txt"]);
      * ```
      */
     deleteManySync(
@@ -761,7 +796,7 @@ declare module "vael:s3" {
     /**
      * @example
      * ```ts
-     * copyObject(...);
+     * await client.copyObject({ bucket: "src-bucket", key: "a.txt" }, { bucket: "dst-bucket", key: "b.txt" });
      * ```
      */
     copyObject(
@@ -772,7 +807,7 @@ declare module "vael:s3" {
     /**
      * @example
      * ```ts
-     * copyObjectSync(...);
+     * client.copyObjectSync({ bucket: "src-bucket", key: "a.txt" }, { bucket: "dst-bucket", key: "b.txt" });
      * ```
      */
     copyObjectSync(
@@ -783,21 +818,21 @@ declare module "vael:s3" {
     /**
      * @example
      * ```ts
-     * list(...);
+     * const page = await client.list({ prefix: "logs/" });
      * ```
      */
     list(options?: S3ListOptions): Promise<S3ListResult>;
     /**
      * @example
      * ```ts
-     * listSync(...);
+     * const page = client.listSync({ prefix: "logs/" });
      * ```
      */
     listSync(options?: S3ListOptions): S3ListResult;
     /**
      * @example
      * ```ts
-     * listAll(...);
+     * for await (const item of client.listAll({ prefix: "logs/" })) { console.log(item.key); }
      * ```
      */
     listAll(
@@ -805,21 +840,21 @@ declare module "vael:s3" {
     ): AsyncIterable<S3ObjectSummary>;
      * @example
      * ```ts
-     * presign(...);
+     * const url = client.presign("hello.txt", { expiresIn: 3600 });
      * ```
     /** Pure local SigV4 presigned URL (zero network I/O). Synchronous. */
     presign(key: string, options?: S3PresignOptions): string;
     /**
      * @example
      * ```ts
-     * close(...);
+     * client.close();
      * ```
      */
     close(): void;
     /**
      * @example
      * ```ts
-     * Symbol.dispose(...);
+     * client[Symbol.dispose]();
      * ```
      */
     [Symbol.dispose](): void;

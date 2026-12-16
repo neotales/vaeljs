@@ -174,6 +174,10 @@ pub struct S3Config {
     pub allow_private_ips: bool,
     /// Per-request timeout.
     pub timeout: Duration,
+    /// Connect timeout, forwarded to the transport `timeout_connect`.
+    pub connect_timeout: Option<Duration>,
+    /// Requester-pays mode default (`x-amz-request-payer: requester`).
+    pub request_payer: bool,
     /// Buffered-read limit.
     pub max_read_bytes: usize,
     /// Multipart threshold in bytes.
@@ -205,6 +209,8 @@ impl Default for S3Config {
             allow_insecure_http: false,
             allow_private_ips: false,
             timeout: Duration::from_secs(30),
+            connect_timeout: None,
+            request_payer: false,
             max_read_bytes: DEFAULT_MAX_READ_BYTES,
             multipart_threshold: DEFAULT_MULTIPART_THRESHOLD_BYTES,
             part_size: DEFAULT_PART_SIZE_BYTES,
@@ -250,18 +256,111 @@ pub struct ResolvedEndpoint {
     pub region: String,
 }
 
-/// Validates a bucket name.
+/// Validates a bucket name strictly.
+///
+/// Rejects empty/oversized names, path or query separators
+/// (`/ \ @ ? # :`), whitespace and control characters, `..`, and any
+/// character that cannot appear in a host label (virtual-hosted style
+/// embeds the bucket in the `Host` header). Buckets must start and end
+/// with a lowercase letter or digit when they contain `.` or `-`.
 pub fn validate_bucket(bucket: &str) -> Result<(), S3Error> {
     if bucket.is_empty() || bucket.len() > 63 {
         return Err(S3Error::invalid_option(
             "bucket must be between 1 and 63 characters",
         ));
     }
-    if bucket.contains('/')
-        || bucket.bytes().any(|b| b <= 0x20 || b == 0x7F)
+    let bytes = bucket.as_bytes();
+    let first_ok = bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit();
+    let last = bytes[bytes.len() - 1];
+    let last_ok = last.is_ascii_lowercase() || last.is_ascii_digit();
+    let chars_ok = bytes.iter().all(|b| {
+        b.is_ascii_lowercase()
+            || b.is_ascii_digit()
+            || *b == b'-'
+            || *b == b'.'
+            || b.is_ascii_uppercase()
+    });
+    // Uppercase letters are tolerated for path-style providers but are
+    // never valid in a virtual-hosted authority; `validate_bucket_host`
+    // rejects them there. Path separators/query/host delimiters and
+    // whitespace/control characters are always rejected.
+    if !first_ok
+        || !last_ok
+        || !chars_ok
         || bucket.contains("..")
+        || bucket.contains(['/', '\\', '@', '?', '#', ':', '_', ' ', '\t'])
+        || bytes
+            .iter()
+            .any(|b| *b < 0x20 || *b == 0x7F || b.is_ascii_whitespace())
     {
         return Err(S3Error::invalid_option("bucket name is invalid"));
+    }
+    Ok(())
+}
+
+/// Validates a bucket that will be embedded in a virtual-hosted authority
+/// (`<bucket>.endpoint-host`): lowercase DNS labels only, and no dots
+/// (dotted buckets are path-style on AWS because of wildcard TLS).
+pub fn validate_bucket_virtual_hosted(bucket: &str) -> Result<(), S3Error> {
+    validate_bucket(bucket)?;
+    if bucket.bytes().any(|b| b.is_ascii_uppercase()) || bucket.contains('.') {
+        return Err(S3Error::invalid_option(
+            "bucket name is invalid for virtual-hosted addressing (use path style for dotted or uppercase buckets)",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a `versionId` value: non-empty when present, and free of
+/// CR/LF/NUL and other control characters (it lands in query strings
+/// and XML bodies).
+pub fn validate_version_id(version_id: &str) -> Result<(), S3Error> {
+    if version_id.is_empty() || version_id.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(S3Error::invalid_option(
+            "versionId must be non-empty and must not contain control characters",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates an outbound HTTP header *value*: rejects CR, LF, and NUL
+/// (header injection) plus any other control character. Tab is rejected
+/// as well; legal values here never need it.
+pub fn validate_header_value(value: &str) -> Result<(), S3Error> {
+    if value.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(S3Error::invalid_option(
+            "header values must not contain CR, LF, NUL, or other control characters",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates an outbound HTTP header *name* (including `x-amz-meta-*`
+/// suffixes): RFC 9110 token characters only.
+pub fn validate_header_name(name: &str) -> Result<(), S3Error> {
+    if name.is_empty()
+        || !name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+    {
+        return Err(S3Error::invalid_option("header name is invalid"));
     }
     Ok(())
 }
@@ -329,6 +428,11 @@ impl S3Config {
         }
         if self.timeout.is_zero() || self.timeout > Duration::from_secs(600) {
             return Err(invalid("timeout must be > 0 and <= 600 seconds"));
+        }
+        if let Some(connect) = self.connect_timeout
+            && (connect.is_zero() || connect > Duration::from_secs(600))
+        {
+            return Err(invalid("connectTimeoutMs must be > 0 and <= 600 seconds"));
         }
         if self.max_read_bytes == 0 || self.max_read_bytes > 512 * 1024 * 1024 {
             return Err(invalid("max_read_bytes must be between 1 and 512 MiB"));
@@ -484,6 +588,21 @@ fn authority_of(url: &Url) -> String {
     }
 }
 
+/// Whether `bucket` addresses path-style for this endpoint/config.
+#[must_use]
+pub fn is_path_style(endpoint: &ResolvedEndpoint, config: &S3Config, bucket: &str) -> bool {
+    let host = endpoint.url.host_str().unwrap_or_default();
+    match config.force_path_style {
+        Some(true) => true,
+        Some(false) => false,
+        None => match config.addressing_style {
+            AddressingStyle::Path => true,
+            AddressingStyle::VirtualHosted => false,
+            AddressingStyle::Auto => !(host.ends_with(".amazonaws.com") && !bucket.contains('.')),
+        },
+    }
+}
+
 /// Resolves addressing for `bucket`/`key` against `endpoint`.
 ///
 /// `auto`: virtual-hosted on standard `*.amazonaws.com` endpoints when the
@@ -499,15 +618,7 @@ pub fn address(
 ) -> AddressedTarget {
     let url = &endpoint.url;
     let host = url.host_str().unwrap_or_default();
-    let path_style = match config.force_path_style {
-        Some(true) => true,
-        Some(false) => false,
-        None => match config.addressing_style {
-            AddressingStyle::Path => true,
-            AddressingStyle::VirtualHosted => false,
-            AddressingStyle::Auto => !(host.ends_with(".amazonaws.com") && !bucket.contains('.')),
-        },
-    };
+    let path_style = is_path_style(endpoint, config, bucket);
     let base_path = url.path().trim_end_matches('/');
     let authority = if path_style {
         authority_of(url)
@@ -556,5 +667,57 @@ pub fn address(
         canonical_uri,
         path_style,
         region: endpoint.region.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_bucket_validation() {
+        for bad in [
+            "",
+            "a/b",
+            "a\\b",
+            "a@b",
+            "a?b",
+            "a#b",
+            "a b",
+            "a\tb",
+            "a..b",
+            "..",
+            "-lead",
+            "trail-",
+            "under_score",
+            "colon:name",
+        ] {
+            assert!(
+                validate_bucket(bad).is_err(),
+                "bucket {bad:?} must be rejected"
+            );
+        }
+        for good in ["bkt", "my-bucket", "my.bucket", "abc123"] {
+            assert!(validate_bucket(good).is_ok(), "bucket {good:?} must pass");
+        }
+        assert!(validate_bucket("x".repeat(64).as_str()).is_err());
+        // Virtual-hosted forbids dots and uppercase.
+        assert!(validate_bucket_virtual_hosted("my.bucket").is_err());
+        assert!(validate_bucket_virtual_hosted("MyBucket").is_err());
+        assert!(validate_bucket_virtual_hosted("plain-bucket").is_ok());
+    }
+
+    #[test]
+    fn header_and_version_validation() {
+        assert!(validate_header_value("text/plain; charset=utf-8").is_ok());
+        for bad in ["a\rb", "a\nb", "a\0b", "a\u{1}b", "a\u{7f}b"] {
+            assert!(validate_header_value(bad).is_err(), "header {bad:?}");
+            assert!(validate_version_id(bad).is_err(), "version {bad:?}");
+        }
+        assert!(validate_version_id("v-123.abc").is_ok());
+        assert!(validate_version_id("").is_err());
+        assert!(validate_header_name("x-amz-meta-owner").is_ok());
+        assert!(validate_header_name("bad name").is_err());
+        assert!(validate_header_name("bad\r\nname").is_err());
     }
 }

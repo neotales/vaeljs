@@ -8,6 +8,14 @@ import { createServer } from "node:http";
 
 const objects = new Map();
 const uploads = new Map();
+const captures = [];
+const control = {
+    failPartNumber: null,
+    failComplete: false,
+    embeddedErrorComplete: false,
+    embeddedErrorCopy: false,
+    drip: false,
+};
 let counter = 0;
 const esc = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 
@@ -24,6 +32,26 @@ const server = createServer(async (req, res) => {
     const body = await readBody(req);
 
     const url = new URL(req.url, "http://127.0.0.1");
+    if (url.pathname === "/__control__" && req.method === "POST") {
+        try { Object.assign(control, JSON.parse(body.toString("utf8") || "{}")); } catch { /* ignore */ }
+        res.writeHead(200, { "content-type": "application/json" });
+        return res.end("{}");
+    }
+    if (url.pathname === "/__reset__" && req.method === "POST") {
+        captures.length = 0;
+        control.failPartNumber = null;
+        control.failComplete = false;
+        control.embeddedErrorComplete = false;
+        control.embeddedErrorCopy = false;
+        control.drip = false;
+        res.writeHead(200, { "content-type": "application/json" });
+        return res.end("{}");
+    }
+    if (url.pathname === "/__captures__" && req.method === "GET") {
+        res.writeHead(200, { "content-type": "application/json" });
+        return res.end(JSON.stringify(captures));
+    }
+    captures.push({ method: req.method, url: req.url, headers: { ...req.headers }, body: body.toString("utf8") });
     const seg = url.pathname.replace(/^\//, "").split("/");
     const bucket = decodeURIComponent(seg[0] || "");
     const key = seg.slice(1).join("/");
@@ -36,10 +64,16 @@ const server = createServer(async (req, res) => {
     const notFound = () => send(404, xml(`<Error><Code>NoSuchKey</Code><Message>missing</Message><RequestId>REQ1</RequestId></Error>`), { "content-type": "application/xml" });
     const q = url.searchParams;
     if (req.method === "PUT" && q.has("partNumber")) {
+        if (control.failPartNumber !== null && Number(q.get("partNumber")) === control.failPartNumber) {
+            return send(500, xml(`<Error><Code>InternalError</Code><Message>part failed</Message><RequestId>REQ-P</RequestId></Error>`), { "content-type": "application/xml" });
+        }
         const id = q.get("uploadId");
         if (!uploads.has(id)) uploads.set(id, new Map());
         uploads.get(id).set(Number(q.get("partNumber")), body);
         return send(200, "", { etag: `"etag-${q.get("partNumber")}"` });
+    }
+    if (req.method === "PUT" && req.headers["x-amz-copy-source"] && control.embeddedErrorCopy) {
+        return send(200, xml(`<Error><Code>AccessDenied</Code><Message>copy denied embedded</Message><RequestId>REQ-C</RequestId></Error>`), { "content-type": "application/xml" });
     }
     if (req.method === "PUT" && req.headers["x-amz-copy-source"]) {
         const src = String(req.headers["x-amz-copy-source"]).replace(/^\//, "");
@@ -58,6 +92,12 @@ const server = createServer(async (req, res) => {
         return send(200, xml(`<InitiateMultipartUploadResult><Bucket>${esc(bucket)}</Bucket><Key>${esc(key)}</Key><UploadId>${id}</UploadId></InitiateMultipartUploadResult>`));
     }
     if (req.method === "POST" && q.has("uploadId")) {
+        if (control.embeddedErrorComplete) {
+            return send(200, xml(`<Error><Code>InternalError</Code><Message>complete failed embedded</Message><RequestId>REQ-E</RequestId></Error>`), { "content-type": "application/xml" });
+        }
+        if (control.failComplete) {
+            return send(500, xml(`<Error><Code>InternalError</Code><Message>complete failed</Message><RequestId>REQ-F</RequestId></Error>`), { "content-type": "application/xml" });
+        }
         const parts = uploads.get(q.get("uploadId")) || new Map();
         uploads.delete(q.get("uploadId"));
         const ordered = [...parts.keys()].sort((a, b) => a - b).map((n) => parts.get(n));
@@ -90,6 +130,22 @@ const server = createServer(async (req, res) => {
             "content-type": "application/octet-stream",
             "last-modified": "Thu, 29 Feb 2024 12:34:56 GMT",
         });
+    }
+    if (req.method === "GET" && control.drip && key === "slow.bin") {
+        res.writeHead(200, { "content-length": "200", etag: `\"etag\"` });
+        let sent = 0;
+        let timer = null;
+        const stop = () => { if (timer !== null) { clearInterval(timer); timer = null; } };
+        timer = setInterval(() => {
+            try {
+                sent += 1;
+                res.write("x", () => {});
+                if (sent >= 200) { stop(); try { res.end(); } catch { /* closed */ } }
+            } catch { stop(); }
+        }, 25);
+        try { res.on("close", stop); } catch { /* ignore */ }
+        try { res.on("error", stop); } catch { /* ignore */ }
+        return;
     }
     if (req.method === "GET" && q.get("list-type") === "2") {
         const prefix = q.get("prefix") || "";

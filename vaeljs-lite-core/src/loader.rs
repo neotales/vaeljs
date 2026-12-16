@@ -236,7 +236,7 @@ fn exact_vael_builtin(name: &str) -> Option<&'static str> {
     if name == crate::archive::SPECIFIER {
         return Some(crate::archive::SPECIFIER);
     }
-    #[cfg(feature = "vael-s3")]
+    #[cfg(all(feature = "vael-s3", not(target_arch = "wasm32")))]
     if name == crate::s3::SPECIFIER {
         return Some(crate::s3::SPECIFIER);
     }
@@ -2405,7 +2405,7 @@ impl Loader for FileLoader {
         if name == crate::archive::SPECIFIER {
             return Module::declare_def::<crate::archive::ArchiveModule, _>(ctx.clone(), name);
         }
-        #[cfg(feature = "vael-s3")]
+        #[cfg(all(feature = "vael-s3", not(target_arch = "wasm32")))]
         if name == crate::s3::SPECIFIER {
             return Module::declare_def::<crate::s3::S3Module, _>(ctx.clone(), name);
         }

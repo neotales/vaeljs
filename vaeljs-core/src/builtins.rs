@@ -480,7 +480,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(feature = "vael-s3")]
         "s3" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:s3\": (\n{}\n)(makeBag({{ __proto__: null, callSync: ops.op_vael_s3_call, callAsync: ops.op_vael_s3_call_async, envGet: (name) => {{ try {{ const e = getBuiltIn(\"vael:env\"); if (e && typeof e.get === \"function\") {{ const v = e.get(name); if (v !== undefined && v !== null) return v; }} }} catch (_) {{}} return ops.op_vael_s3_env_get(name); }}, isProxy: ops.op_vael_s3_is_proxy }})) }});",
+            "return makeBag({{ __proto__: null, \"vael:s3\": (\n{}\n)(makeBag({{ __proto__: null, callSync: ops.op_vael_s3_call, callAsync: ops.op_vael_s3_call_async, cancelOp: ops.op_vael_s3_cancel, streamOpen: ops.op_vael_s3_stream_open, streamRead: ops.op_vael_s3_stream_read, streamClose: ops.op_vael_s3_stream_close, envGet: ops.op_vael_s3_env_get, isProxy: ops.op_vael_s3_is_proxy }})) }});",
             vaeljs_std::s3::JS_FACADE
         ))),
         #[cfg(feature = "vael-html")]

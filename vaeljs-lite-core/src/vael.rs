@@ -76,8 +76,23 @@ pub(super) struct VaelState {
     #[cfg(feature = "vael-archive")]
     pub(super) archive: RefCell<Option<Persistent<Object<'static>>>>,
     /// The frozen public `vael:s3` object, when selected.
-    #[cfg(feature = "vael-s3")]
+    #[cfg(all(feature = "vael-s3", not(target_arch = "wasm32")))]
     pub(super) s3: RefCell<Option<Persistent<Object<'static>>>>,
+    /// In-flight `vael:s3` cancellation tokens by facade cancel id.
+    #[cfg(all(feature = "vael-s3", not(target_arch = "wasm32")))]
+    pub(super) s3_cancels: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, vaeljs_std::fetch::FetchCancelToken>>,
+    >,
+    /// Live `vael:s3` download stream handles by id.
+    #[cfg(all(feature = "vael-s3", not(target_arch = "wasm32")))]
+    pub(super) s3_streams: std::sync::Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<u64, std::sync::Arc<vaeljs_std::s3::S3GetStream>>,
+        >,
+    >,
+    /// Next `vael:s3` stream handle id.
+    #[cfg(all(feature = "vael-s3", not(target_arch = "wasm32")))]
+    pub(super) s3_next_handle: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// The frozen public `vael:keepass` object, when selected.
     #[cfg(all(feature = "vael-keepass", not(target_arch = "wasm32")))]
     pub(super) keepass: RefCell<Option<Persistent<Object<'static>>>>,
@@ -473,6 +488,7 @@ pub(super) fn install<'js>(
     #[cfg(feature = "vael-test")] rejections: &Rc<RefCell<crate::runtime::RejectionState>>,
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
     worker_env: Option<&std::collections::HashMap<String, String>>,
+    shared_env_store: Option<&Rc<RefCell<SharedEnvStore>>>,
 ) -> Result<()> {
     let is_worker = worker_env.is_some();
     #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
@@ -483,10 +499,13 @@ pub(super) fn install<'js>(
         feature = "vael-ansi",
         feature = "vael-fmt"
     ))]
-    let env_store = Rc::new(RefCell::new(match worker_env {
-        Some(snapshot) => SharedEnvStore::from_snapshot(snapshot),
-        None => SharedEnvStore::default(),
-    }));
+    let env_store = match worker_env {
+        Some(snapshot) => Rc::new(RefCell::new(SharedEnvStore::from_snapshot(snapshot))),
+        None => match shared_env_store {
+            Some(shared) => Rc::clone(shared),
+            None => Rc::new(RefCell::new(SharedEnvStore::default())),
+        },
+    };
     #[cfg(not(any(
         feature = "vael-env",
         feature = "node-compat",
@@ -494,6 +513,7 @@ pub(super) fn install<'js>(
         feature = "vael-fmt"
     )))]
     let _ = worker_env;
+    let _ = shared_env_store;
     #[cfg(not(any(feature = "vael-ansi", feature = "vael-fmt", feature = "vael-test")))]
     let _ = stdout;
     #[cfg(not(feature = "vael-test"))]
@@ -733,8 +753,14 @@ pub(super) fn install<'js>(
         ansi: RefCell::new(None),
         #[cfg(feature = "vael-archive")]
         archive: RefCell::new(None),
-        #[cfg(feature = "vael-s3")]
+        #[cfg(all(feature = "vael-s3", not(target_arch = "wasm32")))]
         s3: RefCell::new(None),
+        #[cfg(all(feature = "vael-s3", not(target_arch = "wasm32")))]
+        s3_cancels: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        #[cfg(all(feature = "vael-s3", not(target_arch = "wasm32")))]
+        s3_streams: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        #[cfg(all(feature = "vael-s3", not(target_arch = "wasm32")))]
+        s3_next_handle: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
         #[cfg(all(feature = "vael-keepass", not(target_arch = "wasm32")))]
         keepass: RefCell::new(None),
         #[cfg(all(feature = "vael-keepass", not(target_arch = "wasm32")))]
@@ -964,12 +990,7 @@ pub(super) fn install<'js>(
     Ok(())
 }
 
-#[cfg(any(
-    feature = "vael-env",
-    feature = "node-compat",
-    feature = "vael-ansi",
-    feature = "vael-fmt"
-))]
+#[allow(dead_code)]
 #[derive(Default)]
 pub(super) struct SharedEnvStore {
     #[cfg(feature = "vael-env")]
@@ -1016,6 +1037,25 @@ impl SharedEnvStore {
         allow(dead_code)
     )]
     pub(super) fn get_vael(&self, key: &str) -> Option<String> {
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            return None;
+        }
+        #[cfg(feature = "vael-env")]
+        {
+            self.memory
+                .get(key)
+                .or_else(|| self.extra.get(key).cloned())
+        }
+        #[cfg(not(feature = "vael-env"))]
+        {
+            self.vars.get(key).cloned()
+        }
+    }
+
+    /// Exclusive env-store lookup for `vael:s3` `fromEnv()`: only this
+    /// configured store is consulted, never the host process env.
+    #[cfg(all(feature = "vael-s3", not(target_arch = "wasm32")))]
+    pub(super) fn s3_get(&self, key: &str) -> Option<String> {
         if key.is_empty() || key.contains('=') || key.contains('\0') {
             return None;
         }
@@ -2217,7 +2257,7 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
         let obj = get_or_init_obj(ctx, |s| &s.archive, super::archive::object)?;
         return Ok(Some(obj.into_value()));
     }
-    #[cfg(feature = "vael-s3")]
+    #[cfg(all(feature = "vael-s3", not(target_arch = "wasm32")))]
     if name == super::s3::SPECIFIER {
         if in_virtual_fs {
             return Ok(None);
@@ -2934,7 +2974,7 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
     specs.push(vaeljs_builtins::results::SPECIFIER);
     #[cfg(feature = "vael-slices")]
     specs.push(vaeljs_builtins::slices::SPECIFIER);
-    #[cfg(feature = "vael-s3")]
+    #[cfg(all(feature = "vael-s3", not(target_arch = "wasm32")))]
     if !in_virtual_fs {
         specs.push(super::s3::SPECIFIER);
     }

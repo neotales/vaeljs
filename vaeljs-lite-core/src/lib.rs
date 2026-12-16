@@ -194,7 +194,7 @@ mod platform_os;
 mod promise;
 #[cfg(feature = "remote")]
 mod remote_loader;
-#[cfg(feature = "vael-s3")]
+#[cfg(all(feature = "vael-s3", not(target_arch = "wasm32")))]
 mod s3;
 #[cfg(feature = "vael-ssh")]
 mod ssh;

@@ -22,7 +22,9 @@ use crate::fetch::FetchCancelToken;
 use crate::fetch::security::SsrfGuardResolver;
 use crate::s3::config::{
     AddressingStyle, ChecksumAlgorithm, ChecksumPolicy, DEFAULT_MAX_KEYS, MAX_PART_COUNT,
-    ResolvedEndpoint, S3Config, address, validate_bucket, validate_key, validate_part_size,
+    ResolvedEndpoint, S3Config, address, is_path_style, validate_bucket,
+    validate_bucket_virtual_hosted, validate_header_name, validate_header_value, validate_key,
+    validate_part_size, validate_version_id,
 };
 use crate::s3::error::{S3Error, S3ErrorCode, S3Result};
 use crate::s3::sign::{
@@ -59,6 +61,44 @@ pub struct PutOptions {
     pub multipart_threshold: Option<usize>,
     /// Explicit checksum algorithm for this write.
     pub checksum_algorithm: Option<ChecksumAlgorithm>,
+    /// Requester-pays (`x-amz-request-payer: requester`).
+    pub request_payer: bool,
+}
+
+/// Options for one versioned/conditional `HeadObject`.
+#[derive(Clone, Debug, Default)]
+pub struct StatOptions {
+    /// `versionId` query parameter.
+    pub version_id: Option<String>,
+    /// Requester-pays marker.
+    pub request_payer: bool,
+}
+
+/// Options for one `GetObject` (version, read preconditions, requester-pays).
+#[derive(Clone, Debug, Default)]
+pub struct GetOptions {
+    /// `versionId` query parameter.
+    pub version_id: Option<String>,
+    /// `If-Match` precondition header.
+    pub if_match: Option<String>,
+    /// `If-None-Match` precondition header.
+    pub if_none_match: Option<String>,
+    /// `If-Modified-Since` precondition header (HTTP-date string).
+    pub if_modified_since: Option<String>,
+    /// `If-Unmodified-Since` precondition header (HTTP-date string).
+    pub if_unmodified_since: Option<String>,
+    /// Requester-pays marker.
+    pub request_payer: bool,
+}
+
+/// One `DeleteObjects` entry (key plus optional `versionId`).
+#[derive(Clone, Debug, Default)]
+pub struct DeleteObjectEntry {
+    /// Object key.
+    pub key: String,
+    /// `VersionId` to delete (sent as `<VersionId>` in batch XML, or as
+    /// the `versionId` query parameter in sequential mode).
+    pub version_id: Option<String>,
 }
 
 /// Result of a successful write.
@@ -201,6 +241,8 @@ pub struct CopyOptions {
     pub storage_class: Option<String>,
     /// Destination `x-amz-acl`.
     pub acl: Option<String>,
+    /// Requester-pays marker for the destination write.
+    pub request_payer: bool,
 }
 
 /// One uploaded multipart part.
@@ -270,6 +312,13 @@ struct RawResponse {
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+}
+
+/// A live, unbuffered response: status/headers plus the body reader.
+struct OpenResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    reader: Option<Box<dyn Read + Send>>,
 }
 
 impl RawResponse {
@@ -362,7 +411,18 @@ impl S3Client {
             .or(self.config.bucket.as_deref())
             .ok_or_else(|| invalid("bucket is required (client option or per-call option)"))?;
         validate_bucket(bucket)?;
+        if !is_path_style(&self.endpoint, &self.config, bucket) {
+            validate_bucket_virtual_hosted(bucket)?;
+        }
         Ok(bucket.to_owned())
+    }
+
+    fn payer_header(payer: bool, config_payer: bool) -> Vec<(String, String)> {
+        if payer || config_payer {
+            vec![("x-amz-request-payer".to_owned(), "requester".to_owned())]
+        } else {
+            Vec::new()
+        }
     }
 
     fn target(&self, bucket: &str, key: Option<&str>) -> crate::s3::config::AddressedTarget {
@@ -386,6 +446,8 @@ impl S3Client {
             .max_idle_connections(0)
             .max_idle_connections_per_host(0)
             .timeout_global(Some(self.config.timeout))
+            .timeout_connect(self.config.connect_timeout)
+            .max_response_header_size(crate::fetch::MAX_RESPONSE_HEADER_BYTES)
             .tls_config(tls_config)
             .accept("")
             .accept_encoding("")
@@ -428,6 +490,7 @@ impl S3Client {
                 extra_headers,
                 body.as_deref(),
                 read_limit,
+                cancel,
             ) {
                 Ok(resp) if (200..=299).contains(&resp.status) => return Ok(resp),
                 Ok(resp) => {
@@ -465,7 +528,46 @@ impl S3Client {
         extra_headers: &[(String, String)],
         body: Option<&[u8]>,
         read_limit: usize,
+        cancel: Option<&FetchCancelToken>,
     ) -> S3Result<RawResponse> {
+        let open = self.execute_open(method, target, query, extra_headers, body)?;
+        let status = open.status;
+        let headers = open.headers;
+        let body_out = if method == "HEAD" || status == 204 {
+            Vec::new()
+        } else if let Some(reader) = open.reader {
+            read_bounded_cancellable(reader, read_limit, cancel)?
+        } else {
+            Vec::new()
+        };
+        Ok(RawResponse {
+            status,
+            headers,
+            body: body_out,
+        })
+    }
+
+    /// Sends one request and returns status/headers plus a *live* body
+    /// reader (nothing is buffered). Cancellation is honoured by the
+    /// caller between reads via the [`FetchCancelToken`] it supplied to
+    /// the retain/handle layer; dropping the reader closes the socket.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_open(
+        &self,
+        method: &str,
+        target: &crate::s3::config::AddressedTarget,
+        query: &[(String, String)],
+        extra_headers: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> S3Result<OpenResponse> {
+        for (name, value) in extra_headers {
+            validate_header_name(name)?;
+            validate_header_value(value)?;
+        }
+        for (name, value) in query {
+            validate_header_name(name)?;
+            validate_header_value(value)?;
+        }
         let deadline = Instant::now() + self.config.timeout;
         let agent = self.build_agent(deadline);
         let body_bytes: &[u8] = body.unwrap_or(&[]);
@@ -486,6 +588,7 @@ impl S3Client {
             send_headers.push(("x-amz-content-sha256".to_owned(), payload));
             send_headers.push(("x-amz-date".to_owned(), format_amz_date(&now_parts())));
             if let Some(token) = &self.config.session_token {
+                validate_header_value(token)?;
                 send_headers.push(("x-amz-security-token".to_owned(), token.to_string()));
             }
         }
@@ -531,15 +634,15 @@ impl S3Client {
                 String::from_utf8_lossy(value.as_bytes()).into_owned(),
             ));
         }
-        let body_out = if method == "HEAD" || status == 204 {
-            Vec::new()
+        let reader: Option<Box<dyn Read + Send>> = if method == "HEAD" || status == 204 {
+            None
         } else {
-            read_bounded(response.into_body().into_reader(), read_limit)?
+            Some(Box::new(response.into_body().into_reader()))
         };
-        Ok(RawResponse {
+        Ok(OpenResponse {
             status,
             headers,
-            body: body_out,
+            reader,
         })
     }
 
@@ -707,37 +810,49 @@ impl S3Client {
         }
     }
 
-    fn put_headers(&self, opts: &PutOptions, body_len: usize) -> Vec<(String, String)> {
+    fn put_headers(&self, opts: &PutOptions, body_len: usize) -> S3Result<Vec<(String, String)>> {
         let mut headers: Vec<(String, String)> = Vec::new();
+        let mut push = |name: &str, value: &str| -> S3Result<()> {
+            validate_header_name(name)?;
+            validate_header_value(value)?;
+            headers.push((name.to_owned(), value.to_owned()));
+            Ok(())
+        };
         if let Some(v) = &opts.content_type {
-            headers.push(("content-type".to_owned(), v.clone()));
+            push("content-type", v)?;
         }
         if let Some(v) = &opts.content_disposition {
-            headers.push(("content-disposition".to_owned(), v.clone()));
+            push("content-disposition", v)?;
         }
         if let Some(v) = &opts.content_encoding {
-            headers.push(("content-encoding".to_owned(), v.clone()));
+            push("content-encoding", v)?;
         }
         if let Some(v) = &opts.cache_control {
-            headers.push(("cache-control".to_owned(), v.clone()));
+            push("cache-control", v)?;
         }
         if let Some(v) = &opts.acl {
-            headers.push(("x-amz-acl".to_owned(), v.clone()));
+            push("x-amz-acl", v)?;
         }
         if let Some(v) = &opts.storage_class {
-            headers.push(("x-amz-storage-class".to_owned(), v.clone()));
+            push("x-amz-storage-class", v)?;
         }
         if let Some(v) = &opts.if_match {
-            headers.push(("if-match".to_owned(), v.clone()));
+            push("if-match", v)?;
         }
         if let Some(v) = &opts.if_none_match {
-            headers.push(("if-none-match".to_owned(), v.clone()));
+            push("if-none-match", v)?;
         }
         for (name, value) in &opts.metadata {
+            validate_header_name(&format!("x-amz-meta-{name}"))?;
+            validate_header_value(value)?;
             headers.push((format!("x-amz-meta-{name}"), value.clone()));
         }
+        headers.extend(Self::payer_header(
+            opts.request_payer,
+            self.config.request_payer,
+        ));
         let _ = body_len;
-        headers
+        Ok(headers)
     }
 
     fn effective_checksum(&self, opts: &PutOptions) -> Option<ChecksumAlgorithm> {
@@ -762,14 +877,39 @@ impl S3Client {
         key: &str,
         cancel: Option<&FetchCancelToken>,
     ) -> S3Result<ObjectStat> {
+        self.stat_opts(bucket, key, &StatOptions::default(), cancel)
+    }
+
+    /// `HeadObject` with an optional `versionId` and requester-pays.
+    ///
+    /// # Errors
+    ///
+    /// Propagates transport errors and maps HTTP failures to [`S3Error`]
+    /// (`404` becomes `VAEL_S3_NOT_FOUND`). Control characters in
+    /// `versionId` are rejected as `VAEL_S3_INVALID_OPTION`.
+    pub fn stat_opts(
+        &self,
+        bucket: Option<&str>,
+        key: &str,
+        opts: &StatOptions,
+        cancel: Option<&FetchCancelToken>,
+    ) -> S3Result<ObjectStat> {
         let bucket = self.bucket_or(bucket)?;
         validate_key(key)?;
+        if let Some(v) = &opts.version_id {
+            validate_version_id(v)?;
+        }
         let target = self.target(&bucket, Some(key));
+        let mut query: Vec<(String, String)> = Vec::new();
+        if let Some(v) = &opts.version_id {
+            query.push(("versionId".to_owned(), v.clone()));
+        }
+        let headers = Self::payer_header(opts.request_payer, self.config.request_payer);
         let resp = self.execute(
             "HEAD",
             &target,
-            &[],
-            &[],
+            &query,
+            &headers,
             None,
             0,
             &bucket,
@@ -852,8 +992,38 @@ impl S3Client {
         limit_override: Option<usize>,
         cancel: Option<&FetchCancelToken>,
     ) -> S3Result<GetBytesResult> {
+        self.get_bytes_opts(
+            bucket,
+            key,
+            range,
+            limit_override,
+            &GetOptions::default(),
+            cancel,
+        )
+    }
+
+    /// `GetObject` with version/preconditions/requester-pays in `opts`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates transport/HTTP errors and `VAEL_S3_BODY_TOO_LARGE` when
+    /// the response exceeds `limit_override` (or the configured cap).
+    /// A `412` precondition failure maps to `VAEL_S3_PRECONDITION`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_bytes_opts(
+        &self,
+        bucket: Option<&str>,
+        key: &str,
+        range: Option<(u64, Option<u64>)>,
+        limit_override: Option<usize>,
+        opts: &GetOptions,
+        cancel: Option<&FetchCancelToken>,
+    ) -> S3Result<GetBytesResult> {
         let bucket = self.bucket_or(bucket)?;
         validate_key(key)?;
+        if let Some(v) = &opts.version_id {
+            validate_version_id(v)?;
+        }
         let target = self.target(&bucket, Some(key));
         let mut headers: Vec<(String, String)> = Vec::new();
         let mut limit = limit_override.unwrap_or(self.config.max_read_bytes);
@@ -875,10 +1045,34 @@ impl S3Client {
             };
             headers.push(("range".to_owned(), value));
         }
+        if let Some(v) = &opts.if_match {
+            validate_header_value(v)?;
+            headers.push(("if-match".to_owned(), v.clone()));
+        }
+        if let Some(v) = &opts.if_none_match {
+            validate_header_value(v)?;
+            headers.push(("if-none-match".to_owned(), v.clone()));
+        }
+        if let Some(v) = &opts.if_modified_since {
+            validate_header_value(v)?;
+            headers.push(("if-modified-since".to_owned(), v.clone()));
+        }
+        if let Some(v) = &opts.if_unmodified_since {
+            validate_header_value(v)?;
+            headers.push(("if-unmodified-since".to_owned(), v.clone()));
+        }
+        headers.extend(Self::payer_header(
+            opts.request_payer,
+            self.config.request_payer,
+        ));
+        let mut query: Vec<(String, String)> = Vec::new();
+        if let Some(v) = &opts.version_id {
+            query.push(("versionId".to_owned(), v.clone()));
+        }
         let resp = self.execute(
             "GET",
             &target,
-            &[],
+            &query,
             &headers,
             None,
             limit,
@@ -897,12 +1091,114 @@ impl S3Client {
             .header("last-modified")
             .and_then(parse_http_date)
             .map(|s| s * 1000);
+        let version_id = resp.header("x-amz-version-id").map(ToOwned::to_owned);
         Ok(GetBytesResult {
             bytes: resp.body,
             etag,
             content_type,
             size,
             last_modified_ms,
+            version_id,
+        })
+    }
+
+    /// Opens a live `GetObject` body reader (no buffering, no
+    /// buffered-read cap). Each [`S3GetStream::read_chunk`] performs one
+    /// bounded socket read; dropping the stream (or calling
+    /// [`S3GetStream::close`]) closes the underlying connection.
+    ///
+    /// # Errors
+    ///
+    /// Propagates transport/HTTP errors (a non-2xx status is read as a
+    /// bounded error body and mapped through the usual error path).
+    pub fn open_get_stream(
+        &self,
+        bucket: Option<&str>,
+        key: &str,
+        range: Option<(u64, Option<u64>)>,
+        opts: &GetOptions,
+        cancel: FetchCancelToken,
+    ) -> S3Result<S3GetStream> {
+        let bucket = self.bucket_or(bucket)?;
+        validate_key(key)?;
+        if let Some(v) = &opts.version_id {
+            validate_version_id(v)?;
+        }
+        let target = self.target(&bucket, Some(key));
+        let mut headers: Vec<(String, String)> = Vec::new();
+        if let Some((start, end)) = range {
+            let value = match end {
+                Some(end) => {
+                    if end < start {
+                        return Err(invalid("range end must be >= range start"));
+                    }
+                    format!("bytes={start}-{end}")
+                }
+                None => format!("bytes={start}-"),
+            };
+            headers.push(("range".to_owned(), value));
+        }
+        if let Some(v) = &opts.if_match {
+            validate_header_value(v)?;
+            headers.push(("if-match".to_owned(), v.clone()));
+        }
+        if let Some(v) = &opts.if_none_match {
+            validate_header_value(v)?;
+            headers.push(("if-none-match".to_owned(), v.clone()));
+        }
+        if let Some(v) = &opts.if_modified_since {
+            validate_header_value(v)?;
+            headers.push(("if-modified-since".to_owned(), v.clone()));
+        }
+        if let Some(v) = &opts.if_unmodified_since {
+            validate_header_value(v)?;
+            headers.push(("if-unmodified-since".to_owned(), v.clone()));
+        }
+        headers.extend(Self::payer_header(
+            opts.request_payer,
+            self.config.request_payer,
+        ));
+        let mut query: Vec<(String, String)> = Vec::new();
+        if let Some(v) = &opts.version_id {
+            query.push(("versionId".to_owned(), v.clone()));
+        }
+        check_cancelled(Some(&cancel))?;
+        let open = self.execute_open("GET", &target, &query, &headers, None)?;
+        if !(200..=299).contains(&open.status) {
+            let mut raw = RawResponse {
+                status: open.status,
+                headers: open.headers,
+                body: Vec::new(),
+            };
+            if let Some(reader) = open.reader {
+                raw.body =
+                    read_bounded_cancellable(reader, crate::s3::xml::MAX_XML_BYTES, Some(&cancel))?;
+            }
+            return Err(self.response_error(&raw, &bucket, Some(key)));
+        }
+        let etag = open
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("etag"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        let content_type = open
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| "application/octet-stream".to_owned());
+        let version_id = open
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("x-amz-version-id"))
+            .map(|(_, v)| v.clone());
+        Ok(S3GetStream {
+            reader: std::sync::Mutex::new(open.reader),
+            cancel,
+            etag,
+            content_type,
+            version_id,
         })
     }
 
@@ -944,7 +1240,7 @@ impl S3Client {
         cancel: Option<&FetchCancelToken>,
     ) -> S3Result<PutResult> {
         let target = self.target(bucket, Some(key));
-        let mut headers = self.put_headers(opts, data.len());
+        let mut headers = self.put_headers(opts, data.len())?;
         let mut checksum_sent: Option<ChecksumValue> = None;
         if let Some(algo) = self.effective_checksum(opts) {
             let value = algo.compute(data);
@@ -1017,18 +1313,19 @@ impl S3Client {
     ) -> S3Result<String> {
         let bucket = self.bucket_or(bucket)?;
         validate_key(key)?;
-        let target = self.target(&bucket, None);
-        let mut headers = self.put_headers(opts, 0);
+        // Initiate on the OBJECT path (`POST /bucket/key?uploads=` in
+        // path style, `POST bucket.host/key?uploads=` virtual-hosted);
+        // the key is never a query parameter. Write conditions are
+        // evaluated atomically at completion, so they are not sent here.
+        let target = self.target(&bucket, Some(key));
+        let mut headers = self.put_headers(opts, 0)?;
         headers.retain(|(n, _)| {
             !n.eq_ignore_ascii_case("if-match") && !n.eq_ignore_ascii_case("if-none-match")
         });
         let resp = self.execute(
             "POST",
             &target,
-            &[
-                ("key".to_owned(), key.to_owned()),
-                ("uploads".to_owned(), String::new()),
-            ],
+            &[("uploads".to_owned(), String::new())],
             &headers,
             Some(Vec::new()),
             crate::s3::xml::MAX_XML_BYTES,
@@ -1117,8 +1414,39 @@ impl S3Client {
         parts: &[WrittenPart],
         cancel: Option<&FetchCancelToken>,
     ) -> S3Result<PutResult> {
+        self.complete_multipart_opts(
+            bucket,
+            key,
+            upload_id,
+            parts,
+            &PutOptions::default(),
+            cancel,
+        )
+    }
+
+    /// `CompleteMultipartUpload` with write preconditions from `opts`
+    /// forwarded as `If-Match` / `If-None-Match` headers so a conditional
+    /// multipart write cannot silently overwrite an existing object.
+    ///
+    /// # Errors
+    ///
+    /// Propagates transport/HTTP errors, HTTP-200 embedded `<Error>`
+    /// documents (root element), and malformed XML / missing `<ETag>`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_multipart_opts(
+        &self,
+        bucket: Option<&str>,
+        key: &str,
+        upload_id: &str,
+        parts: &[WrittenPart],
+        opts: &PutOptions,
+        cancel: Option<&FetchCancelToken>,
+    ) -> S3Result<PutResult> {
         let bucket = self.bucket_or(bucket)?;
         validate_key(key)?;
+        if upload_id.is_empty() {
+            return Err(invalid("upload_id must not be empty"));
+        }
         if parts.is_empty() {
             return Err(invalid("at least one part is required to complete"));
         }
@@ -1140,11 +1468,25 @@ impl S3Client {
         }
         body.push_str("</CompleteMultipartUpload>");
         let target = self.target(&bucket, Some(key));
+        let mut headers: Vec<(String, String)> =
+            vec![("content-type".to_owned(), "application/xml".to_owned())];
+        if let Some(v) = &opts.if_match {
+            validate_header_value(v)?;
+            headers.push(("if-match".to_owned(), v.clone()));
+        }
+        if let Some(v) = &opts.if_none_match {
+            validate_header_value(v)?;
+            headers.push(("if-none-match".to_owned(), v.clone()));
+        }
+        headers.extend(Self::payer_header(
+            opts.request_payer,
+            self.config.request_payer,
+        ));
         let resp = self.execute(
             "POST",
             &target,
             &[("uploadId".to_owned(), upload_id.to_owned())],
-            &[("content-type".to_owned(), "application/xml".to_owned())],
+            &headers,
             Some(body.into_bytes()),
             crate::s3::xml::MAX_XML_BYTES,
             &bucket,
@@ -1153,40 +1495,53 @@ impl S3Client {
             false,
         )?;
         if resp.body.is_empty() {
+            let etag = resp.header("etag").unwrap_or_default().to_owned();
+            if etag.is_empty() {
+                return Err(S3Error::new(
+                    S3ErrorCode::MalformedResponse,
+                    "CompleteMultipartUpload returned an empty body without an ETag",
+                )
+                .with_context(Some(&bucket), Some(key)));
+            }
             return Ok(PutResult {
                 key: key.to_owned(),
                 bucket: bucket.clone(),
-                etag: String::new(),
+                etag,
                 size: 0,
-                version_id: None,
+                version_id: resp.header("x-amz-version-id").map(ToOwned::to_owned),
                 checksum: None,
             });
         }
         let doc = parse_bounded(&resp.body)?;
-        if let Some(err_node) = doc.child("Error") {
-            let code = err_node.child_text("Code").unwrap_or_default();
-            let message = err_node
-                .child_text("Message")
-                .unwrap_or_else(|| "complete multipart upload failed".to_owned());
-            return Err(S3Error {
-                code: S3ErrorCode::Service,
-                message: Box::from(message),
-                status: Some(resp.status),
-                s3_code: Some(Box::from(code)),
-                request_id: doc.child_text("RequestId").map(Box::from),
-                host_id: doc.child_text("HostId").map(Box::from),
-                bucket: Some(Box::from(bucket.as_str())),
-                key: Some(Box::from(key)),
-                retryable: false,
-                retry_after_ms: None,
-            });
+        if let Some(err) = embedded_error(&doc, resp.status, &bucket, key) {
+            return Err(err);
         }
+        let etag = doc
+            .child_text("ETag")
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                let h = resp.header("etag").unwrap_or_default();
+                if h.is_empty() {
+                    None
+                } else {
+                    Some(h.to_owned())
+                }
+            })
+            .ok_or_else(|| {
+                S3Error::new(
+                    S3ErrorCode::MalformedResponse,
+                    "CompleteMultipartUpload response missing required <ETag>",
+                )
+                .with_context(Some(&bucket), Some(key))
+            })?;
         Ok(PutResult {
             key: key.to_owned(),
             bucket,
-            etag: doc.child_text("ETag").unwrap_or_default(),
+            etag,
             size: 0,
-            version_id: doc.child_text("VersionId"),
+            version_id: doc
+                .child_text("VersionId")
+                .or_else(|| resp.header("x-amz-version-id").map(ToOwned::to_owned)),
             checksum: None,
         })
     }
@@ -1233,14 +1588,39 @@ impl S3Client {
         key: &str,
         cancel: Option<&FetchCancelToken>,
     ) -> S3Result<()> {
+        self.delete_object_versioned(bucket, key, None, false, cancel)
+    }
+
+    /// `DeleteObject` for a specific `versionId` (never a delete marker
+    /// on the current version) and/or requester-pays.
+    ///
+    /// # Errors
+    ///
+    /// Propagates transport/HTTP errors (service `404` is success:
+    /// delete is idempotent). Control characters in `version_id` are
+    /// rejected as `VAEL_S3_INVALID_OPTION`.
+    pub fn delete_object_versioned(
+        &self,
+        bucket: Option<&str>,
+        key: &str,
+        version_id: Option<&str>,
+        request_payer: bool,
+        cancel: Option<&FetchCancelToken>,
+    ) -> S3Result<()> {
         let bucket = self.bucket_or(bucket)?;
         validate_key(key)?;
+        let mut query: Vec<(String, String)> = Vec::new();
+        if let Some(v) = version_id {
+            validate_version_id(v)?;
+            query.push(("versionId".to_owned(), v.to_owned()));
+        }
+        let headers = Self::payer_header(request_payer, self.config.request_payer);
         let target = self.target(&bucket, Some(key));
         match self.execute(
             "DELETE",
             &target,
-            &[],
-            &[],
+            &query,
+            &headers,
             None,
             crate::s3::xml::MAX_XML_BYTES,
             &bucket,
@@ -1268,24 +1648,61 @@ impl S3Client {
         sequential_fallback: bool,
         cancel: Option<&FetchCancelToken>,
     ) -> S3Result<DeleteManyResult> {
+        let entries: Vec<DeleteObjectEntry> = keys
+            .iter()
+            .map(|k| DeleteObjectEntry {
+                key: k.clone(),
+                version_id: None,
+            })
+            .collect();
+        self.delete_many_entries(bucket, &entries, quiet, sequential_fallback, cancel)
+    }
+
+    /// `DeleteObjects` (batched XML with `<VersionId>` per entry) or
+    /// sequential single deletes (each with its own `versionId` query
+    /// parameter) when `sequential_fallback` is set.
+    ///
+    /// # Errors
+    ///
+    /// Fails up-front for an empty entry list or more than `1000`
+    /// entries in batched mode; per-key service errors are in-band.
+    /// Control characters in any `versionId` are rejected up-front.
+    #[allow(clippy::too_many_arguments)]
+    pub fn delete_many_entries(
+        &self,
+        bucket: Option<&str>,
+        entries: &[DeleteObjectEntry],
+        quiet: bool,
+        sequential_fallback: bool,
+        cancel: Option<&FetchCancelToken>,
+    ) -> S3Result<DeleteManyResult> {
         let bucket = self.bucket_or(bucket)?;
-        if keys.is_empty() {
+        if entries.is_empty() {
             return Err(invalid("keys must not be empty for delete_many"));
         }
-        for key in keys {
-            validate_key(key)?;
+        for entry in entries {
+            validate_key(&entry.key)?;
+            if let Some(v) = &entry.version_id {
+                validate_version_id(v)?;
+            }
         }
         if sequential_fallback {
             let mut out = DeleteManyResult::default();
-            for key in keys {
-                match self.delete_object(Some(&bucket), key, cancel) {
+            for entry in entries {
+                match self.delete_object_versioned(
+                    Some(&bucket),
+                    &entry.key,
+                    entry.version_id.as_deref(),
+                    false,
+                    cancel,
+                ) {
                     Ok(()) => out.deleted.push(DeletedEntry {
-                        key: key.clone(),
-                        version_id: None,
+                        key: entry.key.clone(),
+                        version_id: entry.version_id.clone(),
                         delete_marker: None,
                     }),
                     Err(e) => out.errors.push(DeleteErrorEntry {
-                        key: key.clone(),
+                        key: entry.key.clone(),
                         code: e.code.as_str().to_owned(),
                         message: e.message.into_string(),
                     }),
@@ -1293,7 +1710,7 @@ impl S3Client {
             }
             return Ok(out);
         }
-        if keys.len() > 1000 {
+        if entries.len() > 1000 {
             return Err(S3Error::new(
                 S3ErrorCode::Limit,
                 "DeleteObjects accepts at most 1000 keys per request",
@@ -1303,16 +1720,21 @@ impl S3Client {
         if quiet {
             body.push_str("<Quiet>true</Quiet>");
         }
-        for key in keys {
-            body.push_str(&format!("<Object><Key>{}</Key></Object>", escape_text(key)));
+        for entry in entries {
+            body.push_str(&format!("<Object><Key>{}</Key>", escape_text(&entry.key)));
+            if let Some(v) = &entry.version_id {
+                body.push_str(&format!("<VersionId>{}</VersionId>", escape_text(v)));
+            }
+            body.push_str("</Object>");
         }
         body.push_str("</Delete>");
         let body_bytes = body.into_bytes();
         let target = self.target(&bucket, None);
-        let headers = vec![
+        let mut headers = vec![
             ("content-type".to_owned(), "application/xml".to_owned()),
             ("content-md5".to_owned(), md5_base64(&body_bytes)),
         ];
+        headers.extend(Self::payer_header(false, self.config.request_payer));
         let resp = self.execute(
             "POST",
             &target,
@@ -1327,11 +1749,11 @@ impl S3Client {
         )?;
         if resp.body.is_empty() {
             return Ok(DeleteManyResult {
-                deleted: keys
+                deleted: entries
                     .iter()
-                    .map(|k| DeletedEntry {
-                        key: k.clone(),
-                        version_id: None,
+                    .map(|e| DeletedEntry {
+                        key: e.key.clone(),
+                        version_id: e.version_id.clone(),
                         delete_marker: None,
                     })
                     .collect(),
@@ -1357,10 +1779,10 @@ impl S3Client {
             });
         }
         if out.deleted.is_empty() && out.errors.is_empty() && !quiet {
-            for key in keys {
+            for entry in entries {
                 out.deleted.push(DeletedEntry {
-                    key: key.clone(),
-                    version_id: None,
+                    key: entry.key.clone(),
+                    version_id: entry.version_id.clone(),
                     delete_marker: None,
                 });
             }
@@ -1513,6 +1935,13 @@ impl S3Client {
         if let Some(v) = &opts.acl {
             headers.push(("x-amz-acl".to_owned(), v.clone()));
         }
+        if let Some(v) = source_version_id {
+            validate_version_id(v)?;
+        }
+        headers.extend(Self::payer_header(
+            opts.request_payer,
+            self.config.request_payer,
+        ));
         let target = self.target(&dest_bucket, Some(dest_key));
         let resp = self.execute(
             "PUT",
@@ -1527,34 +1956,45 @@ impl S3Client {
             false,
         )?;
         if resp.body.is_empty() {
+            let etag = resp.header("etag").unwrap_or_default().to_owned();
+            if etag.is_empty() {
+                return Err(S3Error::new(
+                    S3ErrorCode::MalformedResponse,
+                    "CopyObject returned an empty body without an ETag",
+                )
+                .with_context(Some(&dest_bucket), Some(dest_key)));
+            }
             return Ok(CopyResult {
-                etag: resp.header("etag").unwrap_or_default().to_owned(),
+                etag,
                 last_modified_ms: None,
                 version_id: resp.header("x-amz-version-id").map(ToOwned::to_owned),
             });
         }
         let doc = parse_bounded(&resp.body)
             .map_err(|e| e.with_context(Some(&dest_bucket), Some(dest_key)))?;
-        if let Some(err_node) = doc.child("Error") {
-            let code = err_node.child_text("Code").unwrap_or_default();
-            let message = err_node
-                .child_text("Message")
-                .unwrap_or_else(|| "copy object failed".to_owned());
-            return Err(S3Error {
-                code: S3ErrorCode::Service,
-                message: Box::from(message),
-                status: Some(resp.status),
-                s3_code: Some(Box::from(code)),
-                request_id: doc.child_text("RequestId").map(Box::from),
-                host_id: doc.child_text("HostId").map(Box::from),
-                bucket: Some(Box::from(dest_bucket.as_str())),
-                key: Some(Box::from(dest_key)),
-                retryable: false,
-                retry_after_ms: None,
-            });
+        if let Some(err) = embedded_error(&doc, resp.status, &dest_bucket, dest_key) {
+            return Err(err);
         }
+        let etag = doc
+            .child_text("ETag")
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                let h = resp.header("etag").unwrap_or_default();
+                if h.is_empty() {
+                    None
+                } else {
+                    Some(h.to_owned())
+                }
+            })
+            .ok_or_else(|| {
+                S3Error::new(
+                    S3ErrorCode::MalformedResponse,
+                    "CopyObject response missing required <ETag>",
+                )
+                .with_context(Some(&dest_bucket), Some(dest_key))
+            })?;
         Ok(CopyResult {
-            etag: doc.child_text("ETag").unwrap_or_default(),
+            etag,
             last_modified_ms: doc
                 .child_text("LastModified")
                 .and_then(|v| parse_xml_timestamp_ms(&v)),
@@ -1687,6 +2127,86 @@ pub struct GetBytesResult {
     pub size: u64,
     /// Last-modified epoch milliseconds, when reported.
     pub last_modified_ms: Option<i64>,
+    /// `x-amz-version-id`, when reported.
+    pub version_id: Option<String>,
+}
+
+/// A live S3 object download: one bounded socket read per
+/// [`Self::read_chunk`], closable immediately on cancel.
+pub struct S3GetStream {
+    reader: std::sync::Mutex<Option<Box<dyn Read + Send>>>,
+    cancel: FetchCancelToken,
+    /// `ETag` response header.
+    pub etag: String,
+    /// `Content-Type` response header.
+    pub content_type: String,
+    /// `x-amz-version-id`, when reported.
+    pub version_id: Option<String>,
+}
+
+impl S3GetStream {
+    /// Reads at most `max_bytes` (one bounded socket read).
+    ///
+    /// # Errors
+    ///
+    /// Returns `VAEL_S3_ABORTED` when the stream's cancellation token
+    /// was cancelled, `VAEL_S3_NETWORK` on transport failure, and
+    /// `VAEL_S3_CLOSED` after [`Self::close`]. An empty vec means EOF.
+    pub fn read_chunk(&self, max_bytes: usize) -> S3Result<Vec<u8>> {
+        check_cancelled(Some(&self.cancel))?;
+        let mut guard = self
+            .reader
+            .lock()
+            .map_err(|_| S3Error::new(S3ErrorCode::Network, "stream lock poisoned"))?;
+        let Some(reader) = guard.as_mut() else {
+            return Err(S3Error::new(S3ErrorCode::Closed, "stream is closed"));
+        };
+        let mut buf = vec![0u8; max_bytes.max(1)];
+        let n = loop {
+            match reader.read(&mut buf) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    check_cancelled(Some(&self.cancel))?;
+                    continue;
+                }
+                Err(_) => {
+                    if self.cancel.is_cancelled() {
+                        return Err(S3Error::new(
+                            S3ErrorCode::Aborted,
+                            "operation cancelled via AbortSignal",
+                        ));
+                    }
+                    return Err(S3Error::new(
+                        S3ErrorCode::Network,
+                        "failed while reading response body",
+                    ));
+                }
+            }
+        };
+        check_cancelled(Some(&self.cancel))?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+
+    /// Cancels and immediately drops the native reader/socket. Idempotent.
+    pub fn close(&self) {
+        self.cancel.cancel();
+        if let Ok(mut guard) = self.reader.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Whether this stream was cancelled via its token or [`Self::close`].
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    /// The cancellation token driving this stream (host abort wiring).
+    #[must_use]
+    pub fn cancel_token(&self) -> &FetchCancelToken {
+        &self.cancel
+    }
 }
 
 #[derive(Clone)]
@@ -1805,7 +2325,11 @@ impl S3Writer {
         self.buffer.extend_from_slice(chunk);
         while self.buffer.len() >= part_size {
             let part_data: Vec<u8> = self.buffer.drain(..part_size).collect();
-            self.upload_part_data(part_data, cancel)?;
+            if let Err(err) = self.upload_part_data(part_data, cancel) {
+                // Best-effort abort cleanup; never mask the original error.
+                let _ = self.abort_inner(cancel);
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -1819,7 +2343,13 @@ impl S3Writer {
         if self.ended || self.aborted {
             return Err(S3Error::new(S3ErrorCode::Closed, "writer is closed"));
         }
-        self.upload_buffered(cancel)
+        match self.upload_buffered(cancel) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let _ = self.abort_inner(cancel);
+                Err(err)
+            }
+        }
     }
 
     /// Finishes the upload (single `PUT` when nothing was ever multipart,
@@ -1835,10 +2365,10 @@ impl S3Writer {
         let client = self.client()?;
         if self.upload_id.is_none() && self.parts.is_empty() {
             let data = std::mem::take(&mut self.buffer);
-            self.ended = true;
             let mut result =
                 client.put_single_inner(&self.bucket, &self.key, &data, &self.opts, cancel)?;
             result.size = data.len() as u64;
+            self.ended = true;
             return Ok(result);
         }
         let finish = (|| -> S3Result<PutResult> {
@@ -1846,11 +2376,12 @@ impl S3Writer {
                 self.upload_buffered(cancel)?;
             }
             let upload_id = self.upload_id.clone().expect("upload id");
-            client.complete_multipart(
+            client.complete_multipart_opts(
                 Some(&self.bucket),
                 &self.key,
                 &upload_id,
                 &self.parts,
+                &self.opts,
                 cancel,
             )
         })();
@@ -1872,9 +2403,10 @@ impl S3Writer {
             return Ok(());
         }
         self.aborted = true;
+        let _ = cancel; // cleanup must run even when the caller aborted
         if let Some(upload_id) = self.upload_id.clone() {
             let client = self.client()?;
-            client.abort_multipart(Some(&self.bucket), &self.key, &upload_id, cancel)?;
+            client.abort_multipart(Some(&self.bucket), &self.key, &upload_id, None)?;
         }
         Ok(())
     }
@@ -1943,10 +2475,54 @@ pub fn parse_xml_timestamp_ms(value: &str) -> Option<i64> {
     Some((days * 86_400 + hour * 3600 + minute * 60 + second) * 1000)
 }
 
-fn read_bounded(mut reader: impl Read, limit: usize) -> S3Result<Vec<u8>> {
+/// Detects an S3 embedded error on an HTTP 200 response. The error
+/// document uses `<Error>` as the *root* element for `CopyObject` and
+/// `CompleteMultipartUpload`; a child `<Error>` is also accepted.
+/// Surfaces `VAEL_S3_SERVICE` with `<Code>`/`<Message>`/`RequestId`.
+fn embedded_error(
+    doc: &crate::s3::xml::XmlNode,
+    status: u16,
+    bucket: &str,
+    key: &str,
+) -> Option<S3Error> {
+    let err_node = if doc.name == "Error" {
+        doc
+    } else {
+        doc.child("Error")?
+    };
+    let code = err_node.child_text("Code").unwrap_or_default();
+    let message = err_node
+        .child_text("Message")
+        .unwrap_or_else(|| "service reported an embedded error".to_owned());
+    let request_id = err_node
+        .child_text("RequestId")
+        .or_else(|| doc.child_text("RequestId"));
+    let host_id = err_node
+        .child_text("HostId")
+        .or_else(|| doc.child_text("HostId"));
+    Some(S3Error {
+        code: S3ErrorCode::Service,
+        message: Box::from(message),
+        status: Some(status),
+        s3_code: Some(Box::from(code)),
+        request_id: request_id.map(Box::from),
+        host_id: host_id.map(Box::from),
+        bucket: Some(Box::from(bucket)),
+        key: Some(Box::from(key)),
+        retryable: false,
+        retry_after_ms: None,
+    })
+}
+
+fn read_bounded_cancellable(
+    mut reader: impl Read,
+    limit: usize,
+    cancel: Option<&FetchCancelToken>,
+) -> S3Result<Vec<u8>> {
     let mut out: Vec<u8> = Vec::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
+        check_cancelled(cancel)?;
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -2036,6 +2612,19 @@ fn put_options_from(args: &Value) -> PutOptions {
         multipart_threshold: get_u64(args, "multipartThreshold")
             .and_then(|v| usize::try_from(v).ok()),
         checksum_algorithm: get_str(args, "checksumAlgorithm").and_then(ChecksumAlgorithm::parse),
+        request_payer: get_str(args, "requestPayer") == Some("requester"),
+    }
+}
+
+/// Builds [`GetOptions`] from facade args (version + read preconditions).
+fn get_options_from(args: &Value) -> GetOptions {
+    GetOptions {
+        version_id: get_str(args, "versionId").map(ToOwned::to_owned),
+        if_match: get_str(args, "ifMatch").map(ToOwned::to_owned),
+        if_none_match: get_str(args, "ifNoneMatch").map(ToOwned::to_owned),
+        if_modified_since: get_str(args, "ifModifiedSince").map(ToOwned::to_owned),
+        if_unmodified_since: get_str(args, "ifUnmodifiedSince").map(ToOwned::to_owned),
+        request_payer: get_str(args, "requestPayer") == Some("requester"),
     }
 }
 
@@ -2080,6 +2669,11 @@ pub fn client_from_json(config: &Value) -> S3Result<S3Client> {
     }
     cfg.allow_insecure_http = get_bool(config, "allowInsecureHttp", false);
     cfg.allow_private_ips = get_bool(config, "allowPrivateIps", false);
+    cfg.request_payer = get_str(config, "requestPayer") == Some("requester")
+        || get_bool(config, "requestPayer", false);
+    if let Some(ms) = get_u64(config, "connectTimeoutMs") {
+        cfg.connect_timeout = Some(Duration::from_millis(ms));
+    }
     if let Some(ms) = get_u64(config, "timeoutMs") {
         cfg.timeout = Duration::from_millis(ms);
     }
@@ -2136,6 +2730,40 @@ fn ok_json(value: Value) -> Value {
     json!({ "ok": true, "value": value })
 }
 
+/// Opens a live download stream from facade JSON config/args. The
+/// returned [`S3GetStream`] is owned by the host's handle registry;
+/// `cancel` is the token wired to the caller's `AbortSignal`.
+///
+/// # Errors
+///
+/// Propagates validation and transport errors from
+/// [`S3Client::open_get_stream`].
+pub fn open_stream_from_json(
+    config: &Value,
+    args: &Value,
+    cancel: FetchCancelToken,
+) -> S3Result<S3GetStream> {
+    let client = client_from_json(config)?;
+    let bucket = get_str(args, "bucket").map(ToOwned::to_owned);
+    let key = get_str(args, "key")
+        .ok_or_else(|| invalid("key is required"))?
+        .to_owned();
+    let range = match (args.get("rangeStart"), args.get("rangeEnd")) {
+        (Some(_), _) => Some((
+            get_u64(args, "rangeStart").unwrap_or(0),
+            get_u64(args, "rangeEnd"),
+        )),
+        _ => None,
+    };
+    client.open_get_stream(
+        bucket.as_deref(),
+        &key,
+        range,
+        &get_options_from(args),
+        cancel,
+    )
+}
+
 /// Dispatches one facade operation. `args` carries must-not-leak identifiers
 /// only; `dataBase64` carries binary payloads for write/part operations.
 ///
@@ -2145,14 +2773,31 @@ fn ok_json(value: Value) -> Value {
 /// operation failures so adapters can return a uniform JSON string; `Err` is
 /// reserved for unserializable internal states (never credentials).
 pub fn dispatch_s3_json(op: &str, config: &Value, args: &Value) -> Value {
-    match dispatch_inner(op, config, args) {
+    dispatch_s3_json_with_cancel(op, config, args, None)
+}
+
+/// Like [`dispatch_s3_json`] with a caller cancellation token wired to
+/// the JS `AbortSignal`: in-flight body reads and retry loops observe
+/// it and surface `VAEL_S3_ABORTED`.
+pub fn dispatch_s3_json_with_cancel(
+    op: &str,
+    config: &Value,
+    args: &Value,
+    cancel: Option<&FetchCancelToken>,
+) -> Value {
+    match dispatch_inner(op, config, args, cancel) {
         Ok(value) => ok_json(value),
         Err(err) => error_json(&err),
     }
 }
 
 #[allow(clippy::too_many_lines)]
-fn dispatch_inner(op: &str, config: &Value, args: &Value) -> S3Result<Value> {
+fn dispatch_inner(
+    op: &str,
+    config: &Value,
+    args: &Value,
+    cancel: Option<&FetchCancelToken>,
+) -> S3Result<Value> {
     let client = client_from_json(config)?;
     let bucket_arg = get_str(args, "bucket").map(ToOwned::to_owned);
     let key_arg = get_str(args, "key").map(ToOwned::to_owned);
@@ -2173,7 +2818,11 @@ fn dispatch_inner(op: &str, config: &Value, args: &Value) -> S3Result<Value> {
     match op {
         "stat" => {
             let key = key_arg.ok_or_else(|| invalid("key is required"))?;
-            let stat = client.stat(bucket_ref, &key, None)?;
+            let stat_opts = StatOptions {
+                version_id: get_str(args, "versionId").map(ToOwned::to_owned),
+                request_payer: get_str(args, "requestPayer") == Some("requester"),
+            };
+            let stat = client.stat_opts(bucket_ref, &key, &stat_opts, cancel)?;
             Ok(json!({
                 "key": stat.key,
                 "size": stat.size,
@@ -2188,16 +2837,31 @@ fn dispatch_inner(op: &str, config: &Value, args: &Value) -> S3Result<Value> {
         }
         "exists" => {
             let key = key_arg.ok_or_else(|| invalid("key is required"))?;
-            Ok(json!(client.exists(bucket_ref, &key, None)?))
+            let stat_opts = StatOptions {
+                version_id: get_str(args, "versionId").map(ToOwned::to_owned),
+                request_payer: get_str(args, "requestPayer") == Some("requester"),
+            };
+            Ok(json!(
+                client
+                    .stat_opts(bucket_ref, &key, &stat_opts, cancel)
+                    .map(|_| true)
+                    .or_else(|e| if e.code == S3ErrorCode::NotFound {
+                        Ok(false)
+                    } else {
+                        Err(e)
+                    })?
+            ))
         }
         "getBytes" => {
             let key = key_arg.ok_or_else(|| invalid("key is required"))?;
-            let result = client.get_bytes(
+            let get_opts = get_options_from(args);
+            let result = client.get_bytes_opts(
                 bucket_ref,
                 &key,
                 range,
                 get_u64(args, "maxBytes").and_then(|v| usize::try_from(v).ok()),
-                None,
+                &get_opts,
+                cancel,
             )?;
             Ok(json!({
                 "dataBase64": base64_encode(&result.bytes),
@@ -2205,6 +2869,7 @@ fn dispatch_inner(op: &str, config: &Value, args: &Value) -> S3Result<Value> {
                 "type": result.content_type,
                 "size": result.size,
                 "lastModifiedMs": result.last_modified_ms,
+                "versionId": result.version_id,
             }))
         }
         "putBytes" => {
@@ -2213,41 +2878,51 @@ fn dispatch_inner(op: &str, config: &Value, args: &Value) -> S3Result<Value> {
                 .and_then(base64_decode)
                 .ok_or_else(|| invalid("dataBase64 is required"))?;
             let opts = put_options_from(args);
-            let result = client.put_bytes(bucket_ref, &key, &data, &opts, None)?;
+            let result = client.put_bytes(bucket_ref, &key, &data, &opts, cancel)?;
             Ok(put_result_json(&result))
         }
         "delete" => {
             let key = key_arg.ok_or_else(|| invalid("key is required"))?;
-            client.delete_object(bucket_ref, &key, None)?;
+            client.delete_object_versioned(
+                bucket_ref,
+                &key,
+                get_str(args, "versionId"),
+                get_str(args, "requestPayer") == Some("requester"),
+                cancel,
+            )?;
             Ok(json!(null))
         }
         "deleteMany" => {
-            let keys: Vec<String> = args
+            let entries: Vec<DeleteObjectEntry> = args
                 .get("keys")
                 .and_then(Value::as_array)
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|v| {
-                            v.as_str().map(ToOwned::to_owned).or_else(|| {
-                                v.get("key").and_then(Value::as_str).map(ToOwned::to_owned)
-                            })
+                            if let Some(k) = v.as_str() {
+                                Some(DeleteObjectEntry {
+                                    key: k.to_owned(),
+                                    version_id: None,
+                                })
+                            } else {
+                                Some(DeleteObjectEntry {
+                                    key: v.get("key")?.as_str()?.to_owned(),
+                                    version_id: v
+                                        .get("versionId")
+                                        .and_then(Value::as_str)
+                                        .map(ToOwned::to_owned),
+                                })
+                            }
                         })
                         .collect()
                 })
                 .unwrap_or_default();
-            // Versioned entries are sent sequentially (DeleteObjects XML
-            // here carries keys only, matching the facade contract).
-            let has_versions = args
-                .get("keys")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| arr.iter().any(|v| v.get("versionId").is_some()));
-            let sequential = get_bool(args, "sequentialFallback", false) || has_versions;
-            let result = client.delete_many(
+            let result = client.delete_many_entries(
                 bucket_ref,
-                &keys,
+                &entries,
                 get_bool(args, "quiet", false),
-                sequential,
-                None,
+                get_bool(args, "sequentialFallback", false),
+                cancel,
             )?;
             Ok(json!({
                 "deleted": result.deleted.iter().map(|d| {
@@ -2268,7 +2943,7 @@ fn dispatch_inner(op: &str, config: &Value, args: &Value) -> S3Result<Value> {
                 get_str(args, "continuationToken"),
                 get_u64(args, "maxKeys").and_then(|v| u32::try_from(v).ok()),
                 get_bool(args, "fetchOwner", false),
-                None,
+                cancel,
             )?;
             Ok(json!({
                 "name": result.name,
@@ -2307,6 +2982,7 @@ fn dispatch_inner(op: &str, config: &Value, args: &Value) -> S3Result<Value> {
                 metadata: metadata_pairs(args),
                 storage_class: get_str(args, "storageClass").map(ToOwned::to_owned),
                 acl: get_str(args, "acl").map(ToOwned::to_owned),
+                request_payer: get_str(args, "requestPayer") == Some("requester"),
             };
             let result = client.copy_object(
                 get_str(args, "sourceBucket").or(bucket_ref),
@@ -2315,7 +2991,7 @@ fn dispatch_inner(op: &str, config: &Value, args: &Value) -> S3Result<Value> {
                 bucket_ref,
                 &dest_key,
                 &opts,
-                None,
+                cancel,
             )?;
             Ok(json!({
                 "etag": result.etag,
@@ -2352,7 +3028,7 @@ fn dispatch_inner(op: &str, config: &Value, args: &Value) -> S3Result<Value> {
         "createMultipart" => {
             let key = key_arg.ok_or_else(|| invalid("key is required"))?;
             let opts = put_options_from(args);
-            let upload_id = client.create_multipart(bucket_ref, &key, &opts, None)?;
+            let upload_id = client.create_multipart(bucket_ref, &key, &opts, cancel)?;
             Ok(json!({"uploadId": upload_id}))
         }
         "uploadPart" => {
@@ -2372,7 +3048,7 @@ fn dispatch_inner(op: &str, config: &Value, args: &Value) -> S3Result<Value> {
                 part_number,
                 &data,
                 checksum,
-                None,
+                cancel,
             )?;
             Ok(json!({"etag": etag}))
         }
@@ -2395,8 +3071,20 @@ fn dispatch_inner(op: &str, config: &Value, args: &Value) -> S3Result<Value> {
                         .collect()
                 })
                 .unwrap_or_default();
-            let mut result =
-                client.complete_multipart(bucket_ref, &key, &upload_id, &parts, None)?;
+            let complete_opts = PutOptions {
+                if_match: get_str(args, "ifMatch").map(ToOwned::to_owned),
+                if_none_match: get_str(args, "ifNoneMatch").map(ToOwned::to_owned),
+                request_payer: get_str(args, "requestPayer") == Some("requester"),
+                ..PutOptions::default()
+            };
+            let mut result = client.complete_multipart_opts(
+                bucket_ref,
+                &key,
+                &upload_id,
+                &parts,
+                &complete_opts,
+                cancel,
+            )?;
             result.size = get_u64(args, "size").unwrap_or(0);
             Ok(put_result_json(&result))
         }
@@ -2405,7 +3093,7 @@ fn dispatch_inner(op: &str, config: &Value, args: &Value) -> S3Result<Value> {
             let upload_id = get_str(args, "uploadId")
                 .ok_or_else(|| invalid("uploadId is required"))?
                 .to_owned();
-            client.abort_multipart(bucket_ref, &key, &upload_id, None)?;
+            client.abort_multipart(bucket_ref, &key, &upload_id, cancel)?;
             Ok(json!(null))
         }
         _ => Err(invalid(format!("unknown s3 operation: {op}"))),
@@ -2436,3 +3124,47 @@ const _UNUSED: fn() = || {
     let _ = Ordering::Relaxed;
     let _ = StatusCode::OK;
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_applies_connect_timeout_and_header_cap() {
+        let cfg = S3Config {
+            access_key_id: Some(Zeroizing::new("AK".to_owned())),
+            secret_access_key: Some(Zeroizing::new("SK".to_owned())),
+            connect_timeout: Some(Duration::from_millis(1234)),
+            ..S3Config::default()
+        };
+        let client = S3Client::new(cfg).unwrap();
+        let agent = client.build_agent(Instant::now() + Duration::from_secs(5));
+        let config = agent.config();
+        assert_eq!(config.timeouts().connect, Some(Duration::from_millis(1234)));
+        assert_eq!(
+            config.max_response_header_size(),
+            crate::fetch::MAX_RESPONSE_HEADER_BYTES
+        );
+    }
+
+    #[test]
+    fn embedded_error_detects_root_and_child() {
+        let root = crate::s3::xml::parse_bounded(
+            b"<Error><Code>SlowDown</Code><Message>slow</Message><RequestId>R1</RequestId></Error>",
+        )
+        .unwrap();
+        let err = embedded_error(&root, 200, "bkt", "k").unwrap();
+        assert_eq!(err.code, S3ErrorCode::Service);
+        assert_eq!(err.s3_code.as_deref(), Some("SlowDown"));
+        assert_eq!(err.request_id.as_deref(), Some("R1"));
+        let child = crate::s3::xml::parse_bounded(
+            b"<CopyObjectResult><Error><Code>X</Code><Message>m</Message></Error></CopyObjectResult>",
+        )
+        .unwrap();
+        assert!(embedded_error(&child, 200, "bkt", "k").is_some());
+        let ok =
+            crate::s3::xml::parse_bounded(b"<CopyObjectResult><ETag>e</ETag></CopyObjectResult>")
+                .unwrap();
+        assert!(embedded_error(&ok, 200, "bkt", "k").is_none());
+    }
+}

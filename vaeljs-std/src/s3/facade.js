@@ -46,6 +46,10 @@ function createVaelS3(host) {
     const hostCallAsync = host.callAsync;
     const hostEnvGet = host.envGet;
     const hostIsProxy = host.isProxy;
+    const hostCancelOp = host.cancelOp;
+    const hostStreamOpen = host.streamOpen;
+    const hostStreamRead = host.streamRead;
+    const hostStreamClose = host.streamClose;
 
     const DEFAULT_PART_SIZE = 8388608;
     const DEFAULT_THRESHOLD = 8388608;
@@ -148,6 +152,42 @@ function createVaelS3(host) {
         if (signal.aborted === true) {
             throw new S3Error("VAEL_S3_ABORTED", "operation aborted via AbortSignal");
         }
+    }
+
+    // Attaches the caller's AbortSignal non-enumerably so JSON args stay
+    // clean; callAsync/callSync read it to wire a real native cancel token.
+    function attachSignal(args, opts) {
+        if (opts && opts.signal !== undefined) {
+            defineOwn(args, "__signal", opts.signal, false, true);
+        }
+        return args;
+    }
+
+    function checkNoControl(value, label) {
+        if (value === undefined) return undefined;
+        for (let i = 0; i < value.length; i++) {
+            const c = value.charCodeAt(i);
+            if (c < 0x20 || c === 0x7f) {
+                throw new S3Error("VAEL_S3_INVALID_OPTION", label + " must not contain control characters (CR/LF/NUL)");
+            }
+        }
+        return value;
+    }
+
+    function checkVersionId(value, label) {
+        if (value === undefined) return undefined;
+        if (value.length === 0) throw new S3Error("VAEL_S3_INVALID_OPTION", label + " must not be empty");
+        return checkNoControl(value, label);
+    }
+
+    function checkBucketName(value) {
+        if (typeof value !== "string" || value.length === 0 || value.length > 63) {
+            throw new S3Error("VAEL_S3_INVALID_OPTION", "bucket must be between 1 and 63 characters");
+        }
+        if (value.includes("..") || /[/\\@?#:\s\u0000-\u001f\u007f_]/.test(value)) {
+            throw new S3Error("VAEL_S3_INVALID_OPTION", "bucket name is invalid");
+        }
+        return value;
     }
 
     const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -253,17 +293,143 @@ function createVaelS3(host) {
         );
     }
 
+    let cancelCounter = 0;
+    const CRED_REFRESH_SKEW_MS = 30000;
+
+    function isThenable(v) {
+        return v !== null && (typeof v === "object" || typeof v === "function") && typeof v.then === "function";
+    }
+
+    function credsExpiresMs(value) {
+        if (value === undefined || value === null) return 0;
+        if (typeof value === "number") return value;
+        if (value instanceof Date) return value.getTime();
+        if (typeof value === "string") {
+            const n = Date.parse(value);
+            return Number.isNaN(n) ? 0 : n;
+        }
+        return 0;
+    }
+
+    function normalizeCreds(value) {
+        if (!value || typeof value !== "object" || arrayIsArray(value)) {
+            throw new makeTypeError("credentials provider must return an object");
+        }
+        const c = readOptions(value, "credentials");
+        const out = objectCreate(null);
+        const ak = c.accessKeyId !== undefined ? c.accessKeyId : c.accessKey;
+        const sk = c.secretAccessKey !== undefined ? c.secretAccessKey : c.secretKey;
+        const vak = secretString(ak, "accessKeyId");
+        if (vak !== undefined) out.accessKeyId = vak;
+        const vsk = secretString(sk, "secretAccessKey");
+        if (vsk !== undefined) out.secretAccessKey = vsk;
+        const vst = secretString(c.sessionToken, "sessionToken");
+        if (vst !== undefined) out.sessionToken = vst;
+        out.__expiresAt = credsExpiresMs(c.expiresAt);
+        return out;
+    }
+
+    function mergedConfig(clientRec, creds) {
+        const base = clientRec.config;
+        if (!creds) return base;
+        const out = objectCreate(null);
+        for (const k of objectKeys(base)) out[k] = base[k];
+        if (creds.accessKeyId !== undefined) out.accessKeyId = creds.accessKeyId;
+        if (creds.secretAccessKey !== undefined) out.secretAccessKey = creds.secretAccessKey;
+        if (creds.sessionToken !== undefined) out.sessionToken = creds.sessionToken;
+        return out;
+    }
+
+    function credsCacheValid(clientRec) {
+        return clientRec.credsCache !== null && clientRec.credsExpiresAt > 0 &&
+            dateNow() < clientRec.credsExpiresAt - CRED_REFRESH_SKEW_MS;
+    }
+
+    function resolveCredsSync(clientRec) {
+        const provider = clientRec.credsProvider;
+        if (provider === undefined) return clientRec.config;
+        if (credsCacheValid(clientRec)) return mergedConfig(clientRec, clientRec.credsCache);
+        const value = provider();
+        if (isThenable(value)) {
+            throw new S3Error("VAEL_S3_INVALID_OPTION", "credentials provider returned a Promise in a synchronous operation; use the async method");
+        }
+        const creds = normalizeCreds(value);
+        clientRec.credsCache = creds;
+        clientRec.credsExpiresAt = creds.__expiresAt;
+        return mergedConfig(clientRec, creds);
+    }
+
+    function resolveCredsAsync(clientRec) {
+        const provider = clientRec.credsProvider;
+        if (provider === undefined) return makePromise.resolve(clientRec.config);
+        if (credsCacheValid(clientRec)) return makePromise.resolve(mergedConfig(clientRec, clientRec.credsCache));
+        let value;
+        try { value = provider(); } catch (e) { return makePromise.reject(e); }
+        const done = (v) => {
+            const creds = normalizeCreds(v);
+            clientRec.credsCache = creds;
+            clientRec.credsExpiresAt = creds.__expiresAt;
+            return mergedConfig(clientRec, creds);
+        };
+        if (isThenable(value)) return makePromise.resolve(value).then(done);
+        return makePromise.resolve(done(value));
+    }
+
+    function argsForHost(args, cancelId) {
+        const out = objectCreate(null);
+        for (const k of objectKeys(args)) out[k] = args[k];
+        if (cancelId !== undefined) out.__cancelId = cancelId;
+        return out;
+    }
+
     function callSync(clientRec, op, args) {
-        return unwrap(hostCallSync(op, jsonStringify(clientRec.config), jsonStringify(args)));
+        const config = resolveCredsSync(clientRec);
+        const signal = args.__signal;
+        let cancelId;
+        if (signal !== undefined && signal !== null) {
+            if (signal.aborted === true) throw new S3Error("VAEL_S3_ABORTED", "operation aborted via AbortSignal");
+            cancelCounter += 1;
+            cancelId = "vael-s3-" + cancelCounter;
+        }
+        return unwrap(hostCallSync(op, jsonStringify(config), jsonStringify(argsForHost(args, cancelId))));
     }
     function callAsync(clientRec, op, args) {
-        let promise;
-        try {
-            promise = hostCallAsync(op, jsonStringify(clientRec.config), jsonStringify(args));
-        } catch (e) {
-            return makePromise.reject(e);
-        }
-        return makePromise.resolve(promise).then((text) => unwrap(text));
+        const signal = args.__signal;
+        return resolveCredsAsync(clientRec).then((config) => {
+            let cancelId;
+            let onAbort = null;
+            if (signal !== undefined && signal !== null && typeof signal.addEventListener === "function") {
+                if (signal.aborted === true) {
+                    throw new S3Error("VAEL_S3_ABORTED", "operation aborted via AbortSignal");
+                }
+                cancelCounter += 1;
+                cancelId = "vael-s3-" + cancelCounter;
+                onAbort = () => {
+                    if (hostCancelOp) {
+                        try { hostCancelOp(cancelId); } catch (e) { /* token registry may be gone */ }
+                    }
+                };
+                try { signal.addEventListener("abort", onAbort, { once: true }); } catch (e) { onAbort = null; }
+            } else if (signal !== undefined && signal !== null && signal.aborted === true) {
+                throw new S3Error("VAEL_S3_ABORTED", "operation aborted via AbortSignal");
+            }
+            const cleanup = () => {
+                if (onAbort && signal && typeof signal.removeEventListener === "function") {
+                    try { signal.removeEventListener("abort", onAbort); } catch (e) { /* ignore */ }
+                }
+            };
+            let promise;
+            try {
+                promise = hostCallAsync(op, jsonStringify(config), jsonStringify(argsForHost(args, cancelId)));
+            } catch (e) {
+                cleanup();
+                throw e;
+            }
+            return makePromise.resolve(promise).then(
+                (text) => { cleanup(); return unwrap(text); },
+                (e) => { cleanup(); throw e; },
+            );
+        });
     }
 
     function metadataRecord(pairs) {
@@ -350,7 +516,7 @@ function createVaelS3(host) {
 
     const CLIENT_OPTION_KEYS = ["bucket", "endpoint", "region", "accessKeyId", "secretAccessKey", "sessionToken", "credentials", "anonymous", "addressingStyle", "virtualHostedStyle", "forcePathStyle", "requestPayer", "checksumPolicy", "checksumAlgorithm", "unsignedPayload", "allowInsecureHttp", "allowPrivateIps", "timeoutMs", "connectTimeoutMs", "maxReadBytes", "partSize", "multipartThreshold", "queueSize", "retry"];
     const CALL_KEYS = ["bucket", "signal", "requestPayer", "versionId"];
-    const READ_KEYS = CALL_KEYS.concat(["maxBytes", "ifMatch", "ifNoneMatch"]);
+    const READ_KEYS = CALL_KEYS.concat(["maxBytes", "ifMatch", "ifNoneMatch", "ifModifiedSince", "ifUnmodifiedSince"]);
     const WRITE_KEYS = CALL_KEYS.concat(["type", "contentDisposition", "contentEncoding", "cacheControl", "acl", "storageClass", "metadata", "ifMatch", "ifNoneMatch", "partSize", "queueSize", "multipartThreshold", "checksumAlgorithm"]);
 
     function secretString(value, label) {
@@ -377,6 +543,9 @@ function createVaelS3(host) {
             const desc = getOpts(value, k);
             if (!desc || !("value" in desc)) throw new makeTypeError(label + ".metadata." + k + " must be a data property");
             if (typeof desc.value !== "string") throw new makeTypeError(label + ".metadata." + k + " must be a string");
+            checkNoControl(k, label + ".metadata name");
+            if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(k)) throw new S3Error("VAEL_S3_INVALID_OPTION", label + ".metadata name is invalid");
+            checkNoControl(desc.value, label + ".metadata." + k);
             out[k] = desc.value;
         }
         return out;
@@ -392,23 +561,23 @@ function createVaelS3(host) {
     function buildWriteArgs(opts) {
         const args = objectCreate(null);
         const type = optString(opts, "type", "options");
-        if (type !== undefined) args.type = type;
+        if (type !== undefined) { checkNoControl(type, "options.type"); args.type = type; }
         const cd = optString(opts, "contentDisposition", "options");
-        if (cd !== undefined) args.contentDisposition = cd;
+        if (cd !== undefined) { checkNoControl(cd, "options.contentDisposition"); args.contentDisposition = cd; }
         const ce = optString(opts, "contentEncoding", "options");
-        if (ce !== undefined) args.contentEncoding = ce;
+        if (ce !== undefined) { checkNoControl(ce, "options.contentEncoding"); args.contentEncoding = ce; }
         const cc = optString(opts, "cacheControl", "options");
-        if (cc !== undefined) args.cacheControl = cc;
+        if (cc !== undefined) { checkNoControl(cc, "options.cacheControl"); args.cacheControl = cc; }
         const acl = optString(opts, "acl", "options");
-        if (acl !== undefined) args.acl = acl;
+        if (acl !== undefined) { checkNoControl(acl, "options.acl"); args.acl = acl; }
         const sc = optString(opts, "storageClass", "options");
-        if (sc !== undefined) args.storageClass = sc;
+        if (sc !== undefined) { checkNoControl(sc, "options.storageClass"); args.storageClass = sc; }
         const meta = validateMetadata(opts.metadata, "options");
         if (meta !== undefined) args.metadata = meta;
         const im = optString(opts, "ifMatch", "options");
-        if (im !== undefined) args.ifMatch = im;
+        if (im !== undefined) { checkNoControl(im, "options.ifMatch"); args.ifMatch = im; }
         const inm = optString(opts, "ifNoneMatch", "options");
-        if (inm !== undefined) args.ifNoneMatch = inm;
+        if (inm !== undefined) { checkNoControl(inm, "options.ifNoneMatch"); args.ifNoneMatch = inm; }
         const ps = optInt(opts, "partSize", "options", 1024, 536870912);
         if (ps !== undefined) args.partSize = ps;
         const mt = optInt(opts, "multipartThreshold", "options", 1, 5368709120);
@@ -420,13 +589,18 @@ function createVaelS3(host) {
         }
         const qs = optInt(opts, "queueSize", "options", 1, 16);
         if (qs !== undefined) args.queueSize = qs;
-        return args;
+        const rp = optString(opts, "requestPayer", "options");
+        if (rp !== undefined) {
+            if (rp !== "requester") throw new makeRangeError("requestPayer must be \"requester\"");
+            args.requestPayer = rp;
+        }
+        return attachSignal(args, opts);
     }
 
     function bucketOf(rec, opts) {
         const b = (opts && opts.bucket !== undefined ? optString(opts, "bucket", "options") : undefined) || rec.config.bucket;
         if (b === undefined) throw new S3Error("VAEL_S3_INVALID_OPTION", "bucket is required (client option or per-call option)");
-        return b;
+        return checkBucketName(b);
     }
 
     function clientConfigFromOptions(rawOpts) {
@@ -458,7 +632,10 @@ function createVaelS3(host) {
                 const cst = secretString(c.sessionToken, "sessionToken");
                 if (cst !== undefined) config.sessionToken = cst;
             } else if (typeof creds === "function") {
-                throw new S3Error("VAEL_S3_INVALID_OPTION", "dynamic credentials() callback is not supported by this build; pass static credentials or SecretValue");
+                // Refreshing provider: () => S3Credentials | Promise<S3Credentials>,
+                // optionally with expiresAt (epoch ms / Date / ISO string).
+                // Stored non-enumerably; resolved per call below.
+                defineOwn(config, "__credsProvider", creds, false, true);
             } else {
                 throw new makeTypeError("credentials must be an object");
             }
@@ -476,6 +653,7 @@ function createVaelS3(host) {
         if (fps !== undefined) config.forcePathStyle = fps;
         const rp = optString(opts, "requestPayer", "options");
         if (rp !== undefined && rp !== "requester") throw new makeRangeError("requestPayer must be \"requester\"");
+        if (rp !== undefined) config.requestPayer = rp;
         const cp = optString(opts, "checksumPolicy", "options");
         if (cp !== undefined) {
             if (cp !== "when-required" && cp !== "always") throw new makeRangeError("checksumPolicy must be when-required or always");
@@ -494,6 +672,8 @@ function createVaelS3(host) {
         if (priv !== undefined) config.allowPrivateIps = priv;
         const tms = optInt(opts, "timeoutMs", "options", 1, 600000);
         if (tms !== undefined) config.timeoutMs = tms;
+        const ctms = optInt(opts, "connectTimeoutMs", "options", 1, 600000);
+        if (ctms !== undefined) config.connectTimeoutMs = ctms;
         const mr = optInt(opts, "maxReadBytes", "options", 1, 536870912);
         if (mr !== undefined) config.maxReadBytes = mr;
         const ps = optInt(opts, "partSize", "options", 1024, 536870912);
@@ -508,7 +688,15 @@ function createVaelS3(host) {
     }
 
     function makeClientRecord(config) {
-        const rec = { token: CLIENT_TOKEN, config, closed: false };
+        const providerDesc = getOpts(config, "__credsProvider");
+        const rec = {
+            token: CLIENT_TOKEN,
+            config,
+            credsProvider: providerDesc && "value" in providerDesc ? providerDesc.value : undefined,
+            credsCache: null,
+            credsExpiresAt: 0,
+            closed: false,
+        };
         return rec;
     }
 
@@ -657,6 +845,7 @@ function createVaelS3(host) {
                 if (token !== undefined) args.continuationToken = token;
                 if (opts.maxKeys !== undefined) args.maxKeys = opts.maxKeys;
                 if (opts.fetchOwner !== undefined) args.fetchOwner = opts.fetchOwner;
+                attachSignal(args, opts);
                 const page = listFromValue(await callAsync(this.#rec(), "list", args));
                 for (const item of page.contents) {
                     if (yielded >= maxObjects) return;
@@ -698,7 +887,7 @@ function createVaelS3(host) {
             if (typeof item === "string") normalized.push(item);
             else if (isPlainObject(item) && typeof item.key === "string") {
                 const o = objectCreate(null); o.key = item.key;
-                if (item.versionId !== undefined) o.versionId = item.versionId;
+                if (item.versionId !== undefined) o.versionId = checkVersionId(item.versionId, "deleteMany versionId");
                 normalized.push(freeze(o));
             } else throw new makeTypeError("deleteMany keys must be strings or {key, versionId} objects");
         }
@@ -709,6 +898,9 @@ function createVaelS3(host) {
         args.keys = normalized;
         if (opts.quiet !== undefined) args.quiet = optBool(opts, "quiet", "options");
         if (opts.sequentialFallback !== undefined) args.sequentialFallback = optBool(opts, "sequentialFallback", "options");
+        const rp = optString(opts, "requestPayer", "options");
+        if (rp !== undefined) { if (rp !== "requester") throw new makeRangeError("requestPayer must be \"requester\""); args.requestPayer = rp; }
+        attachSignal(args, opts);
         const run = (isSync) => isSync ? callSync(rec, "deleteMany", args) : callAsync(rec, "deleteMany", args);
         const finish = (v) => freeze({
             deleted: freeze((v.deleted || []).map((d) => freeze(d))),
@@ -740,8 +932,12 @@ function createVaelS3(host) {
         const meta = validateMetadata(opts.metadata, "options");
         if (meta !== undefined) args.metadata = meta;
         const t = optString(opts, "type", "options"); if (t !== undefined) args.type = t;
-        const sc = optString(opts, "storageClass", "options"); if (sc !== undefined) args.storageClass = sc;
-        const acl = optString(opts, "acl", "options"); if (acl !== undefined) args.acl = acl;
+        const sc = optString(opts, "storageClass", "options"); if (sc !== undefined) { checkNoControl(sc, "options.storageClass"); args.storageClass = sc; }
+        const acl = optString(opts, "acl", "options"); if (acl !== undefined) { checkNoControl(acl, "options.acl"); args.acl = acl; }
+        if (args.sourceVersionId !== undefined) args.sourceVersionId = checkVersionId(args.sourceVersionId, "sourceVersionId");
+        const rp = optString(opts, "requestPayer", "options");
+        if (rp !== undefined) { if (rp !== "requester") throw new makeRangeError("requestPayer must be \"requester\""); args.requestPayer = rp; }
+        attachSignal(args, opts);
         const run = sync ? callSync(rec, "copyObject", args) : callAsync(rec, "copyObject", args);
         const finish = (v) => {
             const out = objectCreate(null);
@@ -765,6 +961,9 @@ function createVaelS3(host) {
         const token = optString(opts, "continuationToken", "options"); if (token !== undefined) args.continuationToken = token;
         const maxKeys = optInt(opts, "maxKeys", "options", 1, 1000); if (maxKeys !== undefined) args.maxKeys = maxKeys;
         const fo = optBool(opts, "fetchOwner", "options"); if (fo !== undefined) args.fetchOwner = fo;
+        const rp = optString(opts, "requestPayer", "options");
+        if (rp !== undefined) { if (rp !== "requester") throw new makeRangeError("requestPayer must be \"requester\""); args.requestPayer = rp; }
+        attachSignal(args, opts);
         if (sync) return listFromValue(callSync(rec, "list", args));
         return makePromise.resolve(callAsync(rec, "list", args)).then(listFromValue);
     }
@@ -800,22 +999,33 @@ function createVaelS3(host) {
 
         slice(start, end, options) {
             const rec = fileRec(this);
-            let s = 0;
-            let e;
+            let sRel = 0;
+            let eRel;
             if (start !== undefined) {
                 if (typeof start !== "number" || !numberIsSafeInteger(start) || start < 0) throw new makeRangeError("slice start must be a non-negative safe integer");
-                s = start;
+                sRel = start;
             }
             if (end !== undefined) {
                 if (typeof end !== "number" || !numberIsSafeInteger(end) || end < 0) throw new makeRangeError("slice end must be a non-negative safe integer");
-                e = end;
+                eRel = end;
             }
-            if (e !== undefined && e < s) throw new makeRangeError("slice end must be >= slice start");
+            if (eRel !== undefined && eRel < sRel) throw new makeRangeError("slice end must be >= slice start");
+            // Compose with the parent range and clamp to it:
+            // file.slice(100,200).slice(10,20) -> absolute 110..120.
+            const parentStart = rec.range ? rec.range.start : 0;
+            const parentEnd = rec.range ? rec.range.end : undefined;
+            let absStart = parentStart + sRel;
+            let absEnd;
+            if (eRel !== undefined) absEnd = parentStart + eRel;
+            else absEnd = parentEnd;
+            if (parentEnd !== undefined && (absEnd === undefined || absEnd > parentEnd)) absEnd = parentEnd;
+            if (parentEnd !== undefined && absStart > parentEnd) absStart = parentEnd;
+            if (absEnd !== undefined && absEnd < absStart) absEnd = absStart;
             const child = new S3File(FILE_CTOR);
             weakMapSet(FILES, child, {
                 token: FILE_TOKEN, rec: rec.rec, client: rec.client, key: rec.key,
                 bucket: rec.bucket, type: rec.type,
-                range: { start: s, end: e },
+                range: { start: absStart, end: absEnd },
             });
             return child;
         }
@@ -831,16 +1041,36 @@ function createVaelS3(host) {
             }
             const maxBytes = optInt(opts, "maxBytes", "options", 1, 536870912);
             if (maxBytes !== undefined) args.maxBytes = maxBytes;
-            const im = optString(opts, "ifMatch", "options"); if (im !== undefined) args.ifMatch = im;
-            const inm = optString(opts, "ifNoneMatch", "options"); if (inm !== undefined) args.ifNoneMatch = inm;
-            return args;
+            const im = optString(opts, "ifMatch", "options"); if (im !== undefined) { checkNoControl(im, "options.ifMatch"); args.ifMatch = im; }
+            const inm = optString(opts, "ifNoneMatch", "options"); if (inm !== undefined) { checkNoControl(inm, "options.ifNoneMatch"); args.ifNoneMatch = inm; }
+            const ims = optString(opts, "ifModifiedSince", "options"); if (ims !== undefined) { checkNoControl(ims, "options.ifModifiedSince"); args.ifModifiedSince = ims; }
+            const ius = optString(opts, "ifUnmodifiedSince", "options"); if (ius !== undefined) { checkNoControl(ius, "options.ifUnmodifiedSince"); args.ifUnmodifiedSince = ius; }
+            const vid = checkVersionId(optString(opts, "versionId", "options"), "options.versionId");
+            if (vid !== undefined) args.versionId = vid;
+            const rp = optString(opts, "requestPayer", "options");
+            if (rp !== undefined) {
+                if (rp !== "requester") throw new makeRangeError("requestPayer must be \"requester\"");
+                args.requestPayer = rp;
+            }
+            return attachSignal(args, opts);
         }
         #callArgs(opts) {
             const rec = fileRec(this);
             const args = objectCreate(null);
             args.bucket = bucketOf(rec.rec, opts.bucket !== undefined ? { bucket: opts.bucket } : (rec.bucket !== undefined ? { bucket: rec.bucket } : undefined));
             args.key = rec.key;
-            return args;
+            const vid = checkVersionId(optString(opts, "versionId", "options"), "options.versionId");
+            if (vid !== undefined) args.versionId = vid;
+            const rp = optString(opts, "requestPayer", "options");
+            if (rp !== undefined) {
+                if (rp !== "requester") throw new makeRangeError("requestPayer must be \"requester\"");
+                args.requestPayer = rp;
+            }
+            return attachSignal(args, opts);
+        }
+        #isEmptyRange() {
+            const rec = fileRec(this);
+            return !!(rec.range && rec.range.end !== undefined && rec.range.end <= rec.range.start);
         }
 
         stat(options) {
@@ -861,10 +1091,12 @@ function createVaelS3(host) {
         }
         bytes(options) {
             const opts = normalizeCallOptions(options, READ_KEYS, "read options");
+            if (this.#isEmptyRange()) return makePromise.resolve(new uint8(0));
             return makePromise.resolve(callAsync(fileRec(this).rec, "getBytes", this.#readArgs(opts))).then((v) => base64ToBytes(v.dataBase64));
         }
         bytesSync(options) {
             const opts = normalizeCallOptions(options, READ_KEYS, "read options");
+            if (this.#isEmptyRange()) return new uint8(0);
             return base64ToBytes(callSync(fileRec(this).rec, "getBytes", this.#readArgs(opts)).dataBase64);
         }
         text(options) {
@@ -893,21 +1125,117 @@ function createVaelS3(host) {
         stream(options) {
             const rec = fileRec(this);
             const opts = normalizeCallOptions(options, READ_KEYS, "stream options");
+            if (!readableStreamCtor) throw new S3Error("VAEL_S3_INVALID_OPTION", "ReadableStream is not available in this runtime");
+            if (this.#isEmptyRange()) {
+                return new readableStreamCtor({
+                    pull(controller) { controller.close(); },
+                    cancel() {},
+                });
+            }
             const args = this.#readArgs(opts);
             const clientRec = rec.rec;
-            if (!readableStreamCtor) throw new S3Error("VAEL_S3_INVALID_OPTION", "ReadableStream is not available in this runtime");
-            let started = false;
+            const signal = opts.signal;
+            let handleId = null;
+            let opened = false;
+            let finished = false;
+            let cancelRequested = false;
+            const closeHandle = () => {
+                if (handleId !== null && hostStreamClose) {
+                    const h = handleId;
+                    handleId = null;
+                    try { hostStreamClose(h); } catch (e) { /* already gone */ }
+                }
+            };
+            const onAbort = () => {
+                cancelRequested = true;
+                closeHandle();
+            };
+            if (signal && typeof signal.addEventListener === "function") {
+                try { signal.addEventListener("abort", onAbort, { once: true }); } catch (e) { /* ignore */ }
+            }
+            const detach = () => {
+                if (signal && typeof signal.removeEventListener === "function") {
+                    try { signal.removeEventListener("abort", onAbort); } catch (e) { /* ignore */ }
+                }
+            };
+            const openStream = () => {
+                // Resolve (possibly refreshing) credentials, then ask the
+                // host for a native reader handle. The object body is
+                // never buffered whole and is not under maxReadBytes.
+                return resolveCredsAsync(clientRec).then((config) => {
+                    const hostArgs = argsForHost(args, undefined);
+                    if (signal !== undefined && signal !== null) {
+                        cancelCounter += 1;
+                        hostArgs.__cancelId = "vael-s3-" + cancelCounter;
+                    }
+                    return makePromise.resolve(hostStreamOpen(jsonStringify(config), jsonStringify(hostArgs)))
+                        .then((text) => unwrap(text));
+                });
+            };
             return new readableStreamCtor({
                 pull(controller) {
-                    if (started) { controller.close(); return; }
-                    started = true;
-                    return callAsync(clientRec, "getBytes", args).then((v) => {
-                        const bytes = base64ToBytes(v.dataBase64);
-                        if (bytes.length > 0) controller.enqueue(bytes);
-                        controller.close();
-                    }, (err) => controller.error(err));
+                    if (cancelRequested || finished) { controller.close(); return undefined; }
+                    const step = () => {
+                        if (cancelRequested) {
+                            finished = true;
+                            detach();
+                            controller.error(new S3Error("VAEL_S3_ABORTED", "operation aborted via AbortSignal"));
+                            return undefined;
+                        }
+                        if (!opened) {
+                            opened = true;
+                            return openStream().then((v) => {
+                                handleId = v.handle;
+                                if (cancelRequested) {
+                                    closeHandle();
+                                    finished = true;
+                                    detach();
+                                    controller.error(new S3Error("VAEL_S3_ABORTED", "operation aborted via AbortSignal"));
+                                    return undefined;
+                                }
+                                return step();
+                            }, (err) => {
+                                finished = true;
+                                detach();
+                                controller.error(err);
+                            });
+                        }
+                        return makePromise.resolve(hostStreamRead(handleId, 262144))
+                            .then((text) => unwrap(text))
+                            .then((v) => {
+                                if (cancelRequested) {
+                                    closeHandle();
+                                    finished = true;
+                                    detach();
+                                    controller.error(new S3Error("VAEL_S3_ABORTED", "operation aborted via AbortSignal"));
+                                    return undefined;
+                                }
+                                if (v.done) {
+                                    finished = true;
+                                    closeHandle();
+                                    detach();
+                                    controller.close();
+                                    return undefined;
+                                }
+                                const bytes = base64ToBytes(v.dataBase64);
+                                if (bytes.length > 0) controller.enqueue(bytes);
+                                return undefined;
+                            }, (err) => {
+                                finished = true;
+                                closeHandle();
+                                detach();
+                                controller.error(err);
+                            });
+                    };
+                    return step();
                 },
-                cancel() { started = true; },
+                cancel() {
+                    // Drop the native reader immediately.
+                    cancelRequested = true;
+                    finished = true;
+                    detach();
+                    closeHandle();
+                },
             });
         }
 
@@ -979,8 +1307,8 @@ function createVaelS3(host) {
             const meta = validateMetadata(opts.metadata, "options");
             if (meta !== undefined) args.metadata = meta;
             const t = optString(opts, "type", "options"); if (t !== undefined) args.type = t;
-            const sc = optString(opts, "storageClass", "options"); if (sc !== undefined) args.storageClass = sc;
-            const acl = optString(opts, "acl", "options"); if (acl !== undefined) args.acl = acl;
+            const sc = optString(opts, "storageClass", "options"); if (sc !== undefined) { checkNoControl(sc, "options.storageClass"); args.storageClass = sc; }
+            const acl = optString(opts, "acl", "options"); if (acl !== undefined) { checkNoControl(acl, "options.acl"); args.acl = acl; }
             const finish = (v) => {
                 const out = objectCreate(null);
                 out.etag = v.etag;
@@ -1004,7 +1332,7 @@ function createVaelS3(host) {
             const t = optString(opts, "type", "options"); if (t !== undefined) args.type = t;
             const cd = optString(opts, "contentDisposition", "options");
             if (cd !== undefined) args.responseContentDisposition = cd;
-            const acl = optString(opts, "acl", "options"); if (acl !== undefined) args.acl = acl;
+            const acl = optString(opts, "acl", "options"); if (acl !== undefined) { checkNoControl(acl, "options.acl"); args.acl = acl; }
             const rct = optString(opts, "responseContentType", "options"); if (rct !== undefined) args.responseContentType = rct;
             const rcd = optString(opts, "responseContentDisposition", "options"); if (rcd !== undefined) args.responseContentDisposition = rcd;
             const vid = optString(opts, "versionId", "options"); if (vid !== undefined) args.versionId = vid;
@@ -1062,6 +1390,7 @@ function createVaelS3(host) {
         args.key = rec.key;
         const writeArgs = buildWriteArgs(rec.opts);
         for (const k of objectKeys(writeArgs)) args[k] = writeArgs[k];
+        attachSignal(args, rec.opts);
         if (rec.uploadId === undefined) {
             const created = sync ? callSync(rec.rec, "createMultipart", args) : null;
             if (sync) {
@@ -1091,6 +1420,7 @@ function createVaelS3(host) {
         args.partNumber = rec.parts.length + 1;
         args.dataBase64 = bytesToBase64(bytes);
         if (rec.opts.checksumAlgorithm !== undefined) args.checksumAlgorithm = rec.opts.checksumAlgorithm;
+        attachSignal(args, rec.opts);
         const done = (v) => { rec.parts.push(freeze({ partNumber: args.partNumber, etag: v.etag })); };
         if (sync) { done(callSync(rec.rec, "uploadPart", args)); return undefined; }
         return callAsync(rec.rec, "uploadPart", args).then(done);
@@ -1169,6 +1499,19 @@ function createVaelS3(host) {
         return step();
     }
 
+    function writerEnqueue(rec, task) {
+        const result = rec.queue.then(task, task);
+        rec.queue = result.then(() => undefined, () => undefined);
+        return result;
+    }
+
+    function writerGuarded(rec, result) {
+        return makePromise.resolve(result).then((v) => v, (err) => {
+            // Best-effort abort cleanup; never mask the original error.
+            return writerAbortInternal(rec).then(() => { throw err; }, () => { throw err; });
+        });
+    }
+
     class S3MultipartWriter {
         constructor(token) {
             if (token !== WRITER_CTOR) throw new makeTypeError("S3MultipartWriter is constructed via S3File.writer()");
@@ -1185,28 +1528,23 @@ function createVaelS3(host) {
             rec.bytesWritten += bytes.length;
             rec.buffer.push(bytes);
             rec.bufferedBytes += bytes.length;
-            const drained = writerDrain(rec, false, false);
-            const result = makePromise.resolve(drained).then(() => undefined, (err) => {
-                // Best-effort abort cleanup on failure.
-                return writerAbortInternal(rec).then(() => { throw err; }, () => { throw err; });
-            });
-            rec.queue = rec.queue.then(() => result, () => result);
-            return result;
+            // Flush parts incrementally as buffered bytes reach partSize,
+            // serialized on the writer queue (never whole-upload buffering).
+            const result = writerEnqueue(rec, () => writerDrain(rec, false, false));
+            return writerGuarded(rec, result).then(() => undefined);
         }
         flush() {
             const rec = writerRec(this);
             writerAssertOpen(rec);
             if (rec.bufferedBytes === 0) return makePromise.resolve();
-            const result = makePromise.resolve(writerDrain(rec, false, true)).then(() => undefined, (err) => {
-                return writerAbortInternal(rec).then(() => { throw err; }, () => { throw err; });
-            });
-            rec.queue = rec.queue.then(() => result, () => result);
-            return result;
+            const result = writerEnqueue(rec, () => writerDrain(rec, false, true));
+            return writerGuarded(rec, result).then(() => undefined);
         }
         end() {
             const rec = writerRec(this);
             writerAssertOpen(rec);
             const finish = () => {
+                writerAssertOpen(rec);
                 if (rec.uploadId === undefined && rec.parts.length === 0) {
                     // Single PUT through the buffered bytes.
                     const bytes = new uint8(rec.bufferedBytes);
@@ -1214,30 +1552,38 @@ function createVaelS3(host) {
                     for (const piece of rec.buffer) { bytes.set(piece, offset); offset += piece.length; }
                     rec.buffer = [];
                     rec.bufferedBytes = 0;
-                    rec.ended = true;
                     const args = buildWriteArgs(rec.opts);
                     args.bucket = rec.bucket;
                     args.key = rec.key;
                     args.dataBase64 = bytesToBase64(bytes);
-                    return callAsync(rec.rec, "putBytes", args).then((v) => writeResultFromValue(v, rec.key, rec.bucket));
+                    return callAsync(rec.rec, "putBytes", args).then((v) => {
+                        rec.ended = true;
+                        return writeResultFromValue(v, rec.key, rec.bucket);
+                    });
                 }
                 return makePromise.resolve(writerDrain(rec, false, true)).then(() => {
-                    rec.ended = true;
                     const args = objectCreate(null);
                     args.bucket = rec.bucket;
                     args.key = rec.key;
                     args.uploadId = rec.uploadId;
                     args.parts = rec.parts;
                     args.size = rec.bytesWritten;
-                    return callAsync(rec.rec, "completeMultipart", args).then((v) => writeResultFromValue(v, rec.key, rec.bucket));
+                    // Forward write preconditions to completion so a
+                    // conditional multipart write stays conditional.
+                    if (rec.opts.ifMatch !== undefined) args.ifMatch = rec.opts.ifMatch;
+                    if (rec.opts.ifNoneMatch !== undefined) args.ifNoneMatch = rec.opts.ifNoneMatch;
+                    if (rec.opts.requestPayer !== undefined) args.requestPayer = rec.opts.requestPayer;
+                    attachSignal(args, rec.opts);
+                    return callAsync(rec.rec, "completeMultipart", args).then((v) => {
+                        // Only now (completion succeeded) is the writer ended;
+                        // until here it remains abortable so failures clean up.
+                        rec.ended = true;
+                        return writeResultFromValue(v, rec.key, rec.bucket);
+                    });
                 });
             };
-            const result = makePromise.resolve(rec.queue).then(finish, finish);
-            const guarded = makePromise.resolve(result).then((v) => v, (err) => {
-                return writerAbortInternal(rec).then(() => { throw err; }, () => { throw err; });
-            });
-            rec.queue = rec.queue.then(() => guarded, () => guarded);
-            return guarded;
+            const result = writerEnqueue(rec, finish);
+            return writerGuarded(rec, result);
         }
         abort() {
             const rec = writerRec(this);

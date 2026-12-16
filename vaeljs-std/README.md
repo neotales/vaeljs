@@ -123,13 +123,15 @@ fn run_remote_command(
 }
 ```
 
+**S3 object storage (`s3` feature).** A synchronous, engine-neutral S3 client core in `vaeljs_std::s3` (pure SigV4 over `ureq`, shared `vael:fetch` SSRF guard, strict bucket/header/version validation, bounded XML with strict escaping, HTTP-200 embedded-error detection, conditional multipart writes evaluated at completion, and best-effort `AbortMultipartUpload` cleanup on every failure path). Both runtimes expose it as `vael:s3` with async forms, `*Sync` counterparts, a native-handle incremental `stream()`, a part-flushing multipart `writer()`, and sync/async credential providers. `S3Client.fromEnv()` reads exclusively from the runtime's configured env store.
+
 ## Scope
 
 `vaeljs-std` consolidates the pure, synchronous Rust backends for `vael:*` built-in modules shared by the V8 runtime (`vaeljs-core`) and the QuickJS runtime (`vaeljs-lite-core`):
 
 * **Zero engine or async runtime dependencies:** Carries zero JavaScript engine crates (`v8`, `deno_core`, `deno_ast`, `rquickjs`), zero `tokio`, and zero `hyper`.
 * **Fail-closed defaults:** Secret buffers use `Zeroizing` where applicable, error messages avoid echoing secrets or caller paths, and bounded readers/limits cap memory usage.
-* **`wasm32` portable subset:** The `crypto`, `darwin-plist`, `dotenv`, `env` (in-memory store, no command substitution), `html`, `os` (dirs/pure parsers), `template`, and `win32-pe` features compile cleanly without OS socket or process dependencies (used by `vaeljs-playground-wasm` via `vaeljs-lite-core`). Features that require host processes, sockets, OS services/keyrings/registries, or native filesystem descriptors (`archive`, `darwin`, `exec`, `fetch`, `freebsd`, `fs`, `keepass`, `linux`, `platform-facades`, `ssh`, `unix`, `win32`) target native Unix/Windows hosts.
+* **`wasm32` portable subset:** The `crypto`, `darwin-plist`, `dotenv`, `env` (in-memory store, no command substitution), `html`, `os` (dirs/pure parsers), `template`, and `win32-pe` features compile cleanly without OS socket or process dependencies (used by `vaeljs-playground-wasm` via `vaeljs-lite-core`). Features that require host processes, sockets, OS services/keyrings/registries, or native filesystem descriptors (`archive`, `darwin`, `exec`, `fetch`, `freebsd`, `fs`, `keepass`, `linux`, `platform-facades`, `s3`, `ssh`, `unix`, `win32`) target native Unix/Windows hosts.
 
 ## Features
 
@@ -145,6 +147,7 @@ All module features are opt-in (`default = []`):
 | `env` | No | `vaeljs_std::env` | `vael:env` (env store, `PATH`, Bash/Win32 expansion, `EnvDiff`; Wasm-compatible store without `$(cmd)`) |
 | `exec` | No | `vaeljs_std::exec` | `vael:exec` (argv-only process execution, `which`, advisory `FileLock`) |
 | `fetch` | No | `vaeljs_std::fetch` | `vael:fetch` (SSRF-guarded synchronous HTTP fetch via `ureq` and atomic streaming download) |
+| `s3` | No | `vaeljs_std::s3` | `vael:s3` (sync SigV4 S3 core over `ureq`: smart addressing, bounded XML, checksums, multipart with abort cleanup, presign, live streaming reads) |
 | `freebsd` | No | `vaeljs_std::freebsd` | `vael:freebsd/{jails,rc}` (FreeBSD jail introspection and `rc.d`/`sysrc`) |
 | `fs` | No | `vaeljs_std::fs` | `vael:fs` and `vael:fs/acl` (fail-closed filesystem primitives, virtual FD table, ACL/xattr) |
 | `html` | No | `vaeljs_std::html` | `vael:html` (synchronous HTML5 parser, CSS selector queries, DOM manipulation; Wasm-compatible) |

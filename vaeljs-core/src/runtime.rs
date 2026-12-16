@@ -356,6 +356,27 @@ impl WorkerEnvStore {
         }
     }
 
+    /// Exclusive env-store lookup for `vael:s3` `fromEnv()`: reads only
+    /// this configured store, never the host process environment.
+    #[cfg(feature = "vael-s3")]
+    pub(crate) fn s3_get(&self, key: &str) -> Option<String> {
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            return None;
+        }
+        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        #[cfg(feature = "vael-env")]
+        {
+            guard
+                .memory
+                .get(key)
+                .or_else(|| guard.extra.get(key).cloned())
+        }
+        #[cfg(not(feature = "vael-env"))]
+        {
+            guard.vars.get(key).cloned()
+        }
+    }
+
     #[cfg(feature = "vael-env")]
     pub(crate) fn vael_set(
         &self,

@@ -239,7 +239,7 @@ fn expected_list() -> String {
     if cfg!(feature = "vael-slices") {
         entries.push(r#""vael:slices""#);
     }
-    if cfg!(feature = "vael-s3") {
+    if cfg!(all(feature = "vael-s3", not(target_arch = "wasm32"))) {
         entries.push(r#""vael:s3""#);
     }
     if cfg!(feature = "vael-ssh") {
@@ -2120,4 +2120,29 @@ try { await import("vael:html"); imported = true; } catch {}
 if (imported) throw new Error("vael:html importable while disabled");
 "#)
     .expect("html absent");
+}
+
+#[cfg(not(all(feature = "vael-s3", not(target_arch = "wasm32"))))]
+#[test]
+fn s3_is_absent_when_its_feature_is_disabled() {
+    run(r#"
+const list = Vael.getBuiltInModulesList();
+if (list.includes("vael:s3")) {
+    throw new Error(`vael:s3 leaked into module list: ${JSON.stringify(list)}`);
+}
+if (Vael.getBuiltInModule("vael:s3") !== undefined) {
+    throw new Error("Vael.getBuiltInModule('vael:s3') must be undefined when disabled");
+}
+let imported = false;
+try {
+    await import("vael:s3");
+    imported = true;
+} catch {
+    // Expected when vael-s3 is disabled.
+}
+if (imported) {
+    throw new Error("import('vael:s3') succeeded while vael-s3 feature was disabled");
+}
+"#)
+    .expect("s3 absent");
 }

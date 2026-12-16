@@ -1,19 +1,26 @@
-//! Native `vael:s3` bindings for QuickJS.
+//! Native `vael:s3` bindings for QuickJS (non-`wasm32` only).
 //!
 //! The shared JS facade validates options and serializes a camelCase
 //! config/args pair as JSON; these host functions dispatch to the
 //! engine-neutral [`vaeljs_std::s3`] core. Async variants run on the
 //! zero-Tokio `HostReactor` worker pool; sync variants run inline.
+//! Caller `AbortSignal`s arrive as `__cancelId`s and are wired to real
+//! [`FetchCancelToken`]s in the per-runtime registry. `fromEnv()` reads
+//! exclusively from the runtime's configured env store.
 
-use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rquickjs::{
     Ctx, Exception, Function, Object, Result, String as JsString, Value, function::Rest,
     module::ModuleDef,
 };
-use vaeljs_std::s3::{S3Error, S3ErrorCode, dispatch_s3_json};
+use vaeljs_std::fetch::FetchCancelToken;
+use vaeljs_std::s3::{
+    S3Error, S3ErrorCode, S3GetStream, base64_encode, dispatch_s3_json_with_cancel,
+    open_stream_from_json,
+};
 
 use crate::native::{define_own_method, freeze_native, new_null_proto_object};
 
@@ -33,6 +40,23 @@ pub(super) const EXPORTS: &[&str] = &[
     "S3MultipartWriter",
 ];
 
+type CancelRegistry = Arc<Mutex<HashMap<String, FetchCancelToken>>>;
+type StreamRegistry = Arc<Mutex<HashMap<u64, Arc<S3GetStream>>>>;
+
+fn fresh_cancels() -> CancelRegistry {
+    Arc::new(Mutex::new(HashMap::new()))
+}
+
+fn bail_outcome(err: &S3Error) -> String {
+    serde_json::json!({
+        "ok": false,
+        "code": err.code.as_str(),
+        "message": err.message,
+        "retryable": err.retryable,
+    })
+    .to_string()
+}
+
 /// Creates the frozen public registry object for `vael:s3`.
 pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     let factory_source = format!("(\n{}\n)", vaeljs_std::s3::JS_FACADE);
@@ -51,6 +75,34 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         "callAsync",
         Function::new(ctx.clone(), host_call_async)?,
         3,
+    )?;
+    define_own_method(
+        ctx,
+        &host,
+        "cancelOp",
+        Function::new(ctx.clone(), host_cancel_op)?,
+        1,
+    )?;
+    define_own_method(
+        ctx,
+        &host,
+        "streamOpen",
+        Function::new(ctx.clone(), host_stream_open)?,
+        2,
+    )?;
+    define_own_method(
+        ctx,
+        &host,
+        "streamRead",
+        Function::new(ctx.clone(), host_stream_read)?,
+        2,
+    )?;
+    define_own_method(
+        ctx,
+        &host,
+        "streamClose",
+        Function::new(ctx.clone(), host_stream_close)?,
+        1,
     )?;
     define_own_method(
         ctx,
@@ -83,30 +135,132 @@ fn read_strict_string<'js>(ctx: &Ctx<'js>, value: &Value<'js>, type_msg: &str) -
         .map_err(|_| Exception::throw_type(ctx, "string contains an unpaired UTF-16 surrogate"))
 }
 
-fn run_dispatch(op: &str, config_json: &str, args_json: &str) -> String {
-    let parse = |text: &str, label: &str| -> std::result::Result<serde_json::Value, S3Error> {
-        serde_json::from_str(text).map_err(|_| {
-            S3Error::new(
-                S3ErrorCode::InvalidOption,
-                format!("{label} must be valid JSON"),
-            )
-        })
-    };
+fn cancels_of<'js>(ctx: &Ctx<'js>) -> CancelRegistry {
+    ctx.userdata::<super::vael::VaelState>()
+        .map_or_else(fresh_cancels, |state| Arc::clone(&state.s3_cancels))
+}
+
+fn streams_of<'js>(ctx: &Ctx<'js>) -> StreamRegistry {
+    ctx.userdata::<super::vael::VaelState>().map_or_else(
+        || Arc::new(Mutex::new(HashMap::new())),
+        |state| Arc::clone(&state.s3_streams),
+    )
+}
+
+fn next_handle_of<'js>(ctx: &Ctx<'js>) -> Arc<AtomicU64> {
+    ctx.userdata::<super::vael::VaelState>().map_or_else(
+        || Arc::new(AtomicU64::new(1)),
+        |state| Arc::clone(&state.s3_next_handle),
+    )
+}
+
+/// Get-or-create the token for `id` (honouring a pre-cancelled entry),
+/// removing `__cancelId` from the args object.
+fn take_cancel_token(
+    args: &mut serde_json::Value,
+    cancels: &CancelRegistry,
+) -> Option<(String, FetchCancelToken)> {
+    let id = args
+        .as_object_mut()
+        .and_then(|obj| obj.remove("__cancelId"))?
+        .as_str()?
+        .to_owned();
+    let mut guard = cancels.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 128 {
+        guard.clear();
+    }
+    let token = guard.entry(id.clone()).or_default().clone();
+    Some((id, token))
+}
+
+fn drop_cancel_token(cancels: &CancelRegistry, id: &str) {
+    if let Ok(mut guard) = cancels.lock() {
+        guard.remove(id);
+    }
+}
+
+fn parse_json(text: &str, label: &str) -> std::result::Result<serde_json::Value, S3Error> {
+    serde_json::from_str(text).map_err(|_| {
+        S3Error::new(
+            S3ErrorCode::InvalidOption,
+            format!("{label} must be valid JSON"),
+        )
+    })
+}
+
+fn run_dispatch_with_cancels(
+    op: &str,
+    config_json: &str,
+    args_json: &str,
+    cancels: &CancelRegistry,
+) -> String {
     let outcome = (|| -> std::result::Result<serde_json::Value, S3Error> {
-        let config = parse(config_json, "s3 client config")?;
-        let args = parse(args_json, "s3 operation arguments")?;
-        Ok(dispatch_s3_json(op, &config, &args))
+        let config = parse_json(config_json, "s3 client config")?;
+        let mut args = parse_json(args_json, "s3 operation arguments")?;
+        let taken = take_cancel_token(&mut args, cancels);
+        let (cancel_id, token) = match taken {
+            Some((id, token)) => (Some(id), Some(token)),
+            None => (None, None),
+        };
+        let value = dispatch_s3_json_with_cancel(op, &config, &args, token.as_ref());
+        if let Some(id) = cancel_id {
+            drop_cancel_token(cancels, &id);
+        }
+        Ok(value)
     })();
     match outcome {
         Ok(value) => value.to_string(),
-        Err(err) => serde_json::json!({
-            "ok": false,
-            "code": err.code.as_str(),
-            "message": err.message,
-            "retryable": false,
-        })
-        .to_string(),
+        Err(err) => bail_outcome(&err),
     }
+}
+
+/// Runs `job` (which returns the outcome JSON text) on the reactor
+/// worker pool and resolves a JS promise with that text.
+fn reactor_text_promise<'js>(
+    ctx: &Ctx<'js>,
+    job: Box<dyn FnOnce() -> String + Send + 'static>,
+) -> Result<Value<'js>> {
+    let state = ctx
+        .userdata::<super::vael::VaelState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut reactor = state.reactor.borrow_mut();
+    let outcomes = reactor.completions_handle();
+    let (op_id, promise) = reactor.create_promise(
+        ctx,
+        false,
+        Some(crate::reactor::CancelHandle::Flag(Arc::clone(&cancel))),
+    )?;
+    let worker_job = Box::new(move || {
+        let text = job();
+        outcomes.push_resolve(
+            op_id,
+            Box::new(move |ctx| {
+                Ok(crate::reactor::JsOutcome::Resolve(
+                    JsString::from_str(ctx.clone(), &text)?.into_value(),
+                ))
+            }),
+        );
+    });
+    if let Err(err) = reactor.spawn_worker(worker_job) {
+        let _ = reactor.cancel_op(op_id);
+        let msg = match err {
+            crate::reactor::WorkerDispatchError::QueueFull => "worker pool queue is full",
+            crate::reactor::WorkerDispatchError::Closed => "runtime is shutting down",
+        };
+        let text = serde_json::json!({
+            "ok": false,
+            "code": "VAEL_S3_NETWORK",
+            "message": msg,
+            "retryable": true,
+        })
+        .to_string();
+        let (promise, resolve, _) = rquickjs::Promise::new(ctx)?;
+        let _ = resolve
+            .call::<_, Value<'js>>((JsString::from_str(ctx.clone(), &text)?.into_value(),))?;
+        return Ok(promise.into_value());
+    }
+    Ok(promise.into_value())
 }
 
 fn host_call_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
@@ -119,7 +273,8 @@ fn host_call_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'j
     let op = read_strict_string(&ctx, &args.0[0], "op must be a string")?;
     let config = read_strict_string(&ctx, &args.0[1], "config must be a string")?;
     let call_args = read_strict_string(&ctx, &args.0[2], "args must be a string")?;
-    let text = run_dispatch(&op, &config, &call_args);
+    let cancels = cancels_of(&ctx);
+    let text = run_dispatch_with_cancels(&op, &config, &call_args, &cancels);
     Ok(JsString::from_str(ctx, &text)?.into_value())
 }
 
@@ -133,64 +288,165 @@ fn host_call_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'
     let op = read_strict_string(&ctx, &args.0[0], "op must be a string")?;
     let config = read_strict_string(&ctx, &args.0[1], "config must be a string")?;
     let call_args = read_strict_string(&ctx, &args.0[2], "args must be a string")?;
+    let cancels = cancels_of(&ctx);
+    reactor_text_promise(
+        &ctx,
+        Box::new(move || run_dispatch_with_cancels(&op, &config, &call_args, &cancels)),
+    )
+}
 
-    #[cfg(target_arch = "wasm32")]
-    {
-        let text = run_dispatch(&op, &config, &call_args);
+fn host_cancel_op<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    if args.0.len() != 1 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "cancelOp takes exactly one argument",
+        ));
+    }
+    let id = read_strict_string(&ctx, &args.0[0], "cancel id must be a string")?;
+    let cancels = cancels_of(&ctx);
+    let mut guard = cancels.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 128 {
+        guard.clear();
+    }
+    // Create-and-cancel: an abort racing ahead of the host call is
+    // honoured when the token is picked up by id in take_cancel_token.
+    guard.entry(id).or_default().cancel();
+    Ok(Value::new_undefined(ctx))
+}
+
+fn host_stream_open<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    if args.0.len() != 2 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "streamOpen takes exactly two arguments",
+        ));
+    }
+    let config = read_strict_string(&ctx, &args.0[0], "config must be a string")?;
+    let call_args = read_strict_string(&ctx, &args.0[1], "args must be a string")?;
+    let cancels = cancels_of(&ctx);
+    let streams = streams_of(&ctx);
+    let next_handle = next_handle_of(&ctx);
+    reactor_text_promise(
+        &ctx,
+        Box::new(move || {
+            let run = (|| -> std::result::Result<serde_json::Value, S3Error> {
+                let config_v = parse_json(&config, "s3 client config")?;
+                let mut args_v = parse_json(&call_args, "s3 operation arguments")?;
+                let taken = take_cancel_token(&mut args_v, &cancels);
+                let (cancel_id, token) = match taken {
+                    Some((id, token)) => (Some(id), token),
+                    None => (None, FetchCancelToken::new()),
+                };
+                match open_stream_from_json(&config_v, &args_v, token) {
+                    Ok(stream) => {
+                        let handle = next_handle.fetch_add(1, Ordering::Relaxed);
+                        let etag = stream.etag.clone();
+                        let content_type = stream.content_type.clone();
+                        let version_id = stream.version_id.clone();
+                        streams
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(handle, Arc::new(stream));
+                        if let Some(id) = cancel_id {
+                            // Keep the registration: the stream holds the same
+                            // token, so hostCancelOp(id) still reaches it.
+                            let _ = id;
+                        }
+                        Ok(serde_json::json!({
+                            "ok": true,
+                            "value": {
+                                "handle": handle,
+                                "etag": etag,
+                                "type": content_type,
+                                "versionId": version_id,
+                            },
+                        }))
+                    }
+                    Err(err) => {
+                        if let Some(id) = cancel_id {
+                            drop_cancel_token(&cancels, &id);
+                        }
+                        Err(err)
+                    }
+                }
+            })();
+            match run {
+                Ok(value) => value.to_string(),
+                Err(err) => bail_outcome(&err),
+            }
+        }),
+    )
+}
+
+fn host_stream_read<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    if args.0.len() != 2 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "streamRead takes exactly two arguments",
+        ));
+    }
+    let handle = args.0[0]
+        .as_number()
+        .filter(|n| n.is_finite() && n.fract() == 0.0 && *n >= 0.0)
+        .map(|n| n as u64)
+        .ok_or_else(|| Exception::throw_type(&ctx, "stream handle must be a number"))?;
+    let max_bytes = args.0[1].as_number().map_or(262144, |n| n as usize);
+    let streams = streams_of(&ctx);
+    let stream = streams
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&handle)
+        .cloned();
+    let Some(stream) = stream else {
+        let text = serde_json::json!({
+            "ok": false,
+            "code": "VAEL_S3_CLOSED",
+            "message": "s3 stream handle is closed",
+            "retryable": false,
+        })
+        .to_string();
         let (promise, resolve, _) = rquickjs::Promise::new(&ctx)?;
         let _ = resolve
             .call::<_, Value<'js>>((JsString::from_str(ctx.clone(), &text)?.into_value(),))?;
         return Ok(promise.into_value());
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let state = ctx
-            .userdata::<super::vael::VaelState>()
-            .ok_or(rquickjs::Error::Unknown)?;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_worker = Arc::clone(&cancel);
-        let mut reactor = state.reactor.borrow_mut();
-        let outcomes = reactor.completions_handle();
-        let (op_id, promise) = reactor.create_promise(
-            &ctx,
-            false,
-            Some(crate::reactor::CancelHandle::Flag(Arc::clone(&cancel))),
-        )?;
-        let job = Box::new(move || {
-            if cancel_worker.load(Ordering::Acquire) {
-                return;
+    };
+    reactor_text_promise(
+        &ctx,
+        Box::new(move || match stream.read_chunk(max_bytes.max(1)) {
+            Ok(bytes) => {
+                let done = bytes.is_empty();
+                serde_json::json!({
+                    "ok": true,
+                    "value": { "done": done, "dataBase64": base64_encode(&bytes) },
+                })
+                .to_string()
             }
-            let text = run_dispatch(&op, &config, &call_args);
-            outcomes.push_resolve(
-                op_id,
-                Box::new(move |ctx| {
-                    Ok(crate::reactor::JsOutcome::Resolve(
-                        JsString::from_str(ctx.clone(), &text)?.into_value(),
-                    ))
-                }),
-            );
-        });
-        if let Err(err) = reactor.spawn_worker(job) {
-            let _ = reactor.cancel_op(op_id);
-            let msg = match err {
-                crate::reactor::WorkerDispatchError::QueueFull => "worker pool queue is full",
-                crate::reactor::WorkerDispatchError::Closed => "runtime is shutting down",
-            };
-            let text = serde_json::json!({
-                "ok": false,
-                "code": "VAEL_S3_NETWORK",
-                "message": msg,
-                "retryable": true,
-            })
-            .to_string();
-            let (promise, resolve, _) = rquickjs::Promise::new(&ctx)?;
-            let _ = resolve
-                .call::<_, Value<'js>>((JsString::from_str(ctx.clone(), &text)?.into_value(),))?;
-            return Ok(promise.into_value());
-        }
-        Ok(promise.into_value())
+            Err(err) => bail_outcome(&err),
+        }),
+    )
+}
+
+fn host_stream_close<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    if args.0.len() != 1 {
+        return Err(Exception::throw_type(
+            &ctx,
+            "streamClose takes exactly one argument",
+        ));
     }
+    let handle = args.0[0]
+        .as_number()
+        .filter(|n| n.is_finite() && n.fract() == 0.0 && *n >= 0.0)
+        .map(|n| n as u64)
+        .ok_or_else(|| Exception::throw_type(&ctx, "stream handle must be a number"))?;
+    let streams = streams_of(&ctx);
+    let stream = streams
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&handle);
+    if let Some(stream) = stream {
+        stream.close();
+    }
+    Ok(Value::new_undefined(ctx))
 }
 
 fn host_env_get<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
@@ -201,21 +457,25 @@ fn host_env_get<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>
         ));
     }
     let name = read_strict_string(&ctx, &args.0[0], "env name must be a string")?;
-    #[cfg(any(feature = "vael-env", feature = "node-compat"))]
+    // Exclusive: only the runtime's configured env store is consulted;
+    // the host process environment is never read for vael:s3.
+    #[allow(unused_mut)]
+    let mut found: Option<String> = None;
+    #[cfg(any(
+        feature = "vael-env",
+        feature = "node-compat",
+        feature = "vael-ansi",
+        feature = "vael-fmt"
+    ))]
     {
-        let isolated: Option<String> = if let Some(state) = ctx.userdata::<super::vael::VaelState>()
-        {
-            state.env_store.borrow().get_vael(&name)
-        } else {
-            None
-        };
-        if let Some(value) = isolated {
-            return Ok(JsString::from_str(ctx, &value)?.into_value());
+        if let Some(state) = ctx.userdata::<super::vael::VaelState>() {
+            found = state.env_store.borrow().s3_get(&name);
         }
     }
-    match std::env::var(&name) {
-        Ok(value) => Ok(JsString::from_str(ctx, &value)?.into_value()),
-        Err(_) => Ok(Value::new_undefined(ctx)),
+    let _ = &name;
+    match found {
+        Some(value) => Ok(JsString::from_str(ctx, &value)?.into_value()),
+        None => Ok(Value::new_undefined(ctx)),
     }
 }
 

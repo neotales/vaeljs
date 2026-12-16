@@ -1991,6 +1991,13 @@ impl Runtime {
         let allow_host_workers = virtual_fs.is_none();
         #[cfg(not(feature = "virtual-fs"))]
         let allow_host_workers = true;
+        #[cfg(any(
+            feature = "vael-env",
+            feature = "node-compat",
+            feature = "vael-ansi",
+            feature = "vael-fmt"
+        ))]
+        let shared_env_store = Rc::new(RefCell::new(crate::vael::SharedEnvStore::default()));
         let reactor = {
             #[cfg(not(target_arch = "wasm32"))]
             let r = {
@@ -2185,6 +2192,20 @@ impl Runtime {
                     &rejections,
                     &reactor,
                     worker_env,
+                    #[cfg(any(
+                        feature = "vael-env",
+                        feature = "node-compat",
+                        feature = "vael-ansi",
+                        feature = "vael-fmt"
+                    ))]
+                    Some(&shared_env_store),
+                    #[cfg(not(any(
+                        feature = "vael-env",
+                        feature = "node-compat",
+                        feature = "vael-ansi",
+                        feature = "vael-fmt"
+                    )))]
+                    None,
                 )?;
                 if !cfg!(feature = "node-compat") || !node_compat {
                     crate::web_platform::install_native(&ctx, allow_web_crypto)?;

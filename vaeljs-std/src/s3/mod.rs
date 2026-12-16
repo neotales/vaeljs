@@ -12,16 +12,22 @@ pub mod sign;
 pub mod xml;
 
 pub use client::{
-    ChecksumValue, CopyOptions, CopyResult, DeleteErrorEntry, DeleteManyResult, DeletedEntry,
-    GetBytesResult, ListResult, ObjectStat, ObjectSummary, PresignOptions, PutOptions, PutResult,
-    S3Client, S3Writer, WrittenPart, client_from_json, dispatch_s3_json, parse_xml_timestamp_ms,
+    ChecksumValue, CopyOptions, CopyResult, DeleteErrorEntry, DeleteManyResult, DeleteObjectEntry,
+    DeletedEntry, GetBytesResult, GetOptions, ListResult, ObjectStat, ObjectSummary,
+    PresignOptions, PutOptions, PutResult, S3Client, S3GetStream, S3Writer, StatOptions,
+    WrittenPart, client_from_json, dispatch_s3_json, dispatch_s3_json_with_cancel,
+    open_stream_from_json, parse_xml_timestamp_ms,
 };
 pub use config::{
     AddressingStyle, ChecksumAlgorithm, ChecksumPolicy, DEFAULT_MAX_KEYS, DEFAULT_MAX_READ_BYTES,
     DEFAULT_MULTIPART_THRESHOLD_BYTES, DEFAULT_PART_SIZE_BYTES, MAX_PART_COUNT,
-    MAX_PART_SIZE_BYTES, MIN_PART_SIZE_BYTES, ResolvedEndpoint, S3Config, address, parse_endpoint,
+    MAX_PART_SIZE_BYTES, MIN_PART_SIZE_BYTES, ResolvedEndpoint, S3Config, address, is_path_style,
+    parse_endpoint, validate_bucket, validate_bucket_virtual_hosted, validate_header_name,
+    validate_header_value, validate_version_id,
 };
 pub use error::{S3Error, S3ErrorCode, S3Result};
+
+pub use sign::base64_encode;
 
 /// The canonical `vael:s3` import specifier and module registry key.
 pub const MODULE_SPECIFIER: &str = "vael:s3";
