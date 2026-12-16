@@ -6,6 +6,8 @@ function installVaelError(host) {
     const NativeRangeError = RangeError;
     const NativeSuppressedError =
         typeof SuppressedError === "function" ? SuppressedError : null;
+    const NativeAggregateError =
+        typeof AggregateError === "function" ? AggregateError : null;
     const defineProperty = Object.defineProperty;
     const getPrototypeOf = Object.getPrototypeOf;
     const setPrototypeOf = Object.setPrototypeOf;
@@ -20,6 +22,9 @@ function installVaelError(host) {
     const arrayPush = Function.prototype.call.bind(Array.prototype.push);
     const arrayJoin = Function.prototype.call.bind(Array.prototype.join);
     const strIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
+    const strSlice = Function.prototype.call.bind(String.prototype.slice);
+    const strCharCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
+    const arrayBufferIsView = ArrayBuffer.isView;
     const makeWeakSet = WeakSet;
     const weakSetHas = Function.prototype.call.bind(WeakSet.prototype.has);
     const weakSetAdd = Function.prototype.call.bind(WeakSet.prototype.add);
@@ -44,7 +49,11 @@ function installVaelError(host) {
 
     const MAX_SERIALIZE_DEPTH = 8;
     const MAX_SERIALIZE_NODES = 1024;
+    const MAX_SERIALIZE_STRING = 4096;
+    const MAX_SERIALIZE_BYTES = 65536;
     const MAX_CAUSE_STACK_DEPTH = 8;
+    const MAX_CAUSE_STACK_ENTRY = 2048;
+    const MAX_CAUSE_STACK_BYTES = 32768;
     const DEFAULT_CAUSE_DEPTH = 32;
     const MAX_CAUSE_NODES = 256;
 
@@ -58,6 +67,7 @@ function installVaelError(host) {
     const cancelledErrors = new makeWeakSet();
     const instanceCtor = new makeWeakMap();
     const errorCtors = new makeWeakSet();
+    const baseStacks = new makeWeakMap();
 
     function defineOwnData(
         target,
@@ -74,6 +84,14 @@ function installVaelError(host) {
             writable,
             configurable,
         });
+    }
+
+    // JSON.stringify walks the prototype for a callable toJSON. An own
+    // non-enumerable undefined blocks an inherited Object/Array.prototype.toJSON
+    // without changing enumeration or the object/array prototype.
+    function blockInheritedToJSON(target) {
+        defineOwnData(target, "toJSON", undefined, false, true);
+        return target;
     }
 
     function readOwn(obj, key) {
@@ -94,6 +112,187 @@ function installVaelError(host) {
         } catch {
             return false;
         }
+    }
+
+    function safeInstanceOf(value, ctor) {
+        if (ctor === null || ctor === undefined) return false;
+        try {
+            return value instanceof ctor;
+        } catch {
+            return false;
+        }
+    }
+
+    function safeReadKey(obj, key) {
+        try {
+            return obj[key];
+        } catch {
+            return "[Throws]";
+        }
+    }
+
+    // UTF-8 size of one code point: ASCII 1, <= U+07FF 2, BMP 3, supplementary 4.
+    function utf8BytesForCode(code, next) {
+        if (code <= 0x7f) return 1;
+        if (code <= 0x7ff) return 2;
+        if (code >= 0xd800 && code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) return 4;
+        return 3;
+    }
+
+    function utf8ByteLength(text) {
+        const input = typeof text === "string" ? text : toNativeString(text);
+        let bytes = 0;
+        for (let i = 0; i < input.length; i++) {
+            const code = strCharCodeAt(input, i);
+            const next = i + 1 < input.length ? strCharCodeAt(input, i + 1) : 0;
+            const size = utf8BytesForCode(code, next);
+            bytes += size;
+            if (size === 4) i += 1;
+        }
+        return bytes;
+    }
+
+    // Byte length of JSON.stringify(text), including quotes. Matches both
+    // engines: quotes, backslashes, and the short C0 escapes cost 2; other C0
+    // controls and lone surrogates cost 6 (`\uXXXX`); a surrogate pair is the
+    // 4-byte UTF-8 sequence JSON leaves unescaped.
+    function jsonStringByteCost(text) {
+        const input = typeof text === "string" ? text : toNativeString(text);
+        let bytes = 2;
+        for (let i = 0; i < input.length; i++) {
+            const code = strCharCodeAt(input, i);
+            if (code === 0x22 || code === 0x5c) {
+                bytes += 2;
+            } else if (code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d) {
+                bytes += 2;
+            } else if (code < 0x20) {
+                bytes += 6;
+            } else if (code >= 0xd800 && code <= 0xdbff) {
+                const next = i + 1 < input.length ? strCharCodeAt(input, i + 1) : 0;
+                if (next >= 0xdc00 && next <= 0xdfff) {
+                    bytes += 4;
+                    i += 1;
+                } else {
+                    bytes += 6;
+                }
+            } else if (code >= 0xdc00 && code <= 0xdfff) {
+                bytes += 6;
+            } else {
+                bytes += utf8BytesForCode(code, 0);
+            }
+        }
+        return bytes;
+    }
+
+    function chargeBudget(state, cost) {
+        if (cost <= 0) return true;
+        if (state.bytes + cost > MAX_SERIALIZE_BYTES) {
+            state.bytes = MAX_SERIALIZE_BYTES;
+            return false;
+        }
+        state.bytes += cost;
+        return true;
+    }
+
+    function fitJsonString(text, budget) {
+        const marker = "...[MaxBytes]";
+        if (jsonStringByteCost(text) <= budget) return text;
+        if (budget < jsonStringByteCost(marker)) return "";
+        let end = 0;
+        for (let i = 0; i < text.length; ) {
+            let next = i + 1;
+            const code = strCharCodeAt(text, i);
+            if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+                const low = strCharCodeAt(text, i + 1);
+                if (low >= 0xdc00 && low <= 0xdfff) next = i + 2;
+            }
+            if (jsonStringByteCost(strSlice(text, 0, next) + marker) > budget) break;
+            end = next;
+            i = next;
+        }
+        return strSlice(text, 0, end) + marker;
+    }
+
+    function measuredJsonBytes(value) {
+        let encoded;
+        try {
+            encoded = jsonStringify(value);
+        } catch {
+            return MAX_SERIALIZE_BYTES + 1;
+        }
+        if (typeof encoded !== "string") return 0;
+        return utf8ByteLength(encoded);
+    }
+
+    // Last line of defense: the charged estimate can miss a punctuation byte,
+    // but the value handed to JSON.stringify must still fit the cap.
+    // Optional metadata, including _tag and helpUrl, is dropped before code
+    // or message are shrunk.
+    function enforceSerializeBudget(out) {
+        if (measuredJsonBytes(out) <= MAX_SERIALIZE_BYTES) return out;
+        const optionalFirst = ["_tag", "helpUrl", "cause"];
+        for (let i = 0; i < optionalFirst.length; i++) {
+            const key = optionalFirst[i];
+            if (!hasOwn(out, key)) continue;
+            delete out[key];
+            if (measuredJsonBytes(out) <= MAX_SERIALIZE_BYTES) return out;
+        }
+        const keys = objectKeys(out);
+        for (let i = keys.length - 1; i >= 0; i--) {
+            const key = keys[i];
+            if (key === "name" || key === "code" || key === "message") continue;
+            delete out[key];
+            if (measuredJsonBytes(out) <= MAX_SERIALIZE_BYTES) return out;
+        }
+        const shrinkable = ["message", "code", "name"];
+        for (let i = 0; i < shrinkable.length; i++) {
+            const key = shrinkable[i];
+            if (!hasOwn(out, key)) continue;
+            if (typeof out[key] === "string") out[key] = fitJsonString(out[key], 64);
+            else delete out[key];
+            if (measuredJsonBytes(out) <= MAX_SERIALIZE_BYTES) return out;
+        }
+        const rest = objectKeys(out);
+        for (let i = 0; i < rest.length; i++) delete out[rest[i]];
+        defineOwnData(out, "truncated", "[MaxBytes]", true, true);
+        return out;
+    }
+
+    function chargeString(state, text) {
+        if (state.bytes >= MAX_SERIALIZE_BYTES) return "";
+        let out = typeof text === "string" ? text : toNativeString(text);
+        const maxLen =
+            typeof state.maxStringLength === "number"
+                ? mathMin(state.maxStringLength, MAX_SERIALIZE_STRING)
+                : MAX_SERIALIZE_STRING;
+        if (out.length > maxLen) {
+            out = strSlice(out, 0, maxLen) + "...[truncated]";
+        }
+        const remaining = MAX_SERIALIZE_BYTES - state.bytes;
+        if (jsonStringByteCost(out) > remaining) {
+            out = fitJsonString(out, remaining);
+        }
+        const cost = jsonStringByteCost(out);
+        state.bytes += cost;
+        if (state.bytes > MAX_SERIALIZE_BYTES) state.bytes = MAX_SERIALIZE_BYTES;
+        return out;
+    }
+
+    // Reserve `"key":` plus the separating comma. The value's own JSON cost is
+    // charged separately, so a property cannot hide its punctuation outside the cap.
+    function noteKey(state, key) {
+        const text = typeof key === "string" ? key : toNativeString(key);
+        return chargeBudget(state, jsonStringByteCost(text) + 2);
+    }
+
+    // Charge a property name against the byte budget. A name that does not fit
+    // is not copied into the output, so a huge key cannot bypass the cap.
+    function takeKey(state, key) {
+        const text = typeof key === "string" ? key : toNativeString(key);
+        if (text.length > MAX_SERIALIZE_STRING) return null;
+        if (state.bytes >= MAX_SERIALIZE_BYTES) return null;
+        if (!noteKey(state, text)) return null;
+        return text;
     }
 
     function assertOptionalOptions(options, name) {
@@ -118,7 +317,7 @@ function installVaelError(host) {
                 return value.name ? "[Function: " + value.name + "]" : "[Function]";
             case "object": {
                 if (value === null) return "null";
-                if (value instanceof NativeError) {
+                if (safeInstanceOf(value, NativeError)) {
                     const name = safeRead(value, "name");
                     const msg = safeRead(value, "message");
                     const n = typeof name === "string" && name ? name : "Error";
@@ -157,21 +356,31 @@ function installVaelError(host) {
     }
 
     function serializeValue(value, active, depth, state) {
+        if (state.bytes === undefined) state.bytes = 0;
         if (state.nodes >= MAX_SERIALIZE_NODES) return "[MaxNodes]";
+        if (state.bytes >= MAX_SERIALIZE_BYTES) return "[MaxBytes]";
         state.nodes += 1;
 
         if (value === null || value === undefined) return value;
         switch (typeof value) {
             case "string":
-            case "number":
+                return chargeString(state, value);
+            case "number": {
+                const numText = numberIsFinite(value) ? jsonStringify(value) : "null";
+                if (typeof numText === "string") chargeBudget(state, utf8ByteLength(numText));
+                return value;
+            }
             case "boolean":
+                chargeBudget(state, value ? 4 : 5);
                 return value;
             case "bigint":
-                return toNativeString(value) + "n";
+                return chargeString(state, toNativeString(value) + "n");
             case "symbol":
-                return toNativeString(value);
+                return chargeString(state, toNativeString(value));
             case "function":
-                return value.name ? "[Function: " + value.name + "]" : "[Function]";
+                return value.name
+                    ? "[Function: " + chargeString(state, value.name) + "]"
+                    : "[Function]";
             case "object":
                 break;
         }
@@ -182,32 +391,71 @@ function installVaelError(host) {
         weakSetAdd(active, value);
         try {
             if (isArray(value)) {
-                const arr = [];
-                const keys = objectKeys(value);
-                for (let i = 0; i < keys.length; i++) {
+                chargeBudget(state, 2);
+                const arr = blockInheritedToJSON([]);
+                const length = typeof value.length === "number" ? value.length : 0;
+                const directLimit = mathMin(length, MAX_SERIALIZE_NODES);
+                const directKeys = [];
+                for (let i = 0; i < directLimit; i++) {
                     if (state.nodes >= MAX_SERIALIZE_NODES) {
                         arrayPush(arr, "[MaxNodes]");
                         break;
                     }
-                    const key = keys[i];
-                    if (key === "__proto__") continue;
-                    const idx = +key;
-                    if (!numberIsInteger(idx) || idx < 0 || toNativeString(idx) !== key) {
-                        continue;
+                    if (!hasOwn(value, i)) continue;
+                    chargeBudget(state, 1);
+                    arrayPush(arr, serializeValue(safeReadKey(value, i), active, depth + 1, state));
+                }
+                if (length > directLimit && state.nodes < MAX_SERIALIZE_NODES) {
+                    // Sparse arrays can have a tiny set of entries past the direct
+                    // scan window (for example sparse[1e8]); walk own enumerable
+                    // keys with an early stop instead of materializing Object.keys.
+                    for (const key in value) {
+                        if (!hasOwn(value, key)) continue;
+                        const idx = +key;
+                        if (!numberIsInteger(idx) || idx < 0 || toNativeString(idx) !== key) {
+                            continue;
+                        }
+                        if (idx < directLimit) continue;
+                        chargeBudget(state, 1);
+                        if (state.nodes >= MAX_SERIALIZE_NODES) {
+                            arrayPush(arr, "[MaxNodes]");
+                            break;
+                        }
+                        arrayPush(arr, serializeValue(safeReadKey(value, key), active, depth + 1, state));
                     }
-                    arrayPush(arr, serializeValue(value[key], active, depth + 1, state));
                 }
                 return arr;
             }
 
-            if (value instanceof NativeError) {
-                const out = {};
+            if (arrayBufferIsView(value) && typeof value.length === "number") {
+                const out = blockInheritedToJSON({});
+                const length = value.length;
+                const limit = mathMin(length, MAX_SERIALIZE_NODES);
+                for (let i = 0; i < limit; i++) {
+                    if (state.nodes >= MAX_SERIALIZE_NODES) {
+                        defineOwnData(out, toNativeString(i), "[MaxNodes]", true, true);
+                        break;
+                    }
+                    defineOwnData(
+                        out,
+                        toNativeString(i),
+                        serializeValue(safeReadKey(value, i), active, depth + 1, state),
+                        true,
+                        true,
+                    );
+                }
+                return out;
+            }
+
+            if (safeInstanceOf(value, NativeError)) {
+                chargeBudget(state, 2);
+                const out = blockInheritedToJSON({});
                 const errName = safeRead(value, "name");
                 const errMsg = safeRead(value, "message");
                 defineOwnData(
                     out,
                     "name",
-                    typeof errName === "string" ? errName : "Error",
+                    typeof errName === "string" ? chargeString(state, errName) : "Error",
                     true,
                     true,
                 );
@@ -215,7 +463,7 @@ function installVaelError(host) {
                     defineOwnData(
                         out,
                         "code",
-                        serializeValue(value.code, active, depth + 1, state),
+                        serializeValue(safeRead(value, "code"), active, depth + 1, state),
                         true,
                         true,
                     );
@@ -223,13 +471,13 @@ function installVaelError(host) {
                 defineOwnData(
                     out,
                     "message",
-                    typeof errMsg === "string" ? errMsg : "",
+                    typeof errMsg === "string" ? chargeString(state, errMsg) : "",
                     true,
                     true,
                 );
-                const keys = objectKeys(value);
-                for (let i = 0; i < keys.length; i++) {
-                    const key = keys[i];
+                let count = 0;
+                for (const key in value) {
+                    if (!hasOwn(value, key)) continue;
                     if (
                         key === "__proto__" ||
                         key === "name" ||
@@ -239,23 +487,33 @@ function installVaelError(host) {
                     ) {
                         continue;
                     }
-                    if (state.nodes >= MAX_SERIALIZE_NODES) {
-                        defineOwnData(out, key, "[MaxNodes]", true, true);
+                    count += 1;
+                    if (state.nodes >= MAX_SERIALIZE_NODES || count > MAX_SERIALIZE_NODES) {
+                        defineOwnData(out, "truncated", "[MaxNodes]", true, true);
+                        break;
+                    }
+                    if (state.bytes >= MAX_SERIALIZE_BYTES) {
+                        defineOwnData(out, "truncated", "[MaxBytes]", true, true);
+                        break;
+                    }
+                    const storedKey = takeKey(state, key);
+                    if (storedKey === null) {
+                        defineOwnData(out, "truncated", "[MaxBytes]", true, true);
                         break;
                     }
                     defineOwnData(
                         out,
-                        key,
-                        serializeValue(value[key], active, depth + 1, state),
+                        storedKey,
+                        serializeValue(safeReadKey(value, key), active, depth + 1, state),
                         true,
                         true,
                     );
                 }
-                if (hasOwn(value, "cause")) {
+                if (hasOwn(value, "cause") && state.bytes < MAX_SERIALIZE_BYTES) {
                     defineOwnData(
                         out,
                         "cause",
-                        serializeValue(value.cause, active, depth + 1, state),
+                        serializeValue(safeRead(value, "cause"), active, depth + 1, state),
                         true,
                         true,
                     );
@@ -263,19 +521,30 @@ function installVaelError(host) {
                 return out;
             }
 
-            const out = {};
-            const keys = objectKeys(value);
-            for (let i = 0; i < keys.length; i++) {
-                const key = keys[i];
+            chargeBudget(state, 2);
+            const out = blockInheritedToJSON({});
+            let count = 0;
+            for (const key in value) {
+                if (!hasOwn(value, key)) continue;
                 if (key === "__proto__") continue;
-                if (state.nodes >= MAX_SERIALIZE_NODES) {
-                    defineOwnData(out, key, "[MaxNodes]", true, true);
+                count += 1;
+                if (state.nodes >= MAX_SERIALIZE_NODES || count > MAX_SERIALIZE_NODES) {
+                    defineOwnData(out, "truncated", "[MaxNodes]", true, true);
+                    break;
+                }
+                if (state.bytes >= MAX_SERIALIZE_BYTES) {
+                    defineOwnData(out, "truncated", "[MaxBytes]", true, true);
+                    break;
+                }
+                const storedKey = takeKey(state, key);
+                if (storedKey === null) {
+                    defineOwnData(out, "truncated", "[MaxBytes]", true, true);
                     break;
                 }
                 defineOwnData(
                     out,
-                    key,
-                    serializeValue(value[key], active, depth + 1, state),
+                    storedKey,
+                    serializeValue(safeReadKey(value, key), active, depth + 1, state),
                     true,
                     true,
                 );
@@ -286,14 +555,23 @@ function installVaelError(host) {
         }
     }
 
+    function serializeMeta(value, active, state) {
+        if (typeof value === "string") return chargeString(state, value);
+        return serializeValue(value, active, 1, state);
+    }
+
     function appendCauseStack(errInstance, cause) {
         const baseStack = safeRead(errInstance, "stack");
         if (typeof baseStack !== "string" || baseStack.length === 0) return;
+        // Keep the un-augmented stack so outer wrappers can append this error
+        // without copying its whole already-formatted cause chain.
+        weakMapSet(baseStacks, errInstance, baseStack);
 
         const visited = new makeWeakSet();
         weakSetAdd(visited, errInstance);
 
         const parts = [baseStack];
+        let totalBytes = baseStack.length;
         let cur = cause;
         let depth = 0;
 
@@ -306,20 +584,39 @@ function installVaelError(host) {
                 weakSetAdd(visited, cur);
             }
 
-            if (cur instanceof NativeError) {
-                const curStack = safeRead(cur, "stack");
+            if (safeInstanceOf(cur, NativeError)) {
+                let curStack = weakMapGet(baseStacks, cur);
+                if (typeof curStack !== "string") curStack = safeRead(cur, "stack");
+                let entry;
                 if (typeof curStack === "string" && curStack.length > 0) {
-                    arrayPush(parts, "Caused by: " + curStack);
-                    if (strIndexOf(curStack, "\nCaused by: ") !== -1) {
-                        break;
-                    }
+                    const boundedStack =
+                        curStack.length > MAX_CAUSE_STACK_ENTRY
+                            ? strSlice(curStack, 0, MAX_CAUSE_STACK_ENTRY) + "...[truncated]"
+                            : curStack;
+                    entry = "Caused by: " + boundedStack;
                 } else {
-                    arrayPush(parts, "Caused by: " + formatSummary(cur));
+                    entry = "Caused by: " + chargeString(
+                        { nodes: 0, bytes: 0, maxStringLength: MAX_CAUSE_STACK_ENTRY },
+                        formatSummary(cur),
+                    );
                 }
+                if (totalBytes + entry.length > MAX_CAUSE_STACK_BYTES) {
+                    arrayPush(parts, "Caused by: ...[truncated]");
+                    break;
+                }
+                arrayPush(parts, entry);
+                totalBytes += entry.length;
                 cur = hasOwn(cur, "cause") ? safeRead(cur, "cause") : undefined;
                 depth += 1;
             } else {
-                arrayPush(parts, "Caused by: " + formatSummary(cur));
+                const summary = chargeString(
+                    { nodes: 0, bytes: 0, maxStringLength: MAX_CAUSE_STACK_ENTRY },
+                    formatSummary(cur),
+                );
+                const entry = "Caused by: " + summary;
+                if (totalBytes + entry.length <= MAX_CAUSE_STACK_BYTES) {
+                    arrayPush(parts, entry);
+                }
                 break;
             }
         }
@@ -379,30 +676,61 @@ function installVaelError(host) {
         toJSON() {
             const active = new makeWeakSet();
             weakSetAdd(active, this);
-            const state = { nodes: 1 };
+            const state = { nodes: 1, bytes: 0 };
             try {
-                const out = {};
+                // name, code, and message are reserved before optional metadata so
+                // an oversized _tag cannot erase the fields a caller needs.
+                const out = blockInheritedToJSON({});
+                chargeBudget(state, 2);
                 const name = safeRead(this, "name");
-                defineOwnData(
-                    out,
-                    "name",
-                    typeof name === "string" ? name : "VaelError",
-                    true,
-                    true,
-                );
-                if (hasOwn(this, "_tag")) {
-                    defineOwnData(out, "_tag", this._tag, true, true);
+                if (noteKey(state, "name")) {
+                    defineOwnData(
+                        out,
+                        "name",
+                        chargeString(state, typeof name === "string" ? name : "VaelError"),
+                        true,
+                        true,
+                    );
                 }
-                defineOwnData(out, "code", this.code, true, true);
-                defineOwnData(
-                    out,
-                    "message",
-                    typeof this.message === "string" ? this.message : "",
-                    true,
-                    true,
-                );
-                if (hasOwn(this, "helpUrl") && this.helpUrl !== undefined) {
-                    defineOwnData(out, "helpUrl", this.helpUrl, true, true);
+                if (noteKey(state, "code")) {
+                    defineOwnData(
+                        out,
+                        "code",
+                        serializeMeta(safeRead(this, "code"), active, state),
+                        true,
+                        true,
+                    );
+                }
+                const message = safeRead(this, "message");
+                if (noteKey(state, "message")) {
+                    defineOwnData(
+                        out,
+                        "message",
+                        chargeString(state, typeof message === "string" ? message : ""),
+                        true,
+                        true,
+                    );
+                }
+                if (hasOwn(this, "_tag") && noteKey(state, "_tag")) {
+                    defineOwnData(
+                        out,
+                        "_tag",
+                        serializeMeta(safeRead(this, "_tag"), active, state),
+                        true,
+                        true,
+                    );
+                }
+                if (hasOwn(this, "helpUrl") && noteKey(state, "helpUrl")) {
+                    const helpUrl = safeRead(this, "helpUrl");
+                    if (helpUrl !== undefined) {
+                        defineOwnData(
+                            out,
+                            "helpUrl",
+                            serializeMeta(helpUrl, active, state),
+                            true,
+                            true,
+                        );
+                    }
                 }
                 const keys = objectKeys(this);
                 for (let i = 0; i < keys.length; i++) {
@@ -419,18 +747,27 @@ function installVaelError(host) {
                         continue;
                     }
                     if (state.nodes >= MAX_SERIALIZE_NODES) {
-                        defineOwnData(out, key, "[MaxNodes]", true, true);
+                        defineOwnData(out, "truncated", "[MaxNodes]", true, true);
+                        break;
+                    }
+                    if (state.bytes >= MAX_SERIALIZE_BYTES) {
+                        defineOwnData(out, "truncated", "[MaxBytes]", true, true);
+                        break;
+                    }
+                    const storedKey = takeKey(state, key);
+                    if (storedKey === null) {
+                        defineOwnData(out, "truncated", "[MaxBytes]", true, true);
                         break;
                     }
                     defineOwnData(
                         out,
-                        key,
-                        serializeValue(this[key], active, 1, state),
+                        storedKey,
+                        serializeValue(safeReadKey(this, key), active, 1, state),
                         true,
                         true,
                     );
                 }
-                if (hasOwn(this, "cause")) {
+                if (hasOwn(this, "cause") && noteKey(state, "cause")) {
                     defineOwnData(
                         out,
                         "cause",
@@ -439,7 +776,7 @@ function installVaelError(host) {
                         true,
                     );
                 }
-                return out;
+                return enforceSerializeBudget(out);
             } finally {
                 weakSetDelete(active, this);
             }
@@ -585,7 +922,7 @@ function installVaelError(host) {
         toJSON() {
             const active = new makeWeakSet();
             weakSetAdd(active, this);
-            const state = { nodes: 1 };
+            const state = { nodes: 1, bytes: 0 };
             try {
                 const out = {};
                 defineOwnData(out, "name", "Panic", true, true);
@@ -656,7 +993,7 @@ function installVaelError(host) {
             const msg =
                 message !== undefined
                     ? toNativeString(message)
-                    : cause instanceof NativeError &&
+                    : safeInstanceOf(cause, NativeError) &&
                         typeof cause.message === "string" &&
                         cause.message.length > 0
                       ? cause.message
@@ -912,48 +1249,47 @@ function installVaelError(host) {
                 }
             }
 
-            const hasSuppressed = safeHasProp(node, "suppressed");
             const isSuppressedError =
-                NativeSuppressedError !== null && node instanceof NativeSuppressedError;
-            if ((hasSuppressed || isSuppressedError) && safeHasProp(node, "error")) {
+                NativeSuppressedError !== null && safeInstanceOf(node, NativeSuppressedError);
+            const isPanicNode = isPanic(node);
+            if (isSuppressedError && safeHasProp(node, "error")) {
                 const innerErr = safeRead(node, "error");
                 if (innerErr !== undefined && innerErr !== null) {
                     arrayPush(queue, { node: innerErr, depth: depth + 1 });
                 }
             }
-            if (hasSuppressed) {
-                const suppressedVal = safeRead(node, "suppressed");
-                if (suppressedVal !== undefined && suppressedVal !== null) {
-                    arrayPush(queue, { node: suppressedVal, depth: depth + 1 });
+            if (isSuppressedError || isPanicNode) {
+                if (safeHasProp(node, "suppressed")) {
+                    const suppressedVal = safeRead(node, "suppressed");
+                    if (suppressedVal !== undefined && suppressedVal !== null) {
+                        arrayPush(queue, { node: suppressedVal, depth: depth + 1 });
+                    }
                 }
             }
 
-            const errorsArr = safeRead(node, "errors");
-            if (isArray(errorsArr)) {
-                if (errorsArr.length <= MAX_CAUSE_NODES * 2) {
-                    for (
-                        let i = 0;
-                        i < errorsArr.length && queue.length < MAX_CAUSE_NODES * 2;
-                        i++
-                    ) {
-                        const subErr = errorsArr[i];
-                        if (subErr !== undefined && subErr !== null) {
-                            arrayPush(queue, { node: subErr, depth: depth + 1 });
-                        }
-                    }
-                } else {
-                    const errKeys = objectKeys(errorsArr);
-                    const maxKeys = mathMin(errKeys.length, MAX_CAUSE_NODES * 2);
-                    for (let i = 0; i < maxKeys && queue.length < MAX_CAUSE_NODES * 2; i++) {
-                        const key = errKeys[i];
+            const isAggregateErrorNode =
+                NativeAggregateError !== null && safeInstanceOf(node, NativeAggregateError);
+            if (isAggregateErrorNode) {
+                const errorsArr = safeRead(node, "errors");
+                if (isArray(errorsArr)) {
+                    let added = 0;
+                    const maxAdd = MAX_CAUSE_NODES * 2;
+                    for (const key in errorsArr) {
+                        if (!hasOwn(errorsArr, key)) continue;
                         const idx = +key;
-                        if (!numberIsInteger(idx) || idx < 0 || toNativeString(idx) !== key) {
+                        if (
+                            !numberIsInteger(idx) ||
+                            idx < 0 ||
+                            toNativeString(idx) !== key
+                        ) {
                             continue;
                         }
-                        const subErr = errorsArr[key];
+                        const subErr = safeRead(errorsArr, key);
                         if (subErr !== undefined && subErr !== null) {
                             arrayPush(queue, { node: subErr, depth: depth + 1 });
+                            added += 1;
                         }
+                        if (added >= maxAdd || queue.length >= maxAdd) break;
                     }
                 }
             }

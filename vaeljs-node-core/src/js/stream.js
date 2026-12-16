@@ -35,17 +35,171 @@
         else defaultHighWaterMarkBytes = value;
     }
 
+    function queueChunkSize(state, chunk) {
+        if (state.objectMode) return 1;
+        if (typeof chunk === "string") return chunk.length;
+        if (chunk && typeof chunk.byteLength === "number") return chunk.byteLength;
+        return 1;
+    }
+
+    function readableBufferCount(rs) {
+        return rs.buffer.length - rs.bufferHead;
+    }
+    function readableBufferPeek(rs) {
+        return rs.buffer[rs.bufferHead];
+    }
+    function readableBufferPush(rs, item) {
+        rs.buffer.push(item);
+        rs.bufferLength += queueChunkSize(rs, item);
+    }
+    function compactReadableBuffer(rs) {
+        if (rs.bufferHead === rs.buffer.length) {
+            rs.buffer.length = 0;
+            rs.bufferHead = 0;
+        } else if (rs.bufferHead > 64 && rs.bufferHead * 2 >= rs.buffer.length) {
+            rs.buffer = rs.buffer.slice(rs.bufferHead);
+            rs.bufferHead = 0;
+        }
+    }
+    function notifyReadableSpace(stream, rs) {
+        if (
+            rs.bufferLength < rs.highWaterMark &&
+            typeof rs.onBufferDrained === "function"
+        ) {
+            rs.onBufferDrained();
+        }
+    }
+    function readableBufferShift(stream, rs) {
+        if (rs.bufferHead >= rs.buffer.length) return undefined;
+        const item = rs.buffer[rs.bufferHead];
+        rs.buffer[rs.bufferHead] = undefined;
+        rs.bufferHead += 1;
+        rs.bufferLength -= queueChunkSize(rs, item);
+        if (rs.bufferLength < 0) rs.bufferLength = 0;
+        compactReadableBuffer(rs);
+        notifyReadableSpace(stream, rs);
+        return item;
+    }
+    function readableBufferUnshift(rs, item) {
+        if (rs.bufferHead > 0) {
+            rs.bufferHead -= 1;
+            rs.buffer[rs.bufferHead] = item;
+        } else {
+            rs.buffer.unshift(item);
+        }
+        rs.bufferLength += queueChunkSize(rs, item);
+    }
+
+    function writableQueueCount(ws) {
+        return ws.queue.length - ws.queueHead;
+    }
+    function writableQueuePush(ws, entry) {
+        ws.queue.push(entry);
+        ws.queueLength += queueChunkSize(ws, entry.chunk);
+    }
+    function compactWritableQueue(ws) {
+        if (ws.queueHead === ws.queue.length) {
+            ws.queue.length = 0;
+            ws.queueHead = 0;
+        } else if (ws.queueHead > 64 && ws.queueHead * 2 >= ws.queue.length) {
+            ws.queue = ws.queue.slice(ws.queueHead);
+            ws.queueHead = 0;
+        }
+    }
+    function writableQueueShift(ws) {
+        if (ws.queueHead >= ws.queue.length) return undefined;
+        const entry = ws.queue[ws.queueHead];
+        ws.queue[ws.queueHead] = undefined;
+        ws.queueHead += 1;
+        // In-flight chunk size stays in queueLength until the write callback
+        // completes, so backpressure still sees the chunk being written.
+        compactWritableQueue(ws);
+        return entry;
+    }
+    function releaseWritableChunk(ws, chunk) {
+        ws.queueLength -= queueChunkSize(ws, chunk);
+        if (ws.queueLength < 0) ws.queueLength = 0;
+    }
+
+    // Pipe teardown is a weak hook, not an error listener. StreamImpl.emit runs
+    // the hook before EventEmitter delivers "error", so once, prepend, duplicate
+    // callbacks, errorMonitor, and unhandled throws stay in events.js. A pipe
+    // adds no error, newListener, removeListener, or errorMonitor listeners on
+    // either StreamImpl peer. Only a non-StreamImpl dest needs an error listener.
+    const pipeErrorHooks = new makeWeakMap();
+    const pipeWeakGet = fnCallBind(makeWeakMap.prototype.get);
+    const pipeWeakSet = fnCallBind(makeWeakMap.prototype.set);
+    const pipeWeakDelete = fnCallBind(makeWeakMap.prototype.delete);
+    const pipeSetAdd = fnCallBind(makeSet.prototype.add);
+    const pipeSetDelete = fnCallBind(makeSet.prototype.delete);
+    const pipeSetForEach = fnCallBind(makeSet.prototype.forEach);
+
+    function addPipeErrorHook(emitter, hook) {
+        let hooks = pipeWeakGet(pipeErrorHooks, emitter);
+        if (!hooks) {
+            hooks = new makeSet();
+            pipeWeakSet(pipeErrorHooks, emitter, hooks);
+        }
+        pipeSetAdd(hooks, hook);
+    }
+
+    function removePipeErrorHook(emitter, hook) {
+        const hooks = pipeWeakGet(pipeErrorHooks, emitter);
+        if (!hooks) return;
+        pipeSetDelete(hooks, hook);
+        if (hooks.size === 0) pipeWeakDelete(pipeErrorHooks, emitter);
+    }
+
     class StreamImpl extends EventEmitter {
+        emit(eventName, ...args) {
+            if (eventName === "error") {
+                const hooks = pipeWeakGet(pipeErrorHooks, this);
+                if (hooks) {
+                    const snapshot = [];
+                    pipeSetForEach(hooks, (fn) => {
+                        snapshot.push(fn);
+                    });
+                    for (let i = 0; i < snapshot.length; i++) snapshot[i]();
+                }
+            }
+            return super.emit(eventName, ...args);
+        }
+
         pipe(dest, options) {
             const src = this;
             const endOnFinish = !options || options.end !== false;
+            let cleaned = false;
 
+            function attach(target, ev, fn, prepend) {
+                if (cleaned) return;
+                if (prepend && typeof target.prependListener === "function") {
+                    target.prependListener(ev, fn);
+                } else {
+                    target.on(ev, fn);
+                }
+                if (cleaned && typeof target.removeListener === "function") {
+                    target.removeListener(ev, fn);
+                }
+            }
+
+            function pauseSourceIfUnpiped() {
+                const rs = src[kReadableState];
+                if ((!rs || !rs.pipes || rs.pipes.length === 0) && typeof src.pause === "function") {
+                    src.pause();
+                }
+            }
             function ondata(chunk) {
-                if (dest.writable) {
-                    const ok = dest.write(chunk);
-                    if (ok === false && typeof src.pause === "function") {
-                        src.pause();
-                    }
+                if (dest.destroyed === true || dest.writable === false) {
+                    cleanup();
+                    pauseSourceIfUnpiped();
+                    return;
+                }
+                const ok = dest.write(chunk);
+                if (dest.destroyed === true || dest.writable === false) {
+                    cleanup();
+                    pauseSourceIfUnpiped();
+                } else if (ok === false && !cleaned && typeof src.pause === "function") {
+                    src.pause();
                 }
             }
             function ondrain() {
@@ -62,13 +216,46 @@
             function onclose() {
                 cleanup();
             }
+            const destIsStream = dest instanceof StreamImpl;
+            function onPipeError() {
+                cleanup();
+                // A removeListener handler can pipe a replacement during cleanup.
+                // Pausing afterward would freeze that pipe, and any dest still in
+                // rs.pipes is still supposed to flow.
+                pauseSourceIfUnpiped();
+            }
+            function onDestError(err) {
+                if (cleaned) return;
+                cleanup();
+                pauseSourceIfUnpiped();
+                let remaining = 0;
+                try {
+                    remaining = typeof dest.listenerCount === "function" ? dest.listenerCount("error") : 0;
+                } catch {
+                    remaining = 0;
+                }
+                if (remaining !== 0) return;
+                if (err instanceof Error) throw err;
+                const wrapped = makeNodeError(
+                    makeError,
+                    "ERR_UNHANDLED_ERROR",
+                    `Unhandled error. (${String(err)})`,
+                );
+                wrapped.context = err;
+                throw wrapped;
+            }
             function cleanup() {
+                if (cleaned) return;
+                cleaned = true;
+                removePipeErrorHook(src, onPipeError);
+                if (destIsStream) removePipeErrorHook(dest, onPipeError);
                 src.removeListener("data", ondata);
                 src.removeListener("end", onend);
                 src.removeListener("close", onclose);
                 if (typeof dest.removeListener === "function") {
                     dest.removeListener("drain", ondrain);
                     dest.removeListener("close", onclose);
+                    if (!destIsStream) dest.removeListener("error", onDestError);
                 }
                 const rs = src[kReadableState];
                 if (rs && rs.pipes) {
@@ -78,18 +265,27 @@
             }
 
             const rs = src[kReadableState];
+            if (cleaned) return dest;
             if (rs && rs.pipes) {
                 rs.pipes.push({ dest, cleanup });
             }
-            src.on("data", ondata);
+            if (cleaned) return dest;
+            addPipeErrorHook(src, onPipeError);
+            attach(src, "data", ondata);
+            if (cleaned) return dest;
+            if (destIsStream) addPipeErrorHook(dest, onPipeError);
             if (typeof dest.on === "function") {
-                dest.on("drain", ondrain);
-                dest.on("close", onclose);
+                attach(dest, "drain", ondrain);
+                attach(dest, "close", onclose);
+                if (!destIsStream) {
+                    attach(dest, "error", onDestError, true);
+                }
             }
             if (endOnFinish) {
-                src.on("end", onend);
+                attach(src, "end", onend);
             }
-            src.on("close", onclose);
+            attach(src, "close", onclose);
+            if (cleaned) return dest;
             if (typeof dest.emit === "function") {
                 dest.emit("pipe", src);
             }
@@ -163,6 +359,9 @@
             emitClose: opts.emitClose !== false,
             autoDestroy: opts.autoDestroy !== false,
             buffer: [],
+            bufferHead: 0,
+            bufferLength: 0,
+            onBufferDrained: null,
             ended: false,
             endEmitted: false,
             flowing: null,
@@ -224,8 +423,8 @@
 
     function drainReadable(stream, rs) {
         if (rs.destroyed || rs.endEmitted) return;
-        while (rs.flowing === true && rs.buffer.length > 0 && (stream.listenerCount("data") > 0 || rs.resumed)) {
-            const chunk = rs.buffer.shift();
+        while (rs.flowing === true && readableBufferCount(rs) > 0 && (stream.listenerCount("data") > 0 || rs.resumed)) {
+            const chunk = readableBufferShift(stream, rs);
             if (chunk === null) {
                 emitReadableEnd(stream, rs);
                 return;
@@ -236,7 +435,7 @@
                 consumeReadableChunk(rs, chunk, false);
             }
         }
-        if (rs.flowing === true && rs.ended && rs.buffer.length === 0 && !rs.endEmitted) {
+        if (rs.flowing === true && rs.ended && readableBufferCount(rs) === 0 && !rs.endEmitted) {
             emitReadableEnd(stream, rs);
         }
     }
@@ -274,14 +473,7 @@
             return this[kReadableState].objectMode;
         }
         get readableLength() {
-            const rs = this[kReadableState];
-            if (rs.objectMode) return rs.buffer.length;
-            let total = 0;
-            for (let i = 0; i < rs.buffer.length; i++) {
-                const c = rs.buffer[i];
-                if (c !== null) total += typeof c === "string" ? c.length : (c.byteLength || 1);
-            }
-            return total;
+            return this[kReadableState].bufferLength;
         }
         get destroyed() {
             return this[kReadableState].destroyed;
@@ -310,7 +502,7 @@
                     // `readable` listener is present (after that listener returns). Paused
                     // mode and `flowing === null` with no `readable` listener wait for
                     // `read()` or `resume()`. Unread bytes still drain first.
-                    if (rs.buffer.length === 0) {
+                    if (readableBufferCount(rs) === 0) {
                         if (rs.flowing === true) {
                             // Next tick, so listeners attached after end()/push(null)
                             // still observe `end`. Destroy below does not wait for that.
@@ -330,7 +522,7 @@
                                 const hadReadable = this.listenerCount("readable") > 0;
                                 if (!hadReadable) return;
                                 this.emit("readable");
-                                if (!rs.endEmitted && !rs.destroyed && rs.buffer.length === 0) {
+                                if (!rs.endEmitted && !rs.destroyed && readableBufferCount(rs) === 0) {
                                     emitReadableEnd(this, rs);
                                 }
                             });
@@ -354,7 +546,7 @@
                     item = item.toString(rs.encoding);
                 }
             }
-            if (rs.flowing === true && rs.buffer.length === 0 && (this.listenerCount("data") > 0 || rs.resumed)) {
+            if (rs.flowing === true && readableBufferCount(rs) === 0 && (this.listenerCount("data") > 0 || rs.resumed)) {
                 if (this.listenerCount("data") > 0) {
                     this.emit("data", consumeReadableChunk(rs, item));
                 } else {
@@ -372,10 +564,10 @@
                 }
                 return canMore;
             }
-            rs.buffer.push(item);
+            readableBufferPush(rs, item);
             if (rs.flowing !== true) {
                 scheduleMicrotask(() => {
-                    if (!rs.destroyed && rs.buffer.length > 0) {
+                    if (!rs.destroyed && readableBufferCount(rs) > 0) {
                         this.emit("readable");
                     }
                 });
@@ -390,38 +582,43 @@
             if (!rs.objectMode && typeof item === "string") {
                 item = Buffer.from(item, encoding || "utf8");
             }
-            rs.buffer.unshift(item);
+            readableBufferUnshift(rs, item);
         }
 
         read(size) {
             const rs = this[kReadableState];
             if (rs.destroyed) return null;
-            if (rs.buffer.length === 0 && !rs.ended) {
+            if (readableBufferCount(rs) === 0 && !rs.ended) {
                 triggerRead(this, rs);
             }
-            if (rs.buffer.length === 0) {
+            if (readableBufferCount(rs) === 0) {
                 if (rs.ended && !rs.endEmitted) {
                     emitReadableEnd(this, rs);
                 }
                 return null;
             }
             if (rs.objectMode || size === undefined || (rs.consume !== null && rs.encoding !== null)) {
-                const out = rs.buffer.shift();
-                if (rs.buffer.length === 0 && rs.ended && !rs.endEmitted) {
+                const out = readableBufferShift(this, rs);
+                if (readableBufferCount(rs) === 0 && rs.ended && !rs.endEmitted) {
                     scheduleMicrotask(() => emitReadableEnd(this, rs));
                 }
                 return out === undefined ? null : consumeReadableChunk(rs, out);
             }
-            const first = rs.buffer[0];
+            const first = readableBufferPeek(rs);
             if (typeof first === "string" || !(first instanceof makeUint8Array) || first.length <= size) {
-                rs.buffer.shift();
-                if (rs.buffer.length === 0 && rs.ended && !rs.endEmitted) {
+                readableBufferShift(this, rs);
+                if (readableBufferCount(rs) === 0 && rs.ended && !rs.endEmitted) {
                     scheduleMicrotask(() => emitReadableEnd(this, rs));
                 }
                 return consumeReadableChunk(rs, first);
             }
             const part = first.subarray(0, size);
-            rs.buffer[0] = first.subarray(size);
+            const remainingPart = first.subarray(size);
+            const oldSize = queueChunkSize(rs, first);
+            rs.buffer[rs.bufferHead] = remainingPart;
+            rs.bufferLength -= oldSize - queueChunkSize(rs, remainingPart);
+            if (rs.bufferLength < 0) rs.bufferLength = 0;
+            notifyReadableSpace(this, rs);
             return consumeReadableChunk(rs, part);
         }
 
@@ -443,7 +640,7 @@
                 rs.flowing = true;
                 rs.paused = false;
                 if (fromResume) this.emit("resume");
-                if (rs.ended && rs.buffer.length === 0 && !rs.endEmitted) {
+                if (rs.ended && readableBufferCount(rs) === 0 && !rs.endEmitted) {
                     emitReadableEnd(this, rs);
                     return;
                 }
@@ -454,9 +651,9 @@
                         drainReadable(this, rs);
                     }
                 });
-            } else if (rs.ended && rs.buffer.length === 0 && !rs.endEmitted) {
+            } else if (rs.ended && readableBufferCount(rs) === 0 && !rs.endEmitted) {
                 emitReadableEnd(this, rs);
-            } else if (rs.buffer.length > 0 && (this.listenerCount("data") > 0 || rs.resumed)) {
+            } else if (readableBufferCount(rs) > 0 && (this.listenerCount("data") > 0 || rs.resumed)) {
                 scheduleMicrotask(() => {
                     drainReadable(this, rs);
                 });
@@ -481,7 +678,7 @@
                 const rs = this[kReadableState];
                 if (rs.flowing === null) rs.flowing = false;
                 scheduleMicrotask(() => {
-                    if (!rs.ended && !rs.destroyed && rs.buffer.length === 0) {
+                    if (!rs.ended && !rs.destroyed && readableBufferCount(rs) === 0) {
                         triggerRead(this, rs);
                     }
                 });
@@ -532,20 +729,38 @@
         async *[Symbol.asyncIterator]() {
             const rs = this[kReadableState];
             if (rs.errored) throw rs.errored;
-            const queue = [];
+            const pending = [];
+            let pendingHead = 0;
+            const pendingPush = (item) => {
+                pending.push(item);
+            };
+            const pendingShift = () => {
+                if (pendingHead >= pending.length) return undefined;
+                const item = pending[pendingHead];
+                pending[pendingHead] = undefined;
+                pendingHead += 1;
+                if (pendingHead === pending.length) {
+                    pending.length = 0;
+                    pendingHead = 0;
+                } else if (pendingHead > 64 && pendingHead * 2 >= pending.length) {
+                    pending.splice(0, pendingHead);
+                    pendingHead = 0;
+                }
+                return item;
+            };
             let ended = Boolean(rs.endEmitted || rs.destroyed);
             let failure = null;
             let waiter = null;
 
-            while (rs.buffer.length > 0) {
-                const chunk = rs.buffer.shift();
+            while (readableBufferCount(rs) > 0) {
+                const chunk = readableBufferShift(this, rs);
                 if (chunk === null) {
                     ended = true;
                     break;
                 }
-                queue.push(chunk);
+                pendingPush(chunk);
             }
-            if (queue.length === 0 && !ended && rs.ended && rs.buffer.length === 0) {
+            if (pendingHead >= pending.length && !ended && rs.ended && readableBufferCount(rs) === 0) {
                 emitReadableEnd(this, rs);
                 ended = true;
             }
@@ -558,7 +773,7 @@
                 }
             };
             const onData = (chunk) => {
-                queue.push(chunk);
+                pendingPush(chunk);
                 wake();
             };
             const onEnd = () => {
@@ -592,8 +807,8 @@
             }
             try {
                 while (true) {
-                    if (queue.length > 0) {
-                        yield queue.shift();
+                    if (pendingHead < pending.length) {
+                        yield pendingShift();
                         continue;
                     }
                     if (failure !== null) {
@@ -701,7 +916,10 @@
             finished: false,
             corked: 0,
             writing: false,
+            processing: false,
             queue: [],
+            queueHead: 0,
+            queueLength: 0,
             finishCallbacks: [],
             destroyed: false,
             closed: false,
@@ -726,57 +944,83 @@
 
     function processWritableQueue(stream) {
         const ws = stream._writableState;
-        if (ws.writing || ws.corked > 0 || ws.destroyed) return;
-        if (ws.queue.length === 0) {
-            if (ws.ending && !ws.finished) {
+        if (ws.processing || ws.writing || ws.corked > 0 || ws.destroyed) return;
+        ws.processing = true;
+        try {
+            while (!ws.destroyed) {
+                if (ws.writing || ws.corked > 0) return;
+                if (writableQueueCount(ws) === 0) {
+                    if (ws.ending && !ws.finished) {
+                        ws.writing = true;
+                        let finishCalled = false;
+                        const finishNow = (err) => {
+                            if (finishCalled) return;
+                            finishCalled = true;
+                            ws.writing = false;
+                            if (err) {
+                                stream.destroy(err);
+                                return;
+                            }
+                            if (!ws.destroyed && !ws.finished) {
+                                ws.finished = true;
+                                stream.emit("finish");
+                                while (ws.finishCallbacks.length > 0) {
+                                    ws.finishCallbacks.shift()();
+                                }
+                                const rs = ownOpt(stream, kReadableState) || stream[kReadableState];
+                                if (rs && hasOwn(stream, kReadableState)) maybeDestroyAfterShutdown(stream, rs);
+                                else if (ws.autoDestroy && !ws.destroyed) stream.destroy();
+                            }
+                        };
+                        if (typeof stream._final === "function") {
+                            try {
+                                stream._final(finishNow);
+                            } catch (err) {
+                                finishNow(err);
+                            }
+                        } else {
+                            finishNow();
+                        }
+                    }
+                    return;
+                }
+
+                const entry = writableQueueShift(ws);
                 ws.writing = true;
-                const finishNow = (err) => {
+                let called = false;
+                let failed = false;
+                const onWriteComplete = (err) => {
+                    if (called) return;
+                    called = true;
                     ws.writing = false;
+                    try {
+                        if (entry.callback) entry.callback(err || null);
+                    } finally {
+                        releaseWritableChunk(ws, entry.chunk);
+                    }
                     if (err) {
+                        failed = true;
                         stream.destroy(err);
                         return;
                     }
-                    if (!ws.destroyed && !ws.finished) {
-                        ws.finished = true;
-                        stream.emit("finish");
-                        while (ws.finishCallbacks.length > 0) {
-                            ws.finishCallbacks.shift()();
-                        }
-                        const rs = ownOpt(stream, kReadableState) || stream[kReadableState];
-                        if (rs && hasOwn(stream, kReadableState)) maybeDestroyAfterShutdown(stream, rs);
-                        else if (ws.autoDestroy && !ws.destroyed) stream.destroy();
+                    if (writableQueueCount(ws) === 0 && !ws.ending) {
+                        stream.emit("drain");
+                    }
+                    if (!ws.processing) {
+                        processWritableQueue(stream);
                     }
                 };
-                if (typeof stream._final === "function") {
-                    stream._final(finishNow);
-                } else {
-                    finishNow();
+                try {
+                    stream._write(entry.chunk, entry.encoding, onWriteComplete);
+                } catch (err) {
+                    onWriteComplete(err);
                 }
+                if (!called || failed) return;
+                // Synchronous completion: continue the pump iteratively without
+                // growing the native call stack.
             }
-            return;
-        }
-
-        const entry = ws.queue.shift();
-        ws.writing = true;
-        let called = false;
-        const onWriteComplete = (err) => {
-            if (called) return;
-            called = true;
-            ws.writing = false;
-            if (entry.callback) entry.callback(err || null);
-            if (err) {
-                stream.destroy(err);
-                return;
-            }
-            if (ws.queue.length === 0 && !ws.ending) {
-                stream.emit("drain");
-            }
-            processWritableQueue(stream);
-        };
-        try {
-            stream._write(entry.chunk, entry.encoding, onWriteComplete);
-        } catch (err) {
-            onWriteComplete(err);
+        } finally {
+            ws.processing = false;
         }
     }
 
@@ -803,13 +1047,7 @@
             return this._writableState.objectMode;
         }
         get writableLength() {
-            const ws = this._writableState;
-            let total = 0;
-            for (let i = 0; i < ws.queue.length; i++) {
-                const c = ws.queue[i].chunk;
-                total += typeof c === "string" ? c.length : (c && c.byteLength ? c.byteLength : 1);
-            }
-            return total;
+            return this._writableState.queueLength;
         }
         get writableCorked() {
             return this._writableState.corked;
@@ -854,9 +1092,9 @@
                 item = Buffer.from(item, enc);
                 enc = "buffer";
             }
-            ws.queue.push({ chunk: item, encoding: enc, callback: cb });
+            writableQueuePush(ws, { chunk: item, encoding: enc, callback: cb });
             processWritableQueue(this);
-            return this.writableLength < ws.highWaterMark;
+            return ws.queueLength < ws.highWaterMark;
         }
 
         end(chunkOrCb, encodingOrCb, maybeCb) {
@@ -1043,6 +1281,32 @@
         if (typeof opts.flush === "function") {
             stream._flush = opts.flush;
         }
+        const rs = stream[kReadableState];
+        let pendingWriteCallback = null;
+        function releasePendingWrite() {
+            if (pendingWriteCallback === null) return;
+            const cb = pendingWriteCallback;
+            pendingWriteCallback = null;
+            cb();
+        }
+        rs.onBufferDrained = () => {
+            if (pendingWriteCallback !== null && stream.readableLength < rs.highWaterMark) {
+                releasePendingWrite();
+            }
+        };
+        const previousRead = stream._read;
+        stream._read = function (size) {
+            if (pendingWriteCallback !== null) {
+                releasePendingWrite();
+                return;
+            }
+            if (
+                typeof previousRead === "function" &&
+                previousRead !== ReadableImpl.prototype._read
+            ) {
+                return previousRead.call(this, size);
+            }
+        };
         stream._write = (chunk, encoding, callback) => {
             let called = false;
             const afterTransform = (err, data) => {
@@ -1052,8 +1316,18 @@
                     return;
                 }
                 called = true;
-                if (data !== undefined) stream.push(data);
-                callback(err);
+                if (err) {
+                    callback(err);
+                    return;
+                }
+                if (data !== undefined) {
+                    const canContinue = stream.push(data);
+                    if (canContinue === false && !rs.destroyed) {
+                        pendingWriteCallback = () => callback(null);
+                        return;
+                    }
+                }
+                callback(null);
             };
             stream._transform(chunk, encoding, afterTransform);
         };
@@ -1281,9 +1555,27 @@
                 s.pipe(streams[i + 1]);
             }
         }
-        const last = streams[streams.length - 1];
-        finishedFn(last, (err) => done(err));
-        return last;
+        const lastIndex = streams.length - 1;
+        let completedStages = 0;
+        for (let i = 0; i < streams.length; i++) {
+            const s = streams[i];
+            const stageOpts = {
+                __proto__: null,
+                readable: i < lastIndex,
+                writable: i > 0,
+                error: true,
+            };
+            finishedFn(s, stageOpts, (err) => {
+                if (finishedAll) return;
+                if (err) {
+                    done(err);
+                    return;
+                }
+                completedStages += 1;
+                if (completedStages === streams.length) done();
+            });
+        }
+        return streams[lastIndex];
     }
 
     function composeFn(...streams) {
@@ -1297,24 +1589,52 @@
             streams[i].pipe(streams[i + 1]);
         }
         const composed = new Duplex({
-            read() {},
+            read() {
+                if (last && typeof last.resume === "function") last.resume();
+            },
             write(chunk, enc, cb) { return first.write(chunk, enc, cb); },
             final(cb) { first.end(cb); },
             destroy(err, cb) {
+                if (last && typeof last.removeListener === "function") {
+                    last.removeListener("data", onComposedData);
+                    last.removeListener("end", onComposedEnd);
+                }
                 for (const s of streams) {
+                    if (s && typeof s.on === "function") s.removeListener("error", onComposedError);
                     if (s && typeof s.destroy === "function") s.destroy(err);
                 }
                 cb(err);
             },
         });
-        last.on("data", (chunk) => { composed.push(chunk); });
-        last.on("end", () => { composed.push(null); });
+        const onComposedData = (chunk) => {
+            if (composed.push(chunk) === false && last && typeof last.pause === "function") {
+                last.pause();
+            }
+        };
+        const onComposedEnd = () => { composed.push(null); };
+        const onComposedError = (err) => composed.destroy(err);
+        const composedReadable = composed[kReadableState];
+        composedReadable.onBufferDrained = () => {
+            if (last && typeof last.resume === "function") last.resume();
+        };
+        last.on("data", onComposedData);
+        last.on("end", onComposedEnd);
         for (const s of streams) {
             if (s && typeof s.on === "function") {
-                s.on("error", (err) => composed.destroy(err));
+                s.on("error", onComposedError);
             }
         }
         return composed;
+    }
+
+    function promiseAbortReason(signal) {
+        const reason = signal ? signal.reason : undefined;
+        // finish() treats a falsy error as success. 0, "", false, null, and
+        // undefined must still reject as an abort.
+        if (reason) return reason;
+        const err = makeNodeError(makeError, "ABORT_ERR", "The operation was aborted");
+        err.name = "AbortError";
+        return err;
     }
 
     const streamPromisesMod = Object.freeze({
@@ -1334,14 +1654,50 @@
                 }
             }
             return new Promise((resolve, reject) => {
-                if (opts && opts.signal && opts.signal.aborted) {
-                    reject(opts.signal.reason !== undefined ? opts.signal.reason : makeNodeError(makeError, "ABORT_ERR", "Aborted"));
+                const signal = opts && opts.signal;
+                if (signal && signal.aborted) {
+                    reject(promiseAbortReason(signal));
                     return;
                 }
-                pipelineFn(...stages, (err) => {
+                let abortSub = null;
+                const cleanupAbort = () => {
+                    if (abortSub !== null) {
+                        const sub = abortSub;
+                        abortSub = null;
+                        try {
+                            if (typeof sub[Symbol.dispose] === "function") sub[Symbol.dispose]();
+                        } catch {
+                            // ignore disposal failures
+                        }
+                    }
+                };
+                let settled = false;
+                const finish = (err) => {
+                    if (settled) return;
+                    settled = true;
+                    cleanupAbort();
                     if (err) reject(err);
                     else resolve(undefined);
-                });
+                };
+                pipelineFn(...stages, finish);
+                if (signal && typeof signal.addEventListener === "function") {
+                    const onAbort = () => {
+                        const reason = promiseAbortReason(signal);
+                        for (let i = 0; i < stages.length; i++) {
+                            const s = stages[i];
+                            try {
+                                if (s && typeof s.destroy === "function" && !s.destroyed) {
+                                    s.destroy(reason);
+                                }
+                            } catch {
+                                // A throwing destroy hook must not strand abort.
+                            }
+                        }
+                        // Settle even when a destroy hook never calls its callback.
+                        finish(reason);
+                    };
+                    abortSub = addAbortListener(signal, onAbort);
+                }
             });
         },
         finished(stream, options) {

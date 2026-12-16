@@ -6,20 +6,50 @@
         return encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
     }
 
+    function qsHexValue(code) {
+        if (code >= 48 && code <= 57) return code - 48;
+        if (code >= 65 && code <= 70) return code - 55;
+        if (code >= 97 && code <= 102) return code - 87;
+        return -1;
+    }
+
+    function qsDecodeMalformedPercent(s) {
+        // Single-pass fallback for malformed percent sequences: decode each
+        // ASCII %XX token inline instead of running a callback + exception per
+        // token over the whole string.
+        let out = "";
+        let i = 0;
+        const len = s.length;
+        while (i < len) {
+            const code = bootStringCharCodeAt(s, i);
+            if (code === 37 && i + 2 < len) {
+                const hi = qsHexValue(bootStringCharCodeAt(s, i + 1));
+                const lo = qsHexValue(bootStringCharCodeAt(s, i + 2));
+                if (hi >= 0 && lo >= 0) {
+                    const byte = hi * 16 + lo;
+                    if (byte < 0x80) {
+                        out += stringFromCharCode(byte);
+                    } else {
+                        out += stringSlice(s, i, i + 3);
+                    }
+                    i += 3;
+                    continue;
+                }
+            }
+            out += stringSlice(s, i, i + 1);
+            i += 1;
+        }
+        return out;
+    }
+
     function qsUnescape(str) {
         const s = typeof str === "string" ? str : String(str);
-        const withSpaces = s.replace(/\+/g, " ");
+        if (stringIndexOf(s, "%") === -1 && stringIndexOf(s, "+") === -1) return s;
+        const withSpaces = stringIndexOf(s, "+") === -1 ? s : stringReplace(s, /\+/g, " ");
         try {
             return decodeURIComponent(withSpaces);
         } catch {
-            // Fallback byte-safe replacement on malformed percent sequences.
-            return withSpaces.replace(/%[0-9A-Fa-f]{2}/g, (m) => {
-                try {
-                    return decodeURIComponent(m);
-                } catch {
-                    return m;
-                }
-            });
+            return qsDecodeMalformedPercent(withSpaces);
         }
     }
 
@@ -32,30 +62,44 @@
         const maxKeys = opts.maxKeys === undefined ? 1000 : Number(opts.maxKeys);
         const decodeFn = typeof opts.decodeURIComponent === "function" ? opts.decodeURIComponent : qsUnescape;
 
-        const parts = str.split(delimiter);
-        const limit = maxKeys > 0 ? Math.min(parts.length, maxKeys) : parts.length;
-        for (let i = 0; i < limit; i++) {
-            const part = parts[i];
-            if (part.length === 0) continue;
-            const eqIdx = part.indexOf(assignment);
-            let rawK;
-            let rawV;
-            if (eqIdx === -1) {
-                rawK = part;
-                rawV = "";
+        const delimiterLength = delimiter.length === 0 ? 1 : delimiter.length;
+        const len = str.length;
+        let pos = 0;
+        let partIndex = 0;
+        while (pos <= len) {
+            if (maxKeys > 0 && partIndex >= maxKeys) break;
+            let end;
+            if (delimiter.length === 0) {
+                end = pos < len ? pos + 1 : len;
             } else {
-                rawK = part.slice(0, eqIdx);
-                rawV = part.slice(eqIdx + assignment.length);
+                end = stringIndexOf(str, delimiter, pos);
+                if (end === -1) end = len;
             }
-            const k = decodeFn(rawK);
-            const v = decodeFn(rawV);
-            if (!hasOwn(out, k)) {
-                out[k] = v;
-            } else if (arrayIsArray(out[k])) {
-                out[k].push(v);
-            } else {
-                out[k] = [out[k], v];
+            const part = stringSlice(str, pos, end);
+            partIndex += 1;
+            if (part.length !== 0) {
+                const eqIdx = stringIndexOf(part, assignment, 0);
+                let rawK;
+                let rawV;
+                if (eqIdx === -1) {
+                    rawK = part;
+                    rawV = "";
+                } else {
+                    rawK = stringSlice(part, 0, eqIdx);
+                    rawV = stringSlice(part, eqIdx + assignment.length);
+                }
+                const k = decodeFn(rawK);
+                const v = decodeFn(rawV);
+                if (!hasOwn(out, k)) {
+                    out[k] = v;
+                } else if (arrayIsArray(out[k])) {
+                    out[k].push(v);
+                } else {
+                    out[k] = [out[k], v];
+                }
             }
+            if (end >= len) break;
+            pos = end + delimiterLength;
         }
         return out;
     }

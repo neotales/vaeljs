@@ -4685,6 +4685,32 @@ fn op_node_util_is_proxy(value: v8::Local<'_, v8::Value>) -> bool {
     value.is_proxy()
 }
 
+/// Side-effect-free Promise brand check. Uses the V8 internal slot, so
+/// `Object.create(Promise.prototype)` is rejected and `.then` is never read.
+#[op2(fast)]
+fn op_node_util_is_promise(value: v8::Local<'_, v8::Value>) -> bool {
+    value.is_promise()
+}
+
+/// Side-effect-free Map iterator brand check. Structural lookalikes are rejected.
+#[op2(fast)]
+fn op_node_util_is_map_iterator(value: v8::Local<'_, v8::Value>) -> bool {
+    value.is_map_iterator()
+}
+
+/// Side-effect-free Set iterator brand check. Structural lookalikes are rejected.
+#[op2(fast)]
+fn op_node_util_is_set_iterator(value: v8::Local<'_, v8::Value>) -> bool {
+    value.is_set_iterator()
+}
+
+/// Side-effect-free module-namespace brand check. A null-proto object with
+/// `Symbol.toStringTag === "Module"` is not a module namespace.
+#[op2(fast)]
+fn op_node_util_is_module_namespace_object(value: v8::Local<'_, v8::Value>) -> bool {
+    value.is_module_namespace_object()
+}
+
 // ---------------------------------------------------------------------------
 // Standard WHATWG fetch transport ops (allows private/loopback IPs)
 // ---------------------------------------------------------------------------
@@ -5609,6 +5635,10 @@ deno_core::extension!(
         op_node_timer_wait,
         op_node_timer_cancel,
         op_node_util_is_proxy,
+        op_node_util_is_promise,
+        op_node_util_is_map_iterator,
+        op_node_util_is_set_iterator,
+        op_node_util_is_module_namespace_object,
         op_node_web_fetch_start,
         op_node_web_fetch_read,
         op_node_web_fetch_cancel,
@@ -7298,6 +7328,10 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         timerRef,
         timerUnref,
         utilIsProxy: ops.op_node_util_is_proxy,
+        utilIsPromise: ops.op_node_util_is_promise,
+        utilIsMapIterator: ops.op_node_util_is_map_iterator,
+        utilIsSetIterator: ops.op_node_util_is_set_iterator,
+        utilIsModuleNamespaceObject: ops.op_node_util_is_module_namespace_object,
         ttyIsatty: ops.op_node_tty_isatty,
         dgramCreate: ops.op_node_dgram_create,
         dgramClose: ops.op_node_dgram_close,

@@ -94,16 +94,85 @@
         }
     }
 
+    function isErrorConstructor(expected) {
+        if (typeof expected !== "function") return false;
+        let ctor = expected;
+        let guard = 0;
+        try {
+            while (typeof ctor === "function" && guard++ < 64) {
+                if (
+                    ctor === makeError ||
+                    ctor === makeTypeError ||
+                    ctor === makeRangeError ||
+                    ctor === SyntaxError ||
+                    ctor === ReferenceError ||
+                    ctor === EvalError ||
+                    ctor === URIError
+                ) {
+                    return true;
+                }
+                ctor = getPrototypeOf(ctor);
+            }
+        } catch {
+            return true;
+        }
+        let proto;
+        try {
+            proto = expected.prototype;
+        } catch {
+            return true;
+        }
+        if (proto === null || (typeof proto !== "object" && typeof proto !== "function")) {
+            return false;
+        }
+        const toTag = fnCallBind(Object.prototype.toString);
+        let cur = proto;
+        guard = 0;
+        try {
+            while (cur !== null && guard++ < 32) {
+                if (typeof makeError.isError === "function") {
+                    try {
+                        if (makeError.isError(cur)) return true;
+                    } catch {
+                        return true;
+                    }
+                }
+                if (toTag(cur) === "[object Error]") return true;
+                const nameDesc = getOwnPropertyDescriptor(cur, "name");
+                const messageDesc = getOwnPropertyDescriptor(cur, "message");
+                if (
+                    nameDesc &&
+                    hasOwn(nameDesc, "value") &&
+                    nameDesc.value === "Error" &&
+                    messageDesc &&
+                    hasOwn(messageDesc, "value") &&
+                    typeof messageDesc.value === "string"
+                ) {
+                    return true;
+                }
+                cur = getPrototypeOf(cur);
+            }
+        } catch {
+            return true;
+        }
+        return false;
+    }
+
     function expectedExceptionMatches(actual, expected) {
         if (expected === undefined) return true;
         if (expected instanceof RegExp) {
             return expected.test(String(actual instanceof Error ? actual.message : actual));
         }
         if (typeof expected === "function") {
-            if (expected.prototype !== undefined && actual instanceof expected) {
-                return true;
+            if (expected.prototype !== undefined) {
+                try {
+                    if (actual instanceof expected) return true;
+                } catch {
+                    // fall through to class/predicate handling
+                }
             }
-            return Boolean(expected(actual));
+            if (isErrorConstructor(expected)) return false;
+            return expected(actual) === true;
         }
         if (typeof expected === "object" && expected !== null) {
             if (actual === null || typeof actual !== "object") return false;

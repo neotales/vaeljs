@@ -11,6 +11,43 @@
         const unsupported = (feature) => makeNodeError(makeError, "ERR_NOT_IMPLEMENTED", `${feature} is not supported by node:vm`);
         const isObject = (value) => value !== null && (typeof value === "object" || typeof value === "function");
 
+        function dataOpt(obj, key) {
+            let cur = obj;
+            let depth = 0;
+            const seen = [];
+            while (cur !== null && (typeof cur === "object" || typeof cur === "function")) {
+                if (depth >= 64) {
+                    throw makeNodeError(
+                        makeTypeError,
+                        "ERR_INVALID_ARG_TYPE",
+                        "Invalid options: prototype chain exceeds maximum depth",
+                    );
+                }
+                for (let i = 0; i < seen.length; i++) {
+                    if (seen[i] === cur) {
+                        throw makeNodeError(
+                            makeTypeError,
+                            "ERR_INVALID_ARG_TYPE",
+                            "Invalid options: prototype chain contains a cycle",
+                        );
+                    }
+                }
+                seen[seen.length] = cur;
+                depth += 1;
+                // Fail closed: descriptor/prototype traps that throw must
+                // propagate instead of silently dropping security options.
+                const desc = getOwnPropertyDescriptor(cur, key);
+                if (desc !== undefined) {
+                    // Honor inherited data properties (Node parity) but never
+                    // invoke accessors for security-relevant options.
+                    if (hasOwn(desc, "value")) return desc.value;
+                    return undefined;
+                }
+                cur = getPrototypeOf(cur);
+            }
+            return undefined;
+        }
+
         function opts(value, name = "options") {
             if (value === undefined) return empty;
             if (!isObject(value)) throw invalid(name);
@@ -48,11 +85,11 @@
         }
 
         function origin(options) {
-            const filename = ownOpt(options, "filename");
-            const line = ownOpt(options, "lineOffset");
-            const column = ownOpt(options, "columnOffset");
-            const display = flag(ownOpt(options, "displayErrors"), "displayErrors");
-            const hook = ownOpt(options, "importModuleDynamically");
+            const filename = dataOpt(options, "filename");
+            const line = dataOpt(options, "lineOffset");
+            const column = dataOpt(options, "columnOffset");
+            const display = flag(dataOpt(options, "displayErrors"), "displayErrors");
+            const hook = dataOpt(options, "importModuleDynamically");
             if (hook !== undefined && hook !== constants.USE_MAIN_CONTEXT_DEFAULT_LOADER) {
                 throw unsupported("Custom dynamic import callbacks");
             }
@@ -67,9 +104,9 @@
         }
 
         function execution(options) {
-            const timeout = ownOpt(options, "timeout");
-            const display = flag(ownOpt(options, "displayErrors"), "displayErrors");
-            if (flag(ownOpt(options, "breakOnSigint"), "breakOnSigint")) throw unsupported("breakOnSigint");
+            const timeout = dataOpt(options, "timeout");
+            const display = flag(dataOpt(options, "displayErrors"), "displayErrors");
+            if (flag(dataOpt(options, "breakOnSigint"), "breakOnSigint")) throw unsupported("breakOnSigint");
             return {
                 __proto__: null,
                 timeout: timeout === undefined ? 0 : integer(timeout, "timeout", 1, 4294967295),
@@ -78,15 +115,15 @@
         }
 
         function contextOptions(options, run) {
-            const name = ownOpt(options, run ? "contextName" : "name");
-            const origin = ownOpt(options, run ? "contextOrigin" : "origin");
-            const generation = opts(ownOpt(options, run ? "contextCodeGeneration" : "codeGeneration"), "codeGeneration");
+            const name = dataOpt(options, run ? "contextName" : "name");
+            const origin = dataOpt(options, run ? "contextOrigin" : "origin");
+            const generation = opts(dataOpt(options, run ? "contextCodeGeneration" : "codeGeneration"), "codeGeneration");
             if (name !== undefined) bytes(name, "name", 4096);
             if (origin !== undefined) bytes(origin, "origin", 4096);
-            const strings = flag(ownOpt(generation, "strings"), "strings");
-            const wasm = flag(ownOpt(generation, "wasm"), "wasm");
+            const strings = flag(dataOpt(generation, "strings"), "strings");
+            const wasm = flag(dataOpt(generation, "wasm"), "wasm");
             if (strings === false || wasm === false) throw unsupported("Disabled code generation");
-            const microtaskMode = ownOpt(options, "microtaskMode");
+            const microtaskMode = dataOpt(options, "microtaskMode");
             if (microtaskMode === "afterEvaluate") throw unsupported("microtaskMode afterEvaluate");
             if (microtaskMode !== undefined) throw invalid("microtaskMode");
             return { __proto__: null, name: name ?? "", origin: origin ?? "" };
@@ -136,7 +173,7 @@
                 script.code = code;
                 host.vmCheck(code, script.filename, [script.line, script.column, script.display]);
                 weakMapSet(scripts, this, script);
-                if (ownOpt(options, "cachedData") !== undefined) defineDataProp(this, "cachedDataRejected", true);
+                if (dataOpt(options, "cachedData") !== undefined) defineDataProp(this, "cachedDataRejected", true);
             }
             runInThisContext(options) {
                 return runScript(checkedScript(this), null, execution(opts(options)));
@@ -188,16 +225,16 @@
             }
             options = opts(options);
             const script = origin(options);
-            const parsingContext = ownOpt(options, "parsingContext");
+            const parsingContext = dataOpt(options, "parsingContext");
             const context = parsingContext === undefined ? null : target(parsingContext);
-            const extensions = ownOpt(options, "contextExtensions");
+            const extensions = dataOpt(options, "contextExtensions");
             const layers = [];
             if (extensions !== undefined) {
                 if (!arrayIsArray(extensions)) throw invalid("contextExtensions");
                 const count = integer(extensions.length, "contextExtensions length", 0, 256);
                 if (count && typeof host.vmCreate === "function") throw unsupported("contextExtensions on QuickJS");
                 for (let index = 0; index < count; index++) {
-                    const layer = ownOpt(extensions, index);
+                    const layer = dataOpt(extensions, index);
                     if (!isObject(layer)) throw invalid("context extension");
                     defineDataProp(layers, index, layer);
                 }

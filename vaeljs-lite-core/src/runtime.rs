@@ -2202,15 +2202,20 @@ impl Runtime {
                     .record(&ctx, promise, reason, handled);
             },
         )));
-        #[cfg(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace"))]
+        #[cfg(any(
+            feature = "vael-concurrency",
+            feature = "vael-log",
+            feature = "vael-metrics",
+            feature = "vael-trace"
+        ))]
         {
-            // Native QuickJS promise hooks drive the telemetry async-context
-            // multiplexer registry (created lazily by `vael:trace` on first
-            // use). This is what lets `withSpan` contexts survive `await`
-            // on Lite/wasm32, where a Promise.prototype.then patch cannot
-            // observe native await continuations. The registry is looked up
-            // per event (never rooted in a Persistent) so runtimes drop
-            // cleanly.
+            // Native QuickJS promise hooks drive the shared async-context
+            // registry. `vael:concurrency` installs it so Scope task identity
+            // survives `await` even when no telemetry feature is enabled;
+            // `vael:trace` reuses the same registry for span context. A
+            // Promise.prototype.then patch cannot observe native await
+            // continuations on Lite/wasm32. The registry is looked up per
+            // event (never rooted in a Persistent) so runtimes drop cleanly.
             runtime.set_promise_hook(Some(Box::new(
                 move |ctx: Ctx<'_>,
                       ty: rquickjs::promise::PromiseHookType,

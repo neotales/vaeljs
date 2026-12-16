@@ -887,12 +887,30 @@
                 return runSandbox(source, expressionSource === undefined ? source : expressionSource);
             };
 
+            let plainSyntaxValid = true;
+            try {
+                checkSyntax(code);
+            } catch (_) {
+                plainSyntaxValid = false;
+            }
+
             let result;
             try {
                 result = run(code);
             } catch (caught) {
-                if (wrappedCmd) {
-                    // Retry the original command without the expression wrap.
+                // Only a syntax failure of the `{...}` expression wrap is retried.
+                // vmCheck must reject the wrapped source first: a runtime
+                // SyntaxError already ran user code, and evaluating again would
+                // repeat side effects.
+                let wrapIsSyntaxError = false;
+                if (wrappedCmd && caught instanceof SyntaxErrorCtor) {
+                    try {
+                        checkSyntax(code);
+                    } catch (_) {
+                        wrapIsSyntaxError = true;
+                    }
+                }
+                if (wrapIsSyntaxError) {
                     wrappedCmd = false;
                     try {
                         result = run(input);
@@ -902,7 +920,12 @@
                 } else {
                     err = caught;
                 }
-                if (err !== null && err instanceof SyntaxErrorCtor && containsAwait(code)) {
+                if (
+                    !plainSyntaxValid &&
+                    err !== null &&
+                    err instanceof SyntaxErrorCtor &&
+                    containsAwait(code)
+                ) {
                     const expressionWrapped =
                         "(async () => { return (" + stringTrim(code) + "\n); })()";
                     const statementWrapped = "(async () => {\n" + code + "\n})()";

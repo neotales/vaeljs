@@ -255,6 +255,13 @@ macro_rules! build_node_compat_factory {
 ///
 /// ## Shared (V8 & Lite)
 /// - `host.ttyIsatty(fd: number) -> boolean`: Delegates to [`crate::tty::isatty`].
+/// - `host.utilIsProxy(value) -> boolean`: Side-effect-free proxy brand check.
+/// - `host.utilIsPromise(value) -> boolean`: Side-effect-free Promise brand check.
+///   Rejects `Object.create(Promise.prototype)` and never reads `.then`.
+/// - `host.utilIsMapIterator(value) -> boolean`: Native Map iterator brand check.
+/// - `host.utilIsSetIterator(value) -> boolean`: Native Set iterator brand check.
+/// - `host.utilIsModuleNamespaceObject(value) -> boolean`: Native module-namespace
+///   brand check. Null-proto `toStringTag` lookalikes are rejected.
 ///
 /// ## V8-Only Optional TTY & Async Hooks
 /// - `host.ttyWindowSize?(fd: number) -> [number, number] | null`: Terminal `(columns, rows)`.

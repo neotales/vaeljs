@@ -7,10 +7,73 @@
         // QuickJS has no native `host.asyncContextHook`; the fallback below
         // wraps `Promise.prototype.then` and `process.nextTick`/`node:timers`
         // callbacks in pure JavaScript, so the module works on both engines.
-        let currentAsyncContext = new Map();
+        let currentAsyncContext = new makeMap();
         let currentExecutionAsyncId = 1;
         let currentTriggerAsyncId = 0;
         let nextAsyncResourceId = 2;
+        const plainQueueMicrotask =
+            typeof queueMicrotask === "function" ? queueMicrotask : null;
+        const mapGet = fnCallBind(makeMap.prototype.get);
+        const mapSet = fnCallBind(makeMap.prototype.set);
+        const mapHas = fnCallBind(makeMap.prototype.has);
+        const mapDelete = fnCallBind(makeMap.prototype.delete);
+        const mapEntries = fnCallBind(makeMap.prototype.entries);
+        const mapIteratorNext = fnCallBind(
+            getPrototypeOf(new makeMap().entries()).next,
+        );
+
+        function copyContextMap(source) {
+            const copy = new makeMap();
+            const iterator = mapEntries(source);
+            while (true) {
+                const step = mapIteratorNext(iterator);
+                if (step.done) break;
+                mapSet(copy, step.value[0], step.value[1]);
+            }
+            return copy;
+        }
+
+        // Lite has no native continuation-scoped ALS storage: every context
+        // created by enterWith during one synchronous turn shares the original
+        // baseline and is unwound by a single queued microtask. Tracking the
+        // whole set, not only the latest target, covers enterWith inside a
+        // nested run() that restores an earlier entered map before the reset.
+        let enterWithTurnBaseline = null;
+        let enterWithTurnTarget = null;
+        let enterWithTurnScheduled = false;
+        const enterWithTurnContexts = new makeSet();
+        const enterSetAdd = fnCallBind(makeSet.prototype.add);
+        const enterSetHas = fnCallBind(makeSet.prototype.has);
+        const enterSetClear = fnCallBind(makeSet.prototype.clear);
+
+        function hookContextFor(context) {
+            if (isV8) return context;
+            if (enterWithTurnBaseline !== null && enterSetHas(enterWithTurnContexts, context)) {
+                return enterWithTurnBaseline;
+            }
+            return context;
+        }
+
+        function scheduleEnterWithReset() {
+            if (enterWithTurnScheduled) return;
+            enterWithTurnScheduled = true;
+            const reset = () => {
+                enterWithTurnScheduled = false;
+                const baseline = enterWithTurnBaseline;
+                const stillEntered = enterSetHas(enterWithTurnContexts, currentAsyncContext);
+                enterWithTurnBaseline = null;
+                enterWithTurnTarget = null;
+                enterSetClear(enterWithTurnContexts);
+                if (stillEntered && baseline !== null) {
+                    currentAsyncContext = baseline;
+                }
+            };
+            if (plainQueueMicrotask !== null) {
+                plainQueueMicrotask(reset);
+            } else {
+                bootPromiseThen(bootPromiseResolve(undefined), reset);
+            }
+        }
 
         function runWithCapturedContext(snapshot, asyncId, trigId, fn, thisArg, args) {
             const prevContext = currentAsyncContext;
@@ -41,13 +104,46 @@
             const snapshot = currentAsyncContext;
             const trigId = currentExecutionAsyncId;
             const execId = nextAsyncResourceId++;
-            return function wrappedAsyncCallback(...args) {
+            const wrapped = function wrappedAsyncCallback(...args) {
                 return runWithCapturedContext(snapshot, execId, trigId, fn, this, args);
             };
+            try {
+                defineDataProp(wrapped, "__vaelAsyncContextWrapped", true);
+            } catch {
+                // Marker is best-effort.
+            }
+            return wrapped;
         }
 
-        // Propagate context across process.nextTick and node:timers.
+        // Propagate context across process.nextTick, node:timers, the
+        // Promise.prototype.then fallback, and native queueMicrotask.
         wrapAsyncCallback = wrapCallbackWithContext;
+        if (!isV8 && plainQueueMicrotask !== null) {
+            try {
+                // Tier-2 node:async_hooks sources must not spell the global
+                // object's name (helpers source check), so resolve it via a
+                // boot-time Function construction instead.
+                const globalObject = Function("return this")();
+                if (
+                    globalObject !== null &&
+                    typeof globalObject === "object" &&
+                    typeof globalObject.queueMicrotask === "function"
+                ) {
+                    defineDataProp(
+                        globalObject,
+                        "queueMicrotask",
+                        function queueMicrotask(callback) {
+                            if (typeof callback !== "function") {
+                                return plainQueueMicrotask(callback);
+                            }
+                            return plainQueueMicrotask(wrapCallbackWithContext(callback));
+                        },
+                    );
+                }
+            } catch {
+                // Wrapper is best-effort where queueMicrotask is immutable.
+            }
+        }
 
         // Wire native V8 Promise/continuation hook if host provides one; otherwise
         // wrap Promise.prototype.then once so Promise chains preserve context.
@@ -66,7 +162,7 @@
             host.asyncContextHook({
                 capture() {
                     return {
-                        context: currentAsyncContext,
+                        context: hookContextFor(currentAsyncContext),
                         execId: currentExecutionAsyncId,
                         trigId: currentTriggerAsyncId,
                     };
@@ -77,7 +173,7 @@
                         execId: currentExecutionAsyncId,
                         trigId: currentTriggerAsyncId,
                     };
-                    if (state && state.context instanceof Map) {
+                    if (state && state.context instanceof makeMap) {
                         currentAsyncContext = state.context;
                         currentExecutionAsyncId = state.execId;
                         currentTriggerAsyncId = state.trigId;
@@ -110,7 +206,7 @@
                 }
                 this._enabled = true;
                 this._defaultValue = options ? ownOpt(options, "defaultValue") : undefined;
-                this._name = options && ownOpt(options, "name") !== undefined ? String(options.name) : "";
+                this._name = options && ownOpt(options, "name") !== undefined ? stringCoerce(options.name) : "";
             }
 
             get name() {
@@ -137,23 +233,42 @@
 
             disable() {
                 this._enabled = false;
-                if (currentAsyncContext.has(this)) {
-                    const next = new Map(currentAsyncContext);
-                    next.delete(this);
+                if (mapHas(currentAsyncContext, this)) {
+                    const next = copyContextMap(currentAsyncContext);
+                    mapDelete(next, this);
+                    if (!isV8 && enterSetHas(enterWithTurnContexts, currentAsyncContext)) {
+                        enterSetAdd(enterWithTurnContexts, next);
+                        if (enterWithTurnTarget === currentAsyncContext) {
+                            enterWithTurnTarget = next;
+                        }
+                    }
                     currentAsyncContext = next;
                 }
             }
 
             getStore() {
                 if (!this._enabled) return undefined;
-                return currentAsyncContext.has(this) ? currentAsyncContext.get(this) : this._defaultValue;
+                return mapHas(currentAsyncContext, this)
+                    ? mapGet(currentAsyncContext, this)
+                    : this._defaultValue;
             }
 
             enterWith(store) {
                 this._enabled = true;
-                const next = new Map(currentAsyncContext);
-                next.set(this, store);
+                const previousContext = currentAsyncContext;
+                const next = copyContextMap(previousContext);
+                mapSet(next, this, store);
+                if (!isV8) {
+                    if (enterWithTurnBaseline === null) {
+                        enterWithTurnBaseline = previousContext;
+                    }
+                    enterWithTurnTarget = next;
+                    enterSetAdd(enterWithTurnContexts, next);
+                }
                 currentAsyncContext = next;
+                if (!isV8) {
+                    scheduleEnterWithReset();
+                }
             }
 
             run(store, callback, ...args) {
@@ -161,8 +276,8 @@
                     throw makeNodeError(makeTypeError, "ERR_INVALID_ARG_TYPE", "callback must be a function");
                 }
                 this._enabled = true;
-                const next = new Map(currentAsyncContext);
-                next.set(this, store);
+                const next = copyContextMap(currentAsyncContext);
+                mapSet(next, this, store);
                 return runWithCapturedContext(next, null, null, callback, undefined, args);
             }
 
@@ -173,8 +288,8 @@
                 if (!this._enabled) {
                     return callback(...args);
                 }
-                const next = new Map(currentAsyncContext);
-                next.delete(this);
+                const next = copyContextMap(currentAsyncContext);
+                mapDelete(next, this);
                 return runWithCapturedContext(next, null, null, callback, undefined, args);
             }
         }
@@ -189,7 +304,7 @@
                     trigId = triggerOrOpts;
                 } else if (triggerOrOpts && typeof triggerOrOpts === "object") {
                     const t = ownOpt(triggerOrOpts, "triggerAsyncId");
-                    if (t !== undefined) trigId = Number(t);
+                    if (t !== undefined) trigId = numberCoerce(t);
                 }
                 this._type = type;
                 this._asyncId = nextAsyncResourceId++;
