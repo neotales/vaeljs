@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.19] - 2026-12-15
+
+### Breaking Changes
+
+- Linux release archive slugs now identify libc explicitly: `linux-{amd64,arm64}-glibc` and `linux-{amd64,arm64}-musl`. Releases contain eight targets and 34 assets, including `install.sh` and `install.ps1`.
+- Installers use shared XDG bin (`~/.local/bin` / `%LOCALAPPDATA%\Programs\bin`) and `XDG_DATA_HOME/vaeljs`; `VAEL_INSTALL_DIR` selects the binary directory directly, with `~/.vael/bin` migration guidance. Added offline `--check` / `--self-test`, `ARCH` / `VAEL_ARCH` / `VAEL_LIBC` controls, root-install refusal by default, and Alpine `libgcc` / `libstdc++` runtime prerequisite guidance.
+
+### Added
+
+- Added `vael:s3`: Bun-inspired S3-compatible storage with `S3Client`, `S3File`, async and `*Sync` APIs, SigV4 signing/presigning, smart AWS/MinIO/R2/Garage/Ceph/B2/LocalStack addressing, incremental streaming and multipart writer with `Symbol.asyncDispose` and abort cleanup. `ureq 3.6.0` defaults fail closed for SSRF and HTTPS.
+- Added `vael:config` and `vael:config/keepass`: immutable layered snapshots, seven built-in providers, modular feature flags, custom JS `ConfigProvider` / `defineProvider`, `ConfigBuilder` / `createBuilder`, redacted `SecretValue`, `explain(path)` provenance, lossless `getBigInt`, Standard Schema v1 validation, and runtime environment/VFS isolation.
+- Added zero-Tokio, wasm-safe `vael:log`, `vael:trace`, and `vael:metrics`: structured logging with NDJSON/Pretty Console exporters and redaction; W3C trace context, spans, private async-context and opt-in fetch propagation; bounded metrics, cardinality guard, Prometheus and Console Summary renderers, and custom provider contracts.
+- Added dynamic musl Linux targets with full `node:ffi` `dlopen()` support, built and smoke-tested on digest-pinned Alpine 3.21. Pinned rusty_v8 v158.1.0 archives and bindings for all eight release lanes; added read-only SBOM generation and draft byte/attestation/smoke verification before promotion.
+
+### Changed / Fixed
+
+- Migrated blocking HTTP transport from `ureq 2.12.1` to `ureq 3.6.0`, removing the obsolete `webpki-roots 0.26.11` skip and adding streaming wire-status text and deterministic DNS phase deadlines.
+- Updated `deno_core` to `0.414.0` (`v8 158.1.0`), `codeql-action` to `v4.39.6`, and `taiki-e/install-action` to `v2.91.0`; hardened `.github/dependabot.yml`.
+- Eliminated Win32 `SidType*` build warnings and hardened three flaky CI tests: `fs_slow_native_read_and_write_do_not_block_timers`, `node:util aborted` GC churn, and `node_quic_parity` test 5.
+
 ## [0.0.0-alpha.18] - 2026-12-14
 
 > **Alpha Pre-Release Notice:** `v0.0.0-alpha.18` supersedes [`0.0.0-alpha.17`](#000-alpha17---2026-12-14) (which published all 18 crates to crates.io without GitHub Release binaries after `macos-amd64` smoke tests caught a `node:http2` Lite session teardown race), delivering the full `v0.0.0-alpha.17` feature set and breaking changes (`vael:fs` renames, `neotales-* 0.1.x`, and `deno_ast 0.54.0` — see [`0.0.0-alpha.17`](#000-alpha17---2026-12-14)) together with the Lite HTTP/2 teardown fix. `latest.txt` remains at `v0.0.0-alpha.16` until the `v0.0.0-alpha.18` GitHub Release assets are live.
@@ -607,7 +627,8 @@ Unpublished release tag superseded by [`0.0.0-alpha.3`](#000-alpha3---2026-12-03
 - Pre-release APIs across Rust crates and `vael:*` modules may change before `0.1.0` and `1.0.0`.
 - **Explicitly deferred beyond `0.0.0-alpha.0`:** crates.io publishing (`publish = false`), network DB drivers (Postgres, MySQL, MariaDB, and SQL Server remain feature-deferred), `vael:os/dirs`, `vael:fs/acl`, `vael:archive`, `vjs lsp`, and cute dragon mascot / logo assets.
 
-[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.18...HEAD
+[Unreleased]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.19...dev
+[0.0.0-alpha.19]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.18...v0.0.0-alpha.19
 [0.0.0-alpha.18]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.17...v0.0.0-alpha.18
 [0.0.0-alpha.17]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.16...v0.0.0-alpha.17
 [0.0.0-alpha.16]: https://github.com/neotales/vaeljs/compare/v0.0.0-alpha.15...v0.0.0-alpha.16
