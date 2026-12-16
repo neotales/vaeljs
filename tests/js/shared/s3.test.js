@@ -687,3 +687,118 @@ test("vael:s3 writer abort racing initiation and incremental stream write", asyn
         mock.close();
     }
 });
+
+test("vael:s3 stalled ReadableStream upload rejects promptly on AbortSignal", async () => {
+    const mock = await startMockS3();
+    try {
+        const { endpoint } = mock;
+        const client = makeClient(endpoint);
+        let cancelSeen = false;
+        let pulls = 0;
+        const stalled = new ReadableStream({
+            pull(controller) {
+                pulls += 1;
+                if (pulls === 1) controller.enqueue(new Uint8Array(700).fill(3));
+                // Later pulls never enqueue or close: read() stalls.
+            },
+            cancel() { cancelSeen = true; },
+        });
+        const controller = new AbortController();
+        const started = Date.now();
+        const writeSettled = client.write("stalled.bin", stalled, { partSize: 1024, signal: controller.signal })
+            .then(() => null, (e) => e);
+        setTimeout(() => controller.abort(), 150);
+        const err = await writeSettled;
+        assert.ok(err instanceof S3Error, "stalled upload error type: " + err);
+        assert.strictEquals(err.code, "VAEL_S3_ABORTED");
+        assert.ok(Date.now() - started < 4000, "stalled upload settled promptly");
+        assert.ok(cancelSeen, "stalled source reader cancelled on abort");
+        assert.ok(!client.existsSync("stalled.bin"));
+        client.close();
+    } finally {
+        mock.close();
+    }
+});
+
+test("vael:s3 concurrent writer submissions are bounded (VAEL_S3_LIMIT)", async () => {
+    const mock = await startMockS3();
+    try {
+        const { endpoint } = mock;
+        const client = makeClient(endpoint);
+        // partSize 1024 * max(2, queueSize 1) = 2048 pending-byte ceiling:
+        // two 1024-byte writes are admitted, the rest reject immediately
+        // without aborting the writer.
+        const w = client.file("bounded.bin").writer({ partSize: 1024, queueSize: 1 });
+        const submissions = [];
+        for (let i = 0; i < 8; i++) submissions.push(w.write(new Uint8Array(1024).fill(i + 1)));
+        const results = await Promise.allSettled(submissions);
+        const fulfilled = results.filter((r) => r.status === "fulfilled");
+        const rejected = results.filter((r) => r.status === "rejected");
+        assert.strictEquals(fulfilled.length, 2, `admitted writes: ${JSON.stringify(results.map((r) => r.status))}`);
+        assert.strictEquals(rejected.length, 6);
+        for (const r of rejected) {
+            assert.ok(r.reason instanceof S3Error, "limit error type");
+            assert.strictEquals(r.reason.code, "VAEL_S3_LIMIT");
+        }
+        // Admitted writes still complete cleanly after the rejections.
+        const written = await w.end();
+        assert.strictEquals(written.size, 2048);
+        const body = client.bytesSync("bounded.bin");
+        assert.strictEquals(body.length, 2048);
+        assert.strictEquals(body[0], 1);
+        assert.strictEquals(body[1024], 2);
+        client.close();
+    } finally {
+        mock.close();
+    }
+});
+
+test("vael:s3 repeated abort/asyncDispose share one cleanup promise", async () => {
+    const mock = await startMockS3();
+    try {
+        const { endpoint } = mock;
+        const client = makeClient(endpoint);
+
+        // Abort during delayed initiation, then repeat abort + dispose:
+        // all return the same promise and none resolves before the
+        // remote AbortMultipartUpload for the late upload id lands.
+        await resetMock(endpoint);
+        await mockControl(endpoint, "/__control__", { delayCreateMs: 400 });
+        const w = client.file("race2.bin").writer({ partSize: 1024 });
+        const writeSettled = w.write(new Uint8Array(1500).fill(4)).then(() => null, (e) => e);
+        await new Promise((r) => setTimeout(r, 80));
+        const a1 = w.abort();
+        const a2 = w.abort();
+        const ad = w[Symbol.asyncDispose]();
+        assert.strictEquals(a1, a2, "repeated abort() returns the shared cleanup promise");
+        assert.strictEquals(a1, ad, "asyncDispose returns the shared cleanup promise");
+        await a2;
+        const writeErr = await writeSettled;
+        assert.ok(writeErr instanceof S3Error, "raced write rejects");
+        let caps = await capturesOf(endpoint);
+        assert.ok(
+            caps.some((c) => c.method === "DELETE" && c.url.includes("uploadId=")),
+            "awaited repeated abort waited for remote cleanup: " + JSON.stringify(caps.map((c) => c.method + " " + c.url)),
+        );
+        assert.ok(!client.existsSync("race2.bin"));
+        await mockControl(endpoint, "/__control__", { delayCreateMs: 0 });
+
+        // Signal-triggered abort followed by awaited abort() also waits
+        // for the same remote cleanup.
+        await resetMock(endpoint);
+        const controller = new AbortController();
+        const w2 = client.file("sigabort.bin").writer({ partSize: 1024, signal: controller.signal });
+        await w2.write(new Uint8Array(1200).fill(1));
+        controller.abort();
+        await w2.abort();
+        caps = await capturesOf(endpoint);
+        assert.ok(
+            caps.some((c) => c.method === "DELETE" && c.url.includes("uploadId=")),
+            "abort() after signal waits for remote cleanup",
+        );
+        assert.ok(!client.existsSync("sigabort.bin"));
+        client.close();
+    } finally {
+        mock.close();
+    }
+});

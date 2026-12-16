@@ -1362,12 +1362,43 @@ function createVaelS3(host) {
                 const reader = data.getReader();
                 const signal = opts.signal;
                 let failed = false;
+                // Race each read against abort and cancel the reader on
+                // abort, so a producer whose pull() never resolves (a
+                // stalled read) still rejects promptly instead of hanging
+                // past writer cleanup.
+                let onAbort = null;
+                let abortPromise = null;
+                if (signal && typeof signal.addEventListener === "function") {
+                    let rejectAbort = null;
+                    abortPromise = new makePromise((_resolve, reject) => { rejectAbort = reject; });
+                    // Racing attaches handlers per read; this keeps a
+                    // rejection that lands while writer.write() is in
+                    // flight from surfacing as unhandled.
+                    abortPromise.catch(() => undefined);
+                    onAbort = () => {
+                        const err = new S3Error("VAEL_S3_ABORTED", "operation aborted via AbortSignal");
+                        // Reject the race before cancelling: cancel()
+                        // resolves a pending read() as done, which would
+                        // otherwise win the race and mask the abort.
+                        rejectAbort(err);
+                        try {
+                            const c = reader.cancel(err);
+                            if (c && typeof c.catch === "function") c.catch(() => undefined);
+                        } catch (e) { /* already gone */ }
+                    };
+                    try { signal.addEventListener("abort", onAbort, { once: true }); } catch (e) { onAbort = null; abortPromise = null; }
+                }
                 const run = (async () => {
                     for (;;) {
                         if (signal && signal.aborted === true) {
                             throw new S3Error("VAEL_S3_ABORTED", "operation aborted via AbortSignal");
                         }
-                        const step = await reader.read();
+                        const step = abortPromise !== null
+                            ? await makePromise.race([reader.read(), abortPromise])
+                            : await reader.read();
+                        if (signal && signal.aborted === true) {
+                            throw new S3Error("VAEL_S3_ABORTED", "operation aborted via AbortSignal");
+                        }
                         if (step.done) break;
                         await writer.write(toBytes(step.value, "stream chunk"));
                     }
@@ -1378,6 +1409,9 @@ function createVaelS3(host) {
                     try { await writer.abort(); } catch (e) { /* abort is best-effort */ }
                     throw err;
                 }).then((v) => v, (err) => { throw err; }).finally(() => {
+                    if (onAbort !== null && signal && typeof signal.removeEventListener === "function") {
+                        try { signal.removeEventListener("abort", onAbort); } catch (e) { /* already gone */ }
+                    }
                     if (failed) {
                         try {
                             const c = reader.cancel();
@@ -1506,6 +1540,8 @@ function createVaelS3(host) {
             opts,
             buffer: [],
             bufferedBytes: 0,
+            queuedBytes: 0,
+            abortPromise: null,
             uploadId: undefined,
             parts: [],
             bytesWritten: 0,
@@ -1546,6 +1582,25 @@ function createVaelS3(host) {
         if (rec.opts.partSize !== undefined) return rec.opts.partSize;
         if (rec.rec.config.partSize !== undefined) return rec.rec.config.partSize;
         return DEFAULT_PART_SIZE;
+    }
+
+    function writerQueueSize(rec) {
+        if (rec.opts.queueSize !== undefined) return rec.opts.queueSize;
+        if (rec.rec.config.queueSize !== undefined) return rec.rec.config.queueSize;
+        return 1;
+    }
+
+    // Ceiling on bytes submitted but not yet uploaded as a finished part:
+    // buffered remainder plus parts queued/in-flight. Bounded write()
+    // submissions must stay within this, so firing writes without
+    // awaiting them cannot accumulate unbounded memory.
+    function writerMaxPendingBytes(rec) {
+        return writerPartSize(rec) * mathMax(2, writerQueueSize(rec));
+    }
+
+    function writerQueuedDecrement(rec, n) {
+        rec.queuedBytes -= n;
+        if (rec.queuedBytes < 0) rec.queuedBytes = 0;
     }
 
     function writerUploadBuffer(rec, sync) {
@@ -1603,8 +1658,12 @@ function createVaelS3(host) {
         if (rec.opts.requestPayer !== undefined) args.requestPayer = rec.opts.requestPayer;
         attachSignal(args, rec.opts);
         const done = (v) => { rec.parts.push(freeze({ partNumber: args.partNumber, etag: v.etag })); };
-        if (sync) { done(callSync(rec.rec, "uploadPart", args)); return undefined; }
-        return callAsync(rec.rec, "uploadPart", args).then(done);
+        const byteLen = bytes.length;
+        if (sync) { done(callSync(rec.rec, "uploadPart", args)); writerQueuedDecrement(rec, byteLen); return undefined; }
+        return callAsync(rec.rec, "uploadPart", args).then(done).then(
+            () => { writerQueuedDecrement(rec, byteLen); },
+            (err) => { writerQueuedDecrement(rec, byteLen); throw err; },
+        );
     }
 
     function writerAssertOpen(rec) {
@@ -1709,6 +1768,16 @@ function createVaelS3(host) {
             const rec = writerRec(this);
             writerAssertOpen(rec);
             const bytes = toBytes(chunk, "writer chunk");
+            // Bound concurrent submissions BEFORE buffering/enqueuing:
+            // queuedBytes tracks buffered + queued/in-flight chunk bytes
+            // (decremented as each part finishes uploading, zeroed on
+            // abort), so unawaited writes reject with VAEL_S3_LIMIT
+            // instead of accumulating unbounded memory. The writer stays
+            // usable for the admitted writes.
+            if (rec.queuedBytes + bytes.length > writerMaxPendingBytes(rec)) {
+                return makePromise.reject(new S3Error("VAEL_S3_LIMIT", "S3MultipartWriter pending bytes exceed queue limit; await writes or flush"));
+            }
+            rec.queuedBytes += bytes.length;
             rec.bytesWritten += bytes.length;
             rec.buffer.push(bytes);
             rec.bufferedBytes += bytes.length;
@@ -1740,11 +1809,13 @@ function createVaelS3(host) {
                     args.bucket = rec.bucket;
                     args.key = rec.key;
                     args.dataBase64 = bytesToBase64(bytes);
+                    const byteLen = bytes.length;
                     return callAsync(rec.rec, "putBytes", args).then((v) => {
+                        writerQueuedDecrement(rec, byteLen);
                         rec.ended = true;
                         writerDetachSignal(rec);
                         return writeResultFromValue(v, rec.key, rec.bucket);
-                    });
+                    }, (err) => { writerQueuedDecrement(rec, byteLen); throw err; });
                 }
                 return makePromise.resolve(writerDrain(rec, false, true)).then(() => {
                     const args = objectCreate(null);
@@ -1777,7 +1848,13 @@ function createVaelS3(host) {
         }
         [symbolAsyncDispose]() {
             const rec = writerRec(this);
-            if (rec.ended || rec.aborted || !rec.abortOnDispose) return makePromise.resolve();
+            if (rec.ended) return makePromise.resolve();
+            // An abort already in flight (explicit, signal-triggered, or
+            // failure cleanup) must be awaited here too, even when
+            // abortOnDispose is false: disposal must not report done
+            // while remote cleanup is still running.
+            if (rec.abortPromise !== null) return rec.abortPromise;
+            if (!rec.abortOnDispose) return makePromise.resolve();
             return writerAbortInternal(rec);
         }
     }
@@ -1786,17 +1863,24 @@ function createVaelS3(host) {
 
     function writerAbortInternal(rec) {
         if (rec.ended) return makePromise.resolve();
-        const wasAborted = rec.aborted;
+        // Idempotent shared cleanup: the first abort (explicit, signal,
+        // or failure cleanup) queues remote AbortMultipartUpload behind
+        // pending work; every repeated abort()/asyncDispose awaits that
+        // same promise, so no caller reports completion early while
+        // cleanup (or a late initiation) is still in flight.
+        if (rec.abortPromise !== null) return rec.abortPromise;
         rec.aborted = true;
+        rec.queuedBytes = 0;
         writerDetachSignal(rec);
         const cleanup = () => {
+            if (rec.ended) return undefined;
             // If initiation is still in flight, wait for it, then abort
             // the late upload id under its own short cleanup deadline.
             const afterInit = rec.initPromise !== null
                 ? rec.initPromise.then(() => undefined, () => undefined)
                 : makePromise.resolve();
             return afterInit.then(() => {
-                if (rec.uploadId === undefined) return undefined;
+                if (rec.ended || rec.uploadId === undefined) return undefined;
                 const args = objectCreate(null);
                 args.bucket = rec.bucket;
                 args.key = rec.key;
@@ -1806,13 +1890,10 @@ function createVaelS3(host) {
                 return callAsync(rec.rec, "abortMultipart", args).then(() => undefined);
             });
         };
-        if (wasAborted) {
-            // A cleanup task is already queued behind pending work.
-            return makePromise.resolve();
-        }
         // Serialize against queued writes/initiation: this runs after
         // any in-flight task settles, so no upload can be orphaned.
-        return writerEnqueue(rec, cleanup);
+        rec.abortPromise = writerEnqueue(rec, cleanup);
+        return rec.abortPromise;
     }
 
     const namespace = objectCreate(null);
