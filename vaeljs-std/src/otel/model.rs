@@ -735,11 +735,14 @@ impl Scrubber {
                 }
                 let found = match next_matches[idx] {
                     Some(index) if index >= pos => Some(index),
-                    _ => {
+                    Some(_) => {
                         let next = text[pos..].find(needle).map(|rel| pos + rel);
                         next_matches[idx] = next;
                         next
                     }
+                    // `None` is terminal: the pattern has no remaining
+                    // occurrence in any later suffix of `text`.
+                    None => continue,
                 };
                 if let Some(index) = found
                     && (best_index.is_none_or(|best| index < best)

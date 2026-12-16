@@ -216,14 +216,17 @@ if (mode === "denied") {
         }
         console.log("OTEL_PAGED_OK");
     } else if (mode === "metrics-split") {
+        // 16 labels x 256-byte values + 1024-byte description/unit puts a
+        // 64-point chunk well over the 256 KiB per-chunk JSON ingress limit,
+        // exercising the halving split path in the JS metric collect loop.
         const meter = getMeter("split.meter");
         const total = 120;
-        const description = "D".repeat(900);
-        const unit = "U".repeat(900);
+        const description = "D".repeat(1024);
+        const unit = "U".repeat(1024);
         for (let i = 0; i < total; i += 1) {
             const labels = {};
-            for (let l = 0; l < 8; l += 1) {
-                labels["label_" + l] = "V".repeat(250);
+            for (let l = 0; l < 16; l += 1) {
+                labels["label_" + l] = "V".repeat(256);
             }
             meter.counter("split_metric_" + i, { description: description + i, unit }).add(1, labels);
         }
