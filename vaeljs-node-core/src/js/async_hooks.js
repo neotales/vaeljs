@@ -118,7 +118,7 @@
         // Propagate context across process.nextTick, node:timers, the
         // Promise.prototype.then fallback, and native queueMicrotask.
         wrapAsyncCallback = wrapCallbackWithContext;
-        if (!isV8 && plainQueueMicrotask !== null) {
+        if (plainQueueMicrotask !== null) {
             try {
                 // Tier-2 node:async_hooks sources must not spell the global
                 // object's name (helpers source check), so resolve it via a

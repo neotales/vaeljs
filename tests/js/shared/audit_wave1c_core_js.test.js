@@ -665,13 +665,24 @@ test("audit wave1c async_hooks, vm, and repl", async () => {
     assert.strictEquals(nextTickStore?.tenant, "A");
     assert.strictEquals(timerStore?.tenant, "A");
     assert.strictEquals(aResult, "done");
-    assert.strictEquals(bResult[0], undefined);
-    assert.strictEquals(bResult[1], undefined);
+    if (Vael.engine === "vael-lite") {
+        // Lite unwinds enterWith with a rollback microtask after one turn.
+        assert.strictEquals(bResult[0], undefined);
+        assert.strictEquals(bResult[1], undefined);
+    } else {
+        // V8 native-pass-through semantics keep the entered context like Node.
+        assert.strictEquals(bResult[0]?.tenant, "A");
+        assert.strictEquals(bResult[1]?.tenant, "A");
+    }
     const laterStore = await (async () => {
         await Promise.resolve();
         return als.getStore();
     })();
-    assert.strictEquals(laterStore, undefined);
+    if (Vael.engine === "vael-lite") {
+        assert.strictEquals(laterStore, undefined);
+    } else {
+        assert.strictEquals(laterStore?.tenant, "A");
+    }
 
     const inheritedTimeout = Object.create({ timeout: 15 });
     nodeAssertLegacy.throws(

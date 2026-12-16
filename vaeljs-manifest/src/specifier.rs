@@ -851,7 +851,12 @@ fn parse_file_url(raw: &str) -> Result<NormalizedSpecifier, Error> {
     if url.query().is_some() || url.fragment().is_some() {
         return Err(invalid("a file: URL may not contain a query or fragment"));
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if url.to_file_path().is_err() {
+        return Err(invalid("the file: URL does not name a local file path"));
+    }
+    #[cfg(target_arch = "wasm32")]
+    if url.path_segments().is_none() {
         return Err(invalid("the file: URL does not name a local file path"));
     }
     Ok(NormalizedSpecifier::FileUrl(url.to_string()))

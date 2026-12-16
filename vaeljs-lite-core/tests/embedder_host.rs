@@ -1156,7 +1156,10 @@ if (!errMsg.includes("virtual-fs")) {
                 .with_host_module(HostModule::new("hearth:vfs_async").with_async_fn(
                     "sleepYield",
                     |_ctx, _args| async move {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        // Yield without depending on a Tokio reactor; the
+                        // virtual-fs runtime must reject this pending future
+                        // instead of lazily starting Tokio.
+                        std::future::pending::<()>().await;
                         Ok(HostValue::Undefined)
                     },
                 )),
