@@ -857,6 +857,7 @@ pub struct RuntimeOptions {
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     worker_termination: Option<WorkerTermination>,
     blocked_builtins: Vec<String>,
+    telemetry_provider_lock: bool,
 }
 
 impl Default for RuntimeOptions {
@@ -892,6 +893,7 @@ impl Default for RuntimeOptions {
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             worker_termination: None,
             blocked_builtins: Vec::new(),
+            telemetry_provider_lock: false,
         }
     }
 }
@@ -1162,6 +1164,17 @@ impl RuntimeOptions {
     /// When unset and a custom stdout/stderr sink is configured, TTY detection
     /// defaults to `false`.
     #[must_use]
+    /// Locks the `vael:log`/`vael:trace`/`vael:metrics` default providers
+    /// against replacement from JavaScript (`setDefaultProvider` and kin then
+    /// throw `TelemetryError` with code `VAEL_TELEMETRY_PROVIDER_LOCKED`).
+    /// Embedders use this when the host owns the telemetry pipeline, so an
+    /// untrusted script cannot mute or intercept host logging. The library
+    /// itself never installs a global Rust `tracing` subscriber.
+    pub fn with_telemetry_provider_lock(mut self, locked: bool) -> Self {
+        self.telemetry_provider_lock = locked;
+        self
+    }
+
     pub fn with_force_tty(mut self, is_tty: bool) -> Self {
         self.force_tty = Some(is_tty);
         self
@@ -1308,6 +1321,7 @@ struct HostRuntimeConfig {
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     worker_termination: Option<WorkerTermination>,
     blocked_builtins: Vec<String>,
+    telemetry_provider_lock: bool,
 }
 
 #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -1335,6 +1349,7 @@ impl Default for HostRuntimeConfig {
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             worker_termination: None,
             blocked_builtins: Vec::new(),
+            telemetry_provider_lock: false,
         }
     }
 }
@@ -1588,6 +1603,7 @@ impl Runtime {
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             worker_termination: options.worker_termination,
             blocked_builtins: options.blocked_builtins,
+            telemetry_provider_lock: options.telemetry_provider_lock,
         };
         Self::build(
             deno_core::ModuleCodeString::from_static(console_shim()),
@@ -1758,6 +1774,7 @@ impl Runtime {
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             worker_termination: options.worker_termination,
             blocked_builtins: options.blocked_builtins,
+            telemetry_provider_lock: options.telemetry_provider_lock,
         };
         Self::build(
             deno_core::ModuleCodeString::from_static(console_shim()),
@@ -2186,6 +2203,9 @@ impl Runtime {
             let state = js.op_state();
             let mut state = state.borrow_mut();
             state.put(NativeModuleRegistry::default());
+            state.put(crate::builtins::TelemetryHostState {
+                locked: host_config.telemetry_provider_lock,
+            });
             state.put(host_config.io_sinks);
             if let Some(stdin) = host_config.stdin {
                 state.put(stdin);

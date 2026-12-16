@@ -216,6 +216,10 @@ neotales-args = "0.1.0"
 thiserror = "2"
 idna = "1"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net", "sync", "signal"] }
+# Structured tracing facade. Already locked at 0.1.44 in the workspace graph
+# (via deno_core); the direct edge lets `vaeljs-builtins` emit events only
+# when a host-installed subscriber is active. Never used to install one.
+tracing = "0.1"
 # Pure-Rust UAX #29 grapheme/word/sentence segmentation for QuickJS
 # `Intl.Segmenter`. MIT OR Apache-2.0, no transitive dependencies, `no_std`
 # compatible, and safe on `wasm32`.

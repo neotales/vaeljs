@@ -3348,6 +3348,7 @@
             createTimer: coreCreateTimer,
             cancelTimer: coreCancelTimer,
             print: corePrint,
+            setPromiseHooks: typeof Deno !== "undefined" && Deno.core && typeof Deno.core.setPromiseHooks === "function" ? Deno.core.setPromiseHooks : undefined,
             setUnhandledPromiseRejectionHandler: coreSetUnhandledRejectionHandler,
             eventLoopHasMoreWork: coreEventLoopHasMoreWork,
         }),
@@ -3387,6 +3388,8 @@
         // __VAEL_HTTP_REGISTRY_ENTRY__
         // __VAEL_KEEPASS_REGISTRY_ENTRY__
         // __VAEL_LINUX_REGISTRY_ENTRIES__
+        // __VAEL_LOG_REGISTRY_ENTRY__
+        // __VAEL_METRICS_REGISTRY_ENTRY__
         // __VAEL_NATS_REGISTRY_ENTRY__
         ["vael:os", os],
         ["vael:os/dirs", osDirs],
@@ -3407,6 +3410,7 @@
         // __VAEL_NATIVE_STRINGS_ENTRY__
         // __VAEL_TEMPLATE_REGISTRY_ENTRY__
         ["vael:test", null],
+        // __VAEL_TRACE_REGISTRY_ENTRY__
         // __VAEL_UNIX_REGISTRY_ENTRIES__
         ["vael:uuid", uuid],
         ["vael:uuid/v4", uuidV4Module],

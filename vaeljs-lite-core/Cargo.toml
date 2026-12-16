@@ -28,7 +28,7 @@ categories = ["compilers", "web-programming"]
 # what the command advertises. Cargo features are additive and unify across the
 # dependency graph: a feature is present whenever any dependent enables it.
 # Selection is compile-time surface selection, not a sandbox.
-default = ["timers", "intl-segmenter", "vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-concurrency", "vael-console", "vael-crypto", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-fs", "vael-html", "vael-keepass", "vael-linux", "vael-os", "vael-os-facades", "vael-path", "vael-resilience", "vael-results", "vael-slices", "vael-ssh", "vael-stdio", "vael-strings", "vael-template", "vael-test", "vael-unix", "vael-uuid", "vael-win32", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "typescript", "remote", "npm"]
+default = ["timers", "intl-segmenter", "vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-concurrency", "vael-console", "vael-crypto", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-fs", "vael-html", "vael-keepass", "vael-linux", "vael-os", "vael-os-facades", "vael-path", "vael-resilience", "vael-results", "vael-slices", "vael-ssh", "vael-stdio", "vael-strings", "vael-template", "vael-test", "vael-unix", "vael-log", "vael-trace", "vael-metrics", "vael-uuid", "vael-win32", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "typescript", "remote", "npm"]
 # Pure-Rust `Intl.Segmenter` (UAX #29 grapheme/word/sentence boundaries) on
 # `globalThis.Intl`. No ICU/CLDR data and no C dependency; works on `wasm32`.
 # `--no-default-features` leaves `Intl` untouched (QuickJS has no built-in
@@ -155,6 +155,15 @@ vael-unix = ["dep:vaeljs-std", "vaeljs-std/unix"]
 # entries. This enables `vaeljs-builtins/uuid` (and its fallible `getrandom` +
 # `uuid::Builder` dependencies); `--no-default-features` keeps all of them out.
 vael-uuid = ["vaeljs-builtins/uuid"]
+# The shared `log` (`vael:log`) structured logger over the telemetry factory
+# (zero Tokio, zero I/O; engine supplies print/env hooks).
+vael-log = ["vaeljs-builtins/vael-log"]
+# The shared `trace` (`vael:trace`) spans module over the telemetry factory
+# (plus the optional Rust `tracing` bridge, never installs a subscriber).
+vael-trace = ["vaeljs-builtins/vael-trace"]
+# The shared `metrics` (`vael:metrics`) bounded instruments module over the
+# telemetry factory (zero Tokio).
+vael-metrics = ["vaeljs-builtins/vael-metrics"]
 # Pure-Rust PE `VS_VERSIONINFO` byte parser (`vael:win32/pe` `parseVersionInfo`)
 # backed by `vaeljs-std/win32-pe` (zero `unsafe`, zero Tokio, zero `windows-sys`).
 vael-win32-pe = ["dep:vaeljs-std", "vaeljs-std/win32-pe"]

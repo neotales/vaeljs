@@ -299,3 +299,12 @@
         unsubscribe: dcUnsubscribe,
         tracingChannel,
     });
+    try {
+        Object.defineProperty(globalThis, Symbol.for("vael.diagnosticsChannelModule"), {
+            value: diagnosticsChannelMod,
+            configurable: true,
+            writable: true,
+        });
+    } catch {
+        // The telemetry auto-instrumentation fallback simply stays disabled.
+    }

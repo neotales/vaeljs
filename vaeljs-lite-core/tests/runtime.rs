@@ -182,6 +182,12 @@ fn expected_list() -> (String, usize) {
         entries.push(r#""vael:linux/mounts""#);
         entries.push(r#""vael:linux/systemd""#);
     }
+    if cfg!(feature = "vael-log") {
+        entries.push(r#""vael:log""#);
+    }
+    if cfg!(feature = "vael-metrics") {
+        entries.push(r#""vael:metrics""#);
+    }
     if cfg!(feature = "vael-os") {
         entries.push(r#""vael:os""#);
         entries.push(r#""vael:os/dirs""#);
@@ -236,6 +242,9 @@ fn expected_list() -> (String, usize) {
     }
     if cfg!(feature = "vael-test") {
         entries.push(r#""vael:test""#);
+    }
+    if cfg!(feature = "vael-trace") {
+        entries.push(r#""vael:trace""#);
     }
     if cfg!(all(feature = "vael-unix", not(target_arch = "wasm32"))) {
         entries.push(r#""vael:unix/rlimit""#);

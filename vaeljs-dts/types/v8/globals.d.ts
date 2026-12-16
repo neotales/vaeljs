@@ -226,6 +226,8 @@ interface VaelBuiltInModuleMap {
   "vael:linux/mounts": typeof import("vael:linux/mounts");
   /** Built-in `vael:linux/systemd` module object. @since 0.0.0-alpha.8 */
   "vael:linux/systemd": typeof import("vael:linux/systemd");
+  "vael:log": typeof import("vael:log");
+  "vael:metrics": typeof import("vael:metrics");
   /** Opt-in built-in `vael:nats` module object (requires Cargo feature `vael-nats`). @since 0.0.0-alpha.2 */
   "vael:nats": typeof import("vael:nats");
   /** Built-in `vael:os` module object. @since 0.0.0-alpha.0 */
@@ -268,6 +270,7 @@ interface VaelBuiltInModuleMap {
   "vael:template": Omit<typeof import("vael:template"), "default">;
   /** Built-in `vael:test` module object. @since 0.0.0-alpha.0 */
   "vael:test": Omit<typeof import("vael:test"), "default">;
+  "vael:trace": typeof import("vael:trace");
   /** Built-in `vael:unix/rlimit` module object. @since 0.0.0-alpha.8 */
   "vael:unix/rlimit": typeof import("vael:unix/rlimit");
   /** Built-in `vael:unix/signals` module object. @since 0.0.0-alpha.8 */

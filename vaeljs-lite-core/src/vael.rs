@@ -58,10 +58,22 @@ pub(super) struct VaelState {
     #[cfg(feature = "vael-ssh")]
     pub(super) ssh_fr_unregister: Option<Persistent<Function<'static>>>,
     /// Optional stdout sink for lazy `vael:ansi`, `vael:fmt`, and `vael:test`.
-    #[cfg(any(feature = "vael-ansi", feature = "vael-fmt", feature = "vael-test"))]
+    #[cfg(any(
+        feature = "vael-ansi",
+        feature = "vael-fmt",
+        feature = "vael-log",
+        feature = "vael-metrics",
+        feature = "vael-test",
+        feature = "vael-trace"
+    ))]
     pub(super) stdout: Option<crate::runtime::StdoutSink>,
-    /// Optional stderr sink for lazy `vael:test`.
-    #[cfg(feature = "vael-test")]
+    /// Optional stderr sink for lazy `vael:test` and the telemetry console providers.
+    #[cfg(any(
+        feature = "vael-log",
+        feature = "vael-metrics",
+        feature = "vael-test",
+        feature = "vael-trace"
+    ))]
     pub(super) stderr: Option<crate::runtime::StdoutSink>,
     /// Optional TTY override for lazy `vael:ansi`.
     #[cfg(feature = "vael-ansi")]
@@ -90,6 +102,18 @@ pub(super) struct VaelState {
     /// The frozen public `vael:concurrency` object, when selected.
     #[cfg(feature = "vael-concurrency")]
     pub(super) concurrency: RefCell<Option<Persistent<Object<'static>>>>,
+    /// Host-configured telemetry provider lock from `RuntimeOptions`.
+    #[cfg(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace"))]
+    pub(super) telemetry_locked: bool,
+    /// The frozen public `vael:log` object, when selected.
+    #[cfg(feature = "vael-log")]
+    pub(super) telemetry_log: RefCell<Option<Persistent<Object<'static>>>>,
+    /// The frozen public `vael:trace` object, when selected.
+    #[cfg(feature = "vael-trace")]
+    pub(super) telemetry_trace: RefCell<Option<Persistent<Object<'static>>>>,
+    /// The frozen public `vael:metrics` object, when selected.
+    #[cfg(feature = "vael-metrics")]
+    pub(super) telemetry_metrics: RefCell<Option<Persistent<Object<'static>>>>,
     /// The live `globalThis.console` object captured at installation time, when
     /// `vael-console` is selected.
     #[cfg(feature = "vael-console")]
@@ -466,6 +490,7 @@ pub(super) fn install<'js>(
         vaeljs_builtins::stdio::Stdin,
     >,
     force_tty: Option<bool>,
+    telemetry_provider_lock: bool,
     #[cfg(feature = "virtual-fs")] virtual_fs: Option<&Rc<RefCell<crate::virtual_fs::VirtualFs>>>,
     #[cfg(feature = "vael-test")] rejections: &Rc<RefCell<crate::runtime::RejectionState>>,
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
@@ -497,6 +522,8 @@ pub(super) fn install<'js>(
     let _ = stderr;
     #[cfg(not(feature = "vael-ansi"))]
     let _ = force_tty;
+    #[cfg(not(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace")))]
+    let _ = telemetry_provider_lock;
     #[cfg(not(all(feature = "timers", not(target_arch = "wasm32"))))]
     let _ = reactor;
     #[cfg(all(
@@ -718,9 +745,21 @@ pub(super) fn install<'js>(
         ssh_fr_register,
         #[cfg(feature = "vael-ssh")]
         ssh_fr_unregister,
-        #[cfg(any(feature = "vael-ansi", feature = "vael-fmt", feature = "vael-test"))]
+        #[cfg(any(
+            feature = "vael-ansi",
+            feature = "vael-fmt",
+            feature = "vael-log",
+            feature = "vael-metrics",
+            feature = "vael-test",
+            feature = "vael-trace"
+        ))]
         stdout: stdout.cloned(),
-        #[cfg(feature = "vael-test")]
+        #[cfg(any(
+            feature = "vael-log",
+            feature = "vael-metrics",
+            feature = "vael-test",
+            feature = "vael-trace"
+        ))]
         stderr: stderr.cloned(),
         #[cfg(feature = "vael-ansi")]
         force_tty,
@@ -740,6 +779,14 @@ pub(super) fn install<'js>(
         chars: RefCell::new(None),
         #[cfg(feature = "vael-concurrency")]
         concurrency: RefCell::new(None),
+        #[cfg(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace"))]
+        telemetry_locked: telemetry_provider_lock,
+        #[cfg(feature = "vael-log")]
+        telemetry_log: RefCell::new(None),
+        #[cfg(feature = "vael-trace")]
+        telemetry_trace: RefCell::new(None),
+        #[cfg(feature = "vael-metrics")]
+        telemetry_metrics: RefCell::new(None),
         #[cfg(feature = "vael-console")]
         console: console.map(|console| Persistent::save(ctx, console)),
         #[cfg(feature = "vael-crypto")]
@@ -1884,6 +1931,167 @@ fn ensure_concurrency<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
     )
 }
 
+#[cfg(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace"))]
+fn build_telemetry<'js>(
+    ctx: &Ctx<'js>,
+) -> Result<(
+    Option<Object<'js>>,
+    Option<Object<'js>>,
+    Option<Object<'js>>,
+)> {
+    let factory: Function<'js> = ctx.eval(vaeljs_builtins::telemetry::INSTALLER_SOURCE)?;
+    let host = crate::native::new_null_proto_object(ctx)?;
+    let (stdout_sink, stderr_sink, force_tty, locked, in_virtual_fs) = {
+        let state = ctx
+            .userdata::<VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        #[cfg(any(
+            feature = "vael-ansi",
+            feature = "vael-fmt",
+            feature = "vael-log",
+            feature = "vael-metrics",
+            feature = "vael-test",
+            feature = "vael-trace"
+        ))]
+        let stdout_sink = state.stdout.clone();
+        #[cfg(not(any(
+            feature = "vael-ansi",
+            feature = "vael-fmt",
+            feature = "vael-log",
+            feature = "vael-metrics",
+            feature = "vael-test",
+            feature = "vael-trace"
+        )))]
+        let stdout_sink: Option<crate::runtime::StdoutSink> = None;
+        #[cfg(any(
+            feature = "vael-log",
+            feature = "vael-metrics",
+            feature = "vael-test",
+            feature = "vael-trace"
+        ))]
+        let stderr_sink = state.stderr.clone();
+        #[cfg(not(any(
+            feature = "vael-log",
+            feature = "vael-metrics",
+            feature = "vael-test",
+            feature = "vael-trace"
+        )))]
+        let stderr_sink: Option<crate::runtime::StdoutSink> = None;
+        #[cfg(feature = "vael-ansi")]
+        let force_tty = state.force_tty;
+        #[cfg(not(feature = "vael-ansi"))]
+        let force_tty: Option<bool> = None;
+        let locked = state.telemetry_locked;
+        let in_virtual_fs = state.in_virtual_fs;
+        (stdout_sink, stderr_sink, force_tty, locked, in_virtual_fs)
+    };
+    let print_out = stdout_sink.clone();
+    let print_err = stderr_sink.clone();
+    crate::native::define_own_prop(
+        ctx,
+        &host,
+        "print",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, text: Opt<Value<'js>>, is_error: Opt<Value<'js>>| {
+                crate::runtime::host_print(
+                    &ctx,
+                    print_out.as_ref(),
+                    print_err.as_ref(),
+                    text,
+                    is_error,
+                )
+            },
+        )?,
+    )?;
+    crate::native::define_own_prop(
+        ctx,
+        &host,
+        "getEnv",
+        Function::new(ctx.clone(), host_get_env)?,
+    )?;
+    let tty_sink = stdout_sink.clone();
+    crate::native::define_own_prop(
+        ctx,
+        &host,
+        "isStdoutTty",
+        Function::new(ctx.clone(), move || -> bool {
+            crate::runtime::is_stdout_tty(tty_sink.as_ref(), force_tty, in_virtual_fs)
+        })?,
+    )?;
+    crate::native::define_own_prop(
+        ctx,
+        &host,
+        "nativePromiseHooks",
+        Value::new_bool(ctx.clone(), true),
+    )?;
+    crate::native::define_own_prop(
+        ctx,
+        &host,
+        "hostLocked",
+        Value::new_bool(ctx.clone(), locked),
+    )?;
+    #[cfg(feature = "node-compat")]
+    crate::native::define_own_prop(
+        ctx,
+        &host,
+        "getDiagnosticsChannelModule",
+        Function::new(ctx.clone(), |ctx: Ctx<'js>| -> Result<Value<'js>> {
+            match crate::node_compat::process_get_builtin(&ctx) {
+                Ok(found) => found.call(("node:diagnostics_channel",)),
+                Err(_) => Ok(Value::new_undefined(ctx)),
+            }
+        })?,
+    )?;
+    crate::native::freeze_native(ctx, &host)?;
+    let bundle: Object<'js> = factory.call((host,))?;
+    let log = bundle.get::<_, Option<Object<'js>>>("log")?;
+    let trace = bundle.get::<_, Option<Object<'js>>>("trace")?;
+    let metrics = bundle.get::<_, Option<Object<'js>>>("metrics")?;
+    Ok((log, trace, metrics))
+}
+
+#[cfg(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace"))]
+fn ensure_telemetry<'js>(ctx: &Ctx<'js>) -> Result<()> {
+    {
+        let state = ctx
+            .userdata::<VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        #[cfg(feature = "vael-log")]
+        if state.telemetry_log.borrow().is_some() {
+            return Ok(());
+        }
+        #[cfg(all(not(feature = "vael-log"), feature = "vael-trace"))]
+        if state.telemetry_trace.borrow().is_some() {
+            return Ok(());
+        }
+        #[cfg(all(
+            not(any(feature = "vael-log", feature = "vael-trace")),
+            feature = "vael-metrics"
+        ))]
+        if state.telemetry_metrics.borrow().is_some() {
+            return Ok(());
+        }
+    }
+    let (log, trace, metrics) = build_telemetry(ctx)?;
+    let state = ctx
+        .userdata::<VaelState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    #[cfg(feature = "vael-log")]
+    if let Some(obj) = log {
+        *state.telemetry_log.borrow_mut() = Some(Persistent::save(ctx, obj));
+    }
+    #[cfg(feature = "vael-trace")]
+    if let Some(obj) = trace {
+        *state.telemetry_trace.borrow_mut() = Some(Persistent::save(ctx, obj));
+    }
+    #[cfg(feature = "vael-metrics")]
+    if let Some(obj) = metrics {
+        *state.telemetry_metrics.borrow_mut() = Some(Persistent::save(ctx, obj));
+    }
+    Ok(())
+}
+
 #[cfg(feature = "vael-resilience")]
 fn ensure_resilience<'js>(ctx: &Ctx<'js>, http: bool) -> Result<Object<'js>> {
     {
@@ -2228,6 +2436,35 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
     #[cfg(feature = "vael-concurrency")]
     if name == vaeljs_builtins::concurrency::SPECIFIER {
         return Ok(Some(ensure_concurrency(ctx)?.into_value()));
+    }
+    #[cfg(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace"))]
+    if name == vaeljs_builtins::telemetry::LOG_SPECIFIER
+        || name == vaeljs_builtins::telemetry::TRACE_SPECIFIER
+        || name == vaeljs_builtins::telemetry::METRICS_SPECIFIER
+    {
+        ensure_telemetry(ctx)?;
+        let state = ctx
+            .userdata::<VaelState>()
+            .ok_or(rquickjs::Error::Unknown)?;
+        #[cfg(feature = "vael-log")]
+        if name == vaeljs_builtins::telemetry::LOG_SPECIFIER
+            && let Some(existing) = state.telemetry_log.borrow().as_ref()
+        {
+            return Ok(Some(existing.clone().restore(ctx)?.into_value()));
+        }
+        #[cfg(feature = "vael-trace")]
+        if name == vaeljs_builtins::telemetry::TRACE_SPECIFIER
+            && let Some(existing) = state.telemetry_trace.borrow().as_ref()
+        {
+            return Ok(Some(existing.clone().restore(ctx)?.into_value()));
+        }
+        #[cfg(feature = "vael-metrics")]
+        if name == vaeljs_builtins::telemetry::METRICS_SPECIFIER
+            && let Some(existing) = state.telemetry_metrics.borrow().as_ref()
+        {
+            return Ok(Some(existing.clone().restore(ctx)?.into_value()));
+        }
+        return Ok(None);
     }
     #[cfg(feature = "vael-console")]
     if name == vaeljs_builtins::console::SPECIFIER {
@@ -2882,6 +3119,10 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
         specs.push(super::platform_os::linux::MOUNTS_SPECIFIER);
         specs.push(super::platform_os::linux::SYSTEMD_SPECIFIER);
     }
+    #[cfg(feature = "vael-log")]
+    specs.push(vaeljs_builtins::telemetry::LOG_SPECIFIER);
+    #[cfg(feature = "vael-metrics")]
+    specs.push(vaeljs_builtins::telemetry::METRICS_SPECIFIER);
     #[cfg(feature = "vael-os")]
     {
         specs.push(super::os::SPECIFIER);
@@ -2933,6 +3174,8 @@ pub(super) fn active_specifiers(in_virtual_fs: bool) -> Vec<&'static str> {
     specs.push(super::template::SPECIFIER);
     #[cfg(feature = "vael-test")]
     specs.push(vaeljs_builtins::test::SPECIFIER);
+    #[cfg(feature = "vael-trace")]
+    specs.push(vaeljs_builtins::telemetry::TRACE_SPECIFIER);
     #[cfg(all(feature = "vael-unix", not(target_arch = "wasm32")))]
     if !in_virtual_fs {
         specs.push(super::platform_os::unix::RLIMIT_SPECIFIER);

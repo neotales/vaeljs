@@ -343,6 +343,8 @@ const V8_SPECIFIERS: &[&str] = &[
     "vael:linux/libsecret",
     "vael:linux/mounts",
     "vael:linux/systemd",
+    "vael:log",
+    "vael:metrics",
     "vael:nats",
     "vael:os",
     "vael:os/dirs",
@@ -364,6 +366,7 @@ const V8_SPECIFIERS: &[&str] = &[
     "vael:strings",
     "vael:template",
     "vael:test",
+    "vael:trace",
     "vael:unix/rlimit",
     "vael:unix/signals",
     "vael:unix/user",
@@ -466,6 +469,8 @@ const LITE_SPECIFIERS: &[&str] = &[
     "vael:linux/libsecret",
     "vael:linux/mounts",
     "vael:linux/systemd",
+    "vael:log",
+    "vael:metrics",
     "vael:os",
     "vael:os/dirs",
     "vael:os/keyring",
@@ -485,6 +490,7 @@ const LITE_SPECIFIERS: &[&str] = &[
     "vael:strings",
     "vael:template",
     "vael:test",
+    "vael:trace",
     "vael:unix/rlimit",
     "vael:unix/signals",
     "vael:unix/user",
@@ -1346,6 +1352,9 @@ fn wave2_modules_exist_in_both_profiles_and_match_runtime_export_counts() {
         ("vael:concurrency", 19usize),
         ("vael:resilience", 12usize),
         ("vael:resilience/http", 3usize),
+        ("vael:log", 11usize),
+        ("vael:trace", 17usize),
+        ("vael:metrics", 11usize),
     ];
 
     for (specifier, count) in expected_counts {

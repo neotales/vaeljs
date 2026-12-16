@@ -89,6 +89,12 @@ fn expected_specifiers() -> String {
             "vael:linux/systemd",
         ]);
     }
+    if cfg!(feature = "vael-log") {
+        entries.push("vael:log");
+    }
+    if cfg!(feature = "vael-metrics") {
+        entries.push("vael:metrics");
+    }
     if cfg!(feature = "vael-nats") {
         entries.push("vael:nats");
     }
@@ -126,6 +132,9 @@ fn expected_specifiers() -> String {
         entries.push("vael:template");
     }
     entries.push("vael:test");
+    if cfg!(feature = "vael-trace") {
+        entries.push("vael:trace");
+    }
     if cfg!(feature = "vael-unix") {
         entries.extend(["vael:unix/rlimit", "vael:unix/signals", "vael:unix/user"]);
     }

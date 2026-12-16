@@ -19,7 +19,7 @@ name = "vjs-lite"
 path = "src/main.rs"
 
 [features]
-default = ["intl-segmenter", "vael-ansi", "vael-archive", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-keepass", "vael-linux", "vael-os-facades", "vael-stdio", "vael-template", "vael-unix", "vael-win32", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "remote", "npm"]
+default = ["intl-segmenter", "vael-ansi", "vael-archive", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-keepass", "vael-linux", "vael-os-facades", "vael-stdio", "vael-template", "vael-unix", "vael-win32", "vael-log", "vael-trace", "vael-metrics", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "remote", "npm"]
 # Enables pure-Rust `Intl.Segmenter` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 intl-segmenter = ["vaeljs-lite-core/intl-segmenter"]
 # Enables `vael:ansi` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
@@ -60,6 +60,12 @@ vael-unix = ["vaeljs-lite-core/vael-unix"]
 vael-win32-pe = ["vaeljs-lite-core/vael-win32-pe"]
 # Enables all 8 `vael:win32/*` modules in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 vael-win32 = ["vaeljs-lite-core/vael-win32"]
+# Enables `vael:log` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
+vael-log = ["vaeljs-lite-core/vael-log"]
+# Enables `vael:trace` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
+vael-trace = ["vaeljs-lite-core/vael-trace"]
+# Enables `vael:metrics` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
+vael-metrics = ["vaeljs-lite-core/vael-metrics"]
 # Enables `node:*` compatibility modules in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 node-compat = ["vaeljs-lite-core/node-compat"]
 # Enables the transport-only Phase 1 `node:quic` surface in `vaeljs-lite-core`.
@@ -113,6 +119,9 @@ vaeljs-lite-core = { workspace = true, default-features = false, features = [
     "vael-strings",
     "vael-test",
     "vael-uuid",
+    "vael-log",
+    "vael-trace",
+    "vael-metrics",
     "typescript",
 ] }
 vaeljs-dts.workspace = true

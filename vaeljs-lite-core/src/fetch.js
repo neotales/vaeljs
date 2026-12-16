@@ -439,11 +439,48 @@ function createVaelFetch(host) {
         });
     }
 
+
+    // Zero-cost `vael:fetch` TracingChannel hook: when
+    // `node:diagnostics_channel` subscribers exist (for example via
+    // `vael:trace` `enableAutoInstrumentation()`), fetch operations are
+    // traced as child spans; with no subscribers the cached channel is
+    // only consulted and no context/message objects are allocated.
+    let fetchTracingChannel = null;
+    let fetchTracingTried = false;
+    function vaelFetchChannel() {
+        if (!fetchTracingTried) {
+            fetchTracingTried = true;
+            try {
+                const dc = globalThis[Symbol.for("vael.diagnosticsChannelModule")];
+                if (dc && typeof dc.TracingChannel === "function") {
+                    fetchTracingChannel = new dc.TracingChannel("vael:fetch");
+                }
+            } catch {
+                fetchTracingChannel = null;
+            }
+        }
+        return fetchTracingChannel && fetchTracingChannel.hasSubscribers
+            ? fetchTracingChannel
+            : null;
+    }
+    function tracedFetchSync() {
+        const channel = vaelFetchChannel();
+        const args = arguments;
+        if (!channel) return fetchSync.apply(null, args);
+        return channel.traceSync(() => fetchSync.apply(null, args), { url: String(args[0]) });
+    }
+    function tracedFetch() {
+        const channel = vaelFetchChannel();
+        const args = arguments;
+        if (!channel) return fetch.apply(null, args);
+        return channel.tracePromise(() => fetch.apply(null, args), { url: String(args[0]) });
+    }
+
     const mod = objectCreate(null);
     defineOwn(mod, "FetchError", FetchError, true, false);
     defineOwn(mod, "download", download, true, false);
     defineOwn(mod, "downloadSync", downloadSync, true, false);
-    defineOwn(mod, "fetch", fetch, true, false);
-    defineOwn(mod, "fetchSync", fetchSync, true, false);
+    defineOwn(mod, "fetch", tracedFetch, true, false);
+    defineOwn(mod, "fetchSync", tracedFetchSync, true, false);
     return freeze(mod);
 }

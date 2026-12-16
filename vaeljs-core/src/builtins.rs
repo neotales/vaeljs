@@ -132,7 +132,7 @@ use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use deno_core::url::Url;
-use deno_core::{FastString, op2, v8};
+use deno_core::{FastString, OpState, op2, v8};
 use deno_error::JsErrorBox;
 
 /// Installs the global `Vael` object and the built-in module registry.
@@ -301,6 +301,15 @@ const RESULTS_REGISTRY_TOKEN: &str = "// __VAEL_RESULTS_REGISTRY_ENTRY__";
 
 /// The marker replaced with the `concurrency` registry entry.
 const CONCURRENCY_REGISTRY_TOKEN: &str = "// __VAEL_CONCURRENCY_REGISTRY_ENTRY__";
+
+/// The marker replaced with the `log` registry entry.
+const LOG_REGISTRY_TOKEN: &str = "// __VAEL_LOG_REGISTRY_ENTRY__";
+
+/// The marker replaced with the `trace` registry entry.
+const TRACE_REGISTRY_TOKEN: &str = "// __VAEL_TRACE_REGISTRY_ENTRY__";
+
+/// The marker replaced with the `metrics` registry entry.
+const METRICS_REGISTRY_TOKEN: &str = "// __VAEL_METRICS_REGISTRY_ENTRY__";
 
 /// Marker replaced with lazy group registrations for enabled optional `vael:*` modules.
 const LAZY_FACTORIES_TOKEN: &str = "// __VAEL_LAZY_FACTORIES__";
@@ -542,6 +551,11 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
             "return makeBag({{ __proto__: null, \"vael:concurrency\": (\n{}\n)(makeBag({{ __proto__: null, error: getBuiltIn(\"vael:error\"), results: getBuiltIn(\"vael:results\"), getModule: undefined, isNativePromise: coreIsPromise, createTimer: (ms, onFire, unref) => coreCreateTimer(onFire, ms, undefined, false, !unref, false), cancelTimer: (timer) => coreCancelTimer(timer) }})) }});",
             vaeljs_builtins::concurrency::INSTALLER_SOURCE
         ))),
+        #[cfg(any(feature = "vael-log", feature = "vael-trace", feature = "vael-metrics"))]
+        "telemetry" => Some(cached_lazy_vael!(format!(
+            "const telemetry = (\n{}\n)(makeBag({{ __proto__: null, print, getEnv: ops.op_vael_ansi_fmt_get_env, isStdoutTty: ops.op_vael_ansi_is_stdout_tty, setPromiseHooks: Deno.core.setPromiseHooks, hostLocked: ops.op_vael_telemetry_host_locked() }}));\nreturn makeBag({{ __proto__: null, \"vael:log\": telemetry.log, \"vael:trace\": telemetry.trace, \"vael:metrics\": telemetry.metrics }});",
+            vaeljs_builtins::telemetry::INSTALLER_SOURCE
+        ))),
         #[cfg(feature = "vael-resilience")]
         "resilience" => Some(cached_lazy_vael!(format!(
             "return makeBag((\n{}\n)(makeBag({{ __proto__: null, error: getBuiltIn(\"vael:error\"), results: getBuiltIn(\"vael:results\"), concurrency: getBuiltIn(\"vael:concurrency\"), getModule: undefined, nowMs: ops.op_vael_monotonic_now_ms }})));",
@@ -564,9 +578,26 @@ pub fn op_vael_load_factory<'s, 'i>(
     eval_static_v8(scope, src, group).map_err(JsErrorBox::generic)
 }
 
+/// Host-configured telemetry state for one isolate: whether the embedder
+/// locked the default `vael:log`/`vael:trace`/`vael:metrics` providers via
+/// `RuntimeOptions::with_telemetry_provider_lock`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TelemetryHostState {
+    /// Whether JavaScript provider replacement is locked.
+    pub locked: bool,
+}
+
+/// Whether the host locked the telemetry default providers for this isolate.
+#[op2(fast)]
+pub fn op_vael_telemetry_host_locked(state: &mut OpState) -> bool {
+    state
+        .try_borrow::<TelemetryHostState>()
+        .is_some_and(|host| host.locked)
+}
+
 deno_core::extension!(
     vaeljs_builtins_lazy,
-    ops = [op_vael_load_factory],
+    ops = [op_vael_load_factory, op_vael_telemetry_host_locked],
     docs = "Private on-demand static script loader for built-in vael:* modules."
 );
 
@@ -650,6 +681,24 @@ fn build_lazy_factories_init() -> String {
     }
     if cfg!(feature = "vael-concurrency") {
         out.push_str("        registerLazy(\"concurrency\", [\"vael:concurrency\"]);\n");
+    }
+    if cfg!(any(
+        feature = "vael-log",
+        feature = "vael-trace",
+        feature = "vael-metrics"
+    )) {
+        let mut specs = String::from("[");
+        if cfg!(feature = "vael-log") {
+            specs.push_str("\"vael:log\",");
+        }
+        if cfg!(feature = "vael-trace") {
+            specs.push_str("\"vael:trace\",");
+        }
+        if cfg!(feature = "vael-metrics") {
+            specs.push_str("\"vael:metrics\",");
+        }
+        specs.push(']');
+        out.push_str(&format!("        registerLazy(\"telemetry\", {specs});\n"));
     }
     if cfg!(feature = "vael-resilience") {
         out.push_str("        registerLazy(\"resilience\", [\"vael:resilience\", \"vael:resilience/http\"]);\n");
@@ -855,6 +904,21 @@ fn substitute_vael_token(token: &str) -> Option<Cow<'static, str>> {
         } else {
             ""
         })),
+        LOG_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-log") {
+            "[\"vael:log\", null],"
+        } else {
+            ""
+        })),
+        TRACE_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-trace") {
+            "[\"vael:trace\", null],"
+        } else {
+            ""
+        })),
+        METRICS_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-metrics") {
+            "[\"vael:metrics\", null],"
+        } else {
+            ""
+        })),
         RESILIENCE_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-resilience") {
             "[\"vael:resilience\", null],\n        [\"vael:resilience/http\", null],"
         } else {
@@ -930,6 +994,9 @@ fn build_vael_shim() -> String {
     debug_assert!(!shim.contains(ERROR_REGISTRY_TOKEN));
     debug_assert!(!shim.contains(RESULTS_REGISTRY_TOKEN));
     debug_assert!(!shim.contains(CONCURRENCY_REGISTRY_TOKEN));
+    debug_assert!(!shim.contains(LOG_REGISTRY_TOKEN));
+    debug_assert!(!shim.contains(TRACE_REGISTRY_TOKEN));
+    debug_assert!(!shim.contains(METRICS_REGISTRY_TOKEN));
     debug_assert!(!shim.contains(RESILIENCE_REGISTRY_TOKEN));
     shim
 }
@@ -1052,6 +1119,30 @@ pub(crate) const CONSOLE_SPECIFIER: &str = vaeljs_builtins::console::SPECIFIER;
 /// are read when the module is evaluated, so a replacement made before then is
 /// captured. The ES module namespace is a separate object from the registry.
 const CONSOLE_MODULE: &str = vaeljs_builtins::console::ESM_SOURCE;
+
+/// The canonical `vael:log` module specifier.
+#[cfg(feature = "vael-log")]
+pub(crate) const LOG_SPECIFIER: &str = vaeljs_builtins::telemetry::LOG_SPECIFIER;
+
+/// ECMAScript module source served for [`LOG_SPECIFIER`].
+#[cfg(feature = "vael-log")]
+const LOG_MODULE: &str = vaeljs_builtins::telemetry::LOG_ESM_SOURCE;
+
+/// The canonical `vael:trace` module specifier.
+#[cfg(feature = "vael-trace")]
+pub(crate) const TRACE_SPECIFIER: &str = vaeljs_builtins::telemetry::TRACE_SPECIFIER;
+
+/// ECMAScript module source served for [`TRACE_SPECIFIER`].
+#[cfg(feature = "vael-trace")]
+const TRACE_MODULE: &str = vaeljs_builtins::telemetry::TRACE_ESM_SOURCE;
+
+/// The canonical `vael:metrics` module specifier.
+#[cfg(feature = "vael-metrics")]
+pub(crate) const METRICS_SPECIFIER: &str = vaeljs_builtins::telemetry::METRICS_SPECIFIER;
+
+/// ECMAScript module source served for [`METRICS_SPECIFIER`].
+#[cfg(feature = "vael-metrics")]
+const METRICS_MODULE: &str = vaeljs_builtins::telemetry::METRICS_ESM_SOURCE;
 
 /// The canonical module specifier for the `cron` built-in.
 ///
@@ -1666,6 +1757,10 @@ const BUILTINS: &[(&str, &str)] = &[
     ("linux/mounts", LINUX_MOUNTS_SPECIFIER),
     #[cfg(feature = "vael-linux")]
     ("linux/systemd", LINUX_SYSTEMD_SPECIFIER),
+    #[cfg(feature = "vael-log")]
+    ("log", LOG_SPECIFIER),
+    #[cfg(feature = "vael-metrics")]
+    ("metrics", METRICS_SPECIFIER),
     #[cfg(feature = "vael-nats")]
     ("nats", NATS_SPECIFIER),
     ("os", OS_SPECIFIER),
@@ -1696,6 +1791,8 @@ const BUILTINS: &[(&str, &str)] = &[
     ("strings", STRINGS_SPECIFIER),
     #[cfg(feature = "vael-template")]
     ("template", TEMPLATE_SPECIFIER),
+    #[cfg(feature = "vael-trace")]
+    ("trace", TRACE_SPECIFIER),
     ("test", TEST_SPECIFIER),
     #[cfg(feature = "vael-unix")]
     ("unix/rlimit", UNIX_RLIMIT_SPECIFIER),
@@ -1831,6 +1928,10 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         LINUX_MOUNTS_SPECIFIER => Some(LINUX_MOUNTS_MODULE),
         #[cfg(feature = "vael-linux")]
         LINUX_SYSTEMD_SPECIFIER => Some(LINUX_SYSTEMD_MODULE),
+        #[cfg(feature = "vael-log")]
+        LOG_SPECIFIER => Some(LOG_MODULE),
+        #[cfg(feature = "vael-metrics")]
+        METRICS_SPECIFIER => Some(METRICS_MODULE),
         #[cfg(feature = "vael-nats")]
         NATS_SPECIFIER => Some(NATS_MODULE),
         OS_SPECIFIER => Some(OS_MODULE),
@@ -1865,6 +1966,8 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         STRINGS_SPECIFIER => Some(""),
         #[cfg(feature = "vael-template")]
         TEMPLATE_SPECIFIER => Some(TEMPLATE_MODULE),
+        #[cfg(feature = "vael-trace")]
+        TRACE_SPECIFIER => Some(TRACE_MODULE),
         TEST_SPECIFIER => Some(TEST_MODULE),
         #[cfg(feature = "vael-unix")]
         UNIX_RLIMIT_SPECIFIER => Some(UNIX_RLIMIT_MODULE),

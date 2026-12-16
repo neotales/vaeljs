@@ -20,7 +20,7 @@ path = "src/main.rs"
 
 [features]
 native-addons = ["node-compat", "vaeljs-core/native-addons", "dep:vaeljs-napi"]
-default = ["vael-ansi", "vael-archive", "vael-concurrency", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-keepass", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-template", "vael-unix", "vael-win32", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "npm"]
+default = ["vael-ansi", "vael-archive", "vael-concurrency", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-keepass", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-template", "vael-unix", "vael-win32", "vael-log", "vael-trace", "vael-metrics", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "npm"]
 # Enables `vael:ansi` in `vaeljs-core`. Opt-outable with `--no-default-features`.
 vael-ansi = ["vaeljs-core/vael-ansi"]
 # Enables `vael:archive` in `vaeljs-core`. Opt-outable with `--no-default-features`.
@@ -76,6 +76,12 @@ vael-os-facades = ["vaeljs-core/vael-os-facades"]
 vael-unix = ["vaeljs-core/vael-unix"]
 # Enables all 8 `vael:win32/*` modules in `vaeljs-core`. Opt-outable with `--no-default-features`.
 vael-win32 = ["vaeljs-core/vael-win32"]
+# Enables `vael:log` in `vaeljs-core`. Opt-outable with `--no-default-features`.
+vael-log = ["vaeljs-core/vael-log"]
+# Enables `vael:trace` in `vaeljs-core`. Opt-outable with `--no-default-features`.
+vael-trace = ["vaeljs-core/vael-trace"]
+# Enables `vael:metrics` in `vaeljs-core`. Opt-outable with `--no-default-features`.
+vael-metrics = ["vaeljs-core/vael-metrics"]
 # Enables `node:*` compatibility modules in `vaeljs-core`. Opt-outable with `--no-default-features`.
 node-compat = ["vaeljs-core/node-compat"]
 # Enables native `node:ffi` in `vaeljs-core`. Enabled by default on native targets.

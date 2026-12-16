@@ -726,6 +726,7 @@ pub struct RuntimeOptions {
     force_tty: Option<bool>,
     #[cfg_attr(not(feature = "typescript"), allow(dead_code))]
     max_ts_file_bytes: Option<usize>,
+    telemetry_provider_lock: bool,
     #[cfg(feature = "virtual-fs")]
     virtual_fs: Option<std::collections::BTreeMap<String, Vec<u8>>>,
     host_modules: Vec<HostModule>,
@@ -806,6 +807,7 @@ impl RuntimeOptions {
             worker_entry_policy: default_worker_entry_policy(),
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             blocked_builtins: Vec::new(),
+            telemetry_provider_lock: false,
             max_stack_size: None,
             interrupt_budget: None,
             force_tty: None,
@@ -956,6 +958,16 @@ impl RuntimeOptions {
     /// This replaces any previously configured blocked list rather than
     /// extending it; pass an empty vector to clear the list. Blocking
     /// `node:util` also blocks its legacy `node:sys` alias.
+    /// Locks the `vael:log`/`vael:trace`/`vael:metrics` default providers
+    /// against replacement from JavaScript (`setDefaultProvider` and kin then
+    /// throw `TelemetryError` with code `VAEL_TELEMETRY_PROVIDER_LOCKED`).
+    /// Embedders use this when the host owns the telemetry pipeline. The
+    /// library itself never installs a global Rust `tracing` subscriber.
+    pub fn with_telemetry_provider_lock(mut self, locked: bool) -> Self {
+        self.telemetry_provider_lock = locked;
+        self
+    }
+
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     #[must_use]
     pub fn with_blocked_builtins(mut self, blocked: Vec<String>) -> Self {
@@ -1586,6 +1598,7 @@ impl Runtime {
             options.worker_entry_policy,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             options.blocked_builtins,
+            options.telemetry_provider_lock,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             worker_termination,
         )
@@ -1755,6 +1768,7 @@ impl Runtime {
             options.worker_entry_policy,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             options.blocked_builtins,
+            options.telemetry_provider_lock,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             worker_termination,
         )
@@ -1820,6 +1834,7 @@ impl Runtime {
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))] blocked_builtins: Vec<
             String,
         >,
+        telemetry_provider_lock: bool,
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))] worker_termination: Rc<
             std::cell::RefCell<Option<Arc<crate::worker_threads::WorkerWakeSignal>>>,
         >,
@@ -2034,6 +2049,37 @@ impl Runtime {
                     .record(&ctx, promise, reason, handled);
             },
         )));
+        #[cfg(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace"))]
+        {
+            // Native QuickJS promise hooks drive the telemetry async-context
+            // multiplexer registry (created lazily by `vael:trace` on first
+            // use). This is what lets `withSpan` contexts survive `await`
+            // on Lite/wasm32, where a Promise.prototype.then patch cannot
+            // observe native await continuations. The registry is looked up
+            // per event (never rooted in a Persistent) so runtimes drop
+            // cleanly.
+            runtime.set_promise_hook(Some(Box::new(
+                move |ctx: Ctx<'_>,
+                      ty: rquickjs::promise::PromiseHookType,
+                      promise: Value<'_>,
+                      _parent: Value<'_>| {
+                    let method = match ty {
+                        rquickjs::promise::PromiseHookType::Init => "__init",
+                        rquickjs::promise::PromiseHookType::Before => "__before",
+                        rquickjs::promise::PromiseHookType::After => "__after",
+                        rquickjs::promise::PromiseHookType::Resolve => return,
+                    };
+                    let found: Result<Value<'_>, _> =
+                        ctx.eval("globalThis[Symbol.for('vael.telemetry.promiseHooks')]");
+                    if let Ok(value) = found
+                        && let Some(registry) = value.into_object()
+                        && let Ok(found_method) = registry.get::<_, Function<'_>>(method)
+                    {
+                        let _: Result<Value<'_>, _> = found_method.call((promise,));
+                    }
+                },
+            )));
+        }
         let exit_state = Rc::new(RefCell::new(ProcessExitState::default()));
         let interrupt_exit = Rc::clone(&exit_state);
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
@@ -2179,6 +2225,7 @@ impl Runtime {
                     #[cfg(all(feature = "vael-stdio", not(target_arch = "wasm32")))]
                     stdin,
                     force_tty,
+                    telemetry_provider_lock,
                     #[cfg(feature = "virtual-fs")]
                     virtual_fs.as_ref(),
                     #[cfg(feature = "vael-test")]
