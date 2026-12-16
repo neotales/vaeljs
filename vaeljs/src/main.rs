@@ -255,6 +255,7 @@ fn main() -> ExitCode {
 }
 
 fn startup_failure(prog_name: &str, message: &str) -> ExitCode {
+    let message = vaeljs_std::repl::sanitize_terminal_text(message);
     eprintln!("{prog_name}: {message}");
     eprintln!("Try '{prog_name} --help'.");
     ExitCode::from(EXIT_STARTUP_FAILURE)

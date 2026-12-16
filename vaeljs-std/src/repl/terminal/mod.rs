@@ -9,9 +9,13 @@ use std::io;
 use std::sync::atomic::AtomicBool;
 
 #[cfg(unix)]
-pub(crate) use unix::{ReadOutcome, TerminalGuard, read_input_timeout, terminal_size};
+pub(crate) use unix::terminal_size;
+#[cfg(unix)]
+use unix::{InputReader as PlatformInputReader, ReadOutcome, TerminalGuard};
 #[cfg(windows)]
-pub(crate) use windows::{ReadOutcome, TerminalGuard, read_input_timeout, terminal_size};
+pub(crate) use windows::terminal_size;
+#[cfg(windows)]
+use windows::{InputReader as PlatformInputReader, ReadOutcome, TerminalGuard};
 
 /// Returns whether a platform raw terminal is available for this build.
 pub(crate) const fn supported() -> bool {
@@ -73,13 +77,27 @@ pub(crate) enum ReadEvent {
     Error,
 }
 
-/// Reads once from the platform input descriptor with a bounded timeout.
-pub(crate) fn read_raw(timeout_ms: u32, stop: &AtomicBool) -> ReadEvent {
-    let mut buf = [0u8; 128];
-    match read_input_timeout(&mut buf, timeout_ms, stop) {
-        Ok(ReadOutcome::Bytes(count)) => ReadEvent::Bytes(buf[..count].to_vec()),
-        Ok(ReadOutcome::Timeout) => ReadEvent::Timeout,
-        Ok(ReadOutcome::Eof) => ReadEvent::Eof,
-        Err(_) => ReadEvent::Error,
+/// Reader-owned platform input adapter retaining any partial input between
+/// bounded read calls.
+pub(crate) struct InputReader {
+    platform: PlatformInputReader,
+}
+
+impl InputReader {
+    pub(crate) fn new() -> Self {
+        Self {
+            platform: PlatformInputReader::new(),
+        }
+    }
+
+    /// Reads once from the platform input descriptor with a bounded timeout.
+    pub(crate) fn read_raw(&mut self, timeout_ms: u32, stop: &AtomicBool) -> ReadEvent {
+        let mut buf = [0u8; 128];
+        match self.platform.read_input_timeout(&mut buf, timeout_ms, stop) {
+            Ok(ReadOutcome::Bytes(count)) => ReadEvent::Bytes(buf[..count].to_vec()),
+            Ok(ReadOutcome::Timeout) => ReadEvent::Timeout,
+            Ok(ReadOutcome::Eof) => ReadEvent::Eof,
+            Err(_) => ReadEvent::Error,
+        }
     }
 }

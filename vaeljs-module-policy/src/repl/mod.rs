@@ -19,6 +19,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use url::Url;
 
@@ -28,7 +29,10 @@ pub mod imports;
 pub mod plan;
 pub mod probe;
 
-pub use completion::{CompletionKind, CompletionQuery, CompletionRange, parse_completion_context};
+pub use completion::{
+    CompletionKind, CompletionQuery, CompletionRange, parse_completion_context,
+    validate_completion_result,
+};
 
 /// Maximum UTF-8 bytes of source accepted for one turn.
 pub const REPL_MAX_SOURCE_BYTES: usize = 256 * 1024;
@@ -432,6 +436,7 @@ pub trait Session {
 /// An opaque, single-use planned turn.
 #[derive(Clone, Debug)]
 pub struct PreparedTurn {
+    pub(crate) planner_token: u64,
     pub(crate) turn: u64,
     pub(crate) generation: u64,
     pub(crate) binding_revision: u64,
@@ -507,8 +512,15 @@ impl PreparedTurn {
 }
 
 /// Shared planner state owned by each engine adapter.
+static NEXT_PLANNER_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn next_planner_token() -> u64 {
+    NEXT_PLANNER_TOKEN.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Debug)]
 pub struct TurnPlanner {
+    token: u64,
     generation: u64,
     next_turn: u64,
     binding_revision: u64,
@@ -523,6 +535,7 @@ impl TurnPlanner {
     /// Creates a planner for a new realm generation.
     pub fn new(generation: u64) -> Self {
         Self {
+            token: next_planner_token(),
             generation,
             next_turn: 0,
             binding_revision: 0,
@@ -639,6 +652,7 @@ impl TurnPlanner {
                         }
                         // Allocate and stamp the turn only after every check passes.
                         let mut turn = turn;
+                        turn.planner_token = self.token;
                         turn.turn = turn_number;
                         self.next_turn += 1;
                         self.attempted_modules += 1;
@@ -656,7 +670,8 @@ impl TurnPlanner {
 
     /// Accepts a plan exactly once, rejecting stale, foreign, or reused plans.
     pub fn accept(&mut self, plan: &PreparedTurn) -> Result<(), Diagnostic> {
-        if plan.generation != self.generation
+        if plan.planner_token != self.token
+            || plan.generation != self.generation
             || plan.binding_revision != self.binding_revision
             || plan.turn + 1 != self.next_turn
             || self.used_turns.contains(&plan.turn)

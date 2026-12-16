@@ -257,6 +257,29 @@ fn explicit_parent_must_exist_and_symlinks_are_refused() {
 }
 
 #[test]
+fn existing_default_parent_is_validated_for_private_permissions() {
+    let dir = tempdir().expect("temp dir");
+    let state = dir.path().join("state");
+    let parent = state.join("vaeljs");
+    fs::create_dir_all(&parent).expect("create parent");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).expect("chmod");
+    }
+    let env = linux_env().with_var("XDG_STATE_HOME", state.display().to_string());
+    let mut store = HistoryStore::open(&env, &HistoryChoice::Default, dir.path());
+    #[cfg(unix)]
+    {
+        assert!(!store.disk_enabled());
+        assert!(store.take_warning().is_some());
+        assert!(!parent.join("repl_history").exists());
+    }
+    #[cfg(not(unix))]
+    let _ = &mut store;
+}
+
+#[test]
 fn records_are_bounded_and_encode_only_qualifying_entries() {
     let dir = tempdir().expect("temp dir");
     let env = linux_env();

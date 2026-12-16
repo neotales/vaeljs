@@ -137,6 +137,45 @@ impl Editor {
         self.saved_draft = None;
     }
 
+    /// Replaces `start..end` with `replacement` while enforcing the buffer
+    /// byte limit and placing the cursor at `cursor_after` on success.
+    pub(crate) fn replace_range_checked(
+        &mut self,
+        start: usize,
+        end: usize,
+        replacement: &str,
+        cursor_after: usize,
+    ) -> bool {
+        if start > end || end > self.text.len() {
+            return false;
+        }
+        if !self.text.is_char_boundary(start) || !self.text.is_char_boundary(end) {
+            return false;
+        }
+        let removed = end - start;
+        let Some(new_len) = self
+            .text
+            .len()
+            .checked_sub(removed)
+            .and_then(|len| len.checked_add(replacement.len()))
+        else {
+            return false;
+        };
+        if new_len > MAX_EDIT_BYTES || cursor_after > new_len {
+            return false;
+        }
+        let previous = self.text.clone();
+        self.text.replace_range(start..end, replacement);
+        if !self.text.is_char_boundary(cursor_after) {
+            self.text = previous;
+            return false;
+        }
+        self.cursor = cursor_after;
+        self.history_index = None;
+        self.saved_draft = None;
+        true
+    }
+
     /// Inserts one grapheme-aware text fragment at the cursor.
     pub(crate) fn insert_text(&mut self, text: &str) -> bool {
         if self.text.len().saturating_add(text.len()) > MAX_EDIT_BYTES {
@@ -697,6 +736,23 @@ mod tests {
         key(&mut editor, Key::Home, &[]);
         key(&mut editor, Key::Delete, &[]);
         assert_eq!(editor.text, "");
+    }
+
+    #[test]
+    fn checked_replacement_enforces_bounds_and_utf8_cursors() {
+        let mut editor = Editor::new();
+        editor.set_text("alpha".to_string());
+        assert!(!editor.replace_range_checked(0, 5, "beta", 99));
+        assert_eq!(editor.text, "alpha");
+        assert!(editor.replace_range_checked(0, 2, "xy", 2));
+        assert_eq!(editor.text, "xypha");
+        assert_eq!(editor.cursor, 2);
+        let full = "x".repeat(MAX_EDIT_BYTES - 1);
+        editor.set_text(full);
+        assert!(!editor.replace_range_checked(0, 1, "longer", 2));
+        assert_eq!(editor.text.len(), MAX_EDIT_BYTES - 1);
+        editor.set_text("é".to_string());
+        assert!(!editor.replace_range_checked(1, 2, "x", 1));
     }
 
     #[test]

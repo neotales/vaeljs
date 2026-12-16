@@ -21,7 +21,7 @@ use deno_core::v8;
 use vaeljs_module_policy::repl::{
     CompletionKind, CompletionQuery, Diagnostic, InterruptHandle, Origin, Palette, PreparedTurn,
     Probe, REPL_ERROR, REPL_SESSION_LIMIT, REPL_SYNTAX, Session, SessionMetadata, StyleRole,
-    TurnDisposition, TurnOptions, TurnOutcome, TurnPlanner,
+    TurnDisposition, TurnOptions, TurnOutcome, TurnPlanner, validate_completion_result,
 };
 
 use super::{Error, LifecycleState, ProcessExitState, Runtime};
@@ -225,7 +225,7 @@ impl ReplSession {
 
     /// Returns getter-free completion candidates for a lexical query.
     pub fn complete(&self, query: &CompletionQuery) -> Result<Vec<String>, Error> {
-        if self.reset_required.is_some() {
+        if self.reset_required.is_some() || !query.is_within_limits() {
             return Ok(Vec::new());
         }
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -270,17 +270,21 @@ impl ReplSession {
             let Some(array) = v8::Local::<v8::Array>::try_from(local).ok() else {
                 return Ok(Vec::new());
             };
-            let mut out = Vec::new();
+            let mut raw = Vec::new();
             let length = array.length().min(128);
             for index in 0..length {
                 let Some(item) = array.get_index(scope, index) else {
                     continue;
                 };
-                if item.is_string() {
-                    out.push(item.to_rust_string_lossy(scope));
+                let Ok(text) = v8::Local::<v8::String>::try_from(item) else {
+                    continue;
+                };
+                if text.length() > 1024 {
+                    continue;
                 }
+                raw.push(text.to_rust_string_lossy(scope));
             }
-            out
+            validate_completion_result(query, raw)
         };
         Ok(values)
     }
@@ -815,6 +819,10 @@ async fn commit_turn(
             let Some(array) = Some(v8::Array::new(scope, expected_names.len() as i32)) else {
                 return Err("internal: expected names array allocation failed".to_string());
             };
+            let null_proto = v8::null(scope).into();
+            if array.set_prototype(scope, null_proto) != Some(true) {
+                return Err("internal: expected names prototype setup failed".to_string());
+            }
             for (index, name) in expected_names.iter().enumerate() {
                 let Some(string) = v8::String::new(scope, name) else {
                     return Err("internal: expected name allocation failed".to_string());
@@ -850,7 +858,11 @@ async fn commit_turn(
         let read = |scope: &v8::PinScope<'_, '_>, name: &str| -> Option<String> {
             let key = v8::String::new(scope, name)?;
             let value = object.get(scope, key.into())?;
-            value.is_string().then(|| value.to_rust_string_lossy(scope))
+            let text = v8::Local::<v8::String>::try_from(value).ok()?;
+            if text.length() > 256 * 1024 {
+                return None;
+            }
+            Some(text.to_rust_string_lossy(scope))
         };
         let kind = read(scope, "kind")
             .ok_or_else(|| "internal: REPL commit result has no kind".to_string())?;
@@ -971,6 +983,16 @@ fn install_helper(runtime: &mut Runtime) -> Result<(HelperRoots, Vec<String>), E
         let is_error = v8::Function::new(scope, repl_is_error)
             .ok_or_else(|| Error::NativeBuiltins("isError allocation failed".to_string()))?;
         set_property(scope, &host, "isError", is_error.into())?;
+        let is_module_namespace =
+            v8::Function::new(scope, repl_is_module_namespace).ok_or_else(|| {
+                Error::NativeBuiltins("isModuleNamespace allocation failed".to_string())
+            })?;
+        set_property(
+            scope,
+            &host,
+            "isModuleNamespace",
+            is_module_namespace.into(),
+        )?;
         let get_env = v8::Function::new(scope, repl_get_env)
             .ok_or_else(|| Error::NativeBuiltins("getEnv allocation failed".to_string()))?;
         set_property(scope, &host, "getEnv", get_env.into())?;
@@ -1050,6 +1072,14 @@ fn repl_is_error<'s>(
     mut rv: v8::ReturnValue<'s, v8::Value>,
 ) {
     rv.set_bool(args.get(0).is_native_error());
+}
+
+fn repl_is_module_namespace<'s>(
+    _scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    rv.set_bool(args.get(0).is_module_namespace_object());
 }
 
 fn repl_get_env<'s>(
@@ -1379,6 +1409,125 @@ mod tests {
             .complete(&parse_completion_context("conso", 5).unwrap())
             .unwrap();
         assert!(name.iter().any(|n| n == "console"), "{name:?}");
+    }
+
+    #[test]
+    fn completion_formatting_bounds_and_poisoned_prototypes() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let mut session = Runtime::new().unwrap().into_repl().unwrap();
+        let _ = value_text(
+            &mut session,
+            base,
+            "globalThis.__arrayHits = 0; Object.defineProperty(Array.prototype, \"0\", { set(v) { globalThis.__arrayHits++; }, configurable: true });",
+        );
+        let _ = value_text(
+            &mut session,
+            base,
+            "globalThis.__arrayHits = 0; const plain = { visible: 1, hidden: 2 };",
+        );
+        let names = session
+            .complete(&parse_completion_context("plain.", 6).unwrap())
+            .unwrap();
+        assert!(names.contains(&"visible".to_string()), "{names:?}");
+        assert_eq!(
+            value_text(&mut session, base, "globalThis.__arrayHits"),
+            "0"
+        );
+        assert_eq!(
+            session
+                .complete(&parse_completion_context(".he", 3).unwrap())
+                .unwrap(),
+            vec!["help".to_string()]
+        );
+        assert_eq!(
+            value_text(&mut session, base, "globalThis.__arrayHits"),
+            "0"
+        );
+
+        let _ = value_text(
+            &mut session,
+            base,
+            "globalThis.__trapHits = 0; const handler = { ownKeys(t) { globalThis.__trapHits++; return Reflect.ownKeys(t); }, get(t, k) { globalThis.__trapHits++; return Reflect.get(t, k); }, getOwnPropertyDescriptor(t, k) { globalThis.__trapHits++; return Reflect.getOwnPropertyDescriptor(t, k); }, getPrototypeOf(t) { globalThis.__trapHits++; return null; }, has(t, k) { globalThis.__trapHits++; return false; } };",
+        );
+        let _ = value_text(&mut session, base, "globalThis.__trapHits = 0;");
+        assert_eq!(
+            value_text(&mut session, base, "new Proxy({ x: 1 }, handler)"),
+            "[Proxy]"
+        );
+        assert_eq!(
+            value_text(&mut session, base, "new Proxy(function () {}, handler)"),
+            "[Proxy]"
+        );
+        let _ = value_text(
+            &mut session,
+            base,
+            "const revoked = Proxy.revocable({ y: 2 }, handler); revoked.revoke();",
+        );
+        assert_eq!(value_text(&mut session, base, "revoked.proxy"), "[Proxy]");
+        assert_eq!(value_text(&mut session, base, "globalThis.__trapHits"), "0");
+
+        let _ = value_text(
+            &mut session,
+            base,
+            "globalThis.__formatHits = 0; const custom = { visible: 1, get secret() { globalThis.__formatHits++; return 2; } }; custom[Symbol.for(\"nodejs.util.inspect.custom\")] = () => { globalThis.__formatHits++; return \"CUSTOM\"; }; custom.toString = () => { globalThis.__formatHits++; return \"TOSTRING\"; };",
+        );
+        let custom = value_text(&mut session, base, "custom");
+        assert!(custom.contains("visible"), "{custom}");
+        assert!(!custom.contains("CUSTOM"), "{custom}");
+        assert!(!custom.contains("TOSTRING"), "{custom}");
+        assert_eq!(
+            value_text(&mut session, base, "globalThis.__formatHits"),
+            "0"
+        );
+
+        let big = value_text(
+            &mut session,
+            base,
+            "const big = {}; for (let i = 0; i < 300; i++) big[\"k\" + i] = i; big",
+        );
+        assert!(big.len() <= 64 * 1024, "len={}", big.len());
+
+        let huge_query = CompletionQuery {
+            range: vaeljs_module_policy::repl::CompletionRange { start: 0, end: 0 },
+            prefix: "x".repeat(1024),
+            kind: CompletionKind::Name,
+        };
+        assert!(session.complete(&huge_query).unwrap().is_empty());
+    }
+
+    #[test]
+    fn callable_then_export_cannot_spoof_import_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        std::fs::write(
+            base.join("then.mjs"),
+            "export function then(resolve, reject) { globalThis.__thenCalls++; resolve({ get x() { globalThis.__thenGetter++; return 1; } }); }\nexport const x = 1;\n",
+        )
+        .unwrap();
+        let mut session = Runtime::new().unwrap().into_repl().unwrap();
+        let _ = value_text(
+            &mut session,
+            base,
+            "globalThis.__thenCalls = 0; globalThis.__thenGetter = 0;",
+        );
+        let outcome = eval(&mut session, base, "import { x } from \"./then.mjs\"");
+        assert!(
+            matches!(outcome.disposition, TurnDisposition::Thrown(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            value_text(&mut session, base, "globalThis.__thenGetter"),
+            "0"
+        );
+        let names = session
+            .complete(&parse_completion_context("x.", 2).unwrap())
+            .unwrap();
+        assert!(names.is_empty(), "{names:?}");
+        assert_eq!(
+            value_text(&mut session, base, "globalThis.__thenGetter"),
+            "0"
+        );
     }
 
     #[test]

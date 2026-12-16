@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use vaeljs_module_policy::repl::{
     Diagnostic, InterruptHandle, JoinMode, Origin, Palette, PreparedTurn, Probe, REPL_ERROR,
     REPL_INCOMPLETE, REPL_SESSION_LIMIT, REPL_SYNTAX, Session, SyntaxMode, TurnDisposition,
-    TurnOptions, TurnOutcome, parse_completion_context,
+    TurnOptions, TurnOutcome, parse_completion_context, validate_completion_result,
 };
 
 use crate::os::dirs::DirEnv;
@@ -25,8 +25,8 @@ use super::editor::{EditMode, Editor, Effect};
 use super::history::{HistoryChoice, HistoryStore};
 use super::keys::{InputEvent, Key, KeyDecoder, MAX_EDIT_BYTES};
 use super::render::{
-    ColorEnv, DEFAULT_COLUMNS, build_prompt, clamp_columns, render_line, strip_allowlisted_sgr,
-    style_enabled, style_text,
+    ColorEnv, DEFAULT_COLUMNS, build_prompt, clamp_columns, render_line, sanitize_terminal_text,
+    strip_allowlisted_sgr, style_enabled, style_text,
 };
 use super::terminal::{self, ReadEvent, TerminalState};
 use super::{RunError, RunOptions};
@@ -116,11 +116,19 @@ struct FullReader {
 }
 
 impl FullReader {
-    fn stop_and_join(&mut self) {
+    fn signal_stop(&self) {
         self.stop.store(true, Ordering::Release);
+    }
+
+    fn join(&mut self) {
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
+    }
+
+    fn stop_and_join(&mut self) {
+        self.signal_stop();
+        self.join();
     }
 }
 
@@ -200,16 +208,20 @@ where
             None
         };
         let term_dumb = std::env::var_os("TERM").is_some_and(|value| value == "dumb");
+        let router = Arc::new(Router::new());
         let mut mode = Mode::Cooked;
         let mut terminal = None;
+        let mut subscriptions = Vec::new();
         if !stdin_tty {
             mode = Mode::Batch;
             ui_sink = None;
         } else if ui_sink.is_some() && !term_dumb && terminal::supported() {
             let ui_stderr = matches!(ui_sink, Some(UiSink::Stderr));
+            let signal_subscriptions = subscribe_full_signals(&router);
             if let Ok(state) = TerminalState::enter(ui_stderr) {
                 mode = Mode::Full;
                 terminal = Some(state);
+                subscriptions = signal_subscriptions;
             }
         }
 
@@ -267,10 +279,10 @@ where
             generation: 1,
             turn_counter: 0,
             completion_state: None,
-            router: Arc::new(Router::new()),
+            router,
             receiver: None,
             reader: None,
-            subscriptions: Vec::new(),
+            subscriptions,
             cleaned: false,
         };
         if controller.mode == Mode::Full {
@@ -303,27 +315,6 @@ where
             stop,
             join: Some(join),
         });
-        let router = Arc::clone(&self.router);
-        if let Ok(sub) = subscribe_signal(
-            Signal::SigInt,
-            Arc::new(move |_signal| {
-                router.route_ctrl_c();
-            }),
-        ) {
-            self.subscriptions.push(sub);
-        }
-        for signal in [Signal::SigTerm, Signal::SigHup, Signal::SigQuit] {
-            let router = Arc::clone(&self.router);
-            if let Ok(sub) = subscribe_signal(
-                signal,
-                Arc::new(move |_signal| {
-                    router.terminate.store(true, Ordering::Release);
-                    let _ = router.interrupt_running();
-                }),
-            ) {
-                self.subscriptions.push(sub);
-            }
-        }
         Ok(())
     }
 
@@ -355,19 +346,24 @@ where
         }
         self.cleaned = true;
         self.router.set_editing(false);
+        if let Some(reader) = self.reader.as_ref() {
+            reader.signal_stop();
+        }
+        let terminal_error = if let Some(mut terminal) = self.terminal.take() {
+            terminal.finish().err()
+        } else {
+            None
+        };
         if let Some(mut reader) = self.reader.take() {
-            reader.stop_and_join();
+            reader.join();
         }
         self.history.flush();
         if let Some(warning) = self.history.take_warning() {
-            let message = format!("{warning}\n");
+            let message = format!("{}\n", sanitize_terminal_text(&warning));
             let _ = io::stderr().write_all(message.as_bytes());
         }
         self.subscriptions.clear();
-        if let Some(mut terminal) = self.terminal.take() {
-            return terminal.finish().err();
-        }
-        None
+        terminal_error
     }
 
     fn write_stdout_bytes(&mut self, bytes: &[u8]) -> Result<(), RunError> {
@@ -393,6 +389,8 @@ where
     }
 
     fn print_warning(&mut self, message: &str) -> Result<(), RunError> {
+        let sanitized = sanitize_terminal_text(message);
+        let message = sanitized.as_str();
         let rendered = if self.style_allowed {
             style_text(
                 true,
@@ -408,6 +406,8 @@ where
     }
 
     fn report_error_text(&mut self, text: &str) -> Result<(), RunError> {
+        let sanitized = sanitize_terminal_text(text);
+        let text = sanitized.as_str();
         let rendered = if self.style_allowed {
             style_text(
                 true,
@@ -1139,33 +1139,37 @@ where
         };
         let candidates = {
             let session = self.session();
-            session.complete(&query).unwrap_or_default()
+            let raw = session.complete(&query).unwrap_or_default();
+            validate_completion_result(&query, raw)
         };
         if candidates.is_empty() {
             return Ok(());
         }
-        let start = query.range.start.min(cursor);
+        if query.range.start > cursor
+            || query.range.end != cursor
+            || !before_text.is_char_boundary(query.range.start)
+            || !before_text.is_char_boundary(cursor)
+        {
+            return Ok(());
+        }
+        let start = query.range.start;
         let suffix = &before_text[cursor..];
         if candidates.len() == 1 {
             let candidate = &candidates[0];
             let insertion = completion_insertion(candidate, suffix);
-            if before_text.is_char_boundary(start) {
-                self.editor.text.replace_range(start..cursor, &insertion);
-                self.editor.cursor = start + candidate.len();
-                self.editor.history_index = None;
-                self.editor.saved_draft = None;
-            }
+            let cursor_after = start.saturating_add(candidate.len());
+            let _ = self
+                .editor
+                .replace_range_checked(start, cursor, &insertion, cursor_after);
             return Ok(());
         }
         let prefix = longest_common_grapheme_prefix(&candidates);
         if prefix.len() > query.prefix.len() {
             let insertion = completion_insertion(&prefix, suffix);
-            if before_text.is_char_boundary(start) {
-                self.editor.text.replace_range(start..cursor, &insertion);
-                self.editor.cursor = start + prefix.len();
-                self.editor.history_index = None;
-                self.editor.saved_draft = None;
-            }
+            let cursor_after = start.saturating_add(prefix.len());
+            let _ = self
+                .editor
+                .replace_range_checked(start, cursor, &insertion, cursor_after);
         }
         self.completion_state = Some(CompletionState {
             text: self.editor.text.clone(),
@@ -1435,15 +1439,42 @@ fn longest_common_grapheme_prefix(candidates: &[String]) -> String {
     prefix
 }
 
+fn subscribe_full_signals(router: &Arc<Router>) -> Vec<Subscription> {
+    let mut subscriptions = Vec::new();
+    let router_ctrlc = Arc::clone(router);
+    if let Ok(sub) = subscribe_signal(
+        Signal::SigInt,
+        Arc::new(move |_signal| {
+            router_ctrlc.route_ctrl_c();
+        }),
+    ) {
+        subscriptions.push(sub);
+    }
+    for signal in [Signal::SigTerm, Signal::SigHup, Signal::SigQuit] {
+        let router = Arc::clone(router);
+        if let Ok(sub) = subscribe_signal(
+            signal,
+            Arc::new(move |_signal| {
+                router.terminate.store(true, Ordering::Release);
+                let _ = router.interrupt_running();
+            }),
+        ) {
+            subscriptions.push(sub);
+        }
+    }
+    subscriptions
+}
+
 fn reader_loop(sender: SyncSender<FullMessage>, stop: Arc<AtomicBool>, router: Arc<Router>) {
     let mut decoder = KeyDecoder::new();
+    let mut input_reader = terminal::InputReader::new();
     let mut overflow_latched = false;
     let mut last_byte = Instant::now();
     loop {
         if stop.load(Ordering::Acquire) {
             break;
         }
-        match terminal::read_raw(20, &stop) {
+        match input_reader.read_raw(20, &stop) {
             ReadEvent::Bytes(bytes) => {
                 last_byte = Instant::now();
                 let mut events = Vec::new();

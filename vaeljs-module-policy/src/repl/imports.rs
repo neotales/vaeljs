@@ -23,7 +23,6 @@ use deno_ast::swc::ast::PropOrSpread;
 
 use super::Diagnostic;
 use super::REPL_UNSUPPORTED;
-use crate::cjs_exports::js_string_literal;
 
 /// One local binding introduced by a static import.
 #[derive(Clone, Debug)]
@@ -229,29 +228,4 @@ fn parse_attrs(object: &ObjectLit) -> Result<Vec<(String, String)>, Diagnostic> 
         out.push((key, value));
     }
     Ok(out)
-}
-
-/// Renders the dynamic import expression's attribute argument, if any.
-pub(crate) fn render_attrs(attrs: &[(String, String)]) -> String {
-    if attrs.is_empty() {
-        return String::new();
-    }
-    let mut out = String::from(", { with: { ");
-    for (index, (key, value)) in attrs.iter().enumerate() {
-        if index > 0 {
-            out.push_str(", ");
-        }
-        out.push('[');
-        out.push_str(&js_string_literal(key));
-        out.push_str("]: ");
-        out.push_str(&js_string_literal(value));
-    }
-    out.push_str(" } }");
-    out
-}
-
-/// Returns the source expression for a named/default import read of a module
-/// local. `module_local` is a generated fresh identifier.
-pub(crate) fn import_property_expr(module_local: &str, export_name: &str) -> String {
-    format!("{module_local}[{}]", js_string_literal(export_name))
 }

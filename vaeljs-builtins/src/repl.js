@@ -13,10 +13,6 @@ function installVaelRepl(host) {
     const freeze = Object.freeze;
     const setPrototypeOf = Object.setPrototypeOf;
     const hasOwn = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
-    const arrayPush = Function.prototype.call.bind(Array.prototype.push);
-    const arrayJoin = Function.prototype.call.bind(Array.prototype.join);
-    const arraySort = Function.prototype.call.bind(Array.prototype.sort);
-    const arraySlice = Function.prototype.call.bind(Array.prototype.slice);
     const strSlice = Function.prototype.call.bind(String.prototype.slice);
     const strStartsWith = Function.prototype.call.bind(String.prototype.startsWith);
     const strIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
@@ -27,17 +23,63 @@ function installVaelRepl(host) {
     const reflectApply = Reflect.apply;
     const isArray = Array.isArray;
     const objectIs = Object.is;
-    const NativeObject = Object;
+    const NativeArray = Array;
     const NativeTypeError = TypeError;
     const NativeSyntaxError = SyntaxError;
     const NativeError = Error;
     const NativeSymbol = Symbol;
     const NativeString = String;
     const mathTrunc = Math.trunc;
+    const mathMin = Math.min;
+    const isExtensible = Object.isExtensible;
+    const captureGetter = function (proto, name) {
+        try {
+            const desc = getOwnPropertyDescriptor(proto, name);
+            if (desc != null && typeof desc.get === "function") {
+                return desc.get;
+            }
+        } catch (_err) {
+            // Optional engine intrinsic unavailable.
+        }
+        return null;
+    };
+    const regexpSourceGet = captureGetter(RegExp.prototype, "source");
+    const regexpGlobalGet = captureGetter(RegExp.prototype, "global");
+    const regexpIgnoreCaseGet = captureGetter(RegExp.prototype, "ignoreCase");
+    const regexpMultilineGet = captureGetter(RegExp.prototype, "multiline");
+    const regexpDotAllGet = captureGetter(RegExp.prototype, "dotAll");
+    const regexpUnicodeGet = captureGetter(RegExp.prototype, "unicode");
+    const regexpStickyGet = captureGetter(RegExp.prototype, "sticky");
+    const regexpHasIndicesGet = captureGetter(RegExp.prototype, "hasIndices");
+    const mapSizeGet = getOwnPropertyDescriptor(Map.prototype, "size").get;
+    const setSizeGet = getOwnPropertyDescriptor(Set.prototype, "size").get;
+    const mapEntriesMethod = Function.prototype.call.bind(Map.prototype.entries);
+    const setValuesMethod = Function.prototype.call.bind(Set.prototype.values);
+    const mapIteratorNext = getPrototypeOf(new Map().entries()).next;
+    const setIteratorNext = getPrototypeOf(new Set().values()).next;
+    const dateValueOfRaw = Date.prototype.valueOf;
+    const dateToISOStringRaw = Date.prototype.toISOString;
+    const arrayBufferIsView = typeof ArrayBuffer === "function" &&
+            typeof ArrayBuffer.isView === "function"
+        ? ArrayBuffer.isView
+        : null;
 
     const hostIsProxy = typeof host.isProxy === "function" ? host.isProxy : function () { return false; };
     const hostIsPromise = typeof host.isPromise === "function" ? host.isPromise : function () { return false; };
     const hostIsError = typeof host.isError === "function" ? host.isError : function () { return false; };
+    const hostIsModuleNamespace = typeof host.isModuleNamespace === "function"
+        ? host.isModuleNamespace
+        : function (value) {
+            if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+                return false;
+            }
+            if (hostIsProxy(value)) return false;
+            try {
+                return getPrototypeOf(value) === null && isExtensible(value) === false;
+            } catch (_err) {
+                return false;
+            }
+        };
     const hostGetEnv = typeof host.getEnv === "function" ? host.getEnv : function () { return undefined; };
     const realGlobal = host.global !== undefined ? host.global : globalThis;
 
@@ -263,13 +305,45 @@ function installVaelRepl(host) {
         return opts;
     }
 
+    function createList() {
+        const list = create(null);
+        list.length = 0;
+        return list;
+    }
+
+    function listPush(list, value) {
+        defineProperty(list, numberToString(list.length), {
+            value: value,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+        });
+        list.length += 1;
+    }
+
+    function toResultArray(list) {
+        const result = new NativeArray();
+        setPrototypeOf(result, null);
+        for (let i = 0; i < list.length; i += 1) {
+            defineProperty(result, numberToString(i), {
+                value: list[i],
+                writable: true,
+                enumerable: true,
+                configurable: true,
+            });
+        }
+        return result;
+    }
+
     function typeLabel(value) {
         if (value === null) return "null";
+        if (typeof value === "object" && hostIsProxy(value)) return "[Proxy]";
+        if (typeof value === "function" && hostIsProxy(value)) return "[Proxy]";
         if (isArray(value)) return "[Array]";
         const t = typeof value;
         if (t === "function") return "[Function]";
         if (t === "string") return "[String]";
-        if (t === "object") return hostIsProxy(value) ? "[Proxy]" : "[object]";
+        if (t === "object") return "[object]";
         return "[" + t + "]";
     }
 
@@ -277,6 +351,7 @@ function installVaelRepl(host) {
         const t = typeof value;
         if (value === undefined) return "undefined";
         if (value === null) return "null";
+        if (hostIsProxy(value)) return "[Proxy]";
         if (t === "string") {
             return "[String]";
         }
@@ -291,15 +366,7 @@ function installVaelRepl(host) {
     }
 
     function inspectPlain(value, columns) {
-        if (inspectFn != null) {
-            try {
-                const text = inspectFn(value, inspectOptions(columns));
-                if (typeof text === "string") return text;
-            } catch (_err) {
-                // fall through to the bounded fallback
-            }
-        }
-        return fallbackInspect(value);
+        return safeInspect(value, columns);
     }
 
     function valueRole(value) {
@@ -317,11 +384,15 @@ function installVaelRepl(host) {
         return { text: text, role: valueRole(value) };
     }
 
-    function safeOwnDataString(object, key) {
+    function safeOwnDataString(object, key, maxLen) {
         try {
             const desc = getOwnPropertyDescriptor(object, key);
             if (desc != null && hasOwn(desc, "value") && typeof desc.value === "string") {
-                return desc.value;
+                const value = desc.value;
+                if (maxLen !== undefined && value.length > maxLen) {
+                    return strSlice(value, 0, maxLen);
+                }
+                return value;
             }
         } catch (_err) {
             return undefined;
@@ -329,8 +400,26 @@ function installVaelRepl(host) {
         return undefined;
     }
 
+    function safeInheritedDataString(object, key, maxLen) {
+        let cursor = object;
+        let hops = 0;
+        while (cursor !== null && cursor !== undefined && hops < 8) {
+            if (hostIsProxy(cursor)) return undefined;
+            const value = safeOwnDataString(cursor, key, maxLen);
+            if (value !== undefined) return value;
+            try {
+                cursor = getPrototypeOf(cursor);
+            } catch (_err) {
+                return undefined;
+            }
+            hops += 1;
+        }
+        return undefined;
+    }
+
     function formatReason(reason, columns) {
-        if (hostIsProxy(reason)) {
+        if (reason !== null && (typeof reason === "object" || typeof reason === "function") &&
+            hostIsProxy(reason)) {
             return { text: "[Proxy]", message: "[Proxy]" };
         }
         const t = typeof reason;
@@ -349,9 +438,9 @@ function installVaelRepl(host) {
                 isError = false;
             }
             if (isError) {
-                const ownName = safeOwnDataString(reason, "name");
+                const ownName = safeInheritedDataString(reason, "name", 128);
                 const name = ownName !== undefined && ownName.length > 0 ? ownName : "Error";
-                const message = safeOwnDataString(reason, "message");
+                const message = safeOwnDataString(reason, "message", 8 * 1024);
                 let text = name;
                 if (message !== undefined && message.length > 0) {
                     text = name + ": " + message;
@@ -365,13 +454,485 @@ function installVaelRepl(host) {
         return { text: "[unknown]", message: "[unknown]" };
     }
 
+    // ---------------------------------------------------------------------
+    // Bounded, trap-free, descriptor-only REPL formatter
+    // ---------------------------------------------------------------------
+
+    const SAFE_INSPECT_MAX_NODES = 1024;
+    const SAFE_INSPECT_MAX_OUTPUT = 32 * 1024;
+
+    function emitBudget(state, text) {
+        if (state.remaining <= 0) {
+            state.truncated = true;
+            return "";
+        }
+        if (text.length > state.remaining) {
+            state.truncated = true;
+            const clipped = strSlice(text, 0, state.remaining);
+            state.remaining = 0;
+            return clipped;
+        }
+        state.remaining -= text.length;
+        return text;
+    }
+
+    function readOwnData(desc, fallback) {
+        if (desc != null && hasOwn(desc, "value")) return desc.value;
+        return fallback;
+    }
+
+    function callGetterSafe(getter, receiver) {
+        if (getter === null) return undefined;
+        try {
+            return reflectApply(getter, receiver, []);
+        } catch (_err) {
+            return undefined;
+        }
+    }
+
+    function isBrand(getter, value) {
+        if (getter === null) return false;
+        try {
+            reflectApply(getter, value, []);
+            return true;
+        } catch (_err) {
+            return false;
+        }
+    }
+
+    function quoteStringSafe(value, limit) {
+        let clipped = value;
+        let abbreviated = false;
+        if (value.length > limit) {
+            clipped = strSlice(value, 0, limit);
+            abbreviated = true;
+        }
+        let out = "'";
+        let i = 0;
+        while (i < clipped.length) {
+            const code = strCharCodeAt(clipped, i);
+            let width = 1;
+            let cp = code;
+            if (code >= 0xd800 && code <= 0xdbff && i + 1 < clipped.length) {
+                const low = strCharCodeAt(clipped, i + 1);
+                if (low >= 0xdc00 && low <= 0xdfff) {
+                    cp = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                    width = 2;
+                }
+            }
+            const ch = strSlice(clipped, i, i + width);
+            i += width;
+            if (ch === "'") {
+                out += "\\'";
+            } else if (ch === "\\") {
+                out += "\\\\";
+            } else if (ch === "\b") {
+                out += "\\b";
+            } else if (ch === "\f") {
+                out += "\\f";
+            } else if (ch === "\n") {
+                out += "\\n";
+            } else if (ch === "\r") {
+                out += "\\r";
+            } else if (ch === "\t") {
+                out += "\\t";
+            } else if (ch === "\v") {
+                out += "\\v";
+            } else if (cp < 0x20 || cp === 0x7f) {
+                let hex = numberToString(cp, 16);
+                while (hex.length < 2) hex = "0" + hex;
+                out += "\\x" + hex;
+            } else {
+                out += ch;
+            }
+        }
+        if (abbreviated) out += "...";
+        return out + "'";
+    }
+
+    function formatNumberSafe(value) {
+        if (value !== value) return "NaN";
+        if (value === Infinity) return "Infinity";
+        if (value === -Infinity) return "-Infinity";
+        if (objectIs(value, -0)) return "-0";
+        return numberToString(value);
+    }
+
+    function formatKeySafe(key) {
+        if (typeof key === "symbol") {
+            return "[" + NativeString(key) + "]";
+        }
+        const text = NativeString(key);
+        if (text.length > 256) {
+            return quoteStringSafe(text, 256);
+        }
+        return isIdentifierName(text) ? text : quoteStringSafe(text, 256);
+    }
+
+    function safeConstructorName(value) {
+        let cursor = value;
+        let hops = 0;
+        while (cursor !== null && cursor !== undefined && hops < 4) {
+            if (hostIsProxy(cursor)) return "";
+            const ctorDesc = safeOwnDesc(cursor, "constructor");
+            if (ctorDesc !== undefined) {
+                if (!hasOwn(ctorDesc, "value") || typeof ctorDesc.value !== "function") {
+                    return "";
+                }
+                const ctor = ctorDesc.value;
+                if (hostIsProxy(ctor)) return "";
+                const nameDesc = safeOwnDesc(ctor, "name");
+                if (nameDesc !== undefined && hasOwn(nameDesc, "value") &&
+                    typeof nameDesc.value === "string" && nameDesc.value.length <= 128) {
+                    return nameDesc.value;
+                }
+                return "";
+            }
+            try {
+                cursor = getPrototypeOf(cursor);
+            } catch (_err) {
+                return "";
+            }
+            hops += 1;
+        }
+        return "";
+    }
+
+    function safeOwnDesc(object, key) {
+        try {
+            return getOwnPropertyDescriptor(object, key);
+        } catch (_err) {
+            return undefined;
+        }
+    }
+
+    function renderArraySafe(value, remainingDepth, level, state, ancestors, opts) {
+        const lengthDesc = safeOwnDesc(value, "length");
+        const length = readOwnData(lengthDesc, 0);
+        if (typeof length !== "number" || length < 0 || length !== length) {
+            return emitBudget(state, "[Array]");
+        }
+        const capped = mathTrunc(length);
+        if (capped === 0) return emitBudget(state, "[]");
+        const limit = opts.iterableLimit;
+        const max = mathMin(capped, limit);
+        let out = emitBudget(state, "[ ");
+        let empty = 0;
+        let first = true;
+        for (let index = 0; index < max; index += 1) {
+            if (state.remaining <= 0) break;
+            const desc = safeOwnDesc(value, numberToString(index));
+            if (desc === undefined) {
+                empty += 1;
+                continue;
+            }
+            if (empty > 0) {
+                if (!first) out += emitBudget(state, ", ");
+                first = false;
+                out += emitBudget(
+                    state,
+                    "<" + empty + " empty item" + (empty === 1 ? "" : "s") + ">",
+                );
+                empty = 0;
+            }
+            if (!first) out += emitBudget(state, ", ");
+            first = false;
+            let rendered;
+            if (!hasOwn(desc, "value")) {
+                if (desc.get && desc.set) rendered = "[Getter/Setter]";
+                else if (desc.get) rendered = "[Getter]";
+                else rendered = "[Setter]";
+                out += emitBudget(state, rendered);
+            } else {
+                out += renderSafe(
+                    desc.value,
+                    remainingDepth - 1,
+                    level + 1,
+                    state,
+                    ancestors,
+                    opts,
+                );
+            }
+        }
+        if (empty > 0) {
+            if (!first) out += emitBudget(state, ", ");
+            out += emitBudget(
+                state,
+                "<" + empty + " empty item" + (empty === 1 ? "" : "s") + ">",
+            );
+        }
+        if (capped > limit) {
+            out += emitBudget(state, ", ... " + (capped - limit) + " more item(s)");
+        }
+        out += emitBudget(state, " ]");
+        return out;
+    }
+
+    function iterateCollectionSafe(nextFn, iterator, state, limit, renderItem) {
+        let out = "";
+        let count = 0;
+        while (state.remaining > 0 && count < limit) {
+            let result;
+            try {
+                result = reflectApply(nextFn, iterator, []);
+            } catch (_err) {
+                break;
+            }
+            if (result == null || typeof result !== "object") break;
+            const doneDesc = safeOwnDesc(result, "done");
+            const done = readOwnData(doneDesc, true);
+            if (done === true) break;
+            const valueDesc = safeOwnDesc(result, "value");
+            if (valueDesc === undefined || !hasOwn(valueDesc, "value")) break;
+            if (count > 0) out += emitBudget(state, ", ");
+            out += renderItem(valueDesc.value, count);
+            count += 1;
+        }
+        return out;
+    }
+
+    function renderSafe(value, remainingDepth, level, state, ancestors, opts) {
+        if (state.remaining <= 0) {
+            state.truncated = true;
+            return "";
+        }
+        state.nodes += 1;
+        if (state.nodes > SAFE_INSPECT_MAX_NODES) {
+            state.truncated = true;
+            return emitBudget(state, "\u2026");
+        }
+        const t = typeof value;
+        if (value === undefined) return emitBudget(state, "undefined");
+        if (value === null) return emitBudget(state, "null");
+        if (t === "string") return emitBudget(state, quoteStringSafe(value, opts.strAbbreviateSize));
+        if (t === "number") return emitBudget(state, formatNumberSafe(value));
+        if (t === "bigint") return emitBudget(state, NativeString(value) + "n");
+        if (t === "boolean") return emitBudget(state, value ? "true" : "false");
+        if (t === "symbol") return emitBudget(state, NativeString(value));
+        if (t === "function") {
+            if (hostIsProxy(value)) return emitBudget(state, "[Proxy]");
+            const name = safeOwnDataString(value, "name", 128);
+            if (name !== undefined && name.length > 0) {
+                return emitBudget(state, "[Function: " + name + "]");
+            }
+            return emitBudget(state, "[Function]");
+        }
+        if (t !== "object") return emitBudget(state, "[unknown]");
+        if (hostIsProxy(value)) return emitBudget(state, "[Proxy]");
+        if (remainingDepth < 0) return emitBudget(state, typeLabel(value));
+        for (let i = 0; i < ancestors.length; i += 1) {
+            if (ancestors[i] === value) return emitBudget(state, "[Circular]");
+        }
+        listPush(ancestors, value);
+        try {
+            let isError = false;
+            try {
+                isError = hostIsError(value) === true;
+            } catch (_err) {
+                isError = false;
+            }
+            if (isError) {
+                const ownName = safeInheritedDataString(value, "name", 128);
+                const name = ownName !== undefined && ownName.length > 0 ? ownName : "Error";
+                const message = safeOwnDataString(value, "message", opts.strAbbreviateSize);
+                const text = message !== undefined && message.length > 0
+                    ? name + ": " + message
+                    : name;
+                return emitBudget(state, text);
+            }
+            if (isBrand(setSizeGet, value)) {
+                const size = callGetterSafe(setSizeGet, value);
+                const total = typeof size === "number" ? size : 0;
+                let out = emitBudget(state, "Set(" + total + ")");
+                if (state.remaining <= 0) return out;
+                out += emitBudget(state, " { ");
+                const iterator = setValuesMethod(value);
+                out += iterateCollectionSafe(
+                    setIteratorNext,
+                    iterator,
+                    state,
+                    opts.iterableLimit,
+                    (item) => renderSafe(item, remainingDepth - 1, level + 1, state, ancestors, opts),
+                );
+                if (total > opts.iterableLimit) {
+                    out += emitBudget(state, ", ... " + (total - opts.iterableLimit) + " more item(s)");
+                }
+                out += emitBudget(state, " }");
+                return out;
+            }
+            if (isBrand(mapSizeGet, value)) {
+                const size = callGetterSafe(mapSizeGet, value);
+                const total = typeof size === "number" ? size : 0;
+                let out = emitBudget(state, "Map(" + total + ")");
+                if (state.remaining <= 0) return out;
+                out += emitBudget(state, " { ");
+                const iterator = mapEntriesMethod(value);
+                out += iterateCollectionSafe(mapIteratorNext, iterator, state, opts.iterableLimit, (entry) => {
+                    if (state.remaining <= 0) return "";
+                    if (isArray(entry)) {
+                        const keyDesc = safeOwnDesc(entry, "0");
+                        const valDesc = safeOwnDesc(entry, "1");
+                        const keyText = keyDesc !== undefined && hasOwn(keyDesc, "value")
+                            ? renderSafe(
+                                keyDesc.value,
+                                remainingDepth - 1,
+                                level + 1,
+                                state,
+                                ancestors,
+                                opts,
+                            )
+                            : "";
+                        const sep = emitBudget(state, " => ");
+                        const valText = valDesc !== undefined && hasOwn(valDesc, "value")
+                            ? renderSafe(
+                                valDesc.value,
+                                remainingDepth - 1,
+                                level + 1,
+                                state,
+                                ancestors,
+                                opts,
+                            )
+                            : "";
+                        return keyText + sep + valText;
+                    }
+                    return renderSafe(entry, remainingDepth - 1, level + 1, state, ancestors, opts);
+                });
+                if (total > opts.iterableLimit) {
+                    out += emitBudget(state, ", ... " + (total - opts.iterableLimit) + " more item(s)");
+                }
+                out += emitBudget(state, " }");
+                return out;
+            }
+            if (isBrand(dateValueOfRaw, value)) {
+                const dateText = dateToISOStringSafe(value);
+                return emitBudget(state, dateText);
+            }
+            if (isBrand(regexpSourceGet, value)) {
+                const source = callGetterSafe(regexpSourceGet, value);
+                let flags = "";
+                if (callGetterSafe(regexpGlobalGet, value) === true) flags += "g";
+                if (callGetterSafe(regexpIgnoreCaseGet, value) === true) flags += "i";
+                if (callGetterSafe(regexpMultilineGet, value) === true) flags += "m";
+                if (callGetterSafe(regexpDotAllGet, value) === true) flags += "s";
+                if (callGetterSafe(regexpUnicodeGet, value) === true) flags += "u";
+                if (callGetterSafe(regexpStickyGet, value) === true) flags += "y";
+                if (callGetterSafe(regexpHasIndicesGet, value) === true) flags += "d";
+                return emitBudget(state, "/" + NativeString(source) + "/" + flags);
+            }
+            if (isArray(value)) {
+                return renderArraySafe(value, remainingDepth, level, state, ancestors, opts);
+            }
+            if (arrayBufferIsView !== null) {
+                let view = false;
+                try {
+                    view = arrayBufferIsView(value);
+                } catch (_err) {
+                    view = false;
+                }
+                if (view) return emitBudget(state, "[TypedArray]");
+            }
+            let keys;
+            try {
+                keys = getOwnPropertyNames(value);
+            } catch (_err) {
+                return emitBudget(state, "[Object]");
+            }
+            let out = "";
+            let count = 0;
+            let matchedAny = false;
+            let truncatedKeys = false;
+            const keyCount = keys.length;
+            for (let i = 0; i < keyCount; i += 1) {
+                if (state.remaining <= 0) {
+                    truncatedKeys = true;
+                    break;
+                }
+                if (i >= 4096) {
+                    truncatedKeys = true;
+                    break;
+                }
+                const key = keys[i];
+                if (typeof key !== "string") continue;
+                const desc = safeOwnDesc(value, key);
+                if (desc === undefined || desc.enumerable !== true) continue;
+                if (count >= opts.iterableLimit) {
+                    truncatedKeys = true;
+                    break;
+                }
+                matchedAny = true;
+                if (count > 0) out += ", ";
+                out += emitBudget(state, formatKeySafe(key));
+                out += emitBudget(state, ": ");
+                if (!hasOwn(desc, "value")) {
+                    if (desc.get && desc.set) out += emitBudget(state, "[Getter/Setter]");
+                    else if (desc.get) out += emitBudget(state, "[Getter]");
+                    else out += emitBudget(state, "[Setter]");
+                } else {
+                    out += renderSafe(
+                        desc.value,
+                        remainingDepth - 1,
+                        level + 1,
+                        state,
+                        ancestors,
+                        opts,
+                    );
+                }
+                count += 1;
+            }
+            if (truncatedKeys) {
+                if (matchedAny) out += ", ";
+                out += emitBudget(state, "... more item(s)");
+            }
+            const ctor = safeConstructorName(value);
+            const prefix = ctor !== "" && ctor !== "Object" ? ctor + " " : "";
+            if (!matchedAny) return emitBudget(state, prefix + "{}");
+            return emitBudget(state, prefix + "{ ") + out + emitBudget(state, " }");
+        } finally {
+            ancestors.length -= 1;
+        }
+    }
+
+    function dateToISOStringSafe(value) {
+        const time = callGetterSafe(dateValueOfRaw, value);
+        if (typeof time === "number" && time === time) {
+            try {
+                // The captured Date.prototype.toISOString method validates the
+                // internal slot and never reads guest properties.
+                return reflectApply(dateToISOStringRaw, value, []);
+            } catch (_err) {
+                return "Invalid Date";
+            }
+        }
+        return "Invalid Date";
+    }
+
+    function safeInspect(value, columns) {
+        const opts = inspectOptions(columns);
+        const state = create(null);
+        state.remaining = SAFE_INSPECT_MAX_OUTPUT;
+        state.nodes = 0;
+        state.truncated = false;
+        const ancestors = createList();
+        let text;
+        try {
+            text = renderSafe(value, opts.depth, 0, state, ancestors, opts);
+        } catch (_err) {
+            return "[unrenderable]";
+        }
+        if (state.truncated && state.remaining > 16) {
+            return text + strSlice("\u2026[truncated]", 0, state.remaining);
+        }
+        return text;
+    }
     // Automatic slots _ and _error with private backing storage.
     const autoSlots = create(null);
     autoSlots["_"] = { value: undefined, automatic: true };
     autoSlots["_error"] = { value: undefined, automatic: true };
+    const cellCompletable = create(null);
 
     function defineAutoSlot(name) {
         const slot = autoSlots[name];
+        cellCompletable[name] = true;
         function getter() {
             return slot.value;
         }
@@ -400,11 +961,12 @@ function installVaelRepl(host) {
         slot.value = value;
     }
 
-    function publishCell(name, getter, setter) {
+    function publishCell(name, getter, setter, completable) {
         if (hasOwn(autoSlots, name)) {
             // Explicit declaration replaces the automatic slot.
             autoSlots[name].automatic = false;
         }
+        cellCompletable[name] = completable !== false;
         const desc = create(null);
         desc.get = getter;
         if (setter !== undefined) desc.set = setter;
@@ -413,7 +975,14 @@ function installVaelRepl(host) {
         defineProperty(E, name, desc);
     }
 
+    function requireNamespace(mod) {
+        if (!hostIsModuleNamespace(mod)) {
+            throw new NativeSyntaxError("dynamic import did not yield a module namespace");
+        }
+    }
+
     function requireExport(mod, name) {
+        requireNamespace(mod);
         let present = false;
         try {
             present = hasOwn(mod, name);
@@ -446,6 +1015,9 @@ function installVaelRepl(host) {
     };
     H.requireExport = function (mod, name) {
         requireExport(mod, name);
+    };
+    H.requireNamespace = function (mod) {
+        requireNamespace(mod);
     };
     freeze(H);
 
@@ -501,7 +1073,10 @@ function installVaelRepl(host) {
     }
 
     function validateExpected(actualNames, expectedNames) {
-        if (!isArray(actualNames) || !isArray(expectedNames)) return false;
+        if (actualNames == null || expectedNames == null) return false;
+        if (typeof actualNames.length !== "number" || typeof expectedNames.length !== "number") {
+            return false;
+        }
         if (actualNames.length !== expectedNames.length) return false;
         for (let i = 0; i < actualNames.length; i += 1) {
             if (typeof actualNames[i] !== "string" || actualNames[i] !== expectedNames[i]) {
@@ -525,38 +1100,44 @@ function installVaelRepl(host) {
         if (!isArray(expectedNames)) {
             throw new NativeError("internal: expected binding names must be an array");
         }
-        const names = [];
-        const getters = [];
-        const setters = [];
+        const names = createList();
+        const getters = createList();
+        const setters = createList();
+        const completables = createList();
         for (let i = 0; i < bindings.length; i += 1) {
             const entry = bindings[i];
-            if (!isArray(entry) || (entry.length !== 2 && entry.length !== 3)) {
+            if (!isArray(entry) || entry.length !== 4) {
                 throw new NativeError("internal: malformed binding descriptor");
             }
             const name = entry[0];
             const getter = entry[1];
-            const setter = entry.length === 3 ? entry[2] : undefined;
+            const setter = entry[2];
+            const completable = entry[3];
             if (typeof name !== "string" || typeof getter !== "function") {
                 throw new NativeError("internal: malformed binding entry");
             }
             if (setter !== undefined && typeof setter !== "function") {
                 throw new NativeError("internal: malformed binding setter");
             }
-            arrayPush(names, name);
-            arrayPush(getters, getter);
-            arrayPush(setters, setter);
+            if (typeof completable !== "boolean") {
+                throw new NativeError("internal: malformed binding completable flag");
+            }
+            listPush(names, name);
+            listPush(getters, getter);
+            listPush(setters, setter);
+            listPush(completables, completable);
         }
         if (!validateExpected(names, expectedNames)) {
             throw new NativeError("internal: plan binding layout does not match");
         }
-        // Publish in one non-reentrant step. All validation above happened
-        // before mutating the table.
-        for (let i = 0; i < names.length; i += 1) {
-            publishCell(names[i], getters[i], setters[i]);
-        }
-        setAutomaticSlot("_", box.value);
+        // Format before mutating the cell table so a failed or interrupted
+        // render cannot leave published cells out of sync with the planner.
         const formatted = formatValue(box.value, columns);
         const styled = applyStyle(formatted.role, formatted.text, interactive === true);
+        for (let i = 0; i < names.length; i += 1) {
+            publishCell(names[i], getters[i], setters[i], completables[i]);
+        }
+        setAutomaticSlot("_", box.value);
         const out = create(null);
         out.kind = "value";
         out.text = formatted.text;
@@ -570,9 +1151,9 @@ function installVaelRepl(host) {
             throw new NativeError("internal: invalid failure box");
         }
         const reason = box.reason;
-        setAutomaticSlot("_error", reason);
         const formatted = formatReason(reason, columns);
         const styled = applyStyle("magenta", formatted.text, interactive === true);
+        setAutomaticSlot("_error", reason);
         const out = create(null);
         out.kind = "thrown";
         out.text = formatted.text;
@@ -634,38 +1215,73 @@ function installVaelRepl(host) {
         return utf8Length(text) <= limit;
     }
 
-    const COMMANDS = ["break", "clear", "editor", "exit", "help", "load", "modules", "save"];
+    const MAX_COMPLETION_KEYS = 4096;
+    const MAX_COMPLETION_SCAN = 8192;
+    const MAX_COMPLETION_RESULTS = 128;
 
-    const moduleSpecifiers = [];
+    function sortList(list) {
+        for (let i = 1; i < list.length; i += 1) {
+            const item = list[i];
+            let j = i - 1;
+            while (j >= 0 && utf8Compare(list[j], item) > 0) {
+                list[j + 1] = list[j];
+                j -= 1;
+            }
+            list[j + 1] = item;
+        }
+    }
+
+    function insertBoundedSorted(list, value, limit) {
+        let index = list.length;
+        while (index > 0 && utf8Compare(value, list[index - 1]) < 0) {
+            index -= 1;
+        }
+        if (index >= limit) return;
+        const newLength = list.length < limit ? list.length + 1 : limit;
+        for (let i = newLength - 1; i > index; i -= 1) {
+            list[i] = list[i - 1];
+        }
+        list[index] = value;
+        list.length = newLength;
+    }
+
+    const COMMANDS = createList();
+    for (const command of ["break", "clear", "editor", "exit", "help", "load", "modules", "save"]) {
+        listPush(COMMANDS, command);
+    }
+
+    const moduleSpecifiers = createList();
     if (isArray(host.modules)) {
         const rawModules = host.modules;
         const seen = create(null);
-        for (let i = 0; i < rawModules.length; i += 1) {
+        const maxModules = rawModules.length > MAX_COMPLETION_KEYS ? MAX_COMPLETION_KEYS : rawModules.length;
+        for (let i = 0; i < maxModules; i += 1) {
             const spec = rawModules[i];
             if (typeof spec !== "string") continue;
             if (!strStartsWith(spec, "vael:") && !strStartsWith(spec, "node:")) continue;
+            if (spec.length > 256 || !utf8LengthAtMost(spec, 256)) continue;
             if (seen[spec] === true) continue;
             seen[spec] = true;
-            arrayPush(moduleSpecifiers, spec);
+            listPush(moduleSpecifiers, spec);
         }
-        arraySort(moduleSpecifiers, utf8Compare);
+        sortList(moduleSpecifiers);
     }
 
     function filterPrefixList(candidates, prefix) {
-        const matched = [];
+        const matched = createList();
         const seen = create(null);
-        for (let i = 0; i < candidates.length; i += 1) {
+        const scan = candidates.length > MAX_COMPLETION_SCAN ? MAX_COMPLETION_SCAN : candidates.length;
+        for (let i = 0; i < scan; i += 1) {
             const name = candidates[i];
             if (typeof name !== "string") continue;
             if (name.length === 0 || name.length > 256) continue;
             if (!utf8LengthAtMost(name, 256)) continue;
             if (seen[name] === true) continue;
-            if (prefix.length > 0 && !strStartsWith(name, prefix)) continue;
             seen[name] = true;
-            arrayPush(matched, name);
+            if (prefix.length > 0 && !strStartsWith(name, prefix)) continue;
+            insertBoundedSorted(matched, name, MAX_COMPLETION_RESULTS);
         }
-        arraySort(matched, utf8Compare);
-        return arraySlice(matched, 0, 128);
+        return toResultArray(matched);
     }
 
     function commandCandidates(prefix) {
@@ -677,11 +1293,18 @@ function installVaelRepl(host) {
     }
 
     function nameCandidates(prefix) {
-        const candidates = [];
+        const candidates = createList();
         // Session bindings from the private cell table, including _ and _error.
         const envNames = getOwnPropertyNames(E);
-        for (let i = 0; i < envNames.length; i += 1) {
-            if (isIdentifierName(envNames[i])) arrayPush(candidates, envNames[i]);
+        const envLimit = envNames.length > MAX_COMPLETION_KEYS ? MAX_COMPLETION_KEYS : envNames.length;
+        for (let i = 0; i < envLimit; i += 1) {
+            const name = envNames[i];
+            if (typeof name !== "string") continue;
+            if (name.length === 0 || name.length > 256) continue;
+            if (!utf8LengthAtMost(name, 256)) continue;
+            if (!isIdentifierName(name)) continue;
+            listPush(candidates, name);
+            if (candidates.length >= MAX_COMPLETION_SCAN) break;
         }
         // Own string keys of the captured real global. Listing keys never reads
         // getters or traps.
@@ -689,15 +1312,23 @@ function installVaelRepl(host) {
         try {
             globalNames = getOwnPropertyNames(realGlobal);
         } catch (_err) {
-            globalNames = [];
+            globalNames = null;
         }
-        for (let i = 0; i < globalNames.length; i += 1) {
-            const name = globalNames[i];
-            if (name.length === 0 || name.length > 256) continue;
-            if (strStartsWith(name, "__")) continue;
-            if (name === "Deno") continue;
-            if (!isIdentifierName(name)) continue;
-            arrayPush(candidates, name);
+        if (globalNames != null) {
+            const globalLimit = globalNames.length > MAX_COMPLETION_KEYS
+                ? MAX_COMPLETION_KEYS
+                : globalNames.length;
+            for (let i = 0; i < globalLimit; i += 1) {
+                const name = globalNames[i];
+                if (typeof name !== "string") continue;
+                if (name.length === 0 || name.length > 256) continue;
+                if (!utf8LengthAtMost(name, 256)) continue;
+                if (strStartsWith(name, "__")) continue;
+                if (name === "Deno") continue;
+                if (!isIdentifierName(name)) continue;
+                listPush(candidates, name);
+                if (candidates.length >= MAX_COMPLETION_SCAN) break;
+            }
         }
         return filterPrefixList(candidates, prefix);
     }
@@ -708,14 +1339,10 @@ function installVaelRepl(host) {
 
     function boxPrimitive(value) {
         const t = typeof value;
-        if (t === "string" || t === "number" || t === "boolean" || t === "bigint" || t === "symbol") {
-            try {
-                return NativeObject(value);
-            } catch (_err) {
-                return null;
-            }
-        }
-        return value;
+        if (t === "object" || t === "function") return value;
+        // Skip primitive boxing, especially strings whose boxed indexed keys
+        // would be unbounded.
+        return null;
     }
 
     const ACCESSOR_STOP = Symbol("vael.repl.accessor_stop");
@@ -724,7 +1351,7 @@ function installVaelRepl(host) {
     function resolveProperty(receiver, key) {
         let current = boxPrimitive(receiver);
         if (!isSafeReceiver(current)) return PROXY_STOP;
-        const seenProtos = [];
+        const seenProtos = createList();
         let prototypeHops = 0;
         while (current !== null && current !== undefined) {
             if (hostIsProxy(current)) return PROXY_STOP;
@@ -746,10 +1373,16 @@ function installVaelRepl(host) {
                 return PROXY_STOP;
             }
             if (proto === null || proto === undefined) return undefined;
+            if (hostIsProxy(proto)) return PROXY_STOP;
+            let seen = false;
             for (let i = 0; i < seenProtos.length; i += 1) {
-                if (seenProtos[i] === proto) return undefined;
+                if (seenProtos[i] === proto) {
+                    seen = true;
+                    break;
+                }
             }
-            arrayPush(seenProtos, proto);
+            if (seen) return undefined;
+            listPush(seenProtos, proto);
             prototypeHops += 1;
             current = proto;
         }
@@ -757,6 +1390,9 @@ function installVaelRepl(host) {
     }
 
     function resolveRoot(root) {
+        if (typeof root !== "string" || root.length === 0 || root.length > 256) {
+            return PROXY_STOP;
+        }
         if (!isIdentifierName(root)) return PROXY_STOP;
         let desc;
         try {
@@ -765,6 +1401,7 @@ function installVaelRepl(host) {
             desc = undefined;
         }
         if (desc != null) {
+            if (cellCompletable[root] !== true) return PROXY_STOP;
             try {
                 if (hasOwn(desc, "value")) return desc.value;
                 if (typeof desc.get === "function") {
@@ -788,39 +1425,41 @@ function installVaelRepl(host) {
 
     function enumeratePropertyNames(receiver, prefix) {
         let current = boxPrimitive(receiver);
-        if (!isSafeReceiver(current)) return [];
+        if (!isSafeReceiver(current)) return toResultArray(createList());
+        if (typeof current === "string") return toResultArray(createList());
+        if (hostIsProxy(current)) return toResultArray(createList());
         if (isArray(current)) {
-            try {
-                const length = current.length;
-                if (typeof length === "number" && length > 4096) return [];
-            } catch (_err) {
-                return [];
+            const lengthDesc = safeOwnDesc(current, "length");
+            const length = readOwnData(lengthDesc, 0);
+            if (typeof length !== "number" || length > 4096) {
+                return toResultArray(createList());
             }
         }
-        const candidates = [];
+        const candidates = createList();
         const seenKeys = create(null);
-        const seenProtos = [];
+        const seenProtos = createList();
         let prototypeHops = 0;
         while (current !== null && current !== undefined) {
-            if (hostIsProxy(current)) return [];
+            if (hostIsProxy(current)) return toResultArray(createList());
             let keys;
             try {
                 keys = getOwnPropertyNames(current);
             } catch (_err) {
-                return [];
+                return toResultArray(createList());
             }
-            const limit = keys.length > 4096 ? 4096 : keys.length;
+            const limit = keys.length > MAX_COMPLETION_KEYS ? MAX_COMPLETION_KEYS : keys.length;
             for (let i = 0; i < limit; i += 1) {
                 const key = keys[i];
                 if (typeof key !== "string") continue;
-                if (seenKeys[key] === true) continue;
+                if (key.length === 0 || key.length > 256) continue;
+                if (!utf8LengthAtMost(key, 256)) continue;
                 if (isIndexKey(key)) continue;
                 if (!isIdentifierName(key)) continue;
-                if (key.length > 256) continue;
-                if (!utf8LengthAtMost(key, 256)) continue;
+                if (seenKeys[key] === true) continue;
                 seenKeys[key] = true;
                 if (prefix.length > 0 && !strStartsWith(key, prefix)) continue;
-                arrayPush(candidates, key);
+                listPush(candidates, key);
+                if (candidates.length >= MAX_COMPLETION_SCAN) break;
             }
             if (prototypeHops >= 4) break;
             let proto;
@@ -830,10 +1469,16 @@ function installVaelRepl(host) {
                 break;
             }
             if (proto === null || proto === undefined) break;
+            if (hostIsProxy(proto)) return toResultArray(createList());
+            let cycle = false;
             for (let i = 0; i < seenProtos.length; i += 1) {
-                if (seenProtos[i] === proto) return filterPrefixList(candidates, prefix);
+                if (seenProtos[i] === proto) {
+                    cycle = true;
+                    break;
+                }
             }
-            arrayPush(seenProtos, proto);
+            if (cycle) return filterPrefixList(candidates, prefix);
+            listPush(seenProtos, proto);
             prototypeHops += 1;
             current = proto;
         }
@@ -848,37 +1493,59 @@ function installVaelRepl(host) {
 
     function propertyCandidates(root, segmentsJoined, prefix) {
         try {
+            if (typeof root !== "string" || typeof prefix !== "string") {
+                return toResultArray(createList());
+            }
+            if (root.length === 0 || root.length > 256) return toResultArray(createList());
+            if (typeof segmentsJoined !== "string" || segmentsJoined.length > MAX_COMPLETION_KEYS) {
+                return toResultArray(createList());
+            }
             const segments = splitSegments(segmentsJoined);
-            if (segments.length > 8) return [];
-            if (typeof root !== "string" || typeof prefix !== "string") return [];
+            if (segments.length > 8) return toResultArray(createList());
+            for (let i = 0; i < segments.length; i += 1) {
+                if (typeof segments[i] !== "string" || segments[i].length === 0 ||
+                    segments[i].length > 256) {
+                    return toResultArray(createList());
+                }
+            }
             let receiver = resolveRoot(root);
-            if (receiver === PROXY_STOP || receiver === ACCESSOR_STOP) return [];
-            if (!isSafeReceiver(receiver)) return [];
-            if (hostIsProxy(receiver)) return [];
+            if (receiver === PROXY_STOP || receiver === ACCESSOR_STOP) {
+                return toResultArray(createList());
+            }
+            if (!isSafeReceiver(receiver)) return toResultArray(createList());
+            if (hostIsProxy(receiver)) return toResultArray(createList());
             for (let i = 0; i < segments.length; i += 1) {
                 const next = resolveProperty(receiver, segments[i]);
-                if (next === PROXY_STOP || next === ACCESSOR_STOP) return [];
-                if (!isSafeReceiver(next)) return [];
+                if (next === PROXY_STOP || next === ACCESSOR_STOP) {
+                    return toResultArray(createList());
+                }
+                if (!isSafeReceiver(next)) return toResultArray(createList());
                 receiver = next;
             }
-            if (hostIsProxy(receiver)) return [];
+            if (hostIsProxy(receiver)) return toResultArray(createList());
             return enumeratePropertyNames(receiver, prefix);
         } catch (_err) {
-            return [];
+            return toResultArray(createList());
         }
     }
 
     function complete(kind, prefix, root, segmentsJoined) {
         try {
-            if (typeof kind !== "string" || typeof prefix !== "string") return [];
-            if (prefix.length > 256) return [];
+            if (typeof kind !== "string" || typeof prefix !== "string") {
+                return toResultArray(createList());
+            }
+            if (prefix.length > 256 || !utf8LengthAtMost(prefix, 256)) {
+                return toResultArray(createList());
+            }
             if (kind === "command") return commandCandidates(prefix);
             if (kind === "module") return moduleCandidates(prefix);
             if (kind === "name") return nameCandidates(prefix);
-            if (kind === "property") return propertyCandidates(root, segmentsJoined, prefix);
-            return [];
+            if (kind === "property") {
+                return propertyCandidates(root, segmentsJoined, prefix);
+            }
+            return toResultArray(createList());
         } catch (_err) {
-            return [];
+            return toResultArray(createList());
         }
     }
 

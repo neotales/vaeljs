@@ -111,6 +111,8 @@ impl From<io::Error> for LoadError {
 #[derive(Debug)]
 pub struct HistoryStore {
     entries: Vec<String>,
+    entry_lens: Vec<usize>,
+    entry_total: usize,
     dirty: Vec<String>,
     resolved: ResolvedHistory,
     persistence_enabled: bool,
@@ -124,6 +126,8 @@ impl HistoryStore {
         let resolved = resolve_history(env, choice, cwd);
         let mut store = Self {
             entries: Vec::new(),
+            entry_lens: Vec::new(),
+            entry_total: 0,
             dirty: Vec::new(),
             resolved,
             persistence_enabled: false,
@@ -204,7 +208,7 @@ impl HistoryStore {
         };
         self.persistence_enabled = true;
         match self.locked_section(&path, true) {
-            Ok(Some(entries)) => self.entries = entries,
+            Ok(Some(entries)) => self.set_loaded_entries(entries),
             Ok(None) => {}
             Err(LoadError::Busy) => {
                 // Another writer is active; start with an empty in-memory view
@@ -238,16 +242,64 @@ impl HistoryStore {
         if source.trim().is_empty() || source.starts_with(' ') {
             return;
         }
+        // JSON encoding adds at least two quote bytes; reject oversized raw
+        // input before serializing.
+        if source.len().saturating_add(2) > HISTORY_MAX_RECORD_BYTES {
+            return;
+        }
         let Ok(encoded) = serde_json::to_string(source) else {
             return;
         };
         if encoded.len() > HISTORY_MAX_RECORD_BYTES {
             return;
         }
-        push_bounded(&mut self.entries, source.to_owned());
+        let encoded_len = encoded.len() + 1;
+        self.push_entry(source.to_owned(), encoded_len);
         if self.persistence_enabled {
-            push_bounded(&mut self.dirty, source.to_owned());
+            if self.dirty.iter().any(|existing| existing == source) {
+                self.dirty.retain(|existing| existing != source);
+            }
+            self.dirty.push(source.to_owned());
+            while self.dirty.len() > HISTORY_MAX_ENTRIES {
+                self.dirty.remove(0);
+            }
             self.try_persist();
+        }
+    }
+
+    fn push_entry(&mut self, entry: String, encoded_len: usize) {
+        if let Some(position) = self.entries.iter().position(|existing| existing == &entry) {
+            self.entries.remove(position);
+            let old = self.entry_lens.remove(position);
+            self.entry_total = self.entry_total.saturating_sub(old);
+        }
+        self.entries.push(entry);
+        self.entry_lens.push(encoded_len);
+        self.entry_total = self.entry_total.saturating_add(encoded_len);
+        while self.entries.len() > HISTORY_MAX_ENTRIES
+            || (self.entry_total > HISTORY_MAX_BYTES && self.entries.len() > 1)
+        {
+            self.entries.remove(0);
+            let old = self.entry_lens.remove(0);
+            self.entry_total = self.entry_total.saturating_sub(old);
+        }
+    }
+
+    fn set_loaded_entries(&mut self, entries: Vec<String>) {
+        self.entries.clear();
+        self.entry_lens.clear();
+        self.entry_total = 0;
+        for entry in entries {
+            let Ok(encoded) = serde_json::to_string(&entry) else {
+                continue;
+            };
+            if encoded.len() > HISTORY_MAX_RECORD_BYTES {
+                continue;
+            }
+            let encoded_len = encoded.len() + 1;
+            self.entries.push(entry);
+            self.entry_lens.push(encoded_len);
+            self.entry_total = self.entry_total.saturating_add(encoded_len);
         }
     }
 
@@ -320,6 +372,8 @@ impl HistoryStore {
     }
 
     fn write_merged(&mut self, path: &Path) -> Result<(), LoadError> {
+        let parent = path.parent().ok_or(LoadError::Unsafe)?;
+        validate_parent(parent).map_err(|_| LoadError::Unsafe)?;
         let lock = open_lock_file(path)?;
         match lock.try_lock() {
             Ok(()) => {}
@@ -331,54 +385,71 @@ impl HistoryStore {
             Err(LoadError::Missing) => Vec::new(),
             Err(other) => return Err(other),
         };
-        let mut merged = Vec::new();
+        let mut merged = BoundedHistory::new();
         for entry in current {
-            push_bounded(&mut merged, entry);
+            merged.push(entry)?;
         }
         for entry in &self.dirty {
-            push_bounded(&mut merged, entry.clone());
+            merged.push(entry.clone())?;
         }
-        let mut bytes = Vec::new();
-        for entry in &merged {
-            let encoded = serde_json::to_string(entry).map_err(|_| LoadError::Unsafe)?;
-            bytes.extend_from_slice(encoded.as_bytes());
-            bytes.push(b'\n');
-            if bytes.len() > HISTORY_MAX_BYTES {
-                return Err(LoadError::Invalid("history exceeds size limit"));
-            }
-        }
-        let parent = path.parent().ok_or(LoadError::Unsafe)?;
+        let bytes = merged.render()?;
         write_atomic(parent, path, &bytes)?;
         Ok(())
     }
 }
 
-fn push_bounded(entries: &mut Vec<String>, entry: String) {
-    if entries.iter().any(|existing| existing == &entry) {
-        entries.retain(|existing| existing != &entry);
-    }
-    entries.push(entry);
-    while entries.len() > HISTORY_MAX_ENTRIES {
-        entries.remove(0);
-    }
-    loop {
-        let total = encoded_len(entries);
-        if total <= HISTORY_MAX_BYTES || entries.len() <= 1 {
-            break;
-        }
-        entries.remove(0);
-    }
+struct BoundedHistory {
+    entries: Vec<String>,
+    encoded: Vec<String>,
+    total: usize,
 }
 
-fn encoded_len(entries: &[String]) -> usize {
-    entries
-        .iter()
-        .map(|entry| {
-            serde_json::to_string(entry)
-                .map(|encoded| encoded.len() + 1)
-                .unwrap_or(usize::MAX)
-        })
-        .sum()
+impl BoundedHistory {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            encoded: Vec::new(),
+            total: 0,
+        }
+    }
+
+    fn push(&mut self, entry: String) -> Result<(), LoadError> {
+        let encoded = serde_json::to_string(&entry).map_err(|_| LoadError::Unsafe)?;
+        if encoded.len() > HISTORY_MAX_RECORD_BYTES {
+            return Err(LoadError::Invalid("record exceeds 64 KiB"));
+        }
+        if let Some(position) = self.entries.iter().position(|existing| existing == &entry) {
+            self.entries.remove(position);
+            let old = self.encoded.remove(position);
+            self.total = self.total.saturating_sub(old.len() + 1);
+        }
+        self.total = self.total.saturating_add(encoded.len()).saturating_add(1);
+        self.entries.push(entry);
+        self.encoded.push(encoded);
+        while self.entries.len() > HISTORY_MAX_ENTRIES
+            || (self.total > HISTORY_MAX_BYTES && self.entries.len() > 1)
+        {
+            self.entries.remove(0);
+            let old = self.encoded.remove(0);
+            self.total = self.total.saturating_sub(old.len() + 1);
+        }
+        if self.total > HISTORY_MAX_BYTES {
+            return Err(LoadError::Invalid("history exceeds size limit"));
+        }
+        Ok(())
+    }
+
+    fn render(&self) -> Result<Vec<u8>, LoadError> {
+        if self.total > HISTORY_MAX_BYTES {
+            return Err(LoadError::Invalid("history exceeds size limit"));
+        }
+        let mut bytes = Vec::with_capacity(self.total);
+        for encoded in &self.encoded {
+            bytes.extend_from_slice(encoded.as_bytes());
+            bytes.push(b'\n');
+        }
+        Ok(bytes)
+    }
 }
 
 fn read_history_file(path: &Path) -> Result<Vec<String>, LoadError> {
@@ -474,7 +545,7 @@ fn open_lock_file(path: &Path) -> Result<File, LoadError> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
     }
     #[cfg(windows)]
     {
@@ -615,9 +686,6 @@ fn validate_parent_metadata(metadata: &fs::Metadata) -> Result<(), String> {
 }
 
 fn create_private_dirs(parent: &Path) -> io::Result<()> {
-    if parent.is_dir() {
-        return Ok(());
-    }
     let mut missing = Vec::new();
     let mut current = parent;
     loop {
@@ -648,12 +716,15 @@ fn create_private_dirs(parent: &Path) -> io::Result<()> {
         }
     }
     for dir in missing.into_iter().rev() {
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt as _;
+            let mut builder = fs::DirBuilder::new();
             builder.mode(0o700);
-        }
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
         match builder.create(&dir) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -714,14 +785,29 @@ mod tests {
 
     #[test]
     fn bounded_push_dedupes_and_evicts() {
-        let mut entries = Vec::new();
+        let mut history = BoundedHistory::new();
         for index in 0..(HISTORY_MAX_ENTRIES + 5) {
-            push_bounded(&mut entries, format!("line {index}"));
+            history
+                .push(format!("line {index}"))
+                .expect("within bounds");
         }
-        assert_eq!(entries.len(), HISTORY_MAX_ENTRIES);
-        assert_eq!(entries[0], "line 5");
-        push_bounded(&mut entries, "line 10".to_string());
-        assert_eq!(entries.last().map(String::as_str), Some("line 10"));
-        assert_eq!(entries.iter().filter(|line| *line == "line 10").count(), 1);
+        assert_eq!(history.entries.len(), HISTORY_MAX_ENTRIES);
+        assert_eq!(history.entries[0], "line 5");
+        history.push("line 10".to_string()).expect("within bounds");
+        assert_eq!(history.entries.last().map(String::as_str), Some("line 10"));
+        assert_eq!(
+            history
+                .entries
+                .iter()
+                .filter(|line| *line == "line 10")
+                .count(),
+            1
+        );
+        let rendered = history.render().expect("bounded render");
+        assert_eq!(rendered.len(), history.total);
+        assert_eq!(
+            rendered.iter().filter(|byte| **byte == b'\n').count(),
+            1_000
+        );
     }
 }

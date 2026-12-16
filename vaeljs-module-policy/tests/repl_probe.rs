@@ -234,3 +234,21 @@ fn incomplete_diagnostic_reports_incomplete_code() {
     let diag = vaeljs_module_policy::repl::probe::incomplete_diagnostic(&origin, &cont);
     assert_eq!(diag.code, vaeljs_module_policy::repl::REPL_INCOMPLETE);
 }
+
+#[test]
+fn repeated_leading_boms_are_stripped_in_js_mode() {
+    let mut planner = TurnPlanner::new(1);
+    let js_origin = Origin::new(
+        "/tmp/repl-probe/file.js",
+        SyntaxMode::JavaScript,
+        "/tmp/repl-probe",
+    );
+    let source = "\u{feff}\u{feff}const x = 1; x";
+    match planner.prepare(source, js_origin) {
+        Probe::Ready(turn) => {
+            assert!(turn.generated_source().contains("const x = 1"));
+            assert!(!turn.generated_source().contains('\u{feff}'));
+        }
+        other => panic!("expected ready, got {other:?}"),
+    }
+}

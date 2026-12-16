@@ -27,6 +27,7 @@ pub use history::{
     HISTORY_MAX_BYTES, HISTORY_MAX_ENTRIES, HISTORY_MAX_RECORD_BYTES, HistoryChoice, HistoryStore,
     resolve_history_path,
 };
+pub use render::sanitize_terminal_text;
 
 use controller::Controller;
 

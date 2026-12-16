@@ -118,7 +118,7 @@ fn finish_complete(
     let stripped = match origin.syntax {
         SyntaxMode::TypeScript => {
             match crate::typescript::strip(&origin.file_url(), parse_source.to_owned()) {
-                Ok(stripped) => stripped,
+                Ok(stripped) => strip_leading_boms(&stripped).to_owned(),
                 Err(error) => {
                     return Analysis::Invalid(
                         Diagnostic::new(REPL_SYNTAX, "cannot strip TypeScript syntax")
@@ -128,7 +128,7 @@ fn finish_complete(
                 }
             }
         }
-        SyntaxMode::JavaScript => parse_source.to_owned(),
+        SyntaxMode::JavaScript => strip_leading_boms(parse_source).to_owned(),
     };
     // For object-wrapped input the wrapper is part of the source. For plain TS
     // stripping, deno_ast preserves byte positions, so the JS parse uses the
@@ -150,11 +150,18 @@ fn finish_complete(
     }
 }
 
+fn strip_leading_boms(mut source: &str) -> &str {
+    while let Some(rest) = source.strip_prefix('\u{feff}') {
+        source = rest;
+    }
+    source
+}
+
 fn normalize_source(source: &str) -> Result<String, Diagnostic> {
     if source.contains('\0') {
         return Err(Diagnostic::new(REPL_SYNTAX, "source contains a NUL byte"));
     }
-    let without_bom = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let without_bom = strip_leading_boms(source);
     let normalized = if without_bom.contains('\r') {
         without_bom.replace("\r\n", "\n")
     } else {

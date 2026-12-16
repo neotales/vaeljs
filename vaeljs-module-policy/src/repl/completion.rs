@@ -45,6 +45,108 @@ pub struct CompletionQuery {
 
 const MAX_CONTEXT_BYTES: usize = 16 * 1024;
 const MAX_PROPERTY_SEGMENTS: usize = 8;
+const MAX_PREFIX_BYTES: usize = 256;
+const MAX_SEGMENT_BYTES: usize = 256;
+const MAX_CANDIDATE_BYTES: usize = 256;
+const MAX_CANDIDATES: usize = 128;
+const MAX_RESULT_BYTES: usize = 32 * 1024;
+
+impl CompletionQuery {
+    /// Returns whether this query stays within the public lexical bounds
+    /// enforced before crossing into an engine adapter.
+    #[must_use]
+    pub fn is_within_limits(&self) -> bool {
+        if self.prefix.len() > MAX_PREFIX_BYTES
+            || self.range.start > self.range.end
+            || self.range.end > MAX_CONTEXT_BYTES
+        {
+            return false;
+        }
+        match &self.kind {
+            CompletionKind::Command | CompletionKind::Module | CompletionKind::Name => true,
+            CompletionKind::Property { root, segments } => {
+                if root.is_empty()
+                    || root.len() > MAX_SEGMENT_BYTES
+                    || segments.len() > MAX_PROPERTY_SEGMENTS
+                {
+                    return false;
+                }
+                let mut total = 0usize;
+                for segment in segments {
+                    if segment.is_empty() || segment.len() > MAX_SEGMENT_BYTES {
+                        return false;
+                    }
+                    total = total.saturating_add(segment.len() + 1);
+                }
+                total <= MAX_CONTEXT_BYTES
+            }
+        }
+    }
+}
+
+fn is_identifier_start(ch: char) -> bool {
+    ch == '$' || ch == '_' || ch.is_ascii_alphabetic() || (ch as u32) >= 0x80
+}
+
+fn is_identifier_part(ch: char) -> bool {
+    is_identifier_start(ch) || ch.is_ascii_digit()
+}
+
+fn is_valid_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    is_identifier_start(first) && chars.all(is_identifier_part)
+}
+
+/// Validates and bounds raw engine completion candidates before any editor or
+/// display use. Enforces query bounds, prefix/syntax shape, per-candidate byte
+/// limits, result count, and an aggregate byte budget.
+#[must_use]
+pub fn validate_completion_result(query: &CompletionQuery, candidates: Vec<String>) -> Vec<String> {
+    if !query.is_within_limits() {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    for candidate in candidates {
+        if out.len() >= MAX_CANDIDATES {
+            break;
+        }
+        if candidate.is_empty()
+            || candidate.len() > MAX_CANDIDATE_BYTES
+            || candidate.chars().any(char::is_control)
+        {
+            continue;
+        }
+        if !candidate.starts_with(query.prefix.as_str()) {
+            continue;
+        }
+        let valid_shape = match query.kind {
+            CompletionKind::Command => candidate.bytes().all(|byte| byte.is_ascii_alphabetic()),
+            CompletionKind::Module => true,
+            CompletionKind::Name | CompletionKind::Property { .. } => {
+                is_valid_identifier(&candidate)
+            }
+        };
+        if !valid_shape {
+            continue;
+        }
+        if out.iter().any(|existing| existing == &candidate) {
+            continue;
+        }
+        let Some(next_total) = total.checked_add(candidate.len()) else {
+            break;
+        };
+        if next_total > MAX_RESULT_BYTES {
+            break;
+        }
+        total = next_total;
+        out.push(candidate);
+    }
+    out
+}
 
 /// Parses the completion context at `cursor` (a UTF-8 byte index).
 #[must_use]
@@ -444,6 +546,40 @@ fn tail_tokens(text: &str, limit: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_and_result_bounds_are_enforced() {
+        let valid = parse_completion_context("obj.", 4).unwrap();
+        assert!(valid.is_within_limits());
+        assert!(
+            validate_completion_result(
+                &valid,
+                vec![
+                    "visible".to_string(),
+                    "bad-name".to_string(),
+                    "visible".to_string()
+                ]
+            ) == vec!["visible".to_string()]
+        );
+        let oversized_prefix = CompletionQuery {
+            range: CompletionRange { start: 0, end: 0 },
+            prefix: "x".repeat(1024),
+            kind: CompletionKind::Name,
+        };
+        assert!(!oversized_prefix.is_within_limits());
+        let oversized_segments = CompletionQuery {
+            range: CompletionRange { start: 0, end: 1 },
+            prefix: "a".to_string(),
+            kind: CompletionKind::Property {
+                root: "obj".to_string(),
+                segments: vec!["seg".to_string(); 9],
+            },
+        };
+        assert!(!oversized_segments.is_within_limits());
+        assert!(
+            validate_completion_result(&oversized_segments, vec!["alpha".to_string()]).is_empty()
+        );
+    }
 
     #[test]
     fn parses_commands_names_modules_and_properties() {

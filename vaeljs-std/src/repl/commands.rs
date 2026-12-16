@@ -3,6 +3,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use vaeljs_module_policy::repl::SyntaxMode;
 
@@ -251,7 +252,7 @@ pub(crate) fn load_source_file(cwd: &Path, raw_path: &Path) -> LoadOutcome {
         Ok(text) => text,
         Err(_) => return fail(format!("{REPL_LOAD}: file is not valid UTF-8: {display}")),
     };
-    if source.starts_with('\u{feff}') {
+    while source.starts_with('\u{feff}') {
         source.drain(..3);
     }
     if source.starts_with("#!") {
@@ -352,7 +353,10 @@ impl Transcript {
     }
 }
 
-/// Writes the transcript to a new file exclusively (`create_new`, `0600` Unix).
+static SAVE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Writes the transcript to a new file by staging a private sibling and
+/// publishing it atomically without replacing an existing destination.
 pub(crate) fn save_transcript(
     cwd: &Path,
     raw_path: &Path,
@@ -378,35 +382,63 @@ pub(crate) fn save_transcript(
     }
     let path = resolve_command_path(cwd, raw_path);
     let display = path.display().to_string();
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let mut file = match options.open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            return Err(CommandError::new(
-                REPL_SAVE,
-                format!("refusing to overwrite existing file: {display}"),
-            ));
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Err(CommandError::new(
+            REPL_SAVE,
+            format!("cannot create {display}: invalid file name"),
+        ));
+    };
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let mut last_error = None;
+    let mut temp_path = None;
+    let mut temp_file = None;
+    for _ in 0..32 {
+        let counter = SAVE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.tmp-{pid}-{counter}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
         }
-        Err(error) => {
-            return Err(CommandError::new(
-                REPL_SAVE,
-                format!("cannot create {display}: {}", error.kind()),
-            ));
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
+        match options.open(&candidate) {
+            Ok(file) => {
+                temp_path = Some(candidate);
+                temp_file = Some(file);
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+            }
+            Err(error) => {
+                return Err(CommandError::new(
+                    REPL_SAVE,
+                    format!("cannot create {display}: {}", error.kind()),
+                ));
+            }
+        }
+    }
+    let (Some(temp_path), Some(mut file)) = (temp_path, temp_file) else {
+        let kind = last_error
+            .map(|error| error.kind())
+            .unwrap_or(io::ErrorKind::AlreadyExists);
+        return Err(CommandError::new(
+            REPL_SAVE,
+            format!("cannot create {display}: {kind}"),
+        ));
     };
     let write_result = (|| -> io::Result<()> {
         file.write_all(text.as_bytes())?;
@@ -415,13 +447,32 @@ pub(crate) fn save_transcript(
     })();
     drop(file);
     if let Err(error) = write_result {
-        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&temp_path);
         return Err(CommandError::new(
             REPL_SAVE,
             format!("cannot write {display}: {}", error.kind()),
         ));
     }
-    Ok(())
+    match fs::hard_link(&temp_path, &path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&temp_path);
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&temp_path);
+            Err(CommandError::new(
+                REPL_SAVE,
+                format!("refusing to overwrite existing file: {display}"),
+            ))
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&temp_path);
+            Err(CommandError::new(
+                REPL_SAVE,
+                format!("cannot create {display}: {}", error.kind()),
+            ))
+        }
+    }
 }
 
 /// `.help` usage text.
@@ -462,6 +513,39 @@ mod tests {
         assert!(parse_command_line(".load \"unterminated").is_some_and(|r| r.is_err()));
         assert!(parse_command_line(".help extra").is_some_and(|r| r.is_err()));
         assert!(parse_command_line(".nope").is_some_and(|r| r.is_err()));
+    }
+
+    #[test]
+    fn save_transcript_stages_private_and_refuses_replacements() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut transcript = Transcript::new();
+        transcript.record("1 + 2");
+        save_transcript(dir.path(), Path::new("out.vts"), &transcript).expect("save transcript");
+        let saved = fs::read_to_string(dir.path().join("out.vts")).expect("read saved");
+        assert_eq!(saved, "1 + 2\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(dir.path().join("out.vts"))
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let before = fs::read(dir.path().join("out.vts")).expect("read before");
+        let error = save_transcript(dir.path(), Path::new("out.vts"), &transcript)
+            .expect_err("existing destination must not be replaced");
+        assert_eq!(error.code, REPL_SAVE);
+        assert_eq!(
+            fs::read(dir.path().join("out.vts")).expect("read after"),
+            before
+        );
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]

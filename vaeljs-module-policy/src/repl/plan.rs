@@ -49,9 +49,7 @@ use super::REPL_SESSION_LIMIT;
 use super::REPL_SYNTAX;
 use super::REPL_UNSUPPORTED;
 use super::bindings;
-use super::imports::{
-    ImportBindingSpec, ImportRecord, collect_imports, import_property_expr, render_attrs,
-};
+use super::imports::{ImportBindingSpec, ImportRecord, collect_imports};
 use super::probe::Complete;
 use crate::cjs_exports::js_string_literal;
 
@@ -66,8 +64,104 @@ struct Edit {
 
 #[derive(Clone, Debug)]
 struct ImportTarget {
-    module_local: String,
-    export_name: String,
+    member_expr: String,
+}
+
+/// Incremental byte budget for generated source and intermediate rewrites.
+struct GeneratedBudget {
+    used: usize,
+    limit: usize,
+}
+
+impl GeneratedBudget {
+    fn new() -> Self {
+        Self {
+            used: 0,
+            limit: REPL_MAX_GENERATED_BYTES,
+        }
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), Diagnostic> {
+        let next = self
+            .used
+            .checked_add(bytes)
+            .filter(|total| *total <= self.limit)
+            .ok_or_else(limit_diagnostic)?;
+        self.used = next;
+        Ok(())
+    }
+}
+
+fn limit_diagnostic() -> Diagnostic {
+    Diagnostic::new(REPL_SESSION_LIMIT, "generated source exceeds 1 MiB")
+}
+
+fn escaped_js_literal_len(value: &str) -> usize {
+    let mut len = 2usize;
+    for ch in value.chars() {
+        len = len.saturating_add(match ch {
+            '\\' | '"' | '\n' | '\r' | '\t' => 2,
+            '\u{2028}' | '\u{2029}' => 6,
+            c if c.is_control() => 6,
+            c => c.len_utf8(),
+        });
+    }
+    len
+}
+
+fn encode_literal_budgeted(
+    value: &str,
+    budget: &mut GeneratedBudget,
+) -> Result<String, Diagnostic> {
+    budget.charge(escaped_js_literal_len(value))?;
+    Ok(js_string_literal(value))
+}
+
+fn push_budgeted(
+    out: &mut String,
+    piece: &str,
+    budget: &mut GeneratedBudget,
+) -> Result<(), Diagnostic> {
+    budget.charge(piece.len())?;
+    out.push_str(piece);
+    Ok(())
+}
+
+fn format_budgeted(pieces: &[&str], budget: &mut GeneratedBudget) -> Result<String, Diagnostic> {
+    let total = pieces
+        .iter()
+        .try_fold(0usize, |sum, piece| sum.checked_add(piece.len()))
+        .ok_or_else(limit_diagnostic)?;
+    budget.charge(total)?;
+    let mut out = String::with_capacity(total);
+    for piece in pieces {
+        out.push_str(piece);
+    }
+    Ok(out)
+}
+
+fn render_attrs_budgeted(
+    attrs: &[(String, String)],
+    budget: &mut GeneratedBudget,
+) -> Result<String, Diagnostic> {
+    if attrs.is_empty() {
+        return Ok(String::new());
+    }
+    let mut out = String::new();
+    push_budgeted(&mut out, ", { with: { ", budget)?;
+    for (index, (key, value)) in attrs.iter().enumerate() {
+        if index > 0 {
+            push_budgeted(&mut out, ", ", budget)?;
+        }
+        push_budgeted(&mut out, "[", budget)?;
+        let key_literal = encode_literal_budgeted(key, budget)?;
+        push_budgeted(&mut out, &key_literal, budget)?;
+        push_budgeted(&mut out, "]: ", budget)?;
+        let value_literal = encode_literal_budgeted(value, budget)?;
+        push_budgeted(&mut out, &value_literal, budget)?;
+    }
+    push_budgeted(&mut out, " } }", budget)?;
+    Ok(out)
 }
 
 struct FreshNames {
@@ -159,6 +253,7 @@ pub(crate) fn plan_turn(
     let helper_name = fresh.fresh("h");
     let result_name = fresh.fresh("r");
 
+    let mut budget = GeneratedBudget::new();
     let mut edits: Vec<Edit> = Vec::new();
     let mut prologue = String::new();
     let mut import_targets: HashMap<deno_ast::swc::ast::Id, ImportTarget> = HashMap::new();
@@ -174,37 +269,45 @@ pub(crate) fn plan_turn(
             &mut edits,
             &mut import_targets,
             &mut published_imports,
-        )?;
+            &mut budget,
+        )
+        .map_err(|diag| attach_origin(diag, origin))?;
     }
 
     let mut existing_names: HashSet<String> = existing.keys().cloned().collect();
     existing_names.insert("_".to_string());
     existing_names.insert("_error".to_string());
 
-    let mut rewriter = Rewriter {
-        env_name: &env_name,
-        existing_names: &existing_names,
-        import_targets: &import_targets,
-        unresolved_ctxt,
-        edits: Vec::new(),
-        depth: 0,
-        visits: 0,
-        aborted: None,
-    };
-    for item in &module.body {
-        match item {
-            ModuleItem::ModuleDecl(ModuleDecl::Import(_)) => {}
-            ModuleItem::ModuleDecl(_) => {}
-            ModuleItem::Stmt(_) => {
-                rewriter.visit_module_item(item);
+    let (rewriter_edits, aborted) = {
+        let mut rewriter = Rewriter {
+            env_name: &env_name,
+            existing_names: &existing_names,
+            import_targets: &import_targets,
+            unresolved_ctxt,
+            budget: &mut budget,
+            env_expr_cache: HashMap::new(),
+            seen_edits: HashSet::new(),
+            edits: Vec::new(),
+            depth: 0,
+            visits: 0,
+            aborted: None,
+        };
+        for item in &module.body {
+            match item {
+                ModuleItem::ModuleDecl(ModuleDecl::Import(_)) => {}
+                ModuleItem::ModuleDecl(_) => {}
+                ModuleItem::Stmt(_) => {
+                    rewriter.visit_module_item(item);
+                }
             }
         }
-    }
-    if let Some(reason) = rewriter.aborted {
+        (rewriter.edits, rewriter.aborted)
+    };
+    if let Some(reason) = aborted {
         return Err(Diagnostic::new(REPL_SESSION_LIMIT, reason)
             .with_origin(origin.display_path.display().to_string()));
     }
-    edits.extend(rewriter.edits);
+    edits.extend(rewriter_edits);
 
     // Capture only the last nonempty top-level expression statement.
     let mut captured = false;
@@ -212,50 +315,69 @@ pub(crate) fn plan_turn(
     if let Some(ModuleItem::Stmt(Stmt::Expr(expr_stmt))) = last_item {
         let (stmt_start, stmt_end) = span_bytes(expr_stmt);
         let (expr_start, expr_end) = span_bytes(&expr_stmt.expr);
-        let expr_source = apply_edits_to_range(source, &edits, expr_start, expr_end);
+        let expr_source = apply_edits_to_range(source, &edits, expr_start, expr_end, &mut budget)
+            .map_err(|diag| attach_origin(diag, origin))?;
         edits.retain(|edit| !(edit.start >= stmt_start && edit.end <= stmt_end));
+        let replacement = format_budgeted(
+            &["const ", &result_name, " = (", &expr_source, ");"],
+            &mut budget,
+        )
+        .map_err(|diag| attach_origin(diag, origin))?;
         edits.push(Edit {
             start: stmt_start,
             end: stmt_end,
-            replacement: format!("const {result_name} = ({expr_source});"),
+            replacement,
         });
         captured = true;
     }
 
-    let edited_body = apply_edits(source, &edits)?;
-    let descriptors = render_bindings(&declarations, &published_imports);
+    let edited_body =
+        apply_edits(source, &edits, &mut budget).map_err(|diag| attach_origin(diag, origin))?;
+    let descriptors = render_bindings(&declarations, &published_imports, &mut budget)
+        .map_err(|diag| attach_origin(diag, origin))?;
     let mut generated = String::new();
-    generated.push_str("export default async (");
-    generated.push_str(&env_name);
-    generated.push_str(", ");
-    generated.push_str(&helper_name);
-    generated.push_str(") => {\n");
+    for piece in [
+        "export default async (",
+        env_name.as_str(),
+        ", ",
+        helper_name.as_str(),
+        ") => {\n",
+    ] {
+        push_budgeted(&mut generated, piece, &mut budget)
+            .map_err(|diag| attach_origin(diag, origin))?;
+    }
     if !prologue.is_empty() {
-        generated.push_str(&prologue);
+        push_budgeted(&mut generated, &prologue, &mut budget)
+            .map_err(|diag| attach_origin(diag, origin))?;
         if !prologue.ends_with('\n') {
-            generated.push('\n');
+            push_budgeted(&mut generated, "\n", &mut budget)
+                .map_err(|diag| attach_origin(diag, origin))?;
         }
     }
-    generated.push_str(&edited_body);
-    generated.push_str("\n;\n");
+    push_budgeted(&mut generated, &edited_body, &mut budget)
+        .map_err(|diag| attach_origin(diag, origin))?;
+    push_budgeted(&mut generated, "\n;\n", &mut budget)
+        .map_err(|diag| attach_origin(diag, origin))?;
     if !captured {
-        generated.push_str("const ");
-        generated.push_str(&result_name);
-        generated.push_str(" = void 0;\n");
+        for piece in ["const ", result_name.as_str(), " = void 0;\n"] {
+            push_budgeted(&mut generated, piece, &mut budget)
+                .map_err(|diag| attach_origin(diag, origin))?;
+        }
     }
-    generated.push_str("return ");
-    generated.push_str(&helper_name);
-    generated.push_str(".success(");
-    generated.push_str(&result_name);
-    generated.push_str(", [");
-    generated.push_str(&descriptors);
-    generated.push_str("]);\n};\n");
-
+    for piece in [
+        "return ",
+        helper_name.as_str(),
+        ".success(",
+        result_name.as_str(),
+        ", [",
+        descriptors.as_str(),
+        "]);\n};\n",
+    ] {
+        push_budgeted(&mut generated, piece, &mut budget)
+            .map_err(|diag| attach_origin(diag, origin))?;
+    }
     if generated.len() > REPL_MAX_GENERATED_BYTES {
-        return Err(
-            Diagnostic::new(REPL_SESSION_LIMIT, "generated source exceeds 1 MiB")
-                .with_origin(origin.display_path.display().to_string()),
-        );
+        return Err(limit_diagnostic().with_origin(origin.display_path.display().to_string()));
     }
     // Reparse the generated source; invalid generated code is an internal
     // diagnostic, never a fallback to raw evaluation.
@@ -292,6 +414,7 @@ pub(crate) fn plan_turn(
     }
 
     Ok(PreparedTurn {
+        planner_token: 0,
         turn: turn_number,
         generation,
         binding_revision,
@@ -384,10 +507,36 @@ struct UnsupportedScanner {
     found: Option<&'static str>,
 }
 
+fn is_direct_eval_callee(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(ident) => ident.sym.as_ref() == "eval",
+        Expr::Paren(paren) => is_direct_eval_callee(&paren.expr),
+        _ => false,
+    }
+}
+
 impl Visit for UnsupportedScanner {
     fn visit_decl(&mut self, node: &Decl) {
         if matches!(node, Decl::Using(_)) {
             self.found = Some("using declarations are not supported in the interactive shell");
+            return;
+        }
+        node.visit_children_with(self);
+    }
+
+    fn visit_call_expr(&mut self, node: &deno_ast::swc::ast::CallExpr) {
+        if let deno_ast::swc::ast::Callee::Expr(callee) = &node.callee
+            && is_direct_eval_callee(callee)
+        {
+            self.found = Some("direct eval is not supported in the interactive shell");
+            return;
+        }
+        node.visit_children_with(self);
+    }
+
+    fn visit_opt_call(&mut self, node: &deno_ast::swc::ast::OptCall) {
+        if is_direct_eval_callee(&node.callee) {
+            self.found = Some("direct eval is not supported in the interactive shell");
             return;
         }
         node.visit_children_with(self);
@@ -424,58 +573,90 @@ fn lower_import_record(
     edits: &mut Vec<Edit>,
     targets: &mut HashMap<deno_ast::swc::ast::Id, ImportTarget>,
     published: &mut HashMap<String, String>,
+    budget: &mut GeneratedBudget,
 ) -> Result<(), Diagnostic> {
     let _ = env_name;
-    let spec = js_string_literal(&record.specifier);
-    let attrs = render_attrs(&record.attrs);
+    let spec = encode_literal_budgeted(&record.specifier, budget)?;
+    let attrs = render_attrs_budgeted(&record.attrs, budget)?;
     if record.bindings.is_empty() {
-        prologue.push_str(&format!("await import({spec}{attrs});\n"));
+        push_budgeted(prologue, "await import(", budget)?;
+        push_budgeted(prologue, &spec, budget)?;
+        push_budgeted(prologue, &attrs, budget)?;
+        push_budgeted(prologue, ");\n", budget)?;
     } else {
         let module_local = fresh.fresh("m");
-        prologue.push_str(&format!(
-            "const {module_local} = await import({spec}{attrs});\n"
-        ));
+        push_budgeted(prologue, "const ", budget)?;
+        push_budgeted(prologue, &module_local, budget)?;
+        push_budgeted(prologue, " = await import(", budget)?;
+        push_budgeted(prologue, &spec, budget)?;
+        push_budgeted(prologue, &attrs, budget)?;
+        push_budgeted(prologue, ");\n", budget)?;
         for binding in &record.bindings {
             match binding {
                 ImportBindingSpec::Namespace { local_name, .. } => {
-                    let local_literal = js_string_literal(local_name);
-                    prologue.push_str(&format!("const {local_name} = {module_local};\n"));
-                    let _ = local_literal;
+                    push_budgeted(prologue, helper_name, budget)?;
+                    push_budgeted(prologue, ".requireNamespace(", budget)?;
+                    push_budgeted(prologue, &module_local, budget)?;
+                    push_budgeted(prologue, ");\n", budget)?;
+                    push_budgeted(prologue, "const ", budget)?;
+                    push_budgeted(prologue, local_name, budget)?;
+                    push_budgeted(prologue, " = ", budget)?;
+                    push_budgeted(prologue, &module_local, budget)?;
+                    push_budgeted(prologue, ";\n", budget)?;
+                    push_budgeted(prologue, "", budget)?;
                     published.insert(local_name.clone(), local_name.clone());
                 }
                 ImportBindingSpec::Default { local_name, .. } => {
-                    prologue.push_str(&format!(
-                        "{helper_name}.requireExport({module_local}, {});\n",
-                        js_string_literal("default")
-                    ));
-                    let expr = import_property_expr(&module_local, "default");
+                    let literal = encode_literal_budgeted("default", budget)?;
+                    push_budgeted(prologue, helper_name, budget)?;
+                    push_budgeted(prologue, ".requireExport(", budget)?;
+                    push_budgeted(prologue, &module_local, budget)?;
+                    push_budgeted(prologue, ", ", budget)?;
+                    push_budgeted(prologue, &literal, budget)?;
+                    push_budgeted(prologue, ");\n", budget)?;
+                    let member_len = module_local.len() + literal.len() + 2;
+                    budget.charge(member_len)?;
+                    let mut member = String::with_capacity(member_len);
+                    member.push_str(&module_local);
+                    member.push('[');
+                    member.push_str(&literal);
+                    member.push(']');
+                    budget.charge(member.len())?;
+                    published.insert(local_name.clone(), member.clone());
                     targets.insert(
                         binding.local_id(),
                         ImportTarget {
-                            module_local: module_local.clone(),
-                            export_name: "default".to_string(),
+                            member_expr: member,
                         },
                     );
-                    published.insert(local_name.clone(), expr);
                 }
                 ImportBindingSpec::Named {
                     local_name,
                     export_name,
                     ..
                 } => {
-                    prologue.push_str(&format!(
-                        "{helper_name}.requireExport({module_local}, {});\n",
-                        js_string_literal(export_name)
-                    ));
-                    let expr = import_property_expr(&module_local, export_name);
+                    let literal = encode_literal_budgeted(export_name, budget)?;
+                    push_budgeted(prologue, helper_name, budget)?;
+                    push_budgeted(prologue, ".requireExport(", budget)?;
+                    push_budgeted(prologue, &module_local, budget)?;
+                    push_budgeted(prologue, ", ", budget)?;
+                    push_budgeted(prologue, &literal, budget)?;
+                    push_budgeted(prologue, ");\n", budget)?;
+                    let member_len = module_local.len() + literal.len() + 2;
+                    budget.charge(member_len)?;
+                    let mut member = String::with_capacity(member_len);
+                    member.push_str(&module_local);
+                    member.push('[');
+                    member.push_str(&literal);
+                    member.push(']');
+                    budget.charge(member.len())?;
+                    published.insert(local_name.clone(), member.clone());
                     targets.insert(
                         binding.local_id(),
                         ImportTarget {
-                            module_local: module_local.clone(),
-                            export_name: export_name.clone(),
+                            member_expr: member,
                         },
                     );
-                    published.insert(local_name.clone(), expr);
                 }
             }
         }
@@ -491,25 +672,38 @@ fn lower_import_record(
 fn render_bindings(
     declarations: &[BindingInfo],
     published_imports: &HashMap<String, String>,
-) -> String {
-    let mut entries = Vec::with_capacity(declarations.len());
-    for declaration in declarations {
-        let name_literal = js_string_literal(&declaration.name);
+    budget: &mut GeneratedBudget,
+) -> Result<String, Diagnostic> {
+    let mut out = String::new();
+    for (index, declaration) in declarations.iter().enumerate() {
+        if index > 0 {
+            push_budgeted(&mut out, ", ", budget)?;
+        }
+        let name_literal = encode_literal_budgeted(&declaration.name, budget)?;
+        push_budgeted(&mut out, "[", budget)?;
+        push_budgeted(&mut out, &name_literal, budget)?;
+        push_budgeted(&mut out, ", () => ", budget)?;
         if let Some(expression) = published_imports.get(&declaration.name) {
-            entries.push(format!("[{name_literal}, () => {expression}]"));
+            push_budgeted(&mut out, expression, budget)?;
+            push_budgeted(&mut out, ", undefined, false]", budget)?;
         } else if declaration.mutable {
-            entries.push(format!(
-                "[{name_literal}, () => {}, (fresh) => {{ {} = fresh; }}]",
-                declaration.name, declaration.name
-            ));
+            push_budgeted(&mut out, &declaration.name, budget)?;
+            push_budgeted(&mut out, ", (fresh) => { ", budget)?;
+            push_budgeted(&mut out, &declaration.name, budget)?;
+            push_budgeted(&mut out, " = fresh; }, true]", budget)?;
         } else {
-            entries.push(format!("[{name_literal}, () => {}]", declaration.name));
+            push_budgeted(&mut out, &declaration.name, budget)?;
+            push_budgeted(&mut out, ", undefined, true]", budget)?;
         }
     }
-    entries.join(", ")
+    Ok(out)
 }
 
-fn apply_edits(source: &str, edits: &[Edit]) -> Result<String, Diagnostic> {
+fn apply_edits(
+    source: &str,
+    edits: &[Edit],
+    budget: &mut GeneratedBudget,
+) -> Result<String, Diagnostic> {
     let mut sorted: Vec<&Edit> = edits.iter().collect();
     sorted.sort_by_key(|edit| (edit.start, edit.end));
     let mut out = String::with_capacity(source.len() + 256);
@@ -521,38 +715,79 @@ fn apply_edits(source: &str, edits: &[Edit]) -> Result<String, Diagnostic> {
                 "internal source edit overlap or out-of-range span",
             ));
         }
-        out.push_str(&source[cursor..edit.start]);
-        out.push_str(&edit.replacement);
+        let Some(segment) = source.get(cursor..edit.start) else {
+            return Err(Diagnostic::new(
+                REPL_SYNTAX,
+                "internal source edit span is not on UTF-8 boundaries",
+            ));
+        };
+        push_budgeted(&mut out, segment, budget)?;
+        push_budgeted(&mut out, &edit.replacement, budget)?;
         cursor = edit.end;
     }
-    out.push_str(&source[cursor..]);
+    let Some(tail) = source.get(cursor..) else {
+        return Err(Diagnostic::new(
+            REPL_SYNTAX,
+            "internal source edit span is not on UTF-8 boundaries",
+        ));
+    };
+    push_budgeted(&mut out, tail, budget)?;
     Ok(out)
 }
 
-fn apply_edits_to_range(source: &str, edits: &[Edit], start: usize, end: usize) -> String {
-    let mut inside: Vec<Edit> = edits
+fn apply_edits_to_range(
+    source: &str,
+    edits: &[Edit],
+    start: usize,
+    end: usize,
+    budget: &mut GeneratedBudget,
+) -> Result<String, Diagnostic> {
+    if start > end {
+        return Err(Diagnostic::new(
+            REPL_SYNTAX,
+            "internal source range is reversed",
+        ));
+    }
+    let Some(slice) = source.get(start..end) else {
+        return Err(Diagnostic::new(
+            REPL_SYNTAX,
+            "internal source range is not on UTF-8 boundaries or out of range",
+        ));
+    };
+    let mut inside: Vec<&Edit> = edits
         .iter()
         .filter(|edit| edit.start >= start && edit.end <= end)
-        .map(|edit| Edit {
-            start: edit.start - start,
-            end: edit.end - start,
-            replacement: edit.replacement.clone(),
-        })
         .collect();
     inside.sort_by_key(|edit| (edit.start, edit.end));
-    let slice = &source[start.min(source.len())..end.min(source.len())];
     let mut out = String::with_capacity(slice.len() + 32);
     let mut cursor = 0usize;
     for edit in inside {
-        if edit.start < cursor || edit.start > edit.end || edit.end > slice.len() {
-            continue;
+        let rel_start = edit.start - start;
+        let rel_end = edit.end - start;
+        if rel_start < cursor || rel_start > rel_end || rel_end > slice.len() {
+            return Err(Diagnostic::new(
+                REPL_SYNTAX,
+                "internal source edit overlap or out-of-range span",
+            ));
         }
-        out.push_str(&slice[cursor..edit.start]);
-        out.push_str(&edit.replacement);
-        cursor = edit.end;
+        let Some(segment) = slice.get(cursor..rel_start) else {
+            return Err(Diagnostic::new(
+                REPL_SYNTAX,
+                "internal source edit span is not on UTF-8 boundaries",
+            ));
+        };
+        push_budgeted(&mut out, segment, budget)?;
+        push_budgeted(&mut out, &edit.replacement, budget)?;
+        cursor = rel_end;
     }
-    out.push_str(&slice[cursor..]);
-    out
+    let Some(tail) = slice.get(cursor..) else {
+        return Err(Diagnostic::new(
+            REPL_SYNTAX,
+            "internal source edit span is not on UTF-8 boundaries",
+        ));
+    };
+    push_budgeted(&mut out, tail, budget)?;
+    Ok(out)
 }
 
 struct Rewriter<'a> {
@@ -560,6 +795,9 @@ struct Rewriter<'a> {
     existing_names: &'a HashSet<String>,
     import_targets: &'a HashMap<deno_ast::swc::ast::Id, ImportTarget>,
     unresolved_ctxt: SyntaxContext,
+    budget: &'a mut GeneratedBudget,
+    env_expr_cache: HashMap<String, (String, String)>,
+    seen_edits: HashSet<(usize, usize)>,
     edits: Vec<Edit>,
     depth: usize,
     visits: usize,
@@ -588,51 +826,146 @@ impl<'a> Rewriter<'a> {
         self.depth = self.depth.saturating_sub(1);
     }
 
-    fn env_cell(&self, name: &str) -> String {
-        format!("{}[{}]", self.env_name, js_string_literal(name))
+    fn abort_budget(&mut self) {
+        if self.aborted.is_none() {
+            self.aborted = Some("generated source exceeds 1 MiB");
+        }
     }
 
-    fn read_replacement(&self, ident: &Ident) -> Option<String> {
+    fn budget_charge(&mut self, bytes: usize) -> bool {
+        if self.budget.charge(bytes).is_err() {
+            self.abort_budget();
+            false
+        } else {
+            true
+        }
+    }
+
+    fn copy_text(&mut self, text: &str) -> Option<String> {
+        if !self.budget_charge(text.len()) {
+            return None;
+        }
+        Some(text.to_owned())
+    }
+
+    fn env_replacement(&mut self, name: &str, wrap_call: bool) -> Option<String> {
+        if self.env_expr_cache.contains_key(name) {
+            let len = self
+                .env_expr_cache
+                .get(name)
+                .map(|(cell, read)| if wrap_call { read.len() } else { cell.len() })
+                .unwrap_or(0);
+            if !self.budget_charge(len) {
+                return None;
+            }
+            let source = self
+                .env_expr_cache
+                .get(name)
+                .map(|(cell, read)| {
+                    if wrap_call {
+                        read.clone()
+                    } else {
+                        cell.clone()
+                    }
+                })
+                .expect("cache entry checked above");
+            return Some(source);
+        }
+        let literal = match encode_literal_budgeted(name, self.budget) {
+            Ok(literal) => literal,
+            Err(_) => {
+                self.abort_budget();
+                return None;
+            }
+        };
+        let cell_len = self.env_name.len() + literal.len() + 2;
+        if !self.budget_charge(cell_len) {
+            return None;
+        }
+        let mut cell = String::with_capacity(cell_len);
+        cell.push_str(self.env_name);
+        cell.push('[');
+        cell.push_str(&literal);
+        cell.push(']');
+        let read_len = cell.len() + 3;
+        if !self.budget_charge(read_len) {
+            return None;
+        }
+        let mut read = String::with_capacity(read_len);
+        read.push_str("(0, ");
+        read.push_str(&cell);
+        read.push(')');
+        if !self.budget_charge(cell.len().saturating_add(read.len())) {
+            return None;
+        }
+        let cached_cell = cell.clone();
+        let cached_read = read.clone();
+        self.env_expr_cache
+            .insert(name.to_owned(), (cached_cell, cached_read));
+        Some(if wrap_call { read } else { cell })
+    }
+
+    fn read_replacement(&mut self, ident: &Ident) -> Option<String> {
         let key = (ident.sym.clone(), ident.ctxt);
         if let Some(target) = self.import_targets.get(&key) {
-            return Some(format!(
-                "(0, {})",
-                import_property_expr(&target.module_local, &target.export_name)
-            ));
+            let len = target.member_expr.len() + 5;
+            if self.budget.charge(len).is_err() {
+                self.abort_budget();
+                return None;
+            }
+            let mut out = String::with_capacity(len);
+            out.push_str("(0, ");
+            out.push_str(&target.member_expr);
+            out.push(')');
+            return Some(out);
         }
         if ident.ctxt == self.unresolved_ctxt && self.existing_names.contains(ident.sym.as_ref()) {
-            return Some(format!("(0, {})", self.env_cell(ident.sym.as_ref())));
+            return self.env_replacement(ident.sym.as_ref(), true);
         }
         None
     }
 
-    fn write_replacement(&self, ident: &Ident) -> Option<String> {
+    fn write_replacement(&mut self, ident: &Ident) -> Option<String> {
         let key = (ident.sym.clone(), ident.ctxt);
         if let Some(target) = self.import_targets.get(&key) {
-            return Some(import_property_expr(
-                &target.module_local,
-                &target.export_name,
-            ));
+            return self.copy_text(&target.member_expr);
         }
         if ident.ctxt == self.unresolved_ctxt && self.existing_names.contains(ident.sym.as_ref()) {
-            return Some(self.env_cell(ident.sym.as_ref()));
+            return self.env_replacement(ident.sym.as_ref(), false);
         }
         None
     }
 
     fn edit_ident(&mut self, ident: &Ident, replacement: String) {
         let (start, end) = ident_span(ident);
-        if self
-            .edits
-            .iter()
-            .any(|edit| edit.start == start && edit.end == end)
-        {
+        if !self.seen_edits.insert((start, end)) {
             return;
         }
         self.edits.push(Edit {
             start,
             end,
             replacement,
+        });
+    }
+
+    fn edit_shorthand(&mut self, ident: &Ident, replacement: &str) {
+        let (start, end) = ident_span(ident);
+        if self.seen_edits.contains(&(start, end)) {
+            return;
+        }
+        let total = ident.sym.len() + 2 + replacement.len();
+        if !self.budget_charge(total) {
+            return;
+        }
+        let mut out = String::with_capacity(total);
+        out.push_str(ident.sym.as_ref());
+        out.push_str(": ");
+        out.push_str(replacement);
+        self.seen_edits.insert((start, end));
+        self.edits.push(Edit {
+            start,
+            end,
+            replacement: out,
         });
     }
 
@@ -739,12 +1072,7 @@ impl<'a> Rewriter<'a> {
                 }
                 ObjectPatProp::Assign(assign) => {
                     if let Some(replacement) = self.write_replacement(&assign.key.id) {
-                        let (start, end) = ident_span(&assign.key.id);
-                        self.edits.push(Edit {
-                            start,
-                            end,
-                            replacement: format!("{}: {replacement}", assign.key.id.sym),
-                        });
+                        self.edit_shorthand(&assign.key.id, &replacement);
                     }
                     if let Some(value) = &assign.value {
                         value.visit_with(self);
@@ -799,12 +1127,7 @@ impl<'a> Visit for Rewriter<'a> {
         match node {
             Prop::Shorthand(ident) => {
                 if let Some(replacement) = self.read_replacement(ident) {
-                    let (start, end) = ident_span(ident);
-                    self.edits.push(Edit {
-                        start,
-                        end,
-                        replacement: format!("{}: {replacement}", ident.sym),
-                    });
+                    self.edit_shorthand(ident, &replacement);
                 }
             }
             other => other.visit_children_with(self),
@@ -910,5 +1233,30 @@ impl<'a> Rewriter<'a> {
             #[allow(unreachable_patterns)]
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_edits_rejects_invalid_boundaries_without_panicking() {
+        let mut budget = GeneratedBudget::new();
+        let source = "é";
+        let bad_edit = Edit {
+            start: 1,
+            end: 2,
+            replacement: "x".to_string(),
+        };
+        assert!(apply_edits(source, &[bad_edit], &mut budget).is_err());
+        let reversed = Edit {
+            start: 2,
+            end: 1,
+            replacement: "x".to_string(),
+        };
+        assert!(apply_edits(source, &[reversed], &mut budget).is_err());
+        let mut budget = GeneratedBudget::new();
+        assert!(apply_edits_to_range(source, &[], 1, 2, &mut budget).is_err());
     }
 }

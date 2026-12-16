@@ -5,7 +5,7 @@
 use std::fs;
 use std::fs::File;
 use std::io::Write;
-use std::os::fd::{FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -86,9 +86,39 @@ fn base_command(dir: &TempDir) -> Command {
     command
 }
 
+fn dup_cloexec(fd: RawFd) -> OwnedFd {
+    let duplicated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    assert!(
+        duplicated >= 0,
+        "dup cloexec failed: {}",
+        std::io::Error::last_os_error()
+    );
+    unsafe { OwnedFd::from_raw_fd(duplicated) }
+}
+
+fn mark_cloexec(fd: RawFd) {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    assert!(
+        flags >= 0,
+        "fcntl F_GETFD failed: {}",
+        std::io::Error::last_os_error()
+    );
+    assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) },
+        0,
+        "fcntl F_SETFD failed: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
+fn stdio_from_fd(fd: RawFd) -> Stdio {
+    let owned = dup_cloexec(fd);
+    Stdio::from(File::from(owned))
+}
+
 struct PtySession {
-    master: RawFd,
-    slave: RawFd,
+    master: OwnedFd,
+    slave: OwnedFd,
     child: Child,
     buffer: Vec<u8>,
     position: usize,
@@ -109,18 +139,28 @@ impl PtySession {
                 std::ptr::null(),
             )
         };
-        assert_eq!(result, 0, "openpty failed: {}", std::io::Error::last_os_error());
-        set_winsize(master, columns, 24);
-        let original_termios = snapshot_termios(slave);
-        let child_stdin = unsafe { File::from_raw_fd(libc::dup(slave)) };
-        let child_stdout = unsafe { File::from_raw_fd(libc::dup(slave)) };
-        let child_stderr = unsafe { File::from_raw_fd(libc::dup(slave)) };
+        assert_eq!(
+            result,
+            0,
+            "openpty failed: {}",
+            std::io::Error::last_os_error()
+        );
+        assert!(master >= 0 && slave >= 0, "openpty returned invalid descriptors");
+        mark_cloexec(master);
+        mark_cloexec(slave);
+        let master = unsafe { OwnedFd::from_raw_fd(master) };
+        let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+        set_winsize(master.as_raw_fd(), columns, 24);
+        let original_termios = snapshot_termios(slave.as_raw_fd());
+        let child_stdin = stdio_from_fd(slave.as_raw_fd());
+        let child_stdout = stdio_from_fd(slave.as_raw_fd());
+        let child_stderr = stdio_from_fd(slave.as_raw_fd());
         let mut command = base_command(dir);
         command
             .args(args)
-            .stdin(Stdio::from(child_stdin))
-            .stdout(Stdio::from(child_stdout))
-            .stderr(Stdio::from(child_stderr));
+            .stdin(child_stdin)
+            .stdout(child_stdout)
+            .stderr(child_stderr);
         for (key, value) in extra_env {
             command.env(key, value);
         }
@@ -136,10 +176,6 @@ impl PtySession {
             });
         }
         let child = command.spawn().expect("spawn pty child");
-        // Avoid leaking the PTY descriptors into other children.
-        for fd in [master, slave] {
-            let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-        }
         Self {
             master,
             slave,
@@ -156,7 +192,7 @@ impl PtySession {
         while offset < bytes.len() {
             let written = unsafe {
                 libc::write(
-                    self.master,
+                    self.master.as_raw_fd(),
                     bytes[offset..].as_ptr().cast(),
                     bytes.len() - offset,
                 )
@@ -168,6 +204,9 @@ impl PtySession {
                 }
                 panic!("{}: terminal write failed: {error}", self.label);
             }
+            if written == 0 {
+                panic!("{}: terminal write made no progress", self.label);
+            }
             offset += written as usize;
         }
     }
@@ -177,8 +216,9 @@ impl PtySession {
     }
 
     fn pump(&mut self, wait_ms: i32) {
+        let master = self.master.as_raw_fd();
         let mut poll_fd = libc::pollfd {
-            fd: self.master,
+            fd: master,
             events: libc::POLLIN,
             revents: 0,
         };
@@ -188,7 +228,7 @@ impl PtySession {
         }
         let mut chunk = [0u8; 4096];
         loop {
-            let count = unsafe { libc::read(self.master, chunk.as_mut_ptr().cast(), chunk.len()) };
+            let count = unsafe { libc::read(master, chunk.as_mut_ptr().cast(), chunk.len()) };
             if count <= 0 {
                 break;
             }
@@ -253,7 +293,7 @@ impl PtySession {
     }
 
     fn assert_termios_restored(&self) {
-        let after = snapshot_termios(self.slave);
+        let after = snapshot_termios(self.slave.as_raw_fd());
         if after != self.original_termios {
             panic!(
                 "{}: terminal state not restored: before={:?} after={:?}",
@@ -271,7 +311,7 @@ impl PtySession {
     }
 
     fn resize(&mut self, columns: u16, rows: u16) {
-        set_winsize(self.master, columns, rows);
+        set_winsize(self.master.as_raw_fd(), columns, rows);
         let pid = self.child.id() as i32;
         let _ = unsafe { libc::kill(pid, libc::SIGWINCH) };
     }
@@ -287,10 +327,6 @@ impl Drop for PtySession {
         if let Ok(None) = self.child.try_wait() {
             let _ = self.child.kill();
             let _ = self.child.wait();
-        }
-        unsafe {
-            libc::close(self.master);
-            libc::close(self.slave);
         }
     }
 }
@@ -479,6 +515,50 @@ fn pty_completion_paste_editor_commands_and_ctrl_c_d_ctrl_d() {
 
     // Ctrl+D on an empty primary prompt exits cleanly.
     session.send(&[0x04]);
+    let status = session.wait_exit(Duration::from_secs(10));
+    assert_eq!(status.code(), Some(0), "{}", session.transcript_text());
+    session.assert_termios_restored();
+}
+
+#[test]
+fn pty_completion_does_not_trigger_poisoned_array_setters() {
+    let dir = isolated_dir();
+    let mut session = PtySession::spawn(&dir, pty_args(), &[], 80);
+    session.expect_prompt();
+    session.send_str(
+        "void Object.defineProperty(Array.prototype, \"0\", { set(v) { globalThis.poisonHits++; }, configurable: true })\r",
+    );
+    session.expect(b"\r\nundefined\r\n", Duration::from_secs(10));
+    session.expect_prompt();
+    session.send_str("globalThis.poisonHits = 0\r");
+    session.expect(b"\r\n0\r\n", Duration::from_secs(10));
+    session.expect_prompt();
+    session.send_str("const target = { alpha: 1 }\r");
+    session.expect(b"\r\nundefined\r\n", Duration::from_secs(10));
+    session.expect_prompt();
+
+    session.send_str(".he\t");
+    session.expect(b".help", Duration::from_secs(10));
+    session.send(&[0x03]);
+    session.expect(b"^C\r\n", Duration::from_secs(10));
+    session.expect_prompt();
+
+    session.send_str("target.al\t");
+    session.expect(b"target.alpha", Duration::from_secs(10));
+    session.send(&[0x03]);
+    session.expect(b"^C\r\n", Duration::from_secs(10));
+    session.expect_prompt();
+
+    session.send_str("conso\t");
+    session.expect(b"console", Duration::from_secs(10));
+    session.send(&[0x03]);
+    session.expect(b"^C\r\n", Duration::from_secs(10));
+    session.expect_prompt();
+
+    session.send_str("globalThis.poisonHits\r");
+    session.expect(b"\r\n0\r\n", Duration::from_secs(10));
+    session.expect_prompt();
+    session.send_str(".exit\r");
     let status = session.wait_exit(Duration::from_secs(10));
     assert_eq!(status.code(), Some(0), "{}", session.transcript_text());
     session.assert_termios_restored();
@@ -784,7 +864,12 @@ fn pty_tty_stdin_with_piped_stdout_uses_cooked_lines() {
         },
         0
     );
-    let stdin_file = unsafe { File::from_raw_fd(libc::dup(slave)) };
+    assert!(master >= 0 && slave >= 0);
+    mark_cloexec(master);
+    mark_cloexec(slave);
+    let master = unsafe { OwnedFd::from_raw_fd(master) };
+    let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+    let stdin_file = File::from(dup_cloexec(slave.as_raw_fd()));
     let mut command = base_command(&dir);
     command
         .args(pty_args())
@@ -792,7 +877,7 @@ fn pty_tty_stdin_with_piped_stdout_uses_cooked_lines() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let child = command.spawn().expect("spawn cooked child");
-    let mut writer = unsafe { File::from_raw_fd(libc::dup(master)) };
+    let mut writer = File::from(dup_cloexec(master.as_raw_fd()));
     writer
         .write_all(b"1 + 2\n.exit\n")
         .expect("write tty input");
@@ -801,8 +886,4 @@ fn pty_tty_stdin_with_piped_stdout_uses_cooked_lines() {
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&output.stdout), "3\n");
     assert_eq!(String::from_utf8_lossy(&output.stderr), "");
-    unsafe {
-        libc::close(master);
-        libc::close(slave);
-    }
 }

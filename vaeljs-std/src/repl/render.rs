@@ -78,6 +78,34 @@ pub(crate) fn strip_allowlisted_sgr(text: &str) -> String {
     out
 }
 
+/// Escapes control, C1, and bidirectional characters in untrusted terminal
+/// diagnostic fields and bounds their length.
+#[must_use]
+pub fn sanitize_terminal_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(4096) + 16);
+    for (count, ch) in text.chars().enumerate() {
+        if count >= 4096 {
+            out.push_str("...[truncated]");
+            break;
+        }
+        let code = ch as u32;
+        if ch == '\n' {
+            out.push_str("\\n");
+        } else if ch == '\r' {
+            out.push_str("\\r");
+        } else if ch == '\t' {
+            out.push_str("\\t");
+        } else if code < 0x20 || code == 0x7f {
+            out.push_str(&format!("\\x{code:02x}"));
+        } else if (0x80..=0x9f).contains(&code) || is_bidi_control(ch) {
+            out.push_str(&format!("\\u{{{code:04x}}}"));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn is_bidi_control(ch: char) -> bool {
     matches!(
         ch,
@@ -297,6 +325,18 @@ mod tests {
         assert!(line.contains("\\u{202e}"), "{line:?}");
         assert!(!line.contains('\t'), "{line:?}");
         assert!(cursor > 2);
+    }
+
+    #[test]
+    fn diagnostic_sanitizer_escapes_controls_and_bidi_and_bounds_length() {
+        let sanitized = sanitize_terminal_text("ok\x1b[31m\u{202e}done\n");
+        assert!(!sanitized.contains('\x1b'), "{sanitized}");
+        assert!(!sanitized.contains('\u{202e}'), "{sanitized}");
+        assert!(sanitized.contains("\\x1b"), "{sanitized}");
+        assert!(sanitized.contains("\\u{202e}"), "{sanitized}");
+        assert!(!sanitized.contains('\n'), "{sanitized}");
+        let long = sanitize_terminal_text(&"a".repeat(10_000));
+        assert!(long.len() <= 4096 + 16, "len={}", long.len());
     }
 
     #[test]

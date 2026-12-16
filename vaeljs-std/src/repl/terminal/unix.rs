@@ -80,6 +80,11 @@ impl TerminalGuard {
         }
         self.active = false;
         let mut first_error = None;
+        // Restore input first so a blocked output write cannot leave the
+        // terminal in raw mode.
+        if let Err(error) = tcsetattr_retry(self.input_fd, &self.original_input) {
+            first_error.get_or_insert(error);
+        }
         if self.bracketed_paste {
             self.bracketed_paste = false;
             if let Err(error) = write_ui(self.output_fd, b"\x1b[?2004l") {
@@ -95,9 +100,6 @@ impl TerminalGuard {
             first_error.get_or_insert(error);
         }
         if let Err(error) = tcsetattr_retry(self.output_fd, &self.original_output) {
-            first_error.get_or_insert(error);
-        }
-        if let Err(error) = tcsetattr_retry(self.input_fd, &self.original_input) {
             first_error.get_or_insert(error);
         }
         match first_error {
@@ -209,6 +211,25 @@ pub(crate) fn terminal_size(ui_is_stderr: bool) -> (usize, usize) {
         (winsize.ws_col as usize, winsize.ws_row.max(1) as usize)
     } else {
         (80, 24)
+    }
+}
+
+/// Per-reader Unix input adapter (stateless; bytes are decoded incrementally
+/// by the controller's key decoder).
+pub(crate) struct InputReader;
+
+impl InputReader {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+
+    pub(crate) fn read_input_timeout(
+        &mut self,
+        buf: &mut [u8],
+        timeout_ms: u32,
+        stop: &AtomicBool,
+    ) -> io::Result<ReadOutcome> {
+        read_input_timeout(buf, timeout_ms, stop)
     }
 }
 

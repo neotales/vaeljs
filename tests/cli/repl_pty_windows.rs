@@ -22,8 +22,8 @@ use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, InitializeProcThreadAttributeList,
-    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 
@@ -103,7 +103,7 @@ fn build_environment(dir: &TempDir, extra_env: &[(&str, &str)]) -> Vec<u16> {
     for (key, value) in extra_env {
         values.push(((*key).to_string(), (*value).to_string()));
     }
-    values.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+    values.sort_by_key(|a| a.0.to_ascii_uppercase());
     let mut block = Vec::new();
     for (key, value) in values {
         block.extend(key.encode_utf16());
@@ -115,10 +115,96 @@ fn build_environment(dir: &TempDir, extra_env: &[(&str, &str)]) -> Vec<u16> {
     block
 }
 
-struct PtySession {
+const MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Sendable representation of a raw Windows handle token (not a pointer the
+/// compiler accepts across threads directly).
+#[derive(Clone, Copy)]
+struct SendHandle(isize);
+
+impl SendHandle {
+    fn from_handle(handle: HANDLE) -> Self {
+        Self(handle as isize)
+    }
+
+    fn handle(self) -> HANDLE {
+        self.0 as HANDLE
+    }
+}
+
+/// Scoped owner for an acquired Win32 handle.
+struct OwnedHandle {
+    handle: HANDLE,
+}
+
+impl OwnedHandle {
+    fn new(handle: HANDLE) -> Self {
+        Self { handle }
+    }
+
+    fn get(&self) -> HANDLE {
+        self.handle
+    }
+
+    fn into_raw(mut self) -> HANDLE {
+        let handle = self.handle;
+        self.handle = ptr::null_mut();
+        handle
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// Scoped owner for a pseudoconsole.
+struct OwnedPseudoConsole {
     hpc: HPCON,
-    input_write: HANDLE,
-    process: HANDLE,
+}
+
+impl OwnedPseudoConsole {
+    fn new(hpc: HPCON) -> Self {
+        Self { hpc }
+    }
+
+    fn get(&self) -> HPCON {
+        self.hpc
+    }
+}
+
+impl Drop for OwnedPseudoConsole {
+    fn drop(&mut self) {
+        if self.hpc != 0 {
+            unsafe {
+                ClosePseudoConsole(self.hpc);
+            }
+        }
+    }
+}
+
+/// Scoped owner for an initialized process attribute list.
+struct AttrList {
+    ptr: LPPROC_THREAD_ATTRIBUTE_LIST,
+}
+
+impl Drop for AttrList {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteProcThreadAttributeList(self.ptr);
+        }
+    }
+}
+
+struct PtySession {
+    hpc: OwnedPseudoConsole,
+    input_write: OwnedHandle,
+    process: OwnedHandle,
     output: Arc<Mutex<Vec<u8>>>,
     reader: Option<JoinHandle<()>>,
     position: usize,
@@ -127,43 +213,78 @@ struct PtySession {
 
 impl PtySession {
     fn spawn(dir: &TempDir, args: &[&str], extra_env: &[(&str, &str)], columns: u16) -> Self {
-        let mut input_read: HANDLE = ptr::null_mut();
-        let mut input_write: HANDLE = ptr::null_mut();
-        let mut output_read: HANDLE = ptr::null_mut();
-        let mut output_write: HANDLE = ptr::null_mut();
-        unsafe {
-            assert_ne!(CreatePipe(&mut input_read, &mut input_write, ptr::null(), 0), 0);
-            assert_ne!(
-                CreatePipe(&mut output_read, &mut output_write, ptr::null(), 0),
-                0
-            );
-            SetHandleInformation(input_write, HANDLE_FLAG_INHERIT, 0);
-            SetHandleInformation(output_read, HANDLE_FLAG_INHERIT, 0);
-        }
-        let mut hpc: HPCON = 0;
+        let (input_read, input_write) = {
+            let mut read: HANDLE = ptr::null_mut();
+            let mut write: HANDLE = ptr::null_mut();
+            let created = unsafe { CreatePipe(&mut read, &mut write, ptr::null(), 0) };
+            if created == 0 {
+                panic!("CreatePipe failed: {}", io::Error::last_os_error());
+            }
+            (OwnedHandle::new(read), OwnedHandle::new(write))
+        };
+        assert_ne!(
+            unsafe {
+                SetHandleInformation(input_write.get(), HANDLE_FLAG_INHERIT, 0)
+            },
+            0,
+            "SetHandleInformation(input_write) failed: {}",
+            io::Error::last_os_error()
+        );
+        let (output_read, output_write) = {
+            let mut read: HANDLE = ptr::null_mut();
+            let mut write: HANDLE = ptr::null_mut();
+            let created = unsafe { CreatePipe(&mut read, &mut write, ptr::null(), 0) };
+            if created == 0 {
+                panic!("CreatePipe failed: {}", io::Error::last_os_error());
+            }
+            (OwnedHandle::new(read), OwnedHandle::new(write))
+        };
+        assert_ne!(
+            unsafe {
+                SetHandleInformation(output_read.get(), HANDLE_FLAG_INHERIT, 0)
+            },
+            0,
+            "SetHandleInformation(output_read) failed: {}",
+            io::Error::last_os_error()
+        );
+        let mut hpc_raw: HPCON = 0;
         let size = COORD {
             X: columns as i16,
             Y: 30,
         };
-        let hr = unsafe { CreatePseudoConsole(size, input_read, output_write, 0, &mut hpc) };
+        let hr = unsafe {
+            CreatePseudoConsole(
+                size,
+                input_read.get(),
+                output_write.get(),
+                0,
+                &mut hpc_raw,
+            )
+        };
         assert!(hr >= 0, "CreatePseudoConsole failed: {hr:#x}");
-        unsafe {
-            CloseHandle(input_read);
-            CloseHandle(output_write);
-        }
+        let hpc = OwnedPseudoConsole::new(hpc_raw);
+        drop(input_read);
+        drop(output_write);
 
         let mut attr_size = 0usize;
         unsafe {
             InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut attr_size);
         }
-        let mut attr_buffer = vec![0u8; attr_size];
+        assert!(attr_size > 0, "attribute list size query failed");
+        let words = attr_size.div_ceil(std::mem::size_of::<usize>());
+        let mut attr_buffer = vec![0usize; words];
         let attr_ptr = attr_buffer.as_mut_ptr().cast::<c_void>();
         unsafe {
             assert_ne!(
                 InitializeProcThreadAttributeList(attr_ptr, 1, 0, &mut attr_size),
-                0
+                0,
+                "InitializeProcThreadAttributeList failed: {}",
+                io::Error::last_os_error()
             );
-            let value = &hpc as *const HPCON as *const c_void;
+        }
+        let attr_list = AttrList { ptr: attr_ptr };
+        unsafe {
+            let value = hpc.get() as *const c_void;
             assert_ne!(
                 UpdateProcThreadAttribute(
                     attr_ptr,
@@ -174,7 +295,9 @@ impl PtySession {
                     ptr::null_mut(),
                     ptr::null(),
                 ),
-                0
+                0,
+                "UpdateProcThreadAttribute failed: {}",
+                io::Error::last_os_error()
             );
         }
 
@@ -206,28 +329,30 @@ impl PtySession {
                 &mut process_info,
             )
         };
-        unsafe {
-            DeleteProcThreadAttributeList(attr_ptr);
+        let create_error = if created == 0 {
+            Some(io::Error::last_os_error())
+        } else {
+            None
+        };
+        drop(attr_list);
+        if let Some(error) = create_error {
+            panic!("CreateProcessW failed: {error}");
         }
-        assert_ne!(
-            created,
-            0,
-            "CreateProcessW failed: {}",
-            io::Error::last_os_error()
-        );
-        unsafe {
-            CloseHandle(process_info.hThread);
-        }
+        let process = OwnedHandle::new(process_info.hProcess);
+        let thread = OwnedHandle::new(process_info.hThread);
+        drop(thread);
 
         let output = Arc::new(Mutex::new(Vec::new()));
         let thread_output = Arc::clone(&output);
+        let output_read = SendHandle::from_handle(output_read.into_raw());
         let reader = thread::spawn(move || {
+            let output_read = OwnedHandle::new(output_read.handle());
             let mut buffer = [0u8; 4096];
             loop {
                 let mut count = 0u32;
                 let ok = unsafe {
                     ReadFile(
-                        output_read,
+                        output_read.get(),
                         buffer.as_mut_ptr(),
                         buffer.len() as u32,
                         &mut count,
@@ -238,18 +363,17 @@ impl PtySession {
                     break;
                 }
                 if let Ok(mut guard) = thread_output.lock() {
-                    guard.extend_from_slice(&buffer[..count as usize]);
+                    let remaining = MAX_CAPTURE_BYTES.saturating_sub(guard.len());
+                    let take = remaining.min(count as usize);
+                    guard.extend_from_slice(&buffer[..take]);
                 }
-            }
-            unsafe {
-                CloseHandle(output_read);
             }
         });
 
         Self {
             hpc,
             input_write,
-            process: process_info.hProcess,
+            process,
             output,
             reader: Some(reader),
             position: 0,
@@ -267,7 +391,7 @@ impl PtySession {
             let mut written = 0u32;
             let ok = unsafe {
                 WriteFile(
-                    self.input_write,
+                    self.input_write.get(),
                     bytes[offset..].as_ptr(),
                     (bytes.len() - offset) as u32,
                     &mut written,
@@ -275,6 +399,7 @@ impl PtySession {
                 )
             };
             assert_ne!(ok, 0, "{}: WriteFile failed", self.label);
+            assert_ne!(written, 0, "{}: WriteFile made no progress", self.label);
             offset += written as usize;
         }
     }
@@ -310,11 +435,12 @@ impl PtySession {
     }
 
     fn wait_exit(&mut self, timeout: Duration) -> i32 {
-        let wait = unsafe { WaitForSingleObject(self.process, timeout.as_millis() as u32) };
+        let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+        let wait = unsafe { WaitForSingleObject(self.process.get(), timeout_ms) };
         if wait == WAIT_TIMEOUT {
             unsafe {
-                TerminateProcess(self.process, 1);
-                WaitForSingleObject(self.process, 5_000);
+                TerminateProcess(self.process.get(), 1);
+                WaitForSingleObject(self.process.get(), 5_000);
             }
             panic!(
                 "{}: child did not exit\n{}",
@@ -325,7 +451,7 @@ impl PtySession {
         assert_eq!(wait, WAIT_OBJECT_0);
         let mut code = 0u32;
         unsafe {
-            assert_ne!(GetExitCodeProcess(self.process, &mut code), 0);
+            assert_ne!(GetExitCodeProcess(self.process.get(), &mut code), 0);
         }
         code as i32
     }
@@ -335,7 +461,7 @@ impl PtySession {
             X: columns as i16,
             Y: rows as i16,
         };
-        let hr = unsafe { ResizePseudoConsole(self.hpc, size) };
+        let hr = unsafe { ResizePseudoConsole(self.hpc.get(), size) };
         assert!(hr >= 0, "ResizePseudoConsole failed: {hr:#x}");
     }
 
@@ -346,17 +472,10 @@ impl PtySession {
 
 impl Drop for PtySession {
     fn drop(&mut self) {
-        if unsafe { WaitForSingleObject(self.process, 0) } == WAIT_TIMEOUT {
+        if unsafe { WaitForSingleObject(self.process.get(), 0) } == WAIT_TIMEOUT {
             unsafe {
-                TerminateProcess(self.process, 1);
-                WaitForSingleObject(self.process, 5_000);
-            }
-        }
-        unsafe {
-            ClosePseudoConsole(self.hpc);
-            CloseHandle(self.input_write);
-            if self.process != INVALID_HANDLE_VALUE && !self.process.is_null() {
-                CloseHandle(self.process);
+                TerminateProcess(self.process.get(), 1);
+                WaitForSingleObject(self.process.get(), 5_000);
             }
         }
         if let Some(reader) = self.reader.take() {

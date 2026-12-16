@@ -679,6 +679,58 @@ fn repl_argv_and_reserved_script_paths() {
 }
 
 #[test]
+fn proxy_display_and_guest_formatting_hooks_do_not_execute() {
+    let dir = project();
+    let output = run_repl(
+        &dir,
+        &[],
+        "\
+globalThis.hits = 0;
+const handler = { ownKeys(t) { globalThis.hits++; return Reflect.ownKeys(t); }, get(t, k) { globalThis.hits++; return Reflect.get(t, k); }, getOwnPropertyDescriptor(t, k) { globalThis.hits++; return Reflect.getOwnPropertyDescriptor(t, k); }, getPrototypeOf(t) { globalThis.hits++; return null; }, has(t, k) { globalThis.hits++; return false; } };
+new Proxy({ x: 1 }, handler)
+hits
+const rev = Proxy.revocable({ y: 2 }, handler); rev.revoke(); rev.proxy
+hits
+new Proxy(function () {}, handler)
+hits
+const custom = { visible: 1, get secret() { globalThis.hits++; return 2; } };
+custom[Symbol.for(\"nodejs.util.inspect.custom\")] = () => { globalThis.hits++; return \"CUSTOM_INSPECT\"; };
+custom.toString = () => { globalThis.hits++; return \"CUSTOM_TOSTRING\"; };
+custom
+hits
+.exit
+",
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", err(&output));
+    let stdout = out(&output);
+    assert!(!stdout.contains("CUSTOM_INSPECT"), "{stdout}");
+    assert!(!stdout.contains("CUSTOM_TOSTRING"), "{stdout}");
+    assert_eq!(stdout.matches("[Proxy]").count(), 3, "{stdout}");
+    assert_eq!(
+        stdout.lines().filter(|line| *line == "0").count(),
+        5,
+        "{stdout}"
+    );
+    assert!(stdout.contains("visible"), "{stdout}");
+    assert!(stdout.contains("[Getter]"), "{stdout}");
+    assert_eq!(err(&output), "");
+}
+
+#[test]
+fn diagnostics_escape_control_and_bidi_characters() {
+    let dir = project();
+    let output = run_repl(
+        &dir,
+        &[],
+        ".load \"missing\u{1b}[31mname.vts\"\n.exit\n",
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", err(&output));
+    let stderr = err(&output);
+    assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+    assert!(stderr.contains("\\x1b"), "{stderr:?}");
+}
+
+#[test]
 fn help_page_has_no_side_effects_and_lists_shell_flags() {
     let dir = project();
     let mut command = base_command(&dir);

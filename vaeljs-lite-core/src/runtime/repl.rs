@@ -14,7 +14,7 @@ use rquickjs::{Array, Ctx, Function, Object, Persistent, Promise, String as JsSt
 use vaeljs_module_policy::repl::{
     CompletionKind, CompletionQuery, Diagnostic, InterruptHandle, Origin, Palette, PreparedTurn,
     Probe, REPL_ERROR, REPL_SESSION_LIMIT, REPL_SYNTAX, Session, SessionMetadata, StyleRole,
-    TurnDisposition, TurnOptions, TurnOutcome, TurnPlanner,
+    TurnDisposition, TurnOptions, TurnOutcome, TurnPlanner, validate_completion_result,
 };
 
 use super::{DriveStep, Error, LifecycleState, Runtime, defer_namespace, step_drive_promise};
@@ -192,7 +192,7 @@ impl ReplSession {
 
     /// Returns getter-free completion candidates for a lexical query.
     pub fn complete(&self, query: &CompletionQuery) -> Result<Vec<String>, Error> {
-        if self.reset_required.is_some() {
+        if self.reset_required.is_some() || !query.is_within_limits() {
             return Ok(Vec::new());
         }
         let Some(complete_root) = &self.roots.complete else {
@@ -217,13 +217,19 @@ impl ReplSession {
                 let Some(array) = value.into_array() else {
                     return Ok(Vec::new());
                 };
-                let mut out = Vec::new();
+                let mut raw = Vec::new();
                 for index in 0..array.len().min(128) {
-                    if let Ok(item) = array.get::<String>(index) {
-                        out.push(item);
+                    let Ok(item) = array.get::<Value>(index) else {
+                        continue;
+                    };
+                    if !item.is_string() {
+                        continue;
+                    }
+                    if let Ok(text) = JsString::from_value(item).and_then(|text| text.to_string()) {
+                        raw.push(text);
                     }
                 }
-                Ok(out)
+                Ok(validate_completion_result(query, raw))
             });
         match result {
             Ok(values) => Ok(values),
@@ -523,6 +529,7 @@ impl ReplSession {
                     };
                     let function = function_root.clone().restore(&ctx)?;
                     let names = Array::new(ctx.clone())?;
+                    crate::native::set_null_proto(&ctx, names.as_object())?;
                     for (index, name) in expected_names.iter().enumerate() {
                         names.set(index, name.as_str())?;
                     }
@@ -536,10 +543,18 @@ impl ReplSession {
                 } else {
                     return Err(rquickjs::Error::Unknown);
                 };
-                let kind: String = record.get("kind")?;
-                let text: String = record.get("text")?;
-                let role: String = record.get("role").unwrap_or_default();
-                let message: Option<String> = record.get("message").ok();
+                let read_bounded = |name: &str| -> Option<String> {
+                    let value: Value = record.get(name).ok()?;
+                    if !value.is_string() {
+                        return None;
+                    }
+                    let text = JsString::from_value(value).ok()?.to_string().ok()?;
+                    (text.len() <= 256 * 1024).then_some(text)
+                };
+                let kind = read_bounded("kind").ok_or(rquickjs::Error::Unknown)?;
+                let text = read_bounded("text").unwrap_or_default();
+                let role = read_bounded("role").unwrap_or_default();
+                let message = read_bounded("message");
                 Ok(Committed {
                     kind,
                     text,
@@ -1065,6 +1080,125 @@ mod tests {
             .complete(&parse_completion_context("conso", 5).unwrap())
             .unwrap();
         assert!(name.iter().any(|n| n == "console"), "{name:?}");
+    }
+
+    #[test]
+    fn completion_formatting_bounds_and_poisoned_prototypes() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let mut session = Runtime::new().unwrap().into_repl().unwrap();
+        let _ = value_text(
+            &mut session,
+            base,
+            "globalThis.__arrayHits = 0; Object.defineProperty(Array.prototype, \"0\", { set(v) { globalThis.__arrayHits++; }, configurable: true });",
+        );
+        let _ = value_text(
+            &mut session,
+            base,
+            "globalThis.__arrayHits = 0; const plain = { visible: 1, hidden: 2 };",
+        );
+        let names = session
+            .complete(&parse_completion_context("plain.", 6).unwrap())
+            .unwrap();
+        assert!(names.contains(&"visible".to_string()), "{names:?}");
+        assert_eq!(
+            value_text(&mut session, base, "globalThis.__arrayHits"),
+            "0"
+        );
+        assert_eq!(
+            session
+                .complete(&parse_completion_context(".he", 3).unwrap())
+                .unwrap(),
+            vec!["help".to_string()]
+        );
+        assert_eq!(
+            value_text(&mut session, base, "globalThis.__arrayHits"),
+            "0"
+        );
+
+        let _ = value_text(
+            &mut session,
+            base,
+            "globalThis.__trapHits = 0; const handler = { ownKeys(t) { globalThis.__trapHits++; return Reflect.ownKeys(t); }, get(t, k) { globalThis.__trapHits++; return Reflect.get(t, k); }, getOwnPropertyDescriptor(t, k) { globalThis.__trapHits++; return Reflect.getOwnPropertyDescriptor(t, k); }, getPrototypeOf(t) { globalThis.__trapHits++; return null; }, has(t, k) { globalThis.__trapHits++; return false; } };",
+        );
+        let _ = value_text(&mut session, base, "globalThis.__trapHits = 0;");
+        assert_eq!(
+            value_text(&mut session, base, "new Proxy({ x: 1 }, handler)"),
+            "[Proxy]"
+        );
+        assert_eq!(
+            value_text(&mut session, base, "new Proxy(function () {}, handler)"),
+            "[Proxy]"
+        );
+        let _ = value_text(
+            &mut session,
+            base,
+            "const revoked = Proxy.revocable({ y: 2 }, handler); revoked.revoke();",
+        );
+        assert_eq!(value_text(&mut session, base, "revoked.proxy"), "[Proxy]");
+        assert_eq!(value_text(&mut session, base, "globalThis.__trapHits"), "0");
+
+        let _ = value_text(
+            &mut session,
+            base,
+            "globalThis.__formatHits = 0; const custom = { visible: 1, get secret() { globalThis.__formatHits++; return 2; } }; custom[Symbol.for(\"nodejs.util.inspect.custom\")] = () => { globalThis.__formatHits++; return \"CUSTOM\"; }; custom.toString = () => { globalThis.__formatHits++; return \"TOSTRING\"; };",
+        );
+        let custom = value_text(&mut session, base, "custom");
+        assert!(custom.contains("visible"), "{custom}");
+        assert!(!custom.contains("CUSTOM"), "{custom}");
+        assert!(!custom.contains("TOSTRING"), "{custom}");
+        assert_eq!(
+            value_text(&mut session, base, "globalThis.__formatHits"),
+            "0"
+        );
+
+        let big = value_text(
+            &mut session,
+            base,
+            "const big = {}; for (let i = 0; i < 300; i++) big[\"k\" + i] = i; big",
+        );
+        assert!(big.len() <= 64 * 1024, "len={}", big.len());
+
+        let huge_query = CompletionQuery {
+            range: vaeljs_module_policy::repl::CompletionRange { start: 0, end: 0 },
+            prefix: "x".repeat(1024),
+            kind: CompletionKind::Name,
+        };
+        assert!(session.complete(&huge_query).unwrap().is_empty());
+    }
+
+    #[test]
+    fn callable_then_export_cannot_spoof_import_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        std::fs::write(
+            base.join("then.mjs"),
+            "export function then(resolve, reject) { globalThis.__thenCalls++; resolve({ get x() { globalThis.__thenGetter++; return 1; } }); }\nexport const x = 1;\n",
+        )
+        .unwrap();
+        let mut session = Runtime::new().unwrap().into_repl().unwrap();
+        let _ = value_text(
+            &mut session,
+            base,
+            "globalThis.__thenCalls = 0; globalThis.__thenGetter = 0;",
+        );
+        let outcome = eval(&mut session, base, "import { x } from \"./then.mjs\"");
+        assert!(
+            matches!(outcome.disposition, TurnDisposition::Thrown(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            value_text(&mut session, base, "globalThis.__thenGetter"),
+            "0"
+        );
+        let names = session
+            .complete(&parse_completion_context("x.", 2).unwrap())
+            .unwrap();
+        assert!(names.is_empty(), "{names:?}");
+        assert_eq!(
+            value_text(&mut session, base, "globalThis.__thenGetter"),
+            "0"
+        );
     }
 
     #[test]

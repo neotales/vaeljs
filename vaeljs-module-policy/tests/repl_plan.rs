@@ -1,8 +1,8 @@
 #![cfg(feature = "repl")]
 
 use vaeljs_module_policy::repl::{
-    Origin, Probe, REPL_DUPLICATE_BINDING, REPL_STALE_PLAN, REPL_UNSUPPORTED, SyntaxMode,
-    TurnPlanner,
+    Origin, Probe, REPL_DUPLICATE_BINDING, REPL_SESSION_LIMIT, REPL_STALE_PLAN, REPL_UNSUPPORTED,
+    SyntaxMode, TurnPlanner,
 };
 
 fn origin() -> Origin {
@@ -345,4 +345,68 @@ fn deletion_or_clear_of_bindings_requires_new_generation() {
         second.prepare("const x = 1", origin()),
         Probe::Ready(_)
     ));
+}
+
+#[test]
+fn planners_reject_plans_from_another_planner_instance() {
+    let mut first = TurnPlanner::new(1);
+    let mut second = TurnPlanner::new(1);
+    let Probe::Ready(first_plan) = first.prepare("1", origin()) else {
+        panic!("expected first plan");
+    };
+    let Probe::Ready(second_plan) = second.prepare("2", origin()) else {
+        panic!("expected second plan");
+    };
+    // Both planners are at the same generation/revision/turn position, but a
+    // plan issued by one must never be accepted by the other.
+    assert_eq!(
+        first.accept(&second_plan).unwrap_err().code,
+        REPL_STALE_PLAN
+    );
+    first.accept(&first_plan).expect("own plan is accepted");
+}
+
+#[test]
+fn leading_boms_are_normalized_before_ast_spans() {
+    let mut planner = TurnPlanner::new(1);
+    let js_origin = Origin::new(
+        "/tmp/repl-plan/file.mjs",
+        SyntaxMode::JavaScript,
+        "/tmp/repl-plan",
+    );
+    let source = "\u{feff}\u{feff}\u{feff}const café = 1; /* ☕ */ café";
+    let Probe::Ready(turn) = planner.prepare(source, js_origin) else {
+        panic!("expected ready BOM source");
+    };
+    let generated = turn.generated_source();
+    assert!(generated.contains("\"café\""), "{generated}");
+    assert!(generated.contains("/* ☕ */"), "{generated}");
+    assert!(!generated.starts_with('\u{feff}'), "{generated}");
+}
+
+#[test]
+fn oversized_import_expansion_fails_with_session_limit() {
+    let mut planner = TurnPlanner::new(1);
+    let export_name = "a".repeat(120_000);
+    let mut source = format!("import {{ \"{export_name}\" as x }} from \"./m.mjs\";\n");
+    for _ in 0..32 {
+        source.push_str("x;");
+    }
+    match planner.prepare(&source, origin()) {
+        Probe::Invalid(diag) => assert_eq!(diag.code, REPL_SESSION_LIMIT),
+        other => panic!("expected session limit, got {other:?}"),
+    }
+}
+
+#[test]
+fn direct_eval_is_rejected_before_execution() {
+    for source in ["eval(\"1\")", "(eval)(\"1\")", "eval?.(\"1\")"] {
+        let mut planner = TurnPlanner::new(1);
+        match planner.prepare(source, origin()) {
+            Probe::Invalid(diag) => {
+                assert_eq!(diag.code, REPL_UNSUPPORTED, "{source}: {diag:?}");
+            }
+            other => panic!("expected invalid for {source:?}, got {other:?}"),
+        }
+    }
 }

@@ -131,14 +131,22 @@ pub(crate) fn run(
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
         Err(error) => {
-            eprintln!("{prog_name}: cannot determine working directory: {error}");
+            eprintln!(
+                "{prog_name}: {}",
+                vaeljs_std::repl::sanitize_terminal_text(&format!(
+                    "cannot determine working directory: {error}"
+                ))
+            );
             return ExitCode::from(super::EXIT_STARTUP_FAILURE);
         }
     };
     let loaded = match super::load_config(config) {
         Ok(loaded) => loaded,
         Err(message) => {
-            eprintln!("{prog_name}: {message}");
+            eprintln!(
+                "{prog_name}: {}",
+                vaeljs_std::repl::sanitize_terminal_text(&message)
+            );
             return ExitCode::from(super::EXIT_STARTUP_FAILURE);
         }
     };
@@ -197,7 +205,10 @@ pub(crate) fn run(
             super::startup_failure(prog_name, &message)
         }
         Err(vaeljs_std::repl::RunError::Fatal(message)) => {
-            eprintln!("{prog_name}: {message}");
+            eprintln!(
+                "{prog_name}: {}",
+                vaeljs_std::repl::sanitize_terminal_text(&message)
+            );
             ExitCode::from(super::EXIT_RUNTIME_FAILURE)
         }
     }
