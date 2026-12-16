@@ -121,6 +121,8 @@ mod web_platform;
 mod archive;
 #[cfg(feature = "vael-chars")]
 mod chars;
+#[cfg(feature = "vael-config")]
+mod config;
 #[cfg(feature = "vael-crypto")]
 mod crypto;
 #[cfg(all(feature = "vael-db", not(target_arch = "wasm32")))]

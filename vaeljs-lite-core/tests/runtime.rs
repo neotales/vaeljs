@@ -138,6 +138,10 @@ fn expected_list() -> (String, usize) {
         entries.push(r#""vael:db""#);
         entries.push(r#""vael:db/migrate""#);
     }
+    if cfg!(feature = "vael-config") {
+        entries.push(r#""vael:config""#);
+        entries.push(r#""vael:config/keepass""#);
+    }
     if cfg!(feature = "vael-dotenv") {
         entries.push(r#""vael:dotenv""#);
     }
@@ -2556,6 +2560,10 @@ fn lazy_native_capability_tables_ignore_object_prototype_setters() {
     if cfg!(feature = "vael-db") {
         specs.push("vael:db");
         specs.push("vael:db/migrate");
+    }
+    if cfg!(feature = "vael-config") {
+        specs.push("vael:config");
+        specs.push("vael:config/keepass");
     }
     if cfg!(feature = "vael-dotenv") {
         specs.push("vael:dotenv");

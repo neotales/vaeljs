@@ -19,7 +19,7 @@ name = "vjs-lite"
 path = "src/main.rs"
 
 [features]
-default = ["intl-segmenter", "vael-ansi", "vael-archive", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-exec", "vael-fetch", "vael-s3", "vael-fmt", "vael-freebsd", "vael-html", "vael-keepass", "vael-linux", "vael-os-facades", "vael-stdio", "vael-template", "vael-unix", "vael-win32", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "remote", "npm"]
+default = ["intl-segmenter", "vael-ansi", "vael-archive", "vael-config", "config-env", "config-dotenv", "config-json", "config-jsonc", "config-toml", "config-yaml", "config-keepass", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-exec", "vael-fetch", "vael-s3", "vael-fmt", "vael-freebsd", "vael-html", "vael-keepass", "vael-linux", "vael-os-facades", "vael-stdio", "vael-template", "vael-unix", "vael-win32", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "remote", "npm"]
 # Enables pure-Rust `Intl.Segmenter` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 intl-segmenter = ["vaeljs-lite-core/intl-segmenter"]
 # Enables `vael:ansi` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
@@ -30,6 +30,17 @@ vael-archive = ["vaeljs-lite-core/vael-archive"]
 vael-darwin-plist = ["vaeljs-lite-core/vael-darwin-plist"]
 # Enables all 3 `vael:darwin/*` modules in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 vael-darwin = ["vaeljs-lite-core/vael-darwin"]
+# Enables `vael:config` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
+# Embedders can toggle `config-toml` / `config-yaml` / other providers
+# individually (e.g. aligning with whether `vael:toml` / `vael:yaml` are embedded).
+vael-config = ["vaeljs-lite-core/vael-config"]
+config-env = ["vael-config", "vaeljs-lite-core/config-env"]
+config-dotenv = ["vael-config", "vaeljs-lite-core/config-dotenv"]
+config-json = ["vael-config", "vaeljs-lite-core/config-json"]
+config-jsonc = ["vael-config", "vaeljs-lite-core/config-jsonc"]
+config-toml = ["vael-config", "vaeljs-lite-core/config-toml"]
+config-yaml = ["vael-config", "vaeljs-lite-core/config-yaml"]
+config-keepass = ["vael-config", "vaeljs-lite-core/config-keepass"]
 # Enables `vael:dotenv` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.
 vael-dotenv = ["vaeljs-lite-core/vael-dotenv"]
 # Enables `vael:env` in `vaeljs-lite-core`. Opt-outable with `--no-default-features`.

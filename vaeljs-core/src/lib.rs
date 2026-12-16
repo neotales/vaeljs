@@ -408,6 +408,8 @@ mod assert;
 mod builtins;
 #[cfg(feature = "vael-chars")]
 mod chars;
+#[cfg(feature = "vael-config")]
+mod config;
 mod cron;
 mod crypto;
 mod crypto_blake;

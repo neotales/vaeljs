@@ -10,6 +10,9 @@ mod artifact_scan;
 #[cfg(feature = "vael-chars")]
 #[path = "core_suite/chars_shared.rs"]
 mod chars_shared;
+#[cfg(feature = "vael-config")]
+#[path = "core_suite/config.rs"]
+mod config;
 #[path = "core_suite/cron.rs"]
 mod cron;
 #[path = "core_suite/crypto.rs"]

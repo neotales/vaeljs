@@ -155,6 +155,16 @@ fn expected_list() -> String {
         entries.push(r#""vael:db""#);
         entries.push(r#""vael:db/migrate""#);
     }
+    if cfg!(feature = "vael-config") {
+        entries.push(r#""vael:config""#);
+    }
+    if cfg!(all(
+        feature = "vael-config",
+        feature = "config-keepass",
+        not(target_arch = "wasm32")
+    )) {
+        entries.push(r#""vael:config/keepass""#);
+    }
     if cfg!(feature = "vael-dotenv") {
         entries.push(r#""vael:dotenv""#);
     }

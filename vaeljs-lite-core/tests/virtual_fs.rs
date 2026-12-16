@@ -1301,3 +1301,62 @@ if (bytes.default[0] !== 0 || bytes.default[1] !== 255) throw new Error("bytes h
         .run_virtual_file("/main.js")
         .expect("virtual-fs hijack resistance");
 }
+
+#[cfg(all(
+    feature = "virtual-fs",
+    feature = "vael-config",
+    feature = "config-json",
+    feature = "config-env",
+    feature = "config-dotenv"
+))]
+#[test]
+fn virtual_fs_config_reads_only_virtual_files_and_env() {
+    let host_dir = std::env::temp_dir().join(format!(
+        "vael-lite-config-host-escape-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&host_dir).expect("host dir");
+    let host_file = host_dir.join("app.json");
+    std::fs::write(&host_file, r#"{"from":"host"}"#).expect("host file");
+    let host_path = host_file.display().to_string().replace('\\', "\\\\");
+    let mut files = std::collections::BTreeMap::new();
+    files.insert(
+        "/cfg/app.json".to_string(),
+        br#"{"from":"vfs","n":7}"#.to_vec(),
+    );
+    files.insert(
+        "/cfg/app.env".to_string(),
+        b"NAME=vfs\nDERIVED=${NAME}-x\n".to_vec(),
+    );
+    let source = format!(
+        r##"
+import {{ loadConfig, loadConfigSync, jsonSource, dotenvSource, envSource }} from "vael:config";
+function check(ok, message) {{ if (!ok) throw new Error(message); }}
+const cfg = loadConfigSync({{ sources: [
+  jsonSource({{ name: "json", path: "/cfg/app.json" }}),
+  dotenvSource({{ name: "dotenv", path: "/cfg/app.env" }}),
+] }});
+check(cfg.getString("from") === "vfs", "virtual json not read: " + cfg.get("from"));
+check(cfg.getNumber("n") === 7, "virtual json number");
+check(cfg.getString("NAME") === "vfs", "virtual dotenv not read");
+check(cfg.getString("DERIVED") === "vfs-x", "dotenv interpolation against file scope");
+// Host escape: a real host file must be invisible in virtual-fs mode.
+let code;
+try {{ loadConfigSync({{ sources: [jsonSource({{ name: "host", path: "{host_path}" }})] }}); }} catch (e) {{ code = e.code; }}
+check(code === "VAEL_CONFIG_NOT_FOUND", "host file leaked into virtual-fs config: " + code);
+// Environment isolation: the virtual-fs runtime env store starts empty;
+// PATH exists in the host process but must never fall back to it.
+const envCfg = loadConfigSync({{ sources: [envSource({{ name: "env" }})] }});
+check(envCfg.has("PATH") === false, "host PATH leaked into isolated config env");
+// Async loading dispatches the captured VFS snapshot off-thread (no
+// synchronous JS-thread fallback, no hang).
+const asyncCfg = await loadConfig({{ sources: [jsonSource({{ name: "asyncjson", path: "/cfg/app.json" }})] }});
+check(asyncCfg.getString("from") === "vfs", "async virtual json not read");
+"##
+    );
+    let result = Runtime::with_options(RuntimeOptions::new().with_virtual_fs(files))
+        .expect("runtime")
+        .run_source("/config.js", &source);
+    let _ = std::fs::remove_dir_all(&host_dir);
+    result.expect("virtual-fs config isolation");
+}

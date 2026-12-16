@@ -522,6 +522,37 @@ impl WorkerEnvStore {
         }
     }
 
+    /// Full snapshot of the store, for consumers (e.g. `vael:config`)
+    /// that need the isolated environment as owned pairs.
+    #[cfg_attr(
+        not(any(
+            feature = "vael-config",
+            all(feature = "vael-env", feature = "node-compat")
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn entries_snapshot(&self) -> Vec<(String, String)> {
+        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        #[cfg(feature = "vael-env")]
+        {
+            let mut out: Vec<(String, String)> = guard
+                .memory
+                .entries()
+                .iter()
+                .chain(guard.extra.iter())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            out.sort();
+            out
+        }
+        #[cfg(not(feature = "vael-env"))]
+        {
+            let mut out: Vec<(String, String)> = guard.vars.iter().cloned().collect();
+            out.sort();
+            out
+        }
+    }
+
     #[cfg(feature = "node-compat")]
     pub(crate) fn process_entries(&self) -> Vec<(String, String)> {
         let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
@@ -2040,6 +2071,8 @@ impl Runtime {
         extensions.push(vaeljs_db_migrate::init());
         #[cfg(feature = "vael-dotenv")]
         extensions.push(crate::dotenv::vaeljs_dotenv::init());
+        #[cfg(feature = "vael-config")]
+        extensions.push(crate::config::vaeljs_config::init());
         #[cfg(feature = "vael-env")]
         extensions.push(crate::env::vaeljs_env::init());
         #[cfg(any(feature = "vael-ansi", feature = "vael-fmt"))]

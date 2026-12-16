@@ -95,6 +95,9 @@ pub mod http;
 #[forbid(unsafe_code)]
 pub mod keepass;
 
+#[cfg(feature = "config")]
+pub mod config;
+
 #[cfg(feature = "linux")]
 pub mod linux;
 

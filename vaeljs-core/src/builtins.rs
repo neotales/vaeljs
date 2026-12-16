@@ -217,6 +217,9 @@ const ENV_REGISTRY_TOKEN: &str = "// __VAEL_ENV_REGISTRY_ENTRY__";
 #[cfg(feature = "vael-env")]
 const ENV_IMPL_SOURCE: &str = concat!("(\n", include_str!("builtins/env.js"), "\n)");
 
+/// The marker replaced with the `config` registry entries.
+const CONFIG_REGISTRY_TOKEN: &str = "// __VAEL_CONFIG_REGISTRY_ENTRIES__";
+
 /// The marker replaced with the `dotenv` registry entry.
 const DOTENV_REGISTRY_TOKEN: &str = "// __VAEL_DOTENV_REGISTRY_ENTRY__";
 
@@ -461,6 +464,24 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         "env" => Some(cached_lazy_vael!(format!(
             "return makeBag({{ __proto__: null, \"vael:env\": (\n{ENV_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops }})) }});"
         ))),
+        #[cfg(feature = "vael-config")]
+        "config" => Some(cached_lazy_vael!({
+            // Both facades are created in this one factory so they can
+            // share a private credential WeakMap through the bootstrap
+            // bridge closure — never a public realm-global registry.
+            let kp = if cfg!(all(feature = "config-keepass", not(target_arch = "wasm32"))) {
+                format!(
+                    ", \"vael:config/keepass\": ((\n{}\n))(makeBag({{ __proto__: null, objectFreeze: freeze, objectDefineProperty: defineProperty, objectCreate: Object.create, WeakMap, weakMapGet, weakMapSet, weakMapHas, weakMapDelete, isProxy: ops.op_vael_config_is_proxy, keepassCreds }}))",
+                    vaeljs_std::config::JS_KEEPASS_FACADE
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "const keepassCreds = new WeakMap();\nreturn makeBag({{ __proto__: null, \"vael:config\": ((\n{}\n))(makeBag({{ __proto__: null, loadNative: ops.op_vael_config_load, loadNativeAsync: ops.op_vael_config_load_async, isProxy: ops.op_vael_config_is_proxy, enabledProviders: ops.op_vael_config_providers(), jsonParse: JSON.parse, jsonStringify: JSON.stringify, objectFreeze: freeze, objectDefineProperty: defineProperty, objectCreate: Object.create, WeakMap, weakMapGet, weakMapSet, weakMapHas, weakMapDelete, Promise, keepassCreds }})){kp} }});",
+                vaeljs_std::config::JS_FACADE
+            )
+        })),
         #[cfg(feature = "vael-dotenv")]
         "dotenv" => Some(cached_lazy_vael!(format!(
             "return makeBag({{ __proto__: null, \"vael:dotenv\": (\n{DOTENV_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, env: {} }})) }});",
@@ -603,6 +624,15 @@ fn build_lazy_factories_init() -> String {
     }
     if cfg!(feature = "vael-dotenv") {
         out.push_str("        registerLazy(\"dotenv\", [\"vael:dotenv\"]);\n");
+    }
+    if cfg!(feature = "vael-config") {
+        if cfg!(all(feature = "config-keepass", not(target_arch = "wasm32"))) {
+            out.push_str(
+                "        registerLazy(\"config\", [\"vael:config\", \"vael:config/keepass\"]);\n",
+            );
+        } else {
+            out.push_str("        registerLazy(\"config\", [\"vael:config\"]);\n");
+        }
     }
     if cfg!(feature = "vael-exec") {
         out.push_str("        registerLazy(\"exec\", [\"vael:exec\"]);\n");
@@ -764,6 +794,11 @@ fn substitute_vael_token(token: &str) -> Option<Cow<'static, str>> {
         })),
         ENV_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-env") {
             "[\"vael:env\", null],"
+        } else {
+            ""
+        })),
+        CONFIG_REGISTRY_TOKEN => Some(Cow::Borrowed(if cfg!(feature = "vael-config") {
+            "[\"vael:config\", null],\n        [\"vael:config/keepass\", null],"
         } else {
             ""
         })),
@@ -1155,6 +1190,27 @@ pub(crate) const DOTENV_SPECIFIER: &str = vaeljs_std::dotenv::SPECIFIER;
 /// The ECMAScript module source served for [`DOTENV_SPECIFIER`].
 #[cfg(feature = "vael-dotenv")]
 const DOTENV_MODULE: &str = include_str!("builtins/dotenv.esm.js");
+
+/// The canonical module specifier for the `config` built-in.
+#[cfg(feature = "vael-config")]
+pub(crate) const CONFIG_SPECIFIER: &str = vaeljs_std::config::SPECIFIER;
+/// The ECMAScript module source served for [`CONFIG_SPECIFIER`].
+#[cfg(feature = "vael-config")]
+const CONFIG_MODULE: &str = include_str!("builtins/config.esm.js");
+/// The canonical module specifier for the `config/keepass` built-in.
+#[cfg(all(
+    feature = "vael-config",
+    feature = "config-keepass",
+    not(target_arch = "wasm32")
+))]
+pub(crate) const CONFIG_KEEPASS_SPECIFIER: &str = vaeljs_std::config::KEEPASS_SPECIFIER;
+/// The ECMAScript module source served for [`CONFIG_KEEPASS_SPECIFIER`].
+#[cfg(all(
+    feature = "vael-config",
+    feature = "config-keepass",
+    not(target_arch = "wasm32")
+))]
+const CONFIG_KEEPASS_MODULE: &str = include_str!("builtins/config-keepass.esm.js");
 
 /// The canonical module specifier for the `env` built-in.
 #[cfg(feature = "vael-env")]
@@ -1649,6 +1705,14 @@ const BUILTINS: &[(&str, &str)] = &[
     ("db", DB_SPECIFIER),
     #[cfg(feature = "vael-db")]
     ("db/migrate", DB_MIGRATE_SPECIFIER),
+    #[cfg(feature = "vael-config")]
+    ("config", CONFIG_SPECIFIER),
+    #[cfg(all(
+        feature = "vael-config",
+        feature = "config-keepass",
+        not(target_arch = "wasm32")
+    ))]
+    ("config/keepass", CONFIG_KEEPASS_SPECIFIER),
     #[cfg(feature = "vael-dotenv")]
     ("dotenv", DOTENV_SPECIFIER),
     #[cfg(feature = "vael-env")]
@@ -1816,6 +1880,14 @@ pub(crate) fn source(specifier: &Url) -> Option<&'static str> {
         DB_SPECIFIER => Some(DB_MODULE),
         #[cfg(feature = "vael-db")]
         DB_MIGRATE_SPECIFIER => Some(DB_MIGRATE_MODULE),
+        #[cfg(feature = "vael-config")]
+        CONFIG_SPECIFIER => Some(CONFIG_MODULE),
+        #[cfg(all(
+            feature = "vael-config",
+            feature = "config-keepass",
+            not(target_arch = "wasm32")
+        ))]
+        CONFIG_KEEPASS_SPECIFIER => Some(CONFIG_KEEPASS_MODULE),
         #[cfg(feature = "vael-dotenv")]
         DOTENV_SPECIFIER => Some(DOTENV_MODULE),
         #[cfg(feature = "vael-env")]

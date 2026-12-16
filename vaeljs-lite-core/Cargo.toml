@@ -28,7 +28,7 @@ categories = ["compilers", "web-programming"]
 # what the command advertises. Cargo features are additive and unify across the
 # dependency graph: a feature is present whenever any dependent enables it.
 # Selection is compile-time surface selection, not a sandbox.
-default = ["timers", "intl-segmenter", "vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-concurrency", "vael-console", "vael-crypto", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-fs", "vael-html", "vael-keepass", "vael-linux", "vael-os", "vael-os-facades", "vael-path", "vael-resilience", "vael-results", "vael-s3", "vael-slices", "vael-ssh", "vael-stdio", "vael-strings", "vael-template", "vael-test", "vael-unix", "vael-uuid", "vael-win32", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "typescript", "remote", "npm"]
+default = ["timers", "intl-segmenter", "vael-ansi", "vael-archive", "vael-assert", "vael-chars", "vael-concurrency", "vael-config", "config-env", "config-dotenv", "config-json", "config-jsonc", "config-toml", "config-yaml", "config-keepass", "vael-console", "vael-crypto", "vael-darwin", "vael-darwin-plist", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-fs", "vael-html", "vael-keepass", "vael-linux", "vael-os", "vael-os-facades", "vael-path", "vael-resilience", "vael-results", "vael-s3", "vael-slices", "vael-ssh", "vael-stdio", "vael-strings", "vael-template", "vael-test", "vael-unix", "vael-uuid", "vael-win32", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "typescript", "remote", "npm"]
 # Pure-Rust `Intl.Segmenter` (UAX #29 grapheme/word/sentence boundaries) on
 # `globalThis.Intl`. No ICU/CLDR data and no C dependency; works on `wasm32`.
 # `--no-default-features` leaves `Intl` untouched (QuickJS has no built-in
@@ -47,6 +47,20 @@ vael-ansi = ["vaeljs-builtins/ansi"]
 vael-archive = ["dep:vaeljs-std", "vaeljs-std/archive"]
 # The `vael:keepass` KDBX module backed by `vaeljs-std/keepass`.
 vael-keepass = ["dep:vaeljs-std", "vaeljs-std/keepass", "dep:zeroize"]
+# The `vael:config` layered configuration module backed by `vaeljs-std/config`
+# (zero Tokio). Embedders can toggle `config-toml` / `config-yaml` / other
+# providers individually, e.g. to align with whether `vael:toml` / `vael:yaml`
+# are embedded.
+vael-config = ["dep:vaeljs-std", "vaeljs-std/config"]
+config-env = ["vael-config", "vaeljs-std/config-env"]
+config-dotenv = ["vael-config", "vaeljs-std/config-dotenv"]
+config-json = ["vael-config", "vaeljs-std/config-json"]
+config-jsonc = ["vael-config", "vaeljs-std/config-jsonc"]
+config-toml = ["vael-config", "vaeljs-std/config-toml"]
+config-yaml = ["vael-config", "vaeljs-std/config-yaml"]
+# KeePass configuration source (`vael:config/keepass`); enabled by default
+# alongside `vael-keepass`. Native-only: absent on wasm32 (discarded there).
+config-keepass = ["vael-config", "vaeljs-std/config-keepass"]
 # The shared `assert` module and its Promise observation host hooks. This
 # enables the `vaeljs-builtins` `assert` module.
 vael-assert = ["vaeljs-builtins/assert"]

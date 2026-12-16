@@ -24,7 +24,7 @@ native-addons = ["node-compat", "dep:vaeljs-napi"]
 # under `vael-slices`, so it is not embedded in a disabled binary. Features are
 # additive and unify across the dependency graph; this is surface selection,
 # not a sandbox.
-default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-keepass", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-s3", "vael-slices", "vael-strings", "vael-template", "vael-unix", "vael-win32", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "npm"]
+default = ["vael-ansi", "vael-archive", "vael-chars", "vael-concurrency", "vael-config", "config-env", "config-dotenv", "config-json", "config-jsonc", "config-toml", "config-yaml", "config-keepass", "vael-darwin", "vael-db", "vael-dotenv", "vael-env", "vael-error", "vael-exec", "vael-fetch", "vael-fmt", "vael-freebsd", "vael-html", "vael-http", "vael-keepass", "vael-linux", "vael-os-facades", "vael-resilience", "vael-results", "vael-s3", "vael-slices", "vael-strings", "vael-template", "vael-unix", "vael-win32", "node-compat", "node-ffi", "node-http2", "node-quic", "node-sqlite", "npm"]
 # The shared `vael:ansi` module backed by `vaeljs-builtins/ansi`.
 vael-ansi = ["vaeljs-builtins/ansi"]
 # The `vael:archive` hardened archive module (`tar`, `tar.gz`, `tar.zst`, `zip`)
@@ -32,6 +32,20 @@ vael-ansi = ["vaeljs-builtins/ansi"]
 vael-archive = ["vaeljs-std/archive"]
 # The `vael:keepass` KDBX module backed by `vaeljs-std/keepass`.
 vael-keepass = ["vaeljs-std/keepass"]
+# The `vael:config` layered configuration module backed by `vaeljs-std/config`
+# (in-memory map + custom JS providers always; file/env providers opt-in below).
+# Embedders can toggle `config-toml` / `config-yaml` / other providers
+# individually, e.g. to align with whether `vael:toml` / `vael:yaml` are embedded.
+vael-config = ["vaeljs-std/config", "dep:serde_json"]
+config-env = ["vael-config", "vaeljs-std/config-env"]
+config-dotenv = ["vael-config", "vaeljs-std/config-dotenv"]
+config-json = ["vael-config", "vaeljs-std/config-json"]
+config-jsonc = ["vael-config", "vaeljs-std/config-jsonc"]
+config-toml = ["vael-config", "vaeljs-std/config-toml"]
+config-yaml = ["vael-config", "vaeljs-std/config-yaml"]
+# KeePass configuration source (`vael:config/keepass`); enabled by default
+# alongside `vael-keepass` in the CLI crates.
+config-keepass = ["vael-config", "vaeljs-std/config-keepass"]
 # The native `chars` binding and its canonical V8 registration. This enables
 # the shared `chars` module in `vaeljs-builtins`.
 vael-chars = ["vaeljs-builtins/chars"]

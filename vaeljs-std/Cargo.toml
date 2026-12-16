@@ -100,6 +100,18 @@ s3 = [
 ssh = ["dep:neotales-ssh", "dep:thiserror", "dep:zeroize"]
 # Synchronous KeePass KDBX document core for `vael:keepass`.
 keepass = ["dep:getrandom", "dep:libc", "dep:neotales-keepass", "dep:thiserror", "dep:zeroize"]
+# Layered configuration core for `vael:config` (in-memory map + custom JS
+# providers + snapshot/explain/SecretValue). Provider features below are
+# forwarded individually so embedders can toggle e.g. `config-toml` /
+# `config-yaml` to align with whether `vael:toml` / `vael:yaml` are embedded.
+config = ["dep:neotales-config", "dep:serde", "dep:serde_json"]
+config-env = ["config", "neotales-config/environment"]
+config-dotenv = ["config", "neotales-config/dotenv", "dep:neotales-dotenv", "dep:neotales-env"]
+config-json = ["config", "neotales-config/json"]
+config-jsonc = ["config", "neotales-config/jsonc"]
+config-toml = ["config", "neotales-config/toml", "dep:toml"]
+config-yaml = ["config", "neotales-config/yaml", "dep:saphyr"]
+config-keepass = ["config", "dep:neotales-config-keepass", "dep:neotales-keepass", "dep:zeroize"]
 # Go `text/template` and deterministic Sprig core for `vael:template`.
 template = ["dep:neotales-gotmpl", "dep:neotales-sprig", "dep:serde_json", "dep:thiserror"]
 # Purely additive test-only fault injection hooks inside `crypto` and `ssh` when
@@ -129,7 +141,9 @@ neotales-dotenv = { workspace = true, optional = true }
 neotales-env = { workspace = true, optional = true }
 neotales-gotmpl = { workspace = true, optional = true }
 neotales-sprig = { workspace = true, optional = true }
-neotales-keepass = { workspace = true, optional = true, features = ["otp"] }
+neotales-config = { workspace = true, optional = true }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"], optional = true }
+saphyr = { version = "0.0.12", default-features = false, optional = true }
 neotales-ssh = { workspace = true, optional = true }
 pbkdf2 = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
@@ -144,6 +158,12 @@ url = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
+
+# KeePass vault support is native-only: the KDBX codec stack is not built
+# for wasm32 (where `vael:config/keepass` is not registered at all).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+neotales-keepass = { workspace = true, optional = true, features = ["otp"] }
+neotales-config-keepass = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", optional = true, default-features = false, features = ["alloc", "fs", "process", "std"] }
@@ -274,6 +294,10 @@ required-features = ["keepass"]
 [[test]]
 name = "s3"
 required-features = ["s3"]
+
+[[test]]
+name = "config"
+required-features = ["config"]
 
 [[test]]
 name = "ssh"
