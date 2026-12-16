@@ -117,6 +117,16 @@ pub(super) struct VaelState {
     /// The frozen public `vael:metrics` object, when selected.
     #[cfg(feature = "vael-metrics")]
     pub(super) telemetry_metrics: RefCell<Option<Persistent<Object<'static>>>>,
+    /// Private bootstrap slot shared by `vael:fetch` and telemetry for
+    /// auto-instrumentation; created once per context from Rust and handed
+    /// to both factories as a host-only value (never a guest global).
+    #[cfg(any(
+        feature = "vael-fetch",
+        feature = "vael-log",
+        feature = "vael-metrics",
+        feature = "vael-trace"
+    ))]
+    pub(super) telemetry_fetch_slot: RefCell<Option<Persistent<Object<'static>>>>,
     /// The live `globalThis.console` object captured at installation time, when
     /// `vael-console` is selected.
     #[cfg(feature = "vael-console")]
@@ -601,6 +611,9 @@ pub(super) fn install<'js>(
                     objectCreate: Object.create,
                     objectDefineProperty: Object.defineProperty,
                     objectFreeze: Object.freeze,
+                    objectKeys: Object.keys,
+                    objectGetOwnPropertyDescriptor: Object.getOwnPropertyDescriptor,
+                    arrayIsArray: Array.isArray,
                     hasOwn: bind(Object.prototype.hasOwnProperty),
                     jsonParse: JSON.parse,
                     jsonStringify: JSON.stringify,
@@ -824,6 +837,13 @@ pub(super) fn install<'js>(
         telemetry_trace: RefCell::new(None),
         #[cfg(feature = "vael-metrics")]
         telemetry_metrics: RefCell::new(None),
+        #[cfg(any(
+            feature = "vael-fetch",
+            feature = "vael-log",
+            feature = "vael-metrics",
+            feature = "vael-trace"
+        ))]
+        telemetry_fetch_slot: RefCell::new(None),
         #[cfg(feature = "vael-console")]
         console: console.map(|console| Persistent::save(ctx, console)),
         #[cfg(feature = "vael-crypto")]
@@ -2143,6 +2163,18 @@ fn build_telemetry<'js>(
             )?,
         )?;
     }
+    #[cfg(any(
+        feature = "vael-fetch",
+        feature = "vael-log",
+        feature = "vael-metrics",
+        feature = "vael-trace"
+    ))]
+    crate::native::define_own_prop(
+        ctx,
+        &host,
+        "fetchInstrumentation",
+        fetch_instrumentation_slot(ctx)?.into_value(),
+    )?;
     #[cfg(feature = "node-compat")]
     crate::native::define_own_prop(
         ctx,
@@ -2161,6 +2193,25 @@ fn build_telemetry<'js>(
     let trace = bundle.get::<_, Option<Object<'js>>>("trace")?;
     let metrics = bundle.get::<_, Option<Object<'js>>>("metrics")?;
     Ok((log, trace, metrics))
+}
+
+#[cfg(any(
+    feature = "vael-fetch",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+pub(super) fn fetch_instrumentation_slot<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
+    let state = ctx
+        .userdata::<VaelState>()
+        .ok_or(rquickjs::Error::Unknown)?;
+    if let Some(existing) = state.telemetry_fetch_slot.borrow().as_ref() {
+        return existing.clone().restore(ctx);
+    }
+    let slot = crate::native::new_null_proto_object(ctx)?;
+    crate::native::define_own_prop(ctx, &slot, "handler", Value::new_null(ctx.clone()))?;
+    *state.telemetry_fetch_slot.borrow_mut() = Some(Persistent::save(ctx, slot.clone()));
+    Ok(slot)
 }
 
 #[cfg(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace"))]

@@ -387,7 +387,7 @@ fn wrap_lazy_vael_factory(body: &str) -> &'static str {
         os, mapGet, mapSet, mapDelete,
         weakMapGet, weakMapSet, weakMapHas, weakMapDelete,
         weakSetAdd, weakSetHas, weakSetDelete,
-        promiseThen, unwrapUnit, engine, getBuiltIn, getVaelChars,
+        promiseThen, unwrapUnit, engine, getBuiltIn, getVaelChars, fetchInstrumentation,
         WeakMap, Map, Set, Promise, Error, TypeError, RangeError, Uint8Array,
         Array, Object, Math, JSON, Symbol, Reflect, FinalizationRegistry, Number, String,
     }} = v;
@@ -482,7 +482,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(feature = "vael-fetch")]
         "fetch" => Some(cached_lazy_vael!(format!(
-            "return makeBag({{ __proto__: null, \"vael:fetch\": (\n{FETCH_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, makeUint8Array, taByteLength: typedArrayByteLength, uint8Set: typedArraySet, typedArrayIndexOf, typedArrayToStringTag, uint8Slice, stringToLowerCase }})) }});"
+            "return makeBag({{ __proto__: null, \"vael:fetch\": (\n{FETCH_IMPL_SOURCE}\n)(makeBag({{ __proto__: null, ops, makeUint8Array, taByteLength: typedArrayByteLength, uint8Set: typedArraySet, typedArrayIndexOf, typedArrayToStringTag, uint8Slice, stringToLowerCase, fetchInstrumentation }})) }});"
         ))),
         #[cfg(feature = "vael-html")]
         "html" => Some(cached_lazy_vael!(format!(
@@ -553,7 +553,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(any(feature = "vael-log", feature = "vael-trace", feature = "vael-metrics"))]
         "telemetry" => Some(cached_lazy_vael!(format!(
-            "const telemetry = (\n{}\n)(makeBag({{ __proto__: null, print, getEnv: ops.op_vael_ansi_fmt_get_env, isStdoutTty: ops.op_vael_ansi_is_stdout_tty, setPromiseHooks: Deno.core.setPromiseHooks, hostLocked: ops.op_vael_telemetry_host_locked(), emitTracing: ops.op_vael_telemetry_emit_tracing, hostSink: ops.op_vael_telemetry_has_host_sink() ? ops.op_vael_telemetry_host_sink : undefined }}));\nreturn makeBag({{ __proto__: null, \"vael:log\": telemetry.log, \"vael:trace\": telemetry.trace, \"vael:metrics\": telemetry.metrics }});",
+            "const telemetry = (\n{}\n)(makeBag({{ __proto__: null, print, getEnv: ops.op_vael_ansi_fmt_get_env, isStdoutTty: ops.op_vael_ansi_is_stdout_tty, setPromiseHooks: Deno.core.setPromiseHooks, hostLocked: ops.op_vael_telemetry_host_locked(), emitTracing: ops.op_vael_telemetry_emit_tracing, hostSink: ops.op_vael_telemetry_has_host_sink() ? ops.op_vael_telemetry_host_sink : undefined, fetchInstrumentation }}));\nreturn makeBag({{ __proto__: null, \"vael:log\": telemetry.log, \"vael:trace\": telemetry.trace, \"vael:metrics\": telemetry.metrics }});",
             vaeljs_builtins::telemetry::INSTALLER_SOURCE
         ))),
         #[cfg(feature = "vael-resilience")]

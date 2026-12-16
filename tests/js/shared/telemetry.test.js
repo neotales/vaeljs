@@ -140,6 +140,7 @@ test("vael:log redaction: keys, allowlist, URLs, registered secrets, bounds", ()
         max_tokens: 128,
         token_type: "Bearer",
         prompt_tokens: 9,
+        note: "contains s3cr3t-value-long",
     });
     const fields = provider.records[0].fields;
     assert.strictEquals(fields.password, "[REDACTED]");
@@ -159,6 +160,11 @@ test("vael:log redaction: keys, allowlist, URLs, registered secrets, bounds", ()
     assert.ok(message.includes("[REDACTED]"));
     assert.ok(!message.includes("s3cr3t-value-long"), "registered secret absent from emitted message");
     assert.ok(!JSON.stringify(fields).includes("s3cr3t-value-long"), "registered secret absent from emitted fields");
+    // The registered secret under a NON-sensitive key must be redacted too:
+    // absence alone would prove nothing if no field ever carried it.
+    assert.ok(fields.note.includes("[REDACTED]"), `secret under non-sensitive key redacted, got ${JSON.stringify(fields.note)}`);
+    assert.ok(!fields.note.includes("s3cr3t-value-long"), "original secret absent from emitted note field");
+    assert.ok(fields.note.startsWith("contains "), "non-secret field text preserved around redaction");
 
     const big = createLogger({ name: "test.bounds", provider });
     const many = {};
@@ -169,6 +175,14 @@ test("vael:log redaction: keys, allowlist, URLs, registered secrets, bounds", ()
     assert.ok(Object.keys(bounded.fields).length <= 64);
     assert.ok(bounded.fields.long.endsWith("...[truncated]"));
     assert.strictEquals(bounded.fields.__truncated_attrs, true);
+
+    // Regression: a short key that literally ends with the truncation marker
+    // was never truncated and must survive verbatim (no suffix stripping).
+    const markerLog = createLogger({ name: "test.markerkey", provider });
+    markerLog.info("marker", { "abc...[truncated]": 42, abc: 7 });
+    const markerFields = provider.records[provider.records.length - 1].fields;
+    assert.strictEquals(markerFields["abc...[truncated]"], 42, "literal truncation-marker key preserved exactly");
+    assert.strictEquals(markerFields.abc, 7, "distinct marker-adjacent key not collided/overwritten");
 });
 
 test("vael:log ConsoleProvider NDJSON and pretty formats with ANSI stripping", () => {
@@ -538,6 +552,80 @@ test("prototype pollution resilience across telemetry inputs", () => {
     const span = startSpan("pollution-span", { attributes: payload });
     span.end();
     assert.strictEquals({}.polluted, undefined);
+});
+
+test("vael:fetch auto-instrumentation: enable-before-import, async child span, header propagation allowlist", async () => {
+    const http = await import("node:http");
+    const seenHeaders = [];
+    const server = http.createServer((req, res) => {
+        seenHeaders.push({ url: req.url, headers: req.headers });
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "text/plain");
+        res.end("ok");
+    });
+    await new Promise((resolve) => server.listen(0, resolve));
+    const port = server.address().port;
+    const allowedOrigin = `http://127.0.0.1:${port}`;
+    const deniedOrigin = `http://localhost:${port}`;
+    try {
+        const memory = new MemoryTracerProvider();
+        setTracerProvider(memory);
+        // Enable BEFORE any explicit node:diagnostics_channel import in this
+        // file: the private vael:fetch hook must work without it.
+        const handle = enableAutoInstrumentation({
+            channels: ["vael:fetch"],
+            propagateTo: [allowedOrigin],
+        });
+        assert.strictEquals(handle.enabled, true, "instrumentation enabled before diagnostics_channel import");
+        const { fetch } = await import("vael:fetch");
+
+        let parentSpanId = null;
+        let parentTraceId = null;
+        await withSpan("fetch-parent", async () => {
+            parentSpanId = activeContext().spanId;
+            parentTraceId = activeContext().traceId;
+            const res = await fetch(`${allowedOrigin}/allowed?token=topsecretvalue`, {
+                allowPrivateIps: true,
+            });
+            assert.strictEquals(res.status, 200);
+            assert.strictEquals(await res.text(), "ok");
+            assert.strictEquals(activeContext().spanId, parentSpanId, "parent context restored after async fetch");
+        });
+
+        const deniedRes = await fetch(`${deniedOrigin}/denied`, { allowPrivateIps: true });
+        assert.strictEquals(deniedRes.status, 200);
+
+        assert.strictEquals(seenHeaders.length, 2, `server saw both fetches, got ${seenHeaders.length}`);
+        const allowedReq = seenHeaders.find((h) => h.url.startsWith("/allowed"));
+        const deniedReq = seenHeaders.find((h) => h.url.startsWith("/denied"));
+        assert.ok(allowedReq && deniedReq, "both paths captured");
+        const traceparent = allowedReq.headers.traceparent;
+        assert.ok(traceparent, "allowlisted origin received traceparent header");
+        const parsed = parseTraceparent(traceparent);
+        assert.ok(parsed, `injected traceparent parses: ${traceparent}`);
+        assert.strictEquals(parsed.traceId, parentTraceId, "child span shares parent trace id across async fetch");
+        assert.ok(parsed.spanId !== parentSpanId, "injected header carries the CHILD span id");
+        assert.strictEquals(deniedReq.headers.traceparent, undefined, "non-allowlisted origin received NO traceparent header");
+
+        const child = memory.spans.find((s) => s.name === "vael:fetch" && s.spanId === parsed.spanId);
+        assert.ok(child, "child fetch span recorded with the injected span id");
+        assert.strictEquals(child.parentSpanId, parentSpanId, "child span bound under async parent context");
+        assert.strictEquals(child.kind, "client");
+        assert.ok(!String(child.attributes.url).includes("topsecretvalue"), "span URL scrubbed of query secret");
+        const deniedChild = memory.spans.find((s) => s.name === "vael:fetch" && s.parentSpanId === undefined);
+        assert.ok(deniedChild, "non-allowlisted fetch still spans (without propagation)");
+
+        const hist = snapshotMetrics().instruments.find((i) => i.name === "vael_auto_duration_seconds");
+        assert.ok(hist && hist.series.length >= 1, "duration histogram recorded in vael:metrics");
+
+        assert.strictEquals(disableAutoInstrumentation(), true);
+        // Only now import diagnostics_channel explicitly: it was never needed.
+        const dc = await import("node:diagnostics_channel");
+        assert.ok(dc && typeof dc.TracingChannel === "function");
+    } finally {
+        if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+        await new Promise((resolve) => server.close(() => resolve()));
+    }
 });
 
 test("node:diagnostics_channel TracingChannel auto-instrumentation", async () => {

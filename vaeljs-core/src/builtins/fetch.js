@@ -377,124 +377,135 @@ function createVaelFetch(deps) {
     }
 
 
-    const FETCH_URL_MAX_LEN = 2048;
-    const SENSITIVE_QUERY_KEYS = freeze({
-        __proto__: null,
-        token: true,
-        api_key: true,
-        apikey: true,
-        "api-key": true,
-        sig: true,
-        signature: true,
-        secret: true,
-        password: true,
-        passwd: true,
-        auth: true,
-        access_token: true,
-        "x-amz-security-token": true,
-        "x-amz-signature": true,
-        credential: true,
-        key: true,
-    });
-    function scrubFetchUrl(raw) {
-        let s;
-        try {
-            s = String(raw);
-        } catch {
-            return "";
-        }
-        if (s.length > FETCH_URL_MAX_LEN) {
-            s = s.slice(0, FETCH_URL_MAX_LEN);
-        }
-        const schemeIdx = s.indexOf("://");
-        if (schemeIdx !== -1) {
-            const authStart = schemeIdx + 3;
-            let authEnd = s.length;
-            const slashIdx = s.indexOf("/", authStart);
-            if (slashIdx !== -1 && slashIdx < authEnd) authEnd = slashIdx;
-            const qIdx = s.indexOf("?", authStart);
-            if (qIdx !== -1 && qIdx < authEnd) authEnd = qIdx;
-            const hIdx = s.indexOf("#", authStart);
-            if (hIdx !== -1 && hIdx < authEnd) authEnd = hIdx;
-            const atIdx = s.lastIndexOf("@", authEnd - 1);
-            if (atIdx >= authStart) {
-                s = s.slice(0, authStart) + s.slice(atIdx + 1);
-            }
-        }
-        const qStart = s.indexOf("?");
-        if (qStart === -1) return s;
-        const hashIdx = s.indexOf("#", qStart + 1);
-        const qEnd = hashIdx === -1 ? s.length : hashIdx;
-        const prefix = s.slice(0, qStart + 1);
-        const query = s.slice(qStart + 1, qEnd);
-        const suffix = hashIdx === -1 ? "" : s.slice(hashIdx);
-        if (query.length === 0) return s;
-        let out = "";
-        let pos = 0;
-        let changed = false;
-        while (pos <= query.length) {
-            const ampIdx = query.indexOf("&", pos);
-            const segEnd = ampIdx === -1 ? query.length : ampIdx;
-            const seg = query.slice(pos, segEnd);
-            const eqIdx = seg.indexOf("=");
-            if (eqIdx > 0) {
-                const rawKey = seg.slice(0, eqIdx);
-                let normKey = rawKey;
-                if (normKey.indexOf("%") !== -1) {
-                    try {
-                        normKey = decodeURIComponent(normKey);
-                    } catch {
-                        // Keep raw key if percent-decoding fails.
-                    }
-                }
-                if (SENSITIVE_QUERY_KEYS[normKey.toLowerCase()]) {
-                    out += rawKey + "=[REDACTED]";
-                    changed = true;
-                } else {
-                    out += seg;
-                }
-            } else {
-                out += seg;
-            }
-            if (ampIdx === -1) break;
-            out += "&";
-            pos = ampIdx + 1;
-        }
-        return changed ? prefix + out + suffix : s;
+    // Private `vael:fetch` auto-instrumentation hook, wired at bootstrap
+    // through `deps.fetchInstrumentation` (the same slot object handed to
+    // `vael:trace`). No writable global is consulted and execution control
+    // never leaves this wrapper: the handler only creates/finishes spans,
+    // reports whether an allowlisted origin may receive a traceparent, and
+    // runs the real fetch inside the child span context. It cannot wrap,
+    // replace, or observe the fetch result.
+    const fetchInstrumentationSlot = deps.fetchInstrumentation || null;
+
+    function ownDataOption(options, key) {
+        if (!options || typeof options !== "object") return undefined;
+        const desc = getOwnPropertyDescriptor(options, key);
+        return desc !== undefined && "value" in desc ? desc.value : undefined;
     }
 
-    // Zero-cost `vael:fetch` TracingChannel hook: when
-    // `node:diagnostics_channel` subscribers exist (for example via
-    // `vael:trace` `enableAutoInstrumentation()`), fetch operations are
-    // traced as child spans; with no subscribers the cached channel is
-    // only consulted and no context/message objects are allocated.
-    let fetchTracingChannel = null;
-    function vaelFetchChannel() {
-        if (!fetchTracingChannel) {
-            try {
-                const dc = globalThis[Symbol.for("vael.diagnosticsChannelModule")];
-                if (dc && typeof dc.TracingChannel === "function") {
-                    fetchTracingChannel = new dc.TracingChannel("vael:fetch");
+    function isTraceHeaderName(name) {
+        return typeof name === "string"
+            && (stringToLowerCase(name) === "traceparent"
+                || stringToLowerCase(name) === "tracestate");
+    }
+
+    function isHeadersLike(value) {
+        return typeof value === "object" && value !== null
+            && typeof value.get === "function"
+            && typeof value.set === "function"
+            && typeof value.entries === "function";
+    }
+
+    // Copy `options` (own data properties only) with `traceHeaders` merged
+    // into its headers, replacing any existing traceparent/tracestate field
+    // case-insensitively. Returns the original options when the headers
+    // carrier cannot be cloned safely (injection is then skipped, never
+    // applied to some other request).
+    function withTraceHeaders(options, traceHeaders) {
+        const traceNames = Object.keys(traceHeaders);
+        if (traceNames.length === 0) return options;
+        const existing = ownDataOption(options, "headers");
+        let merged = null;
+        let headersLike = false;
+        if (existing === undefined || existing === null) {
+            merged = objectCreate(null);
+        } else if (Array.isArray(existing)) {
+            merged = [];
+            for (let i = 0; i < existing.length; i += 1) {
+                const desc = getOwnPropertyDescriptor(existing, i);
+                if (desc === undefined || !("value" in desc)) continue;
+                const pair = desc.value;
+                if (Array.isArray(pair) && pair.length >= 2 && !isTraceHeaderName(pair[0])) {
+                    merged.push([pair[0], pair[1]]);
                 }
+            }
+        } else if (isHeadersLike(existing)) {
+            try {
+                if (typeof Headers !== "function") return options;
+                merged = new Headers(existing);
             } catch {
-                fetchTracingChannel = null;
+                return options;
+            }
+            headersLike = true;
+            for (const name of traceNames) merged.set(name, traceHeaders[name]);
+        } else if (typeof existing === "object") {
+            merged = objectCreate(null);
+            for (const key of Object.keys(existing)) {
+                if (isTraceHeaderName(key)) continue;
+                const desc = getOwnPropertyDescriptor(existing, key);
+                if (desc !== undefined && "value" in desc) defineOwn(merged, key, desc.value, true, true);
+            }
+        } else {
+            return options;
+        }
+        if (!headersLike) {
+            for (const name of traceNames) defineOwn(merged, name, traceHeaders[name], true, true);
+        }
+        const out = {};
+        if (options && typeof options === "object") {
+            for (const key of Object.keys(options)) {
+                if (key === "headers") continue;
+                const desc = getOwnPropertyDescriptor(options, key);
+                if (desc !== undefined && "value" in desc) defineOwn(out, key, desc.value, true, true);
             }
         }
-        return fetchTracingChannel && fetchTracingChannel.hasSubscribers
-            ? fetchTracingChannel
-            : null;
+        defineOwn(out, "headers", merged, true, true);
+        return out;
     }
-    function tracedFetchSync() {
-        const channel = vaelFetchChannel();
-        const args = arguments;
-        if (!channel) return fetchSync.apply(null, args);
-        return channel.traceSync(() => fetchSync.apply(null, args), { url: scrubFetchUrl(args[0]) });
+
+    function tracedFetchSync(url, options) {
+        const handler = fetchInstrumentationSlot && fetchInstrumentationSlot.handler;
+        if (!handler) return fetchSync(url, options);
+        let ticket = null;
+        try {
+            ticket = handler.begin(url, ownDataOption(options, "method"));
+        } catch {
+            ticket = null;
+        }
+        if (!ticket) return fetchSync(url, options);
+        const outgoing = ticket.headers ? withTraceHeaders(options, ticket.headers) : options;
+        let result;
+        try {
+            result = handler.run(ticket, () => fetchSync(url, outgoing));
+        } catch (error) {
+            handler.finish(ticket, true, error);
+            throw error;
+        }
+        handler.finish(ticket, false);
+        return result;
     }
-    function tracedFetch() {
-        const channel = vaelFetchChannel();
-        const args = arguments;
-        if (!channel) return fetch.apply(null, args);
-        return channel.tracePromise(() => fetch.apply(null, args), { url: scrubFetchUrl(args[0]) });
+
+    function tracedFetch(url, options) {
+        const handler = fetchInstrumentationSlot && fetchInstrumentationSlot.handler;
+        if (!handler) return fetch(url, options);
+        let ticket = null;
+        try {
+            ticket = handler.begin(url, ownDataOption(options, "method"));
+        } catch {
+            ticket = null;
+        }
+        if (!ticket) return fetch(url, options);
+        const outgoing = ticket.headers ? withTraceHeaders(options, ticket.headers) : options;
+        const promise = handler.run(ticket, () => fetch(url, outgoing));
+        return promise.then(
+            (value) => {
+                handler.finish(ticket, false);
+                return value;
+            },
+            (error) => {
+                handler.finish(ticket, true, error);
+                throw error;
+            },
+        );
     }
 
     return freeze({

@@ -3427,8 +3427,16 @@
             return freeze(h);
         })()
         : undefined;
+    // Private slot shared by the lazy `vael:fetch` and telemetry factories
+    // for auto-instrumentation. Only bootstrap code receives this object
+    // (through the frozen `vaelEnv` bag below); it is never installed on
+    // globalThis, so guest code cannot reach or replace the handler.
+    const vaelFetchInstrumentationSlot = vaelObjectFacade.create(null);
+    vaelFetchInstrumentationSlot.handler = null;
+
     const vaelEnv = freeze({
         __proto__: null,
+        fetchInstrumentation: vaelFetchInstrumentationSlot,
         Deno: bootDeno,
         ops: vaelOps,
         coreIsPromise,

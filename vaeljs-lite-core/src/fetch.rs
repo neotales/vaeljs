@@ -133,6 +133,18 @@ pub(super) fn object<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>> {
         "boot",
         super::vael::captured_boot_intrinsics(ctx)?,
     )?;
+    #[cfg(any(
+        feature = "vael-fetch",
+        feature = "vael-log",
+        feature = "vael-metrics",
+        feature = "vael-trace"
+    ))]
+    define_own_prop(
+        ctx,
+        &host,
+        "fetchInstrumentation",
+        super::vael::fetch_instrumentation_slot(ctx)?.into_value(),
+    )?;
     freeze_native(ctx, &host)?;
     let module: Object<'js> = factory.call((host,))?;
     freeze_native(ctx, &module)?;
