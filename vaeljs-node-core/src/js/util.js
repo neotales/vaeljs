@@ -4,9 +4,41 @@
     const objectToString = fnCallBind(Object.prototype.toString);
     const dateGetTime = fnCallBind(Date.prototype.getTime);
     const regExpSource = fnCallBind(getOwnPropertyDescriptor(RegExp.prototype, "source").get);
-    const regExpFlags = fnCallBind(getOwnPropertyDescriptor(RegExp.prototype, "flags").get);
+
+    // Individual flag getters read [[OriginalFlags]]. RegExp.prototype.flags
+    // reads this.global and the other instance properties, so a user getter
+    // would run even when inspect is asked not to invoke getters.
+    function bindRegExpFlagGetter(name) {
+        const desc = getOwnPropertyDescriptor(RegExp.prototype, name);
+        const get = desc && desc.get;
+        return typeof get === "function" ? fnCallBind(get) : null;
+    }
+
+    const regExpHasIndices = bindRegExpFlagGetter("hasIndices");
+    const regExpGlobal = bindRegExpFlagGetter("global");
+    const regExpIgnoreCase = bindRegExpFlagGetter("ignoreCase");
+    const regExpMultiline = bindRegExpFlagGetter("multiline");
+    const regExpDotAll = bindRegExpFlagGetter("dotAll");
+    const regExpUnicode = bindRegExpFlagGetter("unicode");
+    const regExpUnicodeSets = bindRegExpFlagGetter("unicodeSets");
+    const regExpSticky = bindRegExpFlagGetter("sticky");
+
+    function readRegExpInternalFlags(value) {
+        let flags = "";
+        if (regExpHasIndices && regExpHasIndices(value)) flags += "d";
+        if (regExpGlobal && regExpGlobal(value)) flags += "g";
+        if (regExpIgnoreCase && regExpIgnoreCase(value)) flags += "i";
+        if (regExpMultiline && regExpMultiline(value)) flags += "m";
+        if (regExpDotAll && regExpDotAll(value)) flags += "s";
+        if (regExpUnicode && regExpUnicode(value)) flags += "u";
+        if (regExpUnicodeSets && regExpUnicodeSets(value)) flags += "v";
+        if (regExpSticky && regExpSticky(value)) flags += "y";
+        return flags;
+    }
     const mapSize = fnCallBind(getOwnPropertyDescriptor(Map.prototype, "size").get);
+    const mapForEach = fnCallBind(Map.prototype.forEach);
     const setSize = fnCallBind(getOwnPropertyDescriptor(Set.prototype, "size").get);
+    const setForEach = fnCallBind(Set.prototype.forEach);
     const weakMapHas = fnCallBind(WeakMap.prototype.has);
     const weakSetHas = fnCallBind(WeakSet.prototype.has);
     const promiseThen = fnCallBind(Promise.prototype.then);
@@ -15,11 +47,128 @@
     const strValueOf = fnCallBind(String.prototype.valueOf);
     const symValueOf = fnCallBind(Symbol.prototype.valueOf);
     const bigIntValueOf = fnCallBind(BigInt.prototype.valueOf);
+    const functionToString = fnCallBind(Function.prototype.toString);
+    const dateToISOString = fnCallBind(Date.prototype.toISOString);
+    const symbolToString = fnCallBind(Symbol.prototype.toString);
+    const errorIsError = typeof Error.isError === "function" ? Error.isError : null;
 
     const AsyncFunctionCtor = (async function () {}).constructor;
     const GeneratorFunctionCtor = (function* () {}).constructor;
     const AsyncGeneratorFunctionCtor = (async function* () {}).constructor;
-    const GeneratorProto = getPrototypeOf((function* () {})());
+    const GeneratorProto = getPrototypeOf(getPrototypeOf((function* () {})()));
+    const AsyncGeneratorProto = getPrototypeOf(getPrototypeOf((async function* () {})()));
+
+    function safeFunctionSource(value) {
+        try {
+            return functionToString(value);
+        } catch {
+            return "";
+        }
+    }
+
+    function isSourceWhitespace(ch) {
+        return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v";
+    }
+
+    function asyncParenHasArrow(afterParen) {
+        let depth = 0;
+        for (let i = 0; i < afterParen.length; i++) {
+            const ch = afterParen[i];
+            if (ch === "(") {
+                depth++;
+            } else if (ch === ")") {
+                depth--;
+                if (depth === 0) {
+                    let j = i + 1;
+                    while (j < afterParen.length && isSourceWhitespace(afterParen[j])) j++;
+                    return afterParen[j] === "=" && afterParen[j + 1] === ">";
+                }
+            }
+        }
+        return false;
+    }
+
+    function isAsyncMethodOrArrowSource(src) {
+        if (!/^async/.test(src)) return false;
+        const rest = stringSlice(src, 5);
+        if (rest.length === 0) return false;
+        if (!isSourceWhitespace(rest[0]) && rest[0] !== "(") return false;
+        let index = 0;
+        if (isSourceWhitespace(rest[0])) {
+            while (index < rest.length && isSourceWhitespace(rest[index])) index++;
+        }
+        const tail = stringSlice(rest, index);
+        if (tail.length === 0) return false;
+        const first = tail[0];
+        if (first === "(") return asyncParenHasArrow(tail);
+        if (first === "[") return true;
+        if (first === "#" || first === '"' || first === "'" || (first >= "0" && first <= "9")) return true;
+        if (/^[A-Za-z_$]/.test(tail)) return true;
+        return false;
+    }
+
+    function functionSourceBrand(value) {
+        const raw = safeFunctionSource(value);
+        if (raw.length === 0) return "none";
+        const src = stringTrim(raw);
+        if (/^async\s+function\s*\*/.test(src)) return "asyncGenerator";
+        if (/^function\s*\*/.test(src)) return "generator";
+        if (/^async\s+function\b/.test(src)) return "async";
+        if (/^async\s*\*/.test(src)) return "asyncGenerator";
+        if (/^\*/.test(src)) return "generator";
+        if (isAsyncMethodOrArrowSource(src)) return "async";
+        return "plain";
+    }
+
+    function functionProtoBrand(value) {
+        let proto;
+        try {
+            proto = getPrototypeOf(value);
+        } catch {
+            return "none";
+        }
+        let depth = 0;
+        while (proto !== null && depth < 16) {
+            if (proto === AsyncGeneratorFunctionCtor.prototype) return "asyncGenerator";
+            if (proto === GeneratorFunctionCtor.prototype) return "generator";
+            if (proto === AsyncFunctionCtor.prototype) return "async";
+            if (proto === Function.prototype) return "none";
+            try {
+                proto = getPrototypeOf(proto);
+            } catch {
+                return "none";
+            }
+            depth++;
+        }
+        return "none";
+    }
+
+    function matchesFunctionBrand(value, sourceBrand, protoBrand) {
+        if (typeof value !== "function") return false;
+        if (isProxyInspectValue(value)) return false;
+        const source = functionSourceBrand(value);
+        if (!sourceBrand.includes(source)) return false;
+        const proto = functionProtoBrand(value);
+        if (proto !== "none" && !protoBrand.includes(proto)) return false;
+        return true;
+    }
+
+    function isNativeErrorBrand(value) {
+        if (errorIsError !== null) {
+            try {
+                return Boolean(errorIsError(value));
+            } catch {
+                return false;
+            }
+        }
+        if (value === null || typeof value !== "object") return false;
+        try {
+            if (hasOwn(value, Symbol.toStringTag)) return false;
+            return value instanceof makeError;
+        } catch {
+            return false;
+        }
+    }
 
     function checkTag(value, tag) {
         if (value === null || typeof value !== "object") return false;
@@ -30,12 +179,29 @@
         }
     }
 
+    // Native brand checks never walk prototypes or read `.then`. A missing host
+    // op fails closed so structural lookalikes cannot pass as the real brand.
+    function hostTypeBrand(op, value) {
+        if (typeof op !== "function") return false;
+        try {
+            return Boolean(op(value));
+        } catch {
+            return false;
+        }
+    }
+
     const utilTypesMod = Object.freeze({
         isAnyArrayBuffer(value) {
             return isRealArrayBuffer(value);
         },
         isArgumentsObject(value) {
-            return value !== null && typeof value === "object" && objectToString(value) === "[object Arguments]";
+            if (value === null || typeof value !== "object") return false;
+            try {
+                if (getOwnPropertyDescriptor(value, Symbol.toStringTag) !== undefined) return false;
+                return objectToString(value) === "[object Arguments]";
+            } catch {
+                return false;
+            }
         },
         isArrayBuffer(value) {
             if (value === null || typeof value !== "object") return false;
@@ -50,7 +216,10 @@
             return readViewSlice(value) !== null;
         },
         isAsyncFunction(value) {
-            return typeof value === "function" && (value instanceof AsyncFunctionCtor || value instanceof AsyncGeneratorFunctionCtor);
+            return matchesFunctionBrand(value, ["async", "asyncGenerator"], ["async", "asyncGenerator"]);
+        },
+        isAsyncGeneratorFunction(value) {
+            return matchesFunctionBrand(value, ["asyncGenerator"], ["asyncGenerator"]);
         },
         isBigInt64Array(value) {
             return checkTag(value, "BigInt64Array");
@@ -107,11 +276,19 @@
             return checkTag(value, "Float64Array");
         },
         isGeneratorFunction(value) {
-            return typeof value === "function" && (value instanceof GeneratorFunctionCtor || value instanceof AsyncGeneratorFunctionCtor);
+            return matchesFunctionBrand(value, ["generator", "asyncGenerator"], ["generator", "asyncGenerator"]);
         },
         isGeneratorObject(value) {
             if (value === null || typeof value !== "object") return false;
-            return getPrototypeOf(value) === GeneratorProto || objectToString(value) === "[object Generator]" || objectToString(value) === "[object AsyncGenerator]";
+            try {
+                if (getOwnPropertyDescriptor(value, Symbol.toStringTag) !== undefined) return false;
+                const proto = getPrototypeOf(value);
+                if (proto === null) return false;
+                const shared = getPrototypeOf(proto);
+                return shared === GeneratorProto || shared === AsyncGeneratorProto;
+            } catch {
+                return false;
+            }
         },
         isInt8Array(value) {
             return checkTag(value, "Int8Array");
@@ -132,13 +309,13 @@
             }
         },
         isMapIterator(value) {
-            return value !== null && typeof value === "object" && objectToString(value) === "[object Map Iterator]";
+            return hostTypeBrand(host.utilIsMapIterator, value);
         },
         isModuleNamespaceObject(value) {
-            return value !== null && typeof value === "object" && objectToString(value) === "[object Module]" && getPrototypeOf(value) === null;
+            return hostTypeBrand(host.utilIsModuleNamespaceObject, value);
         },
         isNativeError(value) {
-            return value instanceof makeError || (value !== null && typeof value === "object" && objectToString(value) === "[object Error]");
+            return isNativeErrorBrand(value);
         },
         isNumberObject(value) {
             if (value === null || typeof value !== "object") return false;
@@ -150,13 +327,7 @@
             }
         },
         isPromise(value) {
-            if (value === null || typeof value !== "object") return false;
-            try {
-                promiseThen(value);
-                return objectToString(value) === "[object Promise]" || value instanceof Promise;
-            } catch {
-                return false;
-            }
+            return hostTypeBrand(host.utilIsPromise, value);
         },
         isProxy(value) {
             if (typeof host.utilIsProxy === "function") {
@@ -168,7 +339,6 @@
             if (value === null || typeof value !== "object") return false;
             try {
                 regExpSource(value);
-                regExpFlags(value);
                 return true;
             } catch {
                 return false;
@@ -184,7 +354,7 @@
             }
         },
         isSetIterator(value) {
-            return value !== null && typeof value === "object" && objectToString(value) === "[object Set Iterator]";
+            return hostTypeBrand(host.utilIsSetIterator, value);
         },
         isSharedArrayBuffer(value) {
             if (sabByteLengthOf === null || value === null || typeof value !== "object") return false;
@@ -301,6 +471,7 @@
             }
             return false;
         }
+        if (isProxyInspectValue(val1) || isProxyInspectValue(val2)) return false;
 
         if (strict && getPrototypeOf(val1) !== getPrototypeOf(val2)) {
             return false;
@@ -319,7 +490,7 @@
         // RegExp
         if (utilTypesMod.isRegExp(val1) || utilTypesMod.isRegExp(val2)) {
             if (!utilTypesMod.isRegExp(val1) || !utilTypesMod.isRegExp(val2)) return false;
-            if (regExpSource(val1) !== regExpSource(val2) || regExpFlags(val1) !== regExpFlags(val2)) {
+            if (regExpSource(val1) !== regExpSource(val2) || readRegExpInternalFlags(val1) !== readRegExpInternalFlags(val2)) {
                 return false;
             }
         }
@@ -327,7 +498,11 @@
         // Error
         if (utilTypesMod.isNativeError(val1) || utilTypesMod.isNativeError(val2)) {
             if (!utilTypesMod.isNativeError(val1) || !utilTypesMod.isNativeError(val2)) return false;
-            if (val1.message !== val2.message || val1.name !== val2.name) return false;
+            const name1 = readErrorStringField(val1, "name");
+            const name2 = readErrorStringField(val2, "name");
+            const message1 = readErrorStringField(val1, "message");
+            const message2 = readErrorStringField(val2, "message");
+            if (message1 !== message2 || name1 !== name2) return false;
         }
 
         // Boxed primitives
@@ -455,44 +630,229 @@
     const inspectCustomSymbol = Symbol.for("nodejs.util.inspect.custom");
     const promisifyCustomSymbol = Symbol.for("nodejs.util.promisify.custom");
 
+    function escapeInspectString(s) {
+        let out = "";
+        for (let i = 0; i < s.length; i++) {
+            const code = s.charCodeAt(i);
+            if (code === 92) out += "\\\\";
+            else if (code === 39) out += "\\'";
+            else if (code === 8) out += "\\b";
+            else if (code === 9) out += "\\t";
+            else if (code === 10) out += "\\n";
+            else if (code === 11) out += "\\v";
+            else if (code === 12) out += "\\f";
+            else if (code === 13) out += "\\r";
+            else if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
+                const hex = code.toString(16).toUpperCase();
+                out += "\\x" + (hex.length === 1 ? "0" + hex : hex);
+            } else if (code >= 0xd800 && code <= 0xdbff) {
+                const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+                if (next >= 0xdc00 && next <= 0xdfff) {
+                    out += s[i] + s[i + 1];
+                    i++;
+                } else {
+                    const hex = code.toString(16).toUpperCase();
+                    out += "\\u" + "0000".slice(hex.length) + hex;
+                }
+            } else if (code >= 0xdc00 && code <= 0xdfff) {
+                const hex = code.toString(16).toUpperCase();
+                out += "\\u" + "0000".slice(hex.length) + hex;
+            } else {
+                out += s[i];
+            }
+        }
+        return out;
+    }
+
+    function isProxyInspectValue(value) {
+        try {
+            return typeof host.utilIsProxy === "function" && Boolean(host.utilIsProxy(value));
+        } catch {
+            return false;
+        }
+    }
+
+    function findDataDescriptor(obj, key) {
+        let cur = obj;
+        let guard = 0;
+        while (cur !== null && guard++ < 64) {
+            if (isProxyInspectValue(cur)) return undefined;
+            let desc;
+            try {
+                desc = getOwnPropertyDescriptor(cur, key);
+            } catch {
+                return undefined;
+            }
+            if (desc !== undefined) return desc;
+            try {
+                cur = getPrototypeOf(cur);
+            } catch {
+                return undefined;
+            }
+        }
+        return undefined;
+    }
+
+    function safeCtorName(value) {
+        let cur = value;
+        let guard = 0;
+        while (cur !== null && guard++ < 64) {
+            if (isProxyInspectValue(cur)) return "";
+            let desc;
+            try {
+                desc = getOwnPropertyDescriptor(cur, "constructor");
+            } catch {
+                return "";
+            }
+            if (desc !== undefined) {
+                if (!hasOwn(desc, "value")) return "";
+                const ctor = desc.value;
+                if (typeof ctor === "function" || (ctor && typeof ctor === "object")) {
+                    const nameDesc = findDataDescriptor(ctor, "name");
+                    if (
+                        nameDesc !== undefined &&
+                        hasOwn(nameDesc, "value") &&
+                        typeof nameDesc.value === "string"
+                    ) {
+                        return nameDesc.value;
+                    }
+                }
+                return "";
+            }
+            try {
+                cur = getPrototypeOf(cur);
+            } catch {
+                return "";
+            }
+        }
+        return "";
+    }
+
+    function readErrorStringField(value, key) {
+        const desc = findDataDescriptor(value, key);
+        if (desc === undefined || !hasOwn(desc, "value")) return undefined;
+        return typeof desc.value === "string" ? desc.value : undefined;
+    }
+
+    function formatPropertyFromDescriptor(desc, target, opts, seen, depth) {
+        const hasGet = typeof desc.get === "function";
+        const hasSet = typeof desc.set === "function";
+        if (hasGet || hasSet) {
+            if (!opts.getters) {
+                if (hasGet && hasSet) return "[Getter/Setter]";
+                return hasGet ? "[Getter]" : "[Setter]";
+            }
+            if (hasGet) {
+                try {
+                    const value = reflectApplyIntrinsic(desc.get, target, []);
+                    return `[Getter: ${formatValue(value, opts, seen, depth)}]`;
+                } catch (err) {
+                    let message = "Error";
+                    try {
+                        message = String(err && err.message ? err.message : err);
+                    } catch {
+                        message = "Error";
+                    }
+                    return `[Getter: <Inspection threw (${message})>]`;
+                }
+            }
+            return "[Setter]";
+        }
+        return formatValue(desc.value, opts, seen, depth);
+    }
+
     function formatValue(val, opts, seen, depth) {
         if (val === null) return "null";
         if (val === undefined) return "undefined";
         const t = typeof val;
         if (t === "string") {
             const maxLen = opts.maxStringLength;
-            const s = (typeof maxLen === "number" && maxLen >= 0 && val.length > maxLen)
-                ? `${val.slice(0, maxLen)}... ${val.length - maxLen} more characters`
-                : val;
-            return `'${s.replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t")}'`;
+            let rendered;
+            if (typeof maxLen === "number" && maxLen >= 0 && val.length > maxLen) {
+                rendered =
+                    escapeInspectString(val.slice(0, maxLen)) +
+                    `... ${val.length - maxLen} more characters`;
+            } else {
+                rendered = escapeInspectString(val);
+            }
+            return `'${rendered}'`;
         }
         if (t === "number") return Object.is(val, -0) ? "-0" : String(val);
         if (t === "boolean") return val ? "true" : "false";
         if (t === "bigint") return `${val}n`;
-        if (t === "symbol") return val.toString();
+        if (t === "symbol") {
+            try {
+                return escapeInspectString(symbolToString(val));
+            } catch {
+                return "Symbol()";
+            }
+        }
+        if (isProxyInspectValue(val)) {
+            return opts.showProxy ? "Proxy [Object]" : "Proxy(Object)";
+        }
+
         if (t === "function") {
-            const name = val.name ? `: ${val.name}` : " (anonymous)";
-            return `[Function${name}]`;
+            const nameDesc = findDataDescriptor(val, "name");
+            const name =
+                nameDesc !== undefined &&
+                hasOwn(nameDesc, "value") &&
+                typeof nameDesc.value === "string"
+                    ? nameDesc.value
+                    : "";
+            const suffix = name.length > 0 ? `: ${escapeInspectString(name)}` : " (anonymous)";
+            return `[Function${suffix}]`;
         }
 
         if (seen.has(val)) {
             return `[Circular *${seen.get(val)}]`;
         }
 
-        if (opts.customInspect !== false && typeof val[inspectCustomSymbol] === "function") {
-            const custom = val[inspectCustomSymbol](depth, opts, inspectFn);
-            return typeof custom === "string" ? custom : formatValue(custom, opts, seen, depth);
+        if (opts.customInspect !== false) {
+            const customDesc = findDataDescriptor(val, inspectCustomSymbol);
+            if (customDesc && hasOwn(customDesc, "value") && typeof customDesc.value === "function") {
+                try {
+                    const custom = reflectApplyIntrinsic(customDesc.value, val, [depth, opts, inspectFn]);
+                    if (typeof custom === "string") return custom;
+                    return formatValue(custom, opts, seen, depth);
+                } catch (err) {
+                    let message = "Error";
+                    try {
+                        message = String(err && err.message ? err.message : err);
+                    } catch {
+                        message = "Error";
+                    }
+                    return `<Inspection threw (${message})>`;
+                }
+            }
         }
 
         if (utilTypesMod.isDate(val)) {
             const ms = dateGetTime(val);
-            return Number.isNaN(ms) ? "Invalid Date" : val.toISOString();
+            if (Number.isNaN(ms)) return "Invalid Date";
+            try {
+                return dateToISOString(val);
+            } catch {
+                return "Invalid Date";
+            }
         }
         if (utilTypesMod.isRegExp(val)) {
-            return val.toString();
+            return `/${regExpSource(val)}/${readRegExpInternalFlags(val)}`;
         }
         if (utilTypesMod.isNativeError(val)) {
-            return val.stack || `${val.name}: ${val.message}`;
+            const rawName = readErrorStringField(val, "name");
+            const rawMessage = readErrorStringField(val, "message");
+            const rawStack = readErrorStringField(val, "stack");
+            const name = escapeInspectString(
+                typeof rawName === "string" && rawName.length > 0 ? rawName : "Error",
+            );
+            const message = typeof rawMessage === "string" ? escapeInspectString(rawMessage) : "";
+            const stack = typeof rawStack === "string" ? escapeInspectString(rawStack) : "";
+            const header = message.length > 0 ? `${name}: ${message}` : name;
+            if (stack.length > 0) {
+                if (stack.startsWith(header)) return stack;
+                return `${header}\n${stack}`;
+            }
+            return header;
         }
         if (utilTypesMod.isPromise(val)) {
             return "Promise { <pending> }";
@@ -509,12 +869,12 @@
         }
 
         const maxDepth = opts.depth === null ? Infinity : (opts.depth ?? 2);
-        const ctorName = val.constructor && val.constructor.name ? val.constructor.name : "";
+        const ctorName = safeCtorName(val);
 
         if (depth >= maxDepth) {
             if (arrayIsArray(val)) return "[Array]";
-            if (utilTypesMod.isMap(val)) return `Map(${val.size}) [Object]`;
-            if (utilTypesMod.isSet(val)) return `Set(${val.size}) [Object]`;
+            if (utilTypesMod.isMap(val)) return `Map(${mapSize(val)}) [Object]`;
+            if (utilTypesMod.isSet(val)) return `Set(${setSize(val)}) [Object]`;
             return ctorName && ctorName !== "Object" ? `[${ctorName}]` : "[Object]";
         }
 
@@ -522,49 +882,96 @@
         seen.set(val, id);
         try {
             if (arrayIsArray(val)) {
-                if (val.length === 0) return "[]";
+                let length = 0;
+                try {
+                    length = val.length;
+                } catch {
+                    length = 0;
+                }
+                if (length === 0) return "[]";
                 const maxArr = opts.maxArrayLength ?? 100;
-                const limit = Math.min(val.length, maxArr);
+                const limit = Math.min(length, maxArr);
                 const items = [];
                 for (let i = 0; i < limit; i++) {
-                    items.push(hasOwn(val, i) ? formatValue(val[i], opts, seen, depth + 1) : "<1 empty item>");
+                    let desc;
+                    try {
+                        desc = getOwnPropertyDescriptor(val, i);
+                    } catch {
+                        items.push("<Inspection threw>");
+                        continue;
+                    }
+                    if (desc === undefined) {
+                        items.push("<1 empty item>");
+                    } else {
+                        items.push(formatPropertyFromDescriptor(desc, val, opts, seen, depth + 1));
+                    }
                 }
-                if (val.length > limit) {
-                    items.push(`... ${val.length - limit} more item${val.length - limit === 1 ? "" : "s"}`);
+                if (length > limit) {
+                    items.push(`... ${length - limit} more item${length - limit === 1 ? "" : "s"}`);
                 }
                 return `[ ${items.join(", ")} ]`;
             }
 
             if (utilTypesMod.isSet(val)) {
-                if (val.size === 0) return "Set(0) {}";
+                const size = setSize(val);
+                if (size === 0) return "Set(0) {}";
                 const items = [];
-                for (const item of val) items.push(formatValue(item, opts, seen, depth + 1));
-                return `Set(${val.size}) { ${items.join(", ")} }`;
+                setForEach(val, (item) => {
+                    items.push(formatValue(item, opts, seen, depth + 1));
+                });
+                return `Set(${size}) { ${items.join(", ")} }`;
             }
 
             if (utilTypesMod.isMap(val)) {
-                if (val.size === 0) return "Map(0) {}";
+                const size = mapSize(val);
+                if (size === 0) return "Map(0) {}";
                 const items = [];
-                for (const [k, v] of val.entries()) {
+                mapForEach(val, (v, k) => {
                     items.push(`${formatValue(k, opts, seen, depth + 1)} => ${formatValue(v, opts, seen, depth + 1)}`);
-                }
-                return `Map(${val.size}) { ${items.join(", ")} }`;
+                });
+                return `Map(${size}) { ${items.join(", ")} }`;
             }
 
-            const keys = opts.showHidden ? Object.getOwnPropertyNames(val) : objectKeys(val);
+            let keys;
+            let syms;
+            try {
+                keys = opts.showHidden ? Object.getOwnPropertyNames(val) : objectKeys(val);
+            } catch {
+                return "[Object: unreadable]";
+            }
             if (opts.sorted) {
                 keys.sort(typeof opts.sorted === "function" ? opts.sorted : undefined);
             }
-            const syms = Object.getOwnPropertySymbols(val).filter((s) => opts.showHidden || getOwnPropertyDescriptor(val, s).enumerable);
+            try {
+                syms = Object.getOwnPropertySymbols(val).filter((s) => {
+                    if (opts.showHidden) return true;
+                    const desc = getOwnPropertyDescriptor(val, s);
+                    return desc !== undefined && desc.enumerable;
+                });
+            } catch {
+                syms = [];
+            }
             const parts = [];
             for (let i = 0; i < keys.length; i++) {
                 const k = keys[i];
-                const keyStr = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(k) ? k : formatValue(k, opts, seen, depth + 1);
-                parts.push(`${keyStr}: ${formatValue(val[k], opts, seen, depth + 1)}`);
+                const keyStr = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(k)
+                    ? k
+                    : `'${escapeInspectString(k)}'`;
+                const desc = findDataDescriptor(val, k);
+                if (desc === undefined) continue;
+                parts.push(`${keyStr}: ${formatPropertyFromDescriptor(desc, val, opts, seen, depth + 1)}`);
             }
             for (let i = 0; i < syms.length; i++) {
                 const s = syms[i];
-                parts.push(`[${s.toString()}]: ${formatValue(val[s], opts, seen, depth + 1)}`);
+                const desc = findDataDescriptor(val, s);
+                if (desc === undefined) continue;
+                let symText;
+                try {
+                    symText = escapeInspectString(symbolToString(s));
+                } catch {
+                    symText = "Symbol()";
+                }
+                parts.push(`${symText}: ${formatPropertyFromDescriptor(desc, val, opts, seen, depth + 1)}`);
             }
             const prefix = ctorName && ctorName !== "Object" ? `${ctorName} ` : "";
             return parts.length === 0 ? `${prefix}{}` : `${prefix}{ ${parts.join(", ")} }`;
@@ -584,7 +991,17 @@
                 colors: Boolean(color),
             };
         }
-        return formatValue(object, opts, new Map(), 0);
+        try {
+            return formatValue(object, opts, new Map(), 0);
+        } catch (err) {
+            let message = "Error";
+            try {
+                message = String(err && err.message ? err.message : err);
+            } catch {
+                message = "Error";
+            }
+            return `<Inspection threw (${message})>`;
+        }
     }
     inspectFn.custom = inspectCustomSymbol;
 
@@ -988,11 +1405,112 @@
 
     function stripVTControlCharactersFn(str) {
         assertString(str, "str");
-        // Strip CSI, OSC, and single-ESC ANSI/VT sequences.
-        return str
-            .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-            .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
-            .replace(/\x1b[@-Z\\-_]/g, "");
+        // Single-pass linear scanner for 7-bit ESC and 8-bit C1 controls:
+        // CSI, OSC/DCS/SOS/PM/APC strings, 2-byte ESC sequences, and lone C1.
+        // Kept slices are joined once so an unterminated control suffix is O(N).
+        const len = str.length;
+        const parts = [];
+        let i = 0;
+        let start = 0;
+        const flush = (end) => {
+            if (end > start) parts.push(stringSlice(str, start, end));
+        };
+        const consumeString = (from) => {
+            let j = from;
+            while (j < len) {
+                const c = bootStringCharCodeAt(str, j);
+                if (c === 0x07 || c === 0x9c) return j + 1;
+                if (
+                    c === 0x1b &&
+                    j + 1 < len &&
+                    bootStringCharCodeAt(str, j + 1) === 0x5c
+                ) {
+                    return j + 2;
+                }
+                j++;
+            }
+            return len;
+        };
+        const consumeCsi = (from) => {
+            let j = from;
+            while (j < len) {
+                const c = bootStringCharCodeAt(str, j);
+                if (c >= 0x30 && c <= 0x3f) {
+                    j++;
+                    continue;
+                }
+                break;
+            }
+            while (j < len) {
+                const c = bootStringCharCodeAt(str, j);
+                if (c >= 0x20 && c <= 0x2f) {
+                    j++;
+                    continue;
+                }
+                break;
+            }
+            if (j < len) {
+                const c = bootStringCharCodeAt(str, j);
+                if (c >= 0x40 && c <= 0x7e) return j + 1;
+            }
+            return j;
+        };
+        while (i < len) {
+            const ch = bootStringCharCodeAt(str, i);
+            if (ch === 0x1b) {
+                flush(i);
+                if (i + 1 < len) {
+                    const next = bootStringCharCodeAt(str, i + 1);
+                    if (next === 0x5b) {
+                        i = consumeCsi(i + 2);
+                        start = i;
+                        continue;
+                    }
+                    if (
+                        next === 0x5d ||
+                        next === 0x50 ||
+                        next === 0x58 ||
+                        next === 0x5e ||
+                        next === 0x5f
+                    ) {
+                        i = consumeString(i + 2);
+                        start = i;
+                        continue;
+                    }
+                    if (next >= 0x20 && next <= 0x7e) {
+                        i += 2;
+                        start = i;
+                        continue;
+                    }
+                }
+                i += 1;
+                start = i;
+                continue;
+            }
+            if (ch >= 0x80 && ch <= 0x9f) {
+                flush(i);
+                if (ch === 0x9b) {
+                    i = consumeCsi(i + 1);
+                } else if (
+                    ch === 0x90 ||
+                    ch === 0x98 ||
+                    ch === 0x9d ||
+                    ch === 0x9e ||
+                    ch === 0x9f
+                ) {
+                    i = consumeString(i + 1);
+                } else {
+                    i += 1;
+                }
+                start = i;
+                continue;
+            }
+            i += 1;
+        }
+        flush(len);
+        if (parts.length === 0) return "";
+        if (parts.length === 1) return parts[0];
+        return parts.join("");
     }
 
     const { TextEncoder, TextDecoder } = web.encoding;

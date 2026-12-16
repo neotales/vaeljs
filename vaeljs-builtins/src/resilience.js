@@ -503,11 +503,17 @@ function installVaelResilience(host) {
     }
 
     function stopsHedge(classify, outcome) {
-        if (outcome.kind === "failure" && outcome.class === "handled") {
-            return false;
+        if (outcome.kind === "failure") {
+            return outcome.class !== "handled";
         }
         if (outcome.kind === "timed_out") {
             return classify({ kind: "timeout", timeoutMs: outcome.timeoutMs }) !== "handled";
+        }
+        // Sibling-policy rejections and cancellations are not wins: keep
+        // running healthy branches and fall back to lastNonWinOutcome only
+        // after every branch has settled.
+        if (outcome.kind === "rejected" || outcome.kind === "cancelled") {
+            return false;
         }
         return true;
     }
@@ -1974,8 +1980,7 @@ function installVaelResilience(host) {
                             }
                         }
 
-                        try {
-                            return await new NativePromise((resolveHedge, rejectHedge) => {
+                        return await new NativePromise((resolveHedge, rejectHedge) => {
                                 let failedFatal = false;
                                 let unsubParentCancel = noop;
 
@@ -2027,7 +2032,19 @@ function installVaelResilience(host) {
                                         (outcome) => {
                                             inFlight -= 1;
                                             if (settled || failedFatal) return;
-                                            if (stopsHedge(frame.classify, outcome)) {
+                                            let stop = false;
+                                            try {
+                                                stop = stopsHedge(frame.classify, outcome);
+                                            } catch {
+                                                // A throwing classifier on a losing or timed-out
+                                                // branch must not discard this continuation.
+                                                // Record the non-win and settle if every branch
+                                                // has finished.
+                                                lastNonWinOutcome = outcome;
+                                                checkAllDone();
+                                                return;
+                                            }
+                                            if (stop) {
                                                 settled = true;
                                                 winnerOutcome = outcome;
                                                 cancelAllHedges(hSource);
@@ -2115,11 +2132,6 @@ function installVaelResilience(host) {
                                     scheduleRemaining();
                                 }
                             });
-                        } finally {
-                            if (hedgePromises.length > 0) {
-                                await promiseAllSettled(hedgePromises);
-                            }
-                        }
                     }
 
                     case "fallback": {

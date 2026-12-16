@@ -3,6 +3,29 @@
     // -------------------------------------------------------------------------
     const dcRegistry = new Map();
 
+    function reportSubscriberError(err) {
+        const rethrow = () => {
+            throw err;
+        };
+        try {
+            if (
+                typeof processMod === "object" &&
+                processMod !== null &&
+                typeof processMod.nextTick === "function"
+            ) {
+                processMod.nextTick(rethrow);
+                return;
+            }
+        } catch {
+            // Fall through to the microtask reporter.
+        }
+        try {
+            scheduleMicrotask(rethrow);
+        } catch {
+            // Diagnostics reporting must never affect the publisher.
+        }
+    }
+
     class Channel {
         constructor(name) {
             this.name = name;
@@ -36,7 +59,11 @@
             if (this._subscribers.length === 0) return;
             const snapshot = this._subscribers.slice();
             for (let i = 0; i < snapshot.length; i++) {
-                snapshot[i](message, this.name);
+                try {
+                    snapshot[i](message, this.name);
+                } catch (err) {
+                    reportSubscriberError(err);
+                }
             }
         }
 
@@ -89,8 +116,31 @@
             for (let i = this._stores.length - 1; i >= 0; i--) {
                 const entry = this._stores[i];
                 const nextRunner = runner;
-                const val = entry.transform ? entry.transform(context) : context;
-                runner = () => entry.store.run(val, nextRunner);
+                let val = context;
+                if (entry.transform) {
+                    try {
+                        val = entry.transform(context);
+                    } catch (err) {
+                        reportSubscriberError(err);
+                        continue;
+                    }
+                }
+                runner = () => {
+                    let nextCalled = false;
+                    const guardedNext = () => {
+                        nextCalled = true;
+                        return nextRunner();
+                    };
+                    try {
+                        return entry.store.run(val, guardedNext);
+                    } catch (err) {
+                        if (!nextCalled) {
+                            reportSubscriberError(err);
+                            return nextRunner();
+                        }
+                        throw err;
+                    }
+                };
             }
             return runner();
         }

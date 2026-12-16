@@ -6,34 +6,159 @@
         return len >= width ? str : str + " ".repeat(width - len);
     }
 
+    function isTableProxy(value) {
+        try {
+            return typeof host.utilIsProxy === "function" && Boolean(host.utilIsProxy(value));
+        } catch {
+            return false;
+        }
+    }
+
+    function readOwnData(obj, key) {
+        if (obj === null || (typeof obj !== "object" && typeof obj !== "function")) return undefined;
+        if (isTableProxy(obj)) return undefined;
+        let desc;
+        try {
+            desc = getOwnPropertyDescriptor(obj, key);
+        } catch {
+            return undefined;
+        }
+        if (desc === undefined || !hasOwn(desc, "value")) return undefined;
+        return desc.value;
+    }
+
+    function ownDataKeys(obj) {
+        if (isTableProxy(obj)) return [];
+        let keys;
+        try {
+            keys = objectKeys(obj);
+        } catch {
+            return [];
+        }
+        const out = [];
+        for (let i = 0; i < keys.length; i++) {
+            const key = keys[i];
+            let desc;
+            try {
+                desc = getOwnPropertyDescriptor(obj, key);
+            } catch {
+                continue;
+            }
+            if (desc !== undefined && hasOwn(desc, "value")) out.push(key);
+        }
+        return out;
+    }
+
+    function escapeTableControls(text) {
+        const input = String(text);
+        let needsEscape = false;
+        for (let i = 0; i < input.length; i++) {
+            const code = input.charCodeAt(i);
+            if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
+                needsEscape = true;
+                break;
+            }
+        }
+        if (!needsEscape) return input;
+        let out = "";
+        for (let i = 0; i < input.length; i++) {
+            const code = input.charCodeAt(i);
+            if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
+                const hex = code.toString(16).toUpperCase();
+                out += "\\x" + (hex.length === 1 ? "0" + hex : hex);
+            } else {
+                out += input[i];
+            }
+        }
+        return out;
+    }
+
+    function formatTableCell(value) {
+        if (value === undefined) return "";
+        let rendered = "";
+        try {
+            rendered = inspectFn(value, {
+                depth: 1,
+                breakLength: Infinity,
+                colors: false,
+                customInspect: false,
+                getters: false,
+            });
+        } catch {
+            rendered = "";
+        }
+        return escapeTableControls(rendered);
+    }
+
+    // Empty-row and non-tabular fallbacks must not run custom inspect hooks, and
+    // must not write the raw C0/C1/DEL/ESC bytes those hooks (or RegExp sources)
+    // would otherwise return.
+    function inspectTableFallback(value) {
+        let rendered = "";
+        try {
+            rendered = inspectFn(value, {
+                depth: 1,
+                breakLength: Infinity,
+                colors: false,
+                customInspect: false,
+                getters: false,
+            });
+        } catch {
+            rendered = "";
+        }
+        return escapeTableControls(rendered);
+    }
+
+    function escapeTableHeader(text) {
+        const rendered = inspectFn(String(text), {
+            depth: 0,
+            breakLength: Infinity,
+            colors: false,
+            customInspect: false,
+            getters: false,
+        });
+        if (
+            rendered.length >= 2 &&
+            rendered.charCodeAt(0) === 39 &&
+            rendered.charCodeAt(rendered.length - 1) === 39
+        ) {
+            return rendered.slice(1, -1);
+        }
+        return rendered;
+    }
+
     function formatConsoleTable(tabularData, properties) {
-        if (tabularData === null || typeof tabularData !== "object") {
-            return inspectFn(tabularData);
+        if (tabularData === null || typeof tabularData !== "object" || isTableProxy(tabularData)) {
+            return inspectTableFallback(tabularData);
         }
         const isArr = arrayIsArray(tabularData);
         const entries = [];
         if (isArr) {
-            for (let i = 0; i < tabularData.length; i++) {
-                entries.push([String(i), tabularData[i]]);
+            const length = readOwnData(tabularData, "length");
+            const count = typeof length === "number" && length > 0 ? length : 0;
+            for (let i = 0; i < count; i++) {
+                entries.push([String(i), readOwnData(tabularData, String(i))]);
             }
         } else {
-            const keys = objectKeys(tabularData);
+            const keys = ownDataKeys(tabularData);
             for (let i = 0; i < keys.length; i++) {
-                entries.push([keys[i], tabularData[keys[i]]]);
+                entries.push([keys[i], readOwnData(tabularData, keys[i])]);
             }
         }
         if (entries.length === 0) {
-            return inspectFn(tabularData);
+            return inspectTableFallback(tabularData);
         }
 
         let hasValuesCol = false;
         const colSet = new Set();
-        const propFilter = arrayIsArray(properties) ? new Set(properties.map(String)) : null;
+        const propFilter = arrayIsArray(properties) && !isTableProxy(properties)
+            ? new Set(properties.map(String))
+            : null;
 
         for (let i = 0; i < entries.length; i++) {
             const row = entries[i][1];
-            if (row !== null && typeof row === "object") {
-                const rowKeys = objectKeys(row);
+            if (row !== null && typeof row === "object" && !isTableProxy(row)) {
+                const rowKeys = ownDataKeys(row);
                 for (let j = 0; j < rowKeys.length; j++) {
                     if (!propFilter || propFilter.has(rowKeys[j])) {
                         colSet.add(rowKeys[j]);
@@ -50,22 +175,23 @@
         const rows = [];
         for (let i = 0; i < entries.length; i++) {
             const [idx, val] = entries[i];
-            const rowCells = [idx];
+            const rowCells = [escapeTableControls(escapeTableHeader(idx))];
             for (const col of colSet) {
-                if (val !== null && typeof val === "object" && hasOwn(val, col)) {
-                    rowCells.push(typeof val[col] === "string" ? val[col] : inspectFn(val[col], { depth: 1, breakLength: Infinity }));
+                if (val !== null && typeof val === "object" && !isTableProxy(val)) {
+                    rowCells.push(formatTableCell(readOwnData(val, col)));
                 } else {
                     rowCells.push("");
                 }
             }
             if (hasValuesCol) {
                 rowCells.push(
-                    val !== null && typeof val === "object"
-                        ? ""
-                        : (typeof val === "string" ? val : inspectFn(val, { depth: 1, breakLength: Infinity })),
+                    val !== null && typeof val === "object" ? "" : formatTableCell(val),
                 );
             }
             rows.push(rowCells);
+        }
+        for (let c = 0; c < cols.length; c++) {
+            cols[c] = escapeTableControls(escapeTableHeader(cols[c]));
         }
 
         const widths = cols.map((c) => c.length);
@@ -190,8 +316,8 @@
 
         dir(obj, options) {
             const opts = options && typeof options === "object"
-                ? { ...this._inspectOpts, ...options }
-                : this._inspectOpts;
+                ? { customInspect: false, ...this._inspectOpts, ...options }
+                : { customInspect: false, ...this._inspectOpts };
             this._write(this._stdout, inspectFn(obj, opts));
         }
 

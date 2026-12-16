@@ -3171,6 +3171,60 @@ fn host_util_is_proxy(value: Value<'_>) -> bool {
     value.is_proxy()
 }
 
+/// Pure class-id read. Does not invoke getters, proxies, or user code.
+fn quickjs_class_id(value: &Value<'_>) -> u32 {
+    // SAFETY: `JS_GetClassID` only reads the value tag/class. It does not run JS.
+    unsafe { qjs::JS_GetClassID(value.as_raw()) }
+}
+
+/// `JS_CLASS_MODULE_NS` is the class immediately after `JS_CLASS_DATE` in the
+/// vendored QuickJS enum. The sys bindings do not export those ids, and
+/// declaring a probe module during host install re-enters the loader. A Date
+/// is a real engine object, so the namespace class stays correct if earlier
+/// classes shift, and it is never the plain-object class used by lookalikes.
+fn module_namespace_class_id(ctx: &Ctx<'_>) -> Result<u32> {
+    let date: Value<'_> = ctx.eval("new Date()")?;
+    let date_id = quickjs_class_id(&date);
+    if date_id == 0 {
+        return Err(rquickjs::Error::Unknown);
+    }
+    Ok(date_id.saturating_add(1))
+}
+
+fn bind_class_brand<'js>(
+    ctx: &Ctx<'js>,
+    host: &Object<'js>,
+    name: &str,
+    class_id: u32,
+) -> Result<()> {
+    host.set(
+        name,
+        Function::new(ctx.clone(), move |value: Value<'_>| {
+            value.is_object() && quickjs_class_id(&value) == class_id
+        })?,
+    )?;
+    Ok(())
+}
+
+/// Install side-effect-free `util.types` brand checks next to `utilIsProxy`.
+fn install_util_brand_checks<'js>(ctx: &Ctx<'js>, host: &Object<'js>) -> Result<()> {
+    host.set(
+        "utilIsPromise",
+        Function::new(ctx.clone(), |value: Value<'_>| value.is_promise())?,
+    )?;
+    let map_iter: Value<'_> = ctx.eval("(new Map())[Symbol.iterator]()")?;
+    let set_iter: Value<'_> = ctx.eval("(new Set())[Symbol.iterator]()")?;
+    bind_class_brand(ctx, host, "utilIsMapIterator", quickjs_class_id(&map_iter))?;
+    bind_class_brand(ctx, host, "utilIsSetIterator", quickjs_class_id(&set_iter))?;
+    bind_class_brand(
+        ctx,
+        host,
+        "utilIsModuleNamespaceObject",
+        module_namespace_class_id(ctx)?,
+    )?;
+    Ok(())
+}
+
 fn host_tty_isatty(
     stdout: Option<&crate::runtime::StdoutSink>,
     stderr: Option<&crate::runtime::StdoutSink>,
@@ -7847,6 +7901,7 @@ pub(super) fn install<'js>(
         "utilIsProxy",
         Function::new(ctx.clone(), host_util_is_proxy)?,
     )?;
+    install_util_brand_checks(ctx, &host)?;
     host.set(
         "ttyIsatty",
         Function::new(ctx.clone(), move |fd| {

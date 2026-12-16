@@ -88,9 +88,13 @@ function createVaelAssert(host) {
     const regexpFlags = getOwnPropertyDescriptor(NativeRegExp.prototype, "flags").get;
     const mapSize = getOwnPropertyDescriptor(NativeMap.prototype, "size").get;
     const mapForEach = NativeMap.prototype.forEach;
+    const mapEntries = NativeMap.prototype.entries;
+    const mapIteratorNext = getPrototypeOf(new NativeMap().entries()).next;
     const mapDelete = NativeMap.prototype.delete;
     const setSize = getOwnPropertyDescriptor(NativeSet.prototype, "size").get;
     const setForEach = NativeSet.prototype.forEach;
+    const setValues = NativeSet.prototype.values;
+    const setIteratorNext = getPrototypeOf(new NativeSet().values()).next;
     const setDelete = NativeSet.prototype.delete;
     const booleanValueOf = NativeBoolean.prototype.valueOf;
     const numberValueOf = NativeNumber.prototype.valueOf;
@@ -139,6 +143,10 @@ function createVaelAssert(host) {
     const MAX_ITEMS = 50;
     const MAX_DEPTH = 8;
     const MAX_NAME = 64;
+    const MAX_COMPARE_DEPTH = 200;
+    const MAX_FORMAT_CHARS = 16384;
+    const MAX_FORMAT_NODES = 2048;
+    const MAX_MESSAGE = 32768;
     const INDEX_KEY = /^(0|[1-9][0-9]*)$/;
     const IDENTIFIER_KEY = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 
@@ -319,8 +327,19 @@ function createVaelAssert(host) {
         }
     }
 
+    function capMessage(text) {
+        const value = NativeString(text);
+        if (value.length <= MAX_MESSAGE) return value;
+        return (
+            stringSlice(value, 0, MAX_MESSAGE) +
+            `... (${value.length - MAX_MESSAGE} more characters)`
+        );
+    }
+
     function withMessage(message, detail) {
-        return message === undefined ? detail : `${message}: ${detail}`;
+        return message === undefined
+            ? capMessage(detail)
+            : capMessage(`${message}: ${detail}`);
     }
 
     function truncate(text) {
@@ -403,18 +422,21 @@ function createVaelAssert(host) {
         if (hasBrand(value, NativeMap)) {
             const parts = [];
             let count = 0;
-            uncurry(mapForEach, value, function (entryValue, key) {
-                if (count >= MAX_ITEMS) return;
+            const iterator = uncurry(mapEntries, value);
+            while (count < MAX_ITEMS) {
+                const step = uncurry(mapIteratorNext, iterator);
+                if (!step || step.done) break;
+                const entry = step.value;
                 count += 1;
                 append(
                     parts,
-                    `${formatValue(key, depth + 1, seen)} => ${formatValue(
-                        entryValue,
+                    `${formatValue(entry[0], depth + 1, seen)} => ${formatValue(
+                        entry[1],
                         depth + 1,
                         seen,
                     )}`,
                 );
-            });
+            }
             const size = uncurry(mapSize, value);
             if (size > MAX_ITEMS) append(parts, "...");
             return `Map(${size}) {${parts.length ? ` ${arrayJoin(parts, ", ")} ` : ""}}`;
@@ -422,11 +444,13 @@ function createVaelAssert(host) {
         if (hasBrand(value, NativeSet)) {
             const parts = [];
             let count = 0;
-            uncurry(setForEach, value, function (entryValue) {
-                if (count >= MAX_ITEMS) return;
+            const iterator = uncurry(setValues, value);
+            while (count < MAX_ITEMS) {
+                const step = uncurry(setIteratorNext, iterator);
+                if (!step || step.done) break;
                 count += 1;
-                append(parts, formatValue(entryValue, depth + 1, seen));
-            });
+                append(parts, formatValue(step.value, depth + 1, seen));
+            }
             const size = uncurry(setSize, value);
             if (size > MAX_ITEMS) append(parts, "...");
             return `Set(${size}) {${parts.length ? ` ${arrayJoin(parts, ", ")} ` : ""}}`;
@@ -511,8 +535,36 @@ function createVaelAssert(host) {
      * reports its failure.
      */
     function formatValue(value, depth, seen) {
+        const path = seen || [];
+        if (path.budget === undefined) {
+            path.budget = {
+                nodes: 0,
+                chars: 0,
+                memo: new NativeMap(),
+            };
+        }
+        const budget = path.budget;
+        if (budget.nodes >= MAX_FORMAT_NODES || budget.chars >= MAX_FORMAT_CHARS) {
+            return "…";
+        }
+        budget.nodes += 1;
         try {
-            return formatValueUnsafe(value, depth, seen);
+            let result = formatValueUnsafe(value, depth, path);
+            if (typeof result !== "string") result = NativeString(result);
+            const level = depth || 0;
+            if (budget.chars >= MAX_FORMAT_CHARS) {
+                if (level === 0) {
+                    return stringSlice(result, 0, MAX_FORMAT_CHARS) + "…";
+                }
+                return "…";
+            }
+            const remaining = MAX_FORMAT_CHARS - budget.chars;
+            if (result.length > remaining) {
+                budget.chars = MAX_FORMAT_CHARS;
+                return stringSlice(result, 0, remaining) + "…";
+            }
+            budget.chars += result.length;
+            return result;
         } catch {
             return "[unprintable value]";
         }
@@ -541,9 +593,15 @@ function createVaelAssert(host) {
         }
         if (contains(path, value)) return "[Circular]";
         if (level >= MAX_DEPTH) return arrayIsArray(value) ? "[Array]" : "[Object]";
+        const budget = path.budget;
+        if (budget !== undefined && budget.memo.has(value)) {
+            return budget.memo.get(value);
+        }
         append(path, value);
         try {
-            return formatObject(value, level, path);
+            const result = formatObject(value, level, path);
+            if (budget !== undefined) budget.memo.set(value, result);
+            return result;
         } catch (error) {
             return `[uninspectable: ${truncate(safeMessage(error))}]`;
         } finally {
@@ -586,28 +644,46 @@ function createVaelAssert(host) {
         }
     }
 
-    /** Compare two values under the shared cycle-tracking state, rolling back on failure. */
-    function sameValue(actual, expected, path, seen) {
+    const DEPTH_LIMIT_REASON = "values are nested too deeply to compare";
+
+    /**
+     * Compare two values under the shared cycle-tracking state, rolling back on
+     * failure. `null` means equal. A depth-limit mismatch is returned as-is so
+     * Map/Set candidate matching cannot turn it into an ordinary inequality.
+     */
+    function compareRolled(actual, expected, path, seen, depth) {
         const mark = seen.log.length;
-        if (findMismatch(actual, expected, path, seen) === null) return true;
+        const diff = findMismatch(actual, expected, path, seen, depth);
+        if (diff === null) return null;
         rollback(seen, mark);
-        return false;
+        return diff;
     }
 
     /**
      * Compare a Map key and value as one candidate, so a matching key whose
      * value differs leaves no cycle marks behind for the next candidate.
+     * Returns the depth-limit mismatch when comparison cannot finish.
      */
-    function sameEntry(actualEntry, expectedEntry, path, seen) {
-        const mark = seen.log.length;
-        if (
-            findMismatch(actualEntry[0], expectedEntry[0], `${path}<Map key>`, seen) !== null ||
-            findMismatch(actualEntry[1], expectedEntry[1], `${path}<Map value>`, seen) !== null
-        ) {
-            rollback(seen, mark);
-            return false;
-        }
-        return true;
+    function compareEntry(actualEntry, expectedEntry, path, seen, depth) {
+        const keyDiff = compareRolled(
+            actualEntry[0],
+            expectedEntry[0],
+            `${path}<Map key>`,
+            seen,
+            (depth || 0) + 1,
+        );
+        if (keyDiff !== null) return keyDiff;
+        return compareRolled(
+            actualEntry[1],
+            expectedEntry[1],
+            `${path}<Map value>`,
+            seen,
+            (depth || 0) + 1,
+        );
+    }
+
+    function isDepthMismatch(diff) {
+        return diff !== null && diff.reason === DEPTH_LIMIT_REASON;
     }
 
     function kindOf(value) {
@@ -652,7 +728,7 @@ function createVaelAssert(host) {
      * Return the first structural difference, or `null` when the values are
      * deeply equal. `path` is a readable location in `actual`.
      */
-    function findMismatch(actual, expected, path, seen) {
+    function findMismatch(actual, expected, path, seen, depth = 0) {
         if (objectIs(actual, expected)) return null;
         const actualObject = isObjectLike(actual);
         const expectedObject = isObjectLike(expected);
@@ -660,6 +736,9 @@ function createVaelAssert(host) {
             return actualObject !== expectedObject
                 ? mismatch(path, "an object and a primitive are never equal", actual, expected)
                 : mismatch(path, "values differ", actual, expected);
+        }
+        if (depth > MAX_COMPARE_DEPTH) {
+            return mismatch(path, DEPTH_LIMIT_REASON, actual, expected);
         }
         if (typeof actual === "function" || typeof expected === "function") {
             return mismatch(path, "functions are compared by identity", actual, expected);
@@ -725,17 +804,32 @@ function createVaelAssert(host) {
                     append(used, false);
                 }
                 let missing = false;
+                let depthExhausted = null;
                 uncurry(mapForEach, actual, function (entryValue, entryKey) {
-                    if (missing) return;
+                    if (missing || depthExhausted !== null) return;
+                    let sawDepth = null;
                     for (let index = 0; index < expectedEntries.length; index += 1) {
                         if (used[index] === true) continue;
-                        if (sameEntry([entryKey, entryValue], expectedEntries[index], path, seen)) {
+                        const diff = compareEntry(
+                            [entryKey, entryValue],
+                            expectedEntries[index],
+                            path,
+                            seen,
+                            depth,
+                        );
+                        if (diff === null) {
                             defineIndex(used, index, true);
                             return;
                         }
+                        if (isDepthMismatch(diff)) sawDepth = diff;
+                    }
+                    if (sawDepth !== null) {
+                        depthExhausted = sawDepth;
+                        return;
                     }
                     missing = true;
                 });
+                if (depthExhausted !== null) return depthExhausted;
                 if (missing) return mismatch(path, "Map entries differ", actual, expected);
             } else if (actualKind === "set") {
                 const actualSize = uncurry(setSize, actual);
@@ -751,24 +845,32 @@ function createVaelAssert(host) {
                     append(used, false);
                 }
                 let missing = false;
+                let depthExhausted = null;
                 uncurry(setForEach, actual, function (entryValue) {
-                    if (missing) return;
+                    if (missing || depthExhausted !== null) return;
+                    let sawDepth = null;
                     for (let index = 0; index < expectedValues.length; index += 1) {
                         if (used[index] === true) continue;
-                        if (
-                            sameValue(
-                                entryValue,
-                                expectedValues[index],
-                                `${path}<Set value>`,
-                                seen,
-                            )
-                        ) {
+                        const diff = compareRolled(
+                            entryValue,
+                            expectedValues[index],
+                            `${path}<Set value>`,
+                            seen,
+                            depth + 1,
+                        );
+                        if (diff === null) {
                             defineIndex(used, index, true);
                             return;
                         }
+                        if (isDepthMismatch(diff)) sawDepth = diff;
+                    }
+                    if (sawDepth !== null) {
+                        depthExhausted = sawDepth;
+                        return;
                     }
                     missing = true;
                 });
+                if (depthExhausted !== null) return depthExhausted;
                 if (missing) return mismatch(path, "Set values differ", actual, expected);
             } else if (actualKind === "arraybuffer" || actualKind === "sharedarraybuffer") {
                 const actualLength =
@@ -818,6 +920,7 @@ function createVaelAssert(host) {
                         expected[index],
                         `${path}[${index}]`,
                         seen,
+                        depth + 1,
                     );
                     if (elementMismatch !== null) return elementMismatch;
                 }
@@ -924,6 +1027,7 @@ function createVaelAssert(host) {
                 expectedValue,
                 `${path}${formatKey(key)}`,
                 seen,
+                depth + 1,
             );
             if (propertyMismatch !== null) return propertyMismatch;
         }
@@ -1063,7 +1167,8 @@ function createVaelAssert(host) {
      * @param {unknown} expected
      * @param {string} [message]
      * @throws {TypeError} when `message` is not a string or the argument count is wrong.
-     * @throws {AssertionError} when the values are structurally equal.
+     * @throws {AssertionError} when the values are structurally equal, or when
+     * comparison stops at the depth cap and cannot prove they differ.
      */
     function notEquals(actual, expected, message) {
         checkArity(arguments, "assert.notEquals", 2, 3);
@@ -1072,6 +1177,13 @@ function createVaelAssert(host) {
             map: new NativeMap(),
             log: [],
         });
+        if (difference !== null && difference.reason === DEPTH_LIMIT_REASON) {
+            throw new AssertionError(withMessage(message, describeMismatch(difference)), {
+                actual,
+                expected,
+                operator: "notEquals",
+            });
+        }
         if (difference !== null) return;
         throw new AssertionError(
             withMessage(

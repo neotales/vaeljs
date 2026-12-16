@@ -28,7 +28,8 @@ function installVaelConcurrency(host) {
     const makeWeakMap = WeakMap;
     const weakMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
     const weakMapSet = Function.prototype.call.bind(WeakMap.prototype.set);
-    const NativeSet = Set;
+    const makeSet = Set;
+    const NativeSet = makeSet;
     const setAdd = Function.prototype.call.bind(NativeSet.prototype.add);
     const setDelete = Function.prototype.call.bind(NativeSet.prototype.delete);
     const setClear = Function.prototype.call.bind(NativeSet.prototype.clear);
@@ -50,6 +51,7 @@ function installVaelConcurrency(host) {
     const captureStackTrace = NativeError.captureStackTrace;
     const symbolIterator = NativeSymbol.iterator;
     const symbolAsyncIterator = NativeSymbol.asyncIterator;
+    const symbolFor = NativeSymbol.for;
     const symbolDispose =
         typeof NativeSymbol.dispose === "symbol" ? NativeSymbol.dispose : null;
     const symbolAsyncDispose =
@@ -1247,6 +1249,215 @@ function installVaelConcurrency(host) {
     }
 
     const scopeInternalCancel = new makeWeakMap();
+    const promiseHooksKey = symbolFor("vael.telemetry.promiseHooks");
+    const restoreReactionKey = symbolFor("vael.telemetry.restoreReaction");
+    const rawQueueMicrotask =
+        typeof globalThis === "object" &&
+        globalThis !== null &&
+        typeof globalThis.queueMicrotask === "function"
+            ? globalThis.queueMicrotask
+            : null;
+    const bootResolvedPromise = promiseResolve(undefined);
+    let currentTaskExec = null;
+
+    function captureTaskContext() {
+        return currentTaskExec === null ? undefined : currentTaskExec;
+    }
+
+    function restoreTaskContext(state) {
+        const prev = currentTaskExec;
+        currentTaskExec = state === undefined || state === null ? null : state;
+        return prev === null ? undefined : prev;
+    }
+
+    function isTaskContextActive(state) {
+        return state !== undefined && state !== null;
+    }
+
+    function installTaskContextHook() {
+        try {
+            if (typeof globalThis !== "object" || globalThis === null) return;
+            if (typeof symbolFor !== "function") return;
+            const existing = globalThis[promiseHooksKey];
+            if (existing && typeof existing.register === "function") {
+                existing.register(captureTaskContext, restoreTaskContext, isTaskContextActive);
+                return;
+            }
+            const subs = [];
+            const states = new makeWeakMap();
+            let stackTop = null;
+            const registry = {
+                __proto__: null,
+                __vaelHookInstalled: false,
+                __vaelInjecting: false,
+                register(capture, restore, isActive) {
+                    if (typeof capture !== "function" || typeof restore !== "function") return;
+                    arrayPush(subs, {
+                        __proto__: null,
+                        capture,
+                        restore,
+                        isActive: typeof isActive === "function" ? isActive : null,
+                    });
+                },
+                __init(promise) {
+                    if (subs.length === 0) return;
+                    const m = create(null);
+                    for (let i = 0; i < subs.length; i += 1) {
+                        try {
+                            m[i] = subs[i].capture();
+                        } catch {
+                            m[i] = undefined;
+                        }
+                    }
+                    try {
+                        weakMapSet(states, promise, m);
+                    } catch {
+                        return;
+                    }
+                    let anyActive = false;
+                    for (let i = 0; i < subs.length; i += 1) {
+                        const sub = subs[i];
+                        let active = m[i] !== undefined;
+                        if (active && sub.isActive) {
+                            try {
+                                active = sub.isActive(m[i]) === true;
+                            } catch {
+                                active = false;
+                            }
+                        }
+                        if (active) anyActive = true;
+                    }
+                    if (!anyActive || registry.__vaelInjecting || !promise) return;
+                    registry.__vaelInjecting = true;
+                    try {
+                        const restoreReaction = () => {
+                            const prevs = create(null);
+                            for (let i = 0; i < subs.length; i += 1) {
+                                try {
+                                    prevs[i] = subs[i].restore(m[i]);
+                                } catch {
+                                    prevs[i] = undefined;
+                                }
+                            }
+                            const reset = () => {
+                                for (let i = subs.length - 1; i >= 0; i -= 1) {
+                                    try {
+                                        const now = subs[i].capture();
+                                        const same =
+                                            now === m[i] ||
+                                            (now &&
+                                                m[i] &&
+                                                typeof now === "object" &&
+                                                typeof m[i] === "object" &&
+                                                now.context === m[i].context);
+                                        if (same) subs[i].restore(prevs[i]);
+                                    } catch {
+                                        // Best-effort context unwind.
+                                    }
+                                }
+                            };
+                            defineProperty(reset, restoreReactionKey, {
+                                __proto__: null,
+                                value: true,
+                                writable: false,
+                                enumerable: false,
+                                configurable: false,
+                            });
+                            registry.__vaelInjecting = true;
+                            try {
+                                if (rawQueueMicrotask !== null) {
+                                    rawQueueMicrotask(reset);
+                                } else {
+                                    promiseThen(bootResolvedPromise, reset);
+                                }
+                            } finally {
+                                registry.__vaelInjecting = false;
+                            }
+                        };
+                        defineProperty(restoreReaction, restoreReactionKey, {
+                            __proto__: null,
+                            value: true,
+                            writable: false,
+                            enumerable: false,
+                            configurable: false,
+                        });
+                        const derived = promiseThen(promise, restoreReaction);
+                        if (derived) promiseThen(derived, undefined, noop);
+                    } catch {
+                        // Best-effort context propagation.
+                    } finally {
+                        registry.__vaelInjecting = false;
+                    }
+                },
+                __before(promise) {
+                    let m = null;
+                    try {
+                        m = weakMapGet(states, promise);
+                    } catch {
+                        m = null;
+                    }
+                    if (!m) {
+                        stackTop = { __proto__: null, prevs: null, count: 0, prev: stackTop };
+                        return;
+                    }
+                    const prevs = create(null);
+                    for (let i = 0; i < subs.length; i += 1) {
+                        try {
+                            prevs[i] = subs[i].restore(m[i]);
+                        } catch {
+                            prevs[i] = undefined;
+                        }
+                    }
+                    stackTop = { __proto__: null, prevs, count: subs.length, prev: stackTop };
+                },
+                __after() {
+                    const node = stackTop;
+                    if (!node) return;
+                    stackTop = node.prev;
+                    const prevs = node.prevs;
+                    if (!prevs) return;
+                    for (let i = node.count - 1; i >= 0; i -= 1) {
+                        try {
+                            subs[i].restore(prevs[i]);
+                        } catch {
+                            // Isolate failing context hooks.
+                        }
+                    }
+                },
+            };
+            defineProperty(globalThis, promiseHooksKey, {
+                __proto__: null,
+                value: registry,
+                writable: false,
+                configurable: false,
+                enumerable: false,
+            });
+            registry.register(captureTaskContext, restoreTaskContext, isTaskContextActive);
+            const pendingHooks = globalThis[symbolFor("vael.telemetry.pendingHooks")];
+            if (
+                pendingHooks &&
+                typeof pendingHooks === "object" &&
+                pendingHooks.list &&
+                typeof pendingHooks.list.length === "number"
+            ) {
+                for (let i = 0; i < pendingHooks.list.length; i += 1) {
+                    const entry = pendingHooks.list[i];
+                    if (
+                        entry &&
+                        typeof entry.capture === "function" &&
+                        typeof entry.restore === "function"
+                    ) {
+                        registry.register(entry.capture, entry.restore, entry.isActive);
+                    }
+                }
+                pendingHooks.list.length = 0;
+            }
+        } catch {
+            // Context tracking is best-effort where no promise hook exists.
+        }
+    }
+
+    installTaskContextHook();
 
     /**
      * Structured concurrency scope tracking spawned tasks and LIFO `defer`/`use`
@@ -1279,7 +1490,7 @@ function installVaelConcurrency(host) {
             this.#sem = sem;
             this.#closed = false;
             this.#closePromise = null;
-            this.#tasks = [];
+            this.#tasks = new makeSet();
             this.#cleanups = [];
             this.#cleanupErrors = [];
 
@@ -1334,10 +1545,24 @@ function installVaelConcurrency(host) {
             const record = {
                 execPromise: null,
                 status: "running",
+                scope: this,
                 isObserved: () => observed,
             };
+            setAdd(this.#tasks, record);
+            let recordRemoved = false;
+            const removeRecord = () => {
+                // Unobserved failures stay in the task set until close() can
+                // report them; successful/cancelled/observed tasks are dropped
+                // immediately so a long-lived Scope does not retain them.
+                const keepForClose =
+                    record.status === "failed" && !observed && !failureHandled;
+                if (keepForClose) return;
+                if (recordRemoved) return;
+                recordRemoved = true;
+                setDelete(this.#tasks, record);
+            };
 
-            const execPromise = (async () => {
+            let execPromise = (async () => {
                 let permit = null;
                 try {
                     if (this.#sem !== null) {
@@ -1348,7 +1573,15 @@ function installVaelConcurrency(host) {
                         });
                     }
                     taskSource.signal.throwIfAborted();
-                    const value = await fn(taskSource.signal);
+                    const prevFnTask = currentTaskExec;
+                    currentTaskExec = record;
+                    let valuePromise;
+                    try {
+                        valuePromise = fn(taskSource.signal);
+                    } finally {
+                        currentTaskExec = prevFnTask;
+                    }
+                    const value = await valuePromise;
                     if (!settled) {
                         settled = true;
                         status = "succeeded";
@@ -1401,6 +1634,7 @@ function installVaelConcurrency(host) {
                     if (taskUnlinker) {
                         taskUnlinker.unlinkAll();
                     }
+                    removeRecord();
                 }
             })();
 
@@ -1425,6 +1659,7 @@ function installVaelConcurrency(host) {
                 "join",
                 function join() {
                     observed = true;
+                    if (settled) removeRecord();
                     return execPromise;
                 },
                 true,
@@ -1436,6 +1671,7 @@ function installVaelConcurrency(host) {
                 function result() {
                     observed = true;
                     failureHandled = true;
+                    if (settled) removeRecord();
                     const r = requireResultsMod("Task.result");
                     return promiseThen(
                         execPromise,
@@ -1497,8 +1733,6 @@ function installVaelConcurrency(host) {
                 );
             }
 
-            arrayPush(this.#tasks, record);
-
             return freeze(task);
         }
 
@@ -1547,6 +1781,16 @@ function installVaelConcurrency(host) {
         }
 
         close() {
+            if (
+                currentTaskExec !== null &&
+                currentTaskExec.scope === this &&
+                currentTaskExec.status === "running"
+            ) {
+                throw new ConcurrencyError(
+                    "VAEL_CONCURRENCY_DEADLOCK",
+                    "Scope.close() cannot be called from inside a spawned task",
+                );
+            }
             if (this.#closePromise !== null) {
                 return this.#closePromise;
             }
@@ -1572,10 +1816,16 @@ function installVaelConcurrency(host) {
                         if (unlinker) unlinker.unlinkAll();
                     }
 
-                    const taskRecords = arraySlice(this.#tasks);
+                    const taskRecords = [];
+                    setForEach(this.#tasks, (entry) => {
+                        arrayPush(taskRecords, entry);
+                    });
+                    setClear(this.#tasks);
                     const taskPromises = [];
                     for (let i = 0; i < taskRecords.length; i++) {
-                        arrayPush(taskPromises, taskRecords[i].execPromise);
+                        if (taskRecords[i].execPromise !== null) {
+                            arrayPush(taskPromises, taskRecords[i].execPromise);
+                        }
                     }
                     const settled = await promiseAllSettled(taskPromises);
 
@@ -1612,6 +1862,7 @@ function installVaelConcurrency(host) {
                             : cleanupErrors.length > 1
                               ? makeAggregate(cleanupErrors, "Scope cleanup threw")
                               : undefined;
+                    this.#cleanupErrors.length = 0;
 
                     if (primary !== undefined && cleanupErr !== undefined) {
                         throw combineErrors(primary, cleanupErr);
@@ -1666,6 +1917,14 @@ function installVaelConcurrency(host) {
             if (cancelOnErr) cancelOnErr(err);
         }
 
+        // The scope's own tasks may have just resumed through promise-hook
+        // context restoration; clear any resumed task context before the
+        // external close so it is not mistaken for a self-close.
+        const prevTaskExec =
+            currentTaskExec !== null && currentTaskExec.scope !== scope
+                ? currentTaskExec
+                : null;
+        currentTaskExec = null;
         try {
             await scope.close();
         } catch (closeErr) {
@@ -1673,6 +1932,8 @@ function installVaelConcurrency(host) {
                 throw combineErrors(bodyError, closeErr);
             }
             throw closeErr;
+        } finally {
+            currentTaskExec = prevTaskExec;
         }
 
         if (hasBodyError) {

@@ -12,8 +12,10 @@ function installVaelResults(host) {
     const defineProperty = Object.defineProperty;
     const getPrototypeOf = Object.getPrototypeOf;
     const setPrototypeOf = Object.setPrototypeOf;
+    const create = Object.create;
     const objectKeys = Object.keys;
     const freeze = Object.freeze;
+    const objectToString = Function.prototype.call.bind(Object.prototype.toString);
     const isArray = Array.isArray;
     const hasOwn =
         typeof Object.hasOwn === "function"
@@ -275,6 +277,10 @@ function installVaelResults(host) {
     class Ok extends ResultBase {
         #value;
 
+        static [symbolHasInstance](value) {
+            return isOk(value);
+        }
+
         constructor(value) {
             super();
             this.#value = value;
@@ -432,6 +438,10 @@ function installVaelResults(host) {
     /** Failed `Result` variant holding a non-nullish error of type `E`. */
     class Fail extends ResultBase {
         #error;
+
+        static [symbolHasInstance](value) {
+            return isFail(value);
+        }
 
         constructor(error) {
             if (error === null || error === undefined) {
@@ -620,6 +630,24 @@ function installVaelResults(host) {
     }
 
     defineOwnData(ResultBase, "name", "Result", false, false);
+    // Ok/Fail prototypes inherit from a null-prototype object rather than
+    // Object.prototype: `"then" in result === false` stays true, and a
+    // poisoned Object.prototype.then cannot make Results thenable.
+    const resultNullProto = create(null);
+    defineOwnData(
+        resultNullProto,
+        "toString",
+        function toString() {
+            return objectToString(this);
+        },
+        false,
+        true,
+        true,
+    );
+    freeze(resultNullProto);
+    setPrototypeOf(ResultBase.prototype, resultNullProto);
+    setPrototypeOf(Ok.prototype, resultNullProto);
+    setPrototypeOf(Fail.prototype, resultNullProto);
     freeze(ResultBase.prototype);
     freeze(ResultBase);
     freeze(Ok.prototype);
@@ -1382,6 +1410,7 @@ function installVaelResults(host) {
         return new NativePromise((resolve, reject) => {
             let stopping = false;
             let settled = false;
+            let abandonOnCancel = false;
             let outcomeKind = "";
             let outcomeValue;
             let completed = 0;
@@ -1405,13 +1434,24 @@ function installVaelResults(host) {
             function maybeFinish() {
                 if (settled) return;
                 if (mode === "tasks") {
-                    if (!stopping || active > 0) return;
+                    if (!stopping) return;
+                    if (active > 0 && !abandonOnCancel) return;
                 } else {
                     if (!stopping) return;
                 }
                 settled = true;
-                unsubCancel();
-                unlink();
+                // Listener removal is cleanup. A throwing AbortSignal must not
+                // mark the batch settled and then skip both settlers.
+                try {
+                    unsubCancel();
+                } catch {
+                    // Preserve the primary outcome.
+                }
+                try {
+                    unlink();
+                } catch {
+                    // Preserve the primary outcome.
+                }
                 if (outcomeKind === "reject") {
                     reject(outcomeValue);
                 } else {
@@ -1451,14 +1491,37 @@ function installVaelResults(host) {
                 maybeFinish();
             }
 
-            if (extSignal !== undefined && typeof source.signal.onCancel === "function") {
-                unsubCancel = source.signal.onCancel((reason) => {
-                    if (stopping) return;
-                    stopping = true;
-                    outcomeKind = "reject";
-                    outcomeValue = toCancelError(reason);
+            if (extSignal !== undefined && typeof extSignal.addEventListener === "function") {
+                const onExternalAbort = () => {
+                    if (settled) return;
+                    // An external abort releases a batch even when an earlier
+                    // failure already set `stopping`: non-cooperative tasks may
+                    // never settle, and the earlier failure remains the outcome.
+                    abandonOnCancel = true;
+                    if (!stopping) {
+                        stopping = true;
+                        outcomeKind = "reject";
+                        outcomeValue = toCancelError(extSignal.reason);
+                    }
                     maybeFinish();
-                });
+                };
+                try {
+                    extSignal.addEventListener("abort", onExternalAbort, {
+                        __proto__: null,
+                        once: true,
+                    });
+                    unsubCancel = () => {
+                        if (typeof extSignal.removeEventListener === "function") {
+                            try {
+                                extSignal.removeEventListener("abort", onExternalAbort);
+                            } catch {
+                                // Removal is best-effort during settlement.
+                            }
+                        }
+                    };
+                } catch {
+                    // Preserve batch behavior if a hostile signal listener throws.
+                }
             }
 
             function handleItemResult(idx, res) {
