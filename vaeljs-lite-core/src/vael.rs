@@ -135,6 +135,9 @@ pub(super) struct VaelState {
     /// The frozen public `vael:otel` object, when selected.
     #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
     pub(super) telemetry_otel: RefCell<Option<Persistent<Object<'static>>>>,
+    /// Whether native `vael:otel` hooks may be attached in this context.
+    #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+    pub(super) otel_allowed: bool,
     /// Per-context OTLP exporter table and ticket map.
     #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
     pub(super) otel_state: RefCell<Option<crate::otel::OtelState>>,
@@ -547,6 +550,7 @@ pub(super) fn install<'js>(
     force_tty: Option<bool>,
     telemetry_provider_lock: bool,
     telemetry_sink: Option<crate::runtime::TelemetrySink>,
+    otel_allowed: bool,
     #[cfg(feature = "virtual-fs")] virtual_fs: Option<&Rc<RefCell<crate::virtual_fs::VirtualFs>>>,
     #[cfg(feature = "vael-test")] rejections: &Rc<RefCell<crate::runtime::RejectionState>>,
     reactor: &Rc<RefCell<crate::reactor::HostReactor>>,
@@ -603,6 +607,8 @@ pub(super) fn install<'js>(
     let _ = force_tty;
     #[cfg(not(any(feature = "vael-log", feature = "vael-metrics", feature = "vael-trace")))]
     let _ = (telemetry_provider_lock, telemetry_sink);
+    #[cfg(not(all(feature = "vael-otel", not(target_arch = "wasm32"))))]
+    let _ = otel_allowed;
     #[cfg(not(all(feature = "timers", not(target_arch = "wasm32"))))]
     let _ = reactor;
     #[cfg(all(
@@ -672,6 +678,17 @@ pub(super) fn install<'js>(
                     objectGetOwnPropertySymbols: Object.getOwnPropertySymbols,
                     objectGetPrototypeOf: Object.getPrototypeOf,
                     arrayPush: bind(Array.prototype.push),
+                    arraySlice: bind(Array.prototype.slice),
+                    arraySplice: bind(Array.prototype.splice),
+                    arrayFilter: bind(Array.prototype.filter),
+                    arrayMap: bind(Array.prototype.map),
+                    arraySort: bind(Array.prototype.sort),
+                    arrayJoin: bind(Array.prototype.join),
+                    arrayIncludes: bind(Array.prototype.includes),
+                    arrayIndexOf: bind(Array.prototype.indexOf),
+                    arrayFrom: Array.from,
+                    arrayShift: bind(Array.prototype.shift),
+                    arrayReverse: bind(Array.prototype.reverse),
                     arrayIsArray: Array.isArray,
                     numberIsFinite: Number.isFinite,
                     numberIsInteger: Number.isInteger,
@@ -684,23 +701,46 @@ pub(super) fn install<'js>(
                     stringSlice: bind(String.prototype.slice),
                     stringIndexOf: bind(String.prototype.indexOf),
                     stringToLowerCase: bind(String.prototype.toLowerCase),
+                    stringStartsWith: bind(String.prototype.startsWith),
+                    stringEndsWith: bind(String.prototype.endsWith),
+                    stringIncludes: bind(String.prototype.includes),
+                    stringTrim: bind(String.prototype.trim),
+                    stringSplit: bind(String.prototype.split),
+                    stringReplace: bind(String.prototype.replace),
+                    stringPadEnd: bind(String.prototype.padEnd),
+                    stringPadStart: bind(String.prototype.padStart),
+                    stringFromCharCode: String.fromCharCode,
                     dateNow: Date.now,
                     Date: Date,
                     dateParse: Date.parse,
                     dateToIsoString: bind(Date.prototype.toISOString),
                     BigInt: typeof BigInt === "function" ? BigInt : undefined,
+                    Promise: Promise,
+                    promiseThen: bind(Promise.prototype.then),
+                    promiseResolve: bind(Promise.resolve, Promise),
                     Error: Error,
                     TypeError: TypeError,
                     RangeError: RangeError,
+                    WeakMap: WeakMap,
+                    WeakSet: WeakSet,
+                    weakSetAdd: bind(WeakSet.prototype.add),
+                    weakSetHas: bind(WeakSet.prototype.has),
+                    weakSetDelete: bind(WeakSet.prototype.delete),
                     Map: Map,
                     Set: Set,
                     mapGet: bind(Map.prototype.get),
                     mapSet: bind(Map.prototype.set),
                     mapHas: bind(Map.prototype.has),
                     mapDelete: bind(Map.prototype.delete),
+                    mapClear: bind(Map.prototype.clear),
+                    mapForEach: bind(Map.prototype.forEach),
                     setHas: bind(Set.prototype.has),
                     setAdd: bind(Set.prototype.add),
                     setDelete: bind(Set.prototype.delete),
+                    setForEach: bind(Set.prototype.forEach),
+                    uint8ArrayProto: Uint8Array.prototype,
+                    String: String,
+                    reflectApply: Reflect.apply,
                     symbolDispose: Symbol.dispose,
                     symbolAsyncDispose: Symbol.asyncDispose,
                 });
@@ -918,6 +958,8 @@ pub(super) fn install<'js>(
         telemetry_metrics: RefCell::new(None),
         #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
         telemetry_otel: RefCell::new(None),
+        #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+        otel_allowed,
         #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
         otel_state: RefCell::new(Some(crate::otel::OtelState::new())),
         #[cfg(any(
@@ -2164,7 +2206,7 @@ struct TelemetryBundle<'js> {
 fn build_telemetry<'js>(ctx: &Ctx<'js>) -> Result<TelemetryBundle<'js>> {
     let factory: Function<'js> = ctx.eval(vaeljs_builtins::telemetry::INSTALLER_SOURCE)?;
     let host = crate::native::new_null_proto_object(ctx)?;
-    let (stdout_sink, stderr_sink, force_tty, locked, telemetry_sink, in_virtual_fs) = {
+    let (stdout_sink, stderr_sink, force_tty, locked, telemetry_sink, in_virtual_fs, otel_allowed) = {
         let state = ctx
             .userdata::<VaelState>()
             .ok_or(rquickjs::Error::Unknown)?;
@@ -2207,6 +2249,10 @@ fn build_telemetry<'js>(ctx: &Ctx<'js>) -> Result<TelemetryBundle<'js>> {
         let locked = state.telemetry_locked;
         let telemetry_sink = state.telemetry_sink.clone();
         let in_virtual_fs = state.in_virtual_fs;
+        #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+        let otel_allowed = state.otel_allowed;
+        #[cfg(not(all(feature = "vael-otel", not(target_arch = "wasm32"))))]
+        let otel_allowed = false;
         (
             stdout_sink,
             stderr_sink,
@@ -2214,8 +2260,11 @@ fn build_telemetry<'js>(ctx: &Ctx<'js>) -> Result<TelemetryBundle<'js>> {
             locked,
             telemetry_sink,
             in_virtual_fs,
+            otel_allowed,
         )
     };
+    #[cfg(not(all(feature = "vael-otel", not(target_arch = "wasm32"))))]
+    let _ = otel_allowed;
     let print_out = stdout_sink.clone();
     let print_err = stderr_sink.clone();
     crate::native::define_own_prop(
@@ -2348,7 +2397,9 @@ fn build_telemetry<'js>(ctx: &Ctx<'js>) -> Result<TelemetryBundle<'js>> {
         crate::native::define_own_prop(ctx, &host, "primordials", boot)?;
     }
     #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
-    crate::otel::attach_host(ctx, &host)?;
+    if otel_allowed {
+        crate::otel::attach_host(ctx, &host)?;
+    }
     crate::native::freeze_native(ctx, &host)?;
     let bundle: Object<'js> = factory.call((host,))?;
     let log = bundle.get::<_, Option<Object<'js>>>("log")?;
@@ -2815,6 +2866,14 @@ pub(super) fn resolve_builtin<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Option<
     if name == vaeljs_builtins::telemetry::OTEL_SPECIFIER {
         if in_virtual_fs {
             return Ok(None);
+        }
+        {
+            let state = ctx
+                .userdata::<VaelState>()
+                .ok_or(rquickjs::Error::Unknown)?;
+            if !state.otel_allowed {
+                return Ok(None);
+            }
         }
         ensure_telemetry(ctx)?;
         let state = ctx

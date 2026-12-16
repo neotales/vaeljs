@@ -586,7 +586,7 @@ pub(crate) fn lazy_vael_factory_source(group: &str) -> Option<&'static str> {
         ))),
         #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
         "telemetry" => Some(cached_lazy_vael!(format!(
-            "const installOtel = (\n{otel}\n);\nconst otelTimerHandles = new Map();\nlet otelNextTimerHandle = 1;\nconst otelTimer = {{ schedule: (ms, cb, unref) => {{ try {{ let handle = 0; const wrapped = (...args) => {{ if (handle !== 0) otelTimerHandles.delete(handle); return cb(...args); }}; const timer = coreCreateTimer(wrapped, ms, undefined, false, !unref, false); handle = otelNextTimerHandle++; otelTimerHandles.set(handle, timer); return '{{\"ok\":true,\"value\":' + handle + '}}'; }} catch {{ return '{{\"ok\":false,\"code\":\"VAEL_OTEL_UNAVAILABLE\"}}'; }} }}, cancelTimer: (handle) => {{ try {{ const timer = otelTimerHandles.get(handle); if (timer !== undefined) {{ otelTimerHandles.delete(handle); coreCancelTimer(timer); }} return '{{\"ok\":true}}'; }} catch {{ return '{{\"ok\":false,\"code\":\"VAEL_OTEL_INTERNAL\"}}'; }} }} }};\nconst otelOps = makeBag({{ __proto__: null, prepare: ops.op_vael_otel_prepare, activate: ops.op_vael_otel_activate, enqueue: ops.op_vael_otel_enqueue, noteDrop: ops.op_vael_otel_note_drop, begin: ops.op_vael_otel_begin, remaining: ops.op_vael_otel_remaining, seal: ops.op_vael_otel_seal, poll: ops.op_vael_otel_poll, cancel: ops.op_vael_otel_cancel, stats: ops.op_vael_otel_stats, isProxy: ops.op_vael_otel_is_proxy, schedule: otelTimer.schedule, cancelTimer: otelTimer.cancelTimer }});\nconst telemetry = (\n{}\n)(makeBag({{ __proto__: null, primordials, installOtel, otelOps, print, getEnv: ops.op_vael_ansi_fmt_get_env, isStdoutTty: ops.op_vael_ansi_is_stdout_tty, setPromiseHooks: Deno.core.setPromiseHooks, hostLocked: ops.op_vael_telemetry_host_locked(), emitTracing: ops.op_vael_telemetry_emit_tracing, hostSink: ops.op_vael_telemetry_has_host_sink() ? ops.op_vael_telemetry_host_sink : undefined, getDiagnosticsChannelModule: () => getBuiltIn(\"node:diagnostics_channel\"), fetchInstrumentation }}));\nreturn makeBag({{ __proto__: null, \"vael:log\": telemetry.log, \"vael:trace\": telemetry.trace, \"vael:metrics\": telemetry.metrics, \"vael:otel\": telemetry.otel }});",
+            "const installOtel = (\n{otel}\n);\nconst otelTimerHandles = new Map();\nlet otelNextTimerHandle = 1;\nconst otelTimer = {{ schedule: (ms, cb, unref) => {{ try {{ let handle = 0; const wrapped = (...args) => {{ if (handle !== 0) otelTimerHandles.delete(handle); return cb(...args); }}; const timer = coreCreateTimer(wrapped, ms, undefined, false, !unref, false); handle = otelNextTimerHandle++; otelTimerHandles.set(handle, timer); return '{{\"ok\":true,\"value\":' + handle + '}}'; }} catch {{ return '{{\"ok\":false,\"code\":\"VAEL_OTEL_UNAVAILABLE\"}}'; }} }}, cancelTimer: (handle) => {{ try {{ const timer = otelTimerHandles.get(handle); if (timer !== undefined) {{ otelTimerHandles.delete(handle); coreCancelTimer(timer); }} return '{{\"ok\":true}}'; }} catch {{ return '{{\"ok\":false,\"code\":\"VAEL_OTEL_INTERNAL\"}}'; }} }} }};\nconst otelOps = makeBag({{ __proto__: null, prepare: ops.op_vael_otel_prepare, activate: ops.op_vael_otel_activate, enqueue: ops.op_vael_otel_enqueue, noteDrop: ops.op_vael_otel_note_drop, begin: ops.op_vael_otel_begin, remaining: ops.op_vael_otel_remaining, seal: ops.op_vael_otel_seal, release: ops.op_vael_otel_release, poll: ops.op_vael_otel_poll, cancel: ops.op_vael_otel_cancel, stats: ops.op_vael_otel_stats, isProxy: ops.op_vael_otel_is_proxy, schedule: otelTimer.schedule, cancelTimer: otelTimer.cancelTimer }});\nconst otelAllowed = ops.op_vael_telemetry_otel_allowed();\nconst telemetry = (\n{}\n)(makeBag({{ __proto__: null, primordials, installOtel: otelAllowed ? installOtel : undefined, otelOps: otelAllowed ? otelOps : undefined, otelAllowed, print, getEnv: ops.op_vael_ansi_fmt_get_env, isStdoutTty: ops.op_vael_ansi_is_stdout_tty, setPromiseHooks: Deno.core.setPromiseHooks, hostLocked: ops.op_vael_telemetry_host_locked(), emitTracing: ops.op_vael_telemetry_emit_tracing, hostSink: ops.op_vael_telemetry_has_host_sink() ? ops.op_vael_telemetry_host_sink : undefined, getDiagnosticsChannelModule: () => getBuiltIn(\"node:diagnostics_channel\"), fetchInstrumentation }}));\nreturn makeBag({{ __proto__: null, \"vael:log\": telemetry.log, \"vael:trace\": telemetry.trace, \"vael:metrics\": telemetry.metrics, \"vael:otel\": telemetry.otel }});",
             vaeljs_builtins::telemetry::INSTALLER_SOURCE,
             otel = vaeljs_builtins::telemetry::OTEL_INSTALLER_SOURCE
         ))),
@@ -655,6 +655,8 @@ pub(crate) struct TelemetryHostState {
     pub locked: bool,
     /// Optional host-owned telemetry event sink `(level, target, message)`.
     pub sink: Option<TelemetrySink>,
+    /// Whether the native `vael:otel` capability is permitted by builtin policy.
+    pub otel_allowed: bool,
 }
 
 /// Whether the host locked the telemetry default providers for this isolate.
@@ -663,6 +665,14 @@ pub fn op_vael_telemetry_host_locked(state: &mut OpState) -> bool {
     state
         .try_borrow::<TelemetryHostState>()
         .is_some_and(|host| host.locked)
+}
+
+/// Whether the native `vael:otel` capability is permitted by builtin policy.
+#[op2(fast)]
+pub fn op_vael_telemetry_otel_allowed(state: &mut OpState) -> bool {
+    state
+        .try_borrow::<TelemetryHostState>()
+        .is_some_and(|host| host.otel_allowed)
 }
 
 /// Whether the host configured an explicit telemetry sink for this isolate.
@@ -718,6 +728,7 @@ deno_core::extension!(
     ops = [
         op_vael_load_factory,
         op_vael_telemetry_host_locked,
+        op_vael_telemetry_otel_allowed,
         op_vael_telemetry_has_host_sink,
         op_vael_telemetry_host_sink,
         op_vael_telemetry_emit_tracing

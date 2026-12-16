@@ -656,9 +656,30 @@ pub(crate) fn is_sensitive_key(key: &str) -> bool {
     SENSITIVE_KEYS.contains(&lower.as_str())
 }
 
-/// Redacts a known secret substring and scrubs URL userinfo/query values.
+const MAX_SCRUB_OUTPUT: usize = 256 * 1024;
+const REDACTED_MARKER: &str = "[REDACTED]";
+
+fn push_bounded(out: &mut String, text: &str, max_out: usize) {
+    let remaining = max_out.saturating_sub(out.len());
+    if remaining == 0 {
+        return;
+    }
+    if text.len() <= remaining {
+        out.push_str(text);
+        return;
+    }
+    let mut end = remaining;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.push_str(&text[..end]);
+}
+
+/// Redacts known secret substrings and scrubs URL userinfo/query values.
+/// Secret replacement is a single bounded pass over the input: inserted
+/// markers are never rescanned or expanded, and output is capped.
 pub(crate) struct Scrubber {
-    secrets: Vec<String>,
+    secrets: Vec<Zeroizing<String>>,
 }
 
 impl Scrubber {
@@ -670,28 +691,72 @@ impl Scrubber {
             if trimmed.is_empty() {
                 continue;
             }
-            secrets.push(trimmed.to_owned());
+            secrets.push(Zeroizing::new(trimmed.to_owned()));
             if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
                 let payload = trimmed[7..].trim();
                 if !payload.is_empty() {
-                    secrets.push(payload.to_owned());
+                    secrets.push(Zeroizing::new(payload.to_owned()));
                 }
             }
         }
-        secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        secrets.dedup();
+        secrets.sort_by(|a, b| {
+            b.as_str()
+                .len()
+                .cmp(&a.as_str().len())
+                .then_with(|| a.as_str().cmp(b.as_str()))
+        });
+        secrets.dedup_by(|a, b| a.as_str() == b.as_str());
         Self { secrets }
     }
 
-    /// Applies secret replacement and URL scrubbing without unbounded scans.
+    /// Applies single-pass secret replacement and URL scrubbing with a hard
+    /// output ceiling.
     pub(crate) fn scrub(&self, text: &str) -> String {
-        let mut out = text.to_owned();
-        for secret in &self.secrets {
-            if !secret.is_empty() && out.contains(secret) {
-                out = out.replace(secret, "[REDACTED]");
+        let mut out = String::with_capacity(text.len().min(MAX_SCRUB_OUTPUT));
+        let mut pos = 0usize;
+        while pos < text.len() && out.len() < MAX_SCRUB_OUTPUT {
+            let mut best_index: Option<usize> = None;
+            let mut best_len: usize = 0;
+            for secret in &self.secrets {
+                let needle = secret.as_str();
+                if needle.is_empty() {
+                    continue;
+                }
+                if let Some(rel) = text[pos..].find(needle) {
+                    let index = pos + rel;
+                    if best_index.is_none_or(|best| index < best)
+                        || (best_index == Some(index) && needle.len() > best_len)
+                    {
+                        best_index = Some(index);
+                        best_len = needle.len();
+                    }
+                }
+            }
+            match best_index {
+                Some(index) => {
+                    push_bounded(&mut out, &text[pos..index], MAX_SCRUB_OUTPUT);
+                    if out.len() >= MAX_SCRUB_OUTPUT {
+                        break;
+                    }
+                    push_bounded(&mut out, REDACTED_MARKER, MAX_SCRUB_OUTPUT);
+                    pos = index.saturating_add(best_len);
+                }
+                None => {
+                    push_bounded(&mut out, &text[pos..], MAX_SCRUB_OUTPUT);
+                    break;
+                }
             }
         }
-        scrub_url_text(&out)
+        let scrubbed = scrub_url_text(&out);
+        if scrubbed.len() <= MAX_SCRUB_OUTPUT {
+            scrubbed
+        } else {
+            let mut end = MAX_SCRUB_OUTPUT;
+            while end > 0 && !scrubbed.is_char_boundary(end) {
+                end -= 1;
+            }
+            scrubbed[..end].to_owned()
+        }
     }
 }
 
@@ -832,6 +897,7 @@ impl fmt::Display for Signal {
 // ----------------------------------------------------------- normalization
 
 use base64::Engine as _;
+use zeroize::Zeroizing;
 
 use super::error::{ErrorCode, OtelError};
 use super::wire::response::{JsonValue, parse_json_value};
@@ -995,7 +1061,7 @@ fn parse_value(
                 let parsed = raw
                     .parse::<i64>()
                     .map_err(|_| enc_err("integer value overflow"))?;
-                if parsed.abs() <= 9_007_199_254_740_991 {
+                if parsed.unsigned_abs() <= 9_007_199_254_740_991 {
                     Ok(Value::Int(parsed))
                 } else {
                     let f = raw
@@ -1019,9 +1085,10 @@ fn parse_value(
             Ok(Value::Array(out))
         }
         JsonValue::Object(pairs) => {
-            // Private tagged union for bigint/bytes. Only an exact two-key
-            // object with the private discriminator is interpreted; normal
-            // user objects are always encoded as kvlist.
+            // Private tagged union for bigint/bytes/kvlist. JavaScript encodes
+            // every nested user object as an explicit kvlist envelope whose
+            // payload is an array of [key, value] pairs, so user keys can never
+            // be mistaken for the private discriminator.
             if pairs.len() == 2
                 && let Some(tag) = pairs
                     .iter()
@@ -1029,7 +1096,7 @@ fn parse_value(
                     .and_then(|(_, v)| v.as_str())
                 && let Some(payload) = pairs.iter().find(|(k, _)| k == "value").map(|(_, v)| v)
             {
-                return match tag {
+                match tag {
                     "bigint" => {
                         let text = payload
                             .as_str()
@@ -1043,11 +1110,11 @@ fn parse_value(
                         {
                             return Err(enc_err("invalid decimal bigint"));
                         }
-                        if let Ok(parsed) = text.parse::<i64>() {
+                        return if let Ok(parsed) = text.parse::<i64>() {
                             Ok(Value::Int(parsed))
                         } else {
                             Ok(Value::String(text.to_owned()))
-                        }
+                        };
                     }
                     "bytes" => {
                         let text = payload
@@ -1056,10 +1123,51 @@ fn parse_value(
                         let decoded = base64::engine::general_purpose::STANDARD
                             .decode(text)
                             .map_err(|_| enc_err("invalid base64 bytes"))?;
-                        Ok(Value::Bytes(decoded))
+                        return Ok(Value::Bytes(decoded));
                     }
-                    _ => Err(enc_err("unknown private value tag")),
-                };
+                    "kvlist" => {
+                        let entries = payload
+                            .as_array()
+                            .ok_or_else(|| enc_err("invalid kvlist tag"))?;
+                        if entries.len() > MAX_CONTAINER_ENTRIES {
+                            return Err(enc_err("object entry limit exceeded"));
+                        }
+                        let mut out: Vec<KeyValue> = Vec::with_capacity(entries.len());
+                        for entry in entries {
+                            ctx.bump()?;
+                            let pair = entry
+                                .as_array()
+                                .ok_or_else(|| enc_err("invalid kvlist pair"))?;
+                            if pair.len() != 2 {
+                                return Err(enc_err("invalid kvlist pair"));
+                            }
+                            let key = pair[0]
+                                .as_str()
+                                .ok_or_else(|| enc_err("invalid nested attribute key"))?;
+                            if key == "__truncated_attrs" {
+                                continue;
+                            }
+                            if key.is_empty() || key.len() > MAX_ATTR_KEY_BYTES {
+                                return Err(enc_err("invalid nested attribute key"));
+                            }
+                            if out.iter().any(|p: &KeyValue| p.key == key) {
+                                return Err(enc_err("duplicate nested attribute key"));
+                            }
+                            let parsed = if is_sensitive_key(key) {
+                                Value::String("[REDACTED]".to_owned())
+                            } else {
+                                parse_value(ctx, &pair[1], depth + 1)?
+                            };
+                            out.push(KeyValue {
+                                key: key.to_owned(),
+                                value: parsed,
+                            });
+                        }
+                        out.sort_by(|a, b| a.key.as_bytes().cmp(b.key.as_bytes()));
+                        return Ok(Value::KvList(out));
+                    }
+                    _ => {}
+                }
             }
             if pairs.len() > MAX_CONTAINER_ENTRIES {
                 return Err(enc_err("object entry limit exceeded"));
@@ -1678,5 +1786,65 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(log.flags, 1);
+    }
+
+    #[test]
+    fn kvlist_envelope_cannot_impersonate_private_type_tags() {
+        let record = r#"{
+            "name":"collision",
+            "traceId":"0102030405060708090a0b0c0d0e0f10",
+            "spanId":"1112131415161718",
+            "traceFlags":1,
+            "attributes":{
+                "colliding":{"$vaelOtelType":"kvlist","value":[["$vaelOtelType","bigint"],["value","123"]]},
+                "bytesLike":{"$vaelOtelType":"kvlist","value":[["$vaelOtelType","bytes"],["value","AAEC/w=="]]},
+                "unknownTag":{"$vaelOtelType":"kvlist","value":[["$vaelOtelType","weird"],["value","x"]]},
+                "minInt":-9223372036854775808
+            },
+            "events":[],
+            "startMs":1,
+            "endMs":1
+        }"#;
+        let span = normalize_span_record(record, &scrubber()).unwrap();
+        let colliding = span
+            .attributes
+            .iter()
+            .find(|a| a.key == "colliding")
+            .unwrap();
+        match &colliding.value {
+            Value::KvList(pairs) => {
+                assert_eq!(pairs.len(), 2);
+                assert_eq!(pairs[0].key, "$vaelOtelType");
+                assert_eq!(pairs[0].value, Value::String("bigint".to_owned()));
+                assert_eq!(pairs[1].key, "value");
+                assert_eq!(pairs[1].value, Value::String("123".to_owned()));
+            }
+            other => panic!("colliding attribute changed type: {other:?}"),
+        }
+        let bytes_like = span
+            .attributes
+            .iter()
+            .find(|a| a.key == "bytesLike")
+            .unwrap();
+        assert!(matches!(bytes_like.value, Value::KvList(_)));
+        let unknown = span
+            .attributes
+            .iter()
+            .find(|a| a.key == "unknownTag")
+            .unwrap();
+        assert!(matches!(unknown.value, Value::KvList(_)));
+        let min_int = span.attributes.iter().find(|a| a.key == "minInt").unwrap();
+        assert!(matches!(min_int.value, Value::Double(v) if v.is_finite()));
+    }
+
+    #[test]
+    fn scrubber_is_single_pass_bounded_and_does_not_rescan_markers() {
+        let scrubber = Scrubber::from_header_values(std::iter::once("["));
+        assert_eq!(scrubber.scrub("["), "[REDACTED]");
+        let big = "ab".repeat(200_000);
+        let scrubber = Scrubber::from_header_values(std::iter::once("ab"));
+        let out = scrubber.scrub(&big);
+        assert!(out.len() <= 256 * 1024);
+        assert!(!out.is_empty());
     }
 }

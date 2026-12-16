@@ -441,7 +441,7 @@ fn parse_resource_value(value: &JsonValue) -> Result<ResourceValue, OtelError> {
                 let parsed = raw
                     .parse::<i64>()
                     .map_err(|_| config_error("resource integer overflow"))?;
-                if parsed.abs() > 9_007_199_254_740_991 {
+                if parsed.unsigned_abs() > 9_007_199_254_740_991 {
                     let f = raw
                         .parse::<f64>()
                         .map_err(|_| config_error("invalid resource number"))?;
@@ -483,7 +483,7 @@ const ENV_KEYS: &[&str] = &[
 
 struct EnvReader<'a, F: FnMut(&str) -> Option<String>> {
     lookup: F,
-    cache: Vec<(String, Option<String>)>,
+    cache: Vec<(String, Option<Zeroizing<String>>)>,
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
@@ -496,7 +496,7 @@ impl<F: FnMut(&str) -> Option<String>> EnvReader<'_, F> {
         }
     }
 
-    fn get(&mut self, key: &str) -> Option<String> {
+    fn get(&mut self, key: &str) -> Option<Zeroizing<String>> {
         if !ENV_KEYS.contains(&key) {
             return None;
         }
@@ -504,11 +504,12 @@ impl<F: FnMut(&str) -> Option<String>> EnvReader<'_, F> {
             return value.clone();
         }
         let value = (self.lookup)(key).and_then(|raw| {
+            let raw = Zeroizing::new(raw);
             let trimmed = raw.trim_matches(|c: char| c.is_ascii_whitespace());
             if trimmed.is_empty() {
                 None
             } else {
-                Some(trimmed.to_owned())
+                Some(Zeroizing::new(trimmed.to_owned()))
             }
         });
         self.cache.push((key.to_owned(), value.clone()));
@@ -606,11 +607,11 @@ pub(crate) fn resolve<F: FnMut(&str) -> Option<String>>(
     // effective endpoint is programmatic.
     enum RawEndpoint {
         Exact(Zeroizing<String>),
-        Base(String),
+        Base(Zeroizing<String>),
     }
     let explicit_base = options.endpoint.as_ref().map(|s| s.as_str().to_owned());
     let mut env_base_loaded = false;
-    let mut env_base: Option<String> = None;
+    let mut env_base: Option<Zeroizing<String>> = None;
     let mut raw_endpoints: [Option<RawEndpoint>; 3] = [None, None, None];
     let mut any_programmatic = false;
     for signal in [Signal::Traces, Signal::Logs, Signal::Metrics] {
@@ -620,7 +621,7 @@ pub(crate) fn resolve<F: FnMut(&str) -> Option<String>>(
             continue;
         }
         if let Some(base) = &explicit_base {
-            raw_endpoints[signal.index()] = Some(RawEndpoint::Base(base.clone()));
+            raw_endpoints[signal.index()] = Some(RawEndpoint::Base(Zeroizing::new(base.clone())));
             any_programmatic = true;
             continue;
         }
@@ -630,7 +631,7 @@ pub(crate) fn resolve<F: FnMut(&str) -> Option<String>>(
             Signal::Metrics => "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
         };
         if let Some(raw) = env.get(env_key) {
-            raw_endpoints[signal.index()] = Some(RawEndpoint::Exact(Zeroizing::new(raw)));
+            raw_endpoints[signal.index()] = Some(RawEndpoint::Exact(raw));
             continue;
         }
         if !env_base_loaded {
@@ -692,10 +693,18 @@ pub(crate) fn resolve<F: FnMut(&str) -> Option<String>>(
         Some(headers) => headers.clone(),
         None if any_programmatic => Vec::new(),
         None => match env.get("OTEL_EXPORTER_OTLP_HEADERS") {
-            Some(raw) => parse_pair_list(&raw, true, true)?
-                .into_iter()
-                .map(|(k, v)| (Zeroizing::new(k), Zeroizing::new(v)))
-                .collect(),
+            Some(raw) => parse_pair_list(
+                &raw,
+                true,
+                true,
+                MAX_HEADERS,
+                MAX_HEADER_BYTES,
+                MAX_HEADER_NAME,
+                MAX_HEADER_VALUE,
+            )?
+            .into_iter()
+            .map(|(k, v)| (Zeroizing::new(k), Zeroizing::new(v)))
+            .collect(),
             None => Vec::new(),
         },
     };
@@ -1313,17 +1322,43 @@ fn is_reserved_header(lower: &str) -> bool {
         || lower.starts_with("x-forwarded-")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_pair_list(
     raw: &str,
     case_insensitive_keys: bool,
     reject_empty_values: bool,
+    max_members: usize,
+    max_total_bytes: usize,
+    max_key_bytes: usize,
+    max_value_bytes: usize,
 ) -> Result<Vec<(String, String)>, OtelError> {
+    if raw.len()
+        > max_total_bytes
+            .saturating_mul(3)
+            .saturating_add(max_members)
+    {
+        return Err(config_error("OTLP pair list exceeds byte limit"));
+    }
     let mut out = Vec::new();
     let mut seen: Vec<String> = Vec::new();
+    let mut members = 0usize;
+    let mut total_bytes = 0usize;
     for member in raw.split(',') {
+        members += 1;
+        if members > max_members {
+            return Err(config_error("too many OTLP pair list members"));
+        }
         let member = member.trim_matches(|c: char| c.is_ascii_whitespace());
         if member.is_empty() {
             return Err(config_error("empty OTLP pair list member"));
+        }
+        if member.len()
+            > max_key_bytes
+                .saturating_mul(3)
+                .saturating_add(max_value_bytes.saturating_mul(3))
+                .saturating_add(1)
+        {
+            return Err(config_error("OTLP pair list member exceeds byte limit"));
         }
         let Some((key_raw, value_raw)) = member.split_once('=') else {
             return Err(config_error("OTLP pair list member missing '='"));
@@ -1333,8 +1368,16 @@ fn parse_pair_list(
         if key_raw.is_empty() {
             return Err(config_error("empty OTLP pair list key"));
         }
+        if key_raw.len() > max_key_bytes.saturating_mul(3)
+            || value_raw.len() > max_value_bytes.saturating_mul(3)
+        {
+            return Err(config_error("OTLP pair list field exceeds byte limit"));
+        }
         let key = percent_decode_strict(key_raw)?;
         let value = percent_decode_strict(value_raw)?;
+        if key.len() > max_key_bytes || value.len() > max_value_bytes {
+            return Err(config_error("OTLP pair list field exceeds byte limit"));
+        }
         if key.is_empty()
             || key.ends_with('.')
             || key.bytes().any(|b| b < 0x20 || b == 0x7f)
@@ -1345,6 +1388,10 @@ fn parse_pair_list(
         if reject_empty_values && value.is_empty() {
             return Err(config_error("empty OTLP header value"));
         }
+        total_bytes = total_bytes
+            .checked_add(key.len() + value.len())
+            .filter(|&n| n <= max_total_bytes)
+            .ok_or_else(|| config_error("OTLP pair list exceeds byte limit"))?;
         let dedup_key = if case_insensitive_keys {
             key.to_ascii_lowercase()
         } else {
@@ -1400,7 +1447,15 @@ fn resolve_resource<F: FnMut(&str) -> Option<String>>(
 ) -> Result<Vec<KeyValue>, OtelError> {
     let mut entries: Vec<(String, Value)> = Vec::new();
     if let Some(raw) = env.get("OTEL_RESOURCE_ATTRIBUTES") {
-        for (key, value) in parse_pair_list(&raw, false, false)? {
+        for (key, value) in parse_pair_list(
+            &raw,
+            false,
+            false,
+            MAX_RESOURCE_KEYS,
+            MAX_RESOURCE_TOTAL,
+            MAX_RESOURCE_KEY,
+            MAX_RESOURCE_VALUE,
+        )? {
             set_resource_entry(&mut entries, key, Value::String(scrubber.scrub(&value)))?;
         }
     }
@@ -2049,5 +2104,38 @@ mod tests {
             let ip: IpAddr = raw.parse().unwrap();
             assert!(is_otlp_public_ip(ip), "expected {raw} allowed");
         }
+    }
+
+    #[test]
+    fn signed_minimum_integer_and_pair_list_bounds_do_not_panic() {
+        let options = Options::parse_json(
+            r#"{"endpoint":"https://collector.example","resourceAttributes":{"min":-9223372036854775808}}"#,
+        )
+        .unwrap();
+        let outcome = resolve(options, |_| None).unwrap();
+        let config = enabled(outcome);
+        let min = config
+            .resource
+            .iter()
+            .find(|kv| kv.key == "min")
+            .expect("min resource attribute");
+        assert!(matches!(min.value, Value::Double(v) if v.is_finite()));
+
+        let headers = (0..33)
+            .map(|i| format!("X-{i}=v"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let err = resolve(Options::parse_json("{}").unwrap(), |key| {
+            if key == "OTEL_EXPORTER_OTLP_ENDPOINT" {
+                Some("https://collector.example".to_owned())
+            } else if key == "OTEL_EXPORTER_OTLP_HEADERS" {
+                Some(headers.clone())
+            } else {
+                None
+            }
+        })
+        .err()
+        .expect("too many headers rejected");
+        assert_eq!(err.code().as_str(), "VAEL_OTEL_CONFIG");
     }
 }

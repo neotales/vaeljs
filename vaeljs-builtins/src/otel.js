@@ -40,12 +40,36 @@ function installOtel(ops, internals) {
     const weakMapDelete = P.weakMapDelete;
     const makeWeakMap = P.WeakMap;
     const makeMap = P.Map;
-    const makeSet = P.Set || Set;
+    const makeSet = P.Set;
+    const makeWeakSet = P.WeakSet || WeakSet;
+    const reflectApply = P.reflectApply;
+    const promiseThenBound = P.promiseThen;
+    const promiseResolveFn = P.promiseResolve;
+    const promiseCtor = P.Promise;
+    const arrayFilter = P.arrayFilter || Function.prototype.call.bind(Array.prototype.filter);
+    const arrayMap = P.arrayMap || Function.prototype.call.bind(Array.prototype.map);
+    const arraySort = P.arraySort || Function.prototype.call.bind(Array.prototype.sort);
+    const arraySlice = P.arraySlice || Function.prototype.call.bind(Array.prototype.slice);
+    const arrayJoin = P.arrayJoin || Function.prototype.call.bind(Array.prototype.join);
+    const arrayIndexOf = P.arrayIndexOf || Function.prototype.call.bind(Array.prototype.indexOf);
+    const objectGetPrototypeOf = P.objectGetPrototypeOf;
+    const uint8ArrayProto = P.uint8ArrayProto;
+    const stringStartsWith = P.stringStartsWith;
+    const stringTrim = P.stringTrim;
+    const stringSplit = P.stringSplit;
+    const stringReplace = P.stringReplace;
+    const stringIncludes = P.stringIncludes;
     const mapGet = P.mapGet;
     const mapSet = P.mapSet;
     const mapHas = P.mapHas;
     const mapDelete = P.mapDelete;
     const rawSetHas = P.setHas;
+    const rawSetAdd = P.setAdd;
+    function makeStringSet(values) {
+        const out = new makeSet();
+        for (let i = 0; i < values.length; i += 1) rawSetAdd(out, values[i]);
+        return out;
+    }
     function setContains(set, value) {
         if (rawSetHas) return rawSetHas(set, value) === true;
         return set.has(value) === true;
@@ -60,13 +84,13 @@ function installOtel(ops, internals) {
     function isProxy(value) {
         if (!isObject(value)) return false;
         try {
-            return ops.isProxy(value) === true;
+            return reflectApply(ops.isProxy, undefined, [value]) === true;
         } catch {
             return true;
         }
     }
     function ownData(obj, key) {
-        if (!isObject(obj)) return undefined;
+        if (!isObject(obj) || isProxy(obj)) return undefined;
         let desc;
         try {
             desc = getOwnDesc(obj, key);
@@ -75,6 +99,21 @@ function installOtel(ops, internals) {
         }
         if (!desc || !hasOwn(desc, "value")) return undefined;
         return desc.value;
+    }
+    function safeArrayLength(value) {
+        if (!arrayIsArray(value) || isProxy(value)) return -1;
+        return value.length;
+    }
+    function isUint8Array(value) {
+        if (!isObject(value) || isProxy(value)) return false;
+        if (uint8ArrayProto && objectGetPrototypeOf) {
+            try {
+                return objectGetPrototypeOf(value) === uint8ArrayProto;
+            } catch {
+                return false;
+            }
+        }
+        return false;
     }
     function ownKeys(obj) {
         if (!isObject(obj)) return [];
@@ -91,39 +130,87 @@ function installOtel(ops, internals) {
     }
 
     // ------------------------------------------------------------- JSON encoding
+    const DEFAULT_CONFIG_JSON_MAX = 64 * 1024;
+    const DEFAULT_RECORD_JSON_MAX = 256 * 1024;
+    function utf8ByteLengthCapped(text, cap) {
+        let bytes = 0;
+        for (let i = 0; i < text.length; i += 1) {
+            const code = stringCharCodeAt(text, i);
+            if (code < 0x80) {
+                bytes += 1;
+            } else if (code < 0x800) {
+                bytes += 2;
+            } else if (code >= 0xd800 && code <= 0xdbff) {
+                const next = i + 1 < text.length ? stringCharCodeAt(text, i + 1) : 0;
+                if (next >= 0xdc00 && next <= 0xdfff) {
+                    bytes += 4;
+                    i += 1;
+                } else {
+                    bytes += 3;
+                }
+            } else {
+                bytes += 3;
+            }
+            if (bytes > cap) return bytes;
+        }
+        return bytes;
+    }
+    function jsonBudget(maxBytes) {
+        const b = objectCreate(null);
+        b.bytes = 0;
+        b.maxBytes = maxBytes;
+        return b;
+    }
+    function chargeJson(state, piece) {
+        const remaining = state.maxBytes - state.bytes;
+        if (remaining < 0) throw new Error("json budget");
+        const bytes = utf8ByteLengthCapped(piece, remaining);
+        if (bytes > remaining) throw new Error("json budget");
+        state.bytes += bytes;
+        return piece;
+    }
     // Encodes only our own null-prototype records and dense arrays without
-    // consulting toJSON, getters, or mutable prototypes.
-    function encodeJson(value, depth) {
+    // consulting toJSON, getters, or mutable prototypes; fails as soon as the
+    // byte budget is exceeded instead of materializing an unbounded string.
+    function encodeJson(value, depth, state) {
+        const st = state || jsonBudget(DEFAULT_RECORD_JSON_MAX);
         if (depth > 16) throw new Error("json depth");
-        if (value === null) return "null";
+        if (value === null) return chargeJson(st, "null");
         const kind = typeof value;
-        if (kind === "string") return jsonStringify(value);
-        if (kind === "boolean") return value ? "true" : "false";
+        if (kind === "string") {
+            if (value.length > st.maxBytes - st.bytes) throw new Error("json budget");
+            return chargeJson(st, jsonStringify(value));
+        }
+        if (kind === "boolean") return chargeJson(st, value ? "true" : "false");
         if (kind === "number") {
             if (!numberIsFinite(value)) throw new Error("non-finite");
-            return jsonStringify(value);
+            return chargeJson(st, jsonStringify(value));
         }
         if (kind === "bigint") {
-            return "{\"$vaelOtelType\":\"bigint\",\"value\":" + jsonStringify(value.toString()) + "}";
+            const payload = jsonStringify(value.toString());
+            const whole = "{\"$vaelOtelType\":\"bigint\",\"value\":" + payload + "}";
+            return chargeJson(st, whole);
         }
         if (kind === "undefined" || kind === "function" || kind === "symbol") {
             throw new Error("unencodable");
         }
         if (arrayIsArray(value)) {
-            let out = "[";
-            for (let i = 0; i < value.length; i += 1) {
-                if (i > 0) out += ",";
+            let out = chargeJson(st, "[");
+            const len = value.length;
+            for (let i = 0; i < len; i += 1) {
+                if (i > 0) out += chargeJson(st, ",");
                 const item = value[i];
                 if (item === undefined || typeof item === "function" || typeof item === "symbol") {
-                    out += "null";
+                    out += chargeJson(st, "null");
                 } else {
-                    out += encodeJson(item, depth + 1);
+                    out += encodeJson(item, depth + 1, st);
                 }
             }
-            return out + "]";
+            out += chargeJson(st, "]");
+            return out;
         }
         const keys = objectKeys(value);
-        let out = "{";
+        let out = chargeJson(st, "{");
         let first = true;
         for (let i = 0; i < keys.length; i += 1) {
             const key = keys[i];
@@ -131,11 +218,14 @@ function installOtel(ops, internals) {
             if (!desc || !hasOwn(desc, "value")) continue;
             const item = desc.value;
             if (item === undefined || typeof item === "function" || typeof item === "symbol") continue;
-            if (!first) out += ",";
+            if (!first) out += chargeJson(st, ",");
             first = false;
-            out += jsonStringify(key) + ":" + encodeJson(item, depth + 1);
+            out += encodeJson(key, depth + 1, st);
+            out += chargeJson(st, ":");
+            out += encodeJson(item, depth + 1, st);
         }
-        return out + "}";
+        out += chargeJson(st, "}");
+        return out;
     }
     function jsonString(value) {
         return jsonStringify(value);
@@ -188,13 +278,13 @@ function installOtel(ops, internals) {
         try {
             const fn = ops[name];
             if (typeof fn !== "function") return { ok: false, code: "VAEL_OTEL_INTERNAL" };
-            return parseOutcome(fn.apply(undefined, args));
+            return parseOutcome(reflectApply(fn, undefined, args));
         } catch {
             return { ok: false, code: "VAEL_OTEL_INTERNAL" };
         }
     }
 
-    const OTEL_CODES = new makeSet([
+    const OTEL_CODES = makeStringSet([
         "VAEL_OTEL_CONFIG", "VAEL_OTEL_POLICY", "VAEL_OTEL_UNAVAILABLE",
         "VAEL_OTEL_ALREADY_CONFIGURED", "VAEL_OTEL_BUSY", "VAEL_OTEL_CLOSED",
         "VAEL_OTEL_OVERFLOW", "VAEL_OTEL_ENCODING", "VAEL_OTEL_TIMEOUT",
@@ -288,9 +378,9 @@ function installOtel(ops, internals) {
     }
     function newPromiseOutside(executor) {
         if (I && typeof I.runOutsideContext === "function") {
-            return I.runOutsideContext(() => new PromiseCtor(executor));
+            return I.runOutsideContext(() => new promiseCtor(executor));
         }
-        return new PromiseCtor(executor);
+        return new promiseCtor(executor);
     }
     function resolvedPromise() {
         return newPromiseOutside((resolve) => resolve());
@@ -299,12 +389,15 @@ function installOtel(ops, internals) {
         return newPromiseOutside((_resolve, reject) => reject(error));
     }
     function promiseThen(promise, onOk, onErr) {
-        if (!promise || typeof promise.then !== "function") {
+        if (promise === null || (typeof promise !== "object" && typeof promise !== "function")) {
             try { onOk(promise); } catch { /* ignore */ }
             return;
         }
-        const thenFn = promise.then;
-        thenFn.call(promise, onOk, onErr);
+        try {
+            promiseThenBound(promiseResolveFn(promise), onOk, onErr);
+        } catch {
+            try { onOk(promise); } catch { /* ignore */ }
+        }
     }
     function callOutcome(name, ...args) {
         const out = callOp(name, ...args);
@@ -325,22 +418,22 @@ function installOtel(ops, internals) {
     }
 
     // ------------------------------------------------------------ options ingress
-    const OPTION_KEYS = new makeSet([
+    const OPTION_KEYS = makeStringSet([
         "disabled", "endpoint", "endpoints", "protocol", "compression", "headers",
         "timeoutMs", "allowLoopback", "allowInsecureLoopback", "serviceName",
         "resourceAttributes", "sampler", "samplerArg", "logLevel",
         "maxQueueSize", "maxBatchSize", "scheduleDelayMs",
         "metricIntervalMs", "metricTimeoutMs",
     ]);
-    const BOOL_OPTIONS = new makeSet(["disabled", "allowLoopback", "allowInsecureLoopback"]);
-    const INT_OPTIONS = new makeSet([
+    const BOOL_OPTIONS = makeStringSet(["disabled", "allowLoopback", "allowInsecureLoopback"]);
+    const INT_OPTIONS = makeStringSet([
         "timeoutMs", "maxQueueSize", "maxBatchSize", "scheduleDelayMs",
         "metricIntervalMs", "metricTimeoutMs",
     ]);
-    const STRING_OPTIONS = new makeSet([
+    const STRING_OPTIONS = makeStringSet([
         "endpoint", "protocol", "compression", "serviceName", "sampler", "logLevel",
     ]);
-    const SIGNALS = new makeSet(["logs", "traces", "metrics"]);
+    const SIGNALS = makeStringSet(["logs", "traces", "metrics"]);
     function inArraySeen(seen, value) {
         if (!seen) return false;
         for (let i = 0; i < seen.length; i += 1) if (seen[i] === value) return true;
@@ -353,9 +446,12 @@ function installOtel(ops, internals) {
         if (inArraySeen(seen, value)) return true;
         if (seen) arrayPush(seen, value);
         if (arrayIsArray(value)) {
-            for (let i = 0; i < value.length && i < 256; i += 1) {
+            const len = value.length;
+            for (let i = 0; i < len && i < 256; i += 1) {
                 const desc = getOwnDesc(value, "" + i);
-                if (desc && hasOwn(desc, "value") && !rejectProxyTree(desc.value, depth + 1, seen)) return false;
+                if (!desc) continue;
+                if (!hasOwn(desc, "value")) return false;
+                if (!rejectProxyTree(desc.value, depth + 1, seen)) return false;
             }
             return true;
         }
@@ -372,10 +468,15 @@ function installOtel(ops, internals) {
         if (!isObject(obj) || arrayIsArray(obj) || isProxy(obj)) throw configError();
         if (rejectSymbolKeys(obj)) throw configError();
         const names = ownKeys(obj);
+        const maxKeys = valueKind === "headers" ? 32 : valueKind === "endpoint" ? 3 : 64;
+        if (names.length > maxKeys) throw configError();
         const out = objectCreate(null);
+        let totalBytes = valueKind === "headers" ? 0 : valueKind === "resource" ? 0 : 0;
+        const maxTotal = valueKind === "headers" ? 8 * 1024 : valueKind === "resource" ? 16 * 1024 : 8 * 1024;
         for (let i = 0; i < names.length; i += 1) {
             const key = names[i];
             if (key === "__proto__" || key === "toJSON") throw configError();
+            if (key.length > (valueKind === "resource" ? 256 : 128)) throw configError();
             const entry = ownData(obj, key);
             if (entry === undefined) {
                 const desc = getOwnDesc(obj, key);
@@ -384,21 +485,31 @@ function installOtel(ops, internals) {
             }
             if (valueKind === "endpoint") {
                 if (!setContains(SIGNALS, key)) throw configError();
-                if (typeof entry !== "string" || entry === "") throw configError();
+                if (typeof entry !== "string" || entry === "" || entry.length > 2048) throw configError();
+                totalBytes += key.length + entry.length;
+                if (totalBytes > maxTotal) throw configError();
                 out[key] = entry;
             } else if (valueKind === "headers") {
-                if (key === "" || typeof entry !== "string" || entry === "") throw configError();
+                if (key === "" || typeof entry !== "string" || entry === "" || entry.length > 4096) throw configError();
+                totalBytes += key.length + entry.length;
+                if (totalBytes > maxTotal) throw configError();
                 out[key] = entry;
             } else {
                 if (key === "") throw configError();
                 const t = typeof entry;
                 if (t === "string") {
-                    if (entry === "") throw configError();
+                    if (entry === "" || entry.length > 4096) throw configError();
+                    totalBytes += key.length + entry.length;
+                    if (totalBytes > maxTotal) throw configError();
                     out[key] = entry;
                 } else if (t === "number") {
                     if (!numberIsFinite(entry)) throw configError();
+                    totalBytes += key.length + 16;
+                    if (totalBytes > maxTotal) throw configError();
                     out[key] = entry;
                 } else if (t === "boolean") {
+                    totalBytes += key.length + 5;
+                    if (totalBytes > maxTotal) throw configError();
                     out[key] = entry;
                 } else {
                     throw configError();
@@ -412,6 +523,7 @@ function installOtel(ops, internals) {
         if (!isObject(options) || arrayIsArray(options) || isProxy(options)) throw configError();
         if (rejectSymbolKeys(options)) throw configError();
         const names = ownKeys(options);
+        if (names.length > 32) throw configError();
         const clean = objectCreate(null);
         for (let i = 0; i < names.length; i += 1) {
             const key = names[i];
@@ -435,7 +547,7 @@ function installOtel(ops, internals) {
                 if (typeof value !== "number" || !numberIsFinite(value)) throw configError();
                 clean[key] = value;
             } else if (setContains(STRING_OPTIONS, key)) {
-                if (typeof value !== "string" || value === "") throw configError();
+                if (typeof value !== "string" || value === "" || value.length > 2048) throw configError();
                 clean[key] = value;
             } else if (key === "endpoints") {
                 clean[key] = readProtoRecord(value, "endpoint");
@@ -445,7 +557,7 @@ function installOtel(ops, internals) {
                 clean[key] = readProtoRecord(value, "resource");
             }
         }
-        return encodeJson(clean, 0);
+        return encodeJson(clean, 0, jsonBudget(DEFAULT_CONFIG_JSON_MAX));
     }
 
     // ------------------------------------------------------------ record ingress
@@ -464,40 +576,52 @@ function installOtel(ops, internals) {
         return I.cleanText(typeof text === "string" ? text : "", maxBytes);
     }
     function isByteView(value) {
-        return P.Uint8Array !== undefined && value instanceof P.Uint8Array;
+        return isUint8Array(value);
+    }
+    function taggedValue(type, payload) {
+        const tag = objectCreate(null);
+        tag.$vaelOtelType = type;
+        tag.value = payload;
+        return tag;
+    }
+    function truncatedMarker() {
+        return "[TRUNCATED]";
     }
     function scrubExportValue(value, depth, budget, seen) {
-        if (depth > 5) return "[TRUNCATED]";
+        if (depth > 5) return truncatedMarker();
         if (value === null) return null;
         const kind = typeof value;
-        if (kind === "string") return I.redactValue(value);
+        if (kind === "string") {
+            budget.bytes += mathMin(value.length, 16 * 1024);
+            if (budget.bytes > budget.maxBytes) return truncatedMarker();
+            return I.redactValue(value);
+        }
         if (kind === "boolean") return value;
         if (kind === "number") return value;
         if (kind === "bigint") {
-            const tag = objectCreate(null);
-            tag.$vaelOtelType = "bigint";
-            tag.value = "" + value;
-            return tag;
+            return taggedValue("bigint", "" + value);
         }
-        if (kind === "undefined" || kind === "function" || kind === "symbol") return "[TRUNCATED]";
-        if (isByteView(value)) {
+        if (kind === "undefined" || kind === "function" || kind === "symbol") return truncatedMarker();
+        if (isProxy(value)) return truncatedMarker();
+        if (isUint8Array(value)) {
             const bytes = [];
-            const limit = mathMin(value.length, 64 * 1024);
+            const rawLen = value.length;
+            const limit = mathMin(rawLen, 64 * 1024);
+            budget.bytes += mathMin(limit * 2, budget.maxBytes);
+            if (budget.bytes > budget.maxBytes) return truncatedMarker();
             for (let i = 0; i < limit; i += 1) arrayPush(bytes, value[i]);
-            const tag = objectCreate(null);
-            tag.$vaelOtelType = "bytes";
-            tag.value = bytesToBase64(bytes);
-            return tag;
+            return taggedValue("bytes", bytesToBase64(bytes));
         }
-        if (inArraySeen(seen, value)) return "[TRUNCATED]";
+        if (inArraySeen(seen, value)) return truncatedMarker();
         arrayPush(seen, value);
         try {
             if (arrayIsArray(value)) {
                 const out = [];
-                const limit = mathMin(value.length, 64);
+                const len = value.length;
+                const limit = mathMin(len, 64);
                 for (let i = 0; i < limit; i += 1) {
                     budget.nodes += 1;
-                    if (budget.nodes > 1024) { arrayPush(out, "[TRUNCATED]"); break; }
+                    if (budget.nodes > 1024) { arrayPush(out, truncatedMarker()); break; }
                     const desc = getOwnDesc(value, "" + i);
                     if (!desc || !hasOwn(desc, "value")) {
                         arrayPush(out, null);
@@ -512,7 +636,8 @@ function installOtel(ops, internals) {
                 }
                 return out;
             }
-            const out = objectCreate(null);
+            const pairs = [];
+            const seenKeys = [];
             const keys = objectKeys(value);
             let count = 0;
             let truncated = false;
@@ -530,13 +655,26 @@ function installOtel(ops, internals) {
                 const safeKey = key === "__overflow" ? key : cleanText(key, 256);
                 if (safeKey === "") continue;
                 count += 1;
-                if (hasOwn(out, safeKey)) continue;
-                out[safeKey] = I.isSensitiveKey(key)
+                budget.bytes += safeKey.length;
+                if (budget.bytes > budget.maxBytes) { truncated = true; break; }
+                if (inArraySeen(seenKeys, safeKey)) continue;
+                arrayPush(seenKeys, safeKey);
+                const entryKey = safeKey;
+                const entryValue = I.isSensitiveKey(key)
                     ? I.REDACTED
                     : scrubExportValue(item, depth + 1, budget, seen);
+                const pair = [];
+                arrayPush(pair, entryKey);
+                arrayPush(pair, entryValue);
+                arrayPush(pairs, pair);
             }
-            if (truncated) out.__truncated_attrs = true;
-            return out;
+            if (truncated) {
+                const marker = [];
+                arrayPush(marker, "__truncated_attrs");
+                arrayPush(marker, true);
+                arrayPush(pairs, marker);
+            }
+            return taggedValue("kvlist", pairs);
         } finally {
             for (let i = seen.length - 1; i >= 0; i -= 1) {
                 if (seen[i] === value) {
@@ -551,8 +689,27 @@ function installOtel(ops, internals) {
         if (source === undefined || source === null) return objectCreate(null);
         if (!isObject(source) || arrayIsArray(source)) return objectCreate(null);
         if (!rejectProxyTree(source, 0, [])) throw new Error("proxy");
-        const budget = { nodes: 0 };
-        return scrubExportValue(source, 0, budget, []);
+        const budget = { nodes: 0, bytes: 0, maxBytes: 64 * 1024 };
+        const cleaned = scrubExportValue(source, 0, budget, []);
+        // Top-level attributes are a plain map whose values are already
+        // unambiguous envelopes/primitives; nested user objects are always
+        // wrapped as kvlist envelopes so their keys can never impersonate a
+        // private type tag.
+        const out = objectCreate(null);
+        if (cleaned && cleaned.$vaelOtelType === "kvlist") {
+            const pairs = cleaned.value;
+            for (let i = 0; i < pairs.length; i += 1) {
+                const pair = pairs[i];
+                const key = pair[0];
+                const val = pair[1];
+                if (key === "__truncated_attrs") {
+                    if (val === true) out.__truncated_attrs = true;
+                    continue;
+                }
+                out[key] = val;
+            }
+        }
+        return out;
     }
     function isoFor(...names) {
         for (let i = 0; i < names.length; i += 1) {
@@ -576,7 +733,7 @@ function installOtel(ops, internals) {
         const message = ownData(record, "message");
         if (target !== undefined) out.target = cleanText(target, 16384);
         if (logger !== undefined) out.logger = cleanText(logger, 16384);
-        out.message = I.cleanMessage(typeof message === "string" ? message : (message === undefined ? "" : String(message)));
+        out.message = I.cleanMessage(typeof message === "string" ? message : "");
         out.fields = scrubFields(ownData(record, "fields"));
         const traceId = ownData(record, "trace_id");
         const spanId = ownData(record, "span_id");
@@ -624,7 +781,7 @@ function installOtel(ops, internals) {
             if (normalized) out.tracestate = I.serializeTracestate(normalized);
         }
         const status = ownData(record, "status");
-        if (isObject(status)) {
+        if (isObject(status) && !arrayIsArray(status)) {
             let norm = null;
             try { norm = I.normalizeStatus(status); } catch { norm = null; }
             if (norm && norm.code !== "unset") {
@@ -639,10 +796,13 @@ function installOtel(ops, internals) {
         out.attributes = scrubFields(ownData(record, "attributes"));
         const eventsValue = ownData(record, "events");
         const events = [];
-        if (arrayIsArray(eventsValue)) {
-            const limit = mathMin(eventsValue.length, 64);
+        if (arrayIsArray(eventsValue) && !isProxy(eventsValue)) {
+            const evLen = eventsValue.length;
+            const limit = mathMin(evLen, 64);
             for (let i = 0; i < limit; i += 1) {
-                const ev = eventsValue[i];
+                const evDesc = getOwnDesc(eventsValue, "" + i);
+                if (!evDesc || !hasOwn(evDesc, "value")) return null;
+                const ev = evDesc.value;
                 if (!isObject(ev) || isProxy(ev)) return null;
                 const evName = ownData(ev, "name");
                 const evTime = isoToMillis(ownData(ev, "timestamp"));
@@ -740,27 +900,26 @@ function installOtel(ops, internals) {
     }
 
     function makeExporterState(prepared, options) {
-        const state = {
-            id: 0,
-            enabled: false,
-            disabled: true,
-            state: "disabled",
-            controls: null,
-            cachedStats: null,
-            reader: null,
-            pending: null,
-            pendingControls: [],
-            shutdownPromise: null,
-            shutdownSettled: false,
-            disposed: false,
-            closingHooked: false,
-            onClosing: null,
-            onShutdownSettled: null,
-            onFullyClosed: null,
-            reaperTimer: null,
-            reaperEpoch: 0,
-            collecting: false,
-        };
+        const state = objectCreate(null);
+        state.id = 0;
+        state.enabled = false;
+        state.disabled = true;
+        state.state = "disabled";
+        state.controls = null;
+        state.cachedStats = null;
+        state.reader = null;
+        state.pending = null;
+        state.pendingControls = [];
+        state.shutdownPromise = null;
+        state.shutdownSettled = false;
+        state.disposed = false;
+        state.closingHooked = false;
+        state.onClosing = null;
+        state.onShutdownSettled = null;
+        state.onFullyClosed = null;
+        state.reaperTimer = null;
+        state.reaperEpoch = 0;
+        state.collecting = false;
         return state;
     }
 
@@ -782,13 +941,12 @@ function installOtel(ops, internals) {
         // no-op helper retained for clarity
     }
     function makeReader(state) {
-        const reader = {
-            timer: null,
-            attached: false,
-            epoch: 0,
-            nextCursor: 0,
-            state,
-        };
+        const reader = objectCreate(null);
+        reader.timer = null;
+        reader.attached = false;
+        reader.epoch = 0;
+        reader.nextCursor = 0;
+        reader.state = state;
         reader.stopTimer = function stopTimer() {
             if (reader.timer !== null && reader.timer !== undefined) {
                 const handle = reader.timer;
@@ -935,7 +1093,7 @@ function installOtel(ops, internals) {
                 const root = objectCreate(null);
                 root.timestampMs = nowMs;
                 root.points = chunk;
-                text = encodeJson(root, 0);
+                text = encodeJson(root, 0, jsonBudget(DEFAULT_RECORD_JSON_MAX));
                 if (text.length <= 256 * 1024 || count === 1) break;
                 count = mathMax(1, mathFloor(count / 2));
             }
@@ -975,7 +1133,7 @@ function installOtel(ops, internals) {
             return;
         }
         let text;
-        try { text = encodeJson(built, 0); } catch {
+        try { text = encodeJson(built, 0, jsonBudget(DEFAULT_RECORD_JSON_MAX)); } catch {
             noteDrop(state.id, "logs", "encoding", 1);
             return;
         }
@@ -999,7 +1157,7 @@ function installOtel(ops, internals) {
             return;
         }
         let text;
-        try { text = encodeJson(built, 0); } catch {
+        try { text = encodeJson(built, 0, jsonBudget(DEFAULT_RECORD_JSON_MAX)); } catch {
             noteDrop(state.id, "traces", "encoding", 1);
             return;
         }
@@ -1018,11 +1176,11 @@ function installOtel(ops, internals) {
         return out.value;
     }
     function inspectPrepared(value) {
-        return {
-            id: typeof ownData(value, "id") === "number" ? ownData(value, "id") : 0,
-            enabled: ownData(value, "enabled") === true,
-            controls: controlsFromValue(value),
-        };
+        const prepared = objectCreate(null);
+        prepared.id = typeof ownData(value, "id") === "number" ? ownData(value, "id") : 0;
+        prepared.enabled = ownData(value, "enabled") === true;
+        prepared.controls = controlsFromValue(value);
+        return prepared;
     }
     function activatePrepared(id) {
         const out = callOp("activate", id);
@@ -1135,12 +1293,20 @@ function installOtel(ops, internals) {
 
     function beginControl(state, kind, timeoutMs) {
         const out = callOp("begin", state.id, kind, timeoutMs);
-        if (!out.ok) return { error: fromOpFailure(out) };
+        if (!out.ok) {
+            const failed = objectCreate(null);
+            failed.error = fromOpFailure(out);
+            return failed;
+        }
         const ticket = ownData(out.value, "ticket");
         if (typeof ticket !== "number") {
-            return { error: makeError("VAEL_OTEL_INTERNAL") };
+            const failed = objectCreate(null);
+            failed.error = makeError("VAEL_OTEL_INTERNAL");
+            return failed;
         }
-        return { ticket };
+        const begun = objectCreate(null);
+        begun.ticket = ticket;
+        return begun;
     }
     function mapCompletionValue(value) {
         const result = ownData(value, "result");
@@ -1163,8 +1329,13 @@ function installOtel(ops, internals) {
         };
     }
     function removeControl(state, control) {
-        for (let i = 0; i < state.pendingControls.length; i += 1) {
-            if (state.pendingControls[i] === control) state.pendingControls[i] = null;
+        const controls = state.pendingControls;
+        for (let i = 0; i < controls.length; i += 1) {
+            if (controls[i] === control) {
+                controls[i] = controls[controls.length - 1];
+                controls.length -= 1;
+                return;
+            }
         }
     }
     function pollControl(state, control, resolve, reject) {
@@ -1235,6 +1406,7 @@ function installOtel(ops, internals) {
             try {
                 control.timer = scheduleTimer(delayMs, tick, true);
             } catch (error) {
+                callOp("release", ticketId);
                 if (kind === "shutdown") {
                     cancelSlot(state.id);
                     scheduleReaper(state);
@@ -1260,7 +1432,12 @@ function installOtel(ops, internals) {
                 return;
             }
             const ticketId = begun.ticket;
-            const control = { kind, ticketId, timer: null, reject, closed: false };
+            const control = objectCreate(null);
+            control.kind = kind;
+            control.ticketId = ticketId;
+            control.timer = null;
+            control.reject = reject;
+            control.closed = false;
             arrayPush(state.pendingControls, control);
             if (kind === "shutdown") {
                 if (state.reader) {
@@ -1375,7 +1552,6 @@ function installOtel(ops, internals) {
                     const control = controls[i];
                     if (!control || control.closed) continue;
                     control.closed = true;
-                    controls[i] = null;
                     if (control.timer !== null && control.timer !== undefined) cancelTimer(control.timer);
                     if (control.kind === "shutdown" && !state.shutdownSettled) {
                         state.shutdownSettled = true;
@@ -1385,6 +1561,7 @@ function installOtel(ops, internals) {
                     }
                     if (typeof control.reject === "function") control.reject(pendingError);
                 }
+                controls.length = 0;
                 if (state.state !== "closed") state.state = "closing";
                 hookClosing(state);
                 scheduleReaper(state);
@@ -1394,7 +1571,7 @@ function installOtel(ops, internals) {
             enumerable: false,
         });
     }
-    Object.defineProperty(OtlpExporter.prototype, "constructor", {
+    defineProperty(OtlpExporter.prototype, "constructor", {
         value: OtlpExporter, writable: false, configurable: false, enumerable: false,
     });
     freeze(OtlpExporter);
@@ -1598,12 +1775,9 @@ function installOtel(ops, internals) {
     function exporterShutdown(state, timeoutMs) {
         return exporterShutdownImpl(state, timeoutMs);
     }
-    for (const [cls, kind] of [[OtlpLogProvider, "log"], [OtlpTracerProvider, "trace"]]) {
-        // constructor prototype name/methods already defined
-    }
-    Object.defineProperty(OtlpLogProvider.prototype, "constructor", { value: OtlpLogProvider, writable: false, configurable: false, enumerable: false });
-    Object.defineProperty(OtlpTracerProvider.prototype, "constructor", { value: OtlpTracerProvider, writable: false, configurable: false, enumerable: false });
-    Object.defineProperty(OtlpMeterProvider.prototype, "constructor", { value: OtlpMeterProvider, writable: false, configurable: false, enumerable: false });
+    defineProperty(OtlpLogProvider.prototype, "constructor", { value: OtlpLogProvider, writable: false, configurable: false, enumerable: false });
+    defineProperty(OtlpTracerProvider.prototype, "constructor", { value: OtlpTracerProvider, writable: false, configurable: false, enumerable: false });
+    defineProperty(OtlpMeterProvider.prototype, "constructor", { value: OtlpMeterProvider, writable: false, configurable: false, enumerable: false });
     freeze(OtlpLogProvider); freeze(OtlpLogProvider.prototype);
     freeze(OtlpTracerProvider); freeze(OtlpTracerProvider.prototype);
     freeze(OtlpMeterProvider); freeze(OtlpMeterProvider.prototype);
@@ -1648,9 +1822,11 @@ function installOtel(ops, internals) {
             };
         }
         binding.flush = function bindingFlush(timeoutMs) {
+            if (binding.active !== true) return resolvedPromise();
             return exporterFlush(state, timeoutMs);
         };
         binding.shutdown = function bindingShutdown(timeoutMs) {
+            if (binding.active !== true) return resolvedPromise();
             return exporterShutdown(state, timeoutMs);
         };
         return binding;
@@ -1679,27 +1855,25 @@ function installOtel(ops, internals) {
             state.state = "running";
             state.reader = makeReader(state);
             state.cachedStats = defaultStats("running");
+            const bindings = {
+                log: makeConfiguredBinding(state, "log", null),
+                trace: makeConfiguredBinding(state, "trace", null),
+                meter: makeConfiguredBinding(state, "meter", state.reader),
+            };
             let activated = false;
             let readerStarted = false;
+            let record = null;
+            let committed = false;
             try {
+                // Vetoes run over fully inert candidate wrappers before the
+                // worker or collection timer can transmit anything.
+                record = I.prepareOtelProviders(token, bindings);
                 activatePrepared(state.id);
                 activated = true;
                 state.reader.start();
                 readerStarted = true;
-                const bindings = {
-                    log: makeConfiguredBinding(state, "log", null),
-                    trace: makeConfiguredBinding(state, "trace", null),
-                    meter: makeConfiguredBinding(state, "meter", state.reader),
-                };
-                let record;
-                try {
-                    record = I.installOtelProviders(token, bindings);
-                } catch (error) {
-                    bindings.log.deactivate();
-                    bindings.trace.deactivate();
-                    bindings.meter.deactivate();
-                    throw error;
-                }
+                I.commitOtelProviders(token, record, bindings);
+                committed = true;
                 state.onClosing = function onClosing() {
                     I.restoreOtelProviders(record, bindings);
                 };
@@ -1710,19 +1884,28 @@ function installOtel(ops, internals) {
                     if (configured && configured.exporter === instance) configured = null;
                 };
                 freeze(instance);
-                configured = {
-                    exporter: instance,
-                    state,
-                    record,
-                    bindings,
-                    token,
-                };
+                const owner = objectCreate(null);
+                owner.exporter = instance;
+                owner.state = state;
+                owner.record = record;
+                owner.bindings = bindings;
+                owner.token = token;
+                configured = owner;
                 return instance;
             } catch (error) {
                 if (readerStarted) {
                     try { state.reader.stop(); } catch { /* best effort */ }
                 }
-                if (activated) cancelSlot(state.id);
+                if (activated) {
+                    cancelSlot(state.id);
+                } else {
+                    cancelSlot(prepared.id);
+                }
+                if (committed) {
+                    try { I.restoreOtelProviders(record, bindings); } catch { /* best effort */ }
+                } else {
+                    I.discardOtelProviders(bindings);
+                }
                 state.enabled = false;
                 state.state = "closed";
                 throw error;

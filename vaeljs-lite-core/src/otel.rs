@@ -276,6 +276,12 @@ fn host_prepare<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>
     }
     let options_json = need_string(&ctx, &args.0[0], "options must be a JSON string")?;
     let precheck = with_state(&ctx, |state| {
+        if !state.otel_allowed {
+            return Some(err_code(
+                ErrorCode::Policy,
+                "OTLP export is disabled by host builtin policy",
+            ));
+        }
         if state.telemetry_locked {
             return Some(err_telemetry(
                 "VAEL_TELEMETRY_PROVIDER_LOCKED",
@@ -322,6 +328,12 @@ fn host_activate<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js
     }
     let id = need_u32(&ctx, &args.0[0], "exporter id must be a number")?;
     let outcome = with_state(&ctx, |state| {
+        if !state.otel_allowed {
+            return err_code(
+                ErrorCode::Policy,
+                "OTLP export is disabled by host builtin policy",
+            );
+        }
         let mut otel = state.otel_state.borrow_mut();
         match otel.as_mut() {
             Some(otel) => match otel.table.activate(u64::from(id)) {
@@ -473,6 +485,28 @@ fn host_seal<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
             otel.tickets.remove(&token);
         }
         match result {
+            Ok(()) => ok_unit(),
+            Err(err) => err_outcome(&err),
+        }
+    })?;
+    string_value(&ctx, &outcome)
+}
+
+fn host_release<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
+    if !args_count(&args.0, 1) {
+        return Err(Exception::throw_type(&ctx, "release takes one argument"));
+    }
+    let ticket_id = need_u32(&ctx, &args.0[0], "ticket must be a number")?;
+    let outcome = with_state(&ctx, |state| {
+        let mut otel = state.otel_state.borrow_mut();
+        let Some(otel) = otel.as_mut() else {
+            return err_code(ErrorCode::Internal, "OTLP state is unavailable");
+        };
+        let token = u64::from(ticket_id);
+        let Some((_, _, ticket)) = otel.tickets.remove(&token) else {
+            return ok_unit();
+        };
+        match otel.table.release(ticket) {
             Ok(()) => ok_unit(),
             Err(err) => err_outcome(&err),
         }
@@ -674,6 +708,12 @@ pub(super) fn attach_host<'js>(ctx: &Ctx<'js>, host: &Object<'js>) -> Result<()>
         &otel_ops,
         "seal",
         Function::new(ctx.clone(), host_seal)?,
+    )?;
+    define_own_prop(
+        ctx,
+        &otel_ops,
+        "release",
+        Function::new(ctx.clone(), host_release)?,
     )?;
     define_own_prop(
         ctx,

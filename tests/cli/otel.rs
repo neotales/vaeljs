@@ -409,6 +409,36 @@ fn verify_json_request(request: &CapturedRequest, body: &[u8]) {
             assert_eq!(attrs["password"]["stringValue"].as_str(), Some("[REDACTED]"));
             assert_eq!(attrs["api_key"]["stringValue"].as_str(), Some("[REDACTED]"));
             assert_eq!(attrs["note"]["stringValue"].as_str(), Some("visible"));
+            let collision = attrs["collision"]["kvlistValue"]["values"]
+                .as_array()
+                .expect("colliding object must remain a kvlist");
+            assert_eq!(collision.len(), 2, "kvlist envelope pair entries");
+            assert!(attrs["collision"].get("intValue").is_none(), "must not become int");
+            let collision_map: BTreeMap<&str, &Value> = collision
+                .iter()
+                .map(|entry| {
+                    (
+                        entry["key"].as_str().expect("kvlist key"),
+                        &entry["value"],
+                    )
+                })
+                .collect();
+            assert_eq!(
+                collision_map["$vaelOtelType"]["stringValue"].as_str(),
+                Some("bigint")
+            );
+            assert_eq!(collision_map["value"]["stringValue"].as_str(), Some("123"));
+            let collision_bytes = attrs["collisionBytes"]["kvlistValue"]["values"]
+                .as_array()
+                .expect("colliding bytes object must remain kvlist");
+            assert_eq!(collision_bytes.len(), 2);
+            assert!(attrs["collisionBytes"].get("bytesValue").is_none());
+            let nested = attrs["collisionNested"]["kvlistValue"]["values"]
+                .as_array()
+                .expect("nested colliding object kvlist");
+            assert_eq!(nested.len(), 1);
+            assert_eq!(nested[0]["key"].as_str(), Some("inner"));
+            assert!(nested[0]["value"]["kvlistValue"]["values"].is_array());
             let trace_id = record["traceId"].as_str().expect("traceId hex");
             let span_id = record["spanId"].as_str().expect("spanId hex");
             assert_eq!(trace_id.len(), 32, "traceId must be 32 lowercase hex characters");
@@ -440,6 +470,8 @@ fn verify_json_request(request: &CapturedRequest, body: &[u8]) {
             let root_attrs = attr_map(&root_span["attributes"]);
             assert_eq!(root_attrs["password"]["stringValue"].as_str(), Some("[REDACTED]"));
             assert_eq!(root_attrs["component"]["stringValue"].as_str(), Some("collector"));
+            assert!(root_attrs["collision"]["kvlistValue"]["values"].is_array());
+            assert!(root_attrs["collision"].get("intValue").is_none());
             assert!(root_span["startTimeUnixNano"].is_string());
         }
         "/tenant/v1/metrics" => {
@@ -582,12 +614,15 @@ fn verify_protobuf_request(request: &CapturedRequest, body: &[u8]) {
             assert!(joined.contains("password"));
             assert!(joined.contains("[REDACTED]"));
             assert!(joined.contains("INFO"));
+            assert!(joined.contains("$vaelOtelType"));
+            assert!(joined.contains("bigint"));
         }
         "/tenant/v1/traces" => {
             assert!(joined.contains("root"));
             assert!(joined.contains("child"));
             assert!(joined.contains("root-event"));
             assert!(joined.contains("component"));
+            assert!(joined.contains("$vaelOtelType"));
         }
         "/tenant/v1/metrics" => {
             assert!(joined.contains("collector.meter"));
@@ -802,6 +837,76 @@ fn stalled_collector_shutdown_times_out_promptly_on_real_binary() {
     assert_eq!(output.status.code(), Some(0), "stderr={}", stderr_text(&output));
     assert!(stdout_text(&output).contains("OTEL_STALL_OK"));
     assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!server.take_requests().is_empty());
+}
+
+
+
+#[test]
+fn paged_metric_collection_exports_beyond_one_tick_on_real_binary() {
+    let server = TestServer::start(Scenario::Normal);
+    let config = serde_json::json!({
+        "mode": "metrics-paged",
+        "base": server.base(),
+        "protocol": "http/json",
+        "compression": "none",
+    });
+    let output = run_cli_config(&config, Duration::from_secs(20));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout_text(&output),
+        stderr_text(&output)
+    );
+    assert!(stdout_text(&output).contains("OTEL_PAGED_OK"));
+    let stats = stats_from_output(&output).expect("stats line");
+    assert!(
+        stats["metrics"]["sent"].as_u64().unwrap_or(0) >= 600,
+        "stats: {stats}"
+    );
+}
+
+#[test]
+fn veto_rejects_before_worker_activation_with_zero_requests() {
+    let server = TestServer::start(Scenario::Normal);
+    let config = serde_json::json!({
+        "mode": "veto",
+        "base": server.base(),
+    });
+    let output = run_cli_config(&config, Duration::from_secs(10));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout_text(&output),
+        stderr_text(&output)
+    );
+    assert!(stdout_text(&output).contains("OTEL_VETO_OK"));
+    assert!(
+        server.take_requests().is_empty(),
+        "vetoed configure must not activate/transmit telemetry"
+    );
+}
+
+#[test]
+fn repeated_flushes_reclaim_control_tickets_on_real_binary() {
+    let server = TestServer::start(Scenario::Normal);
+    let config = serde_json::json!({
+        "mode": "repeat-flush",
+        "base": server.base(),
+        "protocol": "http/json",
+        "compression": "none",
+    });
+    let output = run_cli_config(&config, Duration::from_secs(15));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout_text(&output),
+        stderr_text(&output)
+    );
+    assert!(stdout_text(&output).contains("OTEL_REPEAT_OK"));
     assert!(!server.take_requests().is_empty());
 }
 

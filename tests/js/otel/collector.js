@@ -1,5 +1,5 @@
 import { configureOtel } from "vael:otel";
-import { createLogger, MemoryProvider, setDefaultProvider } from "vael:log";
+import { createLogger, MemoryProvider, getDefaultProvider, setDefaultProvider } from "vael:log";
 import { MemoryTracerProvider, setTracerProvider, withSpan } from "vael:trace";
 import { getMeter, MemoryMeterProvider, setMeterProvider } from "vael:metrics";
 
@@ -37,6 +37,38 @@ if (mode === "denied") {
         throw new Error("loopback denial did not fail policy: " + code);
     }
     console.log("OTEL_DENIED_OK");
+} else if (mode === "veto") {
+    const memoryLog = new MemoryProvider();
+    let vetoCalls = 0;
+    setDefaultProvider(memoryLog, {
+        veto(candidate) {
+            vetoCalls += 1;
+            candidate.flush(1000);
+            candidate.shutdown(1000);
+            return false;
+        },
+    });
+    setTracerProvider(new MemoryTracerProvider());
+    setMeterProvider(new MemoryMeterProvider());
+    let code = "";
+    try {
+        configureOtel({
+            endpoint: base + "/tenant",
+            protocol: "http/json",
+            compression: "none",
+            allowLoopback: true,
+            allowInsecureLoopback: true,
+            scheduleDelayMs: 60000,
+        });
+    } catch (error) {
+        code = error && error.code;
+    }
+    if (code !== "VAEL_TELEMETRY_PROVIDER_VETOED") {
+        throw new Error("veto did not reject configure: " + code);
+    }
+    if (vetoCalls < 1) throw new Error("veto was not invoked");
+    if (getDefaultProvider() !== memoryLog) throw new Error("prior provider was replaced");
+    console.log("OTEL_VETO_OK");
 } else {
     const logProvider = new MemoryProvider();
     setDefaultProvider(logProvider);
@@ -49,7 +81,7 @@ if (mode === "denied") {
         allowLoopback: true,
         allowInsecureLoopback: true,
         scheduleDelayMs: 60000,
-        maxQueueSize: 128,
+        maxQueueSize: mode === "metrics-paged" ? 1024 : 128,
     };
     if (cfg.useEnv) {
         options.protocol = undefined;
@@ -99,6 +131,7 @@ if (mode === "denied") {
         await withSpan("root", async (rootSpan) => {
             rootSpan.setAttribute("component", "collector");
             rootSpan.setAttribute("password", "SYNTHETIC_SECRET_CANARY_7f3a");
+            rootSpan.setAttribute("collision", { $vaelOtelType: "bigint", value: "789" });
             rootSpan.addEvent("root-event", { phase: "start" });
             await withSpan("child", async (childSpan) => {
                 childSpan.setAttribute("step", "await");
@@ -109,6 +142,20 @@ if (mode === "denied") {
                 api_key: "SYNTHETIC_KEY_CANARY_9c1e",
                 note: "visible",
                 count: 2,
+                collision: {
+                    $vaelOtelType: "bigint",
+                    value: "123",
+                },
+                collisionBytes: {
+                    $vaelOtelType: "bytes",
+                    value: "AAEC/w==",
+                },
+                collisionNested: {
+                    inner: {
+                        $vaelOtelType: "bigint",
+                        value: "456",
+                    },
+                },
             });
         });
         if (logProvider.records.length < 1) throw new Error("prior log provider missed record");
@@ -144,6 +191,39 @@ if (mode === "denied") {
         await expectReject(exporter.shutdown(120), "VAEL_OTEL_TIMEOUT");
         console.log("OTEL_STALL_OK");
         exporter[Symbol.dispose]();
+    } else if (mode === "metrics-paged") {
+        const meter = getMeter("paged.meter");
+        for (let i = 0; i < 600; i += 1) {
+            meter.counter("metric_" + i).add(1);
+        }
+        let overflowRejections = 0;
+        for (let i = 0; i < 3; i += 1) {
+            try {
+                await exporter.flush(5000);
+            } catch (error) {
+                if (error && error.code === "VAEL_OTEL_OVERFLOW") overflowRejections += 1;
+                else throw error;
+            }
+        }
+        if (overflowRejections < 1) throw new Error("expected truncation overflow signal");
+        const stats = exporter.stats();
+        logStatsStats(stats);
+        if (stats.metrics.sent < 600) {
+            throw new Error("paged metric collection did not send all points: " + stats.metrics.sent);
+        }
+        try { await exporter.shutdown(5000); } catch (error) {
+            if (!error || error.code !== "VAEL_OTEL_OVERFLOW") throw error;
+        }
+        console.log("OTEL_PAGED_OK");
+    } else if (mode === "repeat-flush") {
+        for (let i = 0; i < 200; i += 1) {
+            await exporter.flush(5000);
+        }
+        const stats = exporter.stats();
+        logStatsStats(stats);
+        if (stats.logs.sent < 1) throw new Error("repeat flush did not send log");
+        await exporter.shutdown(5000);
+        console.log("OTEL_REPEAT_OK");
     } else {
         await exporter.flush(5000);
         const stats = exporter.stats();

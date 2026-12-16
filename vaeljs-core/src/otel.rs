@@ -48,14 +48,16 @@ pub(crate) struct OtelState {
     table: ExporterTable,
     tickets: HashMap<u64, (u64, ControlKind, Ticket)>,
     next_ticket: u64,
+    allowed: bool,
 }
 
 impl OtelState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(allowed: bool) -> Self {
         Self {
             table: ExporterTable::new(),
             tickets: HashMap::new(),
             next_ticket: 1,
+            allowed,
         }
     }
 
@@ -239,6 +241,12 @@ pub fn op_vael_otel_prepare(state: Rc<RefCell<OpState>>, #[string] options_json:
     let Some(otel) = borrowed.try_borrow_mut::<OtelState>() else {
         return err_code(ErrorCode::Internal, "OTLP state is unavailable");
     };
+    if !otel.allowed {
+        return err_code(
+            ErrorCode::Policy,
+            "OTLP export is disabled by host builtin policy",
+        );
+    }
     match otel
         .table
         .prepare(&options_json, |key| env.get(key).cloned())
@@ -255,6 +263,12 @@ pub fn op_vael_otel_activate(state: Rc<RefCell<OpState>>, #[smi] id: u32) -> Str
     let Some(otel) = borrowed.try_borrow_mut::<OtelState>() else {
         return err_code(ErrorCode::Internal, "OTLP state is unavailable");
     };
+    if !otel.allowed {
+        return err_code(
+            ErrorCode::Policy,
+            "OTLP export is disabled by host builtin policy",
+        );
+    }
     match otel.table.activate(u64::from(id)) {
         Ok(()) => ok_unit(),
         Err(err) => err_outcome(&err),
@@ -388,6 +402,23 @@ pub fn op_vael_otel_seal(state: Rc<RefCell<OpState>>, #[smi] ticket_id: u32) -> 
 
 #[op2]
 #[string]
+pub fn op_vael_otel_release(state: Rc<RefCell<OpState>>, #[smi] ticket_id: u32) -> String {
+    let mut borrowed = state.borrow_mut();
+    let Some(otel) = borrowed.try_borrow_mut::<OtelState>() else {
+        return err_code(ErrorCode::Internal, "OTLP state is unavailable");
+    };
+    let token = u64::from(ticket_id);
+    let Some((_, _, ticket)) = otel.tickets.remove(&token) else {
+        return ok_unit();
+    };
+    match otel.table.release(ticket) {
+        Ok(()) => ok_unit(),
+        Err(err) => err_outcome(&err),
+    }
+}
+
+#[op2]
+#[string]
 pub fn op_vael_otel_poll(state: Rc<RefCell<OpState>>, #[smi] ticket_id: u32) -> String {
     let mut borrowed = state.borrow_mut();
     let Some(otel) = borrowed.try_borrow_mut::<OtelState>() else {
@@ -495,6 +526,7 @@ deno_core::extension!(
         op_vael_otel_begin,
         op_vael_otel_remaining,
         op_vael_otel_seal,
+        op_vael_otel_release,
         op_vael_otel_poll,
         op_vael_otel_cancel,
         op_vael_otel_stats,

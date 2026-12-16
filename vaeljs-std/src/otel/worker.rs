@@ -33,6 +33,9 @@ const MAX_WORKERS: usize = 32;
 const MAX_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 const RECORD_OVERHEAD: usize = 128;
 const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
+const MAX_COLLECTION_DESCRIPTORS: usize = 4096;
+const MAX_COLLECTION_SERIES: usize = 4096;
+const MAX_COLLECTION_STATE_BYTES: usize = 1024 * 1024;
 
 static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
@@ -425,6 +428,8 @@ pub(crate) fn start(
         jitter,
         metric_descriptors: HashMap::new(),
         metric_series: HashMap::new(),
+        metric_series_count: 0,
+        metric_state_bytes: 0,
         active_metric_key: None,
         rr: 0,
         _permit: permit,
@@ -936,6 +941,32 @@ pub(crate) fn poll_control(shared: &Arc<Shared>, ticket: Ticket) -> PollResult {
     outcome
 }
 
+pub(crate) fn release_control(shared: &Arc<Shared>, ticket: Ticket) -> Result<(), OtelError> {
+    if !shared.matches(&ticket) {
+        return Err(closed_error());
+    }
+    {
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ticket_state) = state.tickets.remove(&ticket.token) else {
+            return Ok(());
+        };
+        if state.open_collection == Some(ticket.token) {
+            state.open_collection = None;
+        }
+        if ticket_state.kind == ControlKind::Flush && !ticket_state.drops_restored {
+            for idx in 0..3 {
+                state.pending_drops[idx] =
+                    state.pending_drops[idx].saturating_add(ticket_state.covered_drops[idx]);
+            }
+        }
+        if state.shutdown_ticket == Some(ticket.token) {
+            state.shutdown_ticket = None;
+        }
+    }
+    shared.unpark();
+    Ok(())
+}
+
 pub(crate) fn consume_shutdown_ticket(shared: &Arc<Shared>, ticket: Ticket) -> Option<Completion> {
     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
     let ticket_state = state.tickets.get_mut(&ticket.token)?;
@@ -969,6 +1000,8 @@ struct Worker {
     jitter: Arc<Mutex<Box<dyn JitterSource + Send>>>,
     metric_descriptors: HashMap<(u64, String, String), MetricDescriptor>,
     metric_series: HashMap<u64, HashSet<String>>,
+    metric_series_count: usize,
+    metric_state_bytes: usize,
     active_metric_key: Option<u64>,
     rr: usize,
     _permit: WorkerPermit,
@@ -1167,6 +1200,8 @@ impl Worker {
         state.open_collection = None;
         self.metric_descriptors.clear();
         self.metric_series.clear();
+        self.metric_series_count = 0;
+        self.metric_state_bytes = 0;
         true
     }
 
@@ -1380,6 +1415,8 @@ impl Worker {
                     if self.active_metric_key != Some(collection_key) {
                         self.metric_descriptors.clear();
                         self.metric_series.clear();
+                        self.metric_series_count = 0;
+                        self.metric_state_bytes = 0;
                         self.active_metric_key = Some(collection_key);
                     }
                     match normalize_metric_point(&item.text, &self.scrubber) {
@@ -1435,12 +1472,38 @@ impl Worker {
                                 did_terminal = true;
                                 continue;
                             }
-                            self.metric_descriptors
-                                .insert(descriptor_key, point.descriptor.clone());
+                            let new_descriptor =
+                                !self.metric_descriptors.contains_key(&descriptor_key);
+                            let descriptor_bytes = point
+                                .meter
+                                .len()
+                                .saturating_add(point.descriptor.name.len())
+                                .saturating_add(point.descriptor.description.len())
+                                .saturating_add(point.descriptor.unit.len())
+                                .saturating_add(32);
+                            let next_bytes = self
+                                .metric_state_bytes
+                                .saturating_add(if new_descriptor { descriptor_bytes } else { 0 })
+                                .saturating_add(series_key.len());
+                            if next_bytes > MAX_COLLECTION_STATE_BYTES
+                                || (new_descriptor
+                                    && self.metric_descriptors.len() >= MAX_COLLECTION_DESCRIPTORS)
+                                || self.metric_series_count >= MAX_COLLECTION_SERIES
+                            {
+                                self.consume_item_silent_or_collision(item, true);
+                                did_terminal = true;
+                                continue;
+                            }
+                            if new_descriptor {
+                                self.metric_descriptors
+                                    .insert(descriptor_key, point.descriptor.clone());
+                            }
                             self.metric_series
                                 .entry(collection_key)
                                 .or_default()
                                 .insert(series_key);
+                            self.metric_series_count = self.metric_series_count.saturating_add(1);
+                            self.metric_state_bytes = next_bytes;
                             work.push(WorkItem {
                                 ingress: item,
                                 normalized: Normalized::Metric(point),

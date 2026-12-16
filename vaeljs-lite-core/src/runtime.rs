@@ -757,7 +757,6 @@ pub struct RuntimeOptions {
     worker_termination: Option<Arc<crate::worker_threads::WorkerWakeSignal>>,
     #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     worker_entry_policy: vaeljs_node_core::worker_threads::WorkerEntryPolicy,
-    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     blocked_builtins: Vec<String>,
     max_stack_size: Option<usize>,
     interrupt_budget: Option<u64>,
@@ -844,7 +843,6 @@ impl RuntimeOptions {
             worker_termination: None,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             worker_entry_policy: default_worker_entry_policy(),
-            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             blocked_builtins: Vec::new(),
             telemetry_provider_lock: false,
             telemetry_sink: None,
@@ -1025,7 +1023,6 @@ impl RuntimeOptions {
     /// This replaces any previously configured blocked list rather than
     /// extending it; pass an empty vector to clear the list. Blocking
     /// `node:util` also blocks its legacy `node:sys` alias.
-    #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
     #[must_use]
     pub fn with_blocked_builtins(mut self, blocked: Vec<String>) -> Self {
         self.blocked_builtins = blocked;
@@ -1653,7 +1650,6 @@ impl Runtime {
             options.worker_role,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             options.worker_entry_policy,
-            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             options.blocked_builtins,
             options.telemetry_provider_lock,
             options.telemetry_sink,
@@ -1824,7 +1820,6 @@ impl Runtime {
             options.worker_role,
             #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             options.worker_entry_policy,
-            #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
             options.blocked_builtins,
             options.telemetry_provider_lock,
             options.telemetry_sink,
@@ -1890,9 +1885,7 @@ impl Runtime {
         >,
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         worker_entry_policy: vaeljs_node_core::worker_threads::WorkerEntryPolicy,
-        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))] blocked_builtins: Vec<
-            String,
-        >,
+        blocked_builtins: Vec<String>,
         telemetry_provider_lock: bool,
         telemetry_sink: Option<TelemetrySink>,
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))] worker_termination: Rc<
@@ -1915,28 +1908,56 @@ impl Runtime {
         let in_virtual_fs = false;
         validate_host_modules(&host_modules, crate::vael::active_specifiers(in_virtual_fs))?;
         let host_table = crate::loader::HostModuleTable::from_modules(&host_modules);
-        #[cfg(all(
-            feature = "vael-otel",
-            feature = "node-compat",
-            not(target_arch = "wasm32")
-        ))]
-        let blocked_builtins = {
-            let mut blocked = blocked_builtins;
+        let overridden_builtins = host_table.overridden_builtins();
+        #[cfg_attr(
+            not(all(feature = "vael-otel", not(target_arch = "wasm32"))),
+            allow(unused_mut)
+        )]
+        let mut blocked_builtins = blocked_builtins;
+        #[cfg(not(all(feature = "vael-otel", not(target_arch = "wasm32"))))]
+        let _ = &overridden_builtins;
+        #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+        {
             let is_dep = |name: &str| {
                 matches!(
                     name,
                     "vael:fetch" | "vael:log" | "vael:trace" | "vael:metrics"
                 )
             };
-            let blocked_dep = blocked.iter().any(|name| is_dep(name))
-                || host_table
-                    .overridden_builtins()
-                    .iter()
-                    .any(|name| is_dep(name));
-            if blocked_dep && !blocked.iter().any(|name| name == "vael:otel") {
-                blocked.push("vael:otel".to_owned());
+            let blocked_dep = blocked_builtins.iter().any(|name| is_dep(name))
+                || overridden_builtins.iter().any(|name| is_dep(name));
+            if blocked_dep && !blocked_builtins.iter().any(|n| n == "vael:otel") {
+                blocked_builtins.push("vael:otel".to_owned());
             }
-            blocked
+        }
+        #[cfg_attr(
+            not(all(feature = "vael-otel", not(target_arch = "wasm32"))),
+            allow(dead_code)
+        )]
+        let otel_allowed = {
+            #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
+            {
+                let denied = in_virtual_fs
+                    || blocked_builtins.iter().any(|name| {
+                        name == "vael:otel"
+                            || matches!(
+                                name.as_str(),
+                                "vael:fetch" | "vael:log" | "vael:trace" | "vael:metrics"
+                            )
+                    })
+                    || overridden_builtins.iter().any(|name| {
+                        name == "vael:otel"
+                            || matches!(
+                                name.as_str(),
+                                "vael:fetch" | "vael:log" | "vael:trace" | "vael:metrics"
+                            )
+                    });
+                !denied
+            }
+            #[cfg(not(all(feature = "vael-otel", not(target_arch = "wasm32"))))]
+            {
+                false
+            }
         };
         let node_compat = node_compat && !in_virtual_fs;
         #[cfg(not(all(feature = "node-ffi", not(target_arch = "wasm32"))))]
@@ -2048,7 +2069,10 @@ impl Runtime {
             host_table.clone(),
         )
         .with_bare_node_specifiers(bare_node_specifiers && node_compat);
-        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+        #[cfg_attr(
+            not(all(feature = "node-compat", not(target_arch = "wasm32"))),
+            allow(unused_mut)
+        )]
         let mut resolver = resolver.with_blocked_builtins(blocked_builtins.clone());
         #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         resolver.set_cjs_runtime_referrer(Rc::clone(&cjs_runtime_referrer));
@@ -2345,6 +2369,7 @@ impl Runtime {
                     force_tty,
                     telemetry_provider_lock,
                     telemetry_sink,
+                    otel_allowed,
                     #[cfg(feature = "virtual-fs")]
                     virtual_fs.as_ref(),
                     #[cfg(feature = "vael-test")]
@@ -2565,7 +2590,6 @@ impl Runtime {
             lifecycle: LifecycleState::Fresh,
         };
         built.install_vael_host_modules(&host_table)?;
-        #[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
         if !blocked_builtins.is_empty() {
             built
                 .ctx()

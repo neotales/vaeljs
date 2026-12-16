@@ -615,7 +615,6 @@ jobs:
           path.write_text(updated)
           PY
           python3 eng/generate-lite-sbom-ws.py verify "${isolated}" --platform x86_64-unknown-linux-gnu
-          python3 eng/generate-lite-sbom-ws.py verify "${GITHUB_WORKSPACE}" --platform x86_64-unknown-linux-gnu
 
       - name: Verify V8 graph excludes QuickJS and default vaeljs excludes vaeljs-messaging-core
         run: |

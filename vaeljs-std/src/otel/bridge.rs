@@ -283,10 +283,16 @@ impl ExporterTable {
             }),
             ResolveOutcome::Enabled(config) => {
                 let config = *config;
-                // Reap finished closed slots and drop their owners outside
-                // the table lock.
+                let level = config.log_level;
+                let metric_interval_ms = config.limits.metric_interval_ms;
+                let sampler = config.sampler;
+                let sampler_threshold = config.sampler_threshold;
+                // Reap finished closed slots, check capacity, allocate an ID
+                // and insert the reservation under one table lock so
+                // concurrent reserve calls cannot overshoot the limit.
+                // Finished owners are dropped outside the lock.
                 let mut finished = Vec::new();
-                {
+                let outcome = {
                     let mut slots = self.inner.slots.lock().unwrap_or_else(|e| e.into_inner());
                     let ids: Vec<u64> = slots
                         .iter()
@@ -304,31 +310,31 @@ impl ExporterTable {
                         }
                     }
                     if TableInner::live_count(&slots) >= MAX_SLOTS_PER_REALM {
-                        return Err(OtelError::new(
+                        Err(OtelError::new(
                             ErrorCode::Unavailable,
                             "exporter slot limit reached",
-                        ));
+                        ))
+                    } else {
+                        match self.inner.allocate_id() {
+                            Ok(id) => {
+                                slots.insert(
+                                    id,
+                                    Slot {
+                                        generation: id,
+                                        config: Some(config),
+                                        shared: None,
+                                        owner: None,
+                                        final_stats: None,
+                                    },
+                                );
+                                Ok(id)
+                            }
+                            Err(err) => Err(err),
+                        }
                     }
-                }
+                };
                 drop(finished);
-                let id = self.inner.allocate_id()?;
-                let level = config.log_level;
-                let metric_interval_ms = config.limits.metric_interval_ms;
-                let sampler = config.sampler;
-                let sampler_threshold = config.sampler_threshold;
-                {
-                    let mut slots = self.inner.slots.lock().unwrap_or_else(|e| e.into_inner());
-                    slots.insert(
-                        id,
-                        Slot {
-                            generation: id,
-                            config: Some(config),
-                            shared: None,
-                            owner: None,
-                            final_stats: None,
-                        },
-                    );
-                }
+                let id = outcome?;
                 Ok(Prepared {
                     id,
                     enabled: true,
@@ -402,6 +408,12 @@ impl ExporterTable {
             return Err(OtelError::new(
                 ErrorCode::Config,
                 "collection ticket is only valid for metrics",
+            ));
+        }
+        if signal == Signal::Metrics && collection.is_none() {
+            return Err(OtelError::new(
+                ErrorCode::Config,
+                "metric ingress requires a collection ticket",
             ));
         }
         let shared = self.shared_for(id)?;
@@ -613,6 +625,23 @@ impl ExporterTable {
         }
         let shared = self.shared_for(ticket.slot_id)?;
         worker::seal_control(&shared, ticket)
+    }
+
+    /// Explicitly abandons a lifecycle ticket without waiting for its
+    /// terminal result, releasing the host-side ticket and worker control
+    /// record. Used when a JavaScript control poll cannot schedule a timer.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VAEL_OTEL_CLOSED` for stale/inactive handles.
+    pub fn release(&self, ticket: Ticket) -> Result<(), OtelError> {
+        if ticket.slot_id == 0 {
+            return Ok(());
+        }
+        let Ok(shared) = self.shared_for(ticket.slot_id) else {
+            return Ok(());
+        };
+        worker::release_control(&shared, ticket)
     }
 
     /// Polls a ticket. Terminal results are consumed once.

@@ -2339,3 +2339,112 @@ fn reused_public_types_are_reexported() {
     let _ = ErrorCode::Internal;
     let _ = |e: &OtelError| e.message();
 }
+
+#[test]
+fn concurrent_prepare_never_exceeds_slot_capacity() {
+    let table = std::sync::Arc::new(ExporterTable::new());
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+    let mut handles = Vec::new();
+    for _ in 0..16 {
+        let table = std::sync::Arc::clone(&table);
+        let barrier = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            table.prepare(r#"{"endpoint":"https://collector.example"}"#, |_| None)
+        }));
+    }
+    let mut ids = Vec::new();
+    let mut unavailable = 0usize;
+    for handle in handles {
+        match handle.join().unwrap() {
+            Ok(prepared) => {
+                assert!(prepared.enabled);
+                if prepared.id != 0 {
+                    ids.push(prepared.id);
+                }
+            }
+            Err(err) => {
+                assert_eq!(err.code(), ErrorCode::Unavailable);
+                unavailable += 1;
+            }
+        }
+    }
+    assert_eq!(ids.len(), 4, "exactly four reservations may succeed");
+    assert_eq!(unavailable, 12);
+    for id in ids {
+        table.cancel(id).unwrap();
+    }
+}
+
+#[test]
+fn released_flush_ticket_is_reclaimed_and_new_flush_succeeds() {
+    let collector = MockCollector::start(vec![ResponseSpec::protobuf_ok()]);
+    let table = ExporterTable::new();
+    let id = prepare_local(
+        &table,
+        &collector.endpoint_base(),
+        "http/protobuf",
+        "none",
+        json!({"scheduleDelayMs": 600000}),
+    );
+    table
+        .enqueue(
+            id,
+            vaeljs_std::otel::model::Signal::Logs,
+            &log_json("released"),
+            None,
+        )
+        .unwrap();
+    let abandoned = table.begin(id, ControlKind::Flush, 5000).unwrap();
+    table.seal(abandoned).unwrap();
+    table.release(abandoned).unwrap();
+    assert!(matches!(table.poll(abandoned), Poll::Consumed));
+    let flush = table.begin(id, ControlKind::Flush, 5000).unwrap();
+    table.seal(flush).unwrap();
+    let completion = poll_ready(&table, flush);
+    assert_eq!(completion.result, Ok(()));
+    let shutdown = table.begin(id, ControlKind::Shutdown, 5000).unwrap();
+    table.seal(shutdown).unwrap();
+    assert!(poll_ready(&table, shutdown).result.is_ok());
+}
+
+#[test]
+fn unticketed_metric_ingress_is_rejected() {
+    let collector = MockCollector::start(vec![]);
+    let table = ExporterTable::new();
+    let id = prepare_local(
+        &table,
+        &collector.endpoint_base(),
+        "http/protobuf",
+        "none",
+        json!({"scheduleDelayMs": 600000}),
+    );
+    let err = table
+        .enqueue(
+            id,
+            vaeljs_std::otel::model::Signal::Metrics,
+            &metrics_json(),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Config);
+    table.cancel(id).unwrap();
+}
+
+#[test]
+fn custom_headers_are_rejected_on_cleartext_loopback() {
+    let collector = MockCollector::start(vec![]);
+    let table = ExporterTable::new();
+    let options = local_options(
+        &collector.endpoint_base(),
+        "http/protobuf",
+        "none",
+        json!({
+            "scheduleDelayMs": 600000,
+            "headers": {"X-Trace-Token": "SYNTHETIC_SECRET_CANARY_42"},
+        }),
+    );
+    let err = table.prepare(&options, |_| None).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::Policy);
+    assert!(!format!("{err:?} {err}").contains("SYNTHETIC_SECRET_CANARY_42"));
+}

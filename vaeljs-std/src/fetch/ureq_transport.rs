@@ -297,6 +297,7 @@ impl CancellableSocketConnector {
 
     /// OTLP mode: absolute deadline and optional shortening hook, using the
     /// shared bounded non-blocking connect from `fetch`.
+    #[allow(dead_code)]
     pub(crate) fn otlp(
         cancel: FetchCancelToken,
         deadline: Instant,

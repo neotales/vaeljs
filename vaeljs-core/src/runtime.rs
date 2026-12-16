@@ -2083,8 +2083,10 @@ impl Runtime {
         >,
         host_config: HostRuntimeConfig,
     ) -> Result<Self, Error> {
-        let effective_blocked_builtins = {
-            let mut blocked = host_config.blocked_builtins.clone();
+        let overridden_builtins =
+            HostModuleTable::from_modules(&host_config.host_modules).overridden_builtins();
+        let mut effective_blocked_builtins = host_config.blocked_builtins.clone();
+        let otel_allowed = {
             #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
             {
                 let is_dep = |name: &str| {
@@ -2093,16 +2095,32 @@ impl Runtime {
                         "vael:fetch" | "vael:log" | "vael:trace" | "vael:metrics"
                     )
                 };
-                let blocked_dep = blocked.iter().any(|name| is_dep(name))
-                    || HostModuleTable::from_modules(&host_config.host_modules)
-                        .overridden_builtins()
+                let blocked_dep = effective_blocked_builtins.iter().any(|name| is_dep(name))
+                    || overridden_builtins.iter().any(|name| is_dep(name));
+                if blocked_dep
+                    && !effective_blocked_builtins
                         .iter()
-                        .any(|name| is_dep(name));
-                if blocked_dep && !blocked.iter().any(|name| name == "vael:otel") {
-                    blocked.push("vael:otel".to_owned());
+                        .any(|name| name == "vael:otel")
+                {
+                    effective_blocked_builtins.push("vael:otel".to_owned());
                 }
+                let denied = effective_blocked_builtins
+                    .iter()
+                    .any(|name| name == "vael:otel" || is_dep(name))
+                    || overridden_builtins.iter().any(|name| {
+                        name == "vael:otel"
+                            || matches!(
+                                name.as_str(),
+                                "vael:fetch" | "vael:log" | "vael:trace" | "vael:metrics"
+                            )
+                    });
+                !denied
             }
-            blocked
+            #[cfg(not(all(feature = "vael-otel", not(target_arch = "wasm32"))))]
+            {
+                let _ = &overridden_builtins;
+                false
+            }
         };
         let mut driver_builder = tokio::runtime::Builder::new_multi_thread();
         driver_builder
@@ -2366,9 +2384,10 @@ impl Runtime {
             state.put(crate::builtins::TelemetryHostState {
                 locked: host_config.telemetry_provider_lock,
                 sink: host_config.telemetry_sink,
+                otel_allowed,
             });
             #[cfg(all(feature = "vael-otel", not(target_arch = "wasm32")))]
-            state.put(crate::otel::OtelState::new());
+            state.put(crate::otel::OtelState::new(otel_allowed));
             state.put(host_config.io_sinks);
             if let Some(stdin) = host_config.stdin {
                 state.put(stdin);
