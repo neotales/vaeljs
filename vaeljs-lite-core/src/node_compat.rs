@@ -77,7 +77,10 @@ use vaeljs_node_core::path::{
     matches_glob, normalize, parse, relative, resolve, sep, to_namespaced_path,
 };
 use vaeljs_node_core::process::{
-    chdir, cwd, env_entries, env_get, exec_path, hrtime_nanos, pid, write_stderr, write_stdout,
+    chdir, cwd, egid as process_egid, env_entries, env_get, euid as process_euid, exec_path,
+    gid as process_gid, groups as process_groups, hrtime_nanos,
+    identity_available as process_identity_available, pid, uid as process_uid, write_stderr,
+    write_stdout,
 };
 use vaeljs_node_core::tty::isatty as tty_isatty;
 use vaeljs_node_core::url::{
@@ -172,6 +175,11 @@ const PROCESS_EXPORTS: &[&str] = &[
     "platform",
     "arch",
     "pid",
+    "getuid",
+    "geteuid",
+    "getgid",
+    "getegid",
+    "getgroups",
     "version",
     "versions",
     "features",
@@ -1339,6 +1347,14 @@ fn stat_to_js<'js>(ctx: &Ctx<'js>, info: FileInfo) -> Result<Object<'js>> {
     obj.set("isCharacterDevice", info.is_char_device)?;
     obj.set("size", info.size as f64)?;
     obj.set("mode", info.mode)?;
+    obj.set("uid", f64::from(info.uid))?;
+    obj.set("gid", f64::from(info.gid))?;
+    obj.set("dev", info.dev as f64)?;
+    obj.set("ino", info.ino as f64)?;
+    obj.set("nlink", info.nlink as f64)?;
+    obj.set("rdev", info.rdev as f64)?;
+    obj.set("blksize", info.blksize as f64)?;
+    obj.set("blocks", info.blocks as f64)?;
     set_opt_f64(ctx, &obj, "atimeMs", info.atime_ms)?;
     set_opt_f64(ctx, &obj, "mtimeMs", info.modified_ms.map(|ms| ms as f64))?;
     set_opt_f64(ctx, &obj, "ctimeMs", info.ctime_ms)?;
@@ -1659,6 +1675,7 @@ fn host_process_info<'js>(
     obj.set("arch", os_arch())?;
     obj.set("version", "v22.0.0")?;
     obj.set("versions", versions)?;
+    obj.set("hasUnixIdentity", process_identity_available())?;
     Ok(obj)
 }
 
@@ -1718,6 +1735,13 @@ fn host_process_chdir(ctx: Ctx<'_>, dir: String) -> Result<()> {
 }
 
 fn host_process_env_get<'js>(ctx: Ctx<'js>, key: String) -> Result<Value<'js>> {
+    if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
+        let store = state.env_store.borrow();
+        return match store.process_get(&key) {
+            Some(value) => Ok(JsString::from_str(ctx.clone(), &value)?.into_value()),
+            None => Ok(Value::new_undefined(ctx.clone())),
+        };
+    }
     if let Some(state) = ctx.userdata::<NodeCompatState>() {
         if let Some(worker_env) = state.worker_env.as_ref() {
             return match worker_env.borrow().process_get(&key) {
@@ -1743,6 +1767,10 @@ fn host_process_env_get<'js>(ctx: Ctx<'js>, key: String) -> Result<Value<'js>> {
 }
 
 fn host_process_env_set<'js>(ctx: Ctx<'js>, key: String, value: String) -> Result<bool> {
+    if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
+        state.env_store.borrow_mut().process_set(&key, &value);
+        return Ok(true);
+    }
     if let Some(state) = ctx.userdata::<NodeCompatState>()
         && let Some(worker_env) = state.worker_env.as_ref()
     {
@@ -1753,6 +1781,10 @@ fn host_process_env_set<'js>(ctx: Ctx<'js>, key: String, value: String) -> Resul
 }
 
 fn host_process_env_delete<'js>(ctx: Ctx<'js>, key: String) -> Result<bool> {
+    if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
+        state.env_store.borrow_mut().process_delete(&key);
+        return Ok(true);
+    }
     if let Some(state) = ctx.userdata::<NodeCompatState>()
         && let Some(worker_env) = state.worker_env.as_ref()
     {
@@ -1763,17 +1795,22 @@ fn host_process_env_delete<'js>(ctx: Ctx<'js>, key: String) -> Result<bool> {
 }
 
 fn host_process_env_entries<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
-    let snapshot = ctx.userdata::<NodeCompatState>().and_then(|state| {
-        if let Some(worker_env) = state.worker_env.as_ref() {
-            return Some(worker_env.borrow().process_entries());
-        }
-        state.process_env.borrow().as_ref().map(|env| {
-            let mut entries: Vec<(String, String)> = env
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect();
-            entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            entries
+    let vael_entries = ctx
+        .userdata::<crate::vael::VaelState>()
+        .map(|state| state.env_store.borrow().process_entries());
+    let snapshot = vael_entries.or_else(|| {
+        ctx.userdata::<NodeCompatState>().and_then(|state| {
+            if let Some(worker_env) = state.worker_env.as_ref() {
+                return Some(worker_env.borrow().process_entries());
+            }
+            state.process_env.borrow().as_ref().map(|env| {
+                let mut entries: Vec<(String, String)> = env
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                entries
+            })
         })
     });
     let arr = Array::new(ctx.clone())?;
@@ -1788,6 +1825,38 @@ fn host_process_env_entries<'js>(ctx: Ctx<'js>) -> Result<Array<'js>> {
 
 fn host_process_hrtime_nanos() -> String {
     hrtime_nanos().to_string()
+}
+
+fn opt_u32_to_js<'js>(ctx: &Ctx<'js>, value: Option<u32>) -> Value<'js> {
+    match value {
+        Some(value) => Value::new_number(ctx.clone(), f64::from(value)),
+        None => Value::new_undefined(ctx.clone()),
+    }
+}
+
+fn host_process_getuid<'js>(ctx: Ctx<'js>) -> Value<'js> {
+    opt_u32_to_js(&ctx, process_uid())
+}
+
+fn host_process_geteuid<'js>(ctx: Ctx<'js>) -> Value<'js> {
+    opt_u32_to_js(&ctx, process_euid())
+}
+
+fn host_process_getgid<'js>(ctx: Ctx<'js>) -> Value<'js> {
+    opt_u32_to_js(&ctx, process_gid())
+}
+
+fn host_process_getegid<'js>(ctx: Ctx<'js>) -> Value<'js> {
+    opt_u32_to_js(&ctx, process_egid())
+}
+
+fn host_process_getgroups<'js>(ctx: Ctx<'js>) -> Result<Value<'js>> {
+    let groups = process_groups().map_err(|err| throw_core_error(&ctx, err))?;
+    let arr = Array::new(ctx.clone())?;
+    for (idx, value) in groups.into_iter().enumerate() {
+        arr.set(idx, f64::from(value))?;
+    }
+    Ok(arr.into_value())
 }
 
 fn host_buffer_encode<'js>(ctx: Ctx<'js>, bytes: Value<'js>, encoding: String) -> Result<String> {
@@ -7509,6 +7578,26 @@ pub(super) fn install<'js>(
     host.set(
         "processHrtimeNanos",
         Function::new(ctx.clone(), host_process_hrtime_nanos)?,
+    )?;
+    host.set(
+        "processGetuid",
+        Function::new(ctx.clone(), host_process_getuid)?,
+    )?;
+    host.set(
+        "processGeteuid",
+        Function::new(ctx.clone(), host_process_geteuid)?,
+    )?;
+    host.set(
+        "processGetgid",
+        Function::new(ctx.clone(), host_process_getgid)?,
+    )?;
+    host.set(
+        "processGetegid",
+        Function::new(ctx.clone(), host_process_getegid)?,
+    )?;
+    host.set(
+        "processGetgroups",
+        Function::new(ctx.clone(), host_process_getgroups)?,
     )?;
 
     let exit_get_state = Rc::clone(&exit_state);

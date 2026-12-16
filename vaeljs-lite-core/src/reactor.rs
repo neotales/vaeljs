@@ -1628,14 +1628,25 @@ impl HostReactor {
         self.timers.set_unref(id, unref)
     }
 
-    /// Pops the next queued immediate callback, if any.
+    /// Returns the newest queued immediate ID, marking this turn's boundary.
     #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
-    pub(crate) fn pop_next_immediate(&mut self) -> Option<Persistent<Function<'static>>> {
-        self.timers.pop_next_immediate()
+    pub(crate) fn immediate_turn_boundary(&self) -> Option<u64> {
+        self.timers.immediate_turn_boundary()
+    }
+
+    /// Pops the next immediate callback if it was queued at or before
+    /// `boundary`.
+    #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+    pub(crate) fn pop_next_immediate_up_to(
+        &mut self,
+        boundary: u64,
+    ) -> Option<Persistent<Function<'static>>> {
+        self.timers.pop_next_immediate_up_to(boundary)
     }
 
     /// Returns whether any immediate callbacks are queued.
     #[cfg(all(feature = "timers", not(target_arch = "wasm32")))]
+    #[allow(dead_code)]
     pub(crate) fn has_immediates(&self) -> bool {
         self.timers.has_immediates()
     }

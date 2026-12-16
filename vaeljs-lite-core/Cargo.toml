@@ -261,7 +261,10 @@ vael-db-mssql = ["vael-db", "vaeljs-dbapi/mssql"]
 vael-db-all = ["vael-db-postgres", "vael-db-mysql", "vael-db-mariadb", "vael-db-mssql"]
 
 [dependencies]
-getrandom = { workspace = true, optional = true }
+# `wasm_js` supplies the `wasm32-unknown-unknown` backend (its optional
+# `wasm-bindgen` dependency is cfg-gated to wasm in `getrandom`), so
+# `virtual-fs` compiles on wasm32 without affecting native builds.
+getrandom = { workspace = true, optional = true, features = ["wasm_js"] }
 # Native text codecs and WHATWG URL use shared Web intrinsics even without default features.
 vaeljs-builtins = { workspace = true, features = ["web-intrinsics", "web-url"] }
 vaeljs-manifest = { workspace = true, optional = true }

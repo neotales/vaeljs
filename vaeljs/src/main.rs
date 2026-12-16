@@ -1,6 +1,10 @@
 //! Command-line entry point for vaeljs.
 
-#![forbid(unsafe_code)]
+// CLI startup applies inline environment assignments through the unsafe
+// process-env boundary; `apply_inline_env` carries the localized allow and
+// documents the single-threaded startup invariant. Every other item stays
+// unsafe-free.
+#![deny(unsafe_code)]
 
 use std::ffi::{OsStr, OsString};
 use std::io::IsTerminal;
@@ -667,11 +671,14 @@ enum Input {
 /// and child processes all observe the same values. The last assignment of a
 /// repeated key wins because writes happen in order. Errors name the key and
 /// never echo the value.
+#[allow(unsafe_code)]
 fn apply_inline_env(assignments: &[(String, String)]) -> Result<(), String> {
     for (key, value) in assignments {
-        // neotales-env 0.1 removed process writers; the validated host
-        // boundary now lives in `vaeljs-std::env::process`.
-        vaeljs_std::env::process::set(key, value).map_err(|error| match error {
+        // SAFETY: this runs on the main thread during CLI startup, before any
+        // Tokio runtime, worker thread, or other host thread is created and
+        // before any environment read, so the process is single-threaded with
+        // respect to environment access for the duration of the mutation.
+        unsafe { vaeljs_std::env::process::set(key, value) }.map_err(|error| match error {
             vaeljs_std::env::StdEnvError::NulValue => {
                 "environment variable values must not contain NUL bytes".to_string()
             }

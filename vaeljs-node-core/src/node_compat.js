@@ -57,22 +57,42 @@
     const bootSetAdd = fnCallBind(makeSet.prototype.add);
     const bootSetHas = fnCallBind(makeSet.prototype.has);
     const bootSetForEach = fnCallBind(makeSet.prototype.forEach);
-    {
-        const blocked = host.blockedBuiltins;
-        if (arrayIsArray(blocked)) {
-            for (let i = 0; i < blocked.length; i++) {
-                const specifier = blocked[i];
-                if (typeof specifier === "string") bootSetAdd(blockedBuiltinSet, specifier);
-            }
-        } else if (blocked instanceof makeSet) {
-            bootSetForEach(blocked, (specifier) => {
-                if (typeof specifier === "string") bootSetAdd(blockedBuiltinSet, specifier);
-            });
-        }
+    function blockedAlias(specifier) {
+        const prefixed = stringStartsWith(specifier, "node:");
+        const prefix = prefixed ? "node:" : "";
+        const rest = prefixed ? stringSlice(specifier, 5) : specifier;
+        if (rest === "sys") return prefix + "util";
+        if (stringStartsWith(rest, "sys/")) return prefix + "util" + stringSlice(rest, 3);
+        if (rest === "util") return prefix + "sys";
+        if (stringStartsWith(rest, "util/")) return prefix + "sys" + stringSlice(rest, 4);
+        return undefined;
     }
-    const isBlockedBuiltin = (key) =>
-        bootSetHas(blockedBuiltinSet, key) ||
-        (key === "node:sys" && bootSetHas(blockedBuiltinSet, "node:util"));
+    function blockedExact(key) {
+        if (bootSetHas(blockedBuiltinSet, key)) return true;
+        const alias = blockedAlias(key);
+        if (alias !== undefined && bootSetHas(blockedBuiltinSet, alias)) return true;
+        if (stringStartsWith(key, "node:")) {
+            const bare = stringSlice(key, 5);
+            if (bootSetHas(blockedBuiltinSet, bare)) return true;
+            const bareAlias = blockedAlias(bare);
+            if (bareAlias !== undefined && bootSetHas(blockedBuiltinSet, bareAlias)) return true;
+        }
+        return false;
+    }
+    function isBlockedBuiltin(key) {
+        if (typeof key !== "string" || key.length === 0) return false;
+        let candidate = key;
+        while (candidate.length > 0) {
+            if (blockedExact(candidate)) return true;
+            if (!stringStartsWith(candidate, "node:") && stringIndexOf(candidate, ":") === -1) {
+                if (blockedExact("node:" + candidate)) return true;
+            }
+            const slash = stringLastIndexOf(candidate, "/");
+            if (slash <= 0) break;
+            candidate = stringSlice(candidate, 0, slash);
+        }
+        return false;
+    }
     // Alias for call sites that spell the policy check with the longer name.
     const isBlockedNodeBuiltin = isBlockedBuiltin;
     function isBuiltinBlocked(specifier) {
@@ -110,6 +130,7 @@
         ? fnCallBind(getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength").get)
         : null;
     const stringIndexOf = fnCallBind(String.prototype.indexOf);
+    const stringLastIndexOf = fnCallBind(String.prototype.lastIndexOf);
     const stringSlice = fnCallBind(String.prototype.slice);
     const stringStartsWith = fnCallBind(String.prototype.startsWith);
     const stringEndsWith = fnCallBind(String.prototype.endsWith);
@@ -123,6 +144,38 @@
     const stringReplace = fnCallBind(String.prototype.replace);
     const stringFromCharCode = String.fromCharCode;
     const stringCoerce = String;
+    function normalizeBlockedBuiltin(specifier) {
+        let normalized = "";
+        for (let i = 0; i < specifier.length; i++) {
+            const code = bootStringCharCodeAt(specifier, i);
+            normalized += code >= 65 && code <= 90
+                ? stringFromCharCode(code + 32)
+                : stringSlice(specifier, i, i + 1);
+        }
+        while (normalized.length > 0 && stringEndsWith(normalized, "/")) {
+            normalized = stringSlice(normalized, 0, normalized.length - 1);
+        }
+        return normalized;
+    }
+    {
+        const blocked = host.blockedBuiltins;
+        if (arrayIsArray(blocked)) {
+            for (let i = 0; i < blocked.length; i++) {
+                const specifier = blocked[i];
+                if (typeof specifier === "string") {
+                    const normalized = normalizeBlockedBuiltin(specifier);
+                    if (normalized.length > 0) bootSetAdd(blockedBuiltinSet, normalized);
+                }
+            }
+        } else if (blocked instanceof makeSet) {
+            bootSetForEach(blocked, (specifier) => {
+                if (typeof specifier === "string") {
+                    const normalized = normalizeBlockedBuiltin(specifier);
+                    if (normalized.length > 0) bootSetAdd(blockedBuiltinSet, normalized);
+                }
+            });
+        }
+    }
     const regExpTest = fnCallBind(RegExp.prototype.test);
     const BLOB_TYPE_RE = /^[\x20-\x7e]*$/;
     const reflectOwnKeys = Reflect.ownKeys;

@@ -33,6 +33,9 @@ use thiserror::Error;
 /// Canonical module specifier for `vael:env`.
 pub const SPECIFIER: &str = "vael:env";
 
+/// Maximum nesting depth for `${...}` / command expansion templates.
+const MAX_TEMPLATE_DEPTH: usize = 64;
+
 /// Default command-substitution output size cap (1 MiB).
 pub const DEFAULT_COMMAND_MAX_SIZE: usize = 1024 * 1024;
 
@@ -286,7 +289,7 @@ fn entries_equal(platform: Platform, left: &str, right: &str) -> bool {
     // gets case-insensitive comparison; any future variant falls back to
     // exact text like Unix.
     if matches!(platform, Platform::Windows) {
-        left.eq_ignore_ascii_case(right)
+        left.to_uppercase() == right.to_uppercase()
     } else {
         left == right
     }
@@ -696,20 +699,17 @@ fn convenience_user(
 /// calls, preserving the pre-0.1 observable behavior (validation errors,
 /// PATH no-op rules, and the non-empty snapshot filter).
 ///
-/// # Thread-safety precondition (writers)
+/// # Safety contract (writers)
 ///
-/// `set` and `remove` below wrap the
-/// edition-2024 `unsafe` `std::env::set_var` / `remove_var`. The host
-/// process environment is process-global mutable state with no internal
-/// locking in these wrappers. Callers must therefore uphold this exact
-/// precondition for the whole duration of each call: the process is
-/// single-threaded with respect to environment access — no concurrent
-/// environment reads or writes from any thread (including concurrent
-/// `process::get` / `has` / `to_object`, `std::env` readers, or libc
-/// `getenv`/`setenv` callers) may race the mutation. JS callers reach the
-/// writers only through the validated, serialized `vael:env` process
-/// surface, which is the documented process-boundary contract.
+/// Every mutating function in this module wraps the edition-2024 `unsafe`
+/// `std::env::set_var` / `remove_var`. The host process environment is
+/// process-global mutable state with no internal locking in these wrappers, so
+/// the mutating functions are `unsafe fn` and callers must uphold the same
+/// contract as [`std::env::set_var`]: no other thread may concurrently read or
+/// write the process environment (via this module, `std::env`, or libc
+/// `getenv` / `setenv` / `unsetenv`) for the duration of the call.
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(unsafe_code)]
 pub mod process {
     use super::*;
 
@@ -733,48 +733,35 @@ pub mod process {
 
     /// Sets `key` in the host process environment.
     ///
-    /// Mutating the host environment is inherently process-global; callers
-    /// reach this only through the validated `vael:env` process surface.
+    /// # Safety
     ///
-    /// # Precondition
-    ///
-    /// The caller must guarantee single-threaded environment access for
-    /// the duration of this call: no concurrent environment reads or
-    /// writes from any thread (including `process::get` / `has` /
-    /// `to_object`, `std::env` readers, or libc `getenv`/`setenv` callers)
-    /// may race this mutation. See the [`process`] module
-    /// docs for the full contract. This safe wrapper relies on that
-    /// caller-upheld precondition because edition-2024
-    /// `std::env::set_var` is `unsafe` in multi-threaded processes.
-    #[allow(unsafe_code)]
-    pub fn set(key: &str, value: &str) -> Result<(), StdEnvError> {
+    /// Same contract as [`std::env::set_var`]: the caller must guarantee that
+    /// no other thread concurrently accesses the process environment (through
+    /// this module, `std::env`, or libc `getenv` / `setenv`) for the duration
+    /// of the call. The process must be single-threaded with respect to
+    /// environment access. Key and value content are validated before the
+    /// underlying call.
+    pub unsafe fn set(key: &str, value: &str) -> Result<(), StdEnvError> {
         validate_key(key)?;
         validate_value(value)?;
-        // SAFETY: `validate_key` admits only `[A-Za-z_][A-Za-z0-9_]*` names
-        // (no `=` or NUL) and `validate_value` rejects NULs, so the
-        // edition-2024 `set_var` preconditions on key/value content hold.
-        // The remaining precondition—no concurrent environment access from
-        // any thread during the call—is the caller's documented contract
-        // stated on this function and the `process` module; JS callers
-        // uphold it via the validated, serialized `vael:env` surface.
+        // SAFETY: the caller upholds the `# Safety` contract above; key and
+        // value content were validated (no `=` or NUL in the key, no NUL in
+        // the value).
         unsafe { std::env::set_var(key, value) };
         Ok(())
     }
 
     /// Removes `key` from the host process environment.
     ///
-    /// # Precondition
+    /// # Safety
     ///
-    /// Same single-threaded environment-access precondition as [`set`]:
-    /// no concurrent environment reads or writes from any thread may race
-    /// this mutation. See the [`process`] module docs.
-    #[allow(unsafe_code)]
-    pub fn remove(key: &str) -> Result<(), StdEnvError> {
+    /// Same contract as [`std::env::remove_var`] and [`set`]: the caller must
+    /// guarantee that no other thread concurrently accesses the process
+    /// environment for the duration of the call.
+    pub unsafe fn remove(key: &str) -> Result<(), StdEnvError> {
         validate_key(key)?;
-        // SAFETY: `validate_key` admits only `[A-Za-z_][A-Za-z0-9_]*` names
-        // (no `=` or NUL), so the edition-2024 `remove_var` key-content
-        // precondition holds; the no-concurrent-access precondition is the
-        // caller's documented contract as in `set`.
+        // SAFETY: the caller upholds the `# Safety` contract above; the key
+        // was validated (no `=` or NUL).
         unsafe { std::env::remove_var(key) };
         Ok(())
     }
@@ -793,24 +780,42 @@ pub mod process {
     }
 
     /// Merges `values` into the process environment (`None` removes the key).
-    pub fn merge(values: &[(String, Option<String>)]) -> Result<(), StdEnvError> {
+    ///
+    /// # Safety
+    ///
+    /// Same host-environment concurrency contract as [`set`].
+    pub unsafe fn merge(values: &[(String, Option<String>)]) -> Result<(), StdEnvError> {
         for (key, val) in values {
             match val {
-                Some(v) => set(key, v)?,
-                None => remove(key)?,
+                Some(v) => {
+                    // SAFETY: the caller upholds this function's `# Safety`
+                    // contract for the whole call.
+                    unsafe { set(key, v)? };
+                }
+                None => {
+                    // SAFETY: the caller upholds this function's `# Safety`
+                    // contract for the whole call.
+                    unsafe { remove(key)? };
+                }
             }
         }
         Ok(())
     }
 
     /// Sets only keys from `values` that are non-`None` and not already present.
-    pub fn union(values: &[(String, Option<String>)]) -> Result<(), StdEnvError> {
+    ///
+    /// # Safety
+    ///
+    /// Same host-environment concurrency contract as [`set`].
+    pub unsafe fn union(values: &[(String, Option<String>)]) -> Result<(), StdEnvError> {
         for (key, val) in values {
             if let Some(v) = val {
                 validate_key(key)?;
                 validate_value(v)?;
                 if !has(key) {
-                    set(key, v)?;
+                    // SAFETY: the caller upholds this function's `# Safety`
+                    // contract for the whole call.
+                    unsafe { set(key, v)? };
                 }
             } else {
                 validate_key(key)?;
@@ -826,9 +831,14 @@ pub mod process {
     }
 
     /// Replaces the host `PATH` value.
-    pub fn set_path(value: &str) -> Result<(), StdEnvError> {
+    ///
+    /// # Safety
+    ///
+    /// Same host-environment concurrency contract as [`set`].
+    pub unsafe fn set_path(value: &str) -> Result<(), StdEnvError> {
         validate_value(value)?;
-        set(Platform::host().path_key(), value)
+        // SAFETY: the caller upholds this function's `# Safety` contract.
+        unsafe { set(Platform::host().path_key(), value) }
     }
 
     /// Splits `value` (or host `PATH`) on the host separator.
@@ -847,7 +857,11 @@ pub mod process {
     }
 
     /// Prepends `entry` to host `PATH` unless already first.
-    pub fn prepend_path(entry: &str) -> Result<(), StdEnvError> {
+    ///
+    /// # Safety
+    ///
+    /// Same host-environment concurrency contract as [`set`].
+    pub unsafe fn prepend_path(entry: &str) -> Result<(), StdEnvError> {
         validate_value(entry)?;
         if entry.is_empty() {
             return Ok(());
@@ -866,11 +880,16 @@ pub mod process {
         }
         let updated =
             neotales_env::prepend_path_platform(current.as_deref(), &[entry.to_owned()], platform);
-        set(key, &updated)
+        // SAFETY: the caller upholds this function's `# Safety` contract.
+        unsafe { set(key, &updated) }
     }
 
     /// Appends `entry` to host `PATH` unless already last.
-    pub fn append_path(entry: &str) -> Result<(), StdEnvError> {
+    ///
+    /// # Safety
+    ///
+    /// Same host-environment concurrency contract as [`set`].
+    pub unsafe fn append_path(entry: &str) -> Result<(), StdEnvError> {
         validate_value(entry)?;
         if entry.is_empty() {
             return Ok(());
@@ -889,7 +908,8 @@ pub mod process {
         }
         let updated =
             neotales_env::append_path_platform(current.as_deref(), &[entry.to_owned()], platform);
-        set(key, &updated)
+        // SAFETY: the caller upholds this function's `# Safety` contract.
+        unsafe { set(key, &updated) }
     }
 
     /// Returns `true` if `entry` is present in host `PATH`.
@@ -899,23 +919,33 @@ pub mod process {
     }
 
     /// Removes all matching occurrences of `entry` from host `PATH`.
-    pub fn remove_path(entry: &str) -> Result<(), StdEnvError> {
+    ///
+    /// # Safety
+    ///
+    /// Same host-environment concurrency contract as [`set`].
+    pub unsafe fn remove_path(entry: &str) -> Result<(), StdEnvError> {
         let platform = Platform::host();
         let current = get(platform.path_key());
         if let Some(updated) = remove_path_from_str(current.as_deref(), entry, platform)? {
-            set_path(&updated)?;
+            // SAFETY: the caller upholds this function's `# Safety` contract.
+            unsafe { set_path(&updated)? };
         }
         Ok(())
     }
 
     /// Replaces matching occurrences of `old_entry` with `new_entry` in host `PATH`.
-    pub fn replace_path(old_entry: &str, new_entry: &str) -> Result<(), StdEnvError> {
+    ///
+    /// # Safety
+    ///
+    /// Same host-environment concurrency contract as [`set`].
+    pub unsafe fn replace_path(old_entry: &str, new_entry: &str) -> Result<(), StdEnvError> {
         let platform = Platform::host();
         let current = get(platform.path_key());
         if let Some(updated) =
             replace_path_from_str(current.as_deref(), old_entry, new_entry, platform)?
         {
-            set_path(&updated)?;
+            // SAFETY: the caller upholds this function's `# Safety` contract.
+            unsafe { set_path(&updated)? };
         }
         Ok(())
     }
@@ -1123,7 +1153,7 @@ pub fn parse_template(
     commands_enabled: bool,
 ) -> Result<Vec<TemplateNode>, StdEnvError> {
     let chars: Vec<char> = template.chars().collect();
-    parse_chars(&chars, windows_variables, commands_enabled)
+    parse_chars(&chars, windows_variables, commands_enabled, 0)
 }
 
 fn push_literal_node(nodes: &mut Vec<TemplateNode>, ch: char) {
@@ -1137,7 +1167,15 @@ fn parse_chars(
     chars: &[char],
     windows_variables: bool,
     commands_enabled: bool,
+    depth: usize,
 ) -> Result<Vec<TemplateNode>, StdEnvError> {
+    if depth > MAX_TEMPLATE_DEPTH {
+        return Err(StdEnvError::Syntax {
+            message: format!(
+                "template expansion nesting exceeds maximum depth of {MAX_TEMPLATE_DEPTH}"
+            ),
+        });
+    }
     let mut nodes = Vec::new();
     let mut i = 0;
 
@@ -1178,8 +1216,12 @@ fn parse_chars(
                             RawSegment::Literal(s) => segs.push(CommandSegment::Literal(s)),
                             RawSegment::Expandable(s) => {
                                 let inner_chars: Vec<char> = s.chars().collect();
-                                let inner_nodes =
-                                    parse_chars(&inner_chars, windows_variables, commands_enabled)?;
+                                let inner_nodes = parse_chars(
+                                    &inner_chars,
+                                    windows_variables,
+                                    commands_enabled,
+                                    depth + 1,
+                                )?;
                                 segs.push(CommandSegment::Expandable(inner_nodes));
                             }
                         }
@@ -1196,6 +1238,7 @@ fn parse_chars(
                     &token,
                     windows_variables,
                     commands_enabled,
+                    depth,
                 )?);
                 i = after;
                 continue;
@@ -1343,6 +1386,7 @@ fn parse_braced_token(
     token: &str,
     windows_variables: bool,
     commands_enabled: bool,
+    depth: usize,
 ) -> Result<TemplateNode, StdEnvError> {
     let (name, op, raw_operand) = split_braced_token(token);
     if name.is_empty() {
@@ -1359,7 +1403,7 @@ fn parse_braced_token(
         Vec::new()
     } else {
         let chars: Vec<char> = raw_operand.chars().collect();
-        parse_chars(&chars, windows_variables, commands_enabled)?
+        parse_chars(&chars, windows_variables, commands_enabled, depth + 1)?
     };
     Ok(TemplateNode::Var {
         name: name.to_owned(),
@@ -1742,15 +1786,22 @@ impl<'a> ExpandOptions<'a> {
         }
     }
 
-    /// Creates options backed by [`MemoryEnvStore`].
+    /// Creates options backed by the host process environment for lookup only.
+    ///
+    /// Assignment operators (`${VAR:=default}` / `${VAR=default}`) are disabled
+    /// (`unix_assignment` is `false`) and the setter rejects writes, so these
+    /// options never mutate the host process environment.
+    ///
+    /// Use [`ExpandOptions::with_get`] with a custom setter when assignment
+    /// operators must update an in-memory store.
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn process() -> Self {
         Self {
             get: Box::new(process::get),
-            set: Box::new(|k, v| process::set(k, v).map_err(|e| e.to_string())),
+            set: Box::new(|_, _| Err("host process environment is read-only".to_owned())),
             windows_variables: false,
-            unix_assignment: true,
+            unix_assignment: false,
             commands: CommandSubstitutionOptions::default(),
         }
     }
@@ -1765,14 +1816,22 @@ pub fn expand(template: &str, options: &mut ExpandOptions<'_>) -> Result<String,
         options.commands.enabled,
     )?;
     let mut extra_env = BTreeMap::new();
-    eval_nodes(&nodes, options, &mut extra_env)
+    eval_nodes(&nodes, options, &mut extra_env, 0)
 }
 
 fn eval_nodes(
     nodes: &[TemplateNode],
     options: &mut ExpandOptions<'_>,
     extra_env: &mut BTreeMap<String, String>,
+    depth: usize,
 ) -> Result<String, StdEnvError> {
+    if depth > MAX_TEMPLATE_DEPTH {
+        return Err(StdEnvError::Syntax {
+            message: format!(
+                "template expansion nesting exceeds maximum depth of {MAX_TEMPLATE_DEPTH}"
+            ),
+        });
+    }
     let mut out = String::new();
     for node in nodes {
         match node {
@@ -1792,16 +1851,16 @@ fn eval_nodes(
                     }
                     VarOp::DefaultIfEmpty => match val {
                         Some(v) if !v.is_empty() => out.push_str(&v),
-                        _ => out.push_str(&eval_nodes(operand, options, extra_env)?),
+                        _ => out.push_str(&eval_nodes(operand, options, extra_env, depth + 1)?),
                     },
                     VarOp::DefaultIfUnset => match val {
                         Some(v) => out.push_str(&v),
-                        None => out.push_str(&eval_nodes(operand, options, extra_env)?),
+                        None => out.push_str(&eval_nodes(operand, options, extra_env, depth + 1)?),
                     },
                     VarOp::AssignIfEmpty => match val {
                         Some(v) if !v.is_empty() => out.push_str(&v),
                         _ => {
-                            let resolved = eval_nodes(operand, options, extra_env)?;
+                            let resolved = eval_nodes(operand, options, extra_env, depth + 1)?;
                             if options.unix_assignment {
                                 (options.set)(name, &resolved).map_err(|message| {
                                     StdEnvError::SetFailed {
@@ -1817,7 +1876,7 @@ fn eval_nodes(
                     VarOp::AssignIfUnset => match val {
                         Some(v) => out.push_str(&v),
                         None => {
-                            let resolved = eval_nodes(operand, options, extra_env)?;
+                            let resolved = eval_nodes(operand, options, extra_env, depth + 1)?;
                             if options.unix_assignment {
                                 (options.set)(name, &resolved).map_err(|message| {
                                     StdEnvError::SetFailed {
@@ -1833,7 +1892,7 @@ fn eval_nodes(
                     VarOp::ErrorIfEmpty => match val {
                         Some(v) if !v.is_empty() => out.push_str(&v),
                         _ => {
-                            let msg = eval_nodes(operand, options, extra_env)?;
+                            let msg = eval_nodes(operand, options, extra_env, depth + 1)?;
                             let message = if msg.is_empty() {
                                 format!("{name}: parameter null or not set")
                             } else {
@@ -1845,7 +1904,7 @@ fn eval_nodes(
                     VarOp::ErrorIfUnset => match val {
                         Some(v) => out.push_str(&v),
                         None => {
-                            let msg = eval_nodes(operand, options, extra_env)?;
+                            let msg = eval_nodes(operand, options, extra_env, depth + 1)?;
                             let message = if msg.is_empty() {
                                 format!("{name}: parameter not set")
                             } else {
@@ -1856,13 +1915,13 @@ fn eval_nodes(
                     },
                     VarOp::AltIfNonEmpty => match val {
                         Some(v) if !v.is_empty() => {
-                            out.push_str(&eval_nodes(operand, options, extra_env)?);
+                            out.push_str(&eval_nodes(operand, options, extra_env, depth + 1)?);
                         }
                         _ => {}
                     },
                     VarOp::AltIfSet => {
                         if val.is_some() {
-                            out.push_str(&eval_nodes(operand, options, extra_env)?);
+                            out.push_str(&eval_nodes(operand, options, extra_env, depth + 1)?);
                         }
                     }
                 }
@@ -1878,7 +1937,12 @@ fn eval_nodes(
                             match seg {
                                 CommandSegment::Literal(s) => text.push_str(s),
                                 CommandSegment::Expandable(inner) => {
-                                    text.push_str(&eval_nodes(inner, options, extra_env)?);
+                                    text.push_str(&eval_nodes(
+                                        inner,
+                                        options,
+                                        extra_env,
+                                        depth + 1,
+                                    )?);
                                 }
                             }
                         }

@@ -665,7 +665,10 @@ impl FileResolver {
     }
 
     fn check_blocked_builtin(&self, base: &str, name: &str, canonical: &str) -> Result<()> {
-        if self.blocked_builtins.contains(canonical) {
+        if vaeljs_module_policy::is_builtin_blocked(
+            canonical,
+            self.blocked_builtins.iter().map(String::as_str),
+        ) {
             return Err(Error::new_resolving_message(
                 display_referrer(base),
                 display_specifier(name),

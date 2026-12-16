@@ -527,6 +527,8 @@ try {
     assert.strictEqual(fst.isBlockDevice(), false);
     assert.strictEqual(fst.isCharacterDevice(), false);
     assert.ok(typeof fst.mode === "number" && fst.atimeMs > 0 && fst.ctimeMs > 0);
+    assert.strictEqual(typeof fst.mtimeMs, "number");
+    assert.strictEqual(typeof fst.birthtimeMs, "number");
 
     fs.ftruncateSync(fd, 4);
     assert.strictEqual(fs.fstatSync(fd).size, 4);

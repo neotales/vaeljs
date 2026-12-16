@@ -556,7 +556,22 @@ pub(crate) fn file_info_from_metadata(meta: &Metadata) -> FileInfo {
     let modified_ms = meta.modified().ok().and_then(system_time_to_ms);
 
     #[cfg(unix)]
-    let (mode, ctime_ms, is_fifo, is_socket, is_block_device, is_char_device) = {
+    let (
+        mode,
+        ctime_ms,
+        is_fifo,
+        is_socket,
+        is_block_device,
+        is_char_device,
+        uid,
+        gid,
+        dev,
+        ino,
+        nlink,
+        rdev,
+        blksize,
+        blocks,
+    ) = {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
         let ctime_ms =
             Some((meta.ctime() as f64) * 1000.0 + (meta.ctime_nsec() as f64) / 1_000_000.0);
@@ -567,11 +582,34 @@ pub(crate) fn file_info_from_metadata(meta: &Metadata) -> FileInfo {
             file_type.is_socket(),
             file_type.is_block_device(),
             file_type.is_char_device(),
+            meta.uid(),
+            meta.gid(),
+            meta.dev(),
+            meta.ino(),
+            meta.nlink(),
+            meta.rdev(),
+            meta.blksize(),
+            meta.blocks(),
         )
     };
 
     #[cfg(not(unix))]
-    let (mode, ctime_ms, is_fifo, is_socket, is_block_device, is_char_device) = {
+    let (
+        mode,
+        ctime_ms,
+        is_fifo,
+        is_socket,
+        is_block_device,
+        is_char_device,
+        uid,
+        gid,
+        dev,
+        ino,
+        nlink,
+        rdev,
+        blksize,
+        blocks,
+    ) = {
         let readonly = meta.permissions().readonly();
         let base_mode = if file_type.is_dir() {
             if readonly { 0o040_555 } else { 0o040_755 }
@@ -589,6 +627,14 @@ pub(crate) fn file_info_from_metadata(meta: &Metadata) -> FileInfo {
             false,
             false,
             false,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
         )
     };
 
@@ -607,6 +653,14 @@ pub(crate) fn file_info_from_metadata(meta: &Metadata) -> FileInfo {
         is_socket,
         is_block_device,
         is_char_device,
+        uid,
+        gid,
+        dev,
+        ino,
+        nlink,
+        rdev,
+        blksize,
+        blocks,
     }
 }
 
@@ -1951,6 +2005,14 @@ pub fn symlink(
                 std::os::windows::fs::symlink_dir(target, link_path).map_err(map_io_error)
             }
         }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link_path, kind);
+        Err(FsError::unsupported(
+            "symbolic links are not supported on this platform",
+        ))
     }
 }
 

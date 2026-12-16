@@ -50,6 +50,90 @@ pub use cjs_exports::{
 #[cfg(feature = "cjs-exports")]
 pub use esm_static::{EsmStaticEdge, EsmStaticScan, scan_esm_static};
 
+fn normalize_blocked_entry(entry: &str) -> String {
+    let mut normalized = entry.to_ascii_lowercase();
+    while normalized.ends_with('/') {
+        normalized.pop();
+    }
+    normalized
+}
+
+fn blocked_aliases(specifier: &str) -> Option<String> {
+    let (prefix, rest) = match specifier.strip_prefix("node:") {
+        Some(rest) => ("node:", rest),
+        None => ("", specifier),
+    };
+    for (from, to) in [("sys", "util"), ("util", "sys")] {
+        let Some(tail) = rest.strip_prefix(from) else {
+            continue;
+        };
+        if tail.is_empty() || tail.starts_with('/') {
+            return Some(format!("{prefix}{to}{tail}"));
+        }
+    }
+    None
+}
+
+fn push_blocked_variants(specifier: &str, include_prefixes: bool, out: &mut Vec<String>) {
+    let mut current = specifier.to_owned();
+    loop {
+        let mut push = |value: String| {
+            if !out.contains(&value) {
+                out.push(value);
+            }
+        };
+        push(current.clone());
+        if let Some(bare) = current.strip_prefix("node:") {
+            push(bare.to_owned());
+        }
+        if let Some(alias) = blocked_aliases(&current) {
+            push(alias.clone());
+            if let Some(bare) = alias.strip_prefix("node:") {
+                push(bare.to_owned());
+            }
+        }
+        if !include_prefixes {
+            break;
+        }
+        let Some(pos) = current.rfind('/') else {
+            break;
+        };
+        current.truncate(pos);
+    }
+}
+
+/// Returns `true` when canonical builtin `canonical` is disabled by `blocked`.
+///
+/// Blocking a parent module also blocks every `/`-separated subpath
+/// (`node:fs` blocks `node:fs/promises`, `vael:db` blocks `vael:db/migrate`),
+/// bare and `node:`-prefixed forms match alike, and `node:sys` is treated as an
+/// alias of `node:util` (including subpaths). Blocking a subpath does not block
+/// its parent. Entries are normalized with ASCII lowercasing and trailing `/`
+/// trimming, so `Node:FS/` and `fs/` behave like `node:fs`.
+pub fn is_builtin_blocked<'a, I>(canonical: &str, blocked: I) -> bool
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let canonical = normalize_blocked_entry(canonical);
+    let mut canonical_forms = Vec::new();
+    push_blocked_variants(&canonical, true, &mut canonical_forms);
+    for entry in blocked {
+        let entry = normalize_blocked_entry(entry);
+        if entry.is_empty() {
+            continue;
+        }
+        let mut entry_forms = Vec::new();
+        push_blocked_variants(&entry, false, &mut entry_forms);
+        if canonical_forms
+            .iter()
+            .any(|candidate| entry_forms.contains(candidate))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// How a file would be executed, decided by its name alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModuleFormat {
@@ -542,5 +626,25 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn blocked_builtins_normalize_case_and_trailing_slashes() {
+        for entry in ["Node:FS/", "fs/", "FS", "node:fs/", "node:fs//"] {
+            assert!(
+                is_builtin_blocked("node:fs", [entry]),
+                "`{entry}` must block node:fs"
+            );
+            assert!(
+                is_builtin_blocked("node:fs/promises", [entry]),
+                "`{entry}` must block node:fs/promises"
+            );
+            assert!(
+                is_builtin_blocked("fs", [entry]),
+                "`{entry}` must block bare fs"
+            );
+        }
+        assert!(is_builtin_blocked("node:util", ["NODE:SYS/"]));
+        assert!(!is_builtin_blocked("node:path", ["Node:FS/"]));
+        assert!(!is_builtin_blocked("node:fs", ["/"]));
     }
 }

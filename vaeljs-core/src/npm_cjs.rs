@@ -202,7 +202,11 @@ impl NpmCjsPolicy {
     }
 
     fn builtin_allowed(&self, canonical: &str) -> bool {
-        shipped_builtin(canonical) && !self.blocked_builtins.borrow().contains(canonical)
+        shipped_builtin(canonical)
+            && !vaeljs_module_policy::is_builtin_blocked(
+                canonical,
+                self.blocked_builtins.borrow().iter().map(String::as_str),
+            )
     }
 
     /// Marks `root` as the only `npm://` URL the following `op_import_sync` may load.

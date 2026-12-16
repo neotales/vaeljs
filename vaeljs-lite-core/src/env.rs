@@ -1,10 +1,10 @@
 //! Native `vael:env` bindings for QuickJS.
 //!
-//! Uses host process environment natively and an isolated per-runtime
-//! [`MemoryEnvStore`] on `wasm32` or `virtual-fs` sandboxes. Command
-//! substitution in `expandAsync` dispatches onto `HostReactor` on native
-//! builds and fails closed with `VAEL_UNSUPPORTED_PLATFORM` on `wasm32` /
-//! `virtual-fs`.
+//! Every runtime owns a per-runtime [`SharedEnvStore`](super::vael::SharedEnvStore)
+//! overlay seeded from the host process environment on native targets and
+//! empty on `wasm32` or `virtual-fs` sandboxes. Command substitution in
+//! `expandAsync` dispatches onto `HostReactor` on native builds and fails
+//! closed with `VAEL_UNSUPPORTED_PLATFORM` on `wasm32` / `virtual-fs`.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -24,8 +24,6 @@ use rquickjs::{
 use serde_json::{Value as JsonValue, json};
 #[cfg(not(target_arch = "wasm32"))]
 use vaeljs_std::env::execute_command_substitution_isolated;
-#[cfg(not(target_arch = "wasm32"))]
-use vaeljs_std::env::process;
 use vaeljs_std::env::{
     AllowedCommand, CommandSegment, CommandSubstitutionOptions, EnvDiff, MemoryEnvStore,
     StdEnvError, TemplateNode, execute_command_substitution, parse_shell, parse_template,
@@ -153,14 +151,6 @@ fn read_strict_string(value: &Value<'_>) -> Option<String> {
     value.as_string().and_then(|s| s.to_string().ok())
 }
 
-fn use_memory_store(ctx: &Ctx<'_>) -> bool {
-    if cfg!(target_arch = "wasm32") {
-        return true;
-    }
-    ctx.userdata::<super::vael::VaelState>()
-        .is_some_and(|s| s.in_virtual_fs || s.is_worker)
-}
-
 fn command_substitution_unsupported(ctx: &Ctx<'_>) -> bool {
     cfg!(target_arch = "wasm32")
         || ctx
@@ -169,9 +159,8 @@ fn command_substitution_unsupported(ctx: &Ctx<'_>) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn is_worker_store(ctx: &Ctx<'_>) -> bool {
-    ctx.userdata::<super::vael::VaelState>()
-        .is_some_and(|s| s.is_worker)
+fn is_worker_store(_ctx: &Ctx<'_>) -> bool {
+    true
 }
 
 fn with_env_store<R>(
@@ -200,18 +189,7 @@ fn host_get<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
     let Some(key) = args.0.first().and_then(read_strict_string) else {
         return err_type(&ctx, "key must be a string");
     };
-    let val = if use_memory_store(&ctx) {
-        with_env_store(&ctx, |s| s.get_vael(&key))?
-    } else {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            process::get(&key)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            None
-        }
-    };
+    let val = with_env_store(&ctx, |s| s.get_vael(&key))?;
     ok_result(&ctx, opt_str_to_js(&ctx, val)?)
 }
 
@@ -222,18 +200,7 @@ fn host_set<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
     let Some(val) = args.0.get(1).and_then(read_strict_string) else {
         return err_type(&ctx, "value must be a string");
     };
-    let res = if use_memory_store(&ctx) {
-        with_env_store(&ctx, |s| s.set_vael(&key, &val))?
-    } else {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            process::set(&key, &val)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            Ok(())
-        }
-    };
+    let res = with_env_store(&ctx, |s| s.set_vael(&key, &val))?;
     match res {
         Ok(()) => ok_unit(&ctx),
         Err(err) => err_env(&ctx, &err),
@@ -244,18 +211,7 @@ fn host_has<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
     let Some(key) = args.0.first().and_then(read_strict_string) else {
         return err_type(&ctx, "key must be a string");
     };
-    let found = if use_memory_store(&ctx) {
-        with_env_store(&ctx, |s| s.has_vael(&key))?
-    } else {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            process::has(&key)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            false
-        }
-    };
+    let found = with_env_store(&ctx, |s| s.has_vael(&key))?;
     ok_result(&ctx, found)
 }
 
@@ -263,18 +219,7 @@ fn host_remove<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>
     let Some(key) = args.0.first().and_then(read_strict_string) else {
         return err_type(&ctx, "key must be a string");
     };
-    let res = if use_memory_store(&ctx) {
-        with_env_store(&ctx, |s| s.remove_vael(&key))?
-    } else {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            process::remove(&key)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            Ok(())
-        }
-    };
+    let res = with_env_store(&ctx, |s| s.remove_vael(&key))?;
     match res {
         Ok(()) => ok_unit(&ctx),
         Err(err) => err_env(&ctx, &err),
@@ -282,18 +227,7 @@ fn host_remove<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>
 }
 
 fn host_to_object<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
-    let map: Vec<(String, String)> = if use_memory_store(&ctx) {
-        with_env_store(&ctx, |s| s.to_object_vael())?
-    } else {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            process::to_object().into_iter().collect()
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            Default::default()
-        }
-    };
+    let map: Vec<(String, String)> = with_env_store(&ctx, |s| s.to_object_vael())?;
     let obj = Object::new(ctx.clone())?;
     for (k, v) in &map {
         define_prop(&obj, k, v.as_str())?;
@@ -308,18 +242,7 @@ fn host_merge<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>>
     let Ok(entries) = serde_json::from_str::<Vec<(String, Option<String>)>>(&raw) else {
         return err_type(&ctx, "invalid merge entries");
     };
-    let res = if use_memory_store(&ctx) {
-        with_env_store(&ctx, |s| s.merge_vael(&entries))?
-    } else {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            process::merge(&entries)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            Ok(())
-        }
-    };
+    let res = with_env_store(&ctx, |s| s.merge_vael(&entries))?;
     match res {
         Ok(()) => ok_unit(&ctx),
         Err(err) => err_env(&ctx, &err),
@@ -333,18 +256,7 @@ fn host_union<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>>
     let Ok(entries) = serde_json::from_str::<Vec<(String, Option<String>)>>(&raw) else {
         return err_type(&ctx, "invalid union entries");
     };
-    let res = if use_memory_store(&ctx) {
-        with_env_store(&ctx, |s| s.union_vael(&entries))?
-    } else {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            process::union(&entries)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            Ok(())
-        }
-    };
+    let res = with_env_store(&ctx, |s| s.union_vael(&entries))?;
     match res {
         Ok(()) => ok_unit(&ctx),
         Err(err) => err_env(&ctx, &err),
@@ -354,81 +266,33 @@ fn host_union<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>>
 fn convenience_call<'js>(
     ctx: Ctx<'js>,
     mem_fn: fn(&MemoryEnvStore) -> Option<String>,
-    #[cfg(not(target_arch = "wasm32"))] proc_fn: fn() -> Option<String>,
 ) -> Result<Object<'js>> {
-    let val = if use_memory_store(&ctx) {
-        with_memory_store(&ctx, |m| mem_fn(m))?
-    } else {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            proc_fn()
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            None
-        }
-    };
+    let val = with_memory_store(&ctx, |m| mem_fn(m))?;
     ok_result(&ctx, opt_str_to_js(&ctx, val)?)
 }
 
 fn host_home<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
-    convenience_call(
-        ctx,
-        MemoryEnvStore::home,
-        #[cfg(not(target_arch = "wasm32"))]
-        process::home,
-    )
+    convenience_call(ctx, MemoryEnvStore::home)
 }
 
 fn host_hostname<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
-    convenience_call(
-        ctx,
-        MemoryEnvStore::hostname,
-        #[cfg(not(target_arch = "wasm32"))]
-        process::hostname,
-    )
+    convenience_call(ctx, MemoryEnvStore::hostname)
 }
 
 fn host_shell<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
-    convenience_call(
-        ctx,
-        MemoryEnvStore::shell,
-        #[cfg(not(target_arch = "wasm32"))]
-        process::shell,
-    )
+    convenience_call(ctx, MemoryEnvStore::shell)
 }
 
 fn host_os<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
-    convenience_call(
-        ctx,
-        MemoryEnvStore::os,
-        #[cfg(not(target_arch = "wasm32"))]
-        process::os,
-    )
+    convenience_call(ctx, MemoryEnvStore::os)
 }
 
 fn host_user<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
-    convenience_call(
-        ctx,
-        MemoryEnvStore::user,
-        #[cfg(not(target_arch = "wasm32"))]
-        process::user,
-    )
+    convenience_call(ctx, MemoryEnvStore::user)
 }
 
 fn host_path<'js>(ctx: Ctx<'js>) -> Result<Object<'js>> {
-    let val = if use_memory_store(&ctx) {
-        with_memory_store(&ctx, |m| m.path())?
-    } else {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            process::path()
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            String::new()
-        }
-    };
+    let val = with_memory_store(&ctx, |m| m.path())?;
     ok_result(&ctx, val)
 }
 
@@ -436,18 +300,7 @@ fn host_set_path<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'j
     let Some(val) = args.0.first().and_then(read_strict_string) else {
         return err_type(&ctx, "value must be a string");
     };
-    let res = if use_memory_store(&ctx) {
-        with_memory_store(&ctx, |m| m.set_path(&val))?
-    } else {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            process::set_path(&val)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            Ok(())
-        }
-    };
+    let res = with_memory_store(&ctx, |m| m.set_path(&val))?;
     match res {
         Ok(()) => ok_unit(&ctx),
         Err(err) => err_env(&ctx, &err),
@@ -463,18 +316,7 @@ fn host_split_path<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<
             None => return err_type(&ctx, "value must be a string"),
         },
     };
-    let parts = if use_memory_store(&ctx) {
-        with_memory_store(&ctx, |m| m.split_path(opt.as_deref()))?
-    } else {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            process::split_path(opt.as_deref())
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            Vec::new()
-        }
-    };
+    let parts = with_memory_store(&ctx, |m| m.split_path(opt.as_deref()))?;
     let arr = Array::new(ctx.clone())?;
     for (idx, part) in parts.iter().enumerate() {
         arr.set(idx, part.as_str())?;
@@ -495,18 +337,7 @@ fn host_join_path<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'
         };
         entries.push(s);
     }
-    let res = if use_memory_store(&ctx) {
-        with_memory_store(&ctx, |m| m.join_path(&entries))?
-    } else {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            process::join_path(&entries)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            Ok(String::new())
-        }
-    };
+    let res = with_memory_store(&ctx, |m| m.join_path(&entries))?;
     match res {
         Ok(joined) => ok_result(&ctx, joined),
         Err(err) => err_env(&ctx, &err),
@@ -517,18 +348,7 @@ fn host_prepend_path<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Objec
     let Some(entry) = args.0.first().and_then(read_strict_string) else {
         return err_type(&ctx, "entry must be a string");
     };
-    let res = if use_memory_store(&ctx) {
-        with_memory_store(&ctx, |m| m.prepend_path(&entry))?
-    } else {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            process::prepend_path(&entry)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            Ok(())
-        }
-    };
+    let res = with_memory_store(&ctx, |m| m.prepend_path(&entry))?;
     match res {
         Ok(()) => ok_unit(&ctx),
         Err(err) => err_env(&ctx, &err),
@@ -539,18 +359,7 @@ fn host_append_path<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object
     let Some(entry) = args.0.first().and_then(read_strict_string) else {
         return err_type(&ctx, "entry must be a string");
     };
-    let res = if use_memory_store(&ctx) {
-        with_memory_store(&ctx, |m| m.append_path(&entry))?
-    } else {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            process::append_path(&entry)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            Ok(())
-        }
-    };
+    let res = with_memory_store(&ctx, |m| m.append_path(&entry))?;
     match res {
         Ok(()) => ok_unit(&ctx),
         Err(err) => err_env(&ctx, &err),
@@ -561,18 +370,7 @@ fn host_has_path<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'j
     let Some(entry) = args.0.first().and_then(read_strict_string) else {
         return err_type(&ctx, "entry must be a string");
     };
-    let found = if use_memory_store(&ctx) {
-        with_memory_store(&ctx, |m| m.has_path(&entry))?
-    } else {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            process::has_path(&entry)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            false
-        }
-    };
+    let found = with_memory_store(&ctx, |m| m.has_path(&entry))?;
     ok_result(&ctx, found)
 }
 
@@ -580,18 +378,7 @@ fn host_remove_path<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object
     let Some(entry) = args.0.first().and_then(read_strict_string) else {
         return err_type(&ctx, "entry must be a string");
     };
-    let res = if use_memory_store(&ctx) {
-        with_memory_store(&ctx, |m| m.remove_path(&entry))?
-    } else {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            process::remove_path(&entry)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            Ok(())
-        }
-    };
+    let res = with_memory_store(&ctx, |m| m.remove_path(&entry))?;
     match res {
         Ok(()) => ok_unit(&ctx),
         Err(err) => err_env(&ctx, &err),
@@ -605,18 +392,7 @@ fn host_replace_path<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Objec
     let Some(new_entry) = args.0.get(1).and_then(read_strict_string) else {
         return err_type(&ctx, "newEntry must be a string");
     };
-    let res = if use_memory_store(&ctx) {
-        with_memory_store(&ctx, |m| m.replace_path(&old_entry, &new_entry))?
-    } else {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            process::replace_path(&old_entry, &new_entry)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            Ok(())
-        }
-    };
+    let res = with_memory_store(&ctx, |m| m.replace_path(&old_entry, &new_entry))?;
     match res {
         Ok(()) => ok_unit(&ctx),
         Err(err) => err_env(&ctx, &err),

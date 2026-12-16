@@ -193,3 +193,25 @@ reader.close();
         .unwrap();
     assert!(!extra_path.exists());
 }
+
+#[cfg(all(feature = "node-compat", not(target_arch = "wasm32")))]
+#[test]
+fn local_cjs_process_exit_records_exit_code_as_success() {
+    let directory = tempfile::tempdir().unwrap();
+    let entry = directory.path().join("exit.cjs");
+    std::fs::write(
+        &entry,
+        r#"
+const process = require("node:process");
+process.exit(7);
+throw new Error("unreachable after process.exit");
+"#,
+    )
+    .unwrap();
+    let mut runtime =
+        Runtime::with_options(RuntimeOptions::new().with_local_cjs_root(directory.path())).unwrap();
+    runtime
+        .run_cjs_file(&entry)
+        .expect("process.exit in local CJS must be handled as a clean exit");
+    assert_eq!(runtime.exit_code(), Some(7));
+}

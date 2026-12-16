@@ -200,6 +200,41 @@ impl Resource for FileLockResource {
 // Null-prototype V8 result helpers
 // ---------------------------------------------------------------------------
 
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+fn apply_runtime_env(
+    state: &OpState,
+    mut spec: CommandSpec,
+) -> Result<CommandSpec, ExecBindingError> {
+    if spec.is_env_cleared() {
+        return Ok(spec);
+    }
+    if let Some(store) = state.try_borrow::<crate::runtime::WorkerEnvStore>() {
+        spec = spec.env_base(store.entries_snapshot())?;
+    }
+    Ok(spec)
+}
+
+#[cfg(not(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+)))]
+fn apply_runtime_env(_state: &OpState, spec: CommandSpec) -> Result<CommandSpec, ExecBindingError> {
+    Ok(spec)
+}
+
 fn response_obj<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Object> {
     let prototype = v8::null(scope);
     v8::Object::with_prototype_and_properties(scope, prototype.into(), &[], &[])
@@ -1936,16 +1971,18 @@ fn op_vael_exec_platform() -> &'static str {
 #[op2]
 fn op_vael_exec_output_sync<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    state: &mut OpState,
     spec_val: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let obj = response_obj(scope);
-    let spec = match parse_command_spec_obj(scope, spec_val) {
-        Ok(s) => s,
-        Err(err) => {
-            set_failure(scope, obj, &err);
-            return obj.into();
-        }
-    };
+    let spec =
+        match parse_command_spec_obj(scope, spec_val).and_then(|s| apply_runtime_env(state, s)) {
+            Ok(s) => s,
+            Err(err) => {
+                set_failure(scope, obj, &err);
+                return obj.into();
+            }
+        };
     let program = spec.program().to_owned();
     match exec_sync(&spec) {
         Ok(out) => match command_output_to_v8(scope, out) {
@@ -1969,7 +2006,10 @@ async fn op_vael_exec_output_async(
     state: Rc<RefCell<OpState>>,
     #[scoped] spec: CommandSpecArg,
 ) -> ExecOpOutcome {
-    let spec = match spec.0 {
+    let spec = match spec.0.and_then(|s| {
+        let borrowed = state.borrow();
+        apply_runtime_env(&borrowed, s)
+    }) {
         Ok(s) => s,
         Err(err) => return ExecOpOutcome::Err(err),
     };
@@ -1991,16 +2031,18 @@ async fn op_vael_exec_output_async(
 #[op2]
 fn op_vael_exec_status_sync<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    state: &mut OpState,
     spec_val: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let obj = response_obj(scope);
-    let spec = match parse_command_spec_obj(scope, spec_val) {
-        Ok(s) => s,
-        Err(err) => {
-            set_failure(scope, obj, &err);
-            return obj.into();
-        }
-    };
+    let spec =
+        match parse_command_spec_obj(scope, spec_val).and_then(|s| apply_runtime_env(state, s)) {
+            Ok(s) => s,
+            Err(err) => {
+                set_failure(scope, obj, &err);
+                return obj.into();
+            }
+        };
     let program = spec.program().to_owned();
     match run_sync(&spec) {
         Ok(status) => {
@@ -2022,7 +2064,10 @@ async fn op_vael_exec_status_async(
     state: Rc<RefCell<OpState>>,
     #[scoped] spec: CommandSpecArg,
 ) -> ExecOpOutcome {
-    let spec = match spec.0 {
+    let spec = match spec.0.and_then(|s| {
+        let borrowed = state.borrow();
+        apply_runtime_env(&borrowed, s)
+    }) {
         Ok(s) => s,
         Err(err) => return ExecOpOutcome::Err(err),
     };
@@ -2072,13 +2117,14 @@ fn op_vael_exec_spawn<'s>(
     spec_val: v8::Local<'s, v8::Value>,
 ) -> v8::Local<'s, v8::Value> {
     let obj = response_obj(scope);
-    let spec = match parse_command_spec_obj(scope, spec_val) {
-        Ok(s) => s,
-        Err(err) => {
-            set_failure(scope, obj, &err);
-            return obj.into();
-        }
-    };
+    let spec =
+        match parse_command_spec_obj(scope, spec_val).and_then(|s| apply_runtime_env(state, s)) {
+            Ok(s) => s,
+            Err(err) => {
+                set_failure(scope, obj, &err);
+                return obj.into();
+            }
+        };
 
     let counts = state
         .try_borrow::<ExecState>()

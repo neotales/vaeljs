@@ -447,7 +447,10 @@ pub const NODE_COMPAT_CORE_FACTORY_SOURCE: &str = concat_sources!(
         if (!arrayIsArray(specifiers)) return;
         for (let index = 0; index < specifiers.length; index++) {
             const specifier = ownOpt(specifiers, index);
-            if (typeof specifier === "string") bootSetAdd(blockedBuiltinSet, specifier);
+            if (typeof specifier === "string") {
+                const normalized = normalizeBlockedBuiltin(specifier);
+                if (normalized.length > 0) bootSetAdd(blockedBuiltinSet, normalized);
+            }
         }
     }
 

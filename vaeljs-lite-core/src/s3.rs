@@ -507,7 +507,9 @@ fn host_env_get<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>
         feature = "vael-fmt"
     ))]
     {
-        if let Some(state) = ctx.userdata::<super::vael::VaelState>() {
+        if let Some(state) = ctx.userdata::<super::vael::VaelState>()
+            && state.is_worker
+        {
             found = state.env_store.borrow().s3_get(&name);
         }
     }

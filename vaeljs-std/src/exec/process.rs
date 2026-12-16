@@ -942,8 +942,13 @@ fn build_command(spec: &CommandSpec) -> Result<Command, ExecError> {
     if let Some(cwd) = &spec.cwd {
         cmd.current_dir(cwd);
     }
-    if spec.clear_env {
+    if spec.clear_env || spec.env_base.is_some() {
         cmd.env_clear();
+    }
+    if let Some(base) = &spec.env_base {
+        for (key, value) in base {
+            cmd.env(key, value);
+        }
     }
     for op in &spec.env_ops {
         match op {
@@ -985,6 +990,13 @@ fn resolve_program_for_spawn(spec: &CommandSpec) -> Result<PathBuf, ExecError> {
             }
             if removed || spec.clear_env {
                 return None;
+            }
+            if let Some(base) = &spec.env_base {
+                return base
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(target))
+                    .map(|(_, v)| std::ffi::OsString::from(v));
             }
             std::env::var_os(target)
         };

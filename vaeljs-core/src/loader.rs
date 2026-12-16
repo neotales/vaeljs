@@ -473,6 +473,13 @@ impl FileModuleLoader {
         self
     }
 
+    fn is_blocked_builtin(&self, canonical: &str) -> bool {
+        vaeljs_module_policy::is_builtin_blocked(
+            canonical,
+            self.blocked_builtins.iter().map(String::as_str),
+        )
+    }
+
     /// Resolves a `jsr:` specifier mapped by the project's `ImportResolver`
     /// when `referrer` is a local `file:` module.
     ///
@@ -1008,6 +1015,15 @@ impl FileModuleLoader {
         {
             let node_spec = format!("node:{specifier}");
             if let Some(canonical) = crate::node_compat::resolve_specifier(&node_spec) {
+                if self.is_blocked_builtin(canonical) {
+                    return Err(JsErrorBox::generic(with_referrer(
+                        format!(
+                            "cannot resolve `{}`: built-in module is disabled",
+                            display_specifier(specifier)
+                        ),
+                        referrer,
+                    )));
+                }
                 return builtin_url(canonical);
             }
             return Err(JsErrorBox::generic(with_referrer(
@@ -1038,6 +1054,15 @@ impl FileModuleLoader {
                 if let Some(canonical) = builtins::resolve(&canonical_or_spec)
                     .or_else(|| case_insensitive_builtin(&canonical_or_spec))
                 {
+                    if self.is_blocked_builtin(canonical) {
+                        return Err(JsErrorBox::generic(with_referrer(
+                            format!(
+                                "cannot resolve `{}`: built-in module is disabled",
+                                display_specifier(&canonical_or_spec)
+                            ),
+                            referrer,
+                        )));
+                    }
                     return builtin_url(canonical);
                 }
                 if let Some(entry) = self
@@ -1061,6 +1086,15 @@ impl FileModuleLoader {
                 if self.node_compat
                     && let Some(canonical) = crate::node_compat::resolve_specifier(&node_spec)
                 {
+                    if self.is_blocked_builtin(canonical) {
+                        return Err(JsErrorBox::generic(with_referrer(
+                            format!(
+                                "cannot resolve `{}`: built-in module is disabled",
+                                display_specifier(specifier)
+                            ),
+                            referrer,
+                        )));
+                    }
                     return builtin_url(canonical);
                 }
                 let reason = self
@@ -1232,7 +1266,7 @@ impl ModuleLoader for FileModuleLoader {
         if let Some(canonical) =
             builtins::resolve(specifier).or_else(|| case_insensitive_builtin(specifier))
         {
-            if self.blocked_builtins.contains(canonical) {
+            if self.is_blocked_builtin(canonical) {
                 return Err(JsErrorBox::generic(with_referrer(
                     format!(
                         "cannot resolve `{}`: built-in module is disabled",
@@ -1248,7 +1282,7 @@ impl ModuleLoader for FileModuleLoader {
         if self.node_compat
             && let Some(canonical) = crate::node_compat::resolve_specifier(specifier)
         {
-            if self.blocked_builtins.contains(canonical) {
+            if self.is_blocked_builtin(canonical) {
                 return Err(JsErrorBox::generic(with_referrer(
                     format!(
                         "cannot resolve `{}`: built-in module is disabled",
@@ -1347,6 +1381,15 @@ impl ModuleLoader for FileModuleLoader {
         {
             let node_spec = format!("node:{specifier}");
             if let Some(canonical) = crate::node_compat::resolve_specifier(&node_spec) {
+                if self.is_blocked_builtin(canonical) {
+                    return Err(JsErrorBox::generic(with_referrer(
+                        format!(
+                            "cannot resolve `{}`: built-in module is disabled",
+                            display_specifier(specifier)
+                        ),
+                        referrer,
+                    )));
+                }
                 return builtin_url(canonical);
             }
             return Err(JsErrorBox::generic(with_referrer(
@@ -1514,7 +1557,7 @@ impl ModuleLoader for FileModuleLoader {
             && module_specifier.scheme() == "node"
             && let Some(source) = crate::node_compat::facade_source(module_specifier.as_str())
         {
-            if self.blocked_builtins.contains(module_specifier.as_str()) {
+            if self.is_blocked_builtin(module_specifier.as_str()) {
                 return ModuleLoadResponse::Sync(Err(JsErrorBox::generic(format!(
                     "cannot load {display}: built-in module is disabled"
                 ))));

@@ -10,6 +10,15 @@
     // Captured at bootstrap so guest prototype pollution cannot substitute the
     // error-normalization primitives used by `process.dlopen`.
     const nativeStringStartsWith = String.prototype.startsWith;
+    const nativeStringIndexOf = String.prototype.indexOf;
+
+    function isValidProcessEnvEntry(key, value) {
+        return typeof key === "string"
+            && key.length > 0
+            && reflectApplyIntrinsic(nativeStringIndexOf, key, ["="]) === -1
+            && reflectApplyIntrinsic(nativeStringIndexOf, key, ["\0"]) === -1
+            && reflectApplyIntrinsic(nativeStringIndexOf, value, ["\0"]) === -1;
+    }
 
     let defaultMaxListenersValue = 10;
     let captureRejectionsValue = false;
@@ -590,6 +599,7 @@
         set(_target, prop, value) {
             if (typeof prop === "symbol") return false;
             const nextValue = String(value);
+            if (!isValidProcessEnvEntry(prop, nextValue)) return true;
             if (hostProcessEnvSet !== null && hostProcessEnvSet(prop, nextValue) === true) {
                 envDeleted.delete(prop);
                 envOverrides.delete(prop);
@@ -607,6 +617,7 @@
         },
         deleteProperty(_target, prop) {
             if (typeof prop === "symbol") return false;
+            if (!isValidProcessEnvEntry(prop, "")) return true;
             if (hostProcessEnvDelete !== null && hostProcessEnvDelete(prop) === true) {
                 envOverrides.delete(prop);
                 envDeleted.delete(prop);
@@ -1024,6 +1035,13 @@
             return processEmitter.listenerCount(eventName, listener);
         },
     };
+    if (procMeta.hasUnixIdentity === true) {
+        processMod.getuid = () => host.processGetuid();
+        processMod.geteuid = () => host.processGeteuid();
+        processMod.getgid = () => host.processGetgid();
+        processMod.getegid = () => host.processGetegid();
+        processMod.getgroups = () => host.processGetgroups();
+    }
     Object.defineProperty(processMod, Symbol.toStringTag, { value: "process", configurable: true });
     Object.defineProperty(processMod, "exitCode", {
         enumerable: true,

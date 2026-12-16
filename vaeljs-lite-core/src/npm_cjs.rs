@@ -360,7 +360,10 @@ fn resolve_host(
 
 fn builtin_resolved(policy: &NpmCjsPolicy, id: String) -> Result<Resolved, HostError> {
     if let Some(canonical) = crate::node_compat::resolve_specifier(&id) {
-        if policy.blocked_builtins.borrow().contains(canonical) {
+        if vaeljs_module_policy::is_builtin_blocked(
+            canonical,
+            policy.blocked_builtins.borrow().iter().map(String::as_str),
+        ) {
             return Err(HostError {
                 code: "ERR_ACCESS_DENIED",
                 message: format!("cannot require() `{id}`: built-in module is disabled"),

@@ -89,7 +89,10 @@ use vaeljs_node_core::path::{
     matches_glob, normalize, parse, relative, resolve, sep, to_namespaced_path,
 };
 use vaeljs_node_core::process::{
-    chdir, cwd, env_entries, env_get, exec_path, hrtime_nanos, pid, write_stderr, write_stdout,
+    chdir, cwd, egid as process_egid, env_entries, env_get, euid as process_euid, exec_path,
+    gid as process_gid, groups as process_groups, hrtime_nanos,
+    identity_available as process_identity_available, pid, uid as process_uid, write_stderr,
+    write_stdout,
 };
 use vaeljs_node_core::sea::SeaAssets;
 use vaeljs_node_core::url::{
@@ -1178,6 +1181,8 @@ struct ProcessInfoDto {
     stdout_is_tty: bool,
     #[serde(rename = "stderrIsTTY")]
     stderr_is_tty: bool,
+    #[serde(rename = "hasUnixIdentity")]
+    has_unix_identity: bool,
 }
 
 #[derive(Serialize)]
@@ -1186,8 +1191,8 @@ struct StatDto {
     is_file: bool,
     is_directory: bool,
     is_symbolic_link: bool,
-    size: u64,
-    mtime_ms: Option<i64>,
+    size: f64,
+    mtime_ms: Option<f64>,
     mode: u32,
     atime_ms: Option<f64>,
     ctime_ms: Option<f64>,
@@ -1197,6 +1202,14 @@ struct StatDto {
     is_socket: bool,
     is_block_device: bool,
     is_character_device: bool,
+    uid: u32,
+    gid: u32,
+    dev: f64,
+    ino: f64,
+    nlink: f64,
+    rdev: f64,
+    blksize: f64,
+    blocks: f64,
 }
 
 impl From<vaeljs_node_core::fs::FileInfo> for StatDto {
@@ -1205,8 +1218,8 @@ impl From<vaeljs_node_core::fs::FileInfo> for StatDto {
             is_file: info.is_file,
             is_directory: info.is_directory,
             is_symbolic_link: info.is_symlink,
-            size: info.size,
-            mtime_ms: info.modified_ms,
+            size: info.size as f64,
+            mtime_ms: info.modified_ms.map(|ms| ms as f64),
             mode: info.mode,
             atime_ms: info.atime_ms,
             ctime_ms: info.ctime_ms,
@@ -1215,6 +1228,14 @@ impl From<vaeljs_node_core::fs::FileInfo> for StatDto {
             is_socket: info.is_socket,
             is_block_device: info.is_block_device,
             is_character_device: info.is_char_device,
+            uid: info.uid,
+            gid: info.gid,
+            dev: info.dev as f64,
+            ino: info.ino as f64,
+            nlink: info.nlink as f64,
+            rdev: info.rdev as f64,
+            blksize: info.blksize as f64,
+            blocks: info.blocks as f64,
         }
     }
 }
@@ -1653,6 +1674,7 @@ fn op_node_process_info(state: &mut OpState) -> ProcessInfoDto {
         stdin_is_tty: std::io::stdin().is_terminal(),
         stdout_is_tty,
         stderr_is_tty,
+        has_unix_identity: process_identity_available(),
     }
 }
 
@@ -1793,6 +1815,50 @@ fn op_node_process_hrtime_nanos() -> String {
 }
 
 #[op2]
+fn op_node_process_getuid<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
+    match process_uid() {
+        Some(value) => v8::Integer::new_from_unsigned(scope, value).into(),
+        None => v8::undefined(scope).into(),
+    }
+}
+
+#[op2]
+fn op_node_process_geteuid<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
+    match process_euid() {
+        Some(value) => v8::Integer::new_from_unsigned(scope, value).into(),
+        None => v8::undefined(scope).into(),
+    }
+}
+
+#[op2]
+fn op_node_process_getgid<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
+    match process_gid() {
+        Some(value) => v8::Integer::new_from_unsigned(scope, value).into(),
+        None => v8::undefined(scope).into(),
+    }
+}
+
+#[op2]
+fn op_node_process_getegid<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
+    match process_egid() {
+        Some(value) => v8::Integer::new_from_unsigned(scope, value).into(),
+        None => v8::undefined(scope).into(),
+    }
+}
+
+#[op2]
+fn op_node_process_getgroups<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+) -> Result<v8::Local<'s, v8::Value>, NodeOpError> {
+    let groups = process_groups().map_err(NodeOpError::from_core)?;
+    let values: Vec<v8::Local<'s, v8::Value>> = groups
+        .into_iter()
+        .map(|value| v8::Integer::new_from_unsigned(scope, value).into())
+        .collect();
+    Ok(v8::Array::new_with_elements(scope, &values).into())
+}
+
+#[op2]
 fn op_node_process_get_exit_code<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     state: &mut OpState,
@@ -1835,6 +1901,7 @@ fn op_node_process_exit<'s, 'i>(
         } else if guard.exit_code.is_none() {
             guard.exit_code = Some(0);
         }
+        guard.exit_notify.notify_waiters();
     }
     scope.terminate_execution();
 }
@@ -5401,6 +5468,11 @@ deno_core::extension!(
         op_node_process_env_delete,
         op_node_process_env_entries,
         op_node_process_hrtime_nanos,
+        op_node_process_getuid,
+        op_node_process_geteuid,
+        op_node_process_getgid,
+        op_node_process_getegid,
+        op_node_process_getgroups,
         op_node_process_get_exit_code,
         op_node_process_set_exit_code,
         op_node_process_exit,
@@ -5710,6 +5782,11 @@ const PROCESS_EXPORTS: &[FastStaticString] = &[
     ascii_str!("platform"),
     ascii_str!("arch"),
     ascii_str!("pid"),
+    ascii_str!("getuid"),
+    ascii_str!("geteuid"),
+    ascii_str!("getgid"),
+    ascii_str!("getegid"),
+    ascii_str!("getgroups"),
     ascii_str!("version"),
     ascii_str!("versions"),
     ascii_str!("features"),
@@ -7035,6 +7112,11 @@ fn build_v8_node_bootstrap(allow_web_crypto: bool) -> &'static str {
         processEnvDelete: ops.op_node_process_env_delete,
         processEnvEntries: ops.op_node_process_env_entries,
         processHrtimeNanos: ops.op_node_process_hrtime_nanos,
+        processGetuid: ops.op_node_process_getuid,
+        processGeteuid: ops.op_node_process_geteuid,
+        processGetgid: ops.op_node_process_getgid,
+        processGetegid: ops.op_node_process_getegid,
+        processGetgroups: ops.op_node_process_getgroups,
         processGetExitCode: ops.op_node_process_get_exit_code,
         processSetExitCode: ops.op_node_process_set_exit_code,
         processExit: ops.op_node_process_exit,
@@ -7558,7 +7640,9 @@ pub(crate) fn install(
     js.op_state()
         .borrow_mut()
         .put(SeaRuntimeState::new(sea_assets));
-    let allow_web_crypto = !blocked_builtins.iter().any(|name| name == "vael:crypto");
+    let allow_web_crypto = !["vael:crypto", "node:crypto"].iter().any(|name| {
+        vaeljs_module_policy::is_builtin_blocked(name, blocked_builtins.iter().map(String::as_str))
+    });
     let ffi_enabled = !blocked_builtins.iter().any(|name| name == "node:ffi");
     let blocked_json =
         serde_json::to_string(blocked_builtins).map_err(|error| error.to_string())?;
@@ -7701,9 +7785,10 @@ fn register_vael_node_builtins(js: &mut JsRuntime, blocked: &[String]) -> Result
         .copied()
         .filter(|spec| {
             resolve_specifier(spec).is_some_and(|canonical| {
-                !blocked
-                    .iter()
-                    .any(|entry| entry == spec || entry == canonical)
+                !vaeljs_module_policy::is_builtin_blocked(
+                    canonical,
+                    blocked.iter().map(String::as_str),
+                )
             })
         })
         .map(crate::builtins::js_string)

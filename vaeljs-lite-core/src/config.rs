@@ -56,7 +56,10 @@ fn capture_runtime(ctx: &Ctx<'_>) -> vaeljs_std::config::ConfigRuntime {
         feature = "vael-env",
         feature = "node-compat",
         feature = "vael-ansi",
-        feature = "vael-fmt"
+        feature = "vael-fmt",
+        feature = "vael-log",
+        feature = "vael-metrics",
+        feature = "vael-trace"
     ))]
     if isolated_env {
         runtime.env = Some(state.env_store.borrow().entries_snapshot());
@@ -65,7 +68,10 @@ fn capture_runtime(ctx: &Ctx<'_>) -> vaeljs_std::config::ConfigRuntime {
         feature = "vael-env",
         feature = "node-compat",
         feature = "vael-ansi",
-        feature = "vael-fmt"
+        feature = "vael-fmt",
+        feature = "vael-log",
+        feature = "vael-metrics",
+        feature = "vael-trace"
     )))]
     if isolated_env {
         runtime.env = Some(Vec::new());

@@ -1904,11 +1904,50 @@ where
     resolved_promise(ctx, obj.into_value())
 }
 
+#[cfg(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+))]
+fn apply_runtime_env<'js>(
+    ctx: &Ctx<'js>,
+    mut spec: CommandSpec,
+) -> std::result::Result<CommandSpec, ExecError> {
+    if spec.is_env_cleared() {
+        return Ok(spec);
+    }
+    if let Some(state) = ctx.userdata::<crate::vael::VaelState>() {
+        let entries = state.env_store.borrow().entries_snapshot();
+        spec = spec.env_base(entries)?;
+    }
+    Ok(spec)
+}
+
+#[cfg(not(any(
+    feature = "vael-env",
+    feature = "node-compat",
+    feature = "vael-ansi",
+    feature = "vael-fmt",
+    feature = "vael-log",
+    feature = "vael-metrics",
+    feature = "vael-trace"
+)))]
+fn apply_runtime_env<'js>(
+    _ctx: &Ctx<'js>,
+    spec: CommandSpec,
+) -> std::result::Result<CommandSpec, ExecError> {
+    Ok(spec)
+}
+
 fn host_exec_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>> {
     let Some(spec_val) = args.0.first() else {
         return Err(Exception::throw_type(&ctx, "execSync requires a spec"));
     };
-    let spec = match build_spec_from_js(&ctx, spec_val)? {
+    let spec = match build_spec_from_js(&ctx, spec_val)?.and_then(|s| apply_runtime_env(&ctx, s)) {
         Ok(s) => s,
         Err(e) => return error_object(&ctx, &e),
     };
@@ -1924,7 +1963,8 @@ fn host_exec_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'
         let Some(spec_val) = args.0.first() else {
             return Err(Exception::throw_type(ctx, "execAsync requires a spec"));
         };
-        let spec = match build_spec_from_js(ctx, spec_val)? {
+        let spec = match build_spec_from_js(ctx, spec_val)?.and_then(|s| apply_runtime_env(ctx, s))
+        {
             Ok(s) => s,
             Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
         };
@@ -1944,7 +1984,7 @@ fn host_run_sync<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'j
     let Some(spec_val) = args.0.first() else {
         return Err(Exception::throw_type(&ctx, "runSync requires a spec"));
     };
-    let spec = match build_spec_from_js(&ctx, spec_val)? {
+    let spec = match build_spec_from_js(&ctx, spec_val)?.and_then(|s| apply_runtime_env(&ctx, s)) {
         Ok(s) => s,
         Err(e) => return error_object(&ctx, &e),
     };
@@ -1960,7 +2000,8 @@ fn host_run_async<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'j
         let Some(spec_val) = args.0.first() else {
             return Err(Exception::throw_type(ctx, "runAsync requires a spec"));
         };
-        let spec = match build_spec_from_js(ctx, spec_val)? {
+        let spec = match build_spec_from_js(ctx, spec_val)?.and_then(|s| apply_runtime_env(ctx, s))
+        {
             Ok(s) => s,
             Err(e) => return resolved_promise(ctx, error_object(ctx, &e)?.into_value()),
         };
@@ -2007,7 +2048,7 @@ fn host_spawn<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Object<'js>>
     let Some(spec_val) = args.0.first() else {
         return Err(Exception::throw_type(&ctx, "spawn requires a spec"));
     };
-    let spec = match build_spec_from_js(&ctx, spec_val)? {
+    let spec = match build_spec_from_js(&ctx, spec_val)?.and_then(|s| apply_runtime_env(&ctx, s)) {
         Ok(s) => s,
         Err(e) => return error_object(&ctx, &e),
     };
