@@ -271,6 +271,134 @@ test("provider ingress rejects proxies and accessors without executing guest cod
     }
 });
 
+test("configureOtel veto receives frozen inert candidate providers", () => {
+    const memoryLog = new MemoryProvider();
+    const traceProvider = new MemoryTracerProvider();
+    const meterProvider = new MemoryMeterProvider();
+    setTracerProvider(traceProvider);
+    setMeterProvider(meterProvider);
+    const seen = { log: false, trace: false, meter: false };
+    const checkFrozen = (candidate, kind) => {
+        if (!candidate || candidate.name !== "composite") return;
+        assert.ok(Object.isFrozen(candidate), `${kind} candidate must be frozen before veto`);
+        try {
+            Object.defineProperty(candidate, "name", {
+                configurable: true,
+                get() { return "hijacked"; },
+            });
+        } catch { /* frozen candidates reject redefinition */ }
+        assert.strictEquals(candidate.name, "composite", `${kind} candidate stayed immutable`);
+        seen[kind] = true;
+    };
+    setDefaultProvider(memoryLog, {
+        veto(candidate) {
+            checkFrozen(candidate, "log");
+            return true;
+        },
+    });
+    setTracerProvider(traceProvider, {
+        veto(candidate) {
+            checkFrozen(candidate, "trace");
+            return true;
+        },
+    });
+    let denyMeter = true;
+    setMeterProvider(meterProvider, {
+        veto(candidate) {
+            checkFrozen(candidate, "meter");
+            if (denyMeter) {
+                denyMeter = false;
+                return false;
+            }
+            return true;
+        },
+    });
+    let code = "";
+    try {
+        configureOtel({
+            endpoint: "http://127.0.0.1:9/tenant",
+            protocol: "http/json",
+            compression: "none",
+            allowLoopback: true,
+            allowInsecureLoopback: true,
+            scheduleDelayMs: 60000,
+        });
+    } catch (error) {
+        code = error && error.code;
+    }
+    assert.strictEquals(code, "VAEL_TELEMETRY_PROVIDER_VETOED");
+    assert.ok(seen.log && seen.trace && seen.meter, "all three veto candidates were frozen");
+    assert.ok(getDefaultProvider() === memoryLog, "vetoed configure kept prior provider");
+    resetDefaultProvider();
+    setTracerProvider(new MemoryTracerProvider());
+    setMeterProvider(new MemoryMeterProvider());
+});
+
+test("poisoned Array.prototype[0] and Map.prototype.set never interfere with otel lifecycle", async () => {
+    const memoryLog = new MemoryProvider();
+    setDefaultProvider(memoryLog);
+    setTracerProvider(new MemoryTracerProvider());
+    setMeterProvider(new MemoryMeterProvider());
+    const arrayDesc = Object.getOwnPropertyDescriptor(Array.prototype, "0");
+    const mapDesc = Object.getOwnPropertyDescriptor(Map.prototype, "set");
+    const originalMapSet = Map.prototype.set;
+    let interference = 0;
+    const poison = () => {
+        Object.defineProperty(Array.prototype, "0", {
+            configurable: true,
+            enumerable: false,
+            get() { return undefined; },
+            set(value) {
+                interference += 1;
+                Object.defineProperty(this, "0", {
+                    value, writable: true, enumerable: true, configurable: true,
+                });
+            },
+        });
+        Object.defineProperty(Map.prototype, "set", {
+            configurable: true,
+            enumerable: false,
+            writable: true,
+            value: function poisonedMapSet() {
+                interference += 1;
+                return Reflect.apply(originalMapSet, this, arguments);
+            },
+        });
+    };
+    const unpoison = () => {
+        if (arrayDesc) Object.defineProperty(Array.prototype, "0", arrayDesc);
+        else delete Array.prototype[0];
+        if (mapDesc) Object.defineProperty(Map.prototype, "set", mapDesc);
+        else Map.prototype.set = originalMapSet;
+    };
+    let flushPromise = null;
+    let shutdownPromise = null;
+    try {
+        poison();
+        const exporter = configureOtel({
+            endpoint: "http://127.0.0.1:9/tenant",
+            protocol: "http/json",
+            compression: "none",
+            allowLoopback: true,
+            allowInsecureLoopback: true,
+            scheduleDelayMs: 60000,
+        });
+        flushPromise = exporter.flush(500);
+        unpoison();
+        await flushPromise.then(() => "ok", (error) => error && error.code);
+        poison();
+        shutdownPromise = exporter.shutdown(500);
+        unpoison();
+        await shutdownPromise.then(() => "ok", (error) => error && error.code);
+    } finally {
+        unpoison();
+    }
+    assert.strictEquals(interference, 0, "prototype poison must never be consulted");
+    resetDefaultProvider();
+    setTracerProvider(new MemoryTracerProvider());
+    setMeterProvider(new MemoryMeterProvider());
+});
+
 test("veto and lock policy deny configureOtel without replacing providers", async () => {
     const memoryLog = new MemoryProvider();
     const traceProvider = new MemoryTracerProvider();

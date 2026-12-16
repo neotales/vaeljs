@@ -698,11 +698,13 @@ impl ureq::unversioned::resolver::Resolver for SsrfGuardResolver {
     }
 }
 
-/// Maximum process-owned OTLP DNS lanes. Lanes are join-owned and may be
-/// stalled inside libc `getaddrinfo`; saturation fails closed. Platform
-/// resolver calls cannot be interrupted safely; an in-flight lane stays owned
-/// until the resolver returns, while idle lanes are retired by a background
-/// reaper independently of future traffic.
+/// Maximum process-owned OTLP DNS lanes. This is an explicit fail-closed
+/// availability tradeoff: platform libc `getaddrinfo` calls are blocking and
+/// cannot be cancelled safely, so at most [`OTLP_DNS_LANES`] lookups run at
+/// once and new DNS-based OTLP exports fail closed while all lanes are stalled
+/// in the OS resolver. Literal IP endpoints bypass the DNS lanes entirely.
+/// In-flight lanes stay owned until the resolver returns; idle lanes are
+/// retired by a background reaper independently of future traffic.
 const OTLP_DNS_LANES: usize = 4;
 /// Idle lanes are retired after this long (checked by the bounded reaper).
 const OTLP_DNS_IDLE_RETIRE: Duration = Duration::from_secs(30);
@@ -770,6 +772,12 @@ fn retire_lanes(lanes: &Mutex<Vec<DnsLane>>, now: Instant, idle_age: Duration) {
 
 /// Process-owned bounded DNS executor for OTLP only. Ordinary fetch keeps
 /// its existing per-call resolver behavior.
+///
+/// This pool deliberately bounds blocking OS `getaddrinfo` execution to four
+/// process-wide lanes and fails closed on saturation rather than spawning
+/// unbounded resolver threads. A stalled platform lookup may therefore hold
+/// one lane (up to all four, temporarily blocking new DNS-based OTLP exports)
+/// past its caller's timeout; literal IP endpoints bypass these lanes.
 pub(crate) struct DnsLanePool {
     lanes: Arc<Mutex<Vec<DnsLane>>>,
     lookup: DnsLookup,
@@ -1024,6 +1032,9 @@ fn real_otlp_lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
 static OTLP_DNS_POOL: OnceLock<DnsLanePool> = OnceLock::new();
 
 /// Resolves `host:port` through the process-owned four-lane DNS executor.
+/// Literal IP endpoints skip this pooled resolver; hostname resolution shares
+/// the explicit bounded fail-closed OS `getaddrinfo` availability tradeoff
+/// documented on [`DnsLanePool`].
 pub(crate) fn resolve_otlp_host(
     host: &str,
     port: u16,

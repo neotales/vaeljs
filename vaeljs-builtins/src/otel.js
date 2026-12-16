@@ -63,6 +63,8 @@ function installOtel(ops, internals) {
     const mapSet = P.mapSet;
     const mapHas = P.mapHas;
     const mapDelete = P.mapDelete;
+    const mapForEach = P.mapForEach;
+    const mapClear = P.mapClear;
     const rawSetHas = P.setHas;
     const rawSetAdd = P.setAdd;
     function makeStringSet(values) {
@@ -117,10 +119,7 @@ function installOtel(ops, internals) {
     }
     function ownKeys(obj) {
         if (!isObject(obj)) return [];
-        const names = getOwnNames(obj);
-        const out = [];
-        for (let i = 0; i < names.length; i += 1) arrayPush(out, names[i]);
-        return out;
+        return getOwnNames(obj);
     }
     function rejectSymbolKeys(obj) {
         if (!getOwnSymbols) return false;
@@ -439,7 +438,18 @@ function installOtel(ops, internals) {
         for (let i = 0; i < seen.length; i += 1) if (seen[i] === value) return true;
         return false;
     }
-    function rejectProxyTree(value, depth, seen) {
+    function makeRecordBudget() {
+        const budget = objectCreate(null);
+        budget.nodes = 0;
+        budget.maxNodes = 4096;
+        budget.bytes = 0;
+        budget.maxBytes = 64 * 1024;
+        return budget;
+    }
+    function rejectProxyTree(value, depth, seen, budget) {
+        const b = budget || makeRecordBudget();
+        b.nodes += 1;
+        if (b.nodes > b.maxNodes) return false;
         if (!isObject(value)) return true;
         if (isProxy(value)) return false;
         if (depth > 8) return false;
@@ -447,20 +457,22 @@ function installOtel(ops, internals) {
         if (seen) arrayPush(seen, value);
         if (arrayIsArray(value)) {
             const len = value.length;
-            for (let i = 0; i < len && i < 256; i += 1) {
+            const limit = mathMin(len, 256);
+            for (let i = 0; i < limit; i += 1) {
                 const desc = getOwnDesc(value, "" + i);
                 if (!desc) continue;
                 if (!hasOwn(desc, "value")) return false;
-                if (!rejectProxyTree(desc.value, depth + 1, seen)) return false;
+                if (!rejectProxyTree(desc.value, depth + 1, seen, b)) return false;
             }
             return true;
         }
         const keys = ownKeys(value);
-        for (let i = 0; i < keys.length && i < 256; i += 1) {
+        const limit = mathMin(keys.length, 256);
+        for (let i = 0; i < limit; i += 1) {
             const desc = getOwnDesc(value, keys[i]);
             if (!desc) continue;
             if (!hasOwn(desc, "value")) return false;
-            if (!rejectProxyTree(desc.value, depth + 1, seen)) return false;
+            if (!rejectProxyTree(desc.value, depth + 1, seen, b)) return false;
         }
         return true;
     }
@@ -621,7 +633,7 @@ function installOtel(ops, internals) {
                 const limit = mathMin(len, 64);
                 for (let i = 0; i < limit; i += 1) {
                     budget.nodes += 1;
-                    if (budget.nodes > 1024) { arrayPush(out, truncatedMarker()); break; }
+                    if (budget.nodes > budget.maxNodes) { arrayPush(out, truncatedMarker()); break; }
                     const desc = getOwnDesc(value, "" + i);
                     if (!desc || !hasOwn(desc, "value")) {
                         arrayPush(out, null);
@@ -651,7 +663,7 @@ function installOtel(ops, internals) {
                 const item = desc.value;
                 if (item === undefined || typeof item === "function" || typeof item === "symbol") continue;
                 budget.nodes += 1;
-                if (budget.nodes > 1024) { truncated = true; break; }
+                if (budget.nodes > budget.maxNodes) { truncated = true; break; }
                 const safeKey = key === "__overflow" ? key : cleanText(key, 256);
                 if (safeKey === "") continue;
                 count += 1;
@@ -685,12 +697,12 @@ function installOtel(ops, internals) {
             }
         }
     }
-    function scrubFields(source) {
+    function scrubFields(source, budget) {
         if (source === undefined || source === null) return objectCreate(null);
         if (!isObject(source) || arrayIsArray(source)) return objectCreate(null);
-        if (!rejectProxyTree(source, 0, [])) throw new Error("proxy");
-        const budget = { nodes: 0, bytes: 0, maxBytes: 64 * 1024 };
-        const cleaned = scrubExportValue(source, 0, budget, []);
+        const b = budget || makeRecordBudget();
+        if (!rejectProxyTree(source, 0, [], b)) throw new Error("proxy");
+        const cleaned = scrubExportValue(source, 0, b, []);
         // Top-level attributes are a plain map whose values are already
         // unambiguous envelopes/primitives; nested user objects are always
         // wrapped as kvlist envelopes so their keys can never impersonate a
@@ -719,7 +731,8 @@ function installOtel(ops, internals) {
     }
     function buildLogRecord(record) {
         if (!isObject(record) || isProxy(record)) return null;
-        if (!rejectProxyTree(record, 0, [])) return null;
+        const budget = makeRecordBudget();
+        if (!rejectProxyTree(record, 0, [], budget)) return null;
         const timestampMs = isoToMillis(ownData(record, "timestamp"));
         if (timestampMs === null) return null;
         const levelValue = ownData(record, "level");
@@ -734,7 +747,7 @@ function installOtel(ops, internals) {
         if (target !== undefined) out.target = cleanText(target, 16384);
         if (logger !== undefined) out.logger = cleanText(logger, 16384);
         out.message = I.cleanMessage(typeof message === "string" ? message : "");
-        out.fields = scrubFields(ownData(record, "fields"));
+        out.fields = scrubFields(ownData(record, "fields"), budget);
         const traceId = ownData(record, "trace_id");
         const spanId = ownData(record, "span_id");
         if (typeof traceId === "string" && typeof spanId === "string") {
@@ -750,7 +763,8 @@ function installOtel(ops, internals) {
     }
     function buildSpanRecord(record) {
         if (!isObject(record) || isProxy(record)) return null;
-        if (!rejectProxyTree(record, 0, [])) return null;
+        const budget = makeRecordBudget();
+        if (!rejectProxyTree(record, 0, [], budget)) return null;
         const name = ownData(record, "name");
         const traceId = ownData(record, "traceId");
         const spanId = ownData(record, "spanId");
@@ -793,7 +807,7 @@ function installOtel(ops, internals) {
                 if (s.code !== "unset") out.status = s;
             }
         }
-        out.attributes = scrubFields(ownData(record, "attributes"));
+        out.attributes = scrubFields(ownData(record, "attributes"), budget);
         const eventsValue = ownData(record, "events");
         const events = [];
         if (arrayIsArray(eventsValue) && !isProxy(eventsValue)) {
@@ -810,7 +824,7 @@ function installOtel(ops, internals) {
                 const e = objectCreate(null);
                 e.name = I.cleanMessage(evName);
                 e.timestampMs = evTime;
-                e.attributes = scrubFields(ownData(ev, "attributes"));
+                e.attributes = scrubFields(ownData(ev, "attributes"), budget);
                 arrayPush(events, e);
             }
         }
@@ -909,7 +923,7 @@ function installOtel(ops, internals) {
         state.cachedStats = null;
         state.reader = null;
         state.pending = null;
-        state.pendingControls = [];
+        state.pendingControls = new makeMap();
         state.shutdownPromise = null;
         state.shutdownSettled = false;
         state.disposed = false;
@@ -1086,19 +1100,29 @@ function installOtel(ops, internals) {
         let offset = 0;
         while (offset < points.length) {
             let count = mathMin(64, points.length - offset);
-            let text = "";
+            let text = null;
             while (true) {
                 const chunk = [];
                 for (let i = 0; i < count; i += 1) arrayPush(chunk, points[offset + i]);
                 const root = objectCreate(null);
                 root.timestampMs = nowMs;
                 root.points = chunk;
-                text = encodeJson(root, 0, jsonBudget(DEFAULT_RECORD_JSON_MAX));
-                if (text.length <= 256 * 1024 || count === 1) break;
+                let encoded = true;
+                try {
+                    text = encodeJson(root, 0, jsonBudget(DEFAULT_RECORD_JSON_MAX));
+                } catch {
+                    encoded = false;
+                    text = null;
+                }
+                if (encoded && text.length <= 256 * 1024) break;
+                if (count === 1) {
+                    noteDrop(state.id, "metrics", "encoding", 1);
+                    text = null;
+                    break;
+                }
                 count = mathMax(1, mathFloor(count / 2));
             }
-            if (text.length > 256 * 1024) {
-                noteDrop(state.id, "metrics", "encoding", 1);
+            if (text === null) {
                 offset += count;
                 continue;
             }
@@ -1118,7 +1142,8 @@ function installOtel(ops, internals) {
             try {
                 collectMetricsForTicket(state, ticketId);
             } finally {
-                callOp("seal", ticketId);
+                const sealed = callOp("seal", ticketId);
+                if (!sealed.ok) callOp("release", ticketId);
             }
         } finally {
             state.collecting = false;
@@ -1329,14 +1354,7 @@ function installOtel(ops, internals) {
         };
     }
     function removeControl(state, control) {
-        const controls = state.pendingControls;
-        for (let i = 0; i < controls.length; i += 1) {
-            if (controls[i] === control) {
-                controls[i] = controls[controls.length - 1];
-                controls.length -= 1;
-                return;
-            }
-        }
+        mapDelete(state.pendingControls, control.ticketId);
     }
     function pollControl(state, control, resolve, reject) {
         const ticketId = control.ticketId;
@@ -1370,28 +1388,39 @@ function installOtel(ops, internals) {
             const value = out.value;
             const phase = isObject(value) ? ownData(value, "state") : undefined;
             if (phase === "ready") {
-                const statsValue = ownData(value, "stats");
-                if (isObject(statsValue)) state.cachedStats = frozenStatsFromValue(statsValue);
-                const completion = mapCompletionValue(value);
-                if (kind === "shutdown") {
-                    state.enabled = false;
-                    if (completion.ok) {
-                        state.state = "closed";
-                        if (state.cachedStats) {
-                            const copy = objectCreate(null);
-                            const keys = objectKeys(state.cachedStats);
-                            for (let i = 0; i < keys.length; i += 1) copy[keys[i]] = state.cachedStats[keys[i]];
-                            copy.state = "closed";
-                            state.cachedStats = freeze(copy);
+                let finishError = makeError("VAEL_OTEL_INTERNAL");
+                let restartReader = false;
+                try {
+                    const statsValue = ownData(value, "stats");
+                    if (isObject(statsValue)) state.cachedStats = frozenStatsFromValue(statsValue);
+                    const completion = mapCompletionValue(value);
+                    if (kind === "shutdown") {
+                        state.enabled = false;
+                        if (completion.ok) {
+                            state.state = "closed";
+                            if (state.cachedStats) {
+                                const copy = objectCreate(null);
+                                const keys = objectKeys(state.cachedStats);
+                                for (let i = 0; i < keys.length; i += 1) copy[keys[i]] = state.cachedStats[keys[i]];
+                                copy.state = "closed";
+                                state.cachedStats = freeze(copy);
+                            }
+                        } else {
+                            state.state = "closing";
+                            scheduleReaper(state);
                         }
-                    } else {
-                        state.state = "closing";
-                        scheduleReaper(state);
+                    } else if (kind === "flush") {
+                        restartReader = true;
                     }
-                } else if (kind === "flush") {
-                    if (state.reader) state.reader.reset();
+                    finishError = completion.ok ? null : completion.error;
+                } catch (error) {
+                    finishError = error instanceof OtelError ? error : makeError("VAEL_OTEL_INTERNAL");
+                } finally {
+                    finish(finishError);
                 }
-                finish(completion.ok ? null : completion.error);
+                if (restartReader && state.reader) {
+                    try { state.reader.reset(); } catch { /* reader restart never unsettles flush */ }
+                }
                 return;
             }
             if (phase === "consumed") {
@@ -1438,7 +1467,7 @@ function installOtel(ops, internals) {
             control.timer = null;
             control.reject = reject;
             control.closed = false;
-            arrayPush(state.pendingControls, control);
+            mapSet(state.pendingControls, ticketId, control);
             if (kind === "shutdown") {
                 if (state.reader) {
                     try { state.reader.stop(); } catch { /* best effort */ }
@@ -1464,6 +1493,7 @@ function installOtel(ops, internals) {
                 if (!sealed.ok) {
                     control.closed = true;
                     removeControl(state, control);
+                    callOp("release", ticketId);
                     if (kind === "shutdown") {
                         cancelSlot(state.id);
                         scheduleReaper(state);
@@ -1548,9 +1578,8 @@ function installOtel(ops, internals) {
                 if (!state.disabled) cancelSlot(state.id);
                 const pendingError = makeError("VAEL_OTEL_CLOSED");
                 const controls = state.pendingControls;
-                for (let i = 0; i < controls.length; i += 1) {
-                    const control = controls[i];
-                    if (!control || control.closed) continue;
+                mapForEach(controls, (control) => {
+                    if (!control || control.closed) return;
                     control.closed = true;
                     if (control.timer !== null && control.timer !== undefined) cancelTimer(control.timer);
                     if (control.kind === "shutdown" && !state.shutdownSettled) {
@@ -1560,8 +1589,8 @@ function installOtel(ops, internals) {
                         }
                     }
                     if (typeof control.reject === "function") control.reject(pendingError);
-                }
-                controls.length = 0;
+                });
+                mapClear(controls);
                 if (state.state !== "closed") state.state = "closing";
                 hookClosing(state);
                 scheduleReaper(state);
@@ -1865,13 +1894,15 @@ function installOtel(ops, internals) {
             let record = null;
             let committed = false;
             try {
-                // Vetoes run over fully inert candidate wrappers before the
-                // worker or collection timer can transmit anything.
+                // Vetoes run over frozen inert candidate wrappers before the
+                // worker or collection timer can transmit anything; dispatch
+                // closures are captured before native activation.
                 record = I.prepareOtelProviders(token, bindings);
+                I.captureOtelProviders(token, record, bindings);
                 activatePrepared(state.id);
                 activated = true;
-                state.reader.start();
                 readerStarted = true;
+                state.reader.start();
                 I.commitOtelProviders(token, record, bindings);
                 committed = true;
                 state.onClosing = function onClosing() {

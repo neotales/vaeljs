@@ -689,10 +689,12 @@ declare module "vael:otel" {
    * starting the worker or changing providers, and throws
    * `VAEL_OTEL_ALREADY_CONFIGURED` while an enabled/configured exporter is
    * active. A disabled call does not occupy the singleton slot. The composite
-   * providers share one whole exporter: flushing or shutting down through any
-   * provider or through module `shutdown()` closes all three signals, and
-   * closing restores the prior providers when policy allows. Only one owner
-   * should close it.
+   * providers share one whole exporter: flushing through any provider or
+   * through module `flush()` drains all three signals without closing the
+   * exporter; shutting down through any provider or through module
+   * `shutdown()` closes the shared exporter for all three signals. Closing
+   * restores the prior providers when policy allows. Only one owner should
+   * close it.
    *
    * @example
    * ```ts

@@ -3742,6 +3742,12 @@ function installVaelTelemetry(host) {
         const logCandidate = makeLogComposite(logPrevDispatch, bindings.log);
         const traceCandidate = makeTraceComposite(tracePrevDispatch, bindings.trace);
         const meterCandidate = makeMeterComposite(meterPrevDispatch, bindings.meter);
+        // Freeze candidates before exposing them to guest veto callbacks so a
+        // veto cannot introduce getters or mutate dispatch fields that would
+        // run after native activation.
+        freeze(logCandidate);
+        freeze(traceCandidate);
+        freeze(meterCandidate);
         const checkVeto = (state, candidate, previous) => {
             const veto = state.veto;
             if (!veto) return;
@@ -3764,33 +3770,46 @@ function installVaelTelemetry(host) {
         record.log.candidate = logCandidate;
         record.log.priorProvider = logPrev;
         record.log.priorDispatch = logPrevDispatch;
+        record.log.dispatch = null;
         record.trace = create(null);
         record.trace.candidate = traceCandidate;
         record.trace.priorProvider = tracePrev;
         record.trace.priorDispatch = tracePrevDispatch;
+        record.trace.dispatch = null;
         record.meter = create(null);
         record.meter.candidate = meterCandidate;
         record.meter.priorProvider = meterPrev;
         record.meter.priorDispatch = meterPrevDispatch;
+        record.meter.dispatch = null;
+        return record;
+    }
+
+    function captureOtelProviders(token, record, bindings) {
+        if (!token || token.active !== true) throw vetoedError();
+        // Enable private bindings and capture every dispatch closure BEFORE
+        // native activation, so the post-activation commit performs no
+        // provider property reads or getter executions.
+        if (bindings.log && typeof bindings.log.setActive === "function") bindings.log.setActive(true);
+        if (bindings.trace && typeof bindings.trace.setActive === "function") bindings.trace.setActive(true);
+        if (bindings.meter && typeof bindings.meter.setActive === "function") bindings.meter.setActive(true);
+        record.log.dispatch = captureDispatch("log", record.log.candidate);
+        record.trace.dispatch = captureDispatch("trace", record.trace.candidate);
+        record.meter.dispatch = captureDispatch("meter", record.meter.candidate);
         return record;
     }
 
     function commitOtelProviders(token, record, bindings) {
         if (!token || token.active !== true) throw vetoedError();
-        // Enable private bindings and attach sampler/reader metadata before
-        // capturing dispatch. No guest code runs in this commit section.
-        if (bindings.log && typeof bindings.log.setActive === "function") bindings.log.setActive(true);
-        if (bindings.trace) {
-            if (typeof bindings.trace.setActive === "function") bindings.trace.setActive(true);
+        if (record.trace) {
             weakMapSet(providerSamplers, record.trace.candidate, bindings.trace);
         }
-        if (bindings.meter) {
-            if (typeof bindings.meter.setActive === "function") bindings.meter.setActive(true);
-            if (bindings.meter.reader) weakMapSet(meterReaders, record.meter.candidate, bindings.meter.reader);
+        if (bindings.meter && bindings.meter.reader) {
+            weakMapSet(meterReaders, record.meter.candidate, bindings.meter.reader);
         }
-        const logDispatch = captureDispatch("log", record.log.candidate);
-        const traceDispatch = captureDispatch("trace", record.trace.candidate);
-        const meterDispatch = captureDispatch("meter", record.meter.candidate);
+        const logDispatch = record.log.dispatch;
+        const traceDispatch = record.trace.dispatch;
+        const meterDispatch = record.meter.dispatch;
+        if (!logDispatch || !traceDispatch || !meterDispatch) throw vetoedError();
         logState.provider = record.log.candidate;
         logState.dispatch = logDispatch;
         logState.facade = null;
@@ -3827,18 +3846,22 @@ function installVaelTelemetry(host) {
             ["trace", traceState, record.trace, bindings && bindings.trace],
             ["meter", meterState, record.meter, bindings && bindings.meter],
         ];
-        const pending = [];
+        const pending = create(null);
+        let pendingCount = 0;
         for (let i = 0; i < states.length; i += 1) {
             const entry = states[i];
-            if (entry[2] && entry[1].provider === entry[2].candidate) arrayPush(pending, entry);
+            if (entry[2] && entry[1].provider === entry[2].candidate) {
+                pending[pendingCount] = entry;
+                pendingCount += 1;
+            }
         }
         // Always make the OTLP binding inert first.
         for (let i = 0; i < states.length; i += 1) {
             deactivateOtelProviderBinding(states[i][3]);
         }
-        if (pending.length === 0) return false;
+        if (pendingCount === 0) return false;
         let blocked = hostLockedInitially || otelTransactionBusy;
-        for (let i = 0; i < pending.length; i += 1) {
+        for (let i = 0; i < pendingCount; i += 1) {
             const state = pending[i][1];
             if (state.locked || state.busy) blocked = true;
         }
@@ -3849,7 +3872,7 @@ function installVaelTelemetry(host) {
             otelTransactionBusy = true;
             try {
                 let vetoDenied = false;
-                for (let i = 0; i < pending.length; i += 1) {
+                for (let i = 0; i < pendingCount; i += 1) {
                     const state = pending[i][1];
                     const entry = pending[i][2];
                     if (!state.veto) continue;
@@ -3866,7 +3889,7 @@ function installVaelTelemetry(host) {
                     }
                 }
                 if (!vetoDenied) {
-                    for (let i = 0; i < pending.length; i += 1) {
+                    for (let i = 0; i < pendingCount; i += 1) {
                         const kind = pending[i][0];
                         const entry = pending[i][2];
                         if (kind === "meter") {
@@ -3878,7 +3901,7 @@ function installVaelTelemetry(host) {
                     }
                 }
                 if (!vetoDenied) {
-                    for (let i = 0; i < pending.length; i += 1) {
+                    for (let i = 0; i < pendingCount; i += 1) {
                         const kind = pending[i][0];
                         const state = pending[i][1];
                         const entry = pending[i][2];
@@ -3909,7 +3932,7 @@ function installVaelTelemetry(host) {
             }
         }
         // Denied: leave wrappers active as pass-throughs with no sampler/timer.
-        for (let i = 0; i < pending.length; i += 1) {
+        for (let i = 0; i < pendingCount; i += 1) {
             const kind = pending[i][0];
             const state = pending[i][1];
             const entry = pending[i][2];
@@ -3971,6 +3994,7 @@ function installVaelTelemetry(host) {
         beginOtelTransaction,
         finishOtelTransaction,
         prepareOtelProviders,
+        captureOtelProviders,
         commitOtelProviders,
         discardOtelProviders,
         restoreOtelProviders,

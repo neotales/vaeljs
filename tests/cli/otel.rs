@@ -868,6 +868,42 @@ fn paged_metric_collection_exports_beyond_one_tick_on_real_binary() {
 }
 
 #[test]
+fn aggregate_metric_batch_splits_cleanly_across_chunks_on_real_binary() {
+    let server = TestServer::start(Scenario::Normal);
+    let config = serde_json::json!({
+        "mode": "metrics-split",
+        "base": server.base(),
+        "protocol": "http/json",
+        "compression": "none",
+    });
+    let output = run_cli_config(&config, Duration::from_secs(20));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        stdout_text(&output),
+        stderr_text(&output)
+    );
+    assert!(stdout_text(&output).contains("OTEL_SPLIT_OK"));
+    let requests = server.take_requests();
+    let metric_requests: Vec<&CapturedRequest> = requests
+        .iter()
+        .filter(|request| request.path == "/tenant/v1/metrics")
+        .collect();
+    assert!(!metric_requests.is_empty(), "expected metrics requests");
+    let mut points = 0usize;
+    for request in metric_requests {
+        let body = decompress(request);
+        let root: Value = serde_json::from_slice(&body).expect("valid metrics JSON");
+        let metrics = root["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+            .as_array()
+            .expect("metrics array");
+        points += metrics.len();
+    }
+    assert!(points >= 120, "metric splitting lost points: {points}");
+}
+
+#[test]
 fn veto_rejects_before_worker_activation_with_zero_requests() {
     let server = TestServer::start(Scenario::Normal);
     let config = serde_json::json!({

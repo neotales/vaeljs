@@ -710,26 +710,43 @@ impl Scrubber {
     }
 
     /// Applies single-pass secret replacement and URL scrubbing with a hard
-    /// output ceiling.
+    /// output ceiling. Each pattern caches its next match offset, so scrubbing
+    /// is linear in input size × pattern count rather than rescanning the
+    /// unconsumed suffix for every pattern after every match.
     pub(crate) fn scrub(&self, text: &str) -> String {
         let mut out = String::with_capacity(text.len().min(MAX_SCRUB_OUTPUT));
         let mut pos = 0usize;
+        let mut next_matches: Vec<Option<usize>> = Vec::with_capacity(self.secrets.len());
+        for secret in &self.secrets {
+            let needle = secret.as_str();
+            if needle.is_empty() {
+                next_matches.push(None);
+            } else {
+                next_matches.push(text.find(needle));
+            }
+        }
         while pos < text.len() && out.len() < MAX_SCRUB_OUTPUT {
             let mut best_index: Option<usize> = None;
             let mut best_len: usize = 0;
-            for secret in &self.secrets {
+            for (idx, secret) in self.secrets.iter().enumerate() {
                 let needle = secret.as_str();
                 if needle.is_empty() {
                     continue;
                 }
-                if let Some(rel) = text[pos..].find(needle) {
-                    let index = pos + rel;
-                    if best_index.is_none_or(|best| index < best)
-                        || (best_index == Some(index) && needle.len() > best_len)
-                    {
-                        best_index = Some(index);
-                        best_len = needle.len();
+                let found = match next_matches[idx] {
+                    Some(index) if index >= pos => Some(index),
+                    _ => {
+                        let next = text[pos..].find(needle).map(|rel| pos + rel);
+                        next_matches[idx] = next;
+                        next
                     }
+                };
+                if let Some(index) = found
+                    && (best_index.is_none_or(|best| index < best)
+                        || (best_index == Some(index) && needle.len() > best_len))
+                {
+                    best_index = Some(index);
+                    best_len = needle.len();
                 }
             }
             match best_index {
@@ -1846,5 +1863,19 @@ mod tests {
         let out = scrubber.scrub(&big);
         assert!(out.len() <= 256 * 1024);
         assert!(!out.is_empty());
+    }
+
+    #[test]
+    fn scrubber_handles_overlapping_patterns_and_repeated_matches() {
+        let scrubber = Scrubber::from_header_values(["token=SECRET_ONE", "SECRET_TWO"].into_iter());
+        let text = "pre token=SECRET_ONE mid SECRET_TWO post token=SECRET_ONE end";
+        let out = scrubber.scrub(text);
+        assert_eq!(out, "pre [REDACTED] mid [REDACTED] post [REDACTED] end");
+        assert!(!out.contains("SECRET_"));
+        let repeated = "aa ".repeat(20_000);
+        let scrubber = Scrubber::from_header_values(["aa", "a", "zz"].into_iter());
+        let out = scrubber.scrub(&repeated);
+        assert!(out.len() <= 256 * 1024);
+        assert!(!out.contains("aa"));
     }
 }

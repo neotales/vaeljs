@@ -391,7 +391,7 @@ pub fn op_vael_otel_seal(state: Rc<RefCell<OpState>>, #[smi] ticket_id: u32) -> 
         return err_code(ErrorCode::Closed, "stale lifecycle ticket");
     };
     let result = otel.table.seal(ticket);
-    if kind == ControlKind::Collect {
+    if kind == ControlKind::Collect && result.is_ok() {
         otel.tickets.remove(&token);
     }
     match result {

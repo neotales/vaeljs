@@ -81,7 +81,7 @@ if (mode === "denied") {
         allowLoopback: true,
         allowInsecureLoopback: true,
         scheduleDelayMs: 60000,
-        maxQueueSize: mode === "metrics-paged" ? 1024 : 128,
+        maxQueueSize: mode === "metrics-paged" || mode === "metrics-split" ? 1024 : 128,
     };
     if (cfg.useEnv) {
         options.protocol = undefined;
@@ -215,6 +215,26 @@ if (mode === "denied") {
             if (!error || error.code !== "VAEL_OTEL_OVERFLOW") throw error;
         }
         console.log("OTEL_PAGED_OK");
+    } else if (mode === "metrics-split") {
+        const meter = getMeter("split.meter");
+        const total = 120;
+        const description = "D".repeat(900);
+        const unit = "U".repeat(900);
+        for (let i = 0; i < total; i += 1) {
+            const labels = {};
+            for (let l = 0; l < 8; l += 1) {
+                labels["label_" + l] = "V".repeat(250);
+            }
+            meter.counter("split_metric_" + i, { description: description + i, unit }).add(1, labels);
+        }
+        await exporter.flush(10000);
+        const stats = exporter.stats();
+        logStatsStats(stats);
+        if (stats.metrics.sent < total) {
+            throw new Error("metric splitting lost points: " + stats.metrics.sent + " of " + total);
+        }
+        await exporter.shutdown(5000);
+        console.log("OTEL_SPLIT_OK");
     } else if (mode === "repeat-flush") {
         for (let i = 0; i < 200; i += 1) {
             await exporter.flush(5000);

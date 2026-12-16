@@ -481,7 +481,7 @@ fn host_seal<'js>(ctx: Ctx<'js>, args: Rest<Value<'js>>) -> Result<Value<'js>> {
             return err_code(ErrorCode::Closed, "stale lifecycle ticket");
         };
         let result = otel.table.seal(ticket);
-        if kind == ControlKind::Collect {
+        if kind == ControlKind::Collect && result.is_ok() {
             otel.tickets.remove(&token);
         }
         match result {

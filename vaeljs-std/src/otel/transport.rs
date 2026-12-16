@@ -593,12 +593,20 @@ fn open_stream(
     ))))
 }
 
+fn decimal_len(mut value: usize) -> usize {
+    let mut len = 1;
+    while value >= 10 {
+        value /= 10;
+        len += 1;
+    }
+    len
+}
+
 fn build_request_head(
     config: &SignalConfig,
     body: &EncodedBody,
     signal: Signal,
 ) -> Result<Zeroizing<Vec<u8>>, OtelError> {
-    let mut head = Zeroizing::new(Vec::with_capacity(1024));
     let host = if config.endpoint.host.contains(':') {
         format!("[{}]", config.endpoint.host)
     } else {
@@ -615,22 +623,8 @@ fn build_request_head(
     } else {
         config.endpoint.url.path()
     };
-    write!(
-        head,
-        "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n"
-    )
-    .map_err(|_| signal_error(ErrorCode::Internal, "failed to build request", signal))?;
     let media = config.protocol.media_type();
-    write!(
-        head,
-        "Content-Type: {media}\r\nAccept: {media}\r\nAccept-Encoding: identity\r\nUser-Agent: vaeljs-otlp/{}\r\nContent-Length: {}\r\n",
-        env!("CARGO_PKG_VERSION"),
-        body.bytes.len()
-    )
-    .map_err(|_| signal_error(ErrorCode::Internal, "failed to build request", signal))?;
-    if config.compression == Compression::Gzip {
-        head.extend_from_slice(b"Content-Encoding: gzip\r\n");
-    }
+    let version = env!("CARGO_PKG_VERSION");
     for header in config.headers.iter() {
         let name = header.name.as_str();
         let value = header.value.as_str();
@@ -645,8 +639,60 @@ fn build_request_head(
                 signal,
             ));
         }
-        write!(head, "{name}: {value}\r\n")
-            .map_err(|_| signal_error(ErrorCode::Internal, "failed to build request", signal))?;
+    }
+    // Pre-size the head buffer exactly before any credential bytes enter it,
+    // so writing headers can never reallocate and copy secrets elsewhere.
+    let mut capacity = b"POST ".len()
+        + path.len()
+        + b" HTTP/1.1\r\n".len()
+        + b"Host: ".len()
+        + host_header.len()
+        + b"\r\n".len()
+        + b"Connection: close\r\n".len()
+        + b"Content-Type: ".len()
+        + media.len()
+        + b"\r\n".len()
+        + b"Accept: ".len()
+        + media.len()
+        + b"\r\n".len()
+        + b"Accept-Encoding: identity\r\n".len()
+        + b"User-Agent: vaeljs-otlp/".len()
+        + version.len()
+        + b"\r\n".len()
+        + b"Content-Length: ".len()
+        + decimal_len(body.bytes.len())
+        + b"\r\n".len();
+    if config.compression == Compression::Gzip {
+        capacity += b"Content-Encoding: gzip\r\n".len();
+    }
+    for header in config.headers.iter() {
+        capacity +=
+            header.name.as_str().len() + b": ".len() + header.value.as_str().len() + b"\r\n".len();
+    }
+    capacity += b"\r\n".len();
+    let mut head = Zeroizing::new(Vec::with_capacity(capacity));
+    write!(
+        head,
+        "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n"
+    )
+    .map_err(|_| signal_error(ErrorCode::Internal, "failed to build request", signal))?;
+    write!(
+        head,
+        "Content-Type: {media}\r\nAccept: {media}\r\nAccept-Encoding: identity\r\nUser-Agent: vaeljs-otlp/{version}\r\nContent-Length: {}\r\n",
+        body.bytes.len()
+    )
+    .map_err(|_| signal_error(ErrorCode::Internal, "failed to build request", signal))?;
+    if config.compression == Compression::Gzip {
+        head.extend_from_slice(b"Content-Encoding: gzip\r\n");
+    }
+    for header in config.headers.iter() {
+        write!(
+            head,
+            "{}: {}\r\n",
+            header.name.as_str(),
+            header.value.as_str()
+        )
+        .map_err(|_| signal_error(ErrorCode::Internal, "failed to build request", signal))?;
     }
     head.extend_from_slice(b"\r\n");
     Ok(head)
@@ -744,6 +790,13 @@ impl BufferedResponse<'_> {
     fn read_line(&mut self, max_line: usize) -> Result<Vec<u8>, OtelError> {
         loop {
             if let Some(rel) = find_crlf(&self.buf[self.pos..]) {
+                if rel > max_line {
+                    return Err(signal_error(
+                        ErrorCode::Response,
+                        "collector response line exceeds limit",
+                        self.signal,
+                    ));
+                }
                 let line = self.buf[self.pos..self.pos + rel].to_vec();
                 self.pos += rel + 2;
                 return Ok(line);
@@ -1584,6 +1637,11 @@ mod tests {
         assert!(text.contains("Content-Encoding: gzip\r\n"));
         assert!(text.contains("X-Trace-Token: synthetic-secret-CANARY\r\n"));
         assert!(text.ends_with("\r\n\r\n"));
+        assert_eq!(
+            head.len(),
+            head.capacity(),
+            "request head must not reallocate"
+        );
         let config = test_config(Compression::None);
         let head = build_request_head(&config, &body, Signal::Logs).unwrap();
         assert!(
@@ -1591,6 +1649,36 @@ mod tests {
                 .unwrap()
                 .contains("Content-Encoding:")
         );
+        assert_eq!(
+            head.len(),
+            head.capacity(),
+            "request head must not reallocate"
+        );
+    }
+
+    #[test]
+    fn chunk_line_limit_rejects_oversized_crlf_line_in_single_chunk() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (_server, _) = listener.accept().unwrap();
+        let budget = Budget::new(Instant::now() + Duration::from_secs(5));
+        let cancel = FetchCancelToken::new();
+        let io = OtlpIo::new(client, cancel.clone(), budget.clone()).unwrap();
+        let mut stream = HttpStream::Plain(io);
+        let mut buf = vec![b'a'; MAX_CHUNK_LINE_BYTES + 1];
+        buf.extend_from_slice(b"\r\n");
+        let mut buffered = BufferedResponse {
+            stream: &mut stream,
+            buf,
+            pos: 0,
+            cancel,
+            budget,
+            signal: Signal::Logs,
+        };
+        let err = buffered.read_line(MAX_CHUNK_LINE_BYTES).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::Response);
     }
 
     #[test]
